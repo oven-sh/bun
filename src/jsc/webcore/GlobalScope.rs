@@ -18,6 +18,7 @@ pub struct GlobalScope {
     has_entry_settled: Cell<bool>,
     /// `events.defaultMaxListeners`, if it has been set.
     default_max_listeners: Cell<Option<f64>>,
+    has_loaded_worker_threads: Cell<bool>,
 }
 
 type Object<'a> = JsWrapper<'a, GlobalScope>;
@@ -102,6 +103,16 @@ impl GlobalScope {
     pub(super) fn set_default_max_listeners(heap: &JsHeap<'_>, count: f64) {
         let this = Self::of(heap.default_realm()).payload_guard();
         this.default_max_listeners.set(Some(count));
+    }
+
+    pub(super) fn has_loaded_worker_threads(heap: &JsHeap<'_>) -> bool {
+        (Self::existing(heap.default_realm()))
+            .is_some_and(|this| this.payload_guard().has_loaded_worker_threads.get())
+    }
+
+    pub(super) fn did_load_worker_threads(heap: &JsHeap<'_>) {
+        let this = Self::of(heap.default_realm()).payload_guard();
+        this.has_loaded_worker_threads.set(true);
     }
 
     // ── Bun.serve() ──

@@ -20,6 +20,43 @@ import {
 
 function capture(_: any, _1?: any) {}
 
+test("measureMemory() has an entry for each context that createContext() has made", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "--no-warnings",
+      "-e",
+      `const vm = require("node:vm");
+       globalThis.kept = [vm.createContext(), vm.createContext(vm.constants.DONT_CONTEXTIFY)];
+       vm.createContext(kept[0]);
+       for (let i = 0; i < 3; i++) new vm.Script("1").runInNewContext();
+       vm.measureMemory({ mode: "detailed", execution: "eager" }).then(result => console.log(result.other.length));`,
+    ],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "2\n", stderr: "", exitCode: 0 });
+});
+
+// The limit forces the collections. Bun.gc() would also release what a WeakRef keeps until the end of the job.
+test("a context can be collected in the job that made it", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `new (require("node:worker_threads").Worker)(
+         "for (let i = 0; i < 40; i++) require('node:vm').createContext({ twoMegabytes: new Array(1 << 18).fill(i) })",
+         { eval: true, resourceLimits: { maxOldGenerationSizeMb: 32 } },
+       ).on("error", error => console.log(error.code)).on("exit", code => console.log("exit " + code));`,
+    ],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "exit 0\n", stderr: "", exitCode: 0 });
+});
+
 describe("vm", () => {
   describe("runInContext()", () => {
     testRunInContext({ fn: runInContext, isIsolated: true });

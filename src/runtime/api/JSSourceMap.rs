@@ -125,9 +125,16 @@ struct Run {
 impl Run {
     fn append(global: &JSGlobalObject, values: JSValue, list: JSValue) -> JsResult<Run> {
         let start = values.get_length(global)? as u32;
-        let len = list.get_length(global)?.min(u64::from(NO_VALUE - start)) as u32;
-        for i in 0..len {
-            values.put_index(global, start + i, list.get_index(global, i)?)?;
+        let length = length_of(global, list)?.min(NO_VALUE - start);
+        let mut len = 0;
+        while len < length {
+            let value = list.get_index(global, len)?;
+            // The `length` of an object is whatever the JSON says.
+            if value.is_undefined() && !list.is_array() {
+                break;
+            }
+            values.put_index(global, start + len, value)?;
+            len += 1;
         }
         Ok(Run { start, len })
     }
@@ -158,6 +165,13 @@ fn member(global: &JSGlobalObject, object: JSValue, name: &str) -> JsResult<JSVa
     Ok(object.get(global, name)?.unwrap_or(JSValue::UNDEFINED))
 }
 
+fn length_of(global: &JSGlobalObject, list: JSValue) -> JsResult<u32> {
+    if list.is_string() {
+        return Ok(list.get_length(global)? as u32);
+    }
+    Ok(member(global, list, "length")?.to_number(global)? as u32)
+}
+
 fn parse_map(
     global: &JSGlobalObject,
     map: JSValue,
@@ -167,7 +181,6 @@ fn parse_map(
     entries: &mut Vec<Entry>,
 ) -> JsResult<()> {
     let sources = member(global, map, "sources")?;
-    member(global, sources, "length")?;
     let sources = Run::append(global, values, sources)?;
     let names = member(global, map, "names")?;
     let names = if names.is_object() {
@@ -266,13 +279,8 @@ impl JSSourceMap {
         let mut entries = Vec::new();
         let sections = member(global, payload, "sections")?;
         if sections.to_boolean() {
-            let count = if sections.is_object() {
-                sections.get_length(global)?
-            } else {
-                0
-            };
-            for i in 0..count {
-                let section = sections.get_index(global, i as u32)?;
+            for i in 0..length_of(global, sections)? {
+                let section = sections.get_index(global, i)?;
                 let map = member(global, section, "map")?;
                 let offset = member(global, section, "offset")?;
                 let line = member(global, offset, "line")?.to_number(global)?;

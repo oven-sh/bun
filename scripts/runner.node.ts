@@ -872,6 +872,7 @@ const runsAsNode = new Set([
   "test-runner/test-output-hooks-spec-reporter.mjs",
   "test-runner/test-output-hooks.mjs",
   "test-runner/test-output-junit-empty-diagnostic.mjs",
+  "test-runner/test-output-output-cli.mjs",
   "test-runner/test-output-output.mjs",
   "test-runner/test-output-source-mapped-locations.mjs",
   "test-runner/test-output-spec-reporter-cli.mjs",
@@ -1874,7 +1875,11 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
           // As Node's tools/test.py sets it. Without it, these files run subtests at once that share a file or race a clock.
           env.TEST_PARALLEL = /\/test\/(?:sequential|abort)\//.test(pathInNodeSuite(title)) ? "0" : "1";
         }
-        if (/test-util-styletext|test-console-tty-colors|test-util-debug\.js|test-repl-colors/.test(title)) {
+        if (
+          /test-util-styletext|test-console-tty-colors|test-util-debug\.js|test-repl-colors|test-output-.*-color(?:-tty)?\.mjs/.test(
+            title,
+          )
+        ) {
           // These assert node's own color decisions against a TTY, so they need a
           // color-capable environment they can then override per case. Drop the forced
           // settings above, spawnBun's FORCE_COLOR, and CI (which resolves to "no color"
@@ -3590,7 +3595,7 @@ function isJavaScriptTest(path: string): boolean {
 
 // wpt/test-compression.js and wpt/test-encoding.js do not pass, and only a part of their fixtures is here.
 const nodeSuites =
-  /js\/node\/test\/(?:abort|async-hooks|client-proxy|es-module|ffi|module-hooks|report|test-runner|trace_events|wasi|wpt(?!\/test-(?:compression|encoding)\.js))\/test-[^/]+$/;
+  /js\/node\/test\/(?:abort|async-hooks|client-proxy|es-module|ffi|module-hooks|pummel|report|test-runner|test426|trace_events|wasi|wpt(?!\/test-(?:compression|encoding)\.js))\/test-[^/]+$/;
 
 function isNodeTest(path: string): boolean {
   // Do not run node tests on macOS x64 in CI, those machines are slow and expensive.

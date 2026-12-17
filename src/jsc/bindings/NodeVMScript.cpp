@@ -211,6 +211,10 @@ JSC::UnlinkedProgramCodeBlock* NodeVMScript::unlinkedCodeBlockFor(JSGlobalObject
     VM& vm = JSC::getVM(globalObject);
     OptionSet<JSC::CodeGenerationMode> codeGenerationMode = globalObject->defaultCodeGenerationMode();
 
+    // The constructor asks first, so this is a run.
+    if (m_unlinkedCodeBlock)
+        keepForCoverage(vm, m_source);
+
     if (m_unlinkedCodeBlock && m_unlinkedCodeBlock->codeGenerationMode() == codeGenerationMode)
         return m_unlinkedCodeBlock.get();
 

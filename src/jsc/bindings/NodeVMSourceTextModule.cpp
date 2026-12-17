@@ -167,6 +167,7 @@ JSModuleRecord* NodeVMSourceTextModule::analyzeSourceText(JSGlobalObject* global
 
     JSModuleLoader* loader = moduleLoader(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
+    keepForCoverage(vm, m_sourceCode);
     ModuleAnalyzer analyzer(globalObject, loader, Identifier::fromString(vm, m_identifier), m_sourceCode, AllFeatures);
     analyzer.includeAttributesInRequestNames();
 

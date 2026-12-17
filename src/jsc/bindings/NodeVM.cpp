@@ -1041,6 +1041,19 @@ void getNodeVMContextOptions(JSGlobalObject* globalObject, JSC::VM& vm, JSC::Thr
     }
 }
 
+void keepForCoverage(VM& vm, const SourceCode& source)
+{
+    auto* clientData = WebCore::clientData(vm);
+    if (!clientData->isCollectingCoverage()) [[likely]]
+        return;
+    auto& original = *source.provider();
+    clientData->vmScriptsKeptForCoverage.ensure(original.asID(), [&]() -> Ref<JSC::SourceProvider> {
+        Ref copy = StringSourceProvider::create(original.source().toString(), SourceOrigin(), original.sourceURL(), SourceTaintedOrigin::Untainted);
+        copy->setSourceURLDirective(original.sourceURLDirective());
+        return copy;
+    });
+}
+
 static NodeVMGlobalObject* globalObjectOfContextObject(JSGlobalObject* globalObject, JSObject* context)
 {
     if (auto* nodeVmGlobalObject = dynamicDowncast<NodeVMGlobalObject>(defaultGlobalObject(globalObject)->vmModuleContextMap()->get(context)))
@@ -1907,6 +1920,8 @@ JSC_DEFINE_HOST_FUNCTION(vmModuleCompileFunction, (JSGlobalObject * globalObject
         return throwVMError(globalObject, scope, "Failed to compile function"_s);
     }
 
+    if (auto* source = function->sourceCode())
+        keepForCoverage(vm, *source);
     fetcher->owner(vm, function);
     ensureStillAliveHere(importer);
 
@@ -1948,10 +1963,8 @@ JSC_DEFINE_HOST_FUNCTION(vmModule_createContext, (JSGlobalObject * globalObject,
 
     RETURN_IF_EXCEPTION(scope, {});
 
-    if (sandbox) {
-        // Store context in WeakMap for isContext checks
-        zigGlobalObject->vmModuleContextMap()->set(vm, sandbox, targetContext);
-    }
+    // For isContext() and measureMemory().
+    zigGlobalObject->vmModuleContextMap()->set(vm, targetContext->contextObject(), targetContext);
 
     return JSValue::encode(targetContext->contextObject());
 }
@@ -1966,6 +1979,11 @@ JSC_DEFINE_HOST_FUNCTION(vmModule_isContext, (JSGlobalObject * globalObject, Cal
         return ERR::INVALID_ARG_TYPE(scope, globalObject, "object"_s, "object"_s, contextArg);
     }
     return JSValue::encode(jsBoolean(isContext(globalObject, contextArg)));
+}
+
+JSC_DEFINE_HOST_FUNCTION(vmModule_countContexts, (JSGlobalObject * globalObject, CallFrame*))
+{
+    return JSValue::encode(jsNumber(defaultGlobalObject(globalObject)->vmModuleContextMap()->size()));
 }
 
 const ClassInfo NodeVMGlobalObject::s_info = { "NodeVMGlobalObject"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(NodeVMGlobalObject) };
@@ -2104,6 +2122,9 @@ __attribute__((minsize)) JSC::JSValue createNodeVMBinding(Zig::GlobalObject* glo
     obj->putDirect(
         vm, JSC::PropertyName(JSC::Identifier::fromString(vm, "isContext"_s)),
         JSC::JSFunction::create(vm, globalObject, 0, "isContext"_s, vmModule_isContext, ImplementationVisibility::Public), 0);
+    obj->putDirect(
+        vm, JSC::PropertyName(JSC::Identifier::fromString(vm, "countContexts"_s)),
+        JSC::JSFunction::create(vm, globalObject, 0, "countContexts"_s, vmModule_countContexts, ImplementationVisibility::Public), 0);
     obj->putDirect(
         vm, JSC::PropertyName(JSC::Identifier::fromString(vm, "compileFunction"_s)),
         JSC::JSFunction::create(vm, globalObject, 0, "compileFunction"_s, vmModuleCompileFunction, ImplementationVisibility::Public), 0);

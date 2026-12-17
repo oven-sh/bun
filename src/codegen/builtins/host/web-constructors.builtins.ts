@@ -30,7 +30,8 @@ const constructorsBelowFunctionPrototype = [
 const constructorsBelow = {
   DOMException: ["QuotaExceededError"],
   Event: ["CloseEvent", "CustomEvent", "ErrorEvent", "MessageEvent"],
-  EventTarget: ["BroadcastChannel", "MessagePort"],
+  EventTarget: ["BroadcastChannel"],
+  NodeEventTarget: ["MessagePort"],
   PerformanceEntry: ["PerformanceMark", "PerformanceMeasure", "PerformanceResourceTiming"],
 };
 
@@ -93,16 +94,6 @@ const listsEntries = (operands: readonly string[], writes: readonly string[] = [
     implementation: b.generic,
   }) satisfies b.FunctionField;
 const membersOfPrototypes: Readonly<Record<string, Readonly<Record<string, b.Field>>>> = {
-  MessagePort: {
-    // node:worker_threads puts a function of its own in this place, which takes a listener.
-    close: {
-      args: { operands: b.any.rest },
-      capability: "js",
-      throws: true,
-      uses: { this: b.retainedByNativeCode, operands: b.retainedByNativeCode },
-      implementation: b.generic,
-    },
-  },
   PerformanceEntry: {
     ...partsOfEntry(["name", "entryType"], ["startTime", "duration"]),
     toJSON: partsAsObject(["name", "entryType"], ["startTime", "duration"]),

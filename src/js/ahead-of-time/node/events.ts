@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 812c9c64a7b398e9e9b9732db646774b91ef6dc768f2b7f34f4faeedab19fe04.
+// Written against that file with the SHA-256 4e2184e31c37590c413862019e6c87559c9a90dc7f0b1038206b3069cbf72b08.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -976,7 +976,7 @@ async function once(emitter: EmitterOrTarget, type: $Node.EventName, options: On
     $resolvePromiseWithFirstResolvingFunctionCallCheck(promise, args);
   };
   let opts;
-  if (typeof emitter.on === "function") {
+  if (typeof emitter.on === "function" && !isWebMessagePort(emitter)) {
     emitter.once!(type, resolver);
   } else if (typeof emitter.addEventListener === "function") {
     opts = resistStopPropagation({ __proto__: null, once: true });
@@ -984,7 +984,7 @@ async function once(emitter: EmitterOrTarget, type: $Node.EventName, options: On
   } else {
     throw $ERR_INVALID_ARG_TYPE("emitter", "EventEmitter", emitter);
   }
-  if (type !== "error" && typeof emitter.once === "function") {
+  if (type !== "error" && typeof emitter.once === "function" && !isWebMessagePort(emitter)) {
     // EventTarget does not have `error` event semantics like Node
     // EventEmitters, we listen to `error` events only on EventEmitters.
     emitter.once("error", errorListener);
@@ -1116,7 +1116,7 @@ function on(emitter: EmitterOrTarget, event: $Node.EventName, options: OnOptions
           return eventHandler(args);
         },
   );
-  if (event !== "error" && typeof emitter.on === "function") {
+  if (event !== "error" && typeof emitter.on === "function" && !isWebMessagePort(emitter)) {
     addEventListener(emitter, "error", errorHandler);
   }
   const closeEvents = options?.close;
@@ -1194,6 +1194,8 @@ const getEventListenersForEventTarget: (target: unknown, type: unknown) => $Node
   "getEventListeners",
 );
 
+// Programs written for Bun expect the event from once() and on(), where port.on() gives its data.
+const isWebMessagePort = $bindgen("EventTarget.bind.ts", "isWebMessagePort");
 const getEventTargetMaxListeners = $bindgen("EventTarget.bind.ts", "getMaxListeners");
 const setEventTargetMaxListeners = $bindgen("EventTarget.bind.ts", "setMaxListeners");
 
@@ -1265,7 +1267,7 @@ function eventTargetAgnosticAddListener(
   listener: $Node.Listener,
   flags?: ListenerFlags,
 ) {
-  if (typeof emitter.on === "function") {
+  if (typeof emitter.on === "function" && !isWebMessagePort(emitter)) {
     if (flags?.once) {
       emitter.once!(name, listener);
     } else {

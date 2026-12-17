@@ -1669,7 +1669,7 @@ function cppSourceForClass(type: ClassType, guards: Guards): string {
   const constantRow = (constant: Constant) =>
     row(
       constant.name,
-      `JSC::PropertyAttribute::ConstantInteger | JSC::PropertyAttribute::ReadOnly${attributes(isConstantConfigurable(type, constant), constant.enumerable)}`,
+      `JSC::PropertyAttribute::ConstantInteger${constant.writable ? "" : " | JSC::PropertyAttribute::ReadOnly"}${attributes(isConstantConfigurable(type, constant), constant.enumerable)}`,
       `JSC::HashTableValue::ConstantType, ${constant.value}`,
     );
   /** In the order the schema has them, which `for-in` shows. */
@@ -2729,7 +2729,7 @@ pub extern "C" fn ${symbolName(type, key)}(this: &${rustPath}) -> usize {
 `,
     )
     .join("")}${
-    type.passStructure
+    type.passStructure && type.hasOwnStruct
       ? `// SAFETY: \`create_with_structure\` creates an instance of this class.
 unsafe impl bindgen::JsCreateWithStructure for ${rustPath} {
     type Wrapped = ${refCounted ? "bun_ptr::RefPtr<Self>" : type.base ? `(${type.base.rustPathIn(scope)}, Self)` : "Self"};

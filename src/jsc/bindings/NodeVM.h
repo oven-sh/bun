@@ -69,6 +69,8 @@ bool isContext(JSC::JSGlobalObject* globalObject, JSValue);
 // Returns false for an invalid `contextArg`. `contextifiedObject` is null for vm.constants.DONT_CONTEXTIFY.
 bool getContextArg(JSC::JSGlobalObject* globalObject, JSValue contextArg, JSObject*& contextifiedObject);
 bool isUseMainContextDefaultLoaderConstant(JSC::JSGlobalObject* globalObject, JSValue value);
+// So that coverage reports `source`, which has been parsed, after its code is collected.
+void keepForCoverage(JSC::VM&, const JSC::SourceCode& source);
 
 } // namespace NodeVM
 

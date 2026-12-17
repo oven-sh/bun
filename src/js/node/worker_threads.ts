@@ -14,7 +14,6 @@ type WebWorker = InstanceType<typeof globalThis.Worker> & {
 };
 
 const EventEmitter = require("node:events");
-const { NodeEventTarget, kCreateEvent, defineNodeEventTargetMethods } = require("internal/event_target");
 const { builtinChannel, asyncWrap, readOption } = require("internal/shared");
 const { validateString, validateObject, validateInteger, validateNumber } = require("internal/validators");
 
@@ -90,7 +89,7 @@ const {
   (port: unknown) => unknown,
   Map<unknown, unknown>,
   string,
-  (port: unknown) => boolean,
+  (port: unknown) => boolean | undefined,
   (value: unknown) => void,
   (value: unknown) => boolean,
   (value: unknown) => void,
@@ -114,39 +113,6 @@ type NodeWorkerOptions = import("node:worker_threads").WorkerOptions;
 let urlRevokeRegistry: FinalizationRegistry<string> | undefined = undefined;
 
 const MessagePort = _MessagePort;
-Object.setPrototypeOf(MessagePort.prototype, NodeEventTarget.prototype);
-
-const messagePortPrototype = MessagePort.prototype;
-// A load that has failed further down has left it there.
-if (!Object.hasOwn(messagePortPrototype, kCreateEvent)) {
-  Object.defineProperty(messagePortPrototype, kCreateEvent, {
-    __proto__: null,
-    value: function (data: unknown, type: string) {
-      if (type !== "message" && type !== "messageerror") return new CustomEvent(type, { detail: data });
-      return new MessageEvent(type, { data });
-    },
-  });
-}
-
-// node's close(cb) registers cb as a one-time "close" listener before the native close.
-// closedMessagePorts lets moveMessagePortToContext report ERR_CLOSED_MESSAGE_PORT.
-const closedMessagePorts = new WeakSet();
-const nativeMessagePortClose = MessagePort.prototype.close;
-Object.defineProperty(MessagePort.prototype, "close", {
-  __proto__: null,
-  value: function close(cb) {
-    closedMessagePorts.add(this);
-    // node's mechanism is literally `this.once('close', cb)`, so cb interleaves
-    // with other close listeners in registration order. The close event fires at
-    // task-queue timing (before setImmediate) rather than node's close-callbacks
-    // phase (after) — a known Bun divergence that would need a native fix.
-    if (typeof cb === "function") this.once("close", cb);
-    return nativeMessagePortClose.$call(this);
-  },
-  writable: true,
-  enumerable: true,
-  configurable: true,
-});
 
 // node-style util.inspect output for MessagePort (shows whether the channel is
 // still active). Symbol-keyed so it does not appear in getOwnPropertyNames.
@@ -360,7 +326,7 @@ function fakeParentPort() {
     value: self.removeEventListener.bind(self),
   });
 
-  defineNodeEventTargetMethods(fake, self);
+  require("internal/event_target").defineNodeEventTargetMethods(fake, self);
 
   return fake;
 }
@@ -458,7 +424,8 @@ function markAsUncloneable(obj) {
 }
 
 function moveMessagePortToContext(port, context) {
-  return require("internal/worker/move_port").moveMessagePortToContext(port, context, closedMessagePorts.has(port));
+  const isClosed = _isMessagePortActive(port) === undefined;
+  return require("internal/worker/move_port").moveMessagePortToContext(port, context, isClosed);
 }
 
 const workerThreadsChannel = builtinChannel("worker_threads");

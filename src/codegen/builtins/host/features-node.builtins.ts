@@ -312,6 +312,7 @@ export default b.declarations(
       "countEventListeners",
       "getEventListeners",
       "getMaxListeners",
+      "isWebMessagePort",
       "setMaxListeners",
     ),
     ...nativeBindings("NewCppFunction", "NodeUtilTypesModule.cpp", "jsFunctionIsError"),

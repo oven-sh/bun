@@ -367,7 +367,7 @@ The following list covers the globals implemented by Node.js and Bun's compatibi
 
 ### [`MessagePort`](https://developer.mozilla.org/en-US/docs/Web/API/MessagePort)
 
-🟢 Fully implemented. The EventEmitter-style methods Node.js adds (`on()`, `once()`, `off()`, ...) are only installed once `node:worker_threads` has been loaded.
+🟢 Fully implemented, with the EventEmitter-style methods Node.js adds (`on()`, `once()`, `off()`, ...). `once()` and `on()` of `node:events` give the `MessageEvent`. Once `node:worker_threads` is loaded, or when Bun [runs as `node`](#running-as-node), they give its data, as in Node.js.
 
 ### [`module`](https://nodejs.org/api/globals.html#module)
 
@@ -591,6 +591,7 @@ With [`--bun`](/runtime#bun), or through a link named `node`, Bun follows Node.j
 - `fetch()` sends Node's default headers and follows the dispatchers of `undici`. It reads `HTTP_PROXY` and `HTTPS_PROXY` as it does in `bun`.
 - `--inspect` listens on port `9229`, and `SIGUSR1` starts the inspector.
 - `node:quic` needs `--experimental-quic`.
+- Except on Windows, the default locale of `Intl` and `toLocaleString()` comes from `LC_ALL`, `LC_MESSAGES` or `LANG`. Under `bun`, and for Turkish and Azerbaijani, it is `en-US`.
 - `console` is Node's: it formats with `util.inspect()` and writes through `process.stdout` and `process.stderr`.
 - Errors of the engine have V8's messages, and stack frames are named like V8's. The parts of Bun that are native code have no `node:internal` frames.
 - There are no proper tail calls.

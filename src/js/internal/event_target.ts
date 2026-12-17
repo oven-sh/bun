@@ -1,127 +1,18 @@
 // The parts of https://github.com/nodejs/node/blob/v26.12.1/lib/internal/event_target.js that are not native.
 const { validateString } = require("internal/validators");
 
-const addNodeStyleListener = $bindgen("EventTarget.bind.ts", "addNodeStyleListener");
-const hybridDispatch = $bindgen("EventTarget.bind.ts", "emitEvent");
+const NodeEventTarget = $bindgen("EventTarget.bind.ts", "NodeEventTarget");
 const eventNames = $bindgen("EventTarget.bind.ts", "eventNames") as (target: EventTarget) => string[];
-const removeAllListeners = $bindgen("EventTarget.bind.ts", "removeListenersOfType");
-const countListeners = $bindgen("EventTarget.bind.ts", "countEventListeners");
-const getMaxListeners = $bindgen("EventTarget.bind.ts", "getMaxListeners");
 const kWeakHandler = $bindgen("EventTarget.bind.ts", "weakHandlerSymbol")() as symbol;
 
-const kIsNodeEventTarget = Symbol("kIsNodeEventTarget");
-const kCreateEvent = Symbol("kCreateEvent");
-
 type Listener = ((...args: any[]) => unknown) | { handleEvent(arg: any): unknown };
-
-function validateThis(target: any) {
-  if (!target?.[kIsNodeEventTarget]) throw $ERR_INVALID_THIS("NodeEventTarget");
-}
-
-function addListener(target: EventTarget, type: string, listener: Listener, once: boolean) {
-  if ($isObject(listener)) addNodeStyleListener(target, type, listener, once);
-  else target.addEventListener(type, listener);
-}
-
-class NodeEventTarget extends EventTarget {
-  static defaultMaxListeners = 10;
-
-  setMaxListeners(n: number) {
-    validateThis(this);
-    require("node:events").setMaxListeners(n, this);
-  }
-
-  getMaxListeners(): number {
-    validateThis(this);
-    return getMaxListeners(this)!;
-  }
-
-  eventNames() {
-    validateThis(this);
-    return eventNames(this);
-  }
-
-  listenerCount(type: string): number {
-    validateThis(this);
-    return countListeners(this, String(type)) ?? 0;
-  }
-
-  off(type: string, listener: Listener, options?: EventListenerOptions | boolean) {
-    validateThis(this);
-    this.removeEventListener(type, listener, options);
-    return this;
-  }
-
-  removeListener(type: string, listener: Listener, options?: EventListenerOptions | boolean) {
-    validateThis(this);
-    this.removeEventListener(type, listener, options);
-    return this;
-  }
-
-  on(type: string, listener: Listener) {
-    validateThis(this);
-    addListener(this, type, listener, false);
-    return this;
-  }
-
-  addListener(type: string, listener: Listener) {
-    validateThis(this);
-    addListener(this, type, listener, false);
-    return this;
-  }
-
-  emit(type: string, arg?: unknown) {
-    validateThis(this);
-    validateString(type, "type");
-    const hadListeners = this.listenerCount(type) > 0;
-    if (hadListeners) hybridDispatch(this, this[kCreateEvent](arg, type), arg);
-    return hadListeners;
-  }
-
-  once(type: string, listener: Listener) {
-    validateThis(this);
-    addListener(this, type, listener, true);
-    return this;
-  }
-
-  removeAllListeners(type?: string) {
-    validateThis(this);
-    if (type !== undefined) {
-      removeAllListeners(this, String(type));
-    } else {
-      const names = eventNames(this);
-      for (let i = 0; i < names.length; i++) removeAllListeners(this, names[i]);
-    }
-    return this;
-  }
-
-  [kCreateEvent](nodeValue: unknown, type: string): Event {
-    return new CustomEvent(type, { detail: nodeValue });
-  }
-}
-
-const kEnumerableProperty = { __proto__: null, enumerable: true };
-Object.defineProperties(NodeEventTarget.prototype, {
-  [kIsNodeEventTarget]: { __proto__: null, value: true },
-  setMaxListeners: kEnumerableProperty,
-  getMaxListeners: kEnumerableProperty,
-  eventNames: kEnumerableProperty,
-  listenerCount: kEnumerableProperty,
-  off: kEnumerableProperty,
-  removeListener: kEnumerableProperty,
-  on: kEnumerableProperty,
-  addListener: kEnumerableProperty,
-  once: kEnumerableProperty,
-  emit: kEnumerableProperty,
-  removeAllListeners: kEnumerableProperty,
-});
 
 /** The methods of NodeEventTarget for an object that stands in for `target`. They see the listeners they added, not those of `target`. */
 function defineNodeEventTargetMethods(standIn: EventTarget, target: EventTarget) {
   const { SafeMap } = require("internal/primordials");
   const added: Map<string, Map<Listener, (event: any) => void>> = new SafeMap();
   const dispatchEvent = target.dispatchEvent.bind(target);
-  let maxListeners = NodeEventTarget.defaultMaxListeners;
+  let maxListeners: number = NodeEventTarget.defaultMaxListeners;
   const isError = (type: string) => type === "error" || type === "messageerror";
 
   function add(type: string, listener: Listener, once: boolean) {
@@ -199,6 +90,5 @@ export default {
   NodeEventTarget,
   defineNodeEventTargetMethods,
   eventNames,
-  kCreateEvent,
   kWeakHandler,
 };

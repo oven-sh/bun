@@ -653,7 +653,7 @@ async function once(emitter, type, options = kEmptyObject) {
   };
   const opts = resistStopPropagation({ __proto__: null, once: true });
   eventTargetAgnosticAddListener(emitter, type, resolver, opts);
-  if (type !== "error" && typeof emitter.once === "function") {
+  if (type !== "error" && typeof emitter.once === "function" && !isWebMessagePort(emitter)) {
     // EventTarget does not have `error` event semantics like Node
     // EventEmitters, we listen to `error` events only on EventEmitters.
     emitter.once("error", errorListener);
@@ -772,7 +772,7 @@ function on(emitter, event, options = kEmptyObject) {
           return eventHandler(args);
         },
   );
-  if (event !== "error" && typeof emitter.on === "function") {
+  if (event !== "error" && typeof emitter.on === "function" && !isWebMessagePort(emitter)) {
     addEventListener(emitter, "error", errorHandler);
   }
   const closeEvents = options?.close;
@@ -842,6 +842,8 @@ function listenersController() {
 
 const getEventListenersForEventTarget = $bindgen("EventTarget.bind.ts", "getEventListeners");
 
+// Programs written for Bun expect the event from once() and on(), where port.on() gives its data.
+const isWebMessagePort = $bindgen("EventTarget.bind.ts", "isWebMessagePort");
 const getEventTargetMaxListeners = $bindgen("EventTarget.bind.ts", "getMaxListeners");
 const setEventTargetMaxListeners = $bindgen("EventTarget.bind.ts", "setMaxListeners");
 
@@ -900,7 +902,7 @@ function eventTargetAgnosticRemoveListener(emitter, name, listener, flags?) {
 }
 
 function eventTargetAgnosticAddListener(emitter, name, listener, flags) {
-  if (typeof emitter.on === "function") {
+  if (typeof emitter.on === "function" && !isWebMessagePort(emitter)) {
     if (flags?.once) {
       emitter.once(name, listener);
     } else {

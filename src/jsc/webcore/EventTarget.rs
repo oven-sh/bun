@@ -10,9 +10,11 @@ use bun_core::node_module_flags::pretends_to_be_node;
 use bun_ptr::CellExt as _;
 
 use super::abort_signal::{AbortSignalRef, ListenerRemoval};
-use super::event::{Event, EventType};
+use super::custom_event::CustomEvent;
+use super::event::{Event, EventType, or_null};
 use super::global_scope::GlobalScope;
 use super::message_event::MessageEvent;
+use super::message_port::MessagePortRef;
 use super::ordered::{Cursor, Ordered};
 use crate::bindgen::{
     Callable, Error, JsHeap, JsHidden, JsLocal, JsScope, JsStructure, JsWrapper, PropertyKey,
@@ -23,6 +25,7 @@ use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::event_target::{
     Bun__EventTarget__reportRejection, Bun__EventTarget__reportRejectionOnNextTick,
     ListenerForInspector, ListenerToAdd, OptionsToAdd, OptionsToRemove, js_EventTarget as js,
+    js_NodeEventTarget,
 };
 use crate::js_function::{CreateJSFunctionOptions, ImplementationVisibility};
 use crate::js_object::Enumerable;
@@ -1084,6 +1087,12 @@ pub(crate) fn get_max_listeners<'a>(heap: &JsHeap<'a>, target: JsLocal<'a>) -> O
     Some(this.payload_guard().max_listeners(heap))
 }
 
+pub(crate) fn is_web_message_port<'a>(heap: &JsHeap<'a>, target: JsLocal<'a>) -> bool {
+    !pretends_to_be_node()
+        && target.as_wrapper::<MessagePortRef>().is_some()
+        && !GlobalScope::has_loaded_worker_threads(heap)
+}
+
 pub(crate) fn set_max_listeners<'a>(heap: &JsHeap<'a>, target: JsLocal<'a>, count: f64) {
     if let Some(this) = target.as_wrapper::<EventTarget>() {
         let target = this.payload_guard();
@@ -1121,43 +1130,6 @@ pub(crate) fn abort_with_reason<'a>(
 
 // ── `NodeEventTarget` of Node's lib/internal/event_target.js ──
 
-pub(crate) fn add_node_style_listener<'a>(
-    cx: &mut JsScope<'a>,
-    target: JsLocal<'a>,
-    kind: EventType<'a>,
-    callback: Callback<'a>,
-    once: bool,
-) -> Result<'a, ()> {
-    let Some(this) = target.as_wrapper::<EventTarget>() else {
-        return Ok(());
-    };
-    let mut flags = Flags::NODE_STYLE;
-    flags.set(Flags::ONCE, once);
-    let target = this.payload_guard();
-    target.add(this, &cx.heap, kind, callback, flags, None, None)?;
-    target.check_max_listeners(this, cx, kind)
-}
-
-/// `event` has `value` as its `data` or `detail`.
-pub(crate) fn emit_event<'a>(
-    cx: &mut JsScope<'a>,
-    target: JsLocal<'a>,
-    event: JsLocal<'a>,
-    value: JsLocal<'a>,
-) -> core::result::Result<(), Stopped> {
-    let (Some(this), Some(event)) = (target.as_wrapper(), event.as_wrapper::<Event>()) else {
-        return Ok(());
-    };
-    let state = event.payload_guard();
-    if state.is_being_dispatched() {
-        return Ok(());
-    }
-    state.set_emitted(Some(value));
-    let result = EventTarget::dispatch(this, cx, event);
-    state.set_emitted(None);
-    result
-}
-
 pub(crate) fn event_names<'a>(
     heap: &JsHeap<'a>,
     target: JsLocal<'a>,
@@ -1178,12 +1150,209 @@ pub(crate) fn event_names<'a>(
     heap.create_array(names, to_js::string)
 }
 
-pub(crate) fn remove_listeners_of_type<'a>(
-    heap: &JsHeap<'a>,
-    target: JsLocal<'a>,
-    kind: EventType<'a>,
-) {
-    if let Some(this) = target.as_wrapper::<EventTarget>() {
-        (this.payload_guard()).remove_if(this, heap, &|group, _| group.is_for(kind.atom()));
+/// `None` for a symbol, which Node takes here though no listener can have it as its type.
+fn type_to_look_up<'a>(cx: &mut JsScope<'a>, kind: JsLocal<'a>) -> JsResult<Option<EventType<'a>>> {
+    if kind.to_js().is_symbol() {
+        return Ok(None);
+    }
+    kind.to_atom_string(cx).map(Some)
+}
+
+#[inline]
+fn node_event_target<'a>(cx: &mut JsScope<'a>, receiver: JsLocal<'a>) -> Result<'a, Target<'a>> {
+    match receiver.as_wrapper() {
+        Some(this) if js_NodeEventTarget::from_js(&receiver.to_js()).is_some() => Ok(this),
+        _ => target_behind(cx, receiver)?.ok_or_else(|| {
+            let message = format_args!("Value of \"this\" must be of type NodeEventTarget");
+            (cx.heap).error_with_code(ErrorCode::ERR_INVALID_THIS, message)
+        }),
+    }
+}
+
+/// Node keeps the listeners in a property, so an object that inherits from a target works too.
+/// A proxy is never unwrapped: a listener would get its target as `this`.
+#[cold]
+fn target_behind<'a>(cx: &mut JsScope<'a>, receiver: JsLocal<'a>) -> JsResult<Option<Target<'a>>> {
+    // With a proxy in it, the chain can be a cycle.
+    const MAX_DEPTH: usize = 16;
+    let mut link = receiver.to_js();
+    for _ in 0..MAX_DEPTH {
+        if !link.is_object() {
+            break;
+        }
+        if let Some(target) = JsLocal::new(&cx.heap, link).as_wrapper::<EventTarget>() {
+            let class = js_NodeEventTarget::constructor(&cx.heap).to_js();
+            return Ok(link.is_instance_of(cx.global(), class)?.then_some(target));
+        }
+        link = link.get_prototype(cx.global())?;
+    }
+    Ok(None)
+}
+
+impl EventTarget {
+    pub(crate) fn set_max_listeners<'a>(
+        receiver: JsLocal<'a>,
+        cx: &mut JsScope<'a>,
+        count: JsLocal<'a>,
+    ) -> Result<'a, ()> {
+        const NAME: &[u8] = b"setMaxListeners";
+        let this = node_event_target(cx, receiver)?;
+        let (global, count) = (cx.global(), count.to_js());
+        let count = match count.get_number() {
+            Some(count) if count >= 0.0 => Ok(count),
+            Some(count) => {
+                let options = bun_core::fmt::OutOfRangeOptions {
+                    field_name: NAME,
+                    min: 0,
+                    ..Default::default()
+                };
+                Err(global.throw_range_error(count, options))
+            }
+            None if count.is_undefined() => Ok(GlobalScope::default_max_listeners(&cx.heap)),
+            None => Err(global.throw_invalid_argument_type_value(NAME, "number", count)),
+        }?;
+        set_max_listeners(&cx.heap, this.as_value().as_value(), count);
+        Ok(())
+    }
+
+    pub(crate) fn get_max_listeners<'a>(
+        receiver: JsLocal<'a>,
+        cx: &mut JsScope<'a>,
+    ) -> Result<'a, f64> {
+        let this = node_event_target(cx, receiver)?;
+        Ok(this.payload_guard().max_listeners(&cx.heap))
+    }
+
+    pub(crate) fn event_names<'a>(
+        receiver: JsLocal<'a>,
+        cx: &mut JsScope<'a>,
+    ) -> Result<'a, JsLocal<'a, JSArray>> {
+        let this = node_event_target(cx, receiver)?;
+        event_names(&cx.heap, this.as_value().as_value())
+    }
+
+    pub(crate) fn listener_count<'a>(
+        receiver: JsLocal<'a>,
+        cx: &mut JsScope<'a>,
+        kind: JsLocal<'a>,
+    ) -> Result<'a, u32> {
+        let this = node_event_target(cx, receiver)?;
+        let kind = type_to_look_up(cx, kind)?;
+        let target = this.payload_guard();
+        target.remove_collected(this, &cx.heap);
+        Ok(kind.map_or(0, |kind| target.count(kind) as u32))
+    }
+
+    pub(crate) fn off<'a>(
+        receiver: JsLocal<'a>,
+        cx: &mut JsScope<'a>,
+        kind: EventType<'a>,
+        callback: Option<Callback<'a>>,
+        options: JsLocal<'a>,
+    ) -> Result<'a, JsLocal<'a>> {
+        let this = node_event_target(cx, receiver)?;
+        let remove = this.as_value().get(cx, BuiltinName::removeEventListener)?;
+        if !remove.to_js().is_non_bound_host_function()
+            && let Some(replacement) = remove.as_callable()
+        {
+            let callback = callback.map_or(JsLocal::UNDEFINED, |it| it.as_value());
+            let arguments = [kind.as_value(), callback, options];
+            replacement.call(cx, this.as_value().as_value(), &arguments)?;
+            return Ok(receiver);
+        }
+        let capture = match options.downcast::<JSObject>() {
+            Some(options) => options.get_named(cx, "capture")?,
+            None => options,
+        };
+        let options = OptionsToRemove::Capture(capture.to_js().to_boolean());
+        (this.payload_guard()).remove_event_listener(this, &cx.heap, kind, callback, options);
+        Ok(receiver)
+    }
+
+    pub(crate) fn on<'a>(
+        receiver: JsLocal<'a>,
+        cx: &mut JsScope<'a>,
+        kind: EventType<'a>,
+        listener: ListenerToAdd<'a>,
+    ) -> Result<'a, JsLocal<'a>> {
+        Self::add_node_style(receiver, cx, kind, listener, Flags::empty())?;
+        Ok(receiver)
+    }
+
+    pub(crate) fn once<'a>(
+        receiver: JsLocal<'a>,
+        cx: &mut JsScope<'a>,
+        kind: EventType<'a>,
+        listener: ListenerToAdd<'a>,
+    ) -> Result<'a, JsLocal<'a>> {
+        Self::add_node_style(receiver, cx, kind, listener, Flags::ONCE)?;
+        Ok(receiver)
+    }
+
+    fn add_node_style<'a>(
+        receiver: JsLocal<'a>,
+        cx: &mut JsScope<'a>,
+        kind: EventType<'a>,
+        listener: ListenerToAdd<'a>,
+        flags: Flags,
+    ) -> Result<'a, ()> {
+        let this = node_event_target(cx, receiver)?;
+        let target = this.payload_guard();
+        let ListenerToAdd::Object(callback) = listener else {
+            let options = OptionsToAdd::Capture(false);
+            return target.add_event_listener(this, cx, kind, listener, options);
+        };
+        let flags = flags | Flags::NODE_STYLE;
+        target.add(this, &cx.heap, kind, callback, flags, None, None)?;
+        target.check_max_listeners(this, cx, kind)
+    }
+
+    pub(crate) fn emit<'a>(
+        receiver: JsLocal<'a>,
+        cx: &mut JsScope<'a>,
+        kind: JsLocal<'a>,
+        value: JsLocal<'a>,
+    ) -> Result<'a, bool> {
+        let this = node_event_target(cx, receiver)?;
+        if !kind.to_js().is_string_literal() {
+            let error =
+                (cx.global()).throw_invalid_argument_type_value("type", "string", kind.to_js());
+            return Err(error.into());
+        }
+        let kind = kind.to_atom_string(cx)?;
+        let (heap, target) = (&cx.heap, this.payload_guard());
+        target.remove_collected(this, heap);
+        if target.count(kind) == 0 {
+            return Ok(false);
+        }
+        let is = |name: EventName| kind.atom() == name.to_js_string(heap).atom();
+        let is_message = is(EventName::Message) || is(EventName::MessageError);
+        let event = if is_message && this.downcast::<MessagePortRef>().is_some() {
+            MessageEvent::create_of_type(heap, kind, or_null(value)).base()
+        } else {
+            CustomEvent::create(heap, kind, value).base()
+        };
+        let state = event.payload_guard();
+        state.set_untrusted();
+        state.set_emitted(Some(value));
+        let result = Self::dispatch(this, cx, event);
+        state.set_emitted(None);
+        result?;
+        Ok(true)
+    }
+
+    pub(crate) fn remove_listeners<'a>(
+        receiver: JsLocal<'a>,
+        cx: &mut JsScope<'a>,
+        kind: JsLocal<'a>,
+    ) -> Result<'a, JsLocal<'a>> {
+        let this = node_event_target(cx, receiver)?;
+        if kind.is_undefined() {
+            Self::remove_all_listeners(this, &cx.heap);
+        } else if let Some(kind) = type_to_look_up(cx, kind)? {
+            let target = this.payload_guard();
+            target.remove_if(this, &cx.heap, &|group, _| group.is_for(kind.atom()));
+        }
+        Ok(receiver)
     }
 }

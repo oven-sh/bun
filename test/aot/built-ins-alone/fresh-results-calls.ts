@@ -439,6 +439,7 @@ export const calls: Record<string, string[]> = {
   "%BlockList%": ['import { BlockList } from "node:net";\nnew BlockList()'],
   "%MIMEParams%": ['import { MIMEParams } from "node:util";\nnew MIMEParams()'],
   "%MIMEType%": ['import { MIMEType } from "node:util";\nnew MIMEType("text/plain;a=b")'],
+  "%NodeEventTarget%": ["new (Object.getPrototypeOf(MessagePort))()"],
   "%ChannelWrap%": ['import { Resolver } from "node:dns";\nnew (new Resolver()._handle.constructor)(-1, 4, 0)'],
   "%SocketAddress%": [
     'import { SocketAddress } from "node:net";\nnew SocketAddress({ address: "127.0.0.1", port: 1 })',

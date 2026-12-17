@@ -72,6 +72,9 @@ void invalidateLiveDateInstanceCaches(JSC::VM&);
 // together; every caller that changes the time zone override uses this instead.
 void resetDateCachesAfterTimeZoneChange(JSC::VM&);
 
+// For resetDateCachesAfterTimeZoneChange(). No script has run in the realm.
+void rememberUnusedDefaultDateFormats(JSC::JSGlobalObject& newRealm);
+
 // worker_threads SHARE_ENV: a `process.env` whose reads/writes/enumeration go
 // through the SharedEnvStore of the tree its global belongs to.
 JSC::JSValue createSharedEnvironmentVariablesMap(Zig::GlobalObject* globalObject);

@@ -601,14 +601,13 @@ declare var ReadableStreamDefaultReader: {
 interface MessagePort extends EventTarget {
   postMessage(message: unknown, transfer?: Iterable<object> | { transfer?: Iterable<object> }): void;
   start(): void;
-  /** `node:worker_threads` replaces it with a function that takes a listener for "close". */
   close(callback?: () => void): void;
   ref(): void;
   unref(): void;
   hasRef(): boolean;
   onmessage: ((event: any) => void) | null;
   onmessageerror: ((event: any) => void) | null;
-  // `node:worker_threads` adds these to the prototype. A listener gets the event's `data`, `error` or `detail`.
+  // From `NodeEventTarget`. A listener gets the event's `data`, `error` or `detail`.
   on(event: string, listener: (...args: any[]) => void): this;
   once(event: string, listener: (...args: any[]) => void): this;
   off(event: string, listener: (...args: any[]) => void): this;

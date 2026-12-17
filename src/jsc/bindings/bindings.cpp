@@ -55,6 +55,8 @@
 #include "JavaScriptCore/HeapSnapshotBuilder.h"
 #include "JavaScriptCore/Identifier.h"
 #include "JavaScriptCore/IteratorOperations.h"
+#include "JavaScriptCore/DirectArguments.h"
+#include "JavaScriptCore/ScopedArguments.h"
 #include "JavaScriptCore/JSArray.h"
 #include "JavaScriptCore/JSArrayBuffer.h"
 #include "JavaScriptCore/JSDataView.h"
@@ -5741,6 +5743,7 @@ enum class BuiltinNamesMap : uint8_t {
     stack,
     cause,
     handleEvent,
+    removeEventListener,
     then,
     target,
     code,
@@ -5850,6 +5853,9 @@ static inline const JSC::Identifier& builtinNameMap(JSC::VM& vm, unsigned char n
     }
     case BuiltinNamesMap::handleEvent: {
         return clientData->builtinNames().handleEventPublicName();
+    }
+    case BuiltinNamesMap::removeEventListener: {
+        return clientData->builtinNames().removeEventListenerPublicName();
     }
     case BuiltinNamesMap::then: {
         return vm.propertyNames->then;
@@ -7528,7 +7534,13 @@ extern "C" bool Bun__JSArray__contiguousVectorIsStillValid(
     return reinterpret_cast<const JSC::EncodedJSValue*>(butterfly->contiguous().data()) == expected;
 }
 
-// Smallest own present index of a JSArray that is >= `start`, or UINT64_MAX
+extern "C" bool Bun__JSValue__isNonBoundHostFunction(JSC::EncodedJSValue value)
+{
+    auto* function = dynamicDowncast<JSC::JSFunction>(JSC::JSValue::decode(value));
+    return function && function->isNonBoundHostFunction();
+}
+
+// Smallest own present index of a JSArray or an arguments object that is >= `start`, or UINT64_MAX
 // when every index from `start` to the end of the array is a hole. Mirrors the
 // butterfly walk in JSObject::getOwnIndexedPropertyNames so the caller can skip
 // a run of holes without probing each index of a huge sparse array.
@@ -7538,7 +7550,16 @@ extern "C" uint64_t Bun__JSArray__nextPresentIndex(
 {
     static constexpr uint64_t notFound = std::numeric_limits<uint64_t>::max();
 
-    JSC::JSArray* array = uncheckedDowncast<JSC::JSArray>(JSC::JSValue::decode(encodedValue).asCell());
+    JSC::JSObject* array = asObject(JSC::JSValue::decode(encodedValue));
+
+    // These keep what was passed outside the butterfly.
+    uint32_t passed = 0;
+    if (auto* direct = dynamicDowncast<JSC::DirectArguments>(array))
+        passed = direct->internalLength();
+    else if (auto* scoped = dynamicDowncast<JSC::ScopedArguments>(array))
+        passed = scoped->internalLength();
+    if (start < passed)
+        return start;
 
     switch (array->indexingType()) {
     case ALL_BLANK_INDEXING_TYPES:

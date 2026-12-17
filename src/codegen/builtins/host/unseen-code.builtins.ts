@@ -52,6 +52,7 @@ const nativeCodeOfLoaders = [
 const seenCodeEntries = [
   ...machineCodeLoaders,
   ...nativeCodeOfLoaders,
+  "%NodeVMBinding%.countContexts",
   "%NodeVMBinding%.createContext",
   "%NodeVMBinding%.isContext",
   "%NodeVMBinding%.isModuleNamespaceObject",
@@ -148,6 +149,7 @@ const classesWithConstructor = [
   "%NativeZlib%",
   "%NativeZstd%",
   "%NetworkSink%",
+  "%NodeEventTarget%",
   "%QuicEndpoint%",
   "%RecordableHistogram%",
   "%RedisClient%",

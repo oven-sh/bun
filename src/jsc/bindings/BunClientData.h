@@ -234,6 +234,10 @@ public:
     // NODE_V8_COVERAGE reports the modules whose code has been collected too.
     bool keepsModulesForCoverage { false };
     Vector<Ref<JSC::SourceProvider>> modulesKeptForCoverage;
+    unsigned preciseCoverageSessions { 0 };
+    bool isCollectingCoverage() const { return keepsModulesForCoverage || preciseCoverageSessions; }
+    // Copies, by the ID of the original. An original has Weak handles, which must not outlive the heap.
+    HashMap<JSC::SourceID, Ref<JSC::SourceProvider>> vmScriptsKeptForCoverage;
 
     JSC::ConsoleClient& consoleClient() { return m_consoleClient; }
 

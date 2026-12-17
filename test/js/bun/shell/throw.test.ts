@@ -6,6 +6,10 @@ beforeAll(() => {
 });
 
 describe("throw", () => {
+  test("a template that is not an array", () => {
+    expect(() => $({ raw: {} } as TemplateStringsArray)).toThrow("Shell script template must be an array");
+  });
+
   test("enabled globally", async () => {
     $.throws(true);
     let e;

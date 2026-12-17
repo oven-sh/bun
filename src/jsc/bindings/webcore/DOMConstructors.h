@@ -26,6 +26,7 @@ enum class DOMConstructorID : uint16_t {
     MessageChannel,
     MessageEvent,
     MessagePort,
+    NodeEventTarget,
     Performance,
     PerformanceEntry,
     PerformanceMark,

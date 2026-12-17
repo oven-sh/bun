@@ -283,6 +283,7 @@ extern "C" long Bun__crashHandlerFromJSCFrame(void*, void*, void*, void*);
 
 // bun_icu_default_locale.cpp
 extern "C" void Bun__ensureICUDefaultLocale();
+extern "C" void Bun__useLocaleOfEnvironment();
 
 namespace Bun {
 // LintHost.cpp
@@ -368,6 +369,10 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
 
         std::set_terminate([]() { Zig__GlobalObject__onCrash(); });
         WTF::initializeMainThread();
+#if !OS(WINDOWS)
+        if (Bun__pretendsToBeNode)
+            Bun__useLocaleOfEnvironment();
+#endif
 
         // Use JSC::initialize with a callback to set Options during initialization.
         // The callback runs BEFORE IPInt::initialize() so we can configure WASM options early.
@@ -2531,6 +2536,7 @@ void GlobalObject::finishCreation(VM& vm)
         JSC::AOT::disallowEvaluation(this);
 
     Bun::applyDisableProtoFlag(this);
+    Bun::rememberUnusedDefaultDateFormats(*this);
 
     m_bindgenAdditions.initialize();
     m_markdownTagStrings.initialize();

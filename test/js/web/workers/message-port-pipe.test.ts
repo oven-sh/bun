@@ -587,3 +587,159 @@ test("a port gets a listener while its peer is collected", async () => {
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
 }, 60_000);
+
+describe.concurrent("without node:worker_threads, a MessagePort", () => {
+  async function run(script: string, argv0?: string) {
+    await using proc = Bun.spawn({
+      argv0,
+      cmd: [
+        bunExe(),
+        "-e",
+        `const { port1, port2 } = new MessageChannel(), seen = [];
+         process.on("exit", () => console.log(JSON.stringify(seen)));
+         ${script}`,
+      ],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return JSON.parse(stdout);
+  }
+
+  test("is a NodeEventTarget", async () => {
+    const seen = await run(`
+      const Base = Object.getPrototypeOf(MessagePort);
+      seen.push(Base.name, Object.getPrototypeOf(Base) === EventTarget, port1 instanceof Base, "on" in new EventTarget());
+      seen.push(Object.values(Base.prototype).map(f => f.name + f.length).join(" "));`);
+    expect(seen).toEqual([
+      "NodeEventTarget",
+      true,
+      true,
+      false,
+      "setMaxListeners1 getMaxListeners0 eventNames0 listenerCount1 off3 removeListener3 on2 addListener2 emit2 once2 removeAllListeners1",
+    ]);
+  });
+
+  test("gives the message to on() and once(), and calls back from close()", async () => {
+    const seen = await run(`
+      const removed = () => seen.push("removed");
+      port1.once("message", value => seen.push("once " + value)).addListener("message", removed).off("message", removed);
+      port1.on("message", value => {
+        seen.push("on " + value);
+        if (value === 2) port1.close(event => seen.push(event.type));
+      });
+      port2.postMessage(1);
+      port2.postMessage(2);`);
+    expect(seen).toEqual(["once 1", "on 1", "on 2", "close"]);
+  });
+
+  test.each([
+    ["the event", "", undefined, "MessageEvent"],
+    ["the data as node", "", "node", "String"],
+    ["the data once that is loaded", `require("node:worker_threads");`, undefined, "String"],
+  ])("gives events.once() and events.on() %s", async (_, prelude, argv0, expected) => {
+    const script = `${prelude}
+      const { once, on, listenerCount } = require("node:events");
+      const first = once(port1, "message"), all = on(port1, "message");
+      seen.push(listenerCount(port1, "error"));
+      port2.postMessage("hi");
+      first.then(async ([value]) => {
+        seen.push(value.constructor.name);
+        for await ([value] of all) break;
+        seen.push(value.constructor.name, listenerCount(port1, "message"));
+      });`;
+    expect(await run(script, argv0)).toEqual([expected === "String" ? 2 : 0, expected, expected, 0]);
+  });
+
+  test("has a defaultMaxListeners that can be assigned", async () => {
+    const seen = await run(`
+      seen.push(MessagePort.defaultMaxListeners, Reflect.set(MessagePort, "defaultMaxListeners", 20), MessagePort.defaultMaxListeners);`);
+    expect(seen).toEqual([10, true, 20]);
+  });
+
+  test("lends its methods to an heir and an EventTarget with their prototype", async () => {
+    const seen = await run(`
+      const made = Reflect.construct(EventTarget, [], Object.getPrototypeOf(MessagePort));
+      for (const [it, target] of [
+        [Object.create(port1), port1],
+        [made, made],
+      ]) {
+        let got;
+        const listener = value => (got = value);
+        seen.push([it.on("x", listener) === it, target.emit("x", 1), got, it.off("x", listener) === it, it.listenerCount("x")]);
+      }`);
+    expect(seen).toEqual(Array(2).fill([true, true, 1, true, 0]));
+  });
+
+  test("is not reached through a proxy", async () => {
+    const seen = await run(`
+      const { proxy: revoked, revoke } = Proxy.revocable(port1, {}), cyclic = {};
+      revoke();
+      Object.setPrototypeOf(cyclic, new Proxy(cyclic, { get() {} }));
+      const withholding = new Proxy(port1, { get() {} });
+      const disguise = it => Object.create(it, { addEventListener: { value: port1.addEventListener } });
+      for (const it of [new Proxy(port1, {}), withholding, disguise(withholding), cyclic, revoked, disguise(revoked)]) {
+        try { port1.on.call(it, "x", () => {}); } catch (error) { seen.push(error.code ?? error.name); }
+      }
+      seen.push(port1.listenerCount("x"));`);
+    expect(seen).toEqual([...Array(4).fill("ERR_INVALID_THIS"), "TypeError", "TypeError", 0]);
+  });
+
+  test("removes through a replaced removeEventListener, and by capture", async () => {
+    const seen = await run(`
+      const listener = () => {};
+      for (const options of [undefined, true, { capture: true }]) {
+        port1.addEventListener("x", listener, { capture: true });
+        seen.push(port1.off("x", listener, options).listenerCount("x"));
+      }
+      function replacement(type, given, options) { seen.push([this === port1, type, given === listener, options]); }
+      port1.on("x", listener).removeEventListener = replacement;
+      port1.off("x", listener, { a: 1 }).removeEventListener = replacement.bind(port1);
+      seen.push(port1.removeListener("x", listener, false).listenerCount("x"));`);
+    expect(seen).toEqual([1, 0, 0, [true, "x", true, { a: 1 }], [true, "x", true, false], 1]);
+  });
+
+  test("emits, counts and removes", async () => {
+    const seen = await run(`
+      for (const type of ["message", "other"]) {
+        port1.on(type, value => seen.push(value));
+        port1.addEventListener(type, event => seen.push([event.constructor.name, event.data ?? event.detail, event.isTrusted]));
+        seen.push(port1.emit(type, 7));
+      }
+      seen.push(port1.emit("nobody"), port1.listenerCount("other"), port1.listenerCount(Symbol()));
+      seen.push(port1.removeAllListeners(Symbol()).removeAllListeners("other").eventNames());
+      seen.push(port1.removeAllListeners().eventNames());
+      port1.close();`);
+    expect(seen).toEqual([
+      ...[7, ["MessageEvent", 7, false], true],
+      ...[7, ["CustomEvent", 7, false], true],
+      ...[false, 2, 0, ["message"], []],
+    ]);
+  });
+
+  test("checks its arguments", async () => {
+    const seen = await run(`
+      for (const n of [3, undefined]) port1.setMaxListeners(n), seen.push(port1.getMaxListeners());
+      for (const call of [
+        () => port1.setMaxListeners(-1),
+        () => port1.setMaxListeners(NaN),
+        () => port1.setMaxListeners("1"),
+        () => port1.emit(1),
+        () => port1.on("message", 1),
+        () => port1.on.call(new EventTarget(), "message", () => {}),
+      ]) {
+        try { call(); } catch (error) { seen.push(error.code + ": " + error.message); }
+      }`);
+    expect(seen).toEqual([
+      3,
+      10,
+      'ERR_OUT_OF_RANGE: The value of "setMaxListeners" is out of range. It must be >= 0. Received -1',
+      'ERR_OUT_OF_RANGE: The value of "setMaxListeners" is out of range. It must be >= 0. Received NaN',
+      `ERR_INVALID_ARG_TYPE: The "setMaxListeners" argument must be of type number. Received type string ('1')`,
+      'ERR_INVALID_ARG_TYPE: The "type" argument must be of type string. Received type number (1)',
+      'ERR_INVALID_ARG_TYPE: The "listener" argument must be an instance of EventListener. Received type number (1)',
+      'ERR_INVALID_THIS: Value of "this" must be of type NodeEventTarget',
+    ]);
+  });
+});

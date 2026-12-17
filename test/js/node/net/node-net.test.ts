@@ -79,6 +79,11 @@ it("should support net.isIPv6()", () => {
   expect(isIPv6("127.000.000.001")).toBe(false);
 });
 
+it.each(["addAddresses", "addCIDRs", "fromJSON"])("BlockList.%s() does not take an endless list as empty", method => {
+  const list = new Proxy([], { get: (target, key) => (key === "length" ? Infinity : target[key]) });
+  expect(() => new BlockList()[method](list)).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }));
+});
+
 describe("net.BlockList subnet rules", () => {
   // Expected values verified against Node.js v24.
   it("matches IPv4-mapped IPv6 subnet rules against IPv4 and mapped addresses", () => {

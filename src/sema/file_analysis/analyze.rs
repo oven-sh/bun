@@ -169,7 +169,7 @@ fn decide_format<'s>(
     // As `enter_branch_not_taken` of the parser: what a define read as `a?.b` rules out still counts.
     if decision.formats.get(DeclaredModuleType::Esm) == ModuleFormat::Esm
         && find_format_by_syntax(hir).is_none()
-        && bun_core::strings::contains(&hir.text, b"?.")
+        && ([b"?.", b"[\"", b"['"].iter()).any(|it| bun_core::strings::contains(&hir.text, *it))
         && (0..hir.exprs.len() as u32).any(|it| decisions_of_bun_run.is_dead_expr(ExprId(it)))
     {
         let inputs = inputs.skipping_optional_links();

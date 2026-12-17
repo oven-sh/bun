@@ -53,6 +53,7 @@ describe.each([
       "eachIsSynchronizationPointOfLastIndex",
       "conversionUnderLockSeesNewMethod",
       "threadLocalsAreApart",
+      "readsOfUnsetThreadLocalsAreFree",
       "threadLocalsKeepTheirValues",
       "threadLocalsAreFoundWhileTheyMove",
       "threadLocalsFollowTheirThread",
@@ -77,6 +78,28 @@ describe.each([
       expect({ stdout, exitCode }).toEqual({ stdout: name + "\n", exitCode: 0 });
       expect(Number(/ (\d+) moved,/.exec(stderr)?.[1])).toBeGreaterThan(0);
     });
+  });
+
+  test("a ThreadLocal is used in line beside stores to the value of objects that nobody knows", async () => {
+    const source = `
+      const local = new ThreadLocal();
+      const box = JSON.parse('{ "value": 1 }');
+      box.value = 2;
+      Object.defineProperty(box, process.argv[2] ?? "other", { get: () => 3 });
+      const count = () => {
+        local.value ??= 0;
+        for (let i = 0; i < 100; i++) local.value = local.value + 1;
+        return local.value;
+      };
+      console.log(new Thread(count).join(), box.value, box.other);
+    `;
+    using dir = tempDir("threads-compiled-thread-locals", { "main.mjs": source });
+    const [main, program] = ["main.mjs", isWindows ? "main.exe" : "main"].map(name => join(String(dir), name));
+    const built = await run([bunExe(), "compile", ...flags, main, "--explain=statistics", "--outfile", program]);
+    expect(built.stdout + built.stderr).toMatch(/^ThreadLocalsReadInLine [1-9]/m);
+    expect(built.stdout + built.stderr).toMatch(/^ThreadLocalsWrittenInLine [1-9]/m);
+    expect(built.exitCode).toBe(0);
+    expect(await run([program])).toEqual(printing("100 2 3\n"));
   });
 
   describe("a time limit", () => {

@@ -435,13 +435,29 @@ const cases: Record<string, () => unknown> = {
           short.value = turn;
           same(short.value, turn);
         }
-        if (turn % 4 === 0) turn % 8 ? edenGC() : Bun.gc(true);
+        if (turn % 2 === 0) turn % 4 ? edenGC() : Bun.gc(true);
       }
     };
     const threads = [1, 2, 3, 4].map(owner => new Thread(useThem, owner));
     useThem(0);
     for (const thread of threads) thread.join();
     for (const local of kept) same(local.value!.owner, 0);
+  },
+
+  // A read of one that its thread has not set keeps nothing.
+  readsOfUnsetThreadLocalsAreFree() {
+    const locals = Array.from({ length: 1000 }, () => new ThreadLocal());
+    const countSet = () => {
+      let set = 0;
+      for (const local of locals) if (local.value !== undefined) set++;
+      return set;
+    };
+    for (let i = 0; i < 100; i++) same(new Thread(countSet).join(), 0);
+    Bun.gc(true);
+    const before = process.memoryUsage.rss();
+    for (let i = 0; i < 3000; i++) same(new Thread(countSet).join(), 0);
+    const megabytes = (process.memoryUsage.rss() - before) / 1e6;
+    if (megabytes > 100) throw new Error(`${megabytes} MB`);
   },
 
   // Each new one can move the values of the others, and make compiled code forget where one of them is.

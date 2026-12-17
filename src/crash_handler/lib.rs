@@ -38,8 +38,12 @@ mod compiled_frames;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod fault_registers;
+#[cfg(unix)]
+mod program_file;
 mod stopped_builds;
 pub use compiled_frames::{DecodedReport, ShortBuildId, keep_own_segments, report_compiled_frames};
+#[cfg(unix)]
+pub use program_file::watch_program_file;
 pub use stopped_builds::{BuildDescribers, DescribeBuild, report_stopped_builds};
 
 /// Link-time target for `bun_alloc::out_of_memory()` — declared
@@ -757,9 +761,9 @@ mod draft {
         }
     }
 
-    /// Too little memory or stack for a build is an error of the build: a message and exit code 1.
+    /// For a stop that is no bug of Bun: a message and exit code 1.
     #[cold]
-    fn end_build_out_of(lacked: &[u8], place: &crate::stopped_builds::PlaceInBuild) -> ! {
+    fn end_with_error(message: &[&[u8]]) -> ! {
         // Held until the process ends: of the threads that stop together, the first one speaks.
         let _speaker = PANIC_MUTEX.lock();
         Output::flush();
@@ -770,10 +774,10 @@ mod draft {
         } else {
             b"error".as_slice()
         });
-        let _ = writer.write_all(b": Out of ");
-        let _ = writer.write_all(lacked);
-        let _ = writer.write_all(b" while compiling\n");
-        let _ = writer.write_all(place.lines());
+        let _ = writer.write_all(b": ");
+        for part in message {
+            let _ = writer.write_all(part);
+        }
         #[cfg(windows)]
         bun_sys::windows::kernel32::ExitProcess(1);
         #[cfg(not(windows))]
@@ -797,12 +801,21 @@ mod draft {
                 if matches!(reason, CrashReason::OutOfMemory)
                     && let Some(place) = crate::stopped_builds::place_of_this_thread()
                 {
-                    end_build_out_of(b"memory", &place);
+                    end_with_error(&[b"Out of memory while compiling\n", place.lines()]);
                 }
                 if has_run_out_of_stack(&reason, &seed)
                     && let Some(place) = crate::stopped_builds::place_of_this_thread()
                 {
-                    end_build_out_of(b"stack", &place);
+                    end_with_error(&[b"Out of stack while compiling\n", place.lines()]);
+                }
+                #[cfg(unix)]
+                if let Some(path) = crate::program_file::path_if_written_over() {
+                    end_with_error(&[
+                        b"\"",
+                        path,
+                        b"\" was written over while the program ran from it\n",
+                        b"note: replace a program file with mv, which leaves a running program alone\n",
+                    ]);
                 }
                 let _ = PANICKING.fetch_add(1, Ordering::SeqCst);
                 let addresses_in_trace: [usize; 20];

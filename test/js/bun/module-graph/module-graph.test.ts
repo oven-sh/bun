@@ -380,35 +380,61 @@ describe("Bun.ModuleGraph", () => {
 
   test("async evaluation: TLA siblings run in parallel in spec order; concurrent imports of an in-flight module wait; namespaces are unique per (graph, module); GC while an unreferenced graph is mid-TLA", async () => {
     const dir = fixture({
-      "slow-a.mjs": `__order.push('a:start'); await new Promise(r => setTimeout(r, 40)); __order.push('a:end'); export const a = 'A'`,
-      "slow-b.mjs": `__order.push('b:start'); await new Promise(r => setTimeout(r, 10)); __order.push('b:end'); export const b = 'B'`,
+      "slow-a.mjs": `__order.push('a:start'); await __held.a; __order.push('a:end'); export const a = 'A'`,
+      "slow-b.mjs": `__order.push('b:start'); await __held.b; __order.push('b:end'); export const b = 'B'`,
       "sync-c.mjs": `__order.push('c'); export const c = 'C'`,
       "root.mjs": `import { a } from './slow-a.mjs'; import { b } from './slow-b.mjs'; import { c } from './sync-c.mjs'; __order.push('root'); export const all = a + b + c`,
       "uses-a.mjs": `import { a } from './slow-a.mjs'; export const got = a`,
     });
+    // Imports root.mjs; slow-b.mjs goes on once everything has started, and slow-a.mjs once slow-b.mjs has ended.
+    const importRoot = async (order: string[], load: (held: object) => Promise<any>) => {
+      const a = Promise.withResolvers<void>(),
+        b = Promise.withResolvers<void>();
+      const loading = load({ a: a.promise, b: b.promise });
+      await until(() => order.includes("c"));
+      b.resolve();
+      await until(() => order.includes("b:end"));
+      a.resolve();
+      return await loading;
+    };
     const order: string[] = [];
-    const root = await ModuleGraph({ globals: { __order: order } }).import(join(dir, "root.mjs"));
+    const root = await importRoot(order, __held =>
+      ModuleGraph({ globals: { __order: order, __held } }).import(join(dir, "root.mjs")),
+    );
     const hostOrder: string[] = ((globalThis as any).__order = []);
-    await import(join(dir, "root.mjs"));
+    await importRoot(hostOrder, __held => {
+      (globalThis as any).__held = __held;
+      return import(join(dir, "root.mjs"));
+    });
     expect(root.all).toBe("ABC");
     expect(order).toEqual(hostOrder); // same interleaving as the spec algorithm gives the host
 
-    const g2 = ModuleGraph({ globals: { __order: [] } });
-    const [m1, m2, m3] = await Promise.all([
+    const order2: string[] = [];
+    const held2 = Promise.withResolvers<void>();
+    const g2 = ModuleGraph({ globals: { __order: order2, __held: { a: held2.promise } } });
+    const importing = Promise.all([
       g2.import(join(dir, "slow-a.mjs")),
       g2.import(join(dir, "uses-a.mjs")),
       g2.import(join(dir, "slow-a.mjs")),
     ]);
+    await until(() => order2.includes("a:start"));
+    held2.resolve();
+    const [m1, m2, m3] = await importing;
     expect([m1.a, m2.got, m1 === m3]).toEqual(["A", "A", true]);
 
     let ok = false;
-    const pending = ModuleGraph({ globals: { __order: [] } })
+    const order3: string[] = [];
+    const held3 = Promise.withResolvers<void>();
+    const pending = ModuleGraph({ globals: { __order: order3, __held: { a: held3.promise } } })
       .import(join(dir, "slow-a.mjs"))
       .then(m => (ok = m.a === "A"));
+    await until(() => order3.includes("a:start"));
     for (let i = 0; i < 5; i++) {
       Bun.gc(true);
       await new Promise<void>(r => setImmediate(r));
     }
+    expect(ok).toBe(false);
+    held3.resolve();
     await pending;
     expect(ok).toBe(true);
     rmSync(dir, { recursive: true, force: true });
@@ -420,7 +446,7 @@ describe("Bun.ModuleGraph", () => {
       "cfg.toml": `n = 1\n[deep]\nlist = [1, 2]\n`,
       "attr.mjs": `export async function load() { const j = await import('./data.json', { with: { type: 'json' } }); j.default.n++; return j.default.n }`,
       "toml-user.mjs": `import cfg from './cfg.toml'; import * as os from 'node:os'; import fs from 'node:fs'; export function bump() { cfg.deep.list.push(0); return cfg.deep.list.length } export { os, fs }`,
-      "slow.mjs": `await new Promise(r => setTimeout(r, 30)); export const v = 1`,
+      "slow.mjs": `__started(); await __held; export const v = 1`,
       "req.cjs": `module.exports = () => require('./slow.mjs')`,
     });
     const a = await ModuleGraph().import(join(dir, "attr.mjs"));
@@ -434,10 +460,15 @@ describe("Bun.ModuleGraph", () => {
     expect(ta.fs).toBe(host.fs);
     expect(ta.fs).toBe(tb.fs);
     expect(ta.os.homedir).toBe(host.os.homedir);
-    const g = ModuleGraph();
+    // slow.mjs is held at its top-level await until the require() has thrown.
+    const started = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<void>();
+    const g = ModuleGraph({ globals: { __started: started.resolve, __held: held.promise } });
     const inflight = g.import(join(dir, "slow.mjs"));
+    await started.promise;
     const req = (await g.import(join(dir, "req.cjs"))).default;
     expect(() => req()).toThrow(/Unable to synchronously evaluate|async module|cannot be evaluated synchronously/);
+    held.resolve();
     expect((await inflight).v).toBe(1);
     rmSync(dir, { recursive: true, force: true });
   });

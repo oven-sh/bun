@@ -1089,7 +1089,7 @@ impl Image {
         if let Source::Blob(blob) = self.source.get() {
             return BlobReadChain::start(blob.get(), cx, pending, kind, deliver);
         }
-        Self::schedule_pipeline(cx, pending, kind, deliver)
+        Ok(Self::schedule_pipeline(cx, pending, kind, deliver))
     }
 
     fn schedule_pipeline(
@@ -1097,20 +1097,18 @@ impl Image {
         pending: PendingTask,
         kind: Kind,
         deliver: Deliver,
-    ) -> JsResult<JSValue> {
+    ) -> JSValue {
         let this = pending.image(cx);
         let (input, pin) =
             match this.pin_for_task(this.this_ref.get_or_undefined(), cx.global(), Flavor::Async) {
                 Ok(i) => i,
                 Err(PinError::OutOfMemory) => {
                     let error = reject_error(cx.global(), codecs::Error::OutOfMemory);
-                    return Ok(
-                        JSPromise::rejected_promise(cx.global(), error).as_value(cx.global())
-                    );
+                    return JSPromise::rejected_promise(cx.global(), error).as_value(cx.global());
                 }
                 Err(PinError::Detached) => {
                     drop(deliver);
-                    return Ok(JSPromise::rejected_promise(
+                    return JSPromise::rejected_promise(
                         cx.global(),
                         error_with_code(
                             cx.global(),
@@ -1118,7 +1116,7 @@ impl Image {
                             zstr!("Image: source ArrayBuffer was detached"),
                         ),
                     )
-                    .as_value(cx.global()));
+                    .as_value(cx.global());
                 }
             };
         let work = PipelineTask {
@@ -1141,7 +1139,7 @@ impl Image {
                 image: pending,
             },
         );
-        Ok(promise_value)
+        promise_value
     }
 
     /// Run the full pipeline on the *current* thread. Used when an `Image` is
@@ -1318,7 +1316,7 @@ impl BlobReadChain {
                     drop(bytes);
                 }
                 let inner = Image::schedule_pipeline(&cx, self.image, kind, deliver);
-                outer.settle(global, inner)
+                outer.resolve(global, inner)
             }
             ReadBytesResult::Err(e) => {
                 drop(deliver);

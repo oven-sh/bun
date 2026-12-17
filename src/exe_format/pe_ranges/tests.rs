@@ -1802,3 +1802,26 @@ fn code_in_a_section_of_its_own_has_a_row() {
     let record = read_addresses(&written, widen_address_range(record_address, 8)).unwrap();
     assert_eq!(record, crate::pe_unwind::RECORD);
 }
+
+#[test]
+fn template_with_a_row_is_cut_again_as_the_whole_file_is_cut() {
+    let functions = toy_functions();
+    let whole = toy_with_functions(Architecture::X86_64, &functions);
+    let payload = create_program(3);
+    let cut_to = |bytes: &[u8], count: usize| {
+        let mut bytes = bytes.to_vec();
+        pe::remove_payload(&mut bytes).unwrap();
+        fill_holes(&mut bytes, &[]).unwrap();
+        let fills = [fill(cut(functions[count].start, RDATA_ADDRESS))];
+        remove_ranges(&mut bytes, &[], &fills).unwrap();
+        with_code(&bytes, &payload, Some(pages_of_payload(1, 2)))
+    };
+    // With 1365 rows the table of the template has been copied behind its program.
+    for of_template in [1500, 1365] {
+        let template = cut_to(&whole, of_template);
+        // A row begins a page behind 341, 682 and 1024 others.
+        for count in [340, 341, 342, 682, 700, 1023, 1024, 1025] {
+            assert!(cut_to(&template, count) == cut_to(&whole, count), "{count}");
+        }
+    }
+}

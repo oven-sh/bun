@@ -15,7 +15,7 @@ use crate::pe_ranges::{
 use crate::write_struct;
 
 /// push rbp; mov rbp, rsp. Version 1, without a handler.
-pub(crate) const RECORD: [u8; 8] = [0x01, 0x04, 0x02, 0x05, 0x04, 0x03, 0x01, 0x50];
+pub const RECORD: [u8; 8] = [0x01, 0x04, 0x02, 0x05, 0x04, 0x03, 0x01, 0x50];
 
 /// Where the rows end shortly in front of the end of their section in the file, but have room in memory, the sections behind
 /// move back in the file.

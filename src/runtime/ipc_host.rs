@@ -88,8 +88,7 @@ pub(crate) fn do_send(
         }
     }
 
-    let connected = ipc.as_ref().is_some_and(|i| i.is_connected());
-    if !connected {
+    let Some(ipc_data) = ipc.filter(|i| i.is_connected()) else {
         let msg = match from {
             FromEnum::Process => "Channel closed",
             FromEnum::Subprocess => "Subprocess.send() can only be used if an IPC channel is open.",
@@ -104,9 +103,7 @@ pub(crate) fn do_send(
             )
             .to_js();
         return do_send_err(global_object, callback, ex, from);
-    }
-
-    let ipc_data = ipc.unwrap();
+    };
 
     if message.is_undefined() {
         return Err(global_object.throw_missing_argument("message"));
@@ -188,9 +185,9 @@ pub(crate) fn do_send(
                     zig_handle = Handle::init_export(fd, peer_pid, handle, !keep_open);
                 }
             }
-        } else if bound_fd.is_number() {
-            if bound_fd.as_number() >= 0.0 {
-                let fd = bun_sys::Fd::from_native(bound_fd.as_number() as _);
+        } else if let Some(bound_fd) = bound_fd.get_number() {
+            if bound_fd >= 0.0 {
+                let fd = bun_sys::Fd::from_native(bound_fd as _);
                 if transfers_bound_fd {
                     pause_target = handle;
                 }

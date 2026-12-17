@@ -314,8 +314,8 @@ fn confidence_from_options<'a>(
 
 fn number_at(global: &JSGlobalObject, array: JSValue, name: &str, index: u32) -> JsResult<f64> {
     let value = array.get_index(global, index)?;
-    if value.is_number() {
-        return Ok(value.as_number());
+    if let Some(number) = value.get_number() {
+        return Ok(number);
     }
     let name = format!("{name}[{index}]");
     Err(validators::invalid_arg_type(

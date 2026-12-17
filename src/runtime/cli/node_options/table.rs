@@ -22,19 +22,53 @@ const fn option(
     flags: u8,
     default: &'static str,
     help: &'static str,
-) -> NodeOption {
-    NodeOption {
+) -> (NodeOption, &'static str) {
+    let option = NodeOption {
         name,
         kind,
         flags,
-        default,
         help,
-    }
+    };
+    (option, default)
 }
+
+pub(super) static OPTIONS: &[NodeOption] = &{
+    let mut options = [ROWS[0].0; ROWS.len()];
+    let mut i = 0;
+    while i < ROWS.len() {
+        options[i] = ROWS[i].0;
+        i += 1;
+    }
+    options
+};
+
+const DEFAULT_COUNT: usize = {
+    let (mut i, mut count) = (0, 0);
+    while i < ROWS.len() {
+        count += !ROWS[i].1.is_empty() as usize;
+        i += 1;
+    }
+    count
+};
+
+/// The name and default value of each option that has one.
+pub(super) static DEFAULTS: &[(&str, &str)] = &{
+    let mut defaults = [("", ""); DEFAULT_COUNT];
+    let (mut i, mut count) = (0, 0);
+    while i < ROWS.len() {
+        let (option, default) = ROWS[i];
+        if !default.is_empty() {
+            defaults[count] = (option.name, default);
+            count += 1;
+        }
+        i += 1;
+    }
+    defaults
+};
 
 /// Sorted by name.
 #[rustfmt::skip]
-pub(super) static OPTIONS: &[NodeOption] = &[
+const ROWS: &[(NodeOption, &str)] = &[
     option("--abort-on-uncaught-exception", V8Option, ENV, "", "aborting instead of exiting causes a core file to be generated for analysis"),
     option("--addons", Boolean, ENV | TRUE, "", "disable loading native addons"),
     option("--allow-addons", Boolean, ENV | PERMISSION, "", "allow use of addons when any permissions are set"),

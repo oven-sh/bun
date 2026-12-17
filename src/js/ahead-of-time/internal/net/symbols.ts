@@ -1,11 +1,17 @@
 // What the compiler reads in place of src/js/internal/net/symbols.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 86bd181789cc647aeac344b5854afd732bd0c9240e945f5f77a322884a07a348.
+// Written against that file with the SHA-256 fd5f89c3aa6b99b5641f470773000399e735e9f444d8ae27526bcb4623d1f2ee.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 export default {
   // The tls.Server that accepted this TLSSocket. Cleared by that server's 'connection' listener.
   kAcceptedTLS: Symbol("kAcceptedTLS"),
+  // On the handle of the net.Socket that a TLS server emits as 'connection'.
+  kAcceptedTLSSocket: Symbol("kAcceptedTLSSocket"),
   kArmHandshakeTimeout: Symbol("kArmHandshakeTimeout"),
+  // On node:http's TLS listener: the server names that select its default context.
+  kDefaultContextNames: Symbol("kDefaultContextNames"),
+  // On the listener of listen({ tls }), and on the TLSSockets it accepts.
+  kListenVerifyMode: Symbol("kListenVerifyMode"),
   // net.BoundSocket.prototype method: gives up its handle.
   kBoundSocketConsume: Symbol("kBoundSocketConsume"),
   // Set while a socket must receive nothing (an idle socket in an http.Agent
@@ -64,6 +70,9 @@ export default {
   tlsHelpers: undefined,
 } as unknown as {
   readonly kAcceptedTLS: unique symbol;
+  readonly kAcceptedTLSSocket: unique symbol;
+  readonly kDefaultContextNames: unique symbol;
+  readonly kListenVerifyMode: unique symbol;
   readonly kArmHandshakeTimeout: unique symbol;
   readonly kBoundSocketConsume: unique symbol;
   readonly kDestroyOnRead: unique symbol;
@@ -94,10 +103,12 @@ export default {
   tlsHelpers:
     | (Pick<
         $BunModules["internal/tls"],
+        | "applyAssignedVerifyMode"
         | "askPskCallback"
         | "getSessionForReuse"
         | "hasStreamMethods"
         | "isValidPskIdentityHint"
+        | "requestClientCertificate"
         | "tlsHandshakeError"
         | "wrapSessionState"
       > & {

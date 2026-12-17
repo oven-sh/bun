@@ -440,7 +440,7 @@ WTF::String formatStackTrace(
 
         // frameNames() replaces the name. Until then it only matters for a frame without a URL.
         WTF::String functionName;
-        if (!JSC::Options::useReceiverInStackTrace() || sourceURLs[i].isEmpty()) [[likely]]
+        if (!JSC::Options::useV8StackTraces() || sourceURLs[i].isEmpty()) [[likely]]
             functionName = Zig::functionName(vm, frame, &flags);
         OrdinalNumber originalLine = {};
         OrdinalNumber originalColumn = {};
@@ -481,7 +481,7 @@ WTF::String formatStackTrace(
         }
 
         if (Bun__pretendsToBeNode) {
-            if (functionName.isEmpty() && !JSC::Options::useReceiverInStackTrace() && isCommonJSWrapper(frame))
+            if (functionName.isEmpty() && !JSC::Options::useV8StackTraces() && isCommonJSWrapper(frame))
                 functionName = "Object.<anonymous>"_s;
             else if (sourceURLForFrame.isEmpty() && functionName == "processTicksAndRejections"_s) {
                 functionName = "process.processTicksAndRejections"_s;
@@ -508,7 +508,7 @@ WTF::String formatStackTrace(
                 sourceURLForFrame = "<anonymous>"_s;
         }
 
-        if (JSC::Options::useReceiverInStackTrace()) {
+        if (JSC::Options::useV8StackTraces()) {
             if (Zig::isFrameOmittedByV8(vm, stackTrace, i))
                 continue;
             auto names = Zig::frameNames(vm, frame);
@@ -974,10 +974,11 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionDefaultErrorPrepareStackTrace, (JSGlobalObjec
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
 
-    auto errorObject = dynamicDowncast<JSC::ErrorInstance>(callFrame->argument(0));
+    // Any object, as in Node: a callback passes on the target of Error.captureStackTrace(). https://github.com/oven-sh/bun/issues/41151
+    auto* errorObject = callFrame->argument(0).getObject();
     auto callSites = dynamicDowncast<JSC::JSArray>(callFrame->argument(1));
     if (!errorObject) {
-        throwTypeError(lexicalGlobalObject, scope, "First argument must be an Error object"_s);
+        throwTypeError(lexicalGlobalObject, scope, "Error.prepareStackTrace requires the first argument be an object"_s);
         return {};
     }
     if (!callSites) {

@@ -1386,10 +1386,6 @@ function readNativeGetter(value: object, name: string) {
   return get?.$call(value);
 }
 
-function isURL(value: object, tag: string) {
-  return tag === "URL" && $inheritsURL(value);
-}
-
 // The native classes that have an [inspect.custom]() method in Node.js.
 function formatEventObject(ctx: Context, value, recurseTimes: number, tag: string): string | undefined {
   const isTooDeep = ctx.depth !== null && recurseTimes > ctx.depth!;
@@ -1652,7 +1648,7 @@ function formatRaw(ctx: Context, value, recurseTimes: number, typedArray?: boole
       if (keys.length === 0 && protoProps === undefined) {
         return base;
       }
-    } else if (isURL(value, tag) && !(recurseTimes > ctx.depth! && ctx.depth !== null)) {
+    } else if (tag === "URL" && $inheritsURL(value) && !(recurseTimes > ctx.depth! && ctx.depth !== null)) {
       base = value.href;
       if (keys.length === 0 && protoProps === undefined) {
         return base;
@@ -2714,7 +2710,8 @@ function formatPromise(ctx: Context, value, recurseTimes: number) {
 function formatURLSearchParamsIterator(ctx: Context, values: unknown[], recurseTimes: number) {
   if (recurseTimes > ctx.depth! && ctx.depth !== null) return ctx.stylize("[Object]", "special");
   const hasBreak = StringPrototypeIncludes.$call(formatValue(ctx, values, recurseTimes + 1), "\n");
-  const output = ArrayPrototypeMap.$call(values, value => formatValue(ctx, value, recurseTimes + 1));
+  const output: string[] = [];
+  for (let i = 0; i < values.length; i++) $arrayPush(output, formatValue(ctx, values[i], recurseTimes + 1));
   const joined = hasBreak
     ? `\n  ${ArrayPrototypeJoin.$call(output, ",\n  ")}`
     : ` ${ArrayPrototypeJoin.$call(output, ", ")}`;
@@ -3195,14 +3192,14 @@ function getProxyDetails(proxy: unknown, withHandler = true) {
   if (withHandler) return [target, handler];
   else return target;
 }
-const getSourceConstructorName: (value: object) => string | undefined = $newCppFunction(
+const getOriginalConstructorName: (value: object) => string | undefined = $newCppFunction(
   "UtilInspect.cpp",
-  "jsFunctionGetSourceConstructorName",
+  "jsFunctionGetOriginalConstructorName",
   1,
 );
 function internalGetConstructorName(val): string {
   if (!val || typeof val !== "object") throw new Error("Invalid object");
-  const ctorName = getSourceConstructorName(val) ?? val.constructor?.name;
+  const ctorName = getOriginalConstructorName(val) ?? val.constructor?.name;
   if (ctorName) return ctorName;
   const str = ObjectPrototypeToString.$call(val);
   const m = StringPrototypeMatch.$call(str, /^\[object ([^\]]+)\]/); // e.g. [object Boolean]

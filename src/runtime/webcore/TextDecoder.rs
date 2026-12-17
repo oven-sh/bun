@@ -502,7 +502,7 @@ impl TextDecoder {
         let (depth, name) = (depth.to_js(), this_value.class_name(heap)?);
         let encoding = bstr::BStr::new(self.encoding.get_label());
         let (fatal, ignore_bom) = (self.fatal, self.ignore_bom);
-        let text = if depth.is_number() && depth.as_number() < 0.0 {
+        let text = if depth.get_number().is_some_and(|depth| depth < 0.0) {
             // Node returns `this`, which is then printed like this because it has own properties.
             let (on, off) = if options.colors {
                 ("\x1b[36m", "\x1b[39m")

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/https.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 97a713a91d3da211a64998918c9c3ab6b882bece85ffb27a9c7abe0c11ee487a.
+// Written against that file with the SHA-256 0025f6a4d93875d4a0b16be67a5e915377b8520b630f0b26638cc8abcc0d34fa.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:https"
@@ -21,7 +21,7 @@ const {
   serverSymbol,
   tlsSymbol,
 } = require("internal/http");
-const { kSNIContexts } = require("internal/net/symbols");
+const { kDefaultContextNames, kListenVerifyMode, kSNIContexts } = require("internal/net/symbols");
 const buntls = Symbol.for("::buntls::");
 const setListenerSecureContext = $bindgen("Listener.bind.ts", "setSecureContext");
 const addServerName = $bindgen("Listener.bind.ts", "addServerName");
@@ -676,10 +676,29 @@ Server.prototype.addContext = function addContext(hostname, context) {
 Server.prototype.setSecureContext = function setSecureContext(options) {
   validateObject(options, "options");
   const tlsServer = this[tlsSymbol];
+  const listenVerifyMode = this[serverSymbol]?.[kListenVerifyMode];
+  // Without a CA, the listener would go from the `ca` of listen({ tls }) to the default roots.
+  if (listenVerifyMode?.hasCA && (listenVerifyMode.requestCert || this.requestCert)) {
+    const { ca, pfx, passphrase } = options;
+    if (!ca && !(pfx && require("internal/tls").processPfxOptions({ pfx, passphrase })._pfxExtraCACerts)) {
+      throw $ERR_INVALID_ARG_VALUE(
+        "options.ca",
+        ca,
+        "is required, because clients are verified against the `ca` of listen()",
+      );
+    }
+  }
   // Inherits, because tls.Server reads each option by name: one that is inherited, a getter or non-enumerable counts, as in Node.
   tlsServer.setSecureContext({ __proto__: options, ...require("internal/tls").ignoredByHttpsServer });
   const handle = this[serverSymbol];
-  if (handle) setListenerSecureContext(handle, tlsServer[buntls](null)[0].secureContext);
+  if (!handle) return;
+  const { secureContext } = tlsServer[buntls](null)[0];
+  setListenerSecureContext(handle, secureContext);
+  const names = handle[kDefaultContextNames];
+  if (!names?.size) return;
+  for (const name of names) addServerName(handle, name, secureContext);
+  // Those of addContext() come after them, as in listen().
+  for (const { 0: hostname, 1: context } of tlsServer[kSNIContexts]) addServerName(handle, hostname, context.context);
 };
 
 Server.prototype.getTicketKeys = function getTicketKeys() {

@@ -629,7 +629,16 @@ export default b.declarations(
 
   extendAll(["FileSink"], "%FileSink%"),
 
-  extendAll(["WebAssembly"], "node:wasi"),
+  extendAll(
+    ["WebAssembly"],
+    "node:wasi",
+    ...nativeBindings(
+      "NewCppFunction",
+      "BunModuleSource.cpp",
+      "jsFunctionImportSourceByName",
+      "jsFunctionLoadModuleSource",
+    ),
+  ),
 
   extendAll(inspectorFeatures, ...nativeBindings("NewCppFunction", "BunDebugger.cpp", "jsFunction_openNodeInspector")),
   extendAll(

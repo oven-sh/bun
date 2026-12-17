@@ -2486,7 +2486,7 @@ const AOT::ModuleHost compiledModuleHost = {
     &isESModuleInNode,
     &didEvictImporter,
     &mayFactoryRequestModules,
-    &reportThrowOfMainModule,
+    &reportMainModuleException,
 };
 // A member missing from the initializer is null, which tells the engine that the host does not support it.
 static_assert(sizeof(AOT::ModuleHost) == 72 * sizeof(void*));

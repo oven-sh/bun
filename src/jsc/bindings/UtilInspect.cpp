@@ -242,10 +242,10 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionPreviewEntries, (JSGlobalObject * globalObjec
     RELEASE_AND_RETURN(scope, JSValue::encode(constructArrayPair(globalObject, array, jsBoolean(isKeyValue))));
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionGetSourceConstructorName, (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(jsFunctionGetOriginalConstructorName, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     JSObject* object = callFrame->argument(0).getObject();
-    String name = object ? object->sourceConstructorName() : String();
+    String name = object ? object->originalConstructorName() : String();
     return JSValue::encode(name.isEmpty() ? jsUndefined() : jsString(globalObject->vm(), name));
 }
 

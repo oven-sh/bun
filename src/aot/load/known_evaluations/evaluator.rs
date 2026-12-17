@@ -15,7 +15,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::strings;
 use super::values::{EnvironmentId, Global, Matcher, Object, ObjectId, ObjectKind, Value};
-use super::{CodeBeside, EvaluatingCall};
+use super::{CodeBeside, EvaluatingCall, FoundText};
 
 const ALLOWANCE: u32 = 1 << 18;
 pub(super) const TEXT_PER_SOURCE: usize = 8;
@@ -71,8 +71,10 @@ pub(super) struct Evaluator<'a, 's> {
     evals: FxHashSet<CallId>,
     calls_of_function: FxHashSet<CallId>,
     indirect_evals: FxHashSet<CallId>,
-    texts: Vec<(CallId, Vec<Rc<[u8]>>)>,
-    noted: FxHashSet<(CallId, Vec<Rc<[u8]>>)>,
+    texts: Vec<FoundText>,
+    pub(super) times_found: FxHashMap<FoundText, u32>,
+    /// Files whose contents it may not know.
+    pub(super) withheld: FxHashSet<Rc<[u8]>>,
     text_allowance: usize,
     environments: Vec<Environment>,
     current: EnvironmentId,
@@ -122,7 +124,8 @@ impl<'a, 's> Evaluator<'a, 's> {
             calls_of_function: calls_of(EvaluatingKind::Function),
             indirect_evals: calls_of(EvaluatingKind::IndirectEval),
             texts: Vec::new(),
-            noted: FxHashSet::default(),
+            times_found: FxHashMap::default(),
+            withheld: FxHashSet::default(),
             text_allowance,
             environments: vec![
                 Environment {
@@ -245,10 +248,12 @@ impl<'a, 's> Evaluator<'a, 's> {
         self.unknown_imports.into_inner()
     }
 
-    pub(super) fn find_texts(
-        &mut self,
-        calls: &[EvaluatingCall],
-    ) -> (Vec<(CallId, Vec<Rc<[u8]>>)>, usize) {
+    pub(super) fn list_files_read(&self) -> Vec<Rc<[u8]>> {
+        let read = self.files.iter().filter(|(_, contents)| contents.is_some());
+        read.map(|(path, _)| Rc::clone(path)).collect()
+    }
+
+    pub(super) fn find_texts(&mut self, calls: &[EvaluatingCall]) -> (Vec<FoundText>, usize) {
         self.declare_module_names();
         self.declare_imported_constants();
         self.hoist(self.hir.body);
@@ -821,9 +826,12 @@ impl<'a, 's> Evaluator<'a, 's> {
                 [Value::String(specifier)] if is_relative(specifier) => {
                     self.join_path(&parent_directory(self.beside.path).into(), specifier)
                 }
+                // What it answers has no ".." left: none of them leads out of the folder that a link leads to.
                 [Value::String(path)] if path.starts_with(b"/") => {
-                    self.whole_paths.insert(Rc::clone(path));
-                    Value::Path(Rc::clone(path))
+                    let below_root = bun_paths::without_leading_sep(&**path);
+                    let path: Rc<[u8]> = from_argument(b"/", below_root).into();
+                    self.whole_paths.insert(Rc::clone(&path));
+                    Value::Path(path)
                 }
                 _ => Value::Unknown,
             },
@@ -903,7 +911,7 @@ impl<'a, 's> Evaluator<'a, 's> {
                 contents
             }
         };
-        match contents {
+        match contents.filter(|_| !self.withheld.contains(path)) {
             Some(contents) if is_text => Value::String(contents),
             Some(contents) => Value::Contents(contents),
             None => Value::Unknown,
@@ -1974,8 +1982,13 @@ impl<'a, 's> Evaluator<'a, 's> {
 
     fn note_texts(&mut self, call: CallId, arguments: Vec<Rc<[u8]>>) {
         let length = arguments.iter().map(|it| it.len()).sum::<usize>();
-        if call.0 >= self.first_call.0
-            && self.noted.insert((call, arguments.clone()))
+        if call.0 < self.first_call.0 {
+            return;
+        }
+        let times = self.times_found.entry((call, arguments.clone()));
+        let times = times.or_insert(0);
+        *times += 1;
+        if *times == 1
             && self.pays_for_text(length * 16)
             && let Some(left) = self.text_allowance.checked_sub(length)
         {

@@ -84,6 +84,9 @@ impl Framework {
         out.options.minify_identifiers = minify(bundler_options.minify_identifiers);
         out.options.minify_whitespace = minify(bundler_options.minify_whitespace);
         out.options.css_chunking = true;
+        if mode == Mode::Development {
+            out.options.css_target = crate::cli::arguments::css_target(&cli_args.serve_css_target);
+        }
         out.options.framework = Some(Arc::clone(bundler_view));
         out.options.inline_entrypoint_import_meta_main = true;
 
@@ -98,15 +101,23 @@ impl Framework {
             out.options.env.behavior = bundler_options.env;
             out.options.env.prefix = bundler_options.env_prefix.clone().unwrap_or_default();
         }
+        out.options.env.disable_default_env_files = mode == Mode::Development;
+        out.options.env.node_env = match mode {
+            Mode::Development => bun_bundler::options::ForceNodeEnv::Development,
+            Mode::ProductionStatic => bun_bundler::options::ForceNodeEnv::Production,
+        };
         // The resolver crate carries a FORWARD_DECL subset of
         // `BundleOptions`, so re-project via the dedicated helper rather than
         // `Clone`.
         out.sync_resolver_opts();
 
         out.configure_from_tsconfig();
+        if let Some(jsx) = &cli_args.jsx
+            && cli_args.tsconfig_override.is_none()
+        {
+            out.inherit_stated_jsx(jsx);
+        }
         out.configure_defines()?;
-
-        out.options.jsx.development = mode == Mode::Development;
 
         add_import_meta_defines(
             &mut out.options.define,
@@ -122,16 +133,19 @@ impl Framework {
                 bundler_options.define.keys.len(),
                 bundler_options.define.values.len()
             );
-            use bun_bundler::DefineDataExt;
+            use bun_bundler::defines::{insert_define, parse_define_expr};
             for (k, v) in bundler_options
                 .define
                 .keys
                 .iter()
                 .zip(bundler_options.define.values.iter())
             {
-                let parsed =
-                    bun_bundler::defines::DefineData::parse(k, v, false, false, log, arena)?;
-                out.options.define.insert(k, parsed);
+                insert_define(
+                    &mut out.options.define,
+                    k,
+                    parse_define_expr(v, log, arena)?,
+                    log,
+                );
             }
         }
 
@@ -168,28 +182,28 @@ pub(crate) fn add_import_meta_defines(
     // NOTE: `HTMLBundle::on_plugins_resolved` (the `Bun.serve` path without the
     // HMR dev server) mirrors this key list; add new keys in both places.
     define.insert(
-        b"import.meta.env.DEV",
+        &[b"import", b"meta", b"env", b"DEV"],
         DefineData::init_boolean(mode == Mode::Development),
     );
     define.insert(
-        b"import.meta.env.PROD",
+        &[b"import", b"meta", b"env", b"PROD"],
         DefineData::init_boolean(mode != Mode::Development),
     );
     define.insert(
-        b"import.meta.env.MODE",
+        &[b"import", b"meta", b"env", b"MODE"],
         DefineData::init_static_string(match mode {
             Mode::Development => &MODE_DEVELOPMENT,
             Mode::ProductionStatic => &MODE_PRODUCTION,
         }),
     );
     define.insert(
-        b"import.meta.env.SSR",
+        &[b"import", b"meta", b"env", b"SSR"],
         DefineData::init_boolean(side == Side::Server),
     );
 
     // To indicate a static build, `STATIC` is set to true then.
     define.insert(
-        b"import.meta.env.STATIC",
+        &[b"import", b"meta", b"env", b"STATIC"],
         DefineData::init_boolean(mode == Mode::ProductionStatic),
     );
 }

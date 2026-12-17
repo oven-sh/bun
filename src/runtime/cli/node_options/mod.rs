@@ -31,11 +31,11 @@ pub(crate) enum Kind {
     StringList,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct NodeOption {
     pub name: &'static str,
     pub kind: Kind,
     flags: u8,
-    default: &'static str,
     help: &'static str,
 }
 
@@ -46,6 +46,13 @@ impl NodeOption {
 
     pub(crate) fn default_is_true(&self) -> bool {
         self.flags & table::TRUE != 0
+    }
+
+    fn default_value(&self) -> &'static str {
+        table::DEFAULTS
+            .iter()
+            .find(|(name, _)| *name == self.name)
+            .map_or("", |(_, value)| value)
     }
 
     fn takes_value(&self) -> bool {
@@ -431,7 +438,7 @@ fn parse_args(args: &[&[u8]], source: Source, mut runs_node_runner: bool) -> Par
     let mut remaining: std::collections::VecDeque<&[u8]> = args.iter().copied().collect();
 
     while let Some(&arg) = remaining.front() {
-        let is_flag = arg.len() > 1 && arg[0] == b'-';
+        let is_flag = matches!(arg, [b'-', _, ..]);
         if !is_flag && !is_environment {
             break;
         }
@@ -449,7 +456,7 @@ fn parse_args(args: &[&[u8]], source: Source, mut runs_node_runner: bool) -> Par
             break;
         }
 
-        let is_long = arg[1] == b'-';
+        let is_long = arg.starts_with(b"--");
         let (written_name, mut attached) = match strings::index_of_char_usize(arg, b'=') {
             Some(index) if is_long => (&arg[..index], Some(&arg[index + 1..])),
             _ => (arg, None),
@@ -459,10 +466,14 @@ fn parse_args(args: &[&[u8]], source: Source, mut runs_node_runner: bool) -> Par
         runs_node_runner |= matches!(&*name, b"--test" | b"--bench");
 
         if has_bun_flags {
-            if !is_long && arg.len() > 2 && arg != b"-pe" && !is_node() {
+            if !is_long
+                && let Some((flag, rest @ [_, ..])) = arg.split_first_chunk::<2>()
+                && arg != b"-pe"
+                && !is_node()
+            {
                 // `-e=code`, `-rfile`
-                let value = arg[2..].strip_prefix(b"=").unwrap_or_else(|| &arg[2..]);
-                match arg[1] {
+                let value = rest.strip_prefix(b"=").unwrap_or(rest);
+                match flag[1] {
                     b'e' | b'r' | b'C' => {
                         name.truncate(2);
                         attached = Some(value);
@@ -471,7 +482,7 @@ fn parse_args(args: &[&[u8]], source: Source, mut runs_node_runner: bool) -> Par
                         remaining.push_front(value);
                         name = b"-pe".to_vec();
                     }
-                    _ if (bun_param(&arg[..2]))
+                    _ if bun_param(flag)
                         .is_some_and(|param| param.takes_value != bun_clap::Values::None) =>
                     {
                         continue;
@@ -515,7 +526,7 @@ fn parse_args(args: &[&[u8]], source: Source, mut runs_node_runner: bool) -> Par
         loop {
             let has_argument = remaining
                 .front()
-                .is_some_and(|next| !next.is_empty() && next[0] != b'-');
+                .is_some_and(|next| next.first().is_some_and(|&first| first != b'-'));
             let Some(expansion) = find_alias(&name, b"")
                 .or_else(|| attached.and_then(|_| find_alias(&name, b"=")))
                 .or_else(|| has_argument.then(|| find_alias(&name, b" <arg>")).flatten())
@@ -649,7 +660,7 @@ fn parse_args(args: &[&[u8]], source: Source, mut runs_node_runner: bool) -> Par
                 (None, Some(next)) => {
                     remaining.pop_front();
                     Some(match next {
-                        [b'\\', b'-', ..] => &next[1..],
+                        [b'\\', rest @ ..] if rest.starts_with(b"-") => rest,
                         _ => next,
                     })
                 }
@@ -990,6 +1001,8 @@ pub(crate) fn find_script_arg<'a>(args: &[&'a [u8]]) -> Option<&'a [u8]> {
 }
 
 /// Whether V8 takes the flag, which is then not a mistake.
+// Read while a program starts, where `embed_compressed!` must not be used.
+#[cfg_attr(mordant, allow(compressible_embed))]
 fn is_v8_flag(arg: &[u8]) -> bool {
     let name = arg.strip_prefix(b"-").unwrap_or(arg);
     let name = without_value(name.strip_prefix(b"-").unwrap_or(name));
@@ -1083,13 +1096,16 @@ fn to_args_excluding(settings: &[Setting], excluded: &[&[u8]]) -> Vec<Box<[u8]>>
     let mut args = Vec::with_capacity(settings.len());
     for setting in settings {
         let name = setting.option.name.as_bytes();
-        if setting.implied || !name.starts_with(b"--") || excluded.contains(&name) {
+        let Some(bare_name) = name.strip_prefix(b"--") else {
+            continue;
+        };
+        if setting.implied || excluded.contains(&name) {
             continue;
         }
         args.push(
             match &setting.value {
                 Value::Bool(true) => name.to_vec(),
-                Value::Bool(false) => [b"--no-", &name[2..]].concat(),
+                Value::Bool(false) => [b"--no-", bare_name].concat(),
                 Value::Text(text) => [name, b"=", text].concat(),
             }
             .into_boxed_slice(),
@@ -1574,7 +1590,7 @@ impl<'a> Options<'a> {
                     "--use-system-ca" => return env_var::NODE_USE_SYSTEM_CA.get().unwrap_or(false),
                     _ => {
                         return find(name.as_bytes()).is_some_and(|option| {
-                            option.default_is_true() || option.default == "1"
+                            option.default_is_true() || option.default_value() == "1"
                         });
                     }
                 };
@@ -1596,7 +1612,8 @@ impl<'a> Options<'a> {
     }
 
     pub(crate) fn text_or_default(self, option: &'a NodeOption) -> &'a [u8] {
-        self.text(option.name).unwrap_or(option.default.as_bytes())
+        self.text(option.name)
+            .unwrap_or_else(|| option.default_value().as_bytes())
     }
 
     /// `atoll` or `strtoull` of the value.

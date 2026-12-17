@@ -97,7 +97,7 @@ bool isMainModuleImport(JSGlobalObject* lexicalGlobalObject, AOT::ModuleID modul
     return Bun__VM__shouldLookForServer(bunVM) && compiledModuleForPath(Bun__VM__entryRootKey(bunVM).toWTFString(BunString::ZeroCopy)) == module;
 }
 
-bool reportThrowOfMainModule(JSGlobalObject* lexicalGlobalObject, JSC::Exception* exception)
+bool reportMainModuleException(JSGlobalObject* lexicalGlobalObject, JSC::Exception* exception)
 {
     return Bun__VM__reportCompiledEntryPointException(defaultGlobalObject(lexicalGlobalObject)->bunVM(), JSValue::encode(exception));
 }

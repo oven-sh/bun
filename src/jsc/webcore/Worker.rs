@@ -416,12 +416,12 @@ impl Worker {
         stack_depth: JsLocal<'a>,
     ) -> Result<'a, JsLocal<'a>> {
         let (interval, stack_depth) = (interval.to_js(), stack_depth.to_js());
-        let question = match interval.is_number() && stack_depth.is_number() {
-            true => Question::StartHeapProfile {
-                interval: (interval.as_number() as usize).max(1),
-                stack_depth: stack_depth.as_number() as u32,
+        let question = match (interval.get_number(), stack_depth.get_number()) {
+            (Some(interval), Some(stack_depth)) => Question::StartHeapProfile {
+                interval: (interval as usize).max(1),
+                stack_depth: stack_depth as u32,
             },
-            false => Question::StopHeapProfile,
+            _ => Question::StopHeapProfile,
         };
         self.ask(cx, question)
     }

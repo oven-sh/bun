@@ -532,7 +532,11 @@ pub(crate) fn is_held_by_executable(path: &[u8]) -> bool {
 /// What the executable holds lies on the file system that holds the executable.
 fn path_for_statfs<'a>(args: &'a args::StatFS<'_>, buf: &'a mut Path) -> &'a ZStr {
     let path = &args.path;
-    match bun_core::self_exe_path() {
+    let holder = match bun_resolver::compiled_program::FILE_IN_PLACE_OF_EXECUTABLE.get() {
+        Some(file) => Ok(file.path.as_zstr()),
+        None => bun_core::self_exe_path(),
+    };
+    match holder {
         Ok(executable)
             if is_in_executable(path.slice()) || is_source_path_in_executable(path.slice()) =>
         {
@@ -3670,7 +3674,7 @@ pub(crate) mod args {
                         encoding = Encoding::assert(val, ctx, encoding)?;
                     }
                     _ => {
-                        if val.is_object() {
+                        if let Some(options) = val.get_object() {
                             encoding = get_encoding(val, ctx, encoding)?;
                             if let Some(value) = val.get(ctx, "recursive")?
                                 && !value.is_null()
@@ -3682,7 +3686,8 @@ pub(crate) mod args {
                             }
                             if recursive
                                 && with_file_types
-                                && (val.fast_get(ctx, bun_jsc::BuiltinName::internal)?).is_some()
+                                && (options.fast_get(ctx, bun_jsc::BuiltinName::internal)?)
+                                    .is_some()
                             {
                                 links = ReaddirLinks::ListOnly;
                             }
@@ -4486,7 +4491,7 @@ pub(crate) mod args {
                             ));
                         }
                     }
-                    let buffer = arg.get_common_string(ctx, bun_jsc::CommonString::Buffer)?;
+                    let buffer = arg.get(ctx, "buffer")?;
                     if let Some(buffer) = buffer {
                         destination = Some(ReadFileDestination::from_js(
                             ctx,

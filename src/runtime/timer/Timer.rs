@@ -98,8 +98,8 @@ impl All {
         overflow_behavior: CountdownOverflowBehavior,
         minimum_ms: u32,
     ) -> JsResult<u32> {
-        if countdown.is_int32() && countdown.as_int32() >= 1 {
-            return Ok(countdown.as_int32() as u32);
+        if let Some(milliseconds @ 1..) = countdown.get_int32() {
+            return Ok(milliseconds as u32);
         }
         self.coerce_to_countdown(global_this, countdown, overflow_behavior, minimum_ms)
     }

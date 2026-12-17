@@ -169,6 +169,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 T::TOpenParen => {
+                    p.note_call_of(&expr);
                     let args = p.parse_call_args()?;
                     expr = p.new_expr(
                         E::Call {
@@ -256,6 +257,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let old_has_non_local_export_declare_inside_namespace =
             p.has_non_local_export_declare_inside_namespace;
         let old_fn_or_arrow_data = p.fn_or_arrow_data_parse.clone();
+        let had_await_binding = p.has_await_binding;
         p.has_non_local_export_declare_inside_namespace = false;
         p.fn_or_arrow_data_parse = FnOrArrowDataParse {
             is_this_disallowed: true,
@@ -305,6 +307,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.has_non_local_export_declare_inside_namespace =
             old_has_non_local_export_declare_inside_namespace;
         p.fn_or_arrow_data_parse = old_fn_or_arrow_data;
+        p.has_await_binding = had_await_binding;
 
         // Add any exported members from this namespace's body as members of the
         // associated namespace object.
@@ -394,17 +397,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // expressions. If this is the case, the TypeScript compiler removes
         // them entirely from the output. That can cause the namespace itself
         // to be considered empty and thus be removed.
-        let mut import_equal_count: usize = 0;
-        for stmt in stmts.iter() {
-            match &stmt.data {
-                StmtData::SLocal(local) => {
-                    if local.origin.is_ts_import_equals() && !local.is_export {
-                        import_equal_count += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
+        let has_no_values = stmts.iter().all(|stmt| match &stmt.data {
+            StmtData::SLocal(local) => local.origin.is_ts_import_equals() && !local.is_export,
+            // Whether this is a statement depends on `--legal-comments`.
+            StmtData::SComment(it) => !bun_ast::trivia::is_marked_comment(it.text.slice()),
+            _ => false,
+        });
 
         // TypeScript omits namespaces without values. These namespaces
         // are only allowed to be used in type expressions. They are
@@ -416,7 +414,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // "export declare" statements as non-empty even though "declare"
         // statements are only type annotations. We cannot omit the namespace
         // in that case. See https://github.com/evanw/esbuild/issues/1158.
-        if (stmts.len() == import_equal_count && !has_non_local_export_declare_inside_namespace)
+        if (has_no_values && !has_non_local_export_declare_inside_namespace)
             || opts.is_typescript_declare
         {
             p.pop_and_discard_scope();
@@ -534,6 +532,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.lexer.expect(T::TStringLiteral)?;
             p.lexer.expect(T::TCloseParen)?;
             if !opts.is_typescript_declare {
+                p.has_typescript_commonjs_syntax = true;
                 let args = ExprNodeList::init_one(path);
                 let close_paren_loc = p.lexer.loc();
                 value = p.new_expr(

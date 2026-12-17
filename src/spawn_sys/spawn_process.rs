@@ -404,8 +404,6 @@ pub struct SpawnResult {
     pub stdin: Option<File>,
     pub stdout: Option<File>,
     pub stderr: Option<File>,
-    #[cfg(not(windows))]
-    pub(crate) ipc: Option<Fd>,
     pub extra_pipes: Vec<ExtraPipe>,
     pub memfds: [bool; 3],
     // ESRCH can happen when requesting the pidfd
@@ -677,7 +675,6 @@ pub fn spawn_process_posix(
 
     if let Some(ipc) = options.ipc {
         actions.inherit(ipc);
-        spawned.ipc = Some(ipc);
     }
 
     let stdio_options: [&Stdio; 3] = [&options.stdin, &options.stdout, &options.stderr];

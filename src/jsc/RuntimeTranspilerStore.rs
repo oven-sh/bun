@@ -96,8 +96,11 @@ fn dump_source_string_failiable(
     let dir = holder.as_ref().expect("just initialized above");
 
     if let Some(dir_path) = bun_paths::dirname(specifier) {
-        let root_len = bun_paths::root(dir_path).len();
-        let parent = dir.make_open_path(&dir_path[root_len..], OpenDirOptions::default())?;
+        let below_root: &[u8] = match &dir_path[bun_paths::root(dir_path).len()..] {
+            b"" => b".",
+            below_root => below_root,
+        };
+        let parent = dir.make_open_path(below_root, OpenDirOptions::default())?;
 
         let base = bun_paths::basename(specifier);
         let mut path = bun_paths::Path::from(base);
@@ -636,9 +639,7 @@ impl TranspilerJob {
             macro_remappings: Default::default(),
             macro_last_argument: None,
             jsx: transpiler.options.jsx.clone(),
-            emit_decorator_metadata: transpiler.options.emit_decorator_metadata,
-            experimental_decorators: transpiler.options.experimental_decorators,
-            use_define_for_class_fields: transpiler.options.use_define_for_class_fields,
+            ts_config: transpiler.options.ts_config,
             virtual_source: None,
             data_url_body: Some(&mut data_url_body),
             replace_exports: None,

@@ -602,6 +602,7 @@ pub(crate) use reserved_command as ReservedCommand;
 
 // ─── Command (Tag + which() + dispatch skeleton) ─────────────────────────────
 pub(crate) mod command {
+    use super::script_or_command::FormerScript;
     use super::*;
 
     #[inline]
@@ -663,7 +664,7 @@ pub(crate) mod command {
     /// ambiguous (bare name like `run`/`x`, a leading `-flag`, a `node`/`bunx`
     /// shim, no args at all) falls through to `which()` unchanged.
     #[inline]
-    fn looks_like_run_entrypoint(arg: &[u8]) -> bool {
+    pub(crate) fn looks_like_run_entrypoint(arg: &[u8]) -> bool {
         // Empty or option-like: let `which()`'s leading-flag skip loop handle it.
         let Some(&first) = arg.first() else {
             return false;
@@ -756,13 +757,26 @@ pub(crate) mod command {
             }
         }
 
-        // `bun --cwd <dir> lint`: `<dir>` is the value of a flag.
         let starts_with_flag = argv.get(1).is_some_and(|it| it.starts_with(b"-"));
-        if starts_with_flag && let Some(it) = super::script_or_command::command_after_flags() {
-            first_arg_name = it;
+        if starts_with_flag {
+            use super::script_or_command::{NAME_AFTER_FLAGS, command_after_flags};
+            match command_after_flags(first_arg_name) {
+                Some(it) => first_arg_name = NAME_AFTER_FLAGS.get_or_init(|| it),
+                None => return Tag::AutoCommand,
+            }
         }
 
-        tag_for_command(first_arg_name, starts_with_flag)
+        match command_named(first_arg_name) {
+            Tag::BuildCommand if starts_with_flag => {
+                super::script_or_command::command_that_reads_like_build()
+            }
+            tag if FormerScript::of(tag)
+                .is_some_and(super::script_or_command::is_of_the_project) =>
+            {
+                Tag::AutoCommand
+            }
+            tag => tag,
+        }
     }
 
     fn is_permission_flag(word: &[u8]) -> bool {
@@ -793,12 +807,19 @@ pub(crate) mod command {
     #[inline(never)]
     fn refuse_permission_flag(tag: Tag) {
         bun_removable_features::removable_definition!(Tools, refuse_permission_flag);
+        // A word in front of the command is the value of a flag.
+        let mut name_ahead = super::script_or_command::NAME_AFTER_FLAGS.get();
         let mut positionals = 0;
         let (argv, env_argc) = (bun::argv(), bun::bun_options_argc());
         let command_line = argv.iter().skip(1 + env_argc).take_while(|word| {
-            positionals += usize::from(!word.starts_with(b"-"));
-            positionals < 2 && *word != b"--"
+            name_ahead = name_ahead.filter(|name| !core::ptr::eq(**name, *word));
+            positionals += usize::from(name_ahead.is_none() && !word.starts_with(b"-"));
+            // `bun build` passes no arguments on, so all of them are its own.
+            (positionals < 2 || tag == Tag::BuildCommand) && *word != b"--"
         });
+        let mut previous: &[u8] = b"";
+        let command_line = command_line
+            .filter(|word| core::mem::replace(&mut previous, word) != b"--compile-exec-argv");
         // Like `bun run`, `bun x` passes the variable on to the program, which applies it.
         let node_options = (bun_core::env_var::NODE_OPTIONS.get())
             .filter(|_| tag != Tag::BunxCommand)
@@ -831,12 +852,7 @@ pub(crate) mod command {
             b".js", b".json", b".node", b".mjs", b".cjs", b".jsx", b".ts", b".mts", b".cts",
             b".tsx",
         ];
-        // For these, `tag_for_command` looks into the project of this process.
-        (matches!(name, b"compile" | b"check" | b"lint" | b"fmt")
-            || !matches!(
-                tag_for_command(name, false),
-                Tag::AutoCommand | Tag::ReservedCommand
-            ))
+        !matches!(command_named(name), Tag::AutoCommand | Tag::ReservedCommand)
             && name != b"inspect"
             && !is_file(&[name])
             && !is_file(&[name, b"/package.json"])
@@ -844,20 +860,17 @@ pub(crate) mod command {
                 .any(|it| is_file(&[name, it]) || is_file(&[name, b"/index", it]))
     }
 
-    fn tag_for_command(first_arg_name: &[u8], starts_with_flag: bool) -> Tag {
-        let argv = bun::argv();
+    /// The command that `name` spells, or `AutoCommand`.
+    pub(crate) fn command_named(name: &[u8]) -> Tag {
         type RootCommandMatcher = strings::ExactSizeMatcher<12>;
-        let x = RootCommandMatcher::r#match(first_arg_name);
+        let x = RootCommandMatcher::r#match(name);
         // PERF: `if x == const` is a chain of compares rather than a jump
         // table on the packed u96 — profile if it shows up on a hot path.
         if x == RootCommandMatcher::case(b"init") {
             return Tag::InitCommand;
         }
         if x == RootCommandMatcher::case(b"build") || x == RootCommandMatcher::case(b"bun") {
-            return match starts_with_flag {
-                true => super::script_or_command::command_that_reads_like_build(),
-                false => Tag::BuildCommand,
-            };
+            return Tag::BuildCommand;
         }
         if x == RootCommandMatcher::case(b"discord") {
             return Tag::DiscordCommand;
@@ -884,7 +897,7 @@ pub(crate) mod command {
             return Tag::ReplCommand;
         }
         if x == RootCommandMatcher::case(b"i") || x == RootCommandMatcher::case(b"install") {
-            for arg in argv.iter() {
+            for arg in bun::argv().iter() {
                 if arg == b"-g" || arg == b"--global" {
                     return Tag::AddCommand;
                 }
@@ -941,28 +954,16 @@ pub(crate) mod command {
             return Tag::AuditCommand;
         }
         if x == RootCommandMatcher::case(b"compile") {
-            return match super::script_or_command::is_of_the_project(b"compile") {
-                true => Tag::AutoCommand,
-                false => Tag::CompileCommand,
-            };
+            return Tag::CompileCommand;
         }
         if x == RootCommandMatcher::case(b"check") {
-            return match super::script_or_command::is_of_the_project(b"check") {
-                true => Tag::AutoCommand,
-                false => Tag::CheckCommand,
-            };
+            return Tag::CheckCommand;
         }
         if x == RootCommandMatcher::case(b"lint") {
-            return match super::script_or_command::is_of_the_project(b"lint") {
-                true => Tag::AutoCommand,
-                false => Tag::LintCommand,
-            };
+            return Tag::LintCommand;
         }
         if x == RootCommandMatcher::case(b"fmt") {
-            return match super::script_or_command::is_of_the_project(b"fmt") {
-                true => Tag::AutoCommand,
-                false => Tag::FormatCommand,
-            };
+            return Tag::FormatCommand;
         }
         if x == RootCommandMatcher::case(b"info") {
             return Tag::InfoCommand;
@@ -1103,12 +1104,9 @@ pub(crate) mod command {
             refuse_be_bun_with_permission();
         }
 
-        #[cfg(not(bun_locked_environment))]
-        if let Some(first) = bun::argv().get(1 + bun::bun_options_argc())
-            && first
-                .as_bytes()
-                .starts_with(run_compiled::PROGRAM_FILE_FLAG)
-            && let Some(graph) = run_compiled::load_program_file()?
+        // Whatever argv[0] is: fork() passes the flag along with the `argv0` of its caller.
+        if run_compiled::has_program_file_flag()
+            && let Some(graph) = call_removable!(Tools, Abort, run_compiled::load_program_file)
         {
             return boot_standalone(graph, uninit);
         }
@@ -2108,9 +2106,10 @@ To create a project with the official Next.js scaffolding tool, run
     }
 
     /// Printed at the end of `bun <command> --help` if the project has a script with the same name.
-    fn print_note_about_script(command: &str) {
+    fn print_note_about_script(command: FormerScript) {
         use crate::cli::script_or_command::{Runs, runs};
-        if matches!(runs(command.as_bytes()), Ok(Runs::Script)) {
+        if matches!(runs(command), Ok(Runs::Script)) {
+            let command = bstr::BStr::new(command.name());
             pretty!(
                 "\n<blue>note<r><d>:<r> package.json has a \"{}\" script, so <b>bun {}<r> runs that script\n  Change the script to <b>\"bun {}\"<r> to use the built-in command, or pass <b>--no-script<r>\n",
                 command,
@@ -2226,7 +2225,7 @@ A full list of flags is available at <magenta>https://bun.com/docs/bundler<r>
 <b>Flags:<r>"
                 );
                 Output::flush();
-                let params: Vec<_> = (arguments::COMPILE_HELP_PARAMS.iter().copied())
+                let params: Vec<_> = (arguments::compile_help_params().copied())
                     .filter(|param| !param.names.matches_long(b"library"))
                     .collect();
                 bun_clap::simple_help(&params);
@@ -2251,7 +2250,7 @@ A full list of flags is available at <magenta>https://bun.com/docs/bundler<r>
 Full documentation is available at <magenta>https://bun.com/docs/compiler/aot<r>
 "
                 );
-                print_note_about_script("compile");
+                print_note_about_script(FormerScript::Compile);
                 Output::flush();
             }
             Tag::TestCommand => {
@@ -2441,7 +2440,7 @@ Execute a shell script directly from Bun.
 Full documentation is available at <magenta>https://bun.com/docs/runtime/check<r>
 "
                 );
-                print_note_about_script("check");
+                print_note_about_script(FormerScript::Check);
                 Output::flush();
             }
             Tag::FormatCommand => {
@@ -2465,7 +2464,7 @@ Full documentation is available at <magenta>https://bun.com/docs/format<r>
                 if !show_all_flags {
                     pretty!("See every flag with <b><green>bun fmt<r> <cyan>--help --all<r>\n");
                 }
-                print_note_about_script("fmt");
+                print_note_about_script(FormerScript::Fmt);
                 Output::flush();
             }
             Tag::LintCommand => {
@@ -2489,7 +2488,7 @@ Full documentation is available at <magenta>https://bun.com/docs/lint<r>
                 if !show_all_flags {
                     pretty!("See every flag with <b><green>bun lint<r> <cyan>--help --all<r>\n");
                 }
-                print_note_about_script("lint");
+                print_note_about_script(FormerScript::Lint);
                 Output::flush();
             }
             Tag::DedupeCommand => {

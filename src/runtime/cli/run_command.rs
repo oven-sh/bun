@@ -381,7 +381,8 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             argv0: Some(shell_bin.into()),
             ..Default::default()
         };
-        Self::run_shell_foreground(shell, name, cwd, env, silent)
+        Self::run_shell_foreground(shell, name, cwd, env, silent);
+        Ok(())
     }
 
     fn run_shell_foreground(
@@ -390,7 +391,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         cwd: &[u8],
         env: &mut DotEnv::Loader,
         silent: bool,
-    ) -> crate::Result<()> {
+    ) {
         use crate::api::bun_process::Status as SpawnStatus;
         let is_node = cli::node_options::is_node();
 
@@ -444,7 +445,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 if is_node {
                     Global::exit(1);
                 }
-                return Ok(());
+                return;
             }
             Ok(Err(err)) => {
                 if !silent || is_node {
@@ -458,7 +459,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 if is_node || crate::permission::is_enabled() {
                     Global::exit(1);
                 }
-                return Ok(());
+                return;
             }
             Ok(Ok(result)) => result,
         };
@@ -539,13 +540,11 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 }
 
                 Output::flush();
-                return Ok(());
+                return;
             }
 
             _ => {}
         }
-
-        Ok(())
     }
 
     /// Puts a `Transpiler` in `this_transpiler`, primes its resolver/env, reads the
@@ -1603,9 +1602,7 @@ impl Run<'_> {
             None => {}
             Some(Ok(promise)) => {
                 if promise.status() == PromiseStatus::Rejected {
-                    let result = promise.result(vm.jsc_vm());
-                    let handled = vm.entry_point_uncaught_exception(global, result);
-                    promise.set_handled();
+                    let handled = report_rejected_entry_point(vm, global, promise);
                     vm.pending_internal_promise_reported_at
                         .set(vm.hot_reload_counter.get());
 
@@ -1673,63 +1670,24 @@ impl Run<'_> {
         } else {
             bun_watcher::dependencies::notify(bun_watcher::dependencies::Notice::Settled);
             while vm.is_event_loop_alive() {
-                vm.drained_before_entry_settled.set(false);
                 vm.tick();
                 vm.auto_tick_active();
             }
 
-            if ctx.runtime_options.eval.eval_and_print {
-                let to_print: JSValue = 'brk: {
-                    let result = vm
-                        .entry_point_result
-                        .value
-                        .get()
-                        .unwrap_or(JSValue::UNDEFINED);
-                    if let Some(promise) = result.as_any_promise() {
-                        match promise.status() {
-                            PromiseStatus::Pending => {
-                                result.then2(
-                                    global,
-                                    JSValue::UNDEFINED,
-                                    crate::generated_bindgen::hw_exports::Bun__onResolveEntryPointResult,
-                                    crate::generated_bindgen::hw_exports::Bun__onRejectEntryPointResult,
-                                );
-                                vm.tick();
-                                vm.auto_tick_active();
-                                while vm.is_event_loop_alive() {
-                                    vm.tick();
-                                    vm.auto_tick_active();
-                                }
-                                break 'brk result;
-                            }
-                            _ => break 'brk promise.result(vm.jsc_vm()),
-                        }
-                    }
-                    result
-                };
-                bun_jsc::ConsoleObject::message_with_type_and_level(
-                    bun_jsc::ConsoleObject::MessageType::Log,
-                    bun_jsc::ConsoleObject::MessageLevel::Log,
-                    global,
-                    &[to_print],
-                );
-            }
-
-            if !vm.drained_before_entry_settled.get() {
+            let prints = ctx.runtime_options.eval.eval_and_print;
+            let entry_is_pending = (vm.pending_internal_promise())
+                .is_some_and(|it| it.status() == PromiseStatus::Pending);
+            if entry_is_pending {
+                unsettled_entry_point(vm, global, prints);
+            } else {
+                if prints {
+                    print_entry_point_result(vm, global);
+                }
                 vm.on_before_exit();
             }
 
             if is_building_snapshot {
                 cli::startup_snapshot::run_serialize_callbacks(vm);
-            }
-
-            if (vm.has_abandoned_import.get() || cli::node_options::is_node())
-                && vm.exit_handler.exit_code.get() == 0
-                && (vm.pending_internal_promise())
-                    .is_some_and(|it| it.status() == PromiseStatus::Pending)
-            {
-                bun_jsc::cpp::Bun__warnAboutUnsettledTopLevelAwaits(global);
-                vm.exit_handler.exit_code.set(13);
             }
         }
 
@@ -1767,6 +1725,104 @@ impl Run<'_> {
             crate::napi::fix_dead_code_elimination
         );
         vm.global_exit();
+    }
+}
+
+/// Returns whether a listener handled the error.
+#[cold]
+fn report_rejected_entry_point(
+    vm: &VirtualMachine,
+    global: &JSGlobalObject,
+    promise: &bun_jsc::JSInternalPromise,
+) -> bool {
+    let result = promise.result(vm.jsc_vm());
+    let handled = vm.entry_point_uncaught_exception(global, result);
+    promise.set_handled();
+    handled
+}
+
+/// `--print`
+fn print_entry_point_result(vm: &VirtualMachine, global: &JSGlobalObject) {
+    let to_print: JSValue = 'brk: {
+        let result = vm
+            .entry_point_result
+            .value
+            .get()
+            .unwrap_or(JSValue::UNDEFINED);
+        if let Some(promise) = result.as_any_promise() {
+            match promise.status() {
+                PromiseStatus::Pending => {
+                    result.then2(
+                        global,
+                        JSValue::UNDEFINED,
+                        crate::generated_bindgen::hw_exports::Bun__onResolveEntryPointResult,
+                        crate::generated_bindgen::hw_exports::Bun__onRejectEntryPointResult,
+                    );
+                    vm.tick();
+                    vm.auto_tick_active();
+                    while vm.is_event_loop_alive() {
+                        vm.tick();
+                        vm.auto_tick_active();
+                    }
+                    break 'brk result;
+                }
+                _ => break 'brk promise.result(vm.jsc_vm()),
+            }
+        }
+        result
+    };
+    bun_jsc::ConsoleObject::message_with_type_and_level(
+        bun_jsc::ConsoleObject::MessageType::Log,
+        bun_jsc::ConsoleObject::MessageLevel::Log,
+        global,
+        &[to_print],
+    );
+}
+
+/// `on_before_exit` for an entry point that only a 'beforeExit' listener can still settle.
+#[cold]
+#[inline(never)]
+#[cfg_attr(
+    any(target_os = "linux", target_os = "android"),
+    unsafe(link_section = ".text.unlikely.unsettled_entry_point")
+)]
+fn unsettled_entry_point(vm: &VirtualMachine, global: &JSGlobalObject, prints: bool) {
+    let Some(promise) = vm.pending_internal_promise() else {
+        return;
+    };
+    // A rejection of the last turn still has to reach its listeners, and they can settle the entry point or start work.
+    let has_jobs = || bun_jsc::cpp::Bun__hasJobsForCheckpoint(global);
+    // The rejection tracker doesn't cover this promise.
+    let mut is_reported = false;
+    let mut report_rejection = || {
+        if !is_reported && promise.status() == PromiseStatus::Rejected {
+            is_reported = true;
+            if !report_rejected_entry_point(vm, global, promise) {
+                exit_with_unhandled_note(vm);
+            }
+            vm.tick();
+        }
+    };
+    // As in Node, 'beforeExit' comes again only behind work of the loop.
+    let mut loop_was_alive = true;
+    while loop_was_alive && vm.emit_before_exit() {
+        report_rejection();
+        loop_was_alive = vm.is_event_loop_alive();
+        while vm.is_event_loop_alive() || has_jobs() {
+            vm.tick();
+            report_rejection();
+            if vm.is_event_loop_alive() {
+                // `auto_tick_active` would sleep after an immediate that settles the promise.
+                vm.event_loop().auto_tick();
+                report_rejection();
+                loop_was_alive = true;
+            }
+        }
+    }
+    match promise.status() {
+        PromiseStatus::Pending => vm.report_unsettled_entry_point(),
+        PromiseStatus::Fulfilled if prints => print_entry_point_result(vm, global),
+        PromiseStatus::Fulfilled | PromiseStatus::Rejected => {}
     }
 }
 
@@ -3246,7 +3302,8 @@ impl RunCommand {
                 verbatim_arguments: true,
                 ..Default::default()
             };
-            return Self::run_shell_foreground(shell, name, dir, env, true);
+            Self::run_shell_foreground(shell, name, dir, env, true);
+            return Ok(());
         }
         Self::run_package_script_foreground_with_shell_path(
             ctx,

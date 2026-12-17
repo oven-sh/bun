@@ -46,10 +46,10 @@ for (const make of makers) {
             shouldBe(roundTrip(make(), i), i);
     }
     const fresh = make();
-    const addressBeforeBufferAccess = address(fresh);
+    const addressBeforeMaterialization = address(fresh);
     fresh.buffer;
     gc();
-    shouldBe(address(fresh), addressBeforeBufferAccess);
+    shouldBe(address(fresh), addressBeforeMaterialization);
 
     const buffer = target.buffer ?? target;
     if (buffer.resizable) {

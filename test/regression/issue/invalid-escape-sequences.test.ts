@@ -302,22 +302,22 @@ describe("invalid-escape caret points at the backslash (#31134)", () => {
     // Legacy-octal `\08`/`\09`:
     {
       name: "\\08 double-quote with prefix",
-      source: 'var a = "aaaaa\\08";',
-      msg: "Invalid legacy octal literal",
+      source: 'var a = "aaaaa\\08"; export {};',
+      msg: "Legacy octal escape sequences cannot be used in strict mode",
       pattern: "\\08",
       expectCol: 15,
     },
     {
       name: "\\08 double-quote without prefix",
-      source: 'var a = "\\08";',
-      msg: "Invalid legacy octal literal",
+      source: 'var a = "\\08"; export {};',
+      msg: "Legacy octal escape sequences cannot be used in strict mode",
       pattern: "\\08",
       expectCol: 10,
     },
     {
       name: "\\09 single-quote with prefix",
-      source: "var a = 'aaaaa\\09';",
-      msg: "Invalid legacy octal literal",
+      source: "var a = 'aaaaa\\09'; export {};",
+      msg: "Legacy octal escape sequences cannot be used in strict mode",
       pattern: "\\09",
       expectCol: 15,
     },

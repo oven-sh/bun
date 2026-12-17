@@ -121,7 +121,7 @@ JSCStackTrace JSCStackTrace::fromExisting(JSC::VM& vm, const WTF::Vector<JSC::St
 
     newFrames.reserveInitialCapacity(frameCount);
     for (size_t i = 0; i < frameCount; i++) {
-        if (JSC::Options::useReceiverInStackTrace() && isFrameOmittedByV8(vm, existingFrames, i)) [[unlikely]]
+        if (JSC::Options::useV8StackTraces() && isFrameOmittedByV8(vm, existingFrames, i)) [[unlikely]]
             continue;
         if (!isImplementationVisibilityPrivate(existingFrames.at(i))) {
             newFrames.constructAndAppend(vm, existingFrames.at(i));
@@ -189,7 +189,7 @@ void JSCStackTrace::getFramesForCaller(JSC::VM& vm, JSC::CallFrame* callFrame, J
                 return true;
         }
 #endif
-        if (JSC::Options::useReceiverInStackTrace() && frame.callee() && isGeneratorOrAsyncBody(frame.callee(), caller)) [[unlikely]]
+        if (JSC::Options::useV8StackTraces() && frame.callee() && isGeneratorOrAsyncBody(frame.callee(), caller)) [[unlikely]]
             return true;
         if (!nameOfCaller)
             nameOfCaller = Zig::functionName(vm, callerObject);
@@ -294,7 +294,7 @@ JSC::LineColumn lineAndColumn(const JSC::StackFrame& frame)
 {
     if (auto* executable = suspendedFunctionWithoutCode(frame)) [[unlikely]]
         return { static_cast<unsigned>(executable->firstLine()), executable->startColumn() };
-    if (JSC::Options::useReceiverInStackTrace() && frame.codeBlock() && frame.hasBytecodeIndex()) [[unlikely]] {
+    if (JSC::Options::useV8StackTraces() && frame.codeBlock() && frame.hasBytecodeIndex()) [[unlikely]] {
         auto position = Bun::getAdjustedPositionForBytecode(frame.codeBlock(), frame.bytecodeIndex());
         return { static_cast<unsigned>(position.line().oneBasedInt()), static_cast<unsigned>(position.column().oneBasedInt()) };
     }

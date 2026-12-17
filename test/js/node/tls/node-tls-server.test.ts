@@ -8956,3 +8956,418 @@ it.concurrent.each([
     server.close();
   }
 });
+
+describe("a server that asks for a certificate", () => {
+  const pem = (name: string) => readFileSync(join(import.meta.dir, "fixtures", name + ".pem"), "utf8");
+  const trusted = { key: pem("agent1-key"), cert: pem("agent1-cert") };
+  const untrusted = { key: pem("agent2-key"), cert: pem("agent2-cert") };
+  const identity = { ...trusted, ca: pem("ca1-cert") };
+
+  const refuses = { anonymous: "refused", trusted: "authorized", untrusted: "refused" };
+  const asks = {
+    anonymous: "UNABLE_TO_GET_ISSUER_CERT",
+    trusted: "authorized",
+    untrusted: "DEPTH_ZERO_SELF_SIGNED_CERT",
+  };
+  const doesNotAsk = { anonymous: "not asked", trusted: "not asked", untrusted: "not asked" };
+
+  /** What the server makes of one client, and the last session that the client got. */
+  async function attempt(server: any, port: number, options: tls.ConnectionOptions) {
+    let result = "refused";
+    let session: Buffer | undefined;
+    const onSecure = (socket: TLSSocket) => {
+      result = socket.authorized ? "authorized" : String(socket.authorizationError ?? "not asked");
+      socket.on("error", () => {}).end();
+    };
+    server.prependListener("secureConnection", onSecure);
+    const client = connect({
+      port,
+      host: "127.0.0.1",
+      rejectUnauthorized: false,
+      ALPNProtocols: ["h2", "http/1.1"],
+      ...options,
+    });
+    client.on("session", got => (session = got)).resume();
+    await new Promise(resolve => client.on("error", () => {}).on("close", resolve));
+    server.off("secureConnection", onSecure);
+    return { result, session };
+  }
+
+  async function outcomes(server: any, port: number, options?: tls.ConnectionOptions) {
+    return {
+      anonymous: (await attempt(server, port, { ...options })).result,
+      trusted: (await attempt(server, port, { ...options, ...trusted })).result,
+      untrusted: (await attempt(server, port, { ...options, ...untrusted })).result,
+    };
+  }
+
+  async function listening(front: any, options?: object) {
+    await once(front.listen({ port: 0, host: "127.0.0.1", ...options }), "listening");
+    return { port: front.address().port as number, [Symbol.dispose]: () => void front.close() };
+  }
+
+  // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1259-L1272
+  describe.each([
+    ["tls.createServer", createServer],
+    ["https.createServer", https.createServer],
+    ["http2.createSecureServer", http2.createSecureServer],
+  ] as [string, (options: object) => any][])("because requestCert is assigned to %s()", (name, create) => {
+    describe.each(["before listen()", "after listen()", "with a listener", "for emit('connection')"])("%s", when => {
+      it.each([
+        [{}, { requestCert: true }, refuses],
+        [{}, { requestCert: 1 }, refuses],
+        [{}, { requestCert: true, rejectUnauthorized: false }, asks],
+        [{}, { requestCert: true, rejectUnauthorized: undefined }, asks],
+        [{ rejectUnauthorized: false }, { requestCert: true }, asks],
+        [{ rejectUnauthorized: false }, { requestCert: true, rejectUnauthorized: 1 }, refuses],
+        [{ requestCert: true, rejectUnauthorized: false }, { rejectUnauthorized: true }, refuses],
+        [{}, { requestCert: false }, doesNotAsk],
+        // Node lowers what the server was built with.
+        [{ requestCert: true }, { requestCert: false }, refuses],
+        [{ requestCert: true }, { requestCert: true, rejectUnauthorized: false }, refuses],
+      ])("%j, then %j", async (options, assigned, expected) => {
+        const server = create({ ...identity, ...options });
+        if (when === "with a listener") server.on("connection", () => {});
+        if (when === "before listen()") Object.assign(server, assigned);
+        using front = await listening(
+          when === "for emit('connection')" ? net.createServer(socket => server.emit("connection", socket)) : server,
+        );
+        if (when !== "before listen()") Object.assign(server, assigned);
+        expect(await outcomes(server, front.port)).toEqual(expected);
+      });
+    });
+
+    it("by a 'connection' listener in front, for that connection", async () => {
+      const server = create(identity);
+      const policies = [true, false, true, true, false];
+      let count = 0;
+      server.prependListener("connection", () => (server.requestCert = policies[count++]));
+      using front = await listening(server);
+      for (const requestCert of policies) {
+        expect((await attempt(server, front.port, {})).result).toBe(requestCert ? "refused" : "not asked");
+      }
+    });
+
+    it("when its own 'connection' listener is called later", async () => {
+      const server = Object.assign(create(identity), { requestCert: true });
+      const [own] = server.listeners("connection");
+      server.removeAllListeners("connection");
+      server.on("connection", (socket: net.Socket) => setImmediate(() => own.call(server, socket)));
+      using front = await listening(server);
+      expect(await outcomes(server, front.port)).toEqual(refuses);
+    });
+
+    it("with another context", async () => {
+      const server = create(identity);
+      using front = await listening(server);
+      server.requestCert = true;
+      server.setSecureContext(identity);
+      server.addContext("a.example", identity);
+      expect(await outcomes(server, front.port)).toEqual(refuses);
+      expect(await outcomes(server, front.port, { servername: "a.example" })).toEqual(refuses);
+    });
+
+    it.each(["TLSv1.2", "TLSv1.3"] as const)("after a session of %s was made", async maxVersion => {
+      const server = create(identity);
+      using front = await listening(server);
+      const { session } = await attempt(server, front.port, { maxVersion });
+      expect(session).toBeInstanceOf(Buffer);
+      server.requestCert = true;
+      expect((await attempt(server, front.port, { maxVersion, session })).result).toBe("refused");
+    });
+
+    it("whatever a 'connection' listener in front puts on the socket", async () => {
+      const server = Object.assign(create(identity), { requestCert: true });
+      server.prependListener("connection", (socket: any) => (socket.encrypted = true));
+      using front = await listening(server);
+      expect(await outcomes(server, front.port)).toEqual(refuses);
+    });
+
+    it("and a socket that refuses unauthorized clients goes on refusing them", async () => {
+      const server = create({ ...identity, requestCert: true });
+      Object.assign(server, { _requestCert: undefined, requestCert: true, rejectUnauthorized: false });
+      using front = await listening(server);
+      expect(await outcomes(server, front.port)).toEqual(refuses);
+    });
+
+    // The listener's context trusts the untrusted client. The server's, which Node verifies against, does not.
+    describe.each([
+      ["_sharedCreds is assigned", (server: any) => (server._sharedCreds = tls.createSecureContext(identity))],
+      [
+        "the context changes after the connection was accepted",
+        (server: any) => server.prependOnceListener("connection", () => server.setSecureContext(identity)),
+      ],
+    ])("when %s", (_, change) => {
+      it.each([
+        ["refused", untrusted],
+        ["authorized", trusted],
+      ])("the server's context decides who is %s", async (expected, client) => {
+        const server = create({ ...identity, ca: untrusted.cert });
+        change(Object.assign(server, { requestCert: true }));
+        using front = await listening(server);
+        expect((await attempt(server, front.port, { ...client, servername: "localhost" })).result).toBe(expected);
+      });
+    });
+
+    it("and the client is refused if the socket cannot take the server's context", async () => {
+      const server = create({ ...identity, ca: untrusted.cert });
+      Object.assign(server, { requestCert: true, _sharedCreds: tls.createSecureContext({ ca: identity.ca }) });
+      using front = await listening(server);
+      const error = once(server, "tlsClientError");
+      expect((await attempt(server, front.port, untrusted)).result).toBe("refused");
+      expect((await error)[0].code).toBe("ERR_INVALID_STATE");
+    });
+
+    it("when only its SNICallback has a certificate", async () => {
+      const context = tls.createSecureContext(identity);
+      const server = create({ SNICallback: (_: string, done: Function) => done(null, context) });
+      using front = await listening(Object.assign(server, { requestCert: true }));
+      expect(await outcomes(server, front.port, { servername: "a.example" })).toEqual(refuses);
+    });
+
+    it("when it has no 'connection' listener", async () => {
+      const server = Object.assign(create(identity), { requestCert: true }).removeAllListeners("connection");
+      using front = await listening(server);
+      expect(await outcomes(server, front.port)).toEqual(refuses);
+    });
+
+    it("over the values that its options gave it", () => {
+      const servers = [create(identity), create({ ...identity, requestCert: true, rejectUnauthorized: false })];
+      expect(servers.map(server => [server.requestCert, server.rejectUnauthorized])).toEqual([
+        [false, true],
+        [true, false],
+      ]);
+    });
+
+    it("as a getter, which lets no client in if it throws", async () => {
+      const script = `
+        process.on("uncaughtException", error => console.log(error.message));
+        const server = ${name}(${JSON.stringify(identity)});
+        Object.defineProperty(server, "requestCert", { get() { throw new Error("thrown"); } });
+        server.on("secureConnection", socket => (console.log("served"), socket.destroy()));
+        server.listen(0, "127.0.0.1", () => {
+          const client = tls.connect({ host: "127.0.0.1", port: server.address().port, rejectUnauthorized: false });
+          client.on("error", () => {}).on("close", () => server.close()).resume();
+        });
+      `;
+      await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "thrown\n", stderr: "", exitCode: 0 });
+    });
+  });
+
+  const serve = (options?: object) => https.createServer({ ...identity, ...options }, respond);
+  function respond(req: any, res: any) {
+    res.end(req.socket.getPeerCertificate().subject?.CN ?? "anonymous");
+  }
+  /** The names of the clients that get a response. A listener of listen({ tls }) refuses the others after 'secureConnection'. */
+  async function admitted(port: number, clients: object[] = [{}, trusted, untrusted]) {
+    const names: string[] = [];
+    for (const client of clients) {
+      const tls = { rejectUnauthorized: false, ...client };
+      const response = await fetch(`https://127.0.0.1:${port}`, { tls, keepalive: false }).catch(() => {});
+      if (response) names.push(await response.text());
+    }
+    return names;
+  }
+
+  it("because requestCert is assigned, with the `ca` of listen({ tls })", async () => {
+    const server = Object.assign(serve(), { requestCert: true });
+    using front = await listening(server, { tls: { ...trusted, ca: untrusted.cert } });
+    expect(() => server.setSecureContext(trusted)).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" }));
+    expect(await admitted(front.port)).toEqual(["agent2"]);
+  });
+
+  it.each([{}, { requestCert: true, rejectUnauthorized: false }])(
+    "because requestCert is assigned, and lets nobody in if listen({ tls: %j }) has no `ca`",
+    async options => {
+      const server = Object.assign(serve(), { requestCert: true });
+      using front = await listening(server, { tls: { ...trusted, ...options } });
+      const error = once(server, "tlsClientError");
+      expect((await attempt(server, front.port, trusted)).result).toBe("refused");
+      expect((await error)[0].code).toBe("ERR_INVALID_STATE");
+    },
+  );
+
+  it("has the `ca` that a cluster worker sets while it waits for its address", async () => {
+    using dir = tempDir("tls-cluster-ca", {
+      "worker.cjs": `
+        const options = ${JSON.stringify({ ...trusted, ca: untrusted.cert, requestCert: true })};
+        const server = require("node:https").createServer(options, ${respond});
+        server.listen(0, "127.0.0.1", () => process.send(server.address().port));
+        server.setSecureContext(${JSON.stringify(identity)});
+      `,
+    });
+    const settings = cluster.settings;
+    cluster.setupPrimary({ exec: join(String(dir), "worker.cjs"), execArgv: [] });
+    const worker = cluster.fork(bunEnv);
+    (cluster as any).settings = settings;
+    const exited = once(worker, "exit");
+    try {
+      const [port] = await Promise.race([
+        once(worker, "message"),
+        exited.then(([code]) => Promise.reject(new Error(`worker exited with ${code}`))),
+      ]);
+      expect(await admitted(port)).toEqual(["agent1"]);
+    } finally {
+      worker.kill();
+      await exited;
+    }
+  });
+
+  describe("because of listen({ tls }), whatever is assigned to the server,", () => {
+    const refusing = { tls: { ...identity, requestCert: true } };
+    const onlyAsks = { requestCert: true, rejectUnauthorized: false };
+
+    it("when its constructor is called again", async () => {
+      const server = Object.assign(serve(), onlyAsks);
+      using front = await listening(server, refusing);
+      (https.Server as any).call(server, identity);
+      expect(await admitted(front.port)).toEqual(["agent1"]);
+    });
+
+    it("when tls.Server is called on it too", async () => {
+      const server = Object.create(https.Server.prototype);
+      (tls.Server as any).call(server, identity);
+      (https.Server as any).call(server, identity, respond);
+      using front = await listening(Object.assign(server, onlyAsks), refusing);
+      expect(await admitted(front.port)).toEqual(["agent1"]);
+    });
+  });
+
+  describe("because of listen({ tls }), after setSecureContext()", () => {
+    const refusing = { requestCert: true };
+    const onlyAsks = { requestCert: true, rejectUnauthorized: false };
+    const all = ["anonymous", "agent1", "agent2"];
+    async function handshake(port: number, options?: tls.ConnectionOptions) {
+      const client = connect({ port, host: "127.0.0.1", rejectUnauthorized: false, ...trusted, ...options });
+      try {
+        await once(client, "secureConnect");
+        return client.getPeerCertificate().subject.CN;
+      } catch (error: any) {
+        return error.code;
+      } finally {
+        client.destroy();
+      }
+    }
+
+    it.each([
+      [{}, refusing, ["agent1"], ["agent2"]],
+      [onlyAsks, refusing, ["agent1"], ["agent2"]],
+      [refusing, refusing, ["agent1"], ["agent2"]],
+      [refusing, onlyAsks, ["agent1"], ["agent2"]],
+      [{}, onlyAsks, all, all],
+      [onlyAsks, onlyAsks, all, all],
+    ])(
+      "has the new certificate and `ca`, built with %j and listening with %j",
+      async (options, mode, before, after) => {
+        const server = serve(options);
+        using front = await listening(server, { tls: { ...identity, ...mode } });
+        expect([await handshake(front.port), await admitted(front.port)]).toEqual(["agent1", before]);
+        for (let i = 0; i < 2; i++) {
+          server.setSecureContext({ ...untrusted, ca: untrusted.cert });
+          expect([await handshake(front.port), await admitted(front.port)]).toEqual(["agent2", after]);
+        }
+      },
+    );
+
+    it("takes the CA of a pfx", async () => {
+      const keys = (name: string) => readFileSync(join(import.meta.dir, "../test/fixtures/keys", name), "latin1");
+      const server = serve();
+      using front = await listening(server, { tls: { ...trusted, ca: untrusted.cert, ...refusing } });
+      server.setSecureContext(Object.create({ pfx: Buffer.from(keys("agent1.pfx"), "latin1"), passphrase: "sample" }));
+      const client = { key: keys("agent1-key.pem"), cert: keys("agent1-cert.pem") };
+      expect(await admitted(front.port, [{}, client, untrusted])).toEqual(["agent1"]);
+    });
+
+    it("needs no `ca` if listen() had none", async () => {
+      const server = serve();
+      using front = await listening(server, { tls: { ...trusted, ...onlyAsks } });
+      server.setSecureContext(untrusted);
+      expect([await handshake(front.port), await admitted(front.port)]).toEqual(["agent2", all]);
+    });
+
+    it("has the new certificate and `ca` under the serverName of listen(), unless addContext() took it", async () => {
+      const server = serve(refusing);
+      const name = { servername: "a.example" };
+      using front = await listening(server, { tls: { ...identity, ...refusing, serverName: name.servername } });
+      const next = { ...untrusted, ca: untrusted.cert };
+      server.setSecureContext(next);
+      expect(await outcomes(server, front.port, name)).toEqual({
+        ...refuses,
+        trusted: "refused",
+        untrusted: "authorized",
+      });
+      server.addContext(name.servername, identity);
+      server.setSecureContext(next);
+      expect(await outcomes(server, front.port, name)).toEqual(refuses);
+    });
+
+    it("has the other new options", async () => {
+      const server = serve();
+      using front = await listening(server, { tls: { ...identity, ...refusing } });
+      const ticketKeys = Buffer.alloc(48, 7);
+      server.setSecureContext({ ...identity, minVersion: "TLSv1.3", ticketKeys });
+      expect(await handshake(front.port, { maxVersion: "TLSv1.2" })).toBe("ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION");
+      expect(server.getTicketKeys()).toEqual(ticketKeys);
+      expect(await admitted(front.port)).toEqual(["agent1"]);
+    });
+
+    it("does not read the options of listen() again", async () => {
+      const server = serve();
+      const options = { ...trusted, ca: [identity.ca], ...refusing };
+      using front = await listening(server, { tls: options });
+      options.ca.push(untrusted.cert);
+      options.requestCert = false;
+      server.setSecureContext(identity);
+      expect(await admitted(front.port)).toEqual(["agent1"]);
+    });
+
+    describe.each([refusing, onlyAsks])("listening with %j", mode => {
+      it.each([
+        ["no `ca`", () => untrusted],
+        ["an empty `ca`", () => ({ ...untrusted, ca: "" })],
+        ["a SecureContext", () => tls.createSecureContext({ ...untrusted, ca: untrusted.cert })],
+      ])("throws and changes nothing if it is given %s", async (_, options) => {
+        const server: any = serve();
+        using front = await listening(server, { tls: { ...identity, ...mode } });
+        const { _sharedCreds } = server;
+        expect(() => server.setSecureContext(options())).toThrow(
+          expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE", message: expect.stringContaining("options.ca") }),
+        );
+        expect(server._sharedCreds).toBe(_sharedCreds);
+        expect(await handshake(front.port)).toBe("agent1");
+        expect(await admitted(front.port)).toEqual(mode === refusing ? ["agent1"] : all);
+      });
+    });
+
+    it.each([
+      [{}, {}, ["anonymous", "anonymous", "anonymous"]],
+      [onlyAsks, {}, all],
+      [refusing, {}, ["agent2"]],
+      [{}, refusing, ["agent2"]],
+    ])("has the server's own checks on the next listener, built with %j and given %j", async (options, set, names) => {
+      const server = serve(options);
+      const ticketKeys = Buffer.alloc(48, 7);
+      {
+        using _ = await listening(server, { tls: { ...identity, ...refusing } });
+        server.setSecureContext({ ...untrusted, ca: untrusted.cert, ticketKeys: Buffer.alloc(48, 1) });
+        server.setTicketKeys(ticketKeys);
+      }
+      using front = await listening(Object.assign(server, set));
+      expect([await handshake(front.port), await admitted(front.port)]).toEqual(["agent2", names]);
+      expect(server.getTicketKeys()).toEqual(ticketKeys);
+    });
+
+    it("needs no `ca` if listen() did not ask for certificates, or once the server is closed", async () => {
+      const server = serve();
+      {
+        using front = await listening(server, { tls: trusted });
+        server.setSecureContext(untrusted);
+        expect(await handshake(front.port)).toBe("agent2");
+      }
+      (await listening(server, { tls: { ...identity, ...refusing } }))[Symbol.dispose]();
+      server.setSecureContext(untrusted);
+    });
+  });
+});

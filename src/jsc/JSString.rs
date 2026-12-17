@@ -8,7 +8,8 @@ use bun_alloc::AllocError;
 use bun_core::strings::{self, CodeUnits};
 use bun_core::vec::BorrowedBuf;
 use bun_core::{
-    EncodedSlice, RacyBytes, SharedString, StringView, Utf8Bytes, WTFString, WTFStringImplStruct,
+    EncodedSlice, RacyBytes, SharedString, StringView, Utf8Bytes, WTFString, WTFStringImplExt as _,
+    WTFStringImplStruct,
 };
 
 bun_opaque::opaque_handle! {
@@ -118,12 +119,7 @@ impl JSString {
     /// The characters of a string that is no rope, read in place.
     #[inline(always)]
     pub(crate) fn flat_characters(&self) -> Option<CodeUnits<'_>> {
-        let text = self.flat_impl()?;
-        Some(if text.is_8bit() {
-            CodeUnits::U8(text.latin1_slice())
-        } else {
-            CodeUnits::U16(text.utf16_slice())
-        })
+        Some(self.flat_impl()?.to_encoded_slice().code_units())
     }
 
     #[inline(always)]

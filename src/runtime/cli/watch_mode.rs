@@ -574,8 +574,8 @@ impl Supervisor {
         let file = (command.first())
             .filter(|it| **it != b"-")
             .map(|it| absolute(it));
-        if let Some(file) = &file {
-            command[0] = file;
+        if let (Some(file), Some(first)) = (&file, command.first_mut()) {
+            *first = file;
         }
 
         let argv: Vec<&[u8]> = bun_core::argv().iter().collect();

@@ -6674,7 +6674,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_setSourceMapsEnabled, (JSC::JSGlobalObject * le
     // nodeModules and generatedCode follow enabled, as in process.setSourceMapsEnabled() of Node.js (lib/internal/bootstrap/node.js).
     bool enabled = arg0.asBoolean();
     Bun__VM__setSourceMapsSupport(globalObject->bunVM(), { enabled, enabled, enabled });
-    JSC::forgetLastEvalOrigin(globalObject->vm());
+    JSC::invalidateEvalOriginCache(globalObject->vm());
     globalObject->m_sourceMapsSupportObject.clear();
     return JSValue::encode(jsUndefined());
 }

@@ -3,9 +3,16 @@
 use crate::ir::*;
 
 impl Term {
+    pub fn decided_by(&self) -> Option<Decided> {
+        match *self {
+            Term::Goto(_, decided_by) => decided_by,
+            _ => None,
+        }
+    }
+
     pub fn successors(&self) -> Vec<Block> {
         match self {
-            Term::Goto(to) | Term::Drop { to, .. } | Term::Assert { to, .. } => vec![*to],
+            Term::Goto(to, _) | Term::Drop { to, .. } | Term::Assert { to, .. } => vec![*to],
             Term::Switch {
                 arms, otherwise, ..
             } => arms.iter().map(|it| it.1).chain([*otherwise]).collect(),
@@ -17,7 +24,7 @@ impl Term {
 
     pub fn renumber(&mut self, new: impl Fn(Block) -> Block) {
         match self {
-            Term::Goto(to) | Term::Drop { to, .. } | Term::Assert { to, .. } => *to = new(*to),
+            Term::Goto(to, _) | Term::Drop { to, .. } | Term::Assert { to, .. } => *to = new(*to),
             Term::Switch {
                 arms, otherwise, ..
             } => {

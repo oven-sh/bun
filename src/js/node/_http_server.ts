@@ -58,6 +58,8 @@ const {
   kSNIContexts,
   kInnerTLSServer,
   kOwnListener,
+  kDefaultContextNames,
+  kListenVerifyMode,
   kResumeHandshake,
   readInProgress,
 } = require("internal/net/symbols");
@@ -155,6 +157,7 @@ function traceServerRequestEnd() {
   traceEvents.emitEvent("e", kHttpTraceCat, "http.server.request");
 }
 
+const setListenerSecureContext = $bindgen("Listener.bind.ts", "setSecureContext");
 const addServerName = $bindgen("Listener.bind.ts", "addServerName");
 const setServerAppFlags = $bindgen("node_http_binding.bind.ts", "setServerAppFlags");
 const setServerCustomOptions = $bindgen("node_http_binding.bind.ts", "setServerCustomOptions");
@@ -393,6 +396,7 @@ function normalizeServerTls(tls) {
 function connectionListener(this: Server, socket) {
   if (socket[kAcceptedTLS] === this) {
     socket[kAcceptedTLS] = null;
+    if (this[tlsSymbol]) require("internal/tls").applyAssignedVerifyMode(this, socket);
     socket[kResumeHandshake]?.();
     return;
   }
@@ -405,6 +409,8 @@ function connectionListener(this: Server, socket) {
     tlsServer.removeAllListeners(event);
     if (this.listenerCount(event) > 0) tlsServer.on(event, (...args) => this.emit(event, ...args));
   }
+  tlsServer.requestCert = this.requestCert;
+  tlsServer.rejectUnauthorized = this.rejectUnauthorized;
   tlsServer.emit("connection", socket);
 }
 
@@ -436,6 +442,8 @@ function destroyUnlessSecure(socket) {
 
 type NodeHTTPServer = import("node:http").Server;
 interface Server extends NodeHTTPServer {
+  requestCert?: boolean;
+  rejectUnauthorized?: boolean;
   maxHeaderSize: number | undefined;
   insecureHTTPParser: boolean | undefined;
   httpValidation?: "strict" | "relaxed" | "insecure";
@@ -510,6 +518,8 @@ function initHttpServer(options, callback) {
       ...transportOptions,
       ...ignoredByHttpsServer,
     }));
+    this.requestCert = tlsServer.requestCert;
+    this.rejectUnauthorized = tlsServer.rejectUnauthorized;
     tlsServer.on("secureConnection", socket => this.emit("secureConnection", socket));
     tlsServer.on("tlsClientError", (err, socket) => this.emit("tlsClientError", err, socket));
     this.on("secureConnection", secureConnectionListener);
@@ -1280,6 +1290,11 @@ Server.prototype[kRealListen] = function (
         connectHead?: Buffer,
         isPipelinedDispatch?: boolean,
       ) {
+        if (tls && !socket[kStopParsingOnCloseListener] && (socket.writableEnded || hasCorkedWriteCallback(socket))) {
+          socket.destroy();
+          return;
+        }
+
         // An earlier response is still owed on this connection.
         let pipeline;
         if (isPipelinedDispatch) {
@@ -1562,9 +1577,17 @@ Server.prototype[kRealListen] = function (
       const previous = owners.get(handle);
       owners.set(handle, this);
       if (previous != null) releaseListener(previous);
+      // The listener keeps the names of the previous server's addContext().
+      for (const { 0: name } of previous?.[tlsSymbol]?.[kSNIContexts] ?? []) handle[kDefaultContextNames]?.add(name);
     }
     const tlsServer = this[tlsSymbol];
     if (tlsServer) {
+      // `bun --hot` reuses a listener, and a cluster worker can call setSecureContext() while it waits for its address.
+      if (tls?.secureContext) {
+        const { secureContext } = tlsServer[buntls](null)[0];
+        setListenerSecureContext(handle, secureContext);
+        for (const name of handle[kDefaultContextNames]) addServerName(handle, name, secureContext);
+      }
       for (const { 0: hostname, 1: context } of tlsServer[kSNIContexts]) {
         addServerName(handle, hostname, context.context);
       }
@@ -1594,9 +1617,22 @@ function applyServerCustomOptions(server: Server) {
     attachConnection,
     attachSecureConnection,
     tls?.[kPsk],
+    attachUnparsedConnection,
     // Only uWS has the settings of listen({ tls }). connectionListener would serve a plain socket without them.
     tls?.secureContext ? leaveHttp : undefined,
   );
+  if (tls) {
+    const { secureContext, requestCert, rejectUnauthorized } = tls;
+    // A listener that `bun --hot` reuses does not take the options of another listen({ tls }).
+    if (handle[kDefaultContextNames] === undefined) {
+      const serverName = !secureContext && (tls.serverName || tls.servername);
+      handle[kDefaultContextNames] = new Set(serverName ? [serverName] : []);
+      handle[kListenVerifyMode] = { requestCert, rejectUnauthorized, hasCA: !!(tls.ca || tls.caFile) };
+    }
+    if (secureContext) handle[kListenVerifyMode] = undefined;
+    // `data._handle` is the `this` of onconnection().
+    data._handle[kListenVerifyMode] = handle[kListenVerifyMode];
+  }
   // The native side keeps the async context it's called in for every handler. What a socket emits runs in nobody's AsyncLocalStorage store, as in Node.
   const frame = AsyncContextFrame.current();
   const socketFrame = AsyncContextFrame.currentGraphFrame();
@@ -2567,6 +2603,14 @@ function hasBodyHeaders(headers) {
 
 // The async context that one request enters ends before the next request of the chunk.
 function parserOnIncoming(server, socket, state, req, keepAlive) {
+  if (hasEndedTransport(socket) || (server[tlsSymbol] && !state.hadRequest && hasCorkedWriteCallback(socket)))
+    socket.destroy();
+  if (socket.destroyed) {
+    const { parser } = socket;
+    if (parser) parser.incoming = null;
+    return 0;
+  }
+
   // A peer of an HTTPS server, or one that uWS had first, is refused in the same ways as under uWS.
   if (server[tlsSymbol] || socket._parent?._server === server) {
     if (!state.hadRequest && hasPendingUserWrite(socket, state)) holdRequests(server, socket, state);
@@ -2592,6 +2636,12 @@ function parserOnIncoming(server, socket, state, req, keepAlive) {
 }
 
 function dispatchIncoming(server, socket, state, req, keepAlive) {
+  if (socket.writableEnded && readOption(socket, "encrypted") && state.incoming.length === 0) {
+    const { parser } = socket;
+    if (parser) parser.incoming = null;
+    return 0;
+  }
+
   resetSocketTimeout(server, socket);
 
   if (req.upgrade) {
@@ -2683,12 +2733,29 @@ function isWriting(socket) {
 }
 
 let defaultWriteCallback;
-function hasPendingUserWrite(socket, state) {
-  if (!isWriting(socket)) return false;
+function hasPendingWriteCallback(socket) {
   defaultWriteCallback ??= (new (require("internal/streams/writable"))() as any)._writableState.writecb;
   const { writecb, allNoop } = socket._writableState;
+  return writecb !== defaultWriteCallback || !allNoop;
+}
+
+// holdRequests() cannot wait for such a write.
+function hasCorkedWriteCallback(socket) {
+  if (socket.writableCorked && hasPendingWriteCallback(socket)) return true;
+  const transport = socket._parent;
+  return !!transport?.writableCorked && hasPendingWriteCallback(transport);
+}
+
+// The program ended the socket under this TLSSocket. One that has read its peer's FIN ends by itself.
+function hasEndedTransport(socket) {
+  const transport = socket._parent;
+  return !!transport?.writableEnded && !transport.readableEnded && !socket.writableEnded;
+}
+
+function hasPendingUserWrite(socket, state) {
+  if (!isWriting(socket)) return false;
   // `state` comes with a 'drain' listener of ours.
-  return writecb !== defaultWriteCallback || !allNoop || socket.listenerCount("drain") > (state === undefined ? 0 : 1);
+  return hasPendingWriteCallback(socket) || socket.listenerCount("drain") > (state === undefined ? 0 : 1);
 }
 
 // The callback of a write made ahead of the first request runs before that request is emitted.
@@ -2701,6 +2768,7 @@ function holdRequests(server, socket, state) {
 }
 
 function releaseRequest(server, socket, state, next) {
+  if (hasEndedTransport(socket)) socket.destroy();
   if (isWriting(socket)) {
     // The immediate lets a program that awaits its write go first.
     socket.write(kEmptyBuffer, () => setImmediate(releaseRequest, server, socket, state, next));
@@ -2889,7 +2957,15 @@ function attachSecureConnection(server: Server, socket) {
   // What the peer's FIN ends is uWS's decision while it parses the connection, as on a plain one.
   socket.allowHalfOpen = true;
   socket[kSharesWrites] = true;
+  socket.end = nativeSocketEnd;
   nativeConnectionListener(server, socket);
+}
+
+function attachUnparsedConnection(server: Server, socket) {
+  if (socket[kHandle] === undefined) return;
+  // For the timeouts and closeAllConnections().
+  server[kTrackedConnections].add(socket);
+  if (!socket[kHandedOff]) socket[kHandle].stopParsing();
 }
 
 // https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L826-L829
@@ -2996,6 +3072,13 @@ function nativeSocketOnResume(this: any) {
 }
 function onSocketPause(this: any) {
   this._handle?.pause();
+}
+
+// _final waits for the writes ahead of it. As behind the FIN, no request follows meanwhile.
+function nativeSocketEnd(this: any) {
+  NetSocket.prototype.end.$apply(this, arguments);
+  if (this._writableState.writing) this[kHandle]?.refuseRequests();
+  return this;
 }
 
 // Without net.Socket's tick: what the response writes after socket.end() is dropped, as in Node, where both share the socket's Writable.

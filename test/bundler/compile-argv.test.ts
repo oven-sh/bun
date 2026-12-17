@@ -638,6 +638,26 @@ describe("bundler", () => {
     run: { stdout: "ERR_INVALID_ARG_VALUE\nchild" },
   });
 
+  itBundled("compile/PermissionCannotRestrictAForkOfFilename", {
+    compile: true,
+    backend: "cli",
+    files: {
+      "/entry.cjs": /* js */ `
+        const { fork } = require("node:child_process");
+        if (process.send) console.log("child");
+        else {
+          try {
+            fork(__filename, [], { execArgv: ["--permission"] });
+          } catch (error) {
+            console.log(error.code);
+          }
+          fork(__filename, [], { execArgv: [] });
+        }
+      `,
+    },
+    run: { stdout: "ERR_INVALID_ARG_VALUE\nchild" },
+  });
+
   const refused = "ERR_INVALID_ARG_VALUE";
   const grants = ["--permission", "--allow-net", "--allow-child-process"];
   for (const [name, execArgv, env, forks] of [
@@ -670,6 +690,7 @@ describe("bundler", () => {
       [
         [`{}`, "net, fs refused"],
         [`{ env: { ...process.env, BUN_OPTIONS: "" } }`, refused],
+        [`{ execArgv: [], env: { ...process.env, BUN_OPTIONS: "" } }`, refused],
         [`{ env: { ...process.env, BUN_OPTIONS: process.env.BUN_OPTIONS + " --smol" } }`, "net, fs refused"],
       ],
     ],
@@ -691,6 +712,7 @@ describe("bundler", () => {
       {},
       [
         [`{ env: { ...process.env, NODE_OPTIONS: "--permission" } }`, refused],
+        [`{ execArgv: ["--permission"], env: { ...process.env, BUN_BE_BUN: "0" } }`, refused],
         [`(process.execArgv.push("--permission"), {})`, refused],
       ],
     ],

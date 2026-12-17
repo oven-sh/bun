@@ -147,9 +147,10 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const CStrRef<'static>)
     ))]
     {
         unsafe extern "C" {
-            safe fn Bun__askForAddressSpaceToStart();
+            fn Bun__askForAddressSpaceToStart(argc: c_int, argv: *const CStrRef<'static>);
         }
-        Bun__askForAddressSpaceToStart();
+        // SAFETY: they come from the C runtime.
+        unsafe { Bun__askForAddressSpaceToStart(argc, argv) };
     }
 
     #[cfg(windows)]

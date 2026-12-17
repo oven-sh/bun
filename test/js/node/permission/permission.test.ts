@@ -146,6 +146,9 @@ describe.concurrent("--permission refuses Bun's own APIs", () => {
     const results = await Promise.all([
       run(String(dir), ["--permission", "build", "index.js"]),
       run(String(dir), ["build", "--permission", "index.js"]),
+      run(String(dir), ["build", "--target", "bun", "--permission", "index.js"]),
+      run(String(dir), ["build", "index.js", "--permission"]),
+      run(String(dir), ["--conditions", "test", "build", "--permission", "index.js"]),
       run(String(dir), ["--permission", "exec", "cat secret.txt"]),
       ...["BUN_OPTIONS", "NODE_OPTIONS"].flatMap(name =>
         [["build", "index.js"], ["exec", "cat secret.txt"], ["install"]].map(args =>
@@ -154,7 +157,7 @@ describe.concurrent("--permission refuses Bun's own APIs", () => {
       ),
     ]);
     const refused = { stdout: "", stderr: "error: --permission can't be used with this command", exitCode: 1 };
-    expect(results).toEqual(Array(9).fill(refused));
+    expect(results).toEqual(Array(12).fill(refused));
   });
 
   test.each([`--smol '--permission'`, `--permission "--allow-fs-read=a b"`])("BUN_OPTIONS=%s", async BUN_OPTIONS => {

@@ -217,6 +217,7 @@ static EncodedJSValue jsFunctionAppendVirtualModulePluginBody(JSC::JSGlobalObjec
     auto* virtualModules = global->onLoadPlugins.virtualModules.get();
 
     virtualModules->set(moduleId, JSC::Strong<JSC::JSObject> { vm, uncheckedDowncast<JSC::JSObject>(functionValue) });
+    global->onLoadPlugins.mockedVirtualModules.remove(moduleId);
 #if ENABLE(AOT)
     if (global->vm().hasCompiledCode())
         JSC::AOT::didChangePlugins(global);
@@ -503,10 +504,23 @@ void BunPlugin::OnLoad::addModuleMock(JSC::VM& vm, const String& path, JSC::JSOb
     }
     auto* virtualModules = globalObject->onLoadPlugins.virtualModules.get();
 
-    virtualModules->set(path, JSC::Strong<JSC::JSObject> { vm, mockObject });
+    auto& registered = virtualModules->add(path, JSC::Strong<JSC::JSObject>()).iterator->value;
+    if (registered && registered->isCallable())
+        globalObject->onLoadPlugins.mockedVirtualModules.set(path, registered);
+    registered.set(vm, mockObject);
 #if ENABLE(AOT)
     noteMockOutsideRegistry(globalObject, path);
 #endif
+}
+
+void BunPlugin::OnLoad::removeModuleMock(const String& path)
+{
+    if (!virtualModules)
+        return;
+    if (auto virtualModule = mockedVirtualModules.take(path))
+        virtualModules->set(path, WTF::move(virtualModule));
+    else
+        virtualModules->remove(path);
 }
 
 class JSModuleMock;
@@ -4500,8 +4514,7 @@ __attribute__((minsize)) static void unmockModule(Zig::GlobalObject* globalObjec
         RETURN_IF_EXCEPTION(scope, );
     }
 #endif
-    if (auto* virtualModules = globalObject->onLoadPlugins.virtualModules.get())
-        virtualModules->remove(specifier);
+    globalObject->onLoadPlugins.removeModuleMock(specifier);
 #if ENABLE(AOT)
     Vector<JSC::AOT::ModuleID, 1> pendingMockModules;
     globalObject->onLoadPlugins.pendingCompiledMocks.removeAllMatching([&](const auto& waiting) {

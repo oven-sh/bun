@@ -9,7 +9,7 @@ const builtinEnv = { ...bunEnv, BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS: "1" };
 
 // Runs `script` in a child and returns its output, which ends with an `exit=<code>` line unless the child hung or crashed.
 async function runScript(script: string, stdin: string | number, quiet: boolean) {
-  const run = `Bun.$\`\${{ raw: ${JSON.stringify(script)} }}\`.nothrow()`;
+  const run = `Bun.$\`\${Bun.$.raw(${JSON.stringify(script)})}\`.nothrow()`;
   const trailer = `process.stdout.write("exit=" + r.exitCode + "\\n");`;
   await using proc = Bun.spawn({
     cmd: [

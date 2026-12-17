@@ -35,7 +35,7 @@ describe.concurrent("a pipeline stage whose reader exits without reading", () =>
     ["mkdir -v", `mkdir -v ${operands} | true`, {}],
   ])("%s", async (_, pipeline, files) => {
     using dir = tempDir("shell-epipe-stage", files);
-    const { stdout, exitCode } = await $`${{ raw: pipeline }}`.cwd(String(dir)).quiet().nothrow();
+    const { stdout, exitCode } = await $`${$.raw(pipeline)}`.cwd(String(dir)).quiet().nothrow();
     expect({ stdout: stdout.toString(), exitCode }).toEqual({ stdout: "", exitCode: 0 });
   });
 

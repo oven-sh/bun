@@ -93,7 +93,7 @@ describe("bunshell", () => {
 
     failing_cmds.forEach(cmdstr =>
       !!cmdstr
-        ? TestBuilder.command`${{ raw: cmdstr }}`
+        ? TestBuilder.command`${$.raw(cmdstr)}`
             .exitCode(c => c !== 0)
             .stdout(() => {})
             .stderr(() => {})
@@ -176,19 +176,19 @@ describe("bunshell", () => {
     escapeTest("\u0080;\u00ff", '"\u0080;\u00ff"');
 
     test.each(["é;", "ü;id", "café && ok", "\u0080;\u00ff"])(
-      "latin-1 value %p survives $.escape + {raw:} round trip",
+      "latin-1 value %p survives $.escape + $.raw() round trip",
       async value => {
         const escaped = $.escape(value);
         expect(escaped).not.toInclude("\uFFFD");
-        const { stdout } = await $`echo ${{ raw: escaped }}`;
+        const { stdout } = await $`echo ${$.raw(escaped)}`;
         expect(stdout.toString()).toEqual(`${value}\n`);
       },
     );
 
     test("$.escape of an empty string is an empty shell word", async () => {
       expect($.escape("")).toBe('""');
-      // `{ raw: $.escape(v) }` must contribute exactly one argv entry, even for "".
-      const { stdout } = await $`echo a ${{ raw: $.escape("") }} b`;
+      // `$.raw($.escape(v))` must contribute exactly one argv entry, even for "".
+      const { stdout } = await $`echo a ${$.raw($.escape(""))} b`;
       expect(stdout.toString()).toEqual("a  b\n");
     });
 
@@ -225,7 +225,7 @@ describe("bunshell", () => {
     test("escaped values containing interpolation marker bytes stay literal data", async () => {
       // Interpolated values that need escaping are stored out-of-band and
       // referenced from the script source via an internal `\x08__bunstr_N`
-      // marker. A value passed through $.escape() and embedded with `{raw:}`
+      // marker. A value passed through $.escape() and embedded with `$.raw()`
       // must never be re-interpreted as one of those references, otherwise it
       // would be replaced with a *different* interpolation's value.
       const secret = "name=top-secret-value";
@@ -234,11 +234,11 @@ describe("bunshell", () => {
       // The escaped form must not contain the bare marker prefix the lexer resolves.
       expect(escaped).not.toContain("\x08__bunstr_");
 
-      const { stdout } = await $`echo ${{ raw: escaped }} ${secret}`;
+      const { stdout } = await $`echo ${$.raw(escaped)} ${secret}`;
       expect(stdout.toString()).toEqual(`${hostile} ${secret}\n`);
 
-      // A normal value still round-trips through $.escape() + {raw:}.
-      const { stdout: ok } = await $`echo ${{ raw: $.escape("hello world") }}`;
+      // A normal value still round-trips through $.escape() + $.raw().
+      const { stdout: ok } = await $`echo ${$.raw($.escape("hello world"))}`;
       expect(ok.toString()).toEqual("hello world\n");
     });
 
@@ -382,7 +382,7 @@ describe("bunshell", () => {
   describe("echo+cmdsubst edgecases", async () => {
     async function doTest(cmd: string, expected: string) {
       test(cmd, async () => {
-        const { stdout } = await $`${{ raw: cmd }}`;
+        const { stdout } = await $`${$.raw(cmd)}`;
         expect(stdout.toString()).toEqual(expected);
       });
     }
@@ -501,7 +501,7 @@ describe("bunshell", () => {
       // takes the no-escape append_latin1_impl path, unlike every case above.
       TestBuilder.command`echo ${"café"}`.stdout("café\n").runAsTest("ascii prefix before a latin-1 character");
       TestBuilder.command`echo ${"résumé"}`.stdout("résumé\n").runAsTest("interleaved ascii and latin-1 runs");
-      TestBuilder.command`echo ${{ raw: "café" }}`
+      TestBuilder.command`echo ${$.raw("café")}`
         .stdout("café\n")
         .runAsTest("ascii prefix before a latin-1 character via raw");
     });
@@ -543,7 +543,7 @@ describe("bunshell", () => {
           controller.close();
         },
       });
-      expect(async () => await $`${{ raw: cmd }} < ${stream}`.env(bunEnv).quiet()).toThrow(
+      expect(async () => await $`${$.raw(cmd)} < ${stream}`.env(bunEnv).quiet()).toThrow(
         "ReadableStream is not supported as a shell redirect yet",
       );
     }
@@ -555,7 +555,7 @@ describe("bunshell", () => {
     ["cat", "cat"],
     ["an external command", `${BUN} -e "process.stdin.pipe(process.stdout)"`],
   ])("redirect stdin of %s from a Response", (_, command) => {
-    const cat = { raw: command };
+    const cat = $.raw(command);
     const thrown = (promise: Promise<unknown>) =>
       promise.then(
         () => undefined,
@@ -743,7 +743,7 @@ describe("bunshell", () => {
         cancel: () => cancelled.resolve(),
       }),
     );
-    expect(await $`${{ raw: command }} < ${response}`.env(bunEnv).text()).toBe("true\n");
+    expect(await $`${$.raw(command)} < ${response}`.env(bunEnv).text()).toBe("true\n");
     await cancelled.promise;
   });
 
@@ -871,7 +871,7 @@ describe("bunshell", () => {
         const results = [];
         for (let n = 2; n <= 16; n++) {
           const pipeline = ["echo hi", ...Array(n - 1).fill("cat")].join(" | ");
-          const r = await $\`\${{ raw: pipeline }}\`.nothrow().quiet();
+          const r = await $\`\${$.raw(pipeline)}\`.nothrow().quiet();
           results.push({ stdout: r.stdout.toString(), stderr: r.stderr.toString(), exitCode: r.exitCode });
         }
         console.log(JSON.stringify(results));
@@ -902,7 +902,7 @@ describe("bunshell", () => {
         const results = [];
         for (let n = 2; n <= 16; n++) {
           const pipeline = ["(echo hi)", ...Array(n - 1).fill("cat")].join(" | ");
-          const r = await $\`\${{ raw: pipeline }}\`.nothrow().quiet();
+          const r = await $\`\${$.raw(pipeline)}\`.nothrow().quiet();
           results.push({ stdout: r.stdout.toString(), stderr: r.stderr.toString(), exitCode: r.exitCode });
           // One event loop turn, so that a write a torn-down child left in
           // flight completes (and reports) before the next pipeline runs.
@@ -1020,9 +1020,9 @@ describe("bunshell", () => {
   // I'm not sure why, this isn't documented behavior, so I'm choosing to ignore it.
   describe("gnu_quote", () => {
     // An unfortunate consequence of our use of String.raw and tagged template
-    // functions for the shell make it so that we have to use { raw: string } to do
+    // functions for the shell make it so that we have to use $.raw() to do
     // backtick command substitution
-    const BACKTICK = { raw: "`" };
+    const BACKTICK = $.raw("`");
 
     // Single Quote
     TestBuilder.command`
@@ -1416,7 +1416,7 @@ booga"
   describe("brace expansion", () => {
     function doTest(pattern: string, expected: string) {
       test(pattern, async () => {
-        const { stdout } = await $`echo ${{ raw: pattern }} `;
+        const { stdout } = await $`echo ${$.raw(pattern)} `;
         expect(stdout.toString()).toEqual(`${expected}\n`);
       });
     }
@@ -1452,7 +1452,7 @@ booga"
 
     test("a word with more than 65535 tokens fails", async () => {
       const word = "{" + Array(32768).fill("a").join(",") + "}";
-      const { stderr, exitCode } = await $`echo ${{ raw: word }}`.quiet().nothrow();
+      const { stderr, exitCode } = await $`echo ${$.raw(word)}`.quiet().nothrow();
       expect(stderr.toString()).toBe("bun: unexpected token while expanding braces\n");
       expect(exitCode).toBe(1);
     });
@@ -1515,7 +1515,7 @@ booga"
           : Object.entries(process.env).map(entry => entry.join("="));
         console.log(JSON.stringify(entries.filter(entry => /^(SET|UNSET)=/.test(entry)).sort()));
       `)}`;
-      const cmd = { raw: entries };
+      const cmd = $.raw(entries);
       const { stdout, stderr, exitCode } =
         await $`SET=new UNSET=new ${cmd}; ${cmd}; SET=newer ${cmd}; (UNSET=new ${cmd}; ${cmd}); UNSET=$(UNSET=inner ${cmd}) true; ${cmd}`
           .env({ ...bunEnv, SET: "old" })
@@ -1536,7 +1536,7 @@ booga"
     });
 
     test("export NAME takes the value that its own command gives to NAME", async () => {
-      const print = { raw: `${$.escape(BUN)} -p 'process.env.VAR'` };
+      const print = $.raw(`${$.escape(BUN)} -p 'process.env.VAR'`);
       const { stdout, stderr, exitCode } =
         await $`VAR=1 export VAR; ${print}; echo $VAR; VAR=2 export VAR; ${print}; VAR=3 export VAR=4; ${print}`
           .env(bunEnv)
@@ -1896,7 +1896,7 @@ describe("deno_task", () => {
       .stdout("1 testing test this out\n")
       .runAsTest("exported vars 2");
 
-    const print = { raw: `${$.escape(BUN)} -p '[process.env.VAR, process.env.OTHER].join()'` };
+    const print = $.raw(`${$.escape(BUN)} -p '[process.env.VAR, process.env.OTHER].join()'`);
 
     TestBuilder.command`VAR=1 && export VAR && ${print} && echo $VAR`
       .env(bunEnv)
@@ -2593,20 +2593,20 @@ fi
     .runAsTest("multi statement in all branches");
 
   ["if", "else", "elif", "then", "fi"].map(tok => {
-    TestBuilder.command`"${{ raw: tok }}"`
+    TestBuilder.command`"${$.raw(tok)}"`
       .stderr(`bun: command not found: ${tok}\n`)
       .exitCode(1)
       .runAsTest(`quoted ${tok} doesn't break`);
 
-    TestBuilder.command`echo ${{ raw: "lksdfjklsdjf" + tok }}`
+    TestBuilder.command`echo ${$.raw("lksdfjklsdjf" + tok)}`
       .stdout(`lksdfjklsdjf${tok}\n`)
       .runAsTest(`${tok} in script does not break parsing 1`);
 
-    TestBuilder.command`echo ${{ raw: "hi " + tok }}`
+    TestBuilder.command`echo ${$.raw("hi " + tok)}`
       .stdout(`hi ${tok}\n`)
       .runAsTest(`${tok} in script does not break parsing 2`);
 
-    TestBuilder.command`echo ${{ raw: tok + " hi" }}`
+    TestBuilder.command`echo ${$.raw(tok + " hi")}`
       .stdout(`${tok} hi\n`)
       .runAsTest(`${tok} in script does not break parsing 3`);
   });
@@ -2715,12 +2715,12 @@ fi
       .todo("! not supported")
       .runAsTest("execution path of if-elif-elif-else, false-false-false");
 
-    const exit = (code: number): { raw: string } => ({
-      raw:
+    const exit = (code: number) =>
+      $.raw(
         process.platform !== "win32"
           ? `bash -c 'exit $1' -- ${code}`
           : `BUN_DEBUG_QUIET_LOGS=1 ${BUN} -e 'process.exit(${code})'`,
-    });
+      );
 
     // test_x -e 0 'exit status of if, true-true'
     TestBuilder.command`if ${exit(0)}; then ${exit(0)}; fi`.exitCode(0).runAsTest("exit status of if, true-true");
@@ -3775,7 +3775,7 @@ describe.each(["> ", "2>&1 "])("an external command with a `%s${buf}` redirect",
       await fetch(${JSON.stringify(String(server.url))});
       process.stdout.write(chunk);
     `;
-    const running = $`${BUN} -e ${childCode} ${{ raw: redirect }}${buffer}`
+    const running = $`${BUN} -e ${childCode} ${$.raw(redirect)}${buffer}`
       .env(bunEnv)
       .quiet()
       .nothrow()
@@ -4014,7 +4014,7 @@ test(".env() rejects a NUL byte at any offset in an ASCII string and copies clea
     }
   }
   const raw = `echo "[$${Object.keys(env).join("][$")}]"`;
-  expect(await $`${{ raw }}`.env(env).text()).toBe(`[${Object.values(env).join("][")}]\n`);
+  expect(await $`${$.raw(raw)}`.env(env).text()).toBe(`[${Object.values(env).join("][")}]\n`);
 });
 
 describe("literal digits after an interpolated value", () => {
@@ -4083,7 +4083,7 @@ describe.each(isWindows ? ["PATH", "Path"] : ["PATH"])("with an inherited %s", i
       if (!isWindows) chmodSync(join(String(dir), "onlyintool"), 0o755);
       // A .cmd file is run by cmd.exe, which the rest of PATH has.
       const VALUE = isWindows ? `${dir};${process.env.PATH}` : String(dir);
-      const command = api === "$" ? { raw: script } : { raw: `${$.escape(BUN)} exec ${$.escape(script)}` };
+      const command = api === "$" ? $.raw(script) : $.raw(`${$.escape(BUN)} exec ${$.escape(script)}`);
       const { stdout, stderr, exitCode } = await $`${command}`
         .env({ ...env, VALUE })
         .quiet()
@@ -4097,9 +4097,9 @@ describe.each(isWindows ? ["PATH", "Path"] : ["PATH"])("with an inherited %s", i
   );
 
   test.each(["", "export PATH;", "export PATH=$VALUE;"])("a variable named path is not PATH: %s", async raw => {
-    const print = { raw: `${$.escape(basename(BUN))} -p 'process.env.PATH.includes("not-a-folder")'` };
+    const print = $.raw(`${$.escape(basename(BUN))} -p 'process.env.PATH.includes("not-a-folder")'`);
     const VALUE = dirname(BUN);
-    const { stdout, stderr, exitCode } = await $`path=not-a-folder; ${{ raw }} echo $path; ${print}`
+    const { stdout, stderr, exitCode } = await $`path=not-a-folder; ${$.raw(raw)} echo $path; ${print}`
       .env({ ...env, [inherited]: VALUE, VALUE })
       .quiet()
       .nothrow();
@@ -4223,8 +4223,8 @@ describe.concurrent("builtin errors", () => {
     const script = `
       const seen = {};
       for (const raw of ${JSON.stringify(Object.keys(messages))}) {
-        const captured = await Bun.$\`\${{ raw }}\`.quiet().nothrow();
-        const toFile = await Bun.$\`\${{ raw }} 2> err\`.quiet().nothrow();
+        const captured = await Bun.$\`\${Bun.$.raw(raw)}\`.quiet().nothrow();
+        const toFile = await Bun.$\`\${Bun.$.raw(raw)} 2> err\`.quiet().nothrow();
         seen[raw] = {
           captured: { message: captured.stderr.toString(), exitCode: captured.exitCode },
           toFile: { message: await Bun.file("err").text(), exitCode: toFile.exitCode },
@@ -4270,7 +4270,7 @@ describe.concurrent("builtin errors", () => {
     const script = `
       const seen = {};
       for (const raw of ${JSON.stringify(Object.keys(expected))}) {
-        seen[raw] = (await Bun.$\`\${{ raw }}\`.quiet().nothrow()).exitCode;
+        seen[raw] = (await Bun.$\`\${Bun.$.raw(raw)}\`.quiet().nothrow()).exitCode;
       }
       console.log(JSON.stringify(seen));
     `;

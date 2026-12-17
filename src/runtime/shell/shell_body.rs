@@ -433,27 +433,13 @@ pub(crate) fn handle_template_value(
             return Ok(());
         }
 
-        if template_value.is_object() {
-            if let Some(maybe_str) = template_value.get_own_truthy(global, "raw")? {
-                let bunstr = maybe_str.to_bun_string(global)?;
-
-                // Check for null bytes in shell argument (security: prevent null byte injection)
-                if bunstr.index_of_ascii_char(0).is_some() {
-                    return Err(global
-                        .err(jsc::ErrorCode::INVALID_ARG_VALUE, format_args!(
-                            "The shell argument must be a string without null bytes. Received \"{}\"",
-                            bunstr
-                        ))
-                        .throw());
-                }
-
-                if !builder.append_bun_str::<false>(bunstr) {
-                    return Err(
-                        global.throw(format_args!("Shell script string contains invalid UTF-16"))
-                    );
-                }
-                return Ok(());
+        if let Some(source) = crate::shell::ShellRaw::source_of(template_value) {
+            if !builder.append_js_value_str::<false>(source)? {
+                return Err(
+                    global.throw(format_args!("Shell script string contains invalid UTF-16"))
+                );
             }
+            return Ok(());
         }
 
         // Spec `JSValue.isPrimitive()` — `!isObject()` (covers number/bool/null/undef/symbol).
@@ -466,13 +452,26 @@ pub(crate) fn handle_template_value(
             return Ok(());
         }
 
+        let has_raw = template_value.get_own_truthy(global, "raw")?.is_some();
         if template_value.implements_to_string(global)? {
-            if !builder.append_js_value_str::<true>(template_value)? {
-                return Err(
-                    global.throw(format_args!("Shell script string contains invalid UTF-16"))
-                );
+            let text = template_value.to_js_string(global)?.to_js();
+            // Another realm's `Object.prototype.toString` counts as implemented.
+            if !(has_raw && text.to_bun_string(global)?.eq_ascii(b"[object Object]")) {
+                if !builder.append_js_value_str::<true>(text)? {
+                    return Err(
+                        global.throw(format_args!("Shell script string contains invalid UTF-16"))
+                    );
+                }
+                return Ok(());
             }
-            return Ok(());
+        }
+
+        if has_raw {
+            return Err(global
+                .err(jsc::ErrorCode::INVALID_ARG_TYPE, format_args!(
+                    "A {{ raw }} object cannot be used in a shell command. To insert a trusted string without escaping, use Bun.$.raw(string)"
+                ))
+                .throw());
         }
 
         return Err(global.throw(format_args!(

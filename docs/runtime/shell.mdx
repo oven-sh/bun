@@ -512,12 +512,14 @@ console.log($.escape('$(foo) `bar` "baz"'));
 // => "\$(foo) \`bar\` \"baz\""
 ```
 
-To skip escaping, wrap the string in a `{ raw: 'str' }` object:
+### `$.raw` (skip escaping)
+
+To insert a string as shell source, wrap it in `$.raw()`. The string can run any command, so never pass it untrusted input.
 
 ```js
 import { $ } from "bun";
 
-await $`echo ${{ raw: '$(foo) `bar` "baz"' }}`;
+await $`echo ${$.raw('$(foo) `bar` "baz"')}`;
 // => bun: command not found: foo
 // => bun: command not found: bar
 // => baz

@@ -19,7 +19,7 @@ use bun_lint::language::Parser;
 use bun_lint::languages::{Dialect, LineBreaks, Parsed};
 use bun_lint::linter::{
     Again, Ending, LintMessage, LintOptions, LintResult, LintStatus, ResolvedConfig, RuleId,
-    Suggestion, apply_fixes, is_parse_error, is_redeclaration, may_be_misread, redeclarations,
+    Suggestion, apply_fixes, is_parse_error, may_be_misread, redeclarations,
 };
 use bun_lint::rule::{Kind, Plugin};
 use bun_lint_graph::Graph;
@@ -344,7 +344,7 @@ impl Context<'_, '_> {
         result: &mut LintResult,
         is_fixed: bool,
     ) {
-        // oxlint only runs one fix pass, and it does write `const a = 1; const a = 2;` for two `var`s.
+        // oxlint only runs one fix pass, and [`Self::parses`] checks what it wrote.
         let is_compared = self.fixes() && !file.language().is_oxlint();
         if !is_compared || result.messages.iter().any(|it| it.is_fatal) {
             return;
@@ -390,10 +390,7 @@ impl Context<'_, '_> {
             }
             None => self.verify_as(path, text, config, &how),
         };
-        // oxc's parser accepts a name that's declared twice, and oxlint writes `const a = 1; const a = 2;` for two
-        // `var`s.
-        let is_rejected = |it: &LintMessage| is_parse_error(it) && !is_redeclaration(it);
-        !result.messages.iter().any(is_rejected)
+        !result.messages.iter().any(is_parse_error)
     }
 
     /// Records that the fixes of `rules` would have left the file at `path` with a syntax error.
@@ -789,7 +786,10 @@ impl Context<'_, '_> {
                 let mut messages = std::mem::take(&mut result.messages);
                 order_fixes_as_oxlint(&mut messages);
                 let fixed = apply_fixes(&text, messages, &|message| self.should_fix(message));
-                if fixed.is_fixed && !self.parses(path_to_verify, &fixed.output, config) {
+                if fixed.is_fixed
+                    && !self.parses(path_to_verify, &fixed.output, config)
+                    && self.parses(path_to_verify, &text, config)
+                {
                     self.note_broken_fixes(path_to_verify, fixed.applied);
                     return self.result(path, verify(&text, false), text, was_fixed, config);
                 }

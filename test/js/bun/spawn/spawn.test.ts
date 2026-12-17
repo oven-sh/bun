@@ -9,6 +9,7 @@ import {
   isAndroid,
   isDebug,
   isLinux,
+  isMacOS,
   isPosix,
   isRoot,
   isWindows,
@@ -1895,7 +1896,7 @@ describe("a slice of a file as stdin", () => {
     expect(await proc.exited).toBe(0);
   });
 
-  // The child opens an unsliced file after it has changed its directory, except on Windows.
+  // The child opens an unsliced file after it has changed its directory, except on macOS and Windows.
   it.concurrent("is read from the same directory as the whole file", async () => {
     using dir = tempDir("spawn-stdin-slice-cwd", {
       "src.txt": "in the parent's",
@@ -1918,7 +1919,7 @@ describe("a slice of a file as stdin", () => {
       stdout: "pipe",
       stderr: "inherit",
     });
-    const expected = isWindows ? "in the parent's" : "in the child's";
+    const expected = isMacOS || isWindows ? "in the parent's" : "in the child's";
     expect(JSON.parse(await proc.stdout.text())).toEqual([expected, expected, expected, expected]);
     expect(await proc.exited).toBe(0);
   });

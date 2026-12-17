@@ -540,8 +540,9 @@ fn spawn_maybe_sync(
 
             argv = get_argv(cx.global(), cmd_value, path, cwd, argv0)?;
 
-            // The child opens a `Bun.file()` after it has changed its directory, except on Windows.
-            let stdio_cwd: &[u8] = match user_specified_cwd && !cfg!(windows) {
+            // Where the child opens a `Bun.file()`. On macOS and Windows that comes before the change of directory.
+            let opens_in_cwd = cfg!(not(any(windows, target_os = "macos")));
+            let stdio_cwd: &[u8] = match user_specified_cwd && opens_in_cwd {
                 true => cwd,
                 false => b"",
             };

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
 
 it("shadow realm works", () => {
   const red = new ShadowRealm();
@@ -505,6 +505,65 @@ describe.concurrent("native APIs called across ShadowRealms", () => {
         console.log(await promise);
         terminal.close();`),
       ).toEqual({ stdout: "store\n", stderr: "", exitCode: 0 });
+    },
+  );
+
+  it.each([
+    [
+      "RedisClient",
+      `new (subclass(Bun.RedisClient))("redis://" + closed, { autoReconnect: false }).connect().catch(report);`,
+    ],
+    [
+      "DatabaseSync",
+      `const database = new (subclass(process.getBuiltinModule("node:sqlite").DatabaseSync))(":memory:");
+      database.function("report", bytes => report(bytes) ?? null);
+      database.prepare("select report(x'00')").get();`,
+    ],
+  ])("a %s subclass declared in a node:vm context creates values in the realm of its base class", async (_, body) => {
+    const inRealm = `(closed, log) => {
+      const subclass = process.getBuiltinModule("node:vm").runInNewContext("Base => class extends Base {}");
+      const report = value => log(value instanceof Object);
+      ${body}
+    }`;
+    expect(
+      await runWithPrelude(`
+        const server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+        const closed = "127.0.0.1:" + server.port;
+        server.stop(true);
+        new ShadowRealm().evaluate(${JSON.stringify(inRealm)})(closed, console.log);`),
+    ).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+  });
+
+  // It relies on Linux taking a small message whole or not at all.
+  it.skipIf(!isLinux)(
+    "a process.send callback sees its AsyncLocalStorage store when another realm's process.send flushes the queue",
+    async () => {
+      const inChild = `
+      const fs = require("node:fs");
+      const storage = new (require("node:async_hooks").AsyncLocalStorage)();
+      const sendFromShadowRealm = new ShadowRealm().evaluate("() => void process.send(0)");
+      for (let i = 0; i < 1000; i++) process.send(0);
+      storage.run("store", () => process.send(0, () => process.exit(console.log(storage.getStore()))));
+      fs.writeSync(1, "full\\n");
+      fs.readSync(0, Buffer.alloc(1));
+      sendFromShadowRealm();`;
+      expect(
+        await runWithPrelude(`
+        const child = Bun.spawn({
+          cmd: [process.execPath, "-e", ${JSON.stringify(inChild)}],
+          stdio: ["pipe", "pipe", "inherit", "pipe"],
+          env: { ...process.env, NODE_CHANNEL_FD: "3", NODE_CHANNEL_SERIALIZATION_MODE: "json" },
+        });
+        let isDrained = false;
+        for await (const chunk of child.stdout) {
+          process.stdout.write(chunk);
+          if (isDrained) continue;
+          isDrained = true;
+          require("node:fs").readSync(child.stdio[3], Buffer.alloc(1024 * 1024));
+          child.stdin.write("x");
+          child.stdin.end();
+        }`),
+      ).toEqual({ stdout: "full\nstore\n", stderr: "", exitCode: 0 });
     },
   );
 

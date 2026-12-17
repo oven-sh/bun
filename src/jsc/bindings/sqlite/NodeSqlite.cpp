@@ -2033,8 +2033,11 @@ JSC_HOST_CALL_ATTRIBUTES EncodedJSValue JSDatabaseSyncConstructor::construct(JSG
     Structure* structure = zigGlobal->m_JSDatabaseSyncClassStructure.get(zigGlobal);
     JSValue newTarget = callFrame->newTarget();
     if (zigGlobal->m_JSDatabaseSyncClassStructure.constructor(zigGlobal) != newTarget) [[unlikely]] {
-        auto* functionGlobalObject = defaultGlobalObject(getFunctionRealm(globalObject, newTarget.getObject()));
+        auto* functionGlobalObject = dynamicDowncast<Zig::GlobalObject>(getFunctionRealm(globalObject, newTarget.getObject()));
         RETURN_IF_EXCEPTION(scope, {});
+        // A node:vm context has no `m_JSDatabaseSyncClassStructure`.
+        if (!functionGlobalObject)
+            functionGlobalObject = zigGlobal;
         structure = InternalFunction::createSubclassStructure(globalObject, newTarget.getObject(), functionGlobalObject->m_JSDatabaseSyncClassStructure.get(functionGlobalObject));
         RETURN_IF_EXCEPTION(scope, {});
     }

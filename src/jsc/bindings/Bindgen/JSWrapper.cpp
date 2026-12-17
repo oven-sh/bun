@@ -127,7 +127,8 @@ Structure* structureForNewTarget(JSGlobalObject* globalObject, CallFrame* callFr
     }
     VM& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* functionGlobalObject = tryGetFunctionRealm(newTarget);
+    // A revoked Proxy has no realm, and a node:vm context has no `m_classes`.
+    JSGlobalObject* functionGlobalObject = dynamicDowncast<Zig::GlobalObject>(tryGetFunctionRealm(newTarget));
     if (!functionGlobalObject)
         functionGlobalObject = globalObject;
     RELEASE_AND_RETURN(scope, InternalFunction::createSubclassStructure(globalObject, newTarget, structureForClass(functionGlobalObject, classIndex)));

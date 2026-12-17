@@ -1537,13 +1537,13 @@ impl SendQueue {
             Next::Send => {
                 debug_assert!(!self.write_in_progress.get());
                 self.write_in_progress.set(true);
-                (self.write(global, reason)).then_some(ContinueSendReason::OnWritable)
+                self.write(reason).then_some(ContinueSendReason::OnWritable)
             }
         }
     }
 
     /// Returns whether to write on.
-    fn on_write_complete(&self, global: &JSGlobalObject, n: i32) -> bool {
+    fn on_write_complete(&self, n: i32) -> bool {
         log!("SendQueue#_onWriteComplete {}", n);
         self.debug_log_message_queue();
         if !self.write_in_progress.get() || self.queue.get().is_empty() {
@@ -1602,13 +1602,17 @@ impl SendQueue {
             Done::AwaitAck => {
                 #[cfg(windows)]
                 if let Some(ack_nack) = self.windows.deferred_ack_nack.take() {
-                    self.on_ack_nack(global, ack_nack);
+                    if let Some(global) = self.try_global() {
+                        self.on_ack_nack(global, ack_nack);
+                    }
                     return false;
                 }
                 true
             }
             Done::Completed(item) => {
-                item.complete(global); // call the callback & deinit
+                if let Some(global) = self.try_global() {
+                    item.complete(global); // call the callback & deinit
+                }
                 true
             }
             // The transport accepted all `MAX_WRITE_LEN` bytes, so it won't send a writable event.
@@ -1737,11 +1741,11 @@ impl SendQueue {
     /// call _onWriteComplete later.
     ///
     /// The outbound bytes are read from `queue[0]` *inside* this method. Returns whether to write on.
-    fn write(&self, global: &JSGlobalObject, reason: ContinueSendReason) -> bool {
+    fn write(&self, reason: ContinueSendReason) -> bool {
         #[cfg(windows)]
         {
             if !self.socket_is_open() {
-                return self.on_write_failed(global, reason);
+                return self.on_write_failed(reason);
             }
             let first = &self.queue.get()[0];
             let data = &first.data.list[first.data.cursor..];
@@ -1756,21 +1760,21 @@ impl SendQueue {
                 self.windows.inflight_write_len.set(Some(data.len()));
                 if self.windows.writer.try_write(self, &[header, data]) {
                     self.windows.inflight_write_len.set(None);
-                    return self.on_write_complete(global, data.len() as i32);
+                    return self.on_write_complete(data.len() as i32);
                 }
             }
             // `on_error` has run, for this write or an earlier one.
             if reason == ContinueSendReason::OnlyMessageAppended
                 && self.windows.inflight_write_len.get().is_none()
             {
-                return self.on_write_failed(global, reason);
+                return self.on_write_failed(reason);
             }
             false
         }
         #[cfg(not(windows))]
         {
             let Some(socket) = self.get_socket() else {
-                return self.on_write_failed(global, reason);
+                return self.on_write_failed(reason);
             };
             let (n, errno) = self.queue.with_mut(|queue| {
                 let first = &queue[0];
@@ -1787,19 +1791,21 @@ impl SendQueue {
             });
             if errno != 0 {
                 // The socket stays open, for what the peer wrote before it left.
-                return self.on_write_failed(global, reason);
+                return self.on_write_failed(reason);
             }
-            self.on_write_complete(global, n)
+            self.on_write_complete(n)
         }
     }
 
     /// Returns whether to write on.
-    fn on_write_failed(&self, global: &JSGlobalObject, reason: ContinueSendReason) -> bool {
+    fn on_write_failed(&self, reason: ContinueSendReason) -> bool {
         if reason != ContinueSendReason::OnlyMessageAppended {
-            return self.on_write_complete(global, -1);
+            return self.on_write_complete(-1);
         }
         self.write_in_progress.set(false);
-        if let Some(item) = self.queue.with_mut(VecDeque::pop_front) {
+        if let Some(item) = self.queue.with_mut(VecDeque::pop_front)
+            && let Some(global) = self.try_global()
+        {
             crate::dispatch::fold(item.call_back(global, Some(broken_pipe_error(global))));
         }
         false
@@ -1811,8 +1817,8 @@ impl SendQueue {
         let Some(len) = self.windows.inflight_write_len.take() else {
             return;
         };
-        if let Some(global) = self.try_global()
-            && self.on_write_complete(global, len as i32)
+        if self.on_write_complete(len as i32)
+            && let Some(global) = self.try_global()
         {
             self.continue_send(global, ContinueSendReason::OnWritable);
         }

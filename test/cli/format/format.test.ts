@@ -3102,6 +3102,19 @@ describe.concurrent("bun fmt", () => {
         'x {\n  a: url("b");\n}\n// c\'s\ny {\n  d: "e";\n}\n@media f // g {\n{\n  h {\n    i: j;\n  }\n}\n',
         null,
       ],
+      [
+        "less",
+        "@media /* #{ */ a // b; c\n{d{e:f}}\n",
+        "@media /* #{ */ a // b; c\n{\n  d {\n    e: f;\n  }\n}\n",
+        "@media a // b;\nc {\n  d {\n    e: f;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+      // Prettier makes this of a `{` on the next line.
+      [
+        "less",
+        "x{@media a // b {\nc:d;}}\n",
+        "x {\n  @media a // b\n  {\n    c: d;\n  }\n}\n",
+        "x {\n  @media a // b {\n    c: d;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
     ])("doesn't end them: %s %j", check);
 
     test.each<Row>([
@@ -3119,8 +3132,8 @@ describe.concurrent("bun fmt", () => {
       ],
       [
         "scss",
-        "@media #{$a} /* b */ and (c) {d{e:f}}\n",
-        "@media #{$a} /* b */ and (c) {\n  d {\n    e: f;\n  }\n}\n",
+        "@media #{$a} /* http://b */ and (c) {d{e:f}}\n",
+        "@media #{$a} /* http://b */ and (c) {\n  d {\n    e: f;\n  }\n}\n",
         "@media #{$a}  and (c) {\n  d {\n    e: f;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
       ],
       [
@@ -3246,6 +3259,13 @@ describe.concurrent("bun fmt", () => {
     test.each<[string, string, number, number, string]>([
       ["@media (a) // b {\n  c{d:e}\n}\n", 'Unexpected "}"', 3, 1, "@media (a) // b {\n  c {\n    d: e;\n  }\n}\n"],
       ["@media (a // b;\n{c{d:e}}\n", "Unclosed bracket", 1, 8, "@media ;\n"],
+      [
+        "@media (a: http://b) {c{d:e}}\n",
+        "Unclosed bracket",
+        1,
+        8,
+        "@media (a: http://b) {\n  c {\n    d: e;\n  }\n}\n",
+      ],
       ["@a: b // (c\n;\n@media (d {e{f:g}}\n", "Unclosed bracket", 3, 8, "@a: b // (c\n;\n@media (d {e{f:g}};\n"],
       ["@a: b // (c\n;\nx{d e}\n", "Expected a declaration or a rule", 3, 3, "@a: b // (c\n  ; x{d e};\n"],
     ])("doesn't hide a syntax error: %j", async (text, message, line, column) => {

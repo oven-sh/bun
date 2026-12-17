@@ -85,11 +85,38 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// Removing a dead clause must not turn a CommonJS file into an ES module.
     #[cold]
     pub(crate) fn count_commonjs_use_in_dead_clause(&mut self, ref_: Ref, change: i32) {
-        if !self.has_es_module_syntax
-            && [self.exports_ref, self.module_ref, self.require_ref].contains(&ref_)
+        let is_loose = self.loose_define_count > 0;
+        if ((is_loose || !self.has_es_module_syntax)
+            && [self.exports_ref, self.module_ref, self.require_ref].contains(&ref_))
+            || (is_loose
+                && self.options.features.commonjs_at_runtime
+                && [self.dirname_ref, self.filename_ref].contains(&ref_))
         {
             let count = &mut self.symbols[ref_.inner_index() as usize].use_count_estimate;
             *count = count.saturating_add_signed(change);
+        }
+    }
+
+    /// Not a use in live code either, where it is rewritten: "module.require()", and "exports.a" in an ES module.
+    #[cold]
+    pub(crate) fn ignore_rewritten_use_in_dead_clause(
+        &mut self,
+        ref_: Ref,
+        name: &[u8],
+        used_as: crate::parser::UsedAs,
+    ) {
+        use crate::parser::UsedAs::{CallTarget, Object};
+        let is_lifted = (self.has_es_module_syntax
+            || self.options.module_type == crate::parser::options::ModuleType::Esm)
+            && self.should_unwrap_common_js_to_esm();
+        let is_rewritten = match (name, used_as) {
+            _ if ref_ != self.module_ref => ref_ == self.exports_ref && is_lifted,
+            (b"require", CallTarget) => true,
+            (b"exports", Object) => is_lifted,
+            _ => false,
+        };
+        if is_rewritten {
+            self.ignore_usage(ref_);
         }
     }
 

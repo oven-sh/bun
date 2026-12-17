@@ -74,12 +74,20 @@ impl<'s> FoldInputs<'s> {
             max_pattern_bytes: options.max_pattern_bytes,
             stored_by_mocks: StoredByMocks::Nothing,
             finds_only_import_sites: false,
+            skips_optional_links: false,
         }
     }
 
     pub fn finding_only_import_sites(self) -> FoldInputs<'s> {
         FoldInputs {
             finds_only_import_sites: true,
+            ..self
+        }
+    }
+
+    pub(crate) fn skipping_optional_links(self) -> FoldInputs<'s> {
+        FoldInputs {
+            skips_optional_links: true,
             ..self
         }
     }
@@ -199,7 +207,9 @@ impl<'s> FoldInputs<'s> {
         );
         let is_match = match node.of_parser {
             Some(_) if state.is_left_by_parser => false,
-            Some(define) if define.matches_every_form => true,
+            Some(define) if define.matches_every_form => {
+                !(self.skips_optional_links && state.has_optional_link)
+            }
             _ => !state.has_optional_link && !state.ends_with_index,
         };
         if !is_match && !is_there_in_every_run {

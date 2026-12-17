@@ -419,6 +419,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                     }
 
+                    if p.is_in_dead_clause {
+                        p.ignore_rewritten_use_in_dead_clause(id.ref_, name, used_as);
+                    }
+
                     if !p.is_control_flow_dead && id.ref_.eql(p.module_ref) {
                         // Rewrite "module.require()" to "require()" for Webpack compatibility.
                         // See https://github.com/webpack/webpack/pull/7750 for more info.

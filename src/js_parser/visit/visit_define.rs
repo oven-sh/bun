@@ -20,6 +20,16 @@ fn define_value_can_be_used_in_assign_target(data: Data) -> bool {
     )
 }
 
+/// "a?.b.c" or "a.b['c']", which no define replaced before Bun 1.5.
+fn is_loose_define(expr: Expr) -> bool {
+    let mut links = core::iter::successors(Some(expr), |it| match it.data {
+        Data::EDot(dot) => Some(dot.target),
+        Data::EIndex(index) => Some(index.target),
+        _ => None,
+    });
+    matches!(expr.data, Data::EIndex(_)) || links.any(bun_ast::simplify::is_optional_chain)
+}
+
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// The user-specified define or known global that `expr`, which ends in `name` and is not visited yet, matches.
     #[inline]
@@ -106,8 +116,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             return false;
         }
+        if is_loose_define(*e) {
+            self.count_loose_define();
+        }
         *e = new;
         true
+    }
+
+    #[cold]
+    pub(crate) fn count_loose_define(&mut self) {
+        let may_be_commonjs =
+            self.esm_export_keyword.len == 0 && self.top_level_await_keyword.len == 0;
+        if may_be_commonjs && (!self.is_control_flow_dead || self.is_in_dead_clause) {
+            self.loose_define_count += 1;
+        }
     }
 
     /// Only a property can be deleted, and "delete a" or "delete undefined" is an error in strict mode.

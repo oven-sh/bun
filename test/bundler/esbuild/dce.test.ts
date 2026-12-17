@@ -1621,6 +1621,44 @@ describe("bundler", () => {
       });
     }
   }
+  for (const [name, code] of Object.entries({
+    If: `if (process.env?.MODE !== "a") require("./dev")`,
+    Else: `if (process?.env.MODE === "a"); else require("./dev")`,
+    And: `process.env?.MODE !== "a" && require("./dev")`,
+    Or: `process.env?.MODE || require("./dev")`,
+    Nullish: `process.env?.MODE ?? require("./dev")`,
+    Conditional: `process.env?.MODE ? 0 : require("./dev")`,
+    Constant: `const dev = process.env?.MODE !== "a"; if (dev) require("./dev")`,
+    ModuleExports: `if (process.env?.MODE !== "a") module.exports = require("./dev")`,
+    Brackets: `if (process.env["MODE"] !== "a") require("./dev")`,
+  })) {
+    itBundled(`dce/BranchBehindLooseDefineKeepsCommonJS-${name}`, {
+      files: {
+        "/entry.js": `import value from "./lib"; console.log(JSON.stringify(value))`,
+        "/lib.js": code,
+        "/dev.js": `console.log("REMOVE")`,
+      },
+      define: { "process.env.MODE": '"a"' },
+      minifySyntax: name === "Constant",
+      dce: true,
+      run: { stdout: "{}" },
+    });
+  }
+  itBundled("dce/BranchBehindLooseDefineNeedsNoWrapper", {
+    files: {
+      "/entry.js": `export * from "./a"; export * from "./b"; import "./c"; import "./d.mjs"`,
+      "/a.js": `exports.a = 1; if (process.env?.MODE && false) register(module)`,
+      "/b.js": `exports.b = 2; if (!process.env?.MODE) module.require("./a")`,
+      "/c.js": `import "./a"; if (!process.env?.MODE) exports.c = 3`,
+      "/d.mjs": `if (!process.env?.MODE) module.exports.d = 4`,
+    },
+    define: { "process.env.MODE": '"a"' },
+    runtimeFiles: { "/test.js": `import { a, b } from "./out.js"; console.log(a, b)` },
+    run: { file: "/test.js", stdout: "1 2" },
+    onAfterBundle(api) {
+      api.expectFile("/out.js").not.toContain("__commonJS");
+    },
+  });
   itBundled("dce/DeadCodeInsideEmptyTry", {
     files: {
       "/entry.js": /* js */ `

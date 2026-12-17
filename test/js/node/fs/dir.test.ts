@@ -380,6 +380,31 @@ describe("a Dir reads the directory that opendir opened", () => {
     expect(afterFirst).toBeLessThan(100);
   });
 
+  /** How many entries a Dir of 200 such names still gives after its first `read()`, once the directory is emptied. */
+  async function readsAfterFirst(options?: fs.OpenDirOptions) {
+    const tree: Record<string, string> = {};
+    for (let i = 0; i < 200; i++) tree[Buffer.alloc(200, "f").toString() + i] = "";
+    using root = tempDir("dir-bounded-read", tree);
+    const dir = await fs.promises.opendir(String(root), options);
+    expect(await dir.read()).not.toBeNull();
+    for (const name of Object.keys(tree)) fs.unlinkSync(path.join(String(root), name));
+    let afterFirst = 0;
+    while ((await dir.read()) !== null) afterFirst++;
+    await dir.close();
+    return afterFirst;
+  }
+
+  // A read on the thread pool gives the entries of one read of the operating system, and the first of the next one.
+  it.skipIf(!isLinux).concurrent("reads a part of the directory at a time on the thread pool", async () => {
+    expect(await readsAfterFirst()).toBeLessThan(100);
+  });
+
+  // Behind the first four entries is the rest of one read of the operating system. Without a `bufferSize` the read
+  // on the thread pool takes all of it, and about 70 entries follow the first.
+  it.skipIf(!isLinux).concurrent("reads no more than `bufferSize` entries at a time on the thread pool", async () => {
+    expect(await readsAfterFirst({ bufferSize: 4 })).toBeLessThan(50);
+  });
+
   it.skipIf(!isLinux).concurrent("holds one descriptor from the open until the end of the directory", async () => {
     using root = tempDir("dir-descriptors", { "1.txt": "", "2.txt": "", "3.txt": "", nested: { "4.txt": "" } });
     const { result, exitCode } = await runCase("descriptors", String(root));

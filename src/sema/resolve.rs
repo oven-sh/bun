@@ -5608,7 +5608,7 @@ fn parse_node_module_from_path(path: &[u8]) -> Option<&[u8]> {
 }
 
 /// `@scope/name/sub/path` is (`@scope/name`, `sub/path`).
-pub(crate) fn split_package_name(spec: &[u8]) -> (&[u8], &[u8]) {
+pub fn split_package_name(spec: &[u8]) -> (&[u8], &[u8]) {
     let mut slash = strings::index_of_char_usize(spec, b'/');
     if spec.starts_with(b"@")
         && let Some(first) = slash
@@ -5622,7 +5622,7 @@ pub(crate) fn split_package_name(spec: &[u8]) -> (&[u8], &[u8]) {
 }
 
 /// `MangleScopedPackageName`: `@scope/name` has its types in `@types/scope__name`.
-pub(crate) fn mangle_scoped(name: &[u8]) -> Vec<u8> {
+pub fn mangle_scoped(name: &[u8]) -> Vec<u8> {
     match name.strip_prefix(b"@") {
         Some(rest) if strings::contains_char(rest, b'/') => rest.replacen(b"/", b"__", 1),
         _ => name.to_vec(),

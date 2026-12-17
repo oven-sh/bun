@@ -1348,10 +1348,6 @@ pub mod parse_worker {
                     Some(unique_key),
                     topts.compile_mode.is_standalone_html(),
                 );
-                // Standalone HTML also puts this URL into JavaScript strings, unescaped.
-                if topts.minify_syntax && !topts.compile_mode.is_standalone_html() {
-                    ast.shorten_url_for_css(bump, source);
-                }
                 return Ok(ast);
             }
         }

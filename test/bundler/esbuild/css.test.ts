@@ -973,7 +973,7 @@ describe("css parser", () => {
   });
 
   test.concurrent.each([
-    ["a.svg", `<svg a="#b" c="d"/>\n`, `"data:image/svg+xml,<svg a=\\"%23b\\" c=\\"d\\"/>%0A"`],
+    ["a.svg", `<svg a="#b" c="d"/>\n`, "data:image/svg+xml;base64,PHN2ZyBhPSIjYiIgYz0iZCIvPgo="],
     ["a.svg", "<svg>é</svg>", "data:image/svg+xml;base64,PHN2Zz7DqTwvc3ZnPg=="],
     ["a.svg", "######", "data:image/svg+xml;base64,IyMjIyMj"],
     ["a.sfnt", "x", "data:font/sfnt;base64,eA=="],

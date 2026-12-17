@@ -4,7 +4,7 @@ use std::io::Write as _;
 use bstr::BStr;
 use bun_ast::{Expr, Log, Source};
 use bun_collections::{IdSet, IdVec, StringHashMap, index_sort};
-use bun_core::fmt::{PathSep, escape_control_chars, redacted};
+use bun_core::fmt::{PathSep, escape_control_chars, push_json_string, redacted};
 use bun_core::{FileKind, Global, Output, strings};
 use bun_install::isolated_install::store::entry::fmt_store_key;
 use bun_install::lockfile::{Lockfile, package::PackageColumns as _, reachable, tree};
@@ -688,14 +688,6 @@ fn print_text(entries: &[Entry], long: bool, checked: usize, summary: bool) {
     }
 }
 
-fn json_string(out: &mut Vec<u8>, s: &[u8]) {
-    let _ = write!(
-        out,
-        "{}",
-        bun_core::fmt::format_json_string_utf8(s, Default::default())
-    );
-}
-
 fn print_json(entries: &[Entry]) {
     let mut out: Vec<u8> = Vec::new();
 
@@ -714,7 +706,7 @@ fn print_json(entries: &[Entry]) {
             out.extend_from_slice(b",\n");
         }
         out.extend_from_slice(b"  ");
-        json_string(&mut out, license);
+        push_json_string(&mut out, license);
         out.extend_from_slice(b": [");
 
         let by_name = same_license.chunk_by(|a, b| a.name == b.name);
@@ -723,7 +715,7 @@ fn print_json(entries: &[Entry]) {
                 out.push(b',');
             }
             out.extend_from_slice(b"\n    {\n      \"name\": ");
-            json_string(&mut out, &same_name[0].name);
+            push_json_string(&mut out, &same_name[0].name);
             let mut kept: Vec<&Entry> = Vec::new();
             for entry in same_name {
                 if kept
@@ -739,17 +731,17 @@ fn print_json(entries: &[Entry]) {
                     out.extend_from_slice(b", ");
                 }
                 let version = redacted(BStr::new(&entry.version)).to_string();
-                json_string(&mut out, version.as_bytes());
+                push_json_string(&mut out, version.as_bytes());
             }
             out.extend_from_slice(b"],\n      \"paths\": [");
             for (i, entry) in kept.iter().enumerate() {
                 if i > 0 {
                     out.extend_from_slice(b", ");
                 }
-                json_string(&mut out, &entry.path);
+                push_json_string(&mut out, &entry.path);
             }
             out.extend_from_slice(b"],\n      \"license\": ");
-            json_string(&mut out, license);
+            push_json_string(&mut out, license);
             let newest = &same_name[same_name.len() - 1];
             let extra: [(&[u8], &Option<Box<[u8]>>); 3] = [
                 (b"author", &newest.author),
@@ -761,7 +753,7 @@ fn print_json(entries: &[Entry]) {
                     out.extend_from_slice(b",\n      \"");
                     out.extend_from_slice(key);
                     out.extend_from_slice(b"\": ");
-                    json_string(&mut out, value);
+                    push_json_string(&mut out, value);
                 }
             }
             out.extend_from_slice(b"\n    }");

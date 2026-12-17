@@ -202,6 +202,10 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                         // identifier. In that case we want to pull in the namespace symbol
                         // instead. The namespace symbol stores the result of "require()".
                         if let Some(namespace_alias) = &symbol.namespace_alias {
+                            // Nothing declares the namespace of a file without exports.
+                            if symbol.import_item_status == bun_ast::ImportItemStatus::Missing {
+                                continue 'refs;
+                            }
                             ref_to_use = namespace_alias.namespace_ref;
                         }
                         ref_to_use
@@ -259,9 +263,11 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                         // property access off the namespace symbol instead of a bare
                         // identifier. In that case we want to pull in the namespace symbol
                         // instead. The namespace symbol stores the result of "require()".
-                        if let Some(namespace_alias) =
-                            &symbols.get_const(target_ref).unwrap().namespace_alias
-                        {
+                        let symbol = symbols.get_const(target_ref).unwrap();
+                        if let Some(namespace_alias) = &symbol.namespace_alias {
+                            if symbol.import_item_status == bun_ast::ImportItemStatus::Missing {
+                                continue;
+                            }
                             target_ref = namespace_alias.namespace_ref;
                         }
 

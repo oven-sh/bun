@@ -133,7 +133,7 @@ async function ask(base: string, requests: string[]) {
   const answers: string[] = [];
   const statuses: string[] = [];
   for (const line of requests) {
-    const [, asked] = /^(.+) -> \d+$/.exec(line) ?? [];
+    const [, asked, status] = /^(.+) -> (\d+)$/.exec(line) ?? [];
     if (!asked) throw new Error(`"${line}" does not end in a status`);
     const [method, written, extra] = asked.split(" ") as [string, string, string?];
     const headers: Record<string, string> = {};
@@ -150,12 +150,12 @@ async function ask(base: string, requests: string[]) {
     }
     // Next redirects a request for a payload whose path lacks `?_rsc`.
     if (method === "RSC") headers["rsc"] = "1";
+    // Once it has timed out a fetch throws: a server has this long for all that one line asks of it.
+    const tooLate = AbortSignal.timeout(patience);
     try {
       if (path.includes("/BUILD/")) {
-        path = path.replace(
-          "BUILD",
-          /"buildId":"([^"]+)"/.exec(await (await fetch(base + "/legacy")).text())?.[1] ?? "no-build-id",
-        );
+        const legacy = await (await fetch(base + "/legacy", { signal: tooLate })).text();
+        path = path.replace("BUILD", /"buildId":"([^"]+)"/.exec(legacy)?.[1] ?? "no-build-id");
       }
       if (method === "FORM" || method === "ACTION") {
         body = new FormData();
@@ -163,7 +163,7 @@ async function ask(base: string, requests: string[]) {
         body.set("word", "sent in a form");
         if (method === "FORM") body.set("file", new File(["the text of a file"], "note.txt", { type: "text/plain" }));
         else {
-          const page = await (await fetch(base + path)).text();
+          const page = await (await fetch(base + path, { signal: tooLate })).text();
           for (const [, name, value] of page.matchAll(
             /<input type="hidden" name="(\$ACTION[^"]*)"(?: value="([^"]*)")?/g,
           )) {
@@ -177,8 +177,6 @@ async function ask(base: string, requests: string[]) {
           : method === "FORM" || method === "ACTION"
             ? "POST"
             : method;
-      // Once the signal has timed out a fetch throws, which ends an UNTIL that never comes true.
-      const tooLate = awaited === undefined ? undefined : AbortSignal.timeout(patience);
       let response: Response;
       let text: string;
       for (;;) {
@@ -187,7 +185,8 @@ async function ask(base: string, requests: string[]) {
           method === "BYTES"
             ? await response.bytes().then(bytes => `${bytes.length} bytes, ${Bun.hash(bytes).toString(16)}`)
             : await response.text();
-        if (awaited === undefined || visible(text).includes(awaited)) break;
+        // Another status than the line gives will not become the text.
+        if (awaited === undefined || response.status !== Number(status) || visible(text).includes(awaited)) break;
         await Bun.sleep(5);
       }
       const answered = [
@@ -202,7 +201,7 @@ async function ask(base: string, requests: string[]) {
       ];
       if (method === "ACTION") {
         const cookie = (response.headers.get("set-cookie") ?? "").split(";")[0]!;
-        answered.push(visible(await (await fetch(base + path, { headers: { cookie } })).text()));
+        answered.push(visible(await (await fetch(base + path, { headers: { cookie }, signal: tooLate })).text()));
       }
       statuses.push(`${asked} -> ${response.status}`);
       answers.push(...answered);

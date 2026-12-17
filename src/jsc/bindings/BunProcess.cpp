@@ -410,6 +410,7 @@ extern "C" BunString Bun__resolveEmbeddedNodeFile(const BunString*);
 extern "C" HMODULE Bun__LoadLibraryBunString(BunString*);
 #else
 extern "C" BunString Bun__describeUnusableTmpdir(const BunString*, bool isWritten);
+extern "C" bool Bun__loadLibrariesBesideAddon(const BunString* name, const BunString* writtenPath);
 #endif
 
 static std::unique_ptr<char[]> toFileURI(std::string_view path)
@@ -652,6 +653,12 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
     // Keep the addon's name in crash reports until this call returns, because its init functions run after dlopen().
     std::unique_ptr<DlOpenAction> dlOpenAction { CrashHandler__beginDlOpenAction(utf8.legacyCStringPointer()) };
     Library library { dlopen(utf8.legacyCStringPointer(), RTLD_LAZY) };
+    if (!library && fromEmbedded) {
+        BunString name = Bun::toString(embeddedName);
+        BunString writtenPath = Bun::toString(filename);
+        if (Bun__loadLibrariesBesideAddon(&name, &writtenPath))
+            library.reset(dlopen(utf8.legacyCStringPointer(), RTLD_LAZY));
+    }
 #endif
 
     if (!library) {
@@ -1349,6 +1356,26 @@ static void loadSignalNumberToNamesMap()
     });
 }
 
+JSValue Process::asyncContextOfSignal(int signalNumber) const
+{
+    JSC::SharedStateLocker locker { signalsWithListenersLock };
+    if (!m_asyncContextsOfSignals || static_cast<size_t>(signalNumber) >= signalCount) [[likely]]
+        return jsUndefined();
+    return (*m_asyncContextsOfSignals)[signalNumber].get();
+}
+
+void Process::setAsyncContextOfSignal(VM& vm, int signalNumber, JSValue asyncContext)
+{
+    if (static_cast<size_t>(signalNumber) >= signalCount || (!m_asyncContextsOfSignals && asyncContext.isUndefined()))
+        return;
+    if (!m_asyncContextsOfSignals) {
+        auto asyncContexts = std::make_unique<std::array<WriteBarrier<Unknown>, signalCount>>();
+        Locker locker { cellLock() };
+        m_asyncContextsOfSignals = WTF::move(asyncContexts);
+    }
+    (*m_asyncContextsOfSignals)[signalNumber].set(vm, this, asyncContext);
+}
+
 extern "C" bool Bun__onSignalForJS(int signalNumber, Zig::GlobalObject* globalObject)
 {
     Process* process = globalObject->processObject();
@@ -1367,6 +1394,7 @@ extern "C" bool Bun__onSignalForJS(int signalNumber, Zig::GlobalObject* globalOb
             eventNames.append(eventName);
     }
 
+    AsyncContextScope inContextOfFirstListener(globalObject, process->asyncContextOfSignal(signalNumber));
     bool fired = false;
     for (const Identifier& eventName : eventNames) {
         MarkedArgumentBuffer args;
@@ -1670,6 +1698,13 @@ extern "C" void Bun__installWatchModeSignalHandler(int signalNumber)
 extern "C" void Bun__MemoryPressure__install(JSC::JSGlobalObject* global);
 extern "C" void Bun__MemoryPressure__uninstall(JSC::JSGlobalObject* global);
 
+// Null for a `process` that a Thread made in an earlier file of `bun test --isolate`.
+static JSC::JSGlobalObject* globalObjectOfEmitter(EventEmitter& eventEmitter)
+{
+    auto* context = eventEmitter.scriptExecutionContext();
+    return context ? context->globalObject() : nullptr;
+}
+
 // The OS handler is per signal number, so count the listeners under every name for that number.
 static int listenerCountForSignal(EventEmitter& eventEmitter, const Identifier& eventName, int signalNumber)
 {
@@ -1680,7 +1715,7 @@ static int listenerCountForSignal(EventEmitter& eventEmitter, const Identifier& 
         return listenerCount;
     for (const String& signalName : names->value) {
         if (signalName != eventName.string())
-            listenerCount += eventEmitter.listenerCount(Identifier::fromString(eventEmitter.scriptExecutionContext()->globalObject()->vm(), signalName));
+            listenerCount += eventEmitter.listenerCount(Identifier::fromString(defaultGlobalObject()->vm(), signalName));
     }
     return listenerCount;
 }
@@ -1689,6 +1724,14 @@ static bool hasListenerForSignal(int signalNumber)
 {
     JSC::SharedStateLocker locker { signalsWithListenersLock };
     return signalsWithListeners && signalsWithListeners->contains(signalNumber);
+}
+
+static Zig::GlobalObject* realmOfSignalListener(EventEmitter& eventEmitter)
+{
+    // A `process` that a Thread has made has the Thread's context, whatever its realm. Only the default realm's gets signals.
+    if (JSC::threadsEnabled()) [[unlikely]]
+        return &defaultGlobalObject()->processObject()->wrapped() == &eventEmitter ? defaultGlobalObject() : nullptr;
+    return defaultGlobalObject(eventEmitter.scriptExecutionContext()->globalObject());
 }
 
 static void updateSignalHandler(EventEmitter& eventEmitter, const Identifier& eventName, bool isAdded)
@@ -1721,6 +1764,10 @@ static void updateSignalHandler(EventEmitter& eventEmitter, const Identifier& ev
 
             if (isAdded) {
                 if (signalsWithListeners->add(signalNumber).isNewEntry) {
+                    if (auto* globalObject = realmOfSignalListener(eventEmitter)) {
+                        JSValue asyncContext = Bun::asyncContextWithoutModuleGraphs(globalObject, globalObject->asyncContextData()->getInternalField(0));
+                        globalObject->processObject()->setAsyncContextOfSignal(globalObject->vm(), signalNumber, asyncContext);
+                    }
                     Bun__ensureSignalHandler();
 #if !OS(WINDOWS)
                     installForwardSignalHandler(signalNumber);
@@ -1730,6 +1777,8 @@ static void updateSignalHandler(EventEmitter& eventEmitter, const Identifier& ev
                 }
             } else {
                 if (listenerCount == 0 && signalsWithListeners->remove(signalNumber)) {
+                    if (auto* globalObject = realmOfSignalListener(eventEmitter))
+                        globalObject->processObject()->setAsyncContextOfSignal(globalObject->vm(), signalNumber, jsUndefined());
                     // The watch-mode sticky signal keeps its OS handler installed; only the
                     // handler teardown is skipped. The set entry is still removed — it is the
                     // "has JS listeners" source of truth that e.g. self-kill flush consults.
@@ -1750,7 +1799,9 @@ static void updateSourcesOfEvents(EventEmitter& eventEmitter, const Identifier& 
 {
     if (Bun__isMainThreadVM()) {
         if (eventName == "memoryPressure") {
-            auto* global = eventEmitter.scriptExecutionContext()->globalObject();
+            auto* global = globalObjectOfEmitter(eventEmitter);
+            if (!global)
+                return;
             if (isAdded) {
                 if (isLate || eventEmitter.listenerCount(eventName) == 1) {
                     Bun__MemoryPressure__install(global);
@@ -1763,7 +1814,9 @@ static void updateSourcesOfEvents(EventEmitter& eventEmitter, const Identifier& 
 
         // IPC handlers
         if (eventName == "message" || eventName == "disconnect") {
-            auto* global = uncheckedDowncast<GlobalObject>(eventEmitter.scriptExecutionContext()->globalObject());
+            auto* global = uncheckedDowncast<GlobalObject>(globalObjectOfEmitter(eventEmitter));
+            if (!global)
+                return;
             auto& vm = JSC::getVM(global);
             auto messageListenerCount = eventEmitter.listenerCount(vm.propertyNames->message);
             auto disconnectListenerCount = eventEmitter.listenerCount(Identifier::fromString(vm, "disconnect"_s));
@@ -5006,6 +5059,10 @@ void Process::visitChildrenImpl(JSCell* cell, Visitor& visitor)
         Locker locker { thisObject->cellLock() };
         for (auto& held : thisObject->m_heldChannelMessages)
             visitor.append(held.value);
+        if (thisObject->m_asyncContextsOfSignals) {
+            for (auto& asyncContext : *thisObject->m_asyncContextsOfSignals)
+                visitor.append(asyncContext);
+        }
     }
 
     thisObject->m_cpuUsageStructure.visit(visitor);

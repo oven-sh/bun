@@ -20,7 +20,7 @@ pub use bv2_impl::dispatch;
 pub(crate) use bv2_impl::write_metafile_output;
 pub use bv2_impl::{
     CompileResult, ContentHasher, ImportTracker, PartRange, StableRef, WrapKind,
-    generic_path_with_pretty_initialized, target_from_hashbang,
+    generic_path_with_pretty_initialized, loader_from_hashbang, target_from_hashbang,
 };
 pub use bv2_impl::{DevServerInput, DevServerOutput, ImportTrackerIterator, ImportTrackerStatus};
 // Flatten the impl-body module into this file's namespace so external callers
@@ -2739,10 +2739,18 @@ pub mod bv2_impl {
 
         /// The dev server passes `Loader::Html` for the html file of a route: its extension need not be `.html`.
         fn requested_file_loader(&self, path: &Fs::Path<'_>, loader: Option<Loader>) -> Loader {
-            loader.unwrap_or_else(|| {
-                path.loader(&self.transpiler.options.loaders)
-                    .unwrap_or(Loader::File)
-            })
+            loader
+                .or_else(|| path.loader(&self.transpiler.options.loaders))
+                .or_else(|| {
+                    // A command-line tool such as `node_modules/.bin/acorn` has no extension.
+                    let is_on_disk =
+                        path.is_file() && !self.file_map.is_some_and(|it| it.contains(path.text));
+                    match is_on_disk && bun_paths::extension(path.text).is_empty() {
+                        true => loader_from_hashbang(path.text),
+                        false => None,
+                    }
+                })
+                .unwrap_or(Loader::File)
         }
 
         /// `loader`: see `requested_file_loader`.
@@ -6327,16 +6335,21 @@ pub mod bv2_impl {
                                             bstr::BStr::new(&source.path.text),
                                             bstr::BStr::new(&import_record.path.text)
                                         );
-                                        // Only re-query if we previously had something cached.
-                                        if self
-                                            .transpiler_for_target(target)
-                                            .resolver
-                                            .bust_dir_cache_from_specifier(
-                                                source.path.text,
-                                                path_on_disk,
+                                        let resolver =
+                                            &mut self.transpiler_for_target(target).resolver;
+                                        let busted = resolver.bust_dir_cache_from_specifier(
+                                            source.path.text,
+                                            path_on_disk,
+                                            import_record.kind,
+                                        );
+                                        let has_new_package = resolver
+                                            .bust_dir_cache_of_new_package(
+                                                source_dir,
+                                                import_record.path.text,
                                                 import_record.kind,
-                                            )
-                                        {
+                                            );
+                                        // Only re-query if we previously had something cached.
+                                        if busted || has_new_package {
                                             had_busted_dir_cache = true;
                                             continue 'inner;
                                         }
@@ -7877,6 +7890,21 @@ pub mod bv2_impl {
             }
         }
         None
+    }
+
+    /// The loader of a file that begins with `#!/usr/bin/env node` or `#!/usr/local/bin/bun run`.
+    pub fn loader_from_hashbang(path: &[u8]) -> Option<Loader> {
+        let mut buffer = [0u8; 256];
+        let start = bun_sys::File::read_start(bun_core::Fd::cwd(), path, &mut buffer).ok()?;
+        let start = strings::without_utf8_bom(start).strip_prefix(b"#!")?;
+        let line_length = strings::index_of_char_usize(start, b'\n').unwrap_or(start.len());
+        start[..line_length]
+            .split(u8::is_ascii_whitespace)
+            .find_map(|word| match bun_paths::basename(word) {
+                b"node" | b"nodejs" => Some(Loader::Js),
+                b"bun" => Some(Loader::Tsx),
+                _ => None,
+            })
     }
 
     pub fn generic_path_with_pretty_initialized<'b>(

@@ -76,7 +76,7 @@ test.concurrent(
     expect(JSON.parse(stdout)).toEqual({
       getter: [null, true],
       statement: expect.stringContaining("code that is loaded from disk can't import files that were compiled"),
-      order: ["near", "deep", "between", "last"],
+      order: ["deep", "near", "between", "last"],
       builtins: ["hostname", "patched"],
       preloaded: true,
       partOfFailedLoad: [1, "thrown", "thrown", "thrown"],

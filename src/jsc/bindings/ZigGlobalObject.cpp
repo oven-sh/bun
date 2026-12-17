@@ -1,7 +1,9 @@
 #include "root.h"
 
 #include "ZigGlobalObject.h"
+#include <wtf/Scope.h>
 #include "CodeGenerationFromStrings.h"
+#include "BindingsOfThread.h"
 #include "BunModuleRegistry.h"
 #include "BuiltinModuleKeys.h"
 #include "IsolatedModuleCache.h"
@@ -60,6 +62,7 @@
 #include "JavaScriptCore/JSSourceCode.h"
 #include "JavaScriptCore/JSString.h"
 #include "JavaScriptCore/JSWeakMap.h"
+#include "JavaScriptCore/JSWeakMapInlines.h"
 #include "JavaScriptCore/LazyClassStructure.h"
 #include "JavaScriptCore/LazyClassStructureInlines.h"
 #include "JavaScriptCore/ObjectConstructor.h"
@@ -1811,24 +1814,35 @@ static ALWAYS_INLINE std::pair<Bun::RejectedPromiseQueue&, JSCell*> rejectedProm
 }
 
 // When another thread rejects a promise, the one that made it can be just about to add a handler.
-static NEVER_INLINE bool tryLeaveRejectionToThreadOfPromise(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm, JSPromise* promise, JSObject* rejectionOwner)
+static NEVER_INLINE bool tryLeaveRejectionToThreadOfPromise(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm, JSPromise* promise, JSObject* rejectionOwner, JSValue& asyncContext)
 {
     VM& vm = globalObject->vm();
+    auto& asyncContexts = Bun::BindingsOfThread::of(vm).asyncContextsOfRejections;
+    if (auto* map = static_cast<JSWeakMap*>(asyncContexts.get()); map && map->has(promise)) {
+        asyncContext = map->get(promise);
+        map->remove(promise);
+    }
     // Otherwise it would be posted to the joiner that has reported it, again and again.
     if (promise->owningVM().isThreadVM() && queueOfRealm.wasReported(promise))
         return true;
     bool isOfJoiner = Bun::Bindgen::hasTakenOverRejection(promise);
     if (isOfJoiner || !Bun::isInHeapOfAnotherVM(promise)) {
-        if (!isOfJoiner && ThreadScheduler::tryLeaveRejectionToMaker(vm, promise))
+        if (!isOfJoiner && ThreadScheduler::tryLeaveRejectionToMaker(vm, promise)) {
+            if (!asyncContext.isUndefined()) {
+                if (!asyncContexts)
+                    asyncContexts.set(vm, JSWeakMap::create(vm, globalObject->weakMapStructure()));
+                uncheckedDowncast<JSWeakMap>(asyncContexts.get())->set(vm, promise, asyncContext);
+            }
             return true;
+        }
         if (vm.isThreadVM() && Bun::Bun__JSThreads__isExcusedError(JSValue::encode(promise->result())))
             return true;
         Bun::markAsOfThisThread(globalObject, promise);
         return false;
     }
-    Bun::postToThreadOf(promise, [realm = Strong<GlobalObject>(vm, globalObject), &queueOfRealm, promise = Strong<JSPromise>(vm, promise), rejectionOwner = Strong<JSObject>(vm, rejectionOwner)] {
+    Bun::postToThreadOf(promise, [realm = Strong<GlobalObject>(vm, globalObject), &queueOfRealm, promise = Strong<JSPromise>(vm, promise), rejectionOwner = Strong<JSObject>(vm, rejectionOwner), asyncContext = Strong<Unknown>(vm, asyncContext)] {
         auto [queue, owner] = rejectedPromisesOfThread(realm.get(), queueOfRealm);
-        queue.append(realm->vm(), owner, promise.get(), rejectionOwner.get());
+        queue.append(realm->vm(), owner, promise.get(), rejectionOwner.get(), asyncContext.get());
     });
     return true;
 }
@@ -1858,7 +1872,7 @@ void GlobalObject::promiseRejectionTracker(JSGlobalObject* obj, JSC::JSPromise* 
     case JSPromiseRejectionOperation::Reject:
         // Whose rejection this is (a Bun.ModuleGraph's or the global object's) is
         // decided now, in the context it is rejected in, and travels with it.
-        queue.append(obj->vm(), owner, promise, Bun::moduleGraphRejecting(globalObj));
+        queue.append(obj->vm(), owner, promise, Bun::moduleGraphRejecting(globalObj), globalObj->asyncContextData()->getInternalField(0));
         break;
     case JSPromiseRejectionOperation::Handle:
         // Reported as unhandled before it got this handler: queue the rejectionHandled event.
@@ -3908,6 +3922,13 @@ extern "C" [[ZIG_EXPORT(nothrow)]] double JSC__JSGlobalObject__jsDateNow(JSC::JS
 
 // ====================== end conditional builtin globals ======================
 
+void GlobalObject::dropAsyncContextAtEventLoop()
+{
+    auto& vm = this->vm();
+    if (!vm.entryScope)
+        asyncContextData()->putInternalField(vm, 0, m_moduleGraphs ? Bun::moduleGraphAsyncContextAtEventLoop(this) : jsUndefined());
+}
+
 extern "C" void Bun__JSThreads__didEndJob();
 
 ALWAYS_INLINE uint8_t GlobalObject::drainMicrotasksImpl()
@@ -4194,24 +4215,33 @@ void GlobalObject::handleRejectedPromises()
 
     JSC::VM& virtual_machine = vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(virtual_machine);
+    auto* asyncContextData = this->asyncContextData();
+    JSValue outerAsyncContext = asyncContextData->getInternalField(0);
+    auto restoresAsyncContext = WTF::makeScopeExit([&] { asyncContextData->putInternalField(virtual_machine, 0, outerAsyncContext); });
     do {
         // Move the whole list out under one cellLock, then iterate linearly —
         // the same pattern JSC's VM::didExhaustMicrotaskQueue and WebCore's
         // RejectedPromiseTracker use.
         JSC::MarkedArgumentBuffer promises;
         JSC::MarkedArgumentBuffer rejectionOwners;
-        queue.drainTo(owner, promises, rejectionOwners);
-        RELEASE_ASSERT(!promises.hasOverflowed() && !rejectionOwners.hasOverflowed());
+        JSC::MarkedArgumentBuffer asyncContexts;
+        queue.drainTo(owner, promises, rejectionOwners, asyncContexts);
+        RELEASE_ASSERT(!promises.hasOverflowed() && !rejectionOwners.hasOverflowed() && !asyncContexts.hasOverflowed());
         for (size_t i = 0, size = promises.size(); i < size; ++i) {
             auto* promise = static_cast<JSC::JSPromise*>(promises.at(i).asCell());
             if (promise->isHandled())
                 continue;
-            if (JSC::threadsEnabled() && tryLeaveRejectionToThreadOfPromise(this, m_aboutToBeNotifiedRejectedPromises, promise, rejectionOwners.at(i).getObject())) [[unlikely]]
+            JSValue asyncContext = asyncContexts.at(i);
+            if (JSC::threadsEnabled() && tryLeaveRejectionToThreadOfPromise(this, m_aboutToBeNotifiedRejectedPromises, promise, rejectionOwners.at(i).getObject(), asyncContext)) [[unlikely]]
                 continue;
             // From here on a handler on this promise is late: promiseRejectionTracker(Handle) owes it 'rejectionHandled'.
             if (!m_aboutToBeNotifiedRejectedPromises.markReported(this, promise))
                 continue;
 
+            // As in Node.js, 'unhandledRejection' runs in the context that the promise was rejected in.
+            if (m_moduleGraphs && !asyncContext.isUndefined()) [[unlikely]]
+                asyncContext = Bun::asyncContextWithoutModuleGraphs(this, asyncContext);
+            asyncContextData->putInternalField(virtual_machine, 0, asyncContext.isUndefined() ? outerAsyncContext : asyncContext);
             Bun__handleRejectedPromise(this, promise, JSValue::encode(rejectionOwners.at(i)));
             if (auto ex = scope.exception()) {
                 if (virtual_machine.isTerminationException(ex)) [[unlikely]]
@@ -4331,6 +4361,10 @@ extern "C" bool Bun__standaloneModuleHasModuleInfo(const Latin1Character*, size_
 extern "C" bool Bun__hasStandaloneModuleGraph();
 extern "C" int ModuleLoader__builtinAliasIndex(const Latin1Character*, size_t);
 extern "C" bool Bun__hasPlugins(Zig::GlobalObject*);
+extern "C" void Bun__willFetch(void* bunVM, const BunString* importer);
+extern "C" void Bun__didFetch(void* bunVM);
+extern "C" void Bun__didFetchImport(void* bunVM, const BunString* key);
+extern "C" void Bun__willImport(void* bunVM, const BunString* key, const BunString* importer);
 JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject,
     JSModuleLoader* loader, JSValue key,
     JSValue referrer, RefPtr<JSC::ScriptFetcher>, bool useImportMap)
@@ -4448,6 +4482,11 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         }
 #endif
     }
+    if (isImportStatement && loader == globalObject->moduleLoader()) {
+        auto keyBun = Bun::toString(resolved);
+        auto referrerBun = Bun::toString(referrerString);
+        Bun__willImport(globalObject->bunVM(), &keyBun, &referrerBun);
+    }
     return resolvedKey;
 }
 
@@ -4538,6 +4577,13 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
             Bun::moduleLoaderModuleSource(globalObject, loader, key, nullptr);
             RETURN_IF_EXCEPTION(scope, JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope));
         }
+    }
+
+    // The members of a module that the program names only here may not be compiled.
+    if (phase == JSC::ModulePhase::Defer && !Bun::moduleGraphOfLoader(globalObject, loader)) [[unlikely]] {
+        Bun::willRequire(globalObject, moduleNameValue, JSC::AOT::LoadKind::Import);
+        if (scope.exception()) [[unlikely]]
+            return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
     }
 
     // A compiled module is imported without the loader, and that import has no phase.
@@ -4735,6 +4781,10 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         return unlessFetchedMeanwhile(rejectedInternalPromise(globalObject, result ? result : JSC::jsUndefined()));
     }
 
+    // JSC registers what an import statement asks for before it fetches it, and not what import() asks for.
+    auto* bunVM = static_cast<Zig::GlobalObject*>(globalObject)->bunVM();
+    auto importer = Bun::toString(referrer);
+    Bun__willFetch(bunVM, isFirstFetch ? &importer : nullptr);
     JSValue result = Bun::fetchESMSourceCodeAsync(
         static_cast<Zig::GlobalObject*>(globalObject),
         graph,
@@ -4743,6 +4793,14 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         &moduleKeyBun,
         &source,
         typeAttributeString.isEmpty() ? nullptr : &typeAttribute);
+    if (isFirstFetch) {
+        auto* fetched = result && !graph && !Bun::hasCompiledModules() ? dynamicDowncast<JSC::JSPromise>(result) : nullptr;
+        auto* code = fetched && fetched->status() == JSC::JSPromise::Status::Fulfilled ? dynamicDowncast<JSC::JSSourceCode>(fetched->result()) : nullptr;
+        auto type = code ? code->sourceCode().provider()->sourceType() : JSC::SourceProviderSourceType::Synthetic;
+        if (type == JSC::SourceProviderSourceType::Module || type == JSC::SourceProviderSourceType::BunTranspiledModule)
+            Bun__didFetchImport(bunVM, &moduleKeyBun);
+    }
+    Bun__didFetch(bunVM);
 
     if (scope.exception()) [[unlikely]]
         return didThrow();

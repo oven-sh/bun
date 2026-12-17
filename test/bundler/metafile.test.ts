@@ -875,6 +875,17 @@ describe.concurrent("metafile outputs", () => {
     expect(Object.keys(metafile!.outputs)).toContain(chunk);
   });
 
+  test("a copied entry point has an entryPoint", async () => {
+    const files = { "a.png": "a", "b.png": "b", "c.js": `import "./b.png"` };
+    const { outputs } = await build(files, "a.png", "c.js", "--loader=.png:copy");
+    expect([outputs["./a.png"].entryPoint, outputs["./b.png"].entryPoint]).toEqual(["a.png", undefined]);
+  });
+
+  test("a CSS module entry point exports its class names", async () => {
+    const { outputs } = await build({ "a.module.css": `.x { top: 0 } .y { left: 0 }` }, "a.module.css");
+    expect(outputs["./a.module.css"].exports).toEqual(["default", "x", "y"]);
+  });
+
   test("absPaths", async () => {
     using dir = tempDir("metafile-abs", {
       "a.js": `import "./a.css"; import("./b.js"); import("ext");`,

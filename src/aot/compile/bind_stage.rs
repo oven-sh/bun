@@ -47,7 +47,7 @@ use bun_sema::check::aot::{BuiltinTypeSymbols, FunctionRef};
 use bun_sema::file_analysis::FileAnalysis;
 use bun_sema::fold::{Constant, FoldedValue};
 use bun_sema::hir::{ExprId, ExprKind, Flags, MemberKey, NodeData, PatKind, StmtId, StmtKind};
-use bun_sema::import_sites::{DiskUse, ImportSiteKind, PathAccess};
+use bun_sema::import_sites::{DiskUse, ImportSiteKind, NamedPath, PathAccess};
 use bun_sema::program::{CodeAnswer, CodeView, ComputedTargets, FileId, Files, Sym};
 use bun_sema::resolve::{CodeImportKind, parent_directory};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -701,6 +701,55 @@ fn find_adjacent_web_assembly(
     found
 }
 
+/// An addon of a package loads the libraries beside it. One that the package finds when the program runs is looked for in the folder that holds the `package.json`.
+fn embed_files_for_addons(files: &Files<'_>, provider: &dyn SourceProvider) {
+    let path_of = |file: FileId| to_native(files.module(file).file_name());
+    let Some(entry) = files.entry_points().first().map(|&file| path_of(file)) else {
+        return;
+    };
+    let addons = files.compiled_files().iter().copied();
+    for addon in addons.filter(|&file| path_of(file).ends_with(b".node")) {
+        let module = path_of(addon);
+        for library in provider.list_libraries_beside_addon(module) {
+            provider.embed_file_implicitly(entry, module, &library);
+        }
+        if files.entry_points().contains(&addon)
+            && let Some(package) = provider.find_package_folder(module)
+        {
+            let manifest = bun_paths::Path::from_parts(&[&package[..], b"package.json"]);
+            provider.embed_file_implicitly(entry, module, &manifest);
+        }
+    }
+}
+
+/// Data that a package only asks for the path of: `spawn(require.resolve("@tool/linux-x64/bin/tool"))`.
+fn embed_files_resolved(
+    view: ProgramView<'_, '_>,
+    left_out: &LeftOutCode,
+    provider: &dyn SourceProvider,
+) {
+    let (files, sources) = (view.files(), view.sources);
+    let path_of = |file: FileId| to_native(files.module(file).file_name());
+    let Some(entry) = files.entry_points().first().map(|&file| path_of(file)) else {
+        return;
+    };
+    for &file in files.compiled_files() {
+        let Some(compiled) = files.compiled(file) else {
+            continue;
+        };
+        let sites = files.analysis(file).import_sites.iter();
+        for (site, answer) in sites.zip(compiled.code_answers) {
+            if let ImportSiteKind::RequireResolve(call) = site.kind
+                && let CodeAnswer::File(resolved) = *answer
+                && !is_in_left_out_code(files, left_out, file, call)
+            {
+                let from = (entry, path_of(file));
+                embed_unless_code(files, sources, provider, from, path_of(resolved));
+            }
+        }
+    }
+}
+
 /// False where no path of a file is written that the code of the file with `analysis` may read.
 fn names_paths(analysis: &FileAnalysis<'_>) -> bool {
     !analysis.unknown_path_reads.is_empty()
@@ -777,17 +826,26 @@ fn warn_about_unembedded_reads(
             }
         }
         let analysis = files.analysis(file);
-        let started = (analysis.named_paths.iter()).filter(|it| it.needed_on_disk.is_some());
-        let started: FxHashSet<Atom> = started.map(|it| it.path).collect();
+        let is_needed =
+            |it: &&NamedPath| !matches!(it.needed_on_disk, None | Some(DiskUse::Program));
+        let needed = analysis.named_paths.iter().filter(is_needed);
+        let needed: FxHashSet<Atom> = needed.map(|it| it.path).collect();
         for named in analysis.named_paths {
             let path = from_argument(folder, files.atoms.bytes(named.path));
             // `if (fs.existsSync(tool)) command = tool;` names a program to start.
-            let may_be_program = started.contains(&named.path)
-                || (named.callee.is_none() && asked_about.contains(&path));
-            if !may_be_program
+            let may_be_program = named.callee.is_none() && asked_about.contains(&path);
+            let module = path_of(file);
+            let embed = || match (named.needed_on_disk, entry) {
+                (Some(DiskUse::Program), Some(entry)) => {
+                    provider.embed_file_implicitly(entry, module, to_native(&path))
+                }
+                _ => provider.embed_named_file(module, to_native(&path)),
+            };
+            if !needed.contains(&named.path)
+                && !may_be_program
                 && files.by_path.get(&path).is_none()
                 && !is_in_left_out_code(files, left_out, file, named.operand)
-                && provider.embed_named_file(path_of(file), to_native(&path))
+                && embed()
             {
                 named_files.add(file, named.operand, to_native(&path).to_vec());
             }
@@ -1328,6 +1386,7 @@ fn find_excluded_named_paths(
                 .is_some_and(|it| may_read_where_called(files, graph, file, it))
             && names_folder_alone();
         let code = match (named.needed_on_disk, named.is_passed_to_package) {
+            (Some(DiskUse::Program), _) => Code::NamedPathNotEmbedded,
             (Some(_), _) => Code::PathNeededOnDisk,
             (None, true) if is_of_project => Code::NamedPathNotEmbedded,
             _ if is_read_below => Code::NamedPathNotEmbedded,
@@ -1336,7 +1395,9 @@ fn find_excluded_named_paths(
         let is_code = (files.by_path.get(path)).is_some_and(|found| !sources.is_data(found));
         let is_around_module =
             is_at_or_below(module, path) && named.needed_on_disk != Some(DiskUse::WorkingFolder);
-        if is_around_module || is_code || !seen.insert(path) {
+        let is_embedded = matches!(code, Code::NamedPathNotEmbedded)
+            && provider.is_embedded_implicitly(to_native(path));
+        if is_around_module || is_code || is_embedded || !seen.insert(path) {
             continue;
         }
         let is_left_out = match code {
@@ -1756,7 +1817,10 @@ impl Build<'_> {
             graph.set_answers_for_names_itself();
         }
         steps.end_with(|| format!("{project_name}: bind modules"));
-        self.diagnostics.add_module_failures(view, &graph);
+        let host = loaded.project(project).host;
+        let can_read = |path: &[u8]| host.read(path).is_some();
+        self.diagnostics
+            .add_module_failures(view, &graph, &can_read);
         let runs_tests = self.options.load.runs_tests();
         if runs_tests {
             known_helpers.leave_replaceable_variables(&graph);
@@ -2002,6 +2066,8 @@ impl Build<'_> {
                     keep_where_parsers_refused_data(view, &left_out, self.provider);
                     if !self.options.load.runs_tests() {
                         self.describe_guesses(view, &graph, &left_out, contents);
+                        embed_files_for_addons(view.files(), self.provider);
+                        embed_files_resolved(view, &left_out, self.provider);
                         warn_about_unembedded_reads(
                             &mut self.diagnostics,
                             view,

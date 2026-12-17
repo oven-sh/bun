@@ -277,12 +277,13 @@ class ThreadHost final : public ThreadScheduler::Client {
         for (auto& entry : held) {
             keep(entry.promise.get());
             keep(entry.rejectionOwner.get());
+            keep(entry.asyncContext.get());
         }
         setCallsAside(vm, function);
         auto leftByOthers = stateOfThisThread->rejectedPromises.exchangeHeld(vm, stateOfThisThread->ownerOfRejectedPromises, WTF::move(held));
         ASSERT_UNUSED(leftByOthers, leftByOthers.isEmpty());
-        for (auto [promise, owner] : rejections)
-            stateOfThisThread->rejectedPromises.append(vm, stateOfThisThread->ownerOfRejectedPromises, promise, owner);
+        for (auto [promise, owner, asyncContext] : rejections)
+            stateOfThisThread->rejectedPromises.append(vm, stateOfThisThread->ownerOfRejectedPromises, promise, owner, asyncContext);
     }
 
     // A thread-local variable or a member of the VM that is set around a call to script belongs here.
@@ -305,16 +306,18 @@ class ThreadHost final : public ThreadScheduler::Client {
         });
     }
 
-    static NEVER_INLINE Vector<std::pair<JSPromise*, JSObject*>> takeRejections(const ScopedLambda<void(JSValue)>& keep)
+    static NEVER_INLINE Vector<std::tuple<JSPromise*, JSObject*, JSValue>> takeRejections(const ScopedLambda<void(JSValue)>& keep)
     {
         MarkedArgumentBuffer promises;
         MarkedArgumentBuffer owners;
-        stateOfThisThread->rejectedPromises.drainTo(stateOfThisThread->ownerOfRejectedPromises, promises, owners);
-        Vector<std::pair<JSPromise*, JSObject*>> rejections;
+        MarkedArgumentBuffer asyncContexts;
+        stateOfThisThread->rejectedPromises.drainTo(stateOfThisThread->ownerOfRejectedPromises, promises, owners, asyncContexts);
+        Vector<std::tuple<JSPromise*, JSObject*, JSValue>> rejections;
         for (size_t i = 0; i < promises.size(); ++i) {
             keep(promises.at(i));
             keep(owners.at(i));
-            rejections.append({ uncheckedDowncast<JSPromise>(promises.at(i)), owners.at(i).getObject() });
+            keep(asyncContexts.at(i));
+            rejections.append({ uncheckedDowncast<JSPromise>(promises.at(i)), owners.at(i).getObject(), asyncContexts.at(i) });
         }
         return rejections;
     }

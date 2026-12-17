@@ -5106,3 +5106,37 @@ describe("bundler", () => {
     });
   });
 });
+
+describe("an import()ed module with the exports of a CommonJS module", () => {
+  for (const [name, module, read] of [
+    ["only", `export * from "./c.cjs";`, "c"],
+    [
+      "and-its-own",
+      `export * from "./c.cjs"; export const own = "own"; export default "default";`,
+      "c + m.own + m.default",
+    ],
+    ["through-another", `export * from "./through.mjs";`, "c"],
+    ["after-await", `export * from "./c.cjs"; await 0;`, "c"],
+  ]) {
+    itBundled(`splitting/ImportOfExportStarFromCommonJS-${name}`, {
+      files: {
+        "/entry.js": `
+          const m = await import("./module.mjs");
+          console.log(m.${read});
+          const other = await import("./other.mjs");
+          console.log(other.namespace.c, m === (await import("./module.mjs")));
+        `,
+        "/module.mjs": module,
+        "/through.mjs": `export * from "./c.cjs";`,
+        "/other.mjs": `export * as namespace from "./module.mjs";`,
+        "/c.cjs": `var exports = module.exports; exports.c = "c";`,
+      },
+      entryPoints: ["/entry.js"],
+      splitting: true,
+      target: "bun",
+      format: "esm",
+      outdir: "/out",
+      run: { file: "/out/entry.js", stdout: `${name === "and-its-own" ? "cowndefault" : "c"}\nc true` },
+    });
+  }
+});

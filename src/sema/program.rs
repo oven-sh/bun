@@ -9553,6 +9553,13 @@ impl<'s> Files<'s> {
         self.program_errors
     }
 
+    /// See `Options::reports_files_outside_its_roots`.
+    pub fn has_files_outside_its_roots(&self) -> bool {
+        let included = self.include_errors.iter().map(|it| &it.3);
+        let mut problems = self.program_errors.iter().chain(included);
+        problems.any(|problem| matches!(problem.code, 6059 | 6307))
+    }
+
     /// `GetIncludeProcessorDiagnostics`: errors about the inclusion of a file in the program,
     /// reported at a reference to it in `file`. The second and the third fields are the span.
     pub fn include_problems_in(

@@ -39,6 +39,7 @@ use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier};
 use bun_sema::program::{FileId, Sym};
 use bun_sema::resolve::ExternalKind;
 use bun_sema::util::SharedSort;
+use bun_sema_driver::host::to_native;
 use bun_sort::SortByNumber;
 use core::ops::Range;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1162,7 +1163,13 @@ impl RecordBuilder<'_, '_, '_> {
         };
         let kind = graph.external_kind(own);
         let kind = kind.unwrap_or(ExternalKind::UncompiledCode);
-        let path = self.intern_atom(specifier);
+        let path = match kind {
+            ExternalKind::UncompiledCode => self.intern_atom(specifier),
+            ExternalKind::HostValue => {
+                let path = to_native(self.input.atoms.bytes(specifier));
+                self.strings.intern(path)
+            }
+        };
         let mut record = create_record(Interop::of_external(kind), path, path);
         let referrer = ModuleRef::File(importer.file);
         record.referrer = Some(self.input.id_of(importer.project, referrer));

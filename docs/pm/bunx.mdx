@@ -104,7 +104,9 @@ To force a script to always run with Bun, give it a `bun` shebang.
 bunx --minimum-release-age 3d my-cli
 ```
 
-These two are the only settings that `bunx` takes from the `bunfig.toml` of a project. It does not read that file when the working directory is inside `node_modules`. If one of the two files does not parse, `bunx` exits with an error.
+These two are the only settings that `bunx` takes from the `bunfig.toml` of a project. When the working directory is inside `node_modules`, the project is the one that the `node_modules` directory belongs to.
+
+`bunx` reads the two files when it has to install a package, or to run one that it installed earlier. If one of them, or the `package.json` that marks the project, does not parse, `bunx` exits with an error.
 
 ---
 

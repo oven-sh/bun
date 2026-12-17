@@ -133,6 +133,9 @@ pub(crate) struct Options {
     pub(crate) ignore_scripts: bool,
     /// In seconds, as typed. It's forwarded to `bun add` and is part of the cache directory's name.
     pub(crate) minimum_release_age: Option<&'static [u8]>,
+    /// `--minimum-release-age-excludes` in `BUN_OPTIONS`, which `bun add` reads too. It replaces
+    /// the lists of the bunfig.toml files, and is part of the cache directory's name.
+    pub(crate) minimum_release_age_excludes: Vec<&'static [u8]>,
     /// Forwarded to `bun add`, like `ca` and `cafile`. It's part of the cache directory's name.
     pub(crate) registry: Option<&'static [u8]>,
     pub(crate) ca: Vec<&'static [u8]>,
@@ -269,6 +272,11 @@ impl Options {
                     Global::exit(0);
                 } else if Global::is_ca_store_flag(positional) {
                     ca_store_flags.push(positional);
+                } else if is_from_bun_options(argv[i])
+                    && let Some(excludes) =
+                        Self::flag_value(argv, &mut i, "--minimum-release-age-excludes")
+                {
+                    opts.minimum_release_age_excludes.push(excludes);
                 } else if positional == b"--" || is_from_bun_options(argv[i]) {
                 } else if let Some(value_is_next_arg) = CommandLineArguments::bunx_skips_flag(
                     positional,
@@ -750,17 +758,6 @@ impl BunxCommand {
         Some([RealFS::platform_temp_dir(), prefix.as_bytes(), package_fmt].concat())
     }
 
-    /// Whether `dir` has a bunfig.toml, from the listing that the resolver keeps of the working
-    /// directory and of each directory above it. `true` without a listing.
-    fn lists_bunfig(transpiler: &mut Transpiler, dir: &[u8]) -> bool {
-        let Ok(Some(info)) = transpiler.resolver.read_dir_info(dir) else {
-            return true;
-        };
-        let mut entries = bun_resolver::fs::FileSystem::get().fs.entries.lock();
-        info.get_entries(&mut entries, transpiler.resolver.generation)
-            .is_none_or(|entries| entries.has_comptime_query(b"bunfig.toml"))
-    }
-
     /// The flag splits its value at each comma and trims the parts. An entry that this would
     /// change could exempt another package than it does for `bun add` in the project.
     fn exit_if_not_forwardable(excludes: &[Box<[u8]>], project: &[u8]) {
@@ -1013,6 +1010,11 @@ impl BunxCommand {
             package_fmt.extend_from_slice(b"+min-age=");
             package_fmt.extend_from_slice(age);
         }
+        if !opts.minimum_release_age_excludes.is_empty() {
+            let excludes = opts.minimum_release_age_excludes.join(b",".as_slice());
+            package_fmt
+                .extend_from_slice(format!("+min-age-excludes={:x}", hash(&excludes)).as_bytes());
+        }
         if let Some(registry) = opts.registry {
             package_fmt.extend_from_slice(format!("+registry={:x}", hash(registry)).as_bytes());
         }
@@ -1110,16 +1112,16 @@ impl BunxCommand {
 
         // 2. The project's installed copy of the package. It is skipped when the user typed a
         // version, a tag, or a URL, because that says where the package must come from.
-        let find_project = || {
-            bun_install::package_manager_real::project_directory(top_level_dir)
-                .unwrap_or(top_level_dir)
+        let find_project = |dir: &'static [u8]| {
+            let (project, unreadable) = bun_install::package_manager_real::project_directory(dir);
+            (project.unwrap_or(dir), unreadable)
         };
-        let mut project: Option<&[u8]> = None;
+        let mut project = None;
         if !is_versioned {
             let found = match Self::find_in_project(
                 this_transpiler,
                 top_level_dir,
-                *project.insert(find_project()),
+                project.insert(find_project(top_level_dir)).0,
                 result_package_name,
                 initial_bin_name,
                 opts.binary_name.is_some(),
@@ -1166,34 +1168,44 @@ impl BunxCommand {
         }
 
         // The project's bunfig.toml gates the install by release age, as it does for `bun add` in
-        // the project. A working directory in `node_modules` is a dependency's: a lifecycle script,
-        // or the node-gyp of `bun install`.
-        let mut gating_project: Option<&[u8]> = None;
-        if !strings::contains(top_level_dir, bun_paths::NODE_MODULES_NEEDLE)
-            && bun_paths::ancestors(top_level_dir)
-                .any(|dir| Self::lists_bunfig(this_transpiler, dir))
-        {
-            let project = project.unwrap_or_else(find_project);
-            if Self::lists_bunfig(this_transpiler, project) {
-                gating_project = Some(project);
-            }
+        // the project. In `node_modules`, that is the project that installed the package: a
+        // lifecycle script, or the node-gyp of `bun install`.
+        let installing_dir = bun_install::package_manager_real::installing_directory(top_level_dir);
+        let (gating_project, unreadable) = project
+            .filter(|_| installing_dir.len() == without_trailing_sep(top_level_dir).len())
+            .unwrap_or_else(|| find_project(installing_dir));
+        if let Some(package_json) = unreadable {
+            Output::err_generic(
+                "cannot read or parse {}",
+                (bun_core::fmt::quote(&package_json),),
+            );
+            bun_core::note!(
+                "bunx reads minimumReleaseAge from the bunfig.toml of the project, and this file can be the project's"
+            );
+            Global::exit(1);
         }
-        let config = match bun_install::package_manager_real::bunx_config(
+        let config = bun_install::package_manager_real::bunx_config(
             env_loader,
             top_level_dir,
             gating_project,
-        ) {
-            Ok(config) => config,
-            Err(path) => {
-                Output::err_generic(
-                    "cannot read or parse {}, refusing to install packages",
-                    (bun_core::fmt::quote(&path),),
-                );
-                Global::exit(1);
+        )
+        .unwrap_or_else(|bunfig| {
+            if bunfig.log.has_any() {
+                let _ = bunfig.log.print(Output::error_writer());
+                Output::print_error("\n");
             }
-        };
-        let project_excludes: &[Box<[u8]>] = config.project.excludes.as_deref().unwrap_or_default();
-        Self::exit_if_not_forwardable(project_excludes, gating_project.unwrap_or_default());
+            Output::err_generic(
+                "failed to load bunfig {}",
+                (bun_core::fmt::quote(&bunfig.path),),
+            );
+            bun_core::note!("bunx reads minimumReleaseAge from this file");
+            Global::exit(1);
+        });
+        // A list in `BUN_OPTIONS` replaces the project's, as it does for `bun add`.
+        let project_excludes: &[Box<[u8]>] = (config.project.excludes.as_deref())
+            .filter(|_| opts.minimum_release_age_excludes.is_empty())
+            .unwrap_or_default();
+        Self::exit_if_not_forwardable(project_excludes, gating_project);
         // The spawned `bun add` reads the user's bunfig itself, and a flag overrides that file.
         for (source, gate) in [("user", &config.user), ("project", &config.project)] {
             if let Some(key) = gate.key() {
@@ -1341,9 +1353,12 @@ impl BunxCommand {
             resolved.copy_trailing_sep_from(path);
             resolved
         });
-        let project_age = (config.project.age_ms)
-            .filter(|_| opts.minimum_release_age.is_none())
-            .map(|ms| (ms / bun_core::time::MS_PER_S as f64).to_string());
+        // `bun add` multiplies the seconds again. A value that overflowed stays infinite there.
+        let project_age = (config.project.age_ms).map(|ms| {
+            (ms / bun_core::time::MS_PER_S as f64)
+                .min(f64::MAX)
+                .to_string()
+        });
         let flags_with_value: Vec<Vec<u8>> = [
             (
                 b"--minimum-release-age=".as_slice(),

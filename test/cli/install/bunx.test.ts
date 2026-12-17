@@ -3751,8 +3751,9 @@ describe("minimumReleaseAge in a bunfig.toml", () => {
       { ...fixturePackage("tool", "1.0.0", "tool"), daysOld: 30 },
       { ...fixturePackage("tool", "2.0.0", "tool"), daysOld: 1 },
     );
-  const bunfig = (age: number | string, excludes?: string[]) =>
-    `[install]\nminimumReleaseAge = ${JSON.stringify(age)}\n` +
+  const bunfig = (age?: number | string, excludes?: string[]) =>
+    "[install]\n" +
+    (age === undefined ? "" : `minimumReleaseAge = ${JSON.stringify(age)}\n`) +
     (excludes ? `minimumReleaseAgeExcludes = ${JSON.stringify(excludes)}\n` : "");
   /** A project whose root has `contents` as its bunfig.toml, and a workspace member. */
   const project = (contents: string): DirectoryTree => ({
@@ -3762,13 +3763,16 @@ describe("minimumReleaseAge in a bunfig.toml", () => {
       packages: { member: { "package.json": JSON.stringify({ name: "member" }) } },
     },
   });
+  const hash = (...parts: (string | Uint8Array)[]) =>
+    Bun.hash.wyhash(Buffer.concat(parts.map(part => Buffer.from(part)))).toString(16);
   /** What the name of a tree has for a bunfig.toml with these settings. */
   const key = (seconds: number | undefined, excludes: string[] = []) => {
     const ms = new Uint8Array(new Float64Array([(seconds ?? 0) * 1000]).buffer);
     const age = seconds === undefined ? [] : ["b\0minimumReleaseAge\0", ms, "\0"];
-    const settings = [...age, ...excludes.map(entry => `b\0minimumReleaseAgeExcludes\0${entry}\0`)];
-    return Bun.hash.wyhash(Buffer.concat(settings.map(part => Buffer.from(part)))).toString(16);
+    return hash(...age, ...excludes.map(entry => `b\0minimumReleaseAgeExcludes\0${entry}\0`));
   };
+  const ranOld = { stdout: "tool 1.0.0\n", exitCode: 0 };
+  const ranNew = { stdout: "tool 2.0.0\n", exitCode: 0 };
   const blocked = {
     stdout: "",
     stderr: expect.stringContaining("all versions blocked by minimum-release-age"),
@@ -3783,14 +3787,13 @@ describe("minimumReleaseAge in a bunfig.toml", () => {
         using box = sandbox(registry, project(bunfig(age)));
         for (const cwd of [box.cwd, join(box.cwd, "packages", "member")]) {
           for (const spec of ["tool", "tool@latest"]) {
-            expect(await box.run([spec], { cwd })).toMatchObject({ stdout: "tool 1.0.0\n", exitCode: 0 });
+            expect(await box.run([spec], { cwd })).toMatchObject(ranOld);
           }
         }
         // Not the bunfig.toml of the working directory.
         writeFileSync(join(box.cwd, "packages", "member", "bunfig.toml"), bunfig(0));
         expect(await box.run(["tool"], { cwd: join(box.cwd, "packages", "member") })).toMatchObject({
-          stdout: "tool 1.0.0\n",
-          exitCode: 0,
+          ...ranOld,
           requests: [],
         });
       },
@@ -3799,7 +3802,7 @@ describe("minimumReleaseAge in a bunfig.toml", () => {
     it.concurrent("is that of the working directory when no package.json is above it", async () => {
       using registry = await oldAndNew();
       using box = sandbox(registry, { cwd: { "bunfig.toml": bunfig(tenDays) } });
-      expect(await box.run(["tool"])).toMatchObject({ stdout: "tool 1.0.0\n", exitCode: 0 });
+      expect(await box.run(["tool"])).toMatchObject(ranOld);
     });
 
     it.concurrent("fails when no version is old enough", async () => {
@@ -3821,55 +3824,146 @@ describe("minimumReleaseAge in a bunfig.toml", () => {
       });
     });
 
+    it.concurrent("gates bunx in a script of the project that bun install runs", async () => {
+      using registry = await oldAndNew();
+      using box = sandbox(registry, {
+        cwd: {
+          "package.json": JSON.stringify({
+            name: "root",
+            scripts: { postinstall: `"${bunExe()}" x tool > postinstall.txt` },
+          }),
+          "bunfig.toml": bunfig(tenDays),
+        },
+      });
+      expect(await box.run([], { bunx: [bunExe(), "install"] })).toMatchObject({ exitCode: 0 });
+      expect(await Bun.file(join(box.cwd, "postinstall.txt")).text()).toBe("tool 1.0.0\n");
+    });
+
+    // The project that installed the package, as for a file that is run there. Not the package's own bunfig.toml.
+    it.concurrent("gates bunx in a directory of the project's node_modules", async () => {
+      using registry = await oldAndNew();
+      using box = sandbox(registry, project(bunfig(tenDays)));
+      const dependency = join(box.cwd, "node_modules", "dependency");
+      mkdirSync(dependency, { recursive: true });
+      writeFileSync(join(dependency, "package.json"), JSON.stringify({ name: "dependency", version: "1.0.0" }));
+      writeFileSync(join(dependency, "bunfig.toml"), bunfig(0));
+      expect(await box.run(["tool"], { cwd: dependency })).toMatchObject(ranOld);
+      expect(existsSync(box.tree(`tool@latest+project-${key(tenDays)}`))).toBe(true);
+    });
+
+    // `bun add` in the member finds the root through the path as typed.
+    it.concurrent.skipIf(isWindows)("gates bunx in a workspace member that is a link", async () => {
+      using registry = await oldAndNew();
+      using box = sandbox(registry, {
+        cwd: {
+          "package.json": JSON.stringify({ name: "root", workspaces: ["packages/*"] }),
+          "bunfig.toml": bunfig(tenDays),
+          packages: {},
+        },
+        elsewhere: { member: { "package.json": JSON.stringify({ name: "member" }) } },
+      });
+      const member = join(box.cwd, "packages", "member");
+      symlinkSync(join(box.dir, "elsewhere", "member"), member);
+      expect(await box.run(["tool"], { cwd: member, env: { ...box.env, PWD: member } })).toMatchObject(ranOld);
+    });
+
+    // `bun add` in the member stops too: the file can name the member's workspace root.
+    it.concurrent("a package.json above that does not parse stops bunx", async () => {
+      using registry = await oldAndNew();
+      using box = sandbox(registry, project(bunfig(tenDays)));
+      writeFileSync(join(box.cwd, "package.json"), "{ malformed");
+      expect(await box.run(["tool"], { cwd: join(box.cwd, "packages", "member") })).toEqual({
+        stdout: "",
+        stderr:
+          `error: cannot read or parse "${join(box.cwd, "package.json")}"\n` +
+          "note: bunx reads minimumReleaseAge from the bunfig.toml of the project, and this file can be the project's\n",
+        exitCode: 1,
+        requests: [],
+      });
+    });
+
     it.concurrent.each([[["tool"]], [["other", "tool@2.0.0 || 2.0.1"]]])(
       "minimumReleaseAgeExcludes = %j exempts the package",
       async excludes => {
         using registry = await oldAndNew();
         using box = sandbox(registry, project(bunfig(tenDays, excludes)));
-        expect(await box.run(["tool"])).toMatchObject({ stdout: "tool 2.0.0\n", exitCode: 0 });
+        expect(await box.run(["tool"])).toMatchObject(ranNew);
         expect(existsSync(box.tree(`tool@latest+project-${key(tenDays, excludes)}`))).toBe(true);
       },
     );
 
     // `bun add` in the project reads the file as one entry, which names no package. The flag would read two.
-    it.concurrent.each(["other,tool", " tool", "tool\t"])(
+    it.concurrent.each(["other,tool", " tool", "tool\t", "tool\0x"])(
       "a minimumReleaseAgeExcludes entry %j is refused",
       async entry => {
         using registry = await oldAndNew();
         using box = sandbox(registry, project(bunfig(tenDays, [entry])));
         expect(await box.run(["tool"])).toEqual({
           stdout: "",
-          stderr: `error: invalid minimumReleaseAgeExcludes entry ${JSON.stringify(entry)} in ${JSON.stringify(join(box.cwd, "bunfig.toml"))}: expected one package, without "," or whitespace around it\n`,
+          stderr: `error: invalid minimumReleaseAgeExcludes entry ${JSON.stringify(entry)} in "${join(box.cwd, "bunfig.toml")}": expected one package, without "," or whitespace around it\n`,
           exitCode: 1,
           requests: [],
         });
       },
     );
 
-    it.concurrent("overrides the user's bunfig.toml, and the flag overrides both", async () => {
+    it.concurrent("overrides the age of the user's bunfig.toml", async () => {
       using registry = await oldAndNew();
-      using box = sandbox(registry, project(bunfig(0)));
+      using box = sandbox(registry, project(`[install]\nexact = true\n`));
+      writeFileSync(join(box.home, ".bunfig.toml"), bunfig(tenDays));
+      expect(await box.run(["tool"])).toMatchObject(ranOld);
+
+      writeFileSync(join(box.cwd, "bunfig.toml"), bunfig(0));
+      expect(await box.run(["tool"])).toMatchObject(ranNew);
+      const trees = [`tool@latest+user-${key(tenDays)}`, `tool@latest+user-${key(tenDays)}+project-${key(0)}`];
+      expect(trees.map(tree => existsSync(box.tree(tree)))).toEqual([true, true]);
+    });
+
+    it.concurrent("overrides the excludes of the user's bunfig.toml, and not its age", async () => {
+      using registry = await oldAndNew();
+      using box = sandbox(registry, project(bunfig(undefined, ["tool"])));
+      writeFileSync(join(box.home, ".bunfig.toml"), bunfig(tenDays));
+      expect(await box.run(["tool"])).toMatchObject(ranNew);
+      const tree = `tool@latest+user-${key(tenDays)}+project-${key(undefined, ["tool"])}`;
+      expect(existsSync(box.tree(tree))).toBe(true);
+
       writeFileSync(join(box.home, ".bunfig.toml"), bunfig(tenDays, ["tool"]));
-      expect(await box.run(["tool"])).toMatchObject({ stdout: "tool 2.0.0\n", exitCode: 0 });
-
-      writeFileSync(join(box.cwd, "bunfig.toml"), bunfig(tenDays, ["other"]));
-      expect(await box.run(["tool"])).toMatchObject({ stdout: "tool 1.0.0\n", exitCode: 0 });
+      writeFileSync(join(box.cwd, "bunfig.toml"), bunfig(undefined, ["other"]));
+      expect(await box.run(["tool"])).toMatchObject(ranOld);
       // An empty list is no setting.
-      writeFileSync(join(box.cwd, "bunfig.toml"), bunfig(tenDays, []));
-      expect(await box.run(["tool"])).toMatchObject({ stdout: "tool 2.0.0\n", exitCode: 0 });
+      writeFileSync(join(box.cwd, "bunfig.toml"), bunfig(undefined, []));
+      expect(await box.run(["tool"])).toMatchObject(ranNew);
+    });
 
-      writeFileSync(join(box.cwd, "bunfig.toml"), bunfig(8640000000));
-      writeFileSync(join(box.home, ".bunfig.toml"), "");
+    it.concurrent("--minimum-release-age overrides its age, and not its excludes", async () => {
+      using registry = await oldAndNew();
+      using box = sandbox(registry, project(bunfig(8640000000)));
       expect(await box.run(["tool"])).toMatchObject(blocked);
-      expect(await box.run(["--minimum-release-age=0", "tool"])).toMatchObject({ stdout: "tool 2.0.0\n", exitCode: 0 });
+      expect(await box.run(["--minimum-release-age=0", "tool"])).toMatchObject(ranNew);
       expect(existsSync(box.tree(`tool@latest+min-age=0+project-${key(8640000000)}`))).toBe(true);
+
+      writeFileSync(join(box.cwd, "bunfig.toml"), bunfig(0, ["other"]));
+      expect(await box.run(["--minimum-release-age=10d", "tool"])).toMatchObject(ranOld);
+      writeFileSync(join(box.cwd, "bunfig.toml"), bunfig(0, ["tool"]));
+      expect(await box.run(["--minimum-release-age=10d", "tool"])).toMatchObject(ranNew);
+    });
+
+    // As for `bun add` in the project, which reads the flag from there too.
+    it.concurrent("--minimum-release-age-excludes in BUN_OPTIONS replaces its excludes", async () => {
+      using registry = await oldAndNew();
+      using box = sandbox(registry, project(bunfig(tenDays, ["tool"])));
+      const env = { ...box.env, BUN_OPTIONS: "--minimum-release-age-excludes=other" };
+      expect(await box.run(["tool"], { env })).toMatchObject(ranOld);
+      const tree = `tool@latest+min-age-excludes=${hash("other")}+project-${key(tenDays, ["tool"])}`;
+      expect(existsSync(box.tree(tree))).toBe(true);
+      expect(await box.run(["tool"])).toMatchObject(ranNew);
     });
 
     // The hash is a part of the names of the trees that users have.
     it.concurrent("is in the name of the tree", async () => {
       using registry = await oldAndNew();
       using box = sandbox(registry, project(bunfig(172800, ["other"])));
-      expect(await box.run(["tool"])).toMatchObject({ stdout: "tool 1.0.0\n", exitCode: 0 });
+      expect(await box.run(["tool"])).toMatchObject(ranOld);
       expect(key(172800, ["other"])).toBe("7ccbfe934e8eed26");
       expect(existsSync(box.tree("tool@latest+project-7ccbfe934e8eed26"))).toBe(true);
     });
@@ -3877,70 +3971,74 @@ describe("minimumReleaseAge in a bunfig.toml", () => {
     it.concurrent("a project without the setting has the tree of no project", async () => {
       using registry = await oldAndNew();
       using box = sandbox(registry, project(`[install]\nexact = true\n`));
-      expect(await box.run(["tool"])).toMatchObject({ stdout: "tool 2.0.0\n", exitCode: 0 });
-      expect(await box.run(["tool"], { cwd: box.home })).toMatchObject({
-        stdout: "tool 2.0.0\n",
-        exitCode: 0,
-        requests: [],
-      });
+      expect(await box.run(["tool"])).toMatchObject(ranNew);
+      expect(await box.run(["tool"], { cwd: box.home })).toMatchObject({ ...ranNew, requests: [] });
       expect(existsSync(box.tree("tool@latest"))).toBe(true);
-    });
-
-    // A dependency's directory: what is there is not the user's.
-    it.concurrent("is not read from a working directory in node_modules", async () => {
-      using registry = await oldAndNew();
-      using box = sandbox(registry, project(bunfig(tenDays)));
-      const dependency = join(box.cwd, "node_modules", "dependency");
-      mkdirSync(dependency, { recursive: true });
-      writeFileSync(join(dependency, "package.json"), JSON.stringify({ name: "dependency", version: "1.0.0" }));
-      writeFileSync(join(dependency, "bunfig.toml"), bunfig(0));
-      writeFileSync(join(box.home, ".bunfig.toml"), bunfig(tenDays));
-      expect(await box.run(["tool"], { cwd: dependency })).toMatchObject({ stdout: "tool 1.0.0\n", exitCode: 0 });
-      expect(existsSync(box.tree(`tool@latest+user-${key(tenDays)}`))).toBe(true);
     });
   });
 
   describe.each([
-    ["the project's bunfig.toml", (box: { cwd: string }) => join(box.cwd, "bunfig.toml"), "project"],
-    ["~/.bunfig.toml", (box: { home: string }) => join(box.home, ".bunfig.toml"), "user"],
-  ])("in %s", (_, fileOf, source) => {
+    ["the project's bunfig.toml", (box: { cwd: string }) => join(box.cwd, "bunfig.toml")],
+    ["~/.bunfig.toml", (box: { home: string }) => join(box.home, ".bunfig.toml")],
+  ])("in %s", (name, fileOf) => {
+    const source = name === "~/.bunfig.toml" ? "user" : "project";
+
     it.concurrent("a tree that was installed without it is not used", async () => {
       using registry = await oldAndNew();
       using box = sandbox(registry, project(""));
       const file = fileOf(box);
-      expect(await box.run(["tool"])).toMatchObject({ stdout: "tool 2.0.0\n", exitCode: 0 });
+      expect(await box.run(["tool"])).toMatchObject(ranNew);
 
       writeFileSync(file, bunfig(tenDays));
       expect(await box.run(["--no-install", "tool"])).toMatchObject({ stdout: "", exitCode: 1, requests: [] });
-      expect(await box.run(["tool"])).toMatchObject({ stdout: "tool 1.0.0\n", exitCode: 0 });
-      expect(await box.run(["tool"])).toMatchObject({ stdout: "tool 1.0.0\n", stderr: "", exitCode: 0, requests: [] });
+      expect(await box.run(["tool"])).toMatchObject(ranOld);
+      expect(await box.run(["tool"])).toMatchObject({ ...ranOld, stderr: "", requests: [] });
 
       writeFileSync(file, bunfig(8640000000));
       expect(await box.run(["tool"])).toMatchObject(blocked);
 
       writeFileSync(file, "");
-      expect(await box.run(["tool"])).toMatchObject({ stdout: "tool 2.0.0\n", stderr: "", exitCode: 0, requests: [] });
-      expect([
-        existsSync(box.tree("tool@latest")),
-        existsSync(box.tree(`tool@latest+${source}-${key(tenDays)}`)),
-      ]).toEqual([true, true]);
+      expect(await box.run(["tool"])).toMatchObject({ ...ranNew, stderr: "", requests: [] });
+      const trees = ["tool@latest", `tool@latest+${source}-${key(tenDays)}`];
+      expect(trees.map(tree => existsSync(box.tree(tree)))).toEqual([true, true]);
     });
 
     // What the file would have set is not known, so neither is which tree is the right one.
-    it.concurrent("a file that does not parse stops bunx, also when it has a tree", async () => {
-      using registry = await oldAndNew();
-      using box = sandbox(registry, project(""));
-      const file = fileOf(box);
-      expect(await box.run(["tool"])).toMatchObject({ stdout: "tool 2.0.0\n", exitCode: 0 });
+    it.concurrent.each([[["tool"]], [["--no-install", "tool"]]])(
+      "a file that does not parse stops bunx %j, which has a tree",
+      async args => {
+        using registry = await oldAndNew();
+        using box = sandbox(registry, project(""));
+        const file = fileOf(box);
+        expect(await box.run(["tool"])).toMatchObject(ranNew);
 
-      writeFileSync(file, "[install\n");
-      expect(await box.run(["tool"])).toEqual({
-        stdout: "",
-        stderr: `error: cannot read or parse ${JSON.stringify(file)}, refusing to install packages\n`,
-        exitCode: 1,
-        requests: [],
-      });
-    });
+        writeFileSync(file, "[install\n");
+        const result = await box.run(args);
+        expect(result.stderr).toContain("bunfig.toml:1:9\n");
+        expect(result.stderr).toEndWith(
+          `\nerror: failed to load bunfig "${file}"\nnote: bunx reads minimumReleaseAge from this file\n`,
+        );
+        expect(result).toMatchObject({ stdout: "", exitCode: 1, requests: [] });
+      },
+    );
+
+    // bunx reads the file only to install a package, or to run one that it installed.
+    it.concurrent.each([["[install\n"], [bunfig(tenDays, ["a,b"])]])(
+      "%j is not read for a command of the project",
+      async contents => {
+        using box = sandbox();
+        writeFileSync(fileOf(box), contents);
+        addLocalBin(box.cwd, "local-tool", `console.log("local");`);
+        addLocalPackage(box.cwd, "@scope/pkg", "1.0.0", "tool");
+
+        expect(await box.run(["local-tool"])).toMatchObject({ stdout: "local\n", stderr: "", exitCode: 0 });
+        expect(await box.run(["@scope/pkg"])).toMatchObject({
+          stdout: "tool of @scope/pkg 1.0.0\n",
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+    );
   });
 });
 

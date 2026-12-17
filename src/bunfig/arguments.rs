@@ -136,28 +136,43 @@ fn file_has_security_scanner(config_path: &ZStr) -> Result<bool, Box<[u8]>> {
     }
 }
 
+/// A bunfig whose `[install]` section doesn't parse.
+pub struct UnusableBunfig {
+    pub path: Box<[u8]>,
+    /// What is wrong, and where.
+    pub log: bun_ast::Log,
+}
+
 /// Reads the `[install]` section of the `bunfig.toml` in `dir`, the way `bun install` run in `dir`
-/// would. `Err` holds the path of the file if it doesn't parse.
-pub fn load_install_section(dir: &[u8]) -> Result<Option<Box<api::BunInstall>>, Box<[u8]>> {
+/// would.
+pub fn load_install_section(dir: &[u8]) -> Result<Option<Box<api::BunInstall>>, UnusableBunfig> {
     read_install_section(&Path::resolve(&[dir, b"bunfig.toml"]))
 }
 
 /// Like [`load_install_section`], but reads the user's global `.bunfig.toml`.
-pub fn load_user_install_section() -> Result<Option<Box<api::BunInstall>>, Box<[u8]>> {
+pub fn load_user_install_section() -> Result<Option<Box<api::BunInstall>>, UnusableBunfig> {
     match get_home_config_path() {
         Some(config_path) => read_install_section(&config_path),
         None => Ok(None),
     }
 }
 
-fn read_install_section(config_path: &ZStr) -> Result<Option<Box<api::BunInstall>>, Box<[u8]>> {
-    let path = config_path.as_bytes();
+fn read_install_section(
+    config_path: &ZStr,
+) -> Result<Option<Box<api::BunInstall>>, UnusableBunfig> {
     let source =
         match bun_ast::to_source(config_path, bun_ast::ToSourceOptions { convert_bom: true }) {
             Ok(source) => source,
             Err(_) => return Ok(None),
         };
-    Bunfig::parse_install_section(&source).map_err(|_| path.into())
+    let log = bun_ast::Log::init();
+    match Bunfig::parse_install_section(&source, &log) {
+        Ok(install) => Ok(install),
+        Err(_) => Err(UnusableBunfig {
+            path: config_path.as_bytes().into(),
+            log,
+        }),
+    }
 }
 
 pub fn load_config_path(

@@ -1354,11 +1354,12 @@ impl Bunfig {
     /// Returns the settings in the file's `[install]` section without applying them.
     pub(crate) fn parse_install_section(
         source: &bun_ast::Source,
+        log: &bun_ast::Log,
     ) -> crate::Result<Option<Box<api::BunInstall>>> {
         // The AST store is not reset afterwards, because the caller may be in the middle of
         // parsing a module whose nodes live in the same store.
         bun_ast::initialize_store();
-        let (log, bump) = (&bun_ast::Log::init(), &Bump::borrowing_default());
+        let bump = &Bump::borrowing_default();
         let file = TOML::parse(source, log, bump, true)?;
         bun_analytics::features::bunfig.fetch_add(1, Ordering::Relaxed);
         let Some(section) = file.get_object(b"install") else {

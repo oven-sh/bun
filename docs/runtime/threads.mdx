@@ -865,6 +865,8 @@ A timer that a `"close"` or `"error"` listener starts while its thread is ending
 
 Such a timer, or one that the listener starts from `setImmediate()`, can fire if other work reaches the thread while it's ending. That happens when it leaves an unref'd `Worker`, when a listener starts file I/O, when another thread aborts a signal that it listens to, or when a thread on the same native thread runs `Bun.build()` with a plugin. An interval, or a timer that connects again, then keeps the thread alive. Remove the listener when the thread is done.
 
+If a promise is rejected in a thread's last timer or immediate, a timer that an async `"unhandledRejection"` listener starts after an `await` doesn't fire. To fail the process, set `process.exitCode` before the listener's first `await`.
+
 A thread that is ending can cancel the timers of an async `Bun.build()` plugin of another thread on the same native thread, and that build then hangs. Run such builds on the main thread.
 
 `beforeExit` can fire more than once in a program that has started threads, for example if an unref'd child process of a thread that has ended exits at that moment. Use `process.once()` for a listener that must run only once.

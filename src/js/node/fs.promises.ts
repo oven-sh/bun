@@ -197,8 +197,7 @@ function settleFromNodeCallback<T>(
 }
 
 async function opendir(dir: string, options?) {
-  // Delegate to the callback form so the eager path check (ENOTDIR/ENOENT at
-  // open time, like node) runs on an async stat instead of blocking.
+  // The callback form opens the directory on the thread pool and makes the Dir of what it opened.
   const { promise, resolve, reject } = Promise.withResolvers<import("node:fs").Dir>();
   require("node:fs").opendir(
     dir,

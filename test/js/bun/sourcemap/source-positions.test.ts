@@ -591,6 +591,16 @@ describe.concurrent("a value that takes the place of an expression is where the 
 
   test("in the errors of a build", () => check(values, ["require(", ");"], 1, build));
 
+  test.each([
+    ["O", ["v.a", "v.b.c"]],
+    ["L", ["v[1]"]],
+    ["J", ["v.a", "v.list[0]"]],
+    [`"a"`, ["O[v]", "J[v]"]],
+    ["object", ["v().a", "v().b.c"]],
+  ])("after a variable that holds %s is inlined", (value, uses) =>
+    check(uses, [`try { let v = ${value}; throw 1 + (0, `, called[1]], 0, ["values.ts"]),
+  );
+
   test("if it contains itself", () => check(["cycle()"], ["x = ", ";"], 1, build));
 
   test("with all that is inside of it", async () => {

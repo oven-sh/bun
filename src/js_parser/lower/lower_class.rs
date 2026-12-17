@@ -706,7 +706,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
             let is_captured = is_computed && needs_value_of_key;
             if is_captured {
-                let (ref_, assign) = self.capture(p, b"_computedKey", key);
+                let (ref_, assign) = self.capture_key(p, key);
                 self.append_to_computed_property_chain(assign);
                 element.key_no_side_effects = Self::use_ref(p, ref_, key.loc);
             }
@@ -741,7 +741,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         if let Some((element, mut before, must_capture)) = last_key {
             let mut key = element.key_no_side_effects;
             if must_capture {
-                let (ref_, assign) = self.capture(p, b"_computedKey", key);
+                let (ref_, assign) = self.capture_key(p, key);
                 before = before.join_with_comma(assign);
                 key = Self::use_ref(p, ref_, key.loc);
             }
@@ -758,6 +758,21 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             ..Default::default()
         });
         (self.out.static_prologue).push(delete(member(this(loc), key)));
+    }
+
+    /// `_computedKey = Reflect.ownKeys({ [key]: 0 })[0]`, so that each later use has the same
+    /// property key. Not a runtime helper: an undecorated `accessor` is printed without imports.
+    /// Where the file has a `Reflect` of its own, such as the class, the key stays as it is.
+    fn capture_key(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, key: Expr) -> (Ref, Expr) {
+        let is_bound = |symbol: &js_ast::Symbol| symbol.kind != SymbolKind::Unbound;
+        if p.symbol_in_scope(b"Reflect").is_some_and(is_bound) {
+            return self.capture(p, b"_computedKey", key);
+        }
+        let loc = key.loc;
+        let reflect = Expr::init_identifier(p.find_symbol(loc, b"Reflect").r#ref, loc);
+        let holder = object(&[(key, number(0, loc))], loc);
+        let keys = call(dot(reflect, b"ownKeys", loc), &[holder], loc);
+        self.capture(p, b"_computedKey", member(keys, number(0, loc)))
     }
 
     fn append_to_computed_property_chain(&mut self, expr: Expr) {

@@ -61,6 +61,22 @@ describe("Bun.build", () => {
     expect(await outputs[0].text()).toContain("console.log(1);");
   });
 
+  test.concurrent("a package of an isolated install is not read again in its store", async () => {
+    const store = "node_modules/.bun/pkg@1/node_modules/pkg";
+    using dir = tempDir("bun-build-api-isolated-store", {
+      "entry.js": `import "pkg";`,
+      [`${store}/package.json`]: `{ "name": "pkg", "sideEffects": ["./index.js"] }`,
+      [`${store}/index.js`]: `console.log("kept");`,
+      "node_modules/.bun/package.json": `{ <%= invalid %> }`,
+    });
+    symlinkSync(join(String(dir), store), join(String(dir), "node_modules/pkg"), "junction");
+    expect(await bunRun(["build", "--minify", join(String(dir), "entry.js")])).toMatchObject({
+      stdout: `console.log("kept");`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test.concurrent("a file behind a symlink has the package.json and tsconfig.json of its real folder", async () => {
     using dir = tempDir("bun-build-api-symlink-attributes", {
       "app/package.json": `{ "name": "app", "sideEffects": false }`,
@@ -79,16 +95,16 @@ describe("Bun.build", () => {
     expect((await bunRun(outputs[0].path)).stdout).toBe("div object");
   });
 
-  test.concurrent.each([false, true])(
-    "a file behind a symlink that has no tsconfig.json takes that of the link (one above both: %p)",
-    async above => {
+  test.concurrent.each([{}, { "tsconfig.json": `{}` }, { "lib/tsconfig.json": `{}` }])(
+    "a file behind a symlink has the decorators of the link, with %j",
+    async files => {
       using dir = tempDir("bun-build-api-symlink-tsconfig", {
-        ...(above && { "tsconfig.json": `{}` }),
+        ...files,
         "app/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
         "app/entry.ts": `import "./link/model";`,
-        "lib/model.ts": `const log = (_, key) => console.log(key); export class Model { @log save() {} }`,
+        "lib/src/model.ts": `const log = (_, key) => console.log(key); export class Model { @log save() {} }`,
       });
-      symlinkSync(join(String(dir), "lib"), join(String(dir), "app/link"), "junction");
+      symlinkSync(join(String(dir), "lib/src"), join(String(dir), "app/link"), "junction");
       const { outputs } = await Bun.build({
         entrypoints: [join(String(dir), "app/entry.ts")],
         outdir: join(String(dir), "out"),
@@ -96,6 +112,34 @@ describe("Bun.build", () => {
       expect((await bunRun(outputs[0].path)).stdout).toBe("save");
     },
   );
+
+  test.concurrent.each([
+    [{ useDefineForClassFields: false, emitDecoratorMetadata: true }, {}, "metadata"],
+    [
+      { useDefineForClassFields: true },
+      { useDefineForClassFields: false, emitDecoratorMetadata: true },
+      "metadata field",
+    ],
+    [{ emitDecoratorMetadata: false }, { useDefineForClassFields: false, emitDecoratorMetadata: true }, ""],
+  ])("a file behind a symlink keeps its own %j over the %j of the link", async (own, ofLink, expected) => {
+    using dir = tempDir("bun-build-api-symlink-own-settings", {
+      "app/tsconfig.json": JSON.stringify({ compilerOptions: { experimentalDecorators: true, ...ofLink } }),
+      "app/entry.ts": `import "./link/model";`,
+      "lib/tsconfig.json": JSON.stringify({ compilerOptions: own }),
+      "lib/src/model.ts": `
+        const seen = new Set();
+        Reflect.metadata = () => void seen.add("metadata");
+        const log = (_, key) => console.log(key);
+        class Model { field; @log save() {} }
+        console.log(...seen, ...Object.keys(new Model()));`,
+    });
+    symlinkSync(join(String(dir), "lib/src"), join(String(dir), "app/link"), "junction");
+    const { outputs } = await Bun.build({
+      entrypoints: [join(String(dir), "app/entry.ts")],
+      outdir: join(String(dir), "out"),
+    });
+    expect(await bunRun(outputs[0].path)).toMatchObject({ stdout: `save\n${expected}`.trim(), exitCode: 0 });
+  });
 
   // A symlink to a file needs a privilege on Windows.
   test.concurrent.each(isWindows ? ["foo"] : ["foo", "foo/index.js"])(
@@ -2725,6 +2769,37 @@ test.skipIf(!isDebug && !isASAN)(
     // Observed (2 warmup + 8 measured, settled): ~220-250MB with the free,
     // ~590-650MB without it.
     expect(growth).toBeLessThan(400 * 1024 * 1024);
+  },
+  120_000,
+);
+
+// The path is too long for Windows.
+test.skipIf(isWindows)(
+  "Bun.build with preserveSymlinks does not leak a path for each import",
+  async () => {
+    const folder = Array(MAX_PATH_BYTES / 256 - 1)
+      .fill(Buffer.alloc(250, "a"))
+      .join("/");
+    const imports = 1000;
+    using dir = tempDir("preserve-symlinks-leak", {
+      [folder]: {},
+      "lib/tsconfig.json": `{ "compilerOptions": { "paths": { "@/*": ["./*"] } } }`,
+      "lib/a.js": "",
+      "lib/index.js": Array(imports).fill(`import "@/a.js";`).join(""),
+    });
+    const link = join(String(dir), folder, "link");
+    symlinkSync(join(String(dir), "lib"), link);
+    const buildsToLeak80MiB = Math.ceil((80 * 1024 * 1024) / (imports * link.length));
+    const code = `
+    async function build(count) {
+      while (count--) await Bun.build({ entrypoints: [${JSON.stringify(join(link, "index.js"))}], preserveSymlinks: true });
+      Bun.gc(true);
+      return process.memoryUsage.rss();
+    }
+    const before = await build(5);
+    console.log(JSON.stringify({ deltaMiB: ((await build(${buildsToLeak80MiB})) - before) / 1024 / 1024 }));
+  `;
+    await expectRssDeltaBelow(["-e", code], { release: 40, debug: 50 });
   },
   120_000,
 );

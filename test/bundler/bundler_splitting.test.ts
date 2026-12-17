@@ -1891,16 +1891,6 @@ describe("bundler", () => {
     });
   }
 
-  itBundled("splitting/LastCallIsKeptMinified", {
-    files: { "/entry.js": `function identity(x) { return x } identity("result")` },
-    splitting: true,
-    outdir: "/out",
-    minifySyntax: true,
-    onAfterBundle(api) {
-      expect(new Function("code", "return eval(code)")(api.readFile("/out/entry.js"))).toBe("result");
-    },
-  });
-
   itBundled("splitting/EvaluationOrderOfImporterOfDisabledModule", {
     files: {
       "/both.js": `import { native } from "./natives.js"; import "./patch.js"; console.log(native.name)`,

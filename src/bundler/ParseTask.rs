@@ -2027,16 +2027,17 @@ pub mod parse_worker {
     /// the main module in its own output, and it is not in the copy that the output of
     /// another entry point has, so `None` leaves the read to `LinkerContext::main_read`.
     /// `inlines_main`: the build starts its entry point itself, so that one is the main module.
+    /// `can_have_copy`: the build has another entry point, which can import this one.
     pub(crate) fn parse_time_main(
         is_entry_point: bool,
-        is_only_entry_point: bool,
+        can_have_copy: bool,
         inlines_main: bool,
         has_dev_server: bool,
     ) -> Option<bool> {
         if !is_entry_point || (inlines_main && has_dev_server) {
             return Some(false);
         }
-        (inlines_main && is_only_entry_point).then_some(true)
+        (inlines_main && !can_have_copy).then_some(true)
     }
 
     pub(crate) fn run_with_source_code(
@@ -2320,7 +2321,8 @@ pub mod parse_worker {
 
         opts.import_meta_main_value = parse_time_main(
             task.is_entry_point,
-            task.is_only_entry_point,
+            // A framework build has no output that runs as a file. Each of its routes reads `true`.
+            !task.is_only_entry_point && topts.framework.is_none(),
             topts.inline_entrypoint_import_meta_main,
             topts.has_dev_server,
         );
@@ -2581,3 +2583,28 @@ pub mod parse_worker {
 } // end mod parse_worker
 
 pub use parse_worker::on_complete;
+
+#[cfg(test)]
+#[test]
+fn parse_time_main_leaves_an_entry_point_with_a_copy_to_the_linker() {
+    use parse_worker::parse_time_main;
+    for (can_have_copy, inlines_main, has_dev_server) in [
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+        (false, true, false),
+    ] {
+        let not_an_entry_point =
+            parse_time_main(false, can_have_copy, inlines_main, has_dev_server);
+        assert_eq!(not_an_entry_point, Some(false));
+    }
+    // `bun build`: any output can be the file that runs.
+    assert_eq!(parse_time_main(true, false, false, false), None);
+    assert_eq!(parse_time_main(true, true, false, false), None);
+    // `bun build --compile`: the executable runs its first entry point.
+    assert_eq!(parse_time_main(true, false, true, false), Some(true));
+    assert_eq!(parse_time_main(true, true, true, false), None);
+    // The dev server runs no entry point as the main module.
+    assert_eq!(parse_time_main(true, false, true, true), Some(false));
+    assert_eq!(parse_time_main(true, true, true, true), Some(false));
+}

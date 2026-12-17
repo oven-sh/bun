@@ -36,6 +36,8 @@ use core::ptr::NonNull;
 pub(crate) struct BuildContext {
     bundle: NonNull<BundleV2<'static>>,
     pub module_prefix: Box<[u8]>,
+    /// For `bun test --aot`.
+    pub runs_tests: bool,
 }
 
 // SAFETY: immutable after its phase. `build` finishes setting up the carrier before `compile`
@@ -218,6 +220,7 @@ pub(crate) fn with_test_context<R>(
     let context = BuildContext {
         bundle: NonNull::from(&mut *bundle).cast(),
         module_prefix: Box::from(&b"/$bunfs/root/"[..]),
+        runs_tests: false,
     };
     then(&context)
 }
@@ -445,11 +448,13 @@ impl BundlerServices {
         bundle: NonNull<BundleV2<'static>>,
         module_prefix: &[u8],
         user_defined_names: &[Box<[u8]>],
+        runs_tests: bool,
         names_wanted: NamesWanted,
     ) -> BundlerServices {
         let context = BuildContext {
             bundle,
             module_prefix: Box::from(module_prefix),
+            runs_tests,
         };
         let plugins = context
             .bundle()
@@ -1092,6 +1097,7 @@ mod tests {
                     context.bundle_pointer(),
                     &context.module_prefix,
                     &[],
+                    false,
                     NamesWanted {
                         runs_in_place: true,
                         loads_code_from_disk: false,

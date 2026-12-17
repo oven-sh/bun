@@ -17,7 +17,7 @@ pub type DirInfoRef = &'static DirInfo;
 pub struct DirInfo {
     // These objects are immutable, so we can just point to the parent directory
     // and avoid having to lock the cache again
-    pub(crate) parent: Option<DirInfoRef>,
+    pub parent: Option<DirInfoRef>,
 
     // A pointer to the enclosing dirInfo with a valid "browser" field in
     // package.json. We need this to remap paths after they have been resolved.

@@ -201,6 +201,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         NonNull::from(&mut *bundle).cast(),
         module_prefix,
         &aot.user_defined_names,
+        aot.runs_tests,
         NamesWanted {
             runs_in_place: aot.runs_in_place,
             loads_code_from_disk: aot.loads_code_from_disk,

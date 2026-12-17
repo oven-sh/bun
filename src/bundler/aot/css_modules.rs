@@ -6,7 +6,7 @@ use bun_sema::hir_from_data::DataValue;
 
 use super::services::BuildContext;
 pub(crate) use crate::bun_css::css_modules::is_module;
-use crate::css_module_graph::{Failure, load_exports, without_bom};
+use crate::css_module_graph::{Failure, HashedBelow, load_exports, without_bom};
 
 pub(crate) fn exported_names<'s>(
     context: &BuildContext,
@@ -16,9 +16,13 @@ pub(crate) fn exported_names<'s>(
     log: &mut Log,
 ) -> Result<&'s DataValue<'s>, Failed> {
     let contents = without_bom(file.contents.to_vec());
-    match context
-        .with_worker(|transpiler| load_exports(transpiler, file.path, file.loader, &contents))
-    {
+    let hashed_below = match context.runs_tests {
+        true => HashedBelow::PackageDirectory,
+        false => HashedBelow::WorkingDirectory,
+    };
+    match context.with_worker(|transpiler| {
+        load_exports(transpiler, hashed_below, file.path, file.loader, &contents)
+    }) {
         Ok(exports) => {
             let intern = |(name, value): &(Vec<u8>, Vec<u8>)| {
                 (atoms.intern(name), DataValue::String(atoms.intern(value)))

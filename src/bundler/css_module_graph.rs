@@ -39,6 +39,31 @@ impl Host for Transpiler<'static> {
     }
 }
 
+/// The class names that a CSS module exports hold a hash of its path below this directory.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum HashedBelow {
+    /// What the bundler does.
+    WorkingDirectory,
+    /// Snapshots hold the names, so a test gets the same ones in whichever directory `bun test` was started.
+    PackageDirectory,
+}
+
+impl HashedBelow {
+    fn directory(self, host: &mut dyn Host, path_text: &[u8]) -> &'static [u8] {
+        let dir_of_file = match self {
+            HashedBelow::WorkingDirectory => None,
+            HashedBelow::PackageDirectory => bun_paths::dirname(path_text),
+        };
+        dir_of_file
+            .and_then(|dir| host.transpiler().resolver.read_dir_info_ignore_error(dir))
+            .and_then(|dir| {
+                core::iter::successors(Some(dir), |dir| dir.parent)
+                    .find(|dir| dir.package_json.is_some())
+            })
+            .map_or_else(|| FileSystem::get().top_level_dir(), |dir| dir.abs_path)
+    }
+}
+
 pub(crate) fn without_bom(contents: Vec<u8>) -> Vec<u8> {
     match BOM::detect(&contents) {
         Some(bom) => bom.remove_and_convert_to_utf8_and_free(contents),
@@ -77,23 +102,24 @@ impl<'a> CssModuleFile<'a> {
     /// Parses like the bundler, but skips invalid CSS the way a browser does instead of failing the import.
     fn parse(
         host: &mut dyn Host,
+        hashed_below: HashedBelow,
         bump: &'a Arena,
         source_index: usize,
         path_text: &[u8],
         contents: Option<(Loader, &'a [u8])>,
         log: &Log,
     ) -> Result<Self, Failure> {
-        let top_level_dir = FileSystem::get().top_level_dir();
+        let hashed_below = hashed_below.directory(host, path_text);
         let interned = host
             .intern(path_text)
             .or_else(|| as_interned_path(path_text));
         let mut path = Path::init(interned.unwrap_or_else(|| bump.alloc_slice_copy(path_text)));
-        // The pretty path must fit a path buffer. Worst case is "../" per `top_level_dir` component plus `path_text`.
-        if path_text.len() + 2 * top_level_dir.len() < bun_paths::MAX_PATH_BYTES {
+        // The pretty path must fit a path buffer. Worst case is "../" per `hashed_below` component plus `path_text`.
+        if path_text.len() + 2 * hashed_below.len() < bun_paths::MAX_PATH_BYTES {
             path = generic_path_with_pretty_initialized(
                 &path,
                 host.transpiler().options.target,
-                top_level_dir,
+                hashed_below,
                 bump,
             )
             .map_err(Failure::Path)?;
@@ -154,6 +180,7 @@ impl<'a> CssModuleGraph<'a> {
     fn load(
         &mut self,
         host: &mut dyn Host,
+        hashed_below: HashedBelow,
         bump: &'a Arena,
         path_text: &[u8],
         loader: Loader,
@@ -162,6 +189,7 @@ impl<'a> CssModuleGraph<'a> {
     ) -> Result<(), Failure> {
         self.0.push(CssModuleFile::parse(
             host,
+            hashed_below,
             bump,
             0,
             path_text,
@@ -214,7 +242,13 @@ impl<'a> CssModuleGraph<'a> {
                         };
                         let index = self.0.len();
                         self.0.push(CssModuleFile::parse(
-                            host, bump, index, path.text, contents, log,
+                            host,
+                            hashed_below,
+                            bump,
+                            index,
+                            path.text,
+                            contents,
+                            log,
                         )?);
                         index
                     }
@@ -264,6 +298,7 @@ impl<'a> CssModuleGraph<'a> {
 /// Pairs each local name in the CSS module with what `Bun.build` exports under it.
 pub fn load_exports(
     host: &mut dyn Host,
+    hashed_below: HashedBelow,
     path_text: &[u8],
     loader: Loader,
     contents: &[u8],
@@ -272,7 +307,15 @@ pub fn load_exports(
     let mut graph = CssModuleGraph(Vec::new());
     let mut skipped = Log::init();
 
-    graph.load(host, bump, path_text, loader, contents, &skipped)?;
+    graph.load(
+        host,
+        hashed_below,
+        bump,
+        path_text,
+        loader,
+        contents,
+        &skipped,
+    )?;
     let exports = graph.exports(bump, &skipped)?;
     for msg in skipped.msgs.get_mut() {
         bun_core::scoped_log!(

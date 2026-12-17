@@ -1707,9 +1707,7 @@ impl SectionParser<'_> {
             }
         }
 
-        // Remap PnpmMatcher errors so callers (and the
-        // crash handler's `"Invalid Bunfig"` match) see the canonical
-        // bunfig error; only OOM passes through unchanged.
+        // PnpmMatcher errors become the bunfig error. Only OOM passes through unchanged.
         let remap = |e: FromExprError| -> crate::Error {
             match e {
                 FromExprError::OutOfMemory => crate::Error::Alloc(bun_alloc::AllocError),

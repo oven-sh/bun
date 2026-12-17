@@ -15,10 +15,7 @@ use bun_sema::import_sites::{
 use smallvec::SmallVec;
 
 use super::walker::bindings_of;
-use super::{
-    Access, ArgumentRead, Context, DeclarationRead, PatternRole, Runs, Task, WalkedFunctionId,
-    Walker,
-};
+use super::{Access, ArgumentRead, Context, DeclarationRead, PatternRole, Runs, Task, Walker};
 use crate::builtins::id::BuiltinId;
 use crate::builtins::table::{self, Scope};
 use crate::builtins::{Intrinsic, Mutability, Resolved};
@@ -283,7 +280,8 @@ impl Walker<'_, '_> {
             && match variable {
                 CommonJsVariable::Exports => true,
                 CommonJsVariable::Module | CommonJsVariable::Require => {
-                    context.function != WalkedFunctionId::MODULE_BODY
+                    let key = self.walk.functions[context.function.index()].key;
+                    !commonjs::runs_within_file_body(self.hir, self.bound, key)
                 }
                 CommonJsVariable::Filename | CommonJsVariable::Dirname => false,
             }

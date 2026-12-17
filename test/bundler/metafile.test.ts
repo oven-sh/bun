@@ -57,6 +57,16 @@ describe("bundler metafile", () => {
     expect(typeof metafile.outputs).toBe("object");
   });
 
+  test("a module that the browser field disables is an input", async () => {
+    using dir = tempDir("metafile-disabled", {
+      "package.json": `{ "browser": { "ws": false } }`,
+      "index.js": `import { a } from "ws"; console.log(a);`,
+    });
+    const { inputs } = (await Bun.build({ entrypoints: [`${dir}/index.js`], metafile: true })).metafile as Metafile;
+    expect(Object.values(inputs).flatMap(input => input.imports.map(it => it.path))).toEqual(["(disabled):ws"]);
+    expect(inputs["(disabled):ws"]).toMatchObject({ bytes: 0, imports: [] });
+  });
+
   test("metafile inputs contain file metadata", async () => {
     using dir = tempDir("metafile-inputs-test", {
       "entry.js": `import { helper } from "./helper.js"; helper();`,
@@ -863,6 +873,17 @@ describe.concurrent("metafile outputs", () => {
       expect(Object.values(files).flatMap(file => file.imports)).toMatchObject([{ path: chunk }]);
     }
     expect(Object.keys(metafile!.outputs)).toContain(chunk);
+  });
+
+  test("a copied entry point has an entryPoint", async () => {
+    const files = { "a.png": "a", "b.png": "b", "c.js": `import "./b.png"` };
+    const { outputs } = await build(files, "a.png", "c.js", "--loader=.png:copy");
+    expect([outputs["./a.png"].entryPoint, outputs["./b.png"].entryPoint]).toEqual(["a.png", undefined]);
+  });
+
+  test("a CSS module entry point exports its class names", async () => {
+    const { outputs } = await build({ "a.module.css": `.x { top: 0 } .y { left: 0 }` }, "a.module.css");
+    expect(outputs["./a.module.css"].exports).toEqual(["default", "x", "y"]);
   });
 
   test("absPaths", async () => {

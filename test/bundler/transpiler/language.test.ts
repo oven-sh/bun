@@ -162,7 +162,17 @@ const programs: Record<
       d: { switch (1) { case 1: function j() {} default: eval(""); } break d; let j; }
       console.log(typeof f, typeof g, typeof h, typeof dead(), typeof j);`,
     output: "number number number number number",
-    runs: ["run", "--target=bun", "--minify", "--minify-syntax"],
+    runs: ["run", "--format=cjs --minify", "--no-bundle --minify-syntax", "--no-bundle --minify"],
+  },
+  "require() in dead code beside a function in a block": {
+    code: `
+      if (false) { const f = require("node:fs"); { function f() {} } }
+      if (false) { const { g } = require("node:fs"); switch (1) { case 1: function g() {} } }
+      if (false) { class h extends require("node:fs") {} { function h() {} } }
+      if (false) { switch (require("node:fs")) { case 1: function i() {} } }
+      console.log("ok");`,
+    output: "ok",
+    runs: ["run", "--target=bun", "--format=cjs", "--format=cjs --minify"],
   },
   "a function in a dead switch beside eval": {
     code: `
@@ -182,6 +192,7 @@ const programs: Record<
       switch (1) { case 1: function __dirname() {} }
       console.log(typeof module, typeof exports, typeof __filename, typeof __dirname);`,
     output: "object object string string",
+    runs: ["run", "--target=bun", "--minify", "--no-bundle --minify"],
   },
   "a function in a block named like a parameter of the CommonJS wrapper, in TypeScript": {
     file: "entry.cts",

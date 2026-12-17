@@ -923,30 +923,49 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         new_stmt
     }
 
-    /// Without this `let`, `const` or class, the engine would hoist a function past it, even if it never runs.
-    pub(crate) fn stops_hoisting_of_function(&self, stmt: Stmt) -> bool {
-        if self.names_that_stop_hoisting.is_empty() {
-            return false;
+    /// What has to stay of a statement that never runs.
+    pub(crate) fn mangle_unreachable_stmt(&mut self, stmt: Stmt) -> Option<Stmt> {
+        if SideEffects::should_keep_stmt_in_dead_control_flow(stmt, self.arena) {
+            return Some(stmt);
         }
+        // Without the name of this `let`, `const` or class, the engine would hoist a function past it
+        let mut names = Vec::new();
+        let mut add_name = |name: js_ast::LocRef| {
+            if self.names_that_stop_hoisting.contains_key(&name.ref_) {
+                names.push(name);
+            }
+        };
         match stmt.data {
             StmtData::SLocal(local) if local.kind != LocalKind::KVar => {
-                let mut names = Vec::new();
                 for decl in local.decls.iter() {
-                    SideEffects::find_identifiers(decl.binding, &mut names);
+                    decl.binding.for_each_identifier(&mut add_name);
                 }
-                names.iter().any(|name| match name.binding.data {
-                    js_ast::binding::Data::BIdentifier(id) => {
-                        self.names_that_stop_hoisting.contains_key(&id.r#ref)
-                    }
-                    _ => false,
-                })
             }
-            StmtData::SClass(class) => class
-                .class
-                .class_name
-                .is_some_and(|name| self.names_that_stop_hoisting.contains_key(&name.ref_)),
-            _ => false,
+            StmtData::SClass(class) => {
+                if let Some(name) = class.class.class_name {
+                    add_name(name);
+                }
+            }
+            _ => {}
         }
+        if names.is_empty() {
+            return None;
+        }
+        let decls: Vec<G::Decl> = names
+            .into_iter()
+            .map(|name| G::Decl {
+                binding: self.b(B::Identifier { r#ref: name.ref_ }, name.loc),
+                value: None,
+            })
+            .collect();
+        Some(self.s(
+            S::Local {
+                kind: LocalKind::KLet,
+                decls: G::DeclList::from_slice(&decls),
+                ..Default::default()
+            },
+            stmt.loc,
+        ))
     }
 
     /// Also write the function to the hoisted sibling symbol if applicable
@@ -1356,12 +1375,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             let prev_nearest_stmt_list = p.nearest_stmt_list.replace(ListManaged::new_in(p.arena));
             // Where in `visited` each block-level function was declared
-            let mut places_of_functions: Vec<(usize, js_ast::LocRef)> = Vec::new();
+            let mut places_of_functions: Vec<(core::ops::Range<usize>, js_ast::LocRef)> =
+                Vec::new();
 
             let mut preprocessed_enum_i: usize = 0;
 
             'stmt_loop: for stmt in stmts.iter_mut() {
+                let start = visited.len();
                 let mut hoisted_start = None;
+                let mut function_in_block = None;
                 let mut function_in_switch = None;
                 let mut function_named_arguments = None;
                 let list: &mut ListManaged<'a, Stmt> = 'list_getter: {
@@ -1414,8 +1436,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     if kind == StmtsKind::SwitchStmt && !p.is_control_flow_dead {
                                         function_in_switch = Some(name);
                                     } else {
-                                        hoisted_start = Some(visited.len());
-                                        places_of_functions.push((visited.len(), name));
+                                        function_in_block = Some(name);
                                     }
                                 } else if p.fn_or_arrow_data_visit.is_generator_or_async_fn
                                     && !p.current_scope.contains_direct_eval
@@ -1446,6 +1467,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     before.extend_from_slice(&visited[start..]);
                     visited.truncate(start);
                 }
+                if let Some(name) = function_in_block {
+                    places_of_functions.push((start..visited.len(), name));
+                }
                 if let Some(name) = function_named_arguments {
                     visited.push(p.store_function_named_arguments(name));
                 }
@@ -1469,10 +1493,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .unwrap_or_else(|| ListManaged::new_in(p.arena));
 
             // Transform block-level function declarations into variable declarations
-            if before.len() > 0 {
+            if before.len() > 0 || !places_of_functions.is_empty() {
+                // Beside a direct "eval" the functions stay where they are
+                let moves_functions = !p.current_scope.contains_direct_eval;
+                if moves_functions {
+                    for (place, _) in &places_of_functions {
+                        before.extend_from_slice(&visited[place.clone()]);
+                    }
+                }
                 let mut let_decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
                 let mut non_fn_stmts: ListManaged<'a, Stmt> = ListManaged::new_in(p.arena);
-                let mut functions_beside_eval: Vec<(Ref, Stmt)> = Vec::new();
                 let mut labeled_functions: Vec<G::Decl> = Vec::new();
 
                 for stmt in before.iter().copied() {
@@ -1486,7 +1516,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // direct "eval" is present then it's not possible to preserve the
                             // semantics because we need two identifiers to do that and direct "eval"
                             // means neither identifier can be renamed to something else. So in that
-                            // case we give up and do not preserve the semantics of the original code.
+                            // case the function stays a declaration, and the engine hoists it.
                             let name = data.func.name.unwrap();
                             let written_name = p.load_name_from_ref(name.ref_);
                             if p.is_labeled_function_beside_variable(name.ref_) {
@@ -1500,14 +1530,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 continue;
                             }
                             if p.current_scope.contains_direct_eval {
-                                if places_of_functions
-                                    .iter()
-                                    .any(|(_, it)| it.ref_.eql(name.ref_))
-                                {
-                                    functions_beside_eval.push((name.ref_, stmt));
-                                } else {
-                                    non_fn_stmts.push(stmt);
-                                }
+                                non_fn_stmts.push(stmt);
                                 continue;
                             }
                             // Nothing runs that could call it. A later case of a `switch` can still have a
@@ -1560,12 +1583,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // The block can use the function from its start, but the "var" only gets it
                 // when the declaration is reached: "{ g(); function f() {} }"
                 let mut with_vars = ListManaged::with_capacity_in(visited.len() + 1, p.arena);
-                let mut functions_beside_eval = functions_beside_eval.into_iter().peekable();
                 let mut copied = 0;
-                for functions in places_of_functions.chunk_by(|a, b| a.0 == b.0) {
-                    let place = functions[0].0;
-                    with_vars.extend_from_slice(&visited[copied..place]);
-                    copied = place;
+                for functions in places_of_functions.chunk_by(|a, b| a.0.end == b.0.start) {
+                    let start = functions[0].0.start;
+                    with_vars.extend_from_slice(&visited[copied..start]);
+                    copied = match functions.last() {
+                        Some((place, _)) if moves_functions => place.end,
+                        _ => start,
+                    };
                     let mut var_decls: Vec<G::Decl> = Vec::new();
                     for &(_, name) in functions {
                         if p.will_use_renamer() || p.current_scope.contains_direct_eval {
@@ -1573,16 +1598,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         } else {
                             with_vars.extend(p.store_block_function_of_repl(name));
                         }
-                        with_vars.extend(
-                            functions_beside_eval
-                                .next_if(|(ref_, _)| ref_.eql(name.ref_))
-                                .map(|(_, stmt)| stmt),
-                        );
                     }
                     with_vars.extend(p.hoisted_decls_to_stmt(&var_decls));
                 }
                 with_vars.extend_from_slice(&visited[copied..]);
-                debug_assert!(functions_beside_eval.next().is_none());
                 visited = with_vars;
 
                 // A directive only counts while it comes first, so the prologue of
@@ -1604,12 +1623,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if p.is_control_flow_dead && p.options.features.dead_code_elimination {
                 let mut end: usize = 0;
                 for idx in 0..visited.len() {
-                    let item = visited[idx];
-                    if !SideEffects::should_keep_stmt_in_dead_control_flow(item, p.arena)
-                        && !p.stops_hoisting_of_function(item)
-                    {
+                    let Some(item) = p.mangle_unreachable_stmt(visited[idx]) else {
                         continue;
-                    }
+                    };
 
                     visited[end] = item;
                     end += 1;
@@ -1690,24 +1706,28 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if !p.options.features.minify_syntax {
             let mut is_control_flow_dead = false;
-            stmts.retain(|stmt| {
-                if is_control_flow_dead
-                    && !SideEffects::should_keep_stmt_in_dead_control_flow(*stmt, p.arena)
-                    && !p.stops_hoisting_of_function(*stmt)
-                {
-                    return false;
+            let mut kept = 0;
+            for i in 0..stmts.len() {
+                let mut stmt = stmts[i];
+                if is_control_flow_dead {
+                    match p.mangle_unreachable_stmt(stmt) {
+                        Some(rest) => stmt = rest,
+                        None => continue,
+                    }
                 }
                 match stmt.data {
-                    StmtData::SEmpty(_) => return false,
-                    StmtData::SBlock(block) if block.stmts.is_empty() => return false,
+                    StmtData::SEmpty(_) => continue,
+                    StmtData::SBlock(block) if block.stmts.is_empty() => continue,
                     StmtData::SReturn(_)
                     | StmtData::SBreak(_)
                     | StmtData::SContinue(_)
                     | StmtData::SThrow(_) => is_control_flow_dead = true,
                     _ => {}
                 }
-                true
-            });
+                stmts[kept] = stmt;
+                kept += 1;
+            }
+            stmts.truncate(kept);
             return;
         }
 

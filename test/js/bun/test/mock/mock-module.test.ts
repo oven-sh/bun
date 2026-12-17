@@ -1069,7 +1069,7 @@ describe.concurrent("the original of a mocked module", () => {
 
   describe("of a builtin, which its own factory gets from require()", () => {
     const specifiers = ["node:os", "bun:sqlite", "bun:ffi", "ws", "undici", "node-fetch"];
-    const files = (factory: (specifier: string) => string) =>
+    const files = (factory: (specifier: string, index: number) => string) =>
       Object.fromEntries(
         specifiers.map((specifier, index) => [
           `${index}.test.ts`,
@@ -1077,7 +1077,7 @@ describe.concurrent("the original of a mocked module", () => {
             import { expect, jest, test, vi } from "bun:test";
             import * as mocked from "${specifier}";
             const seen = vi.hoisted(() => ({}));
-            ${factory(specifier)}
+            ${factory(specifier, index)}
             test("${specifier}", () => {
               expect(mocked.extra).toBe("mocked");
               expect(seen.original.extra).toBeUndefined();
@@ -1094,13 +1094,14 @@ describe.concurrent("the original of a mocked module", () => {
       ["vi.mock()", s => `vi.mock("${s}", () => { seen.original = require("${s}"); return ${returned}; });`],
       [
         "a file that the factory loads",
-        s => `vi.mock("${s}", () => { seen.original = require("./load.cjs")("${s}"); return ${returned}; });`,
+        (s, index) => `vi.mock("${s}", () => { seen.original = require("./load${index}.cjs"); return ${returned}; });`,
       ],
-    ] as [string, (specifier: string) => string][])("%s", async (_, factory) => {
-      await expectFixturesToPass(
-        { ...files(factory), "load.cjs": `module.exports = specifier => require(specifier);` },
-        specifiers.length,
-      );
+    ] as [string, (specifier: string, index: number) => string][])("%s", async (_, factory) => {
+      const loaded = specifiers.map((specifier, index) => [
+        `load${index}.cjs`,
+        `module.exports = require("${specifier}");`,
+      ]);
+      await expectFixturesToPass({ ...files(factory), ...Object.fromEntries(loaded) }, specifiers.length);
     });
   });
 

@@ -892,7 +892,7 @@ View transition names are an exception. A bare `:global` in a selector leaves th
 
 Importing a CSS module at runtime (`bun run`, `bun test`) gives you the same object. With `bun run`, server-rendered markup has the same class names the bundler emits, as long as both run from the same working directory.
 
-The hash in a class name comes from the path of the file below the working directory. In `bun test`, it comes from the path below the nearest directory with a `package.json`, so a snapshot that holds class names passes whichever directory of a monorepo you run `bun test` from. These are the names the bundler emits when it runs from the directory of the package. Files at the same path in two packages get the same hash.
+The hash in a class name comes from the path of the file below the working directory. In `bun test`, it comes from the path below the nearest directory with a `package.json`, so a snapshot that holds class names passes whichever directory of a monorepo you run `bun test` from. For the files of a package, these are the names the bundler emits when it runs from the directory of that package. The names from another package, such as a workspace or one in `node_modules`, differ from the bundler's. Files at the same path in two packages get the same hash.
 
 ### Composition
 

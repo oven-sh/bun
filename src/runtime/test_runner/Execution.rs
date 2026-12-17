@@ -525,6 +525,13 @@ impl Execution {
                 if sequence.waits_for_matchers() {
                     return Ok(StepResult::Waiting { timeout: Timespec::EPOCH });
                 }
+                // Report what the entry left rejected while it's still the one that gets charged. A test can still handle
+                // what its `beforeEach` left, and another test of a concurrent group what it's about to await.
+                if group.sequences(this).len() == 1
+                    && sequence.active_entry.get().is_some_and(|entry| !sequence.test_follows(buntest, entry))
+                {
+                    global_this.handle_rejected_promises()?;
+                }
                 Execution::advance_sequence(buntest, sequence, group);
 
                 let sequence_result =
@@ -967,6 +974,8 @@ fn step_group(
             group.pending_matchers.set(0);
             ExpectDeferred::group_timed_out(buntest, global_this, this.group_index.get());
         }
+        // What the group left rejected isn't the next group's failure.
+        global_this.handle_rejected_promises()?;
         group.executing.set(false);
         Execution::on_group_completed(global_this);
 

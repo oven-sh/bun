@@ -594,6 +594,20 @@ describe.concurrent(".resolves and .rejects", () => {
     expect(exitCode).toBe(1);
   });
 
+  // Their promises reject in the microtasks after the matcher has failed, when nothing keeps the test open anymore.
+  test.each([
+    "expect(later(1)).resolves.toBe(2).finally(() => {});",
+    "expect(later(1)).resolves.toBe(2).then(() => {});",
+    "(async () => { await expect(later(1)).resolves.toBe(2); })();",
+  ])("a failed matcher fails its own test when what it's passed on to isn't awaited: %s", async matcher => {
+    const { report, exitCode } = await runTests(`
+      test("culprit", () => { ${matcher} });
+      test("innocent", () => later(), { retry: 1 });
+    `);
+    expect(report).toEqual(["error: expect(received).toBe(expected)", "(fail) culprit", "(pass) innocent"]);
+    expect(exitCode).toBe(1);
+  });
+
   test("an un-awaited, never-settling matcher in a concurrent test is an unhandled error", async () => {
     const source = `
       describe("concurrent", () => {

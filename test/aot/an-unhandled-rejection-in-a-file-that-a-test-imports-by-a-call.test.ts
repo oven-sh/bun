@@ -4,8 +4,8 @@ import { run } from "./harness/run";
 import { test } from "./supported";
 
 // `bun test` reads the text of a file that import() asks for on another thread, so the file runs in a later turn of the event loop, not in the jobs behind the runner's call of the test.
-// What the file leaves unhandled is reported behind the jobs of that turn, and in those the test has gone on and passed. A compiled run had the file at once: the report came while the
-// runner was still in its call of the test, and the test failed.
+// What the file leaves unhandled is reported behind the jobs of that turn, and in those the test has gone on to its end. The runner reports it before it leaves the test, so the test fails.
+// A compiled run has the file at once: the report comes while the runner is still in its call of the test. The verdicts have to be the same.
 const sources = {
   "package.json": `{ "type": "module" }`,
   "src/rejects.ts": `
@@ -63,14 +63,14 @@ async function runTests(folder: string, flags: string[], words = "") {
 }
 
 test.each(["TestRunLayers:0"])(
-  "the test that imports has passed when the rejection is reported: %s",
+  "the test that imports fails by the rejection, and not the next one: %s",
   async words => {
     using dir = tempDir("an-unhandled-rejection-in-an-imported-file", fourTests);
     const folder = String(dir);
     const plain = await runTests(folder, []);
     expect(plain.verdicts).toEqual([
-      "(pass) imports a file that leaves a rejection unhandled",
-      "(fail) next",
+      "(fail) imports a file that leaves a rejection unhandled",
+      "(pass) next",
       "(fail) imports a file that throws in a job",
       "(pass) last",
       " 2 pass",
@@ -84,21 +84,21 @@ test.each(["TestRunLayers:0"])(
 
 // As one program this was right.
 test.each(["TestRunLayers:0"])(
-  "so has a test in which code made at run time imports: %s",
+  "so does a test in which code made at run time imports: %s",
   async words => {
     using dir = tempDir("an-unhandled-rejection-behind-evaluated-code", evaluated);
     const folder = String(dir);
     const plain = await runTests(folder, []);
-    expect(plain.verdicts).toEqual(["(pass) code made at run time imports the file", " 1 pass", " 0 fail", " 1 error"]);
+    expect(plain.verdicts).toEqual(["(fail) code made at run time imports the file", " 0 pass", " 1 fail"]);
     expect(await runTests(folder, ["--aot"], words)).toEqual(plain);
   },
   240_000,
 );
 
-test("behind the only test the rejection is an error of the run", async () => {
+test("the only test fails by the rejection too", async () => {
   using dir = tempDir("an-unhandled-rejection-behind-the-only-test", oneTest);
   const folder = String(dir);
   const plain = await runTests(folder, []);
-  expect(plain.verdicts?.slice(-3)).toEqual([" 1 pass", " 0 fail", " 1 error"]);
+  expect(plain.verdicts?.slice(-2)).toEqual([" 0 pass", " 1 fail"]);
   expect(await runTests(folder, ["--aot"])).toEqual(plain);
 }, 240_000);

@@ -28,6 +28,7 @@ pub mod seats;
 mod settings;
 #[path = "js_threads/shared_cell.rs"]
 mod shared_cell;
+pub mod tags;
 
 use crate::{JSGlobalObject, JSValue, JsError, JsResult};
 

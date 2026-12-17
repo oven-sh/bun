@@ -461,6 +461,26 @@ extern "C" void Bun__JSThreads__runElsewhere(void* function, void (*call)(void*)
         Bun__JSThreads__runBlocking(function, call);
 }
 
+extern "C" uint16_t Bun__JSThreads__takeTagForNewThreads(JSC::JSGlobalObject* globalObject)
+{
+    auto& member = *globalObject->vm().groupMember();
+    // There are few, so one that no Thread has got is used again.
+    if (member.tagForNewThreads == member.tagOfLastThread)
+        member.tagForNewThreads = member.tagForNewThreads % UINT16_MAX + 1;
+    return member.tagForNewThreads;
+}
+
+extern "C" void Bun__JSThreads__setTagOfCurrentThread(JSC::JSGlobalObject* globalObject, uint16_t tag)
+{
+    globalObject->vm().groupMember()->thread->setTag(tag);
+}
+
+extern "C" uint16_t Bun__JSThreads__tagOfCurrentThread(JSC::JSGlobalObject* globalObject)
+{
+    auto* member = globalObject->vm().groupMember();
+    return member && member->thread ? member->thread->tag() : 0;
+}
+
 extern "C" void Bun__JSThreads__keepCurrentThreadOnVM()
 {
     if (VM* vm = VMGroup::currentVM())

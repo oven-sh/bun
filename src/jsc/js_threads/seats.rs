@@ -539,6 +539,7 @@ extern "C" fn Bun__JSThreads__claimEventLoop(
     }
     let vm = VirtualMachine::get();
     vm.owners.add(vm, seat.owner.get(), &seat.inbox);
+    super::tags::leave_to_heirs(vm.global(), seat.owner.get());
     ptr::from_ref(seat).cast()
 }
 
@@ -556,6 +557,7 @@ extern "C" fn Bun__JSThreads__becomeHeir() {
         seats.free_pollers.borrow_mut().push_back(unused);
     }
     seats.current.get().owner.set(owner);
+    super::tags::inherit(vm.global(), owner);
     super::runner::will_use_event_loop();
 }
 

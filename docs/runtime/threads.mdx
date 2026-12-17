@@ -971,7 +971,9 @@ These modules keep state that all threads share, and don't synchronize all of it
 - **`node:trace_events`.** Enable each category for the first time before you start the threads, or its events can be missing or recorded twice. Events of all threads have the same `tid`, their ids and counts can repeat, and those that happen while the trace is written can be lost.
 - **`node:repl`.** Use it on one thread. REPLs share their output options and their handler for uncaught exceptions.
 
-Any thread can call `expect()`, but only the main thread knows which test is running. On another thread, `expect.assertions()`, `onTestFinished()` and snapshot matchers throw, `expect.getState()` has no `currentTestName`, and an `expect()` doesn't count toward `expect.assertions()` or `expect.hasAssertions()`. That includes the rest of a test after it awaits a promise that another thread settles. Get the result with `asyncJoin()`, and check it on the main thread.
+Any thread can call `expect()`, but only the main thread knows which test is running. On another thread, `expect.assertions()`, `onTestFinished()` and snapshot matchers throw, and `expect.getState()` has no `currentTestName`. That includes the rest of a test after it awaits a promise that another thread settles. Get the result with `asyncJoin()`, and check it on the main thread.
+
+An `expect()` on a `Thread` counts toward `expect.assertions()` and `expect.hasAssertions()` of the test that was running when the main thread started it, or started the `Thread` that it descends from. `beforeEach()` and `afterEach()` are part of the test. It doesn't count once that test has ended, while several tests run concurrently, or on a `Thread` started at the top level or in `beforeAll()`. On a `Thread`, await `.resolves` and `.rejects`, and use the imported or global `expect`, not the one in a test's context.
 
 While the main thread has fake timers, other threads see the fake `Date`. Their timers, `performance.now()` and `process.hrtime()` stay real.
 

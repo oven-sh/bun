@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 
 use bun_core::{Output, Timespec};
+use bun_jsc::js_threads::tags::{self, Tag};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{self as jsc, GlobalRef, JSGlobalObject, JSValue, JsResult, Strong, StrongCell};
 use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
@@ -422,6 +423,40 @@ pub(crate) struct BunTestRoot {
 
 /// A copy of `BunTestRoot::file_generation` for the main thread's `Thread`s, which cannot reach its runner.
 pub(crate) static FILE_GENERATION_FOR_THREADS: AtomicU32 = AtomicU32::new(0);
+
+/// The `expect()` calls on the `Thread`s of the running test that the runner has not taken yet.
+pub(crate) struct ExpectCallsOfThreads {
+    /// That of those `Thread`s. Those of an earlier attempt have another.
+    tag: Option<Tag>,
+    count: i32,
+}
+
+static EXPECT_CALLS_OF_THREADS: bun_threading::Guarded<ExpectCallsOfThreads> =
+    bun_threading::Guarded::new(ExpectCallsOfThreads { tag: None, count: 0 });
+
+impl ExpectCallsOfThreads {
+    #[inline(never)]
+    pub(crate) fn start_sequence(global: &JSGlobalObject) {
+        *EXPECT_CALLS_OF_THREADS.lock() = Self { tag: tags::take_for_new_threads(global), count: 0 };
+    }
+
+    #[inline(never)]
+    pub(crate) fn add(tag: Tag, count: i32) {
+        let mut calls = EXPECT_CALLS_OF_THREADS.lock();
+        if calls.tag == Some(tag) {
+            calls.count = calls.count.saturating_add(count);
+        }
+    }
+
+    /// Among concurrent tests it is not known which one has started a `Thread`.
+    #[inline(never)]
+    pub(crate) fn give_to_running_test(buntest: &BunTest) {
+        let count = core::mem::take(&mut EXPECT_CALLS_OF_THREADS.lock().count);
+        if let Some(sequence) = buntest.get_current_state_data().sequence(buntest) {
+            sequence.expect_call_count.update(|calls| calls.saturating_add_signed(count));
+        }
+    }
+}
 
 impl BunTestRoot {
     pub(crate) fn init() -> BunTestRoot {

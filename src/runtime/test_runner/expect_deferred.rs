@@ -1105,6 +1105,7 @@ impl Expect {
         let expect = Expect {
             flags: Cell::new(Flags(call.flags.0 & Flags::NOT_MASK)),
             matcher_ran: Cell::new(false),
+            tag_of_thread: None,
             parent: None,
             custom_label: self.custom_label.clone(),
         }
@@ -1207,6 +1208,7 @@ impl Expect {
         let copy = Expect {
             flags: Cell::new(call.flags),
             matcher_ran: Cell::new(false),
+            tag_of_thread: self.tag_of_thread,
             parent: self.parent.clone(),
             custom_label: self.custom_label.clone(),
         }

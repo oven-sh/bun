@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
+import { isHardened } from "../../../aot/hardened";
 import { endOfCompiledTestRun } from "./compiled-test-run";
 
 test.concurrent("the test runner waits for promises that other threads settle", async () => {
@@ -14,6 +15,77 @@ test.concurrent("the test runner waits for promises that other threads settle", 
   expect(stderr).toContain(" 19 pass\n 0 fail\n");
   expect(exitCode).toBe(0);
 });
+
+test.concurrent.each(isHardened ? ["--useJSThreads"] : ["--useJSThreads", "--aot"])(
+  "an expect() on a Thread counts only for the test that started it, with %s",
+  async flag => {
+    using dir = tempDir("threads-test-runner", {
+      "one.test.js": `
+      import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+      const check = () => expect(1).toBe(1);
+      const checkOnChild = () => new Thread(check).join();
+      // Starts a Thread now. The result lets it work, and waits for it.
+      function start(work = check) {
+        const gate = { isOpen: 0 };
+        const thread = new Thread(() => (Atomics.wait(gate, "isOpen", 0), work()));
+        return () => (Atomics.store(gate, "isOpen", 1), Atomics.notify(gate, "isOpen"), thread.join());
+      }
+      checkOnChild();
+      const ofTopLevel = start();
+      test("top level", () => { expect.assertions(0); ofTopLevel(); });
+      let left;
+      test("starts", () => { left = [start(), start(checkOnChild), start()]; });
+      test("outlived", () => { expect.assertions(1); check(); left[0](); left[1](); });
+      test("empty", () => { expect.hasAssertions(); left[2](); });
+      test("descendants", () => { expect.assertions(2); new Thread(checkOnChild).join(); new Thread(() => new Thread(() => start()).join()).join()(); });
+      let ofAttempt;
+      test("retried", () => { if (!ofAttempt) throw ((ofAttempt = start()), new Error("again")); expect.assertions(1); ofAttempt(); checkOnChild(); }, { retry: 1 });
+      describe("hooks", () => {
+        let ofAll, ofEach;
+        beforeAll(() => { ofAll = start(); });
+        beforeEach(() => { ofEach = start(); });
+        afterEach(() => { checkOnChild(); });
+        test("each", () => { expect.assertions(2); ofAll(); ofEach(); });
+      });
+      for (const index of [0, 1]) test.concurrent("concurrent", async () => { left[index] = start(); await new Thread(check).asyncJoin(); });
+      test("behind those", () => { expect.assertions(0); left[0](); left[1](); });
+      test("joined", () => { expect.assertions(2); check(); new Thread(check).join(); });
+      test("awaited", async () => { expect.assertions(8); await Promise.all(Array.from({ length: 8 }, () => new Thread(check).asyncJoin())); });
+      test("deferred", async () => { expect.assertions(1); await new Thread(() => expect(new Promise(resolve => setImmediate(resolve, 1))).resolves.toBe(1)).asyncJoin(); });
+      test("heir", async () => {
+        expect.assertions(2);
+        const controller = new AbortController(), { signal } = controller, state = { isDone: 0 };
+        new Thread(() => signal.addEventListener("abort", () => (check(), checkOnChild(), Atomics.store(state, "isDone", 1), Atomics.notify(state, "isDone")))).join();
+        controller.abort();
+        await Atomics.waitAsync(state, "isDone", 0).value;
+      });
+      test("polled", async () => { let n = 0; expect.assertions(1); await new Thread(() => expect.poll(() => ++n, { interval: 1, timeout: 60_000 }).toBe(3)).asyncJoin(); });
+      test("moved", async () => { expect.hasAssertions(); await { then: resolve => new Thread(resolve) }; check(); });
+      test("state", () => { new Thread(check).join(); expect(expect.getState().assertionCalls).toBe(1); });
+      const steps = { began: 0, ends: 0 }, step = name => (Atomics.store(steps, name, 1), Atomics.notify(steps, name));
+      let late;
+      test("leaves", () => { late = new Thread(() => [expect(Atomics.waitAsync(steps, "ends", 0).value).resolves.toBe("ok"), step("began")][0]); Atomics.wait(steps, "began", 0); });
+      test("later", async () => { expect.assertions(0); step("ends"); await late.asyncJoin(); });
+      test("many", () => { expect.assertions(1); check(); new Thread(check).join(); });
+      test("none", () => { expect.hasAssertions(); new Thread(() => {}).join(); });`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", flag],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr.match(/^\(fail\) \w+|\d+ expect\(\) calls/gm)).toEqual([
+      "(fail) empty",
+      "(fail) many",
+      "(fail) none",
+      "25 expect() calls",
+    ]);
+    expect(exitCode).toBe(1);
+  },
+);
 
 async function expectOnlyItsTestToFail(callback: string) {
   using dir = tempDir("threads-test-runner", {

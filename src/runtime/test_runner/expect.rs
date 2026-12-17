@@ -101,6 +101,8 @@ pub(crate) struct Expect {
     pub(crate) flags: Cell<Flags>,
     /// A matcher has run since `.not` was last read, so the next `.not` is a new chain on a kept `expect()`, not `.not.not`.
     pub(crate) matcher_ran: Cell<bool>,
+    /// In place of `parent`, on a Thread. See `ExpectCallsOfThreads`.
+    pub(crate) tag_of_thread: Option<bun_jsc::js_threads::tags::Tag>,
     pub(crate) parent: Option<RefPtr<bun_test::RefData>>,
     pub(crate) custom_label: bun_core::String,
 }
@@ -267,6 +269,9 @@ impl Expect {
 
     #[optimize(size)]
     fn add_to_expect_call_counter(&self, count: i32) {
+        if let Some(tag) = self.tag_of_thread {
+            return bun_test::ExpectCallsOfThreads::add(tag, count);
+        }
         let Some(parent) = self.parent.as_ref() else { return }; // not in bun:test
         let Some(buntest) = parent.bun_test() else { return }; // the test file this expect() call was for is no longer
         if let Some(sequence) = parent.phase.sequence(&buntest) {
@@ -444,6 +449,7 @@ impl Expect {
         let expect = Expect {
             flags: Cell::new(Flags::default()),
             matcher_ran: Cell::new(false),
+            tag_of_thread: bun_jsc::js_threads::tags::of_current_thread(global_this),
             custom_label,
             parent: active_execution_entry_ref,
         };

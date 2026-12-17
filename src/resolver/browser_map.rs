@@ -34,6 +34,20 @@ pub(crate) fn normalize_key(key: &[u8]) -> Vec<u8> {
     [b"./", bun_paths::without_trailing_sep(&path)].concat()
 }
 
+/// `file` without what `specifier` leaves out of it, if that is its path from the "browser" map of `dir`.
+pub(crate) fn path_as_spelled_in_scope<'a>(
+    dir: DirInfoRef,
+    specifier: &[u8],
+    file: &'a [u8],
+) -> Option<&'a [u8]> {
+    let scope = dir.get_enclosing_browser_scope()?;
+    let in_scope = bun_paths::to_portable(bun_paths::strip_prefix(file, scope.abs_path)?);
+    let left_out = in_scope.strip_prefix(&*bun_paths::to_portable(specifier))?;
+    let extension = left_out.strip_prefix(b"/index").unwrap_or(left_out);
+    (left_out.is_empty() || extension == bun_paths::extension(file))
+        .then(|| &file[..file.len() - left_out.len()])
+}
+
 impl Resolver<'_> {
     pub(crate) fn check_browser_map(
         &self,

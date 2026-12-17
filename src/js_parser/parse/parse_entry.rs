@@ -157,6 +157,8 @@ pub struct Options<'a, 'log> {
     pub transform_only: bool,
 
     pub import_meta_glob: ImportMetaGlobMode<'log>,
+    /// Where the imports of the module resolve from, if a plugin names a directory. Its globs start there.
+    pub resolve_dir: Option<&'a [u8]>,
 
     /// Used for inlining the state of import.meta.main during visiting
     pub import_meta_main_value: Option<bool>,
@@ -264,6 +266,7 @@ impl Options<'_, '_> {
             output_format: self.output_format,
             transform_only: self.transform_only,
             import_meta_glob: ImportMetaGlobMode::LeaveAsWritten,
+            resolve_dir: None,
             import_meta_main_value: self.import_meta_main_value,
             lower_import_meta_main_for_node_js: self.lower_import_meta_main_for_node_js,
             framework: self.framework,
@@ -346,6 +349,7 @@ impl Options<'_, '_> {
             output_format: options::Format::Esm,
             transform_only: false,
             import_meta_glob: ImportMetaGlobMode::LeaveAsWritten,
+            resolve_dir: None,
             import_meta_main_value: None,
             lower_import_meta_main_for_node_js: false,
             framework: None,
@@ -684,7 +688,7 @@ impl<'a> JavaScriptParser<'a, '_> {
         // The buffer is already arena-backed, so this is a plain move.
         p.symbols = symbols;
 
-        p.prepare_for_visit_pass();
+        p.prepare_for_visit_pass(&[]);
 
         let mut final_expr = expr;
 
@@ -1103,7 +1107,8 @@ impl<'a, 'log> Parser<'a, 'log> {
         bun_crash_handler::scoped_action!(bun_crash_handler::Action::Visit(source.path.text));
 
         let mut visit_tracer = bun_core::perf::trace("JSParser::visit");
-        p.prepare_for_visit_pass();
+        p.prepare_for_visit_pass(stmts);
+        p.scan_for_hidden_module(stmts);
         for directive in directives {
             p.check_for_legacy_octal_escape(directive.loc);
         }
@@ -1111,7 +1116,9 @@ impl<'a, 'log> Parser<'a, 'log> {
             p.last_expr_stmt =
                 stmts[i].loc.start..stmts.get(i + 1).map_or(i32::MAX, |next| next.loc.start);
         }
-        if (p.options.is_entry_point || !p.options.bundle) && p.infers_pure_calls() {
+        if (p.options.is_entry_point || !p.options.bundle)
+            && (p.should_mangle() || p.infers_pure_calls())
+        {
             p.keep_last_calls(stmts);
         }
 
@@ -1205,6 +1212,7 @@ impl<'a, 'log> Parser<'a, 'log> {
             // `exports.x = ...` only becomes an ES export as a top-level statement.
             p.deoptimize_common_js_named_exports();
         }
+        p.scan_for_rebound_exports(stmts);
 
         // Bind symbols in a second pass over the AST. I started off doing this in a
         // single pass, but it turns out it's pretty much impossible to do this
@@ -1336,6 +1344,16 @@ impl<'a, 'log> Parser<'a, 'log> {
                             before.push(parts.pop().expect("infallible: part was appended"));
                         }
                     }
+                    js_ast::StmtData::SFunction(function)
+                        if function.func.name.is_some_and(|name| {
+                            p.is_labeled_function_beside_variable(name.ref_)
+                        }) =>
+                    {
+                        let sliced = arena.alloc_slice_copy(&[*stmt]);
+                        if p.append_part(&mut parts, sliced)? {
+                            before.push(parts.pop().expect("infallible: part was appended"));
+                        }
+                    }
                     js_ast::StmtData::SEnum(_) => {
                         // `Part` isn't `Clone`; move out the
                         // pre-visited parts instead of `appendSlice`.
@@ -1390,6 +1408,39 @@ impl<'a, 'log> Parser<'a, 'log> {
                 stmts: p.arena.alloc_slice_copy(&[p.s(local, loc)]).into(),
                 declared_symbols,
                 can_be_removed_if_unused: true,
+                ..Default::default()
+            });
+        }
+
+        let is_commonjs_by_name =
+            matches!(p.options.module_type, options::ModuleType::Cjs) && !p.has_es_module_syntax;
+        if p.assigned_var_require.is_valid()
+            && p.options.features.allow_runtime
+            && (is_commonjs_by_name
+                || [p.exports_ref, p.module_ref]
+                    .iter()
+                    .any(|it| p.symbols[it.inner_index() as usize].use_count_estimate > 0))
+        {
+            let (ref_, loc) = (p.assigned_var_require, bun_ast::Loc::EMPTY);
+            p.record_usage_of_runtime_require();
+            let local = S::Local {
+                kind: js_ast::LocalKind::KVar,
+                decls: G::DeclList::init_one(G::Decl {
+                    binding: p.b(B::Identifier { r#ref: ref_ }, loc),
+                    value: Some(p.value_for_require(loc)),
+                }),
+                ..Default::default()
+            };
+            let mut declared_symbols =
+                bun_ast::DeclaredSymbolList::init_capacity(1).expect("unreachable");
+            declared_symbols.append_assume_capacity(DeclaredSymbol {
+                ref_,
+                is_top_level: true,
+            });
+            before.push(js_ast::Part {
+                stmts: p.arena.alloc_slice_copy(&[p.s(local, loc)]).into(),
+                declared_symbols,
+                symbol_uses: p.take_symbol_uses(),
                 ..Default::default()
             });
         }
@@ -1640,8 +1691,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         let module_escapes = p.symbols.as_slice()[p.module_ref.inner_index() as usize]
             .use_count_estimate
             > p.module_exports_rewrite_count;
-        p.commonjs_module_exports_assigned_deoptimized |=
-            module_escapes && p.why_es_module().is_none();
+        let may_replace_exports = module_escapes && p.why_es_module().is_none();
 
         if p.should_unwrap_commonjs_to_esm() {
             if !p.imports_to_convert_from_require.as_slice().is_empty() {
@@ -1757,6 +1807,8 @@ impl<'a, 'log> Parser<'a, 'log> {
                 }
             }
         }
+
+        p.commonjs_module_exports_assigned_deoptimized |= may_replace_exports && !force_esm;
 
         if parts.len() < 4 && parts.len() > 0 && p.options.features.unwrap_commonjs_to_esm {
             // Specially handle modules shaped like this:
@@ -1882,6 +1934,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         // the assignment and the file needs no wrapper (`convert_stmts_for_chunk` undoes it).
         if p.options.features.unwrap_commonjs_to_esm
             && p.unwrap_all_requires
+            && !p.is_module_hidden
             && !p.options.is_entry_point
             && !p.has_es_module_syntax
             && p.commonjs_named_exports.count() == 0

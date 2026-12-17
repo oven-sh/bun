@@ -1,6 +1,6 @@
 # -- source: main.cjs
 # var lay = Object.defineProperty;
-# var fill = (target, all) => { for (var name in all) lay(target, name, { get: all[name], enumerable: true, configurable: true }); };
+# var fill = (target, all) => { for (var name in all) lay(target, name, { get: all[name], configurable: true, enumerable: true }); };
 # var space = {}, other = {};
 # fill(space, { low: () => low, add: () => add });
 # fill(other, { low: () => add });

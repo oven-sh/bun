@@ -598,13 +598,15 @@ impl PEFile {
             let pages = pages.start as u32..pages.end as u32;
             // A payload begins with data: its length.
             if pages.start > 0 && !pages.is_empty() {
-                payload_sections = PayloadSection::split_at_code(payload_len, pages);
+                let split = PayloadSection::split_at_code(payload_len, pages);
+                let section_count = self.num_sections as usize + split.len();
+                if section_count <= crate::pe_ranges::MAX_SECTIONS_FOR_DETOURS {
+                    payload_sections = split;
+                }
             }
         }
         let new_size_of_headers = match self.make_room_for_section_headers(payload_sections.len()) {
-            Err(Error::InsufficientHeaderSpace | Error::TooManySections)
-                if payload_sections.len() > 1 =>
-            {
+            Err(Error::InsufficientHeaderSpace) if payload_sections.len() > 1 => {
                 payload_sections = vec![PayloadSection::whole(payload_len, true)];
                 self.make_room_for_section_headers(1)?
             }

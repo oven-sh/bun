@@ -58,6 +58,11 @@ pub trait CodeHost: Host {
         false
     }
 
+    /// As `leaves_to_run_time()`, for a file that an `import()` names with this `type`.
+    fn leaves_type_to_run_time(&self, _type_attribute: &[u8]) -> bool {
+        false
+    }
+
     /// True if `entry`, from the "sideEffects" list of the manifest in `directory`, names `path`.
     fn names_file_with_side_effects(&self, directory: &[u8], entry: &[u8], path: &[u8]) -> bool {
         join_unrooted(directory, &normalize_slashes(entry)) == path
@@ -142,6 +147,11 @@ pub trait CodeHost: Host {
 
     fn directory_of<'p>(&self, path: &'p [u8]) -> Cow<'p, [u8]> {
         Cow::Borrowed(parent_directory(path))
+    }
+
+    /// Where the imports of the module resolve from, if a plugin names a directory. `import.meta` stays at `directory_of`.
+    fn resolve_dir_of(&self, _path: &[u8]) -> Option<Vec<u8>> {
+        None
     }
 
     fn is_given_in_memory(&self, _path: &[u8]) -> bool {

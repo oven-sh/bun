@@ -1,7 +1,7 @@
 // `--metafile` and `--metafile-md` with `--aot`: the file has the format that `bun build --metafile` writes, and its inputs are
 // those of the same build without `--aot`. What differs is written down here, each with its reason.
 import { expect } from "bun:test";
-import { readFileSync } from "fs";
+import { readFileSync, realpathSync, symlinkSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import { join } from "path";
 import { built, slot, spawned } from "../harness/commands";
@@ -278,7 +278,7 @@ export interface Answer extends Record<Column, string> {
   );
 
   test(
-    "lists the files whose text is compiled",
+    "lists the files that are read for the texts of new Function()",
     () =>
       slot(async () => {
         const text = (number: number) => `return n + ${number}; // text ${number}\n`;
@@ -297,7 +297,7 @@ exports.third = new Function("n", text("./third.txt"));
         });
         const folder = String(dir).replaceAll("\\", "/");
         // On Windows a path begins with a drive, and the build evaluates no text out of a file that is named that way.
-        const ofWholePaths = isWindows ? [] : ["beside/one.txt", "beside/two.txt"];
+        const ofWholePaths = isWindows ? [] : ["beside/one.txt", "beside/only-read.txt", "beside/two.txt"];
         const program = isWindows
           ? `console.log(third(1));\n`
           : `const one = new Function("n", readFileSync(import.meta.require.resolve("${folder}/beside/one.txt"), "utf8"));
@@ -335,6 +335,136 @@ console.log(one(1), two(1), third(1), read.length);
           stdout: isWindows ? "101\n" : "2 11 101 13\n",
           exitCode: 0,
         });
+      }),
+    buildLimit,
+  );
+
+  // On Windows the build evaluates no text out of a file that is named by its whole path.
+  test.skipIf(isWindows)(
+    "lists every file that gives a text or decides on one, however many give the same one",
+    () =>
+      slot(async () => {
+        const text = "return n + 1;\n";
+        using dir = tempDir("aot-metafile-same-texts", {
+          "dir/a.txt": text,
+          "dir/b.txt": text,
+          "dir/c.txt": text,
+          "dir/unused.txt": text,
+          "dir/bytes.bin": Buffer.from([122, 122, 255, 128]),
+          "other/a.txt": "return n + 10;\n",
+          "other/inner/empty.txt": "",
+          "other/linked.txt": text,
+        });
+        const folder = realpathSync(String(dir));
+        symlinkSync(join(folder, "other", "inner"), join(folder, "dir", "link"));
+        symlinkSync(join(folder, "other", "linked.txt"), join(folder, "dir", "linked.txt"));
+        const start = `import { readFileSync } from "node:fs";
+const text = path => readFileSync(import.meta.require.resolve(path), "utf8");
+const make = path => new Function("n", text(path));
+`;
+        const makes = (...paths: string[]) =>
+          start + `console.log(${paths.map(path => `make(${JSON.stringify(path)})(1)`).join(", ")});\n`;
+        const kept = `${start}const made = {};
+const keep = path => { const code = text(path); if (!made[code]) made[code] = new Function("n", code); return made[code]; };
+console.log(keep("${folder}/dir/a.txt")(1), keep("${folder}/dir/b.txt")(1));
+`;
+        const constant = `${start}const build = code => new Function("n", code);
+console.log(build(text("${folder}/dir/a.txt"))(1), build(${JSON.stringify(text)})(1));
+`;
+        const either = `${start}const build = code => new Function("n", code);
+const first = text("${folder}/dir/a.txt");
+console.log((first ? build(first) : build(text("${folder}/dir/b.txt")))(1));
+`;
+        const compared = `${start}const build = code => new Function("n", code);
+const first = text("${folder}/dir/a.txt");
+let last;
+for (const letter of ["r", "x"]) if (first[0] === letter) last = build("/*" + letter + "*/ return n + 1");
+console.log(last(1));
+`;
+        const ruledOut = `${start}const build = code => new Function("n", code);
+console.log(text("${folder}/dir/a.txt")[0] === "x" ? build("return n + 1")(1) : "none");
+`;
+        const measured = `${start}const build = code => new Function("n", code);
+console.log(build("return n + " + text("${folder}/dir/bytes.bin").length)(1));
+`;
+        const cases: Record<string, { source: string; listed: string[]; printed: string }> = {
+          "two-spellings": {
+            source: makes(`${folder}/dir/a.txt`, `/.${folder}/dir/a.txt`),
+            listed: ["dir/a.txt"],
+            printed: "2 2",
+          },
+          "two-files": {
+            source: makes(`${folder}/dir/a.txt`, `${folder}/dir/b.txt`),
+            listed: ["dir/a.txt", "dir/b.txt"],
+            printed: "2 2",
+          },
+          "three-files": {
+            source: makes(`${folder}/dir/a.txt`, `${folder}/dir/b.txt`, `${folder}/dir/c.txt`),
+            listed: ["dir/a.txt", "dir/b.txt", "dir/c.txt"],
+            printed: "2 2 2",
+          },
+          "two-files-kept-under-their-text": {
+            source: kept,
+            listed: ["dir/a.txt", "dir/b.txt"],
+            printed: "2 2",
+          },
+          "a-file-and-a-constant": { source: constant, listed: ["dir/a.txt"], printed: "2 2" },
+          "a-file-or-another-with-its-text": { source: either, listed: ["dir/a.txt"], printed: "2" },
+          "a-text-that-a-file-is-compared-with": { source: compared, listed: ["dir/a.txt"], printed: "2" },
+          "a-text-that-a-file-rules-out": { source: ruledOut, listed: ["dir/a.txt"], printed: "none" },
+          "a-file-that-is-not-utf-8": { source: measured, listed: ["dir/bytes.bin"], printed: "5" },
+          "a-folder-above-a-link": {
+            source: makes(`${folder}/dir/link/../a.txt`),
+            listed: ["dir/a.txt"],
+            printed: "2",
+          },
+          "a-link-to-a-file": { source: makes(`${folder}/dir/linked.txt`), listed: ["other/linked.txt"], printed: "2" },
+        };
+        for (const [name, { source, listed, printed }] of Object.entries(cases)) {
+          await Bun.write(join(folder, name + ".mjs"), source);
+          built(
+            await bun(
+              folder,
+              "build",
+              "--compile",
+              "--aot",
+              `--metafile=${name}.json`,
+              name + ".mjs",
+              "--outfile",
+              name,
+            ),
+          );
+          const inputs = Object.keys(read(join(folder, name + ".json")).inputs).sort();
+          const ran = await spawned([executable(folder, name)], folder, env);
+          expect({ name, inputs, stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({
+            name,
+            inputs: [name + ".mjs", ...listed].sort(),
+            stdout: printed + "\n",
+            exitCode: 0,
+          });
+        }
+      }),
+    buildLimit,
+  );
+
+  test(
+    "counts the class names of a CSS module that two pages share",
+    () =>
+      slot(async () => {
+        const name = Buffer.alloc(1000, "x").toString();
+        using dir = tempDir("aot-metafile-shared-css-module", {
+          "main.js": `import a from "./a.html";\nimport b from "./b.html";\nconsole.log(typeof a, typeof b);\n`,
+          "a.html": `<script type="module" src="./a.js"></script>\n`,
+          "b.html": `<script type="module" src="./b.js"></script>\n`,
+          "a.js": `import styles from "./shared.module.css";\nconsole.log("a", styles);\n`,
+          "b.js": `import styles from "./shared.module.css";\nconsole.log("b", styles);\n`,
+          "shared.module.css": `.${name} { top: 0 }\n`,
+        });
+        const folder = String(dir);
+        built(await bun(folder, "build", "--compile", "--aot", "--splitting", "--metafile=aot.json", "main.js"));
+        const [{ inputs }] = Object.values(read(join(folder, "aot.json")).outputs);
+        // Once in the stylesheet, and as a key and a value in each script.
+        expect(Math.floor(inputs["shared.module.css"].bytesInOutput / name.length)).toBe(5);
       }),
     buildLimit,
   );

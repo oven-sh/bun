@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isLinux, isWindows } from "harness";
 import { unsupported } from "../aot/harness/compiler";
-import { sharedBuilds, sizeOf } from "../aot/harness/shared-builds";
-import { canTrim, featureNamed, saysFeatureWasRemoved, withoutFeatures } from "./compile-trim-features";
+import { sharedBuilds } from "../aot/harness/shared-builds";
+import { canTrim, featureNamed, saysFeatureWasRemoved, sizeLeftIn, withoutFeatures } from "./compile-trim-features";
 
 async function run(cmd: string[], cwd: string, env: Record<string, string | undefined> = bunEnv) {
   await using child = Bun.spawn({ cmd, cwd, env, stdout: "pipe", stderr: "pipe" });
@@ -168,14 +168,14 @@ const without = (...kept: string[]) => features.filter(feature => !kept.includes
 
   test.skipIf(!isLinux && !isWindows)("most of the data is removed with the features that read it", async () => {
     const [kept, forcedOut] = [await build("names-Intl.ts", []), await build("names-Intl.ts", without())];
-    expect(sizeOf(kept) - sizeOf(forcedOut)).toBeGreaterThan(4_000_000);
+    expect(sizeLeftIn(kept.file) - sizeLeftIn(forcedOut.file)).toBeGreaterThan(4_000_000);
   });
 
   test.skipIf(!isLinux && !isWindows)(
     "a program that doesn't use Intl has no rules and dictionaries for breaking text",
     async () => {
       const [named, notNamed] = [await build("names-Intl.ts", []), await build("hello.ts", [])];
-      expect(sizeOf(named) - sizeOf(notNamed)).toBeGreaterThan(2_500_000);
+      expect(sizeLeftIn(named.file) - sizeLeftIn(notNamed.file)).toBeGreaterThan(2_500_000);
       expect(await run([notNamed.executable], folder)).toMatchObject({
         stdout: "hello world\n",
         stderr: "",

@@ -208,6 +208,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let old_fn_or_arrow_data = p.fn_or_arrow_data_parse.clone();
         let had_await_binding = p.has_await_binding;
 
+        p.fn_or_arrow_data_parse.await_is_undecided = false;
         p.fn_or_arrow_data_parse.allow_await = if opts.allow_await == AwaitOrYield::AllowExpr {
             AwaitOrYield::ForbidAll
         } else {

@@ -2098,6 +2098,48 @@ describe("bundler", () => {
     treeShaking: true,
     bundling: false,
   });
+  itBundled("dce/RemovedModuleGuardDoesNotMakeCommonJS", {
+    files: {
+      "/entry.js": `go(); if (typeof module !== "undefined" && TEST) module.exports = Object.create(null);`,
+    },
+    define: { TEST: "false" },
+    minifySyntax: true,
+    minifyWhitespace: true,
+    onAfterBundle: api => api.expectFile("/out.js").toBe("go();\n"),
+  });
+  itMinified("dce/RemovedCallStillCountsItsUses", {
+    files: {
+      "/entry.js": /* js */ `
+        import tools from "./tools.js";
+        const a = await import("./a.js");
+        (function () { if (PRODUCTION) return; console.log(a.en) })();
+        const b = await import("./b.js");
+        /* @__NO_SIDE_EFFECTS__ */ function define(it) { return it }
+        define({ title: () => b.en });
+        console.log(JSON.stringify([tools, a["FR".toLowerCase()], Object.keys(b)]));
+      `,
+      "/tools.js": `import "./empty.js"; (function () { if (PRODUCTION) return; module.exports = { a: 1 } })()`,
+      "/empty.js": ``,
+      "/a.js": `export const en = 1, fr = 2`,
+      "/b.js": `export const en = 1, fr = 2`,
+    },
+    define: { PRODUCTION: "true" },
+    run: { stdout: `[{},2,["en","fr"]]` },
+  });
+  itBundled("dce/VarOnlyUsedInBlockThatRedeclaresIt", {
+    files: {
+      "/entry.js": /* js */ `
+        var config = (function () { return { retries: 3 } })();
+        var total = 0;
+        var REMOVE = 1;
+        var REMOVE = 2;
+        if (Date) { var config = config || {}; console.log(config.retries) }
+        for (const n of [1]) { var total; { var total = total + n; console.log(total) } }
+      `,
+    },
+    dce: true,
+    run: { stdout: "3\n1" },
+  });
   itBundled("dce/TreeShakingNoBundleIIFE", {
     files: {
       "/entry.js": /* js */ `
@@ -4071,6 +4113,31 @@ describe("bundler", () => {
     `eval ("f = g")`,
     `@eval("f = g, it => it") class A {}`,
   ].flatMap(code => [`# ${code};`, `${code}; #`]);
+  itBundled("dce/NoSideEffectsCommentLeftBehindAsLegalComment", {
+    files: {
+      "/entry.js": `import "./lib.js"`,
+      "/lib.js": /* js */ `
+        /*! #__NO_SIDE_EFFECTS__ */
+        function install() { console.log("installed") }
+        install();
+
+        /* @preserve @__NO_SIDE_EFFECTS__ */
+        function start() { console.log("started") }
+        start();
+
+        // @__NO_SIDE_EFFECTS__ @license MIT
+        function stop() { console.log("stopped") }
+        stop();
+
+        /*! #__NO_SIDE_EFFECTS__ */
+        // @__NO_SIDE_EFFECTS__
+        function define() { console.log("REMOVE") }
+        define();
+      `,
+    },
+    dce: true,
+    run: { stdout: "installed\nstarted\nstopped" },
+  });
   itBundled("dce/NoSideEffectsCommentOnReplacedFunction", {
     files: {
       "/entry.js": replacementsOfF.map((_, i) => `require("./${i}.cjs");`).join("\n"),

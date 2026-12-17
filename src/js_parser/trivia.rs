@@ -1,8 +1,8 @@
 //! Collects the [`Trivia`] of a file.
 
 use bun_ast::trivia::{
-    ExprComments, Trivia, comment_text_without_indent, is_legal_comment, is_magic_comment,
-    source_map_url_in_comment,
+    ExprComments, LegalComments, Trivia, comment_text_without_indent, is_legal_comment,
+    is_magic_comment, source_map_url_in_comment,
 };
 use bun_ast::{Loc, Range};
 use bun_core::strings;
@@ -57,14 +57,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn find_magic_comments(&self) -> Vec<(Loc, Range)> {
         let mut found = Vec::new();
         if self.options.trivia.magic_comments {
-            let (mut next_comment, mut next_token) = (Loc::EMPTY, Loc::EMPTY);
-            for &comment in self.lexer.all_comments.iter().rev() {
-                let next = self.loc_after_comment(comment);
-                if !next.eql(next_comment) {
-                    next_token = next;
-                }
-                next_comment = comment.loc;
+            let mut next_token = Loc::EMPTY;
+            let mut rest = self.lexer.all_comments.iter();
+            while let Some(&comment) = rest.next() {
                 if is_magic_comment(self.source.text_for_range(comment)) {
+                    if next_token.start < comment.loc.start {
+                        next_token = self.loc_after_comment(comment);
+                        for &next in rest.clone() {
+                            if !next.loc.eql(next_token) {
+                                break;
+                            }
+                            next_token = self.loc_after_comment(next);
+                        }
+                    }
                     found.push((next_token, comment));
                 }
             }
@@ -88,9 +93,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         ExprComments(self.arena.alloc_slice_copy(&comments))
     }
 
-    /// The runtime prints a comment as it is.
+    /// The runtime and a minified build print a comment as it is, which `fn.toString()` can read.
     pub(crate) fn comment_text(&self, loc: Loc, text: &'a [u8]) -> &'a [u8] {
-        if !self.options.trivia.collects_anything() {
+        let options = self.options.trivia;
+        if !options.magic_comments && options.legal_comments == LegalComments::MarkedInline {
             return text;
         }
         let before = self.source.contents.get(..loc.i()).unwrap_or_default();
@@ -111,12 +117,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let mut source_map_comment = None;
         let mut legal_comments = Vec::new();
-        for &range in &self.lexer.all_comments {
-            let text = self.source.text_for_range(range);
-            if let Some(url) = source_map_url_in_comment(text, range.loc) {
-                source_map_comment = options.source_map.then_some(url);
-            } else if options.legal_comments.is_extracted() && is_legal_comment(text) {
-                legal_comments.push(self.comment_text(range.loc, text));
+        if options.source_map || options.legal_comments.is_extracted() {
+            for &range in &self.lexer.all_comments {
+                let text = self.source.text_for_range(range);
+                if let Some(url) = source_map_url_in_comment(text, range.loc) {
+                    source_map_comment = options.source_map.then_some(url);
+                } else if options.legal_comments.is_extracted() && is_legal_comment(text) {
+                    legal_comments.push(self.comment_text(range.loc, text));
+                }
             }
         }
 

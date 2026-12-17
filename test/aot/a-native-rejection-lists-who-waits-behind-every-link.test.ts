@@ -7,7 +7,6 @@ import { test } from "./supported";
 const program = `
 import { stat } from "node:fs/promises";
 import { AsyncLocalStorage } from "node:async_hooks";
-const storage = new AsyncLocalStorage();
 const operation = () => stat("/none/here/at/all");
 const again = error => { throw error; };
 const links = {
@@ -45,10 +44,17 @@ for (const [link, follow] of Object.entries(links))
     for (const isNewest of [false, true])
       rows.push([\`\${link} | on the \${source} | \${isNewest ? "newest of two" : "alone"}\`, () => calls(start, follow, isNewest)]);
 rows.push(["written in a chain | on the operation", () => callsChain(waitsOnOperation)], ["written in a chain | on the function", () => callsChain(waitsOnFunction)]);
-for (const [title, run] of rows)
-  for (const inStore of [false, true]) {
-    const error = await (inStore ? storage.run({}, run) : run()).catch(error => error);
-    console.log(\`\${title} | \${inStore ? "in a store" : "no store"}: \${names(error)}\`);
+// A store turns the tracking of async contexts on for the rest of the process, so the first pass ends before one exists.
+let storage;
+const passes = {
+  "before a store exists": run => run(),
+  "in a store": run => (storage ??= new AsyncLocalStorage()).run({}, run),
+  "outside the store": run => run(),
+};
+for (const [pass, enter] of Object.entries(passes))
+  for (const [title, run] of rows) {
+    const error = await enter(run).catch(error => error);
+    console.log(\`\${title} | \${pass}: \${names(error)}\`);
   }
 `;
 
@@ -65,20 +71,16 @@ test("an error that native code rejects with lists who waits behind every link o
   const links = ["await", "then", "catch", "then of two", "then of none", "returned", "resolved with", "race"];
   links.push("finally", "finally of none", "returned to finally", "resolved by a thenable returned to finally");
   links.push("compiled as a stream", "instantiated as a stream");
-  const stores = ["no store", "in a store"];
   const frames = { operation: "", function: "inner " };
   const rows = links.flatMap(link =>
     Object.entries(frames).flatMap(([source, first]) =>
-      ["alone", "newest of two"].flatMap(place =>
-        stores.map(store => `${link} | on the ${source} | ${place} | ${store}: ${first}waits calls`),
-      ),
+      ["alone", "newest of two"].map(place => [`${link} | on the ${source} | ${place}`, `${first}waits calls`]),
     ),
   );
-  for (const store of stores)
-    rows.push(`written in a chain | on the operation | ${store}: waitsOnOperation callsChain`);
-  for (const store of stores)
-    rows.push(`written in a chain | on the function | ${store}: inner waitsOnFunction callsChain`);
-  const expected = rows.join("\n") + "\n";
+  rows.push(["written in a chain | on the operation", "waitsOnOperation callsChain"]);
+  rows.push(["written in a chain | on the function", "inner waitsOnFunction callsChain"]);
+  const passes = ["before a store exists", "in a store", "outside the store"];
+  const expected = passes.flatMap(pass => rows.map(([title, names]) => `${title} | ${pass}: ${names}\n`)).join("");
   expect({ plain: plain.stdout, compiled: compiled.stdout }).toEqual({ plain: expected, compiled: expected });
   expect([plain.exitCode, compiled.exitCode]).toEqual([0, 0]);
 }, 120_000);

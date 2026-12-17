@@ -248,32 +248,42 @@ test("errors from fs.promises include async stack frames", async () => {
 // Nothing can create a path under a file.
 const missingUnderThisFile = join(import.meta.path, "missing");
 
+// The names of the `at async` frames of an error. The tests below also print this function into the scripts of their children.
+const asyncFrameNames = e =>
+  String(e.stack)
+    .split("\n")
+    .filter(line => line.includes("at async "))
+    .map(line => line.trim().split(" ")[2]);
+
+// The syscall of the error that `fn` rejects with, and the names of its leading `at async` frames down to this helper.
+async function rejectionOf(fn, run) {
+  try {
+    await run(fn);
+  } catch (e) {
+    const names = asyncFrameNames(e);
+    return { syscall: e.syscall, asyncFrames: names.slice(0, names.indexOf("rejectionOf") + 1) };
+  }
+  expect.unreachable();
+}
+
+// An AsyncLocalStorage turns the tracking of async contexts on for the rest of the process.
+const trackedContexts = [
+  ["outside AsyncLocalStorage.run()", fn => (new AsyncLocalStorage(), fn())],
+  ["inside AsyncLocalStorage.run()", fn => new AsyncLocalStorage().run({}, fn)],
+];
+
 describe("fs.promises async stack through finally()", () => {
   const missing = missingUnderThisFile;
 
-  describe.each([
-    ["no async context", fn => fn()],
-    ["inside AsyncLocalStorage.run()", fn => new AsyncLocalStorage().run({}, fn)],
-  ])("%s", (_, run) => {
-    // The names of the leading `at async` frames, down to this helper.
-    async function asyncFramesOf(fn) {
-      try {
-        await run(fn);
-      } catch (e) {
-        const names = String(e.stack)
-          .split("\n")
-          .filter(line => line.includes("at async "))
-          .map(line => line.trim().split(" ")[2]);
-        return names.slice(0, names.indexOf("asyncFramesOf") + 1);
-      }
-      expect.unreachable();
-    }
-
+  describe.each(trackedContexts)("%s", (_, run) => {
     test("on the promise that rejects", async () => {
       async function finallyOnRejected() {
         await readFile(missing).finally(() => {});
       }
-      expect(await asyncFramesOf(finallyOnRejected)).toEqual(["finallyOnRejected", "asyncFramesOf"]);
+      expect(await rejectionOf(finallyOnRejected, run)).toEqual({
+        syscall: "open",
+        asyncFrames: ["finallyOnRejected", "rejectionOf"],
+      });
     });
 
     test("further up the await chain", async () => {
@@ -283,7 +293,10 @@ describe("fs.promises async stack through finally()", () => {
       async function finallyFurtherUp() {
         await inner().finally(() => {});
       }
-      expect(await asyncFramesOf(finallyFurtherUp)).toEqual(["inner", "finallyFurtherUp", "asyncFramesOf"]);
+      expect(await rejectionOf(finallyFurtherUp, run)).toEqual({
+        syscall: "open",
+        asyncFrames: ["inner", "finallyFurtherUp", "rejectionOf"],
+      });
     });
 
     test("twice", async () => {
@@ -292,7 +305,10 @@ describe("fs.promises async stack through finally()", () => {
           .finally(() => {})
           .finally(() => {});
       }
-      expect(await asyncFramesOf(finallyTwice)).toEqual(["finallyTwice", "asyncFramesOf"]);
+      expect(await rejectionOf(finallyTwice, run)).toEqual({
+        syscall: "open",
+        asyncFrames: ["finallyTwice", "rejectionOf"],
+      });
     });
 
     // Node lists no user frame here. Bun follows the newest reaction of a promise.
@@ -302,7 +318,10 @@ describe("fs.promises async stack through finally()", () => {
         promise.catch(() => {});
         await promise.finally(() => {});
       }
-      expect(await asyncFramesOf(finallyAfterCatch)).toEqual(["finallyAfterCatch", "asyncFramesOf"]);
+      expect(await rejectionOf(finallyAfterCatch, run)).toEqual({
+        syscall: "open",
+        asyncFrames: ["finallyAfterCatch", "rejectionOf"],
+      });
     });
   });
 
@@ -316,12 +335,12 @@ describe("fs.promises async stack through finally()", () => {
         closeSync(handle.fd);
         await handle.close();
       }
-      closer().catch(e => console.log(e.code, String(e.stack).includes("at async closer")));
+      closer().catch(e => console.log(e.syscall, (${asyncFrameNames})(e).join(" ")));
     `;
-    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "ignore" });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout).toBe("EBADF true\n");
-    expect(exitCode).toBe(0);
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    // A build with debug assertions warns on stderr when a closed descriptor is closed.
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "close closer\n", stderr: expect.any(String), exitCode: 0 });
   });
 
   // These reactions have no promise and no record to read the next promise from.
@@ -344,18 +363,45 @@ describe("fs.promises async stack through finally()", () => {
 describe.each(["compileStreaming", "instantiateStreaming"])(
   "fs.promises async stack through WebAssembly.%s()",
   method => {
-    test.each([
-      ["no async context", fn => fn()],
-      ["inside AsyncLocalStorage.run()", fn => new AsyncLocalStorage().run({}, fn)],
-    ])("%s", async (_, run) => {
+    test.each(trackedContexts)("%s", async (_, run) => {
       async function streams() {
         await WebAssembly[method](readFile(missingUnderThisFile), {});
       }
-      const stack = await run(streams).catch(e => String(e.stack));
-      expect(stack).toContain("at async streams");
+      expect(await rejectionOf(streams, run)).toEqual({ syscall: "open", asyncFrames: ["streams", "rejectionOf"] });
     });
   },
 );
+
+// This child makes no AsyncLocalStorage, so it never tracks async contexts.
+test("fs.promises async stack through finally() and WebAssembly streaming without async context tracking", async () => {
+  const script = `
+    const { readFile } = require("fs/promises");
+    const missing = ${JSON.stringify(missingUnderThisFile)};
+    async function viaFinally() {
+      await readFile(missing).finally(() => {});
+    }
+    async function viaCompileStreaming() {
+      await WebAssembly.compileStreaming(readFile(missing));
+    }
+    async function viaInstantiateStreaming() {
+      await WebAssembly.instantiateStreaming(readFile(missing), {});
+    }
+    async function main() {
+      for (const shape of [viaFinally, viaCompileStreaming, viaInstantiateStreaming]) {
+        const e = await shape().catch(e => e);
+        console.log(e.syscall, (${asyncFrameNames})(e).join(" "));
+      }
+    }
+    main();
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "open viaFinally main\nopen viaCompileStreaming main\nopen viaInstantiateStreaming main\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
 
 test("fs.promises async stack through Promise subclass", async () => {
   class MyPromise extends Promise {}

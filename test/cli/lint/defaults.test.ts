@@ -2217,10 +2217,27 @@ describe.concurrent("import/no-duplicates and modules that share a declaration f
   });
 
   test("with an ESLint config, they're reported but not merged", async () => {
-    const files = { ...eslint, ...kit, "different.ts": different, "same.ts": same };
-    const { reports, texts } = await lint(files, ["--fix", "different.ts", "same.ts"]);
-    expect(duplicates(reports)).toEqual(["different.ts:1:19", "different.ts:2:19", "same.ts:1:23", "same.ts:2:19"]);
-    expect(texts).toEqual({ ...files, "same.ts": sameFixed });
+    // A comment keeps the first two from being merged, but not the others.
+    const comment = 'import { a } from "kit/a";\nimport { c } from "kit/a"; // c\n\n';
+    const files = {
+      ...eslint,
+      ...kit,
+      "comment.ts": comment + 'import { b } from "kit/b";\nimport { b as d } from "kit/b";\nconsole.log(a, b, c, d);\n',
+      "different.ts": different,
+      "same.ts": same,
+    };
+    const { reports, texts } = await lint(files, ["--fix", "different.ts", "same.ts", "comment.ts"]);
+    expect(duplicates(reports).filter(it => !it.startsWith("comment.ts"))).toEqual([
+      "different.ts:1:19",
+      "different.ts:2:19",
+      "same.ts:1:23",
+      "same.ts:2:19",
+    ]);
+    expect(texts).toEqual({
+      ...files,
+      "comment.ts": comment + 'import { b , b as d } from "kit/b";\nconsole.log(a, b, c, d);\n',
+      "same.ts": sameFixed,
+    });
   });
 });
 

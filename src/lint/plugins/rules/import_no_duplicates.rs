@@ -302,11 +302,11 @@ impl NoDuplicates {
                 by_name.entry(name_of(it)).or_default().push(*it);
             }
             // The next pass merges the others.
-            let mergeable = imports
+            imports
                 .iter()
                 .filter_map(|it| by_name.get(name_of(it)))
-                .find(|it| it.len() > 1)?;
-            merge_imports_fix(fixer, self.prefer_inline, tool, mergeable)
+                .filter(|it| it.len() > 1)
+                .find_map(|it| merge_imports_fix(fixer, self.prefer_inline, tool, it))
         };
         // The plugin reports every import. oxlint reports the first, with a label on each of the others.
         if let Some(module) = module {

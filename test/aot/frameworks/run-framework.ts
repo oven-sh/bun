@@ -126,25 +126,23 @@ const keptHeaders = [
 ];
 
 /**
- * `requests`: the lines of requests/<name>.txt, each `<what> <path> [<a header, a body or a text>] -> <status>`.
- * `statuses`: the same lines with the status that the server gave, or with why no answer came.
+ * `requests`: the lines of requests/<name>.txt, each `<what> <path> [<a header or a body>] -> <status> [<words that the answer holds>]`.
+ * `statuses`: the same lines as the server answered them, or with why no answer came.
  */
 async function ask(base: string, requests: string[]) {
   const answers: string[] = [];
   const statuses: string[] = [];
   for (const line of requests) {
-    const [, asked, status] = /^(.+) -> (\d+)$/.exec(line) ?? [];
-    if (!asked) throw new Error(`"${line}" does not end in a status`);
+    const [, asked, status, words] = /^(.+?) -> (\d+)(?: (.+))?$/.exec(line) ?? [];
+    if (!asked) throw new Error(`"${line}" gives no status`);
     const [method, written, extra] = asked.split(" ") as [string, string, string?];
     const headers: Record<string, string> = {};
     let body: string | FormData | undefined;
     let path = written;
-    // No event says when Next has made a page again. Its text alone shows it, so UNTIL asks until the text is there.
-    const awaited = method === "UNTIL" ? decodeURIComponent(extra!) : undefined;
     if (method === "POST") {
       body = extra;
       headers["content-type"] = "application/json";
-    } else if (extra && awaited === undefined) {
+    } else if (extra) {
       const colon = extra.indexOf(":");
       headers[extra.slice(0, colon)] = decodeURIComponent(extra.slice(colon + 1));
     }
@@ -177,33 +175,39 @@ async function ask(base: string, requests: string[]) {
           : method === "FORM" || method === "ACTION"
             ? "POST"
             : method;
+      // Whether Next made an image or took it from a cache. For a page that depends on the clock.
+      const kept = method === "BYTES" ? [...keptHeaders, "x-nextjs-cache"] : keptHeaders;
       let response: Response;
-      let text: string;
+      let answered: string[];
+      let lacksWords: boolean;
       for (;;) {
         response = await fetch(base + path, { method: sent, headers, body, redirect: "manual", signal: tooLate });
-        text =
+        const text =
           method === "BYTES"
             ? await response.bytes().then(bytes => `${bytes.length} bytes, ${Bun.hash(bytes).toString(16)}`)
             : await response.text();
-        // Another status than the line gives will not become the text.
-        if (awaited === undefined || response.status !== Number(status) || visible(text).includes(awaited)) break;
+        answered = [
+          `${asked} -> ${response.status} ${kept.map(name => `${name}=${(response.headers.get(name) ?? "-").replaceAll(base, "<base>")}`).join(" ")}`,
+          method === "RSC"
+            ? text
+                .split("\n")
+                .filter(each => /person|doubled|post |letters/.test(each))
+                .join(" ")
+                .replace(/"b":"[^"]*"/, '"b":"<build>"')
+            : visible(text).replaceAll(base, "<base>"),
+        ];
+        lacksWords = words !== undefined && !answered.join("\n").includes(words);
+        // No event says when Next has made a page again. Only its words show it, so UNTIL asks until they are there. Another status will not become them.
+        if (method !== "UNTIL" || !lacksWords || response.status !== Number(status)) break;
         await Bun.sleep(5);
       }
-      const answered = [
-        `${asked} -> ${response.status} ${keptHeaders.map(name => `${name}=${(response.headers.get(name) ?? "-").replaceAll(base, "<base>")}`).join(" ")}`,
-        method === "RSC"
-          ? text
-              .split("\n")
-              .filter(each => /person|doubled|post |letters/.test(each))
-              .join(" ")
-              .replace(/"b":"[^"]*"/, '"b":"<build>"')
-          : visible(text).replaceAll(base, "<base>"),
-      ];
       if (method === "ACTION") {
         const cookie = (response.headers.get("set-cookie") ?? "").split(";")[0]!;
         answered.push(visible(await (await fetch(base + path, { headers: { cookie }, signal: tooLate })).text()));
       }
-      statuses.push(`${asked} -> ${response.status}`);
+      statuses.push(
+        `${asked} -> ${response.status}${words === undefined ? "" : lacksWords ? ` without "${words}"` : ` ${words}`}`,
+      );
       answers.push(...answered);
     } catch (error) {
       const unanswered = `${asked} -> ${(error as Error).message.replaceAll(base, "<base>")}`;

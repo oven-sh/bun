@@ -9,7 +9,7 @@ GET /rewritten -> 200
 GET /hello.txt -> 200
 GET /nowhere -> 404
 RSC /person/5 -> 307
-RSC /person/5?_rsc -> 200
+RSC /person/5?_rsc -> 200 doubled
 GET /legacy?q=pages -> 200
 GET /built-once -> 200
 GET /api/legacy?a=1&a=2 -> 200
@@ -20,13 +20,13 @@ GET /api/cookie -> 200
 GET /post/first -> 200
 GET /post/third -> 200
 RSC /post/second -> 307
-RSC /post/second?_rsc -> 200
+RSC /post/second?_rsc -> 200 letters
 GET /missing -> 404
 GET /lazy -> 200
 GET /api/stream -> 200
-GET /again -> 200
-UNTIL /again by%20the%20server -> 200
-GET /again -> 200
+GET /again -> 200 by the build
+UNTIL /again -> 200 by the server
+GET /again -> 200 by the server
 GET /api/edge -> 200
 GET /go -> 307
 GET /go?forever=1 -> 308
@@ -42,6 +42,6 @@ OPTIONS /api/hello -> 204
 GET /person/21 accept-encoding:identity -> 200
 GET /hello.txt range:bytes=2-5 -> 206
 BYTES /picture.png -> 200
-BYTES /_next/image?url=%2Fpicture.png&w=32&q=75 -> 200
-BYTES /_next/image?url=%2Fpicture.png&w=48&q=75 -> 200
+BYTES /_next/image?url=%2Fpicture.png&w=32&q=75 -> 200 x-nextjs-cache=MISS
+BYTES /_next/image?url=%2Fpicture.png&w=48&q=75 -> 200 x-nextjs-cache=MISS
 GET /_next/image?url=%2Fnowhere.png&w=32&q=75 -> 404

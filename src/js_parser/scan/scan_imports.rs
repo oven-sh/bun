@@ -168,7 +168,7 @@ impl<'a> ImportScanner<'a> {
                     }
 
                     let mut did_remove_star_loc = false;
-                    // Without its binding, `import defer` or `import source` would evaluate the module.
+                    // Without its binding, `import defer` or `import source` would evaluate the module. So the binding goes only with the statement, when only deleted exports used it.
                     let has_phase = record.phase != js_ast::ImportPhase::Evaluation;
                     let keep_unused_imports =
                         !(p.options.features.trim_unused_imports || minifies_names);
@@ -182,7 +182,7 @@ impl<'a> ImportScanner<'a> {
                         ($ref_:expr) => {{
                             let index = $ref_.inner_index();
                             p.symbols[index as usize].use_count_estimate == 0
-                                && (!only_deleted_exports_uses
+                                && (!(only_deleted_exports_uses || has_phase)
                                     || p.used_by_deleted_exports.contains(&index))
                         }};
                     }
@@ -204,7 +204,7 @@ impl<'a> ImportScanner<'a> {
                             }
 
                             // Remove the symbol if it's never used outside a dead code region
-                            if removable!(default_name.ref_) && !has_phase {
+                            if removable!(default_name.ref_) {
                                 st.default_name = None;
                             }
                         }
@@ -221,7 +221,7 @@ impl<'a> ImportScanner<'a> {
                             }
 
                             // Remove the symbol if it's never used outside a dead code region
-                            if removable!(st.namespace_ref) && !has_phase {
+                            if removable!(st.namespace_ref) {
                                 // Make sure we don't remove this if it was used for a property
                                 // access while bundling
                                 let mut has_any = false;

@@ -2448,6 +2448,15 @@ export default class {
       }
     });
 
+    it.each(["source x", "defer * as x"])("drops `import %s` only where eliminated exports alone used it", clause => {
+      for (const loader of ["js", "ts"]) {
+        const elim = new Bun.Transpiler({ loader, exports: { eliminate: ["loader"] } });
+        const code = `import ${clause} from "./db"; export const loader = () => x.y;`;
+        expect([elim.transformSync(code), elim.scan(code).imports]).toEqual(["", []]);
+        expect(elim.transformSync(`${code} use(x);`)).toBe(`import ${clause} from "./db";\nuse(x);\n`);
+      }
+    });
+
     it("keeps the import of a re-export that is replaced", () => {
       const replace = new Bun.Transpiler({ loader: "js", exports: { replace: { loader: 1 } } });
       expect(replace.transformSync("export { loader } from './db';")).toBe(
@@ -3563,6 +3572,7 @@ console.log(<div {...obj} key="after" />);`),
       expect(print("a / /b/;")).toBe("a/ /b/;");
       expect(print("/a/ in b;")).toBe("/a/ in b;");
       expect(print("x = 1..toString();")).toBe("x=1 .toString();");
+      expect(print("class A { #a; b = [1..#a, 1.5.#a, 1?.#a] }")).toBe("class A{#a;b=[1 .#a,1.5.#a,1?.#a]}");
     });
 
     it("await", () => {

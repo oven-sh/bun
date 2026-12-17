@@ -1,4 +1,5 @@
-// The public keys no peer's chain may hold. us_x509_verify_chain (openssl.cpp) asks after every chain it verifies.
+// The public keys no peer's chain may hold, at all or past a date. us_x509_verify_chain (openssl.cpp) asks after every
+// chain it verifies.
 #include "./root_certs_header.h"
 #include <array>
 #include <string.h>
@@ -90,13 +91,113 @@ static constexpr us_spki_hash us_blocked_spkis[] = {
     {0xc0, 0x73, 0xef, 0xb3, 0x14, 0x22, 0xff, 0x4d, 0xb9, 0x9d, 0xc2,
      0x4d, 0x74, 0x42, 0x43, 0x8e, 0x94, 0x2c, 0x73, 0xcd, 0x3c, 0x61,
      0xb5, 0x29, 0xa8, 0xba, 0x32, 0x54, 0x2e, 0x94, 0x6b, 0x86},
+    // Revoked in May 2025.
+    // d6961022f9a55bbde793d1bc696d73d7c2569ad55f0fd59910af45449cd9cab6
+    // C=IN, O=eMudhra Technologies Limited, CN=EM DV TLS CA - G2A
+    {0xff, 0xf1, 0x12, 0xfc, 0x55, 0xc9, 0xd5, 0xb2, 0x61, 0x6a, 0x45,
+     0x45, 0x5c, 0x32, 0x6d, 0x29, 0x0a, 0x17, 0xd3, 0x8f, 0x06, 0xec,
+     0x21, 0x11, 0x6d, 0x62, 0x44, 0x25, 0xda, 0x82, 0x27, 0x28},
+    // 6984c2ccc0749f56449de150c23975efdc4d311e90308a622c3641d5abb4312d
+    // C=IN, O=eMudhra Technologies Limited, CN=EM EV TLS CA - G2A
+    {0xd1, 0x6f, 0x35, 0xa2, 0xfc, 0x24, 0x5c, 0x9a, 0xea, 0x23, 0x05,
+     0x0f, 0xb4, 0x8f, 0x69, 0x24, 0x0a, 0xeb, 0x28, 0x92, 0x46, 0x6c,
+     0xf9, 0x98, 0xc5, 0x18, 0x13, 0x9f, 0xbd, 0x0f, 0xec, 0x0e},
+    // f95d99b74a0fc39b8ff1316523b0e99f514a8187bb94540ebaeba636d4e42121
+    // C=IN, O=eMudhra Technologies Limited, CN=EM OV TLS CA - G2A
+    {0xda, 0xa9, 0x72, 0x4d, 0xa8, 0xe1, 0xfe, 0x40, 0x3a, 0xba, 0x0b,
+     0x41, 0x24, 0x67, 0xdb, 0x4e, 0x4b, 0x37, 0x6c, 0x63, 0x1e, 0xea,
+     0x8d, 0xce, 0xa4, 0x96, 0x09, 0x29, 0xf4, 0xae, 0xb9, 0xb8},
 };
 
-// Handshakes on every thread read this without a lock, so a test changes it only while none is running.
+// last_not_before is like NSS's CKA_NSS_SERVER_DISTRUST_AFTER, whichever store supplied the root. The issuer chooses
+// notBefore and no Certificate Transparency timestamp is checked, so a backdated certificate gets through, but only
+// until last_not_after, the latest that one issued in time can expire.
+struct us_distrusted_after {
+  us_spki_hash spki;
+  // Seconds since the epoch.
+  int64_t last_not_before;
+  int64_t last_not_after;
+
+  // A result of 0 means the date cannot be read, which is refused too.
+  bool refuses(const X509 *leaf) const {
+    return X509_cmp_time_posix(X509_get0_notBefore(leaf), last_not_before) >= 0 ||
+           X509_cmp_time_posix(X509_get0_notAfter(leaf), last_not_after) >= 0;
+  }
+};
+
+// 2026-11-16T23:59:59Z, https://bugzilla.mozilla.org/show_bug.cgi?id=2089115
+static constexpr int64_t us_emsign_g1_last_not_before = 1794873599;
+// 2027-06-04T23:59:59Z. Baseline Requirements 6.3.2 allow 200 days since 2026-03-15, and 398 days before that.
+static constexpr int64_t us_emsign_g1_last_not_after = us_emsign_g1_last_not_before + 200 * 24 * 60 * 60;
+
+static constexpr us_distrusted_after us_distrusted_after_spkis[] = {
+    // 40f6af0346a99aa1cd1d555a4e9cce62c7f9634603ee406615833dc8c8d00367
+    // C=IN, OU=emSign PKI, O=eMudhra Technologies Limited, CN=emSign Root CA - G1
+    {{0x37, 0x6a, 0x1a, 0x70, 0x82, 0xa5, 0x93, 0xdc, 0xcc, 0x20, 0xd5,
+      0x61, 0xd1, 0x19, 0xe9, 0xab, 0x8d, 0x30, 0xf1, 0x1c, 0xc3, 0x21,
+      0xd0, 0xa3, 0x7f, 0xa4, 0x1f, 0x0d, 0xf2, 0x84, 0xe0, 0x1c},
+     us_emsign_g1_last_not_before, us_emsign_g1_last_not_after},
+    // G1 cross-signed this one, and a host's store may hold it as a root.
+    // cef71e70b7c29addf6c30cd19e614b38fd5f02a435a0eeddd0087e183d101a51
+    // C=IN, O=eMudhra Technologies Limited, CN=emSign Root TLS CA - G1
+    {{0xec, 0xe2, 0x8e, 0x35, 0x28, 0x9c, 0xe8, 0x62, 0x1c, 0x72, 0x40,
+      0x79, 0x49, 0xe5, 0x05, 0x00, 0x52, 0xad, 0x46, 0x07, 0xcc, 0x33,
+      0x2e, 0xaf, 0x9b, 0x54, 0x60, 0x29, 0xaa, 0xcb, 0xfb, 0x7a},
+     us_emsign_g1_last_not_before, us_emsign_g1_last_not_after},
+    // Issued by that one, and cross-signed by AAA Certificate Services, which a host's store may hold.
+    // 3f13597d3355d341bd09328aee567d7f4e002d9919b986f9962daff197ea75d1
+    // C=IN, O=eMudhra Technologies Limited, CN=EM DV TLS CA - G2A-1
+    {{0xce, 0xb5, 0x29, 0x8d, 0xae, 0xb8, 0xf5, 0x92, 0x79, 0x48, 0x0b,
+      0x46, 0x00, 0x2c, 0x89, 0xf7, 0x75, 0x5c, 0xc3, 0xa1, 0x69, 0x51,
+      0x4b, 0x11, 0xb8, 0x10, 0xbe, 0xfc, 0x19, 0x5a, 0x00, 0xd8},
+     us_emsign_g1_last_not_before, us_emsign_g1_last_not_after},
+    // 684b11e56ab72502b75daca1cd009e3dd4beab3ac1fe448902d272766cca797e
+    // C=IN, O=eMudhra Technologies Limited, CN=EM EV TLS CA - G2A-1
+    {{0x27, 0x61, 0x6f, 0x25, 0x1b, 0x91, 0xb3, 0xdf, 0x6a, 0x24, 0x1b,
+      0x45, 0x85, 0x4a, 0x5d, 0xb0, 0xa7, 0xb1, 0xbe, 0xdd, 0x13, 0xa2,
+      0x96, 0xf5, 0xca, 0xcb, 0x67, 0x0a, 0xea, 0xc4, 0x60, 0xe5},
+     us_emsign_g1_last_not_before, us_emsign_g1_last_not_after},
+    // 291804ec866837cd5af5f4d652f1dcc79bec622d4f9bf4870e5e4d8639df3ad4
+    // C=IN, O=eMudhra Technologies Limited, CN=EM OV TLS CA - G2A-1
+    {{0x8c, 0x78, 0x70, 0xd7, 0xe1, 0xc5, 0x5d, 0x0f, 0x06, 0xd7, 0x7d,
+      0xb4, 0x98, 0x43, 0xef, 0xaf, 0x01, 0x73, 0x71, 0xb7, 0xe2, 0x8f,
+      0x4a, 0x71, 0x24, 0x1f, 0xf1, 0x74, 0x6f, 0x04, 0xa5, 0xfc},
+     us_emsign_g1_last_not_before, us_emsign_g1_last_not_after},
+    // Non-TLS CAs revoked in June 2026, https://bugzilla.mozilla.org/show_bug.cgi?id=2018979. With no extended key
+    // usage they can sign for a server. Limits of 0 leave no server certificate; client certificates stay accepted.
+    // cf6d0333d0be2c69a42d453960dee9e109d9e8843ea3061a1671d6eaf85eb7d8
+    // C=IN, OU=emSign PKI, O=eMudhra Technologies Limited, CN=emSign Class 1 CA - G1
+    {{0xf1, 0xe6, 0x29, 0x19, 0xc5, 0x93, 0x88, 0x46, 0x72, 0x33, 0x2c,
+      0xa0, 0xd7, 0xd4, 0x3d, 0x4f, 0xe6, 0xc2, 0x42, 0xde, 0xfc, 0xbc,
+      0x68, 0xee, 0x24, 0x39, 0x0b, 0x53, 0x5d, 0x07, 0x1b, 0x1f},
+     0, 0},
+    // 63a8369dc824a42bc7ae6ee5d26aafd32df4af677ca18b941b7a57e33b1e3559
+    // C=IN, OU=emSign PKI, O=eMudhra Technologies Limited, CN=emSign Class 2 CA - G1
+    {{0xdd, 0xb1, 0x22, 0x2b, 0x51, 0x07, 0xb0, 0x5f, 0xf2, 0xc8, 0x7e,
+      0x64, 0x1d, 0x5f, 0x6c, 0x9d, 0x83, 0xbe, 0x85, 0x2f, 0xe2, 0x8e,
+      0x28, 0xef, 0x44, 0x10, 0x92, 0xd7, 0x0a, 0xeb, 0x02, 0xe7},
+     0, 0},
+    // 42da1c562f80e46da7a321244efc23d0faa9febbb7aa0377d96b42d9e88ab200
+    // C=IN, OU=emSign PKI, O=eMudhra Technologies Limited, CN=emSign Class 3 CA - G1
+    {{0xe1, 0xdd, 0xa9, 0xbb, 0x41, 0x4d, 0xe4, 0x75, 0x95, 0xa4, 0xf6,
+      0xd8, 0xbb, 0xed, 0x1c, 0x1f, 0x50, 0x1e, 0x09, 0x96, 0x33, 0xdd,
+      0xd8, 0x33, 0xf5, 0xe1, 0x5e, 0x63, 0x4c, 0x6e, 0x4e, 0x1f},
+     0, 0},
+    // 4c9198b673550858799ad2744cc083c1ba0027e77d3b8fd6d56cf53620d099e2
+    // C=IN, OU=emSign PKI, O=eMudhra Technologies Limited, CN=emSign Device CA - G1
+    {{0x22, 0xfc, 0x3b, 0xc2, 0xfe, 0x57, 0xa5, 0xc9, 0x1f, 0x74, 0x59,
+      0x4e, 0xc6, 0x3d, 0xfb, 0x48, 0x10, 0xf0, 0x88, 0x8d, 0x16, 0x02,
+      0x19, 0x29, 0xd5, 0x63, 0x86, 0x13, 0x7a, 0xf6, 0x06, 0xf5},
+     0, 0},
+};
+
+// Handshakes on every thread read these without a lock, so a test changes them only while none is running.
 static std::vector<us_spki_hash> us_blocked_spkis_for_testing;
+static std::vector<us_distrusted_after> us_distrusted_after_spkis_for_testing;
 
 // A key that cannot be encoded is X509_V_ERR_UNSPECIFIED rather than X509_V_OK, so that it is not let through.
-static int us_x509_blocked_key_error(X509 *cert) {
+// `server_leaf` is the server certificate whose chain goes through `cert`, if any.
+static int us_x509_blocked_key_error(X509 *cert, const X509 *server_leaf) {
   uint8_t *out = nullptr;
   int spki_len = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(cert), &out);
   us_unique_ptr<uint8_t, OPENSSL_free> spki{out};
@@ -109,12 +210,19 @@ static int us_x509_blocked_key_error(X509 *cert) {
   for (const us_spki_hash &blocked : us_blocked_spkis_for_testing) {
     if (digest == blocked) return X509_V_ERR_CERT_REVOKED;
   }
+  if (!server_leaf) return X509_V_OK;
+  for (const us_distrusted_after &entry : us_distrusted_after_spkis) {
+    if (digest == entry.spki && entry.refuses(server_leaf)) return X509_V_ERR_CERT_REVOKED;
+  }
+  for (const us_distrusted_after &entry : us_distrusted_after_spkis_for_testing) {
+    if (digest == entry.spki && entry.refuses(server_leaf)) return X509_V_ERR_CERT_REVOKED;
+  }
   return X509_V_OK;
 }
 
-static int us_x509_stack_blocked_key_error(const STACK_OF(X509) *certs) {
+static int us_x509_stack_blocked_key_error(const STACK_OF(X509) *certs, const X509 *server_leaf) {
   for (size_t i = 0; i < sk_X509_num(certs); i++) {
-    int error = us_x509_blocked_key_error(sk_X509_value(certs, i));
+    int error = us_x509_blocked_key_error(sk_X509_value(certs, i), server_leaf);
     if (error != X509_V_OK) return error;
   }
   return X509_V_OK;
@@ -122,9 +230,12 @@ static int us_x509_stack_blocked_key_error(const STACK_OF(X509) *certs) {
 
 // A chain that did not verify may stop short of the blocked key, so there everything the peer sent is looked at too.
 int us_x509_store_ctx_blocked_key_error(X509_STORE_CTX *ctx) {
-  int error = us_x509_stack_blocked_key_error(X509_STORE_CTX_get0_chain(ctx));
+  // The HTTP/3 client verifies without an SSL here.
+  SSL *ssl = static_cast<SSL *>(X509_STORE_CTX_get_ex_data(ctx, SSL_get_ex_data_X509_STORE_CTX_idx()));
+  const X509 *server_leaf = ssl && SSL_is_server(ssl) ? nullptr : X509_STORE_CTX_get0_cert(ctx);
+  int error = us_x509_stack_blocked_key_error(X509_STORE_CTX_get0_chain(ctx), server_leaf);
   if (error != X509_V_OK || X509_STORE_CTX_get_error(ctx) == X509_V_OK) return error;
-  return us_x509_stack_blocked_key_error(X509_STORE_CTX_get0_untrusted(ctx));
+  return us_x509_stack_blocked_key_error(X509_STORE_CTX_get0_untrusted(ctx), nullptr);
 }
 
 void us_add_blocked_spki_for_testing(const uint8_t *hash) {
@@ -133,6 +244,13 @@ void us_add_blocked_spki_for_testing(const uint8_t *hash) {
   us_blocked_spkis_for_testing.push_back(entry);
 }
 
+void us_add_distrusted_after_spki_for_testing(const uint8_t *hash, int64_t last_not_before, int64_t last_not_after) {
+  us_distrusted_after entry{{}, last_not_before, last_not_after};
+  memcpy(entry.spki.data(), hash, entry.spki.size());
+  us_distrusted_after_spkis_for_testing.push_back(entry);
+}
+
 void us_clear_blocked_spkis_for_testing() {
   us_blocked_spkis_for_testing.clear();
+  us_distrusted_after_spkis_for_testing.clear();
 }

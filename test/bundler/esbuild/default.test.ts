@@ -3703,6 +3703,23 @@ describe.concurrent("bundler", () => {
       onAfterBundle: api => api.expectFile("/out.js").not.toContain("await"),
       run: { stdout: "undefined" },
     });
+    itBundled(`default/TopLevelAwait${format.toUpperCase()}AsNameBeforeUpdate`, {
+      files: {
+        "/entry.js": `require("./global.cjs"); require("./hoisted.js"); require("./operand.js");`,
+        "/global.cjs": /* js */ `
+          globalThis.await = 1;
+          await++;
+          await--
+          for (var i = 0; i < 2; i++, await++);
+          console.log([await++], await++ * 2, await-- - 1, await);
+        `,
+        "/hoisted.js": `await++; var await; console.log(await);`,
+        "/operand.js": `let x = 1; if (false) await ++x; if (false) await --x; console.log(x);`,
+      },
+      format,
+      runtimeFiles: { "/test.js": `(0, eval)(await Bun.file(import.meta.dir + "/out.js").text());` },
+      run: { file: "/test.js", stdout: "[ 3 ] 8 4 4\nNaN\n1" },
+    });
     itBundled(`default/TopLevelAwait${format.toUpperCase()}AsIdentifier`, {
       files: {
         "/entry.js": /* js */ `

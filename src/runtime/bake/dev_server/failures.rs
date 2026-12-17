@@ -112,7 +112,7 @@ pub(super) fn mark_all_route_children(
 }
 
 impl DevServer {
-    pub(crate) fn prepare_and_log_resolution_failures(&mut self) -> crate::Result<()> {
+    pub(crate) fn prepare_and_log_resolution_failures(&mut self) {
         // Since resolution failures can be asynchronous, their logs are not inserted
         // until the very end.
         let resolution_failures = &self
@@ -133,11 +133,11 @@ impl DevServer {
                         bake::Side::Client => self.graphs.insert_failure::<{ Side::Client }>(
                             incremental_graph::InsertFailureKey::Index(index),
                             log,
-                        )?,
+                        ),
                         bake::Side::Server => self.graphs.insert_failure::<{ Side::Server }>(
                             incremental_graph::InsertFailureKey::Index(index),
                             log,
-                        )?,
+                        ),
                     }
                 }
             }
@@ -150,11 +150,10 @@ impl DevServer {
             }
             let _ = self.log.print(Output::error_writer());
         }
-        Ok(())
     }
 
     /// A route that a bundle left without html must not reach the loaded state: fail its file instead.
-    pub(super) fn report_html_routes_without_html(&mut self) -> crate::Result<()> {
+    pub(super) fn report_html_routes_without_html(&mut self) {
         for route_bundle in &self.route_bundles {
             let route_bundle::Data::Html(html) = &route_bundle.data else {
                 continue;
@@ -163,12 +162,6 @@ impl DevServer {
                 continue;
             }
             let file_index = html.bundled_file;
-            let failed_in_this_bundle = |failure: &SerializedFailure| {
-                matches!(
-                    failure.get_owner(),
-                    serialized_failure::Owner::Client(owner) if owner == file_index
-                )
-            };
             let has_failure = match route_bundle.server_state {
                 route_bundle::State::Unqueued | route_bundle::State::DeferredToNextBundle => {
                     continue;
@@ -177,12 +170,10 @@ impl DevServer {
                 route_bundle::State::Bundling => self
                     .graphs
                     .incremental_result
-                    .failures_added
-                    .iter()
-                    .any(failed_in_this_bundle),
+                    .added_failure_for(serialized_failure::Owner::Client(file_index)),
                 // An earlier failure still gates the route, unless this bundle cleared it without delivering html.
                 route_bundle::State::PossibleBundlingFailures | route_bundle::State::Loaded => {
-                    self.graphs.client.bundled_files.values()[file_index.get() as usize].failed
+                    self.graphs.client.bundled_files.values()[file_index.get() as usize].failed()
                 }
             };
             if has_failure {
@@ -193,9 +184,8 @@ impl DevServer {
             self.graphs.insert_failure::<{ Side::Client }>(
                 incremental_graph::InsertFailureKey::Index(file_index.get()),
                 &log,
-            )?;
+            );
         }
-        Ok(())
     }
 
     pub(super) fn index_failures(&mut self) -> crate::Result<()> {
@@ -327,7 +317,7 @@ impl DevServer {
         abs_path: &[u8],
         log: &Log,
         bv2: &mut BundleV2,
-    ) -> Result<(), AllocError> {
+    ) {
         let graph_lock = self.graph_safety_lock.guard();
 
         debug_log!(
@@ -356,11 +346,11 @@ impl DevServer {
                         .filter(|file| file.html_route_bundle_index.is_some())
                     {
                         // `failed` is cleared by the next successful bundle.
-                        watch_for_route_file = !file.failed;
+                        watch_for_route_file = !file.failed();
                         self.graphs.insert_failure::<{ Side::Client }>(
                             incremental_graph::InsertFailureKey::AbsPath(abs_path, graph),
                             log,
-                        )?;
+                        );
                     }
                 }
             }
@@ -368,9 +358,9 @@ impl DevServer {
             let key = incremental_graph::InsertFailureKey::AbsPath(abs_path, graph);
             match graph {
                 bake::Graph::Server | bake::Graph::Ssr => {
-                    self.graphs.insert_failure::<{ Side::Server }>(key, log)?
+                    self.graphs.insert_failure::<{ Side::Server }>(key, log)
                 }
-                bake::Graph::Client => self.graphs.insert_failure::<{ Side::Client }>(key, log)?,
+                bake::Graph::Client => self.graphs.insert_failure::<{ Side::Client }>(key, log),
             }
         }
         // `track_resolution_failure` takes the graph lock itself.
@@ -383,9 +373,8 @@ impl DevServer {
                 paths::basename(abs_path),
                 bake::Graph::Client,
                 Loader::Html,
-            )?;
+            );
         }
-        Ok(())
     }
 
     /// Return a log to write resolution failures into.
@@ -393,7 +382,7 @@ impl DevServer {
         &mut self,
         abs_path: &[u8],
         graph: bake::Graph,
-    ) -> crate::Result<&Log> {
+    ) -> &Log {
         debug_assert!(self.current_bundle.is_some());
 
         let _g = self.graph_safety_lock.guard();
@@ -401,22 +390,22 @@ impl DevServer {
         let owner: serialized_failure::OwnerPacked = if graph == bake::Graph::Client {
             let idx = self
                 .graphs
-                .insert_stale::<{ Side::Client }>(abs_path, graph)?;
+                .insert_stale::<{ Side::Client }>(abs_path, graph);
             serialized_failure::OwnerPacked::new(bake::Side::Client, idx.get())
         } else {
             let idx = self
                 .graphs
-                .insert_stale::<{ Side::Server }>(abs_path, graph)?;
+                .insert_stale::<{ Side::Server }>(abs_path, graph);
             serialized_failure::OwnerPacked::new(bake::Side::Server, idx.get())
         };
         let current_bundle = self
             .current_bundle
             .as_mut()
             .expect("infallible: bundle active");
-        Ok(current_bundle
+        current_bundle
             .resolution_failure_entries
             .entry(owner)
-            .or_insert_with(Log::init))
+            .or_insert_with(Log::init)
     }
 
     fn mark_all_route_children_failed(&mut self, route_index: router::RouteIndex) {

@@ -120,7 +120,11 @@ impl LinkerContext<'_, '_> {
                         } else {
                             ambig.data.import_ref
                         };
-                        if main_data.import_ref != ambig_ref {
+                        if main_data.import_ref != ambig_ref
+                            && !c
+                                .bundle
+                                .bind_the_same_source(main_data.import_ref, ambig_ref)
+                        {
                             continue 'next_alias;
                         }
                         inner_count += ambig.re_exports.len() as usize;

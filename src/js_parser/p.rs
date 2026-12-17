@@ -4638,8 +4638,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && (self.define.parsed_extensions.iter()).any(|ext| path.text.ends_with(ext)))
         });
         if self.options.features.commonjs_at_runtime
-            && (record.loader)
-                .is_none_or(|it| it.is_implied_by_extension(bun_paths::extension(path.text)))
+            && record.loader.is_none_or(|it| {
+                let own = js_ast::Loader::of_specifier(path.text).unwrap_or(js_ast::Loader::Js);
+                it.is_implied_by(own) || it.is_implied_by_extension(bun_paths::extension(path.text))
+            })
         {
             record.set_attributes(Default::default());
         }
@@ -6714,8 +6716,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         use js_ast::g::PropertyKind;
 
         let Some(function) = prop.value.and_then(|value| value.data.e_function()) else {
-            // Models that import each other use `declare`, and reading such a name would throw.
-            if prop.kind != PropertyKind::Declare || !self.names_a_binding(prop.ts_metadata) {
+            // Unlike in tsc: `Object` for an alias would hide the type of the field that `declare` narrows.
+            if prop.kind != PropertyKind::Declare {
                 array.push(self.type_metadata(b"design:type", prop.ts_metadata, loc));
             }
             return;
@@ -6747,21 +6749,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let count = self.metadata_use_counts.get(&ref_).map_or(1, |it| it + 1);
             self.metadata_use_counts.insert(ref_, count);
         }
-    }
-
-    fn names_a_binding(&self, ts_metadata: bun_ast::ts::Metadata) -> bool {
-        let root = match ts_metadata {
-            bun_ast::ts::Metadata::MIdentifier(ref_) => Some(ref_),
-            bun_ast::ts::Metadata::MDot(refs) => refs.first().copied(),
-            _ => None,
-        };
-        root.is_some_and(|ref_| {
-            let name = self.load_name_from_ref(ref_);
-            let mut namespaces = self.open_scopes().filter_map(|it| it.ts_namespace.as_ref());
-            (self.symbol_in_scope(name))
-                .is_some_and(|symbol| symbol.kind != js_ast::symbol::Kind::Unbound)
-                || namespaces.any(|it| it.exported_members.contains(name))
-        })
     }
 
     /// Unlike `find_symbol`, this has no side effects.

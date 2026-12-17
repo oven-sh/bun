@@ -23,7 +23,7 @@ const cases = Object.entries({
   "freezing while another thread stores": 0,
   "freezing one that is neither global nor sticky": 0,
   "synchronization points": [Array(9).fill("3,1").join(" ")],
-  "a loop that changes threads at each await": [numbers, true],
+  "handoff by a promise": [numbers, true],
   "an async generator that another thread has resumed": 6,
   "handoff under a Lock": numbers,
   "tokenizers that share a RegExp": [3, 6, 9, 11],

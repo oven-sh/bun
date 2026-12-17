@@ -17,7 +17,7 @@ const examples = Object.entries({
   "thread local": [[true, 43], 42],
   "restrict": [true, "hello"],
   "event loop": ["tick", "microtask", "timeout"],
-  "reactions run on the settling thread": [true, "registered"],
+  "reactions run on the registering thread": [true, "registered"],
   "fetch from a thread": ["echo 0", "echo 1", "echo 2"],
 });
 

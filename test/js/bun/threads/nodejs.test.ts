@@ -366,7 +366,7 @@ describe("bun compile", () => {
     return await run([outfile]);
   }
 
-  test("a `for await` that has moved to another thread is refused by its Readable", async () => {
+  test("a `for await` that another thread resumes goes on reading its Readable", async () => {
     const source = `
       import { createReadStream } from "node:fs";
       import { Readable } from "node:stream";
@@ -374,20 +374,14 @@ describe("bun compile", () => {
       for (const row of [1, 2, null]) rows.push(row);
       async function consume(stream) {
         let count = 0;
-        try {
-          for await (const _ of stream) {
-            if (++count === 1) await new Promise(resolve => setImmediate(() => new Thread(resolve)));
-          }
-        } catch (error) {
-          return count + " " + error.name;
+        for await (const _ of stream) {
+          if (++count === 1) await new Promise(resolve => setImmediate(() => new Thread(resolve)));
         }
+        return count;
       }
       const streams = [rows, createReadStream(process.execPath, { highWaterMark: 1, end: 9 })];
       Promise.all(streams.map(consume)).then(results => console.log(results.join()));`;
-    expect(await compileAndRun(source)).toEqual({
-      ...silent,
-      stdout: "1 ConcurrentAccessError,1 ConcurrentAccessError\n",
-    });
+    expect(await compileAndRun(source)).toEqual({ ...silent, stdout: "2,10\n" });
   }, 240_000);
 
   test("a repeated HTTP header is combined as without threads", async () => {

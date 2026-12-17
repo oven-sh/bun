@@ -366,7 +366,7 @@ describe("deadlocks", () => {
       "main.mjs": `
         const begun = (globalThis.begun = Promise.withResolvers());
         const steps = (globalThis.steps = [0, 1, 2].map(() => Promise.withResolvers()));
-        import("./lib.mjs");
+        new Thread(() => import("./lib.mjs"));
         await begun.promise;
         // Each takes longer than the period of the check.
         const thread = new Thread(async () => {
@@ -1244,15 +1244,13 @@ prints(
   "a thread waits for a module that has imported its starter only since",
   {
     "main.mjs": `
-      globalThis.importParent = resume => {
-        new Thread(() => (until("sibling"), resume()));
-        import("./parent.mjs");
-      };
-      import("./starter.mjs");`,
+      new Thread(() => import("./starter.mjs"));
+      until("begun");
+      import("./parent.mjs");`,
     "starter.mjs": `
       await 0;
       new Thread(async () => (until("parent"), print((await import("./parent.mjs")).value)));
-      await new Promise(resolve => setImmediate(importParent, resolve));
+      await new Promise(resolve => setImmediate(() => (signal("begun"), until("sibling"), resolve())));
       new Thread(() => {});
       signal("started");
       until("parent waits");

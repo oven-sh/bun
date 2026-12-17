@@ -319,11 +319,10 @@ const scenarios = {
     failedThread(() => promise);
     reject(error);
   },
-  "rejected after a join"() {
+  "rejected during a join"() {
     listen();
     const { promise, reject } = Promise.withResolvers();
-    new Thread(() => promise).join();
-    reject(error);
+    new Thread(() => (setImmediate(() => new Thread(reject, error)), promise)).join();
   },
   "the main thread joins": () => joinAndHandleLate(failLater),
   "a thread joins": () => new Thread(joinAndHandleLate, failLater),

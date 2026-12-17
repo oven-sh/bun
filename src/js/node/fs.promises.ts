@@ -219,23 +219,25 @@ const kClosedBy = USES_THREADS ? Symbol("kClosedBy") : undefined!;
 function closeSharedHandle(handle: any): Promise<void> | undefined {
   const { lock, unlock } = require("internal/threads");
   const { promise, resolve, reject } = Promise.withResolvers<void>();
-  const closing = PromisePrototypeFinally.$call(promise, () => {
+  // Not in a finally(), which would make other closers wait for this thread.
+  const finishWith = (settle: (result: any) => void) => (result: unknown) => {
     handle[kClosePromise] = handle[kCloseReject] = handle[kCloseResolve] = undefined;
-  }) as Promise<void>;
+    settle(result);
+  };
   lock(handle);
   try {
     if (handle[kFd] === -1) return undefined;
     if (handle[kClosePromise]) return handle[kClosePromise];
-    handle[kCloseResolve] = resolve;
-    handle[kCloseReject] = reject;
-    handle[kClosePromise] = closing;
+    handle[kCloseResolve] = finishWith(resolve);
+    handle[kCloseReject] = finishWith(reject);
+    handle[kClosePromise] = promise;
   } finally {
     unlock(handle);
   }
   fileHandleRegistry!.unregister(handle);
   handle[kUnref]();
   handle.emit("close");
-  return closing;
+  return promise;
 }
 
 function newCloser() {

@@ -288,6 +288,7 @@ JSC::EncodedJSValue forwardToOwningThread(JSC::JSGlobalObject* globalObject, JSC
     answer->performPromiseThenWithContext(vm, globalObject, didAnswer, didAnswer, JSC::jsUndefined(), JSC::jsUndefined());
     if (scope.exception()) [[unlikely]]
         return giveUpAfterException();
+    answer->leaveReactionsToSettler();
 
     // The owner skips a call that has been given up, unless it has begun the read.
     auto* callee = JSC::JSNativeStdFunction::create(vm, globalObject, 0, String(), [awaited, method](JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame) {

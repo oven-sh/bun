@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 const fixtures = {
   "compiled-async-fixture.js": [
-    "an async function goes on on the settling thread",
+    "an async function whose thread has ended goes on on the settling thread",
     "reactions race with settling",
     "reactions under a store race with settling",
     "a callee ends before its caller awaits it",

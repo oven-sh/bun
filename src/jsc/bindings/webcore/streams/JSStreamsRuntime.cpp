@@ -64,7 +64,7 @@ static constexpr size_t reactionHandlerCount = 0 FOR_EACH_WEB_STREAMS_REACTION_H
 static constexpr size_t boundHandlerCount = 0 FOR_EACH_WEB_STREAMS_BOUND_HANDLER_TARGET(WEB_STREAMS_COUNT_HANDLER);
 #undef WEB_STREAMS_COUNT_HANDLER
 
-// A stream's state belongs to one thread, but a reaction is called on the thread that settles the promise.
+// A stream's state belongs to one thread, but once that has ended a reaction is called on the thread that settles the promise.
 static NEVER_INLINE EncodedJSValue callHandlerOnThreadOfStream(size_t index, JSGlobalObject* globalObject, CallFrame* callFrame)
 {
     using Handler = JSStreamsRuntime::Handler;

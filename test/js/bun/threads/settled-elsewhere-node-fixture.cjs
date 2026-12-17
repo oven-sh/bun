@@ -47,7 +47,10 @@ function slowReadable(chunks = ["a", "b"], options) {
   });
 }
 
-/** Another thread gets to the end of a stream just as this one emits 'close'. `consume` is given what that thread settles. */
+/**
+ * Another thread gets to the end of a stream just as its own emits 'close'. `consume` is given what that thread settles.
+ * The consumer only moves there if its Thread has ended, so an heir closes the stream.
+ */
 async function raceWithClose(consume) {
   const spin = turns => {
     for (const counter = { turns }; Atomics.sub(counter, "turns", 1) > 0;);
@@ -60,23 +63,29 @@ async function raceWithClose(consume) {
       Atomics.add(state, "arrived", 1);
       while (Atomics.load(state, "arrived") < 2);
     };
-    const source = new Readable({ objectMode: true, read: noop });
-    const settler = new Promise(didStart =>
+    const started = Promise.withResolvers();
+    const closesWhenRead = await new Thread(() => {
+      const source = new Readable({ objectMode: true, read: noop });
       source.on("close", () => {
+        const heir = Thread.current;
         // The iterator reads it just before it decides to wait.
-        Object.defineProperty(source, "destroyed", { get: () => (Thread.current.id && (meet(), spin(delay)), true) });
-        didStart(new Thread(resolve, "a"));
+        Object.defineProperty(source, "destroyed", {
+          get: () => (Thread.current !== heir && (meet(), spin(delay)), true),
+        });
+        started.resolve([heir, new Thread(resolve, "a")]);
         meet();
-      }),
-    );
-    source.push({ [iter?.toAsyncStreamable]: () => promise });
-    consume(source, promise).then(() => (state.finisher = Thread.current.id));
-    setImmediate(() => (source.push(null), source.read()));
-    await (await settler).asyncJoin();
-    await new Promise(setImmediate);
-    assert.notStrictEqual(state.finisher, undefined);
+      });
+      source.push({ [iter?.toAsyncStreamable]: () => promise });
+      consume(source, promise).then(() => (state.finisher = Thread.current));
+      const pull = controller => (source.push(null), source.read(), controller.close());
+      return new Response(new ReadableStream({ pull }, { highWaterMark: 0 }));
+    }).asyncJoin();
+    await closesWhenRead.text();
+    const [heir, settler] = await started.promise;
+    await Promise.all([heir.asyncJoin(), settler.asyncJoin()]);
+    while (!state.finisher) await new Promise(setImmediate);
     // Towards the moment at which either thread can finish.
-    delay += (state.finisher === 0 ? 1 : -1) * (1 + (delay >> 5));
+    delay += (state.finisher === settler ? -1 : 1) * (1 + (delay >> 5));
     delay = Math.min(Math.max(delay, 0), 1e5);
   }
 }
@@ -360,28 +369,27 @@ const rows = {
     assert.equal((await here(iter.arrayBuffer(iterable(elsewhere, "a", "b")))).byteLength, 2);
     await assert.rejects(iter.text(iterable(elsewhere, "a", boom)), isBoom);
   },
-  async "iter.share: refuses a consumer that has moved"(elsewhere) {
+  async "iter.share: a consumer's transform"(elsewhere) {
     const shared = iter.share(iterable(elsewhere, ..."abcdefgh"));
     assert.deepEqual(await Promise.all([0, 1, 2].map(() => iter.text(shared.pull()))), Array(3).fill("abcdefgh"));
     const blocking = iter.share(iterable(elsewhere, ..."abcdefgh"), { highWaterMark: 2, backpressure: "block" });
-    const [staying, moved] = [iter.text(blocking.pull()), iter.text(blocking.pull(chunks => elsewhere(chunks)))];
+    const texts = [iter.text(blocking.pull()), iter.text(blocking.pull(chunks => elsewhere(chunks)))];
     const consumer = shared.pull()[Symbol.asyncIterator]();
     const refused = { name: "ConcurrentAccessError" };
-    await Promise.all([assert.rejects(moved, refused), assert.rejects(staying, refused)]);
+    assert.deepEqual(await Promise.all(texts), Array(2).fill("abcdefgh"));
     for (const call of [() => shared.pull(), () => shared.cancel(), consumer.next, consumer.return, consumer.throw])
       await assert.rejects(new Thread(call).asyncJoin(), refused);
   },
-  async "iter.Broadcast: refuses a consumer that has moved"(elsewhere) {
+  async "iter.Broadcast: a consumer's transform"(elsewhere) {
     const { broadcast } = iter.Broadcast.from(iterable(elsewhere, ..."abcdefgh"), { highWaterMark: 2 });
-    const [staying, moved] = [iter.text(broadcast.push()), iter.text(broadcast.push(chunks => elsewhere(chunks)))];
-    const refused = { name: "ConcurrentAccessError" };
-    await Promise.all([assert.rejects(moved, refused), assert.rejects(staying, refused)]);
+    const texts = [iter.text(broadcast.push()), iter.text(broadcast.push(chunks => elsewhere(chunks)))];
+    assert.deepEqual(await Promise.all(texts), Array(2).fill("abcdefgh"));
   },
-  async "iter.broadcast: refuses a producer that has moved"(elsewhere) {
+  async "iter.broadcast: the producer"(elsewhere) {
     const { broadcast, writer } = iter.broadcast();
     const refused = { name: "ConcurrentAccessError" };
     const ends = [iter.text(broadcast.push()), iter.pipeTo(iterable(elsewhere, "a"), writer)];
-    await Promise.all(ends.map(end => assert.rejects(end, refused)));
+    assert.deepEqual(await Promise.all(ends), ["a", 1]);
     for (const method of ["write", "writev", "writeSync", "writevSync", "end", "endSync", "fail"])
       assert.throws(() => new Thread(() => writer[method]([])).join(), refused);
     for (const method of ["push", "cancel"]) assert.throws(() => new Thread(() => broadcast[method]()).join(), refused);

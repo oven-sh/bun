@@ -373,8 +373,8 @@ const cases: Record<string, () => unknown> = {
     return [...seen];
   },
 
-  // Two threads take turns to settle what the loop awaits. They use plain variables, so that only the awaits synchronize.
-  async "a loop that changes threads at each await"() {
+  // Two threads take turns to match, and to settle what the loop awaits. They use plain variables, so that only the awaits synchronize.
+  async "handoff by a promise"() {
     const regExp = /\d+/g;
     const found: string[] = [];
     const ids: number[] = [];
@@ -387,6 +387,8 @@ const cases: Record<string, () => unknown> = {
             const resolve = next[index];
             if (resolve) {
               next[index] = null;
+              await null;
+              found.push(regExp.exec(numbers)![0]);
               resolve();
             }
             await null;
@@ -395,21 +397,20 @@ const cases: Record<string, () => unknown> = {
     );
     (async () => {
       for (let match; found.length <= 20 && (match = regExp.exec(numbers));) {
-        const index = found.push(match[0]) & 1;
+        const index = (found.push(match[0]) >> 1) & 1;
         await new Promise<void>(resolve => queueMicrotask(() => (next[index] = resolve)));
         ids.push(Thread.current.id);
       }
       isDone = true;
     })();
     await Promise.all(threads.map(thread => thread.asyncJoin()));
-    return [found.join(), ids.every((id, i) => id !== ids[i - 1])];
+    return [found.join(), ids.every(id => id === 0)];
   },
 
   async "an async generator that another thread has resumed"() {
     const { promise, resolve } = Promise.withResolvers<void>();
     const state = { mayResolve: false, isIdle: false };
     const generator = (async function* () {
-      words.test(text);
       await promise;
       yield words.exec(text)?.index;
       yield words.exec(text)?.index;
@@ -418,7 +419,8 @@ const cases: Record<string, () => unknown> = {
       while (!state.mayResolve);
       resolve();
     });
-    generator.next().then(() => (state.isIdle = true));
+    new Thread(() => void generator.next().then(() => (state.isIdle = true))).join();
+    words.test(text);
     state.mayResolve = true;
     while (!state.isIdle);
     for await (const index of generator) return index;

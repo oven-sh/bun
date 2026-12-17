@@ -675,7 +675,7 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
       "main.mjs": `
         const begun = (globalThis.begun = Promise.withResolvers());
         const steps = (globalThis.steps = [0, 1, 2].map(() => Promise.withResolvers()));
-        import("./lib.mjs");
+        new Thread(() => import("./lib.mjs"));
         await begun.promise;
         // Each takes longer than the period of the check.
         const thread = new Thread(async () => {
@@ -922,18 +922,22 @@ describe.concurrent.each(["from source", "compiled"])("the importers of a top-le
       await import("./app.mjs");
       log("entry");`,
   };
-  const opensStream = { "config.mjs": `${settledByThread["config.mjs"]} export const stream = new ReadableStream();` };
+  const opensStream = {
+    ...begunByThread,
+    "config.mjs": `${begunByThread["config.mjs"]} export const stream = new ReadableStream();`,
+  };
   const usesBoth = `log(outcome(() => (stream.getReader(), "stream"))); log(outcome(() => (process.chdir("."), "chdir")));`;
+  const allOnMain = ["config", "app", "entry"];
   const allOnThread = ["config on 1", "app on 1", "entry on 1"];
   const backOnMain = ["config on 1", "app", "entry"];
 
   test.each<[string, Record<string, string>, string[]]>([
-    ["run on the Thread that settles it", { ...settledByThread, ...withStatement }, allOnThread],
+    ["stay on the main thread if a Thread settles it", { ...settledByThread, ...withStatement }, allOnMain],
     ["run on the Thread that began it", { ...begunByThread, ...withStatement }, allOnThread],
     [
       "stay on the main thread after import(), if a Thread settles it",
       { ...settledByThread, ...withImportCalls },
-      backOnMain,
+      allOnMain,
     ],
     [
       "stay on the main thread after import(), if a Thread began it",
@@ -943,16 +947,22 @@ describe.concurrent.each(["from source", "compiled"])("the importers of a top-le
     [
       "stay on the main thread with asyncJoin()",
       { "config.mjs": `await new Thread(() => until("waiting")).asyncJoin(); log("config");`, ...withStatement },
-      ["config", "app", "entry"],
+      allOnMain,
     ],
     [
       "can use what the module opened on the Thread, but not the APIs of the main thread",
-      { ...opensStream, "main.mjs": `import { stream } from "./config.mjs"; ${usesBoth}` },
+      {
+        ...opensStream,
+        "main.mjs": `import "./start.mjs"; import { stream } from "./config.mjs"; import "./last.mjs"; ${usesBoth}`,
+      },
       ["config on 1", "stream on 1", "ConcurrentAccessError on 1"],
     ],
     [
       "can use the APIs of the main thread after import(), but not what the module opened on the Thread",
-      { ...opensStream, "main.mjs": `const { stream } = await import("./config.mjs"); ${usesBoth}` },
+      {
+        ...opensStream,
+        "main.mjs": `import "./start.mjs"; import "./last.mjs"; const { stream } = await import("./config.mjs"); ${usesBoth}`,
+      },
       ["config on 1", "ConcurrentAccessError", "chdir"],
     ],
   ])(
@@ -1198,8 +1208,11 @@ test.concurrent.each(cyclesOfDeferredImports)(
 const behindAwait = {
   "helpers.cjs": helpers,
   "gate.mjs": `export const gate = Promise.withResolvers();
-    export const open = () => new Thread(() => (gate.resolve(), new Promise(setImmediate))).join();`,
-  "first.mjs": `import { gate } from "./gate.mjs"; await gate.promise;`,
+    export const open = () => (gate.resolve(), globalThis.beginner.join());`,
+  "begins.mjs": `import "./gate.mjs"; import { until } from "./helpers.cjs";
+    globalThis.beginner = new Thread(() => import("./first.mjs"));
+    until("begun");`,
+  "first.mjs": `import { gate } from "./gate.mjs"; import { signal } from "./helpers.cjs"; setImmediate(signal, "begun"); await gate.promise;`,
   "early.mjs": `import "./first.mjs"; globalThis.early = true;`,
   "slow.mjs": `import "./first.mjs"; import { letOthersBlock, signal } from "./helpers.cjs"; signal("slow"); letOthersBlock();`,
   "start.mjs": `import { gate } from "./gate.mjs"; import { until } from "./helpers.cjs";
@@ -1226,7 +1239,7 @@ test.concurrent.each([
   async (_, imports, isAlsoCompiled) => {
     using own = tempDir("threads-behind-await", {
       ...behindAwait,
-      "main.mjs": `${imports.replace(/\S+/g, `import "./$&.mjs";`)} import { Derived } from "./index.mjs"; console.log(new Derived().x);`,
+      "main.mjs": `import "./begins.mjs"; ${imports.replace(/\S+/g, `import "./$&.mjs";`)} import { Derived } from "./index.mjs"; console.log(new Derived().x);`,
     });
     const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
     const expected = { stdout: "1", stderr: "", exitCode: 0 };

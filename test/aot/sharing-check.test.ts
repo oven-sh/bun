@@ -121,7 +121,14 @@ describe.concurrent("code for the main thread does not run on another", () => {
     expect(exitCode).not.toBe(0);
   }
 
-  test.each(Object.keys(cases))("%s", async name => {
+  const awaits = (name: string) => cases[name][1].startsWith(pending);
+
+  test.each(Object.keys(cases).filter(awaits))("%s stays there", async name => {
+    for (const switches of [["AssumeMainSideStaysOnMainThread"], []])
+      expect(await run(name, ...switches)).toMatchObject({ stdout: "ran on 0\n", stderr: "", exitCode: 0 });
+  });
+
+  test.each(Object.keys(cases).filter(name => !awaits(name)))("%s", async name => {
     await expectStop(name);
     expect(await run(name)).toMatchObject({ stdout: "ran on 1\n", stderr: "", exitCode: 0 });
   });

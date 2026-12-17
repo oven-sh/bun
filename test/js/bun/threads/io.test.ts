@@ -74,7 +74,7 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
       "fetch": perThread(i => `${i}0,${i}1,${i}2`),
       "location of another thread's server": perThread(() => "http://127.0.0.1:PORT/ 127.0.0.1 PORT"),
       "a server on each thread, over shared state": [perThread(() => "true"), 40],
-      "handler that resumes on another thread": [false, "elsewhere", "thrown true store"],
+      "handler that another thread resumes": [true, "elsewhere", "thrown true store"],
       "handler that races with the thread that settles it": 100,
       "WebSocket": perThread(String),
       "TCP and UDP": perThread(i => `${i}${i}`),

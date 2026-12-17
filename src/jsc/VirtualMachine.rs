@@ -1627,7 +1627,7 @@ impl VirtualMachine {
         if bun_spawn::process::WaiterThread::is_watching() {
             return true;
         }
-        if self.has_queued_work() {
+        if crate::js_threads::runner::has_queued_work_or_wakeable_thread(self) {
             return true;
         }
         let timers = (runtime_hooks().timers_left)();

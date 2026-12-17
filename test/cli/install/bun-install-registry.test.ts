@@ -2763,14 +2763,16 @@ describe.concurrent("bundledDependencies", () => {
   // The package or the project names the folder, so each Bun writes this entry without the flag.
   // `version` is what `outer` gets. The hoisted linker installs nothing for a folder that a
   // registry package names, and it removes the one that the tarball has.
+  const folder = "file:node_modules/bd";
+  const fromCatalog = { overrides: { bd: "catalog:" }, workspaces: { catalog: { bd: folder } } };
   test.each([
-    ["a package names in its node_modules", "file:node_modules/bd", undefined, null],
-    ["an override names", "1.0.0", "bd", "1.0.0-project"],
-    ["a scoped override names", "1.0.0", "outer>bd", "1.0.0-project"],
-  ])("bun.lock does not change what is installed for a folder that %s", async (_, bd, rule, version) => {
+    ["a package names in its node_modules", folder, {}, null],
+    ["an override names", "1.0.0", { overrides: { bd: folder } }, "1.0.0-project"],
+    ["a scoped override names", "1.0.0", { overrides: { "outer>bd": folder } }, "1.0.0-project"],
+    ["an override takes from the catalog", "1.0.0", fromCatalog, "1.0.0-project"],
+  ])("bun.lock does not change what is installed for a folder that %s", async (_, bd, more, version) => {
     using registry = await shippingRegistry([{ name: "outer", version: "1.0.0", dependencies: { bd }, ships: ["bd"] }]);
-    const overrides = rule && { [rule]: "file:node_modules/bd" };
-    const { packageDir, env } = await projectOn(registry, { outer: "1.0.0" }, { overrides });
+    const { packageDir, env } = await projectOn(registry, { outer: "1.0.0" }, more);
     const installed = join(packageDir, "node_modules", "outer", "node_modules", "bd", "package.json");
     const copy = async () => ((await exists(installed)) ? (await file(installed).json()).version : null);
     await write(

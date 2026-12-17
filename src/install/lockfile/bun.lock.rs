@@ -1624,7 +1624,7 @@ impl<T> PkgMap<T> {
 
 /// `<name>@file:node_modules/<alias>` at `<dependent>/<alias>`: a dependency that only `<dependent>` ships.
 fn is_shipped_copy_entry(
-    overrides: &OverrideMap,
+    lockfile: &BinaryLockfile,
     pkg_rows: &[JSON::E::PropertyJSON],
     pkg_path: &[u8],
     resolved: &[u8],
@@ -1641,10 +1641,12 @@ fn is_shipped_copy_entry(
         return false;
     };
     let alias_hash = StringBuilder::string_hash(alias);
+    let string_buf = lockfile.buffers.string_bytes.as_slice();
     let to_folder = |rule: &Dependency| {
-        rule.name_hash == alias_hash && rule.version.tag() == DependencyVersionTag::Folder
+        let value = lockfile.catalogs.resolve_range(string_buf, rule);
+        rule.name_hash == alias_hash && value.tag() == DependencyVersionTag::Folder
     };
-    if overrides.values().any(to_folder) {
+    if lockfile.overrides.values().any(to_folder) {
         return false;
     }
     // No override names a folder, so only `bind_shipped_copy` binds such a dependency to this path.
@@ -2358,7 +2360,7 @@ pub(crate) fn parse_into_binary_lockfile(
                 Some(&JSON::E::JsonValue::Boolean(bundled)) => bundled,
                 // Bun 1.4.2 and older rewrite the entry of a shipped copy without the flag.
                 _ => matches!(pkg_info.items(), [resolved, _] if resolved.as_str().is_some_and(
-                    |entry| is_shipped_copy_entry(&lockfile.overrides, pkg_rows, pkg_path, entry)
+                    |entry| is_shipped_copy_entry(lockfile, pkg_rows, pkg_path, entry)
                 )),
             };
             if !bundled {

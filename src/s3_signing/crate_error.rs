@@ -8,6 +8,8 @@ pub enum Error {
     InvalidPath,
     #[error("InvalidEndpoint")]
     InvalidEndpoint,
+    #[error("EndpointHasNoHost")]
+    EndpointHasNoHost,
     #[error("InvalidSessionToken")]
     InvalidSessionToken,
     #[error("SignError")]
@@ -22,6 +24,7 @@ impl Error {
             Self::InvalidMethod => "InvalidMethod",
             Self::InvalidPath => "InvalidPath",
             Self::InvalidEndpoint => "InvalidEndpoint",
+            Self::EndpointHasNoHost => "EndpointHasNoHost",
             Self::InvalidSessionToken => "InvalidSessionToken",
             Self::SignError => "SignError",
         }
@@ -42,6 +45,7 @@ impl From<crate::credentials::SignError> for Error {
             SignError::InvalidMethod => Self::InvalidMethod,
             SignError::InvalidPath => Self::InvalidPath,
             SignError::InvalidEndpoint => Self::InvalidEndpoint,
+            SignError::EndpointHasNoHost => Self::EndpointHasNoHost,
             SignError::InvalidSessionToken => Self::InvalidSessionToken,
             SignError::InvalidHeaderValue
             | SignError::FailedToGenerateSignature

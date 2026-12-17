@@ -21,6 +21,10 @@ console.log(<Component message="Hello world!" />);
 
 Bun reads your `tsconfig.json` or `jsconfig.json` to determine how to perform the JSX transform internally. If you'd rather not use either, you can set the same options in [`bunfig.toml`](/runtime/bunfig).
 
+An option that you set in `bunfig.toml`, with a `--jsx-*` flag, or in the `jsx` option of [`Bun.build`](/bundler#jsx) takes precedence over the same option in your project's `tsconfig.json` (the nearest one to the working directory) and the files it extends. A `tsconfig.json` in a subdirectory or a dependency keeps the options it sets itself, and so does one that you pass explicitly, such as with `--tsconfig-override`.
+
+The runtime, factory, fragment and import source from `bunfig.toml` or a flag also apply to the HTML routes of `Bun.serve()`, unless you pass `--tsconfig-override`. There, the mode of the server selects the development or production runtime.
+
 Bun respects the following compiler options.
 
 ### [`jsx`](https://www.typescriptlang.org/tsconfig#jsx)

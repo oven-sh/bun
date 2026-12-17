@@ -21,7 +21,8 @@ pub(crate) fn find_all_imported_parts_in_js_order<'a>(
         return;
     }
 
-    // With code splitting a live JS file is in exactly one chunk. The walk
+    // With code splitting a live JS file belongs to at most one chunk. A copied
+    // CSS stub belongs to none, and prints in each chunk that reads it. The walk
     // below orders each chunk's cross-chunk imports by where it reaches the
     // files that run something when loaded; the rest (and every file without
     // code splitting) map to `u32::MAX`.
@@ -54,8 +55,8 @@ pub(crate) fn find_all_imported_parts_in_js_order<'a>(
     }
 
     // One chunk per task. Each task writes only its own `Chunk` and, for
-    // server-component files, that file's `entry_point_chunk_index` slot (a
-    // file belongs to exactly one chunk), and reads the graph columns.
+    // server-component files, that file's `entry_point_chunk_index` slot
+    // (atomically: a file can print in several chunks), and reads the graph columns.
     let ctx = Ctx {
         c: this,
         chunk_of_file: &chunk_of_file,
@@ -140,6 +141,13 @@ pub(crate) fn find_imported_parts_in_js_order(
     if chunk.files_with_parts_in_chunk.contains(&runtime) {
         layout.place(PartRun {
             source_index: runtime,
+            begin: 0,
+            end: u32::MAX,
+        });
+    }
+    for source_index in this.css_stubs_copied_into(chunk) {
+        layout.place(PartRun {
+            source_index,
             begin: 0,
             end: u32::MAX,
         });
@@ -259,6 +267,7 @@ impl WalkPlan {
 
         if code_splitting {
             // A file is in the chunk that has its entry bits as key, also when it prints nothing there.
+            // A copied CSS stub is not: see `css_stubs_copied_into`.
             let file_entry_bits = c.graph.files.items_entry_bits();
             let css = &c.parse_graph().css_asts;
             let mut chunk_of_key: StringHashMap<u32> = StringHashMap::default();
@@ -275,6 +284,7 @@ impl WalkPlan {
                 let file = source_index.get() as usize;
                 if c.graph.files_live.is_set(file)
                     && css[file].is_none()
+                    && !c.is_copied_css_stub(source_index.get())
                     && let Some(&chunk_index) =
                         chunk_of_key.get(file_entry_bits[file].bytes(entry_points.len()))
                 {

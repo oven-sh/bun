@@ -659,8 +659,10 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) after_arrow_body_loc: bun_ast::Loc,
 
     pub(crate) const_values: bun_ast::ast_result::ConstValuesMap,
-    /// What `const_values` lacks because the variable is assigned above its declaration.
-    pub(crate) assigned_macro_results: Vec<(Ref, Expr)>,
+    /// Variables that are assigned and constants of an earlier "case". A macro runs before either matters.
+    pub(crate) build_time_values: bun_ast::ast_result::ConstValuesMap,
+    pub(crate) is_in_macro_args: bool,
+    pub(crate) is_in_specifier: bool,
 
     // These are backed by stack fallback allocators in _parse, and are uninitialized until then.
     pub(crate) binary_expression_stack: ListManaged<'a, BinaryExpressionVisitor>,
@@ -2176,7 +2178,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if self.options.features.inlining
             && self.may_have_const_value.contains(ref_)
-            && let Some(&replacement) = self.const_values.get(&ref_)
+            && let Some(replacement) = self.const_value(ref_)
         {
             if !ident.must_keep_due_to_with_stmt()
                 && !used_as.is_assigned_or_deleted()
@@ -6744,7 +6746,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// Says that the use of `ref_` that was just recorded is in a type annotation.
     pub(crate) fn note_metadata_use(&mut self, ref_: Ref) {
-        if self.is_import_item.contains(ref_) {
+        // Other output imports by name: the namespace object of a barrel file takes quadratic time to make.
+        if self.options.bundle && self.is_import_item.contains(ref_) {
             let count = self.metadata_use_counts.get(&ref_).map_or(1, |it| it + 1);
             self.metadata_use_counts.insert(ref_, count);
         }
@@ -8670,7 +8673,9 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             relocated_top_level_vars: BumpVec::new_in(arena),
             after_arrow_body_loc: bun_ast::Loc::EMPTY,
             const_values: Default::default(),
-            assigned_macro_results: Vec::new(),
+            build_time_values: Default::default(),
+            is_in_macro_args: false,
+            is_in_specifier: false,
             binary_expression_stack: BumpVec::new_in(arena),
             ref_to_ts_namespace_member: Default::default(),
             ts_namespace: RecentlyVisitedTSNamespace {

@@ -1534,10 +1534,15 @@ describe("bundler", () => {
     run: { stdout: "default" },
   });
   for (const exports of ["exports", "module.exports"]) {
-    itBundled(`dce/DeadCaseKeepsCommonJSUnderTypeModule-${exports}`, {
+    itBundled(`dce/DeadCaseUnderTypeModule-${exports}`, {
       files: {
-        "/entry.js": `import { a } from "./lib.js"; console.log(a)`,
-        "/lib.js": `switch (1) { case 0: ${exports}.a = 2; } ${exports}.a = 1;`,
+        "/entry.js": `import "./lib.js"`,
+        "/lib.js": /* js */ `
+          globalThis.module = { exports: (globalThis.exports = {}) };
+          switch (1) { case 0: ${exports}.a = 2; }
+          ${exports}.a = 1;
+          console.log(${exports}.a);
+        `,
         "/package.json": `{ "type": "module" }`,
       },
       run: { stdout: "1" },

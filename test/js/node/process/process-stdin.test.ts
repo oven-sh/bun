@@ -845,6 +845,8 @@ describe("destroy()", () => {
       `stdin.removeAllListeners(); require("node:stream").Readable.prototype.destroy.call(stdin);`,
       [],
     ],
+    // The 'end' listener destroys stdin a tick after any 'end' event.
+    ["emit('end')", ["pipe"], `stdin.on("data", onData);`, `stdin.emit("end");`, []],
     [
       "cancel() of Readable.toWeb()",
       ["pipe"],

@@ -116,11 +116,8 @@ namespace WebCore {
     V(onAsyncIteratorResolveMicrotask)                          \
     V(onAsyncIteratorRejectMicrotask)
 
-// owner: JSStreamPipeToOperation.cpp. context = the JSStreamPipeToOperation, EXCEPT
-// onPipeChunkDeferredWrite, whose context is an InternalFieldTuple{op, currentWrite
-// promise} and whose argument is the chunk (the pipe's deferred sink write job).
-// onPipeWriteSettled is registered as BOTH the fulfillment and the rejection handler of
-// every write-request promise (the pipe must react to every one).
+// owner: JSStreamPipeToOperation.cpp. context = the JSStreamPipeToOperation.
+// onPipeChunkDeferredWrite's argument is the chunk (the pipe's deferred sink write job).
 #define FOR_EACH_WEB_STREAMS_REACTION_HANDLER_PIPE(V) \
     V(onPipeChunkDeferredWrite)                       \
     V(onPipeSourceClosedFulfilled)                    \
@@ -128,7 +125,6 @@ namespace WebCore {
     V(onPipeDestClosedFulfilled)                      \
     V(onPipeDestClosedRejected)                       \
     V(onPipeWriterReadyFulfilled)                     \
-    V(onPipeWriteSettled)                             \
     V(onPipeWritesFinishedForShutdown)                \
     V(onPipeShutdownActionFulfilled)                  \
     V(onPipeShutdownActionRejected)

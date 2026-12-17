@@ -548,7 +548,7 @@ void readableByteStreamControllerCallPullIfNeeded(JSGlobalObject* globalObject, 
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    if (!readableByteStreamControllerShouldCallPull(controller))
+    if (controller->m_algorithms.isJavaScriptWithoutPull() || !readableByteStreamControllerShouldCallPull(controller))
         return;
     if (controller->m_pulling) {
         controller->m_pullAgain = true;

@@ -705,6 +705,11 @@ void setUpReadableStreamDefaultControllerFromUnderlyingSource(JSGlobalObject* gl
         startResult = JSC::call(globalObject, dict.start, callData, underlyingSource, args);
         RETURN_IF_EXCEPTION(scope, void());
     }
+    // [[started]] only holds back pull(), and a microtask would keep the stream alive until it runs.
+    if (!dict.pull && !startResult.isObject()) {
+        controller->m_started = true;
+        return;
+    }
     RELEASE_AND_RETURN(scope, reactToStartResult(vm, globalObject, startResult, runtime->onRSDefaultControllerStartFulfilled(), runtime->onRSDefaultControllerStartRejected(), controller));
 }
 
@@ -769,6 +774,11 @@ void setUpReadableByteStreamControllerFromUnderlyingSource(JSGlobalObject* globa
         ASSERT(!args.hasOverflowed());
         startResult = JSC::call(globalObject, dict.start, callData, underlyingSource, args);
         RETURN_IF_EXCEPTION(scope, void());
+    }
+    // [[started]] only holds back pull(), and a microtask would keep the stream alive until it runs.
+    if (!dict.pull && !startResult.isObject()) {
+        controller->m_started = true;
+        return;
     }
     RELEASE_AND_RETURN(scope, reactToStartResult(vm, globalObject, startResult, runtime->onRSByteControllerStartFulfilled(), runtime->onRSByteControllerStartRejected(), controller));
 }

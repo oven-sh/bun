@@ -40,6 +40,8 @@ const ArrayPrototypeIndexOf = Array.prototype.indexOf;
 const ObjectKeys = Object.keys;
 const SymbolAsyncIterator = Symbol.asyncIterator;
 const TypedArrayPrototypeSet = Uint8Array.prototype.set;
+// Each read of `Buffer` in a built-in module calls a native getter.
+const BufferConstructor = Buffer;
 
 const { errorOrDestroy } = destroyImpl;
 const nop = () => {};
@@ -70,6 +72,9 @@ const kPaused = 1 << 26;
 const kDataListening = 1 << 27;
 const kEndScheduled = 1 << 28;
 const kEofReadablePending = 1 << 29;
+
+// How many spent slots `state.buffer` may have at its front.
+const kMaxBufferIndex = 1024;
 
 // TODO(benjamingr) it is likely slower to do it this way than with free functions
 function makeBitMapDescriptor(bit) {
@@ -336,7 +341,22 @@ Readable.prototype.push = function (chunk, encoding) {
   $debug("push", chunk);
 
   const state = this._readableState;
-  return (state[kState] & kObjectMode) === 0
+  const bits = state[kState];
+  // From inside _read(), with nothing to emit or to schedule, a Buffer is only queued.
+  if (
+    (bits & (kSync | kReadingMore | kNeedReadable | kObjectMode | kDecoder | kEnded | kDestroyed | kErrored)) ===
+      (kSync | kReadingMore) &&
+    chunk instanceof BufferConstructor
+  ) {
+    const { length } = chunk;
+    if (length > 0) {
+      state[kState] = bits & ~kReading;
+      state.length += length;
+      state.buffer.push(chunk);
+      return state.length < state.highWaterMark;
+    }
+  }
+  return (bits & kObjectMode) === 0
     ? readableAddChunkPushByteMode(this, state, chunk, encoding)
     : readableAddChunkPushObjectMode(this, state, chunk, encoding);
 };
@@ -372,7 +392,7 @@ function readableAddChunkUnshiftByteMode(stream, state, chunk, encoding) {
     }
   } else if (Stream._isArrayBufferView(chunk)) {
     chunk = Stream._uint8ArrayToBuffer(chunk);
-  } else if (chunk !== undefined && !(chunk instanceof Buffer)) {
+  } else if (chunk !== undefined && !(chunk instanceof BufferConstructor)) {
     errorOrDestroy(stream, $ERR_INVALID_ARG_TYPE("chunk", ["string", "Buffer", "TypedArray", "DataView"], chunk));
     return false;
   }
@@ -416,7 +436,7 @@ function readableAddChunkPushByteMode(stream, state, chunk, encoding) {
       chunk = Buffer.from(chunk, encoding);
       encoding = "";
     }
-  } else if (chunk instanceof Buffer) {
+  } else if (chunk instanceof BufferConstructor) {
     encoding = "";
   } else if (Stream._isArrayBufferView(chunk)) {
     chunk = Stream._uint8ArrayToBuffer(chunk);
@@ -593,14 +613,62 @@ function howMuchToRead(n, state) {
 // You can override either this method, or the async _read(n) below.
 Readable.prototype.read = function (n) {
   $debug("read", n);
-  // Same as parseInt(undefined, 10), however V8 7.3 performance regressed
-  // in this scenario, so we are doing it manually.
-  if (n === undefined) {
-    n = NaN;
-  } else if (!NumberIsInteger(n)) {
-    n = NumberParseInt(n, 10);
-  }
+  if (n !== undefined && !NumberIsInteger(n)) n = NumberParseInt(n, 10);
   const state = this._readableState;
+  const ret =
+    (n === undefined || n !== n) && state.length > 0 && (state[kState] & (kDecoder | kEnded)) === 0
+      ? readFirstChunk.$call(this, state)
+      : readSize.$call(this, state, n ?? NaN);
+
+  if (ret !== null && (state[kState] & (kErrorEmitted | kCloseEmitted)) === 0) {
+    state[kState] |= kDataEmitted;
+    this.emit("data", ret);
+  }
+
+  return ret;
+};
+
+// readSize(state, NaN) for the steady state of pipe(), 'data' and `for await`: a whole chunk is waiting.
+function readFirstChunk(state) {
+  const bits = (state[kState] &= ~(kEmittedReadable | kEofReadablePending));
+  const objectMode = bits & kObjectMode;
+  const n = objectMode !== 0 ? 1 : firstChunkLength(state);
+
+  const doRead =
+    (bits & (kReading | kDestroyed | kErrored | kConstructed)) === kConstructed &&
+    ((bits & kNeedReadable) !== 0 || state.length - n < state.highWaterMark);
+  if (doRead) {
+    state[kState] = bits | kReading | kSync;
+    try {
+      this._read(state.highWaterMark);
+    } catch (err) {
+      errorOrDestroy(this, err);
+    }
+    state[kState] &= ~kSync;
+  }
+
+  const { buffer, bufferIndex, length } = state;
+  // _read() may have done anything to the stream.
+  if (
+    n > 0 &&
+    n < length &&
+    bufferIndex + 1 < buffer.length &&
+    bufferIndex < kMaxBufferIndex &&
+    (state[kState] & (kObjectMode | kDecoder | kMultiAwaitDrain)) === objectMode
+  ) {
+    const chunk = buffer[bufferIndex];
+    if (objectMode !== 0 || chunk.length === n) {
+      buffer[bufferIndex] = null;
+      state.bufferIndex = bufferIndex + 1;
+      state.length = length - n;
+      state.awaitDrainWriters = null;
+      return chunk;
+    }
+  }
+  return takeFromBuffer(this, state, doRead && (state[kState] & kReading) === 0 ? howMuchToRead(NaN, state) : n, NaN);
+}
+
+function readSize(state, n) {
   const nOrig = n;
 
   // If we're asking for more than the current hwm, then raise the hwm.
@@ -689,6 +757,10 @@ Readable.prototype.read = function (n) {
     if ((state[kState] & kReading) === 0) n = howMuchToRead(nOrig, state);
   }
 
+  return takeFromBuffer(this, state, n, nOrig);
+}
+
+function takeFromBuffer(stream, state, n, nOrig) {
   let ret;
   if (n > 0) ret = fromList(n, state);
   else ret = null;
@@ -711,16 +783,11 @@ Readable.prototype.read = function (n) {
     if ((state[kState] & kEnded) === 0) state[kState] |= kNeedReadable;
 
     // If we tried to read() past the EOF, then emit end on the next tick.
-    if (nOrig !== n && (state[kState] & kEnded) !== 0) endReadable(this);
-  }
-
-  if (ret !== null && (state[kState] & (kErrorEmitted | kCloseEmitted)) === 0) {
-    state[kState] |= kDataEmitted;
-    this.emit("data", ret);
+    if (nOrig !== n && (state[kState] & kEnded) !== 0) endReadable(stream);
   }
 
   return ret;
-};
+}
 
 function onEofChunk(stream, state) {
   $debug("onEofChunk");
@@ -1677,7 +1744,7 @@ function fromList(n, state) {
   if (idx === len) {
     state.buffer.length = 0;
     state.bufferIndex = 0;
-  } else if (idx > 1024) {
+  } else if (idx > kMaxBufferIndex) {
     state.buffer.splice(0, idx);
     state.bufferIndex = 0;
   } else {

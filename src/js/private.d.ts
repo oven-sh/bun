@@ -2012,6 +2012,8 @@ declare namespace $Node {
       errorOnExist: boolean,
       force: boolean,
       mode: number,
+      newTree?: boolean,
+      skipSpecialFiles?: boolean,
     ): Promise<void>;
     cpSync(
       source: string,
@@ -2020,6 +2022,8 @@ declare namespace $Node {
       errorOnExist: boolean,
       force: boolean,
       mode: number,
+      newTree?: boolean,
+      skipSpecialFiles?: boolean,
     ): void;
     existsSync(path: PathLike): boolean;
     fchmodSync(fd: number, mode: number | string): void;

@@ -5628,3 +5628,96 @@ describe.concurrent("a node:vm timeout inside a streams operation", () => {
     expect(exitCode).toBe(0);
   });
 });
+
+test.each([undefined, "bytes"])("a ReadableStream of type %p without pull() is collected within its tick", type => {
+  const count = () => (Bun.gc(true), require("bun:jsc").heapStats().objectTypeCounts.ReadableStream ?? 0);
+  const before = count();
+  for (let i = 0; i < 1000; i++) {
+    new ReadableStream({ type, start: controller => controller.enqueue(new Uint8Array(1)) }, { highWaterMark: 4 });
+  }
+  expect(count() - before).toBeLessThan(100);
+});
+
+describe("pipeTo() writes every chunk that it has read before it aborts the destination", () => {
+  test.each(["enqueue, abort", "abort, enqueue"])("%s", async order => {
+    const events = [];
+    const aborter = new AbortController();
+    let source;
+    const piped = new ReadableStream({ start: controller => void (source = controller) }).pipeTo(
+      new WritableStream({
+        async write(chunk) {
+          await new Promise(setImmediate);
+          events.push(chunk);
+        },
+        abort: reason => void events.push(reason),
+      }),
+      { signal: aborter.signal },
+    );
+    await new Promise(setImmediate);
+    for (const step of order.split(", ")) step === "abort" ? aborter.abort("reason") : source.enqueue("chunk");
+    expect(await piped.catch(reason => reason)).toBe("reason");
+    expect(events).toEqual(["chunk", "reason"]);
+  });
+});
+
+describe.each(["write", "size"])("pipeTo() waits for the last chunk when %s() drains microtasks", where => {
+  test.each([
+    [["a"], false],
+    [["a"], true],
+    [["a", "b", "c"], false],
+    [["a", "b", "c"], true],
+  ])("%j, preventClose: %p", async (chunks, preventClose) => {
+    const { drainMicrotasks } = require("bun:jsc");
+    const written = [];
+    const source = new ReadableStream({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+    const destination = new WritableStream(
+      {
+        async write(chunk) {
+          if (where === "write") drainMicrotasks();
+          await new Promise(setImmediate);
+          written.push(chunk);
+        },
+      },
+      { size: () => (where === "size" && drainMicrotasks(), 1) },
+    );
+    await source.pipeTo(destination, { preventClose });
+    expect(written).toEqual(chunks);
+  });
+});
+
+test("aborting a pipeTo() whose write a node:vm timeout dropped does not block the event loop", async () => {
+  const script = `
+    const vm = require("node:vm");
+    const { drainMicrotasks } = require("bun:jsc");
+    const aborter = new AbortController();
+    let source;
+    new ReadableStream({ start: controller => void (source = controller) })
+      .pipeTo(new WritableStream(), { signal: aborter.signal })
+      .catch(() => {});
+    globalThis.drainMicrotasks = drainMicrotasks;
+    setImmediate(() => {
+      let isTimed = true;
+      queueMicrotask(() => { while (isTimed); });
+      source.enqueue("chunk");
+      try {
+        vm.runInThisContext("drainMicrotasks()", { timeout: 20 });
+      } catch (error) {
+        console.log(error.code);
+      }
+      isTimed = false;
+      aborter.abort();
+      setImmediate(() => console.log("next turn"));
+    });`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "ERR_SCRIPT_EXECUTION_TIMEOUT\nnext turn\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});

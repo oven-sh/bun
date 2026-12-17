@@ -423,7 +423,7 @@ void readableStreamDefaultControllerCallPullIfNeeded(JSGlobalObject* globalObjec
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    if (!readableStreamDefaultControllerShouldCallPull(controller))
+    if (controller->m_algorithms.isJavaScriptWithoutPull() || !readableStreamDefaultControllerShouldCallPull(controller))
         return;
     if (controller->m_pulling) {
         controller->m_pullAgain = true;

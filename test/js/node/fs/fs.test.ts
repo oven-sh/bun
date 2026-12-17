@@ -5373,6 +5373,161 @@ describe.concurrent("relative paths start at the cwd of the process", () => {
   });
 });
 
+describe("writev() of small views", () => {
+  it("does not copy one for each time that it is listed", async () => {
+    await using handle = await _promises.open(os.devNull, "r+");
+    const views = Array(32_000).fill(new Float64Array(1000));
+    const before = process.memoryUsage.rss();
+    const written = handle.writev(views);
+    const growth = process.memoryUsage.rss() - before;
+    expect((await written).bytesWritten).toBe(256e6);
+    expect(growth).toBeLessThan(isASAN || isDebug ? 128e6 : 64e6);
+  });
+
+  it("keeps their order when some are copied and some are pinned", async () => {
+    using dir = tempDir("writev-small", {});
+    const makeViews = () => {
+      const repeated = Buffer.alloc(700, "-");
+      return Array.from({ length: 600 }, (_, i) => (i % 3 ? Buffer.alloc(900, `${i},`) : repeated));
+    };
+    await using handle = await _promises.open(`${dir}/out`, "w");
+    await handle.writev(makeViews());
+    expect(readFileSync(`${dir}/out`, "utf8")).toBe(Buffer.concat(makeViews()).toString());
+  });
+});
+
+describe("createWriteStream with queued chunks", () => {
+  // More than IOV_MAX, of each kind of storage, with a run of empty ones in front.
+  const makeChunks = () => [
+    ...Array.from({ length: 1100 }, () => Buffer.alloc(0)),
+    ...Array.from({ length: 2100 }, (_, i) =>
+      i % 500 === 0 ? Buffer.alloc(3000, `${i}:`) : i % 3 ? Buffer.from(`${i},`) : Buffer.from(`-${i};`).subarray(1),
+    ),
+  ];
+  const text = Buffer.concat(makeChunks()).toString();
+  const failure = (code: string) => Object.assign(new Error(code), { code });
+
+  async function writeAll(stream: fs.WriteStream, chunks: (Buffer | string)[] = makeChunks()) {
+    stream.cork();
+    for (const chunk of chunks) stream.write(chunk);
+    await once(stream.end(), "close");
+    return stream.bytesWritten;
+  }
+
+  describe.each([
+    [{ flags: "w" }, ""],
+    [{ flags: "a" }, "0123456789"],
+    [{ flags: "r+", start: 0 }, ""],
+    [{ flags: "r+", start: 4 }, "0123"],
+  ])("%j", (options: { flags: string; start?: number }, kept) => {
+    it("writes them with one fs.writev()", async () => {
+      using dir = tempDir("ws-writev", { out: "0123456789" });
+      using writev = spyOn(fs, "writev");
+      expect(await writeAll(createWriteStream(`${dir}/out`, options))).toBe(text.length);
+      expect(readFileSync(`${dir}/out`, "utf8")).toBe(kept + text);
+      expect(writev.mock.calls.map(([, buffers]) => buffers.length)).toEqual([makeChunks().length]);
+    });
+
+    it("writes them through a FileHandle", async () => {
+      using dir = tempDir("ws-handle", { out: "0123456789" });
+      const handle = await _promises.open(`${dir}/out`, options.flags);
+      expect(await writeAll(handle.createWriteStream({ start: options.start }))).toBe(text.length);
+      expect(readFileSync(`${dir}/out`, "utf8")).toBe(kept + text);
+    });
+
+    it.each([2999, 3000, 3001])("goes on after EAGAIN and writes cut at %d bytes", async limit => {
+      using dir = tempDir("ws-short", { out: "0123456789" });
+      let calls = 0;
+      function writev(fd, buffers, position, cb) {
+        if (calls++ % 2) return process.nextTick(cb, failure("EAGAIN"), 0, buffers);
+        fs.writev(fd, [Buffer.concat(buffers).subarray(0, limit)], position, (err, n) => cb(err, n, buffers));
+      }
+      const stream = createWriteStream(`${dir}/out`, { ...options, fs: { open: fs.open, close: fs.close, writev } });
+      expect(await writeAll(stream)).toBe(text.length);
+      expect(readFileSync(`${dir}/out`, "utf8")).toBe(kept + text);
+    });
+  });
+
+  it("writes them if there is no fs.writev()", async () => {
+    using dir = tempDir("ws-no-writev", {});
+    const { writev } = fs;
+    fs.writev = undefined as any;
+    try {
+      await writeAll(createWriteStream(`${dir}/out`), ["a", "b", "c"]);
+    } finally {
+      fs.writev = writev;
+    }
+    expect(readFileSync(`${dir}/out`, "utf8")).toBe("abc");
+  });
+
+  // Node writes "abc" wherever _writev() is not replaced too.
+  it.concurrent.each(["bun", "node"])("does not go around a replaced _write() or fs.write(), as %s", async argv0 => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        join(import.meta.dir, "../../../aot/parallel/library-modules/replaced-write-of-a-file-stream.mjs"),
+      ],
+      argv0,
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(stdout.trimEnd().split("\n")).toEqual([
+      "fs.write, before the first stream: ABC, batches: 0",
+      "fs.write, once the chunks are queued: ABC, batches: 0",
+      "fs.write, under a subclass with _writev: ABC, batches: 0",
+      "subclass: ABC, batches: 0",
+      "subclass with options.fs: ABC, batches: 0",
+      "subclass with a FileHandle: ABC, batches: 0",
+      "class field: ABC, batches: 0",
+      "options.write: ABC, batches: 0",
+      "instance, once the chunks are queued: ABC, batches: 0",
+      "WriteStream.prototype: ABC, batches: 0",
+      "subclass of one with both: ABC, batches: 0",
+      "superclass of one with both: ABC, batches: 0",
+      "subclass with both: ABC, batches: 1",
+      "subclass with neither: abc, batches: 1",
+      "nothing: abc, batches: 1",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  it.skipIf(!isLinux).each([undefined, 0])("gives ENOSPC to every callback, with start %p", async start => {
+    const stream = createWriteStream("/dev/full", { start });
+    const callback = mock();
+    for (const chunk of "abc") stream.write(chunk, callback);
+    const [error] = await once(stream, "error");
+    expect(error).toMatchObject({ syscall: "write", message: "ENOSPC: no space left on device, write" });
+    expect(callback.mock.calls).toEqual([[error], [error], [error]]);
+    expect(stream.bytesWritten).toBe(0);
+  });
+
+  describe.each(["write", "writev"])("when fs.%s() says EAGAIN", name => {
+    it("gives the reader time", async () => {
+      let isFull = true;
+      setImmediate(() => (isFull = false));
+      const write = (_fd, data, ...rest) =>
+        process.nextTick(rest.at(-1), isFull ? failure("EAGAIN") : null, isFull ? 0 : 1, data);
+      const stream = createWriteStream("", { fd: 1000, fs: { [name]: write, close: (_fd, cb) => cb() } });
+      expect(await writeAll(stream, ["a", "b"])).toBe(2);
+    });
+
+    it("does not write again once destroyed", async () => {
+      const write = mock((_fd, data, ...rest) =>
+        process.nextTick(() => {
+          rest.at(-1)(failure("EAGAIN"), 0, data);
+          if (++failures === 2) stream.destroy();
+        }),
+      );
+      let failures = 0;
+      const stream = createWriteStream("", { fd: 1000, fs: { [name]: write, close: (_fd, cb) => cb() } });
+      expect(await writeAll(stream, ["a", "b"]).catch(err => err.code)).toBe("ERR_STREAM_DESTROYED");
+      expect(write).toHaveBeenCalledTimes(2);
+    });
+  });
+});
+
 describe("createWriteStream", () => {
   it("simple write stream finishes", async () => {
     const streamPath = join(tmpdirSync(), "create-write-stream.txt");

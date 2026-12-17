@@ -82,6 +82,7 @@ struct ByteQueueEntry {
 struct SourceAlgorithmSlots {
     // Which arm runs pull/cancel.
     SourceKind kind { SourceKind::Nothing };
+    bool isJavaScriptWithoutPull() const { return kind == SourceKind::JavaScript && !method1; }
     // True if that arm pulls and cancels another stream natively (see streamLinkMustDefer).
     bool linksAnotherStream() const
     {

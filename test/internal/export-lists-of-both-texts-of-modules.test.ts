@@ -90,6 +90,7 @@ const leftOutOfSecondText: Record<string, string[]> = {
   // The second texts take these from internal/streams/state.
   "internal/streams/utils.ts": [
     "kOnConstructed",
+    "kRefusesBatch",
     "kState",
     "kObjectMode",
     "kErrorEmitted",

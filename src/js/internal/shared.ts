@@ -545,6 +545,8 @@ const loaded = { __proto__: null } as unknown as {
   onScript?: (Script: { prototype: object }) => void;
   /** As it was when node:util loaded. */
   NODE_DEBUG?: string;
+  /** The original. Set by the first read of `fs.WriteStream`, so that other compiled programs leave it out. */
+  fsWrite?: unknown;
 };
 
 /** A thread has one CPU profiler. */

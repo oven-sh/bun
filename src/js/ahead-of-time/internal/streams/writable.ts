@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/writable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 db2329bd0e3c2ab1696b2eef8ec1957e74eb7e3aa4c87a591e473270842feedb.
+// Written against that file with the SHA-256 b065d608b63d5530dfdfb5183931caa8d2acc629c01ca2bebdc51ff93c985bf9.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // A bit simpler than readable streams.
@@ -18,6 +18,7 @@ const { WritableState, resetBuffer, isReadableState, isWritableState, flagsOf, a
   streamState;
 const kState: typeof streamState.kState = streamState.kState;
 const kOnConstructed: typeof streamState.kOnConstructed = streamState.kOnConstructed;
+const kRefusesBatch: typeof streamState.kRefusesBatch = streamState.kRefusesBatch;
 const kErroredValue: typeof streamState.kErroredValue = streamState.kErroredValue;
 const kOnFinishedValue: typeof streamState.kOnFinishedValue = streamState.kOnFinishedValue;
 const kWriteCbValue: typeof streamState.kWriteCbValue = streamState.kWriteCbValue;
@@ -100,6 +101,7 @@ declare global {
       _write(chunk: unknown, encoding: string, callback: ErrorCallback): void;
       /** `null` on the prototype: only ever tested for truth. */
       _writev?(chunks: ChunkToWrite[], callback: ErrorCallback): void;
+      [kRefusesBatch]?(): boolean;
       _final?(callback: ErrorCallback): void;
       /** On `process.stdout` and `process.stderr`: `pipe()` does not end them. */
       _isStdio?: boolean;
@@ -579,7 +581,7 @@ function clearBuffer(stream: $Node.Writable, state: WritableState): void {
   let i = bufferedIndex;
 
   state[kState] |= Flag.BufferProcessing;
-  if (bufferedLength > 1 && stream._writev) {
+  if (bufferedLength > 1 && stream._writev && !stream[kRefusesBatch]?.()) {
     state.pendingcb! -= bufferedLength - 1;
 
     const callback =

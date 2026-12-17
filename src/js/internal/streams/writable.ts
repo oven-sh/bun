@@ -12,6 +12,7 @@ const { addAbortSignal } = require("internal/streams/add-abort-signal");
 const { getHighWaterMark, getDefaultHighWaterMark } = require("internal/streams/state");
 const {
   kOnConstructed,
+  kRefusesBatch,
   kState,
   kObjectMode,
   kErrorEmitted,
@@ -31,6 +32,8 @@ const SymbolHasInstance = Symbol.hasInstance;
 const FunctionPrototypeSymbolHasInstance = Function.prototype[Symbol.hasInstance];
 const StringPrototypeToLowerCase = String.prototype.toLowerCase;
 const SymbolAsyncDispose = Symbol.asyncDispose;
+// Each read of `Buffer` in a built-in module calls a native getter.
+const BufferConstructor = Buffer;
 
 const { errorOrDestroy } = destroyImpl;
 
@@ -345,7 +348,7 @@ WritableState.prototype[kOnConstructed] = function onConstructed(stream) {
 };
 
 function Writable(options): void {
-  if (!(this instanceof Writable)) return new Writable(options);
+  if (!isWritable(this)) return new Writable(options);
 
   this._events ??= {
     close: undefined,
@@ -384,6 +387,15 @@ function Writable(options): void {
   }
 }
 $toClass(Writable, "Writable", Stream);
+
+function PlainWritable() {}
+PlainWritable.prototype = Writable.prototype;
+
+// `object instanceof Writable` without the Symbol.hasInstance below, which the JIT calls through C++.
+function isWritable(object): boolean {
+  if (PlainWritable.prototype !== Writable.prototype) return object instanceof Writable;
+  return object instanceof PlainWritable || (object && object._writableState instanceof WritableState);
+}
 
 Writable.WritableState = WritableState;
 
@@ -428,7 +440,7 @@ function _write(stream, chunk, encoding, cb?) {
         chunk = Buffer.from(chunk, encoding);
         encoding = "buffer";
       }
-    } else if (chunk instanceof Buffer) {
+    } else if (chunk instanceof BufferConstructor) {
       encoding = "buffer";
     } else if (Stream._isArrayBufferView(chunk)) {
       chunk = Stream._uint8ArrayToBuffer(chunk);
@@ -707,7 +719,7 @@ function clearBuffer(stream, state) {
   let i = bufferedIndex;
 
   state[kState] |= kBufferProcessing;
-  if (bufferedLength > 1 && stream._writev) {
+  if (bufferedLength > 1 && stream._writev && !stream[kRefusesBatch]?.()) {
     state.pendingcb -= bufferedLength - 1;
 
     const callback =

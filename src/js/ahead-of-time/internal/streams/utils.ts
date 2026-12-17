@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/utils.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 66049638ddf6855cd42ef94d2cdc6b387c5b7ceac70f287da22b463b552a58b0.
+// Written against that file with the SHA-256 1846f5e79c66c1abef436545651d31aeede4384b3e27f07f25692a7382eba7df.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";

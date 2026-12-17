@@ -7429,6 +7429,8 @@ extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__REPL__getProperty(
 // is never detachable and never moves, so it is left unpinned.
 // `isWasmMemory` marks a pinned element over a non-shared WebAssembly.Memory,
 // whose block `grow()` can free despite the pin.
+// With `copy`, a small view that has no ArrayBuffer goes there instead of to
+// `append`: pinning would allocate one for it, and copy its bytes as well.
 //
 // Returns 0 on success, 1 if the value is not a JSArray or an element is not
 // an ArrayBufferView, 2 on allocation failure, -1 if an exception is pending.
@@ -7437,7 +7439,8 @@ extern "C" int32_t Bun__JSArray__collectBufferSpans(
     JSC::EncodedJSValue encodedValue,
     bool pinBuffers,
     void* ctx,
-    void (*append)(void* ctx, JSC::EncodedJSValue element, void* data, size_t byteLength, bool isWasmMemory))
+    void (*append)(void* ctx, JSC::EncodedJSValue element, void* data, size_t byteLength, bool isWasmMemory),
+    void (*copy)(void* ctx, const void* data, size_t byteLength))
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -7460,10 +7463,21 @@ extern "C" int32_t Bun__JSArray__collectBufferSpans(
     if (values.hasOverflowed()) [[unlikely]]
         return 2;
 
+    // A view is not copied again once pinned, so this bounds the copies of one that is listed many times.
+    constexpr size_t maxCopiedBetweenPins = 64 * 1024;
+    size_t copiedSincePin = 0;
     for (unsigned i = 0; i < unsigned(values.size()); i++) {
         auto* view = dynamicDowncast<JSC::JSArrayBufferView>(values.at(i));
         if (!view)
             return 1;
+        if (copy && view->mode() == JSC::FastTypedArray && view->byteLength()) {
+            if (copiedSincePin < maxCopiedBetweenPins) {
+                copiedSincePin += view->byteLength();
+                copy(ctx, view->vector(), view->byteLength());
+                continue;
+            }
+            copiedSincePin = 0;
+        }
         bool isWasmMemory = false;
         if (pinBuffers) {
             // possiblySharedBuffer() converts a FastTypedArray (GC-movable

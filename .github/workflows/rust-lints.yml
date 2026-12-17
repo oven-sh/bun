@@ -9,6 +9,7 @@ on:
     paths:
       - "src/**/*.rs"
       - "src/**/Cargo.toml"
+      - "packages/bun-native-plugin-rs/**"
       - "src/pod/README.md"
       - "src/**/*.bind.ts"
       - "src/codegen/**"
@@ -126,6 +127,34 @@ jobs:
         # dev-dependencies the Bun workspace does not), so run it in place.
         working-directory: vendor/lolhtml
         run: cargo test
+
+  native-plugin:
+    # bun-native-plugin is published to crates.io from packages/, outside the
+    # workspace. No other job runs cargo on it.
+    name: bun-native-plugin cargo check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup
+        uses: ./.github/actions/rust-lint-setup
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+          llvm-version: ${{ env.LLVM_VERSION_MAJOR }}
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+
+      - name: cargo check
+        working-directory: packages/bun-native-plugin-rs
+        run: cargo check --locked
+
+      - name: cargo package
+        # Builds the crate as crates.io gets it, with the published bun-macro.
+        working-directory: packages/bun-native-plugin-rs
+        run: cargo package --locked
 
   mordant:
     name: mordant

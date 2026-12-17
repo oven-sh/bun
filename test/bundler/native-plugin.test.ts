@@ -518,6 +518,86 @@ const many_foo = ["foo","foo","foo","foo","foo","foo","foo"]
     expect.unreachable("Should have caught an error");
   });
 
+  // A plugin is built apart from Bun, so it can write a loader or a log level that this Bun does not have. Each build
+  // runs in a process of its own: where Bun does not check the byte, that process crashes.
+  async function buildAlone(symbol: string) {
+    const entry = path.join(tempdir, `${symbol}.ts`);
+    await Bun.write(entry, `export const ok = 1;\n`);
+    const script = /* ts */ `
+      const napiModule = require(${JSON.stringify(path.join(tempdir, "build/Release/xXx123_foo_counter_321xXx.node"))});
+      const external = napiModule.createExternal();
+      const result = await Bun.build({
+        entrypoints: [${JSON.stringify(entry)}],
+        throw: false,
+        plugins: [
+          {
+            name: "native",
+            setup(build) {
+              build.onBeforeParse({ filter: /\\.ts$/ }, { napiModule, symbol: ${JSON.stringify(symbol)}, external });
+            },
+          },
+        ],
+      });
+      const logs = result.logs.map(log => ({ level: log.level, message: log.message, file: log.position?.file }));
+      const freed = napiModule.getCompilationCtxFreedCount(external);
+      console.log(JSON.stringify({ success: result.success, logs, freed }));
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: bunEnv,
+      cwd: tempdir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    // The plugin prints a line of its own when Bun frees its source.
+    const printed = stdout.split(/\r?\n/).find(line => line.startsWith('{"success"'));
+    return {
+      entry,
+      built: {
+        result: printed === undefined ? stdout : JSON.parse(printed),
+        stderr: exitCode === 0 ? "" : stderr,
+        exitCode,
+        signalCode: proc.signalCode,
+      },
+    };
+  }
+  const ended = (result: object) => ({ result, stderr: "", exitCode: 0, signalCode: null });
+
+  it("takes the highest loader that Bun has from a plugin", async () => {
+    const { built } = await buildAlone("plugin_impl_highest_loader");
+    expect(built).toEqual(ended({ success: true, logs: [], freed: 1 }));
+  });
+
+  it("fails a file for which a plugin returns the first loader that Bun does not have", async () => {
+    const { entry, built } = await buildAlone("plugin_impl_unknown_loader");
+    const message = expect.stringMatching(
+      /^Native plugin set the `loader` field to \d+, which is not a loader in this version of Bun\.$/,
+    );
+    expect(built).toEqual(ended({ success: false, logs: [{ level: "error", message, file: entry }], freed: 1 }));
+  });
+
+  it("fails a file for which a plugin returns a loader far above those that Bun has", async () => {
+    const { entry, built } = await buildAlone("plugin_impl_far_unknown_loader");
+    const message = "Native plugin set the `loader` field to 200, which is not a loader in this version of Bun.";
+    expect(built).toEqual(ended({ success: false, logs: [{ level: "error", message, file: entry }], freed: 1 }));
+  });
+
+  it("ignores a loader that Bun does not have when the plugin returns no source", async () => {
+    const { built } = await buildAlone("plugin_impl_unknown_loader_without_source");
+    expect(built).toEqual(ended({ success: true, logs: [], freed: 0 }));
+  });
+
+  it("reports a message at a log level that Bun does not have as an error", async () => {
+    const { entry, built } = await buildAlone("plugin_impl_unknown_log_levels");
+    const logs = ["a message above the levels", "a message below the levels"].map(message => ({
+      level: "error",
+      message,
+      file: entry,
+    }));
+    expect(built).toEqual(ended({ success: false, logs, freed: 0 }));
+  });
+
   it("frees the context of a plugin that leaves the source as it is", async () => {
     await Bun.write(path.join(tempdir, "untouched.ts"), `export const ok = 1;\n`);
     const napiModule = require(path.join(tempdir, "build/Release/xXx123_foo_counter_321xXx.node"));

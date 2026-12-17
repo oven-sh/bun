@@ -2,8 +2,11 @@
 name = "bun-native-plugin"
 description = "Rustified wrapper for writing native plugins for Bun."
 license = "MIT"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
+
+# Published on its own: opt out of the repo-root [workspace] so that cargo builds and packages it from here.
+[workspace]
 
 [dependencies]
 anyhow = "1.0.94"

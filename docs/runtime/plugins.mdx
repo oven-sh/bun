@@ -340,7 +340,7 @@ Inside `lib.rs`, use the `bun_native_plugin::bun` proc macro to define a functio
 Here's an example implementing the `onBeforeParse` hook:
 
 ```rs lib.rs icon="/icons/rust.svg"
-use bun_native_plugin::{define_bun_plugin, OnBeforeParse, bun, Result, anyhow, BunLoader};
+use bun_native_plugin::{define_bun_plugin, OnBeforeParse, bun, Result, anyhow};
 use napi_derive::napi;
 
 /// Define the plugin and its name
@@ -361,14 +361,15 @@ pub fn replace_foo_with_bar(handle: &mut OnBeforeParse) -> Result<()> {
   // Get the Loader for the file
   let loader = handle.output_loader();
 
-
   let output_source_code = input_source_code.replace("foo", "bar");
 
-  handle.set_output_source_code(output_source_code, BunLoader::BUN_LOADER_JSX);
+  handle.set_output_source_code(output_source_code, loader);
 
   Ok(())
 }
 ```
+
+In `bun-native-plugin` 0.3.0 and later, `handle.output_loader()` returns a `BunLoader` that holds any loader. Bun adds loaders over time, so the value can be one that your version of the crate has no constant for. Pass that value back unchanged, and give a `match` on a `BunLoader` a `_` arm.
 
 To use it in `Bun.build()`:
 

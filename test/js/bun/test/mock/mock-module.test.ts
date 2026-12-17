@@ -1631,6 +1631,93 @@ describe.concurrent("a module mocked without a factory", () => {
       });
     `;
 
+    describe("vi.mock() in a helper reaches importers that have already run", () => {
+      const helper = {
+        ...packages,
+        "node_modules/esm/package.json": `{ "name": "esm", "type": "module", "main": "index.js" }`,
+        "node_modules/esm/index.js": `export const who = () => "real";`,
+        "app.js": `
+          import { who as esm } from "esm";
+          import { who as own } from "./own.js";
+          export const who = () => [esm(), own()];
+        `,
+        "mocks.js": `
+          import { vi } from "bun:test";
+          vi.mock("esm", () => ({ who: () => "mock" }));
+          vi.mock("dep", () => ({ default: { who: () => "mock" } }));
+        `,
+      };
+      const reads = (who: string, imports: string) => `
+        import { expect, test } from "bun:test";
+        ${imports}
+        test("reads", () => expect(who()).toEqual(["${who}", "${who}"]));
+      `;
+
+      test.each(isolationFlags)("for an earlier test file %j", async args => {
+        await expectFixturesToPass(
+          {
+            ...helper,
+            "a.test.js": reads("real", `import { who } from "./app.js";`),
+            "b.test.js": reads("mock", `import "./mocks.js"; import { who } from "./app.js";`),
+            "c.test.js": reads("real", `import { who } from "./app.js";`),
+          },
+          3,
+          args,
+        );
+      });
+
+      test.each(isolationFlags)("for the same test file %j", async args => {
+        await expectFixturesToPass(
+          { ...helper, "a.test.js": reads("mock", `import { who } from "./app.js"; import "./mocks.js";`) },
+          1,
+          args,
+        );
+      });
+
+      test.each(isolationFlags)("from a hook or a test %j", async args => {
+        await expectFixturesToPass(
+          {
+            ...helper,
+            "a.test.js": reads("real", `import { who } from "./app.js";`),
+            "b.test.js": `
+              import { beforeEach, expect, test, vi } from "bun:test";
+              import { who } from "./app.js";
+              let calls = 0;
+              beforeEach(() => {
+                const name = "mock " + ++calls;
+                vi.mock("esm", () => ({ who: () => name }));
+                vi.mock("dep", () => ({ default: { who: () => name } }));
+              });
+              test("first", () => expect(who()).toEqual(["mock 1", "mock 1"]));
+              test("second", () => expect(who()).toEqual(["mock 2", "mock 2"]));
+            `,
+            "c.test.js": reads("real", `import { who } from "./app.js";`),
+          },
+          4,
+          args,
+        );
+      });
+
+      test.each(isolationFlags)("but vi.doMock() leaves them as they are %j", async args => {
+        await expectFixturesToPass(
+          {
+            ...helper,
+            "a.test.js": `
+              import { expect, test, vi } from "bun:test";
+              import { who } from "./app.js";
+              test("the next import gets the mock", async () => {
+                vi.doMock("esm", () => ({ who: () => "mock" }));
+                expect(who()).toEqual(["real", "real"]);
+                expect((await import("esm")).who()).toBe("mock");
+              });
+            `,
+          },
+          1,
+          args,
+        );
+      });
+    });
+
     test.each(isolationFlags)("vi.mock() leaves it real for them, as in Vitest %j", async args => {
       await expectFixturesToPass(
         {

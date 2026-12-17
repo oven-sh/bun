@@ -179,6 +179,8 @@ public:
         WTF::HashMap<String, unsigned> filesMockedOverHook = {};
         // Whether vi.resetModules() or jest.resetModules() has been called.
         bool wereModulesReset { false };
+        // ES modules evicted from the registry that the current test file has linked, or is about to run. See isLinkedToOwnCode().
+        Vector<JSC::Weak<JSC::JSCell>> modulesOutsideRegistry = {};
         // The own exports of CommonJS files whose importers go on reading what a preload's mock patched.
         WTF::HashMap<String, JSC::Strong<JSC::JSObject>> exportsOfFilesPatchedForImporters = {};
         // The ones of them that the hook mocked again in the same test file.

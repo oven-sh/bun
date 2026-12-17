@@ -1519,6 +1519,20 @@ describe("bundler", () => {
     dce: true,
     minifySyntax: true,
   });
+  itBundled("dce/RequireInDeadCodeThatStays", {
+    files: {
+      "/entry.js": /* js */ `
+        switch (MODE) {
+          case "a": switch (require("./REMOVE").b()) { case 1: } break;
+          default: console.log("default");
+        }
+        if (MODE === "a") if (require("./REMOVE").b) { async function f() {} }
+      `,
+    },
+    define: { MODE: '"b"' },
+    dce: true,
+    run: { stdout: "default" },
+  });
   itBundled("dce/FileWithOnlyDeadExportsIsCommonJS", {
     files: {
       "/entry.js": /* js */ `

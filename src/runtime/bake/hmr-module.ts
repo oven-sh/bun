@@ -83,6 +83,9 @@ const enum ESMProps {
 
 /** The getters that `defineStarExports` made. To read one only reads a binding of another module. */
 const starGetters = new WeakSet<() => any>();
+/** Client. The getters of `reexportGetter` that replaced themselves with their values. */
+let replacedGetters: { namespace: any; key: string; get: () => any }[] = [];
+let restoreCount = 0;
 /** The CommonJS modules that did not complete when `link` bound the imports of a module to them. */
 const unboundCommonJS = new Set<HMRModule>();
 /** The records that `link` made, until the loader starts the module. A hot update does not run them. */
@@ -566,7 +569,7 @@ function instantiate(mod: HMRModule, unloaded: UnloadedESM, imports: HMRModule[]
   const { reexports } = mod;
   if (reexports !== null) {
     mod.reexports = null;
-    defineReexports(namespace, reexports, imports);
+    defineReexports(mod, reexports, imports);
   }
   if (mod.exports === null) {
     mod.exports = namespace;
@@ -576,16 +579,49 @@ function instantiate(mod: HMRModule, unloaded: UnloadedESM, imports: HMRModule[]
 }
 
 /** Defines the exports of an ES module that are bindings of an import. See `HMRModule.reexports`. */
-function defineReexports(namespace: any, reexports: (string | number | null)[], imports: HMRModule[]) {
+function defineReexports(mod: HMRModule, reexports: (string | number | null)[], imports: HMRModule[]) {
   for (let i = 0; i < reexports.length; i += 3) {
+    const key = reexports[i] as string;
     const from = imports[reexports[i + 1] as number];
     const name = reexports[i + 2] as string | null;
-    Object.defineProperty(namespace, reexports[i] as string, {
-      get: name === null ? () => getEsmExports(from) : () => getEsmExports(from)?.[name],
+    Object.defineProperty(mod.namespace, key, {
+      get: reexportGetter(mod, key, from, name),
       enumerable: true,
       configurable: true,
     });
   }
+}
+
+/** All re-exports share the inline cache of this getter, so it replaces itself with a value that only a hot update can change. */
+function reexportGetter(mod: HMRModule, key: string, from: HMRModule, name: string | null) {
+  const { namespace } = mod;
+  let decidedAt = -1;
+  const get = () => {
+    const exports = getEsmExports(from);
+    const value = name === null ? exports : exports?.[name];
+    if (side === "client" && decidedAt !== restoreCount && from.state === State.Loaded && mod.state === State.Loaded) {
+      decidedAt = restoreCount;
+      if (
+        from.esm &&
+        // An export that its module assigns is a getter there.
+        (name === null || "value" in (Object.getOwnPropertyDescriptor(exports, name) ?? {})) &&
+        Object.getOwnPropertyDescriptor(namespace, key)?.get === get &&
+        Reflect.defineProperty(namespace, key, { value })
+      ) {
+        replacedGetters.push({ namespace, key, get });
+      }
+    }
+    return value;
+  };
+  return get;
+}
+
+/** Those of a namespace object that the page froze stay in the list. */
+function restoreGetters() {
+  restoreCount++;
+  replacedGetters = replacedGetters.filter(
+    ({ namespace, key, get }) => !Reflect.defineProperty(namespace, key, { get }),
+  );
 }
 
 /** For an import cycle: instantiates each ES module that `root` reaches and that did not run, then binds their imports. */
@@ -822,7 +858,7 @@ function defineStarExports(mod: HMRModule, only?: string[]) {
       if (builtin) for (const name of namesOf(builtin)) add(name, () => builtin[name]);
     } else if (definition) {
       for (const name of definition[ESMProps.exports]) {
-        if (!wanted || wanted.has(name)) add(name, () => source.exports?.[name]);
+        if (!wanted || wanted.has(name)) add(name, reexportGetter(mod, name, source, name));
       }
     } else if (!source.esm || source.exports) {
       for (const name of namesOf(peekEsmExports(source))) {
@@ -868,6 +904,7 @@ function updateStarImporters(mod: HMRModule) {
   const previous = mod.lastExports;
   mod.lastExports = mod.esm ? mod.exports : mod.cjs.exports;
   const barrels = findStarImporters(mod);
+  if (previous || barrels) restoreGetters();
   if (!barrels) return;
   const only = previous
     ? [...new Set(["default", ...Object.getOwnPropertyNames(previous), ...Object.keys(peekEsmExports(mod))])]
@@ -1306,6 +1343,12 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
     const { selfAccept } = mod;
     if (selfAccept && selfAccept !== implicitAcceptFunction) continue;
     patchImporters(mod);
+  }
+
+  // A frozen namespace object cannot take the new value.
+  if (side === "client" && replacedGetters.some(({ namespace, key, get }) => !Object.is(namespace[key], get()))) {
+    fullReload();
+    return;
   }
 
   // Call all accept callbacks

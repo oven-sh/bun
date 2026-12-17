@@ -191,6 +191,83 @@ for (const [name, reexport] of [
     },
   });
 }
+for (const names of ["*", "{ constant, counter, increment }"]) {
+  const source = (constant: string, declaration = "const") => `
+    import.meta.hot.accept();
+    export ${declaration} constant = '${constant}';
+    export let counter = 0;
+    export function increment() { counter++; ${declaration === "let" ? "constant += '!';" : ""} }
+  `;
+  devTest(`export ${names} from: a constant is read without a getter, and follows a hot update`, {
+    files: {
+      "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+      "index.ts": `
+        import * as outer from './outer';
+        globalThis.read = () => {
+          outer.increment();
+          const values = [outer.constant, outer.counter, outer.ns.constant];
+          const getters = Object.keys(outer).filter(key => Object.getOwnPropertyDescriptor(outer, key).get);
+          return values + ' getters: ' + getters.sort();
+        };
+        console.log(read());
+      `,
+      "outer.ts": `export { constant, counter, increment, ns } from './inner';`,
+      "inner.ts": `export ${names} from './source'; export * as ns from './source';`,
+      "source.ts": source("a"),
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage("a,1,a getters: counter");
+      expect(await c.js`read()`).toBe("a,2,a getters: counter");
+      await dev.write("source.ts", source("b"));
+      expect(await c.js`read()`).toBe("b,1,b getters: counter");
+      await dev.write("source.ts", source("c", "let"));
+      expect(await c.js`read()`).toBe("c!,1,c! getters: constant,counter");
+      expect(await c.js`read()`).toBe("c!!,2,c!! getters: constant,counter");
+      await dev.write("source.ts", source("d"));
+      expect(await c.js`read()`).toBe("d,1,d getters: counter");
+    },
+  });
+}
+devTest("a re-export of a frozen namespace object reloads the page only when it changes", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import './other';
+      import * as barrel from './barrel';
+      console.log(barrel.value);
+      Object.freeze(barrel);
+    `,
+    "barrel.ts": `export { value } from './source';`,
+    "source.ts": `import.meta.hot.accept(); export const value = 'a';`,
+    "other.ts": `import.meta.hot.accept(); export {};`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("a");
+    await dev.write("other.ts", `import.meta.hot.accept(); console.log('other'); export {};`);
+    await c.expectMessage("other");
+    await c.expectReload(() => dev.patch("source.ts", { find: "'a'", replace: "'b'" }));
+    await c.expectMessage("other", "b");
+  },
+});
+devTest("export star: a name that was read in an import cycle gives way to a later CommonJS module", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import './later.cjs';
+      import { value } from './barrel';
+      console.log(value);
+    `,
+    "barrel.ts": `export * from './earlier'; export * from './later.cjs';`,
+    "earlier.ts": `export const value = 'earlier';`,
+    "later.cjs": `module.exports = { value: 'after ' + require('./barrel').value };`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("after earlier");
+  },
+});
 devTest("a hot update that removes the last re-export of a module", {
   framework: minimalFramework,
   files: {

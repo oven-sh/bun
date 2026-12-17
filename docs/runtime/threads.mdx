@@ -459,7 +459,7 @@ A callback passed to `.then()`, or the code after an `await`, runs on the thread
 
 In a program with threads, `for await` behaves like `await iterator.next()`. If an async generator calls `enterWith()` after an `await`, the loop keeps its own store, as it does in Node.js. Without threads, the loop continues with the generator's store. For the same reason, `require()` can load some modules with a top-level `for await` that it refuses without threads.
 
-The promises from `asyncJoin()`, `asyncHold()`, `asyncWait()` and `Atomics.waitAsync()` always settle on the thread that asked for them.
+The promises from `asyncJoin()`, `asyncHold()`, `asyncWait()` and `Atomics.waitAsync()` always settle on the thread that asked for them. Two `asyncJoin()` promises of one thread can settle in either order.
 
 After `await events.once()`, you continue on the thread that emits the event. All threads share `process.stdout`, so `await once(process.stdout, "drain")` can continue on another thread, where your own streams and sockets throw a `ConcurrentAccessError`.
 

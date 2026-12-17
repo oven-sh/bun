@@ -142,6 +142,36 @@ An SQL query only starts when its own thread awaits it. To return one, make `fn`
 
 `new Thread()` throws a `RangeError` when the process has no room for another thread. If that only turns out when the thread is about to run, the thread fails with a `RangeError` and its function is not called. A thread that has already started and finds no memory for its stack waits until there is some, with no timeout.
 
+### Run many jobs
+
+Don't start a thread for every job at once, as `files.map(file => new Thread(...))` does. Bun can run them all at the same time, so memory use grows with the number of jobs. Run one job per core, and start the next when one ends:
+
+```ts map-on-threads.ts icon="/icons/typescript.svg"
+async function mapOnThreads<T, R>(items: readonly T[], job: (item: T) => R) {
+  const results = Array.from<Awaited<R>>({ length: items.length });
+  let next = 0;
+
+  async function runJobs() {
+    try {
+      while (next < items.length) {
+        const i = next++;
+        results[i] = await new Thread(job, items[i]!).asyncJoin();
+      }
+    } finally {
+      next = items.length;
+    }
+  }
+
+  await Promise.all(Array.from({ length: navigator.hardwareConcurrency }, runJobs));
+  return results;
+}
+
+const compressedSize = async (file: string) => Bun.gzipSync(await Bun.file(file).bytes()).length;
+console.log(await mapOnThreads(["a.txt", "b.txt"], compressedSize));
+```
+
+The results are in the order of the items. If a job throws, no more start and the promise rejects, while the running jobs go on. Jobs must not wait for each other, and must close their timers and connections, [also when they throw](#errors). To reuse the same threads for synchronous jobs, use [a thread pool](#a-thread-pool).
+
 ### Unref'd timers
 
 When a thread ends, its unref'd timeouts and intervals are dropped and never fire. A timer belongs to the thread that set it, also when a package sets it inside a call. So one call on a short thread can break an object for every thread. A thread that blocks or keeps computing doesn't run its timers either.
@@ -1076,7 +1106,7 @@ io.on("connection", socket => {
 - **FIFOs for a child process.** A child that is still waiting to open a FIFO keeps every descriptor of your process open, including those that another thread closes meanwhile. While threads share a native thread, each child that is given a FIFO takes one more.
 - **Descriptors while a child starts.** On Linux, a child that one thread is starting briefly holds the descriptors that other threads close. Running a file that you have just written can then fail with `ETXTBSY`, and listening on an address that you have just closed can fail too. Retry the call.
 - **Scheduling.** With more than 512 threads at once, or under `ulimit -v` or `ulimit -d`, threads take turns on each native thread. One long native call, such as a regular expression match or `JSON.parse()`, then holds up the others on it. The number is lower when memory, file descriptors or native threads are scarce, and zero once Bun has run out of one of them. Threads that came to share a native thread can keep sharing it after the others have ended. Native threads stay until the process exits. With any number of threads, an operation that pauses every thread waits for such a call. While every core is busy, a thread that wakes up can wait about 2 ms for each busy thread ahead of it on its native thread.
-- **Hundreds of threads.** Bun doesn't limit running threads to the number of cores. If each computes for tens of milliseconds or more, all of them can run at once, each with its own memory. If running threads keep every core busy by starting new ones, those waiting to start can begin as slowly as 10 a second, or not at all while the process has no free file descriptor. That takes more than 512 threads, or fewer under `ulimit` limits. Bursts on an overloaded machine can also leave about 500 native threads, which stay until the process exits. To bound latency and memory, start a fixed number of threads that take jobs from a queue.
+- **Hundreds of threads.** Bun doesn't limit running threads to the number of cores. If each computes for tens of milliseconds or more, all of them can run at once, each with its own memory. If running threads keep every core busy by starting new ones, those waiting to start can begin as slowly as 10 a second, or not at all while the process has no free file descriptor. That takes more than 512 threads, or fewer under `ulimit` limits. Bursts on an overloaded machine can also leave about 500 native threads, which stay until the process exits. To bound latency and memory, [limit how many run at once](#run-many-jobs).
 - **Work that isn't interrupted.** An endless chain of promise callbacks that are all built-in functions keeps its native thread, so the threads that share it never run. Garbage collection and other pauses wait for a run of promises that have no callbacks, for built-in `FinalizationRegistry` callbacks and for a deep recursion to return.
 - **Running out of memory.** A server that writes a lot of shared data can peak at 3 to 4 times its live data. 1,000 threads that each passed 20 MB to a promise callback peaked at 18 GB. On Linux, a process that is close to `vm.max_map_count` can abort during garbage collection. Limit how many threads run at once.
 - **Memory of native threads.** Each native thread keeps the buffers and caches of the APIs that its threads have used, even when it is idle. In a program that uses many APIs on short-lived threads, that can slowly grow to 5 MB or more for each. To keep it low, limit how many threads run at once.

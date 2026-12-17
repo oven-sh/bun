@@ -77,6 +77,10 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     output: "/",
     runs: ["run"],
   },
+  "module.require of the file's own module": {
+    code: `var module = { require: it => "own " + it }; console.log(module.require("node:path"));`,
+    output: "own node:path",
+  },
   "module.require as the only sign of CommonJS": {
     file: "entry.js",
     code: `function f() { return module.require("node:path"); } console.log(f().posix.sep);`,

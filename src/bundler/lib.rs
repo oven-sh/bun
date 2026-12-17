@@ -94,8 +94,6 @@ pub(crate) use bun_ast::{Part, Ref};
 pub use bun_js_printer::MangledProps;
 pub use options_impl::PathTemplate;
 
-pub use HTMLImportManifest::html_import_manifest;
-
 /// The two halves of `prefix` + `suffix`, without a doubled separator or a `./` between them.
 pub(crate) fn cheap_prefix_normalizer<'a>(prefix: &'a [u8], suffix: &'a [u8]) -> [&'a [u8]; 2] {
     if prefix.is_empty() {

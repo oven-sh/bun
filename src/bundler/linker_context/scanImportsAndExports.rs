@@ -1735,6 +1735,7 @@ impl ExportStarContext {
                 self.on_stack.unset(source_index as usize);
                 continue;
             };
+            let nth = frame.next_record;
             frame.next_record += 1;
 
             // A lifted file's export star was `module.exports = ns`, so it re-exports `default` too.
@@ -1768,9 +1769,10 @@ impl ExportStarContext {
             if meta.flags[source_index as usize].wrap == WrapKind::None {
                 initialized_by = None;
                 if meta.flags[other_id].wrap == WrapKind::Esm {
-                    initialized_by = graph.ast.items_parts()[source_index as usize]
-                        .iter()
-                        .position(|part| part.import_record_indices.contains(&import_id))
+                    let parts = &graph.ast.items_parts()[source_index as usize];
+                    initialized_by = (nth..parts.len())
+                        .chain(0..nth.min(parts.len()))
+                        .find(|&it| parts[it].import_record_indices.contains(&import_id))
                         .map(|part_index| Dependency {
                             source_index: bun_ast::Index::init(source_index),
                             part_index: part_index as u32,

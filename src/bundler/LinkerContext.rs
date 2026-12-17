@@ -453,6 +453,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 .create_batch(self.bundle, &self.graph, reachable);
         let mut files = reachable.to_vec();
         files.retain(|index| !self.expects_contents_from_map(index.get()));
+        if self.options.css_source_maps == SourceMapOption::None {
+            files.retain(|index| self.parse_graph().css_asts[index.get() as usize].is_none());
+        }
         batch.push((self.source_maps.quoted_contents).create_batch(
             self.bundle,
             &self.graph,
@@ -948,16 +951,26 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
     pub(crate) fn generate_source_map_for_chunk(
         &self,
+        chunks: &[Chunk],
         chunk: &Chunk,
         output: &ChunkOutput,
         results: &CompileResultsForSourceMap<'_>,
     ) -> Result<SourceMapPieces, BunError> {
+        let has_map_file = chunk.content.sourcemap(&self.options).has_external_files();
+        let is_in_html = self.options.compile_mode.is_standalone_html();
+
         // An output that is not written anywhere has `sources` relative to the working directory.
         let mut chunk_abs_dir = Path::from(&self.resolver.opts.output_dir);
         if let Some(dir) = self.destination_dir(core::slice::from_ref(chunk)) {
             chunk_abs_dir.set(dir);
+            // An inline map ends up in the page.
+            let pages = (is_in_html && !has_map_file).then_some(chunks);
+            let page = pages.into_iter().flatten().find(|it| {
+                matches!(it.content, crate::chunk::Content::Html)
+                    && it.entry_point.entry_point_id() == chunk.entry_point.entry_point_id()
+            });
             // The final hash is not known yet, but any hash gives as many directories.
-            let mut template = chunk.template.clone();
+            let mut template = page.map_or(&chunk.template, |it| &it.template).clone();
             template.placeholder.hash = Some(template.content_hash(output.isolated_hash));
             let mut rel_path = Vec::new();
             let _ = template.print(&mut rel_path, true);
@@ -967,9 +980,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         results.generate_source_map(
             &|source_index| self.data_for_source_map(source_index),
             SourceMapOptions {
-                omit_contents: self.writes_to_disk()
-                    && !self.options.compile_mode.is_standalone_html()
-                    && chunk.content.sourcemap(&self.options).has_external_files(),
+                omit_contents: self.writes_to_disk() && !is_in_html && has_map_file,
                 chunk_abs_dir: &chunk_abs_dir,
                 sources_are_urls: self.options.full_source_maps,
                 debug_id: output.debug_id(chunk),
@@ -1473,6 +1484,11 @@ impl<'a> LinkerContext<'_, 'a> {
         hasher.write(&output.source_map.prefix);
         hasher.write(&output.source_map.mappings);
         hasher.write(&output.source_map.suffix);
+        for &index in &output.source_map.omitted_contents {
+            hasher.write(&self.get_source(index).contents);
+            let originals = (self.input_source_map(index).into_iter()).flat_map(|it| &it.sources);
+            (originals.flat_map(|it| &it.quoted_contents)).for_each(|it| hasher.write(it));
+        }
 
         if !output.external_legal_comments.is_empty() {
             hasher.write(&output.external_legal_comments);

@@ -157,6 +157,8 @@ Keeping the thread alive isn't a fix for a shared object. A package's timer runs
 
 The `timeout` of an unref'd child from `node:child_process` is dropped too, so the child is never killed. Don't unref it, or pass `signal: AbortSignal.timeout(ms)` and listen for `"error"`. That timeout fires even if its thread has ended.
 
+A top-level `await` doesn't wait for the unref'd work of a thread that has ended, such as that timeout or that child's exit. If nothing else is left to wait for, the process exits with code 13.
+
 ### Errors
 
 An exception that `fn` throws, or rejects with, goes to whoever joins the thread. If nobody does, it's an uncaught exception: `process` emits `"uncaughtException"` on the main thread, and without a listener Bun prints the error and exits with code 1. It doesn't wait for a top-level `await` to end, and neither does the unhandled rejection of an `asyncJoin()`, or one whose reason is an object that a `Thread` created. Any other unhandled rejection on the main thread is printed, and the exit waits for that `await`. In a `Worker`, the exception is an error of that `Worker`.

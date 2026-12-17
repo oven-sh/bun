@@ -1168,6 +1168,8 @@ extern "C" __attribute__((minsize)) void Bun__forEachSuspendedTopLevelAwait(Zig:
         String specifier;
         JSC::CyclicModuleRecord* record;
     };
+    // Only the registry keeps the records alive, and what an ended Thread left behind can run script at any time.
+    JSC::ModuleLocker moduleLocker;
     Vector<Suspended> modules;
     auto* loader = globalObject->moduleLoader();
     Bun::forEachModuleRegistrySpecifier(loader, [&](UniquedStringImpl* specifier, JSC::ModuleRegistryEntry* entry) {

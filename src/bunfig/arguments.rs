@@ -174,8 +174,35 @@ fn load_config_path_for_tool(
         ConfigFile::Named
     };
     if let Err(err) = load_bunfig(cmd, file, config_path, ctx, tool, Counts::Everything) {
-        report_bunfig_load_failure(cmd, ctx.log, err);
+        report_bunfig_load_failure_of(cmd, ctx.log, err, config_path);
     }
+}
+
+/// A file that was opened by a relative name is reported by its absolute path, like the others.
+#[cold]
+fn report_bunfig_load_failure_of(
+    cmd: CommandTag,
+    log: &bun_ast::Log,
+    err: crate::Error,
+    opened: &ZStr,
+) -> ! {
+    if !bun_paths::is_absolute(opened.as_bytes()) {
+        let mut cwd = bun_paths::path_buffer_pool::get();
+        let absolute = (bun_sys::getcwd(&mut *cwd).ok()).and_then(|len| {
+            Path::resolve(&[&cwd[..len], opened.as_bytes()])
+                .check_len()
+                .ok()
+        });
+        if let Some(absolute) = absolute {
+            log.msgs.with_taken(|msgs| {
+                let locations = msgs.iter_mut().filter_map(|it| it.data.location.as_mut());
+                for location in locations.filter(|it| *it.file == *opened.as_bytes()) {
+                    location.file = absolute.as_bytes().into();
+                }
+            });
+        }
+    }
+    report_bunfig_load_failure(cmd, log, err)
 }
 
 #[cold]

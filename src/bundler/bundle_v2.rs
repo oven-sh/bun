@@ -1940,9 +1940,10 @@ pub mod bv2_impl {
             *(self.graph.input_files.items_key_loader()).get(source_index as usize)?
         }
 
-        fn key_of_file(&self, source_index: IndexInt) -> Cow<'a, [u8]> {
-            let source = &self.graph.input_files.items_source()[source_index as usize];
-            module_key(source.path.text, self.key_loader_of(source_index))
+        fn key_of_file(&self, source_index: usize) -> Cow<'a, [u8]> {
+            let files = &self.graph.input_files;
+            let path = files.items_source()[source_index].path.text;
+            module_key(path, files.items_key_loader()[source_index])
         }
     }
 
@@ -5362,7 +5363,7 @@ pub mod bv2_impl {
                                     .handle_parse_task_failure(
                                         crate::Error::InvalidCssImport,
                                         target.bake_graph(),
-                                        &self.key_of_file(index as IndexInt),
+                                        &self.key_of_file(index),
                                         &raw const log,
                                         self,
                                     )
@@ -5595,7 +5596,7 @@ pub mod bv2_impl {
                     .handle_parse_task_failure(
                         crate::Error::InvalidCssImport,
                         self.graph.ast.items_target()[entry_point.get() as usize].bake_graph(),
-                        &self.key_of_file(entry_point.get()),
+                        &self.key_of_file(entry_point.get() as usize),
                         &raw const log,
                         self,
                     )
@@ -7278,7 +7279,7 @@ pub mod bv2_impl {
 
             if is_dev_server {
                 for (importer, range) in waited {
-                    let importer_key = self.key_of_file(importer as IndexInt);
+                    let importer_key = self.key_of_file(importer);
                     let importer_graph = self.graph.ast.items_target()[importer].bake_graph();
                     let log = Self::log_for_resolution_failures_impl(
                         &mut self.dev_server,
@@ -7504,7 +7505,7 @@ pub mod bv2_impl {
                             let source =
                                 &this.graph.input_files.items_source()[result_source_index];
                             dev.put_or_overwrite_asset(
-                                &this.key_of_file(result_source_index as IndexInt),
+                                &this.key_of_file(result_source_index),
                                 // SAFETY: when shouldCopyForBundling is true, the
                                 // contents are allocated by bun.default_allocator
                                 &source.contents,
@@ -7741,7 +7742,7 @@ pub mod bv2_impl {
                                 .handle_parse_task_failure(
                                     err.err,
                                     err.target.bake_graph(),
-                                    &this.key_of_file(err.source_index.get()),
+                                    &this.key_of_file(err.source_index.get() as usize),
                                     &raw const err.log,
                                     std::ptr::from_mut(this),
                                 )

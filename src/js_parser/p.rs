@@ -5413,10 +5413,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             debug_assert!(!self.runtime_imports.__require.is_empty());
             let r = self.runtime_identifier_ref(b"__require");
             self.ignore_usage(r);
-            self.symbols[self.require_ref.inner_index() as usize].use_count_estimate = self.symbols
-                [self.require_ref.inner_index() as usize]
-                .use_count_estimate
-                .saturating_sub(1);
+            // Only an ES module bundle and an entry point may treat the file as an ES module after this.
+            if self.options.output_format == options::Format::Esm
+                || self.options.import_meta_main_value.is_none()
+            {
+                let require = &mut self.symbols[self.require_ref.inner_index() as usize];
+                require.use_count_estimate = require.use_count_estimate.saturating_sub(1);
+            }
         }
     }
 
@@ -7835,11 +7838,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .expect("hot_module_reloading parse always has at least one part");
             let mut hmr_transform_ctx = ConvertESMExportsForHmr {
                 last_part,
-                is_in_node_modules: self.source.path.is_node_module(),
                 imports_seen: Default::default(),
-                export_star_props: Vec::new(),
-                export_props: Vec::new(),
+                exports: Vec::new(),
                 stmts: Vec::new(),
+                namespace_ref: Ref::NONE,
             };
             hmr_transform_ctx.stmts.reserve({
                 // get a estimate on how many statements there are going to be

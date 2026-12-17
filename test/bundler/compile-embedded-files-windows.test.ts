@@ -60,6 +60,9 @@ console.log(exitCode, stdout.toString().trim());
     expect((await run(String(dir), ["icacls", closed.folder, "/deny", "*S-1-1-0:(AD)"])).exitCode).toBe(0);
     expect(await closed.start()).toEqual(answer);
     expect(readdirSync(closed.folder)).toEqual([]);
+    // The same where it can't be opened: this one is a file.
+    const notFolder = { ...bunEnv, BUN_TMPDIR: join(String(dir), "main.ts") };
+    expect(await run(String(dir), [outfile], notFolder)).toEqual(answer);
 
     // A folder that others can access is left alone.
     expect((await run(String(dir), ["icacls", written.own, "/grant", "*S-1-1-0:(OI)(CI)F"])).exitCode).toBe(0);

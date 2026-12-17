@@ -4756,9 +4756,6 @@ fn local_temporary_folder() -> Option<&'static [u8]> {
 #[cfg(windows)]
 fn make_or_find_folder_for_embedded_files() -> bun_sys::Result<bun_paths::Path> {
     let tmpdir = Fs::RealFS::tmpdir_path();
-    Fs::FileSystem::get()
-        .tmpdir()
-        .map_err(|err| err.with_path(tmpdir))?;
     let uid = extract_owner_uid();
     let make_or_find_in = |parent: &[u8]| {
         let in_parent = |name: String| {
@@ -4775,13 +4772,19 @@ fn make_or_find_folder_for_embedded_files() -> bun_sys::Result<bun_paths::Path> 
             false => Err(folder_of_process),
         }
     };
-    make_or_find_in(tmpdir).or_else(|folder_of_process| {
-        local_temporary_folder()
-            .and_then(|local| make_or_find_in(local).ok())
-            .ok_or_else(|| {
+    let in_tmpdir = Fs::FileSystem::get()
+        .tmpdir()
+        .map_err(|err| err.with_path(tmpdir))
+        .and_then(|_tmpdir| {
+            make_or_find_in(tmpdir).map_err(|folder_of_process| {
                 bun_sys::Error::from_code(bun_sys::E::EACCES, bun_sys::Tag::mkdir)
                     .with_path(folder_of_process.as_bytes())
             })
+        });
+    in_tmpdir.or_else(|err| {
+        local_temporary_folder()
+            .and_then(|local| make_or_find_in(local).ok())
+            .ok_or(err)
     })
 }
 

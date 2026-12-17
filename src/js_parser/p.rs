@@ -322,6 +322,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) commonjs_module_exports_assigned_deoptimized: bool,
     /// Uses of `module` that became `module.exports` and stay in its use count.
     pub(crate) module_exports_rewrite_count: u32,
+    /// A declaration such as "var module = {}" replaces the `module` of the CommonJS wrapper.
+    pub(crate) is_module_hidden: bool,
     pub(crate) commonjs_named_exports_needs_conversion: u32,
     pub(crate) had_commonjs_named_exports_this_visit: bool,
     pub(crate) commonjs_replacement_stmts: StmtNodeList,
@@ -687,7 +689,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) nearest_stmt_list: Option<ListManaged<'a, Stmt>>,
     /// Name from assignment context for anonymous class expressions.
     /// Set by `propagate_name`, taken by `e_class`.
-    pub(crate) name_to_keep: Option<&'a [u8]>,
+    pub(crate) name_to_keep: Option<E::EString>,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -5278,7 +5280,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn propagate_name(
         &mut self,
         value: &Expr,
-        name: impl FnOnce(&Self) -> Option<&'a [u8]>,
+        name: impl FnOnce(&Self) -> Option<E::EString>,
     ) {
         if let js_ast::ExprData::EClass(_) = value.data {
             self.name_to_keep = name(self);
@@ -5304,6 +5306,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.propagate_name(value, |p| {
             Some(p.load_name_from_ref(variable()?))
                 .filter(|name| !bun_core::strings::contains_char(name, b'.'))
+                .map(|name| E::EString::init_re_encode_utf8(name, p.arena))
         });
         if self.options.features.minify_keep_names
             && value.is_anonymous_named()
@@ -5316,9 +5319,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline]
     pub(crate) fn propagate_name_of_key(&mut self, key: Option<Expr>, value: &Expr) {
         self.propagate_name(value, |p| match key?.data {
-            js_ast::ExprData::EString(key) => Some(key.flattened(p.arena).string(p.arena)),
-            js_ast::ExprData::EPrivateIdentifier(id) => Some(p.load_name_from_ref(id.ref_)),
-            _ => Some(b""),
+            // Not converted to UTF-8, which cannot hold a lone surrogate.
+            js_ast::ExprData::EString(key) => Some(E::EString {
+                prefer_template: false,
+                ..key.flattened(p.arena).shallow_clone()
+            }),
+            js_ast::ExprData::EPrivateIdentifier(id) => Some(E::EString::init_re_encode_utf8(
+                p.load_name_from_ref(id.ref_),
+                p.arena,
+            )),
+            _ => Some(E::EString::default()),
         });
     }
 
@@ -6184,6 +6194,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             _ => return false,
         };
+        js_ast::dotted_type::names(name).is_none() && self.record_property_use(base, name, used_as)
+    }
+
+    fn record_property_use(&mut self, base: Ref, key: &[u8], used_as: UsedAs) -> bool {
         if !self.options.bundle || self.is_control_flow_dead || used_as.is_assigned_or_deleted() {
             return false;
         }
@@ -6196,7 +6210,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let gop = self
             .import_symbol_property_uses
             .get_or_put_value(base, Default::default());
-        let inner_use = gop.value_ptr.get_or_put_value(name, Default::default());
+        let inner_use = gop.value_ptr.get_or_put_value(key, Default::default());
         inner_use.count_estimate += 1;
         inner_use.is_call_target |= used_as.is_callee();
         true
@@ -6808,140 +6822,61 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 };
                 self.maybe_defined_helper(e)
             }
+            // `typeof A === "undefined" || typeof A.B === "undefined" ? Object : A.B`
             M::MDot(refs) => {
-                debug_assert!(refs.len() >= 2);
-                // (refs.deinit(p.arena) — arena-backed; nothing to free in Rust)
-
-                macro_rules! ref_name {
-                    ($r:expr) => {
-                        E::Str::new(self.load_name_from_ref($r))
-                    };
+                let loc = bun_ast::Loc::EMPTY;
+                let Some((&root, members)) = refs.split_first() else {
+                    return ident!(b"Object");
+                };
+                let mut value = Expr::init_identifier(root, loc);
+                if self.is_import_item.contains(root) {
+                    self.record_usage(root);
+                    self.note_metadata_use(root);
+                    value = self.new_expr(E::ImportIdentifier::new(root), loc);
+                } else if self.import_items_for_namespace.contains_key(&root) {
+                    self.symbols[root.inner_index() as usize].set_starts_dotted_type(true);
                 }
 
-                let mut dots = self.new_expr(
-                    E::Dot {
-                        name: ref_name!(refs[refs.len() - 1]),
-                        name_loc: bun_ast::Loc::EMPTY,
-                        target: Expr::default(), // patched below
+                let guard = self.check_if_defined_helper(value);
+                let mut test = guard;
+                for &member in members {
+                    let dot = E::Dot {
+                        target: value,
+                        name: E::Str::new(self.load_name_from_ref(member)),
+                        name_loc: loc,
                         ..Default::default()
-                    },
-                    bun_ast::Loc::EMPTY,
-                );
-
-                // `StoreRef<Expr>` (safe `Deref`/`DerefMut`) tracks the arena slot
-                // being patched, so the chain walk stays in safe code per hop.
-                let mut current_expr = js_ast::StoreRef::from_bump(
-                    &mut dots
-                        .data
-                        .e_dot_mut()
-                        .expect("infallible: variant checked")
-                        .target,
-                );
-                let mut i: usize = refs.len() - 2;
-                while i > 0 {
-                    *current_expr = self.new_expr(
-                        E::Dot {
-                            name: ref_name!(refs[i]),
-                            name_loc: bun_ast::Loc::EMPTY,
-                            target: Expr::default(),
-                            ..Default::default()
-                        },
-                        bun_ast::Loc::EMPTY,
-                    );
-                    let next = js_ast::StoreRef::from_bump(
-                        &mut current_expr
-                            .data
-                            .e_dot_mut()
-                            .expect("infallible: variant checked")
-                            .target,
-                    );
-                    current_expr = next;
-                    i -= 1;
-                }
-
-                if self.is_import_item.contains(refs[0]) {
-                    self.record_usage(refs[0]);
-                    self.note_metadata_use(refs[0]);
-                    *current_expr = self.new_expr(
-                        E::ImportIdentifier {
-                            ref_: refs[0],
-                            ..Default::default()
-                        },
-                        bun_ast::Loc::EMPTY,
-                    );
-                } else {
-                    *current_expr =
-                        self.new_expr(E::Identifier::init(refs[0]), bun_ast::Loc::EMPTY);
-                }
-
-                let dot_identifier = *current_expr;
-                let mut current_dot = dots;
-
-                let right0 = self.check_if_defined_helper(current_dot);
-                let mut maybe_defined_dots = self.new_expr(
-                    E::Binary {
+                    };
+                    value = self.new_expr(dot, loc);
+                    let either = E::Binary {
                         op: js_ast::OpCode::BinLogicalOr,
-                        right: right0,
-                        left: Expr::default(), // patched below
-                    },
-                    bun_ast::Loc::EMPTY,
-                );
-
-                if i < refs.len() - 2 {
-                    current_dot = current_dot
-                        .data
-                        .e_dot()
-                        .expect("infallible: variant checked")
-                        .target;
+                        left: test,
+                        right: self.check_if_defined_helper(value),
+                    };
+                    test = self.new_expr(either, loc);
                 }
-                current_expr = js_ast::StoreRef::from_bump(
-                    &mut maybe_defined_dots
-                        .data
-                        .e_binary_mut()
-                        .expect("infallible: variant checked")
-                        .left,
-                );
-
-                while i < refs.len() - 2 {
-                    let right_n = self.check_if_defined_helper(current_dot);
-                    *current_expr = self.new_expr(
-                        E::Binary {
-                            op: js_ast::OpCode::BinLogicalOr,
-                            right: right_n,
-                            left: Expr::default(),
-                        },
-                        bun_ast::Loc::EMPTY,
-                    );
-                    let next = js_ast::StoreRef::from_bump(
-                        &mut current_expr
-                            .data
-                            .e_binary_mut()
-                            .expect("infallible: variant checked")
-                            .left,
-                    );
-                    current_expr = next;
-                    i += 1;
-                    if i < refs.len() - 2 {
-                        current_dot = current_dot
-                            .data
-                            .e_dot()
-                            .expect("infallible: variant checked")
-                            .target;
-                    }
+                if self.options.bundle {
+                    self.record_metadata_property_use(guard, value);
                 }
 
-                *current_expr = self.check_if_defined_helper(dot_identifier);
-
-                let yes = ident!(b"Object");
-                self.new_expr(
-                    E::If {
-                        yes,
-                        no: dots,
-                        test: maybe_defined_dots,
-                    },
-                    bun_ast::Loc::EMPTY,
-                )
+                let (yes, no) = (ident!(b"Object"), value);
+                self.new_expr(E::If { test, yes, no }, loc)
             }
+        }
+    }
+
+    /// `record_import_property_use` for the `value` `X.a.b`, whose `guard` is `typeof X === "undefined"`.
+    fn record_metadata_property_use(&mut self, guard: Expr, value: Expr) {
+        if let js_ast::ExprData::EBinary(guard) = guard.data
+            && let js_ast::ExprData::EUnary(mut type_of) = guard.left.data
+            && let js_ast::ExprData::EImportIdentifier(root) = type_of.value.data
+            && let js_ast::ExprData::EDot(mut first_dot) = value.data
+            && self.record_property_use(root.ref_, &js_ast::dotted_type::key(value), UsedAs::Value)
+        {
+            type_of.flags |= E::UnaryFlags::GUARDS_IMPORT_PROPERTY_USE;
+            while let js_ast::ExprData::EDot(inner) = first_dot.target.data {
+                first_dot = inner;
+            }
+            first_dot.is_import_property_use = true;
         }
     }
 
@@ -8645,6 +8580,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             commonjs_named_exports: Default::default(),
             commonjs_module_exports_assigned_deoptimized: false,
             module_exports_rewrite_count: 0,
+            is_module_hidden: false,
             commonjs_named_exports_needs_conversion: u32::MAX,
             had_commonjs_named_exports_this_visit: false,
             commonjs_replacement_stmts: js_ast::StmtNodeList::EMPTY,

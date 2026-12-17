@@ -5,7 +5,7 @@ use bun_sema::fold::{TreeNode, push_children};
 use bun_sema::hir::{
     ExprId, ExprKind, Flags, FnId, GlobalCode, PatKind, StmtId, is_moved_to_file_start,
 };
-use bun_sema::util::SharedSort;
+use bun_sema::util::{SharedSort, find_by_key};
 use bun_sort::{SortByNumber, number_of_pair};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -21,7 +21,7 @@ use super::{
 use crate::ir::FunctionKey;
 use crate::lower::commonjs;
 use crate::lower::scope::analysis::{
-    find_by_key, shared_sort_unique, sort_unique, sort_unique_and_list_unrepeated,
+    shared_sort_unique, sort_unique, sort_unique_and_list_unrepeated,
 };
 use crate::lower::scope::lexical_owners::{ScopeObjectSearch, for_each_scope_object};
 use crate::lower::scope::{BindingRef, ScopeInput, ScopeSlot};

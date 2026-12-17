@@ -7,11 +7,13 @@ use bun_ast::Loader;
 use bun_core::fmt::hex_byte_lower;
 use bun_core::strings;
 use bun_sema::atom::{Atom, known};
-use bun_sema::bind::{Binding, BindingInitializer, CommonJsVariable, Decl, Parent, SymbolId};
+use bun_sema::bind::{
+    Binding, BindingInitializer, CommonJsVariable, Decl, Parent, SymbolId, is_condition_or_unused,
+};
 use bun_sema::fold::{Constant, FoldedValue, ends_in_name_with_extension};
 use bun_sema::hir::{
-    BinOp, CallId, ClassId, ExportSpecId, ExprId, ExprKind, File, MemberKey, NodeData, PatId,
-    PatKind, PropKey, PropKind, StmtId, StmtKind, UnOp,
+    BinOp, CallId, ClassId, ExportSpecId, ExprId, ExprKind, MemberKey, NodeData, PatId, PatKind,
+    PropKey, PropKind, StmtKind, UnOp,
 };
 use bun_sema::import_sites::{
     ENCODERS, Encoder, ImportSiteKind, ImportSpecifier, ResolvedForm, find_heritage_constructed,
@@ -158,17 +160,6 @@ fn may_load(resolution: SiteResolution<'_>, module: RuntimeModule) -> bool {
         SiteResolution::Computed(ComputedResolution::All { host_modules, .. }) => {
             host_modules.iter().any(is_candidate)
         }
-    }
-}
-
-fn is_condition_or_unused(hir: &File<'_>, node: ExprId, statement: StmtId) -> bool {
-    match hir[statement].kind {
-        StmtKind::Expr(_) => true,
-        StmtKind::If { test, .. }
-        | StmtKind::While { test, .. }
-        | StmtKind::DoWhile { test, .. } => node == test,
-        StmtKind::For { test, update, .. } => node == test || node == update,
-        _ => false,
     }
 }
 

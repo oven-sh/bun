@@ -6038,32 +6038,7 @@ impl NodeFS {
     }
 
     pub(crate) fn lstat(&mut self, args: &args::Lstat, _: Flavor) -> Maybe<ret::Lstat> {
-        let path = args.path.slice_z(&mut self.sync_error_buf);
-        if let Some(graph) = graph_before_disk(path.as_bytes()) {
-            if let Some(result) = graph.stat(path.as_bytes()) {
-                return Ok(StatOrNotFound::Stats(Box::new(Stats::init(
-                    &PosixStat::init(&result),
-                    args.stats_kind,
-                ))));
-            }
-        }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if !self.takes_real_paths && sys::SUPPORTS_STATX_ON_LINUX.load(Ordering::Relaxed) {
-            return match sys::lstatx(path, sys::STATX_MASK_FOR_STATS) {
-                Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
-                    &result,
-                    args.stats_kind,
-                )))),
-                Err(err) => stat_failure(err, path.as_bytes(), args),
-            };
-        }
-        match sys_or_real_path!(self.takes_real_paths, lstat(path)) {
-            Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
-                &PosixStat::init(&result),
-                args.stats_kind,
-            )))),
-            Err(err) => stat_failure(err, path.as_bytes(), args),
-        }
+        self.stat_path(args, FollowSymlink::No)
     }
 
     pub(crate) fn mkdir(&mut self, args: &args::Mkdir, _: Flavor) -> Maybe<ret::Mkdir> {
@@ -8028,6 +8003,11 @@ impl NodeFS {
     }
 
     pub(crate) fn stat(&mut self, args: &args::Stat, _: Flavor) -> Maybe<ret::Stat> {
+        self.stat_path(args, FollowSymlink::Yes)
+    }
+
+    #[inline(always)]
+    fn stat_path(&mut self, args: &args::Stat, follow: FollowSymlink) -> Maybe<StatOrNotFound> {
         let path = args.path.slice_z(&mut self.sync_error_buf);
         if let Some(graph) = graph_before_disk(path.as_bytes()) {
             if let Some(result) = graph.stat(path.as_bytes()) {
@@ -8038,8 +8018,14 @@ impl NodeFS {
             }
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if sys::SUPPORTS_STATX_ON_LINUX.load(Ordering::Relaxed) {
-            return match sys::statx(path, sys::STATX_MASK_FOR_STATS) {
+        if !(self.takes_real_paths && matches!(follow, FollowSymlink::No))
+            && sys::SUPPORTS_STATX_ON_LINUX.load(Ordering::Relaxed)
+        {
+            let result = match follow {
+                FollowSymlink::Yes => sys::statx(path, sys::STATX_MASK_FOR_STATS),
+                FollowSymlink::No => sys::lstatx(path, sys::STATX_MASK_FOR_STATS),
+            };
+            return match result {
                 Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &result,
                     args.stats_kind,
@@ -8047,7 +8033,11 @@ impl NodeFS {
                 Err(err) => stat_failure(err, path.as_bytes(), args),
             };
         }
-        match sys::stat(path) {
+        let result = match follow {
+            FollowSymlink::Yes => sys::stat(path),
+            FollowSymlink::No => sys_or_real_path!(self.takes_real_paths, lstat(path)),
+        };
+        match result {
             Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                 &PosixStat::init(&result),
                 args.stats_kind,
@@ -9145,6 +9135,12 @@ pub(crate) enum ReadFileSource {
     /// The bytes that the graph of the executable holds for the path.
     Embedded(&'static [u8]),
     Disk(sys::MaybeOwnedFile),
+}
+
+#[derive(Copy, Clone)]
+enum FollowSymlink {
+    Yes,
+    No,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]

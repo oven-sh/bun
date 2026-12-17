@@ -1144,6 +1144,7 @@ impl<'a, 'log> Parser<'a, 'log> {
 
         let mut visit_tracer = bun_core::perf::trace("JSParser::visit");
         p.prepare_for_visit_pass();
+        p.scan_for_hidden_module(stmts);
         for directive in directives {
             p.check_for_legacy_octal_escape(directive.loc);
         }
@@ -1932,6 +1933,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         // the assignment and the file needs no wrapper (`convert_stmts_for_chunk` undoes it).
         if p.options.features.unwrap_commonjs_to_esm
             && p.unwrap_all_requires
+            && !p.is_module_hidden
             && !p.options.is_entry_point
             && !p.has_es_module_syntax
             && p.commonjs_named_exports.count() == 0

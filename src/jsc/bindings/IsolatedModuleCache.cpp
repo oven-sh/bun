@@ -75,7 +75,7 @@ void IsolatedModuleCache::insert(JSC::VM& vm, const WTF::String& key, Zig::Sourc
     if (!isTagCacheable(static_cast<SyntheticModuleType>(provider.m_tag)) || provider.m_dependsOnMoreThanSource)
         return;
     provider.m_madeFromHash = madeFromHash(vm, key, pluginContents);
-    WebCore::clientData(vm)->isolationSourceProviderCache.set(key, IsolatedSource { &provider, pluginContents ? SourceFileState { } : readSourceFileState(key) });
+    WebCore::clientData(vm)->isolationSourceProviderCache.set(key, IsolatedSource { &provider, pluginContents ? SourceFileState {} : readSourceFileState(key) });
 #if ENABLE(AOT)
     didCacheSource(vm, key, !!pluginContents);
 #endif

@@ -976,14 +976,14 @@ concurrentScripts = 5
 
 ### `install.allowUnusedPatches`
 
-Allow `patchedDependencies` entries that match no resolved package. Default `false`.
+Whether a `"patchedDependencies"` entry that matches no package in the lockfile is a warning instead of an error. Default `false`. Equivalent to the `--allow-unused-patches` flag.
+
+Use it in a pruned workspace checkout that keeps patches for packages it does not install. A missing patch file, or a patch that does not apply, still fails the install. See [Unused patches](/pm/cli/patch#unused-patches).
 
 ```toml title="bunfig.toml" icon="settings"
 [install]
-allowUnusedPatches = true
+allowUnusedPatches = false
 ```
-
-Unused patches produce warnings when this setting is `true`. The allowance applies to ordinary and frozen installs. Use it for pruned workspaces that retain unused patch declarations. The CLI flag `--allow-unused-patches` enables the same allowance for one command. Missing patch files and patch-application errors still fail the install.
 
 ### `install.saveTextLockfile`
 

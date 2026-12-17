@@ -646,14 +646,14 @@ describe.each(linkers)("linker: %s", linker => {
 
     await write(join(packageDir, "bun.lock"), withoutOther(full));
     await frozenFails(packageDir, linker, [
-      'error: patch "left-pad@1.0.0" was not used',
-      "note: Remove or regenerate unused patches, or use --allow-unused-patches to keep them",
+      'error: patch "left-pad@1.0.0" was not used (left-pad is not installed)',
+      "note: remove or regenerate the unused patches, or pass --allow-unused-patches to keep them",
     ]);
     await passes(
       packageDir,
       linker,
       [...frozenInstall, "--allow-unused-patches"],
-      ['warn: patch "left-pad@1.0.0" was not used'],
+      ['warn: patch "left-pad@1.0.0" was not used (left-pad is not installed)'],
     );
     expect(await installedPackages(packageDir, linker)).toEqual(survivorsInstalled(linker));
   });
@@ -673,14 +673,14 @@ describe.each(linkers)("linker: %s", linker => {
     delete lock.packages[oldVersions[0][0]];
     await write(join(packageDir, "bun.lock"), JSON.stringify(lock));
     await frozenFails(packageDir, linker, [
-      'error: patch "no-deps@1.0.0" was not used',
-      "note: Remove or regenerate unused patches, or use --allow-unused-patches to keep them",
+      'error: patch "no-deps@1.0.0" was not used (no-deps is now 1.1.0)',
+      "note: remove or regenerate the unused patches, or pass --allow-unused-patches to keep them",
     ]);
     await passes(
       packageDir,
       linker,
       [...frozenInstall, "--allow-unused-patches"],
-      ['warn: patch "no-deps@1.0.0" was not used'],
+      ['warn: patch "no-deps@1.0.0" was not used (no-deps is now 1.1.0)'],
     );
     expect((await file(installedPath(packageDir, linker, "no-deps", "1.1.0")).json()).version).toBe("1.1.0");
   });

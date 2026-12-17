@@ -105,7 +105,7 @@ const SHARED_TAIL_PARAMS: &[ParamType] = &[
     clap::param!("--dry-run                             Perform a dry run without making changes"),
     clap::param!("--frozen-lockfile                     Disallow changes to lockfile"),
     clap::param!(
-        "--allow-unused-patches                Warn instead of failing when a configured patch matches no package"
+        "--allow-unused-patches                Warn instead of failing when a patchedDependencies entry matches no package"
     ),
     clap::param!(
         "-f, --force                           Always request the latest versions from the registry & reinstall all dependencies"

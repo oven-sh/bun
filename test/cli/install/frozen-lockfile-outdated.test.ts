@@ -408,8 +408,7 @@ const otherSections: Record<string, Edit> = {
   "trustedDependencies is removed": { from: singlePackage, root: json => without(json, "trustedDependencies") },
 };
 
-// bun.lock only records the patchedDependencies entries that apply to a package in the tree, and an entry that applies to
-// none fails the install unless unused patches are allowed.
+// bun.lock only records the patchedDependencies entries that apply to a package in the tree.
 test.concurrent("a patchedDependencies entry for a version that is not in the tree needs an allowance", async () => {
   const { packageDir, lock } = await installed();
   await apply(packageDir, {

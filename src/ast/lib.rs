@@ -1698,6 +1698,7 @@ impl Log {
         self.add_fmt_no_excerpt(Kind::Warn, source, loc, args);
     }
 
+    /// A message of `kind` at `loc` that never prints the source line, which may hold a secret the redactor cannot recognise.
     #[cold]
     pub fn add_fmt_no_excerpt(
         &self,

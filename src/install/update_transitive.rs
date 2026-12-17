@@ -800,6 +800,7 @@ fn report_patch_key_without_version(
     log.add_fmt_no_excerpt(kind, source, key_loc, message);
 }
 
+/// Reports each `patchedDependencies` key that matches no package in the cleaned lockfile; an error unless allowed.
 pub(crate) fn check_unused_patches(manager: &mut PackageManager) -> crate::Result<()> {
     let allow_unused = manager.options.allow_unused_patches;
     let silent = manager.options.log_level == LogLevel::Silent;
@@ -823,10 +824,10 @@ pub(crate) fn check_unused_patches(manager: &mut PackageManager) -> crate::Resul
 
     let lockfile: &Lockfile = &manager.lockfile;
     let buf = lockfile.buffers.string_bytes.as_slice();
-    let resolutions = lockfile.packages.items_resolution();
+    let pkg_res = lockfile.packages.items_resolution();
     let mut unused = false;
-    let mut resolution_buf = Vec::new();
     for (key, key_loc) in keys {
+        // Split at the first `@` after the scope's. A URL in place of the version can contain more.
         let Some(at) = strings::index_of_char_pos(&key, b'@', 1) else {
             unused = true;
             if !silent {
@@ -842,53 +843,65 @@ pub(crate) fn check_unused_patches(manager: &mut PackageManager) -> crate::Resul
             continue;
         };
         let (name, version) = (&key[..at], &key[at + 1..]);
-        let matched = lockfile
+        let installed: &[PackageID] = lockfile
             .package_index
             .get(&Semver::string::Builder::string_hash(name))
-            .map_or(&[][..], PackageIndexEntry::as_slice)
-            .iter()
-            .any(|&id| {
-                let resolution = &resolutions[id];
-                if !resolution.can_enqueue_install_task() {
-                    return false;
-                }
-                resolution_buf.clear();
-                resolution_buf.push_fmt(format_args!(
-                    "{}",
-                    resolution.fmt(buf, bun_core::fmt::PathSep::Posix)
-                ));
-                resolution_buf == version
-            });
-        if matched {
+            .map_or(&[], PackageIndexEntry::as_slice);
+        let mut now: Vec<u8> = Vec::new();
+        let mut still_applies = false;
+        for &id in installed {
+            if !now.is_empty() {
+                now.extend_from_slice(b", ");
+            }
+            let start = now.len();
+            now.push_fmt(format_args!(
+                "{}",
+                pkg_res[id].fmt(buf, bun_core::fmt::PathSep::Posix)
+            ));
+            // `file:` folders, `link:` dependencies and workspaces are never patched.
+            if pkg_res[id].can_enqueue_install_task() && &now[start..] == version {
+                still_applies = true;
+                break;
+            }
+        }
+        if still_applies {
             continue;
         }
         unused = true;
         if silent {
             continue;
         }
-        if allow_unused {
-            bun_core::warn!(
-                "patch \"{}\" was not used",
-                bun_core::fmt::for_terminal(BStr::new(&key))
-            );
-            continue;
+        let mut reason: Vec<u8> = Vec::new();
+        if now.is_empty() {
+            reason.push_fmt(format_args!("{} is not installed", BStr::new(name)));
+        } else {
+            reason.push_fmt(format_args!(
+                "{} is now {}",
+                BStr::new(name),
+                BStr::new(&now)
+            ));
         }
-        bun_core::pretty_errorln!(
-            "<r><red>error<r>: patch \"{}\" was not used",
-            bun_core::fmt::for_terminal(BStr::new(&key))
-        );
+        let key = bun_core::fmt::for_terminal(BStr::new(&key));
+        let reason = bun_core::fmt::for_terminal(BStr::new(&reason));
+        if allow_unused {
+            bun_core::warn!("patch \"{}\" was not used ({})", key, reason);
+        } else {
+            bun_core::err_generic!("patch \"{}\" was not used ({})", key, reason);
+        }
     }
-    if !unused || allow_unused {
-        Output::flush();
-        return Ok(());
-    }
-    if !silent {
+    let failed = unused && !allow_unused;
+    if failed && !silent {
+        log.print(Output::error_writer())?;
+        log.reset();
         bun_core::note!(
-            "Remove or regenerate unused patches, or use --allow-unused-patches to keep them"
+            "remove or regenerate the unused patches, or pass --allow-unused-patches to keep them"
         );
     }
     Output::flush();
-    Err(crate::Error::InstallFailed)
+    if failed {
+        return Err(crate::Error::InstallFailed);
+    }
+    Ok(())
 }
 
 /// Newest release the rows still resolving to `pkg_id` allow, when it is newer than the installed one.

@@ -84,22 +84,15 @@ You can also delete the entry from `"patchedDependencies"` and the patch file yo
 
 #### Unused patches
 
-Bun fails the install when a `patchedDependencies` entry matches no resolved package. This includes patches for an old version or a removed dependency. Remove the entry or regenerate the patch for the current version.
+`bun install` fails when an entry in `"patchedDependencies"` matches no package in the lockfile, such as a patch for a version you have since updated past or for a dependency you removed. The error names the entry and the version installed now. Delete the entry, or patch the installed version with `bun patch <pkg>`.
 
-For a pruned workspace checkout that retains patch declarations, allow unused patches explicitly:
+A pruned workspace checkout can keep patches for packages it does not install. To print a warning instead of failing, pass `--allow-unused-patches` or set [`install.allowUnusedPatches`](/runtime/bunfig#install-allowunusedpatches):
 
 ```bash terminal icon="terminal"
 bun install --allow-unused-patches
 ```
 
-To keep the allowance in the project configuration:
-
-```toml title="bunfig.toml" icon="settings"
-[install]
-allowUnusedPatches = true
-```
-
-The allowance warns about unused patches during ordinary and frozen installs. It does not suppress missing patch files or patch-application errors. Patch keys still use Bun's existing `package@resolution` syntax.
+A missing patch file, or a patch that does not apply, still fails the install.
 
 #### A missing patch file
 

@@ -1091,7 +1091,9 @@ impl Options {
             }
         }
 
-        self.allow_unused_patches |= cli.allow_unused_patches;
+        if cli.allow_unused_patches {
+            self.allow_unused_patches = true;
+        }
 
         if cli.ignore_scripts {
             self.do_.set(Do::RUN_SCRIPTS, false);

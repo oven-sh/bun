@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
-import { chmodSync, cpSync, mkdirSync } from "node:fs";
+import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir } from "harness";
+import { chmodSync, cpSync, mkdirSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { cCompiler, without } from "./harness/capabilities";
 import { bothWays, run, warnings } from "./harness/embedded-files";
@@ -167,5 +167,110 @@ console.log(Bun.spawnSync([tool, "1"]).stdout.toString().trim());
     });
     const ran = await run(String(dir), [outfile], { ...bunEnv, BUN_TMPDIR: String(dir) });
     expect(ran).toEqual({ stdout: "tool 1\n", stderr: "", exitCode: 0 });
+  }, 120_000);
+
+  test("the error of a program that can't be written names the folder for temporary files", async () => {
+    using dir = tempDir("program-without-tmp", {
+      "main.ts": `import tool from "./tool.sh" with { type: "file" };
+try {
+  Bun.spawnSync([tool]);
+} catch (error) {
+  console.log(error.code, error.path);
+}
+require("node:child_process").execFile(tool, error => console.log(error.code));
+`,
+      "tool.sh": "#!/bin/sh\n",
+    });
+    const outfile = join(String(dir), "built");
+    const built = await run(String(dir), [bunExe(), "build", "--compile", "./main.ts", "--outfile", outfile]);
+    expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+      stderr: "",
+      exitCode: 0,
+    });
+    const missing = join(String(dir), "none");
+    const ran = await run(String(dir), [outfile], { ...bunEnv, BUN_TMPDIR: missing });
+    expect(ran).toEqual({ stdout: `ENOENT ${missing}\nENOENT\n`, stderr: "", exitCode: 0 });
+  }, 120_000);
+
+  // Their clock stands still: names made of the time are the same in all of them.
+  test.skipIf(!!without("C compiler") || !isLinux || isASAN)(
+    "a program that many processes write at once",
+    async () => {
+      using dir = tempDir("program-written-at-once", {
+        "clock.c": `#include <time.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int clock_gettime(clockid_t clock, struct timespec *now) {
+  if (clock != CLOCK_REALTIME) return syscall(SYS_clock_gettime, clock, now);
+  now->tv_sec = 1797000000;
+  now->tv_nsec = 0;
+  return 0;
+}
+`,
+        "main.ts": `import tool from "./tool.sh" with { type: "file" };
+console.log(Bun.spawnSync([tool, "1"]).stdout.toString().trim());
+`,
+        // So long that the others come while it is being written.
+        "tool.sh": "#!/bin/sh\necho tool $1\nexit\n" + Buffer.alloc(8 << 20, "#").toString(),
+      });
+      const outfile = join(String(dir), "built");
+      const built = await run(String(dir), [bunExe(), "build", "--compile", "./main.ts", "--outfile", outfile]);
+      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+        stderr: "",
+        exitCode: 0,
+      });
+      const clock = join(String(dir), "clock.so");
+      await compileC(String(dir), clock, "clock.c");
+      for (let round = 0; round < 5; round++) {
+        const folder = join(String(dir), `tmp-${round}`);
+        mkdirSync(folder);
+        const env = { ...bunEnv, BUN_TMPDIR: folder, LD_PRELOAD: clock };
+        const ran = await Promise.all(Array.from({ length: 8 }, () => run(String(dir), [outfile], env)));
+        expect(ran).toEqual(Array(8).fill({ stdout: "tool 1\n", stderr: "", exitCode: 0 }));
+        expect(readdirSync(folder)).toHaveLength(1);
+      }
+    },
+    120_000,
+  );
+
+  // A child that another thread starts has a copy of the file that is being written until its exec is over.
+  test("programs that are written while other Workers start processes", async () => {
+    const names = Array.from({ length: 64 }, (_, i) => `tool${i}`);
+    using dir = tempDir("programs-beside-workers", {
+      ...Object.fromEntries(names.map(name => [`${name}.sh`, `#!/bin/sh\necho ${name}\n`])),
+      "main.ts": `import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
+${names.map(name => `import ${name} from "./${name}.sh" with { type: "file" };`).join("\n")}
+const start = (...cmd: string[]) => Bun.spawnSync(cmd).stdout.toString().trim();
+if (isMainThread) {
+  const stop = new Int32Array(new SharedArrayBuffer(4));
+  const workers = Array.from({ length: 4 }, () => new Worker(new URL(import.meta.url), { workerData: stop }));
+  await Promise.all(workers.map(worker => new Promise(resolve => worker.once("message", resolve))));
+  const said = [${names.join(", ")}].map(tool => {
+    try {
+      return start(tool);
+    } catch (error) {
+      return error.code;
+    }
+  });
+  Atomics.store(stop, 0, 1);
+  await Promise.all(workers.map(worker => new Promise(resolve => worker.once("exit", resolve))));
+  console.log(said.join(" "));
+} else {
+  start("true");
+  parentPort!.postMessage("ready");
+  while (Atomics.load(workerData, 0) === 0) start("true");
+}
+`,
+    });
+    const outfile = join(String(dir), "built");
+    const built = await run(String(dir), [bunExe(), "build", "--compile", "./main.ts", "--outfile", outfile]);
+    expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+      stderr: "",
+      exitCode: 0,
+    });
+    const folder = join(String(dir), "tmp");
+    mkdirSync(folder);
+    const ran = await run(String(dir), [outfile], { ...bunEnv, BUN_TMPDIR: folder });
+    expect(ran).toEqual({ stdout: names.join(" ") + "\n", stderr: "", exitCode: 0 });
   }, 120_000);
 });

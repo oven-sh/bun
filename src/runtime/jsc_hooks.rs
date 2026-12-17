@@ -4440,38 +4440,54 @@ pub(crate) extern "C" fn Bun__transpileVirtualModule(
 /// The filename is a hash of the contents, so every `dlopen()` of the same
 /// embedded library — across calls, Worker VMs, and restarts — shares one
 /// file instead of leaking a copy per call (#29585). Returns `None` when the
-/// input is empty, absent from the graph, or a filesystem step fails.
-pub(crate) fn resolve_embedded_file(input_path: &[u8], extname: &[u8]) -> Option<bun_paths::Path> {
+/// input is empty or absent from the graph.
+pub(crate) fn resolve_embedded_file(
+    input_path: &[u8],
+    extname: &[u8],
+) -> bun_sys::Result<Option<bun_paths::Path>> {
     if input_path.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     if let Some(path) = bun_standalone_graph::find_written_code(input_path) {
-        return Some(bun_paths::Path::from(&path));
+        return Ok(Some(bun_paths::Path::from(&path)));
     }
-    let file = bun_standalone_graph::Graph::get_ref()?.find_library(input_path)?;
+    let graph = bun_standalone_graph::Graph::get_ref();
+    let Some(file) = graph.and_then(|graph| graph.find_library(input_path)) else {
+        return Ok(None);
+    };
     let contents = file.contents();
     // 0600: the file persists, only the owning euid ever dlopens it, and the
     // embedded bytes may come from a binary that is not world-readable.
     let written = write_embedded_file(contents, extname, 0o600);
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    let written = written.or_else(|| copy_embedded_library_to_memory(contents));
-    written
+    let written = written.or_else(|err| copy_embedded_library_to_memory(contents).ok_or(err));
+    written.map(Some)
+}
+
+/// The message of `ERR_DLOPEN_FAILED` where `resolve_embedded_file` fails.
+pub(crate) fn describe_unwritten_library(err: &bun_sys::Error) -> String {
+    let (code, label) = err.uv_code_label().unwrap_or(("EUNKNOWN", "unknown error"));
+    format!(
+        "{code}: {label}, {} '{}'. Bun writes the libraries of an executable to {} before it loads them. Set BUN_TMPDIR or TMPDIR to another folder",
+        <&'static str>::from(err.syscall),
+        bstr::BStr::new(&err.path),
+        bstr::BStr::new(Fs::RealFS::tmpdir_path()),
+    )
 }
 
 /// A process can't be started from a file in the executable: this one is written to the folder for temporary files.
-pub(crate) fn write_embedded_program(path: &[u8]) -> Option<bun_paths::Path> {
-    let graph = bun_standalone_graph::Graph::get_ref()?;
-    if !bun_paths::is_absolute(path) {
-        return None;
-    }
-    let file = graph.find_library(path)?;
+pub(crate) fn write_embedded_program(path: &[u8]) -> bun_sys::Result<Option<bun_paths::Path>> {
+    let graph = bun_standalone_graph::Graph::get_ref().filter(|_| bun_paths::is_absolute(path));
+    let Some(file) = graph.and_then(|graph| graph.find_library(path)) else {
+        return Ok(None);
+    };
     let extension = bun_paths::extension(path);
     let extname = match cfg!(windows) {
         true => extension.strip_prefix(b".").unwrap_or(extension),
         false => b"exe",
     };
-    write_embedded_file(file.contents(), extname, 0o700)
+    write_embedded_file(file.contents(), extname, 0o700).map(Some)
 }
 
 /// Where the folder for temporary files is missing or can't be written. A folder that is mounted noexec says that no file
@@ -4521,64 +4537,118 @@ fn is_tmpdir_mounted_noexec() -> bool {
     false
 }
 
+/// Writes a file that other threads and processes may be writing too: under a name of its own, made by `name_own`, and `rename`
+/// puts it in its place. `None`: the whole file is in its place. Otherwise that can't be taken, and the file is where it was written.
+fn write_beside_others(
+    folder: bun_sys::Fd,
+    contents: &[u8],
+    mode: bun_sys::Mode,
+    name_own: &dyn Fn(&str) -> bun_core::ZBox,
+    rename: &dyn Fn(&bun_core::ZStr) -> bun_sys::Result<()>,
+    is_in_place: &dyn Fn() -> bool,
+) -> bun_sys::Result<Option<bun_sys::UnlinkOnDrop<bun_core::ZBox>>> {
+    #[cfg(unix)]
+    use bun_sys::close_on_fork::File;
+    use bun_sys::{E, O, UnlinkOnDrop};
+    use core::sync::atomic::{AtomicU32, Ordering};
+    #[cfg(windows)]
+    type File = bun_sys::File;
+    static FILES: AtomicU32 = AtomicU32::new(0);
+
+    let mut further_tries = 0..16;
+    loop {
+        // The threads of a process draw the same random numbers, and two containers that share the folder have processes of one id.
+        let own = name_own(&format!(
+            "{:x}-{:x}-{:016x}",
+            std::process::id(),
+            FILES.fetch_add(1, Ordering::Relaxed),
+            bun_core::fast_random()
+        ));
+        let flags = O::CREAT | O::EXCL | O::CLOEXEC | O::WRONLY;
+        let file = match File::openat(folder, &own, flags, mode) {
+            Err(err) if err.get_errno() == E::EEXIST && further_tries.next().is_some() => continue,
+            created => created?,
+        };
+        let written = UnlinkOnDrop::new(folder, own);
+        let is_complete = file.write_all(contents);
+        // Closed before others find it, in the children of other threads too: no process starts from a file that is open for writing.
+        drop(file);
+        is_complete?;
+        let Err(err) = rename(&written) else {
+            written.keep();
+            return Ok(None);
+        };
+        // Windows replaces no program that runs. Another process has put it there then.
+        if is_in_place() {
+            return Ok(None);
+        }
+        if err.get_errno() != E::ENOENT {
+            return Ok(Some(written));
+        }
+        // Something has removed it.
+        if further_tries.next().is_none() {
+            return Err(err);
+        }
+    }
+}
+
 fn write_embedded_file(
     file_contents: &[u8],
     extname: &[u8],
     mode: bun_sys::Mode,
-) -> Option<bun_paths::Path> {
+) -> bun_sys::Result<bun_paths::Path> {
     // `.bun-{uid}-{wyhash(contents)}.{ext}`: the hash dedupes; the uid keeps
     // users on a shared `/tmp` from colliding.
     let content_hash = bun_wyhash::hash(file_contents);
     let uid = extract_owner_uid();
-    let mut canonical_name_buf = [0u8; 64];
-    let canonical_name = bun_core::fmt::buf_print_z(
-        &mut canonical_name_buf,
-        format_args!(
-            ".bun-{}-{:x}.{}",
-            uid,
-            content_hash,
-            bun_core::fmt::s(extname)
-        ),
-    )
-    .ok()?;
+    let extname = bstr::BStr::new(extname);
+    let canonical_name =
+        bun_core::ZBox::from_vec(format!(".bun-{uid}-{content_hash:x}.{extname}").into_bytes());
 
-    // Reuse the canonical file from a previous run if it is still ours with
-    // the right size. `lstatat` so a planted symlink fails the ISREG check
-    // instead of being followed.
-    let tmpdir = Fs::FileSystem::get().tmpdir().ok()?;
+    let tmpdir = Fs::FileSystem::get()
+        .tmpdir()
+        .map_err(|err| err.with_path(Fs::RealFS::tmpdir_path()))?;
     let tmpdir_fd: bun_sys::Fd = tmpdir.fd;
     let in_tmpdir = |name: &[u8]| {
         bun_paths::Path::resolve(&[bun_core::top_level_dir(), Fs::RealFS::tmpdir_path(), name])
     };
-    if let Ok(st) = bun_sys::lstatat(tmpdir_fd, canonical_name) {
+    // Reuse the canonical file from a previous run if it is still ours with
+    // the right size. `lstatat` so a planted symlink fails the ISREG check
+    // instead of being followed.
+    let is_in_place = || {
+        let Ok(st) = bun_sys::lstatat(tmpdir_fd, &canonical_name) else {
+            return false;
+        };
         let size_ok = st.st_size as usize == file_contents.len();
         #[cfg(unix)]
         let ours = st.st_uid == uid && bun_sys::S::ISREG(st.st_mode as u32);
         #[cfg(windows)]
         let ours = true;
         // A relative one is in the working directory, where a file of ours can have any author.
-        if size_ok && ours && bun_paths::is_absolute(Fs::RealFS::tmpdir_path()) {
-            return Some(in_tmpdir(canonical_name));
-        }
+        size_ok && ours && bun_paths::is_absolute(Fs::RealFS::tmpdir_path())
+    };
+    if is_in_place() {
+        return Ok(in_tmpdir(canonical_name.as_bytes()));
     }
 
-    // Write to a unique scratch name, then atomically rename it into place.
-    let mut scratch_buf = bun_paths::path_buffer_pool::get();
-    let scratch_name = Fs::FileSystem::tmpname(extname, &mut scratch_buf[..], content_hash).ok()?;
-
-    let tmpfile = bun_sys::Tmpfile::create_with_mode(tmpdir_fd, scratch_name, mode).ok()?;
-    tmpfile.file.write_all(file_contents).ok()?;
-
     // On sticky `/tmp` the rename fails EACCES/EPERM when another user owns
-    // the destination; fall back to the scratch file.
-    // Closed before others find it: no process starts from a file that is open for writing.
-    let scratch = tmpfile.close();
-    let final_name = match bun_sys::renameat(tmpdir_fd, scratch_name, tmpdir_fd, canonical_name) {
-        Ok(()) => canonical_name,
-        Err(_) => scratch_name,
-    };
-    scratch.keep();
-    Some(in_tmpdir(final_name))
+    // the destination; the file then stays under its own name.
+    let elsewhere = write_beside_others(
+        tmpdir_fd,
+        file_contents,
+        mode,
+        &|own| bun_core::ZBox::from_vec(format!(".bun-{own}.{extname}").into_bytes()),
+        &|written| bun_sys::renameat(tmpdir_fd, written, tmpdir_fd, &canonical_name),
+        &is_in_place,
+    )
+    .or_else(|err| match is_in_place() {
+        true => Ok(None),
+        false => Err(err.with_path(in_tmpdir(canonical_name.as_bytes()).as_bytes())),
+    })?;
+    Ok(match elsewhere {
+        None => in_tmpdir(canonical_name.as_bytes()),
+        Some(written) => in_tmpdir(written.keep().as_bytes()),
+    })
 }
 
 /// euid, not uid: `open(2)` sets the new file's owner to euid, so a
@@ -4611,8 +4681,6 @@ fn make_or_find_private_folder(path: &[u8], _uid: u32) -> bool {
 
 /// An addon may load libraries by a path relative to itself (`$ORIGIN/../lib`, `@loader_path/../lib`).
 fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
-    use bun_sys::O;
-
     let graph = bun_standalone_graph::Graph::get_ref()?;
     let addon = graph.find_library(addon_path)?;
     let mut files: Vec<(&[u8], &[u8])> = graph.preserved_shared_libraries().collect();
@@ -4661,27 +4729,22 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
             0o700,
         )
         .ok()?;
-        let scratch = bun_core::ZBox::from_vec(
-            [
-                to.as_bytes(),
-                format!(".{:x}", bun_core::fast_random()).as_bytes(),
-            ]
-            .concat(),
+        let elsewhere = write_beside_others(
+            bun_sys::Fd::cwd(),
+            contents,
+            0o600,
+            &|own| bun_core::ZBox::from_vec([to.as_bytes(), b".", own.as_bytes()].concat()),
+            &|written| bun_sys::rename(written, &to),
+            &is_written,
         );
-        let flags = O::WRONLY | O::CREAT | O::EXCL;
-        let scratch = bun_sys::Tmpfile::open(bun_sys::Fd::cwd(), scratch, flags, 0o600).ok()?;
-        let is_complete = scratch.file.write_all(contents).is_ok();
-        let scratch = scratch.close();
-        if is_complete && bun_sys::rename(&scratch, &to).is_ok() {
-            scratch.keep();
-        } else if !is_written() {
+        if !matches!(elsewhere, Ok(None)) && !is_written() {
             return None;
         }
     }
     Some(written_path(addon.name).to_vec())
 }
 
-/// Support embedded .node files. `Dead` when `path` is not an embedded file.
+/// Support embedded .node files. `Dead` when `path` is not an embedded file, or when this throws.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Bun__resolveEmbeddedNodeFile(path: &bun_core::String) -> bun_core::String {
     bun_jsc::mark_binding();
@@ -4693,8 +4756,15 @@ pub(crate) extern "C" fn Bun__resolveEmbeddedNodeFile(path: &bun_core::String) -
         return bun_core::String::clone_utf8(&path);
     }
     match resolve_embedded_file(input_path.slice(), b"node") {
-        Some(path) => bun_core::String::clone_utf8(&path),
-        None => bun_core::String::DEAD,
+        Ok(Some(path)) => bun_core::String::clone_utf8(&path),
+        Ok(None) => bun_core::String::DEAD,
+        Err(err) => {
+            let message = describe_unwritten_library(&err);
+            let code = bun_jsc::ErrCode::ERR_DLOPEN_FAILED;
+            let global = VirtualMachine::get().global();
+            let _ = global.err(code, format_args!("{message}")).throw();
+            bun_core::String::DEAD
+        }
     }
 }
 

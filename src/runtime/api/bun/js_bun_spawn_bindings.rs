@@ -114,8 +114,9 @@ fn get_argv0(
 
     let actual_argv0: ZBox = if path_to_use.is_empty() {
         match crate::jsc_hooks::write_embedded_program(argv0_to_use) {
-            Some(written) => ZBox::from_bytes(written.as_bytes()),
-            None => ZBox::from_bytes(argv0_to_use),
+            Ok(Some(written)) => ZBox::from_bytes(written.as_bytes()),
+            Ok(None) => ZBox::from_bytes(argv0_to_use),
+            Err(err) => return Err(global_this.throw_value(err.to_js(global_this))),
         }
     } else {
         let Some(resolved) = bun_which::which_for_spawn(path_to_use, cwd, argv0_to_use) else {

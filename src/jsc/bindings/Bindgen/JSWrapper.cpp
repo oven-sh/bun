@@ -116,15 +116,8 @@ JSObject* constructorForClass(JSGlobalObject* globalObject, unsigned classIndex)
     return global->m_bindgenAdditions.m_classes[classIndex].constructor(global);
 }
 
-Structure* structureForNewTarget(JSGlobalObject* globalObject, CallFrame* callFrame, unsigned classIndex)
+Structure* structureForSubclass(JSGlobalObject* globalObject, JSObject* newTarget, unsigned classIndex)
 {
-    // JSC_GET_DERIVED_STRUCTURE, for a Structure that is not a member of the global object.
-    JSObject* newTarget = asObject(callFrame->newTarget());
-    if (newTarget == callFrame->jsCallee()) [[likely]] {
-        // A Zig::GlobalObject created the callee, and holds `m_classes`.
-        auto* global = uncheckedDowncast<Zig::GlobalObject>(globalObject);
-        return global->m_bindgenAdditions.m_classes[classIndex].get(global);
-    }
     VM& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     // A revoked Proxy has no realm, and a node:vm context has no `m_classes`.

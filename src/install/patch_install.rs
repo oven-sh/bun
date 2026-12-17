@@ -492,7 +492,13 @@ impl PatchTask {
                     ) {
                         tag.extend_from_slice(PATCHED_TAG_SUFFIX);
                     }
-                    write_bun_tag(&patch_pkg_dir, &path::Path::from(BUN_TAG), &tag)
+                    // In place, because Windows cannot delete a file that a virus scanner has open.
+                    let flags = sys::O::WRONLY | sys::O::TRUNC | sys::O::NOFOLLOW | sys::O::CLOEXEC;
+                    let name = path::Path::from(BUN_TAG);
+                    match sys::File::openat(patch_pkg_dir.fd(), &name, flags, 0) {
+                        Ok(file) => file.write_all(&tag),
+                        Err(_) => write_bun_tag(&patch_pkg_dir, &name, &tag),
+                    }
                 }
                 Err(_) => patch_pkg_dir.delete_tree(BUN_TAG),
             };

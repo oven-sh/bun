@@ -15,9 +15,8 @@
 // written, which are made once. A program lists its swaps by name: a swap that is no longer found fails its own case. The cases run beside one another.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { run } from "../engine/testaot";
+import { commandEnv, testaot } from "../engine/testaot";
 import { built, slot, spawned } from "../harness/commands";
 import { afterAll } from "../harness/default-timeout";
 import { buildFlags, compileCommand, withProgramOutput, withThreads } from "../harness/flags";
@@ -177,65 +176,61 @@ const functionsProvenToArrive = (tables: string) =>
   );
 
 describe.concurrent("compile/aot/independent-statements-change-places", () => {
-  const folder = String(tempDir("aot-statements-change-places", {}));
-  afterAll(() => rmSync(folder, { recursive: true, force: true }));
-  let numberOfTexts = 0;
+  // A text is built once, and every case that asks for its tables waits for that one build. A case that fails leaves what it asked for under way: the file ends
+  // when all of it has ended.
+  const whenLinked = new Map<string, ReturnType<typeof linked>>();
+  afterAll(() => Promise.allSettled(whenLinked.values()));
+  const tablesOf = (text: string) => whenLinked.getOrInsertComputed(text, () => linked(text));
 
-  // Each text lies in a folder of its own, or one case builds what another has just written.
+  // Each text lies in a folder of its own, which goes when the commands in it have ended.
   // Nothing here starts a program, so no build writes an executable. Nothing here reads what a build costs, so none is counted as ./measure counts one, in a process of its own.
-  // A build on one thread and a `testaot link` each keep one processor busy, and each takes a slot.
-  async function tablesOf(text: string) {
-    const own = join(folder, String(++numberOfTexts));
-    mkdirSync(own);
-    writeFileSync(join(own, "entry.js"), text);
-    const wire = join(own, "program.ir");
+  // A build on one thread and a `testaot link` each keep one processor busy, and each takes a slot. `spawned()` ends a command that does not end, so none keeps its slot.
+  async function linked(text: string) {
+    await using own = tempDir("aot-statements-change-places", { "entry.js": text });
+    const folder = String(own);
+    const wire = join(folder, "program.ir");
     const flags = [withThreads(1), withProgramOutput(wire), buildFlags.withoutExecutable];
-    built(await slot(() => spawned([bunExe(), ...compileCommand, ...flags, "./entry.js"], own, bunEnv)));
+    built(await slot(() => spawned([bunExe(), ...compileCommand, ...flags, "./entry.js"], folder, bunEnv)));
+    const words = ["threads=1", "mechanisms=all", "exclude=CodeOutsideImage"];
+    // Both readings are printed before either is judged: a failure leaves no command under way in the folder.
+    const printed = await Promise.all(
+      [[], ["held"]].map(reading =>
+        slot(() => spawned([testaot!, "link", wire, ...reading, ...words], folder, commandEnv)),
+      ),
+    );
     // The table of functions has a row for the body of the module and one for each function that the text writes.
     const functionsWritten = text.match(/\bfunction\b/g)!.length;
-    const [proving, held] = await Promise.all(
-      [[], ["held"]].map(async reading => {
-        const { lines, stderr, exitCode } = await slot(() =>
-          run("link", wire, ...reading, "threads=1", "mechanisms=all", "exclude=CodeOutsideImage"),
-        );
-        // The tables begin with the mechanisms that they were made under. A command that ends in front of them prints no such line.
-        expect({ stderr, exitCode, firstLine: lines[0] }).toEqual({
-          stderr: "",
-          exitCode: 0,
-          firstLine: "mechanisms all",
-        });
-        expect(lines.filter(line => line.startsWith("function ")).length).toBeGreaterThan(functionsWritten);
-        return lines
-          .filter(line => !/^(referrer|counts) /.test(line))
-          .map(line =>
-            line
-              .replace(/\bv\d+\b/g, "v#")
-              .replace(/ (cycle|rank)=\d+| leaf| takes-arrivals| in-queue-from-start/g, ""),
-          )
-          .sort()
-          .join("\n");
-      }),
-    );
-    rmSync(own, { recursive: true, force: true });
+    const [proving, held] = printed.map(({ stdout, stderr, exitCode, signal }) => {
+      const lines = stdout.split(/\r?\n/).filter(line => line !== "");
+      // The tables begin with the mechanisms that they were made under. A command that ends in front of them prints no such line.
+      expect({ stderr, exitCode, signal, firstLine: lines[0] }).toEqual({
+        stderr: "",
+        exitCode: 0,
+        signal: null,
+        firstLine: "mechanisms all",
+      });
+      expect(lines.filter(line => line.startsWith("function ")).length).toBeGreaterThan(functionsWritten);
+      return lines
+        .filter(line => !/^(referrer|counts) /.test(line))
+        .map(line =>
+          line.replace(/\bv\d+\b/g, "v#").replace(/ (cycle|rank)=\d+| leaf| takes-arrivals| in-queue-from-start/g, ""),
+        )
+        .sort()
+        .join("\n");
+    });
     return { proving, held };
   }
-
-  const whenWritten = new Map<string, ReturnType<typeof tablesOf>>();
-  const asWritten = (text: string) => {
-    if (!whenWritten.has(text)) whenWritten.set(text, tablesOf(text));
-    return whenWritten.get(text)!;
-  };
 
   for (const [title, { text, swaps }] of Object.entries(programs)) {
     test(`${title}: as written`, async () => {
       expect(swapsOf(text).map(swap => swap.title)).toEqual(swaps);
-      await asWritten(text);
+      await tablesOf(text);
     });
     for (const named of swaps) {
       test(`${title}: ${named}`, async () => {
         const swap = swapsOf(text).find(swap => swap.title === named);
         if (!swap) throw new Error(`the program has no two independent statements ${named}`);
-        const [swapped, written] = await Promise.all([tablesOf(swap.text), asWritten(text)]);
+        const [swapped, written] = await Promise.all([tablesOf(swap.text), tablesOf(text)]);
         expect(swapped).toEqual(written);
       });
     }

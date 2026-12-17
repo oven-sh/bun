@@ -102,22 +102,21 @@ function testsMadeOf(folderName: string, tool: string[], isTest: RegExp, title: 
             stderr: "pipe",
           });
           const [text, stderr, exitCode] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
-          // The head of a test stands in front of its records, and the first record of a program is a module.
-          const head = text.slice(0, text.indexOf("\nmodule ") + 1);
-          if (exitCode !== 0 || !head) {
+          if (exitCode !== 0 || !text.includes("\nmodule ")) {
             notMade.push(`${name}: ended with ${child.signalCode ?? exitCode}: ${stderr.slice(-600)}`);
             return [];
           }
+          // Counted in the whole test: where a file of ../from-source has a line `# -- generated:`, the check lines below it stand behind the records.
           const written = readFileSync(join(folder, name), "utf8").match(lineOfAHead)?.length ?? 0;
-          const kept = head.match(lineOfAHead)?.length ?? 0;
+          const kept = text.match(lineOfAHead)?.length ?? 0;
           if (kept !== written)
-            withoutALineOfItsHead.push(`${name}: its head has ${written} lines, and the head of its test has ${kept}`);
+            withoutALineOfItsHead.push(`${name}: its head has ${written} lines, and its test has ${kept} of them`);
           const path = name.replace(/\.\w+$/, ".ir");
           mkdirSync(dirname(join(String(made), path)), { recursive: true });
           writeFileSync(join(String(made), path), text);
           // For each RUN line `testaot run` goes over the whole text, and a few times more to see that no table of Link hangs on an order.
           // What a RUN line starts, a shell for one, costs as much again as half a million characters.
-          const runs = head.match(runLine)?.length ?? 0;
+          const runs = text.match(runLine)?.length ?? 0;
           return [{ path, cost: (runs + 3) * (text.length + 500_000) }];
         }),
       ),

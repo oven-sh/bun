@@ -4060,43 +4060,92 @@ mod posix_platform_specific_v8_apis {
 // uv_* symbol references (DCE suppression)
 // ──────────────────────────────────────────────────────────────────────────
 
-/// Lists the uv_* symbols defined outside `uv` and `uv_stubs`, which export their own.
+/// Lists the uv_* symbols defined outside `uv`, `uv_common` and `uv_stubs`, which export their own.
 mod uv_functions_to_export {
-    unsafe extern "C" {
-        pub(super) fn uv_cwd();
-        pub(super) fn uv_err_name();
-        pub(super) fn uv_err_name_r();
-        pub(super) fn uv_get_osfhandle();
-        pub(super) fn uv_handle_get_data();
-        pub(super) fn uv_handle_get_loop();
-        pub(super) fn uv_handle_get_type();
-        pub(super) fn uv_handle_set_data();
-        pub(super) fn uv_handle_size();
-        pub(super) fn uv_handle_type_name();
-        pub(super) safe fn uv_hrtime() -> u64;
-        pub(super) fn uv_loop_get_data();
-        pub(super) fn uv_loop_set_data();
-        pub(super) fn uv_mutex_destroy();
-        pub(super) fn uv_mutex_init();
-        pub(super) fn uv_mutex_init_recursive();
-        pub(super) fn uv_mutex_lock();
-        pub(super) fn uv_mutex_trylock();
-        pub(super) fn uv_mutex_unlock();
-        pub(super) fn uv_once();
-        pub(super) fn uv_open_osfhandle();
-        pub(super) fn uv_os_getpid();
-        pub(super) fn uv_os_getppid();
-        pub(super) fn uv_req_get_data();
-        pub(super) fn uv_req_get_type();
-        pub(super) fn uv_req_set_data();
-        pub(super) fn uv_req_size();
-        pub(super) fn uv_req_type_name();
-        pub(super) fn uv_strerror();
-        pub(super) fn uv_strerror_r();
-        pub(super) fn uv_translate_sys_error();
-        pub(super) fn uv_tty_reset_mode();
-        pub(super) fn uv_version();
-        pub(super) fn uv_version_string();
+    macro_rules! keep {
+        ($($name:ident,)*) => {
+            unsafe extern "C" {
+                $(fn $name();)*
+                safe fn uv_hrtime() -> u64;
+            }
+
+            pub(super) fn fix_dead_code_elimination() {
+                bun_core::keep_symbols!($($name,)* uv_hrtime);
+            }
+        };
+    }
+
+    keep! {
+        uv_buf_init,
+        uv_cond_broadcast,
+        uv_cond_destroy,
+        uv_cond_init,
+        uv_cond_signal,
+        uv_cond_timedwait,
+        uv_cond_wait,
+        uv_cwd,
+        uv_err_name,
+        uv_err_name_r,
+        uv_get_osfhandle,
+        uv_getrusage,
+        uv_getrusage_thread,
+        uv_guess_handle,
+        uv_handle_get_data,
+        uv_handle_get_loop,
+        uv_handle_get_type,
+        uv_handle_set_data,
+        uv_handle_size,
+        uv_handle_type_name,
+        uv_if_indextoiid,
+        uv_if_indextoname,
+        uv_ip4_addr,
+        uv_ip4_name,
+        uv_ip6_addr,
+        uv_ip6_name,
+        uv_ip_name,
+        uv_key_create,
+        uv_key_delete,
+        uv_key_get,
+        uv_key_set,
+        uv_library_shutdown,
+        uv_loop_get_data,
+        uv_loop_set_data,
+        uv_loop_size,
+        uv_mutex_destroy,
+        uv_mutex_init,
+        uv_mutex_init_recursive,
+        uv_mutex_lock,
+        uv_mutex_trylock,
+        uv_mutex_unlock,
+        uv_once,
+        uv_open_osfhandle,
+        uv_os_gethostname,
+        uv_os_getpid,
+        uv_os_getppid,
+        uv_os_getpriority,
+        uv_os_setpriority,
+        uv_os_uname,
+        uv_req_get_data,
+        uv_req_get_type,
+        uv_req_set_data,
+        uv_req_size,
+        uv_req_type_name,
+        uv_rwlock_destroy,
+        uv_rwlock_init,
+        uv_rwlock_rdlock,
+        uv_rwlock_rdunlock,
+        uv_rwlock_tryrdlock,
+        uv_rwlock_trywrlock,
+        uv_rwlock_wrlock,
+        uv_rwlock_wrunlock,
+        uv_setup_args,
+        uv_sleep,
+        uv_strerror,
+        uv_strerror_r,
+        uv_translate_sys_error,
+        uv_tty_reset_mode,
+        uv_version,
+        uv_version_string,
     }
 }
 
@@ -4259,54 +4308,13 @@ pub(crate) fn fix_dead_code_elimination() {
         node_api_is_sharedarraybuffer,
     );
 
-    // uv_functions_to_export
-    // This list is hand-maintained — keep it in sync with the
-    // `uv_functions_to_export` module above.
-    {
-        super::uv::fix_dead_code_elimination();
-        super::uv_stubs::fix_dead_code_elimination();
-        use uv_functions_to_export::*;
-        keep_symbols!(
-            uv_cwd,
-            uv_err_name,
-            uv_err_name_r,
-            uv_get_osfhandle,
-            uv_handle_get_data,
-            uv_handle_get_loop,
-            uv_handle_get_type,
-            uv_handle_set_data,
-            uv_handle_size,
-            uv_handle_type_name,
-            uv_hrtime,
-            uv_loop_get_data,
-            uv_loop_set_data,
-            uv_mutex_destroy,
-            uv_mutex_init,
-            uv_mutex_init_recursive,
-            uv_mutex_lock,
-            uv_mutex_trylock,
-            uv_mutex_unlock,
-            uv_once,
-            uv_open_osfhandle,
-            uv_os_getpid,
-            uv_os_getppid,
-            uv_req_get_data,
-            uv_req_get_type,
-            uv_req_set_data,
-            uv_req_size,
-            uv_req_type_name,
-            uv_strerror,
-            uv_strerror_r,
-            uv_translate_sys_error,
-            uv_tty_reset_mode,
-            uv_version,
-            uv_version_string,
-        );
-    }
+    super::uv::fix_dead_code_elimination();
+    super::uv_common::fix_dead_code_elimination();
+    super::uv_stubs::fix_dead_code_elimination();
+    uv_functions_to_export::fix_dead_code_elimination();
 
     // V8API
-    // Hand-maintained for the same reason as the uv list above (no reflection
-    // over extern blocks) — keep in sync with the `v8_api` module.
+    // Hand-maintained (no reflection over extern blocks) — keep in sync with the `v8_api` module.
     #[cfg(not(windows))]
     {
         use v8_api::*;

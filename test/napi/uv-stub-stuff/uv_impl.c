@@ -1963,9 +1963,468 @@ static napi_value test_now(napi_env env, napi_callback_info info) {
   return result;
 }
 
+// ---------------------------------------------------------------------------
+// Tests for the threading and OS functions, which need no loop.
+// ---------------------------------------------------------------------------
+
+#define COUNT_OF(array) (sizeof(array) / sizeof((array)[0]))
+
+static int32_t as_int32(napi_env env, napi_value value) {
+  int32_t result = 0;
+  napi_get_value_int32(env, value, &result);
+  return result;
+}
+
+// Returns NULL for a value that is not a string. The caller frees the result.
+static char *as_string(napi_env env, napi_value value) {
+  size_t length;
+  if (napi_get_value_string_utf8(env, value, NULL, 0, &length) != napi_ok)
+    return NULL;
+  char *text = malloc(length + 1);
+  napi_get_value_string_utf8(env, value, text, length + 1, NULL);
+  return text;
+}
+
+static napi_value make_int32(napi_env env, int32_t value) {
+  napi_value result;
+  napi_create_int32(env, value, &result);
+  return result;
+}
+
+static napi_value make_object(napi_env env) {
+  napi_value result;
+  napi_create_object(env, &result);
+  return result;
+}
+
+static void set_double(napi_env env, napi_value object, const char *name,
+                       double value) {
+  napi_value number;
+  napi_create_double(env, value, &number);
+  napi_set_named_property(env, object, name, number);
+}
+
+static void set_hex(napi_env env, napi_value object, const char *name,
+                    const void *bytes, size_t count) {
+  char *hex = calloc(count * 2 + 1, 1);
+  for (size_t i = 0; i < count; i++)
+    snprintf(hex + i * 2, 3, "%02x", ((const unsigned char *)bytes)[i]);
+  set_string(env, object, name, hex);
+  free(hex);
+}
+
+static void start_thread(pthread_t *thread, void *(*entry)(void *), void *arg) {
+  if (pthread_create(thread, NULL, entry, arg) != 0)
+    abort();
+}
+
+static void run_on_thread(void *(*entry)(void *), void *arg) {
+  pthread_t thread;
+  start_thread(&thread, entry, arg);
+  pthread_join(thread, NULL);
+}
+
+struct rwlock_test {
+  uv_rwlock_t lock;
+  int32_t *next_result;
+};
+
+static void *rwlock_try_both(void *arg) {
+  struct rwlock_test *test = arg;
+  int result = uv_rwlock_tryrdlock(&test->lock);
+  if (result == 0)
+    uv_rwlock_rdunlock(&test->lock);
+  *test->next_result++ = result;
+  result = uv_rwlock_trywrlock(&test->lock);
+  if (result == 0)
+    uv_rwlock_wrunlock(&test->lock);
+  *test->next_result++ = result;
+  return NULL;
+}
+
+// testRwlock() returns the results of another thread's tryrdlock and trywrlock
+// while the lock is held for reading, held for writing, and free.
+static napi_value test_rwlock(napi_env env, napi_callback_info info) {
+  int32_t results[7];
+  struct rwlock_test test;
+  memset(&test.lock, 0xAA, sizeof(test.lock));
+  results[0] = uv_rwlock_init(&test.lock);
+  test.next_result = results + 1;
+  uv_rwlock_rdlock(&test.lock);
+  run_on_thread(rwlock_try_both, &test);
+  uv_rwlock_rdunlock(&test.lock);
+  uv_rwlock_wrlock(&test.lock);
+  run_on_thread(rwlock_try_both, &test);
+  uv_rwlock_wrunlock(&test.lock);
+  run_on_thread(rwlock_try_both, &test);
+  uv_rwlock_destroy(&test.lock);
+  return make_int32_array(env, results, COUNT_OF(results));
+}
+
+#define SYNC_THREAD_COUNT 4
+
+struct cond_test {
+  uv_mutex_t mutex;
+  uv_cond_t has_arrived;
+  uv_cond_t is_released;
+  int arrived_count;
+  int released_count;
+  bool can_leave;
+};
+
+static void *cond_arrive_and_wait(void *arg) {
+  struct cond_test *test = arg;
+  // Leaves time for uv_cond_timedwait to time out early.
+  usleep(20 * 1000);
+  uv_mutex_lock(&test->mutex);
+  test->arrived_count++;
+  uv_cond_signal(&test->has_arrived);
+  while (!test->can_leave)
+    uv_cond_wait(&test->is_released, &test->mutex);
+  test->released_count++;
+  uv_mutex_unlock(&test->mutex);
+  return NULL;
+}
+
+// testCond(timeoutMs, longestTimeoutNs)
+static napi_value test_cond(napi_env env, napi_callback_info info) {
+  napi_value args[2], result = make_object(env);
+  get_args(env, info, args, 2);
+  uint64_t longest_timeout;
+  bool is_lossless;
+  napi_get_value_bigint_uint64(env, args[1], &longest_timeout, &is_lossless);
+  struct cond_test test = {0};
+  pthread_t threads[SYNC_THREAD_COUNT];
+  memset(&test.has_arrived, 0xAA, sizeof(test.has_arrived));
+  uv_mutex_init(&test.mutex);
+  set_int32(env, result, "init",
+            uv_cond_init(&test.has_arrived) | uv_cond_init(&test.is_released));
+
+  uv_mutex_lock(&test.mutex);
+  uint64_t start = uv_hrtime();
+  int rc;
+  do
+    rc = uv_cond_timedwait(&test.has_arrived, &test.mutex,
+                           as_int32(env, args[0]) * (uint64_t)1000000);
+  while (rc == 0);
+  set_int32(env, result, "unsignaled", rc);
+  set_double(env, result, "waitedMs", (uv_hrtime() - start) / 1e6);
+
+  for (int i = 0; i < SYNC_THREAD_COUNT; i++)
+    start_thread(&threads[i], cond_arrive_and_wait, &test);
+  rc = 0;
+  while (test.arrived_count < SYNC_THREAD_COUNT)
+    rc |= uv_cond_timedwait(&test.has_arrived, &test.mutex, longest_timeout);
+  set_int32(env, result, "signaled", rc);
+  test.can_leave = true;
+  uv_cond_broadcast(&test.is_released);
+  uv_mutex_unlock(&test.mutex);
+  for (int i = 0; i < SYNC_THREAD_COUNT; i++)
+    pthread_join(threads[i], NULL);
+  set_int32(env, result, "released", test.released_count);
+
+  uv_cond_destroy(&test.has_arrived);
+  uv_cond_destroy(&test.is_released);
+  uv_mutex_destroy(&test.mutex);
+  return result;
+}
+
+struct key_test {
+  uv_key_t key;
+  int32_t before_set;
+  int32_t after_set;
+};
+
+static void *key_set_and_get(void *arg) {
+  struct key_test *test = arg;
+  test->before_set = (int32_t)(intptr_t)uv_key_get(&test->key);
+  uv_key_set(&test->key, (void *)2);
+  test->after_set = (int32_t)(intptr_t)uv_key_get(&test->key);
+  return NULL;
+}
+
+static napi_value test_key(napi_env env, napi_callback_info info) {
+  struct key_test test;
+  napi_value result = make_object(env);
+  set_int32(env, result, "create", uv_key_create(&test.key));
+  uv_key_set(&test.key, (void *)1);
+  run_on_thread(key_set_and_get, &test);
+  set_int32(env, result, "threadBeforeSet", test.before_set);
+  set_int32(env, result, "threadAfterSet", test.after_set);
+  set_int32(env, result, "main", (int32_t)(intptr_t)uv_key_get(&test.key));
+  uv_key_delete(&test.key);
+  return result;
+}
+
+static int to_family(int32_t version) {
+  return version == 4 ? AF_INET : version == 6 ? AF_INET6 : AF_UNSPEC;
+}
+
+// inetPton(version, text) returns the bytes in hex, or the error.
+static napi_value call_inet_pton(napi_env env, napi_callback_info info) {
+  napi_value args[2], result = make_object(env);
+  get_args(env, info, args, 2);
+  int32_t version = as_int32(env, args[0]);
+  char *text = as_string(env, args[1]);
+  unsigned char bytes[16];
+  if (uv_inet_pton(to_family(version), text, NULL) != UV_EINVAL)
+    abort();
+  int rc = uv_inet_pton(to_family(version), text, bytes);
+  free(text);
+  if (rc != 0)
+    return make_int32(env, rc);
+  set_hex(env, result, "hex", bytes, version == 4 ? 4 : 16);
+  napi_get_named_property(env, result, "hex", &result);
+  return result;
+}
+
+// inetNtop(version, buffer, capacity) returns the text, or the error.
+static napi_value call_inet_ntop(napi_env env, napi_callback_info info) {
+  napi_value args[3], result;
+  get_args(env, info, args, 3);
+  void *bytes;
+  char text[64];
+  napi_get_buffer_info(env, args[1], &bytes, NULL);
+  int rc = uv_inet_ntop(to_family(as_int32(env, args[0])), bytes, text,
+                        as_int32(env, args[2]));
+  if (rc != 0)
+    return make_int32(env, rc);
+  napi_create_string_utf8(env, text, NAPI_AUTO_LENGTH, &result);
+  return result;
+}
+
+// ipAddr(version, text, port) fills a sockaddr and reads it back.
+static napi_value call_ip_addr(napi_env env, napi_callback_info info) {
+  napi_value args[3], result = make_object(env);
+  get_args(env, info, args, 3);
+  char *text = as_string(env, args[1]);
+  int32_t port = as_int32(env, args[2]);
+  union {
+    struct sockaddr any;
+    struct sockaddr_in in4;
+    struct sockaddr_in6 in6;
+  } addr;
+  char name[64] = "", generic_name[64] = "";
+  memset(&addr, 0xAA, sizeof(addr));
+  if (as_int32(env, args[0]) == 4) {
+    set_int32(env, result, "rc", uv_ip4_addr(text, port, &addr.in4));
+    uv_ip4_name(&addr.in4, name, sizeof(name));
+    set_hex(env, result, "port", &addr.in4.sin_port, 2);
+  } else {
+    set_int32(env, result, "rc", uv_ip6_addr(text, port, &addr.in6));
+    uv_ip6_name(&addr.in6, name, sizeof(name));
+    set_hex(env, result, "port", &addr.in6.sin6_port, 2);
+    set_int32(env, result, "scope", addr.in6.sin6_scope_id);
+  }
+  uv_ip_name(&addr.any, generic_name, sizeof(generic_name));
+  set_string(env, result, "name", name);
+  set_string(env, result, "genericName", generic_name);
+  addr.any.sa_family = AF_UNSPEC;
+  set_int32(env, result, "otherFamily",
+            uv_ip_name(&addr.any, name, sizeof(name)));
+  free(text);
+  return result;
+}
+
+static int fill(const char *function, const char *arg, char *buffer,
+                size_t *size) {
+  if (!strcmp(function, "uv_if_indextoiid"))
+    return uv_if_indextoiid(atoi(arg), buffer, size);
+  if (!strcmp(function, "uv_if_indextoname"))
+    return uv_if_indextoname(atoi(arg), buffer, size);
+  if (!strcmp(function, "uv_os_gethostname"))
+    return uv_os_gethostname(buffer, size);
+  abort();
+}
+
+// fillBuffer(function, capacity, arg) calls a function that takes a buffer and
+// a pointer to its size.
+static napi_value call_fill_buffer(napi_env env, napi_callback_info info) {
+  napi_value args[3], result = make_object(env);
+  get_args(env, info, args, 3);
+  char *function = as_string(env, args[0]), *arg = as_string(env, args[2]);
+  size_t capacity = as_int32(env, args[1]), size = capacity;
+  char *buffer = malloc(capacity + 1);
+  buffer[capacity] = '#';
+  int rc = fill(function, arg, buffer, &size);
+  if (buffer[capacity] != '#')
+    abort();
+  set_int32(env, result, "rc", rc);
+  set_int32(env, result, "size", size);
+  if (rc == 0)
+    set_string(env, result, "text", buffer);
+  size = capacity;
+  if (fill(function, arg, NULL, &size) != UV_EINVAL ||
+      fill(function, arg, buffer, NULL) != UV_EINVAL)
+    abort();
+  free(function);
+  free(arg);
+  free(buffer);
+  return result;
+}
+
+// getPriority(pid) returns [rc, priority].
+static napi_value call_get_priority(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  get_args(env, info, args, 1);
+  int priority = 0;
+  int32_t results[2];
+  if (uv_os_getpriority(as_int32(env, args[0]), NULL) != UV_EINVAL)
+    abort();
+  results[0] = uv_os_getpriority(as_int32(env, args[0]), &priority);
+  results[1] = priority;
+  return make_int32_array(env, results, 2);
+}
+
+// setPriority(pid, priority)
+static napi_value call_set_priority(napi_env env, napi_callback_info info) {
+  napi_value args[2];
+  get_args(env, info, args, 2);
+  return make_int32(
+      env, uv_os_setpriority(as_int32(env, args[0]), as_int32(env, args[1])));
+}
+
+// guessHandle(fd) returns the name of the type.
+static napi_value call_guess_handle(napi_env env, napi_callback_info info) {
+  napi_value args[1], result;
+  get_args(env, info, args, 1);
+  const char *name =
+      uv_handle_type_name(uv_guess_handle(as_int32(env, args[0])));
+  napi_create_string_utf8(env, name ? name : "unknown", NAPI_AUTO_LENGTH,
+                          &result);
+  return result;
+}
+
+static napi_value test_clocks(napi_env env, napi_callback_info info) {
+  napi_value result = make_object(env);
+  uv_timespec64_t start, ts;
+  uv_timeval64_t tv;
+
+  int rc = uv_clock_gettime(UV_CLOCK_MONOTONIC, &start);
+  uv_sleep(50);
+  rc |= uv_clock_gettime(UV_CLOCK_MONOTONIC, &ts);
+  set_int32(env, result, "monotonic", rc);
+  set_double(env, result, "sleptMs",
+             (ts.tv_sec - start.tv_sec) * 1e3 +
+                 (ts.tv_nsec - start.tv_nsec) / 1e6);
+
+  set_int32(env, result, "realtime", uv_clock_gettime(UV_CLOCK_REALTIME, &ts));
+  set_double(env, result, "realtimeMs", ts.tv_sec * 1e3 + ts.tv_nsec / 1e6);
+  set_int32(env, result, "timeofday", uv_gettimeofday(&tv));
+  set_double(env, result, "timeofdayMs", tv.tv_sec * 1e3 + tv.tv_usec / 1e3);
+
+  set_int32(env, result, "unknownClock", uv_clock_gettime(1337, &ts));
+  set_int32(env, result, "nullTimespec",
+            uv_clock_gettime(UV_CLOCK_REALTIME, NULL));
+  set_int32(env, result, "nullTimeval", uv_gettimeofday(NULL));
+  return result;
+}
+
+static napi_value test_system(napi_env env, napi_callback_info info) {
+  napi_value result = make_object(env);
+  uv_utsname_t uname;
+  set_int32(env, result, "rc", uv_os_uname(&uname));
+  set_int32(env, result, "nullUname", uv_os_uname(NULL));
+  set_string(env, result, "sysname", uname.sysname);
+  set_string(env, result, "release", uname.release);
+  set_string(env, result, "version", uname.version);
+  set_string(env, result, "machine", uname.machine);
+  set_double(env, result, "freeMemory", uv_get_free_memory());
+  return result;
+}
+
+static double cpu_us(const uv_rusage_t *usage) {
+  return (usage->ru_utime.tv_sec + usage->ru_stime.tv_sec) * 1e6 +
+         usage->ru_utime.tv_usec + usage->ru_stime.tv_usec;
+}
+
+static void *store_thread_usage(void *arg) {
+  if (uv_getrusage_thread(arg) != 0)
+    abort();
+  return NULL;
+}
+
+// testRusage(busyUs) keeps this thread busy until it has used that much time.
+static napi_value test_rusage(napi_env env, napi_callback_info info) {
+  napi_value args[1], result = make_object(env);
+  get_args(env, info, args, 1);
+  uv_rusage_t usage;
+  do
+    store_thread_usage(&usage);
+  while (cpu_us(&usage) < as_int32(env, args[0]));
+  memset(&usage, 0xAA, sizeof(usage));
+  run_on_thread(store_thread_usage, &usage);
+  set_double(env, result, "newThreadUs", cpu_us(&usage));
+  memset(&usage, 0xAA, sizeof(usage));
+  set_int32(env, result, "rc", uv_getrusage(&usage));
+  set_double(env, result, "userCPUTime",
+             usage.ru_utime.tv_sec * 1e6 + usage.ru_utime.tv_usec);
+  set_double(env, result, "systemCPUTime",
+             usage.ru_stime.tv_sec * 1e6 + usage.ru_stime.tv_usec);
+  set_double(env, result, "maxRSS", usage.ru_maxrss);
+  set_double(env, result, "minorPageFault", usage.ru_minflt);
+  set_double(env, result, "majorPageFault", usage.ru_majflt);
+  set_double(env, result, "voluntaryContextSwitches", usage.ru_nvcsw);
+  set_double(env, result, "involuntaryContextSwitches", usage.ru_nivcsw);
+  set_double(env, result, "fsRead", usage.ru_inblock);
+  set_double(env, result, "fsWrite", usage.ru_oublock);
+  set_double(env, result, "swappedOut", usage.ru_nswap);
+  return result;
+}
+
+// testSleepZero(count) returns how often this thread gave up the processor.
+static napi_value test_sleep_zero(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  get_args(env, info, args, 1);
+  uv_rusage_t before, after;
+  store_thread_usage(&before);
+  for (int i = as_int32(env, args[0]); i > 0; i--)
+    uv_sleep(0);
+  store_thread_usage(&after);
+  return make_int32(env, after.ru_nvcsw - before.ru_nvcsw);
+}
+
+static napi_value test_small_helpers(napi_env env, napi_callback_info info) {
+  napi_value result = make_object(env);
+  char base[1], *argv[] = {"program", NULL};
+  uv_buf_t buf = uv_buf_init(base, 4000000000u);
+  set_int32(env, result, "isBaseKept", buf.base == base);
+  set_double(env, result, "len", buf.len);
+  set_int32(env, result, "isLoopSizeRight",
+            uv_loop_size() == sizeof(uv_loop_t));
+  set_string(env, result, "argv0", uv_setup_args(1, argv)[0]);
+  uv_library_shutdown();
+  return result;
+}
+
 napi_value Init(napi_env env, napi_value exports) {
   // Register all test functions
   napi_value fn;
+
+  static const struct {
+    const char *name;
+    napi_callback callback;
+  } functions[] = {
+      {"testRwlock", test_rwlock},
+      {"testCond", test_cond},
+      {"testKey", test_key},
+      {"inetPton", call_inet_pton},
+      {"inetNtop", call_inet_ntop},
+      {"ipAddr", call_ip_addr},
+      {"fillBuffer", call_fill_buffer},
+      {"getPriority", call_get_priority},
+      {"setPriority", call_set_priority},
+      {"guessHandle", call_guess_handle},
+      {"testClocks", test_clocks},
+      {"testSystem", test_system},
+      {"testRusage", test_rusage},
+      {"testSleepZero", test_sleep_zero},
+      {"testSmallHelpers", test_small_helpers},
+  };
+  for (size_t i = 0; i < COUNT_OF(functions); i++) {
+    napi_create_function(env, NULL, 0, functions[i].callback, NULL, &fn);
+    napi_set_named_property(env, exports, functions[i].name, fn);
+  }
 
   napi_create_function(env, NULL, 0, test_loop_watchers, NULL, &fn);
   napi_set_named_property(env, exports, "testLoopWatchers", fn);

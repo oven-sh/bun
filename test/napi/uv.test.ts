@@ -1,16 +1,22 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, isArm64, isFreeBSD, isLinux, isMacOS, isWindows, tempDir, tempDirWithFiles } from "harness";
 import { existsSync, readFileSync } from "node:fs";
-import { constants } from "node:os";
+import os, { constants } from "node:os";
 import path from "node:path";
 import { npmAtOneMoment } from "../_util/npm-at-one-moment";
 import source from "./uv-stub-stuff/uv_impl.c";
 
 // On Windows libuv defines its own error numbers, while os.constants.errno holds the C runtime's.
+const UV_EAFNOSUPPORT = isWindows ? -4089 : -constants.errno.EAFNOSUPPORT;
 const UV_EBUSY = isWindows ? -4082 : -constants.errno.EBUSY;
 const UV_ECANCELED = isWindows ? -4081 : -constants.errno.ECANCELED;
+const UV_EFAULT = isWindows ? -4074 : -constants.errno.EFAULT;
 const UV_EINVAL = isWindows ? -4071 : -constants.errno.EINVAL;
 const UV_ENOBUFS = isWindows ? -4060 : -constants.errno.ENOBUFS;
+const UV_ENOENT = isWindows ? -4058 : -constants.errno.ENOENT;
+const UV_ENOSPC = isWindows ? -4055 : -constants.errno.ENOSPC;
+const UV_ESRCH = isWindows ? -4040 : -constants.errno.ESRCH;
+const UV_ETIMEDOUT = isWindows ? -4039 : -constants.errno.ETIMEDOUT;
 
 describe("uv stubs", () => {
   const cwd = process.cwd();
@@ -961,5 +967,255 @@ describe("uv stubs", () => {
     // The addon spins for 5ms between the two readings.
     expect(result.advancedMs).toBeGreaterThanOrEqual(4);
     expect(exitCode).toBe(0);
+  });
+
+  // Evaluates `expression` in a child process, because a stubbed uv_* function aborts.
+  async function evaluate(expression: string) {
+    const { stdout, stderr, exitCode } = await runInChild(`console.log(JSON.stringify(${expression}));`);
+    expect(stderr).toBe("");
+    const result = JSON.parse(stdout);
+    expect(exitCode).toBe(0);
+    return result;
+  }
+
+  // Calls `addon[method]` with each row of arguments.
+  function callEach(method: string, rows: unknown[][]) {
+    return evaluate(`${JSON.stringify(rows)}.map(args => addon.${method}(...args))`);
+  }
+
+  test.concurrent("uv_rwlock_t admits many readers or one writer", async () => {
+    expect(await evaluate("addon.testRwlock()")).toEqual([0, 0, UV_EBUSY, UV_EBUSY, UV_EBUSY, 0, 0]);
+  });
+
+  test.concurrent.each([
+    ["an hour", 3600n * 10n ** 9n],
+    ["2 ** 32 ms", 2n ** 32n * 10n ** 6n],
+    ["2 ** 64 - 1 ns", 2n ** 64n - 1n],
+  ])("uv_cond_t times out, broadcasts, and signals a wait of %s", async (_, longestTimeout) => {
+    const result = await evaluate(`addon.testCond(50, ${longestTimeout}n)`);
+    expect(result).toEqual({
+      init: 0,
+      unsignaled: UV_ETIMEDOUT,
+      waitedMs: expect.any(Number),
+      signaled: 0,
+      released: 4,
+    });
+    // Windows counts timer ticks of 15.6ms, so the wait can be that much shorter.
+    expect(result.waitedMs).toBeGreaterThan(25);
+  });
+
+  test.concurrent("uv_key_t holds one value for each thread", async () => {
+    expect(await evaluate("addon.testKey()")).toEqual({ create: 0, threadBeforeSet: 0, threadAfterSet: 2, main: 1 });
+  });
+
+  test.concurrent("uv_inet_pton parses the text of one family", async () => {
+    const rows = [
+      [4, "127.0.0.1", "7f000001"],
+      [4, "255.255.255.255", "ffffffff"],
+      [4, "256.0.0.1", UV_EINVAL],
+      [4, "01.2.3.4", UV_EINVAL],
+      [4, "1.2.3", UV_EINVAL],
+      [4, "1.2.3.4%1", UV_EINVAL],
+      [4, "::1", UV_EINVAL],
+      [4, null, UV_EINVAL],
+      [6, "::", "00000000000000000000000000000000"],
+      [6, "FE80::2acf:daff:fedd:342a", "fe800000000000002acfdafffedd342a"],
+      [6, "::ffff:1.2.3.4", "00000000000000000000ffff01020304"],
+      [6, "fe80::1%anything", "fe800000000000000000000000000001"],
+      [6, "1::2::3", UV_EINVAL],
+      [6, "12345::", UV_EINVAL],
+      [6, "1:2:3:4:5:6:7:8:9", UV_EINVAL],
+      [6, "1.2.3.4", UV_EINVAL],
+      [6, "", UV_EINVAL],
+      [0, "1.2.3.4", UV_EAFNOSUPPORT],
+    ];
+    expect(await callEach("inetPton", rows)).toEqual(rows.map(row => row[2]));
+  });
+
+  test.concurrent("uv_inet_ntop shortens the longest run of zeros and requires space for the NUL", async () => {
+    const rows = [
+      [4, "7f000001", 10, "127.0.0.1"],
+      [4, "7f000001", 9, UV_ENOSPC],
+      [6, "00000000000000000000000000000001", 4, "::1"],
+      [6, "00000000000000000000000000000001", 3, UV_ENOSPC],
+      [6, "00010000000000020000000000000003", 64, "1:0:0:2::3"],
+      [6, "00010000000200030004000500060007", 64, "1:0:2:3:4:5:6:7"],
+      [6, "00000000000000000000ffff01020304", 64, "::ffff:1.2.3.4"],
+      [6, "00000000000000000000000001020304", 64, "::1.2.3.4"],
+      [0, "7f000001", 64, UV_EAFNOSUPPORT],
+    ];
+    const results = await evaluate(
+      `${JSON.stringify(rows)}.map(([family, hex, size]) => addon.inetNtop(family, Buffer.from(hex, "hex"), size))`,
+    );
+    expect(results).toEqual(rows.map(row => row[3]));
+  });
+
+  test.concurrent("uv_ip4_addr and uv_ip6_addr fill a sockaddr that the uv_ip*_name functions read", async () => {
+    const named = (name: string) => ({ name, genericName: name, port: "1f90", otherFamily: UV_EAFNOSUPPORT });
+    // A zone is the index of an interface on Windows, and its name elsewhere.
+    const [{ text: zone }] = await callEach("fillBuffer", [["uv_if_indextoiid", 256, "1"]]);
+    expect(
+      await callEach("ipAddr", [
+        [4, "10.1.2.3", 8080],
+        [4, "10.1.2", 8080],
+        [6, "2001:db8::1", 8080],
+        [6, `fe80::1%${zone}`, 8080],
+        [6, "fe80::1%no-such-interface", 8080],
+        [6, `1111:2222:3333:4444:5555:6666:123.123.123.123%${zone}`, 8080],
+        [6, `1111:2222:3333:4444:5555:6666:7777:8888:9999%${zone}`, 8080],
+      ]),
+    ).toEqual([
+      { rc: 0, ...named("10.1.2.3") },
+      { rc: UV_EINVAL, ...named("0.0.0.0") },
+      { rc: 0, scope: 0, ...named("2001:db8::1") },
+      { rc: 0, scope: 1, ...named("fe80::1") },
+      { rc: 0, scope: 0, ...named("fe80::1") },
+      { rc: 0, scope: 1, ...named("1111:2222:3333:4444:5555:6666:7b7b:7b7b") },
+      { rc: UV_EINVAL, scope: 1, ...named("::") },
+    ]);
+  });
+
+  test.concurrent.each([
+    ["uv_os_gethostname", null, os.hostname()],
+    ["uv_if_indextoiid", "1", isWindows ? "1" : isMacOS ? "lo0" : undefined],
+    ["uv_if_indextoname", "1", isMacOS ? "lo0" : undefined],
+  ])("%s requires space for the NUL", async (name, arg, expected) => {
+    const [full, ...others] = await evaluate(
+      `(() => {
+        const call = capacity => addon.fillBuffer(${JSON.stringify(name)}, capacity, ${JSON.stringify(arg)});
+        const full = call(4096);
+        return [full, call(full.size + 1), call(full.size), call(1), call(0)];
+      })()`,
+    );
+    const size = Buffer.byteLength(full.text);
+    expect(full).toEqual({ rc: 0, size, text: expected ?? expect.stringMatching(/./) });
+    const tooSmall = { rc: UV_ENOBUFS, size: size + 1 };
+    expect(others).toEqual([full, tooSmall, tooSmall, { rc: UV_EINVAL, size: 0 }]);
+  });
+
+  test.concurrent("uv_if_indextoname fails for an unknown index", async () => {
+    expect(await callEach("fillBuffer", [["uv_if_indextoname", 64, "999999"]])).toEqual([
+      { rc: isWindows ? UV_ENOENT : -constants.errno.ENXIO, size: 64 },
+    ]);
+  });
+
+  test.concurrent("uv_os_setpriority and uv_os_getpriority agree with node:os", async () => {
+    await using idle = Bun.spawn({ cmd: [bunExe(), "-e", "console.log(); setInterval(() => {}, 1e6)"], env: bunEnv });
+    // At the lowest priority it could take long to start.
+    await idle.stdout.getReader().read();
+    const result = await evaluate(`{
+      own: [addon.getPriority(0), require("os").getPriority()],
+      set: addon.setPriority(${idle.pid}, 19),
+      get: addon.getPriority(${idle.pid}),
+      outOfRange: [addon.setPriority(0, 20), addon.setPriority(0, -21)],
+      noProcess: [addon.getPriority(0x7ffffffc)[0], addon.setPriority(0x7ffffffc, 0)],
+    }`);
+    expect(result).toEqual({
+      own: [[0, result.own[1]], expect.any(Number)],
+      set: 0,
+      get: [0, 19],
+      outOfRange: [UV_EINVAL, UV_EINVAL],
+      noProcess: [UV_ESRCH, UV_ESRCH],
+    });
+    expect(os.getPriority(idle.pid)).toBe(19);
+  });
+
+  test.concurrent("uv_guess_handle knows the descriptors of node:fs", async () => {
+    const result = await evaluate(`[
+      require("fs").openSync(process.execPath),
+      require("fs").openSync(require("os").devNull),
+      1,
+      -1,
+      99999,
+    ].map(fd => addon.guessHandle(fd))`);
+    expect(result).toEqual(["file", "file", "pipe", "unknown", "unknown"]);
+  });
+
+  test.concurrent("uv_guess_handle recognizes a terminal", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `process.exitCode = require(${JSON.stringify(addonPath)}).guessHandle(0) === "tty" ? 42 : 1`,
+      ],
+      env: bunEnv,
+      terminal: { data() {} },
+    });
+    const exitCode = await proc.exited;
+    proc.terminal?.close();
+    expect(exitCode).toBe(42);
+  });
+
+  // A socket has no descriptor of the C runtime on Windows.
+  test.concurrent.skipIf(isWindows)("uv_guess_handle tells sockets apart", async () => {
+    const result = await evaluate(`await (async () => {
+      using tcp = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+      const udp = await Bun.udpSocket({ hostname: "127.0.0.1", port: 0 });
+      const names = [tcp.fd, udp.fd].map(fd => addon.guessHandle(fd));
+      udp.close();
+      return names;
+    })()`);
+    expect(result).toEqual(["tcp", "udp"]);
+  });
+
+  test.concurrent("uv_clock_gettime, uv_gettimeofday and uv_sleep", async () => {
+    const [before, result, after] = await evaluate("[Date.now(), addon.testClocks(), Date.now()]");
+    expect(result).toMatchObject({
+      monotonic: 0,
+      realtime: 0,
+      timeofday: 0,
+      unknownClock: UV_EINVAL,
+      nullTimespec: UV_EFAULT,
+      nullTimeval: UV_EINVAL,
+    });
+    // The addon sleeps for 50ms. The margins are for the timer ticks of Windows.
+    expect(result.sleptMs).toBeWithin(25, after - before + 50);
+    expect(result.realtimeMs).toBeWithin(before, after + 50);
+    expect(result.timeofdayMs).toBeWithin(before, after + 50);
+  });
+
+  test.concurrent.if(isLinux)("uv_sleep(0) gives up the processor", async () => {
+    expect(await evaluate("addon.testSleepZero(100)")).toBeGreaterThan(10);
+  });
+
+  test.concurrent("uv_os_uname and uv_get_free_memory agree with node:os", async () => {
+    const result = await evaluate("addon.testSystem()");
+    expect(result).toEqual({
+      rc: 0,
+      nullUname: UV_EINVAL,
+      sysname: os.type(),
+      release: os.release(),
+      // uname() reformats the text of the sysctl that os.version() reads.
+      version: isMacOS || isFreeBSD ? expect.stringContaining(os.type()) : os.version(),
+      machine: isLinux && isArm64 ? "aarch64" : os.machine(),
+      freeMemory: expect.any(Number),
+    });
+    expect(result.freeMemory).toBeWithin(1024 * 1024, os.totalmem());
+  });
+
+  test.concurrent("uv_getrusage and uv_getrusage_thread agree with process.resourceUsage", async () => {
+    const [, before, result, after] = await evaluate(
+      "[addon.testRusage(100_000), process.resourceUsage(), addon.testRusage(0), process.resourceUsage()]",
+    );
+    expect(result.rc).toBe(0);
+    expect(result.userCPUTime + result.systemCPUTime).toBeGreaterThanOrEqual(100_000);
+    expect(result.newThreadUs).toBeWithin(0, 50_000);
+    expect(result.maxRSS).toBeWithin(1024, os.totalmem() / 1024);
+    const fields = ["userCPUTime", "systemCPUTime", "minorPageFault", "majorPageFault", "swappedOut"];
+    fields.push("fsRead", "fsWrite", "voluntaryContextSwitches", "involuntaryContextSwitches");
+    // On macOS JS gets the peak of the physical footprint.
+    if (!isMacOS) fields.push("maxRSS");
+    for (const field of fields) {
+      expect({ field, isWithin: before[field] <= result[field] && result[field] <= after[field] }).toEqual({
+        field,
+        isWithin: true,
+      });
+    }
+  });
+
+  test.concurrent("uv_buf_init, uv_loop_size, uv_setup_args and uv_library_shutdown", async () => {
+    // The thread pool outlives uv_library_shutdown.
+    const result = await evaluate(`[addon.testSmallHelpers(), (await require("fs").promises.stat(".")).isDirectory()]`);
+    expect(result).toEqual([{ isBaseKept: 1, len: 4000000000, isLoopSizeRight: 1, argv0: "program" }, true]);
   });
 });

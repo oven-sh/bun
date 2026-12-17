@@ -11,7 +11,6 @@ const symbols = Array.from(
   match => match[1],
 );
 const test_skipped = [
-  "uv_getrusage_thread",
   "uv_thread_detach",
   "uv_thread_getname",
   "uv_thread_getpriority",

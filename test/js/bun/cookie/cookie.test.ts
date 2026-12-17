@@ -130,7 +130,6 @@ describe("domain setter", () => {
 
   test.each([[undefined], [null]])("domain = %p removes the Domain attribute", value => {
     const cookie = create();
-    // @ts-expect-error The declared type of `domain` has no `null`.
     cookie.domain = value;
     expect(cookie.domain).toBeNull();
     expect(cookie.toString()).toBe("a=b; Path=/x; SameSite=Lax");
@@ -171,7 +170,6 @@ describe("domain setter", () => {
   test("a domain that was removed takes a new value", () => {
     const cookie = create();
     cookie.domain = undefined;
-    // @ts-expect-error The declared type of `domain` has no `null`.
     cookie.domain = null;
     expect(cookie.toString()).toBe("a=b; Path=/x; SameSite=Lax");
 
@@ -181,7 +179,6 @@ describe("domain setter", () => {
 
   test("a cookie made from a cookie string loses its Domain attribute and keeps its value text", () => {
     const cookie = Bun.Cookie.parse("a=b%20c; Domain=example.com");
-    // @ts-expect-error The declared type of `domain` has no `null`.
     cookie.domain = null;
     expect(cookie.domain).toBeNull();
     expect(cookie.toString()).toBe("a=b%20c; Path=/; SameSite=Lax");

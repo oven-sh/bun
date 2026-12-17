@@ -429,7 +429,6 @@ describe("Cookie name field is immutable", () => {
     cookieMap.set(first);
     cookieMap.set(second);
     first.domain = undefined;
-    // @ts-expect-error The declared type of `domain` has no `null`.
     second.domain = null;
     expect(cookieMap.toSetCookieHeaders()).toEqual(["first=1; Path=/; SameSite=Lax", "second=2; Path=/; SameSite=Lax"]);
   });

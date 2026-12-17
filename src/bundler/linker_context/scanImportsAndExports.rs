@@ -349,7 +349,11 @@ pub(crate) fn scan_imports_and_exports(
                         if !code_splitting {
                             // If we're not splitting, then import() is just a require() that
                             // returns a promise, so the imported file must be a CommonJS module
-                            if ast.exports_kind[other_file] == ExportsKind::Esm {
+                            if other_kind == ExportsKind::Esm
+                                // "__toESM" would make an export of every byte
+                                || (loaders[other_file] == Loader::Binary
+                                    && other_kind != ExportsKind::Cjs)
+                            {
                                 meta.flags[other_file].wrap = WrapKind::Esm;
                             } else {
                                 // TODO: introduce a NamedRequire for require("./foo").Bar AST nodes to support tree-shaking those.

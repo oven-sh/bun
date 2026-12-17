@@ -294,60 +294,61 @@ impl Hash {
     }
 }
 
-/// https://github.com/nodejs/node/blob/v26.12.1/src/crypto/crypto_hash.cc#L362-L501
-struct OneShotDigest {
-    algorithm: HashBackend,
-    encoding: Encoding,
-    length: usize,
+#[derive(Clone, Copy)]
+enum OneShotInput<'h, 'a> {
+    Bytes(&'h [u8]),
+    Text(Text<'a>),
 }
 
-impl OneShotDigest {
-    fn new<'a>(
-        heap: &JsHeap<'a>,
-        name: Text<'a>,
-        encoding: Text<'a>,
-        output_length: Option<u32>,
-        has_digest_options: bool,
-    ) -> Result<'a, Self> {
-        let digest_error = |prefix: &str, suffix: &str| match name.view(heap) {
-            Ok(name) => {
-                let [prefix, suffix] =
-                    [prefix, suffix].map(|it| EncodedSlice::latin1(it.as_bytes()));
-                heap.error_of_parts([prefix, name.to_encoded_slice(), suffix])
-            }
-            Err(error) => error,
-        };
-        let algorithm = name
-            .lookup(heap, HashBackend::from_name)?
-            .ok_or_else(|| digest_error("Digest method ", " is not supported"))?;
-        let encoding = encoding_by_name(heap, encoding)?.unwrap_or(Encoding::Buffer);
-        let supported_length = algorithm.output_length();
-        let length =
-            output_length.map_or_else(|| supported_length.default_length(), |it| it as usize);
-        if !supported_length.allows(length) {
-            let prefix = format!("Output length {length} is invalid for ");
-            return Err(digest_error(&prefix, ", which does not support XOF"));
+/// https://github.com/nodejs/node/blob/v26.12.1/src/crypto/crypto_hash.cc#L362-L501
+fn digest_input<'a>(
+    heap: &JsHeap<'a>,
+    name: Text<'a>,
+    input: OneShotInput<'_, 'a>,
+    encoding: Text<'a>,
+    output_length: Option<u32>,
+    has_digest_options: bool,
+) -> Result<'a, JsLocal<'a>> {
+    let digest_error = |prefix: &str, suffix: &str| match name.view(heap) {
+        Ok(name) => {
+            let [prefix, suffix] = [prefix, suffix].map(|it| EncodedSlice::latin1(it.as_bytes()));
+            heap.error_of_parts([prefix, name.to_encoded_slice(), suffix])
         }
-        // Only cSHAKE has options, and BoringSSL lacks it.
-        if has_digest_options {
-            return Err(heap.error(format_args!("Digest options are not supported")));
-        }
-        Ok(Self {
-            algorithm,
-            encoding,
-            length,
-        })
+        Err(error) => error,
+    };
+    let algorithm = name
+        .lookup(heap, HashBackend::from_name)?
+        .ok_or_else(|| digest_error("Digest method ", " is not supported"))?;
+    let encoding = encoding_by_name(heap, encoding)?.unwrap_or(Encoding::Buffer);
+    let supported_length = algorithm.output_length();
+    let length = output_length.map_or_else(|| supported_length.default_length(), |it| it as usize);
+    if !supported_length.allows(length) {
+        let prefix = format!("Output length {length} is invalid for ");
+        return Err(digest_error(&prefix, ", which does not support XOF"));
     }
-
-    fn run<'a>(self, heap: &JsHeap<'a>, input: &[u8]) -> Result<'a, JsLocal<'a>> {
-        match self.algorithm {
-            HashBackend::Evp(md) => encode(heap, &md.digest(input.into()), self.encoding),
-            HashBackend::RustCrypto(_) if self.length == 0 => encode(heap, &[], self.encoding),
-            HashBackend::RustCrypto(mut hasher) => {
-                hasher.update(input);
-                let digest = finish_to_bytes(&mut hasher, self.length)?;
-                encode(heap, &digest, self.encoding)
+    // Only cSHAKE has options, and BoringSSL lacks it.
+    if has_digest_options {
+        return Err(heap.error(format_args!("Digest options are not supported")));
+    }
+    if length == 0 {
+        return encode(heap, &[], encoding);
+    }
+    let converted;
+    let input = match input {
+        OneShotInput::Bytes(bytes) => bytes,
+        OneShotInput::Text(text) => match text.resolved_latin1(heap)?.map(|it| it.characters()) {
+            Some(ascii) if strings::is_all_ascii(ascii) => ascii,
+            _ => {
+                converted = ByteSource::from_string(text, Encoding::Utf8).read(heap)?;
+                converted.as_slice()
             }
+        },
+    };
+    match algorithm {
+        HashBackend::Evp(md) => encode(heap, &md.digest(input.into()), encoding),
+        HashBackend::RustCrypto(mut hasher) => {
+            hasher.update(input);
+            encode(heap, &finish_to_bytes(&mut hasher, length)?, encoding)
         }
     }
 }
@@ -357,35 +358,23 @@ pub(crate) fn one_shot_digest<'a>(
     name: Text<'a>,
     input: &[u8],
     encoding: Text<'a>,
-    output_length: Option<u32>,
-    has_digest_options: bool,
+    length: Option<u32>,
+    has_options: bool,
 ) -> Result<'a, JsLocal<'a>> {
-    OneShotDigest::new(heap, name, encoding, output_length, has_digest_options)?.run(heap, input)
+    let input = OneShotInput::Bytes(input);
+    digest_input(heap, name, input, encoding, length, has_options)
 }
 
 pub(crate) fn one_shot_digest_of_text<'a>(
     heap: &JsHeap<'a>,
     name: Text<'a>,
-    text: Text<'a>,
+    input: Text<'a>,
     encoding: Text<'a>,
-    output_length: Option<u32>,
-    has_digest_options: bool,
+    length: Option<u32>,
+    has_options: bool,
 ) -> Result<'a, JsLocal<'a>> {
-    let digest = OneShotDigest::new(heap, name, encoding, output_length, has_digest_options)?;
-    if digest.length == 0 {
-        return digest.run(heap, &[]);
-    }
-    let converted;
-    let input = match text.resolved_latin1(heap)?.map(|it| it.characters()) {
-        Some(ascii) if strings::is_all_ascii(ascii) => ascii,
-        _ => {
-            converted = ByteSource::from_string(text, Encoding::Utf8).read(heap)?;
-            converted.as_slice()
-        }
-    };
-    let digest = digest.run(heap, input);
-    text.keep_alive();
-    digest
+    let input = OneShotInput::Text(input);
+    digest_input(heap, name, input, encoding, length, has_options)
 }
 
 pub(crate) fn get_hashes<'a>(heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a, JSArray>> {

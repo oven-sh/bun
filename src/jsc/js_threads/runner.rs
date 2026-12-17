@@ -811,13 +811,9 @@ impl StateSetAside {
 // HOST_EXPORT(Bun__JSThreads__runEventLoop, c)
 pub fn run_until_thread_ends(vm: &VirtualMachine) {
     vm.event_loop().entered_event_loop_count.set(0);
-    let group = vm.js_thread_group().expect("a thread has a group");
     loop {
         run_event_loop(vm);
-        // A Worker waits for all its threads, and one can be blocked on what this one has open.
-        if group.is_exit_requested.load(Ordering::Acquire)
-            || (group.root_is_main_thread && group.is_root_exiting.load(Ordering::Acquire))
-        {
+        if threads_end_without_closing(vm) {
             // Each counts in this seat, and the teardown of the VM only has the first.
             (runtime_hooks().cancel_timers)(vm, None);
             break;
@@ -857,6 +853,13 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
     vm.close_sqlite_databases_for_exit();
     bun_core::Output::flush();
     vm.event_loop().entered_event_loop_count.set(1);
+}
+
+fn threads_end_without_closing(vm: &VirtualMachine) -> bool {
+    let group = vm.js_thread_group().expect("a thread has a group");
+    // A Worker waits for all its threads, and one can be blocked on what this one has open.
+    group.is_exit_requested.load(Ordering::Acquire)
+        || (group.root_is_main_thread && group.is_root_exiting.load(Ordering::Acquire))
 }
 
 /// It was unref'd, and must not go on as part of the next thread. Nor must what its `close`
@@ -971,6 +974,10 @@ pub unsafe fn release_pages_if_empty<T, const CAPACITY: usize>(
 // HOST_EXPORT(Bun__JSThreads__willDestroyVM, c)
 pub fn will_destroy_vm(vm: &VirtualMachine) {
     vm.event_loop().entered_event_loop_count.set(0);
+    // If its Threads have ended by themselves during the exit, no termination has done this.
+    if !vm.script_allowed() || threads_end_without_closing(vm) {
+        vm.forbid_script();
+    }
     seats::will_destroy_vm(vm);
     vm.stop_js_thread();
 }

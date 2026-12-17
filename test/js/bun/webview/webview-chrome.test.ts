@@ -1,3 +1,4 @@
+import { estimateShallowMemoryUsageOf } from "bun:jsc";
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isCI, isMacOS, isMacOSVersionAtLeast, tempDir } from "harness";
 
@@ -231,6 +232,7 @@ it("chrome: screenshot returns a PNG Blob", async () => {
   expect(bytes[3]).toBe(0x47);
   // Bun.write accepts the Blob directly — the MIME type carries through.
   expect(blob.size).toBeGreaterThan(100);
+  expect(estimateShallowMemoryUsageOf(blob)).toBeGreaterThanOrEqual(blob.size);
 });
 
 it("chrome: screenshot format options produce the right magic bytes", async () => {

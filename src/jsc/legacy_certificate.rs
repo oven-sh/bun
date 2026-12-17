@@ -15,7 +15,7 @@ use bun_core::vec::try_concat;
 use bun_crypto::x509::{self, Charset};
 use bun_crypto::{SubjectAltNameError, ec};
 
-use crate::bindgen::{JsHeap, JsLocal, JsScope, Result};
+use crate::bindgen::{BufferSource, JsHeap, JsLocal, JsScope, Result};
 use crate::generated_bindgen::legacy_certificate::LegacyCertificate;
 use crate::{JSGlobalObject, JSObject, JSString, JSValue, JsResult};
 
@@ -138,6 +138,10 @@ impl<'a> JsHeap<'a> {
         })
     }
 
+    pub fn create_x509_raw(&self, cert: &X509) -> Result<'a, JsLocal<'a, BufferSource>> {
+        self.create_buffer(&cert.to_der().ok_or(AllocError)?)
+    }
+
     /// `None` if it is malformed, `undefined` if it is absent.
     pub fn create_x509_subject_alt_name(&self, cert: &X509) -> Result<'a, Option<JsLocal<'a>>> {
         Ok(match x509::print_subject_alt_name(cert) {
@@ -175,7 +179,7 @@ impl<'a> JsHeap<'a> {
             fingerprint512: shared.fingerprint512,
             ext_key_usage: self.create_extended_key_usage(cert)?,
             serial_number: shared.serial_number,
-            raw: self.create_buffer(&cert.to_der().ok_or(AllocError)?)?,
+            raw: self.create_x509_raw(cert)?,
             ca: x509::is_ca(cert),
         };
         let Some(key) = cert.public_key() else {

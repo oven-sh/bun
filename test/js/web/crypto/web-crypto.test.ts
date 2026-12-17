@@ -2302,7 +2302,8 @@ it("a sparse oth is refused at its first hole", async () => {
 
 it.each([
   ["far apart", ["a", ...Array.from({ length: 1000 }, (_, i) => `op${i}`), "a"]],
-  ["in 8 and in 16 bits", ["\u00e9a", "\u4f60\u00e9a".slice(1)]],
+  // A short part of a string is copied into 8 bits.
+  ["in 8 and in 16 bits", ["\u00e9".padEnd(40, "a"), "other", "\u4f60\u00e9".padEnd(41, "a").slice(1)]],
 ])("unknown key operations are duplicates %s", async (_, unknown) => {
   const jwk = { kty: "oct", k: Buffer.alloc(16).toString("base64url"), key_ops: ["encrypt", ...unknown] };
   await expect(subtle.importKey("jwk", jwk, "AES-GCM", true, ["encrypt"])).rejects.toMatchObject({

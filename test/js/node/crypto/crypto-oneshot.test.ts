@@ -1,3 +1,4 @@
+import { isRope } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import crypto from "crypto";
 import { readFileSync } from "fs";
@@ -156,6 +157,16 @@ describe("crypto.hash", () => {
       expect(Buffer.from(output.buffer, output.byteOffset, 32)).toEqual(digest);
     }
     expect(() => hash("sha256", "x", new Uint8Array(31))).toThrow("TypedArray must be at least 32 bytes");
+  });
+
+  test("does not read an input that it does not need", () => {
+    const input = Buffer.alloc(100, "a").toString() + Buffer.alloc(100, "b").toString();
+    expect(() => crypto.hash("nope", input)).toThrow("Digest method nope is not supported");
+    expect(() => crypto.hash("sha256", input, { outputLength: 5 })).toThrow("Output length 5 is invalid");
+    expect(crypto.hash("shake128", input, { outputLength: 0 })).toBe("");
+    expect(isRope(input)).toBe(true);
+    crypto.hash("sha256", input);
+    expect(isRope(input)).toBe(false);
   });
 
   test("outputLength", () => {

@@ -105,7 +105,9 @@ impl JobOutput {
             .into_js(heap)?,
             Self::WrappedJwk(json, import_params) => {
                 let jwk = parse_jwk(cx, &json)?;
-                let key = import_params.import(KeyData::Jwk(&jwk)).map_web_err(cx)?;
+                let key = import_params.import(KeyData::Jwk(&jwk));
+                cx.heap.release(jwk)?;
+                let key = key.map_web_err(cx)?;
                 key_to_js(&cx.heap, key)
             }
         })

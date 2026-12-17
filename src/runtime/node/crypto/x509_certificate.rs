@@ -96,10 +96,11 @@ fn parse_check_flags<'a>(cx: &mut JsScope<'a>, options: JsLocal<'a>) -> Result<'
         return Ok(0);
     };
     // Node reads them from `{ ...options }`.
-    let mut get_own = |name: &str| {
+    let mut get_own = |name: &str| -> Result<'a, _> {
         let name = Identifier::new(&cx.heap, EncodedSlice::latin1(name.as_bytes()));
-        let value = options.get_if_own_enumerable(cx, &name);
-        value.map(|it| it.unwrap_or(JsLocal::UNDEFINED))
+        let value = options.get_if_own_enumerable(cx, &name)?;
+        cx.heap.release(name)?;
+        Ok(value.unwrap_or(JsLocal::UNDEFINED))
     };
     let subject = get_own("subject")?;
     let mut values = [JsLocal::UNDEFINED; BOOLEAN_FLAGS.len()];
@@ -295,7 +296,7 @@ impl X509Certificate {
     }
 
     pub(crate) fn get_raw<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, Buffer<'a>> {
-        heap.create_buffer(&self.x509.to_der().ok_or(AllocError)?)
+        heap.create_x509_raw(&self.x509)
     }
 
     pub(crate) fn get_serial_number<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {

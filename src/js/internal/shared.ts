@@ -547,6 +547,8 @@ const loaded = { __proto__: null } as unknown as {
   NODE_DEBUG?: string;
   /** The original. Set by the first read of `fs.WriteStream`, so that other compiled programs leave it out. */
   fsWrite?: unknown;
+  /** Set by the file streams. Not a property of the stream, which can be a Proxy. */
+  refusesBatch?(stream: object): boolean;
 };
 
 /** A thread has one CPU profiler. */

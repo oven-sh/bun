@@ -38,6 +38,7 @@ const types = require("node:util/types");
 let inspect: ((value: unknown, opts?: object) => string) | undefined;
 
 const SymbolFor = Symbol.for;
+const ObjectHasOwn = Object.hasOwn;
 const ArrayPrototypeToSpliced = Array.prototype.toSpliced;
 const ArrayPrototypeUnshift = Array.prototype.unshift;
 const ReflectOwnKeys = Reflect.ownKeys;
@@ -663,7 +664,11 @@ async function once(emitter, type, options = kEmptyObject) {
   };
   const opts = resistStopPropagation({ __proto__: null, once: true });
   eventTargetAgnosticAddListener(emitter, type, resolver, opts);
-  if (type !== "error" && typeof emitter.once === "function" && !isWebMessagePort(emitter)) {
+  if (
+    type !== "error" &&
+    typeof emitter.once === "function" &&
+    !(isWebMessagePort(emitter) && emitter.addEventListener && !ObjectHasOwn(emitter, "on"))
+  ) {
     // EventTarget does not have `error` event semantics like Node
     // EventEmitters, we listen to `error` events only on EventEmitters.
     emitter.once("error", errorListener);
@@ -782,7 +787,11 @@ function on(emitter, event, options = kEmptyObject) {
           return eventHandler(args);
         },
   );
-  if (event !== "error" && typeof emitter.on === "function" && !isWebMessagePort(emitter)) {
+  if (
+    event !== "error" &&
+    typeof emitter.on === "function" &&
+    !(isWebMessagePort(emitter) && emitter.addEventListener && !ObjectHasOwn(emitter, "on"))
+  ) {
     addEventListener(emitter, "error", errorHandler);
   }
   const closeEvents = options?.close;
@@ -912,7 +921,10 @@ function eventTargetAgnosticRemoveListener(emitter, name, listener, flags?) {
 }
 
 function eventTargetAgnosticAddListener(emitter, name, listener, flags) {
-  if (typeof emitter.on === "function" && !isWebMessagePort(emitter)) {
+  if (
+    typeof emitter.on === "function" &&
+    !(isWebMessagePort(emitter) && emitter.addEventListener && !ObjectHasOwn(emitter, "on"))
+  ) {
     if (flags?.once) {
       emitter.once(name, listener);
     } else {

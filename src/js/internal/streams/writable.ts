@@ -9,10 +9,10 @@ const { Stream } = require("internal/streams/legacy");
 const destroyImpl = require("internal/streams/destroy");
 const eos = require("internal/streams/end-of-stream");
 const { addAbortSignal } = require("internal/streams/add-abort-signal");
+const { loaded } = require("internal/shared");
 const { getHighWaterMark, getDefaultHighWaterMark } = require("internal/streams/state");
 const {
   kOnConstructed,
-  kRefusesBatch,
   kState,
   kObjectMode,
   kErrorEmitted,
@@ -719,7 +719,7 @@ function clearBuffer(stream, state) {
   let i = bufferedIndex;
 
   state[kState] |= kBufferProcessing;
-  if (bufferedLength > 1 && stream._writev && !stream[kRefusesBatch]?.()) {
+  if (bufferedLength > 1 && stream._writev && !loaded.refusesBatch?.(stream)) {
     state.pendingcb -= bufferedLength - 1;
 
     const callback =

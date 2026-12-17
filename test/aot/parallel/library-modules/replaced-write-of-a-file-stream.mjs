@@ -1,4 +1,5 @@
 // An fs.WriteStream batches its queued chunks only if that goes around no replaced _write() or fs.write().
+// With its own options.fs or a FileHandle it always does, as in Node.
 // test/js/node/fs/fs.test.ts has the expected lines.
 import { once } from "node:events";
 import fs from "node:fs";
@@ -70,5 +71,19 @@ await check("superclass of one with both", new (withBoth(Upper))(file));
 await check("subclass with both", new (withBoth(WriteStream, upper))(file));
 await check("subclass with neither", new (class extends WriteStream {})(file));
 await check("nothing", new WriteStream(file));
+
+const { _writev } = WriteStream.prototype;
+function writevUpper(entries, callback) {
+  const mapped = entries.map(({ chunk }) => ({ chunk: upper(chunk) }));
+  _writev.call(this, mapped, callback);
+}
+fs.write = (...args) => write(...args);
+await check("options.writev and a spy on fs.write", new WriteStream(file, { writev: writevUpper }));
+WriteStream.prototype._writev = function (entries, callback) {
+  _writev.call(this, entries, callback);
+};
+await check("subclass and a spy on _writev", new Upper(file));
+WriteStream.prototype._writev = _writev;
+await check("subclass and a bound _writev", new Upper(file), stream => (stream._writev = stream._writev?.bind(stream)));
 
 fs.rmSync(dir, { recursive: true });

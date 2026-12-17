@@ -5519,17 +5519,20 @@ describe("createWriteStream with queued chunks", () => {
       "fs.write, once the chunks are queued: ABC, batches: 0",
       "fs.write, under a subclass with _writev: ABC, batches: 0",
       "subclass: ABC, batches: 0",
-      "subclass with options.fs: ABC, batches: 0",
-      "subclass with a FileHandle: ABC, batches: 0",
+      "subclass with options.fs: abc, batches: 1",
+      "subclass with a FileHandle: abc, batches: 1",
       "class field: ABC, batches: 0",
       "options.write: ABC, batches: 0",
       "instance, once the chunks are queued: ABC, batches: 0",
       "WriteStream.prototype: ABC, batches: 0",
       "subclass of one with both: ABC, batches: 0",
       "superclass of one with both: ABC, batches: 0",
-      "subclass with both: ABC, batches: 1",
+      "subclass with both: ABC, batches: 0",
       "subclass with neither: abc, batches: 1",
       "nothing: abc, batches: 1",
+      "options.writev and a spy on fs.write: ABC, batches: 1",
+      "subclass and a spy on _writev: ABC, batches: 0",
+      "subclass and a bound _writev: ABC, batches: 0",
     ]);
     expect(exitCode).toBe(0);
   });

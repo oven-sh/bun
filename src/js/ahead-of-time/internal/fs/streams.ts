@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 cc63661041fd593a645819c5f68f64c60e0c1a0993f184c9f601360870ddc3f8.
+// Written against that file with the SHA-256 705c4a6b378c48e43cf0feada8fe8935fd072bf2226e99fdcf9cd66405c64563.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -10,8 +10,6 @@ const fs = require("node:fs");
 const { read, write, fsync, writev } = fs;
 const fileHandles = require("internal/fs/file_handles");
 const { loaded } = require("internal/shared");
-const streamState = require("internal/streams/state");
-const kRefusesBatch: typeof streamState.kRefusesBatch = streamState.kRefusesBatch;
 type FileHandleInternals = NonNullable<typeof fileHandles.internals>;
 type FileHandle = $Node.FileHandle;
 type FileSink = $Node.FileSink;
@@ -105,7 +103,6 @@ type FileStream = $Node.ReadStream | $Node.WriteStream;
 
 const { validateInteger, validateInt32, validateFunction, getValidatedFsPath } = require("internal/validators");
 
-const ObjectHasOwn = Object.hasOwn;
 const isWindows = process.platform === "win32";
 const windowsHandleToFd = $bindgen("node_fs_binding.bind.ts", "windowsHandleToFd");
 
@@ -597,7 +594,8 @@ function WriteStream(
     if (!write) this._write = null!;
     if (!writev) this._writev = null!;
   } else {
-    if (!this[kFs].writev) this._writev = null!;
+    // A replaced _writev(), even one wrapped later, may not know of every replaced _write().
+    if (!this[kFs].writev || this._writev !== _writev || loaded.refusesBatch!(this)) this._writev = undefined;
     $assert(this[kFs].write, "assuming user does not delete fs.write!");
   }
 
@@ -987,15 +985,9 @@ writeStreamPrototype._writev = function (this: $Node.WriteStream, data: $Node.Ch
 const _writev = writeStreamPrototype._writev;
 
 // A batch goes around _write() and fs.write(). Unlike in Node, a replacement of either gets every chunk: it may encrypt.
-writeStreamPrototype[kRefusesBatch] = function (this: $Node.WriteStream) {
-  if (!this._write) return false;
-  if (this[kFs] === fs && fs.write !== loaded.fsWrite) return true;
-  if (this._write === _write) return false;
-  for (let owner = this; owner; owner = $getPrototypeOf(owner) as $Node.WriteStream) {
-    if (!ObjectHasOwn(owner, "_write") || owner._write === _write) continue;
-    if (!ObjectHasOwn(owner, "_writev") || owner._writev === _writev) return true;
-  }
-  return false;
+loaded.refusesBatch = function (stream: $Node.WriteStream) {
+  if (stream._writev !== _writev || stream[kFs] !== fs || !stream._write) return false;
+  return stream._write !== _write || fs.write !== loaded.fsWrite;
 };
 
 writeStreamPrototype._destroy = function (this: $Node.WriteStream, err: Error | null, cb: ErrorCallback) {

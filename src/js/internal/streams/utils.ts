@@ -15,7 +15,6 @@ const kIsWritable = SymbolFor("nodejs.stream.writable");
 const kIsDisturbed = SymbolFor("nodejs.stream.disturbed");
 
 const kOnConstructed = Symbol("kOnConstructed");
-const kRefusesBatch = Symbol("kRefusesBatch");
 
 const kIsClosedPromise = SymbolFor("nodejs.webstream.isClosedPromise");
 const kControllerErrorFunction = SymbolFor("nodejs.webstream.controllerErrorFunction");
@@ -266,7 +265,6 @@ function isErrored(stream) {
 
 export default {
   kOnConstructed,
-  kRefusesBatch,
   isDestroyed,
   kIsDestroyed,
   isDisturbed,

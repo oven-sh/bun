@@ -4856,14 +4856,6 @@ node:fs.WriteStream.prototype pending, read
   false <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
-node:fs.WriteStream.prototype [kRefusesBatch]()
-  false <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
-node:fs.WriteStream.prototype [kRefusesBatch]("a", 1)
-  false <- every object, a number, a string
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
 node:fs.Utf8Stream.prototype write()
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined

@@ -5,7 +5,6 @@ const fs = require("node:fs");
 const { read, write, fsync, writev } = fs;
 const fileHandles = require("internal/fs/file_handles");
 const { loaded } = require("internal/shared");
-const { kRefusesBatch } = require("internal/streams/utils");
 type FileHandle = import("node:fs/promises").FileHandle & {
   on(event: any, listener: any): FileHandle;
 };
@@ -35,7 +34,6 @@ type FD = number;
 
 const { validateInteger, validateInt32, validateFunction, getValidatedFsPath } = require("internal/validators");
 
-const ObjectHasOwn = Object.hasOwn;
 const isWindows = process.platform === "win32";
 const windowsHandleToFd = $bindgen("node_fs_binding.bind.ts", "windowsHandleToFd");
 
@@ -476,7 +474,8 @@ function WriteStream(this: FSStream, path: string | Uint8Array | null | undefine
     if (!write) this._write = null;
     if (!writev) this._writev = null;
   } else {
-    if (!this[kFs].writev) this._writev = null;
+    // A replaced _writev(), even one wrapped later, may not know of every replaced _write().
+    if (!this[kFs].writev || this._writev !== _writev || loaded.refusesBatch!(this)) this._writev = undefined;
     $assert(this[kFs].write, "assuming user does not delete fs.write!");
   }
 
@@ -824,15 +823,9 @@ writeStreamPrototype._writev = function (data, cb) {
 const _writev = writeStreamPrototype._writev;
 
 // A batch goes around _write() and fs.write(). Unlike in Node, a replacement of either gets every chunk: it may encrypt.
-writeStreamPrototype[kRefusesBatch] = function (this: FSStream) {
-  if (!this._write) return false;
-  if (this[kFs] === fs && fs.write !== loaded.fsWrite) return true;
-  if (this._write === _write) return false;
-  for (let owner = this; owner; owner = $getPrototypeOf(owner) as FSStream) {
-    if (!ObjectHasOwn(owner, "_write") || owner._write === _write) continue;
-    if (!ObjectHasOwn(owner, "_writev") || owner._writev === _writev) return true;
-  }
-  return false;
+loaded.refusesBatch = function (stream: FSStream) {
+  if (stream._writev !== _writev || stream[kFs] !== fs || !stream._write) return false;
+  return stream._write !== _write || fs.write !== loaded.fsWrite;
 };
 
 writeStreamPrototype._destroy = function (err, cb) {

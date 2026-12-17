@@ -2753,3 +2753,14 @@ it.each([
   stream.destroy();
   expect(result).toEqual([chunk, left]);
 });
+
+it("a Writable behind a Proxy that prints its keys writes a batch", () => {
+  const sizes = [];
+  const writable = new Writable({ writev: (chunks, callback) => (sizes.push(chunks.length), callback()) });
+  const proxy = new Proxy(writable, { get: (target, key) => target[`${key}`] });
+  proxy.cork();
+  proxy.write("a");
+  proxy.write("b");
+  proxy.uncork();
+  expect(sizes).toEqual([2]);
+});

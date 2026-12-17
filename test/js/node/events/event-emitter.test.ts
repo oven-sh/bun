@@ -1345,3 +1345,10 @@ describe.each([15, 16, 17, 40])("a list of %d listeners", count => {
     expect(calls).toEqual(["first", ...ids.toSpliced(3, 1), "last"]);
   });
 });
+
+test.each(["setPrototypeOf", "assign"] as const)("once() takes a MessagePort made an emitter by %s", async how => {
+  const port = Object[how](new MessageChannel().port1, EventEmitter.prototype);
+  const promise = EventEmitter.once(port, "x");
+  port.emit("x", 1);
+  expect(await promise).toEqual([1]);
+});

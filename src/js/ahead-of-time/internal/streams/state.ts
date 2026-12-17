@@ -22,7 +22,6 @@ type int32 = import("bun").int32;
 
 const kState = Symbol("kState");
 const kOnConstructed = Symbol("kOnConstructed");
-const kRefusesBatch = Symbol("kRefusesBatch");
 const kErroredValue = Symbol("kErroredValue");
 const kDefaultEncodingValue = Symbol("kDefaultEncodingValue");
 const kDecoderValue = Symbol("kDecoderValue");
@@ -1430,7 +1429,6 @@ export default {
   nop,
   kState,
   kOnConstructed,
-  kRefusesBatch,
   kErroredValue,
   kDefaultEncodingValue,
   kDecoderValue,

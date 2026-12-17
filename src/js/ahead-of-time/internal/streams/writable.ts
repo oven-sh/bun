@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/writable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b065d608b63d5530dfdfb5183931caa8d2acc629c01ca2bebdc51ff93c985bf9.
+// Written against that file with the SHA-256 38cc4ee23286bb62c8df2dbf537e2b97778485993c09f57de9cec8021d11af2c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // A bit simpler than readable streams.
@@ -13,12 +13,12 @@ const { Stream } = require("internal/streams/legacy");
 const destroyImpl = require("internal/streams/destroy");
 const eos = require("internal/streams/end-of-stream");
 const { addAbortSignal } = require("internal/streams/add-abort-signal");
+const { loaded } = require("internal/shared");
 const streamState = require("internal/streams/state");
 const { WritableState, resetBuffer, isReadableState, isWritableState, flagsOf, addFlags, removeFlags, internals, nop } =
   streamState;
 const kState: typeof streamState.kState = streamState.kState;
 const kOnConstructed: typeof streamState.kOnConstructed = streamState.kOnConstructed;
-const kRefusesBatch: typeof streamState.kRefusesBatch = streamState.kRefusesBatch;
 const kErroredValue: typeof streamState.kErroredValue = streamState.kErroredValue;
 const kOnFinishedValue: typeof streamState.kOnFinishedValue = streamState.kOnFinishedValue;
 const kWriteCbValue: typeof streamState.kWriteCbValue = streamState.kWriteCbValue;
@@ -101,7 +101,6 @@ declare global {
       _write(chunk: unknown, encoding: string, callback: ErrorCallback): void;
       /** `null` on the prototype: only ever tested for truth. */
       _writev?(chunks: ChunkToWrite[], callback: ErrorCallback): void;
-      [kRefusesBatch]?(): boolean;
       _final?(callback: ErrorCallback): void;
       /** On `process.stdout` and `process.stderr`: `pipe()` does not end them. */
       _isStdio?: boolean;
@@ -581,7 +580,7 @@ function clearBuffer(stream: $Node.Writable, state: WritableState): void {
   let i = bufferedIndex;
 
   state[kState] |= Flag.BufferProcessing;
-  if (bufferedLength > 1 && stream._writev && !stream[kRefusesBatch]?.()) {
+  if (bufferedLength > 1 && stream._writev && !loaded.refusesBatch?.(stream)) {
     state.pendingcb! -= bufferedLength - 1;
 
     const callback =

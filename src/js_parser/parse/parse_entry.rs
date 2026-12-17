@@ -688,7 +688,7 @@ impl<'a> JavaScriptParser<'a, '_> {
         // The buffer is already arena-backed, so this is a plain move.
         p.symbols = symbols;
 
-        p.prepare_for_visit_pass();
+        p.prepare_for_visit_pass(&[]);
 
         let mut final_expr = expr;
 
@@ -1107,7 +1107,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         bun_crash_handler::scoped_action!(bun_crash_handler::Action::Visit(source.path.text));
 
         let mut visit_tracer = bun_core::perf::trace("JSParser::visit");
-        p.prepare_for_visit_pass();
+        p.prepare_for_visit_pass(stmts);
         for directive in directives {
             p.check_for_legacy_octal_escape(directive.loc);
         }

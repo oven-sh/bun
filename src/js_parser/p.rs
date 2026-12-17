@@ -2709,7 +2709,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(())
     }
 
-    pub(crate) fn prepare_for_visit_pass(&mut self) {
+    pub(crate) fn prepare_for_visit_pass(&mut self, stmts: &[Stmt]) {
         self.is_file_considered_to_have_esm_exports = !self.top_level_await_keyword.is_empty()
             || !self.esm_export_keyword.is_empty()
             || self.options.module_type == options::ModuleType::Esm;
@@ -2805,6 +2805,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         *self.current_scope = module_scope;
         let var_require = self.find_var_of_module(b"require");
         let assigns_require = var_require.is_some() && self.reassignments.assigns_require();
+        let [var_dirname, var_filename] = [b"__dirname".as_slice(), b"__filename"].map(|name| {
+            (self.find_var_of_module(name)).filter(|_| !self.overwrites_parameter(name, stmts))
+        });
         self.reassignments
             .unmark_annotated_functions(&mut self.symbols, self.define);
 
@@ -2839,11 +2842,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"require")
             }
         };
-        self.dirname_ref = match self.find_var_of_module(b"__dirname") {
+        self.dirname_ref = match var_dirname {
             Some(var) => var,
             None => self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"__dirname"),
         };
-        self.filename_ref = match self.find_var_of_module(b"__filename") {
+        self.filename_ref = match var_filename {
             Some(var) => var,
             None => self.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"__filename"),
         };

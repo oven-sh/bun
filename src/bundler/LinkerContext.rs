@@ -1079,7 +1079,7 @@ impl<'l> LinkerOptions<'l> {
             tree_shaking: options.tree_shaking,
             minify_whitespace: options.minify_whitespace,
             minify_syntax: options.minify_syntax,
-            minify_restructure: options.minify_restructure,
+            minify_restructure: options.minify_restructure && !options.is_library,
             keep_names: options.keep_names,
             hides_plugin_frames: Default::default(),
             minify_identifiers: options.minify_identifiers,

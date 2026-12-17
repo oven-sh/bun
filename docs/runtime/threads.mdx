@@ -662,7 +662,7 @@ In a compiled program, a thread's `require()` of a file whose cycle is still loa
 
 ### Module mocks under `bun test --aot`
 
-If a run uses both threads and module mocks, pass `--useJSThreads` and `--isolate`:
+Threads and module mocks need no flag if the run has one test file, and only `import` statements outside of preloads load the mocked modules and their importers. With more such files, `--isolate` is enough. Otherwise, pass `--useJSThreads` and `--isolate`:
 
 ```bash terminal icon="terminal"
 bun test --aot --useJSThreads --isolate

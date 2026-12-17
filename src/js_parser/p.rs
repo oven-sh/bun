@@ -324,6 +324,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) commonjs_module_exports_assigned_deoptimized: bool,
     /// Uses of `module` that became `module.exports` and stay in its use count.
     pub(crate) module_exports_rewrite_count: u32,
+    /// A declaration such as "var module = {}" replaces the `module` of the CommonJS wrapper.
+    pub(crate) is_module_hidden: bool,
     pub(crate) commonjs_named_exports_needs_conversion: u32,
     pub(crate) had_commonjs_named_exports_this_visit: bool,
     pub(crate) commonjs_replacement_stmts: StmtNodeList,
@@ -1640,10 +1642,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // We don't want to spend time scanning the required files if they will
                 // never be used.
                 if self.is_control_flow_dead {
-                    return Expr {
-                        data: null_expr_data(),
-                        loc: arg.loc,
-                    };
+                    return self.new_expr(E::Null {}, arg.loc);
                 }
 
                 str_.resolve_rope_if_needed(self.arena);
@@ -8643,6 +8642,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             commonjs_named_exports: Default::default(),
             commonjs_module_exports_assigned_deoptimized: false,
             module_exports_rewrite_count: 0,
+            is_module_hidden: false,
             commonjs_named_exports_needs_conversion: u32::MAX,
             had_commonjs_named_exports_this_visit: false,
             commonjs_replacement_stmts: js_ast::StmtNodeList::EMPTY,

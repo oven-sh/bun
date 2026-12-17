@@ -1594,8 +1594,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let mut var_decls: Vec<G::Decl> = Vec::new();
                     for (place, name) in functions {
                         let name = *name;
-                        // Only the last of several with one name is left, but each of them stores it
-                        if !moves_functions && place.is_empty() {
+                        // Only the last of several with one name is left, but each of them stores it.
+                        // Strict mode does not allow several, and does not hoist them either.
+                        if !moves_functions && place.is_empty() && !p.is_strict_mode_output_format()
+                        {
                             let func = G::Fn {
                                 name: Some(name),
                                 ..Default::default()

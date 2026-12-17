@@ -170,7 +170,12 @@ const programs: Record<
       { function f() {} console.log(read()); function g() {} f = 1; function f() {} eval(""); }
       console.log(read());`,
     output: "function\nnumber",
-    runs: ["--format=cjs", "--format=cjs --minify"],
+    runs: ["--format=cjs", "--format=cjs --minify", "--format=iife"],
+  },
+  "two functions of one name in a block beside eval, in an ES module": {
+    code: `{ function f() {} function f() { return 1; } eval(""); console.log(f()); }`,
+    output: "1",
+    runs: ["--format=esm", "--format=esm --minify"],
   },
   "require() in dead code beside a function in a block": {
     code: `

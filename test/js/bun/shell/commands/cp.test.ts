@@ -287,6 +287,18 @@ describe.concurrent("bunshell cp src/dest validation", () => {
     },
   );
 
+  test.each(['cp d/f ""', 'cp -R d/sub ""', 'cp d/f e/g ""', 'cp -R "" ../out'])(
+    "an empty operand is not the working directory: %s",
+    async command => {
+      using dir = tempDir("cp-empty-operand", { cwd: { ...tree, f: "keep" } });
+      const { stderr, exitCode } = await cp(join(String(dir), "cwd"), command);
+      expect([list(dir, "."), list(dir, "cwd")]).toEqual([["cwd"], ["d", "e", "f"]]);
+      expect(readFileSync(join(String(dir), "cwd", "f"), "utf8")).toBe("keep");
+      expect([...new Set(stderr.trimEnd().split("\n"))]).toEqual(["cp: No such file or directory"]);
+      expect(exitCode).toBe(1);
+    },
+  );
+
   test("-n does not overwrite an existing destination", async () => {
     using dir = tempDir("cp-n", { ...tree, old: "old", out: { d: { f: "old" }, old: {} } });
     const read = (...path: string[]) => readFileSync(join(String(dir), ...path), "utf8");

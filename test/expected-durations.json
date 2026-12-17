@@ -44,6 +44,10 @@
     "default": 10000,
     "asan": 40000
   },
+  "aot/the-export-helper-that-the-bundler-writes-is-known.test.ts": {
+    "default": 13000,
+    "asan": 52000
+  },
   "aot/a-folder-of-the-executable-leads-to-the-main-file-of-its-package-json.test.ts": {
     "default": 60000,
     "asan": 240000

@@ -2018,6 +2018,7 @@
     "aot/javascript-of-a-package-may-store-into-a-constant.test.ts",
     "aot/module-type-by-extension.test.ts",
     "aot/import-phases-in-a-trimmed-executable.test.ts",
-    "aot/native-files-of-packages.test.ts"
+    "aot/native-files-of-packages.test.ts",
+    "aot/the-export-helper-that-the-bundler-writes-is-known.test.ts"
   ]
 }

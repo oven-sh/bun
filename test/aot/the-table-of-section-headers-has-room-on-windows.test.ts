@@ -69,3 +69,41 @@ test.skipIf(!isWindows).each([[[]], [["--aot"]], [["--trim"]], [["--aot", "--tri
   },
   300_000,
 );
+
+// The sections that --trim removes have no data in the file. Other code in the process can still read through them.
+test.skipIf(!isWindows)(
+  "every page of every section of a trimmed executable can be read",
+  async () => {
+    using dir = tempDir("removed-sections", {
+      "program.js": `
+        import { dlopen, read } from "bun:ffi";
+        const { symbols } = dlopen("kernel32.dll", { GetModuleHandleW: { args: ["ptr"], returns: "ptr" } });
+        const image = symbols.GetModuleHandleW(null);
+        const fileHeader = image + read.u32(image, 0x3c) + 4;
+        const table = fileHeader + 20 + read.u16(fileHeader, 16);
+        let removed = 0;
+        for (let index = 0; index < read.u16(fileHeader, 2); index++) {
+          const header = table + index * ${headerSize};
+          const name = Array.from({ length: 8 }, (_, at) => String.fromCharCode(read.u8(header, at))).join("");
+          const size = read.u32(header, 8);
+          const start = image + read.u32(header, 12);
+          let sum = 0;
+          for (let at = 0; at < size; at += 4096) sum += read.u8(start, at);
+          if (name === ".trimmed" && sum === 0) removed++;
+        }
+        console.log(removed > 0 ? "read" : "nothing was removed");
+      `,
+    });
+    const folder = String(dir);
+    const build = await spawned(
+      [bunExe(), "build", "--compile", "--trim", "program.js", "--outfile", "program.exe"],
+      folder,
+      bunEnv,
+    );
+    if (build.stderr.includes("this build of Bun doesn't support --trim")) return;
+    built(build);
+    const run = await spawned([join(folder, "program.exe")], folder, bunEnv);
+    expect({ stdout: run.stdout, exitCode: run.exitCode }).toEqual({ stdout: "read\n", exitCode: 0 });
+  },
+  300_000,
+);

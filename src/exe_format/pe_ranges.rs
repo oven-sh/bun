@@ -20,6 +20,7 @@ const MIN_CUT_ALIGNMENT: u64 = 4096;
 const CERTIFICATE_TABLE_ALIGNMENT: u64 = 8;
 const REMOVED_SECTION_NAME: [u8; 8] = *b".trimmed";
 const IMAGE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x0000_0080;
+const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
@@ -606,13 +607,15 @@ fn create_retained_piece(
     })
 }
 
+/// Windows maps a section without any access flag as pages that cannot be read. Other code in the process may read all sections
+/// of a module.
 fn create_removed_section(cut: AddressRange) -> Result<NewSection, Error> {
     Ok(NewSection {
         header: SectionHeader {
             name: REMOVED_SECTION_NAME,
             virtual_size: to_u32(cut.len())?,
             virtual_address: to_u32(cut.start)?,
-            characteristics: IMAGE_SCN_CNT_UNINITIALIZED_DATA,
+            characteristics: IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ,
             ..read_struct(&[0; size_of::<SectionHeader>()])
         },
         parts: Vec::new(),

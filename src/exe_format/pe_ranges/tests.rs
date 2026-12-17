@@ -273,7 +273,10 @@ fn assert_section_table(original: &[u8], trimmed: &[u8], cuts: &[AddressRange]) 
             let addresses = widen_address_range(section.virtual_address, section.virtual_size);
             assert_eq!(Some(&addresses), remaining_cuts.next());
             assert_eq!((pointer, { section.size_of_raw_data }), (0, 0));
-            assert_eq!(section.characteristics & IMAGE_SCN_MEM_MASK, 0);
+            assert_eq!(
+                section.characteristics & IMAGE_SCN_MEM_MASK,
+                IMAGE_SCN_MEM_READ
+            );
         } else if section.size_of_raw_data > 0 {
             assert!(pointer.is_multiple_of(FILE_ALIGNMENT));
             assert!(pointer >= raw_data_end);
@@ -1252,6 +1255,34 @@ fn table_without_an_entry_leaves_a_hole() {
         assert_eq!(function_directory(&trimmed), cut(0, 0));
         let holes = [page_cut(0x2000), page_cut(FUNCTION_TABLE_ADDRESS)];
         assert_section_table(&original, &trimmed, &holes);
+    }
+}
+
+#[test]
+fn removed_sections_can_only_be_read() {
+    for architecture in ARCHITECTURES {
+        let mut trimmed = toy_with_functions(architecture, &toy_functions()[256..300]);
+        // In code, in data, and the table of functions. The second time a cut joins the hole beside it.
+        for cuts in [
+            [page_cut(0x2000), page_cut(0xb000)],
+            [page_cut(0x3000), page_cut(0xe000)],
+        ] {
+            remove_ranges(&mut trimmed, &cuts, &[]).unwrap();
+        }
+        let sections = headers(&trimmed).sections;
+        let removed: Vec<_> = (sections.iter())
+            .filter(|section| section.name == REMOVED_SECTION_NAME)
+            .map(|section| {
+                let size_in_file = section.size_of_raw_data;
+                let access = section.characteristics & IMAGE_SCN_MEM_MASK;
+                (section.virtual_address, size_in_file, access)
+            })
+            .collect();
+        let addresses = [0x2000, 0xb000, 0xe000, FUNCTION_TABLE_ADDRESS];
+        assert_eq!(
+            removed,
+            addresses.map(|address| (address, 0, IMAGE_SCN_MEM_READ))
+        );
     }
 }
 

@@ -165,6 +165,7 @@ const debugDirectory = 6;
 const debugEntryBytes = 28;
 const codeViewDebugType = 2;
 const accessRightsMask = 0xe000_0000;
+const canBeRead = 0x4000_0000;
 const maxSectionCount = 96;
 const cutSectionName = ".trimmed";
 export const stateBytes = 536;
@@ -196,7 +197,7 @@ function expectSectionCharacteristics(trimmed: PeFile, original: PeFile) {
   for (const section of trimmed.sections) {
     if (isCut(section)) {
       const { rawSize, rawPointer, characteristics } = section;
-      expect({ rawSize, rawPointer, accessRights: (characteristics & accessRightsMask) >>> 0 }).toEqual({ rawSize: 0, rawPointer: 0, accessRights: 0 });
+      expect({ rawSize, rawPointer, accessRights: (characteristics & accessRightsMask) >>> 0 }).toEqual({ rawSize: 0, rawPointer: 0, accessRights: canBeRead });
       continue;
     }
     const source = original.sections.find(candidate => contains(candidate, section.address))!;

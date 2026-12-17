@@ -20,6 +20,7 @@ const LC_MAIN: u32 = 0x8000_0028;
 const PE_MAX_SECTIONS: usize = 96;
 const PE_SECTION_BYTES: usize = 40;
 const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
+const PE_REMOVED_SECTION_NAME: [u8; 8] = *b".trimmed";
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum MemoryByte {
@@ -434,6 +435,7 @@ fn check_macho_sections(segment: &MachSegment, commands_end: u64) {
 }
 
 struct PeSection {
+    name: [u8; 8],
     address: u64,
     virtual_bytes: u64,
     raw_bytes: u64,
@@ -443,6 +445,7 @@ struct PeSection {
 
 fn read_pe_section(file: &[u8], offset: usize) -> PeSection {
     PeSection {
+        name: array_at(file, offset),
         virtual_bytes: u64::from(u32_at(file, offset + 8)),
         address: u64::from(u32_at(file, offset + 12)),
         raw_bytes: u64::from(u32_at(file, offset + 16)),
@@ -485,6 +488,13 @@ fn load_pe(file: &[u8]) -> LoadedImage {
         u64::from(u32_at(file, optional + 56)),
     );
     check_pe_raw_data(file, &sections, u64::from(u32_at(file, optional + 36)));
+    for section in &sections {
+        assert!(
+            section.characteristics & IMAGE_SCN_MEM_READ != 0,
+            "section at {:#x} cannot be read",
+            section.address
+        );
+    }
 
     let spans = sections
         .iter()
@@ -498,7 +508,8 @@ fn load_pe(file: &[u8]) -> LoadedImage {
                 section.raw_pointer,
                 section.raw_bytes.min(section.virtual_bytes),
             ),
-            is_accessible: section.characteristics & IMAGE_SCN_MEM_READ != 0,
+            // Windows gives zeros there. Here it is gone, so that a test notices who still needs it.
+            is_accessible: section.name != PE_REMOVED_SECTION_NAME,
         })
         .collect();
     LoadedImage {

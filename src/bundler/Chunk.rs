@@ -24,9 +24,9 @@ use crate::bun_css;
 use crate::bun_fs;
 
 use crate::BundleV2;
+use crate::HTMLImportManifest;
 #[cfg(debug_assertions)]
 use crate::LinkerContext;
-use crate::html_import_manifest as HTMLImportManifest;
 use crate::options::{self, Loader};
 use crate::{
     AdditionalFile, CompileResult, LinkerGraph, PartRange, PathTemplate, cheap_prefix_normalizer,
@@ -491,6 +491,7 @@ impl ChunkOutput<'_, '_> {
                 }
 
                 let mut count: usize = 0;
+                let mut manifests = std::collections::VecDeque::new();
                 let chunk_dir =
                     chunk.as_referenced(bun_paths::dirname_or_root(&chunk.final_rel_path));
                 let mut from_chunk_dir: &[u8] = &chunk_dir;
@@ -586,12 +587,17 @@ impl ChunkOutput<'_, '_> {
                                 }
 
                                 QueryKind::HtmlImport => {
-                                    count += HTMLImportManifest::count_escaped_json(
+                                    let mut manifest = Vec::new();
+                                    HTMLImportManifest::write_escaped_json(
                                         piece.query.index(),
                                         bundle,
                                         linker_graph,
                                         chunks,
-                                    );
+                                        &mut manifest,
+                                    )
+                                    .map_err(|_| AllocError)?;
+                                    count += manifest.len();
+                                    manifests.push_back(manifest);
                                     continue;
                                 }
                                 QueryKind::None | QueryKind::ChunkId => unreachable!(),
@@ -723,21 +729,14 @@ impl ChunkOutput<'_, '_> {
                                 }
 
                                 QueryKind::HtmlImport => {
-                                    let start = total_buf.len();
-                                    HTMLImportManifest::write_escaped_json(
-                                        piece.query.index(),
-                                        bundle,
-                                        linker_graph,
-                                        chunks,
-                                        &mut total_buf,
-                                    )
-                                    .expect("unreachable");
+                                    let manifest = manifests.pop_front().unwrap_or_default();
+                                    total_buf.extend_from_slice(&manifest);
 
                                     if enable_source_map_shifts {
                                         // The placeholder was an HtmlImport unique key, which has
                                         // the same UNIQUE_KEY_LEN as this chunk's own key.
                                         shift.before.advance(chunk.unique_key);
-                                        shift.after.advance(&total_buf[start..]);
+                                        shift.after.advance(&manifest);
                                         shifts.push(shift);
                                     }
                                     continue;

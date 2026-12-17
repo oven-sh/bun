@@ -296,6 +296,7 @@ pub(crate) fn install_hoisted_packages(
                     .then(|| DeferredLinks::init(&this.lockfile)),
                 node_modules: NodeModulesFolder::default(),
                 root_contents,
+                has_checked_older_copies: false,
                 summary: &mut summary,
                 successfully_installed: IdSet::init_empty(pkg_len)?,
                 tree_ids_to_trees_the_id_depends_on,

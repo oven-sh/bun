@@ -356,7 +356,7 @@ impl PackageManager {
         let innermost = match &linked_in {
             Some(node_modules) => {
                 path.append(&Path::from_parts(&[cwd, b"node_modules/.bin"]));
-                &node_modules[..]
+                bun_paths::dirname_or_root(node_modules)
             }
             None => cwd,
         };

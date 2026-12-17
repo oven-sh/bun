@@ -2371,7 +2371,14 @@ pub fn init(
         };
         env.load(&env_probe_keys, &[], suffix, false)?;
         // Lifecycle scripts inherit this map, and some run a package manager (`bun x node-gyp`).
-        env.remove_default_file_transport();
+        env.remove_default_file_transport(&|name| {
+            if !cli.log_level.is_silent() {
+                bun_core::note!(
+                    "ignoring {} from a .env file. Set it in the environment or pass --env-file",
+                    bstr::BStr::new(name)
+                );
+            }
+        });
     }
     // `bunx` sets these for this command alone. They are removed because lifecycle scripts and the
     // security scanner get a copy of this map.

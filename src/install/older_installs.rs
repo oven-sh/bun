@@ -1,6 +1,8 @@
 //! Packages that were installed or cached without a record of their integrity. An install replaces them once.
 
-use bun_core::{ZBox, fmt as bun_fmt};
+use core::cell::Cell;
+
+use bun_core::fmt as bun_fmt;
 use bun_paths::Path;
 use bun_sys::{self as sys, Dir, EntryKind, Fd, walker_skippable};
 
@@ -76,7 +78,7 @@ pub(crate) fn before_replacing_hoisted(manager: &PackageManager) {
     }
 }
 
-/// Saves the edits that `bun patch` has not committed. `folder` is absolute.
+/// Saves local edits, like those that `bun patch` has not committed. `folder` is absolute.
 #[cold]
 pub(crate) fn before_replacing(manager: &PackageManager, id: PackageID, folder: &[u8]) {
     if !is_older_copy(manager, id, folder) {
@@ -91,12 +93,17 @@ pub(crate) fn before_replacing(manager: &PackageManager, id: PackageID, folder: 
             );
         });
     }
-    let (Some(entry), Ok(copy)) = (open_older_cache_entry(manager, id), Dir::open(folder)) else {
+    let Ok(copy) = Dir::open(folder) else {
         return;
     };
-    if !is_edited(&copy, &entry) {
+    // Opened for each walk, because a walk leaves the handle at its end.
+    let entry = || open_older_cache_entry(manager, id);
+    let differs = entry().is_some_and(|entry| is_edited(&copy, &entry));
+    // Writing to a hard link changes the entry too.
+    if !differs && !was_written_after_install(&entry().unwrap_or(copy)) {
         return;
     }
+    let has = if differs { "has" } else { "may have" };
 
     let pkg = manager.lockfile.packages.get(id.index());
     let key = fmt_store_key(
@@ -109,7 +116,9 @@ pub(crate) fn before_replacing(manager: &PackageManager, id: PackageID, folder: 
     let key = bun_fmt::for_terminal(key);
     match patch_package::copy_cache_entry(Fd::cwd(), b"", folder, &to) {
         Ok(()) if is_silent => {}
-        Ok(()) => bun_core::warn!("{} has local changes. Saved a copy in {}", key, saved),
+        Ok(()) => bun_core::warn!("{} {} local changes. Saved a copy in {}", key, has, saved),
+        Err(_) if !differs && is_silent => {}
+        Err(err) if !differs => bun_core::warn!("could not save a copy of {}: {}", key, err.name()),
         Err(err) => {
             bun_core::Output::err(err, "failed to save the local changes to {}", (key,));
             bun_core::Global::exit(1);
@@ -118,20 +127,40 @@ pub(crate) fn before_replacing(manager: &PackageManager, id: PackageID, folder: 
 }
 
 fn is_edited(copy: &Dir, entry: &Dir) -> bool {
-    let manifest = ZBox::from_bytes(b"package.json");
-    let inode = |dir: &Dir| {
-        sys::fstatat(dir, &manifest)
-            .ok()
-            .map(|st| (st.st_dev, st.st_ino))
+    let is_shared = |path: &Path| {
+        let inode = |dir: &Dir| {
+            sys::fstatat(dir, path)
+                .ok()
+                .map(|st| (st.st_dev, st.st_ino))
+        };
+        inode(copy).is_some_and(|file| Some(file) == inode(entry))
     };
-    // `bun patch` makes a copy that shares no file with the cache.
-    if inode(copy).is_some_and(|file| Some(file) == inode(entry)) {
-        return false;
-    }
     let read = |dir: &Dir, path: &Path| sys::File::read_from(dir.fd(), path).ok();
+    // `bun patch` makes a copy that shares no file with the cache.
+    if is_shared(&Path::from(b"package.json".as_slice())) {
+        // Added and missing files are taken for the work of install scripts and pruning tools.
+        return any_file(entry, &[], &|path| {
+            !is_shared(path) && read(copy, path).is_some_and(|file| Some(file) != read(entry, path))
+        });
+    }
     let nested: [&bun_paths::OSPathSlice; 1] = [bun_paths::os_path_literal!("node_modules")];
     any_file(entry, &[], &|path| read(copy, path) != read(entry, path))
         || any_file(copy, &nested, &|path| !sys::exists_at(entry.fd(), path))
+}
+
+/// A guess: an install writes a package's files together.
+fn was_written_after_install(copy: &Dir) -> bool {
+    const INSTALL_SECONDS: u64 = 5;
+    let (oldest, newest) = (Cell::new(i64::MAX), Cell::new(i64::MIN));
+    let nested: [&bun_paths::OSPathSlice; 1] = [bun_paths::os_path_literal!("node_modules")];
+    any_file(copy, &nested, &|path| {
+        sys::fstatat(copy, path).is_ok_and(|stat| {
+            let written = sys::stat_mtime(&stat).sec;
+            oldest.set(oldest.get().min(written));
+            newest.set(newest.get().max(written));
+            newest.get().abs_diff(oldest.get()) > INSTALL_SECONDS
+        })
+    })
 }
 
 /// Also true if `dir` can't be listed.

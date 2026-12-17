@@ -383,9 +383,10 @@ impl Loader {
     }
 
     /// Unsets the proxy and TLS variables that a default `.env*` file set.
-    pub fn remove_default_file_transport(&mut self) {
+    pub fn remove_default_file_transport(&mut self, on_removed: &dyn Fn(&[u8])) {
         for key in self.default_file_transport.map.keys() {
             self.map.remove(key);
+            on_removed(key);
         }
     }
 

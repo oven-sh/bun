@@ -1,6 +1,6 @@
 import { file, spawn } from "bun";
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
-import { realpath, rm, writeFile } from "fs/promises";
+import { realpath, rename, rm, utimes, writeFile } from "fs/promises";
 import { bunExe, bunEnv as env, readdirSorted, tempDir } from "harness";
 import { createHash, randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
@@ -1759,5 +1759,77 @@ describe.concurrent("tarball re-extraction over an existing cache folder", () =>
     tgz = tarballOfVersion("2.0.0", padding);
     expect(await installFresh(String(dir))).toBe("2.0.0");
     expect(await cacheState(String(dir))).toEqual({ tmp: [], tarballFolders: 2 });
+  });
+});
+
+describe.concurrent.each(["hoisted", "isolated"])("the first install after an older Bun (%s)", linker => {
+  it.each([
+    { edit: "replace", oldCache: true, scanner: false, warning: "has" },
+    { edit: "replace", oldCache: true, scanner: true, warning: "has" },
+    { edit: "replace", oldCache: false, scanner: false, warning: "may have" },
+    { edit: "in place", oldCache: true, scanner: false, warning: "may have" },
+    { edit: "prune", oldCache: true, scanner: false, warning: null },
+    { edit: null, oldCache: true, scanner: false, warning: null },
+    { edit: null, oldCache: false, scanner: false, warning: null },
+  ])("saves only an edited package: %j", async ({ edit, oldCache, scanner, warning }) => {
+    const source = 'export const scanner = { version: "1", scan: async () => [] };';
+    await using server = Bun.serve({
+      port: 0,
+      fetch({ url }) {
+        const name = new URL(url).pathname.slice(1).replace(".tgz", "");
+        const manifest = { name, version: "1.0.0" };
+        const tgz = tarball({ "package.json": Buffer.from(JSON.stringify(manifest)), "index.js": Buffer.from(source) });
+        if (url.endsWith(".tgz")) return new Response(tgz);
+        const dist = {
+          tarball: url + ".tgz",
+          integrity: "sha512-" + createHash("sha512").update(tgz).digest("base64"),
+        };
+        return Response.json({ name, "dist-tags": { latest: "1.0.0" }, versions: { "1.0.0": { ...manifest, dist } } });
+      },
+    });
+    using dir = tempDir("older-install", {
+      "package.json": JSON.stringify({ dependencies: { pkg: "1.0.0", scan: "1.0.0" } }),
+      "bunfig.toml":
+        `[install]\nregistry = "${server.url}"\nlinker = "${linker}"\nglobalStore = false\n` +
+        (scanner ? '[install.security]\nscanner = "scan"\n' : ""),
+    });
+    const [cache, modules] = [join(String(dir), "cache"), join(String(dir), "node_modules")];
+    async function install() {
+      await using proc = spawn({
+        cmd: [bunExe(), "install", "--backend=hardlink"],
+        cwd: String(dir),
+        env: { ...env, BUN_INSTALL_CACHE_DIR: cache },
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+      return stderr;
+    }
+    await install();
+
+    // An older Bun wrote no tags, and had no hash in the names of cache entries.
+    for (const name of ["pkg", "scan"]) await rm(join(modules, name, ".bun-tag"));
+    for (const name of (await readdirSorted(cache)).filter(name => name.includes("@@@"))) {
+      await rm(join(cache, name, ".bun-tag"));
+      await rename(join(cache, name), join(cache, name.replace(/_[0-9a-f]{32}/, "")));
+    }
+    if (!oldCache) await rm(cache, { recursive: true });
+    // A scanner that can't be imported is installed in a pass of its own.
+    if (scanner) await rm(join(modules, "scan", "index.js"));
+    const index = join(modules, "pkg", "index.js");
+    for (const path of [index, join(modules, "pkg", "package.json")]) await utimes(path, 1e9, 1e9);
+    if (edit === "replace" || edit === "prune") {
+      await rm(index);
+    }
+    if (warning) await writeFile(index, "edited");
+
+    const saved = [...(await install()).matchAll(/pkg@1\.0\.0 (.*) local changes\. Saved a copy in (\S+)/g)];
+    expect({
+      saved: await Promise.all(
+        saved.map(async ([, has, path]) => [has, await file(join(String(dir), path, "index.js")).text()]),
+      ),
+      installed: await file(index).text(),
+    }).toEqual({ saved: warning ? [[warning, "edited"]] : [], installed: source });
   });
 });

@@ -7,7 +7,7 @@ Bun stores every package downloaded from the registry in a global cache at `~/.b
 
 Each name ends in the start of the tarball's integrity hash. A package that has no integrity hash, or that Bun downloaded with `--no-verify`, is cached by its URL instead.
 
-Older versions of Bun use other names and don't record the hash in `node_modules`. The first install after upgrading from one downloads and reinstalls each package, so run it without `--offline`, and commit pending [`bun patch`](/pm/cli/patch) edits first. If such a copy differs from its entry in the older cache, Bun saves it in `node_modules/.bun-edits-*` and prints a warning.
+Older versions of Bun use other names and don't record the hash in `node_modules`. The first install after upgrading from one downloads and reinstalls each package, so run it without `--offline`, and commit pending [`bun patch`](/pm/cli/patch) edits first. Bun saves a package that looks edited in `node_modules/.bun-edits-*` and prints a warning. The check can miss an edit, and can take the output of an install script for one.
 
 <Accordion title="Configuring cache behavior">
 

@@ -3381,7 +3381,8 @@ static void saveModuleExports(Zig::GlobalObject* globalObject, [[maybe_unused]] 
         if (variable.record && !variable.record->hasLiveExports() && Bun::isBunTest && !vm.hasCompiledCode()) {
             auto& patched = globalObject->onLoadPlugins.patchedVariables.ensure({ variable.environment, variable.offset.offset() }, [&] { return BunPlugin::OnLoad::PatchedVariable { JSC::Strong<JSObject> { vm, moduleNamespaceObject }, name }; }).iterator->value;
             if (patched.savedIn.isEmpty())
-                patched.original.set(vm, !saved ? variable.environment->readVariable(vm, variable.offset) : saved == overwritten ? JSValue() : saved);
+                patched.original.set(vm, !saved ? variable.environment->readVariable(vm, variable.offset) : saved == overwritten ? JSValue()
+                                                                                                                                 : saved);
             if (!patched.savedIn.containsIf([&](auto& each) { return each.first.get() == overwritten && each.second == name; }))
                 patched.savedIn.append({ JSC::Strong<JSObject> { vm, overwritten }, name });
             patched.wasPatchedThroughEvictedModule |= isEvicted;

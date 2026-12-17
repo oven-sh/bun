@@ -1,7 +1,9 @@
 import { heapStats } from "bun:jsc";
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, isWindows, tempDir, tls } from "harness";
-import { linkSync, statSync, symlinkSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { linkSync, readFileSync, statSync, symlinkSync } from "node:fs";
+import { join } from "node:path";
 import { hasHardenedMalloc } from "../../../aot/hardened-malloc";
 
 describe("heapStats() mimalloc integration", () => {
@@ -772,5 +774,149 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
     const liveBytes = [...profile.matchAll(/^\d+: (\d+) \[.*\] @ 0x/gm)].map(site => Number(site[1]));
     expect(liveBytes.reduce((sum, bytes) => sum + bytes, 0)).toBeGreaterThanOrEqual(128 << 20);
     expect(exitCode).toBe(0);
+  });
+});
+
+// gVisor maps memory on its host 2 MiB at a time, and a smaller MADV_DONTNEED splits that mapping. Once the host's
+// vm.max_map_count was used up, no page fault completed. https://github.com/oven-sh/bun/issues/50211
+// With malloc domains, memory is mapped and retired in smaller pieces.
+describe.concurrent.skipIf(!isLinux || hasHardenedMalloc)("discards of less than 2 MiB", () => {
+  const gVisor = "#1 SMP Sun Jan 10 15:06:54 PST 2016";
+  const linux = "#1 SMP PREEMPT_DYNAMIC";
+  const KiB = 1024;
+
+  function buildTracer() {
+    if (!Bun.which("cc")) return;
+    const dir = tempDir("log-small-discards", {});
+    afterAll(() => dir[Symbol.dispose]());
+    const tracer = join(String(dir), "log-small-discards");
+    const { status, stderr } = spawnSync("cc", ["-O0", "-o", tracer, join(import.meta.dir, "log-small-discards.c")]);
+    if (status !== 0) {
+      if (/linux\/(seccomp|filter|audit)\.h/.test(String(stderr))) return;
+      throw new Error(String(stderr));
+    }
+    if (spawnSync(tracer, ["/dev/null", linux, "true"]).status !== 77) return tracer;
+  }
+  // The garbage collector only discards pages that are smaller than its blocks.
+  const hasSmallPages = isLinux && /^KernelPageSize:\s+4 kB/m.test(readFileSync("/proc/self/smaps", "utf8"));
+  const tracer = hasSmallPages && !hasHardenedMalloc ? buildTracer() : undefined;
+
+  type Program = { args: string[]; files?: Record<string, string>; env?: Record<string, string> };
+
+  /** Their lengths. */
+  async function smallDiscards(version: string, { args, files = {}, env }: Program) {
+    using dir = tempDir("small-discards", files);
+    const log = join(String(dir), "discards.log");
+    await using proc = Bun.spawn({
+      cmd: [tracer!, log, version, bunExe(), ...args],
+      cwd: String(dir),
+      env: {
+        ...bunEnv,
+        // LeakSanitizer does not work under ptrace.
+        ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":"),
+        LSAN_OPTIONS: "detect_leaks=0",
+        // In place of libpas, which only that build has.
+        Malloc: isASAN ? "1" : undefined,
+        // The engine discards the pages of machine code that it frees, and has no option for that.
+        BUN_JSC_useJIT: "0",
+        // The event loop sweeps by itself when it waits, and spares nothing.
+        MIMALLOC_SCAVENGER: "0",
+        MIMALLOC_PURGE_HOLES_MIN_INTERVAL: "0",
+        MIMALLOC_PURGE_HOLES_LARGE_FLOOR: "0",
+        ...env,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toMatchObject({ exitCode: 0 });
+    return readFileSync(log, "utf8").split("\n").filter(Boolean).map(Number);
+  }
+
+  const cells: Program = {
+    args: [
+      "-e",
+      `let all = Array.from({ length: 30_000 }, (_, i) => ({ i }));
+      globalThis.kept = all.filter((_, i) => i % 500 === 0);
+      all = null;
+      Bun.gc(true);`,
+    ],
+  };
+  const isInCellBlock = (length: number) => length < 16 * KiB;
+
+  const buffers: Program = {
+    args: [
+      "-e",
+      `globalThis.kept = [8, 40, 160, 400].map(kibibytes => {
+        const all = Array.from({ length: 100 }, () => new Uint8Array(kibibytes * 1024).fill(1));
+        all.forEach((it, i) => i % 3 && it.buffer.transfer(0));
+        return all;
+      });
+      // Eight of these share a page, so each page keeps one, and only a sweep finds the whole 2 MiB between them.
+      const large = Array.from({ length: 100 }, () => new Uint8Array(500 * 1024).fill(1));
+      const purged = () => require("bun:jsc").heapStats().mimalloc.purged;
+      const before = purged();
+      large.forEach((it, i) => i % 7 && it.buffer.transfer(0));
+      for (const end = performance.now() + 4000; purged() - before < 8 << 20; await Bun.sleep(5))
+        if (performance.now() > end) throw new Error("no sweep");
+      Bun.gc(true);`,
+    ],
+  };
+
+  const scratch: Program = {
+    args: [
+      "-e",
+      `const payload = require("fs").readFileSync("large");
+      const { promise, resolve, reject } = Promise.withResolvers();
+      let left = 8 * payload.length;
+      const server = Bun.listen({
+        hostname: "127.0.0.1",
+        port: 0,
+        socket: {
+          data: (_, chunk) => void ((left -= chunk.length) || resolve()),
+          close: () => reject(new Error("closed")),
+          error: (_, error) => reject(error),
+        },
+      });
+      const client = require("net").connect(server.port, "127.0.0.1").on("error", reject);
+      for (let i = 0; i < 8; i++) client.write(payload);
+      await promise;
+      // The loop trims them a second after the last large read, and that shows nowhere if it discards nothing.
+      await Bun.sleep(1100);
+      await Bun.sleep(1);
+      process.exit(0);`,
+    ],
+    files: { large: Buffer.alloc(240 * KiB, "a").toString() },
+    env: { MIMALLOC_PURGE_DELAY: "-1" },
+  };
+
+  const cases: [string, Program, (length: number) => boolean, number][] = [
+    ["the blocks of the garbage collector", cells, isInCellBlock, 50],
+    ["the scratch of fs.readFileSync", scratch, it => it > 200 * KiB && it <= 224 * KiB, 1],
+    ["the receive buffer of the event loop", scratch, it => it > 456 * KiB && it <= 480 * KiB, 1],
+  ];
+  // An ArrayBuffer is not from this allocator there.
+  if (!isASAN) cases.push(["the gaps between buffers", buffers, it => it >= 16 * KiB, 80]);
+
+  test.skipIf(!tracer).each(cases)("%s: some on Linux, none on gVisor", async (_, program, isItsOwn, least) => {
+    const [onLinux, onGVisor] = await Promise.all([smallDiscards(linux, program), smallDiscards(gVisor, program)]);
+    expect(onLinux.filter(isItsOwn).length).toBeGreaterThanOrEqual(least);
+    expect(onGVisor).toEqual([]);
+  });
+
+  test.skipIf(!tracer).each([
+    ["MIMALLOC_MINIMAL_PURGE_SIZE", "0"],
+    ["BUN_JSC_decommitUnusedMarkedBlockPages", "1"],
+  ])("%s=%s brings them back on gVisor", async (name, value) => {
+    const lengths = await smallDiscards(gVisor, { ...cells, env: { [name]: value } });
+    expect(lengths.filter(isInCellBlock).length).toBeGreaterThanOrEqual(50);
+  });
+
+  test.skipIf(!tracer).each([
+    ["MIMALLOC_MINIMAL_PURGE_SIZE", "2MiB"],
+    ["MIMALLOC_ALLOW_THP", "2"],
+  ])("%s=%s ends them on Linux", async (name, value) => {
+    expect(await smallDiscards(linux, { ...cells, env: { [name]: value } })).toEqual([]);
+    if (!isASAN) expect(await smallDiscards(linux, { ...buffers, env: { [name]: value } })).toEqual([]);
   });
 });

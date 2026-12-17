@@ -32,6 +32,7 @@ wrap! {
     read(fd: c_int, buffer: *mut c_void, size: usize) -> isize;
     syscall(number: c_long, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> c_long;
     sysconf(setting: c_int) -> c_long;
+    uname(name: *mut c_void) -> c_int;
 }
 
 #[unsafe(no_mangle)]

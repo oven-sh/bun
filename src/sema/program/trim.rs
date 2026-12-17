@@ -160,10 +160,12 @@ impl<'s> Files<'s> {
         let cell = &self.modules[file.idx()];
         let trees = cell.trees();
         let hir = &trees.hir;
-        // The lists take about twice as much as their text, and only whole pages go back.
+        // The lists take about twice as much as their text, and nothing smaller goes back.
         let min_bytes = match is_any_size {
             true => 0,
-            false if bun_alloc::CAN_DISCARD_PAGES => bun_alloc::page_size() as u32,
+            false if bun_alloc::CAN_DISCARD_PAGES => {
+                bun_alloc::mimalloc::mi_os_minimal_purge_size() as u32
+            }
             false => return,
         };
         if !cell.adds_no_globals || !hir.owns_its_lists() || hir.source_len < min_bytes {

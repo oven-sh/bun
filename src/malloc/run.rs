@@ -208,10 +208,16 @@ impl Runs {
         fits.then_some(length << shift)
     }
 
-    /// The units of resident system pages that have no live block.
-    pub(crate) fn idle_units(self) -> u64 {
-        let per_page = os::page_size().div_ceil(self.unit_size());
-        bits::touched_groups(self.words()[RESIDENT].get(), per_page) & !self.occupied()
+    /// The units of resident granules that have no live block.
+    pub(crate) fn idle_units(self, granule: usize) -> u64 {
+        let (words, start) = (self.words(), self.page.start());
+        let per_granule = granule.div_ceil(self.unit_size());
+        // A page only starts at a multiple of a slice.
+        let skipped = ((start.next_multiple_of(granule) - start) >> self.shift()) as u32;
+        let free = (words[EXISTS].get() & !self.occupied()).unbounded_shr(skipped);
+        let resident = words[RESIDENT].get().unbounded_shr(skipped);
+        let idle = free & bits::touched_groups(resident, per_granule);
+        bits::whole_groups(idle, per_granule).unbounded_shl(skipped)
     }
 
     pub(crate) fn did_discard(self, units: u64, zeroed: u64) {

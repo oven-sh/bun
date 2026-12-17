@@ -527,6 +527,13 @@ extern "C" fn mi_os_has_overcommit() -> bool {
     os::has_overcommit()
 }
 
+/// For code that gives the system part of a block: only aligned multiples of this. A power of two, at least a system page.
+#[unsafe(no_mangle)]
+pub extern "C" fn mi_os_minimal_purge_size() -> usize {
+    thread::init_process();
+    arena::purge_granule()
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn mi_process_info(
     elapsed_msecs: Option<&mut usize>,

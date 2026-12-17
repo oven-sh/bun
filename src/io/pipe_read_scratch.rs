@@ -47,22 +47,14 @@ impl PipeReadScratch {
 
     #[cold]
     fn discard_grown_pages(&self) {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            let mut buffer = self.buffer.take();
-            let page_size = bun_core::page_size();
-            let spare = buffer.spare_capacity_mut();
-            let base = spare.as_ptr() as usize;
-            let start = (base + KEPT_LENGTH).next_multiple_of(page_size) - base;
-            let end = ((base + spare.len()) & !(page_size - 1)).saturating_sub(base);
-            if let Some(pages) = spare.get_mut(start..end) {
-                // SAFETY: whole pages of spare capacity, which nothing borrows or reads.
-                unsafe {
-                    libc::madvise(pages.as_mut_ptr().cast(), pages.len(), libc::MADV_DONTNEED)
-                };
-            }
-            self.buffer.set(buffer);
+        let mut buffer = self.buffer.take();
+        if let Some(grown) = buffer.spare_capacity_mut().get_mut(KEPT_LENGTH..) {
+            let grown = grown.as_mut_ptr_range();
+            let addresses = grown.start.expose_provenance()..grown.end.addr();
+            // SAFETY: spare capacity, which nothing borrows or reads.
+            unsafe { bun_alloc::discard_whole_granules(addresses) };
         }
+        self.buffer.set(buffer);
     }
 
     /// `None` while a borrower further up the stack still holds the guard.

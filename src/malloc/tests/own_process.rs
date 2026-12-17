@@ -359,46 +359,292 @@ mod with_system_pages_of_16_kib {
     }
 }
 
+type OnTrap = extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::ucontext_t);
+
+/// Calls `on_trap` in place of the system call, on this thread and those that it starts, unless one of `tests` jumps past
+/// that. Each has a code, how many steps it skips if it holds and if it does not, and an operand.
+fn trap(number: libc::c_long, tests: &[(u32, u8, u8, u32)], on_trap: OnTrap) {
+    use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_LD, BPF_RET};
+    let is_it = [
+        (BPF_LD | BPF_ABS, 0, 0, 0),
+        (BPF_JMP | BPF_JEQ, 0, tests.len() as u8 + 1, number as u32),
+    ];
+    let results = [libc::SECCOMP_RET_TRAP, libc::SECCOMP_RET_ALLOW].map(|it| (BPF_RET, 0, 0, it));
+    let step = |&(code, jt, jf, k): &(u32, u8, u8, u32)| libc::sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    };
+    let mut filter: Vec<_> = (is_it.iter().chain(tests).chain(&results))
+        .map(step)
+        .collect();
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    // SAFETY: all zeros is a `sigaction`, the handler suits its flag, and the pointers outlive the calls.
+    unsafe {
+        let mut action: libc::sigaction = core::mem::zeroed();
+        action.sa_sigaction = on_trap as *const () as libc::sighandler_t;
+        action.sa_flags = libc::SA_SIGINFO;
+        libc::sigaction(libc::SIGSYS, &raw const action, core::ptr::null_mut());
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize);
+        let mode = libc::SECCOMP_MODE_FILTER as usize;
+        assert_eq!(
+            libc::prctl(libc::PR_SET_SECCOMP, mode, &raw const program),
+            0
+        );
+    }
+}
+
+/// With domains, memory is mapped in smaller pieces.
+#[cfg(not(bun_hardened_malloc))]
+mod with_a_minimal_purge_size {
+    use core::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    const GRANULE: usize = 2 * MIB;
+
+    /// `body` discards whole granules at most. Then it runs with no minimal size and discards less, which fails and leaves
+    /// the memory resident. What it returns the first time has to be true. No thread may end, which discards its stack.
+    fn discards_no_less(body: impl Fn() -> bool) {
+        use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_LD};
+        static SMALL: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn count(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::ucontext_t) {
+            SMALL.fetch_add(1, Relaxed);
+        }
+        let argument = |index: u32| (BPF_LD | BPF_ABS, 0, 0, 16 + 8 * index);
+        let tests = [
+            argument(2),
+            (BPF_JMP | BPF_JEQ, 0, 5, libc::MADV_DONTNEED as u32),
+            argument(0),
+            (BPF_JMP | BPF_JSET, 2, 0, GRANULE as u32 - 1),
+            argument(1),
+            (BPF_JMP | BPF_JSET, 0, 1, GRANULE as u32 - 1),
+        ];
+        in_own_process(|| {
+            trap(libc::SYS_madvise, &tests, count);
+            Opt::ArenaEagerCommit.set(1);
+            Opt::Scavenger.set(0);
+            Opt::PurgeHolesMinInterval.set(0);
+            Opt::PurgeHolesLargeFloor.set(0);
+            Opt::MinimalPurgeSize.set((GRANULE / KIB) as isize);
+            assert!(body());
+            assert_eq!(SMALL.load(Relaxed), 0);
+            Opt::MinimalPurgeSize.set(0);
+            body();
+            assert_ne!(SMALL.load(Relaxed), 0);
+        });
+    }
+
+    fn free_three_slabs_in_four() -> Vec<usize> {
+        let mut blocks = allocate(2048, 16 * KIB);
+        blocks.retain(|it| it / SLICE % 4 != 0);
+        free(&blocks);
+        blocks
+    }
+
+    fn are_resident(blocks: &[usize]) -> bool {
+        count_resident(blocks) == blocks.len()
+    }
+
+    #[test]
+    fn a_slab_keeps_its_free_blocks() {
+        discards_no_less(|| {
+            let freed = one_of_each_slab(&mut allocate(256, 16 * KIB), 0);
+            free(&freed);
+            mi_on_thread_idle();
+            are_resident(&freed)
+        });
+    }
+
+    #[test]
+    fn a_page_of_runs_keeps_its_gaps() {
+        discards_no_less(|| {
+            [40 * KIB, 160 * KIB, 400 * KIB].into_iter().all(|size| {
+                let every_other: Vec<_> = allocate(100, size).into_iter().step_by(2).collect();
+                free(&every_other);
+                mi_on_thread_idle();
+                are_resident(&every_other)
+            })
+        });
+    }
+
+    #[test]
+    fn a_page_of_runs_gives_back_a_free_granule() {
+        discards_no_less(|| {
+            // A page has eight, so each keeps one, and most have four in a row that fill a granule.
+            let mut indices = 0..;
+            let mut freed = allocate(200, 8 * SLICE);
+            freed.retain(|_| indices.next().unwrap() % 7 != 0);
+            free(&freed);
+            mi_on_thread_idle();
+            count_resident(&freed) < freed.len() * 3 / 4
+        });
+    }
+
+    #[test]
+    fn a_page_of_runs_leaves_a_granule_that_it_shares() {
+        const NEIGHBOR: usize = 23 * SLICE;
+        discards_no_less(|| {
+            let pair = |_| (allocate(1, 50 * SLICE)[0], allocate(1, NEIGHBOR)[0]);
+            let (gaps, neighbors): (Vec<_>, Vec<_>) = (0..32).map(pair).unzip();
+            free(&gaps);
+            // Their pages fill the gaps, which start and end inside granules.
+            let mut freed = allocate(6 * gaps.len(), 8 * SLICE);
+            let first_or_last = |(index, gap): (usize, &usize)| gap + index % 2 * 40 * SLICE;
+            let kept: Vec<_> = gaps.iter().enumerate().map(first_or_last).collect();
+            freed.retain(|it| !kept.contains(it));
+            free(&freed);
+            mi_on_thread_idle();
+            neighbors.into_iter().all(|block| {
+                // SAFETY: the block has that many bytes, which `allocate` wrote.
+                let bytes = unsafe { &*at::<[u8; NEIGHBOR - TRAILER]>(block) };
+                bytes.iter().all(|&it| it == 1)
+            })
+        });
+    }
+
+    #[test]
+    fn free_slices_between_pages_stay() {
+        discards_no_less(|| {
+            let freed = free_three_slabs_in_four();
+            mi_collect(true);
+            are_resident(&freed)
+        });
+    }
+
+    #[test]
+    fn they_stay_without_a_purge_delay() {
+        discards_no_less(|| {
+            Opt::PurgeDelay.set(0);
+            are_resident(&free_three_slabs_in_four())
+        });
+    }
+
+    #[test]
+    fn the_free_that_completes_a_granule_gives_it_back_without_a_purge_delay() {
+        discards_no_less(|| {
+            Opt::PurgeDelay.set(0);
+            let blocks = allocate(20, 11 * SLICE);
+            free(&blocks);
+            count_resident(&blocks) == 0
+        });
+    }
+
+    #[test]
+    fn records_and_bitmaps_stay() {
+        discards_no_less(|| {
+            let blocks = allocate(8192, 16 * KIB);
+            free(&blocks);
+            mi_collect(true);
+            count_resident(&blocks) == 0
+        });
+    }
+
+    #[test]
+    fn a_zeroed_block_is_cleared_around_the_granules_that_are_discarded() {
+        const SIZE: usize = 5 * MIB + 500 * KIB;
+        discards_no_less(|| {
+            // After this one, the block starts and ends inside a granule.
+            allocate(1, MIB);
+            let old = mi_malloc(SIZE).expose_provenance();
+            for offset in [SLICE / 2, SIZE / 2, SIZE - SLICE / 2] {
+                // SAFETY: the block has more bytes than that.
+                unsafe { at::<u8>(old + offset).write(1) };
+            }
+            free(&[old]);
+            let new = mi_zalloc(SIZE).expose_provenance();
+            assert_eq!(new / SLICE, old / SLICE);
+            // SAFETY: the block has that many bytes, which are initialized.
+            unsafe { &*at::<[u8; SIZE]>(new) }.iter().all(|&it| it == 0)
+        });
+    }
+}
+
+mod under_a_kernel_of_version {
+    use core::ffi::CStr;
+    use std::sync::OnceLock;
+
+    use super::*;
+
+    const GVISOR: &CStr = c"#1 SMP Sun Jan 10 15:06:54 PST 2016";
+
+    fn minimal_purge_size(version: &'static CStr, variable: Option<&CStr>) -> usize {
+        static VERSION: OnceLock<&CStr> = OnceLock::new();
+        extern "C" fn uname(
+            _: libc::c_int,
+            _: *mut libc::siginfo_t,
+            context: *mut libc::ucontext_t,
+        ) {
+            let version = VERSION.get().unwrap().to_bytes_with_nul();
+            // SAFETY: the context is that of a call of `uname`, whose argument has room for the version.
+            unsafe {
+                let registers = &mut (*context).uc_mcontext;
+                #[cfg(target_arch = "x86_64")]
+                let [argument, result] =
+                    [libc::REG_RDI, libc::REG_RAX].map(|it| &raw mut registers.gregs[it as usize]);
+                #[cfg(target_arch = "aarch64")]
+                let [argument, result] = [&raw mut registers.regs[0]; 2];
+                let name = at::<libc::utsname>(*argument as usize);
+                (&raw mut (*name).version)
+                    .cast::<u8>()
+                    .copy_from(version.as_ptr(), version.len());
+                *result = 0;
+            }
+        }
+        VERSION.set(version).unwrap();
+        trap(libc::SYS_uname, &[], uname);
+        if let Some(value) = variable {
+            // SAFETY: no other thread reads the environment.
+            unsafe { libc::setenv(c"MIMALLOC_MINIMAL_PURGE_SIZE".as_ptr(), value.as_ptr(), 1) };
+        }
+        mi_os_minimal_purge_size()
+    }
+
+    #[test]
+    fn gvisor() {
+        let mapped_at_once = match cfg!(bun_hardened_malloc) {
+            true => 256 * KIB,
+            false => 2 * MIB,
+        };
+        in_own_process(|| assert_eq!(minimal_purge_size(GVISOR, None), mapped_at_once));
+    }
+
+    #[test]
+    fn gvisor_with_another_size_in_the_environment() {
+        in_own_process(|| assert_eq!(minimal_purge_size(GVISOR, Some(c"100KiB")), 128 * KIB));
+    }
+
+    #[test]
+    fn gvisor_with_no_size_in_the_environment() {
+        in_own_process(|| assert_eq!(minimal_purge_size(GVISOR, Some(c"0")), page_size()));
+    }
+
+    #[test]
+    fn linux() {
+        let version = c"#1 SMP Sun Jan 10 15:06:54 PST 2026";
+        in_own_process(|| assert_eq!(minimal_purge_size(version, None), page_size()));
+    }
+}
+
 /// A filter that was made by tracing a program leaves out what the vDSO answers.
 #[test]
 fn the_clock_takes_no_system_call_where_the_c_library_takes_none() {
-    use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_LD, BPF_RET};
     in_own_process(|| {
-        let step = |code: u32, jf, k| libc::sock_filter {
-            code: code as u16,
-            jt: 0,
-            jf,
-            k,
-        };
-        let mut filter = [
-            step(BPF_LD | BPF_ABS, 0, 0),
-            step(BPF_JMP | BPF_JEQ, 1, libc::SYS_clock_gettime as u32),
-            step(BPF_RET, 0, libc::SECCOMP_RET_TRAP),
-            step(BPF_RET, 0, libc::SECCOMP_RET_ALLOW),
-        ];
-        let program = libc::sock_fprog {
-            len: filter.len() as u16,
-            filter: filter.as_mut_ptr(),
-        };
         static WAS_CALLED: AtomicBool = AtomicBool::new(false);
-        extern "C" fn on_call(_: libc::c_int) {
+        extern "C" fn on_call(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::ucontext_t) {
             WAS_CALLED.store(true, Relaxed);
         }
+        trap(libc::SYS_clock_gettime, &[], on_call);
         let mut time = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        // SAFETY: the pointers outlive the calls, and the handler only stores to an atomic.
-        unsafe {
-            libc::signal(libc::SIGSYS, on_call as *const () as libc::sighandler_t);
-            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize);
-            let mode = libc::SECCOMP_MODE_FILTER as usize;
-            assert_eq!(
-                libc::prctl(libc::PR_SET_SECCOMP, mode, &raw const program),
-                0
-            );
-            libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut time);
-        }
+        // SAFETY: the pointer outlives the call.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut time) };
         let by_c_library = WAS_CALLED.load(Relaxed);
         free(&allocate(4, MIB));
         mi_on_thread_idle();

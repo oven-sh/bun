@@ -176,6 +176,11 @@ fn parse(text: &[u8], unit: Unit) -> Option<isize> {
 
 pub(crate) fn read_environment() {
     const PREFIX: &[u8] = b"mimalloc_";
+    #[cfg(all(target_os = "linux", not(miri)))]
+    if os::is_gvisor() {
+        let in_kib = crate::arena::MAPPED_BY_GVISOR / 1024;
+        Opt::MinimalPurgeSize.set_from(Source::Default, in_kib as isize);
+    }
     os::for_each_variable(PREFIX, &mut |entry| {
         let name_length = entry.iter().take_while(|&&it| it != b'=').count();
         let (variable, [_, value @ ..]) = entry.split_at(name_length) else {

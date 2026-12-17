@@ -106,8 +106,13 @@ impl Hole {
     }
 }
 
-/// Returns whole pages to the system, discarding their contents.
-fn discard_pages(start: usize, size: usize) {
+/// Returns the whole granules at `addresses` to the system, discarding their contents.
+fn discard_granules(addresses: core::ops::Range<usize>) {
+    let granule = mimalloc::mi_os_minimal_purge_size();
+    let start = addresses.start.next_multiple_of(granule);
+    let Some(size @ 1..) = (addresses.end / granule * granule).checked_sub(start) else {
+        return;
+    };
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const ADVICE: core::ffi::c_int = libc::MADV_DONTNEED;
     #[cfg(target_os = "macos")]
@@ -127,22 +132,17 @@ pub const CAN_DISCARD_PAGES: bool = cfg!(any(
     target_os = "macos"
 ));
 
-/// Returns the whole pages at `addresses` to the system, if it `CAN_DISCARD_PAGES`.
+/// Returns the multiples of `mi_os_minimal_purge_size` at `addresses` to the system, if it `CAN_DISCARD_PAGES`.
 ///
 /// # Safety
 /// The caller owns that memory and has exposed its provenance. Nothing reads it before writing to it.
-pub unsafe fn discard_whole_pages(addresses: core::ops::Range<usize>) {
+pub unsafe fn discard_whole_granules(addresses: core::ops::Range<usize>) {
     if cfg!(debug_assertions) {
         let first = ptr::with_exposed_provenance_mut::<u8>(addresses.start);
         // SAFETY: caller contract.
         unsafe { first.write_bytes(0xA5, addresses.len()) };
     }
-    let page_size = crate::page_size();
-    let start = addresses.start.next_multiple_of(page_size);
-    let end = addresses.end / page_size * page_size;
-    if start < end {
-        discard_pages(start, end - start);
-    }
+    discard_granules(addresses);
 }
 
 impl BlockChunk {
@@ -202,7 +202,7 @@ impl BlockChunk {
         });
     }
 
-    /// Once the chunk is full, discards those of the pages without a block in use.
+    /// Once the chunk is full, discards the granules that have one of the pages and no block in use.
     fn discard_empty_if_full(&self, pages: core::ops::Range<usize>, page_size: usize) {
         // `stop_filling` sets the flag before it reads the counts, so whoever comes second of the two sees that a page is
         // empty. The count is read only behind the flag: until the flag is set, the arena may lay another block into the
@@ -211,12 +211,14 @@ impl BlockChunk {
             return;
         }
         let own = self.whole_pages(page_size);
-        let mut pages = pages.start.max(own.start)..pages.end.min(own.end);
+        let granule = mimalloc::mi_os_minimal_purge_size().div_ceil(page_size);
+        let mut pages = (pages.start / granule * granule).max(own.start)
+            ..pages.end.next_multiple_of(granule).min(own.end);
         let is_empty =
             |page: usize| self.units_in_page(page, page_size).load(Ordering::SeqCst) == 0;
         while let Some(first) = pages.find(|&page| is_empty(page)) {
             let end = pages.find(|&page| !is_empty(page)).unwrap_or(pages.end);
-            discard_pages(first * page_size, (end - first) * page_size);
+            discard_granules(first * page_size..end * page_size);
         }
     }
 

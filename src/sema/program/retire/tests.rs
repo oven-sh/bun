@@ -119,6 +119,50 @@ fn late_free_keeps_page_in_use() {
     assert!(bytes.iter().all(|&byte| byte == 0xab));
 }
 
+#[test]
+#[cfg(target_os = "linux")]
+fn small_frees_give_back_the_granule_that_they_empty() {
+    use bun_alloc::mimalloc::Opt;
+    const GRANULE: usize = 512 << 10;
+    const SIZE: usize = 100 << 10;
+    let arena = MimallocArena::new();
+    let laid = std::iter::from_fn(|| arena.alloc_block(SIZE));
+    let mut laid = laid.peekable();
+    let chunk = laid.peek().expect("it shares a chunk").1;
+    let blocks: Vec<_> = laid.take_while(|it| it.1 == chunk).map(|it| it.0).collect();
+    let kept = blocks[blocks.len() / 2];
+    Opt::MinimalPurgeSize.set((GRANULE >> 10) as isize);
+    for &block in &blocks {
+        // SAFETY: it is that long, nothing else uses it, and it is freed once.
+        unsafe {
+            block.write_bytes(0xab, SIZE);
+            if block != kept {
+                BlockChunk::free_block(chunk, block, SIZE);
+            }
+        }
+    }
+    Opt::MinimalPurgeSize.set(0);
+    let granules_of =
+        |it: NonNull<u8>| it.addr().get() / GRANULE..=(it.addr().get() + SIZE - 1) / GRANULE;
+    let (first, last) = (
+        granules_of(blocks[0]),
+        granules_of(blocks[blocks.len() - 1]),
+    );
+    let mut discarded = 0;
+    for &block in &blocks {
+        let granule = granules_of(block).start().to_owned();
+        let stays = granules_of(kept).contains(&granule) || granule == *first.start();
+        // SAFETY: `kept` keeps the chunk alive, and the byte was written.
+        let byte = unsafe { block.read_volatile() };
+        // The chunk may end inside its last granule.
+        if stays || granule != *last.end() {
+            assert_eq!(byte, if stays { 0xab } else { 0 });
+        }
+        discarded += usize::from(byte == 0);
+    }
+    assert!(discarded * SIZE >= 3 * GRANULE);
+}
+
 struct Program<'a, 's> {
     files: &'a Files<'s>,
 }

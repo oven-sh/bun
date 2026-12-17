@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicU32, AtomicUsize};
 
 use crate::cell::{Link, Plain};
 use crate::lock::Lock;
-use crate::{os, stats};
+use crate::{arena, os, stats};
 
 pub(crate) trait Record: Sized + Sync + 'static {
     // SAFETY: the compiler rejects this constant for a type of which all zeros is not a value.
@@ -89,13 +89,13 @@ pub(crate) fn zeroed<T: Record>() -> Option<&'static T> {
     zeroed_slice(1, 1)?.first()
 }
 
-/// Gives the system the whole pages of `records`. Each field keeps its value or becomes zero, and either has to do.
+/// Gives the system the whole granules of `records`. Each field keeps its value or becomes zero, and either has to do.
 pub(crate) fn discard<T: Discardable>(records: &'static [T]) {
-    let (range, page) = (records.as_ptr_range(), os::page_size());
-    let start = range.start.expose_provenance().next_multiple_of(page);
-    if let size @ 1.. = (range.end.addr() / page * page).saturating_sub(start) {
+    let range = records.as_ptr_range();
+    let whole = arena::whole_granules(range.start.expose_provenance()..range.end.addr());
+    if !whole.is_empty() {
         // SAFETY: the range is in `records`, for which this is the same as storing zeros.
-        unsafe { os::discard(start, size) };
+        unsafe { os::discard(whole.start, whole.len()) };
     }
 }
 

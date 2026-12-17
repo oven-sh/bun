@@ -3965,6 +3965,27 @@ describe.concurrent("options", () => {
     });
   });
 
+  test("CI allows reading .only but rejects calling the saved function", async () => {
+    const wrapper = `
+      import { it, describe } from "vitest";
+      import { test, describe as suite } from "bun:test";
+      const methods = [it.only, describe.only, test.only, suite.only];
+      console.log(...methods.map(method => typeof method));
+    `;
+    const [read, call] = await Promise.all([
+      runTests({ "a.test.js": wrapper + `it("ordinary", () => {});` }, [], { CI: "true" }),
+      runTests({ "a.test.js": wrapper + `methods[0]("focused", () => {});` }, [], { CI: "true" }),
+    ]);
+    expect({ log: read.log, results: read.results, exitCode: read.exitCode }).toEqual({
+      log: ["function function function function"],
+      results: ["(pass) ordinary"],
+      exitCode: 0,
+    });
+    expect(call.log).toEqual(read.log);
+    expect(call.stderr).toContain(".only is disabled in CI environments");
+    expect(call.exitCode).toBe(1);
+  });
+
   test("{ only: true }", async () => {
     const files = {
       "a.test.js": `

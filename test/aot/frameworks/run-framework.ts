@@ -124,9 +124,11 @@ const keptHeaders = [
   "content-range",
   "allow",
 ];
+// Whether Next made an image or took it from a cache. For a page that depends on the clock.
+const headersOf = (method: string) => (method === "BYTES" ? [...keptHeaders, "x-nextjs-cache"] : keptHeaders);
 
 /**
- * `requests`: the lines of requests/<name>.txt, each `<what> <path> [<a header or a body>] -> <status> [<words that the answer holds>]`.
+ * `requests`: the lines of requests/<name>.txt, each `<what> <path> [<a header or a body>] -> <status> [<words>]`. The kept headers or the text of the answer must hold the words.
  * `statuses`: the same lines as the server answered them, or with why no answer came.
  */
 async function ask(base: string, requests: string[]) {
@@ -136,6 +138,7 @@ async function ask(base: string, requests: string[]) {
     const [, asked, status, words] = /^(.+?) -> (\d+)(?: (.+))?$/.exec(line) ?? [];
     if (!asked) throw new Error(`"${line}" gives no status`);
     const [method, written, extra] = asked.split(" ") as [string, string, string?];
+    if (method === "UNTIL" && !words) throw new Error(`"${line}" gives no words to ask until`);
     const headers: Record<string, string> = {};
     let body: string | FormData | undefined;
     let path = written;
@@ -175,8 +178,6 @@ async function ask(base: string, requests: string[]) {
           : method === "FORM" || method === "ACTION"
             ? "POST"
             : method;
-      // Whether Next made an image or took it from a cache. For a page that depends on the clock.
-      const kept = method === "BYTES" ? [...keptHeaders, "x-nextjs-cache"] : keptHeaders;
       let response: Response;
       let answered: string[];
       let lacksWords: boolean;
@@ -186,17 +187,20 @@ async function ask(base: string, requests: string[]) {
           method === "BYTES"
             ? await response.bytes().then(bytes => `${bytes.length} bytes, ${Bun.hash(bytes).toString(16)}`)
             : await response.text();
-        answered = [
-          `${asked} -> ${response.status} ${kept.map(name => `${name}=${(response.headers.get(name) ?? "-").replaceAll(base, "<base>")}`).join(" ")}`,
+        const kept = headersOf(method).map(
+          name => `${name}=${(response.headers.get(name) ?? "-").replaceAll(base, "<base>")}`,
+        );
+        const shown =
           method === "RSC"
             ? text
                 .split("\n")
                 .filter(each => /person|doubled|post |letters/.test(each))
                 .join(" ")
                 .replace(/"b":"[^"]*"/, '"b":"<build>"')
-            : visible(text).replaceAll(base, "<base>"),
-        ];
-        lacksWords = words !== undefined && !answered.join("\n").includes(words);
+            : visible(text).replaceAll(base, "<base>");
+        answered = [`${asked} -> ${response.status} ${kept.join(" ")}`, shown];
+        // In the headers and the text alone: the request has its own words in its path.
+        lacksWords = words !== undefined && !`${kept.join(" ")}\n${shown}`.includes(words);
         // No event says when Next has made a page again. Only its words show it, so UNTIL asks until they are there. Another status will not become them.
         if (method !== "UNTIL" || !lacksWords || response.status !== Number(status)) break;
         await Bun.sleep(5);

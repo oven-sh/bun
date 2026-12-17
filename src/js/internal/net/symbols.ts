@@ -7,8 +7,6 @@ export default {
   kDestroyOnRead: Symbol("kDestroyOnRead"),
   // True on a TLSSocket whose connection node:http's responses write to as well. They would overtake a write that waits in the stream's buffer.
   kSharesWrites: Symbol("kSharesWrites"),
-  // True on a socket whose connection an http2 session writes its frames to.
-  kCarriesHttp2: Symbol("kCarriesHttp2"),
   // net.Server.prototype method. node:http calls it on its own server, whose connections uWS accepts.
   kForeignListener: Symbol("kForeignListener"),
   // A function that node:http puts on a socket it handed to 'connect' or 'upgrade'. net.Socket calls it when the connection has closed.
@@ -34,6 +32,4 @@ export default {
   kStandaloneWrap: Symbol("kStandaloneWrap"),
   // The socket that is pushing what its handle has read, and that chunk, while it does.
   readInProgress: { socket: undefined as unknown, chunk: undefined as unknown },
-  // node:http puts a function here as it loads: whether its responses write to the connection of a socket, past the stream.
-  nodeHttp: { ownsConnection: undefined as ((socket) => boolean) | undefined },
 };

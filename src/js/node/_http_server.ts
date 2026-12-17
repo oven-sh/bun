@@ -50,7 +50,6 @@ const {
   kPsk,
   kRealListen,
   kSNIContexts,
-  nodeHttp,
   readInProgress,
 } = require("internal/net/symbols");
 const { getDefaultHighWaterMark } = require("internal/streams/state");
@@ -4506,7 +4505,6 @@ for (const key of Reflect.ownKeys(Server.prototype)) {
   if (key === "constructor") continue;
   serverPrototypeDescriptors[key] = { __proto__: null, ...Object.getOwnPropertyDescriptor(Server.prototype, key) };
 }
-nodeHttp.ownsConnection = socket => socket[kHandle] !== undefined;
 httpServerParts.initHttpServer = initHttpServer;
 httpServerParts.serverPrototypeDescriptors = serverPrototypeDescriptors;
 

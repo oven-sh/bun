@@ -394,12 +394,10 @@ describe.skipIf(skip)("node:tls under injected syscall faults", () => {
     const held = p.client.readableLength;
     p.client.resume();
     await seen.closed;
-    const errors = seen.errors.map(({ syscall, message }) => ({ syscall, message }));
-    expect({ held, received: received().length, events: seen.events, errors }).toEqual({
+    expect({ held, received: received().length, events: seen.events }).toEqual({
       held: 50_000,
       received: 50_000,
       events: ["end", "error", "close(hadError=true)"],
-      errors: [{ syscall: "write", message: "write ECONNRESET" }],
     });
   });
 

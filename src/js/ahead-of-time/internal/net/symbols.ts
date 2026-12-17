@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/net/symbols.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 aff9f150c6a2fd0b8bf09e4542ff9c4273b5a8937f85814198b4a0814debc2df.
+// Written against that file with the SHA-256 bee23a6b51043405ebb6a0b9de56cf3ae230c2499bba1f01c3e296229a884093.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 export default {
@@ -11,8 +11,6 @@ export default {
   kDestroyOnRead: Symbol("kDestroyOnRead"),
   // True on a TLSSocket whose connection node:http's responses write to as well. They would overtake a write that waits in the stream's buffer.
   kSharesWrites: Symbol("kSharesWrites"),
-  // True on a socket whose connection an http2 session writes its frames to.
-  kCarriesHttp2: Symbol("kCarriesHttp2"),
   // net.Server.prototype method. node:http calls it on its own server, whose connections uWS accepts.
   kForeignListener: Symbol("kForeignListener"),
   // A function that node:http puts on a socket it handed to 'connect' or 'upgrade'. net.Socket calls it when the connection has closed.
@@ -38,8 +36,6 @@ export default {
   kStandaloneWrap: Symbol("kStandaloneWrap"),
   // The socket that is pushing what its handle has read, and that chunk, while it does.
   readInProgress: { socket: undefined, chunk: undefined },
-  // node:http puts a function here as it loads: whether its responses write to the connection of a socket, past the stream.
-  nodeHttp: { ownsConnection: undefined },
 
   // Registered symbols: other modules name them by their keys. `bun run` asks the registry for one where a module spells it, and a test that has
   // replaced Symbol.for hears that: in such a run the modules ask there too, and nothing is asked here.
@@ -59,7 +55,6 @@ export default {
   readonly kArmHandshakeTimeout: unique symbol;
   readonly kDestroyOnRead: unique symbol;
   readonly kSharesWrites: unique symbol;
-  readonly kCarriesHttp2: unique symbol;
   readonly kForeignListener: unique symbol;
   readonly kHandleClosed: unique symbol;
   readonly kPreHandshakeWrite: unique symbol;
@@ -73,7 +68,6 @@ export default {
   readonly kUpgradeClientTLS: unique symbol;
   readonly kStandaloneWrap: unique symbol;
   readonly readInProgress: { socket: unknown; chunk: unknown };
-  readonly nodeHttp: { ownsConnection: ((socket: $Node.HttpServerSocket) => boolean) | undefined };
   readonly bunTlsSymbol: unique symbol;
   readonly bunSocketServerOptions: unique symbol;
   readonly kNativeSecureContextCtor: unique symbol;

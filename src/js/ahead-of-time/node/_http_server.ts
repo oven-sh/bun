@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 7fc6a1f4b0e95951b7f088f3da8a5e54299aa676078a2eb38f58c25417697349.
+// Written against that file with the SHA-256 15d50d4838c086532a4e7bef2d8f02d598f44fa727ddaaf1449f12b90add0434.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -4238,7 +4238,6 @@ function isPlainUnfinishedResponse(stream: $Node.AnyStream): boolean {
   );
 }
 streamInternals.isPlainUnfinishedResponse = isPlainUnfinishedResponse;
-netSymbols.nodeHttp.ownsConnection = socket => socket[kHandle] !== undefined;
 
 // What the other text asks of every request, in its order.
 function takeMethodAndVersion(res: $Node.ServerResponse, req: $Node.IncomingMessage): void {

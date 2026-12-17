@@ -443,6 +443,19 @@ impl<'s> Folder<'_, 's> {
         }
     }
 
+    fn note_read_above_declaration(&mut self, ident: ExprId, symbol: SymbolId) {
+        let Some(init) = self.find_initializer_of_stable_binding(symbol) else {
+            return;
+        };
+        if init > ident
+            && self.has_static_lookup(ident)
+            && !self.is_assignment_target(ident)
+            && !self.is_stored_by_mocks(symbol)
+        {
+            self.reads_above_declarations.push((ident, init));
+        }
+    }
+
     fn find_constant_of_initializer(&self, init: ExprId) -> Option<Constant> {
         if let FoldedValue::Constant(constant) = self.folded_value(init) {
             return Some(constant);
@@ -490,13 +503,16 @@ impl<'s> Folder<'_, 's> {
             _ => None,
         };
         let Some(init) = init else {
+            if let BindingKind::Const | BindingKind::Let = kind {
+                self.note_read_above_declaration(ident, symbol);
+            }
             return Folded::UNKNOWN;
         };
         if kind == BindingKind::Let
             && !self.is_assignment_target(ident)
             && let FoldedValue::Constant(constant) = self.folded_value(init)
         {
-            self.constants_of_lets.push((ident, constant));
+            self.constants_outside_dead_zones.push((ident, constant));
         }
         let is_const = kind == BindingKind::Const;
         let is_inlined = self.is_inlined_by_bun_run(ident, symbol, init);
@@ -553,13 +569,15 @@ impl<'s> Folder<'_, 's> {
         }
         Some(match value {
             DefineValue::Constant(constant) => self.decide(e, Decision::Constant(constant)),
-            DefineValue::GlobalPath([_])
+            DefineValue::GlobalPath([_]) | DefineValue::Syntax(_)
                 if self.is_delete_operand(e)
                     && self.bound.runtime.binding_of_defined_path(e) != Binding::Free =>
             {
                 self.decide(e, Decision::Constant(Constant::Number(0.0)))
             }
-            DefineValue::GlobalPath(path) => self.decide(e, Decision::GlobalPath(path)),
+            DefineValue::GlobalPath(path) | DefineValue::Syntax(path) => {
+                self.decide(e, Decision::GlobalPath(path))
+            }
             DefineValue::Data(data) => {
                 if let DataValue::Array(_) | DataValue::Object(_) = data {
                     self.conditions.insert(e, true);
@@ -591,6 +609,7 @@ impl<'s> Folder<'_, 's> {
             DefineValue::RuntimeValue(kind) => Some(kind),
             DefineValue::Constant(_)
             | DefineValue::GlobalPath(_)
+            | DefineValue::Syntax(_)
             | DefineValue::Data(_)
             | DefineValue::RuntimeConstant(_) => None,
         }

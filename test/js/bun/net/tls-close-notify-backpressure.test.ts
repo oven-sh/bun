@@ -1,7 +1,7 @@
 import type { Socket } from "bun";
 import { socketFaultInjection as fault } from "bun:internal-for-testing";
 import { afterEach, describe, expect, test } from "bun:test";
-import { tls as certs, isWindows, tempDir } from "harness";
+import { tls as certs, isMacOS, isWindows, tempDir } from "harness";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import https from "node:https";
@@ -398,6 +398,7 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
     version: (typeof versions)[number],
     request: string,
     serverSteps: unknown[],
+    serverDone: Promise<void>,
   ) {
     const client = tls.connect({ port, host: "127.0.0.1", ca: certs.cert, minVersion: version, maxVersion: version });
     const steps = ["connect"];
@@ -420,13 +421,20 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
       client.destroy();
     }, 30_000);
     try {
-      await Promise.race([stuck.promise, exchange(client, request, closed, steps)]);
+      await Promise.race([stuck.promise, exchange(client, request, closed, steps, serverDone)]);
     } finally {
       clearTimeout(deadline);
+      client.destroy();
     }
   }
 
-  async function exchange(client: tls.TLSSocket, request: string, closed: Promise<void>, steps: string[]) {
+  async function exchange(
+    client: tls.TLSSocket,
+    request: string,
+    closed: Promise<void>,
+    steps: string[],
+    serverDone: Promise<void>,
+  ) {
     client.pause();
     await once(client, "secureConnect");
     await new Promise<void>(resolve => client.write(request, () => resolve()));
@@ -440,7 +448,9 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
       server.close();
     }
     client.resume();
-    await closed;
+    await serverDone;
+    // macOS rate-limits resets, so the client may never hear of the close.
+    if (!isMacOS) await closed;
   }
 
   test.each(versions)("node:https: destroy() ends reads (%s)", async version => {
@@ -453,17 +463,18 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
     const destroyed = Promise.withResolvers<void>();
     server.on("secureConnection", socket => {
       socket.on("error", () => {});
-      socket.on("close", () => steps.push("close"));
+      socket.on("close", () => {
+        steps.push("close");
+        destroyed.resolve();
+      });
       steps.push("write", socket.write(big), socket.bytesWritten);
       socket.destroy();
       steps.push("destroyed");
-      destroyed.resolve();
     });
     await once(server.listen(0, "127.0.0.1"), "listening");
     try {
       const request = "GET /late HTTP/1.1\r\nHost: localhost\r\n\r\n";
-      await requestWithoutReading((server.address() as AddressInfo).port, version, request, steps);
-      await destroyed.promise;
+      await requestWithoutReading((server.address() as AddressInfo).port, version, request, steps, destroyed.promise);
       expect(requests).toEqual([]);
     } finally {
       server.close();
@@ -491,8 +502,7 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
         },
       },
     });
-    await requestWithoutReading(server.port, version, "late", steps);
-    await closed.promise;
+    await requestWithoutReading(server.port, version, "late", steps, closed.promise);
     expect(received).toEqual([]);
   });
 });

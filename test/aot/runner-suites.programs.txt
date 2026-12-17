@@ -31,6 +31,9 @@ test/js/bun/import-attributes/import-attributes.test.ts: suffixes of an import p
 test/js/bun/import-attributes/import-attributes.test.ts: suffixes of an import path > combined suffixes follow a fixed precedence, and look-alike queries are ignored
 test/js/bun/import-attributes/import-attributes.test.ts: suffixes of an import path > in the query of import.meta.glob
 test/js/bun/import-attributes/import-attributes.test.ts: suffixes of an import path > other kinds of files
+# A typed re-export of code is a module of its own in a compiled program.
+test/js/bun/import-attributes/import-attributes.test.ts: run > a re-export of code with its type does not run it again
+test/js/bun/import-attributes/import-attributes.test.ts: test --isolate > a re-export of code with its type does not run it again
 test/js/bun/resolve/import-query.test.ts: dynamic import of a .node addon ignores a query string suffix
 test/js/bun/resolve/import-query.test.ts: require of a .node addon with a query string reaches process.dlopen
 test/js/bun/resolve/import-query.test.ts: static import of a .node addon ignores a query string suffix

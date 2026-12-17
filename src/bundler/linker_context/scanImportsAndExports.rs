@@ -349,7 +349,11 @@ pub(crate) fn scan_imports_and_exports(
                         if !code_splitting {
                             // If we're not splitting, then import() is just a require() that
                             // returns a promise, so the imported file must be a CommonJS module
-                            if ast.exports_kind[other_file] == ExportsKind::Esm {
+                            if other_kind == ExportsKind::Esm
+                                // "__toESM" would make an export of every byte
+                                || (loaders[other_file] == Loader::Binary
+                                    && other_kind != ExportsKind::Cjs)
+                            {
                                 meta.flags[other_file].wrap = WrapKind::Esm;
                             } else {
                                 // TODO: introduce a NamedRequire for require("./foo").Bar AST nodes to support tree-shaking those.
@@ -482,7 +486,25 @@ pub(crate) fn scan_imports_and_exports(
                     }
                 }
             }
+
+            if code_splitting && output_format == Format::Esm {
+                for source_index in &reachable {
+                    let id = source_index.get() as usize;
+                    if id < dependency_wrapper.import_records.len()
+                        && entry_point_kinds[id] == EntryPoint::Kind::DynamicImport
+                        && dependency_wrapper.exports_kind[id]
+                            == ExportsKind::EsmWithDynamicFallback
+                        && dependency_wrapper.exports_names_of_commonjs(source_index.get())
+                    {
+                        let flags = &mut dependency_wrapper.flags[id];
+                        flags.default_export_is_namespace = true;
+                        flags.needs_synthetic_default_export = true;
+                    }
+                }
+            }
         }
+
+        mark_wrapped_cycles(meta.flags, ast.import_records);
 
         // Step 3: Resolve "export * from" statements. This must be done after we
         // discover all modules that can have dynamic exports because export stars
@@ -1074,6 +1096,7 @@ pub(crate) fn scan_imports_and_exports(
             for part_index in 0..parts_len {
                 let mut to_esm_uses: u32 = 0;
                 let mut promise_all_uses: u32 = 0;
+                let mut import_once_uses: u32 = 0;
                 let mut to_common_js_uses: u32 = 0;
                 let mut runtime_require_uses: u32 = 0;
                 let mut preload_uses: u32 = 0;
@@ -1153,6 +1176,17 @@ pub(crate) fn scan_imports_and_exports(
                                 ast.import_records[id].as_mut_slice()[import_record_index as usize]
                                     .flags
                                     .insert(ImportRecordFlags::CROSS_CHUNK_REQUIRE_DEFAULT);
+                            }
+                            if is_external_dyn && meta.flags[other_id].default_export_is_namespace {
+                                let flag = match kind {
+                                    ImportKind::Require => {
+                                        ImportRecordFlags::CROSS_CHUNK_REQUIRE_DEFAULT
+                                    }
+                                    _ => ImportRecordFlags::CROSS_CHUNK_IMPORT_DEFAULT,
+                                };
+                                ast.import_records[id].as_mut_slice()[import_record_index as usize]
+                                    .flags
+                                    .insert(flag);
                             }
 
                             // If this wasn't originally a "require()" call, then we may need
@@ -1247,6 +1281,15 @@ pub(crate) fn scan_imports_and_exports(
                                 .flags
                                 .insert(ImportRecordFlags::WRAP_WITH_TO_ESM);
                             to_esm_uses += 1;
+                            if kind == ImportKind::Dynamic
+                                && other_flags.wrap == WrapKind::Cjs
+                                && other_flags.is_required_in_try
+                            {
+                                ast.import_records[id].as_mut_slice()[import_record_index as usize]
+                                    .flags
+                                    .insert(ImportRecordFlags::KEEPS_ERROR_OF_COMMONJS);
+                                import_once_uses += 1;
+                            }
                         }
 
                         // If this is an ESM wrapper, also depend on the exports object
@@ -1293,15 +1336,18 @@ pub(crate) fn scan_imports_and_exports(
 
                     if kind == ImportKind::Stmt
                         && other_export_kind == ExportsKind::EsmWithDynamicFallback
-                        && ast.named_imports[id].values().iter().any(|import| {
+                        && ast.named_imports[id].iter().any(|(&import_ref, import)| {
                             import.import_record_index == import_record_index
-                                && !import.alias_is_star
-                                && import.alias.is_some_and(|alias| {
-                                    !meta.resolved_exports[other_id].contains(alias.slice())
-                                })
+                                && match import.alias_is_star {
+                                    true => (this.graph.symbols.get_const(import_ref))
+                                        .is_some_and(|it| it.starts_dotted_type()),
+                                    false => import.alias.is_some_and(|alias| {
+                                        !meta.resolved_exports[other_id].contains(alias.slice())
+                                    }),
+                                }
                         })
                     {
-                        // This imports a name from the dynamic export fallback object. Unlike
+                        // This reads a name from the dynamic export fallback object. Unlike
                         // esbuild, other imports do not depend on it: it keeps every export alive.
                         uses.generate_symbol_import_and_use(
                             source_index,
@@ -1425,6 +1471,13 @@ pub(crate) fn scan_imports_and_exports(
                         to_esm_uses,
                     );
 
+                    uses.generate_runtime_symbol_import_and_use(
+                        source_index,
+                        Index::part(part_index as u32),
+                        b"__importOnce",
+                        import_once_uses,
+                    );
+
                     // If there's a CommonJS require of an ES6 module, then we're going to need the
                     // "__toCommonJS" symbol from the runtime to wrap the exports object
                     uses.generate_runtime_symbol_import_and_use(
@@ -1469,6 +1522,29 @@ pub(crate) fn scan_imports_and_exports(
     }
 
     Ok(())
+}
+
+/// Not in esbuild, which moves no initializer out of a wrapper, so a cycle cannot see one too early.
+fn mark_wrapped_cycles(flags: &mut [js_meta::Flags], import_records: &[ImportRecordList<'_>]) {
+    if !flags.iter().any(|it| it.wrap == WrapKind::Esm) {
+        return;
+    }
+    // A wrapped file only imports wrapped files.
+    let imports: Vec<Vec<IndexInt>> = (flags.iter().zip(import_records))
+        .map(|(flags, records)| match flags.wrap {
+            WrapKind::None => Vec::new(),
+            _ => (records.iter())
+                .filter(|it| it.source_index.is_valid() && it.kind != ImportKind::Dynamic)
+                .map(|it| it.source_index.get())
+                .collect(),
+        })
+        .collect();
+    let (component_of, _) = bun_sema::components::strongly_connected_components(&imports);
+    for ((flags, imports), component) in flags.iter_mut().zip(&imports).zip(&component_of) {
+        flags.is_on_cycle = imports
+            .iter()
+            .any(|&it| component_of[it as usize] == *component);
+    }
 }
 
 /// "using a = b;" => "using resource = a = b; var a;"
@@ -1607,6 +1683,26 @@ impl DependencyWrapper<'_> {
         false
     }
 
+    /// Through "export *".
+    fn exports_names_of_commonjs(&self, source_index: IndexInt) -> bool {
+        let mut files = vec![source_index];
+        let mut next = 0;
+        while let Some(&file) = files.get(next) {
+            next += 1;
+            if self.exports_kind[file as usize] == ExportsKind::Cjs {
+                return true;
+            }
+            for &star in self.export_star_records[file as usize].iter() {
+                let other =
+                    self.import_records[file as usize].as_slice()[star as usize].source_index;
+                if other.is_valid() && !files.contains(&other.get()) {
+                    files.push(other.get());
+                }
+            }
+        }
+        false
+    }
+
     fn enter_export_star(&mut self, source_index: IndexInt) -> ExportStarEntry {
         // Terminate the traversal now if this file already has dynamic exports
         match self.exports_kind[source_index as usize] {
@@ -1703,6 +1799,7 @@ impl ExportStarContext {
                 self.on_stack.unset(source_index as usize);
                 continue;
             };
+            let nth = frame.next_record;
             frame.next_record += 1;
 
             // A lifted file's export star was `module.exports = ns`, so it re-exports `default` too.
@@ -1736,9 +1833,10 @@ impl ExportStarContext {
             if meta.flags[source_index as usize].wrap == WrapKind::None {
                 initialized_by = None;
                 if meta.flags[other_id].wrap == WrapKind::Esm {
-                    initialized_by = graph.ast.items_parts()[source_index as usize]
-                        .iter()
-                        .position(|part| part.import_record_indices.contains(&import_id))
+                    let parts = &graph.ast.items_parts()[source_index as usize];
+                    initialized_by = (nth..parts.len())
+                        .chain(0..nth.min(parts.len()))
+                        .find(|&it| parts[it].import_record_indices.contains(&import_id))
                         .map(|part_index| Dependency {
                             source_index: bun_ast::Index::init(source_index),
                             part_index: part_index as u32,

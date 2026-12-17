@@ -2644,6 +2644,12 @@ struct us_socket_t *us_internal_ssl_on_writable(struct us_socket_t *s) {
   return s;
 }
 
+/* A forceful close ends the reads for its owner. */
+static struct us_socket_t *ssl_dispatch_read(struct us_socket_t *s, char *output, int read) {
+  if (s->ssl_close_after_spill && s->ssl_pending_close_code == LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN) return s;
+  return us_dispatch_data(s, output, read);
+}
+
 /* The flight that SSL_read sealed stays held across the report, so what the owner writes there leaves with it. NULL once `s` is gone. */
 static struct us_socket_t *ssl_report_finished_handshake(struct us_socket_t *s, struct loop_ssl_data *loop_ssl_data,
                                                          int retry_parked_write) {
@@ -2678,7 +2684,7 @@ static struct us_socket_t *ssl_fail_established_session(struct us_socket_t *s, s
   ssl_flush_pending_events(s);
   if (ssl_gone(s)) return NULL;
   if (read) {
-    s = us_dispatch_data(s, output, read);
+    s = ssl_dispatch_read(s, output, read);
     if (!s || ssl_gone(s)) return NULL;
   }
   s->ssl_fatal_error = 1;
@@ -2821,7 +2827,7 @@ restart:
           ssl_flush_pending_events(s);
           if (ssl_gone(s)) return NULL;
           if (read) {
-            s = us_dispatch_data(s, output, read);
+            s = ssl_dispatch_read(s, output, read);
             if (!s || ssl_gone(s)) return NULL;
           }
           /* close_notify only closed the PEER's write side; when it rides in
@@ -2899,7 +2905,7 @@ restart:
          * clobber pending ciphertext. */
         ssl_flush_pending_events(s);
         if (ssl_gone(s)) return NULL;
-        s = us_dispatch_data(s, output, read);
+        s = ssl_dispatch_read(s, output, read);
         if (!s || ssl_gone(s)) return NULL;
         break;
       }
@@ -2924,7 +2930,7 @@ restart:
        * JS the session handler runs. */
       ssl_flush_pending_events(s);
       if (ssl_gone(s)) return NULL;
-      s = us_dispatch_data(s, output, read);
+      s = ssl_dispatch_read(s, output, read);
       if (!s || ssl_gone(s)) return NULL;
       loop_ssl_data->ssl_read_input = saved_input;
       loop_ssl_data->ssl_read_input_length = saved_length;
@@ -2990,7 +2996,7 @@ int us_internal_ssl_write(struct us_socket_t *s, const char *data, int length) {
 /* The records of every part share one batch, so they reach the kernel in one write. Returns the plaintext bytes taken, in order. */
 int us_internal_ssl_writev(struct us_socket_t *s, const struct us_iovec_t *iov, int count) {
   while (count && iov->iov_len == 0) iov++, count--;
-  if (us_socket_is_closed(s) || us_internal_ssl_is_shut_down(s) || count == 0) return 0;
+  if (us_socket_is_closed(s) || us_internal_ssl_is_shut_down(s) || s->ssl_shutdown_after_spill || count == 0) return 0;
 
   /* Fast-path connect attaches SSL eagerly on a SEMI_SOCKET (see
    * us_socket_group_connect_resolved_dns); on_open hasn't fired yet so

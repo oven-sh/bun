@@ -370,6 +370,8 @@ impl Route {
             }
         }
 
+        config.css_target = crate::cli::arguments::css_target(&args.serve_css_target);
+
         if let Some(minify_identifiers) = args.serve_minify_identifiers {
             config.minify.identifiers = minify_identifiers;
         } else if !is_development {
@@ -411,6 +413,16 @@ impl Route {
                     config.define.put(k, v);
                 }
             }
+        }
+
+        // `--tsconfig-override` wins over these on the server, and a page doesn't read it.
+        if let Some(jsx) = &args.jsx
+            && args.tsconfig_override.is_none()
+        {
+            config.jsx = bun_options_types::schema::api::Jsx {
+                side_effects: config.jsx.side_effects,
+                ..jsx.clone()
+            };
         }
 
         if !is_development {

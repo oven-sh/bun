@@ -23,6 +23,9 @@ extern "C" void Bun__VmHandle__refKeepAliveOf(const BunVmHandleRef*, const void*
 
 namespace Bun {
 
+// The timeout or the SIGINT of such a run of node:vm ends a wait.
+inline constinit std::atomic<unsigned> numberOfInterruptibleRuns;
+
 // For ThreadScheduler::tryRunElsewhere().
 constexpr WTF::Seconds patienceWithBriefCall = WTF::Seconds::fromMilliseconds(5);
 

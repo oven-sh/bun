@@ -1119,6 +1119,12 @@ static HashMap<String, int>* signalNameToNumberMap = nullptr;
 static HashSet<int>* signalsWithListeners = nullptr;
 static constinit JSC::SharedStateLock signalsWithListenersLock;
 
+extern "C" bool Bun__hasAnySignalListener()
+{
+    JSC::SharedStateLocker locker { signalsWithListenersLock };
+    return signalsWithListeners && !signalsWithListeners->isEmpty();
+}
+
 static const NeverDestroyed<String>* getSignalNames()
 {
     static const NeverDestroyed<String> signalNames[] = {

@@ -123,7 +123,9 @@ extern "C" void Bun__JSThreads__releaseEmptyPools(void* bunVM);
 extern "C" void Bun__JSThreads__swapStateOfThread();
 extern "C" void uws_for_each_unused_buffer(void (*)(void* start, size_t length));
 extern "C" void Bun__JSThreads__didWakeDormantThreads(const void* group);
-extern "C" bool Bun__JSThreads__mayWakeHeir(const void* group);
+extern "C" bool Bun__JSThreads__mayWakeThread(void* bunVM);
+extern "C" bool Bun__JSThreads__onlyWaitsForThreads(void* bunVM, uint32_t asyncJoins);
+extern "C" bool Bun__hasAnySignalListener();
 extern "C" void* Bun__getVM();
 void willCreateVM();
 void requireCellCage(VM&);
@@ -147,9 +149,25 @@ class ThreadHost final : public ThreadScheduler::Client {
         Bun__JSThreads__didFinishThread(m_group);
     }
 
-    bool mayRequestThreadByItself() final
+    bool mayWakeThreadByItself() final
     {
-        return m_group && Bun__JSThreads__mayWakeHeir(m_group);
+        return numberOfInterruptibleRuns.load() || Bun__JSThreads__mayWakeThread(Bun__getVM());
+    }
+
+    bool onlyWaitsForThreads(VM& vm) final
+    {
+        auto* clientData = WebCore::clientData(vm);
+        // The ticket of an asyncJoin() has the Thread and the promise.
+        unsigned asyncJoins = clientData->deferredWorkTimer.countWorkKeepingEventLoopAlive([](DeferredWorkTimer::Ticket& ticket) {
+            return ticket.dependencies().size() == 2 && ticket.dependencies()[0]->inherits<JSThread>();
+        });
+        return !Bun__hasAnySignalListener() && Bun__JSThreads__onlyWaitsForThreads(clientData->bunVM, asyncJoins);
+    }
+
+    void reportDeadlock(VM& vm, const String& message) final
+    {
+        auto* globalObject = defaultGlobalObject(vm);
+        Bun__JSThreads__reportUnjoined(globalObject, JSValue::encode(createError(globalObject, message)));
     }
 
     void didWakeDormantThreads() final
@@ -454,6 +472,11 @@ extern "C" void Bun__JSThreads__waitWhileDormant(VM* vm, bool hasWorkLeft, void 
 extern "C" bool Bun__JSThreads__areAllDormant(VM* vm)
 {
     return vm->group()->scheduler().areAllThreadsDormant();
+}
+
+extern "C" void Bun__JSThreads__endDormant(VM* vm)
+{
+    vm->group()->scheduler().endDormantThreads();
 }
 
 extern "C" void Bun__JSThreads__willWake(ThreadMailbox* mailbox)

@@ -24,7 +24,7 @@ interface Thread<T = unknown> {
    * A thread finishes when its function has returned, the promise that it returned (if any) has settled,
    * and its event loop has nothing left to wait for.
    *
-   * The calling thread runs no callbacks meanwhile. Use {@link asyncJoin} if the thread needs one of them.
+   * The calling thread runs no callbacks meanwhile. Use {@link asyncJoin} for an async function, which may need one of them.
    */
   join(): T;
 

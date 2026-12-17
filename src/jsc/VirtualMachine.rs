@@ -316,6 +316,8 @@ pub struct VirtualMachine {
 
     /// Used by bun:test to set global hooks for beforeAll, beforeEach, etc.
     pub is_in_preload: Cell<bool>,
+    /// The entry point of a program has begun. Not in a Worker, a test run, watch mode or the REPL.
+    pub(crate) is_driven_by_event_loop_alone: Cell<bool>,
     /// `Watcher::get_hash()` of the preload script currently loading.
     pub preload_hash: Cell<u32>,
     /// True if `load_preloads` kept the preload list for a reload that was deferred while it ran.
@@ -3070,6 +3072,7 @@ impl VirtualMachine {
             auto_killer: Default::default(),
             has_any_macro_remappings: Cell::new(false),
             is_in_preload: Cell::new(false),
+            is_driven_by_event_loop_alone: Cell::new(false),
             preload_hash: Cell::new(0),
             preloads_kept_for_reload: Cell::new(false),
             has_patched_run_main: Cell::new(false),
@@ -3514,6 +3517,7 @@ impl VirtualMachine {
             if promise.status() == crate::js_promise::Status::Rejected {
                 return Ok(promise);
             }
+            self.is_driven_by_event_loop_alone.set(true);
             // With nothing left it stays pending, for `report_unsettled_entry_point` after 'beforeExit'.
             let _ = (self.event_loop()).wait_for_entry_point(jsc::AnyPromise(promise));
         }

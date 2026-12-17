@@ -324,6 +324,7 @@ static bool isOptionThatCompiledCodeTakesFromEnvironment(const char* assignment)
         "jsThreadStacksPerCarrier"_s,
         "jsThreadStealDelay"_s,
         "jsThreadTimeSlice"_s,
+        "jsThreadWaitForHandlers"_s,
         "largeHeapSize"_s,
         "logJSThreadScheduler"_s,
         "mediumHeapSize"_s,
@@ -4206,8 +4207,15 @@ void GlobalObject::handleRejectedPromises()
             auto* promise = static_cast<JSC::JSPromise*>(promises.at(i).asCell());
             if (promise->isHandled())
                 continue;
-            if (JSC::threadsEnabled() && tryLeaveRejectionToThreadOfPromise(this, m_aboutToBeNotifiedRejectedPromises, promise, rejectionOwners.at(i).getObject())) [[unlikely]]
-                continue;
+            if (JSC::threadsEnabled()) [[unlikely]] {
+                if (tryLeaveRejectionToThreadOfPromise(this, m_aboutToBeNotifiedRejectedPromises, promise, rejectionOwners.at(i).getObject()))
+                    continue;
+                JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, JSC::ThreadScheduler::waitForDeliveries>(virtual_machine, promise);
+                if (scope.exception())
+                    return;
+                if (promise->isHandled())
+                    continue;
+            }
             // From here on a handler on this promise is late: promiseRejectionTracker(Handle) owes it 'rejectionHandled'.
             if (!m_aboutToBeNotifiedRejectedPromises.markReported(this, promise))
                 continue;

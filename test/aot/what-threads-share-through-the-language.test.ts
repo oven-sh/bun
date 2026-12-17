@@ -300,6 +300,18 @@ inBothModes("it is found to be shared", flags => {
         await new Thread(() => import("./late.mjs")).asyncJoin();
         console.log(list.length === 1); // shared`,
     },
+    "the importer of a module that a thread begins": {
+      "starts.mjs": `import { begun } from "./list.mjs"; new Thread(() => import("./waits.mjs")); while (!Atomics.load(begun, 0));`,
+      "waits.mjs": `import { begun } from "./list.mjs"; Atomics.store(begun, 0, 1); await new Promise(resolve => setTimeout(resolve, 40));`,
+      "list.mjs": `
+        export const list = [], begun = new Int32Array(1);
+        setTimeout(() =>
+          list.push(1)); // shared`,
+      "main.mjs": `
+        import { list } from "./list.mjs"; import "./starts.mjs"; import "./waits.mjs";
+        list.push(2); // shared
+        console.log(true);`,
+    },
     "the importer of a module that a thread lets go on": {
       "waits.mjs": `
         export const list = [];
@@ -424,6 +436,16 @@ inBothModes("it is found to be shared", flags => {
       new Thread(() => resolve()).join();
       await promise;
       console.log(log.length === 1);`,
+    "such a reaction that a thread has added": `
+      const log = [];
+      const { promise, resolve } = Promise.withResolvers();
+      const steps = (function* () {
+        ${unknown("promise")}.then(() =>
+          log.push(1)); // shared
+      })();
+      new Thread(() => void steps.next()).join();
+      new Thread(() => resolve()).join();
+      console.log(log.length === 1);`,
     "a list that a helper of the compiler opens": `
       let list = [1];
       const sum = items => { let total = 0; for (const item of items) total += item; return total; };
@@ -452,12 +474,26 @@ inBothModes("it is found to be shared", flags => {
       const first = generator.next(); // shared
       new Thread(() => resolve(true)).join();
       console.log((await first).value);`,
+    "a step of an async generator before the first thread, which asks for the next": `
+      const { promise, resolve } = Promise.withResolvers();
+      async function* later() { yield await promise; }
+      const generator = later();
+      const first = generator.next(); // shared
+      new Thread(() => void (generator.next(), resolve(true))).join();
+      console.log((await first).value);`,
     "a step of an untracked async generator before the first thread": `
       const { promise, resolve } = Promise.withResolvers();
       async function* later() { yield await promise; }
       const generator = ${unknown("later()")};
       const first = generator.next(); // shared
       new Thread(() => resolve(true)).join();
+      console.log((await first).value);`,
+    "a step of an untracked async generator before the first thread, which asks for the next": `
+      const { promise, resolve } = Promise.withResolvers();
+      async function* later() { yield await promise; }
+      const generator = ${unknown("later()")};
+      const first = generator.next(); // shared
+      new Thread(() => void (generator.next(), resolve(true))).join();
       console.log((await first).value);`,
     "what a getter of `then` hands over during asyncJoin()": `
       let current, handed;

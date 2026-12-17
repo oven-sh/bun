@@ -180,7 +180,7 @@ inBothModes("the library on a thread", flags => {
         return [exited];
       }).join();
       (async () => {
-        await exited;
+        await exited; // shared
         list.push(1); // shared
       })();
       ${nextThread("await Bun.sleep(1);")}

@@ -375,6 +375,19 @@ const rows = {
     const texts = [iter.text(broadcast.push()), iter.text(broadcast.push(chunks => elsewhere(chunks)))];
     assert.deepEqual(await Promise.all(texts), Array(2).fill("abcdefgh"));
   },
+  async "iter.share and broadcast: a consumer that has moved is refused"() {
+    const consumers = [
+      transform => iter.share(iterable(async value => value, ..."abcd")).pull(transform),
+      transform => iter.Broadcast.from(iterable(async value => value, ..."abcd")).broadcast.push(transform),
+    ];
+    for (const consume of consumers) {
+      const { promise, resolve } = Promise.withResolvers();
+      const [text] = new Thread(() => [iter.text(consume(chunks => promise.then(() => chunks)))]).join();
+      const refusal = assert.rejects(text, { name: "ConcurrentAccessError" });
+      new Thread(resolve);
+      await refusal;
+    }
+  },
   async "iter.broadcast: the producer"(elsewhere) {
     const { broadcast, writer } = iter.broadcast();
     const refused = { name: "ConcurrentAccessError" };

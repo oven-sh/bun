@@ -587,7 +587,20 @@ pub(super) fn has_delayed_requests() -> bool {
     port.has_requests_with_callbacks() && port.next_due_ns().is_some()
 }
 
-/// Its Thread has released the seat.
+/// A Thread can await for good. It claims a loop again as soon as it uses one.
+pub(super) fn give_up_poller_if_empty(_vm: &VirtualMachine) {
+    let seat = seats().current.get();
+    if seat.poller.take().is_some() {
+        seat.inbox.state.lock().polled_loop = None;
+    }
+    #[cfg(not(windows))]
+    {
+        release_poller_if_empty(_vm);
+        age_buffers_now_and_then();
+    }
+}
+
+/// Its Thread has released the seat, or given up the loop.
 #[cfg(not(windows))]
 pub(super) fn release_poller_if_empty(vm: &VirtualMachine) {
     let seats = seats();

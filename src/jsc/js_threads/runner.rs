@@ -48,6 +48,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__waitWithLocksSetAside(vm: &VM, wait: extern "C" fn());
     safe fn Bun__JSThreads__isStillAwaiting(vm: &VM) -> bool;
     safe fn Bun__JSThreads__waitWhileDormant(vm: &VM, has_work_left: bool, wait: extern "C" fn());
+    safe fn Bun__JSThreads__endDormant(vm: &VM);
     safe fn Bun__JSThreads__areAllDormant(vm: &VM) -> bool;
     safe fn Bun__JSThreads__countAwaitedImports(vm: &VM) -> u32;
     safe fn Bun__JSThreads__findDeadlockOfImports(vm: &VM, count: u32) -> bool;
@@ -337,6 +338,7 @@ impl VirtualMachine {
     /// `bun test --isolate` is done with the realm.
     pub(crate) fn end_js_threads_of_realm(&self) {
         if self.js_thread_group().is_some() {
+            Bun__JSThreads__endDormant(self.jsc_vm());
             super::alarms::cancel_all(self);
             Bun__JSThreads__terminateAndWait(self.jsc_vm());
             // A Thread can have ended by itself meanwhile.
@@ -747,6 +749,7 @@ pub fn perform_checkpoint(vm: &VirtualMachine) {
         let _ = crate::task::report_error_or_terminate(global, termination);
     }
     while vm.event_loop().drain_microtasks().is_ok()
+        && vm.is_js_thread()
         && Bun__JSThreads__hasRejectedPromises()
         && global.handle_rejected_promises().is_ok()
     {}
@@ -949,10 +952,12 @@ fn run_event_loop(vm: &VirtualMachine) {
             break;
         }
         if !vm.is_event_loop_alive_despite_errors() && !seats::has_news() {
-            if !Bun__JSThreads__isStillAwaiting(vm.jsc_vm()) {
+            if Bun__JSThreads__isStillAwaiting(vm.jsc_vm()) {
+                wait_while_dormant(vm);
+            } else if !seats::has_news() {
+                // Not even the callbacks of the promise that has just settled.
                 break;
             }
-            wait_while_dormant(vm);
             continue;
         }
         match vm.imports_that_alone_keep_js_thread() {
@@ -970,6 +975,7 @@ fn wait_while_dormant(vm: &VirtualMachine) {
         vm.auto_tick_active();
         vm.uws_loop().unref();
     }
+    seats::give_up_poller_if_empty(vm);
     // `has_work_left` takes the idle polls of all Threads of the VM off this loop's count.
     let has_work_left = vm.uws_loop().poll_count() > 0
         || vm.has_work_left()
@@ -982,22 +988,14 @@ fn wait_while_dormant(vm: &VirtualMachine) {
     group.unrefd_waits_ended.fetch_add(1, Ordering::SeqCst);
 }
 
-/// For the root it also counts what is unref'd on a Thread that is awaiting or has ended.
+/// For the root it also counts what is unref'd on a Thread that is awaiting.
 pub(crate) fn has_queued_work_or_wakeable_thread(vm: &VirtualMachine) -> bool {
     let Some(group) = vm.js_thread_group().filter(|_| !vm.is_js_thread()) else {
         return vm.has_queued_work();
     };
     // Between two waits the Thread refs this loop, so in this order one of the two is seen.
     let ended = group.unrefd_waits_ended.load(Ordering::SeqCst);
-    may_wake_heir(group)
-        || vm.has_queued_work()
-        || group.unrefd_waits_begun.load(Ordering::SeqCst) != ended
-}
-
-fn may_wake_heir(group: &Group) -> bool {
-    let count = Arc::strong_count(&group.wakers_of_heirs);
-    fence(Ordering::SeqCst);
-    count > 1
+    vm.has_queued_work() || group.unrefd_waits_begun.load(Ordering::SeqCst) != ended
 }
 
 /// To be kept with a timer or I/O that a Thread leaves behind, until the heir has been requested.
@@ -1009,12 +1007,23 @@ pub(super) fn count_waker_of_heir(vm: &VirtualMachine) -> Arc<()> {
     )
 }
 
-/// # Safety
-/// `group` is what `will_start_thread` returned.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__JSThreads__mayWakeHeir(group: *const c_void) -> bool {
-    // SAFETY: fn contract.
-    may_wake_heir(unsafe { &*group.cast::<Arc<Group>>() })
+// HOST_EXPORT(Bun__JSThreads__mayWakeThread, c)
+pub fn may_wake_thread(root: &VirtualMachine) -> bool {
+    let group = root.js_thread_group().expect("it has started a thread");
+    let count = Arc::strong_count(&group.wakers_of_heirs);
+    fence(Ordering::SeqCst);
+    // An unref'd channel is nobody's work, and a Worker can post to it.
+    count > 1 || crate::webcore::BroadcastChannel::is_any_open()
+}
+
+// HOST_EXPORT(Bun__JSThreads__onlyWaitsForThreads, c)
+pub fn only_waits_for_threads(root: &VirtualMachine, async_joins: u32) -> bool {
+    root.is_driven_by_event_loop_alone.get()
+        && !root.is_inspector_enabled()
+        && !crate::cpp::Bun__FFI__hasThreadsafeCallbacks()
+        && !crate::cpp::Bun__hasJobsForCheckpoint(root.global())
+        // All Threads together have one reference.
+        && !root.has_work_left_besides(1 + async_joins)
 }
 
 /// See `JSC::AwaitedImports`.

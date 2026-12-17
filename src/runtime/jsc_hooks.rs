@@ -96,6 +96,7 @@ pub(crate) struct RuntimeState {
     pub(crate) body_value_pool: Box<core::mem::ManuallyDrop<crate::webcore::body::HiveAllocator>>,
     /// `Bun.serve`'s `RequestContext` pools.
     pub(crate) request_pools: crate::server::RequestPools,
+    pub(crate) open_outboxes: crate::server::web_socket_outbox::OpenOutboxes,
     #[cfg(windows)]
     pub(crate) pipe_connect_queues: bun_io::ConnectQueues,
     /// The wrappers of the running `Bun.cron()` jobs of the main thread under `--hot`, which a reload stops.
@@ -339,6 +340,7 @@ fn init_runtime_state(
         #[cfg(windows)]
         pipe_connect_queues: Default::default(),
         request_pools: Default::default(),
+        open_outboxes: JsCell::default(),
         cron_jobs: JsCell::default(),
         cron_os_jobs: Default::default(),
         stat_watcher_scheduler: Cell::new(None),
@@ -1330,7 +1332,10 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     stop_dns_for_vm_teardown,
     stop_active_handles_for_vm_teardown,
     disarm_all_timers_for_vm_teardown,
-    send_last_messages_of_threads: crate::ipc_host::send_last_messages_of_threads,
+    send_last_messages_of_threads: |vm| {
+        crate::ipc_host::send_last_messages_of_threads(vm);
+        crate::server::web_socket_outbox::flush_before_exit(vm);
+    },
 };
 
 // ════════════════════════════════════════════════════════════════════════════

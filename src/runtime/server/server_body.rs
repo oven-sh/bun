@@ -1141,6 +1141,7 @@ impl<const SSL: bool> NewServer<SSL> {
 
     pub(crate) fn publish(
         &self,
+        this_value: JsWrapper<'_, Self>,
         cx: &mut JsScope<'_>,
         topic: JsLocal<'_>,
         rest: &[JsLocal<'_>],
@@ -1168,11 +1169,29 @@ impl<const SSL: bool> NewServer<SSL> {
         let payload = payload_from_js(global, "publish", *data, Accept::AnyOrNullish)?;
         let bytes = payload.bytes();
 
+        let throw_empty_topic = || global.throw(format_args!("publish requires a topic string"));
+        if bun_jsc::js_threads::enabled() {
+            if this_value.to_js().belongs_to_another_thread() {
+                if topic.slice().is_empty() {
+                    return Err(throw_empty_topic());
+                }
+                let message = super::web_socket_outbox::Message {
+                    socket: None,
+                    topic: Some(topic.slice()),
+                    payload: bytes.slice(),
+                    opcode: payload.opcode(),
+                    compress,
+                };
+                return super::web_socket_outbox::enqueue(global, this_value.to_js(), &message);
+            }
+            self.flush_outbox();
+        }
+
         if self.config.get().websocket.is_none() {
             return Ok(JSValue::js_number(0.0));
         }
         if topic.slice().is_empty() {
-            return Err(global.throw(format_args!("publish requires a topic string")));
+            return Err(throw_empty_topic());
         }
         let Some(app) = self.app() else {
             return Ok(JSValue::js_number(0.0));
@@ -1392,6 +1411,7 @@ impl<const SSL: bool> NewServer<SSL> {
         global: &JSGlobalObject,
     ) -> JsResult<()> {
         httplog!("onReload");
+        self.flush_outbox();
 
         if new_config.development != self.config.get().development {
             bun_core::warn!(

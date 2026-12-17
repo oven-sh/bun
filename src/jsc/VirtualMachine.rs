@@ -2784,7 +2784,7 @@ pub struct RuntimeHooks {
     pub stop_active_handles_for_vm_teardown: unsafe fn(vm: &VirtualMachine) -> SweepResult,
     /// Teardown only (never on a live VM): unlink every remaining EventLoopTimer.
     pub disarm_all_timers_for_vm_teardown: fn(),
-    /// The realm runs no more tasks: writes what its threads gave `process.send()`, without calling back.
+    /// The realm runs no more tasks: writes what its threads gave `process.send()` or a server's WebSockets, without calling back.
     pub send_last_messages_of_threads: fn(&VirtualMachine),
 }
 

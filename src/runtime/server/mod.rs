@@ -93,6 +93,9 @@ pub(crate) use html_bundle::HTMLBundle;
 pub(crate) mod server_web_socket;
 pub(crate) use server_web_socket::ServerWebSocket;
 
+#[path = "WebSocketOutbox.rs"]
+pub(crate) mod web_socket_outbox;
+
 #[path = "NodeHTTPResponse.rs"]
 pub(crate) mod node_http_response;
 pub(crate) use node_http_response::NodeHTTPResponse;
@@ -316,6 +319,8 @@ pub(crate) struct NewServer<const SSL: bool> {
 
     /// Only with threads. Set before there is a wrapper.
     shared_location: OnceCell<Box<server_body::Location>>,
+    /// As `shared_location`.
+    outbox: OnceCell<Box<web_socket_outbox::Outbox>>,
 
     /// Callbacks for the `ws` package's sockets, set by its first upgrade on this server. Boxed
     /// because every such `ServerWebSocket` points at it. The wrapper's `wsPackageHandlers` slot
@@ -1049,6 +1054,7 @@ impl<const SSL: bool> NewServer<SSL> {
         if self.terminated.replace(true) {
             return;
         }
+        self.close_outbox();
         self.with_websocket_handler(|handler| handler.app.set(None));
         if let Some(app) = self.app() {
             self.while_closing(|| {
@@ -1165,6 +1171,7 @@ impl<const SSL: bool> NewServer<SSL> {
 
         if phase == Phase::Drained {
             self.abort_handle.leave();
+            self.close_outbox();
             // The wrapper is the handlers' only GC root.
             self.js_value.downgrade();
             self.with_websocket_handler(WebSocketServerHandler::detach);
@@ -1311,6 +1318,7 @@ impl<const SSL: bool> NewServer<SSL> {
             node_socket_config: JsCell::new(None),
             inspector_server_id: core::cell::Cell::new(jsc::DebuggerId::init(0)),
             shared_location: OnceCell::new(),
+            outbox: OnceCell::new(),
             ws_package_handler: OnceCell::new(),
             _pin: core::marker::PhantomPinned,
         });
@@ -2532,6 +2540,18 @@ impl AnyServer {
 
     pub(crate) fn inspector_server_id(&self) -> jsc::DebuggerId {
         any_server_dispatch!(self, |s| s.inspector_server_id.get())
+    }
+
+    fn outbox(&self) -> &web_socket_outbox::Outbox {
+        any_server_dispatch!(self, |s| s.outbox.get()).expect("threads are enabled")
+    }
+
+    fn flush_outbox(&self) {
+        any_server_dispatch!(self, |s| s.flush_outbox());
+    }
+
+    fn write_from_outbox(&self, count: usize) {
+        any_server_dispatch!(self, |s| s.write_from_outbox(count));
     }
 
     fn on_websocket_opened(&self) {

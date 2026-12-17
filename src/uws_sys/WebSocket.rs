@@ -187,8 +187,64 @@ pub struct WebSockets {
     contexts: RefCell<Vec<Rc<WebSocketUpgradeContext>>>,
     topics: RefCell<Topics<&'static AnyWebSocket>>,
     shared: OnceCell<&'static SharedDeflate>,
+    /// How much a [`Burst`] has left buffered for a socket. It does not count towards the limit.
+    excused: RefCell<std::collections::BTreeMap<*mut us_socket_t, usize>>,
     /// Pinned because the loop, the app and the contexts store pointers to this struct.
     _pin: PhantomPinned,
+}
+
+/// Messages that have piled up and are written at once. A socket that was within its limit gets them all.
+pub struct Burst<'a> {
+    app: &'a WebSockets,
+    bytes: usize,
+    sockets: Vec<&'a AnyWebSocket>,
+}
+
+impl<'a> Burst<'a> {
+    pub fn new(app: &'a WebSockets) -> Self {
+        app.topics.borrow_mut().drain_all();
+        Self {
+            app,
+            bytes: 0,
+            sockets: Vec::new(),
+        }
+    }
+
+    pub fn will_send(&mut self, ws: &AnyWebSocket, len: usize) {
+        self.bytes += WebsocketHeader::frame_size(len, false);
+        self.excuse(ws);
+    }
+
+    pub fn will_publish(&mut self, topic: &[u8], len: usize) {
+        self.bytes += WebsocketHeader::frame_size(len, false);
+        let topics = self.app.topics.borrow();
+        if let Some(topic) = topics.find(topic) {
+            for &subscriber in topics.subscribers(topic) {
+                self.excuse(topics.receiver(subscriber));
+            }
+        }
+    }
+
+    fn excuse(&mut self, ws: &AnyWebSocket) {
+        let room = (ws.behavior().max_backpressure as usize).checked_sub(ws.get_buffered_amount());
+        if room.is_some_and(|room| room < self.bytes)
+            && (self.app.excused.borrow_mut()).insert(ws.us_socket(), usize::MAX)
+                != Some(usize::MAX)
+        {
+            // SAFETY: a closed socket is freed when the tick ends, and none ends during a burst.
+            self.sockets
+                .push(unsafe { bun_ptr::detach_lifetime_ref(ws) });
+        }
+    }
+}
+
+impl Drop for Burst<'_> {
+    fn drop(&mut self) {
+        self.app.topics.borrow_mut().drain_all();
+        for ws in self.sockets.iter().filter(|ws| !ws.socket().is_closed()) {
+            ws.excuse_at_most(ws.get_buffered_amount());
+        }
+    }
 }
 
 impl Drop for WebSockets {
@@ -205,6 +261,7 @@ impl WebSockets {
             loop_: Loop::get(),
             contexts: RefCell::default(),
             topics: RefCell::default(),
+            excused: RefCell::default(),
             shared: OnceCell::new(),
             _pin: PhantomPinned,
         })
@@ -687,13 +744,34 @@ impl AnyWebSocket {
         let limit = self.behavior().max_backpressure as usize;
         match self.get_buffered_amount() {
             0 => SendStatus::Success,
-            buffered if limit != 0 && limit < buffered => SendStatus::Dropped,
+            buffered if limit != 0 && limit < buffered && self.excused() < buffered - limit => {
+                SendStatus::Dropped
+            }
             _ => SendStatus::Backpressure,
         }
     }
 
+    #[cold]
+    fn excused(&self) -> usize {
+        let excused = self.context().app.get().excused.borrow();
+        excused.get(&self.us_socket()).copied().unwrap_or(0)
+    }
+
+    fn excuse_at_most(&self, bytes: usize) {
+        let mut excused = self.context().app.get().excused.borrow_mut();
+        if bytes == 0 {
+            excused.remove(&self.us_socket());
+        } else if let Some(excused) = excused.get_mut(&self.us_socket()) {
+            *excused = bytes.min(*excused);
+        }
+    }
+
+    pub fn is_over_backpressure_limit(&self) -> bool {
+        self.send_status() == SendStatus::Dropped
+    }
+
     fn drops_message(&self) -> bool {
-        let drops = self.send_status() == SendStatus::Dropped;
+        let drops = self.is_over_backpressure_limit();
         if drops && self.behavior().close_on_backpressure_limit {
             self.socket().shutdown_read();
         }
@@ -704,6 +782,14 @@ impl AnyWebSocket {
     #[inline]
     pub fn send(&self, message: &[u8], opcode: Opcode, compress: bool) -> SendStatus {
         self.send_frame(message, opcode, compress, true)
+    }
+
+    /// For a message whose sender can no longer be told that it was dropped. True if `send` would have dropped it.
+    pub fn send_past_limit(&self, message: &[u8], opcode: Opcode, compress: bool) -> bool {
+        let was_over_limit = self.drops_message();
+        self.drain_topics();
+        self.write_message(message, opcode, compress, true);
+        was_over_limit
     }
 
     pub fn send_frame(
@@ -1140,6 +1226,7 @@ extern "C" fn on_writable(ws: &AnyWebSocket) -> *mut us_socket_t {
     let before = ws.get_buffered_amount();
     ws.write(b"");
     let after = ws.get_buffered_amount();
+    ws.excuse_at_most(after);
 
     if before == 0 || before > after {
         if state.is_shutting_down() {
@@ -1165,6 +1252,7 @@ extern "C" fn on_close(ws: &AnyWebSocket, _: c_int, reason: *mut c_void) -> *mut
     let state = ws.state();
     #[cfg(windows)]
     ws.context().app.loop_.unref();
+    ws.excuse_at_most(0);
     // SAFETY: uSockets calls `on_close` once per socket.
     unsafe { c::uws_socket_on_upgraded_close(ws) };
     if !state.is_shutting_down.replace(true) {

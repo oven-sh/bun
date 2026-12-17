@@ -1081,6 +1081,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
             };
             if bun_core::js_threads::enabled() {
                 server.share_location();
+                server.open_outbox();
             }
             let server = crate::generated_bindgen::server::$js::wrap(server, global_object);
             let server_ref: &$ServerType = &server;

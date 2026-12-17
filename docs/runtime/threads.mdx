@@ -754,7 +754,7 @@ If a handler on a `Thread` throws and the server has no `error()`, Bun prints th
 
 With `--hot`, `Bun.serve()` only reloads a server that the same thread started. Use `--watch` if each run starts new threads.
 
-A server, socket, `Subprocess`, `FileSink`, shell command or `new RedisClient()` is kept to the thread that created it. Other threads can read a server's `url`, `hostname` and `port`, but `reload()` and `stop()` throw a `ConcurrentAccessError`. `Bun.redis` opens one connection for each thread that uses it.
+A server, socket, `Subprocess`, `FileSink`, shell command or `new RedisClient()` is kept to the thread that created it. Other threads can read a server's `url`, `hostname` and `port` and [send to its WebSockets](#websockets-of-a-server), but `reload()` and `stop()` throw a `ConcurrentAccessError`. `Bun.redis` opens one connection for each thread that uses it.
 
 That still holds after the thread has ended. If one of its callbacks is needed then, such as the `pull()` of a body that another thread reads, Bun runs it on a new thread that can use what the ended one has created. That new thread needs the native thread of the ended one. If a later thread is blocked there in a native call, such as `Bun.spawnSync()` or a `bun:ffi` function, the callback waits until the call returns.
 
@@ -792,6 +792,28 @@ A thread that is ending can cancel the timers of an async `Bun.build()` plugin o
 `console` messages from different threads don't interleave. While a thread waits for the reader of its output, other threads keep running, though they can slow down. All threads share the counters, timers and groups of `console`.
 
 `process.send()` serializes the message at once, and the main thread's event loop sends it and calls the callback. Only the main thread can pass a handle.
+
+### WebSockets of a server
+
+Any thread can call `server.publish()`. On a `ServerWebSocket` it can read `data` and `readyState`, and call `send()`, `publish()`, their `Text` and `Binary` forms, `ping()` and `pong()`. The other methods, such as `close()` and `subscribe()`, throw a `ConcurrentAccessError`. So does assigning to `ws.data`.
+
+```ts
+Bun.serve({
+  fetch: (request, server) => void server.upgrade(request),
+  websocket: {
+    message(ws, message) {
+      new Thread(() => ws.send(render(message)));
+    },
+  },
+});
+```
+
+The call copies the message into a queue, and the server's thread sends it from its event loop. Messages keep their order. One that is queued goes before whatever the server's thread does next, including `send()`, `subscribe()`, `close()` and `stop()`. `process.exit()` sends what is queued for a server of the main thread.
+
+- **The result is the number of bytes queued**, never `-1`. It's `0` if the server has closed its connections. `send()` also returns `0` if the socket has closed, or if an earlier message found it over its `backpressureLimit` and it still is. A message that `send()` has queued is sent even past that limit, unless the connection ends first.
+- **`publish()` doesn't report on the subscribers.** It returns the number of bytes even if there are none, or if one misses the message because it's over its `backpressureLimit`.
+- **A client that has kept up gets everything that piled up in the queue.** If a socket is within its `backpressureLimit` when the queue is written, the backlog from that write doesn't count towards the limit, also for `closeOnBackpressureLimit`. Later messages count until the socket is back under the limit, so a subscriber that reads more slowly than you publish still misses some, or is closed.
+- **Nothing is sent while the server's thread is blocked**, so wait with `asyncJoin()`. Once 64 MB of sent messages or 16 MB of published ones are waiting for a server, the call throws a `ConcurrentAccessError`.
 
 ## Requests, blobs and signals
 

@@ -1160,8 +1160,8 @@ const cases = {
                   ? m
                   : await new Thread(
                       () => (
-                        refused(() => ws.send("no"), "foreign send"),
-                        refused(() => server.publish("/", "no"), "foreign publish"),
+                        refused(() => ws.subscribe("/"), "foreign subscribe"),
+                        same(server.publish("/", "no"), 2, "foreign publish"),
                         m
                       ),
                     ).asyncJoin();
@@ -1201,7 +1201,11 @@ const cases = {
             const [owner, other] = pick(board) ?? [id];
             if (owner !== id)
               refused(
-                pick([() => other.send("no"), () => other.close(), () => other.ping(), () => other.terminate()]),
+                pick([
+                  () => other.close(),
+                  () => other.terminate(),
+                  ...(other instanceof WebSocket ? [() => other.send("no"), () => other.ping()] : []),
+                ]),
                 "foreign socket",
               );
             await hop();

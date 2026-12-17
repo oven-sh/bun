@@ -18,6 +18,9 @@ export const ServeSwitches = b.dictionary(
 /** What only `node:http` passes, next to `onNodeHTTPRequest`. */
 export const NodeHTTPServeOptions = b.dictionary({ fd: b.i32.optional }, { fromJS: true, allowArray: true });
 
+/** See WebSocketOutbox.rs. */
+const queuedByOtherThreads = { threads: "any", passThis: true } as const;
+
 /** What `Bun.serve` returns. There is one class for each `NewServer<SSL>`. */
 function server(name: string) {
   return b.class({
@@ -25,6 +28,7 @@ function server(name: string) {
     refCounted: true,
     finalize: true,
     thisValue: "js_value",
+    ownerTakesTasks: true,
     memoryCost: true,
     lockedMembers: ["prototype"],
     /** GC roots for the handlers (the struct keeps raw copies for the request path) and for the C++ route list. */
@@ -75,6 +79,7 @@ function server(name: string) {
         capability: "js",
         throws: true,
         length: 3,
+        ...queuedByOtherThreads,
       },
       ref: { returns: b.self, passThis: true, rustName: "do_ref" },
       reload: {
@@ -140,13 +145,15 @@ const send = {
   returns: b.any.returning("number"),
   capability: "js",
   throws: true,
+  ...queuedByOtherThreads,
 } as const;
-const control = { args: { data: b.any }, returns: b.any.returning("number"), capability: "js", throws: true } as const;
+const control = { ...send, args: { data: b.any } } as const;
 const publish = {
   args: { topic: b.any, data: b.any, compress: b.any },
   returns: b.any.returning("number"),
   capability: "js",
   throws: true,
+  ...queuedByOtherThreads,
 } as const;
 const topic = { args: { topic: b.any }, returns: b.bool, capability: "js", throws: true } as const;
 
@@ -179,7 +186,7 @@ export const ServerWebSocket = b.class({
     publish,
     publishBinary: { ...publish, length: 2 },
     publishText: { ...publish, length: 2 },
-    readyState: { getter: b.i32, pure: true },
+    readyState: { getter: b.i32, pure: true, threads: "any" },
     remoteAddress: { getter: b.any.returning("string", "undefined"), cache: true, capability: "js", throws: true },
     resume: {},
     send,

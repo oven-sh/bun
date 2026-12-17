@@ -160,7 +160,8 @@ function tally(low: number, add: number, step: number, by: number, turns: number
   const out: unknown[] = [];
   const divisor = (by & 7) + 1;
   let held: number | undefined = undefined;
-  for (let turn = 0; turn !== turns; turn++) {
+  // With the fault that the flag plants the first condition never ends the loop.
+  for (let turn = 0; turn !== turns && turn < 100; turn++) {
     if (held !== undefined && -1 < held && held <= 1000) out.push((held / divisor) | 0);
     else out.push("none");
     held = (low | 0) + ((add + turn * step) | 0);

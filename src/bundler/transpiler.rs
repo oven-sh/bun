@@ -2243,6 +2243,7 @@ impl<'a> Transpiler<'a> {
         let entries: Vec<Box<[u8]>> = self.options.entry_points.to_vec();
         let top_level_dir = Fs::FileSystem::get().top_level_dir();
 
+        self.resolve_queue.reserve(entries.len());
         for _entry in entries.iter() {
             let entry = Self::normalize_entry_point_path(_entry);
 
@@ -2361,36 +2362,51 @@ impl<'a> Transpiler<'a> {
         import_path_format: options::ImportPathFormat,
         others: &mut no_bundle::OtherOutputs,
     ) {
-        while let Some(item) = self.resolve_queue.pop_front() {
+        /// A reset saves page faults, but takes longer than those of one small file.
+        const FILES_PER_ARENA_RESET: usize = 16;
+
+        let queue = core::mem::take(&mut self.resolve_queue);
+        self.output_files.reserve(queue.len());
+        let mut arena = Arena::new();
+        let mut runtime_cache = Default::default();
+        for (index, item) in queue.iter().enumerate() {
             bun_ast::Expr::data_store_reset();
             bun_ast::Stmt::data_store_reset();
             bun_ast::store_ast_alloc_heap::reset();
+            if index.is_multiple_of(FILES_PER_ARENA_RESET) {
+                arena.reset();
+            }
 
             let errors_before = self.log().errors.get();
-            let output_file =
-                match self.build_with_resolve_result_eager(&item, import_path_format, others) {
-                    Ok(Some(f)) => f,
-                    Ok(None) => continue,
-                    Err(err) => {
-                        // Print errors (unlike parse errors) add nothing to the
-                        // log, and an unlogged failure exits 0 with no output.
-                        if self.log().errors.get() == errors_before {
-                            let path: &[u8] = item.path_const().map(|p| p.text).unwrap_or(b"");
-                            let message: &str = match err {
-                                crate::Error::JsPrinter(js_printer::Error::StackOverflow) => {
-                                    "Maximum call stack size exceeded while generating code for"
-                                }
-                                _ => "Failed to generate code for",
-                            };
-                            self.log().add_error_fmt(
-                                None,
-                                bun_ast::Loc::EMPTY,
-                                format_args!("{} \"{}\"", message, bstr::BStr::new(path)),
-                            );
-                        }
-                        continue;
+            let output_file = match self.build_with_resolve_result_eager(
+                &arena,
+                &mut runtime_cache,
+                item,
+                import_path_format,
+                others,
+            ) {
+                Ok(Some(f)) => f,
+                Ok(None) => continue,
+                Err(err) => {
+                    // Print errors (unlike parse errors) add nothing to the
+                    // log, and an unlogged failure exits 0 with no output.
+                    if self.log().errors.get() == errors_before {
+                        let path: &[u8] = item.path_const().map(|p| p.text).unwrap_or(b"");
+                        let message: &str = match err {
+                            crate::Error::JsPrinter(js_printer::Error::StackOverflow) => {
+                                "Maximum call stack size exceeded while generating code for"
+                            }
+                            _ => "Failed to generate code for",
+                        };
+                        self.log().add_error_fmt(
+                            None,
+                            bun_ast::Loc::EMPTY,
+                            format_args!("{} \"{}\"", message, bstr::BStr::new(path)),
+                        );
                     }
-                };
+                    continue;
+                }
+            };
             self.output_files.push(output_file);
         }
     }
@@ -2399,18 +2415,20 @@ impl<'a> Transpiler<'a> {
     fn reject_duplicate_output_paths(&mut self) -> crate::Result<()> {
         use std::io::Write as _;
 
+        let mut seen = bun_hash::FxHashSet::<&[u8]>::default();
+        seen.reserve(self.output_files.len());
+        let mut dest_paths = self.output_files.iter().map(|file| &*file.dest_path);
+        if dest_paths.all(|path| path.is_empty() || seen.insert(path)) {
+            return Ok(());
+        }
+
         let mut by_dest_path: bun_collections::StringArrayHashMap<Vec<usize>> = Default::default();
-        let mut has_duplicates = false;
         for (index, file) in self.output_files.iter().enumerate() {
             if file.dest_path.is_empty() {
                 continue;
             }
             let entry = by_dest_path.get_or_put(&file.dest_path);
-            has_duplicates |= entry.found_existing;
             entry.value_ptr.push(index);
-        }
-        if !has_duplicates {
-            return Ok(());
         }
 
         let mut msg: Vec<u8> = Vec::new();
@@ -2447,9 +2465,10 @@ impl<'a> Transpiler<'a> {
         Ok(())
     }
 
-    #[optimize(size)]
     fn build_with_resolve_result_eager(
         &mut self,
+        arena: &Arena,
+        runtime_cache: &mut crate::inline_runtime::RuntimeCache,
         resolve_result: &resolver::Result,
         import_path_format: options::ImportPathFormat,
         others: &mut no_bundle::OtherOutputs,
@@ -2469,11 +2488,9 @@ impl<'a> Transpiler<'a> {
         })
         .unwrap_or(options::Loader::File);
 
-        let mut file_path = Fs::Path::init(file_path_text);
-
         let top_level_dir = Fs::FileSystem::get().top_level_dir();
-        let rel = bun_paths::Path::relative(top_level_dir, file_path_text);
-        file_path.pretty = crate::linker::dupe(&rel);
+        let pretty =
+            || crate::linker::dupe(&bun_paths::Path::relative(top_level_dir, file_path_text));
 
         let mut output_file = options::OutputFile::zero_value();
         output_file.src_path = file_path_text.into();
@@ -2515,7 +2532,7 @@ impl<'a> Transpiler<'a> {
 
                 let mut data_url_body = Vec::new();
                 let parse_opts = ParseOptions {
-                    arena: self.arena,
+                    arena,
                     log: self.log(),
                     path: bun_paths::fs::Path::init(file_path_text),
                     loader,
@@ -2545,6 +2562,8 @@ impl<'a> Transpiler<'a> {
                 };
 
                 if !self.options.transform_only {
+                    let mut file_path = Fs::Path::init(file_path_text);
+                    file_path.pretty = pretty();
                     let origin = self.options.origin.url();
                     if !self.options.target.is_bun() {
                         crate::Linker::link::<false, false>(
@@ -2570,13 +2589,10 @@ impl<'a> Transpiler<'a> {
                 let buffer_writer = js_printer::BufferWriter::init();
                 let mut writer = js_printer::BufferPrinter::init(buffer_writer);
 
-                // Same `self.arena` that `parse_opts.arena` used to build
-                // `result.ast` above. (`bun build` is one-shot — `self.arena`
-                // here is `cli_arena()` and lives for the process.)
-                let print_arena: &Arena = self.arena;
                 let helpers = crate::inline_runtime::replace_runtime_import(
-                    print_arena,
+                    arena,
                     &self.options,
+                    runtime_cache,
                     &mut result,
                 )?;
                 info = no_bundle::FileInfo::for_js(
@@ -2597,7 +2613,7 @@ impl<'a> Transpiler<'a> {
                 let ParseResult { ast, source, .. } = result;
                 self.print_with_source_map_maybe(
                     has_source_map,
-                    print_arena,
+                    arena,
                     ast,
                     &source,
                     &mut writer,
@@ -2617,7 +2633,7 @@ impl<'a> Transpiler<'a> {
                 let contents = match bun_sys::File::read_from(bun_sys::Fd::cwd(), file_path_text) {
                     Ok(contents) => contents,
                     Err(err) => {
-                        self.log_read_error(file_path.pretty, err.name());
+                        self.log_read_error(pretty(), err.name());
                         return Ok(None);
                     }
                 };
@@ -2637,7 +2653,7 @@ impl<'a> Transpiler<'a> {
                     loader,
                     file_path_text,
                     resolve_result.dirname_fd,
-                    file_path.pretty,
+                    pretty(),
                 ) {
                     Some(output) => (output_file.value, info) = output,
                     None => return Ok(None),
@@ -2652,7 +2668,7 @@ impl<'a> Transpiler<'a> {
             | options::Loader::Copy
             | options::Loader::Napi => {
                 if let Err(err) = self.build_copied_file_output(&mut output_file) {
-                    self.log_read_error(file_path.pretty, err.name());
+                    self.log_read_error(pretty(), err.name());
                     return Ok(None);
                 }
             }
@@ -2728,7 +2744,7 @@ impl<'a> Transpiler<'a> {
                 Some(template.content_hash(crate::ContentHasher::run(output)));
         }
 
-        let mut dest_path = Vec::new();
+        let mut dest_path = Vec::with_capacity(template.data.len() + rel_to_root.len());
         template
             .print(&mut dest_path, true)
             .expect("write to Vec<u8>");

@@ -896,7 +896,6 @@ impl BuildCommand {
             };
 
             let mut max_path_len: usize = 0;
-            let mut size_padding: usize = 0;
 
             let is_narrow = summary_ignores_dot_slash(output_files);
 
@@ -904,10 +903,6 @@ impl BuildCommand {
                 let padding = 2 + usize::from(f.dest_path.starts_with(b"./") && !is_narrow);
                 max_path_len =
                     max_path_len.max(strings::trim_prefix(&f.dest_path, b"./").len() + padding);
-                size_padding = size_padding.max(bun_fmt::count(format_args!(
-                    "{}",
-                    bun_fmt::size(f.size, Default::default())
-                )));
             }
 
             if ctx.bundler_options.compile {
@@ -1172,12 +1167,10 @@ impl BuildCommand {
                 Output::flush();
             }
 
-            for f in output_files.iter() {
-                size_padding = size_padding.max(bun_fmt::count(format_args!(
-                    "{}",
-                    bun_fmt::size(f.size, Default::default())
-                )));
-            }
+            let sizes: Vec<_> = (output_files.iter())
+                .map(|f| bun_fmt::size(f.size, Default::default()).to_string())
+                .collect();
+            let size_padding = sizes.iter().map(|size| size.len()).max().unwrap_or(0);
 
             if let Err(err) =
                 bun_bundler::output_file::buffer_overwritten_sources(output_files, root_dir.fd)
@@ -1186,7 +1179,7 @@ impl BuildCommand {
                 exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
             }
 
-            for f in output_files.iter() {
+            for (f, size) in output_files.iter().zip(&sizes) {
                 use bun_io::Write as _;
 
                 if let Err(err) = f.write_to_disk(root_dir.fd) {
@@ -1251,15 +1244,8 @@ impl BuildCommand {
                 }
 
                 writer.splat_byte_all(b' ', padding_count)?;
-                write!(writer, "{}  ", bun_fmt::size(f.size, Default::default()));
-                writer.splat_byte_all(
-                    b' ',
-                    size_padding
-                        - bun_fmt::count(format_args!(
-                            "{}",
-                            bun_fmt::size(f.size, Default::default())
-                        )),
-                )?;
+                writer.write_all(size.as_bytes());
+                writer.splat_byte_all(b' ', size_padding - size.len() + 2)?;
 
                 if Output::enable_ansi_colors_stdout() {
                     writer.write_all(b"\x1b[2m");

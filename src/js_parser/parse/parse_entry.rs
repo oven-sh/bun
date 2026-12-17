@@ -687,7 +687,7 @@ impl<'a> JavaScriptParser<'a, '_> {
         // The buffer is already arena-backed, so this is a plain move.
         p.symbols = symbols;
 
-        p.prepare_for_visit_pass();
+        p.prepare_for_visit_pass(&[]);
 
         let mut final_expr = expr;
 
@@ -1106,7 +1106,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         bun_crash_handler::scoped_action!(bun_crash_handler::Action::Visit(source.path.text));
 
         let mut visit_tracer = bun_core::perf::trace("JSParser::visit");
-        p.prepare_for_visit_pass();
+        p.prepare_for_visit_pass(stmts);
         p.scan_for_hidden_module(stmts);
         for directive in directives {
             p.check_for_legacy_octal_escape(directive.loc);
@@ -1405,6 +1405,39 @@ impl<'a, 'log> Parser<'a, 'log> {
                 stmts: p.arena.alloc_slice_copy(&[p.s(local, loc)]).into(),
                 declared_symbols,
                 can_be_removed_if_unused: true,
+                ..Default::default()
+            });
+        }
+
+        let is_commonjs_by_name =
+            matches!(p.options.module_type, options::ModuleType::Cjs) && !p.has_es_module_syntax;
+        if p.assigned_var_require.is_valid()
+            && p.options.features.allow_runtime
+            && (is_commonjs_by_name
+                || [p.exports_ref, p.module_ref]
+                    .iter()
+                    .any(|it| p.symbols[it.inner_index() as usize].use_count_estimate > 0))
+        {
+            let (ref_, loc) = (p.assigned_var_require, bun_ast::Loc::EMPTY);
+            p.record_usage_of_runtime_require();
+            let local = S::Local {
+                kind: js_ast::LocalKind::KVar,
+                decls: G::DeclList::init_one(G::Decl {
+                    binding: p.b(B::Identifier { r#ref: ref_ }, loc),
+                    value: Some(p.value_for_require(loc)),
+                }),
+                ..Default::default()
+            };
+            let mut declared_symbols =
+                bun_ast::DeclaredSymbolList::init_capacity(1).expect("unreachable");
+            declared_symbols.append_assume_capacity(DeclaredSymbol {
+                ref_,
+                is_top_level: true,
+            });
+            before.push(js_ast::Part {
+                stmts: p.arena.alloc_slice_copy(&[p.s(local, loc)]).into(),
+                declared_symbols,
+                symbol_uses: p.take_symbol_uses(),
                 ..Default::default()
             });
         }

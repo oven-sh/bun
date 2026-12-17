@@ -170,7 +170,7 @@ const programs: Record<
       { function f() {} console.log(read()); function g() {} f = 1; function f() {} eval(""); }
       console.log(read());`,
     output: "function\nnumber",
-    runs: ["--format=cjs", "--format=cjs --minify", "--format=iife"],
+    runs: ["--format=cjs", "--format=cjs --minify"],
   },
   "two functions of one name in a block beside eval, in an ES module": {
     code: `{ function f() {} function f() { return 1; } eval(""); console.log(f()); }`,

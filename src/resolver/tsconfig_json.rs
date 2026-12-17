@@ -135,6 +135,34 @@ pub(crate) enum JsxField {
 
 pub(crate) type JsxFieldSet = EnumSet<JsxField>;
 
+/// The JSX options that bunfig.toml, a `--jsx-*` flag or `Bun.build({ jsx })` states. The files of the project's
+/// tsconfig.json do not decide them.
+#[derive(Clone, Copy, Default)]
+pub struct StatedJsx {
+    pub(crate) fields: JsxFieldSet,
+    /// The tsconfig.json nearest to the working directory. `None` under `--tsconfig-override`.
+    pub(crate) project: Option<&'static TSConfigJSON>,
+}
+
+impl StatedJsx {
+    pub(crate) fn fields_of(user: &bun_options_types::schema::api::Jsx) -> JsxFieldSet {
+        use bun_options_types::schema::api::{JsxOrigin, JsxRuntime};
+        [
+            (JsxField::Factory, !user.factory.is_empty()),
+            (JsxField::Fragment, !user.fragment.is_empty()),
+            (JsxField::ImportSource, !user.import_source.is_empty()),
+            (JsxField::Runtime, user.runtime != JsxRuntime::_none),
+            (
+                JsxField::Development,
+                user.development_origin == JsxOrigin::Stated,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(field, is_stated)| is_stated.then_some(field))
+        .collect()
+    }
+}
+
 pub struct TSConfigJSON {
     pub(crate) abs_path: Box<[u8]>,
 
@@ -159,6 +187,8 @@ pub struct TSConfigJSON {
 
     pub jsx: options::jsx::Pragma,
     pub(crate) jsx_flags: JsxFieldSet,
+    /// This file and those it extends, each with the fields of `jsx_flags` that come from it.
+    pub(crate) jsx_files: Vec<(Box<[u8]>, JsxFieldSet)>,
 
     pub(crate) preserve_imports_not_used_as_values: Option<bool>,
 
@@ -185,6 +215,7 @@ impl Default for TSConfigJSON {
             paths: PathsMap::default(),
             jsx: options::jsx::Pragma::default(),
             jsx_flags: JsxFieldSet::empty(),
+            jsx_files: Vec::new(),
             preserve_imports_not_used_as_values: Some(false),
             emit_decorator_metadata: None,
             experimental_decorators: None,
@@ -231,6 +262,16 @@ impl TSConfigJSON {
             bun_core::scoped_log!(alloc, "destroy(TSConfigJSON) = {:p}", boxed.as_ref());
         }
         drop(boxed);
+    }
+
+    /// One name for a file, through whichever link its directory was reached.
+    pub(crate) fn name_jsx_files_by_real_path(&mut self) {
+        let mut buffer = bun_paths::path_buffer_pool::get();
+        for (file, _) in &mut self.jsx_files {
+            if let Ok(real) = bun_sys::realpath(&bun_paths::Path::from(&**file), &mut buffer) {
+                *file = real.into();
+            }
+        }
     }
 
     pub(crate) fn has_base_url(&self) -> bool {
@@ -299,26 +340,53 @@ impl TSConfigJSON {
     }
 
     pub fn merge_jsx(&self, current: options::jsx::Pragma) -> options::jsx::Pragma {
+        self.merge_jsx_fields(current, self.jsx_flags)
+    }
+
+    /// `merge_jsx`, where what a file of the project states gives way to `user`.
+    pub fn merge_jsx_under(
+        &self,
+        user: &StatedJsx,
+        current: options::jsx::Pragma,
+    ) -> options::jsx::Pragma {
+        let mut fields = self.jsx_flags;
+        if let Some(project) = user.project
+            && !fields.is_disjoint(user.fields)
+        {
+            for (file, of_file) in &self.jsx_files {
+                if project.jsx_files.iter().any(|(path, _)| path == file) {
+                    fields -= *of_file & user.fields;
+                }
+            }
+        }
+        self.merge_jsx_fields(current, fields)
+    }
+
+    fn merge_jsx_fields(
+        &self,
+        current: options::jsx::Pragma,
+        fields: JsxFieldSet,
+    ) -> options::jsx::Pragma {
         let mut out = current;
 
-        if self.jsx_flags.contains(JsxField::Factory) {
+        if fields.contains(JsxField::Factory) {
             out.factory = self.jsx.factory.clone();
         }
 
-        if self.jsx_flags.contains(JsxField::Fragment) {
+        if fields.contains(JsxField::Fragment) {
             out.fragment = self.jsx.fragment.clone();
         }
 
-        if self.jsx_flags.contains(JsxField::ImportSource) {
+        if fields.contains(JsxField::ImportSource) {
             out.import_source = self.jsx.import_source.clone();
             out.package_name.clone_from(&self.jsx.package_name);
         }
 
-        if self.jsx_flags.contains(JsxField::Runtime) {
+        if fields.contains(JsxField::Runtime) {
             out.runtime = self.jsx.runtime;
         }
 
-        if self.jsx_flags.contains(JsxField::Development) {
+        if fields.contains(JsxField::Development) {
             out.development = self.jsx.development;
         }
 
@@ -382,7 +450,7 @@ impl TSConfigJSON {
         log: &bun_ast::Log,
         source: &bun_ast::Source,
         json_cache: &mut JsonCache,
-    ) -> Result<Option<Box<TSConfigJSON>>, crate::Error> {
+    ) -> Option<Box<TSConfigJSON>> {
         bun_removable_features::removable_definition!(PackageFiles, Self::parse);
         // Unfortunately "tsconfig.json" isn't actually JSON. It's some other
         // format that appears to be defined by the implementation details of the
@@ -393,10 +461,7 @@ impl TSConfigJSON {
         // emulation of what the TypeScript compiler does (e.g. string escape
         // behavior may also be different).
 
-        let parsed = match json_cache.parse_tsconfig(log, source) {
-            Some(p) => p,
-            None => return Ok(None),
-        };
+        let parsed = json_cache.parse_tsconfig(log, source)?;
         let json: bun_ast::Expr = parsed.root;
 
         bun_analytics::features::tsconfig.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -735,7 +800,7 @@ impl TSConfigJSON {
             debug_assert!(!result.base_url.is_empty());
         }
 
-        Ok(Some(TSConfigJSON::new(result)))
+        Some(TSConfigJSON::new(result))
     }
 
     pub(crate) fn is_valid_tsconfig_path_pattern(

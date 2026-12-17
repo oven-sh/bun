@@ -13,6 +13,7 @@ extern crate rustc_lint;
 extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_mir_dataflow;
+extern crate rustc_parse;
 extern crate rustc_session;
 extern crate rustc_span;
 extern crate rustc_structures;
@@ -46,6 +47,7 @@ mod insert_then_unwrap;
 mod int_facts;
 mod interchangeable_aliases;
 mod key_not_identity;
+mod large_data;
 mod lock_order;
 mod mir_flow;
 mod names;
@@ -66,7 +68,6 @@ mod stale_panic_message;
 mod stale_safety_comment;
 mod stringified_error;
 mod stringly_error;
-mod stringly_state;
 mod tuple_wants_struct;
 mod unchecked_construction;
 mod unchecked_input_len;
@@ -187,6 +188,12 @@ pub struct MordantConfig {
     /// Like `freed-while-borrowed-frees`, for fns that free only on some
     /// paths, such as a reference count release that frees on the last one.
     pub freed_while_borrowed_releases: Vec<String>,
+    /// The bytes that a fix has to save before `compressible_embed` and
+    /// `wide_table` ask for it.
+    pub large_data_min_savings: usize = 8192,
+    /// Macros, by name, that embed a compressed file in the build that
+    /// ships, for `compressible_embed`.
+    pub compressing_macros: Vec<String>,
     /// The keys that the lints of `mordant_world` read.
     #[serde(skip)]
     pub world: mordant_world::Config,
@@ -228,6 +235,8 @@ pub fn register_lints(sess: &rustc_session::Session, s: &mut rustc_lint::LintSto
     }
 }
 
+use unused_pub::records;
+
 /// The variable that selects baseline write mode.
 pub use baseline_file::WRITE_ENV as BASELINE_WRITE_ENV;
 
@@ -241,7 +250,7 @@ pub fn baseline_path() -> Option<std::path::PathBuf> {
     let (_, path) = baseline::locate(&name)?;
     // A file that is not there would make cargo rebuild the crate on every
     // run. Its first write sets the variable, which reruns the lints anyway.
-    path.is_file().then_some(path)
+    path.exists().then_some(path)
 }
 
 /// Every lint this pack registers, whatever the configuration: a disabled
@@ -313,12 +322,12 @@ fn register(
         sentinel_integer::SentinelInteger, stale_across_reentry::StaleAcrossReentry,
         stale_panic_message::StalePanicMessage, stale_safety_comment::StaleSafetyComment,
         stringified_error::StringifiedError, stringly_error::StringlyError,
-        stringly_state::StringlyState, tuple_wants_struct::TupleWantsStruct,
-        unchecked_construction::UncheckedConstruction, unchecked_input_len::UncheckedInputLen,
-        unit_mismatch::UnitMismatch, unread_error_variant::UnreadErrorVariant,
-        wildcard_over_own_enum::WildcardOverOwnEnum,
+        tuple_wants_struct::TupleWantsStruct, unchecked_construction::UncheckedConstruction,
+        unchecked_input_len::UncheckedInputLen, unit_mismatch::UnitMismatch,
+        unread_error_variant::UnreadErrorVariant, wildcard_over_own_enum::WildcardOverOwnEnum,
     };
     let disabled: &'static [String] = resolve_disabled(&config.disabled).leak();
+    baseline::disable(disabled);
     let mut r = Registrar {
         store: s,
         disabled,
@@ -361,7 +370,6 @@ fn register(
         true,
         bound_checked_only_in_debug::BoundCheckedOnlyInDebug::default,
     );
-    r.add(true, StringlyState::default);
     r.add(config.parallel_params_enabled, move || {
         ParallelParams::new(config)
     });
@@ -380,6 +388,7 @@ fn register(
         true,
         safe_fn_returns_shared_mut::SafeFnReturnsSharedMut::default,
     );
+    r.add(true, move || large_data::LargeData::new(config));
     r.add_recorder(
         true,
         vec![unused_pub::UNUSED_PUB],
@@ -508,6 +517,7 @@ fn config_default_thresholds_match_docs() {
     assert!(!c.parallel_params_enabled);
     assert!(!c.some_still_unchecked_enabled);
     assert_eq!(c.parallel_params_min_fns, 3);
+    assert_eq!(c.large_data_min_savings, 8192);
 }
 
 /// An empty table (file present, keys omitted) must not drift from
@@ -661,8 +671,11 @@ fn disabled_expands_a_group_to_its_members() {
                 "same_match_twice",
                 "const_param_copies_code",
                 "duplicate_body",
+                "forgotten_field",
                 "generic_body_not_generic",
+                "one_sided_call",
                 "reimplemented_helper",
+                "repeated_condition",
                 "group:nope"
             ]
         );

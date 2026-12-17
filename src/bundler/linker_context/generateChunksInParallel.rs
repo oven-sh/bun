@@ -121,7 +121,8 @@ pub(crate) fn generate_compile_results<'a>(
     let mut total_count: usize = 0;
     for chunk in chunks.iter_mut() {
         if let crate::chunk::Content::Css(css) = &mut chunk.content {
-            nest_external_imports(c, log, &mut css.imports_in_chunk_in_order);
+            let targets = c.css_targets(chunk.entry_point.source_index());
+            nest_external_imports(c, &targets, log, &mut css.imports_in_chunk_in_order);
         }
         total_count += chunk.content.compile_result_count();
     }
@@ -276,7 +277,8 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
         // Compute the final hashes of each chunk, then use those to create the final
         // paths of each chunk.
         let hashes = c.final_chunk_hashes(chunks, &outputs)?;
-        for (index, chunk) in chunks.iter_mut().enumerate() {
+        for index in 0..chunks.len() {
+            let chunk = &mut chunks[index];
             chunk.template.placeholder.hash = Some(hashes[index]);
 
             let mut rel_path: Vec<u8> = Vec::new();
@@ -310,6 +312,15 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
             let claimed = path_names_map.get_or_put(&rel_path);
             if claimed.found_existing {
                 let first = *claimed.value_ptr as usize;
+                // `bun build --app` names a style sheet by its content, so equal ones are one file.
+                if c.framework.is_some()
+                    && hashes[first] == hashes[index]
+                    && matches!(chunks[first].content, crate::chunk::Content::Css(_))
+                    && matches!(chunks[index].content, crate::chunk::Content::Css(_))
+                {
+                    chunks[index].final_rel_path = rel_path.into_boxed_slice();
+                    continue;
+                }
                 let dup = duplicates_map.get_or_put(&rel_path);
                 if !dup.found_existing {
                     dup.value_ptr.push(first);
@@ -467,6 +478,20 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
                     cheap_prefix_normalizer(&c.bundle.transpiler().options.public_path, &dest_path);
                 let resolved = [prefix, rest, suffix].concat();
                 unique_key_to_path.put(&[key, suffix].concat(), resolved.into_boxed_slice());
+            }
+        }
+
+        for (index, flags) in (0..).zip(files.items_flags()) {
+            if flags.contains(crate::Graph::InputFileFlags::IS_IMPORTED_AS_SOURCE)
+                && let Some(copy) = asset_of(c, index)
+            {
+                let [prefix, rest] =
+                    cheap_prefix_normalizer(c.options.public_path, &copy.dest_path);
+                let resolved = [prefix, rest, c.bundle.query_of_copy(index)].concat();
+                unique_key_to_path.put(
+                    &c.bundle.placeholder_of_copy(index),
+                    resolved.into_boxed_slice(),
+                );
             }
         }
 
@@ -668,8 +693,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
                 c.options.public_path,
                 &from_html_dir,
             ));
-            standalone_sourcemaps[ci] =
-                output.finish_code(c, &chunks[ci], &mut code_result, &link)?;
+            standalone_sourcemaps[ci] = output.finish_code(c, &chunks[ci], &mut code_result, &link);
 
             chunks[ci].final_output_size = code_result.buffer.len();
             scc[ci] = Some(code_result.buffer);
@@ -822,9 +846,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
             });
 
             let link = SidecarLink::new(public_path, &chunk.final_rel_path);
-            if let Some(output_source_map) =
-                output.finish_code(c, chunk, &mut code_result, &link)?
-            {
+            if let Some(output_source_map) = output.finish_code(c, chunk, &mut code_result, &link) {
                 sourcemap_output_file = Some(options::OutputFile::init(options::OutputFileInit {
                     data: options::OutputFileData::Buffer {
                         data: output_source_map,
@@ -1706,13 +1728,14 @@ fn generate_chunk<'r, 'a>(
     let mut worker = Worker::get(c.bundle);
     let chunk = &chunks[chunk_index];
     let output = task.assign_compile_results(&mut worker, c, chunk);
-    panic_on_error(match chunk.content {
+    let result = match chunk.content {
         crate::chunk::Content::Javascript(_) => {
             post_process_js_chunk(c, &worker, chunks, chunk, chunk_index, output)
         }
         crate::chunk::Content::Css(_) => post_process_css_chunk(c, chunks, chunk, output),
-        crate::chunk::Content::Html => post_process_html_chunk(c, chunks, chunk, output),
-    });
+        crate::chunk::Content::Html => return post_process_html_chunk(c, chunks, chunk, output),
+    };
+    panic_on_error(result);
 }
 
 fn panic_on_error(result: crate::Result<()>) {
@@ -1741,7 +1764,7 @@ fn generate_compile_result<'a>(
         ),
         crate::chunk::Content::Css(css) => {
             let order = &css.imports_in_chunk_in_order;
-            generate_compile_result_for_css_chunk(&mut worker, c, order, i, None)
+            generate_compile_result_for_css_chunk(&mut worker, c, chunk, order, i, None)
         }
         crate::chunk::Content::Html => generate_compile_result_for_html_chunk(c, chunk, chunks),
     }

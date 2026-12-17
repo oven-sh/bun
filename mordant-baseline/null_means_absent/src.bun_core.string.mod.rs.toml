@@ -1,0 +1,2 @@
+[bun_core]
+"null_means_absent:src/bun_core/string/mod.rs" = 1

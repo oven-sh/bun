@@ -1994,21 +1994,20 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 bun_resolver::package_json::MacroMap::default()
             } else {
                 // Note: `MacroMap`'s value type
-                // (`StringArrayHashMap<Box<[u8]>>`) has only the fallible
-                // `clone() -> Result<_, AllocError>` (no trait `Clone`), so
+                // (`StringArrayHashMap<Box<[u8]>>`) has only an inherent
+                // `clone()` (no trait `Clone`), so
                 // the outer map can't be `clone()`d generically. Re-key
-                // shallowly here matching `bun_bundler::transpiler` and treat
-                // the inner OOM as a process-fatal alloc failure.
+                // shallowly here matching `bun_bundler::transpiler`.
                 let src = &jsc_vm.transpiler.get().options.macro_remap;
                 if src.is_empty() {
                     // Hot path: a module with no `--define`/`with { type: "macro" }`
-                    // remappings skips the per-entry re-key + per-value fallible
+                    // remappings skips the per-entry re-key + per-value
                     // `clone()` entirely.
                     bun_resolver::package_json::MacroMap::default()
                 } else {
                     let mut m = bun_resolver::package_json::MacroMap::default();
                     for (k, v) in src.iter() {
-                        m.insert(k, bun_core::handle_oom(v.clone()));
+                        m.insert(k, v.clone());
                     }
                     m
                 }
@@ -3664,8 +3663,13 @@ fn loader_refusal_error<const DATA_ONLY: bool>(
     lr: &LoaderResult<'_>,
     log: &mut bun_ast::Log,
 ) -> Option<JSValue> {
-    let refusal =
-        refusal_of_what_loading_gives::<DATA_ONLY>(global, specifier, is_commonjs_require, loader)?;
+    let refusal = refusal_of_what_loading_gives::<DATA_ONLY>(
+        global,
+        specifier,
+        is_commonjs_require,
+        loader,
+        lr.is_main,
+    )?;
     let is_read_from_disk = loader.is_java_script_like()
         && lr.virtual_source.is_none()
         && !lr.path.text.starts_with(b"data:")
@@ -3684,6 +3688,7 @@ fn refusal_of_what_loading_gives<const DATA_ONLY: bool>(
     specifier: &bun_core::String,
     is_commonjs_require: bool,
     loader: Loader,
+    is_main: bool,
 ) -> Option<JSValue> {
     if !DATA_ONLY && bun_jsc::compiled_program::compiled_program().is_none() {
         return None;
@@ -3707,6 +3712,13 @@ fn refusal_of_what_loading_gives<const DATA_ONLY: bool>(
     if loader == Loader::Napi
         && (bun_jsc::compiled_program::lets_test_run_load_addon(global, specifier)
             || bun_jsc::compiled_program::is_file_in_executable(specifier))
+    {
+        return None;
+    }
+    // As an entry point it loads as wasi-runner.js, which is code.
+    if loader == Loader::Wasm
+        && !is_main
+        && bun_jsc::compiled_program::has_web_assembly_file(specifier)
     {
         return None;
     }

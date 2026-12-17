@@ -1744,7 +1744,6 @@ function Socket(options?): void {
   this[kStandaloneWrap] = false;
   this[kOnUpgradedClose] = undefined;
   this[kOwesRawClose] = false;
-  this[kEngine] = undefined;
 
   this[kSetNoDelay] = Boolean(noDelay);
   this[kSetKeepAlive] = Boolean(keepAlive);
@@ -2056,8 +2055,8 @@ Socket.prototype.connect = function connect(...args) {
   if (this.destroyed && this[kWriteReq]) onWriteComplete(this, this[kWriteReq].writeHandle, uv().UV_ECANCELED);
   if (this.destroyed) {
     // In Node both are in the handle, which is gone.
-    this[kEngine] = undefined;
-    this[kUserUnrefed] = false;
+    this[kEngine] &&= undefined;
+    this[kUserUnrefed] &&= false;
   }
   const [options, cb] = $isArray(args[0]) && args[0][normalizedArgsSymbol] ? args[0] : normalizeArgs(args);
   const isTLS = typeof this[bunTlsSymbol] === "function";

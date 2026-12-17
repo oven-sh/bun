@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ae41081a48d8520a5b6d2fc3fb032c21359a2ebe2a5117350d19b2fd62caa11a.
+// Written against that file with the SHA-256 a7df96ecccf766c321aac945f4fdef841c02c93aed8c10f6f8efce57cc6f1268.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -314,7 +314,7 @@ declare global {
       [kclosed]: boolean;
       [kended]: boolean;
       [ksocket]: Socket | undefined;
-      [kEngine]: SocketHandle<Socket> | undefined;
+      [kEngine]?: SocketHandle<Socket>;
       [kUserUnrefed]?: boolean;
       [kPausedUnref]?: boolean;
       [kOnreadTail]?: Uint8Array;
@@ -2131,7 +2131,6 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
   this[kStandaloneWrap] = false;
   this[kOnUpgradedClose] = undefined;
   this[kOwesRawClose] = false;
-  this[kEngine] = undefined;
 
   this[kSetNoDelay] = Boolean(noDelay);
   this[kSetKeepAlive] = Boolean(keepAlive);
@@ -2460,8 +2459,8 @@ Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
   if (this.destroyed && this[kWriteReq]) onWriteComplete(this, this[kWriteReq].writeHandle, uv().UV_ECANCELED);
   if (this.destroyed) {
     // In Node both are in the handle, which is gone.
-    this[kEngine] = undefined;
-    this[kUserUnrefed] = false;
+    this[kEngine] &&= undefined;
+    this[kUserUnrefed] &&= false;
   }
   const [options, cb] = $isArray(args[0]) && args[0][normalizedArgsSymbol] ? args[0] : normalizeArgs(args);
   const isTLS = typeof this[bunTlsSymbol] === "function";

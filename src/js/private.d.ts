@@ -784,8 +784,9 @@ declare namespace $Node {
     pendingRequests: Map<number, string>[];
     /** Made for the first queued `resolve()`, and can list answered requests. `""` lists those of every file. */
     requestsByFile: (Map<string, number[]> | undefined)[];
-    /** Calls `answer` with `id` in the async context. The server and the browser can both have a request for `file`. */
-    runRequest(id: number, graph: BundlerPlugin.Graph, file: string, answer: () => Promise<unknown> | void): void;
+    /** Puts `id` in the async context and returns the context to restore. The server and the browser can both have a request for `file`. */
+    enterRequest(id: number, graph: BundlerPlugin.Graph, file: string): import("./node/async_hooks").Frame | undefined;
+    failRequestIfRejected(id: number, graph: BundlerPlugin.Graph, promise: Promise<unknown>): void;
     /** What the callbacks returned, by build. The bundler carries the index to the request that gets the value. */
     pluginData: Map<number, unknown[]> | undefined;
     loadPluginData(id: number, isLastUse?: boolean): unknown;

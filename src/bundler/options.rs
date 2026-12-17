@@ -47,6 +47,30 @@ pub fn default_root_dir(entry_points: &[Box<[u8]>]) -> &[u8] {
     }
 }
 
+/// A program asks for its embedded files by name as it runs, and it has always got other names with nine or more.
+pub fn default_root_dir_of_executable(entry_points: &[Box<[u8]>]) -> &[u8] {
+    let [first, second, _, _, _, _, _, _, _, ..] = entry_points else {
+        return default_root_dir(entry_points);
+    };
+    let shortest = (entry_points.iter()).fold(first.len(), |len, it| len.min(it.len()));
+    let start = &first[..shortest];
+    match second.starts_with(start) && bun_paths::has_trailing_sep(start) {
+        true => start,
+        false => b".",
+    }
+}
+
+/// The entry points of packages and plugins need not name a directory. Those start at the working directory.
+pub fn open_default_root_dir(root: &[u8]) -> bun_sys::Result<bun_sys::Fd> {
+    use bun_sys::{E, Fd, open_dir_at};
+    let mut root = bun_paths::Path::from(root);
+    root.add_current_drive();
+    open_dir_at(Fd::cwd(), &root).or_else(|err| match err.get_errno() {
+        E::ENOENT | E::ENOTDIR | E::ENAMETOOLONG => open_dir_at(Fd::cwd(), b".").map_err(|_| err),
+        _ => Err(err),
+    })
+}
+
 /// Compares the entry points as they are written, so it is not always a directory that holds them all.
 fn shared_root_dir<'a>(first: &'a [u8], rest: &'a [Box<[u8]>]) -> Option<&'a [u8]> {
     let all = || core::iter::once(first).chain(rest.iter().map(|it| &it[..]));
@@ -63,10 +87,7 @@ fn shared_root_dir<'a>(first: &'a [u8], rest: &'a [Box<[u8]>]) -> Option<&'a [u8
     let sep = first[..shared]
         .iter()
         .rposition(|&c| bun_paths::is_sep(c))?;
-    // `./a ./a/x.js` share `./a`. `./a/x.js ./ab/y.js` do not.
-    let is_below = |it: &[u8]| bun_paths::has_leading_sep(&it[shared..]);
-    let is_whole_name = all().all(|it| it.len() == shared || is_below(it));
-    match all().find(|it| is_whole_name && is_below(it)) {
+    match all().find(|it| bun_paths::has_leading_sep(&it[shared..])) {
         Some(it) => Some(&it[..=shared]),
         None => Some(&first[..=sep]),
     }

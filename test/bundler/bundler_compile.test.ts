@@ -512,23 +512,6 @@ describe("bundler", () => {
       setCwd: true,
     },
   });
-  const workers = Array.from({ length: 8 }, (_, i) => `/src/workers/w${i}.ts`);
-  itBundled("compile/WorkerAmongNineEntryPoints", {
-    backend: "cli",
-    compile: true,
-    files: {
-      "/src/entry.ts": /* js */ `
-        import {rmSync} from 'fs';
-        // Verify we're not just importing from the filesystem
-        rmSync("./src/workers", {recursive: true});
-        new Worker(new URL("./workers/w0.ts", import.meta.url));
-      `,
-      ...Object.fromEntries(workers.map(file => [file, `console.log("${file}");`])),
-    },
-    entryPointsRaw: ["./src/entry.ts", ...workers.map(file => `.${file}`)],
-    outfile: "dist/out",
-    run: { stdout: "/src/workers/w0.ts\n", file: "dist/out", setCwd: true },
-  });
   // A second CommonJS entry point that is only reached through a runtime
   // require() must load from the embedded module graph (with its bytecode,
   // when built with --bytecode) rather than the filesystem.

@@ -550,12 +550,26 @@ impl BuildCommand {
                     break 'brk2 &ctx.bundler_options.root_dir;
                 }
 
-                options::default_root_dir(&this_transpiler.options.entry_points)
+                let entry_points = &this_transpiler.options.entry_points;
+                match ctx.bundler_options.compile {
+                    true => options::default_root_dir_of_executable(entry_points),
+                    false => options::default_root_dir(entry_points),
+                }
             };
 
+            let must_exist = !ctx.bundler_options.root_dir.is_empty()
+                // A package cannot export what lies in its `node_modules`.
+                || ctx.bundler_options.library
+                // A bundle and its map are written beside the entry point.
+                || (output_to_stdout
+                    && this_transpiler.options.source_map == options::SourceMapOption::Linked);
+            let opened = match must_exist {
+                true => bun_sys::open_dir_at(Fd::cwd(), path),
+                false => options::open_default_root_dir(path),
+            };
             // `bun_sys::Dir` is the owning RAII
             // handle; its Drop closes the fd when this block ends.
-            let dir = match bun_sys::open_dir_at(Fd::cwd(), path) {
+            let dir = match opened {
                 Ok(d) => bun_sys::Dir { fd: d },
                 Err(err) => {
                     bun_core::pretty_errorln!(
@@ -712,7 +726,8 @@ impl BuildCommand {
                 // TODO: refactor this .transform function
                 let result = this_transpiler.transform(ctx.args.clone())?;
 
-                if log.has_errors() {
+                // An entry point that is missing is printed and not logged.
+                if log.has_errors() || result.output_files.is_empty() {
                     log.print(Output::error_writer())?;
 
                     if !result.errors.is_empty() || result.output_files.is_empty() {

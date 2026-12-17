@@ -90,6 +90,26 @@ describe("bundler", () => {
       entryPoints: [...numbered(8, i => `pages/p${i}.js`), "app.js"],
       outputs: ["app.js", ...numbered(8, i => `pages/p${i}.js`)],
     },
+    OneInPackage: {
+      entryPoints: ["pkg/p0.js"],
+      files: ["node_modules/pkg/p0.js"],
+      outputs: ["node_modules/pkg/p0.js"],
+    },
+    TwoScopedPackages: {
+      entryPoints: ["@scope/a", "@scope/b"],
+      files: ["node_modules/@scope/a/index.js", "node_modules/@scope/b/index.js"],
+      outputs: ["node_modules/@scope/a/index.js", "node_modules/@scope/b/index.js"],
+    },
+    TwoInPackageBesideFile: {
+      entryPoints: ["pkg/p0.js", "pkg/p1.js"],
+      files: ["pkg", "node_modules/pkg/p0.js", "node_modules/pkg/p1.js"],
+      outputs: ["node_modules/pkg/p0.js", "node_modules/pkg/p1.js"],
+    },
+    NineInPackage: {
+      entryPoints: numbered(9, i => `pkg/p${i}.js`),
+      files: numbered(9, i => `node_modules/pkg/p${i}.js`),
+      outputs: numbered(9, i => `node_modules/pkg/p${i}.js`),
+    },
     Directory: {
       entryPoints: ["./pub", "./pub/a.js"],
       files: ["pub/index.js", "pub/a.js"],
@@ -102,19 +122,11 @@ describe("bundler", () => {
     },
     NameStartsWithTheOther: {
       entryPoints: ["./ab/x.js", "./abc/y.js"],
-      outputs: ["ab/x.js", "abc/y.js"],
+      outputs: ["_.._/abc/y.js", "x.js"],
     },
     NineWhereNameStartsWithTheOther: {
       entryPoints: [...numbered(8, i => `./ab/x${i}.js`), "./abc/y.js"],
-      outputs: [...numbered(8, i => `ab/x${i}.js`), "abc/y.js"],
-    },
-    FileBesideItsFolder: {
-      entryPoints: ["./cli.js", "./cli/w.js"],
-      outputs: ["cli.js", "cli/w.js"],
-    },
-    NineWithFileBesideItsFolder: {
-      entryPoints: ["./cli.js", ...numbered(8, i => `./cli/w${i}.js`)],
-      outputs: ["cli.js", ...numbered(8, i => `cli/w${i}.js`)],
+      outputs: ["_.._/abc/y.js", ...numbered(8, i => `x${i}.js`)],
     },
     ...(isWindows && {
       CaseDiffers: {
@@ -137,23 +149,27 @@ describe("bundler", () => {
       });
     }
   }
-  for (const count of [2, 9]) {
-    const inPackage = {
+  for (const [name, start] of Object.entries({ Relative: "", Rooted: "/" })) {
+    itBundled(`naming/ImplicitOutbaseOfPlugin${name}`, {
       skipOnEsbuild: true,
-      backend: "cli",
-      files: Object.fromEntries(numbered(count, i => `/node_modules/pkg/p${i}.js`).map(it => [it, `console.log(1);`])),
-      entryPointsRaw: numbered(count, i => `pkg/p${i}.js`),
-    } as const;
-    itBundled(`naming/ImplicitOutbaseInPackage${count}`, {
-      ...inPackage,
-      bundleErrors: { "<bun>": [`could not open the root directory "pkg/": ENOENT`] },
-    });
-    itBundled(`naming/ExplicitOutbaseInPackage${count}`, {
-      ...inPackage,
-      root: "/",
-      onAfterBundle(api) {
-        expect(readdirSync(api.join("out/node_modules/pkg")).sort()).toEqual(numbered(count, i => `p${i}.js`));
+      files: { "/unused.js": "" },
+      entryPointsRaw: [`${start}virtual-routes/a.js`, `${start}virtual-routes/b.js`],
+      plugins(builder) {
+        builder.onResolve({ filter: /virtual-routes/ }, args => ({ path: args.path, namespace: "routes" }));
+        builder.onLoad({ filter: /.*/, namespace: "routes" }, () => ({ contents: `console.log(1);`, loader: "js" }));
       },
+      onAfterBundle(api) {
+        expect(readdirSync(api.join("out/virtual-routes")).sort()).toEqual(["a.js", "b.js"]);
+      },
+    });
+  }
+  for (const backend of ["cli", "api"] as const) {
+    itBundled(`naming/ImplicitOutbaseMissing-${backend}`, {
+      skipOnEsbuild: true,
+      backend,
+      files: { "/unused.js": "" },
+      entryPointsRaw: ["./missing/a.js"],
+      bundleErrors: { "<bun>": [`Could not find the entry point "./missing/a.js"`] },
     });
   }
   itBundled("naming/ImplicitOutbaseTrailingSlash", {

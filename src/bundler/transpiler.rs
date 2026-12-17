@@ -2252,11 +2252,13 @@ impl<'a> Transpiler<'a> {
 
             let _reset = bun_ast::StoreResetGuard::new();
 
-            let result = match self.resolver.resolve(
-                top_level_dir,
-                entry,
-                bun_ast::ImportKind::EntryPointBuild,
-            ) {
+            let resolved =
+                (self.resolver).resolve(top_level_dir, entry, bun_ast::ImportKind::EntryPointBuild);
+            let resolved = match resolved {
+                Ok(r) if r.flags.is_external() => Err(resolver::Error::ModuleNotFound),
+                resolved => resolved,
+            };
+            let result = match resolved {
                 Ok(r) => r,
                 Err(err) => {
                     bun_core::pretty_error!(
@@ -2458,10 +2460,6 @@ impl<'a> Transpiler<'a> {
         import_path_format: options::ImportPathFormat,
         others: &mut no_bundle::OtherOutputs,
     ) -> crate::Result<Option<options::OutputFile>> {
-        if resolve_result.flags.is_external() {
-            return Ok(None);
-        }
-
         let Some(file_path_ref) = resolve_result.path_const() else {
             return Ok(None);
         };

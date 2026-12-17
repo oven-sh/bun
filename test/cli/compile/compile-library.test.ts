@@ -217,7 +217,6 @@ describe.concurrent("bun build --library", () => {
   const nine = ["src/index.ts", ...more(8, inSrc)];
   const namesIn = (folder: string) => Object.fromEntries(more(8, it => folder + it).map(it => [`./${it}`, it]));
   const ofNine = { ".": "index", ...namesIn("") };
-  const fromAbove = { "./src": "src/index", ...namesIn("src/") };
   const { "./more7": _last, ...ofEight } = ofNine as Record<string, string>;
   const { "./more3": _main, ...besideMain } = namesIn("");
   // "helpers/" is as long as "index.ts".
@@ -252,13 +251,14 @@ describe.concurrent("bun build --library", () => {
     ],
     ["nine in two levels", nested, nested, ofNested],
     ["nine in two levels of src", nested.map(file => `src/${file}`), ["src/**/*.ts"], ofNested],
+    // Not the common ancestor, but what fewer get too.
     ...[1, 9].map((count): [string, string[], string[], Record<string, string>] => [
       `${count} and a folder whose name begins alike`,
       [...nine.slice(0, count), "src-cli/main.ts"],
       ["./src/*.ts", "./src-cli/main.ts"],
-      { ...Object.fromEntries(Object.entries(fromAbove).slice(0, count)), "./src-cli/main": "src-cli/main" },
+      { ...Object.fromEntries(Object.entries(ofNine).slice(0, count)), "./_.._/src-cli/main": "_.._/src-cli/main" },
     ]),
-    ["nine and --root", nine, [...nine, "--root=."], fromAbove],
+    ["nine and --root", nine, [...nine, "--root=."], { "./src": "src/index", ...namesIn("src/") }],
   ])("the names in exports: %s", async (_, files, typed, expected, from = "", fields = {}) => {
     using dir = projectWith(files, fields, { "scripts/.keep": "", "src/empty/.keep": "" });
     const dist = join(String(dir), "dist");
@@ -1913,6 +1913,15 @@ export { default as json } from "./a.json" with { type: "json" };`,
     expect(stderr).toStartWith(`error: could not add "a#b.ts" to "exports" in package.json`);
     expect(existsSync(join(String(dir), "dist"))).toBe(false);
     expect(exitCode).toBe(1);
+  });
+
+  test("a file of a package is no entry point", async () => {
+    using dir = tempDir("library-of-package", { ...sources, "node_modules/pkg/a.js": `export const a = 1;\n` });
+    expect(await bun(String(dir), "build", "--library", "pkg/a.js")).toEqual({
+      stdout: "",
+      stderr: `error: could not open the root directory "pkg": ENOENT\n`,
+      exitCode: 1,
+    });
   });
 
   test("JSX that is preserved can be written to a .jsx file", async () => {

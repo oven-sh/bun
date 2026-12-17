@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { SourceMapConsumer, type RawSourceMap } from "source-map";
 
 describe("compile --target=browser", () => {
@@ -354,6 +354,30 @@ body { color: blue; }`,
     expect(html).toContain("font-weight: bold");
     expect(html).toContain('<script type="module">');
     expect(html).toContain('console.log("outdir test")');
+  });
+
+  test.concurrent.each(["cli", "api"] as const)("%s: nine pages are named from their folder", async backend => {
+    const pages = Array.from({ length: 9 }, (_, i) => `p${i}.html`);
+    using dir = tempDir("compile-browser-nine", Object.fromEntries(pages.map(page => [`pages/${page}`, "<p>"])));
+    const entrypoints = pages.map(page => `./pages/${page}`);
+    const args = {
+      cli: ["build", "--compile", "--target=browser", ...entrypoints, "--outdir=out"],
+      api: [
+        "-e",
+        `await Bun.build(${JSON.stringify({ entrypoints, compile: true, target: "browser", outdir: "out" })})`,
+      ],
+    };
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args[backend]],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(readdirSync(`${dir}/out`).sort()).toEqual(pages);
+    expect(exitCode).toBe(0);
   });
 
   test("Bun.build() with outdir and image assets", async () => {

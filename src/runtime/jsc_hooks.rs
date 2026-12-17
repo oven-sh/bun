@@ -4785,8 +4785,12 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
         format!("-{:x}", number_of_process()).as_bytes(),
     ]
     .concat();
-    let folder = [persistent_folder, per_process_folder]
+    // A relative one is in the working directory, where a folder of ours can have any author.
+    let persistent_folder =
+        bun_paths::is_absolute(Fs::RealFS::tmpdir_path()).then_some(persistent_folder);
+    let folder = persistent_folder
         .into_iter()
+        .chain([per_process_folder])
         .find(|folder| make_or_find_private_folder(folder, uid))?;
     let written_path = |path: &[u8]| {
         let mut written = bun_paths::Path::from(&folder);

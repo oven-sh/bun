@@ -2058,15 +2058,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     }
                     jsc::PromiseResult::Rejected(err) => {
                         stream_log!("promise Rejected");
-                        // Consuming the rejection here is what keeps it out of
-                        // the unhandledRejection reporter, so surface it here.
-                        // In development, handle_reject_stream already reports it.
-                        if !this.flags.is_development()
-                            && let Some(server) = this.try_server()
-                            && !err.is_empty_or_undefined_or_null()
-                        {
-                            server.vm().run_error_handler(err, None);
-                        }
                         let _readable_ref = this.response_body_readable_stream_ref.take();
                         this.handle_reject_stream(global_this, err);
                         crate::dispatch::fold(stream.cancel(global_this));
@@ -2665,8 +2656,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             self.render_metadata();
         }
 
-        // Production mode keeps this asynchronous JS path quiet.
-        if self.flags.is_development() && self.report_committed_body_error(err, !ended_response) {
+        if self.report_committed_body_error(err, !ended_response) {
             return;
         }
         // HTTP/1 only: the sink already fully ended the response, so `resp`

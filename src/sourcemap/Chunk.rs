@@ -516,12 +516,10 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
                 let mut cp_bytes = [0u8; 4];
                 let take = (len as usize).min(n - i);
                 cp_bytes[..take].copy_from_slice(&slice[i..i + take]);
-                c = strings::decode_wtf8_rune_t::<i32>(
-                    cp_bytes,
-                    len,
-                    strings::UNICODE_REPLACEMENT as i32,
-                );
-                i += len as usize;
+                (c, i) = match strings::decode_wtf8_rune_t::<i32>(cp_bytes, len, 0) {
+                    0 => (strings::UNICODE_REPLACEMENT as i32, i + 1),
+                    c => (c, i + len as usize),
+                };
             }
 
             match c {

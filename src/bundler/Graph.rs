@@ -20,7 +20,7 @@ pub struct Graph<'a> {
     /// Drops before `pool`, whose workers' arenas hold parts of each stylesheet.
     pub(crate) css_asts: CssAsts<'a>,
     /// Drops before the fields below, which tasks borrow. Boxed: its threads use it while the bundle thread changes the graph.
-    pool: Box<ThreadPool>,
+    pool: Box<ThreadPool<'a>>,
     pub(crate) heap: &'a ThreadLocalArena,
 
     /// Mapping user-specified entry points to their Source Index
@@ -81,6 +81,9 @@ pub struct Graph<'a> {
     pub(crate) html_imports: Vec<IndexInt>,
 
     pub(crate) estimated_file_loader_count: u32,
+
+    /// The WebAssembly file of each `import source` binding that stays in the output.
+    pub(crate) files_of_source_bindings: ArrayHashMap<bun_ast::Ref, IndexInt>,
 
     /// For Bake, a count of the CSS asts is used to make precise
     /// pre-allocations without re-iterating the file listing.
@@ -185,11 +188,13 @@ bitflags::bitflags! {
         const IS_LOADED_BY_PLUGIN = 1 << 2;
         /// Every import of it is like `import "./a.css"`.
         const IS_UNREAD_CSS_STUB = 1 << 3;
+        /// A source phase import names this WebAssembly file.
+        const IS_IMPORTED_AS_SOURCE = 1 << 4;
     }
 }
 
 impl<'a> Graph<'a> {
-    pub(crate) fn new(heap: &'a ThreadLocalArena, pool: ThreadPool) -> Self {
+    pub(crate) fn new(heap: &'a ThreadLocalArena, pool: ThreadPool<'a>) -> Self {
         Self {
             css_asts: CssAsts::default(),
             pool: Box::new(pool),
@@ -208,6 +213,7 @@ impl<'a> Graph<'a> {
             server_component_boundaries: server_component_boundary::List::default(),
             html_imports: Vec::new(),
             estimated_file_loader_count: 0,
+            files_of_source_bindings: ArrayHashMap::new(),
             css_file_count: 0,
             kit_referenced_server_data: false,
             kit_referenced_client_data: false,
@@ -219,7 +225,7 @@ impl<'a> Graph<'a> {
 
 impl<'a> Graph<'a> {
     #[inline]
-    pub(crate) fn pool(&self) -> &ThreadPool {
+    pub(crate) fn pool(&self) -> &ThreadPool<'a> {
         &self.pool
     }
 

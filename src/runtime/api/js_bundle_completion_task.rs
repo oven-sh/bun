@@ -897,6 +897,11 @@ impl JSBundleCompletionTask {
         transpiler.options.bundler_feature_flags = Some(Box::new(config.features.clone()));
         if config.force_node_env != options::ForceNodeEnv::Unspecified {
             transpiler.options.force_node_env = config.force_node_env;
+            transpiler.options.env.node_env = config.force_node_env;
+            transpiler.options.production =
+                config.force_node_env == options::ForceNodeEnv::Production;
+            // A page has the `.env` files that its server has loaded, not those of its mode.
+            transpiler.options.env.disable_default_env_files = true;
         }
 
         transpiler.options.entry_points = config.entry_points.keys().to_vec().into_boxed_slice();
@@ -975,6 +980,7 @@ impl JSBundleCompletionTask {
             config.deprecated_namespace_object_setters;
         transpiler.options.tree_shaking_override = config.tree_shaking;
         transpiler.options.css_chunking = config.css_chunking;
+        transpiler.options.css_target = config.css_target;
         transpiler.options.min_chunk_size = config.min_chunk_size;
         transpiler.options.fold_chunks = config.fold_chunks;
         transpiler.options.module_preload = config.module_preload;

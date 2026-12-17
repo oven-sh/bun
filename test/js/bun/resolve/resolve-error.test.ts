@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, isWindows, MAX_PATH_BYTES, normalizeBunSnapshot, tempDir } from "harness";
+import { renameSync } from "node:fs";
 import path from "node:path";
 
 describe("ResolveMessage", () => {
@@ -66,13 +67,10 @@ describe("ResolveMessage", () => {
     expect(stderr.match(/^(error|note): .*/gm)!.join("\n")).toMatchInlineSnapshot(`
       "error: Could not resolve: "pkg/dist/main.js"
       note: The path "./dist/main.js" is not exported by "node_modules/pkg/package.json"
-      note: Import from "pkg" to get the file "./dist/main.js"
       error: Could not resolve: "pkg/dist/locales/ca"
       note: The path "./dist/locales/ca" is not exported by "node_modules/pkg/package.json"
-      note: Import from "pkg/locales/ca.js" to get the file "./dist/locales/ca.js"
       error: Could not resolve: "pkg/locales/folder"
       note: Importing the directory "./dist/locales/folder" is forbidden by "node_modules/pkg/package.json"
-      note: Import from "pkg/locales/folder/index.js" to get the file "./dist/locales/folder/index.js"
       error: Could not resolve: "pkg/locales/missing"
       note: The module "./dist/locales/missing" that "node_modules/pkg/package.json" names was not found on the file system
       error: Could not resolve: "pkg/require"
@@ -86,6 +84,19 @@ describe("ResolveMessage", () => {
       error: Could not resolve: "not-installed". Maybe you need to "bun install"?"
     `);
     expect(exitCode).toBe(1);
+  });
+
+  it('of a build about "exports" does not hide a folder that is made later', async () => {
+    using dir = tempDir("resolve-error-exports-later", {
+      "wrong.js": `import "pkg/dist/index.js";`,
+      "right.js": `import "pkg";`,
+      "node_modules/pkg/package.json": `{ "exports": "./dist/index.js" }`,
+      "built/index.js": "",
+    });
+    const at = (name: string) => path.join(String(dir), name);
+    expect(await Bun.build({ entrypoints: [at("wrong.js")], throw: false })).toMatchObject({ success: false });
+    renameSync(at("built"), at("node_modules/pkg/dist"));
+    expect(await Bun.build({ entrypoints: [at("right.js")], throw: false })).toMatchObject({ success: true });
   });
 
   it("position object does not segfault", async () => {

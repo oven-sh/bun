@@ -1898,6 +1898,7 @@ describe("a var named like a parameter of a CommonJS module", () => {
     ],
     ["itself", `var require = require; module.exports = typeof require;`, "function"],
     ["a-default", `var require = require || (() => "own"); module.exports = require("fs").constants.F_OK;`, "0"],
+    ["no-exports", `var require = require || (() => "own"); console.log(require("fs").constants.F_OK);`, "0\n{}"],
     [
       "a-function",
       `var first = typeof require; var require = x => "own " + x; module.exports = first + require("a");`,

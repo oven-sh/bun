@@ -1404,11 +1404,14 @@ impl<'a, 'log> Parser<'a, 'log> {
             });
         }
 
+        let is_commonjs_by_name =
+            matches!(p.options.module_type, options::ModuleType::Cjs) && !p.has_es_module_syntax;
         if p.assigned_var_require.is_valid()
             && p.options.features.allow_runtime
-            && [p.exports_ref, p.module_ref]
-                .iter()
-                .any(|it| p.symbols[it.inner_index() as usize].use_count_estimate > 0)
+            && (is_commonjs_by_name
+                || [p.exports_ref, p.module_ref]
+                    .iter()
+                    .any(|it| p.symbols[it.inner_index() as usize].use_count_estimate > 0))
         {
             let (ref_, loc) = (p.assigned_var_require, bun_ast::Loc::EMPTY);
             p.record_usage_of_runtime_require();

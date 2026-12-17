@@ -1000,6 +1000,7 @@ static void overrideModuleExport(JSC::JSGlobalObject* globalObject, JSC::JSModul
 
 static JSC::JSPromise* importModuleKey(Zig::GlobalObject* globalObject, const String& key)
 {
+    Bun::adoptKeptModule(globalObject, key);
     if (globalObject->onLoadPlugins.loadRoots.add(key).isNewEntry)
         globalObject->onLoadPlugins.hasNewLoad = true;
     return Bun::testFileModuleLoader(globalObject)->loadModule(globalObject, JSC::Identifier::fromString(globalObject->vm(), key), nullptr, nullptr, { JSC::ModuleLoadFlag::Evaluate, JSC::ModuleLoadFlag::Dynamic });
@@ -4158,13 +4159,20 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
         if (auto ran = stays && evict.isEndOfTestFile ? plugins.importersThatRanBeforeMock.find(key) : plugins.importersThatRanBeforeMock.end(); ran != plugins.importersThatRanBeforeMock.end()) {
             // These stay, but what imports them may have run under the mock. While the test file runs they go, so that its next import() of them reads the next mock.
             Vector<String> ranUnderMock;
+            Vector<String> kept { key };
             HashSet<String> seen;
-            for (size_t next = 0; next < importers.size(); ++next) {
-                String importer = importers[next];
-                if (!ran->value.contains(importer))
-                    ranUnderMock.append(importer);
-                else if (seen.add(importer).isNewEntry)
-                    importers.appendVector(importersOf(importer));
+            for (size_t next = 0; next < kept.size(); ++next) {
+                String imported = kept[next];
+                for (auto& importer : next ? importersOf(imported) : importers) {
+                    if (!ran->value.contains(importer)) {
+                        ranUnderMock.append(importer);
+                        continue;
+                    }
+                    if (plugins.testFileOfModule.get(importer))
+                        plugins.keptModules.ensure(importer, [] { return HashSet<String>(); }).iterator->value.add(imported);
+                    if (seen.add(importer).isNewEntry)
+                        kept.append(importer);
+                }
             }
             importers = WTF::move(ranUnderMock);
         }
@@ -4263,7 +4271,10 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
         }
         bool leavesRegistry = !staysInRegistry.contains(key), leavesRequireCache = !staysInRequireCache.contains(key);
         plugins.importersThatRanBeforeMock.remove(key);
-        plugins.forgetThatRanBeforeMock(key);
+        if (leavesRegistry && leavesRequireCache) {
+            plugins.forgetThatRanBeforeMock(key);
+            plugins.keptModules.remove(key);
+        }
 #if ENABLE(AOT)
         // A compiled test file that required a mock which isn't compiled.
         if (auto file = leavesRequireCache && vm.hasCompiledCode() && !evict.all ? Bun::compiledModuleForPath(key) : std::nullopt)
@@ -9806,6 +9817,7 @@ JSC::JSValue runVirtualModule(Zig::GlobalObject* globalObject, BunString* specif
         if ((!entry || !entry->record()) && !(commonJSModule && commonJSModule->hasEvaluated)) {
             globalObject->onLoadPlugins.testFileOfModule.set(specifier->toWTFString(), globalObject->onLoadPlugins.testFile);
             globalObject->onLoadPlugins.forgetThatRanBeforeMock(specifier->toWTFString());
+            globalObject->onLoadPlugins.keptModules.remove(specifier->toWTFString());
         }
     }
 
@@ -9952,6 +9964,21 @@ bool isModuleMockInUse(Zig::GlobalObject* globalObject, JSC::JSObject* moduleMoc
     String key = mock->specifier->value(globalObject);
     RETURN_IF_EXCEPTION(scope, true);
     return Zig::registeredModuleMock(globalObject, key) == mock;
+}
+
+void adoptKeptModule(Zig::GlobalObject* globalObject, const String& key)
+{
+    auto& plugins = globalObject->onLoadPlugins;
+    Vector<String> work { key };
+    while (!work.isEmpty()) {
+        String module = work.takeLast();
+        auto kept = plugins.keptModules.find(module);
+        if (kept == plugins.keptModules.end())
+            continue;
+        work.appendRange(kept->value.begin(), kept->value.end());
+        plugins.keptModules.remove(kept);
+        plugins.testFileOfModule.set(module, plugins.testFile);
+    }
 }
 
 void evictModulesThatHaveLoaded(Zig::GlobalObject* globalObject)

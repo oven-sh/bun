@@ -266,7 +266,7 @@ static void throwIfResolvedFileIsRefused(JSC::JSGlobalObject* globalObject, JSC:
         JSC::throwException(globalObject, scope, error);
 }
 
-extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
+static JSC::EncodedJSValue resolveForRequire(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -454,6 +454,22 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
     }
 
     scope.release();
+    return result;
+}
+
+extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(lexicalGlobalObject));
+    JSC::EncodedJSValue result = resolveForRequire(lexicalGlobalObject, callFrame);
+    RETURN_IF_EXCEPTION(scope, {});
+
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    bool isRequireDotResolve = callFrame->argument(3).isTrue();
+    if (!globalObject->onLoadPlugins.keptModules.isEmpty() && !isRequireDotResolve) [[unlikely]] {
+        String key = JSC::JSValue::decode(result).toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        Bun::adoptKeptModule(globalObject, key);
+    }
     return result;
 }
 

@@ -4404,6 +4404,47 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
       );
     });
 
+    test.each([
+      ["an import statement", `import { model } from "./app";`],
+      ["import()", `const { model } = await import("./app");`],
+      ["require()", `const { model } = require("./app");`],
+      ["vi.importActual()", `const { model } = await vi.importActual("./app");`],
+    ])("and is the same module for each file that gets it by %s and mocks again", async (_, load) => {
+      const file = `
+        import { expect, jest, mock, test, vi } from "bun:test";
+        ${load}
+        mock.module("./dep", () => ({ dep: () => "first" }));
+        test("import() gives the same module", async () => {
+          expect((await import("./app")).model).toBe(model);
+          expect(model()).toBe("first");
+        });
+        test("another mock reaches it", async () => {
+          mock.module("./dep", () => ({ dep: () => "second" }));
+          expect([model(), (await import("./app")).model()]).toEqual(["second", "second"]);
+          mock.module("./model", () => ({ model: () => "mock model" }));
+          expect((await import("./app")).model()).toBe("mock model");
+        });
+      `;
+      await expectFixturesToPass(
+        {
+          "dep.ts": `export const dep = () => "real";`,
+          "model.ts": `import { dep } from "./dep"; export const model = () => dep();`,
+          "app.ts": `export { model } from "./model";`,
+          "1.test.ts": file,
+          "2.test.ts": file,
+          "3.test.ts": file,
+          "4.test.ts": `
+            import { expect, test, vi } from "bun:test";
+            test("vi.doMock() reaches a later import()", async () => {
+              vi.doMock("./dep", () => ({ dep: () => "later" }));
+              expect((await import("./app")).model()).toBe("later");
+            });
+          `,
+        },
+        7,
+      );
+    });
+
     test("but not what was still running, or ran again, under the mock", async () => {
       const file = `
         import { expect, mock, test } from "bun:test";

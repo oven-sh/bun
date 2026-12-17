@@ -227,4 +227,17 @@ describe("an ES module that has to wait for the module that require()s it", () =
     const result = await run({ ...refusedTwice, "main.mjs": main });
     expect(result).toEqual({ lines: ["old refused", "plugin refused", "app", "main"], stderr: "", exitCode: 0 });
   });
+
+  test.concurrent.each([
+    ["an import()", `await import("./app.mjs"); console.log("main");`],
+    ["an import statement", `import "./app.mjs"; console.log("main");`],
+  ])("runs when %s waits for both and for another module", async (_, main) => {
+    const result = await run({
+      ...refusedTwice,
+      "app.mjs": `import "./first.mjs"; import "./old.cjs"; import "./plugin.mjs"; console.log("app");`,
+      "first.mjs": `await 0;`,
+      "main.mjs": main,
+    });
+    expect(result).toEqual({ lines: ["old refused", "plugin refused", "app", "main"], stderr: "", exitCode: 0 });
+  });
 });

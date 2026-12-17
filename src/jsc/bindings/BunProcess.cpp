@@ -1698,7 +1698,7 @@ extern "C" void Bun__installWatchModeSignalHandler(int signalNumber)
 extern "C" void Bun__MemoryPressure__install(JSC::JSGlobalObject* global);
 extern "C" void Bun__MemoryPressure__uninstall(JSC::JSGlobalObject* global);
 
-// Null for a `process` that a Thread made in an earlier file of `bun test --isolate`.
+// Null once the context that the `process` was made in is gone.
 static JSC::JSGlobalObject* globalObjectOfEmitter(EventEmitter& eventEmitter)
 {
     auto* context = eventEmitter.scriptExecutionContext();
@@ -1728,7 +1728,7 @@ static bool hasListenerForSignal(int signalNumber)
 
 static Zig::GlobalObject* realmOfSignalListener(EventEmitter& eventEmitter)
 {
-    // A `process` that a Thread has made has the Thread's context, whatever its realm. Only the default realm's gets signals.
+    // Only the default realm's `process` gets signals.
     if (JSC::threadsEnabled()) [[unlikely]]
         return &defaultGlobalObject()->processObject()->wrapped() == &eventEmitter ? defaultGlobalObject() : nullptr;
     return defaultGlobalObject(eventEmitter.scriptExecutionContext()->globalObject());

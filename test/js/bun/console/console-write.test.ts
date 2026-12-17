@@ -127,9 +127,10 @@ console.error(JSON.stringify({ wrote }));
 // The Promise a backed-up console.write() returns is where its write error arrives: a script that
 // awaits it can handle a reader that hung up, instead of dying with an unhandled rejection.
 test.each([
-  ["", []],
-  [", with threads", ["--useJSThreads"]],
-])("an awaited console.write rejects with EPIPE when the reader has hung up%s", async (_, flags) => {
+  ["", [], ""],
+  [", with threads", ["--useJSThreads"], ""],
+  [", with threads and several arguments", ["--useJSThreads"], `, "tail"`],
+])("an awaited console.write rejects with EPIPE when the reader has hung up%s", async (_, flags, rest) => {
   await using proc = Bun.spawn({
     cmd: [
       bunExe(),
@@ -137,7 +138,7 @@ test.each([
       "-e",
       `
 try {
-  await console.write(Buffer.alloc(8 * 1024 * 1024, "x").toString());
+  await console.write(Buffer.alloc(8 * 1024 * 1024, "x").toString()${rest});
   console.error("resolved");
 } catch (e) {
   console.error("caught " + e.code);
@@ -161,6 +162,37 @@ try {
   const codes = process.platform === "darwin" ? ["EPIPE", "ENOTCONN"] : ["EPIPE"];
   expect(stderr).toBeOneOf(codes.map(code => `caught ${code}\n`));
   expect(exitCode).toBe(0);
+});
+
+test("with threads, a console.write of several arguments is one write", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "--useJSThreads",
+      "-e",
+      `
+const assert = require("node:assert");
+const bytes = text => new TextEncoder().encode(text).buffer;
+const detached = new DataView(bytes("x"));
+detached.buffer.transfer();
+const chunks = ["é", new DataView(bytes("xa"), 1), new Uint16Array(bytes("bc")), detached, detached.buffer, bytes("\\n")];
+assert.throws(() => console.write("x", 1), { code: "ERR_INVALID_ARG_TYPE" });
+for (let id = 0; id < 4; id++)
+  new Thread(async () => {
+    for (let i = 0; i < 100; i++) assert.strictEqual(await console.write(...chunks), 6);
+  });
+`,
+    ],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: Buffer.alloc(2400, "éabc\n").toString(),
+    stderr: "",
+    exitCode: 0,
+  });
 });
 
 // With several arguments the caller gets that string and not the Promises: the script prints

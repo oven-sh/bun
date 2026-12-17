@@ -11,21 +11,45 @@ function createSink(fd: number): any {
   return { write, flush, end: flush, _getFd: () => fd };
 }
 
-/** console.write() of one argument. Queued writes may have one promise between them, which counts the bytes of the first. */
-function writeForConsole(data: any): number | Promise<number> {
-  const written = writeOutput(data);
-  if (typeof written === "number") return written;
-  const length = Buffer.byteLength(data);
-  return written.$then(() => length);
+const ArrayBufferIsView = ArrayBuffer.isView;
+const BufferByteLength = Buffer.byteLength;
+const BufferConcat = Buffer.concat;
+const BufferFrom = Buffer.from;
+const WeakMapPrototypeGet = WeakMap.prototype.get;
+const WeakMapPrototypeSet = WeakMap.prototype.set;
+
+/** Queued writes of a thread may have one promise between them, which counts the bytes of the first. */
+const resultsByLength = new WeakMap<Promise<number>, Map<number, Promise<number>>>();
+
+function joined(chunks: any[]): Buffer {
+  const parts: Uint8Array[] = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    if (typeof chunk === "string") $arrayPush(parts, BufferFrom(chunk));
+    else if (ArrayBufferIsView(chunk)) {
+      if (chunk.buffer.byteLength) $arrayPush(parts, new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+    } else if (require("node:util/types").isAnyArrayBuffer(chunk)) {
+      if (chunk.byteLength) $arrayPush(parts, new Uint8Array(chunk));
+    } else writeOutput(chunk); // Throws.
+  }
+  return BufferConcat(parts);
 }
 
-/** console.write() of several arguments adds up their bytes, also those that are queued. */
-function createSinkOfConsole(): any {
-  function write(data: any) {
-    const written = writeOutput(data);
-    return typeof written === "number" ? written : Buffer.byteLength(data);
+function writeForConsole(...chunks: any[]): number | Promise<number> {
+  const data = chunks.length > 1 ? joined(chunks) : chunks[0];
+  const written = writeOutput(data);
+  if (typeof written === "number") return written;
+  const length = BufferByteLength(data);
+  let results = WeakMapPrototypeGet.$call(resultsByLength, written);
+  if (results === undefined) WeakMapPrototypeSet.$call(resultsByLength, written, (results = new Map()));
+  let result = results.$get(length);
+  if (result === undefined) {
+    result = written.$then(() => length);
+    // Most callers ignore it, and one failure is reported once.
+    if (results.$size !== 0) $pokePromiseAsHandled(result);
+    results.$set(length, result);
   }
-  return { write, flush() {} };
+  return result;
 }
 
 /** Not with process.emitWarning(): no tick runs during an exit, and a listener may use the same stream. */
@@ -241,7 +265,6 @@ function createStreamOfWorker(
 export default {
   writeForConsole,
   createSink,
-  createSinkOfConsole,
   warnOnce,
   warnOfDroppedMessage,
   createStreamOfWorker,

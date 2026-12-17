@@ -380,9 +380,10 @@ const cases = {
         false,
       );
       for (let i = 1; i < 100; i++) process.stdout.write(id + "\n", () => order.push(i));
-      assert.strictEqual(console.write("\n", "\n"), 2);
+      const written = console.write("\n", "\n");
       if (Atomics.add(queued, "count", 1) === 2) require("node:fs").writeSync(2, "queued");
       await new Promise(resolve => process.stdout.write("", resolve));
+      assert.strictEqual(await written, 2);
       assert.deepStrictEqual(
         order,
         Array.from({ length: 100 }, (_, i) => i),

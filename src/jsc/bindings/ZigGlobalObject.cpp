@@ -4202,7 +4202,7 @@ void GlobalObject::handleRejectedPromises()
 
     JSC::VM& virtual_machine = vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(virtual_machine);
-    auto* asyncContextData = m_asyncContextData.get();
+    auto* asyncContextData = this->asyncContextData();
     JSValue outerAsyncContext = asyncContextData->getInternalField(0);
     auto restoresAsyncContext = WTF::makeScopeExit([&] { asyncContextData->putInternalField(virtual_machine, 0, outerAsyncContext); });
     do {

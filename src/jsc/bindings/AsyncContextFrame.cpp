@@ -79,7 +79,7 @@ static void setCurrentAsyncContext(JSGlobalObject* globalObject, JSValue asyncCo
 // For an object whose events run in the async context that it was made in. Without those of a Bun.ModuleGraph.
 extern "C" EncodedJSValue Bun__AsyncContext__currentStores(JSGlobalObject* globalObject)
 {
-    JSValue context = globalObject->m_asyncContextData.get()->getInternalField(0);
+    JSValue context = globalObject->asyncContextData()->getInternalField(0);
     if (context.isUndefined()) [[likely]]
         return JSValue::encode(context);
     return JSValue::encode(Bun::asyncContextWithoutModuleGraphs(defaultGlobalObject(globalObject), context));

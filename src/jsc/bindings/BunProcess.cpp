@@ -1358,6 +1358,7 @@ static void loadSignalNumberToNamesMap()
 
 JSValue Process::asyncContextOfSignal(int signalNumber) const
 {
+    JSC::SharedStateLocker locker { signalsWithListenersLock };
     if (!m_asyncContextsOfSignals || static_cast<size_t>(signalNumber) >= signalCount) [[likely]]
         return jsUndefined();
     return (*m_asyncContextsOfSignals)[signalNumber].get();

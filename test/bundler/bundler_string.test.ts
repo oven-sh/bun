@@ -16,26 +16,26 @@ const templateStringTests: Record<string, TemplateStringTest> = {
   ConstantTemplate: { expr: "`asdf`", captureRaw: '"asdf"' },
   AddConstant: { expr: "`${7 + 6}`", capture: true },
   AddConstant2: { expr: "`${7 + 6 + 96}`", capture: true },
-  AddConstant3: { expr: "`${0.1 + 0.2}`", print: true },
+  AddConstant3: { expr: "`${0.1 + 0.2}`", capture: true },
   SubtractConstant: { expr: "`${7 - 6}`", capture: true },
   SubtractConstant2: { expr: "`${7 - 6 - 10}`", capture: true },
   MultiplyConstant: { expr: "`${7 * 6}`", capture: true },
   MultiplyConstant2: { expr: "`${7 * 6 * 2}`", capture: true },
-  MultiplyConstant3: { expr: "`${7.5 * 6.02}`", print: true },
-  DivideConstant: { expr: "`${7 / 6}`", print: true },
-  DivideConstant2: { expr: "`${7 / 6 / 2}`", print: true },
-  DivideConstant3: { expr: "`${7.5 / 6.02}`", print: true },
+  MultiplyConstant3: { expr: "`${7.5 * 6.02}`", capture: true },
+  DivideConstant: { expr: "`${7 / 6}`", capture: true },
+  DivideConstant2: { expr: "`${7 / 6 / 2}`", capture: true },
+  DivideConstant3: { expr: "`${7.5 / 6.02}`", capture: true },
   Exponent1: { expr: "`${1e0}`", capture: true },
   Exponent2: { expr: "`${1e1}`", capture: true },
   Exponent3: { expr: "`${0e1337}`", capture: true },
   Exponent4: { expr: "`${-1e0}`", capture: true },
-  BigExponent1: { expr: "`${1e20}`", print: "100000000000000000000" },
-  BigExponent2: { expr: "`${1e21}`", print: "1e+21" },
-  BigNumber1: { expr: "`${999999999999999934463.9999999}`", print: "999999999999999900000" },
-  BigNumber2: { expr: "`${999999999999999934464.0000000}`", print: "1e+21" },
+  BigExponent1: { expr: "`${1e20}`", capture: "100000000000000000000" },
+  BigExponent2: { expr: "`${1e21}`", capture: "1e+21" },
+  BigNumber1: { expr: "`${999999999999999934463.9999999}`", capture: "999999999999999900000" },
+  BigNumber2: { expr: "`${999999999999999934464.0000000}`", capture: "1e+21" },
   True: { expr: "`${true}`", capture: true },
   False: { expr: "`${false}`", capture: true },
-  BigInt: { expr: "`${1n}`", print: "1" },
+  BigInt: { expr: "`${1n}`", capture: "1" },
   LongBigInt: {
     expr: "`${-" + "1234".repeat(1000) + "n}`",
     print: "-" + "1234".repeat(1000),
@@ -76,7 +76,7 @@ const templateStringTests: Record<string, TemplateStringTest> = {
   FoldNested2: { expr: "`a${`b`}c${`1${'d'}`}e`", capture: true },
   FoldNested3: { expr: "`a${`b`}c${`${'1'}${'d'}`}e`", capture: true },
   FoldNested4: { expr: "`a${`b`}c${`${`${`${'d'}`}`}`}e`", capture: true },
-  FoldNested5: { expr: "`\\$${`d`}`", print: true }, // could be captured
+  FoldNested5: { expr: "`\\$${`d`}`", capture: true },
   FoldNested6: { expr: "`a\0${5}c\\${{$${`d`}e`", print: true },
   EscapedDollar: { expr: "`\\${'a'}`", captureRaw: "\"${'a'}\"" },
   EscapedDollar2: { expr: "`\\${'a'}\\${'b'}`", captureRaw: "\"${'a'}${'b'}\"" },
@@ -126,7 +126,7 @@ describe("bundler", () => {
             minifyWhitespace: true,
             onAfterBundle(api) {
               const capture = api.captureFile("out.js");
-              if (capture[0] === JSON.stringify(test.print)) {
+              if (capture.at(-1) === JSON.stringify(test.print)) {
                 // this is to tell the dev to change the test to use .capture
                 // as that is a more strict test (checking literal output)
                 // and if the test passes with this, we should be testing for that.

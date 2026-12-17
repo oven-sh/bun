@@ -993,13 +993,33 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if let StmtData::SFunction(function) = stmt.data
                     && let Some(name) = function.func.name
                 {
-                    // It needs a name that is free in the whole function, in case the output is sloppy
-                    self.declare_temp_var(name.ref_);
+                    if self.is_in_block_of_repl() && self.current_scope.contains_direct_eval {
+                        self.functions_kept_in_switch.push(name);
+                        body.extend(self.store_block_function_of_repl(name));
+                    }
+                    self.guard_against_hoisting(name);
                     let decl = self.hoisted_decl_for_block_level_fn(name);
                     body.extend(self.hoisted_decls_to_stmt(decl.as_slice()));
                 }
             }
             case.body = bun_ast::StoreSlice::from_bump(body);
+        }
+    }
+
+    /// Sloppy output also makes a function in a `switch` a variable of the function around it.
+    /// That includes "esm" output without imports or exports, which Node.js runs as CommonJS.
+    fn guard_against_hoisting(&mut self, name: js_ast::LocRef) {
+        if self.symbols[name.ref_.inner_index() as usize].kind != SymbolKind::HoistedFunction {
+            return;
+        }
+        // A top-level name that is free would be taken from another file
+        if !self.options.features.minify_identifiers
+            && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
+            && self.is_strict_mode()
+        {
+            self.functions_kept_in_switch.push(name);
+        } else {
+            self.declare_temp_var(name.ref_);
         }
     }
 
@@ -1151,7 +1171,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 {
                     self.record_declared_symbol(pi.ref_);
                 } else if let Some(key) = property.key.as_mut() {
+                    // The key of a field can move into the constructor with it
+                    let depth = self.field_init_class_bodies.len();
+                    if !property.flags.contains(flags::Property::IsMethod) {
+                        self.field_init_class_bodies
+                            .push(self.current_scope.visit_span[0]);
+                    }
                     self.visit_expr(key);
+                    self.field_init_class_bodies.truncate(depth);
                     if property.flags.contains(flags::Property::IsComputed)
                         && let Some(name) = class.class_name
                         && !is_key_behind_class
@@ -1208,6 +1235,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.fn_only_data_visit.is_this_nested = old_is_this_captured;
             }
 
+            // It would import helpers that nothing calls
+            if self.in_deleted_export {
+                lowering = None;
+            }
             if let Some(lowering) = &mut lowering {
                 lowering.lower_class(self, class);
             }
@@ -1371,12 +1402,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     .copied();
                                 if let Some(hoisted_ref) = hoisted_ref {
                                     Self::record_assignment(&mut p.symbols, hoisted_ref);
+                                    if !p.will_use_renamer() {
+                                        p.record_declared_symbol(hoisted_ref);
+                                    }
                                 }
 
                                 // Only a renamer can give the "let" and the "var" different names.
                                 // Without one the function stays as it is, and the engine hoists it.
                                 if p.will_use_renamer()
-                                    || hoisted_ref.is_none()
+                                    || p.is_strict_mode()
+                                    || p.has_typescript_commonjs_syntax
+                                    // The "let" that keeps it from being hoisted is removed
+                                    || (hoisted_ref.is_none() && p.is_control_flow_dead)
                                     || p.is_in_block_of_repl()
                                 {
                                     if kind == StmtsKind::SwitchStmt && !p.is_control_flow_dead {

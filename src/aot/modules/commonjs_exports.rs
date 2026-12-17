@@ -11,7 +11,6 @@ use self::inline_star::{InlineStar, InlineStarInput, find_inline_stars, read_lis
 use self::summary::{ExportsSummary, StoredName, summarize_file, summarize_inner_modules};
 use super::bindings::SyntheticExportId;
 use super::exports::{ExportTables, Resolution};
-use super::graph::find;
 use super::imports::{FileImports, PendingBinding};
 use super::interop::{ModuleKind, SyntheticExportRule};
 use super::module_set::ModuleSet;
@@ -51,7 +50,7 @@ use bun_sema::hir::{
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::module_format::ThisPositions;
 use bun_sema::program::{FileId, Sym};
-use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sema::util::{FxHashMap, FxHashSet, SharedSort, find_by_key};
 use bun_sort::SortByNumber;
 use smallvec::{SmallVec, smallvec};
 use std::cell::OnceCell;
@@ -3149,7 +3148,7 @@ impl ModuleIndex {
                 (number != u32::MAX).then_some(number as usize)
             }
             ModuleRef::Inner { file, callback } => {
-                find(&self.inner_modules, (file, callback)).map(|number| number as usize)
+                find_by_key(&self.inner_modules, (file, callback)).map(|number| number as usize)
             }
             _ => None,
         }
@@ -4457,7 +4456,7 @@ impl CommonJsExports {
         let of_inner_modules = &self.accesses_of_inner_modules;
         let inner_module = match of_inner_modules.is_empty() {
             true => None,
-            false => find(of_inner_modules, (file, access)),
+            false => find_by_key(of_inner_modules, (file, access)),
         };
         match inner_module {
             Some(number) => Some(number as usize),
@@ -4533,7 +4532,7 @@ impl CommonJsExports {
         let stars = &self.stars_of_inner_modules;
         let of_inner_module = match stars.is_empty() {
             true => None,
-            false => find(stars, (file, call)).map(|number| number as usize),
+            false => find_by_key(stars, (file, call)).map(|number| number as usize),
         };
         let number = of_inner_module.or_else(|| self.number_of(ModuleRef::File(file)))?;
         let text = &self.modules[number];
@@ -4601,7 +4600,7 @@ impl CommonJsExports {
     #[inline]
     pub fn erased(&self, file: FileId, statement: StmtId) -> bool {
         if !self.statements_of_inner_modules.is_empty()
-            && let Some(number) = find(&self.statements_of_inner_modules, (file, statement))
+            && let Some(number) = find_by_key(&self.statements_of_inner_modules, (file, statement))
         {
             return self.is_erased_in(number as usize, statement);
         }
@@ -4619,7 +4618,7 @@ impl CommonJsExports {
 
     #[inline]
     pub fn is_evaluated_at_store(&self, file: FileId, statement: StmtId) -> bool {
-        let inner = find(&self.statements_of_inner_modules, (file, statement));
+        let inner = find_by_key(&self.statements_of_inner_modules, (file, statement));
         let number = match inner {
             Some(number) => Some(number as usize),
             None => self.number_of(ModuleRef::File(file)),
@@ -4632,7 +4631,7 @@ impl CommonJsExports {
     pub fn is_exported_binding(&self, file: FileId, symbol: SymbolId) -> bool {
         let binding = Sym { file, id: symbol };
         self.exported_bindings.binary_search(&binding).is_ok()
-            || find(&self.holders_in_getters, binding)
+            || find_by_key(&self.holders_in_getters, binding)
                 .is_some_and(|number| !self.keeps_names(number as usize))
     }
 

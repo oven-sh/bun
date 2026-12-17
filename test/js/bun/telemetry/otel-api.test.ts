@@ -1104,6 +1104,20 @@ describe("context propagation", () => {
       expect(await p).toBe(span);
     }));
 
+  test("the events of a port and of an abort timeout see the span that they were made under", async () => {
+    const made = tracer.startSpan("made");
+    const activeAt = (target: EventTarget, type: string) =>
+      new Promise(resolve => target.addEventListener(type, () => resolve(Bun.otel.activeSpan()), { once: true }));
+    const { port1, port2 } = Bun.otel.with(made, () => new MessageChannel());
+    const signal = Bun.otel.with(made, () => AbortSignal.timeout(1));
+    const seen = Promise.all([activeAt(port1, "message"), activeAt(signal, "abort")]);
+    port1.start();
+    Bun.otel.span("post", () => port2.postMessage(1));
+    expect((await seen).map(span => span === made)).toEqual([true, true]);
+    port1.close();
+    made.end();
+  });
+
   test("a `using` span in an async function's synchronous prefix has AsyncLocalStorage.enterWith semantics: active inside the function across awaits, and left active in the caller's frame", async () => {
     async function* agen() {
       yield 1;

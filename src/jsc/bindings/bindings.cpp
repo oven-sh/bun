@@ -3308,9 +3308,16 @@ public:
     static bool isPossible(VM& vm, JSObject* holder, const Identifier& name)
     {
         JSC::JSType type = holder->type();
-        if (type == ProxyObjectType || type == GlobalProxyType || type == GlobalObjectType || type == ModuleNamespaceObjectType || isTypedArrayType(type)
-            || JSC::AOT::PropertyWalk::isCompiledObject(holder))
+        if (type == ProxyObjectType || type == GlobalProxyType || type == GlobalObjectType || type == ModuleNamespaceObjectType || isTypedArrayType(type))
             return false;
+        if (JSC::AOT::PropertyWalk::isCompiledObject(holder)) {
+            if (parseIndex(name))
+                return false;
+            unsigned attributes = 0;
+            if (holder->getDirect(vm, name, attributes))
+                return !(attributes & (PropertyAttribute::ReadOnly | PropertyAttribute::AccessorOrCustomAccessorOrValue));
+            return holder->methodTable()->isExtensible(holder, holder->globalObject());
+        }
         Structure* structure = holder->structure();
         if (auto index = parseIndex(name))
             return holder->canGetIndexQuickly(*index) && !structure->hasImmutableIndexedProperties();
@@ -3372,7 +3379,11 @@ public:
             JSValue previous = m_previous.at(i);
             if (!attributes) {
                 DeletePropertySlot slot;
-                JSObject::deleteProperty(holder, globalObject, name, slot);
+                // The methods of other classes may refuse to.
+                if (JSC::AOT::PropertyWalk::isCompiledObject(holder))
+                    holder->methodTable()->deleteProperty(holder, globalObject, name, slot);
+                else
+                    JSObject::deleteProperty(holder, globalObject, name, slot);
             } else if (*attributes & PropertyAttribute::Accessor) {
                 holder->putDirectNonIndexAccessor(vm, name, uncheckedDowncast<GetterSetter>(previous.asCell()), *attributes);
             } else if (*attributes & PropertyAttribute::CustomAccessorOrValue) {

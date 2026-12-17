@@ -2705,27 +2705,76 @@ describe.concurrent("bundledDependencies", () => {
     expect(await copies()).toEqual(["1.0.0-shipped", "1.0.0-local"]);
   });
 
-  // Bun 1.4.2 and older write the entry of the copy without `"bundled": true`.
+  /** Writes the entry at `path` as Bun 1.4.2 and older do, without `"bundled": true`, and installs from that bun.lock. */
+  async function installFromOlderLockfile(packageDir: string, env: NodeJS.Dict<string>, path: string) {
+    const lockfile = join(packageDir, "bun.lock");
+    const entry = `"${path}": ["bd@file:node_modules/bd", { "bundled": true }],`;
+    const written = await file(lockfile).text();
+    expect(written).toContain(entry);
+    await write(lockfile, written.replace(entry, `"${path}": ["bd@file:node_modules/bd", {}],`));
+    await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+    await install(packageDir, env, ["--frozen-lockfile"]);
+  }
+
   test.each(["hoisted", "isolated"])(
     "(%s) bun.lock from an older Bun keeps the copy that the tarball ships",
     async linker => {
       using registry = await shippingRegistry([outer]);
       const { packageDir, env } = await projectOn(registry, { outer: "1.0.0" }, { linker });
-      const lockfile = join(packageDir, "bun.lock");
-      const entry = `"outer/bd": ["bd@file:node_modules/bd", { "bundled": true }],`;
 
       await install(packageDir, env, ["--save-text-lockfile"]);
-      const written = await file(lockfile).text();
-      expect(written).toContain(entry);
-      await write(lockfile, written.replace(entry, `"outer/bd": ["bd@file:node_modules/bd", {}],`));
-      await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
-
-      await install(packageDir, env, ["--frozen-lockfile"]);
+      await installFromOlderLockfile(packageDir, env, "outer/bd");
       expect(
         await file(join(packageDir, "node_modules", "outer", "node_modules", "bd", "package.json")).json(),
       ).toEqual({ name: "bd", version: "1.0.0-shipped" });
     },
   );
+
+  // A local package installs its devDependencies, so it can ship one of them.
+  test.each(["hoisted", "isolated"])(
+    "(%s) bun.lock from an older Bun keeps the devDependency that a local package ships",
+    async linker => {
+      using registry = await shippingRegistry([]);
+      const { packageDir, env } = await projectOn(registry, { local: "file:./local" }, { linker });
+      await Promise.all([
+        write(
+          join(packageDir, "local", "package.json"),
+          JSON.stringify({ name: "local", devDependencies: { bd: "1.0.0" }, bundledDependencies: ["bd"] }),
+        ),
+        write(
+          join(packageDir, "local", "node_modules", "bd", "package.json"),
+          JSON.stringify({ name: "bd", version: "1.0.0-shipped" }),
+        ),
+      ]);
+
+      await install(packageDir, env, ["--save-text-lockfile"]);
+      await installFromOlderLockfile(packageDir, env, "local/bd");
+      expect(await loaded(packageDir, ["local"], "bd")).toBe("1.0.0-shipped");
+    },
+  );
+
+  // The package or the project names the folder, so each Bun writes this entry without the flag.
+  test.each([
+    ["a package names in its node_modules", { bd: "file:node_modules/bd" }, {}],
+    ["an override names for a dependency", { bd: "1.0.0" }, { overrides: { bd: "file:node_modules/bd" } }],
+  ])("bun.lock does not change what is installed for a folder that %s", async (_, dependencies, more) => {
+    using registry = await shippingRegistry([{ name: "outer", version: "1.0.0", dependencies, ships: ["bd"] }]);
+    const { packageDir, env } = await projectOn(registry, { outer: "1.0.0" }, more);
+    const installed = join(packageDir, "node_modules", "outer", "node_modules", "bd", "package.json");
+    const copy = async () => ((await exists(installed)) ? (await file(installed).json()).version : null);
+    await write(
+      join(packageDir, "node_modules", "bd", "package.json"),
+      JSON.stringify({ name: "bd", version: "1.0.0-project" }),
+    );
+
+    await install(packageDir, env, ["--save-text-lockfile"]);
+    const fresh = await copy();
+    expect(await file(join(packageDir, "bun.lock")).text()).toContain(`"outer/bd": ["bd@file:node_modules/bd", {}],`);
+    await rm(join(packageDir, "node_modules", "outer"), { recursive: true, force: true });
+
+    await install(packageDir, env, ["--frozen-lockfile"]);
+    expect({ fresh, fromLockfile: await copy() }).toEqual({ fresh, fromLockfile: fresh });
+  });
 
   // An older Bun gives a peer on the name an entry for a copy that nothing ships. Only the entry
   // of the package that depends on the name is a shipped copy.

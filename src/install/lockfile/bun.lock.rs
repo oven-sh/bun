@@ -29,7 +29,8 @@ use crate::{
     bin::{Bin, Tag as BinTag},
     dependency,
     dependency::{
-        Behavior, Dependency, Value as DependencyVersionValue, Version as DependencyVersion,
+        Behavior, Dependency, TagExt as _, Value as DependencyVersionValue,
+        Version as DependencyVersion,
     },
     resolution::{Kind as ResolutionKind, Tag as ResolutionTag},
 };
@@ -1623,6 +1624,7 @@ impl<T> PkgMap<T> {
 
 /// `<name>@file:node_modules/<alias>` at `<dependent>/<alias>`: a dependency that only `<dependent>` ships.
 fn is_shipped_copy_entry(
+    lockfile: &BinaryLockfile,
     pkg_rows: &[JSON::E::PropertyJSON],
     pkg_path: &[u8],
     resolved: &[u8],
@@ -1631,12 +1633,24 @@ fn is_shipped_copy_entry(
         return false;
     };
     let dependent = (pkg_path.strip_suffix(alias)).and_then(|path| path.strip_suffix(b"/"));
-    (pkg_rows.iter())
+    let Some(info) = (pkg_rows.iter())
         .find(|row| Some(row.key.slice()) == dependent)
         .and_then(|row| row.value.as_array())
         .and_then(|info| info.items().iter().find_map(|item| item.as_object()))
-        .and_then(|info| info.get(b"dependencies")?.as_object())
-        .is_some_and(|dependencies| dependencies.get(alias).is_some())
+    else {
+        return false;
+    };
+    // Only `bind_shipped_copy` and an override bind an own, required, non-folder dependency here.
+    let string_buf = lockfile.buffers.string_bytes.as_slice();
+    if (lockfile.overrides).contains_name(StringBuilder::string_hash(alias), alias, string_buf) {
+        return false;
+    }
+    (WORKSPACE_DEPENDENCY_GROUPS.iter())
+        .filter(|(_, behavior)| behavior.is_required() && !behavior.is_peer())
+        .filter_map(|(group, _)| info.get(group.as_bytes())?.as_object())
+        .filter_map(|dependencies| dependencies.get(alias)?.as_str())
+        .map(|specifier| DependencyVersionTag::infer(dependency::trim_literal(specifier)))
+        .any(|named| named != DependencyVersionTag::Folder)
 }
 
 fn object_rows(expr: &Expr) -> &[JSON::E::PropertyJSON] {
@@ -2340,8 +2354,9 @@ pub(crate) fn parse_into_binary_lockfile(
             let bundled = match maybe_info_obj.get(b"bundled") {
                 Some(&JSON::E::JsonValue::Boolean(bundled)) => bundled,
                 // Bun 1.4.2 and older rewrite the entry of a shipped copy without the flag.
-                _ => matches!(pkg_info.items(), [resolved, _] if resolved.as_str()
-                    .is_some_and(|resolved| is_shipped_copy_entry(pkg_rows, pkg_path, resolved))),
+                _ => matches!(pkg_info.items(), [resolved, _] if resolved.as_str().is_some_and(
+                    |resolved| is_shipped_copy_entry(lockfile, pkg_rows, pkg_path, resolved)
+                )),
             };
             if !bundled {
                 continue;

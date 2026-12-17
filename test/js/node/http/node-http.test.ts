@@ -11276,3 +11276,18 @@ it("a write() from the callback of a write() is a chunk of its own", async () =>
   client.write("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
   expect((await client.toArray()).join("")).toEndWith("\r\n\r\n1\r\na\r\n1\r\nb\r\n1\r\nc\r\n0\r\n\r\n");
 });
+
+it("header names and relaxed values take exactly the characters of their grammars", () => {
+  const { isValidHeaderName, isValidHeaderValue } = http as any;
+  const characters = [...Array(0x200).keys(), 0xd800, 0xffff].map(code => String.fromCharCode(code));
+  expect(characters.filter(c => isValidHeaderName(`a${c}`)).join("")).toBe(
+    "!#$%&'*+-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ^_`abcdefghijklmnopqrstuvwxyz|~",
+  );
+  expect(isValidHeaderName("")).toBe(false);
+  expect(characters.filter(c => !isValidHeaderValue(`a${c}`, { httpValidation: "relaxed" }))).toEqual([
+    "\0",
+    "\n",
+    "\r",
+    ...characters.slice(0x100),
+  ]);
+});

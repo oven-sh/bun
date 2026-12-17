@@ -11,8 +11,8 @@ use bun_ptr::{CellRefCounted, RefPtr};
 use bun_sort::{SharedSort as _, SortByText as _, TextPart};
 use bun_uws::{AnyRequest, AnyResponse};
 
-use super::HTTPHeaderName;
 use super::webidl::{self, IterationKind, Pair, StringType};
+use super::{HTTPHeaderName, ReportedSize};
 use crate::bindgen::{
     Error, IntoError, JsHeap, JsLocal, JsNewTarget, JsPayload, JsScope, JsWrapper, Result,
 };
@@ -367,10 +367,14 @@ impl List {
         let known = self.known.iter().map(|it| &it.1);
         let others = self.others.iter().flat_map(|(name, value)| [name, value]);
         let strings = known.chain(others).chain(&self.cookies);
+        self.size_without_strings() + strings.map(|it| it.byte_length()).sum::<usize>()
+    }
+
+    #[inline]
+    fn size_without_strings(&self) -> usize {
         size_of_val(&self.known[..])
             + size_of_val(&self.others[..])
             + size_of_val(&self.cookies[..])
-            + strings.map(|it| it.byte_length()).sum::<usize>()
     }
 }
 
@@ -536,7 +540,11 @@ impl HeadersRef {
     /// A new object, which shares the list.
     pub fn to_js(&self, global: &JSGlobalObject) -> JSValue {
         let is_shared = self.ref_count.get() > 1;
-        let reported_size = if is_shared { 0 } else { self.memory_cost() };
+        let reported_size = if is_shared {
+            ReportedSize::default()
+        } else {
+            self.initial_size()
+        };
         let list = self.clone();
         (Headers {
             list,
@@ -689,6 +697,11 @@ impl FetchHeaders {
 
     fn memory_cost(&self) -> usize {
         size_of::<Self>() + self.list.borrow().memory_cost()
+    }
+
+    fn initial_size(&self) -> ReportedSize {
+        let list = self.list.borrow().size_without_strings();
+        ReportedSize::new(list, self.memory_cost() - list)
     }
 
     fn write_to(&self, response: AnyResponse, is_allowed: impl Fn(HTTPHeaderName) -> bool) {
@@ -918,7 +931,7 @@ fn other_name<'l>(lowercase: &'l [Option<WTFString>], list: &'l List, index: u32
 
 pub struct Headers {
     list: HeadersRef,
-    reported_size: usize,
+    reported_size: ReportedSize,
 }
 
 fn create_array<'a>(
@@ -934,7 +947,18 @@ impl Headers {
     }
 
     pub(crate) fn estimated_size(&self) -> usize {
-        self.reported_size
+        self.reported_size.get()
+    }
+
+    #[inline]
+    fn update_size(&self) {
+        (self.reported_size).set_list(self.list.list.borrow().size_without_strings());
+    }
+
+    #[inline]
+    fn report_growth<'a>(&self, this: JsWrapper<'a, Self>, heap: &JsHeap<'a>) {
+        self.update_size();
+        self.reported_size.report_growth(heap, this.as_value());
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
@@ -948,7 +972,8 @@ impl Headers {
     ) -> Result<'a, JsWrapper<'a, Self>> {
         if let Some(other) = HeadersRef::cast_as_init(cx.global(), init.to_js()) {
             let structure = new_target.structure(cx)?;
-            let (list, reported_size) = (other.clone_this(), 0);
+            let list = other.clone_this();
+            let reported_size = ReportedSize::new(list.list.borrow().size_without_strings(), 0);
             return Ok(structure.create(
                 &cx.heap,
                 Self {
@@ -964,7 +989,7 @@ impl Headers {
         };
         let structure = new_target.structure(cx)?;
         let list = (init.validate(&cx.heap)?).unwrap_or_else(HeadersRef::create_empty);
-        let reported_size = list.memory_cost();
+        let reported_size = list.initial_size();
         Ok(structure.create(
             &cx.heap,
             Self {
@@ -976,17 +1001,20 @@ impl Headers {
 
     pub(crate) fn append<'a>(
         &self,
+        this: JsWrapper<'a, Self>,
         heap: &JsHeap<'a>,
         name: WTFString,
         value: WTFString,
     ) -> Result<'a, ()> {
         let known = HTTPHeaderName::find(name.to_encoded_slice());
         let result = heap.unless_thrown(|| self.list.append(known, (name, value)))?;
+        self.report_growth(this, heap);
         result.map_err(|it| it.into_error(heap))
     }
 
     pub(crate) fn set<'a>(
         &self,
+        this: JsWrapper<'a, Self>,
         heap: &JsHeap<'a>,
         name: WTFString,
         value: WTFString,
@@ -1001,6 +1029,7 @@ impl Headers {
             (self.list).set_valid(name, value, is_capitalized(spelling.as_ref()));
             Ok(())
         })?;
+        self.report_growth(this, heap);
         result.map_err(|it| it.into_error(heap))
     }
 
@@ -1009,12 +1038,14 @@ impl Headers {
         let name = name.to_encoded_slice();
         if let Some(name) = HTTPHeaderName::find(name) {
             let removed = self.list.change().remove_known(name);
+            self.update_size();
             return Ok(heap.release(removed)?);
         }
         if !is_token(name) {
             return Err(refusal(heap, name, Reason::InvalidName));
         }
         let removed = self.list.change().remove_other(name);
+        self.update_size();
         Ok(heap.release(removed)?)
     }
 

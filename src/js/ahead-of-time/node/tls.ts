@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 6b3bce07488afaacfc1aeeb1b72efa89271d4122dd1517d84fa5951daff4c118.
+// Written against that file with the SHA-256 a4b4131d28af303d1fbdf571c12465d62e84cea3375c2a069cb77b8f21c8b2df.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -1585,7 +1585,15 @@ function onConnectStart(this: $Node.TLSSocket) {
   firstFlightBeforeFin(this._handle);
 }
 
+let cipherNames: string[] | undefined;
 function getCiphers() {
+  const names: string[] = (cipherNames ??= listCiphers());
+  const copy = $newArrayWithSize<string>(names.length);
+  for (let i = 0; i < names.length; i++) $putByValDirect(copy, i, names[i]);
+  return copy;
+}
+
+function listCiphers() {
   // As SSLPointer::getCiphers() of ncrypto: a fixed list, whatever the library implements.
   const ciphers = [
     "tls_aes_128_ccm_8_sha256",

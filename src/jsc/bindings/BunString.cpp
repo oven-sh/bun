@@ -1052,6 +1052,7 @@ extern "C" WTF::StringImpl* WTFStringImpl__tryCreateUninitialized16(size_t lengt
 }
 
 extern "C" size_t WTFStringImpl__costDuringGC(WTF::StringImpl& string) { return string.costDuringGC(); }
+extern "C" size_t WTFStringImpl__cost(WTF::StringImpl& string) { return string.cost(); }
 
 extern "C" WTF::StringImpl* WTFStringImpl__toWellFormed(WTF::StringImpl* string)
 {

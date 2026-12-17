@@ -2471,7 +2471,14 @@ function formatNamespaceObject(keys: Key[], ctx: Context, value, recurseTimes: n
 
 // The array is sparse and/or has extra keys
 function formatSpecialArray(ctx: Context, value, recurseTimes: number, maxLength: number, output: string[], i: number) {
-  const keys = ObjectKeys(value);
+  // Only `maxLength` keys are read. A long array with few holes at its start need not list the others.
+  let keys: string[] = [];
+  if ($isJSArray(value) && value.length > 4 * maxLength) {
+    for (let j = 0; keys.length < maxLength && j < 4 * keys.length + 8; j++) {
+      if (ObjectPrototypePropertyIsEnumerable.$call(value, j)) $arrayPush(keys, `${j}`);
+    }
+  }
+  if (keys.length < maxLength) keys = ObjectKeys(value);
   let index = i;
   for (; i < keys.length && output.length < maxLength; i++) {
     const key = keys[i];
@@ -3113,7 +3120,11 @@ function formatWithOptionsInternal(inspectOptions: InspectOptions | undefined, a
   while (a < args.length) {
     const value = args[a];
     str += join;
-    str += typeof value !== "string" ? inspect(value, inspectOptions) : value;
+    if (typeof value === "number" && inspectOptions === undefined && !inspectDefaultOptions.colors) {
+      str += formatNumberNoColor(value, undefined);
+    } else {
+      str += typeof value !== "string" ? inspect(value, inspectOptions) : value;
+    }
     join = " ";
     a++;
   }

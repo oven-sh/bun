@@ -326,6 +326,7 @@ const isOwnedByHTTP = $bindgen("socket_body.bind.ts", "isOwnedByHTTP");
 const removeTLS = $bindgen("socket_body.bind.ts", "removeTLS") as (socket: unknown) => any;
 const httpConnectionOf = $bindgen("node_http_binding.bind.ts", "httpConnectionOf");
 const getBytesRead = $bindgen("socket_body.bind.ts", "getBytesRead");
+const recycleReadBuffer = $bindgen("socket_body.bind.ts", "recycleReadBuffer");
 
 const bunTlsSymbol = Symbol.for("::buntls::");
 const bunSocketServerOptions = Symbol.for("::bunnetserveroptions::");
@@ -1784,6 +1785,7 @@ const OnreadHandlers = {
       return;
     }
     self[kOnreadDeliver](buffer);
+    if (buffer.length >= 4096 && self[kOnreadTail] === undefined) recycleReadBuffer(socket, buffer);
   },
 };
 
@@ -3101,16 +3103,27 @@ Socket.prototype._writev = function _writev(data, callback) {
   // An HTTP message ends with an empty write, whose callback is its 'finish'. A lone string needs no copy, and nobody can change it while part of it waits.
   let only;
   let count = 0;
+  let total = 0;
   for (let i = 0; i < data.length; i++) {
-    if (data[i].chunk.length !== 0 && ++count === 1) only = data[i];
+    const length = data[i].chunk.length;
+    total += length;
+    if (length !== 0 && ++count === 1) only = data[i];
   }
   if (count === 1) {
     const { chunk, encoding } = only;
     if (typeof chunk === "string") return this._write(chunk, encoding, callback);
   }
+  // The handle's join costs more for each chunk than Buffer.concat(), and less for each byte.
+  let joinsNatively = total >= 4096 + 256 * data.length && $isJSArray(data);
   for (let i = 0; i < data.length; i++) {
     const { chunk, encoding } = data[i];
     data[i] = typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
+    // Buffer.concat() has the errors for anything else, and for a buffer that was detached.
+    joinsNatively &&= typeof chunk === "string" || (isUint8Array(chunk) && chunk.length !== 0);
+  }
+  // Only where nothing but the handle would see the list.
+  if (joinsNatively && this._write === writeOfSocket && !this.connecting && this._handle) {
+    return this._write(data, "buffers", callback);
   }
   return this._write(Buffer.concat(data), "buffer", callback);
 };
@@ -3180,6 +3193,7 @@ Socket.prototype._write = function _write(chunk, encoding, callback) {
     callback();
   }
 };
+const writeOfSocket = Socket.prototype._write;
 
 function createConnection(...args) {
   const normalized = normalizeArgs(args);

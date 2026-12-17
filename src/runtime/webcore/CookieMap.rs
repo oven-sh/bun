@@ -10,6 +10,7 @@ use bun_jsc::bindgen::{
     IntoError as _, JsHeap, JsLocal, JsNewTarget, JsPayload as _, JsScope, JsWrapper, Result,
 };
 use bun_jsc::js_object::Identifier;
+use bun_jsc::webcore::ReportedSize;
 use bun_jsc::webcore::webidl::{self, IterationKind, Pair, Removed, StringType};
 use bun_jsc::{JSArray, JSGlobalObject, JSObject, JSString, JsResult};
 use bun_ptr::{CellRefCounted, RefPtr};
@@ -32,6 +33,12 @@ struct Cookies {
 }
 
 impl Cookies {
+    fn size_without_strings(&self) -> usize {
+        self.original.capacity() * size_of::<Pair>()
+            + self.modified.capacity() * size_of::<CookieRef>()
+            + self.modified.len() * size_of::<CookieData>()
+    }
+
     fn find<R>(&self, name: &WTFStringImplStruct, f: impl FnOnce(&WTFString) -> R) -> Option<R> {
         match self.modified.iter().find(|it| it.name.eq_code_units(name)) {
             Some(cookie) => cookie.with_value(|it| (it.length() > 0).then(|| f(it))),
@@ -171,26 +178,37 @@ impl CookieMapRef {
 
 pub(crate) struct CookieMap {
     cookies: CookieMapRef,
+    reported_size: ReportedSize,
 }
 
 impl CookieMap {
-    fn new(cookies: Cookies) -> Self {
+    fn new(cookies: Cookies, text_size: usize) -> Self {
+        let reported_size = ReportedSize::new(cookies.size_without_strings(), text_size);
         let (ref_count, cookies) = (Cell::new(1), RefCell::new(cookies));
         let cookies = CookieMapRef(RefPtr::new(SharedCookies { ref_count, cookies }));
-        Self { cookies }
+        Self {
+            cookies,
+            reported_size,
+        }
     }
 
-    fn with_original(original: BabyVec<Pair>) -> Self {
+    fn with_original(original: BabyVec<Pair>, is_parsed: bool) -> Self {
+        let sizes =
+            (original.iter()).map(|it| ReportedSize::claim(&it.0) + ReportedSize::claim(&it.1));
+        let text_size = if is_parsed { sizes.sum() } else { 0 };
         let modified = BabyVec::new();
-        Self::new(Cookies { original, modified })
+        Self::new(Cookies { original, modified }, text_size)
     }
 
     pub(crate) fn from_header(header: EncodedSlice<'_>) -> core::result::Result<Self, AllocError> {
-        parse(header).map(Self::with_original)
+        parse(header).map(|it| Self::with_original(it, true))
     }
 
     pub(crate) fn duplicate(&self) -> Self {
-        Self::new(self.cookies.borrow().clone())
+        // The two have the same strings, which must not be counted twice.
+        let share = self.reported_size.content() / 2;
+        self.reported_size.remove_content(share);
+        Self::new(self.cookies.borrow().clone(), share)
     }
 
     pub(crate) fn share(&self) -> CookieMapRef {
@@ -207,6 +225,22 @@ impl CookieMap {
             (self.cookies.borrow()).next(index, |name, value| (prepare(name), prepare(value)));
         let (name, value) = next?;
         Some([name.finish(heap).as_value(), value.finish(heap).as_value()])
+    }
+
+    pub(crate) fn estimated_size(&self) -> usize {
+        self.reported_size.get()
+    }
+
+    fn did_change<'a>(
+        &self,
+        this: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+        removed: &Removed<Pair>,
+    ) {
+        let size = &self.reported_size;
+        size.remove_content(webidl::size_of_text(removed.0.iter().chain(&removed.1)));
+        size.set_list(self.cookies.borrow().size_without_strings());
+        size.report_growth(heap, this.as_value());
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
@@ -233,7 +267,8 @@ impl CookieMap {
             return Err(cx.heap.type_error(format_args!("Invalid initializer type")));
         };
         let structure = new_target.structure(cx)?;
-        Ok(structure.create(&cx.heap, Self::with_original(original?)))
+        let map = Self::with_original(original?, init.as_string().is_some());
+        Ok(structure.create(&cx.heap, map))
     }
 
     pub(crate) fn get<'a>(
@@ -268,6 +303,7 @@ impl CookieMap {
 
     pub(crate) fn set<'a>(
         &self,
+        this: JsWrapper<'a, Self>,
         cx: &mut JsScope<'a>,
         first: Option<JsLocal<'a>>,
         value: Option<JsLocal<'a>>,
@@ -290,11 +326,13 @@ impl CookieMap {
         let removed = cookies.remove(&cookie.name);
         cookies.push_modified(cookie);
         drop(cookies);
+        self.did_change(this, &cx.heap, &removed.0);
         Ok(cx.heap.release(removed)?)
     }
 
     pub(crate) fn delete<'a>(
         &self,
+        this: JsWrapper<'a, Self>,
         cx: &mut JsScope<'a>,
         first: Option<JsLocal<'a>>,
         options: Option<JsLocal<'a>>,
@@ -321,6 +359,7 @@ impl CookieMap {
         let removed = self.cookies.borrow_mut().remove(&name);
         let cookie = CookieData::deletion(name, scope);
         let result = cookie.map(|it| self.cookies.borrow_mut().push_modified(it));
+        self.did_change(this, &cx.heap, &removed.0);
         cx.heap.release(removed)?;
         result.map_err(|it| it.into_error(&cx.heap))
     }

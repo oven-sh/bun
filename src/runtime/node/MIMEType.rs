@@ -212,11 +212,22 @@ impl Serialized {
         Ok(())
     }
 
-    fn to_wtf_string(&self) -> core::result::Result<WTFString, AllocError> {
-        WTFString::try_copy(match self {
+    fn append_params<'a>(&mut self, cx: &mut JsScope<'a>, params: Params<'a>) -> Result<'a, ()> {
+        let entries = map_of(params, &cx.heap).entries(&cx.heap);
+        while let Some((name, value)) = entries.next(&cx.heap) {
+            let name = name.to_string(cx)?;
+            let value = value.unwrap_or(JsLocal::UNDEFINED).to_string(cx)?;
+            let (name, value) = (name.view(&cx.heap)?, value.view(&cx.heap)?);
+            self.append_param(name.to_encoded_slice(), value.to_encoded_slice())?;
+        }
+        Ok(())
+    }
+
+    fn as_slice(&self) -> EncodedSlice<'_> {
+        match self {
             Self::Latin1(it) => EncodedSlice::latin1(it),
             Self::Utf16(it) => EncodedSlice::utf16(it),
-        })
+        }
     }
 }
 
@@ -372,15 +383,9 @@ impl MIMEParams {
         this: Params<'a>,
         cx: &mut JsScope<'a>,
     ) -> Result<'a, Text<'a>> {
-        let entries = map_of(this, &cx.heap).entries(&cx.heap);
         let mut text = Serialized::Latin1(SmallVec::new());
-        while let Some((name, value)) = entries.next(&cx.heap) {
-            let name = name.to_string(cx)?;
-            let value = value.unwrap_or(JsLocal::UNDEFINED).to_string(cx)?;
-            let (name, value) = (name.view(&cx.heap)?, value.view(&cx.heap)?);
-            text.append_param(name.to_encoded_slice(), value.to_encoded_slice())?;
-        }
-        Ok(cx.heap.adopt_string(text.to_wtf_string()?))
+        text.append_params(cx, this)?;
+        Ok(cx.heap.adopt_string(WTFString::try_copy(text.as_slice())?))
     }
 
     pub(crate) fn entries<'a>(
@@ -559,10 +564,9 @@ impl MIMEType {
         this: JsWrapper<'a, Self>,
         cx: &mut JsScope<'a>,
     ) -> Result<'a, Text<'a>> {
-        let params = self.get_params(this, &cx.heap)?.as_value().as_value();
-        let params = params.to_string(cx)?.view(&cx.heap)?;
-        Ok(cx
-            .heap
-            .adopt_string(self.serialize(params.to_encoded_slice())?))
+        let params = self.get_params(this, &cx.heap)?;
+        let mut text = Serialized::Latin1(SmallVec::new());
+        text.append_params(cx, params)?;
+        Ok(cx.heap.adopt_string(self.serialize(text.as_slice())?))
     }
 }

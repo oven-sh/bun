@@ -26,7 +26,7 @@ use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsRef, JsResult, SystemError
 // struct directly so `VirtualMachine::get()` resolves as an associated fn.
 use super::upgraded_duplex::{ServerVerify, UpgradedDuplex};
 use crate::crypto::boringssl_jsc::err_to_js as boringssl_err_to_js;
-use crate::node::{BlobOrStringOrBuffer, StringObjects, StringOrBuffer};
+use crate::node::{BlobOrStringOrBuffer, Encoding, StringObjects, StringOrBuffer};
 use crate::socket::SSLConfig;
 use crate::socket::ssl_config::ParsedTls;
 use bun_boringssl_sys as boringssl_sys;
@@ -487,6 +487,8 @@ pub(crate) struct NewSocket<const SSL: bool> {
     pub(crate) bytes_written: Cell<u64>,
     /// Bytes `on_data` received. A TLS socket counts plaintext.
     pub(crate) bytes_read: Cell<u64>,
+    /// From [`recycle_read_buffer`]. Weak, so that an idle socket holds no memory.
+    spare_read_buffer: Cell<jsc::Weak<()>>,
 
     h2: Cell<Option<RefPtr<H2FrameParser>>>,
     /// `upgradeTLS` produces two `TLSSocket` wrappers over one
@@ -679,6 +681,23 @@ impl<const SSL: bool> Consumer<SSL> {
     }
 }
 
+/// A string whose characters are already the bytes that `encoding` makes of it, if copying them costs more than asking.
+fn long_latin1_text(
+    global: &JSGlobalObject,
+    data: JSValue,
+    encoding: JSValue,
+) -> JsResult<Option<BunString>> {
+    if data.as_string().is_none_or(|text| text.length() < 1024) || !encoding.is_string_literal() {
+        return Ok(None);
+    }
+    Ok(match Encoding::from_js(encoding, global)? {
+        Some(Encoding::Latin1 | Encoding::Ascii) => {
+            Some(data.to_bun_string(global)?).filter(BunString::is_8bit)
+        }
+        _ => None,
+    })
+}
+
 /// Settles `IS_ACTIVE` against the `Handlers` the close callback entered with —
 /// it may have synchronously reconnected onto a fresh set.
 struct CloseTeardown<'a, const SSL: bool> {
@@ -822,6 +841,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             buffered_data_for_node_net: Default::default(),
             bytes_written: Cell::new(0),
             bytes_read: Cell::new(0),
+            spare_read_buffer: Cell::default(),
             h2: Cell::new(None),
             twin: SocketOwnerRef::new(None),
             verify_error: JsCell::new(None),
@@ -2429,6 +2449,32 @@ impl<const SSL: bool> NewSocket<SSL> {
         true
     }
 
+    fn read_to_js(
+        &self,
+        global: &JSGlobalObject,
+        binary_type: jsc::BinaryType,
+        data: &[u8],
+    ) -> JsResult<JSValue> {
+        unsafe extern "C" {
+            fn JSBuffer__refill(
+                global: &JSGlobalObject,
+                spare: JSValue,
+                bytes: *const u8,
+                length: usize,
+            ) -> JSValue;
+        }
+        let spare = self.spare_read_buffer.take().get();
+        if let (Some(spare), jsc::BinaryType::Buffer) = (spare, binary_type) {
+            // SAFETY: it reads `data.len()` bytes.
+            let refill = || unsafe { JSBuffer__refill(global, spare, data.as_ptr(), data.len()) };
+            let buffer = jsc::call_zero_is_throw(global, refill)?;
+            if !buffer.is_undefined() {
+                return Ok(buffer);
+            }
+        }
+        binary_type.to_js(data, global)
+    }
+
     fn emit_data(self: RefPtr<Self>, data: &[u8]) -> JsResult<()> {
         let handlers = self.get_handlers();
         log!(
@@ -2448,7 +2494,7 @@ impl<const SSL: bool> NewSocket<SSL> {
 
         let global = handlers.global_object;
         let this_value = self.get_this_value(&global);
-        let output_value = match handlers.binary_type.get().to_js(data, &global) {
+        let output_value = match self.read_to_js(&global, handlers.binary_type.get(), data) {
             Ok(v) => v,
             Err(err) => {
                 return self.handle_error(global.take_error(err));
@@ -2748,6 +2794,7 @@ impl<const SSL: bool> NewSocket<SSL> {
     }
 
     /// node:net's write. `true`: sent. `false`: queued, and `writeComplete` follows. A negative errno: refused, nothing follows.
+    /// With the encoding `"buffers"`, `data` is an array of them.
     pub(crate) fn write_buffered(
         &self,
         cx: &mut JsScope<'_>,
@@ -2766,7 +2813,14 @@ impl<const SSL: bool> NewSocket<SSL> {
 
         // A Duplex transport's `write()` runs JS, which can close this socket.
         let _cell = handlers.keep_cell_alive();
-        let result = if self.buffered_data_for_node_net.get().len() != 0 {
+        let result = if data.to_js().is_array()
+            && encoding.to_js().is_string_literal()
+            && encoding.to_js().to_bun_string(global)?.eq_ascii(b"buffers")
+        {
+            self.write_joined(global, data.to_js())?
+        } else if let Some(text) = long_latin1_text(global, data.to_js(), encoding.to_js())? {
+            self.write_in_turn(text.latin1())
+        } else if self.buffered_data_for_node_net.get().len() != 0 {
             self.write_behind_queue(global, data.to_js(), encoding.to_js())
         } else if !self.has_unsent_bytes()
             && let Some(buffer) = data.to_js().as_array_buffer(global)
@@ -2856,17 +2910,56 @@ impl<const SSL: bool> NewSocket<SSL> {
                 Err(_) => return WriteResult::Fail,
             }
         };
-        let total = buffer.slice().len() + self.buffered_data_for_node_net.get().len();
+        self.write_bytes_behind_queue(buffer.slice())
+    }
+
+    /// Unlike the result of `Buffer.concat()`, the copy is freed at once and brings no collection nearer.
+    fn write_joined(&self, global: &JSGlobalObject, buffers: JSValue) -> JsResult<WriteResult> {
+        let bytes_of = |value: JSValue| {
+            (value.as_array_buffer(global))
+                .ok_or_else(|| global.throw_invalid_argument_type_value(b"data", b"buffer", value))
+        };
+        let mut total: usize = 0;
+        let mut values = buffers.array_iterator(global)?;
+        while let Some(value) = values.next()? {
+            total = total.saturating_add(bytes_of(value)?.byte_len);
+        }
+        let mut joined = Vec::new();
+        if joined.try_reserve_exact(total).is_err() {
+            return Ok(WriteResult::OutOfMemory);
+        }
+        let mut values = buffers.array_iterator(global)?;
+        while let Some(value) = values.next()? {
+            joined.extend_from_slice(bytes_of(value)?.byte_slice());
+        }
+        Ok(self.write_in_turn(&joined))
+    }
+
+    fn write_in_turn(&self, bytes: &[u8]) -> WriteResult {
+        if self.buffered_data_for_node_net.get().len() != 0 {
+            self.write_bytes_behind_queue(bytes)
+        } else if self.has_unsent_bytes() {
+            WriteResult::Success {
+                wrote: -1,
+                total: 0,
+            }
+        } else {
+            self.write_bytes::<false>(bytes, true)
+        }
+    }
+
+    fn write_bytes_behind_queue(&self, bytes: &[u8]) -> WriteResult {
+        let total = bytes.len() + self.buffered_data_for_node_net.get().len();
         if !self.takes_writes() {
             return WriteResult::Success { wrote: -1, total };
         }
         if (self.buffered_data_for_node_net)
-            .with_mut(|b| b.append_slice(buffer.slice()))
+            .with_mut(|b| b.append_slice(bytes))
             .is_err()
         {
             return WriteResult::OutOfMemory;
         }
-        self.count_written(buffer.slice().len());
+        self.count_written(bytes.len());
         let fatal_errno = self.send_queue(PendingWrites::fail);
         if fatal_errno != 0 {
             return WriteResult::SendFailed(fatal_errno);
@@ -3329,6 +3422,8 @@ impl<const SSL: bool> NewSocket<SSL> {
 
     pub(crate) fn finalize(&self) {
         log!("finalize() {}", core::ptr::from_ref(self) as usize);
+        // Its handle is in the JS heap, which `self` can outlive.
+        self.spare_read_buffer.take();
         if !self.socket.get().is_closed() {
             self.socket.get().prepare_for_finalize();
             self.close_and_detach(uws::CloseCode::Failure);
@@ -4128,6 +4223,22 @@ pub(crate) fn get_bytes_read(socket: SocketHandle<'_>) -> f64 {
         SocketHandle::Tcp(this) => this.total_bytes_read() as f64,
         SocketHandle::Tls(this) => this.total_bytes_read() as f64,
         SocketHandle::Ignored(_) => 0.0,
+    }
+}
+
+pub(crate) fn recycle_read_buffer(
+    cx: &mut JsScope<'_>,
+    socket: SocketHandle<'_>,
+    buffer: JsLocal<'_>,
+) {
+    if !buffer.to_js().is_object() {
+        return;
+    }
+    let spare = jsc::Weak::create_passive(buffer.to_js(), cx.global());
+    match socket {
+        SocketHandle::Tcp(this) => this.spare_read_buffer.set(spare),
+        SocketHandle::Tls(this) => this.spare_read_buffer.set(spare),
+        SocketHandle::Ignored(_) => {}
     }
 }
 

@@ -246,17 +246,9 @@ function checkPathsSync(src: string, dest: string, opts: CpOptions): CheckedPath
 }
 
 function getStatsSync(src: string, dest: string, opts: CpOptions) {
-  let destStat: BigIntStats;
-  const statFunc = opts.dereference
-    ? (file: string) => statSync(file, { bigint: true })
-    : (file: string) => lstatSync(file, { bigint: true });
-  const srcStat = statFunc(src);
-  try {
-    destStat = statFunc(dest);
-  } catch (err: any) {
-    if (err.code === "ENOENT") return { srcStat, destStat: null };
-    throw err;
-  }
+  const statFunc = opts.dereference ? statSync : lstatSync;
+  const srcStat = statFunc(src, { bigint: true });
+  const destStat = statFunc(dest, { bigint: true, throwIfNoEntry: false }) as BigIntStats | undefined;
   return { srcStat, destStat };
 }
 
@@ -403,12 +395,18 @@ function getStats(destStat: BigIntStats | null | undefined, src: string, dest: s
   });
 }
 
-function onFile(srcStat: Stats, destStat: BigIntStats | null | undefined, src: string, dest: string, opts: CpOptions) {
+function onFile(
+  srcStat: AnyStats,
+  destStat: BigIntStats | null | undefined,
+  src: string,
+  dest: string,
+  opts: CpOptions,
+) {
   if (!destStat) return copyFile(srcStat, src, dest, opts);
   return mayCopyFile(srcStat, src, dest, opts);
 }
 
-function mayCopyFile(srcStat: Stats, src: string, dest: string, opts: CpOptions) {
+function mayCopyFile(srcStat: AnyStats, src: string, dest: string, opts: CpOptions) {
   if (opts.force) {
     unlinkSync(dest);
     return copyFile(srcStat, src, dest, opts);
@@ -423,10 +421,11 @@ function mayCopyFile(srcStat: Stats, src: string, dest: string, opts: CpOptions)
   }
 }
 
-function copyFile(srcStat: Stats, src: string, dest: string, opts: CpOptions) {
+function copyFile(srcStat: AnyStats, src: string, dest: string, opts: CpOptions) {
   copyFileSync(src, dest, opts.mode);
-  if (opts.preserveTimestamps) handleTimestamps(srcStat.mode, src, dest);
-  return setDestMode(dest, srcStat.mode);
+  const srcMode = Number(srcStat.mode);
+  if (opts.preserveTimestamps) handleTimestamps(srcMode, src, dest);
+  return setDestMode(dest, srcMode);
 }
 
 function handleTimestamps(srcMode: number, src: string, dest: string) {
@@ -568,8 +567,10 @@ function copyDir(src: string, dest: string, opts: CpOptions) {
       !makeRoomForLinkTarget(srcItem, destItem, opts)
     )
       continue;
-    const { destStat, skipped } = checkPathsSync(srcItem, destItem, opts);
-    if (!skipped) getStats(destStat, srcItem, destItem, opts);
+    const { srcStat, destStat, skipped } = checkPathsSync(srcItem, destItem, opts);
+    if (skipped) continue;
+    if (srcStat.isFile()) onFile(srcStat, destStat, srcItem, destItem, opts);
+    else getStats(destStat, srcItem, destItem, opts);
   }
 }
 

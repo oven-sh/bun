@@ -323,6 +323,20 @@ static WebCore::BufferEncodingType parseEncoding(JSC::ThrowScope& scope, JSC::JS
     const auto& view = argString->view(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(scope, WebCore::BufferEncodingType::utf8);
 
+    if (view->is8Bit()) [[likely]] {
+        std::string_view name { reinterpret_cast<const char*>(view->span8().data()), view->length() };
+        if (name == "utf8" || name == "utf-8")
+            return BufferEncodingType::utf8;
+        if (name == "hex")
+            return BufferEncodingType::hex;
+        if (name == "base64")
+            return BufferEncodingType::base64;
+        if (name == "latin1")
+            return BufferEncodingType::latin1;
+        if (name == "ascii")
+            return BufferEncodingType::ascii;
+    }
+
     std::optional<BufferEncodingType> encoded = parseEnumerationFromView<BufferEncodingType>(view);
     if (!encoded) [[unlikely]] {
         if (validateUnknown) {
@@ -366,7 +380,7 @@ static std::optional<JSString*> resolveEncodingString(JSC::ThrowScope& scope, JS
 // Matches Node's validateOffset (lib/buffer.js), which is validateInteger and
 // therefore renders its range as ">= min && <= max", unlike boundsError's
 // ">= min and <= max".
-size_t validateOffset(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, JSC::JSValue value, WTF::ASCIILiteral name, size_t min, size_t max)
+static NEVER_INLINE size_t validateOffsetSlow(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, JSC::JSValue value, WTF::ASCIILiteral name, size_t min, size_t max)
 {
     if (!value.isNumber()) [[unlikely]]
         return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, name, "number"_s, value);
@@ -376,6 +390,13 @@ size_t validateOffset(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject,
     if (value_num < min || value_num > max) [[unlikely]]
         return Bun::ERR::OUT_OF_RANGE(scope, globalObject, name, makeString(">= "_s, min, " && <= "_s, max), value);
     return static_cast<size_t>(value_num);
+}
+
+static ALWAYS_INLINE size_t validateOffset(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, JSC::JSValue value, WTF::ASCIILiteral name, size_t min, size_t max)
+{
+    if (value.isUInt32() && value.asUInt32() >= min && value.asUInt32() <= max) [[likely]]
+        return value.asUInt32();
+    return validateOffsetSlow(scope, globalObject, value, name, min, max);
 }
 
 namespace WebCore {
@@ -2316,9 +2337,12 @@ JSC::EncodedJSValue jsBufferToStringFromBytes(JSGlobalObject* lexicalGlobalObjec
         if (bytes.size() <= lengthOfLongestDigest && encoding == BufferEncodingType::hex) {
             std::span<Latin1Character> digits;
             auto text = String::createUninitialized(bytes.size() * 2, digits);
-            for (size_t i = 0; i < bytes.size(); ++i) {
-                digits[2 * i] = "0123456789abcdef"[bytes[i] >> 4];
-                digits[2 * i + 1] = "0123456789abcdef"[bytes[i] & 15];
+            // Unlike a table or an index into a span, this is vectorized.
+            auto digit = [](uint8_t nibble) -> uint8_t { return nibble + (nibble < 10 ? '0' : 'a' - 10); };
+            auto* next = digits.data();
+            for (uint8_t byte : bytes) {
+                *next++ = digit(byte >> 4);
+                *next++ = digit(byte & 15);
             }
             return JSValue::encode(jsString(vm, WTF::move(text)));
         }
@@ -2459,6 +2483,17 @@ static ALWAYS_INLINE JSC::EncodedJSValue createBufferOverView(JSC::JSGlobalObjec
     }
 
     RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(uint8Array));
+}
+
+// A Buffer of `bytes` in the memory of `spare`, all of which is the caller's to overwrite. Undefined if they do not fit.
+extern "C" JSC::EncodedJSValue JSBuffer__refill(JSC::JSGlobalObject* lexicalGlobalObject, JSC::EncodedJSValue spare, const uint8_t* bytes, size_t length)
+{
+    auto* view = dynamicDowncast<JSC::JSUint8Array>(JSC::JSValue::decode(spare));
+    RefPtr<ArrayBuffer> memory = view && !view->isDetached() ? view->possiblySharedBuffer() : nullptr;
+    if (!memory || memory->byteLength() < length)
+        return JSC::JSValue::encode(JSC::jsUndefined());
+    memcpy(memory->data(), bytes, length);
+    return createBufferOverView(lexicalGlobalObject, view, 0, length);
 }
 
 // What `readFile` answers for its `buffer` option: `Buffer.from(view.buffer, view.byteOffset, view.byteLength).subarray(0, length)`.
@@ -4163,6 +4198,13 @@ EncodedJSValue constructBufferFromArrayBuffer(JSC::ThrowScope& throwScope, JSGlo
     RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(uint8Array));
 }
 
+// setFromTypedArray() converts one element at a time. `source` has at least as many as `target`.
+template<typename Element>
+static void copyLowBytes(JSC::JSUint8Array* target, JSC::JSArrayBufferView* source)
+{
+    std::copy_n(static_cast<const Element*>(source->vector()), target->length(), target->typedVector());
+}
+
 static JSC::EncodedJSValue createJSBufferFromJS(JSC::JSGlobalObject* lexicalGlobalObject, JSValue newTarget, ArgList args)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
@@ -4224,7 +4266,11 @@ static JSC::EncodedJSValue createJSBufferFromJS(JSC::JSGlobalObject* lexicalGlob
             }
             auto* uint8Array = createUninitializedBuffer(lexicalGlobalObject, byteLength);
             RETURN_IF_EXCEPTION(throwScope, {});
-            if (byteLength) {
+            if (type == Uint16ArrayType || type == Int16ArrayType)
+                copyLowBytes<uint16_t>(uint8Array, view);
+            else if (type == Uint32ArrayType || type == Int32ArrayType)
+                copyLowBytes<uint32_t>(uint8Array, view);
+            else if (byteLength) {
                 uint8Array->setFromTypedArray(lexicalGlobalObject, 0, view, 0, byteLength, CopyType::LeftToRight);
                 RETURN_IF_EXCEPTION(throwScope, {});
             }

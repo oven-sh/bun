@@ -1258,6 +1258,22 @@ static ALWAYS_INLINE bool isTypeofObject(JSValue value)
     return value.isObject() && !value.isCallable();
 }
 
+// A string that is not a number is `==` to no other key, unless that is a function.
+template<typename Collection>
+static bool isLooselyEqualToNoOtherKey(JSC::JSGlobalObject* globalObject, ThrowScope& scope, JSValue key, Collection* collection, bool& hasFunctionKey)
+{
+    if (hasFunctionKey || !key.isString() || !collection->storage())
+        return false;
+    double number = key.toNumber(globalObject);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (!std::isnan(number))
+        return false;
+    VM& vm = globalObject->vm();
+    for (auto next = Collection::Helper::transitAndNext(vm, *collection->storage(), 0); next.storage && !hasFunctionKey; next = Collection::Helper::transitAndNext(vm, *next.storage, next.entry + 1))
+        hasFunctionKey = next.key.isObject() && next.key.isCallable();
+    return !hasFunctionKey;
+}
+
 // Of two sets of one size. An iterator object costs more than comparing a few keys.
 static NEVER_INLINE bool nodeSetsEqual(const DeepEqualsMode& mode, JSC::JSGlobalObject* globalObject, MarkedArgumentBuffer& gcBuffer, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>& stack, ThrowScope& scope, JSSet* set1, JSSet* set2)
 {
@@ -1274,13 +1290,16 @@ static NEVER_INLINE bool nodeSetsEqual(const DeepEqualsMode& mode, JSC::JSGlobal
         return true;
 
     auto collectMissing = [&](auto next, JSSet* other, MarkedArgumentBuffer& missing) {
+        bool hasFunctionKey = false;
         for (; next.storage; next = JSSet::Helper::transitAndNext(vm, *next.storage, next.entry + 1)) {
             JSValue key = next.key;
             bool has = other->has(globalObject, key);
             RETURN_IF_EXCEPTION(scope, false);
             if (has)
                 continue;
-            if (mode.isStrict && !isTypeofObject(key))
+            bool hasNoMatch = mode.isStrict ? !isTypeofObject(key) : isLooselyEqualToNoOtherKey(globalObject, scope, key, other, hasFunctionKey);
+            RETURN_IF_EXCEPTION(scope, false);
+            if (hasNoMatch)
                 return false;
             missing.appendWithCrashOnOverflow(key);
         }
@@ -1305,6 +1324,7 @@ static NEVER_INLINE bool nodeMapsEqual(const DeepEqualsMode& mode, JSC::JSGlobal
     MarkedArgumentBuffer onlyInSecond;
     if (!map1->storage())
         return true;
+    bool hasFunctionKey = false;
     // This follows changes to the map as an iterator object does.
     for (auto next = JSMap::Helper::transitAndNext(vm, *map1->storage(), 0); next.storage; next = JSMap::Helper::transitAndNext(vm, *next.storage, next.entry + 1)) {
         JSValue key = next.key;
@@ -1317,7 +1337,9 @@ static NEVER_INLINE bool nodeMapsEqual(const DeepEqualsMode& mode, JSC::JSGlobal
         RETURN_IF_EXCEPTION(scope, false);
         if (isEqual)
             continue;
-        if (mode.isStrict && !isTypeofObject(key))
+        bool hasNoMatch = mode.isStrict ? !isTypeofObject(key) : isLooselyEqualToNoOtherKey(globalObject, scope, key, map2, hasFunctionKey);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (hasNoMatch)
             return false;
         onlyInFirst.appendWithCrashOnOverflow(key);
         onlyInFirst.appendWithCrashOnOverflow(value);

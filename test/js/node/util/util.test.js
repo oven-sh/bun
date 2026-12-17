@@ -1035,3 +1035,14 @@ it.each([
   }
   expect(found).toEqual({ code });
 });
+
+it("inspect shows the start of a long array with holes", () => {
+  const array = new Array(1000).fill(1, 1);
+  delete array[2];
+  expect(util.inspect(array, { maxArrayLength: 4 })).toBe(
+    "[ <1 empty item>, 1, <1 empty item>, 1, ... 996 more items ]",
+  );
+  expect(util.inspect(new Array(1000).fill(1, 500), { maxArrayLength: 2 })).toBe(
+    "[ <500 empty items>, 1, ... 499 more items ]",
+  );
+});

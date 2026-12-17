@@ -1173,7 +1173,7 @@ declare namespace $Node {
     readonly remotePort: number | undefined;
 
     /** `true`: all of it was taken. `false`: the rest waits for `drain`. A negative number: -errno. */
-    $write(data: string | ArrayBufferView | ArrayBuffer, encoding?: string): boolean | number;
+    $write(data: string | ArrayBufferView | ArrayBuffer | Uint8Array[], encoding?: string): boolean | number;
     $holdLoop(): void;
     $releaseLoop(): void;
     $end(data?: string | ArrayBufferView | ArrayBuffer, encoding?: string): boolean;

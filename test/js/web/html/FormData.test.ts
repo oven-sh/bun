@@ -2,6 +2,7 @@ import { setSyntheticAllocationLimitForTesting } from "bun:internal-for-testing"
 import { describe, expect, it, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "path";
+import { runInNewContext } from "vm";
 
 describe("FormData", () => {
   it("should be able to append a string", () => {
@@ -1306,5 +1307,40 @@ describe("USVString conversion of lone surrogates", () => {
     expect(formData.get("\u{1F600}")).toBe("emoji");
     expect(formData.getAll("\u{1F600}")).toEqual(["emoji"]);
     expect(formData.get("\uFFFD")).toBeNull();
+  });
+});
+
+describe("forEach() with a callback that has run before", () => {
+  function create() {
+    const form = new FormData();
+    form.append("a", "1");
+    form.append("b", "2");
+    return form;
+  }
+
+  it("passes three arguments, however many it declares", () => {
+    const form = create();
+    const seen: unknown[] = [];
+    form.forEach(function (this: unknown, ...args) {
+      seen.push([this, ...args]);
+    }, 0);
+    form.forEach((value, name, parent, extra?: unknown) => seen.push([value, name, parent, extra]));
+    expect(seen).toEqual([
+      [0, "1", "a", form],
+      [0, "2", "b", form],
+      ["1", "a", form, undefined],
+      ["2", "b", form, undefined],
+    ]);
+  });
+
+  it("throws when the stack overflows", () => {
+    const form = create();
+    const recurse = () => void form.forEach(recurse);
+    expect(recurse).toThrow(RangeError);
+  });
+
+  it("is stopped by a timeout", () => {
+    const run = () => runInNewContext(`form.forEach(() => form.append("a", ""))`, { form: create() }, { timeout: 20 });
+    expect(run).toThrow(expect.objectContaining({ code: "ERR_SCRIPT_EXECUTION_TIMEOUT" }));
   });
 });

@@ -5872,3 +5872,11 @@ describe("variable-width integers", () => {
     expect(() => buf.writeUIntBE(1, 0, 3)).toThrow(error);
   });
 });
+
+it.each([Uint16Array, Int16Array, Uint32Array, Int32Array])("Buffer.from() keeps the low bytes of a %p", Type => {
+  const source = Type.from({ length: 80 }, (_, i) => (i - 40) * 0x01020305);
+  for (const length of [0, 1, 15, 16, 17, 79]) {
+    const view = source.subarray(1, 1 + length);
+    expect([...Buffer.from(view)]).toEqual(Array.from(view, element => element & 0xff));
+  }
+});

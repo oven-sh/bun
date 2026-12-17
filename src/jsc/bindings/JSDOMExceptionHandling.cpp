@@ -105,26 +105,30 @@ extern "C" bool WebCore__reportException(JSGlobalObject* globalObject, EncodedJS
     return reportAndTakeTermination(globalObject, unthrown ? JSC::Exception::create(vm, JSValue::decode(unthrown), JSC::Exception::StackCaptureAction::DoNotCaptureStack) : vm.exceptionForInspection());
 }
 
+// A function that has code already is entered as callMicrotask() of JSMicrotask.cpp enters it, without a ProtoCallFrame.
+template<auto vmEntry, typename... Arguments>
+static ALWAYS_INLINE std::optional<JSValue> tryEnterCode(JSGlobalObject* globalObject, ThrowScope& scope, JSObject* function, const CallData& callData, EncodedJSValue thisValue, Arguments... arguments)
+{
+    auto& vm = scope.vm();
+    if (callData.type != CallData::Type::JS || globalObject->hasDebugger() || vm.disallowVMEntryCount || scope.exception())
+        return std::nullopt;
+    VMEntryScope entryScope(vm, callData.js.scope->realm());
+    auto* executable = callData.js.functionExecutable;
+    auto* codeBlock = executable->hasJITCodeForCall() ? executable->codeBlockForCall() : nullptr;
+    constexpr unsigned argumentCountIncludingThis = 1 + sizeof...(arguments);
+    if (!codeBlock || codeBlock->numParameters() > argumentCountIncludingThis || !vm.isSafeToRecurseSoft()) [[unlikely]]
+        return std::nullopt;
+    auto returned = vmEntry(executable->generatedJITCodeAddressForCall(), &vm, codeBlock, function, JSValue::decode(thisValue), nullptr, JSValue::decode(arguments)...);
+    vm.didEnterVM = true;
+    return JSValue::decode(returned);
+}
+
 extern "C" EncodedJSValue JSC__JSObject__callDirectly(JSObject* function, JSGlobalObject* globalObject, EncodedJSValue thisValue, EncodedJSValue argument)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto callData = getCallDataInline(function);
-    // A function that has code already is entered as callMicrotask() of JSMicrotask.cpp enters it, without a ProtoCallFrame.
-    auto tryEnterCode = [&]() -> std::optional<JSValue> {
-        if (callData.type != CallData::Type::JS || globalObject->hasDebugger() || vm.disallowVMEntryCount || scope.exception())
-            return std::nullopt;
-        VMEntryScope entryScope(vm, callData.js.scope->realm());
-        auto* executable = callData.js.functionExecutable;
-        auto* codeBlock = executable->hasJITCodeForCall() ? executable->codeBlockForCall() : nullptr;
-        constexpr unsigned argumentCountIncludingThis = 2;
-        if (!codeBlock || codeBlock->numParameters() > argumentCountIncludingThis || !vm.isSafeToRecurseSoft()) [[unlikely]]
-            return std::nullopt;
-        auto returned = vmEntryToJavaScriptWith1Arguments(executable->generatedJITCodeAddressForCall(), &vm, codeBlock, function, JSValue::decode(thisValue), nullptr, JSValue::decode(argument));
-        vm.didEnterVM = true;
-        return JSValue::decode(returned);
-    };
-    auto returned = tryEnterCode();
+    auto returned = tryEnterCode<vmEntryToJavaScriptWith1Arguments>(globalObject, scope, function, callData, thisValue, argument);
     JSValue result = returned ? *returned : profiledCall(globalObject, ProfilingReason::Other, function, callData, JSValue::decode(thisValue), ArgList(&argument, 1));
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(result);
@@ -133,7 +137,10 @@ extern "C" EncodedJSValue JSC__JSObject__callDirectly(JSObject* function, JSGlob
 extern "C" EncodedJSValue JSC__JSObject__call(JSObject* function, JSGlobalObject* globalObject, EncodedJSValue thisValue, const FfiSlice<EncodedJSValue>& arguments)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    JSValue result = profiledCall(globalObject, ProfilingReason::API, function, getCallData(function), JSValue::decode(thisValue), ArgList(const_cast<EncodedJSValue*>(arguments.ptr), arguments.len));
+    auto callData = getCallDataInline(function);
+    // forEach() passes three.
+    auto returned = arguments.len == 3 ? tryEnterCode<vmEntryToJavaScriptWith3Arguments>(globalObject, scope, function, callData, thisValue, arguments.ptr[0], arguments.ptr[1], arguments.ptr[2]) : std::nullopt;
+    JSValue result = returned ? *returned : profiledCall(globalObject, ProfilingReason::API, function, callData, JSValue::decode(thisValue), ArgList(const_cast<EncodedJSValue*>(arguments.ptr), arguments.len));
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(result);
 }

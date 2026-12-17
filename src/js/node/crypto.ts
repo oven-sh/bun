@@ -12,7 +12,7 @@ const {
   certVerifySpkac,
   certExportPublicKey,
   certExportChallenge,
-  getCiphers,
+  getCiphers: listCiphers,
   getCipherInfo,
   Sign: _Sign,
   sign,
@@ -835,6 +835,13 @@ crypto_exports.createECDH = function createECDH(curve: string) {
     options?: $Node.TransformOptions,
   ): $Node.Cipher {
     return new Decipheriv(cipher, key, iv, options);
+  };
+  let cipherNames: string[] | undefined;
+  const getCiphers = () => {
+    const names: string[] = (cipherNames ??= listCiphers());
+    const copy = $newArrayWithSize<string>(names.length);
+    for (let i = 0; i < names.length; i++) $putByValDirect(copy, i, names[i]);
+    return copy;
   };
   crypto_exports.getCiphers = getCiphers;
 }

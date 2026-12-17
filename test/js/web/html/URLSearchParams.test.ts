@@ -2,6 +2,7 @@ import { setSyntheticAllocationLimitForTesting } from "bun:internal-for-testing"
 import { describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug } from "harness";
 import { inspect } from "node:util";
+import { extraMemoryOf } from "../../bun/util/extra-memory";
 
 describe("URLSearchParams", () => {
   it("does not crash when calling .toJSON() on a URLSearchParams object with a large number of properties", () => {
@@ -589,5 +590,97 @@ describe("new URLSearchParams(searchParams)", () => {
       }
     }
     expect(String(new URLSearchParams(new Custom("a=1")))).toBe("custom=1");
+  });
+});
+
+it.each<[string, (url: URL) => unknown, string]>([
+  ["append()", url => url.searchParams.append("c", "3"), "b=1&a=2&c=3"],
+  ["set() of a new name", url => url.searchParams.set("c", "3"), "b=1&a=2&c=3"],
+  ["set() of an old name", url => url.searchParams.set("b", "3"), "b=3&a=2"],
+  ["delete()", url => url.searchParams.delete("b"), "a=2"],
+  ["sort()", url => url.searchParams.sort(), "a=2&b=1"],
+  ["a new search", url => (url.search = "c=3"), "c=3"],
+  ["a new href", url => (url.href = "http://example.com/"), ""],
+])("a second toString() sees %s", (_, change, expected) => {
+  const url = new URL("http://example.com/?b=1&a=2");
+  const params = url.searchParams;
+  expect(params.toString()).toBe("b=1&a=2");
+  change(url);
+  expect([params.toString(), params.toString()]).toEqual([expected, expected]);
+});
+
+describe("the garbage collector counts the pairs", () => {
+  const count = 2_000;
+  const query = Buffer.alloc(count * 2, "a&").toString();
+  const original = new URLSearchParams(query);
+  const size = 256 * 1024;
+  const long = Buffer.alloc(size, "a").fill("a=", 0, 2).toString();
+  const separators = Buffer.alloc(size, "&").toString();
+
+  it.each(
+    Object.entries({
+      parsed: () => new URLSearchParams(query),
+      copied: () => new URLSearchParams(original),
+      appended() {
+        const params = new URLSearchParams();
+        for (let i = 0; i < count; i++) params.append("a", "");
+        return params;
+      },
+      "replaced by a URL"() {
+        const url = new URL("http://example.com/");
+        const params = url.searchParams;
+        url.search = query;
+        return params;
+      },
+    }),
+  )("that are %s", (_, create) => {
+    const { allocated, kept } = extraMemoryOf(create);
+    // A pair takes at least 16 bytes.
+    expect(allocated).toBeGreaterThan(count * 12);
+    expect(kept).toBeGreaterThan(count * 12);
+  });
+
+  it.each(
+    Object.entries({
+      "that is read": (params: URLSearchParams) => (params.get("a"), params),
+      "that copies share": (params: URLSearchParams) => Array.from({ length: 8 }, () => new URLSearchParams(params)),
+    }),
+  )("and once, parsed text %s", (_, use) => {
+    const { kept } = extraMemoryOf(() => use(new URLSearchParams(long)));
+    expect(kept).toBeWithin(size * 0.75, size * 1.75);
+  });
+
+  it.each(["delete", "set"] as const)("but not the text that %s() removed", method => {
+    const { kept } = extraMemoryOf(() => {
+      const params = new URLSearchParams(long);
+      params[method]("a", undefined!);
+      return params;
+    });
+    expect(kept).toBeLessThan(size / 4);
+  });
+
+  it("but not the separators", () => {
+    expect(extraMemoryOf(() => new URLSearchParams(separators)).kept).toBeLessThan(size / 4);
+  });
+
+  it("but no long result of toString()", () => {
+    const { kept } = extraMemoryOf(() => {
+      const params = new URLSearchParams({ long });
+      params.toString();
+      return params;
+    });
+    expect(kept).toBeLessThan(size / 4);
+  });
+
+  it("but not again when the list grows back", () => {
+    const url = new URL("http://example.com/?" + query);
+    const params = url.searchParams;
+    const { allocated } = extraMemoryOf(() => {
+      url.search = "";
+      url.search = query;
+      url.search = "";
+      for (let i = 0; i < count; i++) params.append("a", "");
+    });
+    expect(allocated).toBeLessThan(count * 12);
   });
 });

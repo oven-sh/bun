@@ -435,6 +435,7 @@ export default b.declarations(
       "hasPendingRead",
       "isNamedPipeSocket",
       "isOwnedByHTTP",
+      "recycleReadBuffer",
     ),
     ...nativeBindings(
       "Bindgen",

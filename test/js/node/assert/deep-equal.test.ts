@@ -1503,3 +1503,41 @@ test("partialDeepStrictEqual gives an entry the first one that contains it", () 
   assert.partialDeepStrictEqual(new Set(actual()), new Set(expected()));
   assert.partialDeepStrictEqual(new Map(actual().map(key => [key, 0])), new Map(expected().map(key => [key, 0])));
 });
+
+test("deepEqual stops at a Map key that nothing can match", () => {
+  let reads = 0;
+  const map = (key: string) =>
+    new Map<string, unknown>([
+      [key, 1],
+      [
+        "last",
+        {
+          get x() {
+            return ++reads;
+          },
+        },
+      ],
+    ]);
+  assert.notDeepEqual(map("a"), map("b"));
+  expect(reads).toBe(0);
+});
+
+test("deepEqual matches a string key with a number or a function", () => {
+  for (const [text, other] of [
+    ["0x1", 1],
+    ["", false],
+    ["a", Object.assign(() => {}, { toString: () => "a" })],
+  ]) {
+    assert.deepEqual(
+      new Map([
+        [text, 1],
+        ["z", 1],
+      ]),
+      new Map([
+        ["z", 1],
+        [other, 1],
+      ]),
+    );
+    assert.deepEqual(new Set([text, "z"]), new Set(["z", other]));
+  }
+});

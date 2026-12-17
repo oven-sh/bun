@@ -19,7 +19,7 @@ import {
 } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { getEventListeners, once } from "node:events";
 import fs from "node:fs";
@@ -85,6 +85,25 @@ it.each(["addAddresses", "addCIDRs", "fromJSON"])("BlockList.%s() does not take 
 });
 
 describe("net.BlockList subnet rules", () => {
+  it("keeps the subnets inside, around and equal to one that is removed", () => {
+    const list: any = new BlockList();
+    const blocked = () =>
+      ["9.255.255.255", "10.0.0.0", "10.1.0.0", "10.255.255.255", "11.0.0.0"].map(ip => +list.check(ip)).join("");
+    list.addCIDRs(["10.0.0.0/24", "10.0.0.0/8", "10.1.0.9/16", "10.255.255.255/32", "::ffff:10.0.0.0/104", "::/0"]);
+    expect(blocked()).toBe("11111");
+    for (const [cidr, expected] of [
+      ["::/0", "01110"],
+      ["10.1.0.9/16", "01110"],
+      ["10.0.0.0/8", "01110"],
+      ["::ffff:10.0.0.0/104", "01010"],
+      ["10.0.0.0/24", "00010"],
+      ["10.255.255.255/32", "00000"],
+    ]) {
+      list.removeCIDR(cidr);
+      expect([cidr, blocked()]).toEqual([cidr, expected]);
+    }
+  });
+
   // Expected values verified against Node.js v24.
   it("matches IPv4-mapped IPv6 subnet rules against IPv4 and mapped addresses", () => {
     const blockList = new BlockList();
@@ -141,6 +160,74 @@ describe("net.BlockList subnet rules", () => {
     v6.addSubnet("::", 0, "ipv6");
     expect(v6.check("8592:757c:efae:4e45::f", "ipv6")).toBe(true);
     expect(v6.check("1.2.3.4", "ipv4")).toBe(true);
+  });
+});
+
+describe.concurrent("large writes and reads", () => {
+  const bytes = randomBytes(1024 * 1024);
+  async function transfer(write: (socket: Socket) => void, pauseEvery = Infinity) {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    await using server = createServer(socket => {
+      write(socket.on("error", reject));
+      socket.end();
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const chunks: Buffer[] = [];
+    const client: Socket = connect({
+      port: (server.address() as AddressInfo).port,
+      host: "127.0.0.1",
+      onread: {
+        buffer: Buffer.alloc(50_000),
+        callback(length, buffer) {
+          if (chunks.push(Buffer.from(buffer.subarray(0, length))) % pauseEvery) return true;
+          setImmediate(() => client.resume());
+          return false;
+        },
+      },
+    });
+    client.on("error", reject).on("close", resolve);
+    await promise;
+    return Buffer.concat(chunks);
+  }
+
+  it.each([Infinity, 13])("corked chunks reach an onread callback that pauses every %p calls", async pauseEvery => {
+    const chunks = ["é€", bytes, "", new Uint8Array(bytes).subarray(7, 9000), bytes.subarray(1), bytes];
+    const received = await transfer(socket => {
+      socket.cork();
+      for (const chunk of chunks) socket.write(chunk);
+    }, pauseEvery);
+    expect(received.compare(Buffer.concat(chunks.map(chunk => Buffer.from(chunk as any))))).toBe(0);
+  });
+
+  it("corked chunks are sent when their list is behind a Proxy", async () => {
+    const received = await transfer(socket => {
+      socket._writev = (chunks, callback) => Socket.prototype._writev!.call(socket, new Proxy(chunks, {}), callback);
+      socket.cork();
+      socket.write(bytes);
+      socket.write(bytes);
+    });
+    expect(received.compare(Buffer.concat([bytes, bytes]))).toBe(0);
+  });
+
+  it("a replaced _write() gets corked chunks as one Buffer", async () => {
+    const seen: unknown[] = [];
+    await transfer(socket => {
+      socket._write = (chunk, encoding, callback) => {
+        seen.push(Buffer.isBuffer(chunk), chunk.length, encoding);
+        callback();
+      };
+      socket.cork();
+      socket.write(bytes);
+      socket.write(bytes);
+    });
+    expect(seen).toEqual([true, 2 * bytes.length, "buffer"]);
+  });
+
+  it.each(["latin1", "ascii", "utf8"] as const)("a long string is written as %s", async encoding => {
+    for (const end of ["", "€"]) {
+      const text = bytes.toString("latin1", 0, 5000) + end;
+      expect(await transfer(socket => socket.write(text, encoding))).toEqual(Buffer.from(text, encoding));
+    }
   });
 });
 

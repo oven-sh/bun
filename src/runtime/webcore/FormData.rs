@@ -4,7 +4,7 @@ use bun_core::{self, declare_scope, scoped_log};
 use bun_core::{EncodedSlice, WTFString, WTFStringImplExt as _, strings};
 use bun_http::MimeType;
 use bun_jsc::bindgen::{self, JsBytes, JsHeap};
-use bun_jsc::{JSGlobalObject, JSValue, JsClass as _, JsError, JsResult};
+use bun_jsc::{JSGlobalObject, JSValue, JsError, JsResult};
 use bun_semver::{self, SlicedString};
 use bun_url::form_urlencoded;
 
@@ -197,7 +197,7 @@ fn to_js_from_url_encoded_data(global: &JSGlobalObject, input: &[u8]) -> JsResul
     let form = DOMFormData::default();
     form_urlencoded::parse(query, |name, value| form.push((name, Value::String(value))))
         .map_err(|_| global.throw_out_of_memory())?;
-    Ok(form.to_js(global))
+    Ok(form.finish_parsing(global))
 }
 
 pub(crate) fn to_js_from_multipart_data(
@@ -266,7 +266,7 @@ pub(crate) fn to_js_from_multipart_data(
         }
     }
 
-    Ok(form.to_js(global))
+    Ok(form.finish_parsing(global))
 }
 
 pub(crate) fn for_each_multipart_entry<C>(

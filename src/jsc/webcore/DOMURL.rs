@@ -290,10 +290,13 @@ impl DOMURL {
     ) -> JsResult<core::result::Result<(), AllocError>> {
         let params = js_URL::search_params(this, heap);
         let (pairs, result) = params
-            .map(|it| it.payload_guard().set_search(search(&url)))
+            .map(|it| it.payload_guard().set_search(it, search(&url)))
             .unzip();
         js_URL::clear_href(this);
         heap.release((self.url.replace(url), pairs))?;
+        if let Some(params) = params {
+            (params.payload_guard().reported_size).report_growth(heap, params.as_value());
+        }
         Ok(result.unwrap_or(Ok(())))
     }
 

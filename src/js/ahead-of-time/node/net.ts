@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4b66ba1ce3f35e268ee9c9d647ad617231c9d5efcdc99671c30850bbabe4d012.
+// Written against that file with the SHA-256 0d12271996ad7acd408bd6685410403b2e31fc6dc4a61098614e8c1a12d40c49.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -700,6 +700,7 @@ const isNamedPipeSocket: (socket: SocketHandle | null) => boolean = $bindgen(
   "isNamedPipeSocket",
 );
 const getBytesRead = $bindgen("socket_body.bind.ts", "getBytesRead");
+const recycleReadBuffer = $bindgen("socket_body.bind.ts", "recycleReadBuffer");
 
 const bunTlsSymbol: typeof netSymbols.bunTlsSymbol = CAN_REPLACE_BUILT_IN_FUNCTIONS
   ? (Symbol.for("::buntls::") as typeof netSymbols.bunTlsSymbol)
@@ -2191,6 +2192,7 @@ const OnreadHandlers = {
       return;
     }
     self[kOnreadDeliver](buffer);
+    if (buffer.length >= 4096 && self[kOnreadTail] === undefined) recycleReadBuffer(socket, buffer);
   },
 };
 
@@ -3536,23 +3538,34 @@ Socket.prototype._writev = function _writev(this: $Node.Socket, data, callback: 
   // An HTTP message ends with an empty write, whose callback is its 'finish'. A lone string needs no copy, and nobody can change it while part of it waits.
   let only;
   let count = 0;
+  let total = 0;
   for (let i = 0; i < data.length; i++) {
-    if (data[i].chunk.length !== 0 && ++count === 1) only = data[i];
+    const length = data[i].chunk.length;
+    total += length;
+    if (length !== 0 && ++count === 1) only = data[i];
   }
   if (count === 1) {
     const { chunk, encoding } = only;
     if (typeof chunk === "string") return this._write(chunk, encoding, callback);
   }
+  // The handle's join costs more for each chunk than Buffer.concat(), and less for each byte.
+  let joinsNatively = total >= 4096 + 256 * data.length && $isJSArray(data);
   for (let i = 0; i < data.length; i++) {
     const { chunk, encoding } = data[i];
     data[i] = typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
+    // Buffer.concat() has the errors for anything else, and for a buffer that was detached.
+    joinsNatively &&= typeof chunk === "string" || (isUint8Array(chunk) && chunk.length !== 0);
+  }
+  // Only where nothing but the handle would see the list.
+  if (joinsNatively && this._write === writeOfSocket && !this.connecting && this._handle) {
+    return this._write(data, "buffers", callback);
   }
   return this._write(Buffer.concat(data), "buffer", callback);
 };
 
 Socket.prototype._write = function _write(
   this: $Node.Socket,
-  chunk: Chunk,
+  chunk: Chunk | Uint8Array[],
   encoding: BufferEncoding,
   callback: WriteCallback,
 ) {
@@ -3561,7 +3574,7 @@ Socket.prototype._write = function _write(
   // The Writable logic will buffer up any more writes while
   // waiting for this one to be done.
   if (this.connecting) {
-    this._pendingData = chunk;
+    this._pendingData = chunk as Chunk;
     this._pendingEncoding = encoding;
     function onClose() {
       callback($ERR_SOCKET_CLOSED_BEFORE_CONNECTION());
@@ -3581,10 +3594,10 @@ Socket.prototype._write = function _write(
     // adopts the fd a tick later, so hold the write until it lands rather
     // than failing it as a closed socket.
     // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L590-L608
-    this._pendingData = chunk;
+    this._pendingData = chunk as Chunk;
     this._pendingEncoding = encoding;
     const onClose = onUpgradeWriteClose.bind(this, callback);
-    this.once(kUpgradeAttached, onUpgradeAttachedWrite.bind(this, chunk, encoding, callback, onClose));
+    this.once(kUpgradeAttached, onUpgradeAttachedWrite.bind(this, chunk as Chunk, encoding, callback, onClose));
     this.once("close", onClose);
     return;
   }
@@ -3620,6 +3633,7 @@ Socket.prototype._write = function _write(
     callback();
   }
 };
+const writeOfSocket = Socket.prototype._write;
 
 function createConnection(...args: unknown[]) {
   const normalized = normalizeArgs(args);

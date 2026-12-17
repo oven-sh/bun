@@ -1407,7 +1407,15 @@ function onConnectStart() {
   firstFlightBeforeFin(this._handle);
 }
 
+let cipherNames: string[] | undefined;
 function getCiphers() {
+  const names: string[] = (cipherNames ??= listCiphers());
+  const copy = $newArrayWithSize<string>(names.length);
+  for (let i = 0; i < names.length; i++) $putByValDirect(copy, i, names[i]);
+  return copy;
+}
+
+function listCiphers() {
   // As SSLPointer::getCiphers() of ncrypto: a fixed list, whatever the library implements.
   const ciphers = [
     "tls_aes_128_ccm_8_sha256",

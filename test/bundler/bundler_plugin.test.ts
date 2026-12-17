@@ -2226,13 +2226,14 @@ describe("bundler", () => {
       test("the path of a disabled file can be imported", async () => {
         const files = {
           "entry.js": ``,
-          "package.json": `{ "browser": { "./off.js": false } }`,
-          "off.js": `serverOnly()`,
+          "node_modules/lib/package.json": `{ "browser": { "db": false } }`,
+          "node_modules/db/index.js": `serverOnly()`,
         };
-        const result = await build(files, (build, resolveDir) =>
-          build.onLoad({ filter: /entry\.js$/ }, async () => ({
-            contents: `export * from ${JSON.stringify((await build.resolve("./off.js", { kind, resolveDir })).path)}`,
-          })),
+        const result = await build(files, (build, root) =>
+          build.onLoad({ filter: /entry\.js$/ }, async () => {
+            const { path } = await build.resolve("db", { kind, resolveDir: join(root, "node_modules/lib") });
+            return { contents: `export * from ${JSON.stringify(path)}` };
+          }),
         );
         expect(result).toMatchObject({ success: true, code: expect.not.stringContaining("serverOnly") });
       });

@@ -7,14 +7,14 @@ use core::net::IpAddr;
 use bun_alloc::AllocError;
 use bun_boringssl::{check_x509_host, host_check};
 use bun_boringssl_sys::{
-    CheckMatch, ClearErrorOnReturn, EVP_sha1, EVP_sha256, EVP_sha512, OBJ_nid2ln, OwnedEvpPkey,
-    OwnedX509, ValidityBound, X509, X509_NAME,
+    CheckMatch, ClearErrorOnReturn, EVP_sha1, EVP_sha256, EVP_sha512, MarkPopErrorOnReturn,
+    OBJ_nid2ln, OwnedEvpPkey, OwnedX509, ValidityBound, X509, X509_NAME,
 };
 use bun_collections::StringSet;
 use bun_core::EncodedSlice;
 use bun_core::time::MS_PER_S;
 use bun_crypto::key::Key;
-use bun_crypto::{ParseCertificatesError, x509};
+use bun_crypto::{ParseCertificatesError, SubjectAltNameError, x509};
 use bun_jsc::ErrorCode;
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result};
 use bun_jsc::js_object::Identifier;
@@ -318,11 +318,11 @@ impl X509Certificate {
         &self,
         heap: &JsHeap<'a>,
     ) -> Result<'a, Option<Text<'a>>> {
-        match x509::print_subject_alt_name(&self.x509) {
-            Ok(names) => create_optional_string(heap, names.as_deref()),
-            Err(error) => {
+        match heap.create_x509_subject_alt_name(&self.x509)? {
+            Some(names) => Ok(names.as_string()),
+            None => {
                 let code = ErrorCode::CRYPTO_OPERATION_FAILED;
-                Err(heap.error_with_code(code, format_args!("{error}")))
+                Err(heap.error_with_code(code, format_args!("{SubjectAltNameError}")))
             }
         }
     }
@@ -334,10 +334,10 @@ impl X509Certificate {
     pub(crate) fn to_legacy_object<'a>(
         &self,
         this: Object<'a>,
-        cx: &mut JsScope<'a>,
+        heap: &JsHeap<'a>,
     ) -> Result<'a, JsLocal<'a>> {
         use js_X509Certificate as js;
-        let heap = &cx.heap;
+        let _pop = MarkPopErrorOnReturn::new();
         let cached = |get: fn(Object<'a>, &JsHeap<'a>) -> Option<JsLocal<'a>>,
                       set: fn(Object<'a>, &JsHeap<'a>, Text<'a>),
                       create: fn(&Self, &JsHeap<'a>) -> Result<'a, Text<'a>>| {
@@ -371,7 +371,7 @@ impl X509Certificate {
                 Self::get_serial_number,
             )?,
         };
-        cx.create_legacy_certificate(&self.x509, &shared)
+        heap.create_legacy_certificate(&self.x509, &shared)
     }
 
     fn create_time_string<'a>(

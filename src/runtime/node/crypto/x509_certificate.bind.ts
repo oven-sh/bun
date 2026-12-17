@@ -40,7 +40,7 @@ export const X509Certificate = b.class({
     subject: { getter: text.optional, ...cached },
     subjectAltName: { getter: text.optional, ...cached },
     toJSON: toPem,
-    toLegacyObject: { returns: b.any.returning("object"), passThis: true, ...js, ...brandCheck },
+    toLegacyObject: { returns: b.any.returning("object"), passThis: true, ...heapMember },
     toString: toPem,
     validFrom: { getter: text, ...cached },
     validFromDate: { getter: b.f64.asDate, ...brandCheck },

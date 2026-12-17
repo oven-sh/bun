@@ -593,22 +593,23 @@ describe("X509Certificate names and object identifiers", () => {
         "-e",
         `const cert = new (require("node:crypto").X509Certificate)(process.env.CERT);
          let calls = 0;
-         for (const key of ["OU", "OCSP - URI", 0, 1, 2]) Object.defineProperty(Object.prototype, key, { set: () => calls++ });
+         for (const key of ["subject", "infoAccess", "raw", 0, 1, 2]) Object.defineProperty(Object.prototype, key, { set: () => calls++ });
          const { subject, infoAccess } = cert.toLegacyObject();
          console.log(JSON.stringify({ subject, infoAccess, calls }));`,
       ],
       env: { ...bunEnv, CERT: cert.toString() },
-      stderr: "inherit",
+      stderr: "pipe",
     });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout.trim()).toBe(
-      JSON.stringify({
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+      stdout: JSON.stringify({
         subject: { OU: ["a", "b", "c"], CN: "x" },
         infoAccess: { "OCSP - URI": ["a", "b", "c"], "CA Issuers - URI": ["x"] },
         calls: 0,
       }),
-    );
-    expect(exitCode).toBe(0);
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   test("an attribute whose value has no text is left out of the legacy object", () => {

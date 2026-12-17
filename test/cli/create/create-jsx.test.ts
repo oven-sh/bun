@@ -841,7 +841,7 @@ describe.concurrent.todoIf(isWindows)("bun create <component> installs the packa
         : /\.tsx?$/.test(name)
           ? new Bun.Transpiler({ loader: "tsx" }).scanImports(content).map(imported => imported.path)
           : [];
-    return specifiers
+    const packages = specifiers
       .filter(specifier => !/^(\.|@\/|node:|bun$|bun:)/.test(specifier))
       .map(specifier =>
         specifier
@@ -849,30 +849,56 @@ describe.concurrent.todoIf(isWindows)("bun create <component> installs the packa
           .slice(0, specifier.startsWith("@") ? 2 : 1)
           .join("/"),
       );
+    return [...new Set(packages)].sort();
   }
 
+  const client = ["react", "react-dom"];
   test.each([
-    { template: "react", component: reactApp },
-    { template: "tailwind", component: tailwindApp },
-    { template: "shadcn", component: shadcnApp },
-  ])("the $template template installs every package that its files name", async ({ template, component }) => {
-    using dir = tempDir("create-jsx-install", { "App.tsx": component });
-
-    const result = await createAndReadInstall(String(dir), "./App.tsx");
-
-    const installed = result.install.map(name => name.replace(/(?!^)@.*$/, ""));
-    const named = result.created.flatMap(name =>
-      packagesIn(name, readFileSync(path.join(String(dir), name), "utf8")).map(needs => ({ file: name, needs })),
-    );
-    expect(
-      {
-        template: result.template,
-        files: result.created,
-        notInstalled: named.filter(({ needs }) => !installed.includes(needs)),
+    { template: "react", component: reactApp, names: { "App.client.tsx": client } },
+    {
+      template: "tailwind",
+      component: tailwindApp,
+      names: {
+        "App.build.ts": ["bun-plugin-tailwind"],
+        "App.css": ["tailwindcss"],
+        "App.client.tsx": client,
+        "bunfig.toml": ["bun-plugin-tailwind"],
       },
-      result.stderr,
-    ).toEqual({ template, files: templates[template as keyof typeof templates]("App"), notInstalled: [] });
-  });
+    },
+    {
+      template: "shadcn",
+      component: shadcnApp,
+      names: {
+        "lib/utils.ts": ["clsx", "tailwind-merge"],
+        "App.build.ts": ["bun-plugin-tailwind"],
+        "App.client.tsx": client,
+        "styles/globals.css": ["tailwindcss", "tw-animate-css"],
+        "bunfig.toml": ["bun-plugin-tailwind"],
+      },
+    },
+  ] as const)(
+    "the $template template installs every package that its files name",
+    async ({ template, component, names }) => {
+      using dir = tempDir("create-jsx-install", { "App.tsx": component });
+
+      const result = await createAndReadInstall(String(dir), "./App.tsx");
+
+      const installed = result.install.map(name => name.replace(/(?!^)@.*$/, ""));
+      const named = result.created
+        .map(name => [name, packagesIn(name, readFileSync(path.join(String(dir), name), "utf8"))] as const)
+        .filter(([, needs]) => needs.length > 0);
+      expect(
+        {
+          template: result.template,
+          files: result.created,
+          // Pinned, so that the test cannot pass because `packagesIn` found nothing.
+          named: Object.fromEntries(named),
+          notInstalled: named.flatMap(([, needs]) => needs).filter(needs => !installed.includes(needs)),
+        },
+        result.stderr,
+      ).toEqual({ template, files: templates[template]("App"), named: names, notInstalled: [] });
+    },
+  );
 });
 
 function normalizeHTMLFn(development: boolean = true) {

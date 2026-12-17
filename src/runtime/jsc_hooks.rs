@@ -4540,6 +4540,12 @@ fn is_tmpdir_mounted_noexec() -> bool {
     false
 }
 
+/// A random number that stays the same for this process and all its threads.
+fn number_of_process() -> u64 {
+    static NUMBER: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *NUMBER.get_or_init(bun_core::fast_random)
+}
+
 /// Writes a file that other threads and processes may be writing too: under a name of its own, made by `name_own`, and `rename`
 /// puts it in its place. `None`: the whole file is in its place. Otherwise that can't be taken, and the file is where it was written.
 fn write_beside_others(
@@ -4607,6 +4613,11 @@ fn write_embedded_file(
     let extname = bstr::BStr::new(extname);
     let canonical_name =
         bun_core::ZBox::from_vec(format!(".bun-{uid}-{content_hash:x}.{extname}").into_bytes());
+    let name_of_process = format!(
+        ".bun-{uid}-{content_hash:x}-{:x}.{extname}",
+        number_of_process()
+    );
+    let name_of_process = bun_core::ZBox::from_vec(name_of_process.into_bytes());
 
     let tmpdir = Fs::FileSystem::get()
         .tmpdir()
@@ -4615,11 +4626,10 @@ fn write_embedded_file(
     let in_tmpdir = |name: &[u8]| {
         bun_paths::Path::resolve(&[bun_core::top_level_dir(), Fs::RealFS::tmpdir_path(), name])
     };
-    // Reuse the canonical file from a previous run if it is still ours with
-    // the right size. `lstatat` so a planted symlink fails the ISREG check
-    // instead of being followed.
-    let is_in_place = || {
-        let Ok(st) = bun_sys::lstatat(tmpdir_fd, &canonical_name) else {
+    // `lstatat` so a planted symlink fails the ISREG check instead of being
+    // followed.
+    let is_whole_and_ours = |name: &bun_core::ZStr| {
+        let Ok(st) = bun_sys::lstatat(tmpdir_fd, name) else {
             return false;
         };
         let size_ok = st.st_size as usize == file_contents.len();
@@ -4627,15 +4637,19 @@ fn write_embedded_file(
         let ours = st.st_uid == uid && bun_sys::S::ISREG(st.st_mode as u32);
         #[cfg(windows)]
         let ours = true;
-        // A relative one is in the working directory, where a file of ours can have any author.
-        size_ok && ours && bun_paths::is_absolute(Fs::RealFS::tmpdir_path())
+        size_ok && ours
     };
+    // Reuse the canonical file from a previous run if it is still there.
+    // A relative one is in the working directory, where a file of ours can have any author.
+    let is_in_place =
+        || bun_paths::is_absolute(Fs::RealFS::tmpdir_path()) && is_whole_and_ours(&canonical_name);
     if is_in_place() {
         return Ok(in_tmpdir(canonical_name.as_bytes()));
     }
+    if is_whole_and_ours(&name_of_process) {
+        return Ok(in_tmpdir(name_of_process.as_bytes()));
+    }
 
-    // On sticky `/tmp` the rename fails EACCES/EPERM when another user owns
-    // the destination; the file then stays under its own name.
     let elsewhere = write_beside_others(
         tmpdir_fd,
         file_contents,
@@ -4648,10 +4662,17 @@ fn write_embedded_file(
         true => Ok(None),
         false => Err(err.with_path(in_tmpdir(canonical_name.as_bytes()).as_bytes())),
     })?;
-    Ok(match elsewhere {
-        None => in_tmpdir(canonical_name.as_bytes()),
-        Some(written) => in_tmpdir(written.keep().as_bytes()),
-    })
+    let Some(written) = elsewhere else {
+        return Ok(in_tmpdir(canonical_name.as_bytes()));
+    };
+    // On sticky `/tmp` the rename fails EACCES/EPERM when another user owns
+    // the destination. This process keeps one file then, under a name that it finds again.
+    if bun_sys::renameat(tmpdir_fd, &written, tmpdir_fd, &name_of_process).is_ok() {
+        written.keep();
+    } else if !is_whole_and_ours(&name_of_process) {
+        return Ok(in_tmpdir(written.keep().as_bytes()));
+    }
+    Ok(in_tmpdir(name_of_process.as_bytes()))
 }
 
 /// euid, not uid: `open(2)` sets the new file's owner to euid, so a
@@ -4702,7 +4723,7 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
         bun_paths::Path::from_parts(&[Fs::RealFS::tmpdir_path(), name.as_bytes()]).to_vec();
     let per_process_folder = [
         &persistent_folder[..],
-        format!("-{:x}", bun_core::fast_random()).as_bytes(),
+        format!("-{:x}", number_of_process()).as_bytes(),
     ]
     .concat();
     let folder = [persistent_folder, per_process_folder]

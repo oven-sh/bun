@@ -202,6 +202,47 @@ execFile(tool, error => {
     }
   }, 120_000);
 
+  test.each([["ahead of time", "--aot"], ["as a bundle"]])(
+    "a process writes a program once where its usual name is taken, compiled %s",
+    async (_, ...flags) => {
+      using dir = tempDir("program-whose-name-is-taken", {
+        "main.ts": `import { isMainThread, parentPort, Worker } from "node:worker_threads";
+import tool from "./tool.sh" with { type: "file" };
+const starts = (count: number) =>
+  Array.from({ length: count }, () => Bun.spawnSync([tool]).stdout.toString().trim()).join(" ");
+if (isMainThread) {
+  console.log(starts(10));
+  const workers = Array.from({ length: 2 }, () => new Worker(new URL(import.meta.url)));
+  const said = workers.map(worker => new Promise(resolve => worker.once("message", resolve)));
+  console.log((await Promise.all(said)).join(" "));
+} else {
+  parentPort!.postMessage(starts(2));
+}
+`,
+        "tool.sh": "#!/bin/sh\necho tool\n",
+      });
+      const outfile = join(String(dir), "built");
+      const build = [bunExe(), "build", "--compile", ...flags, "./main.ts", "--outfile", outfile];
+      const built = await run(String(dir), build);
+      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+        stderr: "",
+        exitCode: 0,
+      });
+      const start = (folder: string) => run(String(dir), [outfile], { ...bunEnv, BUN_TMPDIR: folder });
+      const said = { stdout: Array(10).fill("tool").join(" ") + "\ntool tool tool tool\n", stderr: "", exitCode: 0 };
+      const [free, taken] = ["free", "taken"].map(name => join(String(dir), name));
+      mkdirSync(free);
+      expect(await start(free)).toEqual(said);
+      const names = readdirSync(free);
+      expect(names).toHaveLength(1);
+      // No file takes the place of a folder.
+      mkdirSync(join(taken, names[0]), { recursive: true });
+      expect(await start(taken)).toEqual(said);
+      expect(readdirSync(taken)).toHaveLength(2);
+    },
+    120_000,
+  );
+
   // Their clock stands still: names made of the time are the same in all of them.
   test.skipIf(!!without("C compiler") || !isLinux || isASAN)(
     "a program that many processes write at once",

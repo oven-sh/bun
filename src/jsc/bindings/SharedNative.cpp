@@ -69,11 +69,9 @@ extern "C" WebCore::EventLoopTask* Bun__JSThreads__createEmptyTask()
     return new WebCore::EventLoopTask([](WebCore::ScriptExecutionContext&) {});
 }
 
-extern "C" void Bun__JSThreads__wakeOwnerWhenReadable(JSC::VM* vm, uint64_t owner, int descriptor)
+extern "C" void Bun__JSThreads__callWhenReadable(int descriptor, void (*function)(int))
 {
-    JSC::ThreadScheduler::callWhenReadable(descriptor, [handle = RefPtr { WebCore::clientData(*vm)->vmHandle }, owner]() mutable {
-        Bun__JSThreads__postToOwner(handle.leakRef(), owner, Bun__JSThreads__createEmptyTask());
-    });
+    JSC::ThreadScheduler::callWhenReadable(descriptor, [=] { function(descriptor); });
 }
 
 void callOnThreadOf(JSC::JSCell* cell, JSC::JSGlobalObject* globalObject, JSC::JSObject* callee, JSC::JSValue thisValue, const JSC::ArgList& arguments, JSC::JSPromise* result)

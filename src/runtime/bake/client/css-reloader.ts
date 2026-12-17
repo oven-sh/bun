@@ -106,6 +106,18 @@ const headObserver = new MutationObserver(list => {
   }
 });
 
+// The HMR runtime has a managed sheet for this file, so the link's own copy of it must not apply.
+// A link that is still loading has no sheet yet, so wait for it.
+function disableLinkSheet(id: string, link: HTMLLinkElement) {
+  if (link.sheet) {
+    link.sheet.disabled = true;
+    return;
+  }
+  link.addEventListener("load", () => {
+    if (cssStore.get(id)?.sheet && link.sheet) link.sheet.disabled = true;
+  });
+}
+
 function maybeAddCssLink(link: HTMLLinkElement) {
   const pathname = new URL(link.href).pathname;
   if (pathname.startsWith("/_bun/asset/")) {
@@ -119,15 +131,7 @@ function maybeAddCssLink(link: HTMLLinkElement) {
       if (sheet) {
         // The HMR runtime has a managed sheet already.
         sheet.disabled = false;
-        const linkSheet = link.sheet;
-        if (linkSheet) {
-          linkSheet.disabled = true;
-        } else {
-          // The link has not loaded yet, so it has no sheet to disable now.
-          link.addEventListener("load", () => {
-            if (cssStore.get(id)?.sheet && link.sheet) link.sheet.disabled = true;
-          });
-        }
+        disableLinkSheet(id, link);
       }
       existing.link = link;
       existing.active = true;
@@ -206,8 +210,7 @@ export function editCssContent(id: string, newContent: string) {
     document.adoptedStyleSheets.push(sheet);
 
     // Disable the link tag if it exists
-    const linkSheet = entry.link?.sheet;
-    if (linkSheet) linkSheet.disabled = true;
+    if (entry.link) disableLinkSheet(id, entry.link);
     return false;
   }
   sheet!.replace(newContent);

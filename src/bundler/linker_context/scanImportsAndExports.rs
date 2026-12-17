@@ -149,8 +149,15 @@ pub(crate) fn scan_imports_and_exports(
                     && let Some(symbol) = this.graph.symbols.get_const(*import_ref)
                     && (ni.is_exported
                         || match ni.alias_is_star {
-                            // `ns.a` is not a use of `ns`.
-                            true => symbol.use_count_estimate > 0,
+                            // `ns.a` is not a use of `ns`, and a type in decorator metadata is a use in no part.
+                            true => {
+                                symbol.use_count_estimate > 0
+                                    && ast.parts[id].as_slice().iter().any(|part| {
+                                        part.symbol_uses
+                                            .get(import_ref)
+                                            .is_some_and(|uses| uses.count_estimate() > 0)
+                                    })
+                            }
                             false => symbol.import_used_as_value(),
                         })
                 {

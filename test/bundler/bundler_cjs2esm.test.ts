@@ -1482,6 +1482,54 @@ describe("bundler", () => {
       stdout: "1 1 1",
     },
   });
+  // A write through `ns.default` is a write to `module.exports`, as a write
+  // through the default import is.
+  itBundled("cjs2esm/StarImportDotDefaultOfExportsDefaultWrite", {
+    files: {
+      "/entry.js": /* js */ `
+        import lib from "./lib.js";
+        import * as ns from "./lib.js";
+        ns.default.foo = 2;
+        console.log(lib.foo, ns.default.foo);
+      `,
+      ...ownDefault,
+    },
+    cjs2esm: true,
+    run: {
+      stdout: "2 2",
+    },
+  });
+  // A type in decorator metadata is not a use of `Lib` itself.
+  const ownDefaultInDecoratorMetadata = (code: string) => ({
+    "/entry.ts": /* ts */ `
+      import { dec } from "./dec.js";
+      import * as Lib from "./lib.js";
+      class A { @dec method(a: Lib.Type, b: Lib.Missing) {} }
+      ${code}
+    `,
+    "/dec.js": /* js */ `
+      Reflect.metadata = () => () => {};
+      export const dec = () => {};
+    `,
+    "/lib.js": ownDefault["/lib.js"] + `exports.Type = class Type {};`,
+    "/tsconfig.json": /* json */ `
+      { "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }
+    `,
+  });
+  itBundled("cjs2esm/StarImportOfExportsDefaultInDecoratorMetadataStaysLifted", {
+    files: ownDefaultInDecoratorMetadata(`console.log(Lib.default.default(), Lib.foo);`),
+    cjs2esm: true,
+    run: {
+      stdout: "def 1",
+    },
+  });
+  itBundled("cjs2esm/StarImportHeldOfExportsDefaultInDecoratorMetadata", {
+    files: ownDefaultInDecoratorMetadata(`const held = Lib; console.log(typeof held.default, held.default.default());`),
+    cjs2esm: { unhandled: ["/lib.js"] },
+    run: {
+      stdout: "object def",
+    },
+  });
   // An ES module importer ignores `__esModule`, as in Node.
   const ownDefaultWithEsModule = /* js */ `
     exports.__esModule = true;
@@ -1532,6 +1580,12 @@ describe("bundler", () => {
   });
   // `require()` returns `module.exports`, so `.default` of the `import *` that
   // it becomes is the `default` export.
+  const ownDefaultReact = {
+    "/node_modules/react/package.json": /* json */ `
+      { "name": "react", "version": "19.0.0", "main": "index.js" }
+    `,
+    "/node_modules/react/index.js": ownDefault["/lib.js"],
+  };
   itBundled("cjs2esm/ReactSpecificUnwrappingRequireDotDefaultOfExportsDefault", {
     files: {
       "/entry.js": /* js */ `
@@ -1539,14 +1593,47 @@ describe("bundler", () => {
         const held = React;
         console.log(typeof React.default, React.default(), typeof held.default, Object.keys(held).join(","));
       `,
-      "/node_modules/react/package.json": /* json */ `
-        { "name": "react", "version": "19.0.0", "main": "index.js" }
-      `,
-      "/node_modules/react/index.js": ownDefault["/lib.js"],
+      ...ownDefaultReact,
     },
     cjs2esm: true,
     run: {
       stdout: "function def function default,foo",
+    },
+  });
+  itBundled("cjs2esm/ReactSpecificUnwrappingRequireDotDefaultMemberOfExportsDefault", {
+    files: {
+      "/entry.js": /* js */ `
+        const React = require("react");
+        console.log(React.default.name, React.default.length, React.default.foo, React.foo);
+      `,
+      ...ownDefaultReact,
+    },
+    cjs2esm: true,
+    onAfterBundle(api) {
+      api.expectFile("/out.js").not.toContain("exports_react");
+    },
+    run: {
+      stdout: "def 0 undefined 1",
+    },
+  });
+  // A `default` that the module does not assign itself stays that export.
+  itBundled("cjs2esm/ReactSpecificUnwrappingStarImportDotDefaultMemberOfTargetDefault", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as ns from "react-dom";
+        console.log(ns.default.name, ns.default.version, ns.version);
+      `,
+      "/node_modules/react-dom/index.js": /* js */ `
+        module.exports = require('./impl');
+      `,
+      "/node_modules/react-dom/impl.js": /* js */ `
+        export default function render() { return "rendered"; }
+        export const version = "19.0.0";
+      `,
+    },
+    cjs2esm: true,
+    run: {
+      stdout: "render undefined 19.0.0",
     },
   });
   itBundled("cjs2esm/DefaultImportWithEsModuleKeepsWrapper", {

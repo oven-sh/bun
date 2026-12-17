@@ -94,6 +94,7 @@ export const cases: Case[] = [
   ['import.meta.glob(["./dir/**/[ad].ts", "!**/sub/**"])', [["./dir/a.ts", "lazy", A]]],
   ['import.meta.glob(["./dir/**/[dh].ts", "!**/dir/.hidden/**"], { exhaustive: true })', [["./dir/.hidden/h.ts", "lazy", {"default":"hidden"}], ["./dir/sub/d.ts", "lazy", {"default":"sub/d"}]]],
   ['import.meta.glob(["!**/a.ts", "./dir/[ab].ts"])', [["./dir/b.ts", "lazy", B]]],
+  ['import.meta.glob(["!**/dir/**", "./dir/[ab].ts"])', [["./dir/a.ts", "lazy", A], ["./dir/b.ts", "lazy", B]]],
   ['import.meta.glob(["./dir/[abc].ts", "!./dir/a.ts", "!**/dir/b.ts"])', [["./dir/b.ts", "lazy", B], ["./dir/c.ts", "lazy", C]]],
   ['import.meta.glob(["../../outside.ts", "./dir/a.ts", "!**/outside.ts"])', [["./dir/a.ts", "lazy", A]]],
   ['import.meta.glob(["../../outside.ts", "./dir/a.ts", "!**/proj/**"])', [["../../outside.ts", "lazy", {"default":"outside"}]]],

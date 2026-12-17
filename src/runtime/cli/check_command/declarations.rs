@@ -7,7 +7,9 @@ use bun_paths::Path;
 use bun_sema::check::aot::DiagnosticClass;
 use bun_sema::check::{Checker, ExportKind};
 use bun_sema::program::{BuildFiles, FileId, change_to_declaration_extension};
-use bun_sema::resolve::{is_javascript, output_declaration_file_name};
+use bun_sema::resolve::{
+    contains_path, is_declaration_file_name, is_javascript, output_declaration_file_name,
+};
 use bun_sema::util::SharedSort;
 use bun_sema_driver::declaration_imports::{
     Declarations, Described, Import, LinkageOf, Target, describe, resolve_imports,
@@ -32,6 +34,9 @@ pub(super) const LIBS_WITHOUT_CONFIGURATION: [&[u8]; 2] =
 
 /// "'{0}' was also declared here.", "and here."
 const ALSO_DECLARED: [u32; 2] = [6203, 6204];
+
+/// "Cannot find module", its two forms for a missing extension, and "Could not find a declaration file".
+const MODULE_HAS_NO_TYPES: [u32; 4] = [2307, 2834, 2835, 7016];
 
 /// TypeScript also says so for `a.#b` in unchecked JavaScript if JSDoc gives `a` another type. The bundler checks it.
 const PRIVATE_FIELD_IS_NOT_DECLARED: u32 = 1111;
@@ -301,6 +306,11 @@ fn emit_declarations(
         let mut report = bun_sema_driver::check_provided_then(&request, provided, |report| report);
         // A script declares the globals of the `.d.ts` beside it.
         let are_beside = |a: &[u8], b: &[u8]| declaration_file_beside(a).as_deref() == Some(b);
+        // An earlier build can have left imports there that lead nowhere.
+        let contains = |dir: &[u8], path: &[u8]| contains_path(dir, path, report.case_sensitivity);
+        let only_outputs = (build_files.output_directories.iter())
+            .filter(|dir| !(entry_points.iter()).any(|it| contains(dir, &from_native(&it.source))));
+        let only_outputs: Vec<_> = only_outputs.collect();
         report.diagnostics.retain(|it| {
             let others = (it.related.iter()).filter(|it| ALSO_DECLARED.contains(&it.code));
             let (twins, rest): (Vec<_>, Vec<_>) = others.partition(|other| {
@@ -309,6 +319,9 @@ fn emit_declarations(
             !finished.contains(&it.path)
                 && (twins.is_empty() || !rest.is_empty())
                 && it.code != PRIVATE_FIELD_IS_NOT_DECLARED
+                && !(MODULE_HAS_NO_TYPES.contains(&it.code)
+                    && is_declaration_file_name(&it.path)
+                    && only_outputs.iter().any(|dir| contains(dir, &it.path)))
         });
         // JavaScript can do without a declaration file if no types lead to it.
         let needed = find_needed(&emitted.lock(), &described.lock());

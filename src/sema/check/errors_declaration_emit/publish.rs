@@ -5,8 +5,10 @@ use std::ops::Range;
 use super::super::print::{ANY_LENGTH, IGNORE_ERRORS, to_valid_utf8};
 use super::*;
 use crate::atom::Interner;
-use crate::program::{ImportAttribute, ImportAttributes};
-use crate::resolve::{join, mangle_scoped, output_declaration_file_name, split_package_name};
+use crate::program::{ImportAttribute, ImportAttributes, alias_like_expression};
+use crate::resolve::{
+    contains_path, join, mangle_scoped, output_declaration_file_name, split_package_name,
+};
 use crate::util::FxHashSet;
 
 /// What a module specifier of a declaration file names.
@@ -374,10 +376,14 @@ impl<'p, 's> Checker<'p, 's> {
             package.map(|it| files.atoms.bytes(it)),
         );
         // A workspace links its packages into `node_modules`.
-        let is_own = is_relative(specifier) || path.starts_with(self.package_json_directory(file));
+        let directory = self.package_json_directory(file);
+        let own_name = (self.package_json_field(file, b"name")).and_then(Json::as_str);
+        let is_own = (package.is_none() || package == own_name)
+            && !files.is_in_node_modules(path)
+            && (is_relative(specifier) || contains_path(directory, path, files.case_sensitivity));
         match package {
+            _ if is_own => Untyped::Source(path.to_vec()),
             Some(name) if name == split_package_name(specifier).0 => Untyped::Package,
-            None if is_own && !files.is_in_node_modules(path) => Untyped::Source(path.to_vec()),
             _ => Untyped::Unknown,
         }
     }
@@ -792,14 +798,80 @@ impl<'p, 's> Checker<'p, 's> {
         files.export(module, known::export_equals).is_some()
     }
 
-    /// True if the `export =` of `file` leads to a module that has no types.
-    pub fn assigns_untyped_export(&mut self, file: FileId) -> bool {
+    /// True if the export `name` of `module` is an alias that can lead nowhere for those who install the package.
+    pub fn may_export_untyped_import(
+        &self,
+        (module, name): (Sym, Atom),
+        owner: FileId,
+        linkage_of: &dyn Fn(&[u8]) -> Option<Linkage>,
+    ) -> bool {
         let files = self.files();
-        match self.resolve_external_module_symbol(files.file_symbol(file)) {
-            AliasTarget::Symbol(it) => files.is_shorthand_ambient_module_symbol(it),
-            AliasTarget::Property(..) => false,
-            AliasTarget::Unknown => true,
+        let is_typed = |it: Sym| !files.is_shorthand_ambient_module_symbol(it);
+        let mut seen = FxHashSet::default();
+        // The types beside `module.exports = a` are merged into it.
+        let mut alias =
+            (files.export(module, name)).filter(|&it| files.flags(it).contains(SymFlags::ALIAS));
+        while let Some(symbol) = alias.filter(|&it| seen.insert(it))
+            && let Some((file, decl)) = files.declaration_of_alias_symbol(symbol)
+        {
+            let hir = files.hir(file);
+            let of_import = |it: ImportId| (hir[it].spec, Some(hir[it].stmt));
+            let (specifier, statement) = match decl {
+                Decl::ImportDefault(it) | Decl::ImportNamespace(it) => of_import(it),
+                Decl::ImportSpec(it) => of_import(hir[it].import),
+                Decl::ImportEquals(it) => (hir[it].target.spec(), None),
+                Decl::Require(it) => {
+                    let required = files.bound(file).required_by(hir, it);
+                    (required.map_or(Atom::NONE, |it| it.0), None)
+                }
+                Decl::ExportSpec(it) => (hir[hir[it].export].spec, Some(hir[hir[it].export].stmt)),
+                Decl::ExportStarAs(it) => match hir[it].kind {
+                    StmtKind::ExportStar { spec, .. } => (spec, Some(it)),
+                    _ => (Atom::NONE, None),
+                },
+                _ => (Atom::NONE, None),
+            };
+            let attributes = statement.and_then(|it| hir.attributes_of_statement(it));
+            let attributes = files.import_attributes(file, attributes);
+            if (attributes.iter()).any(|it| files.atoms.bytes(it.name) == b"type") {
+                return true;
+            }
+            let target = files.alias_target(symbol);
+            if specifier.is_some() && !target.is_some_and(is_typed) {
+                let specifier = files.atoms.bytes(specifier);
+                let (named, linkage) = ((specifier, &[][..]), linkage_of(specifier));
+                let (kind, mode) = (SpecifierKind::Import, ResolutionMode::None);
+                let declared =
+                    self.resolve_declared_import((file, owner), named, kind, mode, linkage);
+                return matches!(declared, DeclaredImport::Unresolved);
+            }
+            alias = (target.or_else(|| self.qualifier_of_alias(file, decl)))
+                .filter(|&it| files.is_non_local_alias(it));
         }
+        false
+    }
+
+    /// `a` of `import b = a.b`, and of `export = a.b` unless the emit writes a variable for it.
+    fn qualifier_of_alias(&self, file: FileId, decl: Decl) -> Option<Sym> {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let (scope, name) = match decl {
+            Decl::ImportEquals(it) => match hir[it].target {
+                ImportEqualsTarget::Entity(names) => (
+                    bound.import_equals_scope[it.idx()],
+                    hir.texts(names).next()?,
+                ),
+                ImportEqualsTarget::Require(_) => return None,
+            },
+            _ => {
+                let value = alias_like_expression(hir, decl);
+                let value = value.filter(|_| hir.kind == FileKind::Declaration)?;
+                let ExprKind::Ident(name) = hir[first_identifier(hir, value)].kind else {
+                    return None;
+                };
+                (*bound.expr_scope.get(&value)?, name)
+            }
+        };
+        (self.files()).resolve_name(file, scope, name, SymFlags::NAMESPACE)
     }
 
     /// By `stripInternal`.

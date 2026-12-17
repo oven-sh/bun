@@ -11,7 +11,7 @@ use bun_sema::check::spans::skip_trivia;
 use bun_sema::check::{Checker, DeclaredImport, Linkage, NamedGlobal, Untyped};
 use bun_sema::hir::{
     ExprKind, File, Flags, ImportEqualsTarget, ModuleName, ResolutionMode, SpecifierKind, StmtId,
-    StmtKind, first_identifier,
+    StmtKind, start_inside_parentheses,
 };
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::{FileId, Sym};
@@ -79,8 +79,8 @@ enum Replacement {
     Nothing,
     /// The same, but nothing but statements like this one makes the file a module.
     EmptyExport,
-    /// For an `export =` that leads nowhere. `import * as` of the file is an error (TS2497), and TypeScript 7 hangs.
-    AnyExport,
+    /// See [`export_value`]. The [`Import`] is the name.
+    ValueExport,
 }
 
 /// What an [`Import`] gets for the name `default`.
@@ -98,6 +98,8 @@ pub struct Declarations {
     pub imports: Vec<Import>,
     /// `export =`, which is an error in an ECMAScript declaration file (TS1203). A script has it in a block.
     pub has_export_assignment: bool,
+    /// The default export is an alias that can lead nowhere for those who install the package.
+    pub has_untyped_default: bool,
     pub is_module: bool,
     /// Files that don't import it see what it declares.
     pub declares_globals: bool,
@@ -141,8 +143,31 @@ pub fn resolve_imports(
     text: &[u8],
     linkage_of: LinkageOf<'_>,
 ) -> Declarations {
-    let imports = resolve_imports_in(None, checker, (file, file), text, linkage_of);
-    with_globals(checker, (&[file], Some(file)), text, imports)
+    resolve_imports_for(checker, (file, file), text, linkage_of)
+}
+
+fn resolve_imports_for(
+    checker: &mut Checker<'_, '_>,
+    (file, owner): (FileId, FileId),
+    text: &[u8],
+    linkage_of: LinkageOf<'_>,
+) -> Declarations {
+    let imports = resolve_imports_in(None, checker, (file, owner), text, linkage_of);
+    let module = checker.p.files.file_symbol(file);
+    let linkage = |it: &[u8]| linkage(checker, owner, it, linkage_of);
+    let is_untyped = |name| checker.may_export_untyped_import((module, name), owner, &linkage);
+    with_globals(checker, (&[file], Some(file)), text, imports, &is_untyped)
+}
+
+fn linkage(
+    checker: &Checker<'_, '_>,
+    owner: FileId,
+    specifier: &[u8],
+    linkage_of: LinkageOf<'_>,
+) -> Option<Linkage> {
+    let of_dependency =
+        || (checker.names_a_dependency(owner, specifier)).then_some(Linkage::External);
+    linkage_of(specifier).or_else(of_dependency)
 }
 
 /// The declaration file for a [`Target::Described`] that `owner` leads to. `None`: no file can say the same.
@@ -157,8 +182,12 @@ pub fn describe(
         Described::Globals(file) => checker.describe_globals(file),
         Described::Copy(file) => {
             let text = checker.file_text(file)?;
-            let imports = resolve_imports_in(None, checker, (file, owner), text, linkage_of);
-            return Some(with_globals(checker, (&[file], Some(file)), text, imports));
+            return Some(resolve_imports_for(
+                checker,
+                (file, owner),
+                text,
+                linkage_of,
+            ));
         }
     };
     let from: Vec<FileId> = parts.iter().map(|it| it.0).collect();
@@ -168,7 +197,18 @@ pub fn describe(
         imports.extend(of_part.into_iter().map(|it| it.moved_by(text.len() as u32)));
         text.extend(part);
     }
-    Some(with_globals(checker, (&from, None), &text, imports))
+    let linkage = |it: &[u8]| linkage(checker, owner, it, linkage_of);
+    let is_untyped = |name| match described {
+        Described::Ambient(it) => checker.may_export_untyped_import((it, name), owner, &linkage),
+        _ => false,
+    };
+    Some(with_globals(
+        checker,
+        (&from, None),
+        &text,
+        imports,
+        &is_untyped,
+    ))
 }
 
 impl Import {
@@ -258,20 +298,37 @@ fn with_globals(
     checker: &Checker<'_, '_>,
     from: (&[FileId], Option<FileId>),
     text: &[u8],
-    imports: Vec<Import>,
+    mut imports: Vec<Import>,
+    is_untyped: &dyn Fn(Atom) -> bool,
 ) -> Declarations {
     let session = Session::new();
     let atoms = Interner::new_in(&session);
     let parsed = parse(&session, &atoms, text);
-    let blocks = parsed.modules.iter();
+    let as_assignment = |it: StmtId| match parsed[it].kind {
+        StmtKind::ExportAssign(value) => Some((it, value)),
+        _ => None,
+    };
+    let assignment = parsed.ids(parsed.body).find_map(as_assignment);
+    if let Some((it, value)) = assignment.filter(|_| is_untyped(known::export_equals)) {
+        let start = start_inside_parentheses(&parsed, value) as usize;
+        let target = Target::Unresolved(Untyped::Unknown, None);
+        imports.push(Import {
+            end: parsed[value].end,
+            holder: Some((
+                parsed[it].start..parsed[it].loc.end,
+                Replacement::ValueExport,
+            )),
+            ..Import::added(start, ImportKind::Other, target)
+        });
+        imports.sort_by_number(|import| import.start);
+    }
+    let blocks = (parsed.modules.iter()).filter(|_| !parsed.has_module_syntax);
     let mut declarations = Declarations {
         text: text.to_vec(),
         imports,
-        has_export_assignment: (parsed.ids(parsed.body))
-            .chain(
-                (blocks.filter(|_| !parsed.has_module_syntax)).flat_map(|it| parsed.ids(it.body)),
-            )
-            .any(|it| matches!(parsed[it].kind, StmtKind::ExportAssign(_))),
+        has_export_assignment: assignment.is_some()
+            || (blocks.flat_map(|it| parsed.ids(it.body))).any(|it| as_assignment(it).is_some()),
+        has_untyped_default: is_untyped(known::default),
         is_module: parsed.has_module_syntax,
         declares_globals: has_globals(&parsed, &atoms),
     };
@@ -312,7 +369,7 @@ fn resolve_imports_in(
     // A declaration file exports all that it declares, unless it has something like `export {}`.
     let exports_implicitly =
         !has_other_module_syntax && top_level().any(|it| declares_a_name(&parsed, it));
-    let export_assignment = find_export_assignment(&parsed);
+    let is_unchecked = described.is_none() && parsed.check_directive == Some(false);
 
     let rewritten = checker.rewritten_specifiers(file);
     let mut list: Vec<Import> = Vec::new();
@@ -336,11 +393,7 @@ fn resolve_imports_in(
         let statement = (parsed.imports.iter().map(|it| it.stmt))
             .find(|&it| kind == SpecifierKind::SideEffect && holds(it));
         let makes_module = !has_other_module_syntax && statement.is_some() && statement == at_top;
-        let linkage = linkage_of(specifier).or_else(|| {
-            checker
-                .names_a_dependency(owner, specifier)
-                .then_some(Linkage::External)
-        });
+        let linkage = linkage(checker, owner, specifier, linkage_of);
         let is_in_block = kind != SpecifierKind::ImportType && is_in_block(&parsed, start);
         let (mut attributes, end_of_attributes) = attributes_after(end, (&parsed, text), &atoms);
         let of_values = at_top.filter(|&it| imports_values(&parsed, it));
@@ -368,28 +421,13 @@ fn resolve_imports_in(
                 resolve_re_export((specifier, &attributes), can_use_pattern, &mut resolve)
             }
         };
-        if let Some((assignment, name)) = export_assignment
-            && at_top.is_some_and(|it| imports_name(&parsed, it, name))
-            && match declared {
-                DeclaredImport::File(_) => {
-                    described.is_none() && checker.assigns_untyped_export(file)
-                }
-                _ => matches!(declared, DeclaredImport::Unresolved),
-            }
-        {
-            let (start, end) = range(assignment);
-            let target = Target::Unresolved(Untyped::Unknown, None);
-            list.push(Import {
-                holder: Some((start..end, Replacement::AnyExport)),
-                ..Import::added(start as usize, ImportKind::Other, target)
-            });
-        }
         // `/** @ts-ignore */ import("../node_modules/a").A` looks for types that the user may have installed.
         if matches!(declared, DeclaredImport::Unresolved)
             && statement.is_none()
             && (kind.is_source_phase()
                 || may_be_missing(&parsed, start, at_top)
-                || !loads_data(&attributes) && is_under_directive(start, (&parsed, text)))
+                || !loads_data(&attributes)
+                    && (is_unchecked || is_under_directive(start, (&parsed, text))))
         {
             declared = DeclaredImport::Package(None);
         }
@@ -528,16 +566,14 @@ fn loads_data(attributes: &[(&[u8], &[u8])]) -> bool {
 }
 
 /// True if a `@ts-ignore` or `@ts-expect-error` is on the line above `pos`, or on its own, where the emit can move it.
-/// `@ts-nocheck` is for the whole file.
 fn is_under_directive(pos: u32, (parsed, text): (&File<'_>, &[u8])) -> bool {
     let last = parsed.comment_directives.iter().rfind(|it| it.end <= pos);
     let between = last.and_then(|it| text.get(it.end as usize..=pos as usize));
-    parsed.check_directive == Some(false)
-        || between.is_some_and(|it| {
-            let lines = strings::split(it, b"\n").skip(1).map(<[u8]>::trim_ascii);
-            let mut code = lines.filter(|it| !it.is_empty() && !it.starts_with(b"//"));
-            code.nth(1).is_none()
-        })
+    between.is_some_and(|it| {
+        let lines = strings::split(it, b"\n").skip(1).map(<[u8]>::trim_ascii);
+        let mut code = lines.filter(|it| !it.is_empty() && !it.starts_with(b"//"));
+        code.nth(1).is_none()
+    })
 }
 
 /// The attributes after `end`, except for `resolution-mode`, and [`Import::end_of_attributes`].
@@ -583,40 +619,6 @@ fn imports_values(parsed: &File<'_>, statement: StmtId) -> bool {
 fn may_be_missing(parsed: &File<'_>, start: u32, statement: Option<StmtId>) -> bool {
     parsed.modules.iter().any(|it| it.name_pos == start)
         || matches!(statement.map(|it| parsed[it].kind), Some(StmtKind::ExportNamed(it)) if parsed[it].items.is_empty())
-}
-
-/// The statement, and the name that it leads to: `a` of `export = a.b`, and of `import c = a.b; export = c`.
-fn find_export_assignment(parsed: &File<'_>) -> Option<(StmtId, Atom)> {
-    let (statement, value) = parsed
-        .ids(parsed.body)
-        .find_map(|it| match parsed[it].kind {
-            StmtKind::ExportAssign(value) => Some((it, value)),
-            _ => None,
-        })?;
-    let ExprKind::Ident(mut name) = parsed[first_identifier(parsed, value)].kind else {
-        return None;
-    };
-    for it in parsed.ids(parsed.body).rev() {
-        if let StmtKind::ImportEquals(it) = parsed[it].kind
-            && let ImportEqualsTarget::Entity(names) = parsed[it].target
-            && parsed[it].name == name
-        {
-            name = parsed[names.iter().next()?].text;
-        }
-    }
-    Some((statement, name))
-}
-
-fn imports_name(parsed: &File<'_>, statement: StmtId, name: Atom) -> bool {
-    match parsed[statement].kind {
-        StmtKind::Import(it) => {
-            let import = &parsed[it];
-            [import.default, import.namespace].contains(&name)
-                || import.named.iter().any(|it| parsed[it].local == name)
-        }
-        StmtKind::ImportEquals(it) => parsed[it].name == name,
-        _ => false,
-    }
 }
 
 /// True if files that don't import the TypeScript file at `path` see what it declares.
@@ -783,6 +785,7 @@ pub fn write_imports(
                 copied = rest;
             }
             (Written::Drop, Some((holder, replacement))) => {
+                let name = &text[start..end];
                 let (start, end) = (holder.start as usize, holder.end as usize);
                 if start < copied || end > text.len() {
                     continue;
@@ -790,9 +793,7 @@ pub fn write_imports(
                 out.extend_from_slice(&text[copied..start]);
                 copied = end;
                 match replacement {
-                    Replacement::AnyExport => {
-                        out.extend_from_slice(b"declare const _exports: any;\nexport = _exports;");
-                    }
+                    Replacement::ValueExport => out.extend(export_value(name, text)),
                     Replacement::EmptyExport if !std::mem::replace(&mut has_empty_export, true) => {
                         out.extend_from_slice(b"export {};");
                     }
@@ -808,6 +809,17 @@ pub fn write_imports(
     }
     out.extend_from_slice(&text[copied.min(text.len())..]);
     out
+}
+
+/// In place of an `export = name` of `text` that can lead nowhere: `import * as` of the file is an error then (TS2497),
+/// and TypeScript 7 hangs.
+pub fn export_value(name: &[u8], text: &[u8]) -> Vec<u8> {
+    let mut value = b"_exports".to_vec();
+    while strings::contains(text, &value) {
+        value.push(b'_');
+    }
+    let declaration = [b"declare const ", &value[..], b": typeof ", name].concat();
+    [&declaration[..], b";\nexport = ", &value, b";"].concat()
 }
 
 fn write_quoted(specifier: &[u8], quote: u8, kind: ImportKind, out: &mut Vec<u8>) {

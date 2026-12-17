@@ -471,7 +471,7 @@ declare module "./gone" {
 }
 `;
   type Files = Record<string, string>;
-  const exportsAny = `declare const _exports: any;\nexport = _exports;\n`;
+  const exportsValue = (name: string, as = "_exports") => `declare const ${as}: typeof ${name};\nexport = ${as};\n`;
   type Case = [string, string[], Files, Files, omittedExport?: string, noTypes?: string[]];
   test.each<Case>([
     [
@@ -1215,26 +1215,63 @@ export type Missing = import("../../node_modules/c").A;
       { "index.d.ts": `export declare const b: number;\n`, "inner.d.ts": `export { a } from "./legacy";\n` },
     ],
     [
-      "an export = of an import without types is any",
-      ["--format=cjs", "src/whole.cts", "src/named.cts", "src/alias.cts", "src/indirect.cts"],
+      "an export = that ends at an import without types only exports the value",
+      ["--format=cjs", ...["whole", "alias", "indirect", "ambient", "taken", "loaded"].map(it => `src/${it}.cts`)],
       {
         "node_modules/old/package.json": JSON.stringify({ name: "old", version: "1.0.0" }),
         "node_modules/old/index.js": `exports.a = 1;\n`,
+        "node_modules/v/index.js": `exports.a = 1;\n`,
         "src/whole.cts": `/** @ts-ignore */\nimport old = require("old");\nexport = old;\n`,
-        "src/named.cts": `// @ts-ignore\nimport { a } from "old";\nexport = a;\n`,
         "src/alias.cts": `// @ts-ignore\nimport * as old from "old";\nimport a = old.a;\nexport = a;\n`,
         "src/indirect.cts": `import { a } from "./inner.cjs";\nexport = a;\n`,
         "src/inner.cts": `// @ts-ignore\nexport { a } from "old";\n`,
+        "src/ambient.cts": `import { a } from "v";\nexport = a;\n`,
+        "src/env.d.ts": `declare module "older";\ndeclare module "v" {\n  export { a } from "older";\n}\n`,
+        "src/taken.cts": `// @ts-ignore\nimport _exports = require("old");\nexport = _exports;\n`,
+        "src/loaded.cts": `import { a } from "./text.mjs";\nexport = a;\n`,
+        "src/text.mts": `// @ts-ignore\nexport { default as a } from "./a.json" with { type: "text" };\n`,
+        "src/a.json": "1",
       },
       {
-        "whole.d.ts": `/** @ts-ignore */\nimport old = require("old");\n${exportsAny}`,
-        "named.d.ts": `import { a } from "old";\n${exportsAny}`,
-        "alias.d.ts": `import * as old from "old";\nimport a = old.a;\n${exportsAny}`,
-        "indirect.d.ts": `import { a } from "./inner.js";\n${exportsAny}`,
+        "whole.d.ts": `/** @ts-ignore */\nimport old = require("old");\n${exportsValue("old")}`,
+        "alias.d.ts": `import * as old from "old";\nimport a = old.a;\n${exportsValue("a")}`,
+        "indirect.d.ts": `import { a } from "./inner.js";\n${exportsValue("a")}`,
         "inner.d.ts": `export { a } from "old";\n`,
+        "ambient.d.ts": `import { a } from "./v.js";\n${exportsValue("a")}`,
+        "v.d.ts": `export { a } from "older";\n`,
+        "taken.d.ts": `import _exports = require("old");\n${exportsValue("_exports", "_exports_")}`,
+        "loaded.d.ts": `import { a } from "./text.js";\n${exportsValue("a")}`,
+        "text.d.ts": `export { default as a } from "./a.json";\n`,
       },
       "",
-      ["old"],
+      ["old", "./a.json", "older"],
+    ],
+    [
+      "so does the export = that stands for an export default",
+      ["--format", "cjs", "src/index.js"],
+      {
+        "src/index.js": `module.exports = function () {};\n`,
+        "src/index.d.ts": `// @ts-ignore\nexport { default } from "./gone";\n`,
+      },
+      {
+        "index.d.ts": `import value = require("./index-2.js");\n${exportsValue("value.default")}`,
+        "index-2.d.ts": `// @ts-ignore\nexport { default } from "./gone";\n`,
+      },
+    ],
+    [
+      "an export = stays if it ends at a dependency, or at a value of its own",
+      ["--format=cjs", "src/index.cts", "src/own.cts"],
+      {
+        "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", dependencies: { old: "1" } }),
+        "src/index.cts": `import { a } from "./inner.cjs";\nexport = a;\n`,
+        "src/inner.cts": `// @ts-ignore\nexport { a } from "old";\n`,
+        "src/own.cts": `/** @ts-ignore */\nimport type { A } from "./gone";\nconst A: number = 1;\nexport = A;\n`,
+      },
+      {
+        "index.d.ts": `import { a } from "./inner.js";\nexport = a;\n`,
+        "inner.d.ts": `export { a } from "old";\n`,
+        "own.d.ts": `/** @ts-ignore */\nimport type { A } from "./gone";\ndeclare const A: number;\nexport = A;\n`,
+      },
     ],
     [
       "an import in the attributes of an export * is not that export *",
@@ -1349,7 +1386,9 @@ export type Missing = import("../../node_modules/c").A;
     ["old/a.css", lost, `Write the types in a .d.ts file: ${declare("old/a.css")}`],
     ["declared", lost, fillIn("declared")],
     ["utils/a", lost, allowJs("src/a.d.ts")],
+    ["shapes/a", lost, allowJs("src/a.d.ts")],
     ["./a", lost, allowJs("src/a.d.ts")],
+    ["./a.b", lost, allowJs("src/a.b.d.ts")],
     ["./b.mjs", lost, allowJs("src/b.d.mts")],
     ["./folder/", lost, allowJs("src/folder/index.d.ts")],
     ["../node_modules/old/index.js", lost],
@@ -1362,7 +1401,7 @@ export type Missing = import("../../node_modules/c").A;
       "tsconfig.json": JSON.stringify({
         compilerOptions: { module: "preserve", types: ["shaders"], paths: { "utils/*": ["./src/*"] } },
       }),
-      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", exports: { "./a": "./src/a.js" } }),
       "node_modules/old/package.json": JSON.stringify({ name: "old", version: "1.0.0" }),
       "node_modules/old/index.js": `module.exports = 1;`,
       "node_modules/old/a.css": "",
@@ -1373,6 +1412,7 @@ export type Missing = import("../../node_modules/c").A;
       "node_modules/declared/index.js": `module.exports = 1;`,
       "src/env.d.ts": `declare module "declared";\ndeclare module "*.frag";\n`,
       "src/a.js": `export default 1;`,
+      "src/a.b.js": `export default 1;`,
       "src/b.mjs": `export default 1;`,
       "src/folder/index.js": `export default 1;`,
       "src/c.glsl": "",
@@ -1408,6 +1448,38 @@ warn: "old" has no types, so your users get "any" for it
 note: ${lost.replace("index.d.ts", "a.d.ts")}
 note: ${fillIn("old")}
 `);
+    expect(built.exitCode).toBe(0);
+  });
+
+  test("the warning says so if the import now leads to the types of another file", async () => {
+    using dir = tempDir("library-no-types-other-file", {
+      "tsconfig.json": tsconfig,
+      "src/a/index.ts": `// @ts-ignore\nexport { a } from "./b.js";\n`,
+      "src/a/b.js": `export const a = 1;`,
+      "src/b.ts": `export const a = "";`,
+    });
+    const args = ["--dts", "--outdir=dist", "--entry-naming=[name].[ext]", "src/a/index.ts", "src/b.ts"];
+    const built = await bun(String(dir), "build", ...args);
+    expect(built.stderr.match(/^(warn: "|note: ).*/gm)).toEqual([
+      `warn: "./b.js" has no types, so your users get "any" or the wrong types for it`,
+      `note: ${allowJs("src/a/b.d.ts")}`,
+    ]);
+    expect(built.exitCode).toBe(0);
+  });
+
+  test("an import without types in the output of the last build does not fail the next one", async () => {
+    using dir = tempDir("library-no-types-twice", {
+      "tsconfig.json": tsconfig,
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", exports: { types: "./dist/index.d.ts" } }),
+      "src/index.ts": `// @ts-ignore\nexport { a } from "./a.js";\nexport type A = 1;\n`,
+      "src/other.ts": `export type { A } from "shapes";\n`,
+      "src/a.js": `export const a = 1;`,
+      "dist/index.d.ts": `export { a } from "./a.js";\nexport type A = 1;\n`,
+    });
+    const built = await bun(String(dir), "build", "--dts", "--outdir=dist", "src/index.ts", "src/other.ts");
+    expect(built.stderr.match(/^(warn: "|error: ).*/gm)).toEqual([
+      `warn: "./a.js" has no types, so your users get "any" for it`,
+    ]);
     expect(built.exitCode).toBe(0);
   });
 

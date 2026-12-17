@@ -16,7 +16,8 @@ use bun_sema::resolve::{
 };
 use bun_sema::util::SharedSort;
 use bun_sema_driver::declaration_imports::{
-    Declarations, Described, Import, ImportKind, ImportedDefault, Target, Written, write_imports,
+    Declarations, Described, Import, ImportKind, ImportedDefault, Target, Written, export_value,
+    write_imports,
 };
 use bun_sema_driver::host::{package_around, to_native};
 
@@ -155,6 +156,7 @@ fn warn_about_missing_types(placed: &[Placed], log: &Log) {
     if !Kind::Warn.should_print(log.level.get()) {
         return;
     }
+    let paths: BTreeSet<&[u8]> = placed.iter().map(|it| &it.path[..]).collect();
     let mut warned = BTreeSet::new();
     for index in find_reachable(placed, |it| it == Reason::EntryPoint) {
         let Placed { path, file, .. } = &placed[index];
@@ -170,24 +172,37 @@ fn warn_about_missing_types(placed: &[Placed], log: &Log) {
             }
             let is_asset = is_relative(specifier)
                 && bun_paths::extension(specifier).len() > 1
-                && !has_types(specifier);
+                && !has_types(specifier)
+                && !matches!(why, Untyped::Source(_));
             let lost = match is_asset {
                 true => "",
                 false => "They also lose inherited members and what \"export *\" passes on. ",
             };
+            let named = |rest: &[u8]| {
+                let named = Path::join(&[directory.unwrap_or_default(), specifier, rest]);
+                named.into_portable().as_bytes().to_vec()
+            };
+            let types = [
+                declaration_path(&named(b""))
+                    .unwrap_or_else(|| [&named(b"")[..], b".d.ts"].concat()),
+                named(b"index.d.ts"),
+            ];
+            let names_other_types =
+                is_relative(specifier) && types.iter().any(|it| paths.contains(&it[..]));
             let path = quote(path);
             let effect = format!("{lost}Without \"skipLibCheck\", they get an error in {path}");
-            let (problem, effect) = match why {
-                // They can have the file, or its types.
-                Untyped::Loaded => (
-                    " for this import attribute, so your users get \"any\" or the wrong types",
-                    None,
-                ),
-                _ => (", so your users get \"any\"", Some(effect)),
+            let (for_what, or_wrong, effect) = match why {
+                // They can have the file.
+                Untyped::Loaded => (" for this import attribute", " or the wrong types", None),
+                _ if names_other_types => ("", " or the wrong types", None),
+                _ => ("", "", Some(effect)),
             };
             let notes = [effect, how_to_add_types(why, specifier, is_asset)];
             let note = |it: String| range_data(None, Range::NONE, it.into_bytes());
-            let text = format!("{} has no types{problem} for it", quote(specifier));
+            let specifier = quote(specifier);
+            let text = format!(
+                "{specifier} has no types{for_what}, so your users get \"any\"{or_wrong} for it"
+            );
             log.add_and_count(Msg {
                 kind: Kind::Warn,
                 data: Data {
@@ -408,7 +423,10 @@ fn forward(
     if !default.is_empty() {
         let keyword: &[u8] = if is_assigned { b"=" } else { b"default" };
         text.add_import(b"import value = require(", &file.source, b");\n");
-        text.add(&[b"export ", keyword, b" ", default, b";\n"].concat());
+        match is_assigned && file.declarations.has_untyped_default && !has_export_assignment {
+            true => text.add(&[&export_value(default, &text.text)[..], b"\n"].concat()),
+            false => text.add(&[b"export ", keyword, b" ", default, b";\n"].concat()),
+        }
     }
     if is_assigned {
         return text;
@@ -477,10 +495,10 @@ fn keep_own_names(placed: &mut [Placed], names: &[Vec<u8>], root_directory: &[u8
     for Placed { file, .. } in placed {
         let Declarations { text, imports, .. } = &mut file.declarations;
         for import in (imports.iter_mut()).filter(|it| it.kind != ImportKind::Reference) {
-            let specifier = &text[import.start as usize + 1..import.end as usize - 1];
             let Some(source) = import.source().filter(|it| earlier.contains(*it)) else {
                 continue;
             };
+            let specifier = &text[import.start as usize + 1..import.end as usize - 1];
             // `publishConfig` can replace `./src/*` with `./dist/*`, where the file has to be then.
             let is_source = bun_paths::strip_prefix(source, root_directory).is_some();
             let matches = |name: &[u8]| !is_source && match_pattern(name, specifier).is_some();

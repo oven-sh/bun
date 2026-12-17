@@ -230,7 +230,7 @@ impl Lookup<'_, '_> {
             && is_appended_visible(from)
             && let Some(&(appended, _)) = self.scopes.appended_bindings.get(&(at, name))
         {
-            return Some(Binding::Symbol(appended));
+            return Some(self.appended_binding(scope.kind, from, name, appended));
         }
         if let Some(member) = self.find_exported_member(at, scope, name) {
             return Some(Binding::Symbol(member));
@@ -299,6 +299,22 @@ impl Lookup<'_, '_> {
         }
         let variable = find_symbol(&self.scopes.body_variables, symbol);
         Some(Binding::Symbol(variable.unwrap_or(symbol)))
+    }
+
+    pub(super) fn appended_binding(
+        &self,
+        kind: ScopeKind,
+        from: ScopeKind,
+        name: Atom,
+        appended: SymbolId,
+    ) -> Binding {
+        if name == known::arguments
+            && let Some(arguments @ Binding::Arguments(_)) =
+                self.local_binding(kind, from, name, appended)
+        {
+            return arguments;
+        }
+        Binding::Symbol(appended)
     }
 
     pub(super) fn is_var(&self, local: SymbolId) -> bool {

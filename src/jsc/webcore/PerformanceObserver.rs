@@ -15,9 +15,7 @@ use crate::bindgen::{
 use crate::generated_bindgen::performance::{
     PerformanceEntryType as EntryType, PerformanceObserverInit, js_PerformanceObserver as js,
 };
-use crate::{
-    BuiltinName, DOMExceptionCode, JSArray, JSObject, JsRef, Stopped, Strong, WeakDomContext,
-};
+use crate::{BuiltinName, DOMExceptionCode, JSArray, JSObject, JsRef, Stopped, WeakDomContext};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct EntryTypes(u8);
@@ -45,8 +43,6 @@ pub struct PerformanceObserver {
     context: OwnerContext,
     pub(crate) this_value: JsRef,
     queued: RefCell<Vec<Rc<PerformanceEntry>>>,
-    /// What `AsyncLocalStorage` held when the first of `queued` was made.
-    stores: RefCell<Option<Strong>>,
     observed: Cell<EntryTypes>,
     /// What [`Performance::register`] returned.
     registration: Cell<Option<u64>>,
@@ -122,16 +118,29 @@ impl PerformanceObserver {
         if is_observed {
             let mut queued = self.queued.borrow_mut();
             if queued.is_empty() {
-                let stores = heap.async_local_stores();
-                self.stores.replace(stores.map(|it| it.to_strong(heap)));
+                self.keep_stores(heap);
             }
             queued.push(Rc::clone(entry));
         }
         is_observed
     }
 
-    pub(super) fn take_stores(&self) -> Option<Strong> {
-        self.stores.take()
+    /// What `AsyncLocalStorage` holds when the first of `queued` is made.
+    fn keep_stores(&self, heap: &JsHeap<'_>) {
+        let this = self.this_value.try_get();
+        let Some(this) = this.and_then(|it| JsLocal::new(heap, it).as_wrapper()) else {
+            return;
+        };
+        match heap.async_local_stores() {
+            Some(stores) => js::set_async_context(this, heap, stores),
+            None => js::clear_async_context(this),
+        }
+    }
+
+    pub(super) fn take_stores<'a>(this: Object<'a>, heap: &JsHeap<'a>) -> Option<JsLocal<'a>> {
+        let stores = js::async_context(this, heap);
+        js::clear_async_context(this);
+        stores
     }
 
     pub(super) fn deliver<'a>(
@@ -181,7 +190,6 @@ impl PerformanceObserver {
             context,
             this_value: JsRef::empty(),
             queued: RefCell::default(),
-            stores: RefCell::default(),
             observed: Cell::default(),
             registration: Cell::new(None),
             observer_type: Cell::new(ObserverType::MultipleTypes),
@@ -259,7 +267,7 @@ impl PerformanceObserver {
             Performance::unregister(performance, heap, id);
         }
         self.queued.take();
-        self.stores.take();
+        js::clear_async_context(this);
         self.observed.take();
     }
 

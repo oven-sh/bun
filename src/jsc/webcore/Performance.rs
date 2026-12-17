@@ -276,8 +276,7 @@ impl Performance {
             (0..)
                 .map_while(|index| observers.get(index)?.as_wrapper())
                 .try_for_each(|it: observer::Object<'a>| {
-                    let stores = it.payload_guard().take_stores();
-                    let stores = stores.map(|it| JsLocal::new(&cx.heap, it.get()));
+                    let stores = PerformanceObserver::take_stores(it, &cx.heap);
                     cx.with_async_context(stores, |cx| PerformanceObserver::deliver(it, cx))
                 })
         })

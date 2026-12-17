@@ -71,6 +71,7 @@ const inSpecialDirectory: Case[] = [
   ['import.meta.glob("../../../dir/[ab].ts")', [["../../../dir/a.ts", "lazy", A], ["../../../dir/b.ts", "lazy", B]]],
   ['import.meta.glob("/src/*/*/*/p.ts")', [["/src/[id]/(group)/{x}/p.ts", "lazy", {"default":"p"}]]],
   ['import.meta.glob(["./*.ts", "!./p.ts"])', [["./q.ts", "lazy", {"default":"q"}]]],
+  ['import.meta.glob(["./*.ts", "!**/q.ts"])', [["./p.ts", "lazy", {"default":"p"}]]],
   ['import.meta.glob("./p.ts", { base: "../" })', []],
   [String.raw`import.meta.glob("./a.ts", { base: "../..\\..\\dir" })`, [["./a.ts", "lazy", A]]],
   [String.raw`import.meta.glob("./a.ts", { base: "/src\\dir" })`, [["./a.ts", "lazy", A]]],
@@ -145,6 +146,7 @@ const packageImports: Case[] = [
   ['import.meta.glob("#dir/*.ts")', [["/src/dir/Upper.ts", "lazy", {"default":"upper"}], ["/src/dir/a.ts", "lazy", A], ["/src/dir/b.ts", "lazy", B], ["/src/dir/c.ts", "lazy", C], ["/src/dir/skip.ts", "lazy", {"default":"skip"}]]],
   ['import.meta.glob("#one")', [["/src/dir/a.ts", "lazy", A]]],
   ['import.meta.glob("#dir/**/d.ts")', [["/src/dir/sub/d.ts", "lazy", {"default":"sub/d"}]]],
+  ['import.meta.glob(["#dir/*.ts", "!**/dir/a.ts"])', [["/src/dir/Upper.ts", "lazy", {"default":"upper"}], ["/src/dir/a.ts", "lazy", A], ["/src/dir/b.ts", "lazy", B], ["/src/dir/c.ts", "lazy", C], ["/src/dir/skip.ts", "lazy", {"default":"skip"}]]],
 ];
 table('package.json "imports"', packageImports, async () => {
   using dir = tempDir("import-meta-glob", tree);
@@ -504,6 +506,21 @@ describe.concurrent("import.meta.glob", () => {
     });
   });
 
+  test("a pattern that starts with !** excludes from the project root when another one starts with **", async () => {
+    expect(
+      await runEntry(
+        `console.log(JSON.stringify([
+           Object.keys(import.meta.glob(["**/[dq].ts", "!**/proj/**"])),
+           Object.keys(import.meta.glob(["**/[dq].ts", "!**/dir/**"])),
+         ]));`,
+      ),
+    ).toEqual({
+      stdout: `[["/src/[id]/(group)/{x}/q.ts","/src/dir/sub/d.ts"],["/src/[id]/(group)/{x}/q.ts"]]`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test.skipIf(isWindows)("in a module whose directory is /", async () => {
     using dir = tempDir("import-meta-glob-root", {
       "modules/a.ts": `export default "a";`,
@@ -521,6 +538,31 @@ describe.concurrent("import.meta.glob", () => {
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  test("a pattern that starts with !** only sees a path below the directory the including patterns share", async () => {
+    using dir = tempDir("import-meta-glob", {
+      "above/proj/dir/a.ts": "",
+      "above/proj/dir/sub/b.ts": "",
+      "above/proj/entry.ts": `
+        console.log(...Object.keys(import.meta.glob(["./dir/**/*.ts", "!**/above/**", "!**/proj/**", "!**/dir/**", "!**/sub/**"])));`,
+    });
+    // The directory Bun runs in is not an input.
+    const results = await Promise.all(
+      ["", "above", "above/proj", "above/proj/dir/sub"].map(async cwd => {
+        const { stdout, stderr, exitCode } = await run(join(String(dir), cwd), [
+          join(String(dir), "above/proj/entry.ts"),
+        ]);
+        return { cwd, stdout: stdout.trim(), stderr, exitCode };
+      }),
+    );
+    const expected = { stdout: "./dir/a.ts", stderr: "", exitCode: 0 };
+    expect(results).toEqual([
+      { cwd: "", ...expected },
+      { cwd: "above", ...expected },
+      { cwd: "above/proj", ...expected },
+      { cwd: "above/proj/dir/sub", ...expected },
+    ]);
   });
 
   test("bun -e", async () => {

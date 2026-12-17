@@ -379,7 +379,9 @@ impl<'a> ImageEditor<'a> {
             // The slots are the program headers that a template is linked with.
             ExecutableFormat::Elf => 0,
             // The code, and the data behind it.
-            ExecutableFormat::MachO | ExecutableFormat::Pe => 2,
+            ExecutableFormat::MachO => 2,
+            // Every cut leaves them free.
+            ExecutableFormat::Pe => 0,
         };
     }
 
@@ -454,7 +456,7 @@ impl<'a> ImageEditor<'a> {
         }
     }
 
-    /// Takes `cuts` out of the file. From a PE file also go the entries by which what lay in `cuts` and `fills` was unwound.
+    /// Takes `cuts` out of the file. From a PE file also go the entries by which what lay in `cuts` and `fills` was unwound or relocated.
     /// Returns the number of bytes that the file has shrunk by.
     pub fn remove_ranges(&mut self, cuts: &[AddressRange], fills: &[Fill]) -> Result<u64, Error> {
         if cuts.is_empty() && (fills.is_empty() || !self.is_pe_that_can_be_laid_anew()) {

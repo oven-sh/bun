@@ -9,18 +9,23 @@ use crate::image::{
     subtract_cuts,
 };
 use crate::pe::{
-    self, DataDirectory, OptionalHeader64, PEFile, PEHeader, PELayout, SectionHeader, align_up_u32,
+    self, DataDirectory, IMAGE_SCN_MEM_READ, MAX_SECTIONS_FOR_DETOURS, OptionalHeader64, PEFile,
+    PEHeader, PELayout, SectionHeader, align_up_u32,
 };
 use crate::{Error, read_struct, write_struct};
 
 const MAX_SECTIONS: usize = 96;
 // The hole, and the piece behind it.
 const SLOTS_FOR_A_CUT: usize = 2;
+// Data, the code, and the data behind it.
+const SLOTS_FOR_A_PROGRAM_WITH_CODE: usize = 3;
 const MIN_CUT_ALIGNMENT: u64 = 4096;
 const CERTIFICATE_TABLE_ALIGNMENT: u64 = 8;
 const REMOVED_SECTION_NAME: [u8; 8] = *b".trimmed";
 const IMAGE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x0000_0080;
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+/// Readable, because a DLL that is injected into the program may read through all of its sections.
+const HOLE_CHARACTERISTICS: u32 = IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ;
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
 pub(crate) const IMAGE_DIRECTORY_ENTRY_EXCEPTION: usize = 3;
@@ -32,7 +37,11 @@ const DEBUG_ENTRY_SIZE_OF_DATA: usize = 16;
 const DEBUG_ENTRY_ADDRESS_OF_RAW_DATA: usize = 20;
 const DEBUG_ENTRY_POINTER_TO_RAW_DATA: usize = 24;
 const RELOCATION_BLOCK_HEADER_SIZE: usize = 8;
-pub(crate) const AMD64_FUNCTION_ENTRY_SIZE: usize = 12;
+const RELOCATION_SIZE: usize = 2;
+const RELOCATION_OFFSET_BITS: u32 = 12;
+const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;
+const IMAGE_REL_BASED_DIR64: u16 = 10;
+const AMD64_FUNCTION_ENTRY_SIZE: usize = 12;
 const ARM64_FUNCTION_ENTRY_SIZE: usize = 8;
 const ARM64_PACKED_RECORD_FLAGS: u32 = 3;
 
@@ -152,18 +161,17 @@ pub(crate) fn make_room_for_section_headers(file: &mut PEFile, count: usize) -> 
     write_sections_behind_table(file, &headers, new_sections, count)
 }
 
-/// Lays the data of the sections anew, with room in the file for one more file alignment behind what the section at `index`
-/// holds.
+/// Lays the data of the sections anew, so that the section at `index` grows to `size` bytes in the file.
 pub(crate) fn make_room_behind_section(
     file: &mut PEFile,
     index: usize,
+    size: u32,
     free_slots: usize,
 ) -> Result<(), Error> {
     let headers = read_checked_headers(file)?;
     let mut new_sections = create_new_sections(&headers, &[])?;
-    let header = &mut new_sections[index].header;
-    let raw_size = { header.size_of_raw_data }.checked_add(headers.optional.file_alignment);
-    header.size_of_raw_data = raw_size.ok_or(pe::Error::Overflow)?;
+    new_sections[index].header.size_of_raw_data =
+        align_up_u32(size, headers.optional.file_alignment)?;
     write_sections_behind_table(file, &headers, new_sections, free_slots)
 }
 
@@ -191,7 +199,7 @@ fn remove_ranges_in(file: &mut PEFile, cuts: &[AddressRange], fills: &[Fill]) ->
     let mut headers = read_checked_headers(file)?;
     check_cuts(&file.data, &headers, cuts)?;
     let mut new_sections = create_new_sections(&headers, cuts)?;
-    remove_relocation_blocks(&mut file.data, &mut headers, cuts)?;
+    remove_relocations(&mut file.data, &mut headers, cuts, fills)?;
     remove_function_entries(&mut file.data, &mut headers, &mut new_sections, fills)?;
     write_sections(file, &headers, new_sections)
 }
@@ -561,8 +569,13 @@ fn create_new_sections(headers: &Headers, cuts: &[AddressRange]) -> Result<Vec<N
         let section_cuts = &cuts[first_cut..first_cut + cut_count];
         if section_cuts.is_empty() {
             let start = section.pointer_to_raw_data as usize;
+            let mut header = *section;
+            // An earlier version left its holes without access.
+            if is_hole(section) {
+                header.characteristics = HOLE_CHARACTERISTICS;
+            }
             new_sections.push(NewSection {
-                header: *section,
+                header,
                 parts: vec![(0, start..start + section.size_of_raw_data as usize)],
             });
             continue;
@@ -612,7 +625,7 @@ fn create_removed_section(cut: AddressRange) -> Result<NewSection, Error> {
             name: REMOVED_SECTION_NAME,
             virtual_size: to_u32(cut.len())?,
             virtual_address: to_u32(cut.start)?,
-            characteristics: IMAGE_SCN_CNT_UNINITIALIZED_DATA,
+            characteristics: HOLE_CHARACTERISTICS,
             ..read_struct(&[0; size_of::<SectionHeader>()])
         },
         parts: Vec::new(),
@@ -655,27 +668,35 @@ fn check_relocation_blocks(pe: &[u8], headers: &Headers) -> Result<(), pe::Error
     Ok(())
 }
 
-fn remove_relocation_blocks(
+fn remove_relocations(
     pe: &mut [u8],
     headers: &mut Headers,
     cuts: &[AddressRange],
+    fills: &[Fill],
 ) -> Result<(), pe::Error> {
     let Some(extent) = find_relocation_file_range(headers)? else {
         return Ok(());
     };
-    let retained_size = compact_relocation_blocks(&mut pe[extent], cuts)?;
+    let filled = fills.iter().map(|fill| fill.range);
+    let removed = merge_ranges(filled.chain(cuts.iter().copied()).collect());
+    let retained_size = compact_relocation_blocks(&mut pe[extent], cuts, &removed)?;
     headers.optional.data_directories[IMAGE_DIRECTORY_ENTRY_BASERELOC].size = retained_size as u32;
     Ok(())
 }
 
-fn compact_relocation_blocks(blocks: &mut [u8], cuts: &[AddressRange]) -> Result<usize, pe::Error> {
+fn compact_relocation_blocks(
+    blocks: &mut [u8],
+    cuts: &[AddressRange],
+    removed: &[AddressRange],
+) -> Result<usize, pe::Error> {
     let mut read_offset = 0;
     let mut write_offset = 0;
     while read_offset < blocks.len() {
         let block = read_relocation_block(blocks, read_offset)?;
         if !is_address_in_cut(block.page_address, cuts) {
             blocks.copy_within(read_offset..read_offset + block.size, write_offset);
-            write_offset += block.size;
+            let moved = &mut blocks[write_offset..write_offset + block.size];
+            write_offset += compact_relocation_block(moved, block.page_address, removed);
         }
         read_offset += block.size;
     }
@@ -683,7 +704,41 @@ fn compact_relocation_blocks(blocks: &mut [u8], cuts: &[AddressRange]) -> Result
     Ok(write_offset)
 }
 
-fn function_entry_size(architecture: Architecture) -> usize {
+/// The size of the block without the pointers that lie in `removed`, to which the loader would add where it has put the image.
+fn compact_relocation_block(block: &mut [u8], page: u32, removed: &[AddressRange]) -> usize {
+    let size = block.len();
+    let entries = block[RELOCATION_BLOCK_HEADER_SIZE..].as_chunks_mut().0;
+    let kind = |entry: [u8; RELOCATION_SIZE]| u16::from_le_bytes(entry) >> RELOCATION_OFFSET_BITS;
+    let is_removed = |entry: [u8; RELOCATION_SIZE]| {
+        let offset = u16::from_le_bytes(entry) & ((1 << RELOCATION_OFFSET_BITS) - 1);
+        let start = u64::from(page) + u64::from(offset);
+        let end = start + size_of::<u64>() as u64;
+        let index = removed.partition_point(|range| range.end <= start);
+        kind(entry) == IMAGE_REL_BASED_DIR64
+            && (removed.get(index)).is_some_and(|range| range.contains(AddressRange { start, end }))
+    };
+    if !entries.iter().any(|entry| is_removed(*entry)) {
+        return size;
+    }
+    let mut count = 0;
+    for index in 0..entries.len() {
+        let entry = entries[index];
+        if kind(entry) != IMAGE_REL_BASED_ABSOLUTE && !is_removed(entry) {
+            entries[count] = entry;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return 0;
+    }
+    // A block begins at a multiple of four.
+    entries[count..].fill(IMAGE_REL_BASED_ABSOLUTE.to_le_bytes());
+    let size = RELOCATION_BLOCK_HEADER_SIZE + count.next_multiple_of(2) * RELOCATION_SIZE;
+    write_u32_at(block, size_of::<u32>(), size as u32);
+    size
+}
+
+pub(crate) fn function_entry_size(architecture: Architecture) -> usize {
     match architecture {
         Architecture::X86_64 => AMD64_FUNCTION_ENTRY_SIZE,
         Architecture::Aarch64 => ARM64_FUNCTION_ENTRY_SIZE,
@@ -809,11 +864,15 @@ fn slots_kept_for_the_end_of_the_function_table(headers: &Headers) -> usize {
     usize::from(has_pages_to_give_up && !sections.get(index + 1).is_some_and(is_hole))
 }
 
+/// An executable without compiled code may be the template of one that has some.
 fn count_free_slots(headers: &Headers, section_count: usize) -> usize {
     let room_end = (headers.sections.first()).map_or(0, |first| first.virtual_address as usize);
     let room = room_end.saturating_sub(headers.layout.section_headers_offset);
-    let slots = MAX_SECTIONS.min(room / size_of::<SectionHeader>());
-    slots.saturating_sub(section_count + slots_kept_for_a_program(&headers.sections))
+    let slots = MAX_SECTIONS_FOR_DETOURS.min(room / size_of::<SectionHeader>());
+    let sections = headers.sections.iter();
+    let of_program = sections.filter(|section| pe::is_payload_section(section));
+    let kept = SLOTS_FOR_A_PROGRAM_WITH_CODE.saturating_sub(of_program.count());
+    slots.saturating_sub(section_count + kept)
 }
 
 // The section of a program takes the place of the one that is there.

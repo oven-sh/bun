@@ -264,7 +264,7 @@ describe("the partition", () => {
     expect(sizes).toEqual([0x3000, 0x1000]);
     const many = Array.from({ length: 80 }, (_, index) => (index + 1) * 10_000);
     expect(describeFiller(many)).toBe(
-      "80 holes; left as filler by 39 cuts 8.61 MB, 60 cuts 2.10 MB, 78 cuts 0.03 MB, 156 cuts 0.00 MB",
+      "80 holes; left as filler by 6 cuts 27.75 MB, 60 cuts 2.10 MB, 78 cuts 0.03 MB, 156 cuts 0.00 MB",
     );
   });
 

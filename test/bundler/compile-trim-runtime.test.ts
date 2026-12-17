@@ -4,9 +4,15 @@ import { closeSync, constants, openSync, readFileSync, statSync, writeSync } fro
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/compiler";
 import { run } from "../aot/harness/run";
-import { sharedBuilds, sizeOf, type Build } from "../aot/harness/shared-builds";
+import { sharedBuilds, sizeOf, sizeWithoutFillOf, type Build } from "../aot/harness/shared-builds";
 import { copyWithoutDebugInformation as executablePath } from "../aot/harness/without-debug-information";
-import { expectFunctionTableWithout, isCutOrFilled, readPe } from "../internal/trim/pe-file";
+import {
+  expectFunctionTableWithout,
+  isCutOrFilled,
+  mostSectionsForDetours,
+  readPe,
+  sizeOfFill,
+} from "../internal/trim/pe-file";
 import { canTrim, featureNamed, followedRequirements, probeTrim, textOf, trimFeatures } from "./compile-trim-features";
 
 type Compile = Exclude<Bun.BuildConfig["compile"], boolean | string | undefined>;
@@ -65,6 +71,22 @@ const { folder, build } = sharedBuilds("compile-trim-runtime", {
     }
     console.log((await Bun.build({ entrypoints, target: "bun" })).success);
   `,
+  "reads-its-sections.ts": `
+    import { CFunction, dlopen, read, type Pointer } from "bun:ffi";
+    const { symbols } = dlopen("kernel32.dll", { GetModuleHandleW: { args: ["usize"], returns: "ptr" } });
+    const base = symbols.GetModuleHandleW(0)!;
+    const called = (Number(base) + Number(process.argv[2])) as Pointer;
+    if (called) CFunction({ ptr: called, args: [], returns: "void" })();
+    const headers = read.u32(base, 0x3c);
+    const table = headers + 24 + read.u16(base, headers + 20);
+    for (let index = 0; index < read.u16(base, headers + 6); index++) {
+      const [size, address] = [read.u32(base, table + 40 * index + 8), read.u32(base, table + 40 * index + 12)];
+      let pages = 0;
+      let bits = 0;
+      for (; pages * 4096 < size; pages++) bits |= read.u8(base, address + pages * 4096);
+      console.log(address, pages, bits === 0);
+    }
+  `,
   "waits.ts": `console.log("ready"); for await (const _ of Bun.stdin.stream()) break;`,
   "preloaded.js": `console.log("preloaded");`,
   "prints-one-level/bunfig.toml": "[console]\ndepth = 1\n",
@@ -91,11 +113,13 @@ function buildWithApi(compile: Compile) {
       entrypoints: [join(folder, "hello.ts")],
       compile: { outfile, ...(executablePath && { executablePath }), ...compile },
     });
-    const bytes = readFileSync(outfile + (isWindows ? ".exe" : ""));
+    const path = outfile + (isWindows ? ".exe" : "");
+    const bytes = readFileSync(path);
     const messages = built.logs.map(log => log.message);
     const logged = messages.filter(message => message.startsWith("compile.trim: "));
     return {
       outfile,
+      path,
       messages,
       logged,
       removed: logged.slice(0, 1).flatMap(message => message.slice(message.lastIndexOf(": ") + 2).split(", ")),
@@ -292,6 +316,62 @@ test("--trim-without suggests a name that it takes", async () => {
       },
     );
 
+    test.skipIf(!isWindows || (isAot && !!unsupported)).each([[[]], [["--trim"]]])(
+      `${how} %j: the executable has no more sections than Detours can start a program with`,
+      async more => {
+        const { sections } = readPe((await build("hello.ts", ...flags, ...more)).file);
+        expect(sections.length).toBeLessThanOrEqual(mostSectionsForDetours);
+        expect(sections.slice(isAot ? -3 : -1).map(({ name }) => name)).toEqual(
+          isAot ? [".bundata", ".buncode", ".bundata"] : [".bun"],
+        );
+      },
+    );
+
+    test.skipIf(!isWindows || (isAot && !!unsupported))(
+      `${how}: most of what is removed leaves the file, although the sections are too few for all of it`,
+      async () => {
+        const hello = readPe((await build("hello.ts", ...flags, "--trim")).file);
+        const holes = hello.sections.filter(({ name }) => name === ".trimmed");
+        const cut = holes.reduce((sum, { virtualSize }) => sum + virtualSize, 0);
+        expect(sizeOfFill(hello)).toBeLessThan(cut / 3);
+      },
+    );
+
+    // As a DLL may that is injected into the program.
+    test.skipIf(!isWindows || (isAot && !!unsupported))(
+      `${how}: every page of every section can be read, and those that were cut out of the file are zero`,
+      async () => {
+        const built = await build("reads-its-sections.ts", ...flags, "--trim");
+        const { sections } = readPe(built.file);
+        expect(sections.map(({ name }) => name)).toContain(".trimmed");
+        const { stdout, stderr, exitCode } = await run([built.executable], folder);
+        expect({ read: stdout.trimEnd().split("\n"), stderr, exitCode }).toEqual({
+          read: sections.map(({ name, address, virtualSize }) =>
+            expect.stringMatching(
+              `^${address} ${Math.ceil(virtualSize / 4096)} ${name === ".trimmed" ? "true" : "(true|false)"}$`,
+            ),
+          ),
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+    );
+
+    test.skipIf(!isWindows || (isAot && !!unsupported))(
+      `${how}: a call of code that was cut out of the file ends the program`,
+      async () => {
+        const built = await build("reads-its-sections.ts", ...flags, "--trim");
+        const { sections } = readPe(built.file);
+        const hole = sections.find(({ name }, index) => name === ".trimmed" && sections[index + 1]!.name === ".text")!;
+        const lastPage = hole.address + hole.virtualSize - 4096;
+        expect(await run([built.executable, String(lastPage)], folder)).toEqual({
+          stdout: "",
+          stderr: expect.stringContaining(", but the program needs it"),
+          exitCode: 70,
+        });
+      },
+    );
+
     test.skipIf(isWindows || (isAot && !!unsupported))(
       `${how}: using a removed feature ends the program even when file descriptor 2 takes no more bytes`,
       async () => {
@@ -447,8 +527,21 @@ test("--trim-without suggests a name that it takes", async () => {
         expect(namesCoveredBy(allowed.removed)).not.toContain(name);
         expect(namesCoveredBy(allowed.removed)).not.toContain(requiredName);
         expect(allowed.removed).toContain("html-rewriter");
-        expect(allowed.file.size).toBeGreaterThan(byUse.file.size);
+        expect(sizeWithoutFillOf({ file: allowed.path })).toBeGreaterThan(sizeWithoutFillOf({ file: byUse.path }));
         expect(await started(allowed)).toEqual(await started(byUse));
+      },
+    );
+
+    test.skipIf(!isWindows || !!unsupported)(
+      "without aot, an executable that keeps the compiler has room for the sections of what it compiles",
+      async () => {
+        const template = await builtOnceWithApi({ trim: { allow: ["bundler", "aot"] } });
+        const built = await build("hello.ts", "--aot", "--compile-executable-path", template.path);
+        const { sections } = readPe(built.file);
+        expect(sections.map(({ name }) => name)).toContain(".trimmed");
+        expect(sections.length).toBeLessThanOrEqual(mostSectionsForDetours);
+        expect(sections.slice(-3).map(({ name }) => name)).toEqual([".bundata", ".buncode", ".bundata"]);
+        expect(await run([built.executable], folder)).toEqual(saysHello);
       },
     );
   });

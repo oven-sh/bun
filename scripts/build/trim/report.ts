@@ -104,8 +104,8 @@ export function describeSections(
   ];
 }
 
-/** A PE has room for about 39 cuts and an ELF file for about 60. */
-const cutBudgets = [39, 60, 78, 156];
+/** A PE has room for about 6 cuts and an ELF file for about 60. */
+const cutBudgets = [6, 60, 78, 156];
 
 /** What lies in the holes that are not among the largest stays in the file as filler. */
 export function describeFiller(holeSizes: readonly number[]): string {

@@ -10,7 +10,7 @@ import type { FeatureName } from "../../../scripts/build/trim/features.ts";
 import { peImage } from "../../../scripts/build/trim/linked-image.ts";
 import type { TrimTable } from "../../../scripts/build/trim/table.ts";
 import type { BuiltinEntry } from "../../../scripts/build/trim/types.ts";
-import { arm64Trap, expectFunctionTableWithout, readPe, x64Trap, type PeFile, type PeSection } from "./pe-file.ts";
+import { arm64Trap, expectFunctionTableWithout, mostSectionsForDetours, readPe, x64Trap, type PeFile, type PeSection } from "./pe-file.ts";
 import {
   baseSources,
   cleanExit,
@@ -164,8 +164,7 @@ export const baseRelocationDirectory = 5;
 const debugDirectory = 6;
 const debugEntryBytes = 28;
 const codeViewDebugType = 2;
-const accessRightsMask = 0xe000_0000;
-const maxSectionCount = 96;
+const readableZeros = 0x4000_0080;
 const cutSectionName = ".trimmed";
 export const stateBytes = 536;
 export const bigObjectMagic = [0x00, 0x00, 0xff, 0xff];
@@ -196,7 +195,7 @@ function expectSectionCharacteristics(trimmed: PeFile, original: PeFile) {
   for (const section of trimmed.sections) {
     if (isCut(section)) {
       const { rawSize, rawPointer, characteristics } = section;
-      expect({ rawSize, rawPointer, accessRights: (characteristics & accessRightsMask) >>> 0 }).toEqual({ rawSize: 0, rawPointer: 0, accessRights: 0 });
+      expect({ rawSize, rawPointer, characteristics }).toEqual({ rawSize: 0, rawPointer: 0, characteristics: readableZeros });
       continue;
     }
     const source = original.sections.find(candidate => contains(candidate, section.address))!;
@@ -213,6 +212,19 @@ function expectNoRelocationIn(cutSections: PeSection[], pe: PeFile) {
     expect(cutSections.filter(section => contains(section, page))).toEqual([]);
     at += blockBytes;
   }
+}
+
+function relocatedAddressesOf(pe: PeFile) {
+  const blocks = pe.directoryBytes(baseRelocationDirectory);
+  const addresses: number[] = [];
+  for (let at = 0; at < blocks.length; at += blocks.readUInt32LE(at + 4)) {
+    expect(at % 4).toBe(0);
+    for (let entry = at + 8; entry < at + blocks.readUInt32LE(at + 4); entry += 2) {
+      const word = blocks.readUInt16LE(entry);
+      if (word >> 12) addresses.push(blocks.readUInt32LE(at) + (word & 0xfff));
+    }
+  }
+  return addresses;
 }
 
 function expectCodeViewEntries(pe: PeFile) {
@@ -254,7 +266,7 @@ export function expectSoundPe({ folder, table, removed, retainedAddresses, trimm
   const original = readPe(join(folder, output));
   const trimmed = readPe(join(folder, trimmedName));
   expect({ entryPoint: trimmed.entryPoint, sizeOfImage: trimmed.sizeOfImage }).toEqual({ entryPoint: original.entryPoint, sizeOfImage: original.sizeOfImage });
-  expect(trimmed.sections.length).toBeLessThanOrEqual(maxSectionCount);
+  expect(trimmed.sections.length).toBeLessThanOrEqual(mostSectionsForDetours);
   expectContiguousSections(trimmed);
   expectSectionCharacteristics(trimmed, original);
   const cutSections = trimmed.sections.filter(isCut);
@@ -273,7 +285,9 @@ export function expectSoundPe({ folder, table, removed, retainedAddresses, trimm
   }
   for (const address of retainedAddresses) expectUnchanged(address, 16);
   const removedRanges = table.ranges.filter(isRemoved);
-  const functionEntries = expectFunctionTableWithout(trimmed, original, address => removedRanges.some(({ start, end }) => start <= address && address < end));
+  const isInRemovedRange = (address: number) => removedRanges.some(({ start, end }) => start <= address && address < end);
+  expect(relocatedAddressesOf(trimmed)).toEqual(relocatedAddressesOf(original).filter(address => !isInRemovedRange(address)));
+  const functionEntries = expectFunctionTableWithout(trimmed, original, isInRemovedRange);
   return { cutSectionCount: cutSections.length, codeViewEntries, filledBytes, functionEntries };
 }
 

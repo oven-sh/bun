@@ -1,15 +1,16 @@
-// A Windows executable lists its sections in a table in front of the first of them. `bun build --compile` adds one section for the program, with `--aot` and
-// without, and `--trim` adds sections around what it cuts out. The table can grow up to the address of the first section.
+// A Windows executable lists its sections in a table in front of the first of them. `bun build --compile` adds one section for the program, or three with
+// `--aot`, and `--trim` adds sections around what it cuts out. The table can grow up to the address of the first section, and a build stops at 32.
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isDebug, isWindows, tempDir } from "harness";
 import { closeSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
+import { mostSectionsForDetours } from "../internal/trim/pe-file";
 import { built, spawned } from "./harness/commands";
 import { test } from "./supported";
 
 const headerSize = 40;
-// One for the program, and two for each of thirty cuts.
-const leastFreeSlots = 61;
+// Three for the program, one for what the table of functions gives up, and eleven for cuts, which take one or two each. With fewer, every executable grows.
+const leastFreeSlots = 15;
 
 function sectionTableOf(path: string) {
   const bytes = Buffer.alloc(4096);
@@ -48,7 +49,8 @@ const describeTable = (name: string, table: ReturnType<typeof sectionTableOf>) =
 test.skipIf(!isWindows)("Bun leaves room for the sections that a build adds", () => {
   const table = sectionTableOf(bunExe());
   console.error(describeTable("bun", table));
-  expect(table.freeSlots).toBeGreaterThanOrEqual(leastFreeSlots);
+  expect(table.count + table.freeSlots).toBeGreaterThanOrEqual(mostSectionsForDetours);
+  if (!isDebug) expect(mostSectionsForDetours - table.count).toBeGreaterThanOrEqual(leastFreeSlots);
 });
 
 test.skipIf(!isWindows).each([[[]], [["--aot"]], [["--trim"]], [["--aot", "--trim"]]])(

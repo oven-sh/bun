@@ -17,8 +17,9 @@ const LC_SEGMENT_64: u32 = 0x19;
 const LC_UUID: u32 = 0x1b;
 const LC_MAIN: u32 = 0x8000_0028;
 
-const PE_MAX_SECTIONS: usize = 96;
+const DETOURS_MAX_SECTIONS: usize = 32;
 const PE_SECTION_BYTES: usize = 40;
+const IMAGE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x0000_0080;
 const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -26,12 +27,15 @@ pub(crate) enum MemoryByte {
     Mapped(u8),
     NoAccess,
     Unmapped,
+    /// Not in the file. It reads as zero, and is neither written nor run.
+    Hole,
 }
 
 struct Span {
     addresses: AddressRange,
     file_bytes: Vec<u8>,
-    is_accessible: bool,
+    /// What every byte is, unless it is `Mapped`.
+    not_mapped: Option<MemoryByte>,
 }
 
 pub(crate) struct LoadedImage {
@@ -54,8 +58,8 @@ impl LoadedImage {
         let Some(span) = self.span_at(address) else {
             return MemoryByte::Unmapped;
         };
-        if !span.is_accessible {
-            return MemoryByte::NoAccess;
+        if let Some(byte) = span.not_mapped {
+            return byte;
         }
         let offset = (address - span.addresses.start) as usize;
         MemoryByte::Mapped(span.file_bytes.get(offset).copied().unwrap_or(0))
@@ -65,7 +69,7 @@ impl LoadedImage {
         let mut bytes = Vec::with_capacity(range.len() as usize);
         let mut address = range.start;
         while address < range.end {
-            let span = self.span_at(address).filter(|span| span.is_accessible)?;
+            let span = (self.span_at(address)).filter(|span| span.not_mapped.is_none())?;
             let end = span.addresses.end.min(range.end);
             let offset = (address - span.addresses.start) as usize;
             let count = (end - address) as usize;
@@ -200,7 +204,7 @@ fn load_elf_segments(file: &[u8], headers: &[ElfProgramHeader], page: u64) -> Ve
                 end: header.address + header.memory_bytes,
             },
             file_bytes: file_bytes_at(file, header.offset, header.file_bytes),
-            is_accessible: true,
+            not_mapped: None,
         });
     }
     spans
@@ -293,7 +297,7 @@ fn load_macho(file: &[u8]) -> LoadedImage {
                 end: segment.address + segment.memory_bytes,
             },
             file_bytes: file_bytes_at(file, segment.offset, segment.file_bytes),
-            is_accessible: segment.protection != 0,
+            not_mapped: (segment.protection == 0).then_some(MemoryByte::NoAccess),
         })
         .collect();
     LoadedImage {
@@ -441,6 +445,13 @@ struct PeSection {
     characteristics: u32,
 }
 
+impl PeSection {
+    fn is_hole(&self) -> bool {
+        self.raw_bytes == 0
+            && self.characteristics == IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ
+    }
+}
+
 fn read_pe_section(file: &[u8], offset: usize) -> PeSection {
     PeSection {
         virtual_bytes: u64::from(u32_at(file, offset + 8)),
@@ -459,8 +470,8 @@ fn load_pe(file: &[u8]) -> LoadedImage {
     );
     let count = u16_at(file, header + 6) as usize;
     assert!(
-        count <= PE_MAX_SECTIONS,
-        "Windows does not load {count} sections"
+        count <= DETOURS_MAX_SECTIONS,
+        "Detours does not start a program with {count} sections"
     );
     let optional = header + 24;
     let table = optional + u16_at(file, header + 20) as usize;
@@ -485,6 +496,13 @@ fn load_pe(file: &[u8]) -> LoadedImage {
         u64::from(u32_at(file, optional + 56)),
     );
     check_pe_raw_data(file, &sections, u64::from(u32_at(file, optional + 36)));
+    for section in &sections {
+        assert!(
+            section.characteristics & IMAGE_SCN_MEM_READ != 0,
+            "section at {:#x} cannot be read",
+            section.address
+        );
+    }
 
     let spans = sections
         .iter()
@@ -498,7 +516,7 @@ fn load_pe(file: &[u8]) -> LoadedImage {
                 section.raw_pointer,
                 section.raw_bytes.min(section.virtual_bytes),
             ),
-            is_accessible: section.characteristics & IMAGE_SCN_MEM_READ != 0,
+            not_mapped: section.is_hole().then_some(MemoryByte::Hole),
         })
         .collect();
     LoadedImage {

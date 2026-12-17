@@ -4,6 +4,7 @@ import { bunEnv, bunExe, isWindows, tempDirWithBunTypes } from "harness";
 import { realpathSync, statSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { basename, join } from "node:path";
+import { readPe, sizeOfCopiedTable, sizeOfFill } from "../../internal/trim/pe-file";
 import { raiseDefaultTimeout } from "./default-timeout";
 import { run } from "./run";
 import { withoutDebugInformation } from "./without-debug-information";
@@ -112,3 +113,10 @@ export function sharedBuilds(name: string, files: Record<string, string>) {
 }
 
 export const sizeOf = (build: Build): number => statSync(build.file).size;
+
+/** For what a feature takes, which on Windows may stay in the file as fill. compile-trim-runtime.test.ts holds how much of that there is. */
+export function sizeWithoutFillOf({ file }: Pick<Build, "file">): number {
+  if (!isWindows) return statSync(file).size;
+  const executable = readPe(file);
+  return executable.file.length - sizeOfFill(executable) - sizeOfCopiedTable(executable);
+}

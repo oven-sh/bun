@@ -1924,6 +1924,11 @@ describe("bundler", () => {
     runsBeforePatch(`import "./removed.js"; export const value = 1`, { "/removed.js": `export const unused = -1n` }),
   );
 
+  itBundled("splitting/EvaluationOrderOfFileWithStaticBlockRestructured", {
+    ...runsBeforePatch(`export class value { static { Symbol("brand") } }`),
+    minifyRestructure: true,
+  });
+
   itBundled("splitting/LastCallIsKeptRestructured", {
     files: { "/entry.js": `function identity(x) { return x } identity("result")` },
     splitting: true,

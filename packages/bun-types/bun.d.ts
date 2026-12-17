@@ -7308,6 +7308,10 @@ declare module "bun" {
 
   interface PluginMessage {
     text?: string;
+    /**
+     * Used when there is no `text`, as in an `Error`
+     */
+    message?: string;
     location?: PluginMessageLocation | null;
     notes?: { text?: string; location?: PluginMessageLocation | null }[];
   }
@@ -7319,8 +7323,8 @@ declare module "bun" {
     /**
      * Any error fails the build
      */
-    errors?: PluginMessage[];
-    warnings?: PluginMessage[];
+    errors?: (PluginMessage | string)[];
+    warnings?: (PluginMessage | string)[];
   }
 
   interface OnLoadResultSourceCode extends PluginMessages {
@@ -7505,6 +7509,11 @@ declare module "bun" {
     kind: ImportKind | "entry-point";
   }
 
+  interface PluginResolveResult extends Required<OnResolveResult> {
+    errors: PluginMessage[];
+    warnings: PluginMessage[];
+  }
+
   type OnResolveCallback<Result = OnResolveResult> = (
     args: OnResolveArgs,
   ) => Result | Promise<Result | undefined | null> | undefined | null;
@@ -7617,7 +7626,7 @@ declare module "bun" {
      * );
      * ```
      */
-    resolve(path: string, options: PluginResolveOptions): Promise<Required<OnResolveResult>>;
+    resolve(path: string, options: PluginResolveOptions): Promise<PluginResolveResult>;
     /**
      * The config object passed to `Bun.build` as is. Can be mutated.
      */

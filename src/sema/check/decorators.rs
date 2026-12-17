@@ -646,6 +646,7 @@ impl<'p, 's> Checker<'p, 's> {
                     (node, can_have_call) = (obj, false);
                 }
                 ExprKind::Ident(_) => return found,
+                _ if hir.is_replaced_by_parser(node) => return found,
                 _ => return Some(whole(node)),
             }
         }

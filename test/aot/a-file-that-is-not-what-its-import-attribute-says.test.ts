@@ -1,5 +1,6 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { join } from "path";
 import { run } from "./harness/run";
 import { test } from "./supported";
 
@@ -73,6 +74,28 @@ async function seenIn(words: string | undefined, ...flags: string[]) {
   const said = stderr.split("\n").filter(line => /^(\w*Error|error): |^ *\d+ (pass|fail|error)s?$/.test(line));
   return { seen: seen.sort(), said: said.map(line => line.trim()).sort(), exitCode };
 }
+
+test("an executable reads a file as the re-export asks, whatever leads to it", async () => {
+  const names = ["./a.json", "./data", "#alias", "pkg/a.geojson", "./comment.jsonc", "data:application/json,5"];
+  using dir = tempDir("aot-re-export-attributes", {
+    "main.js": `import * as all from "./middle.js"; import a from "./a.json" with { type: "json" };
+      console.log(JSON.stringify([Object.values(all), all.a0 === a]));`,
+    "middle.js": names.map((it, i) => `export { default as a${i} } from "${it}" with { type: "json" };`).join(""),
+    "package.json": `{ "imports": { "#alias": "./a.webmanifest" } }`,
+    "a.json": "[0]",
+    "data": "1",
+    "a.webmanifest": "2",
+    "node_modules/pkg/a.geojson": "3",
+    "comment.jsonc": "/* comment */ 4",
+  });
+  const build = await run([bunExe(), "build", "--compile", "--aot", "main.js", "--outfile=out"], String(dir));
+  expect(build).toMatchObject({ exitCode: 0 });
+  expect(await run([join(String(dir), "out")])).toEqual({
+    stdout: "[[[0],1,2,3,4,5],true]\n",
+    stderr: "",
+    exitCode: 0,
+  });
+}, 240_000);
 
 test("a test run reads a file as the import asks", async () => {
   const [plain, one] = await Promise.all([seenIn(undefined), seenIn("TestRunLayers:0", "--aot")]);

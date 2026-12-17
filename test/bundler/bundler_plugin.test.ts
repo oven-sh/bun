@@ -2219,6 +2219,15 @@ describe("bundler", () => {
         expect(code).toBe("dep();");
       });
 
+      test("the text of a message that is an Error", async () => {
+        let result: unknown;
+        await build({ "entry.js": "" }, build => {
+          build.onResolve({ filter: /^name$/ }, () => ({ errors: [new Error("a")], warnings: [{ message: "b" }] }));
+          build.onLoad({ filter: /./ }, async () => void (result = await build.resolve("name", { kind })));
+        });
+        expect(result).toMatchObject({ errors: [{ text: "a" }], warnings: [{ text: "b" }] });
+      });
+
       test("results", async () => {
         let results: unknown, expected: unknown;
         const thrown = new Error("thrown");

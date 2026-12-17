@@ -78,6 +78,14 @@ pub struct CodeRequest<'a> {
     pub attributes: &'a [(Vec<u8>, Vec<u8>)],
 }
 
+/// What one import of a file adds to a [`CodeRequest`].
+pub struct CodeImport<'a> {
+    pub specifier: &'a [u8],
+    pub kind: CodeImportKind,
+    pub form: CodeImportForm,
+    pub attributes: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct ComputedCodeRequest<'a> {
     pub prefix: &'a [u8],

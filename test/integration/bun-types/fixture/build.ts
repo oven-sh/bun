@@ -125,3 +125,11 @@ async function callPlugin(onResolve: Bun.OnResolveCallback, onLoad: Bun.OnLoadCa
     loaded satisfies Bun.OnLoadResult;
   }
 }
+
+declare const compiled: { contents: string; warnings: { code: string; message: string }[] };
+builder
+  .onLoad({ filter: /a/ }, () => compiled)
+  .onLoad({ filter: /b/ }, () => ({ contents: "", warnings: ["a"], errors: [new Error("b")] }));
+declare const loadResult: Bun.OnLoadResultSourceCode;
+loadResult.warnings?.push({ text: "a" });
+builder.resolve("a", { kind: "entry-point" }).then(({ errors }) => errors.map(error => error.text));

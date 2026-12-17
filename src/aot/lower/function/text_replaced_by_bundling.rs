@@ -48,6 +48,11 @@ pub(super) fn find_text_replaced_by_bundling<'s>(
     finder.replaced
 }
 
+/// `--drop-labels` makes a dead branch of the body of a label.
+fn has_branches(statement: StmtKind) -> bool {
+    matches!(statement, StmtKind::If { .. } | StmtKind::Labeled { .. })
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum HeadOf {
     Statement,
@@ -112,14 +117,16 @@ impl Finder<'_, '_> {
             let Parent::Stmt(statement) = bound.parent_of_stmt(branch) else {
                 continue;
             };
-            let StmtKind::If { yes, no, .. } = hir[statement].kind else {
-                continue;
-            };
-            if decisions.is_dead_stmt(statement) {
+            let kind = hir[statement].kind;
+            if !has_branches(kind) || decisions.is_dead_stmt(statement) {
                 continue;
             }
             let names = declared.get(&branch);
-            if branch == no && names.is_none() && self.can_lose_else(statement, yes) {
+            if let StmtKind::If { yes, no, .. } = kind
+                && branch == no
+                && names.is_none()
+                && self.can_lose_else(statement, yes)
+            {
                 self.leave_out(hir[yes].loc.end, hir[no].loc.end);
                 continue;
             }
@@ -139,6 +146,10 @@ impl Finder<'_, '_> {
                 _ if self.byte_at(end - 1) == Some(b';') => {
                     self.replace(start, start, declaration.into_boxed_slice());
                     self.leave_out(start, end - 1);
+                }
+                // No test keeps it from running when the text is evaluated.
+                _ if matches!(kind, StmtKind::Labeled { .. }) => {
+                    self.replace(start, end, [&declaration[..], b";"].concat().into());
                 }
                 _ => {}
             }
@@ -196,7 +207,7 @@ impl Finder<'_, '_> {
     fn find_branch_around(&self, mut statement: StmtId) -> Option<StmtId> {
         while let Parent::Stmt(parent) = self.bound.parent_of_stmt(statement) {
             if !self.decisions.is_dead_stmt(parent) {
-                return matches!(self.hir[parent].kind, StmtKind::If { .. }).then_some(statement);
+                return has_branches(self.hir[parent].kind).then_some(statement);
             }
             statement = parent;
         }

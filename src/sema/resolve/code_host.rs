@@ -1,5 +1,5 @@
 use super::{
-    CodeFailure, CodeImportForm, CodeImportKind, CodeRequest, CodeResolution, ComputedCodeRequest,
+    CodeFailure, CodeImport, CodeImportKind, CodeRequest, CodeResolution, ComputedCodeRequest,
     ExternalKind, Host, ParseOptions, SiteResolution, TranspileSettings, find_file_plainly,
 };
 use crate::atom::Interner;
@@ -38,7 +38,7 @@ pub trait CodeHost: Host {
     fn prepare_to_resolve<'n>(
         &self,
         _importer: &'n [u8],
-        _imports: &mut dyn Iterator<Item = (&'n [u8], CodeImportKind, CodeImportForm)>,
+        _imports: &mut dyn Iterator<Item = CodeImport<'n>>,
     ) {
     }
 
@@ -195,7 +195,7 @@ pub trait CodeHost: Host {
     }
 
     /// `add_re_export_import_record` of the parser.
-    fn is_ignored_by_re_export(&self, _type_attribute: &[u8], _specifier: &[u8]) -> bool {
+    fn is_ignored_by_re_export(&self, _type_attribute: &[u8], _path: &[u8]) -> bool {
         false
     }
 

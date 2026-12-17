@@ -850,6 +850,11 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         self.promise_cell.set(JSValue::ZERO);
     }
 
+    /// Whether releasing the cell's claim only lowers the count, which `should_render_missing` has read by now.
+    pub(crate) fn outlives_claim(&self) -> bool {
+        self.is_async() && self.unpinned_ref_count() > 1
+    }
+
     /// Once the response is detached or ended, the promise this context
     /// subscribed to can no longer do anything for the request. Reclaim the
     /// cell's claim so the context is torn down now instead of when GC

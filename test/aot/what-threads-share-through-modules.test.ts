@@ -85,6 +85,9 @@ inBothModes("the library on a thread", flags => {
 describe.concurrent("start-up", () => {
   const onThread = (code: string) => `new Thread(async () => { ${code}; }).join();`;
   const endsOnThread = `await new Promise(resolve => setTimeout(() => new Thread(() => resolve())));`;
+  const importsFirst = (path: string) =>
+    `globalThis.begun = new Int32Array(1); new Thread(() => import("${path}")); while (!Atomics.load(begun, 0));`;
+  const beginsOnThread = `Atomics.store(begun, 0, 1); await new Promise(resolve => setTimeout(resolve, 40));`;
   const fromDisk = ["--aot-allow-code-from-disk", "--external=pkg/*"];
 
   // Which thread the loader picks is its own business. The report has to allow for any.
@@ -108,6 +111,15 @@ describe.concurrent("start-up", () => {
       { "s.mjs": `new Thread(() => import("./t.mjs"));`, "t.mjs": `await new Promise(setImmediate);` },
     ],
     "ends an await behind import defer": [`import defer * as ns from "./t.mjs";`, { "t.mjs": endsOnThread }],
+    "begins an await behind import defer": [
+      `import "./s.mjs"; import defer * as ns from "./t.mjs";`,
+      { "s.mjs": importsFirst("./t.mjs"), "t.mjs": beginsOnThread },
+    ],
+    "begins an await in a package from disk": [
+      `import "./s.mjs"; import "pkg/t.mjs";`,
+      { "s.mjs": importsFirst("pkg/t.mjs"), "node_modules/pkg/t.mjs": beginsOnThread },
+      fromDisk,
+    ],
     "ends an await in a package from disk": [
       `import "pkg/t.mjs"; new Thread(() => {});`,
       { "node_modules/pkg/t.mjs": endsOnThread },

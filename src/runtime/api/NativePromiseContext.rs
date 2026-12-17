@@ -174,6 +174,10 @@ unsafe extern "C" fn Bun__NativePromiseContext__destroy(ctx: *mut c_void, tag: u
         Claim::ParkedBuild(parked) => drop(parked),
         claim => {
             claim.clear_remembered_cell();
+            // The task would go to whichever Thread is sweeping, which may never run its event loop.
+            if VirtualMachine::get().is_js_thread() && claim.can_drop_during_sweep() {
+                return drop(claim);
+            }
             DeferredDerefTask::schedule(claim);
         }
     }
@@ -203,6 +207,13 @@ macro_rules! claims {
                 match self {
                     $(Self::$Request(ctx) => (ctx.into_raw().cast(), Tag::$Request),)*
                     $(Self::$Tag(ctx) => (ctx.into_raw().cast(), Tag::$Tag),)*
+                }
+            }
+
+            fn can_drop_during_sweep(&self) -> bool {
+                match self {
+                    $(Self::$Request(ctx) => ctx.outlives_claim(),)*
+                    $(Self::$Tag(_) => false,)*
                 }
             }
 

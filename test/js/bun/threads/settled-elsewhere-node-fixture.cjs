@@ -14,16 +14,6 @@ const isBoom = error => (assert.strictEqual(error, boom), true);
 const b = text => Buffer.from(text);
 const noop = () => {};
 
-/** Settles on the calling thread, so that a row can go on using what it made. */
-async function here(promise) {
-  const flag = new Int32Array(new SharedArrayBuffer(4));
-  const wake = () => Atomics.notify(flag, 0);
-  const { value } = Atomics.waitAsync(flag, 0, 0);
-  promise.then(wake, wake);
-  await value;
-  return promise;
-}
-
 /** Each `next()` is settled elsewhere. `boom` among the values rejects. */
 function iterable(elsewhere, ...values) {
   return {
@@ -129,7 +119,7 @@ function postgresServer() {
 async function withPostgres(password, use) {
   const server = postgresServer();
   const sql = new Bun.SQL({ adapter: "postgres", hostname: "127.0.0.1", port: await listen(server), max: 1, password });
-  await here(use(sql));
+  await use(sql);
   await sql.close();
   server.close();
 }
@@ -177,7 +167,7 @@ async function withQuic(use, options) {
   });
   client.closed.catch(noop);
   await client.opened;
-  await here(use(client, received.promise));
+  await use(client, received.promise);
   client.destroy();
   endpoint.destroy();
   server.destroy();
@@ -350,7 +340,7 @@ const rows = {
     readable.push(elsewhere("a"));
     const batches = iter.fromReadable(readable);
     const [first, second] = [batches.next(), batches.next()];
-    here(first).then(() => readable.push(null));
+    first.then(() => readable.push(null));
     assert.ok((await second).done);
   },
   async "iter.fromReadable: the last chunk, while the stream closes"() {
@@ -363,10 +353,10 @@ const rows = {
   },
   async "iter consumers: next()"(elsewhere) {
     const { signal } = new AbortController();
-    assert.equal(await here(iter.text(iterable(elsewhere, "a", "b"), { signal })), "ab");
-    assert.equal((await here(iter.bytes(iterable(elsewhere, "a", "b")))).length, 2);
-    assert.equal((await here(iter.array(iterable(elsewhere, "a", "b")))).length, 2);
-    assert.equal((await here(iter.arrayBuffer(iterable(elsewhere, "a", "b")))).byteLength, 2);
+    assert.equal(await iter.text(iterable(elsewhere, "a", "b"), { signal }), "ab");
+    assert.equal((await iter.bytes(iterable(elsewhere, "a", "b"))).length, 2);
+    assert.equal((await iter.array(iterable(elsewhere, "a", "b"))).length, 2);
+    assert.equal((await iter.arrayBuffer(iterable(elsewhere, "a", "b"))).byteLength, 2);
     await assert.rejects(iter.text(iterable(elsewhere, "a", boom)), isBoom);
   },
   async "iter.share: a consumer's transform"(elsewhere) {
@@ -385,6 +375,19 @@ const rows = {
     const texts = [iter.text(broadcast.push()), iter.text(broadcast.push(chunks => elsewhere(chunks)))];
     assert.deepEqual(await Promise.all(texts), Array(2).fill("abcdefgh"));
   },
+  async "iter.share and broadcast: a consumer that has moved is refused"() {
+    const consumers = [
+      transform => iter.share(iterable(async value => value, ..."abcd")).pull(transform),
+      transform => iter.Broadcast.from(iterable(async value => value, ..."abcd")).broadcast.push(transform),
+    ];
+    for (const consume of consumers) {
+      const { promise, resolve } = Promise.withResolvers();
+      const [text] = new Thread(() => [iter.text(consume(chunks => promise.then(() => chunks)))]).join();
+      const refusal = assert.rejects(text, { name: "ConcurrentAccessError" });
+      new Thread(resolve);
+      await refusal;
+    }
+  },
   async "iter.broadcast: the producer"(elsewhere) {
     const { broadcast, writer } = iter.broadcast();
     const refused = { name: "ConcurrentAccessError" };
@@ -398,7 +401,7 @@ const rows = {
     const z = process.getBuiltinModule("node:zlib/iter");
     for (const name of ["Gzip", "Brotli", "Zstd"]) {
       const piped = iter.pull(iterable(elsewhere, "a", "b"), z["compress" + name](), z["decompress" + name]());
-      assert.equal(await here(iter.text(piped)), "ab");
+      assert.equal(await iter.text(piped), "ab");
     }
   },
   async "zlib/iter: next() rejects"(elsewhere) {
@@ -464,9 +467,9 @@ const rows = {
   },
   async "stream/consumers: next()"(elsewhere) {
     for (const name of ["arrayBuffer", "blob", "buffer", "bytes", "json", "text"]) {
-      const result = await here(consumers[name](iterable(elsewhere, b("1"), b("2"))));
+      const result = await consumers[name](iterable(elsewhere, b("1"), b("2")));
       assert.equal(await new Blob([result]).text(), "12");
-      await assert.rejects(here(consumers[name](iterable(elsewhere, boom))), isBoom);
+      await assert.rejects(consumers[name](iterable(elsewhere, boom)), isBoom);
     }
   },
 
@@ -515,12 +518,12 @@ const rows = {
   },
   async "ZipFile.addEntry: next()"(elsewhere) {
     await using zip = await emptyZipFile();
-    await here(zip.addEntry(zlib.ZipEntry.createStream("a", iterable(elsewhere, b("a"), b("b")))));
+    await zip.addEntry(zlib.ZipEntry.createStream("a", iterable(elsewhere, b("a"), b("b"))));
     assert.equal(unzip(fs.readFileSync("a.zip")), "a=ab");
   },
   async "ZipFile.addEntry: next() rejects"(elsewhere) {
     await using zip = await emptyZipFile();
-    await assert.rejects(here(zip.addEntry(zlib.ZipEntry.createStream("a", iterable(elsewhere, boom)))), isBoom);
+    await assert.rejects(zip.addEntry(zlib.ZipEntry.createStream("a", iterable(elsewhere, boom))), isBoom);
     assert.equal(unzip(fs.readFileSync("a.zip")), "");
   },
 
@@ -678,7 +681,7 @@ const rows = {
     const [restricted] = new Thread(() => [Thread.restrict({})]).join();
     for (const value of [proxy, restricted]) {
       server.emit("custom", value);
-      isBoom(...(await here(once(server, "error"))));
+      isBoom(...(await once(server, "error")));
     }
   },
   async "captureRejections: http.Server"(elsewhere) {
@@ -698,7 +701,7 @@ const rows = {
 
   async "fs.promises.cp: filter"(elsewhere) {
     tree();
-    await here(fs.promises.cp("from", "to", { recursive: true, filter: path => elsewhere(!path.endsWith("a")) }));
+    await fs.promises.cp("from", "to", { recursive: true, filter: path => elsewhere(!path.endsWith("a")) });
     assert.equal(fs.readdirSync("to", { recursive: true }).length, 3);
     const filter = path => !path.endsWith("c") || elsewhere(boom, "reject");
     await assert.rejects(fs.promises.cp("from", "to", { recursive: true, filter }), isBoom);
@@ -788,14 +791,17 @@ const rows = {
   },
   async "sql query: finally()"(elsewhere) {
     await using sql = new Bun.SQL(":memory:");
-    assert.equal((await here(sql`select 1 as a`.finally(() => elsewhere())))[0].a, 1);
-    await assert.rejects(here(sql`select 1`.finally(() => elsewhere(boom, "reject"))), isBoom);
+    assert.equal((await sql`select 1 as a`.finally(() => elsewhere()))[0].a, 1);
+    await assert.rejects(
+      sql`select 1`.finally(() => elsewhere(boom, "reject")),
+      isBoom,
+    );
   },
   async "sql: password()"(elsewhere) {
     await withPostgres(
       () => elsewhere("secret"),
       async sql => {
-        await here(sql`a`.simple().execute());
+        await sql`a`.simple().execute();
         await sql`b`.simple();
       },
     );
@@ -834,27 +840,30 @@ const rows = {
     const seen = [];
     channel.asyncStart.bindStore(new (require("node:async_hooks").AsyncLocalStorage)());
     channel.subscribe({ asyncEnd: ({ result, error }) => seen.push(result ?? error) });
-    await here(channel.tracePromise(() => elsewhere(1)));
-    await assert.rejects(here(channel.tracePromise(() => elsewhere(boom, "reject"))), isBoom);
+    await channel.tracePromise(() => elsewhere(1));
+    await assert.rejects(
+      channel.tracePromise(() => elsewhere(boom, "reject")),
+      isBoom,
+    );
     assert.deepEqual(seen, [1, boom]);
   },
   async "util.callbackify: the function"(elsewhere) {
     const { callbackify, promisify } = require("node:util");
     const roundTrip = promisify(callbackify(elsewhere));
-    assert.equal(await here(roundTrip(1, "resolve")), 1);
+    assert.equal(await roundTrip(1, "resolve"), 1);
     await assert.rejects(roundTrip(boom, "reject"), isBoom);
   },
   async "assert.rejects and doesNotReject"(elsewhere) {
-    await here(assert.rejects(elsewhere(boom, "reject"), /boom/));
-    await here(assert.doesNotReject(elsewhere()));
+    await assert.rejects(elsewhere(boom, "reject"), /boom/);
+    await assert.doesNotReject(elsewhere());
     await assert.rejects(assert.rejects(elsewhere()), /Missing expected rejection/);
   },
   async "performance.timerify: with a histogram"(elsewhere) {
     const { createHistogram, performance } = require("node:perf_hooks");
     const histogram = createHistogram();
     const timed = performance.timerify(elsewhere, { histogram });
-    await here(timed());
-    await assert.rejects(here(timed(boom, "reject")), isBoom);
+    await timed();
+    await assert.rejects(timed(boom, "reject"), isBoom);
     assert.equal(histogram.count, 2);
   },
   async "undici.request: next() of the body"(elsewhere) {
@@ -873,7 +882,7 @@ const rows = {
   },
   async "@vercel/fetch: the wrapped fetch"(elsewhere) {
     const wrap = require("@vercel/fetch");
-    assert.equal(await here(wrap(() => elsewhere(1))("a")), 1);
+    assert.equal(await wrap(() => elsewhere(1))("a"), 1);
     await assert.rejects(wrap(() => elsewhere(new Error(), "reject"))("a"), { url: "a" });
   },
   async "bun build --app: getParams() and prerender()"(elsewhere) {

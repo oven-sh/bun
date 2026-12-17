@@ -83,7 +83,7 @@ describe.each([
     "entriesThatAreTakenApartComeOnce",
     "tableOfNumbersGrowsWhileItIsWalked",
     "storeThroughProxyWithoutTrapIsNotLost",
-    "consumerIsResumedByOtherThread",
+    "otherThreadSettlesWhatConsumerAwaits",
     "builtinsAreTailCalledByValue",
     "stubsCallCodeWithSharedValues",
   ])("%s", async name => {

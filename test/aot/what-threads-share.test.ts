@@ -347,6 +347,28 @@ describe.concurrent("nothing else is shared", () => {
         }
       }).join();
       console.log(box.list.length === 2); // shared`,
+    "a continuation of the main thread that another settles": `
+      const { promise, resolve } = Promise.withResolvers();
+      const log = [];
+      const own = [];
+      async function wait() {
+        const local = [];
+        await promise; // shared
+        local.push(1); // either
+        log.push(Thread.current.id); // shared
+      }
+      async function waitAtHome() {
+        await null;
+        own.push(1);
+      }
+      wait().then(() => // shared
+        log.push(Thread.current.id)); // shared
+      waitAtHome();
+      const thread = new Thread(() =>
+        resolve()); // shared
+      log.push(0); // shared
+      thread.join();
+      console.log(log.filter(id => id === thread.id).length === 0); // shared`,
     "a continuation on the thread that settles": `
       const { promise, resolve } = Promise.withResolvers();
       const log = [];

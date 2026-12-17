@@ -194,6 +194,10 @@ fn did_change_listeners<'a>(target: Target<'a>, heap: &JsHeap<'a>, _: Change<'a>
 }
 
 impl BroadcastChannel {
+    pub(crate) fn is_any_open() -> bool {
+        !GROUPS.lock().by_name.is_empty()
+    }
+
     fn dispatch_message(
         &self,
         cx: &mut JsScope<'_>,

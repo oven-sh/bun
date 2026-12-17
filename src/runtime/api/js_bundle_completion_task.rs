@@ -1098,6 +1098,9 @@ impl JSBundleCompletionTask {
                 .conditions
                 .append_slice(&[b"development"]);
         }
+        if config.asks_for_js_threads {
+            transpiler.options.add_threads_condition();
+        }
         // `transpiler.env` is the dotenv loader installed by
         // `Transpiler::init`; non-null and valid for `'a`.
         transpiler.resolver.env_loader = NonNull::new(transpiler.env);

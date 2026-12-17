@@ -23,7 +23,7 @@ struct Alarm {
     group: usize,
     owner: Owner,
     timeout: WeakTimeout,
-    wakers: Arc<()>,
+    _as_waker: Arc<()>,
 }
 
 /// The earliest is the greatest.
@@ -55,10 +55,9 @@ fn group_of(vm: &VirtualMachine) -> usize {
     vm.js_thread_group().map_or(0, |it| Arc::as_ptr(it).addr())
 }
 
-/// Not those of another group, whose root may be waiting for its last one.
 #[inline(never)]
-fn remove_dead(alarms: &mut BinaryHeap<Alarm>, group: usize, has_ended: bool) {
-    alarms.retain(|it| it.group != group || (it.timeout.strong_count() > 0 && !has_ended));
+fn remove_dead(alarms: &mut BinaryHeap<Alarm>, ended_group: Option<usize>) {
+    alarms.retain(|it| it.timeout.strong_count() > 0 && Some(it.group) != ended_group);
 }
 
 /// For the current Thread. False if no native thread can be started.
@@ -80,7 +79,7 @@ pub(crate) fn try_set(vm: &VirtualMachine, deadline: Timespec, timeout: WeakTime
     }
     let alarms = alarms.get_or_insert_default();
     if alarms.len() == alarms.capacity() {
-        remove_dead(alarms, group_of(vm), false);
+        remove_dead(alarms, None);
         alarms.reserve(alarms.len());
     }
     let (deadline, group) = (deadline.ns(), group_of(vm));
@@ -92,7 +91,7 @@ pub(crate) fn try_set(vm: &VirtualMachine, deadline: Timespec, timeout: WeakTime
         group,
         owner,
         timeout,
-        wakers: super::runner::count_waker_of_heir(vm),
+        _as_waker: super::runner::count_waker_of_heir(vm),
     });
     true
 }
@@ -101,7 +100,7 @@ pub(crate) fn try_set(vm: &VirtualMachine, deadline: Timespec, timeout: WeakTime
 #[inline(never)]
 pub(super) fn cancel_all(root: &VirtualMachine) {
     if let Some(alarms) = &mut *ALARMS.lock() {
-        remove_dead(alarms, group_of(root), true);
+        remove_dead(alarms, Some(group_of(root)));
     }
 }
 
@@ -118,8 +117,7 @@ fn ring() {
         if wait > 0 {
             let _ = HAS_EARLIER_ALARM.timed_wait_guarded(&mut guard, wait.min(LONGEST_WAIT));
         } else if let Some(alarm) = alarms.pop()
-            // The last one's heir makes the root look again at whether anything is left.
-            && (alarm.timeout.strong_count() > 0 || Arc::strong_count(&alarm.wakers) <= 2)
+            && alarm.timeout.strong_count() > 0
         {
             let task = Box::new(AbortCatchUpTask::Timeout(alarm.timeout));
             alarm.owner.post::<AbortCatchUpTask>(task);

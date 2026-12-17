@@ -20,6 +20,22 @@ const tables = {
   },
 };
 
+// The other rows run once more, on a Thread that has ended when the promise settles.
+const needTheirThread = [
+  // A server, a socket, a build or an import keeps the Thread alive.
+  "fetch\\(\\) body|Bun\\.serve|S3|quic|captureRejections: .*[sS]erver|undici|node-fetch: next",
+  "Bun\\.plugin|import|Bun\\.build\\(\\): (setup|onStart|onResolve|onLoad)|WebAssembly.*chunk",
+  "vm\\.Module.*(top-level await|importModuleDynamically)",
+  // The row goes on using what only its Thread may use.
+  "sql|iter\\.(share: a consumer's|Broadcast: a consumer's|broadcast: the producer)",
+  // It needs a main thread.
+  "node:test|bun |Bun\\.ModuleGraph|.*while the stream closes",
+].join("|");
+const withoutTheirThread = (groups: string[]) =>
+  groups
+    .filter(rows => !["^quic", "^sql", "^node:test"].includes(rows))
+    .map(rows => [rows, `^(?!${needTheirThread})${rows}`]);
+
 async function run(...cmd: string[]) {
   using dir = tempDir("threads-settled-elsewhere", {});
   await using proc = Bun.spawn({ cmd, env: { ...bunEnv, NODE_NO_WARNINGS: "1" }, cwd: String(dir), stderr: "pipe" });
@@ -37,6 +53,14 @@ describe.each(Object.entries(tables))("%s", (table, { compiled, fromSourceOnly }
     expect(await run(bunExe(), "--useJSThreads", "--experimental-stream-iter", fixture, rows)).toEqual(passed);
   });
 
+  test.concurrent.each(withoutTheirThread([...compiled, ...fromSourceOnly, others]))(
+    "from source, after the Thread has ended: %s",
+    async (_, rows) => {
+      const flags = ["--useJSThreads", "--experimental-stream-iter"];
+      expect(await run(bunExe(), ...flags, fixture, rows, "ended")).toEqual(passed);
+    },
+  );
+
   describe("compiled", () => {
     let dir: ReturnType<typeof tempDir>;
     let executable: string;
@@ -52,5 +76,12 @@ describe.each(Object.entries(tables))("%s", (table, { compiled, fromSourceOnly }
     test.concurrent.each([...compiled, others])("%s", async rows => {
       expect(await run(executable, rows)).toEqual(passed);
     });
+
+    test.concurrent.each(withoutTheirThread([...compiled, others]))(
+      "after the Thread has ended: %s",
+      async (_, rows) => {
+        expect(await run(executable, rows, "ended")).toEqual(passed);
+      },
+    );
   });
 });

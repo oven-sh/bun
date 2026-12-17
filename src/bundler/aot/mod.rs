@@ -152,7 +152,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         working_directory: crate::bun_fs::FileSystem::get().top_level_dir(),
         node_path: transpiler.env().get(b"NODE_PATH"),
     };
-    let Some(options) = options_from_bundler(&input, log) else {
+    let Some(mut options) = options_from_bundler(&input, log) else {
         return Err(AotBuildFailure {
             stage: None,
             is_internal_error: false,
@@ -183,7 +183,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
 
     let working_directory = crate::bun_fs::FileSystem::get().top_level_dir();
     let working_directory = bun_paths::without_trailing_sep(working_directory);
-    let assets_by_absolute_paths = assets
+    let assets_by_absolute_paths: Box<[Vec<u8>]> = assets
         .iter()
         .map(|asset| {
             let path = paths::absolute_path(working_directory, asset);
@@ -197,20 +197,50 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         true => working_directory.to_vec(),
         false => root_directory.to_vec(),
     };
-    let services = BundlerServices::new(
-        NonNull::from(&mut *bundle).cast(),
-        module_prefix,
-        &aot.user_defined_names,
-        NamesWanted {
-            runs_in_place: aot.runs_in_place,
-            loads_code_from_disk: aot.loads_code_from_disk,
-            root_directory: Box::from(&options.paths.root_directory[..]),
-        },
-    )
-    .with_assets(assets_by_absolute_paths, assets_root);
-    let mut said_by_compiler = Log::init();
-    let result = bun_aot::compile(&options, &services, &mut said_by_compiler);
-    said_by_compiler.append_to(log);
+    // Whether the program has threads is found without the "threads" condition, so no file behind it turns them on.
+    let mut has_threads = aot.asks_for_js_threads;
+    let (services, result) = loop {
+        if has_threads {
+            options
+                .code
+                .add_custom_condition(bun_core::js_threads::CONDITION);
+        }
+        let services = BundlerServices::new(
+            NonNull::from(&mut *bundle).cast(),
+            module_prefix,
+            &aot.user_defined_names,
+            NamesWanted {
+                runs_in_place: aot.runs_in_place,
+                loads_code_from_disk: aot.loads_code_from_disk,
+                root_directory: Box::from(&options.paths.root_directory[..]),
+            },
+        )
+        .with_assets(assets_by_absolute_paths.clone(), assets_root.clone())
+        .with_threads(has_threads);
+        let mut said_by_compiler = Log::init();
+        let result = bun_aot::compile(&options, &services, &mut said_by_compiler);
+        if result
+            .as_ref()
+            .is_err_and(|it| matches!(it.stage, Stage::Load | Stage::BindModules))
+            && bun_aot::SourceProvider::lacks_threads_condition(&services)
+        {
+            // A load with errors cannot tell whether the code that uses `Thread` is kept.
+            if !said_by_compiler.has_errors() {
+                services.shut_down();
+                has_threads = true;
+                continue;
+            }
+            if !aot.runs_tests && !aot.checks_only {
+                let hint =
+                    b"The program was loaded without the \"threads\" condition of its packages. \
+                    If it only loads with that condition, pass --compile-exec-argv=--useJSThreads \
+                    (compile.execArgv in Bun.build())";
+                said_by_compiler.add_warning(None, bun_ast::Loc::EMPTY, hint);
+            }
+        }
+        said_by_compiler.append_to(log);
+        break (services, result);
+    };
 
     let levels_above_root = match &result {
         Ok(compilation) => compilation.levels_above_root,

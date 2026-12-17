@@ -124,8 +124,18 @@ pub(crate) fn filter<'a>(
     let arena: &'static Arena = crate::cli::cli_arena();
     let log: &'static bun_ast::Log = arena.alloc(bun_ast::Log::new());
 
+    let mut args = ctx.args.clone();
+    // The process that compiles and the one that runs must select the same files, and only the flag is the same for both.
+    let compiles = crate::cli::run_compiled::is_requested(ctx);
+    let has_threads = match compiles || crate::cli::run_compiled::runs_compiled_code() {
+        true => bun_core::js_threads::is_requested(),
+        false => bun_core::js_threads::enabled(),
+    };
+    if has_threads {
+        bun_core::js_threads::add_condition(&mut args.conditions);
+    }
     let mut scan_transpiler =
-        match Transpiler::init(arena, log, ctx.args.clone(), Some(vm.transpiler.get().env)) {
+        match Transpiler::init(arena, log, args, Some(vm.transpiler.get().env)) {
             Ok(t) => t,
             Err(err) => {
                 Output::err_generic(

@@ -157,6 +157,8 @@ pub struct Options<'a, 'log> {
     pub transform_only: bool,
 
     pub import_meta_glob: ImportMetaGlobMode<'log>,
+    /// Where the imports of the module resolve from, if a plugin names a directory. Its globs start there.
+    pub resolve_dir: Option<&'a [u8]>,
 
     /// Used for inlining the state of import.meta.main during visiting
     pub import_meta_main_value: Option<bool>,
@@ -264,6 +266,7 @@ impl Options<'_, '_> {
             output_format: self.output_format,
             transform_only: self.transform_only,
             import_meta_glob: ImportMetaGlobMode::LeaveAsWritten,
+            resolve_dir: None,
             import_meta_main_value: self.import_meta_main_value,
             lower_import_meta_main_for_node_js: self.lower_import_meta_main_for_node_js,
             framework: self.framework,
@@ -346,6 +349,7 @@ impl Options<'_, '_> {
             output_format: options::Format::Esm,
             transform_only: false,
             import_meta_glob: ImportMetaGlobMode::LeaveAsWritten,
+            resolve_dir: None,
             import_meta_main_value: None,
             lower_import_meta_main_for_node_js: false,
             framework: None,
@@ -1334,6 +1338,16 @@ impl<'a, 'log> Parser<'a, 'log> {
                         let appended = p.append_part(&mut parts, sliced)?;
 
                         if should_move && appended {
+                            before.push(parts.pop().expect("infallible: part was appended"));
+                        }
+                    }
+                    js_ast::StmtData::SFunction(function)
+                        if function.func.name.is_some_and(|name| {
+                            p.is_labeled_function_beside_variable(name.ref_)
+                        }) =>
+                    {
+                        let sliced = arena.alloc_slice_copy(&[*stmt]);
+                        if p.append_part(&mut parts, sliced)? {
                             before.push(parts.pop().expect("infallible: part was appended"));
                         }
                     }

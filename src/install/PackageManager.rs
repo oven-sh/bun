@@ -1770,19 +1770,79 @@ pub fn config_ignores_scripts(ctx: Command::Context, env: &dot_env::Loader, cwd:
     npmrc.ignore_scripts.unwrap_or(false)
 }
 
-/// Returns the cache directory set in the user's own `.bunfig.toml`, or else in their `.npmrc`.
-/// Those are the files that the `bun add` spawned by `bunx` reads. This is for `bunx`, which has no
-/// `PackageManager`.
-pub fn user_cache_directory(env: &dot_env::Loader, cwd: &[u8]) -> Option<Box<[u8]>> {
-    let bunfig = (bun_bunfig::arguments::load_user_install_section().ok())
-        .flatten()
-        .unwrap_or_default();
-    if bunfig.cache_directory.is_some() {
-        return bunfig.cache_directory;
+/// `minimumReleaseAge` and `minimumReleaseAgeExcludes`, as one bunfig.toml sets them.
+#[derive(Default)]
+pub struct ReleaseAgeGate {
+    pub age_ms: Option<f64>,
+    pub excludes: Option<Vec<Box<[u8]>>>,
+}
+
+impl ReleaseAgeGate {
+    fn take_from(bunfig: &mut Api::BunInstall) -> Self {
+        Self {
+            age_ms: bunfig.minimum_release_age_ms.take(),
+            excludes: bunfig.minimum_release_age_excludes.take(),
+        }
     }
-    initialize_store();
-    let diagnostics = ini::NpmrcDiagnostics::Discard;
-    load_npmrc_files(&bunfig, env, cwd, &mut core::iter::empty(), diagnostics).cache_directory
+
+    /// A hash of the two settings for the name of a `bunx` tree. `None` if the file has neither.
+    pub fn key(&self) -> Option<u64> {
+        let mut settings: Vec<u8> = Vec::new();
+        let mut add = |name: &[u8], value: &[u8]| {
+            settings.extend_from_slice(b"b\0");
+            settings.extend_from_slice(name);
+            settings.push(0);
+            settings.extend_from_slice(value);
+            settings.push(0);
+        };
+        if let Some(age_ms) = self.age_ms {
+            add(b"minimumReleaseAge", &age_ms.to_bits().to_le_bytes());
+        }
+        for exclude in self.excludes.iter().flatten() {
+            add(b"minimumReleaseAgeExcludes", exclude);
+        }
+        (!settings.is_empty()).then(|| bun_wyhash::hash(&settings))
+    }
+}
+
+/// What `bunx`, which has no `PackageManager`, reads from config files.
+pub struct BunxConfig {
+    /// From the user's own `.bunfig.toml`, or else from their `.npmrc`: the files that the
+    /// `bun add` spawned by `bunx` reads.
+    pub cache_directory: Option<Box<[u8]>>,
+    pub user: ReleaseAgeGate,
+    /// From the bunfig.toml of `project`. The spawned `bun add` does not read that file.
+    pub project: ReleaseAgeGate,
+}
+
+/// `project` is the directory whose bunfig.toml gates the install, if `bunx` is to read one. `Err`
+/// holds the path of a bunfig that doesn't parse.
+pub fn bunx_config(
+    env: &dot_env::Loader,
+    cwd: &[u8],
+    project: Option<&[u8]>,
+) -> Result<BunxConfig, Box<[u8]>> {
+    let mut bunfig = bun_bunfig::arguments::load_user_install_section()?.unwrap_or_default();
+    let user = ReleaseAgeGate::take_from(&mut bunfig);
+    let project = match project {
+        Some(project) => bun_bunfig::arguments::load_install_section(project)?
+            .map(|mut bunfig| ReleaseAgeGate::take_from(&mut bunfig))
+            .unwrap_or_default(),
+        None => ReleaseAgeGate::default(),
+    };
+    // On Windows the trees are not in the install cache.
+    let cache_directory = if bunfig.cache_directory.is_some() || cfg!(windows) {
+        bunfig.cache_directory.take()
+    } else {
+        initialize_store();
+        let diagnostics = ini::NpmrcDiagnostics::Discard;
+        load_npmrc_files(&bunfig, env, cwd, &mut core::iter::empty(), diagnostics).cache_directory
+    };
+    Ok(BunxConfig {
+        cache_directory,
+        user,
+        project,
+    })
 }
 
 /// The upward directory walk that [`init`] does: first to the nearest `package.json`, then on to

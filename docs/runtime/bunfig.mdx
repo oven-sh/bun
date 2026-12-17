@@ -20,6 +20,8 @@ When `XDG_CONFIG_HOME` is set to an absolute path, Bun reads the file there and 
 
 Only package manager commands (`bun install`, `bun add`, `bun remove`, `bun update`, `bun pm`, `bunx`, and so on) read the global file. If Bun finds both a global and a local `bunfig`, it loads both; keys set in the local file override the same keys in the global file. CLI flags override `bunfig` settings where applicable.
 
+From the local file, `bunx` reads only [`install.minimumReleaseAge`](#install-minimumreleaseage) and [`install.minimumReleaseAgeExcludes`](#install-minimumreleaseageexcludes). See [`bunx`](/pm/bunx#minimum-release-age).
+
 Like npm, Bun skips any of these files that it can't read.
 
 ## Runtime

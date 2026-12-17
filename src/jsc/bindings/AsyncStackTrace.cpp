@@ -21,6 +21,18 @@
 
 using namespace JSC;
 
+// A finally() reaction has no cell: its context is a record, and the record's promise() is the promise finally() returned.
+static JSC::JSPromise* promiseInReactionContext(JSC::JSValue context)
+{
+    if (!context || !context.isCell())
+        return nullptr;
+    auto* record = dynamicDowncast<JSC::JSSlimPromiseReaction>(context.asCell());
+    if (!record)
+        return nullptr;
+    JSC::JSValue promise = record->promise();
+    return promise && promise.isCell() ? dynamicDowncast<JSC::JSPromise>(promise.asCell()) : nullptr;
+}
+
 // collectAsyncStackFramesFromPromise for a process with compiled code: what awaits a promise is a JSAsyncFunctionGenerator or a suspended compiled async function, and the engine answers for both.
 static NEVER_INLINE void collectAsyncStackFramesFromPromiseWithCompiledCode(JSC::VM& vm, JSC::JSCell* owner, JSC::JSPromise* promise, WTF::Vector<JSC::StackFrame>& results, size_t maxStackSize)
 {
@@ -52,6 +64,10 @@ static NEVER_INLINE void collectAsyncStackFramesFromPromiseWithCompiledCode(JSC:
                     p = next;
                     continue;
                 }
+                if (auto* next = promiseInReactionContext(p->inlineReactionContext())) {
+                    p = next;
+                    continue;
+                }
                 return nullptr;
             }
             case JSC::JSPromise::InlineReactionKind::FulfillHandler:
@@ -65,10 +81,13 @@ static NEVER_INLINE void collectAsyncStackFramesFromPromiseWithCompiledCode(JSC:
             auto* reaction = dynamicDowncast<JSC::JSPromiseReaction>(p->payloadCell());
             if (!reaction)
                 return nullptr;
-            if (auto* asyncFunction = unwrapAsyncFunctionFromContext(JSC::JSPromiseReaction::tryGetContext(reaction)))
+            JSC::JSValue context = JSC::JSPromiseReaction::tryGetContext(reaction);
+            if (auto* asyncFunction = unwrapAsyncFunctionFromContext(context))
                 return asyncFunction;
             JSC::JSValue settled = reaction->promise();
             p = settled && settled.isCell() ? JSC::JSPromise::promiseForReactionCell(settled.asCell()) : nullptr;
+            if (!p)
+                p = promiseInReactionContext(context);
             if (!p)
                 return nullptr;
         }
@@ -97,9 +116,8 @@ static NEVER_INLINE void collectAsyncStackFramesFromPromiseWithCompiledCode(JSC:
 // where there's no JS call stack, but the promise being rejected has an await
 // chain that tells us where the user's code is.
 //
-// This replicates the minimal chain-walking from JSC's private
-// Interpreter::getAsyncStackTrace for the common case (direct await). Promise
-// combinators (all/race/any) are not traced through — we stop at them.
+// It follows await, then()/catch()/finally(), `return promise` and Promise.race,
+// and stops at Promise.all/allSettled/any, Promise subclasses and thenables.
 static void collectAsyncStackFramesFromPromise(JSC::VM& vm, JSC::JSCell* owner, JSC::JSPromise* promise, WTF::Vector<JSC::StackFrame>& results, size_t maxStackSize)
 {
     if (!JSC::Options::useAsyncStackTrace() || !promise)
@@ -158,6 +176,10 @@ static void collectAsyncStackFramesFromPromise(JSC::VM& vm, JSC::JSCell* owner, 
                     p = next;
                     continue;
                 }
+                if (auto* next = promiseInReactionContext(p->inlineReactionContext())) {
+                    p = next;
+                    continue;
+                }
                 return nullptr;
             }
             case JSC::JSPromise::InlineReactionKind::FulfillHandler:
@@ -171,12 +193,16 @@ static void collectAsyncStackFramesFromPromise(JSC::VM& vm, JSC::JSCell* owner, 
             auto* reaction = dynamicDowncast<JSC::JSPromiseReaction>(p->payloadCell());
             if (!reaction)
                 return nullptr;
-            if (auto* generator = unwrapGeneratorFromContext(JSC::JSPromiseReaction::tryGetContext(reaction)))
+            JSC::JSValue context = JSC::JSPromiseReaction::tryGetContext(reaction);
+            if (auto* generator = unwrapGeneratorFromContext(context))
                 return generator;
             // No generator in context — follow the thenable chain to the
             // promise this reaction resolves/rejects.
-            if (!dynamicCastValue(reaction->promise(), &p))
-                return nullptr;
+            if (!dynamicCastValue(reaction->promise(), &p)) {
+                p = promiseInReactionContext(context);
+                if (!p)
+                    return nullptr;
+            }
         }
         return nullptr;
     };

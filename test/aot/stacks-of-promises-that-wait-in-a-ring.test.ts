@@ -10,7 +10,7 @@ const count = error => error.stack.split("\\n").length;
 let text = "none";
 const end = error => { text = count(error) < 12 ? "short" : "long"; };
 const pause = ms => new Promise(done => setTimeout(done, ms));
-let wholeAll, wholeSettled, wholeAny, wholeRace, wholeTwo, wholeNested;
+let wholeAll, wholeSettled, wholeAny, wholeRace, wholeTwo, wholeNested, wholeFinally;
 async function inner(isNative) {
   await 0;
   await 0;
@@ -31,7 +31,9 @@ async function ownTwo(n) { await Promise.all([inner(n), waitTwo()]); }
 async function waitNested() { await 0; await wholeNested; }
 async function ownNestedIn(n) { await Promise.all([inner(n), waitNested()]); }
 async function ownNested(n) { await Promise.all([ownNestedIn(n), pause(1)]); }
-const rings = { all: n => (wholeAll = ownAll(n)), allSettled: n => (wholeSettled = ownSettled(n)), any: n => (wholeAny = ownAny(n)), race: n => (wholeRace = ownRace(n)), two: n => (wholeTwo = ownTwo(n)), nested: n => (wholeNested = ownNested(n)) };
+async function waitFinally() { await 0; await wholeFinally; }
+async function ownFinally(n) { await Promise.race([inner(n).finally(() => {}), waitFinally()]); }
+const rings = { all: n => (wholeAll = ownAll(n)), allSettled: n => (wholeSettled = ownSettled(n)), any: n => (wholeAny = ownAny(n)), race: n => (wholeRace = ownRace(n)), two: n => (wholeTwo = ownTwo(n)), nested: n => (wholeNested = ownNested(n)), finally: n => (wholeFinally = ownFinally(n)) };
 Error.stackTraceLimit = 400;
 for (const name of Object.keys(rings))
   for (const isNative of [false, true]) {
@@ -53,7 +55,7 @@ test("an async stack lists each function of a ring of promises once", async () =
     run([bunExe(), "main.mjs"], directory, env),
     run([join(directory, isWindows ? "program.exe" : "program")], directory, env),
   ]);
-  const short = ["all", "allSettled", "any", "race", "two", "nested"].flatMap(name => [
+  const short = ["all", "allSettled", "any", "race", "two", "nested", "finally"].flatMap(name => [
     `${name} false short`,
     `${name} true short`,
   ]);

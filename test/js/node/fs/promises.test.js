@@ -1,4 +1,5 @@
-import { isWindows, tempDir, tempDirWithFiles } from "harness";
+import { AsyncLocalStorage } from "async_hooks";
+import { bunEnv, bunExe, isWindows, tempDir, tempDirWithFiles } from "harness";
 import { mkfifo } from "mkfifo";
 import { join } from "path";
 const assert = require("assert");
@@ -242,6 +243,99 @@ test("errors from fs.promises include async stack frames", async () => {
   expect(caught.stack).toContain("at async level3");
   expect(caught.stack).toContain("at async level2");
   expect(caught.stack).toContain("at async level1");
+});
+
+describe("fs.promises async stack through finally()", () => {
+  // Nothing can create a path under a file.
+  const missing = join(import.meta.path, "missing");
+
+  describe.each([
+    ["no async context", fn => fn()],
+    ["inside AsyncLocalStorage.run()", fn => new AsyncLocalStorage().run({}, fn)],
+  ])("%s", (_, run) => {
+    // The names of the leading `at async` frames, down to this helper.
+    async function asyncFramesOf(fn) {
+      try {
+        await run(fn);
+      } catch (e) {
+        const names = String(e.stack)
+          .split("\n")
+          .filter(line => line.includes("at async "))
+          .map(line => line.trim().split(" ")[2]);
+        return names.slice(0, names.indexOf("asyncFramesOf") + 1);
+      }
+      expect.unreachable();
+    }
+
+    test("on the promise that rejects", async () => {
+      async function finallyOnRejected() {
+        await readFile(missing).finally(() => {});
+      }
+      expect(await asyncFramesOf(finallyOnRejected)).toEqual(["finallyOnRejected", "asyncFramesOf"]);
+    });
+
+    test("further up the await chain", async () => {
+      async function inner() {
+        await readFile(missing);
+      }
+      async function finallyFurtherUp() {
+        await inner().finally(() => {});
+      }
+      expect(await asyncFramesOf(finallyFurtherUp)).toEqual(["inner", "finallyFurtherUp", "asyncFramesOf"]);
+    });
+
+    test("twice", async () => {
+      async function finallyTwice() {
+        await readFile(missing)
+          .finally(() => {})
+          .finally(() => {});
+      }
+      expect(await asyncFramesOf(finallyTwice)).toEqual(["finallyTwice", "asyncFramesOf"]);
+    });
+
+    // Node lists no user frame here. Bun follows the newest reaction of a promise.
+    test("as the newest reaction, after a catch()", async () => {
+      async function finallyAfterCatch() {
+        const promise = readFile(missing);
+        promise.catch(() => {});
+        await promise.finally(() => {});
+      }
+      expect(await asyncFramesOf(finallyAfterCatch)).toEqual(["finallyAfterCatch", "asyncFramesOf"]);
+    });
+  });
+
+  // FileHandle.prototype.close() awaits the native close through finally() itself.
+  test("inside FileHandle.close()", async () => {
+    const script = `
+      const { closeSync } = require("fs");
+      const { open } = require("fs/promises");
+      async function closer() {
+        const handle = await open(process.execPath, "r");
+        closeSync(handle.fd);
+        await handle.close();
+      }
+      closer().catch(e => console.log(e.code, String(e.stack).includes("at async closer")));
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "ignore" });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("EBADF true\n");
+    expect(exitCode).toBe(0);
+  });
+
+  // These reactions have no promise and no record to read the next promise from.
+  test("a Promise subclass still rejects with the error", async () => {
+    class MyPromise extends Promise {}
+    async function catchOnSubclass() {
+      await MyPromise.resolve(readFile(missing)).catch(e => {
+        throw e;
+      });
+    }
+    async function finallyOnSubclass() {
+      await MyPromise.resolve(readFile(missing)).finally(() => {});
+    }
+    expect(await catchOnSubclass().catch(e => e.syscall)).toBe("open");
+    expect(await finallyOnSubclass().catch(e => e.syscall)).toBe("open");
+  });
 });
 
 test("fs.promises async stack through Promise subclass", async () => {

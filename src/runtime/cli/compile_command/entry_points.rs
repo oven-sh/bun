@@ -243,17 +243,8 @@ pub(super) fn find_package_name(path: &[u8]) -> Option<Vec<u8>> {
 fn is_native_executable(path: &[u8]) -> bool {
     use bun_exe_format::image::ExecutableFormat;
     let mut magic = [0u8; ExecutableFormat::MAGIC_SIZE];
-    ExecutableFormat::from_magic(read_start(path, &mut magic)).is_some()
-}
-
-/// The first bytes of the file, at most as many as `buffer` holds. Nothing if it can't be read.
-fn read_start<'a>(path: &[u8], buffer: &'a mut [u8]) -> &'a [u8] {
-    // Without `O_NONBLOCK`, opening a named pipe waits for a writer.
-    let flags = bun_sys::O::RDONLY | bun_sys::O::NONBLOCK;
-    let length = bun_sys::File::openat(bun_core::Fd::cwd(), path, flags, 0)
-        .and_then(|file| file.read_all(buffer))
-        .unwrap_or(0);
-    &buffer[..length]
+    bun_sys::File::read_start(bun_core::Fd::cwd(), path, &mut magic)
+        .is_ok_and(|start| ExecutableFormat::from_magic(start).is_some())
 }
 
 /// A command-line tool such as `node_modules/rollup/dist/bin/rollup` has no file extension.

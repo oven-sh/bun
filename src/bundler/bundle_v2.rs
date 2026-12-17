@@ -7891,12 +7891,8 @@ pub mod bv2_impl {
     /// The loader of a file that begins with `#!/usr/bin/env node` or `#!/usr/local/bin/bun run`.
     pub fn loader_from_hashbang(path: &[u8]) -> Option<Loader> {
         let mut buffer = [0u8; 256];
-        // Without `O_NONBLOCK`, opening a named pipe waits for a writer.
-        let flags = bun_sys::O::RDONLY | bun_sys::O::NONBLOCK;
-        let length = bun_sys::File::openat(bun_core::Fd::cwd(), path, flags, 0)
-            .and_then(|file| file.read_all(&mut buffer))
-            .unwrap_or(0);
-        let start = strings::without_utf8_bom(&buffer[..length]).strip_prefix(b"#!")?;
+        let start = bun_sys::File::read_start(bun_core::Fd::cwd(), path, &mut buffer).ok()?;
+        let start = strings::without_utf8_bom(start).strip_prefix(b"#!")?;
         let line_length = strings::index_of_char_usize(start, b'\n').unwrap_or(start.len());
         start[..line_length]
             .split(u8::is_ascii_whitespace)

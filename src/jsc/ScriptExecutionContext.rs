@@ -224,6 +224,16 @@ impl ScriptExecutionContext {
         self.timers.take()
     }
 
+    /// Nothing is armed, no timer is tracked and no client socket is open: freeing it strands nothing.
+    pub(crate) fn owns_nothing(&self) -> bool {
+        self.tail.get().is_null()
+            && self.timers.get().is_empty()
+            && self
+                .socket_groups
+                .get()
+                .is_none_or(|groups| groups.is_empty())
+    }
+
     /// No client socket is open, and nothing is armed but what only waits to be closed with the context.
     pub(crate) fn owns_nothing_that_runs_script(&self) -> bool {
         let mut handle = self.tail.get();

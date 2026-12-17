@@ -759,7 +759,16 @@ test.concurrent("ModuleGraph GC: a disposed graph collected during Bun.file().wr
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: '""\n', stderr: "", exitCode: 0 });
 });
 
-test.concurrent("ModuleGraph GC: collecting disposed graphs in a beforeExit listener emits it once more", async () => {
+test.concurrent.each([
+  ["a beforeExit listener", `process.on("beforeExit", () => { console.log("last tick"); collect(); });`],
+  [
+    "the last callback",
+    `setImmediate(() => {
+      setImmediate(() => { console.log("last tick"); collect(); });
+      setImmediate(() => console.log("kept alive")).unref();
+    });`,
+  ],
+])("ModuleGraph GC: collecting disposed graphs in %s does not keep the event loop alive", async (_, code) => {
   await using proc = Bun.spawn({
     cmd: [
       bunExe(),
@@ -767,9 +776,13 @@ test.concurrent("ModuleGraph GC: collecting disposed graphs in a beforeExit list
       `
       const graphs = Array.from({ length: 20 }, () => new Bun.ModuleGraph());
       for (const graph of graphs) graph.dispose();
-      let emitted = 0;
-      process.on("beforeExit", () => { if (++emitted === 1) { graphs.length = 0; Bun.gc(true); } });
-      process.on("exit", () => console.log(emitted));
+      function collect() {
+        if (graphs.length === 0) process.exit(1);
+        graphs.length = 0;
+        Bun.gc(true);
+        if (require("bun:jsc").heapStats().objectTypeCounts.ModuleGraph >= 20) console.log("nothing was collected");
+      }
+      ${code}
       `,
     ],
     env: bunEnv,
@@ -777,5 +790,5 @@ test.concurrent("ModuleGraph GC: collecting disposed graphs in a beforeExit list
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "2\n", stderr: "", exitCode: 0 });
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "last tick\n", stderr: "", exitCode: 0 });
 });

@@ -9,7 +9,7 @@ import { unsupported } from "../aot/harness/compiler";
 import { raiseDefaultTimeout } from "../aot/harness/default-timeout";
 import "../aot/harness/real-executables";
 import { readRemovedFeatures, sayFeaturesAreRemoved } from "../aot/trimmed-against-whole/removed-features";
-import { canTrim, getMappedSegments, model } from "./compile-trim-features";
+import { canTrim, getMappedSegments, model, sizeLeftIn } from "./compile-trim-features";
 
 raiseDefaultTimeout(120_000);
 
@@ -556,7 +556,9 @@ describe.concurrent("an executable", () => {
     await Promise.all([cwd, cwdOfYardstick].map(cwd => compile(["--aot", "--trim"], cwd, variables)));
     expect(await spawn([path.join(cwd, executable)], cwd, off)).toEqual({ stdout: "1.5\n", stderr: "", exitCode: 0 });
     const size = (cwd: string) =>
-      getMappedSegments(readFileSync(path.join(cwd, executable))).reduce((sum, segment) => sum + segment.length, 0);
+      isWindows
+        ? sizeLeftIn(path.join(cwd, executable))
+        : getMappedSegments(readFileSync(path.join(cwd, executable))).reduce((sum, it) => sum + it.length, 0);
     const indices = readRemovedFeatures(path.join(cwd, executable))!;
     const removed = model.features.filter(feature => indices.includes(feature.index)).map(feature => feature.name);
     return { excess: size(cwd) - size(cwdOfYardstick), removed };

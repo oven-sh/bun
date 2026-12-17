@@ -36,6 +36,21 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+/// What [`enabled`] will be for a program that runs from source.
+pub fn is_on_from_source(has_flag: bool) -> bool {
+    crate::env_var::BUN_JSC_useJSThreads::get().unwrap_or(has_flag)
+}
+
+/// The condition of `"exports"` and `"imports"` that matches in a program with threads.
+pub const CONDITION: &[u8] = b"threads";
+
+#[cold]
+pub fn add_condition(conditions: &mut Vec<Box<[u8]>>) {
+    if !conditions.iter().any(|it| **it == *CONDITION) {
+        conditions.push(CONDITION.into());
+    }
+}
+
 pub struct BlockingHooks {
     /// Returns zero if there is nothing to undo.
     pub enter: fn() -> u64,

@@ -35,7 +35,7 @@ description: Run a function on another core, with the same globals, modules and 
 - **msgpackr** decodes strings with a native addon if it can load one, so once the main thread has loaded it, unpacking can throw on other threads, even with a lock. Set `MSGPACKR_NATIVE_ACCELERATION_DISABLED=true` before you import it.
 - **signal-exit**, which **execa** uses, replaces `process.emit` and can leave the wrong one in place.
 
-Unless a package says that it's thread-safe, make every call to it while you hold the same [`Lock`](#lock), which runs the calls one at a time. The lock doesn't cover the package's own timers or callbacks that run after the call returns. To run the calls in parallel, use [Workers](/runtime/workers), which have their own copy of every module, or [give each thread a copy of the package](#give-each-thread-a-copy-of-a-package).
+Unless a package says that it's thread-safe, make every call to it while you hold the same [`Lock`](#lock), which runs the calls one at a time. The lock doesn't cover the package's own timers or callbacks that run after the call returns. To run the calls in parallel, use [Workers](/runtime/workers), which have their own copy of every module, or [give each thread a copy of the package](#give-each-thread-a-copy-of-a-package). If you maintain a package, you can [add support for threads](#support-threads-in-your-package).
 
 </Warning>
 
@@ -728,6 +728,52 @@ module.exports = require("mysql2/promise");
 The copies still share anything that the package stores on `globalThis` or a built-in prototype.
 
 This doesn't work for a package that imports its own files by a computed name, such as stylelint. Give each thread its own copy of `node_modules` to import from instead.
+
+### Support threads in your package
+
+The `"threads"` condition in [`"exports"` and `"imports"`](/runtime/module-resolution#importing-packages) matches when the program has threads on. Use it to replace the files that keep state at the top level. Other programs and other runtimes get the files that they got before.
+
+```json package.json icon="file-json"
+{
+  "name": "my-package",
+  "type": "module",
+  "imports": {
+    "#scratch": {
+      "threads": "./scratch.threads.js",
+      "default": "./scratch.js"
+    }
+  }
+}
+```
+
+```js scratch.js icon="/icons/javascript.svg"
+const buffer = new Uint8Array(1024);
+export const scratch = () => buffer;
+```
+
+```js scratch.threads.js icon="/icons/javascript.svg"
+const buffers = new ThreadLocal();
+export const scratch = () => (buffers.value ??= new Uint8Array(1024));
+```
+
+The rest of your package uses `import { scratch } from "#scratch"`. The first key that matches wins, so put `"threads"` before `"bun"`, `"node"`, `"import"` and `"require"`. If you bundle your package before you publish it, pass `--external "#scratch"` and publish both files. Otherwise the bundler picks one of them for every program.
+
+The condition belongs to the whole program. It matches on the main thread, on every `Thread` and in every `Worker`, so threads still share one instance of your package.
+
+| Command                            | `"threads"` matches                                                        |
+| ---------------------------------- | -------------------------------------------------------------------------- |
+| `bun run`, `bun test`              | With `--useJSThreads`                                                      |
+| `bun test --aot`                   | If the program uses `Thread`, or with `--useJSThreads`                     |
+| `bun compile`                      | If the program uses `Thread`, or with `--compile-exec-argv=--useJSThreads` |
+| `bun compile --no-aot`             | With `--compile-exec-argv=--useJSThreads`                                  |
+| `bun build`                        | With `--conditions=threads`                                                |
+| `bun check`, `tsc` and your editor | With `"customConditions": ["threads"]` in `tsconfig.json`                  |
+
+`bun test --changed` selects tests with the condition only if you pass `--useJSThreads`, even with `--aot`. It doesn't follow an `import` of a name that starts with `#`.
+
+A bundle or a `--no-aot` executable keeps the files that its build chose, even if you turn threads on or off when you run it. Without threads, a file that uses `ThreadLocal` throws. Macros, and a plugin's calls to `Bun.resolveSync()`, get the condition only if the process that builds has threads on. In a plugin, return nothing from `onResolve()` to let the build choose the file.
+
+The compiler looks for `Thread` without the condition, so a file that's only reachable through it never turns threads on. `bun compile` needs the flag for a program that doesn't load without the condition, so give every `"threads"` entry a fallback with the same exports. If the compiler finds `Thread` and an import passed over the condition, it loads the program a second time. A plugin's `onResolve()` and `onLoad()` then run again, and so do the macros of imported HTML pages. `onStart()` doesn't, so a plugin that collects files gets duplicates and the replaced files. To avoid that, pass `--useJSThreads` in `execArgv`, so that the compiler loads the program once.
 
 ## Files, network and processes
 

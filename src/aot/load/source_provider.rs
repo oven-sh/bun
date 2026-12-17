@@ -133,6 +133,22 @@ pub struct RefusedText<'a> {
 pub trait SourceProvider: Sync {
     fn work_beside_engine(&self, _paths: &PathsOfProgram<'_>) {}
 
+    /// Whether the program has threads whatever this load finds. Then the `"threads"` condition of packages matches.
+    fn has_threads(&self) -> bool {
+        false
+    }
+
+    /// A lookup has passed over that condition.
+    fn note_threads_condition(&self) {}
+
+    /// This load has found that the program has threads.
+    fn note_threads(&self) {}
+
+    /// Both are noted, and the condition did not match. The build ends, for one in which it does.
+    fn lacks_threads_condition(&self) -> bool {
+        false
+    }
+
     fn fold_options<'s>(
         &self,
         arena: &'s Arena,

@@ -1653,7 +1653,7 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
                 tag2 = objectPrototypeToString(globalObject, protoCheck2);
                 RETURN_IF_EXCEPTION(scope, false);
             }
-            if (tag1 != tag2) {
+            if (tag1 != tag2 && !(c1->type() == c2->type() && isTypedArrayTypeIncludingDataView(c1->type()) && protoCheck1->getPrototypeDirect() == protoCheck2->getPrototypeDirect())) {
                 bool sameTag = tag1->equal(globalObject, tag2);
                 RETURN_IF_EXCEPTION(scope, false);
                 if (!sameTag) {

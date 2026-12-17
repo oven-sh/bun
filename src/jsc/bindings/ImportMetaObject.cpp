@@ -52,6 +52,7 @@
 #include "JSCommonJSModule.h"
 #include "ModuleGraph.h"
 #include <JavaScriptCore/JSPromise.h>
+#include <JavaScriptCore/ProxyObject.h>
 #include "PathInlines.h"
 #include "wtf/text/StringView.h"
 
@@ -549,7 +550,6 @@ JSC_DEFINE_HOST_FUNCTION(functionImportMeta__resolve,
     if (!from) {
         auto* thisObject = dynamicDowncast<JSC::JSObject>(thisValue);
         if (!thisObject) [[unlikely]] {
-            auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
             JSC::throwTypeError(globalObject, scope, "import.meta.resolve must be bound to an import.meta object"_s);
             RELEASE_AND_RETURN(scope, JSC::JSValue::encode(JSC::JSValue {}));
         }
@@ -561,7 +561,6 @@ JSC_DEFINE_HOST_FUNCTION(functionImportMeta__resolve,
         if (pathProperty && pathProperty.isString()) [[likely]] {
             from = pathProperty;
         } else {
-            auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
             JSC::throwTypeError(globalObject, scope, "import.meta.resolve must be bound to an import.meta object"_s);
             RELEASE_AND_RETURN(scope, JSC::JSValue::encode(JSC::JSValue {}));
         }
@@ -712,6 +711,38 @@ JSC_DEFINE_CUSTOM_SETTER(jsImportMetaObjectSetter_require, (JSGlobalObject * jsG
     return true;
 }
 
+JSC_DEFINE_HOST_FUNCTION(functionImportMeta__resolveBound, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto& vm = JSC::getVM(globalObject);
+    callFrame->setThisValue(callFrame->jsCallee()->getDirect(vm, builtinNames(vm).importerPrivateName()));
+    return functionImportMeta__resolve(globalObject, callFrame);
+}
+
+// Each module has its own function, so that `const { resolve } = import.meta` works.
+JSC_DEFINE_CUSTOM_GETTER(jsImportMetaObjectGetter_resolve, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, PropertyName))
+{
+    auto& vm = JSC::getVM(globalObject);
+    JSValue receiver = JSValue::decode(thisValue);
+    while (auto* proxy = dynamicDowncast<ProxyObject>(receiver))
+        receiver = proxy->target();
+    ImportMetaObject* thisObject = dynamicDowncast<ImportMetaObject>(receiver);
+    if (!thisObject) [[unlikely]]
+        return JSValue::encode(JSFunction::create(vm, defaultGlobalObject(globalObject), 0, "resolve"_s, functionImportMeta__resolve, ImplementationVisibility::Public));
+
+    if (!thisObject->resolveFunction) {
+        auto* function = JSFunction::create(vm, thisObject->globalObject(), 0, "resolve"_s, functionImportMeta__resolveBound, ImplementationVisibility::Public);
+        function->putDirect(vm, builtinNames(vm).importerPrivateName(), thisObject);
+        thisObject->resolveFunction.set(vm, thisObject, function);
+    }
+    return JSValue::encode(thisObject->resolveFunction.get());
+}
+
+JSC_DEFINE_CUSTOM_SETTER(jsImportMetaObjectSetter_resolve, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, PropertyName propertyName))
+{
+    JSObject* thisObject = JSValue::decode(thisValue).getObject();
+    return thisObject && thisObject->createDataProperty(globalObject, propertyName, JSValue::decode(value), true);
+}
+
 // Registered as a CustomValue, so `thisValue` is the prototype that holds the property, not `import.meta`.
 JSC_DEFINE_CUSTOM_GETTER(jsImportMetaObjectGetter_env, (JSGlobalObject * jsGlobalObject, JSC::EncodedJSValue thisValue, PropertyName propertyName))
 {
@@ -796,7 +827,7 @@ static const HashTableValue ImportMetaObjectPrototypeValues[] = {
     { "main"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor | PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::GetterSetterType, jsImportMetaObjectGetter_main, 0 } },
     { "path"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor | PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::GetterSetterType, jsImportMetaObjectGetter_path, 0 } },
     { "require"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor | PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::GetterSetterType, jsImportMetaObjectGetter_require, jsImportMetaObjectSetter_require } },
-    { "resolve"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::NativeFunctionType, functionImportMeta__resolve, 0 } },
+    { "resolve"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor | PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::GetterSetterType, jsImportMetaObjectGetter_resolve, jsImportMetaObjectSetter_resolve } },
     { "resolveSync"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::NativeFunctionType, functionImportMeta__resolveSync, 0 } },
     { "url"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor | PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::GetterSetterType, jsImportMetaObjectGetter_url, 0 } },
 };
@@ -811,7 +842,7 @@ static const HashTableValue ImportMetaObjectBakePrototypeValues[] = {
     { "main"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor | PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::GetterSetterType, jsImportMetaObjectGetter_main, 0 } },
     { "path"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor | PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::GetterSetterType, jsImportMetaObjectGetter_path, 0 } },
     { "require"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor | PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::GetterSetterType, jsImportMetaObjectGetter_require, jsImportMetaObjectSetter_require } },
-    { "resolve"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::NativeFunctionType, functionImportMeta__resolve, 0 } },
+    { "resolve"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor | PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::GetterSetterType, jsImportMetaObjectGetter_resolve, jsImportMetaObjectSetter_resolve } },
     { "resolveSync"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::NativeFunctionType, functionImportMeta__resolveSync, 0 } },
     { "url"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor | PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::GetterSetterType, jsImportMetaObjectGetter_url, 0 } },
 };
@@ -973,6 +1004,7 @@ void ImportMetaObject::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     Base::visitChildren(fn, visitor);
 
     visitor.append(fn->m_moduleGraph);
+    visitor.append(fn->resolveFunction);
     fn->requireProperty.visit(visitor);
     fn->urlProperty.visit(visitor);
     fn->dirProperty.visit(visitor);

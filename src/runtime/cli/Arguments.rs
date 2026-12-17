@@ -1690,7 +1690,10 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                 true => node_options::FLAGS,
                 // These ignore such a flag, and the next argument is theirs.
                 false => clap::NodeFlags {
-                    takes_value: |_| false,
+                    takes_value: match cmd {
+                        CommandTag::TestCommand => |name| name == b"env-file-if-exists",
+                        _ => |_| false,
+                    },
                     accepts_underscores: takes_node_options,
                     ..node_options::FLAGS
                 },
@@ -4122,17 +4125,32 @@ fn parse_node_module_flags(args: &clap::Args<clap::Help>, cwd: &[u8]) {
         let is_on = process_flag("--global-search-paths") == Flag::On;
         bun_core::node_module_flags::GLOBAL_SEARCH_PATHS.store(is_on, Relaxed);
     }
+    let require_module = match (
+        args.flag(b"--require-module") || args.flag(b"--experimental-require-module"),
+        args.flag(b"--no-require-module") || args.flag(b"--no-experimental-require-module"),
+    ) {
+        (false, false) => None,
+        (true, true) => {
+            Some(node_options::process_flag("--require-module") == node_options::Flag::On)
+        }
+        (enables, _) => Some(enables),
+    };
     bun_removable_features::call_removable!(
         RuntimeTranspiler,
         ReturnDefault,
         parse_flags_for_uncompiled_code,
         args,
-        cwd
+        cwd,
+        require_module
     );
 }
 
 #[inline(never)]
-fn parse_flags_for_uncompiled_code(args: &clap::Args<clap::Help>, cwd: &[u8]) {
+fn parse_flags_for_uncompiled_code(
+    args: &clap::Args<clap::Help>,
+    cwd: &[u8],
+    require_module: Option<bool>,
+) {
     use bun_core::node_module_flags::*;
     use core::sync::atomic::Ordering::Relaxed;
 
@@ -4141,12 +4159,9 @@ fn parse_flags_for_uncompiled_code(args: &clap::Args<clap::Help>, cwd: &[u8]) {
     }
     let prints_tla = args.flag(b"--experimental-print-required-tla");
     Bun__Node__PrintRequiredTLA.store(prints_tla, Relaxed);
-    if args.flag(b"--no-require-module") || args.flag(b"--no-experimental-require-module") {
+    if require_module == Some(false) {
         RequireModule::Disabled.set();
-    } else if prints_tla
-        || args.flag(b"--require-module")
-        || args.flag(b"--experimental-require-module")
-    {
+    } else if prints_tla || require_module == Some(true) {
         RequireModule::LikeNode.set();
     }
     match args.option(b"--trace-require-module") {

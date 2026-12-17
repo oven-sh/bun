@@ -734,6 +734,30 @@ describe.concurrent("--env-file", () => {
     expect((await runEnvFile(args)).stdout).toBe(stdout);
   });
 
+  test.each([
+    [["--env-file-if-exists=a.env"], "1"],
+    [["--env-file-if-exists", "a.env"], "1"],
+    [["--env-file-if-exists", "missing.env"], "undefined"],
+    [["--env-file-if-exists=a.env", "--env-file=b.env"], "2"],
+    [["--env-file=b.env", "--env-file-if-exists=a.env"], "1"],
+  ])("bun test %j", async (args, value) => {
+    using cwd = tempDir("env-file-if-exists", {
+      "a.env": "BUNTEST_A=1",
+      "b.env": "BUNTEST_A=2",
+      "env.test.js": `test("a", () => expect(String(process.env.BUNTEST_A)).toBe("${value}"));`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", ...args],
+      cwd: String(cwd),
+      env: bunEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain("1 pass");
+    expect(exitCode).toBe(0);
+  });
+
   test("explicit relative filepath", async () => {
     expect((await runEnvFile(["--env-file", "./.env.a"])).stdout).toBe("BUNTEST_A=1");
   });

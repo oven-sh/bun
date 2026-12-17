@@ -1476,7 +1476,9 @@ fn settings_after_command() -> Vec<Setting> {
         if !is_node()
             && name.starts_with(b"--")
             && !matches!(positive, b"--watch" | b"--eval" | b"--print" | b"--preload")
-            && (bun_param(name).is_some() || bun_param(positive).is_some())
+            && (bun_param(name).is_some()
+                || bun_param(positive).is_some()
+                || name == b"--env-file-if-exists")
         {
             let len = 1 + usize::from(takes_next_arg(arg, rest.get(index + 1).copied()));
             let args = rest.get(index..index + len).unwrap_or_default();

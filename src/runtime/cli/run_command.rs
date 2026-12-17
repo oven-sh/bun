@@ -1591,7 +1591,8 @@ impl Run<'_> {
                 !crate::cli::check_command::check_project_before(&ctx.args, watching)
             }
         };
-        let loaded = (!has_type_errors).then(|| vm.load_entry_point(entry));
+        let on_settled = crate::generated_bindgen::hw_exports::Bun__onEntryPointSettled;
+        let loaded = (!has_type_errors).then(|| vm.load_entry_point(entry, on_settled));
         match loaded {
             None => {}
             Some(Ok(promise)) => {
@@ -2830,7 +2831,8 @@ impl RunCommand {
         ])));
         let href = bun_url::join(&base, &core::String::clone_utf8(target));
         let url = href.to_utf8();
-        if !url.starts_with(b"file:") {
+        let local: &[u8] = if cfg!(windows) { b"file:" } else { b"file:///" };
+        if !url.starts_with(local) || bun_resolver::node_error::refuses_encoded_separator(&url) {
             return Self::boot_and_handle_error(ctx, &url, None);
         }
         let path = bun_url::path_from_file_url(&href);

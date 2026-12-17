@@ -3934,6 +3934,7 @@ impl VirtualMachine {
     pub fn load_entry_point(
         &self,
         entry_path: Option<&[u8]>,
+        on_settled_as_node: crate::host_fn::JSHostFn,
     ) -> crate::CrateResult<&JSInternalPromise> {
         let promise = self.reload_entry_point(entry_path)?;
 
@@ -3957,6 +3958,12 @@ impl VirtualMachine {
         } else {
             if promise.status() == crate::js_promise::Status::Rejected {
                 return Ok(promise);
+            }
+            if self.should_exit_like_node()
+                && promise.status() == crate::js_promise::Status::Pending
+            {
+                let reaction = on_settled_as_node;
+                (promise.to_js()).then2(self.global(), JSValue::UNDEFINED, reaction, reaction);
             }
             let is_over = || {
                 promise.status() != crate::js_promise::Status::Pending
@@ -4451,10 +4458,21 @@ fn without_nt_prefix(text: &[u8]) -> Option<bun_core::String> {
 }
 
 fn normalize_source(source: &[u8]) -> &[u8] {
-    if let Some(rest) = source.strip_prefix(b"file://") {
-        return rest;
+    let source = source.strip_prefix(b"file://").unwrap_or(source);
+    match bun_core::strings::index_of_char_usize(source, b'?') {
+        Some(mark) if starts_query_with_separator(source, mark) => &source[..mark],
+        _ => source,
     }
-    source
+}
+
+/// `/a/b.js?c=/d` is the file `/a/b.js`, if there is one and no folder `/a/b.js?c=`.
+#[cold]
+fn starts_query_with_separator(key: &[u8], mark: usize) -> bool {
+    use crate::node_module_module::stat;
+    let (path, query) = key.split_at(mark);
+    bun_paths::is_absolute(path)
+        && bun_core::strings::index_of_any(query, b"/\\")
+            .is_some_and(|end| stat(path) == 0 && stat(&key[..mark + end]) != 1)
 }
 
 // `JSGlobalObject` / `VM` are opaque `UnsafeCell`-backed ZST handles, so
@@ -6033,7 +6051,15 @@ impl VirtualMachine {
                 }),
                 _ if is_entry_url => {
                     let path = normalize_specifier_for_resolution(specifier, &mut &b""[..]);
-                    Some(NodeError::missing_file(path, jsc_vm.top_level_dir()))
+                    explain_url_failure(specifier, jsc_vm.top_level_dir())
+                        .or_else(|| Some(NodeError::missing_file(path, jsc_vm.top_level_dir())))
+                }
+                // From `--import`, which has no importer.
+                _ if mode.is_esm()
+                    && specifier.starts_with(b"file:")
+                    && bun_resolver::node_error::refuses_encoded_separator(specifier) =>
+                {
+                    explain_url_failure(specifier, jsc_vm.top_level_dir())
                 }
                 _ => refusal.map(|code| NodeError::new(code, String::new())),
             };

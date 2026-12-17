@@ -1248,16 +1248,18 @@ describe.each([[[]], [["--bun", "node"]]])("the entry point throws: bun %j", pre
     ["a tick", `process.nextTick(() => { throw new Error("later"); });`],
     ["a microtask", `queueMicrotask(() => { throw new Error("later"); });`],
     ["a rejection", `Promise.reject(new Error("later"));`],
-  ])("and %s ends the run", (_, pending) => {
+  ])("and %s ends the run", (kind, pending) => {
     const code = `${pending} throw new Error("first");`;
     // `node` stops at the throw of a script.
     const scriptTicks = isNode ? ["first"] : ["first", "later"];
+    // Only microtasks come ahead of the rejection of a module.
+    const moduleTicks = kind === "a microtask" ? ["first", "later"] : scriptTicks;
     it.concurrent.each([
       [".js", { "a.js": code }, ["a.js"], scriptTicks],
       [".cjs", { "a.cjs": code }, ["a.cjs"], scriptTicks],
       ["-e", {}, ["-e", code], scriptTicks],
-      [".mjs", { "a.mjs": code }, ["a.mjs"], ["first", "later"]],
-      ["behind an await", { "a.mjs": `await 0; ${code}` }, ["a.mjs"], ["first", "later"]],
+      [".mjs", { "a.mjs": code }, ["a.mjs"], moduleTicks],
+      ["behind an await", { "a.mjs": `await 0; ${code}` }, ["a.mjs"], moduleTicks],
     ])("%s", async (_, files, args, errors) => {
       expect(await run(files, args)).toEqual({ stdout: "", errors, exitCode: 1 });
     });

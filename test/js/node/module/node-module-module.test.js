@@ -2524,3 +2524,18 @@ describe.concurrent("CommonJS as node", () => {
     });
   }
 });
+
+test.concurrent.each([
+  ["", ["--no-require-module", "--require-module"], "loaded"],
+  ["", ["--no-experimental-require-module", "--experimental-require-module"], "loaded"],
+  ["", ["--require-module", "--no-experimental-require-module"], "ERR_REQUIRE_ESM"],
+  ["--no-require-module", ["--require-module"], "loaded"],
+  ["--require-module", ["--no-require-module"], "ERR_REQUIRE_ESM"],
+])("the last flag wins with NODE_OPTIONS=%j and %j", async (NODE_OPTIONS, flags, stdout) => {
+  using dir = tempDir("require-module-order", {
+    "main.cjs": `try { console.log(require("./a.mjs").default); } catch (e) { console.log(e.code); }`,
+    "a.mjs": `export default "loaded";`,
+  });
+  const result = await bunRun([...flags, path.join(String(dir), "main.cjs")], { NODE_OPTIONS });
+  expect(result).toMatchObject({ stdout, stderr: "", exitCode: 0 });
+});

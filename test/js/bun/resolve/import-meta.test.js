@@ -1,7 +1,7 @@
 import { spawnSync } from "bun";
 import { isModuleResolveFilenameSlowPathEnabled } from "bun:internal-for-testing";
-import { expect, it, mock } from "bun:test";
-import { bunEnv, bunExe, expectRssDeltaBelow, ospath, tempDir } from "harness";
+import { expect, it, mock, spyOn } from "bun:test";
+import { bunEnv, bunExe, bunRun, expectRssDeltaBelow, isWindows, ospath, tempDir } from "harness";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import Module from "node:module";
 import { tmpdir } from "node:os";
@@ -11,6 +11,43 @@ import sync from "./require-json.json";
 const { path, dir, dirname, filename } = import.meta;
 
 const tmpbase = tmpdir() + sep;
+
+it("import.meta.resolve belongs to its module", async () => {
+  using folder = tempDir("import-meta-detached", { "a.mjs": "export const { resolve, url } = import.meta;" });
+  const { resolve, url } = await import(join(String(folder), "a.mjs"));
+  Bun.gc(true);
+  const sibling = new URL("./b.mjs", url).href;
+  expect([resolve("./b.mjs"), resolve.call(import.meta, "./b.mjs")]).toEqual([sibling, sibling]);
+  expect(["./b.mjs", "fs"].map(resolve)).toEqual([sibling, "node:fs"]);
+  expect(resolve.name).toBe("resolve");
+  expect(import.meta.resolve).toBe(import.meta.resolve);
+});
+
+it("import.meta.resolve works through a Proxy", () => {
+  expect(new Proxy(import.meta, {}).resolve("./a.js")).toBe(import.meta.resolve("./a.js"));
+  const unbound = Reflect.get(import.meta, "resolve", {});
+  for (const receiver of [undefined, {}]) {
+    expect(() => unbound.call(receiver, "./a.js")).toThrow("must be bound to an import.meta object");
+  }
+});
+
+// Only checked on POSIX, where the URL decodes to that path.
+it.skipIf(isWindows)("import.meta.main is true for an --entry-url with an encoded separator", async () => {
+  using folder = tempDir("import-meta-entry-url", { "a/b.mjs": "console.log(import.meta.main);" });
+  const url = `${Bun.pathToFileURL(String(folder))}/a%2Fb.mjs`;
+  expect(await bunRun(["--no-warnings", "--entry-url", url])).toMatchObject({ stdout: "true", exitCode: 0 });
+});
+
+it("import.meta.resolve can be spied on and replaced", async () => {
+  using folder = tempDir("import-meta-replaced", { "a.mjs": "export default import.meta;" });
+  const { default: meta } = await import(join(String(folder), "a.mjs"));
+  const spy = spyOn(meta, "resolve").mockReturnValue("spied");
+  expect(meta.resolve("fs")).toBe("spied");
+  spy.mockRestore();
+  expect(meta.resolve("fs")).toBe("node:fs");
+  meta.resolve = () => "replaced";
+  expect([meta.resolve("fs"), import.meta.resolve("fs")]).toEqual(["replaced", "node:fs"]);
+});
 
 it("import.meta.require is settable", () => {
   const old = import.meta.require;

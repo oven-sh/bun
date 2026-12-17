@@ -939,6 +939,28 @@ throw error;`,
     expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
   });
 
+  describe.each(["", "await new Promise(setImmediate);"])("what an ES module entry point throws after %j", start => {
+    test.each(["file", "-e"])("ends it ahead of ticks (%s)", async way => {
+      const source = `${start} process.nextTick(process.exit, 0); throw new Error("boom");`;
+      const args = way === "file" ? ["a.mjs"] : ["--input-type=module", "-e", source];
+      expect(await node({ "a.mjs": source }, args)).toEqual({
+        stdout: "",
+        stderr: expect.stringContaining("Error: boom"),
+        exitCode: 1,
+      });
+    });
+
+    test("reaches a handler once, ahead of ticks", async () => {
+      const source = `process.on("uncaughtException", (e, origin) => console.log(e.message, origin));
+        ${start} process.nextTick(console.log, "tick"); queueMicrotask(() => console.log("job")); throw new Error("boom");`;
+      expect(await node({ "a.mjs": source }, ["a.mjs"])).toEqual({
+        stdout: "job\nboom unhandledRejection\ntick\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+  });
+
   test("what -e throws after a preload ends it ahead of ticks and jobs", async () => {
     const script = `process.nextTick(console.log, "tick"); queueMicrotask(() => console.log("job")); throw new Error("boom");`;
     const { stdout, stderr, exitCode } = await node({ "p.js": "" }, ["-r", "./p.js", "-e", script]);
@@ -1753,6 +1775,67 @@ throw error;`,
         "b.ts": "module.exports = 'ts'",
       };
       expect(await node(files, ["a.js"])).toEqual({ stdout: "js\n", stderr: "", exitCode: 0 });
+    });
+
+    test("import.meta.main is true when a resolve hook adds a query to the entry point", async () => {
+      const files = {
+        "hook.mjs": `import { registerHooks } from "node:module";
+          registerHooks({ resolve: (specifier, context, next) => ({ url: next(specifier, context).url + "?v=1" }) });`,
+        "a.mjs": `console.log(import.meta.main);`,
+      };
+      expect(await node(files, ["--import", "./hook.mjs", "a.mjs"])).toEqual({
+        stdout: "true\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test("--import refuses an encoded separator in the path of a file: URL only", async () => {
+      using dir = tempDir("import-encoded", { "a/b.mjs": `console.log("loaded");` });
+      const run = (name: string) =>
+        node({ "main.mjs": "" }, ["--import", `${Bun.pathToFileURL(String(dir))}/${name}`, "main.mjs"]);
+      expect(await Promise.all([run("a%2Fb.mjs"), run("a/b.mjs?c=%2F")])).toEqual([
+        { stdout: "", stderr: expect.stringContaining("ERR_INVALID_MODULE_SPECIFIER"), exitCode: 1 },
+        { stdout: "loaded\n", stderr: "", exitCode: 0 },
+      ]);
+    });
+
+    test("without module hooks, a type that names no loader makes no second module", async () => {
+      const files = {
+        "main.mjs": `import "./a.mjs"; import "./a.mjs" with { type: "other" }; import { a } from "./b.mjs"; console.log(a);`,
+        "a.mjs": `console.log("ran"); export const a = 1;`,
+        "b.mjs": `export * from "./a.mjs"; export * from "./a.mjs" with { type: "other" };`,
+      };
+      expect(await node(files, ["main.mjs"])).toEqual({ stdout: "ran\n1\n", stderr: "", exitCode: 0 });
+    });
+
+    test("a file: URL with an encoded separator is refused", async () => {
+      const files = {
+        "a/b.mjs": `console.log("loaded");`,
+        "main.mjs": `for (const name of ["a%2Fb.mjs", "c/..%2fa/b.mjs", "a%5Cb.mjs"])
+          await import(new URL(name, import.meta.url)).catch(e => console.log(e.code));`,
+      };
+      const code = "ERR_INVALID_MODULE_SPECIFIER";
+      expect(await node(files, ["main.mjs"])).toEqual({
+        stdout: `${code}\n${code}\n${code}\n`,
+        stderr: "",
+        exitCode: 0,
+      });
+      expect(await node(files, ["--entry-url", "./a%2Fb.mjs"])).toEqual({
+        stdout: "",
+        stderr: expect.stringContaining(code),
+        exitCode: 1,
+      });
+    });
+
+    // On Windows the host names a share.
+    test.skipIf(isWindows)("--entry-url refuses a host", async () => {
+      using dir = tempDir("entry-url-host", { "a.mjs": `console.log("loaded");` });
+      expect(await node({}, ["--entry-url", `file://host${dir}/a.mjs`])).toEqual({
+        stdout: "",
+        stderr: expect.stringContaining("ERR_INVALID_FILE_URL_HOST"),
+        exitCode: 1,
+      });
     });
 
     test("--conditions and --entry-url", async () => {

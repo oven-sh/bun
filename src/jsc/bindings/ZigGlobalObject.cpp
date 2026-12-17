@@ -4253,6 +4253,9 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
 #else
             bool isLocalFileURL = url.isValid() && !url.isEmpty() && url.host().isEmpty();
 #endif
+            // Left as a URL, it gets Node's error from the resolver.
+            if (Bun__pretendsToBeNode && url.path().contains('%') && (url.path().containsIgnoringASCIICase("%2f"_s) || url.path().containsIgnoringASCIICase("%5c"_s))) [[unlikely]]
+                isLocalFileURL = false;
             if (isLocalFileURL) {
                 keyString = fileURLToModuleKey(url);
                 isPathFromURL = true;

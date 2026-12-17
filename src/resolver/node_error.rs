@@ -137,6 +137,12 @@ pub fn has_encoded_separator(path: &[u8]) -> bool {
     (crate::package_json::INVALID_PERCENT_CHARS.iter()).any(|it| strings::contains(path, it))
 }
 
+/// As `node`, the module loader refuses this `file:` URL.
+pub fn refuses_encoded_separator(url: &[u8]) -> bool {
+    bun_core::node_module_flags::pretends_to_be_node()
+        && has_encoded_separator(&url[..strings::index_of_any(url, b"?#").unwrap_or(url.len())])
+}
+
 fn is_malformed(package_json: &Path) -> bool {
     bun_sys::File::read_from(bun_sys::Fd::cwd(), package_json).is_ok_and(|contents| {
         let source = bun_ast::Source::init_path_string(package_json.as_bytes(), &*contents);

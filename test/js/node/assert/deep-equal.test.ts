@@ -1244,6 +1244,21 @@ test("a Symbol.toStringTag getter that replaces the one of typed arrays runs", (
   expect(() => assert.deepStrictEqual(new Tagged(1), new Tagged(1))).toThrow("from the getter");
 });
 
+test("views are compared by their type, not by a custom Symbol.toStringTag", () => {
+  const tagged = (view: object) => Object.defineProperty(view, Symbol.toStringTag, { value: "Tagged" });
+  for (const compare of [assert.deepEqual, assert.deepStrictEqual] as ((a: object, b: object) => void)[]) {
+    compare(tagged(Uint8Array.of(1)), Uint8Array.of(1));
+    compare(new DataView(new ArrayBuffer(1)), tagged(new DataView(new ArrayBuffer(1))));
+    expect(() => compare(tagged(Uint8Array.of(1)), Uint8Array.of(2))).toThrow(assert.AssertionError);
+    expect(() => compare(tagged(Uint8Array.of(1)), tagged(Int8Array.of(1)))).toThrow(assert.AssertionError);
+    for (const prototype of [null, tagged({})]) {
+      expect(() => compare(Uint8Array.of(1), Object.setPrototypeOf(Uint8Array.of(1), prototype))).toThrow(
+        assert.AssertionError,
+      );
+    }
+  }
+});
+
 describe("detached ArrayBuffer", () => {
   function detached() {
     const buf = new ArrayBuffer(4);

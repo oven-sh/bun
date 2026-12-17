@@ -2264,7 +2264,6 @@ describe("bundler", () => {
     bundleErrors: {
       "/in.js": [`Could not resolve: "./Dir1/file.js"`, `Could not resolve: "./dir2/file.js"`],
     },
-    run: true,
   });
   // Warn when importing something inside node_modules
   itBundled("extra/CaseSensitiveImport4", {

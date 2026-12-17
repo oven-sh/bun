@@ -322,7 +322,7 @@ export interface BundlerTestInput {
    *
    * Pass an object mapping filenames to an array of error strings that file should contain.
    */
-  bundleErrors?: true | Record<string, readonly string[]>;
+  bundleErrors?: Record<string, readonly string[]>;
   /**
    * Same as bundleErrors except for warnings. Bundle should still succeed.
    */
@@ -628,6 +628,9 @@ function expectBundled(
   if (bundleErrors && onAfterBundle) {
     throw new Error(`expectBundled("${id}", ...): onAfterBundle never runs with bundleErrors. Use onAfterApiBundle.`);
   }
+  for (const key of ["run", "capture", "assertNotPresent", "dce", "snapshotSourceMap", "expectExactFilesize"] as const) {
+    if (bundleErrors && opts[key]) throw new Error(`expectBundled("${id}", ...): ${key} never runs with bundleErrors.`);
+  }
   if (onAfterApiBundle && resolveBackend(opts) !== "api") {
     throw new Error(`expectBundled("${id}", ...): onAfterApiBundle only runs with backend: "api".`);
   }
@@ -653,7 +656,6 @@ function expectBundled(
     if (!dryRun) console.error(`[aot] bundle: ${id}`);
   }
   if (metafile === true) metafile = "/metafile.json";
-  if (bundleErrors === true) bundleErrors = {};
   if (bundleWarnings === true) bundleWarnings = {};
   const useOutFile = compile
     ? true

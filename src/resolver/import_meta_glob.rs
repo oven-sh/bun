@@ -87,7 +87,6 @@ impl Resolver<'_> {
         glob: &[u8],
     ) -> Option<GlobInDir> {
         let package_json = dir_info.package_json_for_module_type?;
-        self.look_for_threads_condition(package_json.imports.as_ref()?);
         // Hides the glob's escapes while resolving, so that only the separators become `/`.
         const ESCAPE: u8 = 1;
         let swap = |bytes: &[u8], from: u8, to: u8| -> Vec<u8> {
@@ -100,6 +99,7 @@ impl Resolver<'_> {
         let resolution = ESModule {
             conditions: &self.opts.conditions.import,
             debug_logs: None,
+            has_seen_threads_condition: self.has_seen_threads_condition.as_mut(),
             stack_check: bun_core::StackCheck::init(),
         }
         .resolve_imports(&specifier, &package_json.imports.as_ref()?.root);

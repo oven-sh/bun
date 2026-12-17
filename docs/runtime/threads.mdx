@@ -767,9 +767,11 @@ The condition belongs to the whole program. It matches on the main thread, on ev
 | `bun build`                        | With `--conditions=threads`                                                |
 | `bun check`, `tsc` and your editor | With `"customConditions": ["threads"]` in `tsconfig.json`                  |
 
-A bundle or a `--no-aot` executable keeps the files that its build chose, even if you turn threads on when you run it.
+`bun test --changed` selects tests with the condition only if you pass `--useJSThreads`, even with `--aot`. It doesn't follow an `import` of a name that starts with `#`.
 
-The compiler looks for `Thread` without the condition, so a file that's only reachable through it never turns threads on. `bun compile` needs the flag for a program that doesn't load without the condition, so give every `"threads"` entry a fallback with the same exports. If the compiler finds `Thread` and a package has the condition, it loads the program a second time. A plugin's `onResolve()` and `onLoad()` then run again, but `onStart()` doesn't. If a plugin collects state from the files that it loads, pass `--useJSThreads` in `execArgv`, so that the compiler loads the program once.
+A bundle or a `--no-aot` executable keeps the files that its build chose, even if you turn threads on or off when you run it. Without threads, a file that uses `ThreadLocal` throws. Macros, and a plugin's calls to `Bun.resolveSync()`, get the condition only if the process that builds has threads on. In a plugin, return nothing from `onResolve()` to let the build choose the file.
+
+The compiler looks for `Thread` without the condition, so a file that's only reachable through it never turns threads on. `bun compile` needs the flag for a program that doesn't load without the condition, so give every `"threads"` entry a fallback with the same exports. If the compiler finds `Thread` and an import passed over the condition, it loads the program a second time. A plugin's `onResolve()` and `onLoad()` then run again, and so do the macros of imported HTML pages. `onStart()` doesn't, so a plugin that collects files gets duplicates and the replaced files. To avoid that, pass `--useJSThreads` in `execArgv`, so that the compiler loads the program once.
 
 ## Files, network and processes
 

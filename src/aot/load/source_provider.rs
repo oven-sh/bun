@@ -138,7 +138,7 @@ pub trait SourceProvider: Sync {
         false
     }
 
-    /// A package has that condition.
+    /// A lookup has passed over that condition.
     fn note_threads_condition(&self) {}
 
     /// This load has found that the program has threads.

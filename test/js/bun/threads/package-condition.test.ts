@@ -83,6 +83,15 @@ function project(files: Record<string, string> = {}) {
   };
 }
 
+// Four at a time: a compile takes half a gigabyte in a build with assertions.
+let free = 4;
+const waiting: (() => void)[] = [];
+async function compiledProject(files: Record<string, string> = {}) {
+  const it = project(files);
+  if (--free < 0) await new Promise<void>(resolve => waiting.push(resolve));
+  return { ...it, [Symbol.dispose]: () => (free++, waiting.shift()?.(), it[Symbol.dispose]()) };
+}
+
 describe.concurrent("bun run", () => {
   test("matches on the main thread, on a Thread and in a Worker", async () => {
     using it = project();
@@ -127,7 +136,7 @@ describe.concurrent("bun run", () => {
   test(
     "--aot without the flag checks the files that run",
     async () => {
-      using it = project({
+      using it = await compiledProject({
         "main.mjs": `import { variant } from "imported"; if (process.argv[2]) new Thread(() => {}); console.log(JSON.stringify(variant));`,
         "node_modules/imported/threads.mjs": `export const = ;`,
         "other.mjs": `import { variant } from "exported"; console.log(JSON.stringify(variant));`,
@@ -142,7 +151,7 @@ describe.concurrent("bun run", () => {
   test(
     "--aot",
     async () => {
-      using it = project();
+      using it = await compiledProject();
       expect(await it.bun(["run", "--aot", "--useJSThreads", "everywhere.mjs"])).toEqual([threads, threads, threads]);
       expect(await it.bun(["run", "--aot", "no-thread.mjs"])).toEqual(withoutThreads);
     },
@@ -164,7 +173,7 @@ describe.concurrent("bun test", () => {
   ])(
     "%s with %s",
     async (flags, value, variant) => {
-      using it = project({ "a.test.js": testFile(value) });
+      using it = await compiledProject({ "a.test.js": testFile(value) });
       expect(await it.bun(["test", ...flags.split(" "), "a.test.js"])).toEqual(all(variant));
     },
     compiles,
@@ -173,11 +182,37 @@ describe.concurrent("bun test", () => {
   test(
     "--aot runs tests that only load with the condition",
     async () => {
-      using it = project({
+      using it = await compiledProject({
         "a.test.js": testFile("new Thread(ways).asyncJoin()"),
         "node_modules/imported/plain.mjs": "export {};",
       });
       expect(await it.bun(["test", "--aot", "a.test.js"])).toEqual(threads);
+    },
+    compiles,
+  );
+
+  test.each([
+    ["--useJSThreads", "threads", "1 pass"],
+    ["--useJSThreads", "plain", "no test files are affected"],
+    ["--aot --useJSThreads", "threads", "1 pass"],
+    ["--aot", "plain", "1 pass"],
+  ])(
+    "--changed with %s, after a change to the %s file",
+    async (flags, folder, said) => {
+      using it = await compiledProject({
+        "package.json": JSON.stringify({ imports: { "#parts/*": either("./threads/*", "./plain/*") } }),
+        "threads/a.mjs": `export default "threads";`,
+        "plain/a.mjs": `export default "plain";`,
+        "a.test.js": `
+          const parts = import.meta.glob("#parts/*.mjs", { eager: true });
+          test("parts", () => new Thread(() => console.log(parts)).join());`,
+        "empty.gitconfig": "",
+      });
+      const env = { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(it.cwd, "empty.gitconfig") };
+      for (const args of ["init", "add .", "-c user.name=test -c user.email=test@example.com commit -m first"])
+        await it.succeed(["git", ...args.split(" ")], env);
+      await Bun.write(join(it.cwd, folder, "a.mjs"), `export default "changed";`);
+      expect((await it.succeed([bunExe(), "test", ...flags.split(" "), "--changed"], env)).stderr).toContain(said);
     },
     compiles,
   );
@@ -187,7 +222,7 @@ describe.concurrent("bun compile", () => {
   test(
     "matches in a program that uses Thread",
     async () => {
-      using it = project();
+      using it = await compiledProject();
       await it.compile("everywhere.mjs");
       expect(await it.app()).toEqual([threads, threads, threads]);
     },
@@ -197,7 +232,7 @@ describe.concurrent("bun compile", () => {
   test(
     "matches with the embedded flag",
     async () => {
-      using it = project();
+      using it = await compiledProject();
       await it.compile("no-thread.mjs", "--compile-exec-argv=--useJSThreads");
       expect(await it.app()).toEqual([threads, "function"]);
     },
@@ -207,7 +242,7 @@ describe.concurrent("bun compile", () => {
   test(
     "neither a file behind the condition nor unused code turns threads on",
     async () => {
-      using it = project({
+      using it = await compiledProject({
         "main.mjs": `import { ways } from "./ways.mjs"; import { print } from "./helpers.mjs"; print(await ways());`,
         "helpers.mjs": `
           export function print(value) { console.log(JSON.stringify(value)); }
@@ -224,7 +259,7 @@ describe.concurrent("bun compile", () => {
   test(
     "threads stay on if only the replaced file uses Thread",
     async () => {
-      using it = project({
+      using it = await compiledProject({
         "main.mjs": `import { variant } from "imported"; console.log(JSON.stringify([variant, typeof Thread]));`,
         "node_modules/imported/plain.mjs": `export const variant = new Thread(() => "plain").join();`,
       });
@@ -241,7 +276,7 @@ describe.concurrent("bun compile", () => {
   ])(
     "asks for the flag if the file for other programs %s",
     async (_, target, text) => {
-      using it = project({
+      using it = await compiledProject({
         ...manifest("exported", { exports: either("./threads.cjs", target) }),
         "node_modules/exported/plain.mjs": text,
       });
@@ -258,7 +293,7 @@ describe.concurrent("bun compile", () => {
   test(
     "unused code does not hide an error in the file for other programs",
     async () => {
-      using it = project({
+      using it = await compiledProject({
         "main.mjs": `import { variant } from "imported"; import { print } from "./helpers.mjs"; print(variant);`,
         "helpers.mjs": `
           export function print(value) { console.log(value); }
@@ -275,7 +310,7 @@ describe.concurrent("bun compile", () => {
   test(
     "matches in import.meta.glob()",
     async () => {
-      using it = project({
+      using it = await compiledProject({
         "package.json": JSON.stringify({ imports: { "#parts/*": either("./threads/*", "./plain/*") } }),
         "threads/a.mjs": `export default "threads";`,
         "plain/a.mjs": `export default "plain";`,
@@ -293,7 +328,7 @@ describe.concurrent("bun compile", () => {
   test(
     "matches in composes of a CSS module",
     async () => {
-      using it = project({
+      using it = await compiledProject({
         ...manifest("styles", { exports: either("./threads.module.css", "./plain.module.css") }),
         "node_modules/styles/threads.module.css": `.threads { color: red } .base { composes: threads }`,
         "node_modules/styles/plain.module.css": `.plain { color: red } .base { composes: plain }`,
@@ -310,7 +345,7 @@ describe.concurrent("bun compile", () => {
   test(
     "matches in a package that is only in memory",
     async () => {
-      using it = project({
+      using it = await compiledProject({
         "main.cjs": `const variant = require("virtual"); console.log(JSON.stringify(new Thread(() => variant).join()));`,
         "build.mjs": `
         import { resolve } from "node:path";
@@ -330,7 +365,7 @@ describe.concurrent("bun compile", () => {
   test(
     "keeps no asset and no warning of the replaced file",
     async () => {
-      using it = project({
+      using it = await compiledProject({
         "main.mjs": `
         import { variant } from "imported";
         try { require("missing-in-main"); } catch {}
@@ -351,7 +386,7 @@ describe.concurrent("bun compile", () => {
   test.skipIf(isHardened)(
     "an external package gets it if the executable has threads",
     async () => {
-      using it = project();
+      using it = await compiledProject();
       const flags = ["--aot-allow-code-from-disk", "--compile-autoload-package-json", "--packages=external"];
       await it.compile("everywhere.mjs", ...flags);
       expect(await it.app()).toEqual([threads, threads, threads]);
@@ -364,10 +399,18 @@ describe.concurrent("bun compile", () => {
   test.each([
     ["a package has the condition", "one-thread.mjs", 2, "threads"],
     ["no package has it", "alone.mjs", 1, "alone"],
+    ["only what is not imported has it", "beside.mjs", 1, "plain"],
   ])(
     "plugins work if %s",
     async (_, entry, loads, printed) => {
-      using it = project({
+      using it = await compiledProject({
+        ...manifest("partly", {
+          exports: { ".": { import: "./index.mjs", threads: "./no.mjs" }, "./other": either("./no.mjs", "./no.mjs") },
+          imports: { "#used/*": "./used/*", "#other": either("./no.mjs", "./no.mjs") },
+        }),
+        "node_modules/partly/index.mjs": `export * from "#used/a.mjs"; globalThis.all = import.meta.glob("#used/*.mjs");`,
+        "node_modules/partly/used/a.mjs": `export const variant = "plain";`,
+        "beside.mjs": `import { variant } from "partly"; console.log(JSON.stringify(new Thread(() => variant).join()));`,
         "alone.mjs": `console.log(JSON.stringify(new Thread(() => "alone").join()));`,
         "build.mjs": `
         const calls = { start: 0, loads: 0, end: 0 };
@@ -392,7 +435,7 @@ describe.concurrent("bun compile", () => {
   test(
     "without ahead-of-time compilation, matches with the embedded flag, but not in a macro",
     async () => {
-      using it = project({
+      using it = await compiledProject({
         "macro.mjs": `import { variant } from "imported"; export const inMacro = () => variant;`,
         "main.mjs": `
         import { variant } from "imported";
@@ -434,7 +477,7 @@ describe.concurrent("types", () => {
   ])(
     "bun %s with %j",
     async (args, rest, variant) => {
-      using it = project(typed(rest));
+      using it = await compiledProject(typed(rest));
       const { stderr, exitCode } = await it.spawn([bunExe(), ...args.split(" "), "main.ts"]);
       expect(stderr.match(/is not assignable to type '.*'/g)).toEqual([`is not assignable to type '"${variant}"'`]);
       expect(exitCode).toBe(1);
@@ -467,7 +510,7 @@ describe.concurrent("bundles", () => {
   test(
     "the page of a server with threads does not get it",
     async () => {
-      using it = project({
+      using it = await compiledProject({
         ...page,
         "main.mjs": `
         import page from "./page.html";

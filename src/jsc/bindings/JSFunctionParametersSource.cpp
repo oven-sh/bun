@@ -4,7 +4,54 @@
 #include "headers-handwritten.h"
 #include <JavaScriptCore/AOTHost.h>
 #include <JavaScriptCore/FunctionExecutable.h>
+#include <JavaScriptCore/FunctionPrototype.h>
+#include <JavaScriptCore/JSBoundFunction.h>
 #include <JavaScriptCore/JSFunction.h>
+#include <JavaScriptCore/ObjectPrototype.h>
+#include <JavaScriptCore/ProxyObject.h>
+
+// What a `toString` other than that of Function.prototype or Object.prototype returns, or undefined if the function has none.
+extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue Bun__JSFunction__overriddenSource(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue encodedValue)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSC::JSValue value = JSC::JSValue::decode(encodedValue);
+    if (auto* frame = dynamicDowncast<AsyncContextFrame>(value))
+        value = frame->callback.get();
+    JSC::JSObject* function = value.getObject();
+    if (!function)
+        return JSC::JSValue::encode(JSC::jsUndefined());
+    JSC::PropertySlot slot(function, JSC::PropertySlot::InternalMethodType::Get);
+    bool hasToString = function->getPropertySlot(globalObject, vm.propertyNames->toString, slot);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!hasToString || slot.slotBase()->inherits<JSC::FunctionPrototype>() || slot.slotBase()->inherits<JSC::ObjectPrototype>())
+        return JSC::JSValue::encode(JSC::jsUndefined());
+    JSC::JSValue toString = slot.getValue(globalObject, vm.propertyNames->toString);
+    RETURN_IF_EXCEPTION(scope, {});
+    auto callData = JSC::getCallData(toString);
+    if (callData.type == JSC::CallData::Type::None)
+        return JSC::JSValue::encode(JSC::jsUndefined());
+    JSC::JSValue returned = JSC::call(globalObject, toString, callData, function, JSC::ArgList());
+    RETURN_IF_EXCEPTION(scope, {});
+    JSC::JSString* text = returned.toString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSC::JSValue::encode(text);
+}
+
+extern "C" JSC::EncodedJSValue Bun__JSFunction__behindBindingsAndProxies(JSC::EncodedJSValue encodedValue)
+{
+    JSC::JSValue value = JSC::JSValue::decode(encodedValue);
+    if (auto* frame = dynamicDowncast<AsyncContextFrame>(value))
+        value = frame->callback.get();
+    while (true) {
+        if (auto* bound = dynamicDowncast<JSC::JSBoundFunction>(value))
+            value = bound->targetFunction();
+        else if (auto* proxy = dynamicDowncast<JSC::ProxyObject>(value))
+            value = proxy->target();
+        else
+            return JSC::JSValue::encode(value);
+    }
+}
 
 // JSC's source for a function starts at its parameter list, not at `function` or its name.
 extern "C" BunString Bun__JSFunction__sourceFromParameters(JSC::EncodedJSValue encodedValue, bool* isArrowFunction)

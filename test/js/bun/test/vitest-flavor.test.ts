@@ -4483,6 +4483,176 @@ describe.concurrent("test.extend()", () => {
     });
   });
 
+  describe("a wrapper with a toString() of its own", () => {
+    const prelude = `
+      import { test as base, describe, beforeAll, afterAll, aroundAll } from "vitest";
+      const wrap = (inner, toString = () => inner.toString()) =>
+        Object.defineProperty((...args) => inner(...args), "toString", { value: toString });
+      const test = base.extend({
+        a: async ({}, use) => use("a"),
+        b: async ({}, use) => use("b"),
+        file: [async ({}, use) => use("file"), { scope: "file" }],
+      });
+      const show = ({ task, a, b }) => console.log(task.name + ":", a, b);
+    `;
+
+    test("gets the fixtures that the text names", async () => {
+      const { log, errors, exitCode } = await runTests({
+        "a.test.js": `
+          ${prelude}
+          describe("hooks without fixtures", () => {
+            beforeAll(wrap(() => console.log("beforeAll")));
+            afterAll(wrap(({}, suite) => console.log("afterAll", suite.name)));
+            base("test", () => {});
+          });
+          describe("hooks", () => {
+            test.aroundAll(wrap(async (runSuite, { file }) => { console.log("aroundAll", file); await runSuite(); }));
+            test.beforeAll(wrap(({ file }) => console.log("beforeAll", file)));
+            test.aroundEach(wrap(async (runTest, { a }) => { console.log("aroundEach", a); await runTest(); }));
+            test.beforeEach(wrap(({ b }) => console.log("beforeEach", b)));
+            test("test", () => {});
+          });
+          describe("afterEach", () => {
+            test.afterEach(wrap(({ b }) => console.log("afterEach", b)));
+            test("test", () => {});
+          });
+          test("arrow", wrap(({ a }) => console.log("arrow", a)));
+          test("function", wrap(async function ({ b: renamed }) { console.log("function", renamed); }));
+          test("method", wrap({ async method({ a }) { console.log("method", a); } }.method));
+          test("private name", wrap(new (class { #own = 1; make() { return ({ a }) => console.log("private name", a, this.#own); } })().make()));
+          test("parenthesis", wrap(({ a, c = f(), b }) => console.log("parenthesis", a, c, b)));
+          function f() { return "c"; }
+          test.for([1])("for", wrap((row, { b }) => console.log("for", row, b)));
+          test.extend({ c: wrap(({ a }, use) => use(a + "c")) })("fixture", ({ c }) => console.log("fixture", c));
+          test("twice", wrap(wrap(({ a }) => console.log("twice", a))));
+          test("bound", Object.assign(show.bind(null), { toString: () => "({ a }) => {}" }));
+          test("inherited", Object.setPrototypeOf(context => show(context), { toString: () => "({ a }) => {}" }));
+          test("getter", Object.defineProperty(context => show(context), "toString", { get: () => () => "({ a }) => {}" }));
+          test("proxy", new Proxy(show, { get: (target, key) => (key === "toString" ? () => "({ a }) => {}" : target[key]) }));
+          test("this", Object.assign(context => show(context), { text: "({ a }) => {}", toString() { return this.text; } }));
+          test("String object", wrap(show, () => new String("({ a }) => {}")));
+          test("no body", wrap(show, () => "function ({ a })"));
+          test("parameters", wrap(show, () => "({ b })"));
+          test("unclosed", wrap(show, () => "({ b }"));
+          test("native", wrap(show, () => "function () { [native code] }"));
+          test("no parameters", wrap(show, () => "a helper"));
+          test("number", wrap(show, () => 5));
+        `,
+      });
+      expect({ log, errors, exitCode }).toEqual({
+        log: [
+          "beforeAll",
+          "afterAll hooks without fixtures",
+          "aroundAll file",
+          "beforeAll file",
+          "aroundEach a",
+          "beforeEach b",
+          "afterEach b",
+          "arrow a",
+          "function b",
+          "method a",
+          "private name a 1",
+          "parenthesis a c b",
+          "for 1 b",
+          "fixture ac",
+          "twice a",
+          "bound: a undefined",
+          "inherited: a undefined",
+          "getter: a undefined",
+          "proxy: a undefined",
+          "this: a undefined",
+          "String object: a undefined",
+          "no body: a undefined",
+          "parameters: undefined b",
+          "unclosed: undefined b",
+          "native: undefined undefined",
+          "no parameters: undefined undefined",
+          "number: undefined undefined",
+        ],
+        errors: [],
+        exitCode: 0,
+      });
+    });
+
+    test("is refused for what the text says, and fails with what toString() throws", async () => {
+      const { log, results, errors, exitCode } = await runTests({
+        "a.test.js": `
+          ${prelude}
+          const throwing = message => wrap(show, () => { throw new Error(message); });
+          const attempt = fn => { try { fn(); } catch (error) { console.log(error.message); } };
+          attempt(() => test("test", throwing("test()")));
+          attempt(() => test.for([1])("test", throwing("test.for()")));
+          attempt(() => beforeAll(throwing("beforeAll()")));
+          attempt(() => test.extend({ c: throwing("test.extend()") }));
+          attempt(() => test("test", Object.defineProperty(() => {}, "toString", { get() { throw new Error("getter"); } })));
+          attempt(() => test("test", new Proxy(() => {}, { get() { throw new Error("proxy"); } })));
+          attempt(() => test("test", wrap(show, () => ({ toString() { throw new Error("text"); } }))));
+          base("not extended", throwing("unreachable"));
+          test("identifier", wrap(show, () => "(context) => {}"));
+          test("rest property", wrap(show, () => "({ a, ...rest }) => {}"));
+          test("not JavaScript", wrap(show, () => "({ a }: Context) => {}"));
+          describe("beforeAll", () => {
+            beforeAll(wrap(() => console.log("unreachable"), () => "(suite) => {}"));
+            base("test", () => console.log("unreachable"));
+          });
+          describe("beforeEach", () => {
+            test.beforeEach(throwing("beforeEach()"));
+            test("test", () => console.log("unreachable"));
+          });
+          test("last", ({ a }) => console.log("last", a));
+        `,
+      });
+      const why = "fixtures are chosen by the properties it destructures";
+      expect({ log, results, errors, exitCode }).toEqual({
+        log: [
+          "test()",
+          "test.for()",
+          "beforeAll()",
+          "test.extend()",
+          "getter",
+          "proxy",
+          "text",
+          "not extended: undefined undefined",
+          "last a",
+        ],
+        results: [
+          "(pass) not extended",
+          "(fail) identifier",
+          "(fail) rest property",
+          "(fail) not JavaScript",
+          "(fail) beforeAll > (unnamed)",
+          "(fail) beforeEach > test",
+          "(pass) last",
+        ],
+        errors: [
+          `error: test() expects the first parameter of its callback to be an object destructuring pattern, received "context": ${why}`,
+          `error: test() expects the first parameter of its callback not to have a rest property: ${why}`,
+          `error: test() expects the first parameter of its callback to be an object destructuring pattern: ${why}`,
+          `error: beforeAll() expects the first parameter of its callback to be an object destructuring pattern, received "suite". The suite is the second argument: beforeAll(({}, suite) => {})`,
+          "error: beforeEach()",
+        ],
+        exitCode: 1,
+      });
+    });
+
+    test("is not a function that inherits a built-in one, or has nothing to call", async () => {
+      const { log, exitCode } = await runTests({
+        "a.test.js": `
+          ${prelude}
+          Function.prototype.toString = () => "({ b }) => {}";
+          test("replaced", ({ a }) => console.log("replaced", a));
+          test("not callable", Object.assign(({ a }) => console.log("not callable", a), { toString: 1 }));
+          test("of Object", Object.setPrototypeOf(({ a }) => console.log("of Object", a), Object.prototype));
+          test("no prototype", Object.setPrototypeOf(({ a }) => console.log("no prototype", a), null));
+        `,
+      });
+      expect({ log, exitCode }).toEqual({
+        log: ["replaced a", "not callable a", "of Object a", "no prototype a"],
+        exitCode: 0,
+      });
+    });
+  });
+
   test("a fixture that fails", async () => {
     const { log, results, errors, stderr, exitCode } = await runTests({
       "a.test.js": `

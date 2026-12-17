@@ -361,9 +361,9 @@ pub(crate) fn call_as_function<'a>(
     };
     let parameter: Option<SharedContextParameter> = match args.callback {
         Some(callback) if !this.fixtures.is_empty() && this.mode == Mode::Test => Some(Rc::new(core::cell::OnceCell::from(if this.each.is_empty() {
-            ContextParameter::of(callback, 0)
+            ContextParameter::of(global, callback, 0)?
         } else if this.rows == Rows::For {
-            ContextParameter::of(callback, 1)
+            ContextParameter::of(global, callback, 1)?
         } else {
             ContextParameter::Absent
         }))),

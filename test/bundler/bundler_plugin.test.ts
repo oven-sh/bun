@@ -2267,6 +2267,17 @@ describe("bundler", () => {
         expect(await build(builtin, resolveEverything)).toMatchObject({ success: true, logs: [] });
       });
 
+      test.each(["data:text/javascript,", "./barrel.js"])("a plain empty data URL is not disabled: %s", async from => {
+        const files = {
+          "entry.js": `import { typo } from "${from}"; f(typo)`,
+          "barrel.js": `export * from "data:text/javascript,"`,
+        };
+        expect(await build(files, resolveEverything)).toMatchObject({
+          success: false,
+          logs: [expect.stringContaining("No matching export")],
+        });
+      });
+
       test("the path of a disabled file can be imported", async () => {
         const files = {
           "entry.js": ``,

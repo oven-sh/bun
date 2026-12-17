@@ -63,10 +63,15 @@ The runtime handles some events from other sources as HTTP events, because they 
 
 An optional `error` handler on the exported object can handle the error. If it returns a `Response` with a 2xx status, the invocation succeeds with the body of that `Response`. In all other cases, the invocation fails with the error that `fetch` threw.
 
-A `Response` with an error status that `fetch` returns does not fail the invocation. Some frameworks catch an error and return a `Response` with status 500, for example the default error handler of Hono. To fail the invocation, throw the error again from the error handler of the framework. For an HTTP event, the client then receives an empty response with status 500.
+A `Response` with an error status that `fetch` returns does not fail the invocation. Some frameworks catch an error and return a `Response` with status 500, for example the default error handler of Hono. To fail the invocation, throw the error again from the error handler of the framework. For an HTTP event, the client then receives an empty response with status 500. Keep the response of an error that carries one, for example an `HTTPException` of Hono:
 
 ```ts
+import { HTTPException } from "hono/http-exception";
+
 app.onError(error => {
+  if (error instanceof HTTPException) {
+    return error.getResponse();
+  }
   throw error;
 });
 ```

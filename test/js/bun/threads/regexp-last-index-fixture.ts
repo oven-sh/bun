@@ -1,8 +1,10 @@
+import { heapStats } from "bun:jsc";
+
 const text = "aa bb cc dd";
 const numbers = Array.from({ length: 20 }, (_, i) => i).join();
 
-// meanwhile() runs a function on another thread and waits for it, without a synchronization point on this one.
-const mailbox: { work: (() => unknown) | null; isOpen: boolean } = { work: null, isOpen: true };
+// meanwhile() runs a function on another thread and waits for it, without setting this one aside.
+const mailbox: { work: (() => unknown) | null; isOpen: boolean; regExp?: RegExp } = { work: null, isOpen: true };
 function startOtherThread() {
   new Thread(() => {
     while (mailbox.isOpen) {
@@ -17,14 +19,6 @@ function startOtherThread() {
 function meanwhile(work: () => unknown) {
   mailbox.work = work;
   while (mailbox.work);
-}
-// Plain accesses may be reordered. x64 keeps two loads or two stores in order, and a fence would only hide a short race.
-const fenceWord = new Int32Array(new SharedArrayBuffer(4));
-const isOrdered = process.arch === "x64";
-function keepOrder() {
-  if (isOrdered) return;
-  Atomics.store(fenceWord, 0, 0);
-  Atomics.load(fenceWord, 0);
 }
 
 function disturb(regExp: RegExp) {
@@ -109,23 +103,26 @@ function scanInLoops(subject: string, between: (regExp: RegExp) => unknown) {
 }
 
 function freezeUnderStores(flags: string) {
-  const box = { regExp: new RegExp(pattern, flags), refused: 0 };
+  const box = { regExp: new RegExp(pattern, flags), begun: 0, refused: 0 };
   const rounds = 300;
+  let changes = 0;
   const thread = new Thread(() => {
     for (let round = 0, last; round < rounds; round++) {
       while (box.regExp === last);
       const regExp = (last = box.regExp);
+      regExp.lastIndex = 1;
+      Atomics.add(box, "begun", 1);
       try {
         for (let i = 1; ; i++) regExp.lastIndex = i;
       } catch {
+        if (regExp.lastIndex !== 0) changes++;
         Atomics.add(box, "refused", 1);
       }
     }
   });
-  let changes = 0;
   for (let round = 0; round < rounds; round++) {
     const { regExp } = box;
-    while (regExp.lastIndex < 10);
+    while (Atomics.load(box, "begun") === round);
     const { lastIndex } = Object.defineProperty(regExp, "lastIndex", { writable: false });
     while (Atomics.load(box, "refused") === round);
     if (regExp.lastIndex !== lastIndex) changes++;
@@ -162,9 +159,8 @@ const cases: Record<string, () => unknown> = {
     startOtherThread();
     return repeat(() =>
       scanInLoops(text.slice(Date.now() > 0 ? 6 : 0), regExp => {
-        const seen = lastIndexOnOtherThread(regExp);
         disturb(regExp);
-        return seen;
+        return regExp.lastIndex;
       }),
     );
   },
@@ -173,6 +169,7 @@ const cases: Record<string, () => unknown> = {
     startOtherThread();
     const regExps = [words, constructed, /b/g, /bb c/g, /x/g, /x+y/g, /\u4e16/g];
     const replace = (regExp: RegExp) => {
+      disturb(regExp);
       text.replace(regExp, "-");
       const seen = lastIndexOnOtherThread(regExp);
       disturb(regExp);
@@ -185,12 +182,12 @@ const cases: Record<string, () => unknown> = {
     return [...new Set(results)];
   },
 
-  "the first match behind a synchronization point"() {
+  "a match that converts lastIndex"() {
     startOtherThread();
     return repeat(() =>
       [3, 6.5, "9", { valueOf: () => 3 }, 50, -1].map(start => {
-        meanwhile(() => Reflect.set(word, "lastIndex", start));
-        Atomics.load(mailbox, "isOpen");
+        Reflect.set(word, "lastIndex", start);
+        disturb(word);
         word.test(text);
         disturb(word);
         return word.lastIndex;
@@ -207,8 +204,8 @@ const cases: Record<string, () => unknown> = {
       for (const regExp of regExps) regExp.test(text);
       meanwhile(() => regExps.forEach(regExp => (regExp.lastIndex = 1)));
       const areKept = regExps.every((regExp, i) => regExp.lastIndex === 3 * (i % 3) + 3);
-      Atomics.load(mailbox, "isOpen");
-      return [areKept, regExps.every(regExp => regExp.lastIndex === 1)];
+      for (const regExp of regExps) regExp.test("");
+      return [areKept, regExps.every(regExp => regExp.lastIndex === 0)];
     });
   },
 
@@ -218,6 +215,7 @@ const cases: Record<string, () => unknown> = {
     return repeat(() =>
       holders.flatMap(holder =>
         [1, 1, 5].flatMap(position => {
+          disturb(holder as RegExp);
           holder.lastIndex = position;
           const seen = lastIndexOnOtherThread(holder as RegExp);
           disturb(holder as RegExp);
@@ -241,7 +239,7 @@ const cases: Record<string, () => unknown> = {
     );
   },
 
-  "the last store to a contended RegExp"() {
+  "the last store of this thread"() {
     startOtherThread();
     const seen = (regExp: RegExp) => (Atomics.load(mailbox, "isOpen"), Number(regExp.lastIndex));
     const endings: ((regExp: RegExp) => unknown)[] = [
@@ -266,33 +264,167 @@ const cases: Record<string, () => unknown> = {
     return [before.join(), regExps.map(seen).join()];
   },
 
-  // Two threads take turns to count up, by a plain variable.
-  "a contended lastIndex never goes back"() {
-    const state = { count: 0, isDone: false };
-    const writers = [0, 1].map(
-      parity =>
-        new Thread(() => {
-          while (!state.isDone) {
-            const { count } = state;
-            if (count % 2 !== parity) continue;
-            keepOrder();
-            word.lastIndex = count + 1;
-            keepOrder();
-            state.count = count + 1;
-          }
-        }),
-    );
-    let mistakes = 0;
-    for (let i = 0, last = 0; i < 100_000 || last < 100; i++) {
-      const least = Math.max(last, state.count);
-      keepOrder();
-      last = word.lastIndex;
-      if (last < least) mistakes++;
-      if (i % 25_000 === 0) Bun.gc(true);
+  "loops that begin at zero"() {
+    const regExp = /\d+/g;
+    regExp.test(numbers);
+    function count() {
+      let matches = 0;
+      for (let i = 0; i < 200; i++) while (regExp.exec(numbers)) matches++;
+      return matches;
     }
-    state.isDone = true;
-    for (const writer of writers) writer.join();
-    return [mistakes, word.lastIndex - state.count];
+    return [...[0, 1, 2, 3].map(() => new Thread(count)).map(thread => thread.join()), regExp.lastIndex];
+  },
+
+  "a carrier that is used again"() {
+    const regExps = Array.from({ length: 300 }, () => /\w+ ?/y);
+    const seen = new Set<number>();
+    const endings = [() => {}, () => JSON.parse("{"), async () => await null, () => new Promise(setImmediate)];
+    for (const end of [...endings, ...endings]) {
+      const thread = new Thread(() => {
+        for (const regExp of regExps) (seen.add(regExp.lastIndex), regExp.test(text));
+        return end();
+      });
+      try {
+        thread.join();
+      } catch {}
+    }
+    return [...seen];
+  },
+
+  async "threads that wait"() {
+    const lock = new Lock();
+    const waits: (() => unknown)[] = [
+      () => new Thread(() => (word.lastIndex = 1)).join(),
+      () => new Thread(() => Bun.gc(true)).join(),
+      () => lock.hold(() => new Thread(() => {}).join()),
+      () => new Thread(() => Bun.gc(true)).asyncJoin(),
+      () => new Promise(setImmediate),
+    ];
+    const regExps = [word, ...Array.from({ length: 599 }, () => /\w+ ?/y)];
+    async function countMistakes(length: number) {
+      const own = regExps.slice(0, length);
+      let mistakes = 0;
+      for (const [round, wait] of waits.entries()) {
+        const valueAt = (i: number) => ((i + round) % 4 === 3 ? 0 : length + round + i);
+        own.forEach((regExp, i) => Reflect.set(regExp, "lastIndex", i === 100 ? [valueAt(i)] : valueAt(i)));
+        await wait();
+        mistakes += own.filter((regExp, i) => Number(regExp.lastIndex) !== valueAt(i)).length;
+      }
+      return mistakes;
+    }
+    return Promise.all([1, 8, 20, 600].map(length => new Thread(countMistakes, length).asyncJoin()));
+  },
+
+  "threads that change carriers"() {
+    const regExps = Array.from({ length: 20 }, () => /\d+/g);
+    const lock = new Lock();
+    const condition = new Condition();
+    let turn = 0;
+    function takeTurns(index: number) {
+      const found: unknown[] = [];
+      for (let i = 0; i < 20; i++) {
+        found.push(...new Set(regExps.slice(0, 1 + 6 * index).map(regExp => regExp.exec(numbers)?.[0])));
+        lock.hold(() => {
+          while (turn % 4 !== index) condition.wait(lock);
+          turn++;
+          condition.notifyAll();
+        });
+      }
+      return found.join();
+    }
+    return [...new Set([0, 1, 2, 3].map(index => new Thread(takeTurns, index)).map(thread => thread.join()))];
+  },
+
+  // A new RegExp at the address of a dead one must not get its value.
+  "RegExps that die while their thread waits"() {
+    const thread = new Thread(() => {
+      let mistakes = 0;
+      let alive = 0;
+      for (let round = 0; round < 4; round++) {
+        for (let i = 0; i < 2000; i++) {
+          const regExp = (mailbox.regExp = new RegExp(pattern, "y"));
+          mistakes += regExp.lastIndex;
+          regExp.test(text);
+        }
+        alive = new Thread(() => (Bun.gc(true), heapStats().objectTypeCounts.RegExp!)).join();
+      }
+      return [mistakes, alive < 1000];
+    });
+    return thread.join();
+  },
+
+  "a RegExp that no other thread gets"() {
+    const stepAndRead = (holder: any) => (holder.test?.(text), holder.lastIndex);
+    return repeat(() => {
+      const clone = structuredClone(/\w+ ?/g);
+      const found = [(clone.test(text), clone.lastIndex), stepAndRead(clone), stepAndRead({ lastIndex: 7 })];
+      const sharedLater = /\w+ ?/y;
+      found.push(RegExp(clone).lastIndex, (sharedLater.test(text), sharedLater.lastIndex));
+      return [...found, new Thread(() => RegExp(sharedLater).lastIndex).join(), sharedLater.lastIndex];
+    });
+  },
+
+  "a match that does not use lastIndex converts it"() {
+    const regExp = /b+/;
+    let calls = 0;
+    Reflect.set(regExp, "lastIndex", { valueOf: () => calls++ });
+    const match = () => repeat(() => regExp.test(text));
+    return [new Thread(() => (match(), regExp.lastIndex)).join(), calls, (match(), calls)];
+  },
+
+  "an object in lastIndex does not outlive its use"() {
+    const kept = Array.from({ length: 200 }, () => new RegExp(pattern, "y"));
+    for (const regExp of kept) {
+      const other = (mailbox.regExp = new RegExp(pattern, "y"));
+      Reflect.set(other, "lastIndex", new WeakSet([other]));
+      Object.assign(other.lastIndex, { other });
+      Reflect.set((mailbox.regExp = regExp), "lastIndex", new WeakSet());
+    }
+    const count = () => (Bun.gc(true), Math.round((heapStats().objectTypeCounts.WeakSet ?? 0) / 100));
+    const before = count();
+    for (const regExp of kept) regExp.lastIndex = 1;
+    return [before, count(), kept.every(regExp => regExp.lastIndex === 1)];
+  },
+
+  "a species constructor that returns a RegExp of the program"() {
+    const regExp = Object.assign(/\w+ ?/g, {
+      constructor: { [Symbol.species]: new Proxy(Object, { construct: () => words }) },
+    });
+    const matches = text.matchAll(regExp);
+    matches.next();
+    words.lastIndex = 6;
+    return [new Thread(() => words.lastIndex).join(), matches.next().value?.index];
+  },
+
+  "a step of an iterator that throws"() {
+    class Refusing extends RegExp {
+      exec(subject: string) {
+        const match = super.exec(subject);
+        if (match?.index === 3) throw new Error();
+        return match;
+      }
+    }
+    const matches = text.matchAll(new Refusing(words));
+    function next() {
+      try {
+        return matches.next().value?.index;
+      } catch {
+        return "threw";
+      }
+    }
+    return [next(), new Thread(next).join(), next()];
+  },
+
+  "what is given to another thread"() {
+    class Subclass extends RegExp {}
+    function* scanWith(regExp: RegExp) {
+      for (let match; (match = regExp.exec(text));) yield match;
+    }
+    const iterators = [text.matchAll(words), text.matchAll(new Subclass(words)), scanWith(/\w+/g)];
+    return iterators.map(iterator => {
+      const next = () => iterator.next().value?.index;
+      return [next(), new Thread(next).join(), next()].join();
+    });
   },
 
   "matches before the first thread"() {
@@ -347,7 +479,7 @@ const cases: Record<string, () => unknown> = {
   "freezing while another thread stores": () => freezeUnderStores("y"),
   "freezing one that is neither global nor sticky": () => freezeUnderStores(""),
 
-  async "synchronization points"() {
+  async "synchronization changes nothing"() {
     startOtherThread();
     const lock = new Lock();
     const view = new Int32Array(new SharedArrayBuffer(4));
@@ -374,10 +506,9 @@ const cases: Record<string, () => unknown> = {
   },
 
   // Two threads take turns to settle what the loop awaits. They use plain variables, so that only the awaits synchronize.
-  async "a loop that changes threads at each await"() {
+  async "a loop that awaits other threads"() {
     const regExp = /\d+/g;
     const found: string[] = [];
-    const ids: number[] = [];
     const next: ((() => void) | null)[] = [null, null];
     let isDone = false;
     const threads = [0, 1].map(
@@ -397,34 +528,27 @@ const cases: Record<string, () => unknown> = {
       for (let match; found.length <= 20 && (match = regExp.exec(numbers));) {
         const index = found.push(match[0]) & 1;
         await new Promise<void>(resolve => queueMicrotask(() => (next[index] = resolve)));
-        ids.push(Thread.current.id);
       }
       isDone = true;
     })();
     await Promise.all(threads.map(thread => thread.asyncJoin()));
-    return [found.join(), ids.every((id, i) => id !== ids[i - 1])];
+    return found.join();
   },
 
-  async "an async generator that another thread has resumed"() {
+  async "an async generator that awaits another thread"() {
     const { promise, resolve } = Promise.withResolvers<void>();
-    const state = { mayResolve: false, isIdle: false };
     const generator = (async function* () {
       words.test(text);
       await promise;
       yield words.exec(text)?.index;
       yield words.exec(text)?.index;
     })();
-    new Thread(() => {
-      while (!state.mayResolve);
-      resolve();
-    });
-    generator.next().then(() => (state.isIdle = true));
-    state.mayResolve = true;
-    while (!state.isIdle);
-    for await (const index of generator) return index;
+    const first = generator.next();
+    new Thread(() => resolve()).join();
+    return [(await first).value, (await generator.next()).value];
   },
 
-  "handoff under a Lock"() {
+  "turns under a Lock"() {
     const regExp = /\d+/g;
     const lock = new Lock();
     const found: unknown[] = [];
@@ -463,5 +587,3 @@ try {
 } finally {
   mailbox.isOpen = false;
 }
-
-export {};

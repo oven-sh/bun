@@ -340,7 +340,7 @@ const cases = {
     const started = new Int32Array(1);
     const thread = new Thread(() => {
       try {
-        // Nothing here synchronizes, which would make the thread forget the RegExp.
+        // The RegExp stays among the recent ones of this thread.
         for (let i = 0; i < 2e9; i++) {
           regExp.lastIndex = i & 7;
           if (i === 100) started[0] = 1;

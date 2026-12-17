@@ -9,30 +9,47 @@ const cases = Object.entries({
   "a thread sees its own stores": ["6,6,9"],
   "a RegExp that the compiler knows": ["bb 6cc 9dd11", "0,3,3,6,6,9", "3,3,6,9,0"],
   "matches in loops": ["3 3 5 5 0 0 c 2 d 5 cc,c 2 dd,d 5"],
-  "replace() stores zero": ["0,0"],
-  "the first match behind a synchronization point": ["6,9,11,6,0,3"],
+  "replace() stores zero": ["1,0"],
+  "a match that converts lastIndex": ["6,9,11,6,0,3"],
   "more RegExps than recent entries": ["true,true"],
-  "a RegExp that is neither global nor sticky": ["1,1,1,1,5,5,1,1,1,1,5,1"],
+  "a RegExp that is neither global nor sticky": ["1,1,1,1,1,5,1,1,1,1,5,1"],
   "a literal that is given to a method of a string or of an object": [",0,3,6,9,6/6/9,6/6/9"],
-  "the last store to a contended RegExp": Array(2).fill("2,4,6,6,0,7,1,8,9,5"),
-  "a contended lastIndex never goes back": [0, 0],
-  "matches before the first thread": [6, 9, 9],
+  "the last store of this thread": Array(2).fill("2,10,6,3,0,7,7,8,9,5"),
+  "loops that begin at zero": [4000, 4000, 4000, 4000, 1],
+  "a carrier that is used again": [0],
+  "threads that wait": [0, 0, 0, 0],
+  "threads that change carriers": [numbers],
+  "RegExps that die while their thread waits": [0, true],
+  "a RegExp that no other thread gets": ["3,6,7,6,3,0,3"],
+  "a match that does not use lastIndex converts it": [0, 0, 10],
+  "an object in lastIndex does not outlive its use": [2, 0, true],
+  "a species constructor that returns a RegExp of the program": [0, 6],
+  "a step of an iterator that throws": [0, "threw", 6],
+  "what is given to another thread": ["0,3,6", "0,3,6", "0,0,3"],
+  "matches before the first thread": [6, 3, 6],
   "threads that are preempted": [0, 1, 2, 3, 4, 5],
   "other values, collection and freezing": ["cc", 8, true, 8, false],
   "many RegExps, some of which die": ["true,true"],
   "freezing while another thread stores": 0,
   "freezing one that is neither global nor sticky": 0,
-  "synchronization points": [Array(9).fill("3,1").join(" ")],
-  "a loop that changes threads at each await": [numbers, true],
-  "an async generator that another thread has resumed": 6,
-  "handoff under a Lock": numbers,
+  "synchronization changes nothing": [Array(9).fill("3,3").join(" ")],
+  "a loop that awaits other threads": numbers,
+  "an async generator that awaits another thread": [3, 6],
+  "turns under a Lock": Array.from({ length: 20 }, (_, i) => i >> 1).join(),
   "tokenizers that share a RegExp": [3, 6, 9, 11],
 }).map(([name, result]) => [name, JSON.stringify(result)]);
 
-const run = (...cmd: string[]) => runWith(bunEnv, ...cmd);
+const oneCarrier = { BUN_JSC_jsThreadCarriers: "1" };
+const optionsOfCase: Record<string, object> = {
+  "threads that are preempted": oneCarrier,
+  "a carrier that is used again": oneCarrier,
+  "threads that wait": oneCarrier,
+  "RegExps that die while their thread waits": oneCarrier,
+  "threads that change carriers": { BUN_JSC_jsThreadCarriers: "2", BUN_JSC_jsThreadsMoveAtEveryWait: "1" },
+};
 
-async function runWith(env: typeof bunEnv, ...cmd: string[]) {
-  if (cmd.includes("threads that are preempted")) env = { ...env, BUN_JSC_jsThreadCarriers: "1" };
+async function run(...cmd: string[]) {
+  const env = { ...bunEnv, ...optionsOfCase[cmd.at(-1)!] };
   await using proc = Bun.spawn({ cmd, env, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout: stdout.trim(), stderr, exitCode };
@@ -63,9 +80,70 @@ describe.each([
   test.each(cases)("%s", async (name, stdout) => {
     expect(await run(executable, name)).toEqual({ stdout, stderr: "", exitCode: 0 });
   });
+});
 
-  test.each(cases)("striped at the first conflict: %s", async (name, stdout) => {
-    const env = { ...bunEnv, BUN_JSC_contendedWritesToStripeMap: "1" };
-    expect(await runWith(env, executable, name)).toEqual({ stdout, stderr: "", exitCode: 0 });
+// The analysis knows more of these than of the fixture.
+describe.each([
+  [
+    "RegExps that change threads without a race",
+    "0,2,2,0,0,aa",
+    String.raw`
+      const text = "aa bb cc";
+      const onlyRead = /\w+/g;
+      onlyRead.test(text);
+      function* scan() { const regExp = /\w+/g; for (let match; (match = regExp.exec(text));) yield match[0]; }
+      const box = { regExp: null };
+      const result = new Thread(() => { const regExp = /\w+/g; regExp.test(text); return { regExp, at: regExp.lastIndex }; }).join();
+      new Thread(() => { const regExp = new RegExp(text[0], "y"); regExp.test(text); box.regExp = regExp; }).join();
+      const scanner = new Thread(() => { const scanner = scan(); scanner.next(); return scanner; }).join();
+      const seen = new Thread(() => onlyRead.lastIndex).join();
+      console.log([seen, onlyRead.lastIndex, result.at, result.regExp.lastIndex, box.regExp.lastIndex, scanner.next().value].join());
+    `,
+  ],
+  [
+    "a read through an heir",
+    "0",
+    String.raw`
+      const regExp = /\w+/g;
+      regExp.test("aa bb");
+      const heir = Object.create(regExp);
+      console.log(String(new Thread(() => heir.lastIndex).join()));
+    `,
+  ],
+  [
+    "a loop over matchAll() begins at lastIndex",
+    "cc,dd cc,dd",
+    String.raw`
+      const word = /\w+/g;
+      function list(text, from) {
+        const found = [];
+        word.lastIndex = from;
+        for (const match of text.matchAll(word)) found.push(match[0]);
+        return found.join();
+      }
+      const text = "aa bb cc dd" + (Date.now() > 0 ? "" : "x");
+      let lists;
+      for (let i = 0; i < 2; i++) lists = [list(text, 6), new Thread(() => list(text, 6)).join()];
+      console.log(...lists);
+    `,
+  ],
+])("%s", (_, stdout, source) => {
+  let dir: ReturnType<typeof tempDir>;
+  const script = () => join(String(dir), "index.js");
+  const executable = () => join(String(dir), isWindows ? "index.exe" : "index");
+
+  beforeAll(async () => {
+    dir = tempDir("threads-regexp-last-index", { "index.js": source });
+    expect(await run(bunExe(), "compile", script(), "--outfile", executable())).toMatchObject({ exitCode: 0 });
+  }, 120_000);
+
+  afterAll(() => dir[Symbol.dispose]());
+
+  test("bun --useJSThreads", async () => {
+    expect(await run(bunExe(), "--useJSThreads", script())).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test("bun compile", async () => {
+    expect(await run(executable())).toEqual({ stdout, stderr: "", exitCode: 0 });
   });
 });

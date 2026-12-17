@@ -44,7 +44,7 @@ describe.each([
       "waitersGetTheirTurn",
       "queueDeliversEachItemOnce",
       "notifyAllCountsAndWakes",
-      "eachIsSynchronizationPointOfLastIndex",
+      "eachKeepsLastIndexOfThread",
       "conversionUnderLockSeesNewMethod",
       "threadLocalsAreApart",
       "atomicsAgreeWithRuntime",

@@ -38,8 +38,9 @@ load("./resources/harness.js", "caller relative");
     inParallel(4, () => {
         for (let i = 0; i < 1000; ++i)
             Atomics.add(regExp, "lastIndex", 1);
+        shouldBe(regExp.lastIndex, 1000);
     });
-    shouldBe(regExp.lastIndex, 4000);
+    shouldBe(regExp.lastIndex, 0);
 }
 
 for (let round = 0; round < 20; ++round) {

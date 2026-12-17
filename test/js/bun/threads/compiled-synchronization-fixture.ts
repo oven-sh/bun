@@ -347,7 +347,7 @@ const cases: Record<string, () => unknown> = {
     });
   },
 
-  eachIsSynchronizationPointOfLastIndex() {
+  eachKeepsLastIndexOfThread() {
     const lock = new Lock();
     const condition = new Condition();
     const counter = { hits: 0 };
@@ -356,8 +356,7 @@ const cases: Record<string, () => unknown> = {
     const other = new Thread(() => {
       Atomics.add(counter, "hits", 1);
       while (mail.asked >= 0) {
-        // On ARM64 the plain store to `asked` can arrive before the 1, which would then replace the 2.
-        if (mail.asked <= mail.answered || words.lastIndex !== 1) continue;
+        if (mail.asked <= mail.answered) continue;
         words.lastIndex = 2;
         Atomics.add(mail, "answered", 1);
       }
@@ -378,7 +377,7 @@ const cases: Record<string, () => unknown> = {
     }
     mail.asked = -1;
     other.join();
-    same(seen.join(""), "222222222222");
+    same(seen.join(""), "111111111111");
   },
 
   conversionUnderLockSeesNewMethod() {

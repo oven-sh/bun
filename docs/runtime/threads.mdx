@@ -24,7 +24,7 @@ description: Run a function on another core, with the same globals, modules and 
 - **Express** decodes the body for `express.json()` with **iconv-lite**, which fills its table of encodings on first use. When the first requests on two threads overlap, one can fail with `unsupported charset "UTF-8"`. To prevent that, call `require("iconv-lite").getDecoder("utf-8")` before you start the threads, on the same copy of iconv-lite that Express uses.
 - **Express** also keeps the parameters of the last match on each route. When threads share one app or router, a request can get the `req.params` of another. Create the app and its routers on each thread.
 - **TypeScript** has one scanner and one set of parser variables, so parsing throws. **Prettier** does the same on TypeScript, including code blocks in Markdown.
-- **css-tree** has one parser object, so it returns wrong results or throws. So do **stylelint** and **svgo**, which use it. svgo also parses transforms with one [`/g` regular expression](#regular-expressions), so it can misplace shapes.
+- **css-tree** has one parser object, so it returns wrong results or throws. So do **stylelint** and **svgo**, which use it.
 - **d3** keeps its timers in one list, so `forceSimulation()` can loop forever. `Delaunay` has one edge stack, so it can return a wrong result.
 - **undici** from npm, which some packages bundle, has one WebAssembly parser. Only the first thread that uses it can make HTTP/1 requests, even with a lock, and the others get a `ConcurrentAccessError`. Use `fetch()`, or [give each thread a copy](#give-each-thread-a-copy-of-a-package) and pass a `new Agent()` of that copy as the `dispatcher`.
 - **ioredis** and **redis** reconnect with a timer, which ends with the thread. If a client's socket is unref'd and its thread ends, the commands of the next thread hang. Create a client on each thread, and close it there. ioredis also passes callbacks through a module-level variable, so give each thread a copy of it, or use `Bun.RedisClient`.
@@ -298,21 +298,22 @@ lock.hold(() => {
 
 ### Regular expressions
 
-Threads can share a `/g` or `/y` regular expression if each sets `lastIndex` before it matches. A thread reads back the `lastIndex` that it stored, or that its own `exec()` or `test()` stored, whatever other threads do.
+Threads can share a `/g` or `/y` regular expression. Each thread has its own `lastIndex` for it, which starts at 0.
 
 ```ts
-const spaces = /\s*/y;
+const word = /\w+/g;
 
 // Safe to call from any number of threads.
-function skipSpaces(text: string, position: number) {
-  spaces.lastIndex = position;
-  return spaces.test(text) ? spaces.lastIndex : position;
+function countWords(text: string) {
+  let count = 0;
+  while (word.exec(text)) count++;
+  return count;
 }
 ```
 
-That lasts until the thread synchronizes: it awaits, returns to the event loop, starts or joins a thread, or uses a `Lock`, a `Condition` or `Atomics`. Then it sees the last value that any thread stored. Use one of those to pass a position between threads.
+No thread sees another's `lastIndex`, even with a `Lock`, `join()` or `Atomics`. A lexer or a generator that keeps its position only in `lastIndex` starts again at 0 when another thread continues it. To pass a position between threads, keep it in a variable and assign it to `lastIndex` before each match, or pass the iterator that `text.matchAll(regex)` returns. If `regex` overrides `exec()`, advance that iterator on one thread at a time.
 
-A `while (regex.exec(text))` loop that assumes `lastIndex` starts at 0 can start at another thread's position. Setting `lastIndex = 0` first isn't enough if the loop's body synchronizes. Use `text.matchAll(regex)` in place of every such loop, or loop over a copy made with `new RegExp(regex)`.
+Freezing a regular expression gives all threads the `lastIndex` of the thread that froze it.
 
 `RegExp.$1`, `RegExp.lastMatch` and the other legacy static properties are separate for each thread. Read them before the next `await`, which can [continue on another thread](#promises).
 
@@ -342,15 +343,15 @@ In a compiled executable, a loop that makes no calls can take up to 2,048 iterat
 
 A few operations pause all other threads while they run. That's harmless now and then, but doing one for every object or request can make many threads slower than one. In small benchmarks with four busy threads, each pause took 10 to 50 microseconds. Set `BUN_JSC_logGC=1` to print a `one stopped the others` line for each pause.
 
-| Operation                                                                  | How to avoid it                                                                             |
-| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| Transferring or resizing an `ArrayBuffer`                                  | Pass the buffer itself to the other thread. Use `subarray()` or `slice()` for a part of it. |
-| `RegExp.prototype.compile()`                                               | Create a new `RegExp`.                                                                      |
-| `Atomics` on the `lastIndex` of a `RegExp` or on an element of `arguments` | Keep the value in a plain object.                                                           |
-| An `Atomics` write to a `node:vm` global that the context's object lacks   | Put the property on the object that you pass to `vm.createContext()`.                       |
-| Changing the prototype of `globalThis`                                     | Change it before you start threads.                                                         |
-| Changing `process.env.TZ`                                                  | Pass `timeZone` to `Intl.DateTimeFormat`.                                                   |
-| Taking a heap snapshot                                                     | Take it while the threads are idle.                                                         |
+| Operation                                                                | How to avoid it                                                                             |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- |
+| Transferring or resizing an `ArrayBuffer`                                | Pass the buffer itself to the other thread. Use `subarray()` or `slice()` for a part of it. |
+| `RegExp.prototype.compile()`                                             | Create a new `RegExp`.                                                                      |
+| `Atomics` on an element of `arguments`                                   | Keep the value in a plain object.                                                           |
+| An `Atomics` write to a `node:vm` global that the context's object lacks | Put the property on the object that you pass to `vm.createContext()`.                       |
+| Changing the prototype of `globalThis`                                   | Change it before you start threads.                                                         |
+| Changing `process.env.TZ`                                                | Pass `timeZone` to `Intl.DateTimeFormat`.                                                   |
+| Taking a heap snapshot                                                   | Take it while the threads are idle.                                                         |
 
 In a compiled executable the following can pause too, even on an object that only one thread uses:
 
@@ -364,7 +365,6 @@ In a compiled executable the following can pause too, even on an object that onl
 | Changing the prototype of an array or of another prototype                                                                                                | Create the object with its final prototype, with `class List extends Array` or `Object.create()`.                                                                                  |
 | Defining an accessor for an index of an array or of a prototype                                                                                           | Use a `Proxy`.                                                                                                                                                                     |
 | Defining `length` on a typed array                                                                                                                        | Use `subarray()`.                                                                                                                                                                  |
-| Freezing a `RegExp` that has the `g` or `y` flag                                                                                                          | Skip regular expressions in a deep-freeze helper.                                                                                                                                  |
 | Replacing a function that a TypeScript `namespace` exports                                                                                                | Replace it before you start threads.                                                                                                                                               |
 | `Thread.restrict()`                                                                                                                                       | Restrict a few long-lived objects, not one for each request.                                                                                                                       |
 | Storing a value of [the wrong type](#values-of-the-wrong-type) in a TypeScript field                                                                      | Declare every type that the field holds.                                                                                                                                           |
@@ -412,7 +412,7 @@ const state = Thread.restrict({ bytes: new Uint8Array(1024) });
 const render = Thread.restrict(new Proxy(renderOnMainThread, {}));
 ```
 
-For a restricted `RegExp`, `regex.test(text)` and `text.match(regex)` throw on another thread. A method or getter that you take from the prototype may not: `RegExp.prototype.test.call(regex, text)` and `RegExp.prototype.exec.call(regex, text)` run, and can change its `lastIndex`.
+For a restricted `RegExp`, `regex.test(text)` and `text.match(regex)` throw on another thread. A method or getter that you take from the prototype may not: `RegExp.prototype.test.call(regex, text)` and `RegExp.prototype.exec.call(regex, text)` run, and can change that thread's `lastIndex`.
 
 ## Promises
 

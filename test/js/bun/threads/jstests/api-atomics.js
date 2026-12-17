@@ -63,8 +63,10 @@ for (const [object, key] of places) {
     inParallel(4, () => {
         for (let i = 0; i < 100; i++)
             Atomics.add(object, key, 1);
+        if (key === "lastIndex")
+            shouldBe(object[key], 100);
     });
-    shouldBe(object[key], 400);
+    shouldBe(object[key], key === "lastIndex" ? 0 : 400);
 }
 
 // A step does not put back what a plain store has replaced.

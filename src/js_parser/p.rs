@@ -8075,12 +8075,36 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // declarations with the same name, for example.
                         let r#ref = js_ast::symbol::follow_symbols(ctx.symbols, input);
 
-                        ctx.top_level
+                        let declaring_parts = ctx
+                            .top_level
                             .entry(r#ref)
-                            .or_insert_with(bun_alloc::AstAlloc::vec)
-                            .push(ctx.part_index);
+                            .or_insert_with(bun_alloc::AstAlloc::vec);
+                        if declaring_parts.last() != Some(&ctx.part_index) {
+                            declaring_parts.push(ctx.part_index);
+                        }
                     },
                 );
+            }
+
+            // Each use depends on each declaration. An empty part in between makes that N + M edges, not N * M.
+            const MAX_DIRECT_DECLARING_PARTS: usize = 8;
+            for declaring_parts in top_level_symbols_to_parts.values_mut() {
+                if declaring_parts.len() <= MAX_DIRECT_DECLARING_PARTS {
+                    continue;
+                }
+                let dependencies =
+                    bun_alloc::AstAlloc::vec_from_iter(declaring_parts.drain(..).map(
+                        |part_index| bun_ast::Dependency {
+                            source_index: self.source.index,
+                            part_index,
+                        },
+                    ));
+                declaring_parts.push(parts.len() as u32);
+                parts.push(js_ast::Part {
+                    dependencies,
+                    can_be_removed_if_unused: true,
+                    ..Default::default()
+                });
             }
 
             for part in parts.iter() {

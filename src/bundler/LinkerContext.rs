@@ -2737,7 +2737,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     }
 
     /// Returns the part indices within file `id` that declare the
-    /// top-level symbol `ref`.
+    /// top-level symbol `ref` or, if there are many, one empty part that depends on them.
     #[inline]
     pub(crate) fn top_level_symbols_to_parts(&self, id: u32, r#ref: Ref) -> &[u32] {
         self.graph.top_level_symbol_to_parts(id, r#ref)

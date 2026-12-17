@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, runCommandMaxRSS, tempDir, withoutAsanQuarantine } from "harness";
 import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/commands";
@@ -81,6 +81,56 @@ describe("bundler", () => {
       },
     });
   }
+  const lines = (length: number, line: (i: number) => string) => Array.from({ length }, (_, i) => line(i)).join("\n");
+  for (const count of [7, 8, 9]) {
+    for (const [mode, load] of Object.entries({
+      import: `import { imported } from "./lib.js";`,
+      require: `const { imported } = require("./lib.js");`,
+      splitting: `const { imported } = await import("./lib.js");`,
+    })) {
+      itBundled(`edgecase/VarDeclaredManyTimes/${count}/${mode}`, {
+        files: {
+          "/entry.js": /* js */ `
+            ${load}
+            ${lines(count, i => `var local = [${i}, local];`)}
+            ${lines(count, i => `var REMOVE = ${i};`)}
+            { console.log(local.flat(Infinity).length, imported.flat(Infinity).length); var local; }
+          `,
+          "/lib.js": /* js */ `
+            ${lines(count, i => `var imported = [${i}, imported];`)}
+            ${lines(count, i => `var REMOVE = ${i};`)}
+            export { imported };
+          `,
+        },
+        splitting: mode === "splitting",
+        outdir: "/out",
+        dce: true,
+        run: { file: "/out/entry.js", stdout: `${count + 1} ${count + 1}` },
+      });
+    }
+  }
+  test.concurrent.each(["for (var NAME = 0; NAME < 2; ) f(NAME++);", "var NAME = f(NAME);"])(
+    "memory does not grow with the square of the declarations of a var: %s",
+    async statement => {
+      using dir = tempDir("var-declared-many-times", {
+        "same.js": lines(4000, () => statement.replaceAll("NAME", "a")),
+        "distinct.js": lines(4000, i => statement.replaceAll("NAME", "a" + i)),
+      });
+      const [same, distinct] = await Promise.all(
+        ["same.js", "distinct.js"].map(async entry => {
+          const { stderr, exitCode, maxRSS } = await runCommandMaxRSS({
+            cmd: [bunExe(), "build", entry, "--outdir=out"],
+            env: withoutAsanQuarantine(bunEnv),
+            cwd: String(dir),
+          });
+          expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+          return maxRSS;
+        }),
+      );
+      // 4000 * 4000 dependencies of 8 bytes are 122 MiB.
+      expect((same - distinct) / 1024 / 1024).toBeLessThan(isASAN || isDebug ? 80 : 50);
+    },
+  );
   itBundled("edgecase/VarDeclaredAgainInBlock", {
     files: {
       "/entry.js": /* js */ `

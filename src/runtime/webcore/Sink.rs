@@ -27,10 +27,10 @@ pub(crate) use crate::webcore::array_buffer_sink::ArrayBufferSink;
 
 /// Emits the `JsSinkType` items that every sink forwards 1:1 to an inherent
 /// method of the same name (`memory_cost`, `write_bytes` -> `write`,
-/// `write_utf16`, `write_latin1`, `end`, `flush_from_js`, `start`).
+/// `write_utf16`, `write_latin1`, `flush_from_js`, `start`).
 /// Invoke inside the `impl JsSinkType for T` block; `Self::name` resolves to
 /// the inherent method ahead of the trait item being defined, so the forward
-/// does not recurse. `end_from_js` differs per sink and stays hand-written.
+/// does not recurse. `end` and `end_from_js` differ per sink and stay hand-written.
 #[macro_export]
 macro_rules! impl_js_sink_forwarders {
     // `start` also wants the context of the script that starts the sink.

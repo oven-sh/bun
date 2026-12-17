@@ -949,15 +949,11 @@ impl FileSink {
         let errored = err.is_some();
         // A failed `write()` recorded its error before the source called back here.
         let write_failed = self.has_stream_error();
-        let sys_err = match &err {
-            Some(streams::StreamError::Error(e)) => Some(e.clone()),
-            _ => None,
-        };
         if let Some(err) = err {
             self.record_stream_error(err);
         }
         if !errored || !is_byte_stream {
-            let _ = self.end(sys_err);
+            let _ = self.end();
             return;
         }
         if self.done.get() {
@@ -975,7 +971,7 @@ impl FileSink {
         self.writer.close(self);
     }
 
-    pub(crate) fn end(&self, _err: Option<sys::Error>) -> sys::Result<()> {
+    pub(crate) fn end(&self) -> sys::Result<()> {
         if self.done.get() {
             return sys::Result::Ok(());
         }
@@ -1137,7 +1133,7 @@ impl crate::webcore::sink::JsSinkType for FileSink {
     crate::impl_js_sink_forwarders!(start_takes_context);
 
     fn end(&self, _: &JSGlobalObject) -> sys::Result<()> {
-        Self::end(self, None)
+        Self::end(self)
     }
     fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> sys::Result<JSValue> {
         Self::end_from_js(self, cx)
@@ -1164,7 +1160,7 @@ impl crate::webcore::sink::ControlledSink for FileSink {
     fn close_with_error(&self, _: &JSGlobalObject, reason: JSValue) -> sys::Result<()> {
         self.record_js_stream_error(reason);
         // Not a ByteStream source: `end_from_stream` would flush and end the same way.
-        let _ = self.end(None);
+        let _ = self.end();
         sys::Result::Ok(())
     }
     fn source(&self) -> &Cell<streams::SourceHandle> {
@@ -1342,7 +1338,7 @@ impl FileSink {
 
         if !self.done.get() {
             // A flush error is recorded in `stream_error` and reaches the done-promise.
-            let _ = self.end(None);
+            let _ = self.end();
         }
         self.detach_js_controller();
     }
@@ -1485,7 +1481,7 @@ impl FileSink {
                 match err {
                     Some(err) => self.end_from_stream(Some(err)),
                     None => {
-                        let _ = self.end(None);
+                        let _ = self.end();
                     }
                 }
                 return Ok(JSValue::UNDEFINED);

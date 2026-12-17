@@ -1810,10 +1810,7 @@ impl JSObject {
 /// and the heap is not being swept: a finalizer can find the structure of `object` destroyed.
 pub unsafe fn global_object_of<'a>(object: JSValue) -> &'a JSGlobalObject {
     // SAFETY: the caller's contract. Every structure that the cell takes holds this global object.
-    unsafe {
-        let global = extern_types::Bun__Bindgen__globalObjectOf(object.encoded() as *mut c_void);
-        NonNull::new_unchecked(global).as_ref()
-    }
+    unsafe { &*extern_types::Bun__Bindgen__globalObjectOf(object.encoded() as *mut c_void) }
 }
 
 // ───────────────────────────── results ─────────────────────────────

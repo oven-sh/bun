@@ -123,6 +123,7 @@ describe.concurrent("native APIs called across ShadowRealms", () => {
     const evaluateInNewRealm = expression =>
       new Promise(resolve => {
         process.once("unhandledRejection", ({ value }) => resolve(value));
+        // From a microtask, the rejection would wait until something else wakes the event loop.
         setImmediate(() => new ShadowRealm().evaluate("Promise.reject({ value: " + expression + " }); 0"));
       });
     const gcUntilRealmCountIsAtMost = async count => {
@@ -137,6 +138,7 @@ describe.concurrent("native APIs called across ShadowRealms", () => {
   const env = { ...bunEnv, BUN_JSC_useZombieMode: "1", HTTP_PROXY: undefined, http_proxy: undefined };
   const runWithPrelude = script => run(prelude + script, env);
   const otherRealmCount = 5;
+  // The tolerance of the leak tests in isolation.test.ts. The script runs once per realm: two are always collected.
   const laggingRealmCount = 3;
   // `instanceof` in the script is false for a value of the main realm and for one of the realm of `otherRealm.value`.
   const runInThirdRealm = (expression, script) =>

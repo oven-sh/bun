@@ -378,6 +378,7 @@ impl<C: OwnedJob> Job<C> {
         Self::schedule_for_context(cx.vm(), cx.context().id(), off, js);
     }
 
+    /// [`schedule`](Self::schedule), for a caller that has no global object. The job completes for `context`.
     #[track_caller]
     pub fn schedule_for_context(
         vm: &VirtualMachine,

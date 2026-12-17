@@ -238,15 +238,15 @@ impl Handlers {
         this_value: JSValue,
         context: JSValue,
         data: &[JSValue],
-    ) -> bool {
+    ) {
         let Some(callback) = event(this_value) else {
-            return false;
+            return;
         };
         // A zero/empty arg means a value failed to materialize (e.g. the VM is
         // terminating); skip the callback rather than passing it to JS, which
         // asserts/crashes in Bun__JSValue__call.
         if self.should_skip_dispatch(data) {
-            return false;
+            return;
         }
         self.vm.event_loop().run_callback(
             bun_event_loop::ContextId::NONE,
@@ -255,7 +255,6 @@ impl Handlers {
             context,
             data,
         );
-        true
     }
 
     pub(crate) fn call_event_handler_with_result(
@@ -1115,8 +1114,13 @@ impl H2FrameParser {
         };
         let mut argv = [ctx_value; 5];
         argv[1..=args.len()].copy_from_slice(args);
-        let argv = &argv[..=args.len()];
-        let _ = (self.handlers).call_event_handler(global, event, this_value, ctx_value, argv);
+        self.handlers.call_event_handler(
+            global,
+            event,
+            this_value,
+            ctx_value,
+            &argv[..=args.len()],
+        );
     }
 
     /// Delivers an event, or queues it while `receive()` is on the stack.

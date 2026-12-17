@@ -244,9 +244,9 @@ test.concurrent.each([
   const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
   const res = await fetch(url, { method: "POST", body: body() });
   await once(peer.destroy(), "close");
-  // Its end is reported after the failure of the request above.
+  // This response arrives after the first request's failure is reported.
   await fetch(url);
-  const errors = await Promise.all([res.clone(), res].map(it => it.text().catch(e => e)));
+  const errors = await Promise.all([res.clone(), res].map(response => response.text().catch(e => e)));
   expect(errors).toMatchObject([{ code: "ECONNRESET" }, { code: "ECONNRESET" }]);
   expect(errors[0]).not.toBe(errors[1]);
 });
@@ -269,6 +269,7 @@ function peerThatAnswersFirst() {
         tail = (tail + data.subarray(-16).toString("latin1")).slice(-16);
         if (tail.endsWith("\r\n0\r\n\r\n")) received.resolve(tail);
       },
+      close: () => received.resolve(tail),
     },
   });
   return {
@@ -281,6 +282,7 @@ function peerThatAnswersFirst() {
   };
 }
 
+// It relies on Linux's limits for loopback socket buffers, which are below the size of `headers`.
 test.skipIf(!isLinux)(
   "a request body is still sent when the response head arrives before the request head is written",
   async () => {
@@ -312,7 +314,7 @@ describe("a file or incoming request used as a fetch request body fails", () => 
     "res.body": (res: Response) => res.body!.getReader().read(),
   };
 
-  // It opens, and its first page is not mapped.
+  // `/proc/self/mem` opens, and reading offset 0 fails with EIO.
   const unreadableFile = () => Bun.file("/proc/self/mem").stream();
 
   test.skipIf(!isLinux)("a file read error before the response head rejects fetch()", async () => {

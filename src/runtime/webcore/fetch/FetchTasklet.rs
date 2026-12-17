@@ -265,7 +265,7 @@ pub(crate) enum HTTPRequestBody {
     AnyBlob(AnyBlob),
     Sendfile(http::SendFile),
     ReadableStream(ReadableStreamStrong),
-    /// The native source of the stream failed. The error is created for whoever gets it.
+    /// The native source of the stream failed. The JS error is created later, in the realm of its reader.
     Error(StreamError),
 }
 
@@ -2237,7 +2237,7 @@ impl FetchTasklet {
         }
     }
 
-    pub(crate) fn write_end_request(&self, err: Option<JSValue>) {
+    fn write_end_request(&self, err: Option<JSValue>) {
         bun_output::scoped_log!(FetchTasklet, "writeEndRequest hasError? {}", err.is_some());
         if self.request_body_mismatched.get() {
             // The pump ending on the `Writable::Err` the mismatch gave it; already reported.
@@ -2287,6 +2287,7 @@ impl FetchTasklet {
             None => self.write_end_request(None),
             Some(StreamError::JSValue(reason)) => self.write_end_request(Some(reason.swap())),
             Some(err) => {
+                // `Relaxed` as in `write_end_request`: the flag publishes no other data.
                 if !self.request_body_mismatched.get()
                     && !self.signal_store.aborted.load(Ordering::Relaxed)
                 {

@@ -5,8 +5,6 @@ type Server<T> = Bun.Server<T>;
 
 const path = require("node:path");
 
-const env = Bun.env;
-
 const isRestarting = $bindgen("bake_plugins.bind.ts", "isRestarting");
 
 type ServeFlags = {
@@ -110,17 +108,15 @@ function serveOnFreePort(
   try {
     return Bun.serve(withId(port));
   } catch (error: any) {
-    if (error?.code === "EADDRINUSE") {
-      let defaultPort = port || parseInt(env.PORT || env.BUN_PORT || env.NODE_PORT || "3000", 10);
-      for (let remainingTries = 5; remainingTries > 0; remainingTries--) {
+    // `port` is the TCP or UDP port that `Bun.serve` could not listen on. A unix socket has none,
+    // and port 0 has no next port.
+    const refused = error?.code === "EADDRINUSE" ? error.port : undefined;
+    if (typeof refused === "number" && refused !== 0) {
+      for (let next = refused + 1, last = Math.min(refused + 5, 65535); next <= last; next++) {
         try {
-          // Retry with a different port up to 4 times.
-          return Bun.serve(withId(defaultPort++));
-        } catch (error: any) {
-          if (error?.code === "EADDRINUSE") {
-            continue;
-          }
-          throw error;
+          return Bun.serve(withId(next));
+        } catch (retryError: any) {
+          if (retryError?.code !== "EADDRINUSE") throw retryError;
         }
       }
     }

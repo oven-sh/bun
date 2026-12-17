@@ -459,7 +459,8 @@ async function start() {
   const exportedHostname = (exported?.hostname ?? exported?.host) || undefined;
   const exportedPort = exported?.port;
   // A `unix` socket in the export is kept unless a flag asks for a TCP address.
-  const useUnix = exported?.unix !== undefined && flags.hostname === undefined && flags.port === undefined;
+  // An empty one is no socket: `Bun.serve()` would listen on its default port.
+  const useUnix = !!exported?.unix && flags.hostname === undefined && flags.port === undefined;
   let server: Bun.Server<undefined>;
   try {
     server = serveOnFreePort(

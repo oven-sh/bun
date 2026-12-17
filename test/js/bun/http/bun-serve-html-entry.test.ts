@@ -675,6 +675,64 @@ test("importing bun:main from HTML entry preload does not crash", async () => {
   await proc.exited;
 });
 
+const refuseFixture = join(import.meta.dir, "bun-serve-refuse-fixture.ts");
+
+/** Runs `bun` with the fixture that refuses each `Bun.serve()` call after the first one. */
+async function portsAskedFor(args: string[], env: Record<string, string> = {}) {
+  using dir = tempDir("html-entry-port-in-use", { "index.html": `<!doctype html><html><body></body></html>` });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--preload", refuseFixture, ...args],
+    env: { ...bunEnv, NO_COLOR: "1", PORT: undefined, BUN_PORT: undefined, NODE_PORT: undefined, ...env },
+    cwd: String(dir),
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { ports: stderr.match(/(?<=^Bun\.serve port: ).*$/gm), stderr, exitCode };
+}
+
+// https://github.com/oven-sh/bun/issues/51001
+test.concurrent.each([
+  [
+    "index.html --port",
+    (port: number) => ({ args: ["index.html", `--port=${port}`, "--hostname=127.0.0.1"], first: String(port) }),
+  ],
+  [
+    "BUN_PORT, when PORT is another port",
+    (port: number) => ({
+      args: ["index.html", "--hostname=127.0.0.1"],
+      env: { BUN_PORT: String(port), PORT: String(port - 100) },
+      first: "undefined",
+    }),
+  ],
+  [
+    "bun --port",
+    (port: number) => ({ args: [`--port=${port}`, "index.html", "--hostname=127.0.0.1"], first: "undefined" }),
+  ],
+])("bun ./index.html tries each of the 5 ports after a port in use once, with the port from %s", async (_, row) => {
+  await using blocker = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("blocker") });
+  const inUse = blocker.port!;
+  const { args, env, first } = row(inUse);
+
+  const { ports, stderr, exitCode } = await portsAskedFor(args, env);
+
+  const next: string[] = [];
+  for (let port = inUse + 1; port <= inUse + 5 && port <= 65535; port++) next.push(String(port));
+  expect(stderr).toContain(`Failed to start server. Is port ${inUse} in use?`);
+  expect({ ports, exitCode }).toEqual({ ports: [first, ...next], exitCode: 1 });
+});
+
+test.concurrent.each([
+  ["stops at port 65535", "65533", ["65533", "65534", "65535"]],
+  ["does not try another port when port 0 is refused", "0", ["0"]],
+])("bun ./index.html %s", async (_, port, expected) => {
+  const { ports, stderr, exitCode } = await portsAskedFor(["index.html", `--port=${port}`], { REFUSE_FIRST: "1" });
+
+  expect(stderr).toContain(`The fixture refused port ${port}.`);
+  expect({ ports, exitCode }).toEqual({ ports: expected, exitCode: 1 });
+});
+
 // https://github.com/oven-sh/bun/issues/24031
 test.concurrent("subdirectory routes use forward slashes on Windows", async () => {
   await using dir = tempDir("html-subdir-routes", {

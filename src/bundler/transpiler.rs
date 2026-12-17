@@ -394,10 +394,7 @@ impl<'a> Transpiler<'a> {
     fn text_of_defined_node_env(&self) -> Option<&[u8]> {
         let define = self.options.transform_options.define.as_ref()?;
         (define.keys.iter().zip(&define.values))
-            .filter(|(key, _)| {
-                defines::parse_global_name(key)
-                    .is_some_and(|it| defines::are_parts_equal(&it, defines::NODE_ENV))
-            })
+            .filter(|(key, _)| defines::is_node_env_key(key))
             .max_by_key(|&(key, _)| key)
             .map(|(_, text)| &**text)
     }
@@ -630,26 +627,30 @@ impl<'a> Transpiler<'a> {
                     self.resolver.opts.set_production(true);
                 }
 
+                // `new Bun.Transpiler()` in an executable gets here, in any directory of the user.
+                let loads_default_files = !skip_default_env && self.options.env.files.is_empty();
+                let dir_is_needed = loads_default_files || self.resolver.opts.load_tsconfig_json;
+
                 // Load the project root for .env file discovery. If the cwd
                 // (or a parent) is unreadable, readDirInfo may return null;
                 // bail out of .env file loading in that case, but process
                 // env vars were already loaded above.
-                let top_level_dir = Fs::FileSystem::get().top_level_dir();
-                let dir_info = match self.resolver.read_dir_info(top_level_dir) {
-                    Ok(Some(d)) => d,
-                    _ => return Ok(()),
-                };
+                let dir = if dir_is_needed {
+                    let top_level_dir = Fs::FileSystem::get().top_level_dir();
+                    let dir_info = match self.resolver.read_dir_info(top_level_dir) {
+                        Ok(Some(d)) => d,
+                        _ => return Ok(()),
+                    };
 
-                if let Some(tsconfig) = self.resolver.tsconfig_json(dir_info) {
-                    merge_tsconfig_jsx_into(&tsconfig, &mut self.options.jsx);
-                }
+                    if let Some(tsconfig) = self.resolver.tsconfig_json(dir_info) {
+                        merge_tsconfig_jsx_into(&tsconfig, &mut self.options.jsx);
+                    }
 
-                // Copy the listing's basenames out under the `entries` lock,
-                // refreshing it at our generation in the same critical
-                // section: concurrent resolvers rewrite the `DirEntry` map in
-                // place under that lock, and `dot_env::Loader::load` does
-                // file I/O between probes.
-                let dir = {
+                    // Copy the listing's basenames out under the `entries` lock,
+                    // refreshing it at our generation in the same critical
+                    // section: concurrent resolvers rewrite the `DirEntry` map in
+                    // place under that lock, and `dot_env::Loader::load` does
+                    // file I/O between probes.
                     let mut entries_map = Fs::FileSystem::get().fs.entries.lock();
                     match dir_info.get_entries(&mut entries_map, self.resolver.generation) {
                         Some(entries) => dot_env::DirEntryKeys(
@@ -657,6 +658,8 @@ impl<'a> Transpiler<'a> {
                         ),
                         None => return Ok(()),
                     }
+                } else {
+                    dot_env::DirEntryKeys(Vec::new())
                 };
 
                 // `Env.files: Box<[Box<[u8]>]>` but `Loader::load`

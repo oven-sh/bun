@@ -512,7 +512,7 @@ impl JSBundleCompletionTask {
         }
 
         // Use the target-specific base path for compile mode, not the user-configured public_path
-        let module_prefix = target_base_public_path(compile_options.compile_target.os, b"root/");
+        let module_prefix = target_base_public_path(compile_options.compile_target.os);
 
         let mut flags = StandaloneFlags::default();
         if !compile_options.autoload_dotenv {
@@ -898,6 +898,11 @@ impl JSBundleCompletionTask {
         transpiler.options.bundler_feature_flags = Some(Box::new(config.features.clone()));
         if config.force_node_env != options::ForceNodeEnv::Unspecified {
             transpiler.options.force_node_env = config.force_node_env;
+            transpiler.options.env.node_env = config.force_node_env;
+            transpiler.options.production =
+                config.force_node_env == options::ForceNodeEnv::Production;
+            // A page has the `.env` files that its server has loaded, not those of its mode.
+            transpiler.options.env.disable_default_env_files = true;
         }
 
         transpiler.options.entry_points = config.entry_points.keys().to_vec().into_boxed_slice();
@@ -941,8 +946,7 @@ impl JSBundleCompletionTask {
         // For compile mode, set the public_path to the target-specific base path
         // This ensures embedded resources like yoga.wasm are correctly found
         if let Some(compile_opts) = &config.compile {
-            let base_public_path =
-                target_base_public_path(compile_opts.compile_target.os, b"root/");
+            let base_public_path = target_base_public_path(compile_opts.compile_target.os);
             transpiler.options.public_path = Box::from(base_public_path);
         } else {
             transpiler.options.public_path = Box::from(config.public_path.list.as_slice());

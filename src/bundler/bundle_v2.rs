@@ -271,7 +271,7 @@ impl<'a> BundleV2<'a> {
     /// Set once in `init` from `BakeOptions` / completion config; live for the
     /// bundle pass.
     #[inline]
-    pub(crate) fn plugins(&self) -> Option<&JSBundlerPlugin> {
+    pub fn plugins(&self) -> Option<&JSBundlerPlugin> {
         // SAFETY: BACKREF — opaque C++ object owned by the completion task /
         // bake DevServer, outlives the bundle pass.
         self.plugins.map(|p| unsafe { p.as_ref() })
@@ -2005,7 +2005,10 @@ pub mod bv2_impl {
                                     [import_record_list_id.get() as usize]
                                     .as_mut_slice()[ir_idx];
                                 import_record.source_index = other_src_idx;
-                                import_record.path = other_path;
+                                // `require.resolve()` gives the path of the file that redirects.
+                                if import_record.kind != ImportKind::RequireResolve {
+                                    import_record.path = other_path;
+                                }
                                 import_record.attributes = Default::default();
                                 other_source = other_src_idx;
                                 if redirect_count == Self::MAX_REDIRECTS {
@@ -2044,7 +2047,8 @@ pub mod bv2_impl {
                             let target_is_bun = self.split_require
                                 && self.all_targets[source_index.get() as usize].is_bun();
                             let mut was_dynamic_import = CHECK_DYNAMIC_IMPORTS
-                                && import_record.kind.can_be_lazy_chunk(target_is_bun);
+                                && import_record.kind.can_be_lazy_chunk(target_is_bun)
+                                && import_record.phase != bun_ast::ImportPhase::Source;
                             // A `require()` splits only when it targets another ES
                             // module; the flag is the linker's and printer's signal.
                             if was_dynamic_import && import_record.kind == ImportKind::Require {
@@ -2095,9 +2099,103 @@ pub mod bv2_impl {
     }
 
     impl<'a> BundleV2<'a> {
+        /// Chooses what each `require.resolve()` of a bundled file prints: the path that it resolved
+        /// to, or its specifier.
+        ///
+        /// An entry point keeps its specifier where that finds its output. So does a package that the
+        /// bundle also imports: its path is only good on this machine.
+        ///
+        /// This must not depend on which file was parsed first. Once a file that only redirects
+        /// (`module.exports = require("./lib")`) is parsed, imports of it get the index of its target.
+        fn choose_require_resolve_specifiers(&mut self) -> Result<(), Error> {
+            let sources = self.graph.input_files.items_source();
+            let redirects = self.graph.ast.items_redirect_import_record_index();
+            let import_records = self.graph.ast.items_import_records();
+            let redirect_of = |index: usize| {
+                let record = get_redirect_id(redirects[index])?;
+                import_records[index].as_slice().get(record as usize)
+            };
+            let target_of = |record: &ImportRecord| {
+                let mut index = record.source_index.get() as usize;
+                if index >= sources.len() {
+                    return None;
+                }
+                for _ in 0..ReachableFileVisitor::MAX_REDIRECTS {
+                    match redirect_of(index) {
+                        Some(next) if (next.source_index.get() as usize) < sources.len() => {
+                            index = next.source_index.get() as usize;
+                        }
+                        _ => break,
+                    }
+                }
+                Some(index)
+            };
+
+            let mut imported = DynamicBitSet::init_empty(sources.len())?;
+            let mut has_require_resolve = false;
+            for (index, records) in import_records.iter().enumerate() {
+                for (i, record) in records.as_slice().iter().enumerate() {
+                    if record.kind == ImportKind::RequireResolve {
+                        has_require_resolve = true;
+                    } else if get_redirect_id(redirects[index]) != Some(i as u32)
+                        && let Some(target) = target_of(record)
+                    {
+                        imported.set(target);
+                    }
+                }
+            }
+            if !has_require_resolve {
+                return Ok(());
+            }
+
+            let entry_points: std::collections::BTreeSet<&[u8]> = (self.graph.entry_points.iter())
+                .filter_map(|it| sources.get(it.get() as usize))
+                .map(|source| source.path.text)
+                .collect();
+            let is_executable = self.transpiler.options.compile_mode.is_executable();
+            let specifier_finds_output = |importer: usize, specifier: &[u8]| {
+                if !specifier.starts_with(b".") {
+                    return true;
+                }
+                // The output of any other file can be in another folder than its source.
+                let importer = &sources[importer].path;
+                let folder = importer.name().dir;
+                let is_next_to_outputs = entry_points.contains(importer.text)
+                    || (entry_points.iter()).all(|it| Fs::Path::init(it).name().dir == folder);
+                // An executable also finds an output by the extension of its source.
+                let extension = bun_paths::extension(specifier);
+                is_next_to_outputs
+                    && (is_executable || matches!(extension, b"" | b".js" | b".css" | b".html"))
+            };
+            let mut keep_specifier: Vec<(usize, usize)> = Vec::new();
+            for (index, records) in import_records.iter().enumerate() {
+                for (i, record) in records.as_slice().iter().enumerate() {
+                    if record.kind == ImportKind::RequireResolve
+                        && !record.original_path.is_empty()
+                        && let Some(target) = target_of(record)
+                        && ((entry_points.contains(record.path.text)
+                            && specifier_finds_output(index, record.original_path))
+                            || (imported.is_set(target)
+                                && record.path.is_node_module()
+                                && is_package_path(record.original_path)))
+                    {
+                        keep_specifier.push((index, i));
+                    }
+                }
+            }
+            let import_records = self.graph.ast.items_import_records_mut();
+            for (index, i) in keep_specifier {
+                let record = &mut import_records[index].as_mut_slice()[i];
+                record.path.text = record.original_path;
+            }
+            Ok(())
+        }
+
         pub(crate) fn find_reachable_files(&mut self) -> Result<Box<[Index]>, Error> {
             // RAII guard — `Ctx` ends the span on Drop.
             let _trace = crate::perf::trace("Bundler.findReachableFiles");
+
+            self.choose_require_resolve_specifiers()?;
 
             // Create a quick index for server-component boundaries.
             // We need to mark the generated files as reachable, or else many files will appear missing.
@@ -2205,6 +2303,7 @@ pub mod bv2_impl {
                 }
             }
 
+            self.point_source_phase_imports_at_copies(&reachable);
             self.point_imports_at_copied_files(&reachable);
             self.validate_imports(&reachable)?;
 
@@ -2438,7 +2537,9 @@ pub mod bv2_impl {
                 let path_to_source_index_map = &self.graph.build_graphs[*target];
                 for import_record in import_records.iter_mut() {
                     let source_index = import_record.source_index.get();
-                    if source_index >= max_valid_source_index.get() {
+                    if source_index >= max_valid_source_index.get()
+                        || import_record.phase == bun_ast::ImportPhase::Source
+                    {
                         continue;
                     }
                     // A second entry file of a package replaces the module of the default loader only.
@@ -3768,6 +3869,9 @@ pub mod bv2_impl {
                 for record in records {
                     if !record.source_index.is_valid()
                         && record.tag == bun_ast::ImportRecordTag::None
+                        && !record
+                            .flags
+                            .contains(bun_ast::ImportRecordFlags::IMPORTS_BUNDLED_SOURCE)
                     {
                         let path: &[u8] = record.path.text;
                         // Record the package name only: `lodash/debounce` is part of `lodash`.
@@ -3834,6 +3938,7 @@ pub mod bv2_impl {
             this.type_check()?;
 
             this.scan_for_secondary_paths();
+            this.bundle_source_phase_imports()?;
             this.disambiguate_pretty_paths();
 
             this.process_server_component_manifest_files()?;
@@ -3975,6 +4080,7 @@ pub mod bv2_impl {
             }
 
             this.scan_for_secondary_paths();
+            this.bundle_source_phase_imports()?;
             this.disambiguate_pretty_paths();
 
             this.process_server_component_manifest_files()?;
@@ -4166,9 +4272,14 @@ pub mod bv2_impl {
                     let loader = loaders[index];
                     {
                         let content_hash = content_hashes_for_additional_files[index];
+                        let is_imported_as_source = input_files.flags[index]
+                            .contains(crate::Graph::InputFileFlags::IS_IMPORTED_AS_SOURCE);
                         let print = |template: &options::PathTemplate| -> Box<[u8]> {
                             let mut v = Vec::new();
                             template.print(&mut v, !is_executable).expect("oom");
+                            if is_imported_as_source {
+                                crate::source_phase_imports::make_importable(&mut v);
+                            }
                             // Like a chunk's `final_rel_path`: `/`-separated on every platform.
                             bun_paths::to_portable_in_place::<u8>(&mut v);
                             v.into_boxed_slice()
@@ -4182,6 +4293,13 @@ pub mod bv2_impl {
                         {
                             // An executable reads the loader of an embedded file when it runs.
                             if !is_executable || loaders[other] == loader {
+                                // The manifest of a page lists the copies of the modules in its own graph.
+                                if targets[index] == Target::Browser
+                                    && targets[other] != Target::Browser
+                                {
+                                    additional_output_files[output_file as usize].source_index =
+                                        crate::output_file::Index::init(index as u32).to_optional();
+                                }
                                 additional_files[index]
                                     .push(crate::AdditionalFile::OutputFile(output_file));
                                 continue;
@@ -4915,6 +5033,7 @@ pub mod bv2_impl {
             self.type_check()?;
 
             self.scan_for_secondary_paths();
+            self.bundle_source_phase_imports()?;
             self.disambiguate_pretty_paths();
 
             self.process_server_component_manifest_files()?;
@@ -5581,7 +5700,7 @@ pub mod bv2_impl {
             Some(parse)
         }
 
-        fn path_with_pretty_initialized(
+        pub(crate) fn path_with_pretty_initialized(
             &self,
             path: &Fs::Path<'_>,
             target: options::Target,
@@ -5881,7 +6000,10 @@ pub mod bv2_impl {
                 }
 
                 // The dev server does not call `validate_imports`, and takes any message in this log for a failure.
-                if for_dev_server && crate::scanned_imports::needs_its_phase(import_record) {
+                if for_dev_server
+                    && import_record.phase == bun_ast::ImportPhase::Defer
+                    && crate::scanned_imports::needs_its_phase(import_record)
+                {
                     crate::scanned_imports::report_explicit_phase_import(
                         self.log_for_resolution_failures(source.path.text, ctx.target.bake_graph()),
                         source,
@@ -6059,6 +6181,9 @@ pub mod bv2_impl {
                             .get_keyed(&path_primary, key_loader)
                         {
                             import_record.source_index = Index::init(id);
+                            if import_record.kind == ImportKind::RequireResolve {
+                                import_record.path = path_primary;
+                            }
                             continue;
                         }
 
@@ -6408,6 +6533,17 @@ pub mod bv2_impl {
 
                         import_record.source_index = Index::INVALID;
 
+                        if path.namespace == crate::resolve_import::DISABLED_NAMESPACE
+                            && let Ok(path) = self.path_with_pretty_initialized(path, target)
+                            && loader != Loader::Html
+                            && (dev_server
+                                .is_file_cached(path.key_for_incremental_graph(), bake_graph))
+                            .is_some()
+                        {
+                            import_record.path = path;
+                            continue 'outer;
+                        }
+
                         // An onResolve callback can name a module that the watcher never reports: the cache cannot tell when it is stale.
                         if !matches!(ctx.plugin_answer, PluginAnswer::Path(_))
                             && let Some(entry) = dev_server.is_file_cached(path.text, bake_graph)
@@ -6501,6 +6637,11 @@ pub mod bv2_impl {
                             self.graph.input_files.items_source()[id as usize].path;
                     } else {
                         import_record.source_index = Index::init(id);
+                        if import_record.kind == ImportKind::RequireResolve {
+                            import_record.path = self
+                                .path_with_pretty_initialized(path, target)
+                                .expect("oom");
+                        }
                     }
                     continue;
                 }

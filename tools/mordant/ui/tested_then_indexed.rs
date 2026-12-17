@@ -151,3 +151,37 @@ fn new_length_in_loop(items: &mut Vec<u8>, each: fn(u8) -> bool) {
         items.clear();
     }
 }
+
+// Not flagged: the list that it is measured against changes.
+fn other_grows<'a>(text: &'a [u8], start: &mut Vec<u8>) -> &'a [u8] {
+    if text.len() < start.len() {
+        return text;
+    }
+    start.push(0);
+    &text[..start.len()]
+}
+fn other_assigned<'a>(text: &'a [u8], mut start: &'a [u8], to: &'a [u8]) -> &'a [u8] {
+    if !text.starts_with(start) {
+        return text;
+    }
+    start = to;
+    &text[start.len()..]
+}
+unsafe fn other_behind_pointer(text: &[u8], start: *mut Vec<u8>, grow: fn()) -> &[u8] {
+    unsafe {
+        if text.len() < (&*start).len() {
+            return text;
+        }
+        grow();
+        &text[..(&*start).len()]
+    }
+}
+
+// Flagged: it is only read.
+fn other_read<'a>(text: &'a [u8], start: &mut Vec<u8>, read: fn(&[u8])) -> &'a [u8] {
+    if text.len() < start.len() {
+        return text;
+    }
+    read(start);
+    &text[..start.len()]
+}

@@ -2212,6 +2212,16 @@ pub fn needs_preceding_semicolon<'a>(node: impl Into<Node<'a>>) -> bool {
     previous.is_some_and(|it| needs_semicolon_after(file, it, false))
 }
 
+/// What to write after `node`, an `a as T`, when a fix removes the type at its end: a `;` if the next line would then
+/// continue the statement, like `(b)` after `a as T`.
+pub fn semicolon_in_place_of_type(node: Expr) -> &'static str {
+    let next = node.file().token_after(node);
+    match next.and_then(|it| it.text().first()) {
+        Some(b'(' | b'[' | b'`') if !node.is_angle_bracket_assertion() => ";",
+        _ => "",
+    }
+}
+
 /// True if `next` would continue the statement that ends at `previous` once only whitespace and comments separate them,
 /// like `a()` and `[b].map(c)`. `next` starts a statement on a later line than `previous`.
 pub fn continues_statement<'a>(file: &'a File<'a>, previous: Token<'a>, next: Token<'a>) -> bool {

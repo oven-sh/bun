@@ -1901,10 +1901,8 @@ pub(crate) mod js_bundler {
                         this.define.insert(key, value);
                     }
 
-                    let base_public_path = StandaloneModuleGraph::target_base_public_path(
-                        compile.compile_target.os,
-                        b"root/",
-                    );
+                    let base_public_path =
+                        StandaloneModuleGraph::target_base_public_path(compile.compile_target.os);
                     this.public_path.append(base_public_path);
 
                     // When using --compile, only `external` sourcemaps work, as we do not
@@ -2313,8 +2311,8 @@ pub(crate) mod js_bundler {
 
     /// `plugins` is `Some` whenever the plugin chain is dispatched (asserted by `js_loop_for_plugins`).
     #[inline]
-    fn bv2_plugin(bv2: *mut BundleV2<'static>) -> bun_ptr::BackRef<Plugin> {
-        bun_ptr::BackRef::from(bv2_ref(bv2).plugins.unwrap())
+    fn bv2_plugin<'a>(bv2: *mut BundleV2<'static>) -> &'a Plugin {
+        bv2_ref(bv2).plugins().unwrap()
     }
 
     #[unsafe(no_mangle)]
@@ -2351,7 +2349,7 @@ pub(crate) mod js_bundler {
                 Err(err) => {
                     let exception = global.take_exception(err);
                     ResolveValue::Err(plugin_msg_from_js(
-                        &plugin,
+                        plugin,
                         resolve.import_record.source_file,
                         exception,
                     ))
@@ -2468,7 +2466,7 @@ pub(crate) mod js_bundler {
                 Err(err) => {
                     let exception = plugin.global_object().take_exception(err);
                     LoadValue::Err(plugin_msg_from_js(
-                        &plugin,
+                        plugin,
                         this.owner.path().text,
                         exception,
                     ))

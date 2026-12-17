@@ -1879,7 +1879,9 @@ impl<'a> Resolver<'a> {
             }
 
             // First, check path overrides from the nearest enclosing TypeScript "tsconfig.json" file
-            if let Ok(Some(dir_info)) = self.dir_info_cached(source_dir) {
+            if self.opts.load_tsconfig_json
+                && let Ok(Some(dir_info)) = self.dir_info_cached(source_dir)
+            {
                 let mut res = MatchResult::default();
                 if let Some(tsconfig) =
                     self.match_paths_of_dir(dir_info, import_path, kind, &mut res)

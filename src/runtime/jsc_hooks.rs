@@ -4493,6 +4493,18 @@ pub(crate) fn write_embedded_program(path: &[u8]) -> bun_sys::Result<Option<bun_
         .map_err(|err| err.with_path_dest(path, &err.path))
 }
 
+/// What a spawn throws where `write_embedded_program` fails.
+pub(crate) fn describe_unwritten_program(err: &bun_sys::Error) -> bun_jsc::SystemError {
+    let mut described = bun_jsc::SystemError::from(err.to_system_error());
+    let message = format!(
+        "{}. Bun writes the programs of an executable to {} before it starts them. Set BUN_TMPDIR or TMPDIR to another folder",
+        described.message,
+        bstr::BStr::new(Fs::RealFS::tmpdir_path()),
+    );
+    described.message = bun_core::String::clone_utf8(message.as_bytes());
+    described
+}
+
 /// Where the folder for temporary files is missing or can't be written. A folder that is mounted noexec says that no file
 /// of the program's may be run, so nothing goes around that.
 #[cfg(any(target_os = "linux", target_os = "android"))]

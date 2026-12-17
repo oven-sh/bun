@@ -33,11 +33,11 @@ fn build_argv(parts: &[&[u8]]) -> Vec<Box<[u8]>> {
 // the un-exported `fs_full` module. Shim it locally — open
 // `RealFS::tmpdir_path()` as a `sys::Dir`, mirroring `RealFS::open_tmp_dir`.
 pub(crate) trait FileSystemTmpdirExt {
-    fn tmpdir(&self) -> crate::Result<sys::Dir>;
+    fn tmpdir(&self) -> sys::Result<sys::Dir>;
 }
 impl FileSystemTmpdirExt for fs::FileSystem {
-    fn tmpdir(&self) -> crate::Result<sys::Dir> {
-        sys::Dir::open(fs::RealFS::tmpdir_path()).map_err(Into::into)
+    fn tmpdir(&self) -> sys::Result<sys::Dir> {
+        sys::Dir::open(fs::RealFS::tmpdir_path())
     }
 }
 

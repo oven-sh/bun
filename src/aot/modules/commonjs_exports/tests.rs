@@ -1598,6 +1598,8 @@ fn module_exports_may_be_an_accessor() {
     for module in [
         "Object.defineProperty(module, 'exports', { get() { return { a: 1 }; } });",
         "exports.a = 1; console.log(module);",
+        "exports.a = 1; console.log(module && module);",
+        "exports.a = module || 1;",
     ] {
         assert!(uses_module_object(module), "{module}");
     }
@@ -1605,8 +1607,44 @@ fn module_exports_may_be_an_accessor() {
         "module.exports.a = 1;",
         "module.exports = { a: 1 };",
         "exports.a = 1; console.log(exports);",
+        "if (typeof module === 'object' && module && module['exports']) module['exports'] = { a: 1 };",
+        "if (module) exports.a = 1;",
     ] {
         assert!(!uses_module_object(module), "{module}");
+    }
+}
+
+#[test]
+fn another_file_may_take_the_exports_off_a_module_object() {
+    let uses_module_object = |main: &str| {
+        let main = format!("require('./m.cjs'); {main}");
+        let files = [("main.cjs", &*main), ("m.cjs", "exports.a = 1;")];
+        with_program(&files, |program| {
+            let m = program.module("m.cjs");
+            let uses_it = program.exports().uses_module_object(m);
+            assert!(!uses_it || !program.keeps_names("m.cjs"), "{main}");
+            uses_it
+        })
+    };
+    for main in [
+        "delete module.children[0].exports;",
+        "const child = module.children[0]; delete child['exports'];",
+        "Object.defineProperty(module.children[0], 'exports', { get() { return 1; } });",
+        "Object.defineProperties(module.children[0], { exports: { value: 1 } });",
+        "Reflect.deleteProperty(module.children[0], 'exports');",
+        "module.children[0].__defineGetter__('exports', () => 1);",
+        "const take = child => { delete child.exports; }; module.children.forEach(take);",
+    ] {
+        assert!(uses_module_object(main), "{main}");
+    }
+    for main in [
+        "console.log(module.children[0].exports);",
+        "module.children[0].exports = { a: 2 };",
+        "const child = {}; delete child.exports;",
+        "delete module.children[0].parent;",
+        "console.log(module.children); delete module.exports;",
+    ] {
+        assert!(!uses_module_object(main), "{main}");
     }
 }
 

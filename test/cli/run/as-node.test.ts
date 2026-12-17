@@ -1034,6 +1034,32 @@ throw error;`,
     });
   });
 
+  test("console shows dates", async () => {
+    const source = `
+      const date = new Date(-1);
+      console.log(date, { date }, [new Date(8.64e15)]);
+      console.log([date, date, date]);
+      console.log(new Date(NaN));
+      console.log(Object.assign(new Date(0), { a: 1 }));
+      console.log(new (class Day extends Date {})(0));
+      Date.prototype[Symbol.for("nodejs.util.inspect.custom")] = () => "custom";
+      console.log(date);
+    `;
+    expect((await node({ "a.js": source }, ["a.js"])).stdout).toMatchInlineSnapshot(`
+      "1969-12-31T23:59:59.999Z { date: 1969-12-31T23:59:59.999Z } [ +275760-09-13T00:00:00.000Z ]
+      [
+        1969-12-31T23:59:59.999Z,
+        1969-12-31T23:59:59.999Z,
+        1969-12-31T23:59:59.999Z
+      ]
+      Invalid Date
+      1970-01-01T00:00:00.000Z { a: 1 }
+      Day 1970-01-01T00:00:00.000Z
+      custom
+      "
+    `);
+  });
+
   test("console shows the members of native classes", async () => {
     const source = `
       const form = new FormData();
@@ -2527,6 +2553,20 @@ describe("URL specifiers", () => {
     })))`;
     const args = ["--experimental-import-meta-resolve", "--input-type=module", "-e", source];
     expect(JSON.parse(fakeNodeRun(import.meta.dir, args, { CASES: JSON.stringify(cases) }).stdout)).toEqual(cases);
+  });
+
+  test("import.meta.resolve() takes a URL object as parent, and normalizes an https: URL", () => {
+    using dir = tempDir("as-node-url-parent", {
+      "node_modules/.keep": "",
+      "sub/node_modules/p/index.js": "",
+      "main.mjs": `const root = new URL(".", import.meta.url).href;
+        console.log(import.meta.resolve("p", new URL("sub/a.js", root)).replace(root, ""));
+        try { import.meta.resolve("p", new URL("https://a/b.js")); } catch (e) { console.log(e.code); }
+        console.log(import.meta.resolve("https://A:443/b/../c d"));`,
+    });
+    expect(fakeNodeRun(String(dir), ["--experimental-import-meta-resolve", "main.mjs"]).stdout).toBe(
+      "sub/node_modules/p/index.js\nERR_INVALID_URL\nhttps://a/c%20d",
+    );
   });
 
   test("import.meta.resolve() prefers a tsconfig alias to a URL", () => {

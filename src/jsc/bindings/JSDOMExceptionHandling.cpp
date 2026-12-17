@@ -32,8 +32,12 @@
 #include <JavaScriptCore/ErrorInstance.h>
 #include <JavaScriptCore/Exception.h>
 #include <JavaScriptCore/ExceptionHelpers.h>
+#include <JavaScriptCore/ExecutableBaseInlines.h>
+#include <JavaScriptCore/FunctionCodeBlock.h>
+#include <JavaScriptCore/LLIntThunks.h>
 #include <JavaScriptCore/ScriptCallStack.h>
 #include <JavaScriptCore/ScriptCallStackFactory.h>
+#include <JavaScriptCore/VMEntryScopeInlines.h>
 #include "headers.h"
 
 #include "CachedScript.h"
@@ -101,10 +105,27 @@ extern "C" bool WebCore__reportException(JSGlobalObject* globalObject, EncodedJS
     return reportAndTakeTermination(globalObject, unthrown ? JSC::Exception::create(vm, JSValue::decode(unthrown), JSC::Exception::StackCaptureAction::DoNotCaptureStack) : vm.exceptionForInspection());
 }
 
-extern "C" EncodedJSValue JSC__JSObject__callDirectly(JSObject* function, JSGlobalObject* globalObject, EncodedJSValue thisValue, const FfiSlice<EncodedJSValue>& arguments)
+extern "C" EncodedJSValue JSC__JSObject__callDirectly(JSObject* function, JSGlobalObject* globalObject, EncodedJSValue thisValue, EncodedJSValue argument)
 {
-    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
-    JSValue result = profiledCall(globalObject, ProfilingReason::Other, function, getCallData(function), JSValue::decode(thisValue), ArgList(const_cast<EncodedJSValue*>(arguments.ptr), arguments.len));
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto callData = getCallDataInline(function);
+    // A function that has code already is entered as callMicrotask() of JSMicrotask.cpp enters it, without a ProtoCallFrame.
+    auto tryEnterCode = [&]() -> std::optional<JSValue> {
+        if (callData.type != CallData::Type::JS || globalObject->hasDebugger() || vm.disallowVMEntryCount || scope.exception())
+            return std::nullopt;
+        VMEntryScope entryScope(vm, callData.js.scope->realm());
+        auto* executable = callData.js.functionExecutable;
+        auto* codeBlock = executable->hasJITCodeForCall() ? executable->codeBlockForCall() : nullptr;
+        constexpr unsigned argumentCountIncludingThis = 2;
+        if (!codeBlock || codeBlock->numParameters() > argumentCountIncludingThis || !vm.isSafeToRecurseSoft()) [[unlikely]]
+            return std::nullopt;
+        auto returned = vmEntryToJavaScriptWith1Arguments(executable->generatedJITCodeAddressForCall(), &vm, codeBlock, function, JSValue::decode(thisValue), nullptr, JSValue::decode(argument));
+        vm.didEnterVM = true;
+        return JSValue::decode(returned);
+    };
+    auto returned = tryEnterCode();
+    JSValue result = returned ? *returned : profiledCall(globalObject, ProfilingReason::Other, function, callData, JSValue::decode(thisValue), ArgList(&argument, 1));
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(result);
 }

@@ -3246,3 +3246,64 @@ it.concurrent("a null byte in a path of package.json or tsconfig.json names noth
   expect(stderr).toBe("");
   expect(exitCode).toBe(0);
 });
+
+describe.concurrent("after a failed require()", () => {
+  async function run(files: DirectoryTree, source: string) {
+    using dir = tempDir("failed-require", {
+      ...files,
+      "node_modules/.keep": "",
+      "index.js": `const fs = require("node:fs");
+      function find(name) {
+        try {
+          return require("node:path").basename(require.resolve(name));
+        } catch (error) {
+          return error.code;
+        }
+      }
+      ${source}`,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "index.js"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return stdout.trim();
+  }
+
+  test("the listing of a directory that has not changed is not allocated again", async () => {
+    const padding = Buffer.alloc(100, "X").toString();
+    const growth = await run(
+      Object.fromEntries(Array.from({ length: 400 }, (_, i) => [padding + i, ""])),
+      `function rssAfter(count) {
+        for (let i = 0; i < count; i++) find(i % 2 ? "missing" : "./missing");
+        Bun.gc(true);
+        return process.memoryUsage.rss() / 2 ** 20;
+      }
+      const before = rssAfter(50);
+      console.log(rssAfter(400) - before);`,
+    );
+    // A listing for each failure is about 70 MB.
+    expect(parseFloat(growth)).toBeLessThan(isASAN || isDebug ? 40 : 20);
+  });
+
+  test.each([
+    ["a new file", `fs.writeFileSync("b.js", "")`, "./b", "b.js"],
+    ["a renamed file", `fs.renameSync("a.js", "b.js")`, "./b", "b.js"],
+    ["a change of case", `fs.renameSync("a.js", "A.js")`, "./A", "A.js"],
+    ["the case of a file once found in another", `fs.writeFileSync("b.js", ""); find("./B")`, "./b", "b.js"],
+    ["a deleted file", `fs.rmSync("a.js")`, "./a", "MODULE_NOT_FOUND"],
+    ["a directory in place of a file", `fs.rmSync("a.js"); fs.mkdirSync("a.js")`, "./a", "MODULE_NOT_FOUND"],
+    ["an edited package.json", `fs.writeFileSync("package.json", '{"imports":{"#a":"./a.js"}}')`, "#a", "a.js"],
+  ])("%s is seen", async (_, change, specifier, expected) => {
+    const source = `find("missing"); find("./a"); ${change}; find("missing"); console.log(find("${specifier}"));`;
+    expect(await run({ "a.js": "", "package.json": "{}" }, source)).toBe(expected);
+  });
+
+  test.skipIf(isWindows)("the new target of a symlink is seen", async () => {
+    const source = `for (const target of ["a.js", "b.js"]) {
+      fs.rmSync("link.js", { force: true });
+      fs.symlinkSync(target, "link.js");
+      find("missing");
+      console.log(find("./link"));
+    }`;
+    expect(await run({ "a.js": "", "b.js": "" }, source)).toBe("a.js\nb.js");
+  });
+});

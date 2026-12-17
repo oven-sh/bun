@@ -686,10 +686,19 @@ pub mod fs {
             unsafe { &mut *entries_option_map() }
         }
         pub fn get(&mut self, key: &[u8]) -> Option<&mut EntriesOption> {
-            self.inner().get(key)
+            (self.inner().get(key))
+                .filter(|it| !matches!(it, EntriesOption::Entries(entries) if entries.is_expired))
         }
         pub(crate) fn get_or_put(&mut self, key: &[u8]) -> bun_alloc::Result {
-            self.inner().get_or_put(key)
+            let result = self.inner().get_or_put(key);
+            if let Some(EntriesOption::Entries(entries)) = self.at_index(result.index)
+                && entries.is_expired
+                && entries.refresh().is_none()
+            {
+                self.remove(key);
+                return self.inner().get_or_put(key);
+            }
+            result
         }
         pub(crate) fn at_index(
             &mut self,
@@ -715,6 +724,15 @@ pub mod fs {
         }
         pub(crate) fn remove(&mut self, key: &[u8]) -> bool {
             self.inner().remove(key)
+        }
+        /// Like `remove`, but the next `get_or_put` reads the directory into the same listing.
+        pub(crate) fn expire(&mut self, key: &[u8]) -> bool {
+            match self.inner().get(key) {
+                Some(EntriesOption::Entries(entries)) => {
+                    !core::mem::replace(&mut entries.is_expired, true)
+                }
+                _ => self.remove(key),
+            }
         }
     }
 

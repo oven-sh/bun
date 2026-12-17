@@ -168,6 +168,25 @@ impl Entry {
         }
     }
 
+    /// Whether it says what `readdir` says and nothing more, such as where a link leads.
+    fn is_as_listed(&self, name: &[u8], kind: bun_sys::FileKind) -> bool {
+        use bun_sys::FileKind;
+        let symlink = self.lock();
+        // Relaxed: every write happens under the lock, which we hold.
+        let known_kind = (!self.need_stat.load(Ordering::Relaxed)).then(|| self.cached_kind());
+        self.base() == name
+            && symlink.as_bytes().is_empty()
+            && !self.fd().is_valid()
+            // It has the case of the specifier that found it.
+            && self.abs_path.get().is_none()
+            && matches!(
+                (kind, known_kind),
+                (FileKind::Directory, Some(EntryKind::Dir))
+                    | (FileKind::File, Some(EntryKind::File))
+                    | (FileKind::SymLink | FileKind::Unknown, None)
+            )
+    }
+
     #[inline]
     pub fn base(&self) -> &[u8] {
         self.base_.slice()
@@ -317,6 +336,8 @@ pub struct DirEntry {
     pub dir: &'static [u8],
     pub fd: Fd,
     pub(crate) generation: Generation,
+    /// See `EntriesMap::expire`.
+    pub(crate) is_expired: bool,
     pub data: dir_entry::EntryMap,
 }
 
@@ -332,8 +353,36 @@ impl DirEntry {
             dir,
             data: dir_entry::EntryMap::default(),
             generation,
+            is_expired: false,
             fd: Fd::INVALID,
         }
+    }
+
+    /// Makes this what a new listing would be, and allocates only the entries that differ.
+    /// `None`: it takes a new listing.
+    #[cold]
+    pub(crate) fn refresh(&mut self) -> Option<()> {
+        if self.generation != 0 || self.fd.is_valid() {
+            return None;
+        }
+        let dir = bun_sys::Dir::open(self.dir).ok()?;
+        let mut iter = bun_sys::iterate_dir(dir.fd());
+        let mut filename_store = FilenameStoreAppender::new();
+        let mut fresh = DirEntry::init(self.dir, 0);
+        fresh.data.reserve(self.data.count());
+        while let Some(found) = iter.next().ok()? {
+            let name = found.name.slice_u8();
+            if let Some(EntryLookup { entry }) = self.get(name)
+                && entry.is_as_listed(name, found.kind())
+            {
+                fresh.data.put_static_key(entry.base_lowercase(), entry);
+            } else {
+                (fresh.add_entry_with_store(None, &found, &mut filename_store)).ok()?;
+            }
+        }
+        self.data = fresh.data;
+        self.is_expired = false;
+        Some(())
     }
 
     // Compatibility wrapper for callers outside the `readdir` hot loop —

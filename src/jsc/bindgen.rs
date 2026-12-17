@@ -1172,11 +1172,11 @@ impl<'a> JsLocal<'a, Callable> {
         self,
         cx: &mut JsScope<'a>,
         this: JsLocal<'a, T>,
-        args: &[JsLocal<'a>],
+        argument: JsLocal<'a>,
     ) -> crate::JsResult<JsLocal<'a>> {
-        let (heap, args) = (&cx.heap, JsLocal::to_js_slice(args).into());
+        let heap = &cx.heap;
         heap.empty_is_throw(|| {
-            extern_types::JSC__JSObject__callDirectly(self, heap, this.as_value(), &args)
+            extern_types::JSC__JSObject__callDirectly(self, heap, this.as_value(), argument)
         })
     }
 

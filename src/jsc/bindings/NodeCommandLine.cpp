@@ -14,9 +14,12 @@
 #include "NodeVM.h"
 #include "PathInlines.h"
 #include "ZigGlobalObject.h"
+#include "wtf-bindings.h"
 #include <JavaScriptCore/CodeBlock.h>
 #include <JavaScriptCore/Completion.h>
 #include <JavaScriptCore/ConsoleTypes.h>
+#include <JavaScriptCore/DateConstructor.h>
+#include <JavaScriptCore/DateInstance.h>
 #include <JavaScriptCore/JSMap.h>
 #include <JavaScriptCore/JSModuleLoader.h>
 #include <JavaScriptCore/ObjectConstructor.h>
@@ -154,7 +157,7 @@ public:
     {
     }
 
-    // Checks the first `budget` values, so that inspect() does not build text and then discard it at a Date or a Map.
+    // Checks the first `budget` values, so that inspect() does not build text and then discard it at a Set or a Map.
     static bool looksLikePlainData(JSValue value, unsigned& budget, unsigned level = 0)
     {
         if (!value || !value.isCell() || value.isString())
@@ -164,7 +167,7 @@ public:
         JSObject* object = asObject(value);
         bool isArray = object->type() == ArrayType;
         if (!isArray && object->type() != FinalObjectType)
-            return object->type() == ErrorInstanceType;
+            return object->type() == ErrorInstanceType || object->type() == JSDateType;
         Structure* structure = object->structure();
         unsigned count = isArray ? asArray(object)->length() : numberOfSlotsForMaxOffset(structure->maxOffset(), structure->inlineCapacity());
         if (isArray && count > maxArrayLength)
@@ -214,10 +217,13 @@ public:
         auto type = object->type();
         bool isArray = type == ArrayType && m_globalObject->isOriginalArrayStructure(object->structure()) && m_globalObject->isArrayPrototypeIteratorProtocolFastAndNonObservable();
         bool isPlain = type == FinalObjectType && object->getPrototypeDirect() == m_globalObject->objectPrototype();
-        if (!isArray && !isPlain && (type != ErrorInstanceType || level))
+        bool isDate = type == JSDateType && object->structure() == m_globalObject->dateStructure();
+        if (!isArray && !isPlain && !isDate && (type != ErrorInstanceType || level))
             return {};
         if (mayHaveProperty(m_globalObject, object, m_vm.propertyNames->toStringTagSymbol) || mayHaveProperty(m_globalObject, object, WebCore::builtinNames(m_vm).inspectCustomPublicName()))
             return {};
+        if (isDate)
+            return plainDate(uncheckedDowncast<DateInstance>(object));
 
         String base;
         if (type == ErrorInstanceType && (base = plainErrorStack(uncheckedDowncast<ErrorInstance>(object))).isNull())
@@ -256,6 +262,23 @@ private:
     {
         auto isEscaped = [](char16_t c) { return c < ' ' || c == '\'' || c == '\\' || (c >= 0x7f && c <= 0x9f) || U16_IS_SURROGATE(c); };
         return text.isNull() || text.length() > maxStringLength || text.contains(isEscaped) ? String() : makeString('\'', text, '\'');
+    }
+
+    String plainDate(DateInstance* date)
+    {
+        JSObject* prototype = asObject(date->getPrototypeDirect());
+        JSValue constructor = prototype->getDirect(m_vm, m_vm.propertyNames->constructor);
+        if (!constructor || !constructor.inherits<DateConstructor>())
+            return {};
+        // util.inspect() takes these when it loads, which can be after a program has replaced them. Empty: not reified yet.
+        for (auto name : { "getTime"_s, "toISOString"_s }) {
+            JSValue method = prototype->getDirect(m_vm, Identifier::fromString(m_vm, name));
+            auto* function = method ? dynamicDowncast<JSFunction>(method) : nullptr;
+            if (method && (!function || !function->isNonBoundHostFunction() || function->name(m_vm) != name))
+                return {};
+        }
+        char text[64];
+        return toISOString(m_vm, date->internalNumber(), text) ? String::fromLatin1(text) : String();
     }
 
     bool collectElements(JSArray* array, unsigned level, Vector<String, 8>& entries)

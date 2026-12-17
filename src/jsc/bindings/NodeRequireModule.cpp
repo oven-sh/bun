@@ -2,6 +2,7 @@
 
 #include "BunProcess.h"
 #include "ErrorCode.h"
+#include "GeneratedDOMURL.h"
 #include "JSCommonJSModule.h"
 #include "ModuleGraph.h"
 #include "ModuleHooks.h"
@@ -354,6 +355,27 @@ void throwIfUnknownDataURLFormat(Zig::GlobalObject* globalObject, const String& 
     throwError(globalObject, scope, ErrorCode::ERR_UNKNOWN_MODULE_FORMAT, makeString("Unknown module format: "_s, mime.contains('/') ? mime : String("null"_s), " for URL "_s, url));
 }
 
+// A `URL` without a subclass or properties of its own, for which fileURLToPath() cannot throw.
+static bool isPlainFileURL(Zig::GlobalObject* globalObject, JSValue value)
+{
+    using Bindgen::Generated::JSURL;
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* url = dynamicDowncast<JSURL>(value);
+    if (!url || url->structure()->didTransition() || url->getPrototypeDirect() != JSURL::prototype(vm, *globalObject))
+        return false;
+    JSValue hrefValue = url->href(globalObject);
+    RETURN_IF_EXCEPTION(scope, false);
+    String href = hrefValue.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, false);
+#if OS(WINDOWS)
+    constexpr unsigned drive = "file:///"_s.length();
+    if (href.length() < drive + 2 || !isASCIIAlpha(href[drive]) || href[drive + 1] != ':')
+        return false;
+#endif
+    return href.startsWith("file:///"_s) && !href.contains('%');
+}
+
 JSValue resolveImportMetaAsNode(Zig::GlobalObject* globalObject, const String& specifier, const String& url, JSValue parent)
 {
     auto& vm = globalObject->vm();
@@ -362,11 +384,22 @@ JSValue resolveImportMetaAsNode(Zig::GlobalObject* globalObject, const String& s
     bool isFromFile = parent.isUndefined() ? !url.startsWith("data:"_s) : parent.isString() && asString(parent)->tryGetValue()->startsWith("file:///"_s);
     if (isFromFile && (specifier.startsWith("file:///"_s) || specifier.startsWith("./"_s) || specifier.startsWith("../"_s) || (!specifier.contains(parent.isUndefined() ? "://"_s : ":"_s) && !specifier.endsWith('/'))))
         return jsUndefined();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    if (parent.isUndefined() && specifier.startsWith("http"_s) && url.startsWith("file:"_s)) {
+        // URL.parse() also checks the labels of a punycode host.
+        if (URL parsed(specifier); parsed.isValid() && parsed.protocolIsInHTTPFamily() && !parsed.host().contains("xn--"_s))
+            return jsString(vm, parsed.string());
+    } else if (!specifier.startsWith('.') && !specifier.contains(':') && !specifier.endsWith('/')) {
+        bool isFromFileURL = isPlainFileURL(globalObject, parent);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (isFromFileURL)
+            return jsUndefined();
+    }
     MarkedArgumentBuffer args;
     args.append(jsString(vm, specifier));
     args.append(jsString(vm, url));
     args.append(parent);
-    return callInternalModuleExport(globalObject, InternalModuleRegistry::InternalModulesRequireModule, "resolveImportMeta"_s, args);
+    RELEASE_AND_RETURN(scope, callInternalModuleExport(globalObject, InternalModuleRegistry::InternalModulesRequireModule, "resolveImportMeta"_s, args));
 }
 
 JSValue loadWithRelativeResolveCache(Zig::GlobalObject* globalObject, JSValue require, JSValue request, JSValue parent)

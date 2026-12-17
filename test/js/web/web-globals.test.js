@@ -797,6 +797,21 @@ test("dispatchEvent skips a listener that is a WebAssembly GC object", () => {
   expect(calls).toBe(1);
 });
 
+test("a listener gets the same receiver and arguments once it has code", () => {
+  const [target, event, calls] = [new EventTarget(), new Event("a"), []];
+  target.addEventListener("a", function () {
+    calls.push([this === target, arguments.length, arguments[0] === event]);
+  });
+  target.addEventListener("a", function (first) {
+    calls.push([this === target, arguments.length, first === event]);
+  });
+  target.addEventListener("a", function (first, second, third) {
+    calls.push([this === target, arguments.length, first === event && second === undefined && third === undefined]);
+  });
+  for (let i = 0; i < 3; i++) target.dispatchEvent(event);
+  expect(calls).toEqual(Array(9).fill([true, 1, true]));
+});
+
 test("event.target is the object that dispatched the event, also after a collection", () => {
   class Target extends EventTarget {}
   const events = Array.from({ length: 50 }, (_, tag) => {

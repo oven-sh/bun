@@ -2425,6 +2425,18 @@ impl<'a> Resolver<'a> {
         Self::bust_dir_cache_in(self.rfs(), path)
     }
 
+    /// [`Self::bust_dir_cache`] for a caller that can come back any number of times: an evicted
+    /// listing is never freed, and an expired one is reused.
+    pub fn expire_dir_cache(&mut self, path: &[u8]) -> bool {
+        if self.store_fd {
+            return self.bust_dir_cache(path);
+        }
+        let path = bun_paths::without_trailing_sep(path);
+        Self::assert_valid_cache_key(path);
+        let had_entries = self.rfs().entries.lock().expire(path);
+        DirInfo::hash_map_instance().remove(path) || had_entries
+    }
+
     /// [`Self::bust_dir_cache`] without a resolver: both caches are process-wide.
     pub fn bust_dir_cache_in(fs: &Fs::file_system::RealFS, path: &[u8]) -> bool {
         let path = bun_paths::without_trailing_sep(path);

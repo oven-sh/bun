@@ -179,19 +179,20 @@ impl Listeners {
         f(&mut self.groups.borrow_mut()[group])
     }
 
-    /// `group` is where the group for `atom` has been, and then where it is.
+    /// `group` is where the group for `atom` has been, and then where it is. `true`: it is the last of its group.
     fn next(
         &self,
         atom: usize,
         group: &mut usize,
         cursor: &mut Cursor,
-    ) -> Option<(u64, Slot, Flags)> {
+    ) -> Option<(u64, Slot, Flags, bool)> {
         let groups = self.groups.borrow();
         if !groups.get(*group).is_some_and(|it| it.is_for(atom)) {
             *group = self.position(atom)?;
         }
-        let (id, listener) = groups[*group].listeners.next(cursor)?;
-        Some((id, listener.slot, listener.flags))
+        let listeners = &groups[*group].listeners;
+        let (id, listener) = listeners.next(cursor)?;
+        Some((id, listener.slot, listener.flags, listeners.ends_at(cursor)))
     }
 
     /// It is in none of the groups before `first`. With its group, if that is empty now.
@@ -559,7 +560,14 @@ impl EventTarget {
         if progress.is_propagation_stopped {
             event.payload_guard().stop_immediate_propagation();
         }
-        let result = Self::invoke(this, cx, event, Flags::CAPTURE, &mut progress.capture)
+        let captures =
+            (this.payload_guard().listeners.get()).is_some_and(|it| it.has_had_capture.get());
+        let captured = if captures {
+            Self::invoke(this, cx, event, Flags::CAPTURE, &mut progress.capture)
+        } else {
+            Ok(())
+        };
+        let result = captured
             .and_then(|()| Self::invoke(this, cx, event, Flags::empty(), &mut progress.bubble));
         progress.is_propagation_stopped = event.payload_guard().is_immediate_propagation_stopped();
         Event::end_dispatch(event);
@@ -577,9 +585,6 @@ impl EventTarget {
         let Some(listeners) = target.listeners.get() else {
             return Ok(());
         };
-        if phase == Flags::CAPTURE && !listeners.has_had_capture.get() {
-            return Ok(());
-        }
         let Some(context) = target.context() else {
             return Ok(());
         };
@@ -587,7 +592,8 @@ impl EventTarget {
         let kind = Event::kind(event, &cx.heap);
         let cursor = cursor.get_or_insert_with(|| Cursor::up_to(listeners.next_id.get()));
         let mut group = 0;
-        while let Some((id, slot, flags)) = listeners.next(kind.atom(), &mut group, cursor) {
+        while let Some((id, slot, flags, is_last)) = listeners.next(kind.atom(), &mut group, cursor)
+        {
             if flags & Flags::CAPTURE != phase
                 || (state.is_immediate_propagation_stopped()
                     && !flags.contains(Flags::RESISTS_STOP_PROPAGATION))
@@ -609,6 +615,10 @@ impl EventTarget {
                 state.set_in_passive_listener(false);
             }
             result?;
+            // The cursor does not get to those that the listener has added.
+            if is_last {
+                break;
+            }
         }
         Ok(())
     }
@@ -832,6 +842,7 @@ impl EventTarget {
 }
 
 /// https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
+#[inline(always)]
 fn call_listener<'a>(
     cx: &mut JsScope<'a>,
     context: &WeakDomContext,
@@ -867,7 +878,7 @@ fn call_listener<'a>(
         } else {
             event.as_value().as_value()
         };
-        let result = match function.call_directly(cx, this, &[argument]) {
+        let result = match function.call_directly(cx, this, argument) {
             Ok(result) => result,
             Err(error) => return report_listener_exception(cx, error.into()),
         };
@@ -902,6 +913,7 @@ fn report_listener_exception<'a>(
 }
 
 /// `addCatch` of Node's lib/internal/event_target.js.
+#[inline(never)]
 fn report_if_it_rejects<'a>(cx: &mut JsScope<'a>, result: JsLocal<'a, JSObject>) -> Result<'a, ()> {
     let Some(then) = result.get(cx, BuiltinName::then)?.as_callable() else {
         return Ok(());

@@ -15881,6 +15881,10 @@
     "windows": 100,
     "windows-aarch64": 100
   },
+  "js/node/net/node-net-reset-behind-end.test.ts": {
+    "default": 1000,
+    "asan": 6000
+  },
   "js/node/net/blocklist-gc.test.ts": {
     "default": 100,
     "asan": 400,

@@ -349,7 +349,11 @@ pub(crate) fn scan_imports_and_exports(
                         if !code_splitting {
                             // If we're not splitting, then import() is just a require() that
                             // returns a promise, so the imported file must be a CommonJS module
-                            if ast.exports_kind[other_file] == ExportsKind::Esm {
+                            if other_kind == ExportsKind::Esm
+                                // "__toESM" would make an export of every byte
+                                || (loaders[other_file] == Loader::Binary
+                                    && other_kind != ExportsKind::Cjs)
+                            {
                                 meta.flags[other_file].wrap = WrapKind::Esm;
                             } else {
                                 // TODO: introduce a NamedRequire for require("./foo").Bar AST nodes to support tree-shaking those.
@@ -483,6 +487,8 @@ pub(crate) fn scan_imports_and_exports(
                 }
             }
         }
+
+        mark_wrapped_cycles(meta.flags, ast.import_records);
 
         // Step 3: Resolve "export * from" statements. This must be done after we
         // discover all modules that can have dynamic exports because export stars
@@ -1472,6 +1478,29 @@ pub(crate) fn scan_imports_and_exports(
     }
 
     Ok(())
+}
+
+/// Not in esbuild, which moves no initializer out of a wrapper, so a cycle cannot see one too early.
+fn mark_wrapped_cycles(flags: &mut [js_meta::Flags], import_records: &[ImportRecordList<'_>]) {
+    if !flags.iter().any(|it| it.wrap == WrapKind::Esm) {
+        return;
+    }
+    // A wrapped file only imports wrapped files.
+    let imports: Vec<Vec<IndexInt>> = (flags.iter().zip(import_records))
+        .map(|(flags, records)| match flags.wrap {
+            WrapKind::None => Vec::new(),
+            _ => (records.iter())
+                .filter(|it| it.source_index.is_valid() && it.kind != ImportKind::Dynamic)
+                .map(|it| it.source_index.get())
+                .collect(),
+        })
+        .collect();
+    let (component_of, _) = bun_sema::components::strongly_connected_components(&imports);
+    for ((flags, imports), component) in flags.iter_mut().zip(&imports).zip(&component_of) {
+        flags.is_on_cycle = imports
+            .iter()
+            .any(|&it| component_of[it as usize] == *component);
+    }
 }
 
 /// "using a = b;" => "using resource = a = b; var a;"

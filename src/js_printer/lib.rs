@@ -3747,7 +3747,7 @@ pub(crate) mod __gated_printer {
                         self.print(b".importMeta");
                     } else if self.options.import_meta_is_empty {
                         self.print(b"(");
-                        // In a cycle of imports, a function can run before the top of its file.
+                        // Not `var import_meta = {}`: in an import cycle this can run before the top of the file.
                         if self.options.import_meta_ref.is_valid() {
                             self.print_symbol(self.options.import_meta_ref);
                             self.print_space();

@@ -250,8 +250,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) filename_ref: Ref,
     pub(crate) dirname_ref: Ref,
     pub(crate) import_meta_ref: Ref,
-    /// Those that the output format doesn't have, and the property that is read from each, which can be empty.
-    pub(crate) import_metas: Vec<(bun_ast::Loc, &'a [u8])>,
+    /// Each `import.meta` of a CommonJS library to warn about, and the property that is read from it.
+    pub(crate) import_metas: Vec<(bun_ast::Loc, Option<&'a [u8]>)>,
     pub(crate) hmr_api_ref: Ref,
 
     /// Used to track the `feature` function from `import { feature } from "bun:bundle"`.
@@ -5530,9 +5530,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// `bun run` makes every call that is not written with `@__PURE__`. So does a function that is not mangled: libraries read `fn.toString()`.
     #[inline]
     pub(crate) fn infers_pure_calls(&self) -> bool {
+        // The linker runs a chunk whose parts are all removable in any order
+        if self.options.code_splitting && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow {
+            return false;
+        }
         self.should_mangle()
             || ((self.options.bundle || self.options.features.remove_unused_parts)
-                && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow)
+                && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
+                && !self.options.features.hot_module_reloading)
     }
 
     /// In "try { RegExp.escape('') } catch {}" the error is the point. `bun run` has to agree with `--aot`.

@@ -834,16 +834,24 @@ pub(crate) fn defines_from_transform_options(
         };
         insert_define(&mut define, key, data, log);
     }
+    fn env_key(name: &[u8]) -> Vec<&[u8]> {
+        let mut parts: Vec<&[u8]> = vec![b"process", b"env"];
+        parts.extend(strings::split(name, b"."));
+        parts
+    }
     if framework_env.is_some_and(|env| env.node_env != ForceNodeEnv::Unspecified) {
         // The mode stays, and so does a define, which can be there to keep a variable out of the bundle
-        env_defines.retain(|&(name, _)| define.get(&[b"process", b"env", name]).is_none());
+        env_defines.retain(|&(name, _)| {
+            define.get(&env_key(name)).is_none()
+                && define.get(&[b"process", b"env", name]).is_none()
+        });
     }
     for &(name, value) in &env_defines {
         let data = DefineData {
             flags: DefineFlags::ONLY_MATCHES_PLAIN_DOT,
             ..defines::string_constant(value, bump)
         };
-        define.insert(&[b"process", b"env", name], data);
+        define.insert(&env_key(name), data);
     }
     for key in drop.iter().filter(|key| !key.is_empty()) {
         let flags = DefineFlags::METHOD_CALLS_MUST_BE_REPLACED_WITH_UNDEFINED;
@@ -1114,7 +1122,7 @@ pub struct TypeChecked<'a, 'i> {
     /// The path, the text and the loader of each JavaScript, TypeScript and JSON file of the
     /// bundle, which the type checker takes instead of reading the file again.
     pub sources: &'i mut dyn Iterator<Item = (&'a [u8], &'a [u8], Loader)>,
-    /// With `is_library`: the path of each entry point that is data, and JSON that has the type of its value.
+    /// With `is_library`: the path of each JSON, TOML, YAML or XML entry point, and JSON of the same type.
     pub values: &'i [(&'a [u8], Vec<u8>)],
     /// The `Bun.build` that this is for, which its VM may cancel during the check.
     pub completion: Option<crate::bundle_v2::dispatch::CompletionHandle<'a>>,

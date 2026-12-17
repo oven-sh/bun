@@ -27,6 +27,7 @@ use crate::bind::{
     Binding, BindingInitializer, Bound, CommonJsVariable, Decl, FnOwner, MemberOwner, Parent,
     PatParent, ScopeKind, SymbolId,
 };
+use crate::file_analysis::FileAnalysis;
 use crate::fold::{
     Constant, Decisions, FoldedValue, Passes, find_export_of_module, find_members_below_module,
 };
@@ -698,6 +699,81 @@ pub fn is_linked_by_bundler(hir: &File<'_>, bound: &Bound<'_>, site: ImportSiteK
     hir[call].args.len() == 1
         && (is_free_common_js(hir, bound, callee, CommonJsVariable::Require)
             || find_module_printed_as_require(hir, bound, callee).is_some())
+}
+
+/// Whether `site` starts at `CodeHost::resolve_dir_of` its file, as the names that a bundler resolves do.
+/// The others start at the file's own folder. `import(import.meta.dir + "/a.js")` has the name "./a.js" too.
+pub(crate) fn starts_at_resolve_dir(
+    hir: &File<'_>,
+    bound: &Bound<'_>,
+    analysis: &FileAnalysis<'_>,
+    site: &ImportSite,
+) -> bool {
+    match analysis.find_resolved_form(site.specifier_node) {
+        Some(_) => {
+            is_answer_from_resolve_dir(hir, bound, analysis, site.specifier_node, &site.specifier)
+        }
+        None => is_resolved_by_bundler(hir, bound, analysis, site),
+    }
+}
+
+/// `starts_at_resolve_dir` for `node`, whose value is what a resolver of the file answers for `name`.
+pub fn is_answer_from_resolve_dir(
+    hir: &File<'_>,
+    bound: &Bound<'_>,
+    analysis: &FileAnalysis<'_>,
+    node: ExprId,
+    name: &ImportSpecifier,
+) -> bool {
+    let names = analysis.alternatives_of(name);
+    let mut of_same_name = None;
+    for site in analysis.import_sites {
+        let (ImportSiteKind::RequireResolve(call) | ImportSiteKind::ImportMetaResolve(call)) =
+            site.kind
+        else {
+            continue;
+        };
+        if call == node {
+            return is_resolved_by_bundler(hir, bound, analysis, site);
+        }
+        if (analysis.alternatives_of(&site.specifier).iter()).any(|it| names.contains(it)) {
+            *of_same_name.get_or_insert(true) &= is_resolved_by_bundler(hir, bound, analysis, site);
+        }
+    }
+    of_same_name == Some(true) && are_constants(names)
+}
+
+fn are_constants(names: &[ImportSpecifier]) -> bool {
+    (names.iter()).all(|name| matches!(name, ImportSpecifier::Constant(_)))
+}
+
+fn is_resolved_by_bundler(
+    hir: &File<'_>,
+    bound: &Bound<'_>,
+    analysis: &FileAnalysis<'_>,
+    site: &ImportSite,
+) -> bool {
+    // Never a pattern: what keeps data files out of the executable takes it to start at the own folder.
+    let has_whole_names = match site.specifier {
+        ImportSpecifier::Unknown => {
+            !super::find_written_arms(hir, bound, &analysis.decisions, site).is_empty()
+        }
+        _ => are_constants(analysis.alternatives_of(&site.specifier)),
+    };
+    if !has_whole_names || analysis.is_path_from_own_directory(site.specifier_node) {
+        return false;
+    }
+    let ImportSiteKind::RequireResolve(call) = site.kind else {
+        return site.kind.loads_module() && is_linked_by_bundler(hir, bound, site.kind);
+    };
+    let Some(CallForm::Call { callee, args }) = find_call_form(hir, call) else {
+        return false;
+    };
+    args.len() == 1
+        && (hir.member_key(hir.skip_type_assertions(callee))).is_some_and(|(object, _)| {
+            let object = hir.skip_type_assertions(object);
+            is_free_common_js(hir, bound, object, CommonJsVariable::Require)
+        })
 }
 
 pub fn is_name_read_by_transpiler(

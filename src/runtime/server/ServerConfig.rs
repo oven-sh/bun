@@ -70,7 +70,8 @@ pub(crate) struct ServerConfig {
     pub(crate) development: DevelopmentOption,
     pub(crate) broadcast_console_log_from_browser_to_server_for_bake: bool,
     /// `development.allowedHosts`, else `[serve.static] allowedHosts` from bunfig.
-    pub(crate) allowed_hosts: AllowedHosts,
+    /// `None` in a config that does not ask for the dev server: a reload keeps the hosts.
+    pub(crate) allowed_hosts: Option<AllowedHosts>,
 
     /// Enable automatic workspace folders for Chrome DevTools
     /// https://chromium.googlesource.com/devtools/devtools-frontend/+/main/docs/ecosystem/automatic_workspace_folders.md
@@ -120,7 +121,7 @@ impl Default for ServerConfig {
             max_request_body_size: 1024 * 1024 * 128,
             development: DevelopmentOption::Production,
             broadcast_console_log_from_browser_to_server_for_bake: false,
-            allowed_hosts: AllowedHosts::BuiltIn,
+            allowed_hosts: None,
             enable_chrome_devtools_automatic_workspace_folders: true,
             on_error: JSValue::ZERO,
             on_request: JSValue::ZERO,
@@ -745,8 +746,8 @@ impl ServerConfig {
         }
 
         // "development" impacts other settings like bake.
-        let mut allowed_hosts_set_from_js = false;
-        if let Some(dev) = arg.get(global, "development")? {
+        let development = arg.get(global, "development")?;
+        if let Some(dev) = development {
             if dev.is_object() {
                 if let Some(hmr) = dev.get_boolean_strict(global, "hmr")? {
                     args.development = if !hmr {
@@ -770,8 +771,7 @@ impl ServerConfig {
 
                 if let Some(v) = dev.get(global, "allowedHosts")? {
                     if !v.is_undefined_or_null() {
-                        args.allowed_hosts = allowed_hosts_from_js(global, v)?;
-                        allowed_hosts_set_from_js = true;
+                        args.allowed_hosts = Some(allowed_hosts_from_js(global, v)?);
                     }
                 }
             } else {
@@ -783,15 +783,13 @@ impl ServerConfig {
             }
         }
 
-        // Only a dev server reads the bunfig list, and `development.allowedHosts` wins over it.
-        if !allowed_hosts_set_from_js && args.development.is_development() {
-            args.allowed_hosts = vm
-                .transpiler
-                .get()
-                .options
-                .transform_options
-                .serve_allowed_hosts
-                .clone();
+        // A reload cannot turn the dev server off, so a config that asks for that must not widen its hosts.
+        if args.development.is_hmr_enabled()
+            && (development.is_some() || opts.previous_development.is_none())
+        {
+            let bunfig = &vm.transpiler.get().options.transform_options;
+            args.allowed_hosts
+                .get_or_insert_with(|| bunfig.serve_allowed_hosts.clone());
         }
 
         if let Some(static_) = get_routes_object(global, arg)? {

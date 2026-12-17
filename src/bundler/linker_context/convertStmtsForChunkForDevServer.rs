@@ -39,7 +39,7 @@ use crate::linker_context_mod::{LinkerContext, StmtList, StmtListWhich};
 ///   ┃   ];
 ///   ┃   var result;
 ///   ┃   function twice(x) { return module_2.mul(x, 2); }
-///   ┃   var namespace = hmr.namespace = { twice };
+///   ┃   var namespace = hmr.namespace = { twice, default: undefined };
 ///   ┃   hmr.reexports = ["div", 1, "div", "all", 2, null];
 ///   ┃   return (() => {
 /// 3 ┃     console.log("my module", result = module_1.add(1, module_2.mul(2, 3)));
@@ -401,7 +401,9 @@ fn take_reexports(
 
     let mut properties = bun_alloc::AstAlloc::vec();
     let mut table: Vec<Expr> = Vec::new();
+    let mut trailing_placeholders = 0;
     for property in object.properties.iter() {
+        let placeholders_before = core::mem::take(&mut trailing_placeholders);
         if !is_reexport(property) {
             VecExt::append(&mut properties, *property);
             continue;
@@ -433,6 +435,11 @@ fn take_reexports(
         match entry {
             Some((None, _)) => VecExt::append(&mut properties, *property),
             Some((Some(index), name)) => {
+                // Holds the place of the key, which the runtime would add at the end.
+                let mut placeholder = *property;
+                placeholder.value = Some(Expr::init(E::Undefined {}, value.loc));
+                VecExt::append(&mut properties, placeholder);
+                trailing_placeholders = placeholders_before + 1;
                 table.push(key);
                 table.push(Expr::init(E::Number::new(f64::from(index)), value.loc));
                 table.push(name);
@@ -464,6 +471,8 @@ fn take_reexports(
             }
         }
     }
+
+    properties.truncate(properties.len() - trailing_placeholders);
 
     // The runtime makes the object of a module whose exports are all in the table.
     let is_local = matches!(stmt.data, StmtData::SLocal(_));

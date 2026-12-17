@@ -106,7 +106,8 @@ us_quic_socket_context_t *us_create_quic_socket_context(
     struct us_loop_t *loop, struct us_bun_socket_context_options_t options,
     unsigned int ext_size, unsigned int idle_timeout_s);
 
-/* Send GOAWAY on every connection and answer a new one with CONNECTION_REFUSED;
+/* Send GOAWAY on every connection and answer a new one with CONNECTION_REFUSED
+ * (on a shared port, leave it unanswered for another listener);
  * the engine and timer keep running so in-flight streams drain. The UDP socket
  * closes with the last connection, and on_released reports it. */
 void us_quic_socket_context_shutdown(us_quic_socket_context_t *ctx);

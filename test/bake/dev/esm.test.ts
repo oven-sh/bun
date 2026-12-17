@@ -1494,6 +1494,195 @@ devTest("import cycle: require() of a module that still loads gives a live view 
     await c.expectMessage("a undefined name,value | a-value");
   },
 });
+devTest("export star follows an export that moves to another module", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import { x } from '../outer';
+      export default () => new Response(x());
+    `,
+    "outer.ts": `export * from './barrel';`,
+    "barrel.ts": `export * from './a'; export * from './b';`,
+    "a.ts": `export const x = () => 'in a';`,
+    "b.ts": `export const other = 1;`,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("in a");
+    await dev.write("b.ts", `export const x = () => 'in b';`);
+    await dev.write("a.ts", `export const other = 1;`);
+    await dev.fetch("/").equals("in b");
+    await dev.write("b.ts", `export const another = 1;`);
+    await dev.write("a.ts", `export const x = () => 'in a again';`);
+    await dev.fetch("/").equals("in a again");
+  },
+});
+for (const [name, files, message] of [
+  [
+    "export star of a CommonJS module that still runs",
+    {
+      "index.ts": `import c from './c.cjs'; import { late } from './barrel'; console.log(c.seen + ' ' + late);`,
+      "c.cjs": `exports.early = 'early'; exports.seen = require('./barrel').early; exports.late = 'late';`,
+      "barrel.ts": `export * from './c.cjs';`,
+    },
+    "early late",
+  ],
+  [
+    "export star of a module that re-exports a name of the barrel",
+    {
+      "index.ts": `import { x } from './b'; import { x as y } from './barrel'; console.log(x + y);`,
+      "barrel.ts": `export * from './a'; export * from './b';`,
+      "a.ts": `export const x = 'x';`,
+      "b.ts": `export { x } from './barrel';`,
+    },
+    "xx",
+  ],
+  [
+    "export star: require() of the barrel gets the names that a CommonJS module adds later",
+    {
+      "index.ts": `import c from './c.cjs'; console.log(c.read());`,
+      "c.cjs": `const barrel = require('./barrel'); exports.late = 'late'; exports.read = () => barrel.late + ' ' + require('./barrel').late;`,
+      "barrel.ts": `export * from './c.cjs';`,
+    },
+    "late late",
+  ],
+  [
+    "export star: a module re-exports a name of the barrel above its barrel",
+    {
+      "index.ts": `import { x } from './outer'; import { x as y } from './inner'; console.log(x + y);`,
+      "outer.ts": `export * from './inner';`,
+      "inner.ts": `export * from './a'; export * from './b';`,
+      "a.ts": `export const x = 'x';`,
+      "b.ts": `export { x } from './outer';`,
+    },
+    "xx",
+  ],
+  [
+    'import cycle: require() of a module whose "module.exports" export has no value yet',
+    {
+      "index.ts": `import './a'; import c from './c.cjs'; console.log(c.early + ' ' + c.late());`,
+      "a.ts": `import './c.cjs'; const value = String('value'); export { value as "module.exports" }; export function f() { return 'f'; }`,
+      "c.cjs": `exports.early = require('./a').f(); exports.late = () => require('./a');`,
+    },
+    "f value",
+  ],
+  [
+    "import cycle: a CommonJS export that another module adds before the importer runs",
+    {
+      "index.ts": `import './before.cjs'; import './a';`,
+      "a.ts": `import './b'; import './after.cjs'; import './extend.cjs'; import './use';`,
+      "b.ts": `import './a';`,
+      "before.cjs": `exports.base = 1;`,
+      "after.cjs": `exports.base = 1;`,
+      "extend.cjs": `require('./before.cjs').one = 'one'; require('./after.cjs').two = 'two';`,
+      "use.ts": `import { one } from './before.cjs'; import { two } from './after.cjs'; console.log(one + ' ' + two);`,
+    },
+    "one two",
+  ],
+  [
+    "the keys of a namespace are in the order of the exports",
+    {
+      "index.ts": `import * as m from './m'; console.log(Object.keys(m).join() + ' ' + m.d);`,
+      "m.ts": `
+        export const a = new Map();
+        export function b() {}
+        export class c {}
+        export { d } from './d';
+        export default new Map();
+        export function e() {}
+        export { d as f } from './d';
+      `,
+      "d.ts": `export const d = 1;`,
+    },
+    "a,b,c,d,default,e,f 1",
+  ],
+] as const) {
+  devTest(name, {
+    files: { "index.html": emptyHtmlFile({ scripts: ["index.ts"] }), ...files },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage(message);
+    },
+  });
+}
+devTest("export star: a barrel that fails to load does not fail a member of the same update", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import { x } from '../barrel';
+      import { y } from '../a';
+      export default () => new Response(x + y);
+    `,
+    "barrel.ts": `export * from './a';`,
+    "a.ts": `export const x = 'x1', y = 'y1';`,
+    "added.ts": `export const = ;`,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("x1y1");
+    {
+      await using _ = await dev.batchChanges({ errors: null });
+      await dev.write("a.ts", `export const x = 'x2', y = 'y2', z = 0;`);
+      await dev.write("barrel.ts", `export * from './a'; export * from './added';`);
+    }
+    await dev.write("added.ts", `export const added = 1;`);
+    await dev.write("barrel.ts", `export * from './added'; export * from './a';`);
+    await dev.write(
+      "routes/index.ts",
+      `import { x, added } from '../barrel'; export default () => new Response(x + added);`,
+    );
+    await dev.fetch("/").equals("x21");
+  },
+});
+devTest("export star: a name that leaves a nested barrel is gone from it", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import { x } from '../outer';
+      import * as inner from '../inner';
+      export default () => new Response(x + ' ' + ('x' in inner));
+    `,
+    "outer.ts": `export * from './b'; export * from './inner';`,
+    "inner.ts": `export * from './a'; export * from './c.cjs';`,
+    "a.ts": `export const x = 'a';`,
+    "b.ts": `export const other = 1;`,
+    "c.cjs": `exports.c = 1;`,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("a true");
+    await dev.write("a.ts", `export const another = 1;`);
+    await dev.write("b.ts", `export const x = 'b';`);
+    await dev.fetch("/").equals("b false");
+  },
+});
+devTest("export star: an update of one member leaves the getters of the others as they are", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import * as barrel from '../barrel';
+      const getter = () => Object.getOwnPropertyDescriptor(barrel, 'b').get;
+      const first = getter();
+      export default () => new Response(barrel.a + ' ' + (getter() === first));
+    `,
+    "barrel.ts": `export * from './a.cjs'; export * from './b.cjs';`,
+    "a.cjs": `exports.a = 1;`,
+    "b.cjs": `exports.b = 1;`,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("1 true");
+    await dev.write("a.cjs", `exports.a = 2;`);
+    await dev.fetch("/").equals("2 true");
+  },
+});
+devTest("the keys of a namespace keep their order before a re-export of a built-in module", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `import * as m from '../m'; export default () => new Response(Object.keys(m).join());`,
+    "m.ts": `export { d } from './d'; export { join } from 'node:path';`,
+    "d.ts": `export const d = 1;`,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("d,join");
+  },
+});
 // `import()` closes the cycle while the body of `a.ts` runs.
 devTest("import cycle: import() of a module that imports the module that runs", {
   files: {

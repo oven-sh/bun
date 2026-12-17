@@ -3347,7 +3347,7 @@ describe("Bun.serve HTTP/3 stop()", () => {
   // for it. A client that gets no answer waits out its own handshake timeout.
   describe("while a connection still drains", () => {
     /** A server with one request in its handler, so that a graceful stop() keeps the UDP socket open. */
-    async function holdOneRequest({ stopInHandler = false, http1 = false } = {}) {
+    async function holdOneRequest({ stopInHandler = false, http1 = false, reusePort = false } = {}) {
       const inHandler = Promise.withResolvers<void>();
       const proceed = Promise.withResolvers<void>();
       const server = Bun.serve({
@@ -3356,6 +3356,7 @@ describe("Bun.serve HTTP/3 stop()", () => {
         tls,
         http3: true,
         http1,
+        reusePort,
         async fetch() {
           if (stopInHandler) server.stop();
           inHandler.resolve();
@@ -3415,6 +3416,7 @@ describe("Bun.serve HTTP/3 stop()", () => {
     async function relayTo(serverPort: number, holdBack = false) {
       let heldBack: Buffer[] | undefined = holdBack ? [] : undefined;
       let clientPort = 0;
+      const clientSent = Promise.withResolvers<void>();
       const serverAnswered = Promise.withResolvers<void>();
       const socket = await Bun.udpSocket({
         hostname: "127.0.0.1",
@@ -3423,6 +3425,7 @@ describe("Bun.serve HTTP/3 stop()", () => {
             if (port !== serverPort) {
               clientPort = port;
               socket.send(bytes, serverPort, "127.0.0.1");
+              clientSent.resolve();
               return;
             }
             relay.fromServer++;
@@ -3435,6 +3438,7 @@ describe("Bun.serve HTTP/3 stop()", () => {
       const relay = {
         port: socket.port,
         fromServer: 0,
+        clientSent: clientSent.promise,
         serverAnswered: serverAnswered.promise,
         release() {
           for (const bytes of heldBack!) socket.send(bytes, clientPort, "127.0.0.1");
@@ -3459,8 +3463,8 @@ describe("Bun.serve HTTP/3 stop()", () => {
       expect(await drain.finish()).toEqual({ held: "held", stopped: "fulfilled" });
     });
 
-    test("refuses a connection whose handshake was in flight at stop()", async () => {
-      using drain = await holdOneRequest();
+    test.each([false, true])("refuses a handshake that was in flight at stop(), reusePort: %p", async reusePort => {
+      using drain = await holdOneRequest({ reusePort });
       let stopped: Promise<void>;
       {
         using relay = await relayTo(drain.port, true);
@@ -3474,6 +3478,31 @@ describe("Bun.serve HTTP/3 stop()", () => {
         });
       }
       expect(await drain.finish()).toEqual({ held: "held", stopped: "fulfilled" });
+    });
+
+    // Only Linux spreads the clients of a port over its listeners.
+    test.skipIf(!isLinux)("with reusePort, leaves a new connection for the next listener", async () => {
+      using drain = await holdOneRequest({ reusePort: true });
+      drain.server.stop();
+      using relay = await relayTo(drain.port);
+      using fresh = new Bun.FetchSession();
+      const answer = fetchH3(relay.port, "/", { session: fresh } as RequestInit).then(
+        res => res.text(),
+        err => err.code,
+      );
+      await relay.clientSent;
+      expect(await drain.finish()).toEqual({ held: "held", stopped: "fulfilled" });
+      expect(relay.fromServer).toBe(0);
+      using _next = Bun.serve({
+        port: drain.port,
+        hostname: "127.0.0.1",
+        tls,
+        http3: true,
+        http1: false,
+        reusePort: true,
+        fetch: () => new Response("next"),
+      });
+      expect(await answer).toBe("next");
     });
 
     // The server in the report: HTTP/1.1 and HTTP/3 on one port number.

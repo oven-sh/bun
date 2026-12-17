@@ -194,6 +194,8 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                                 return Ok(());
                             }
                         }
+                        self.exports
+                            .push(HmrExport::Property(stored_later(default_key)));
                         // `namespace.default = value`, where the statement is.
                         let target = self.namespace_property(p, b"default".into())?;
                         break 'stmt Stmt::alloc(
@@ -613,10 +615,11 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             }
         }
         if !placeholders.is_empty() {
+            let mut placeholders = placeholders.into_iter().peekable();
             let mut index = 0;
             self.stmts.retain(|_| {
                 index += 1;
-                !placeholders.contains(&(index - 1))
+                placeholders.next_if_eq(&(index - 1)).is_none()
             });
         }
         if !has_body {
@@ -775,14 +778,14 @@ impl<'a> ConvertESMExportsForHmr<'a> {
     ) -> Result<(), AllocError> {
         if !self.exports.is_empty() {
             self.resolve_local_exports(p)?;
-        }
-        if !self.exports.is_empty() || !self.namespace_ref.is_empty() {
             let exports = core::mem::take(&mut self.exports);
             let mut properties = AstAlloc::vec();
             for export in exports {
                 let mut property = match export {
                     HmrExport::Property(property) => property,
-                    HmrExport::Moved { stored: true, .. } => continue,
+                    HmrExport::Moved {
+                        key, stored: true, ..
+                    } => stored_later(key),
                     HmrExport::Moved { key, value, .. } => G::Property {
                         key: Some(key),
                         value: Some(value),
@@ -796,7 +799,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                                 value: Some(id),
                                 ..Default::default()
                             },
-                            LocalExport::Stored => continue,
+                            LocalExport::Stored => stored_later(key),
                             // For example a `var` that the visit pass moved out of a nested statement.
                             LocalExport::Unknown => getter(p.arena, key, id, key.loc),
                         }
@@ -989,6 +992,15 @@ fn local_export(arena: &bun_alloc::Arena, key: Expr, ref_: Ref, loc: bun_ast::Lo
         key,
         ref_,
         state: LocalExport::Unknown,
+    }
+}
+
+/// `key: undefined`: the body stores the value, and the key keeps its place in the order of the exports.
+fn stored_later(key: Expr) -> G::Property {
+    G::Property {
+        key: Some(key),
+        value: Some(Expr::init(E::Undefined {}, key.loc)),
+        ..Default::default()
     }
 }
 

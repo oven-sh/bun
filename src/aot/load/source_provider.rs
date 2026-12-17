@@ -114,6 +114,8 @@ pub struct SourceFile<'a> {
 
 pub struct ComponentFile<'a> {
     pub module: ModuleName<'a>,
+    /// For `import.meta.glob`.
+    pub resolve_dir: Option<&'a [u8]>,
     pub contents: &'a [u8],
     pub loader: Loader,
     pub mode: ReactCompilerMode,
@@ -437,6 +439,7 @@ fn parse_without_bundler(
     options.is_entry_point = file.is_entry_point;
     options.import_meta_main_value = (!file.is_entry_point).then_some(false);
     options.import_meta_glob = import_meta_glob;
+    options.resolve_dir = file.resolve_dir;
     let features = &mut options.features;
     features.react_compiler = file.mode;
     features.auto_import_jsx = true;

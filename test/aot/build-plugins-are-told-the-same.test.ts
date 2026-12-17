@@ -180,15 +180,21 @@ build.onLoad({ filter: /on-disk\\.ts$/ }, () => ({ contents: 'import { word } fr
   },
   "the resolveDir that an onLoad returns is for the globs of the module too": {
     files: {
-      "main.ts": `import "./globs";`,
+      "main.ts": `// @ts-ignore\nimport "virtual:globs"; import "./globs";\n// @ts-ignore\nimport "./globs.cjs";`,
       "globs.ts": ``,
-      "words/a.ts": `export const word = "next to main";`,
+      "globs.cjs": ``,
+      "words/beside.ts": `export const word = "next to main";`,
       "lib/words/a.ts": `export const word = "in lib";`,
     },
     plugins: [
-      `build.onLoad({ filter: /globs\\.ts$/ }, () => ({ contents: 'console.log(JSON.stringify((import.meta as any).glob("./words/*.ts", { eager: true, import: "word" })));', loader: "ts", resolveDir: join(folder, "lib") }));`,
+      `const glob = 'console.log(JSON.stringify(import.meta.glob("./words/*.ts", { eager: true, import: "word" })));';
+const load = (end: string) => () => ({ contents: glob + end, loader: "js", resolveDir: join(folder, "lib") });
+build.onResolve({ filter: /^virtual:/ }, (args: any) => ({ path: args.path.slice(8), namespace: "virtual" }));
+build.onLoad({ filter: /.*/, namespace: "virtual" }, load("export {};"));
+build.onLoad({ filter: /globs\\.ts$/ }, load("export {};"));
+build.onLoad({ filter: /globs\\.cjs$/ }, load("module.exports = 1;"));`,
     ],
-    prints: `{"./words/a.ts":"in lib"}\n`,
+    prints: `{"./words/a.ts":"in lib"}\n{"./words/a.ts":"in lib"}\n{"./words/a.ts":"in lib"}\n`,
   },
   "the namespace of each importer of a chain of modules": {
     files: {
@@ -380,7 +386,7 @@ test.concurrent("the resolveDir that an onLoad returns is not for a worker of th
           name: "plugin",
           setup(build) {
             build.onLoad({ filter: /job\\.ts$/ }, ({ path }) => {
-              if (/[\\\\/]lib[\\\\/]/.test(path)) return;
+              if (/lib.job\\.ts$/.test(path)) return;
               return {
                 contents: 'import { word } from "./word"; export { word }; if (!Bun.isMainThread) postMessage("job.ts " + word);',
                 loader: "ts",
@@ -428,4 +434,141 @@ test.concurrent("the resolveDir that an onLoad returns is also for a module with
   expect({ stdout: build.stdout, exitCode: build.exitCode }).toEqual({ stdout: "", exitCode: 0 });
   const ran = await spawned([executable], String(dir), bunEnv);
   expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({ stdout: "in lib in lib\n", exitCode: 0 });
+});
+
+test.concurrent("the resolveDir that an onLoad returns does not move import.meta", async () => {
+  using dir = tempDir("aot-resolve-dir-import-meta", {
+    "main.js": `
+      import { createRequire } from "node:module";
+      import { word } from "./word.js";
+      const ask = worker =>
+        new Promise(resolve => {
+          worker.onmessage = ({ data }) => resolve(data);
+          worker.onerror = ({ message }) => resolve(message);
+        }).finally(() => worker.terminate());
+      console.log(word);
+      console.log(await ask(new Worker(new URL("./by-url.js", import.meta.url))));
+      console.log(await ask(new Worker(import.meta.dir + "/by-dir.js")));
+      console.log((await import(import.meta.dir + "/word.js")).word);
+      console.log(createRequire(import.meta.url)("./word.js").word);
+      console.log((await import("./word.js")).word);
+    `,
+    "by-url.js": `postMessage("by url");`,
+    "by-dir.js": `postMessage("by dir");`,
+    "word.js": `export const word = "next to main";`,
+    "lib/word.js": `export const word = "in lib";`,
+    "build.ts": `
+      await Bun.build({
+        entrypoints: ["./main.js"],
+        compile: { outfile: process.argv[2], aot: true },
+        plugins: [{
+          name: "plugin",
+          setup(build) {
+            build.onLoad({ filter: /main\\.js$/ }, async ({ path }) => ({
+              contents: await Bun.file(path).text(),
+              resolveDir: import.meta.dir + "/lib",
+            }));
+          },
+        }],
+      });
+    `,
+  });
+  const executable = join(String(dir), isWindows ? "out.exe" : "out");
+  const build = await spawned([bunExe(), "build.ts", executable], String(dir), bunEnv);
+  expect({ stdout: build.stdout, exitCode: build.exitCode }).toEqual({ stdout: "", exitCode: 0 });
+  const ran = await spawned([executable], String(dir), bunEnv);
+  expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({
+    stdout: "in lib\nby url\nby dir\nnext to main\nnext to main\nin lib\n",
+    exitCode: 0,
+  });
+});
+
+/** Builds "src/main.ts" with `aot` and `resolveDir: "lib"`, and runs it. `setup` has more hooks. */
+async function runWithResolveDir(files: Record<string, string>, setup = "") {
+  using dir = tempDir("aot-resolve-dir", {
+    ...files,
+    "build.mjs": `
+      import { basename, join } from "node:path";
+      const resolveDir = join(import.meta.dir, "lib");
+      const { logs } = await Bun.build({
+        entrypoints: ["./src/main.ts"],
+        compile: { outfile: process.argv[2], aot: true },
+        plugins: [{
+          name: "plugin",
+          setup(build) {
+            build.onLoad({ filter: /main\\.ts$/ }, async ({ path }) => ({ contents: await Bun.file(path).text(), resolveDir }));
+            ${setup}
+          },
+        }],
+      });
+      for (const log of logs) console.log(log.message);
+    `,
+  });
+  const executable = join(String(dir), isWindows ? "out.exe" : "out");
+  const build = await spawned([bunExe(), "build.mjs", executable], String(dir), bunEnv);
+  expect(build).toMatchObject({ exitCode: 0 });
+  const ran = await spawned([executable], String(dir), bunEnv);
+  expect(ran).toMatchObject({ exitCode: 0 });
+  return { built: build.stdout, ran: ran.stdout };
+}
+
+test.concurrent("resolveDir: onResolve is told the real importer of a load that does not start there", async () => {
+  const { built, ran } = await runWithResolveDir(
+    {
+      "src/main.ts": `
+        // @ts-ignore
+        import "virtual:module";
+        console.log((await import(import.meta.dir + "/word.js")).word, (await import("./word.js")).word);
+      `,
+      "src/word.js": `export const word = "own";`,
+      "lib/word.js": `export const word = "lib";`,
+      "dep.cjs": `module.exports = "dep";`,
+    },
+    `build.onResolve({ filter: /^virtual:/ }, () => ({ path: "module", namespace: "virtual" }));
+     build.onLoad({ filter: /.*/, namespace: "virtual" }, () => ({
+       contents: 'console.log(import.meta.require("dep"));', loader: "js", resolveDir, pluginData: "data",
+     }));
+     build.onResolve({ filter: /^dep$/ }, ({ importer, namespace, pluginData }) => {
+       console.log(basename(importer), namespace, pluginData);
+       return { path: join(import.meta.dir, "dep.cjs") };
+     });
+     build.onResolve({ filter: /^\\..word\\.js$/ }, args => ({ path: join(args.resolveDir, args.path) }));`,
+  );
+  expect({ built, ran }).toEqual({ built: "module virtual data\n", ran: "dep\nown lib\n" });
+});
+
+test.concurrent("resolveDir: a path that is not a constant embeds nothing from there", async () => {
+  const { built, ran } = await runWithResolveDir({
+    "src/main.ts": `
+      const load = (name: string) => import("./" + name).then(it => JSON.stringify(it.default), () => "not found");
+      for (const name of ["Y3JlZGVudGlhbHMuanNvbg==", "b3duLmpzb24="]) console.log(await load(atob(name) + (process.argv[9] ?? "")));
+      export {};
+    `,
+    "src/own.json": `"own"`,
+    "lib/credentials.json": `"secret"`,
+  });
+  expect(ran).toBe("not found\nnot found\n");
+  expect(built).toContain("own.json");
+});
+
+test.concurrent("resolveDir: require.resolve() starts there", async () => {
+  const { ran } = await runWithResolveDir({
+    "src/main.ts": `
+      import { createRequire } from "node:module";
+      import { fileURLToPath } from "node:url";
+      console.log(require(require.resolve("./a.cjs")), require.resolve("./a.cjs").split(/[\\\\/]/).at(-2));
+      console.log(require(fileURLToPath(import.meta.resolve("./b.cjs"))));
+      console.log(require(createRequire(import.meta.url).resolve("./c.cjs")));
+      const worker = new Worker(require.resolve("./job.js"));
+      worker.onmessage = ({ data }) => { console.log(data); worker.terminate(); };
+      worker.onerror = ({ message }) => { console.log(message); worker.terminate(); };
+    `,
+    ...Object.fromEntries(
+      ["src", "lib"].flatMap(folder => [
+        ...["a", "b", "c"].map(name => [`${folder}/${name}.cjs`, `module.exports = "${folder}";`]),
+        [`${folder}/job.js`, `postMessage("${folder}");`],
+      ]),
+    ),
+  });
+  expect(ran).toBe("lib lib\nsrc\nsrc\nlib\n");
 });

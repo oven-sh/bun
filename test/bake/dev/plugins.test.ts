@@ -483,6 +483,8 @@ const sharedModuleFiles = {
     import.meta.hot.accept(() => { console.log("accept foo.ts"); });
   `,
 };
+/** Without the second object of the chunk: the unchanged modules, for a page that lacks them. */
+const changedModulesOf = (chunk: string) => chunk.split("\n}, {")[0];
 function withShared(specifier: string) {
   return Object.fromEntries(Object.entries(sharedModuleFiles).map(([k, v]) => [k, v.replaceAll("SHARED", specifier)]));
 }
@@ -771,9 +773,54 @@ devTest("adding an import of a module the page already holds does not re-run it"
       `import { s } from "virtual:__foo__"; console.log("foo 2 " + s); import.meta.hot.accept();`,
     );
     await c.expectMessage("foo 2 shared");
-    expect(await c.getMostRecentHmrChunk()).not.toContain('"virtual:__foo__": [');
+    expect(changedModulesOf(await c.getMostRecentHmrChunk())).not.toContain('"virtual:__foo__": [');
   },
 });
+
+for (const [kind, specifier] of [
+  ["virtual module", "virtual:value"],
+  ["aliased file", "@/value.ts"],
+]) {
+  const importer = `import value from "${specifier}"; export default value;`;
+  devTest(`unchanged ${kind} reaches a page that lacks it when a lazy module imports it again`, {
+    files: {
+      "bunfig.toml": `
+        [serve.static]
+        plugins = ["./plugin.ts"]
+      `,
+      "plugin.ts": `
+        import { join } from "node:path";
+        export default {
+          name: "plugin",
+          setup(build) {
+            build.onResolve({ filter: /^@/ }, args => ({ path: join(import.meta.dir, args.path.slice(2)) }));
+            build.onResolve({ filter: /^virtual:/ }, () => ({ path: "value", namespace: "virtual" }));
+            build.onLoad({ filter: /.*/, namespace: "virtual" }, () => ({
+              contents: 'export { default } from "@/value.ts";',
+              loader: "js",
+            }));
+          },
+        };
+      `,
+      "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+      "index.ts": `
+        globalThis.load = async () => console.log((await import("./lazy.ts")).default);
+        console.log("index");
+      `,
+      "lazy.ts": importer,
+      "value.ts": `export default "value";`,
+    },
+    async test(dev) {
+      await dev.fetch("/");
+      await dev.write("lazy.ts", `export default "none";`);
+      await using c = await dev.client("/");
+      await c.expectMessage("index");
+      await dev.write("lazy.ts", importer);
+      await c.js`await load()`;
+      await c.expectMessage("value");
+    },
+  });
+}
 
 // A module copies what it reads from an import when it runs: `export *` is a
 // spread. An unchanged module that imports a module of the same update still
@@ -893,7 +940,7 @@ for (const [kind, specifier, key] of [
       await using b = await dev.client("/b");
       await b.expectMessage("shared evaluated", "b 1 shared");
       // The tab of /a acks the update after it ran.
-      const firstBundle = await a.getMostRecentHmrChunk();
+      const firstBundle = changedModulesOf(await a.getMostRecentHmrChunk());
       await a.drainAcks();
       expect(firstBundle).toContain('"b.ts": [');
       expect(firstBundle).not.toContain(`${JSON.stringify(key)}: [`);

@@ -724,10 +724,11 @@ fn resolve_macro_import(
     importer: &[u8],
     specifier: &[u8],
 ) -> Option<Vec<u8>> {
+    let resolve_dir = context.host.resolve_dir_of(importer);
     let request = CodeRequest {
         specifier,
         importer,
-        directory: &context.host.directory_of(importer),
+        directory: &resolve_dir.map_or_else(|| context.host.directory_of(importer), Into::into),
         kind: CodeImportKind::Import,
         form: CodeImportForm::Macro,
         attributes: &[],

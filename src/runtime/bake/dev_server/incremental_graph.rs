@@ -327,6 +327,7 @@ pub(crate) struct IncrementalGraph<const SIDE: bake::Side> {
     /// Server side: unused (server stores code slices in `current_chunk_code`).
     pub(crate) current_chunk_parts: Vec<FileIndex<SIDE>>,
     /// Client side: the files of the chunk that were bundled again with the same output, in the chunk's order.
+    /// After `settle_unchanged_files`, the ones that it took out. After `offer_unchanged_files`, the end of the chunk.
     pub(crate) unchanged_files: Vec<FileIndex<SIDE>>,
     /// Server side: owned code slices contributing to the current chunk.
     /// Client side: unused.
@@ -547,7 +548,8 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
             false
         });
         self.current_chunk_len -= removed_len;
-        self.unchanged_files.clear();
+        self.unchanged_files
+            .retain(|file| !reached.is_set(file.get() as usize));
         Ok(())
     }
 
@@ -881,6 +883,23 @@ impl DevServer {
 
         if is_js {
             graph.push_chunk_part(ctx, file_index);
+        }
+    }
+
+    /// A new import can reach an unchanged module that a page never got, and only the page knows which it has.
+    /// So when imports changed, the unchanged modules follow the hot update, for the pages that lack them.
+    pub(crate) fn offer_unchanged_files(&mut self) {
+        let client = &mut self.graphs.client;
+        // Server code reaches only a client component. A `clientPages` page loads again only if its update has no code.
+        let may_be_reached = !client.current_chunk_parts.is_empty()
+            || (client.unchanged_files.iter()).any(|&it| client.get_file_by_index(it).is_hmr_root);
+        if !may_be_reached || !self.graphs.incremental_result.had_adjusted_edges {
+            client.unchanged_files.clear();
+        }
+        for &index in &client.unchanged_files {
+            let file = &client.bundled_files.values()[index.get() as usize];
+            client.current_chunk_len += file.content.js_code().map_or(0, <[u8]>::len);
+            client.current_chunk_parts.push(index);
         }
     }
 
@@ -2005,21 +2024,29 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
 
         let runtime_code = runtime.code.as_bytes();
         let start = list.len();
-        let need = self.current_chunk_len + runtime_code.len() + end_list.len();
+        // No line break: the source map counts the lines of the parts.
+        let separator: &[u8] = match options.chunk {
+            ClientChunk::InitialResponse(_) => b"",
+            ClientChunk::HmrChunk => b"}, {",
+        };
+        let need = self.current_chunk_len + runtime_code.len() + separator.len() + end_list.len();
         if start == 0 {
             list.reserve_exact(need);
         } else {
             list.reserve(need);
         }
         list.extend_from_slice(runtime_code);
-        for entry in &self.current_chunk_parts {
-            if let Some(code) = self.bundled_files.values()[entry.get() as usize]
-                .content
-                .js_code()
-            {
-                list.extend_from_slice(code);
+        let write_parts = |list: &mut Vec<u8>, parts: &[FileIndex<SIDE>]| {
+            for entry in parts {
+                let file = &self.bundled_files.values()[entry.get() as usize];
+                list.extend_from_slice(file.content.js_code().unwrap_or_default());
             }
-        }
+        };
+        let parts = &self.current_chunk_parts;
+        let (changed, unchanged) = parts.split_at(parts.len() - self.unchanged_files.len());
+        write_parts(list, changed);
+        list.extend_from_slice(separator);
+        write_parts(list, unchanged);
         list.extend_from_slice(&end_list);
 
         let _ = start;

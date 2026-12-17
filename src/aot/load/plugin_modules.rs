@@ -101,7 +101,15 @@ impl DeferredModule {
 }
 
 type Attributes = Vec<(Vec<u8>, Vec<u8>)>;
-type ResolutionKey = (Vec<u8>, Vec<u8>, CodeImportKind, CodeImportForm, Attributes);
+type StartsAtResolveDir = bool;
+type ResolutionKey = (
+    Vec<u8>,
+    Vec<u8>,
+    CodeImportKind,
+    CodeImportForm,
+    Attributes,
+    StartsAtResolveDir,
+);
 
 pub(crate) struct PluginModules<'a> {
     provider: &'a dyn SourceProvider,
@@ -182,7 +190,9 @@ impl<'a> PluginModules<'a> {
                 (self.provider).resolve(&self.create_request(request, importer_file), &mut log);
             self.read_answer(request, resolved, log)
         };
-        self.resolution_of(request).get_or_init(resolve).clone()
+        self.resolution_of(request, importer_file)
+            .get_or_init(resolve)
+            .clone()
     }
 
     /// Asks plugins all of `requests` of one importer at once, for `resolve()` to find the answers.
@@ -193,7 +203,7 @@ impl<'a> PluginModules<'a> {
         let mut cells = FxHashSet::default();
         let mut asked = Vec::with_capacity(requests.len());
         for request in requests {
-            let cell = self.resolution_of(request);
+            let cell = self.resolution_of(request, importer_file);
             if cell.get().is_none() && cells.insert(std::ptr::from_ref(cell)) {
                 asked.push((request, cell));
             }
@@ -207,13 +217,22 @@ impl<'a> PluginModules<'a> {
         }
     }
 
-    fn resolution_of(&self, request: &CodeRequest<'_>) -> &OnceLock<PluginResolution> {
+    fn starts_at_resolve_dir(&self, request: &CodeRequest<'_>, importer_file: &[u8]) -> bool {
+        (self.resolve_dir(importer_file)).is_some_and(|it| it == request.directory)
+    }
+
+    fn resolution_of(
+        &self,
+        request: &CodeRequest<'_>,
+        importer_file: &[u8],
+    ) -> &OnceLock<PluginResolution> {
         let key = (
             request.specifier.to_vec(),
             request.importer.to_vec(),
             request.kind,
             request.form,
             request.attributes.to_vec(),
+            self.starts_at_resolve_dir(request, importer_file),
         );
         match self.resolutions.get_ref(&key) {
             Some(cell) => cell,
@@ -232,7 +251,9 @@ impl<'a> PluginModules<'a> {
             importer: self.module_name(request.importer),
             is_importer_from_plugin: importer
                 .is_some_and(|importer| matches!(importer.text, StoredText::OfPlugin(_))),
-            resolve_dir: importer.and_then(|importer| importer.resolve_dir.as_deref()),
+            resolve_dir: importer
+                .filter(|_| self.starts_at_resolve_dir(request, importer_file))
+                .and_then(|importer| importer.resolve_dir.as_deref()),
             kind: import_kind(request.kind, request.form),
             attributes: request.attributes,
         }

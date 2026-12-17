@@ -820,6 +820,67 @@ test.concurrent.each([
   expect(exitCode).toBe(1);
 });
 
+test.concurrent.each([
+  // A reload() without `development` keeps that option. Under --hot each call has the whole configuration.
+  ["server.reload()", [], "server.reload", "403,200"],
+  ["--hot", ["--hot"], "Bun.serve", "403,403"],
+])("development.allowedHosts follows %s", async (_, flags, reload, withoutOption) => {
+  using dir = tempDir("allowed-hosts-reload", {
+    "index.html": "<h1>hello</h1>",
+    "server.ts": `
+      import html from "./index.html";
+      const options = { id: "server", port: 0, routes: { "/": html } };
+      const server = Bun.serve({ ...options, development: { allowedHosts: ["a.test"] } });
+      const status = async Host => (await fetch(server.url, { headers: { Host } })).status;
+      const report = async () => console.log([await status("a.test"), await status("b.test")].join());
+      await report();
+      for (const development of [{ allowedHosts: ["b.test"] }, undefined, { allowedHosts: true }, true]) {
+        ${reload}({ ...options, development });
+        await report();
+      }
+      process.exit(0);
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), ...flags, "server.ts"],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout.trim().split("\n")).toEqual(["200,403", "403,200", withoutOption, "200,200", "403,403"]);
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent.each([
+  ["server.reload()", [], "server.reload"],
+  ["--hot", ["--hot"], "Bun.serve"],
+])("development: false in %s does not open the dev server to the hosts of bunfig.toml", async (_, flags, reload) => {
+  using dir = tempDir("allowed-hosts-reload-false", {
+    "bunfig.toml": "[serve.static]\nallowedHosts = true",
+    "index.html": "<h1>hello</h1>",
+    "server.ts": `
+      import html from "./index.html";
+      const options = { id: "server", port: 0, routes: { "/": html } };
+      const server = Bun.serve({ ...options, development: { allowedHosts: ["a.test"] } });
+      for (const development of [false, { hmr: false }]) {
+        ${reload}({ ...options, development });
+        console.log((await fetch(server.url, { headers: { Host: "b.test" } })).status);
+      }
+      process.exit(0);
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), ...flags, "server.ts"],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout).toBe("403\n403\n");
+  expect(exitCode).toBe(0);
+});
+
 test("development.allowedHosts rejects values that are not hostnames", () => {
   const serve = (allowedHosts: unknown) => {
     const server = Bun.serve({

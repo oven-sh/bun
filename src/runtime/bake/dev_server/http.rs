@@ -22,8 +22,8 @@ pub(super) enum DevHandlerId {
 /// `allowedHosts` extends the list; it does not relax `is_allowed_dev_origin`.
 pub(crate) fn is_allowed_dev_host(dev: &DevServer, req: &Request) -> bool {
     let config = dev.server.as_ref().map(|server| server.config());
-    let allowed_hosts = config.map_or(&AllowedHosts::BuiltIn, |config| &config.allowed_hosts);
-    is_allowed_host_header(req, config, allowed_hosts)
+    let allowed_hosts = config.and_then(|config| config.allowed_hosts.as_ref());
+    is_allowed_host_header(req, config, allowed_hosts.unwrap_or(&AllowedHosts::BuiltIn))
 }
 
 /// The routes that describe this machine pass `AllowedHosts::BuiltIn`: behind a tunnel every visitor has a loopback address.

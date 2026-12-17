@@ -4624,6 +4624,7 @@ pub mod bv2_impl {
                     let source_index = parse_task.source_index;
                     if !code.resolve_dir.is_empty() {
                         let resolve_dir = this.arena().alloc_slice_copy(&code.resolve_dir);
+                        parse_task.resolve_dir = Some(code.resolve_dir);
                         this.resolve_dirs_from_plugins
                             .put(source_index.get(), resolve_dir);
                     }

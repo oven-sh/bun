@@ -818,6 +818,9 @@ export function runOnLoadPlugins(
         if (!$isUndefinedOrNull(resolveDir) && typeof resolveDir !== "string") {
           throw new TypeError('onLoad plugins must return an object with "resolveDir" as a string');
         }
+        if (resolveDir?.includes("\0")) {
+          throw new TypeError('onLoad plugins must return a "resolveDir" without null bytes');
+        }
 
         const { pluginData } = result;
         if (pluginData !== undefined) (this.dataForOnResolve ??= new Map()).$set(moduleKey, pluginData);

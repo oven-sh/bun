@@ -1547,10 +1547,26 @@ test.concurrent("getStaticPaths matches a catch-all param with one segment, and 
 
 test.concurrent("an edit to the data function of a page loads the page again", async () => {
   const source = (title: string, tag: string) => `
-    export const getServerSideProps = async () => ({ props: { title: "${title}" } });
+    import "virtual:shared";
+    import { title as data } from "../${title}.ts";
+    export const getServerSideProps = async () => ({ props: { title: data } });
     export default function Home({ title }) { return <${tag}>{title}</${tag}>; }
   `;
-  using dir = tempDir("bake-command-data-edit", { "app/pages/index.tsx": source("first", "h1") });
+  using dir = tempDir("bake-command-data-edit", {
+    "app/pages/index.tsx": source("first", "h1"),
+    "app/first.ts": `export const title = "first";`,
+    "app/second.ts": `export const title = "second";`,
+    // A virtual module is bundled again with the page. It is not new code for the browser.
+    "bake.config.ts": `export default {
+      plugins: [{
+        name: "virtual",
+        setup(build) {
+          build.onResolve({ filter: /^virtual:/ }, () => ({ path: "shared", namespace: "virtual" }));
+          build.onLoad({ filter: /.*/, namespace: "virtual" }, () => ({ contents: "globalThis.shared = 1;", loader: "js" }));
+        },
+      }],
+    };`,
+  });
   linkReact(String(dir));
 
   await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
@@ -1575,8 +1591,10 @@ test.concurrent("an edit to the data function of a page loads the page again", a
     const type = String.fromCharCode(new Uint8Array(data)[0]);
     if (type === "n") connected.resolve();
     if (type !== "u") return;
-    const code = new TextDecoder().decode(data).includes("app/pages/index.tsx");
-    updates.push(`route ${new DataView(data).getInt32(1, true)}${code ? ", with its code" : ""}`);
+    const text = new TextDecoder().decode(data);
+    const otherCode = text.includes("bun:hmr") ? ", with other code" : "";
+    const code = text.includes("app/pages/index.tsx") ? ", with its code" : otherCode;
+    updates.push(`route ${new DataView(data).getInt32(1, true)}${code}`);
     received.resolve();
     received = Promise.withResolvers();
   };

@@ -298,6 +298,10 @@ The same option is available in `bunfig.toml`, which also covers `bun ./index.ht
 allowedHosts = ["mybox.local", ".ngrok-free.app"]
 ```
 
+Anyone who can reach an allowed host can read your source code and source maps, which contain absolute file paths.
+
+`--hot` and `server.reload()` apply a new list to later requests. A `server.reload()` without `development` keeps the current list.
+
 The tunnel or proxy must pass the `Host` header through unchanged. The HMR WebSocket also checks that the browser's `Origin` header matches the request's `Host`, and `allowedHosts` does not change that check. If a proxy rewrites `Host` to `localhost`, the page loads without `allowedHosts`, but the HMR WebSocket is rejected because its `Origin` is the public name. The check also stays on when the server uses `tls`.
 
 ### Development vs Production

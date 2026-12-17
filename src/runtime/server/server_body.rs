@@ -1382,6 +1382,11 @@ impl<const SSL: bool> NewServer<SSL> {
         // Runs before any route is swapped, so a failure leaves the server as it was.
         self.init_dev_server_for_reload(new_config, global)?;
 
+        if let Some(hosts) = new_config.allowed_hosts.take() {
+            self.config
+                .with_mut(|config| config.allowed_hosts = Some(hosts));
+        }
+
         self.clear_routes();
 
         // `on_request` / `on_error` keep their previous value when the reload

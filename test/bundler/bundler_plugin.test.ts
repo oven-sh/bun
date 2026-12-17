@@ -770,7 +770,10 @@ describe("bundler", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "in resolveDir only there\n", stderr: "", exitCode: 0 });
   });
-  test("a resolveDir from onLoad that is not a string fails the build", async () => {
+  test.each([
+    ["is not a string", 1, 'onLoad plugins must return an object with "resolveDir" as a string'],
+    ["has a null byte", "lib\0other", 'onLoad plugins must return a "resolveDir" without null bytes'],
+  ])("a resolveDir from onLoad that %s fails the build", async (_, resolveDir, message) => {
     const { success, logs } = await Bun.build({
       entrypoints: ["virtual:entry"],
       throw: false,
@@ -782,15 +785,13 @@ describe("bundler", () => {
             build.onLoad({ filter: /.*/, namespace: "virtual" }, () => ({
               contents: "",
               loader: "ts",
-              resolveDir: 1 as any,
+              resolveDir: resolveDir as any,
             }));
           },
         },
       ],
     });
-    expect(logs.map(log => log.message)).toEqual([
-      'onLoad plugins must return an object with "resolveDir" as a string',
-    ]);
+    expect(logs.map(log => log.message)).toEqual([message]);
     expect(success).toBe(false);
   });
   // https://github.com/oven-sh/bun/issues/50146

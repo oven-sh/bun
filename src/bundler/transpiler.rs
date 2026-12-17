@@ -1266,6 +1266,7 @@ impl<'a> Transpiler<'a> {
                     } else {
                         js_ast::ImportMetaGlobMode::LeaveAsWritten
                     },
+                    resolve_dir: None,
                     import_meta_main_value: None,
                     lower_import_meta_main_for_node_js: false,
                     framework: None,

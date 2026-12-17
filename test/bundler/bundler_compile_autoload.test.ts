@@ -152,9 +152,13 @@ console.log("PRELOAD");
     },
   });
 
-  // A bunfig.toml that does not parse stops the executable with the same report as `bun run`.
+  // A bunfig.toml that does not parse stops the executable. With flags in BUN_OPTIONS the executable reads the
+  // file during argument parsing, and without them at startup: the two reports have to be the same.
+  const reports: string[] = [];
   itBundled("compile/AutoloadBunfigDoesNotParse", {
-    compile: true,
+    compile: {
+      autoloadBunfig: true,
+    },
     files: {
       "/entry.ts": /* js */ `
         console.log("ENTRY");
@@ -163,18 +167,19 @@ console.log("PRELOAD");
     runtimeFiles: {
       "/bunfig.toml": `[run]\nbun = "yes"\n`,
     },
-    run: {
+    run: ["--smol", ""].map(BUN_OPTIONS => ({
       exitCode: 1,
       setCwd: true,
-      // With flags in BUN_OPTIONS the executable loads the config during argument parsing instead.
-      env: { BUN_OPTIONS: "" },
+      env: { BUN_OPTIONS },
       validate({ stdout, stderr }) {
-        expect({ stdout, lastLine: stderr.trimEnd().split("\n").at(-1) }).toEqual({
+        reports.push(stderr);
+        expect({ stdout, stderr, lastLine: stderr.trimEnd().split("\n").at(-1) }).toEqual({
           stdout: "",
+          stderr: reports[0],
           lastLine: "Invalid Bunfig: failed to load bunfig",
         });
       },
-    },
+    })),
   });
 
   // Test CLI backend with autoloadDotenv: false

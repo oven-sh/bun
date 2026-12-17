@@ -6,7 +6,7 @@ use bun_core::fmt::format_json_string_utf8;
 use bun_paths::Path;
 use bun_sema::check::aot::DiagnosticClass;
 use bun_sema::check::{Checker, ExportKind};
-use bun_sema::program::{BuildFiles, FileId, change_to_declaration_extension};
+use bun_sema::program::{BuildFiles, BuildOutput, FileId, change_to_declaration_extension};
 use bun_sema::resolve::{is_javascript, output_declaration_file_name};
 use bun_sema::util::SharedSort;
 use bun_sema_driver::declaration_imports::{
@@ -111,7 +111,7 @@ static EMITTED_FILES: Guarded<Vec<DeclarationFile>> = Guarded::new(Vec::new());
 static MODULE_TYPES: Guarded<Vec<ModuleTypes>> = Guarded::new(Vec::new());
 
 /// `BuildFiles::outputs`
-pub(super) static OUTPUTS: Guarded<Vec<(Vec<u8>, Vec<u8>)>> = Guarded::new(Vec::new());
+pub(super) static OUTPUTS: Guarded<Vec<BuildOutput>> = Guarded::new(Vec::new());
 
 pub(crate) fn take_declaration_files() -> Vec<DeclarationFile> {
     std::mem::take(&mut *EMITTED_FILES.lock())
@@ -257,8 +257,12 @@ fn emit_declarations(
             Some(_) => declaration_path_beside(&output),
             None => declaration_path(&output)?,
         };
-        let source = from_native(it.hand_written.as_ref().unwrap_or(&it.source));
-        let inside = |dir: &[u8]| (from_native(&Path::resolve(&[dir, &path])), source.clone());
+        let inside = |dir: &[u8]| BuildOutput {
+            path: from_native(&Path::resolve(&[dir, &path])),
+            source: from_native(&it.source),
+            hand_written: it.hand_written.as_deref().map(from_native),
+            has_hand_written_types: Default::default(),
+        };
         Some([to_native(written.as_ref()?), real].map(inside))
     };
     let outputs = (entry_points.iter()).filter(|it| it.kind == EntryKind::Source);
@@ -270,8 +274,10 @@ fn emit_declarations(
     let check = |project: Option<&[u8]>, roots: &[Vec<u8>], types: Option<&NotedModuleTypes>| {
         // Their project can be another one, with other options.
         let finished: BTreeSet<Vec<u8>> = emitted.lock().keys().cloned().collect();
-        let is_in_project = |it: &&(Vec<u8>, Vec<u8>)| {
-            (emitted.lock().get(&it.1)).is_none_or(|it| it.project == project.unwrap_or_default())
+        let is_in_project = |it: &&BuildOutput| {
+            let emitted = emitted.lock();
+            let mut inputs = it.inputs().filter_map(|it| emitted.get(it));
+            inputs.all(|it| it.project == project.unwrap_or_default())
         };
         let emit = |checker: &mut Checker<'_, '_>, file: FileId| {
             let source = checker.file_path(file);
@@ -471,7 +477,7 @@ impl EntryPoint {
     }
 
     fn has_types_in(&self, path: &[u8], checker: &Checker<'_, '_>) -> bool {
-        // `index.d.ts` can be where the project has its globals.
+        // As in `BuildOutput::types`
         let hand_written = (self.hand_written.as_ref()).filter(|it| {
             checker.is_module_at(&from_native(it))
                 || self.kind == EntryKind::Source

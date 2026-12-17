@@ -1706,11 +1706,35 @@ export class B extends A {}\n`,
     });
   });
 
+  const declaresA = `export interface A { b: string }\n`;
+  const typedef = `/** @typedef {{ b: string }} A */\n`;
+  const globals = `declare var a: string;\n`;
+  const node16 = withOptions({ module: "node16", moduleResolution: "node16" });
   test.each<[string[], Record<string, string>]>([
-    [["src/index.jsx"], { "src/index.jsx": `/** @typedef {{ b: string }} A */\nexport const a = 1;` }],
-    [["src/index.js"], { "src/index.js": `export {};`, "src/index.d.ts": `export interface A { b: string }\n` }],
-    [["src/index.d.ts", "--no-bundle"], { "src/index.d.ts": `export interface A { b: string }\n` }],
-  ])("the name of the package leads to the types of %j", async (args, files) => {
+    [["src/index.jsx"], { "src/index.jsx": `${typedef}export const a = 1;` }],
+    [["src/index.js"], { "src/index.js": `export {};`, "src/index.d.ts": declaresA }],
+    [["src/index.js"], { "src/index.js": `${typedef}export {};`, "src/index.d.ts": globals }],
+    [["src/index.js"], { "src/index.js": `export * from "./a";`, "src/a.ts": declaresA, "src/index.d.ts": globals }],
+    [["src/index.js", "--format=cjs"], { "src/index.js": `${typedef}exports.a = 1;`, "src/index.d.ts": globals }],
+    [["src/index.d.ts", "--no-bundle"], { "src/index.d.ts": declaresA }],
+    [["src/index.mts"], { "tsconfig.json": node16, "src/index.mts": declaresA }],
+    [
+      ["src/index.cts", "--format=cjs"],
+      {
+        "tsconfig.json": node16,
+        "package.json": shapes({ type: undefined, exports: "./dist/index.js" }),
+        "src/index.cts": declaresA,
+      },
+    ],
+    [
+      ["src/index.ts"],
+      {
+        "tsconfig.json": withOptions({ traceResolution: true }),
+        "src/index.ts": `declare global {\n  interface A { b: string }\n}\nexport {};\n`,
+        "src/other.ts": `/// <reference types="../dist/index" />\nexport const b = (it: A) => it.b;\n`,
+      },
+    ],
+  ])("what leads to dist/index.d.ts gets the types of %j, case %#", async (args, files) => {
     using dir = tempDir("library-reads-types-of", {
       "tsconfig.json": withOptions({}),
       "package.json": shapes({ exports: "./dist/index.js" }),
@@ -1719,6 +1743,21 @@ export class B extends A {}\n`,
     });
     const built = await bun(String(dir), "build", "--dts", "--outdir=dist", ...args, "src/other.ts");
     expect(text(join(String(dir), "dist/other.d.ts"))).toEndWith(returns("string"));
+    expect(built.exitCode).toBe(0);
+  });
+
+  test("the name of the package leads to the globals of JavaScript that exports nothing", async () => {
+    using dir = tempDir("library-reads-globals", {
+      "tsconfig.json": withOptions({}),
+      "package.json": shapes({ exports: "./dist/index.js" }),
+      "src/index.js": `globalThis.a = "";`,
+      "src/index.d.ts": globals,
+      "src/other.ts": `import "shapes";\nexport const b = 1;\n`,
+    });
+    const args = ["--dts", "--outdir=dist", "--external=shapes", "src/index.js", "src/other.ts"];
+    const built = await bun(String(dir), "build", ...args);
+    expect(text(join(String(dir), "dist/other.d.ts"))).toStartWith(`import "./index-2.js";\n`);
+    expect(text(join(String(dir), "dist/index-2.d.ts"))).toStartWith(globals);
     expect(built.exitCode).toBe(0);
   });
 
@@ -1758,8 +1797,9 @@ export class B extends A {}\n`,
       ["src/a.mts", "src/b.ts"],
       "b.d.ts",
       {
-        "tsconfig.json": withOptions({ module: "node16", moduleResolution: "node16" }),
-        "src/a.mts": `export interface A { b: string }\n`,
+        "tsconfig.json": node16,
+        "package.json": shapes({ type: "commonjs", exports: "./dist/a.js" }),
+        "src/a.mts": declaresA,
       },
     ],
     [

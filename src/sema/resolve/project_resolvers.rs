@@ -28,7 +28,7 @@ impl<'h> ProjectResolvers<'h> {
             return self.0.values.get(at);
         }
         let shares_caches =
-            program.options.referenced_outputs.is_empty() && options.referenced_outputs.is_empty();
+            !program.options.reads_sources_for_outputs() && !options.reads_sources_for_outputs();
         let first_redirect = 1 + program.options.referenced_options.len() as u32;
         let at = self.0.values.push(Resolver {
             session: program.session,

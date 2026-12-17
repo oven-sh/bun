@@ -161,6 +161,12 @@ describe.concurrent("names", () => {
     expect(actual.sort()).toEqual(expected.sort());
   });
 
+  test("a method does not start in the name before it for bun", async () => {
+    using dir = tempDir("sourcemap", { "a.js": `export default other => ({\nother, async method() {} });` });
+    await build(dir, "a.js", "--sourcemap", "--minify", "--target=bun", "--outdir=out");
+    expect(await (await load(dir, "out/a.js")).origins("async")).toEqual([expect.stringMatching(/:2:\d+$/)]);
+  });
+
   test("a method does not start in the name before it", async () => {
     const methods = ["async a() {}", "get b() {}", "set c(x) {}", "*d() {}", "[Symbol.iterator]() {}"];
     using dir = tempDir("sourcemap", {

@@ -5514,7 +5514,7 @@ pub(crate) mod __gated_printer {
         #[inline]
         fn end_name_before_modifier(&mut self, item: &G::Property) {
             if self.generate_source_map
-                && self.maps_every_token()
+                && self.options.full_source_map
                 && item.flags.contains(js_ast::flags::Property::IsMethod)
             {
                 self.source_map_builder.end_name(self.writer.slice());

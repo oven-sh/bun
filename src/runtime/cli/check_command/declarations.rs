@@ -8,6 +8,7 @@ use bun_sema::check::aot::DiagnosticClass;
 use bun_sema::check::{Checker, ExportKind};
 use bun_sema::program::{BuildFiles, FileId, change_to_declaration_extension};
 use bun_sema::resolve::{is_javascript, output_declaration_file_name};
+use bun_sema::util::SharedSort;
 use bun_sema_driver::declaration_imports::{
     Declarations, Described, Import, LinkageOf, Target, describe, resolve_imports,
 };
@@ -369,7 +370,10 @@ fn emit_declarations(
         }
         files.push(file);
     }
+    let first = files.len();
     files.extend(std::mem::take(&mut *described.lock()).into_values());
+    // Files with the same name are numbered in this order, and `\` doesn't sort like `/`.
+    files[first..].shared_sort_by_cached_key(|it| bun_paths::to_portable(&it.source).into_owned());
     for inferred in describe_values(cwd, &values) {
         let source = &inferred.entry_points[0];
         let imported = [source, &b".ts"[..]].concat();

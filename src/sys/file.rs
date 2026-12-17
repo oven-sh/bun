@@ -182,12 +182,16 @@ impl File {
         read(self.handle, buf)
     }
     pub fn write_all(&self, mut buf: &[u8]) -> Maybe<()> {
+        self.write_all_advancing(&mut buf)
+    }
+    /// `buf` is left with what did not reach the file.
+    pub fn write_all_advancing(&self, buf: &mut &[u8]) -> Maybe<()> {
         while !buf.is_empty() {
             let n = write(self.handle, buf)?;
             if n == 0 {
                 return Ok(());
             }
-            buf = &buf[n..];
+            *buf = &buf[n..];
         }
         Ok(())
     }

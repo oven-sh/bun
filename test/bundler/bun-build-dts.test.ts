@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
 import { dirname, join, relative } from "path";
 
 async function bun(cwd: string, ...args: string[]) {
@@ -681,6 +681,27 @@ export declare const removed: Removed;
     const built = await bun(String(dir), "build", "./src/index.html", "--outdir", "out", "--dts");
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     expect(readFileSync(join(String(dir), "out/a.d.ts"), "utf8")).toBe(`export declare const a: number;\n`);
+  });
+
+  // Only Linux sizes the stack of the main thread from `ulimit -s`.
+  test.skipIf(!isLinux)("does not type check on the main thread, which may have little stack", async () => {
+    using dir = tempDir("build-dts-stack", { "index.ts": `class Raw {}\nexport type X = Raw;\n` });
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", `ulimit -s 2048 && exec "$0" build ./index.ts --outdir out --dts`, bunExe()],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: expect.stringContaining("index.aot.ts"),
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(readFileSync(join(String(dir), "out/index.aot.ts"), "utf8")).toBe(
+      `type X = Raw;\ndeclare class Raw {\n}\nexport type { X };\nexport {};\n`,
+    );
   });
 
   test("a type error fails the build", async () => {

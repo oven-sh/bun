@@ -4,6 +4,7 @@ import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { closeSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
+import { canTrim } from "../bundler/compile-trim-features";
 import { built, spawned } from "./harness/commands";
 import { test } from "./supported";
 
@@ -51,9 +52,9 @@ test.skipIf(!isWindows)("Bun leaves room for the sections that a build adds", ()
   expect(table.count + table.freeSlots).toBeGreaterThanOrEqual(mostSections);
 });
 
-test.skipIf(!isWindows).each([[[]], [["--aot"]], [["--trim"]], [["--aot", "--trim"]]])(
-  "an executable built with %j runs",
-  async flags => {
+for (const flags of [[], ["--aot"], ["--trim"], ["--aot", "--trim"]]) {
+  const isSkipped = !isWindows || (flags.includes("--trim") && !canTrim);
+  test.skipIf(isSkipped)(`an executable built with ${JSON.stringify(flags)} runs`, async () => {
     using dir = tempDir("section-headers", { "program.js": `console.log("ran");` });
     const folder = String(dir);
     const build = await spawned(
@@ -61,7 +62,6 @@ test.skipIf(!isWindows).each([[[]], [["--aot"]], [["--trim"]], [["--aot", "--tri
       folder,
       bunEnv,
     );
-    if (flags.includes("--trim") && build.stderr.includes("this build of Bun doesn't support --trim")) return;
     built(build);
     const executable = join(folder, "program.exe");
     const table = sectionTableOf(executable);
@@ -69,12 +69,11 @@ test.skipIf(!isWindows).each([[[]], [["--aot"]], [["--trim"]], [["--aot", "--tri
     expect(table.count).toBeLessThanOrEqual(mostSections);
     const run = await spawned([join(folder, "program.exe")], folder, bunEnv);
     expect({ stdout: run.stdout, exitCode: run.exitCode }).toEqual({ stdout: "ran\n", exitCode: 0 });
-  },
-  300_000,
-);
+  }, 300_000);
+}
 
 // The sections that --trim removes have no data in the file. Other code in the process can still read through them.
-test.skipIf(!isWindows)(
+test.skipIf(!isWindows || !canTrim)(
   "every page of every section of a trimmed executable can be read",
   async () => {
     using dir = tempDir("removed-sections", {
@@ -103,7 +102,6 @@ test.skipIf(!isWindows)(
       folder,
       bunEnv,
     );
-    if (build.stderr.includes("this build of Bun doesn't support --trim")) return;
     built(build);
     const run = await spawned([join(folder, "program.exe")], folder, bunEnv);
     expect({ stdout: run.stdout, exitCode: run.exitCode }).toEqual({ stdout: "read\n", exitCode: 0 });

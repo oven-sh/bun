@@ -67,6 +67,11 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       console.log(typeof load, b);`,
     output: "undefined undefined",
   },
+  "a require() in a with statement in dead code": {
+    code: `if (false) with (require("fs")) { var a; } console.log(a);`,
+    output: "undefined",
+    runs: ["run"],
+  },
   "module.require in a with statement": {
     code: `with ({ require: () => ({}) }) console.log(module.require("node:path").posix?.sep);`,
     output: "/",

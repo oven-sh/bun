@@ -17,7 +17,7 @@ use crate::{Features, PackageID, PackageManager};
 pub(crate) struct DeclaredWorkspaces {
     /// Normalized and relative to the project root, which is `.`.
     folders: StringSet,
-    /// How many of `folders` have had their `workspace:<path>` dependencies added.
+    /// How many of the root and `folders` have had their `workspace:<path>` dependencies added.
     followed: usize,
 }
 
@@ -28,9 +28,11 @@ impl DeclaredWorkspaces {
             folders: StringSet::new(),
             followed: 0,
         };
-        declared.folders.insert(b".");
         for folder in parsed.workspace_paths.values() {
-            declared.folders.insert(parsed.str(folder));
+            declared.folders.insert(match parsed.str(folder) {
+                b"" => b".",
+                folder => folder,
+            });
         }
 
         let (overrides, catalogs) = (&parsed.overrides, &parsed.catalogs);
@@ -94,7 +96,11 @@ impl DeclaredWorkspaces {
             folder => folder.strip_prefix(b"./").unwrap_or(folder),
         };
         while !self.folders.contains(folder) {
-            let Some(next) = self.folders.keys().get(self.followed).cloned() else {
+            let declared = self.folders.keys().iter().map(|folder| &folder[..]);
+            let next = core::iter::once(&b"."[..])
+                .chain(declared)
+                .nth(self.followed);
+            let Some(next) = next.map(<[u8]>::to_vec) else {
                 return false;
             };
             self.followed += 1;

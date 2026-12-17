@@ -2547,7 +2547,13 @@ impl PackageInstaller<'_> {
         let (alias, alias_hash) = (dep.name, dep.name_hash);
         let pkg_name_hash = manager.lockfile.packages.items_name_hash()[package_id];
 
-        let folder_path = match self.package_path(alias.slice(string_buf)) {
+        let folder_path = match resolution.kind() {
+            resolution::Kind::Workspace(folder) => {
+                Path::resolve(&[bun_core::top_level_dir(), folder.slice(string_buf)]).check_len()
+            }
+            _ => self.package_path(alias.slice(string_buf)),
+        };
+        let folder_path = match folder_path {
             Ok(folder_path) => folder_path,
             Err(err) => {
                 let name = alias.slice(string_buf);

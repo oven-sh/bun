@@ -1393,7 +1393,7 @@ impl SharedPayload {
         if self.key.load(Ordering::Relaxed) != stamp || self.bytes.load(Ordering::Relaxed) != bytes
         {
             // A marking thread reads `key`, `bytes`, then `key` again.
-            self.key.store(core::ptr::null_mut(), Ordering::Release);
+            self.clear();
             self.bytes.store(bytes, Ordering::Release);
             self.key.store(stamp, Ordering::Release);
         }
@@ -1431,15 +1431,13 @@ impl SharedPayloadKey {
         if !stamp.is_null() {
             return (stamp, false);
         }
-        let new = {
-            let mut free = FREE_STAMPS.lock();
-            if free.is_empty() {
-                let stamps: &'static [AtomicU64; 510] =
-                    Box::leak(Box::new([const { AtomicU64::new(0) }; 510]));
-                free.extend(stamps);
-            }
-            free.pop().unwrap()
-        };
+        let new = FREE_STAMPS.lock().pop();
+        let new = new.unwrap_or_else(|| {
+            let [first, rest @ ..]: &'static [AtomicU64; 512] =
+                Box::leak(Box::new([const { AtomicU64::new(0) }; 512]));
+            FREE_STAMPS.lock().extend(rest);
+            first
+        });
         // What stamped it for its last owner did not see these bytes.
         new.store(0, Ordering::Relaxed);
         let new = core::ptr::from_ref(new).cast_mut();

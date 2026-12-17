@@ -70,26 +70,28 @@ struct SharedPayload {
     // For a heap snapshot, which shows the bytes for each object that holds them.
     size_t size() const { return key.load(std::memory_order_relaxed) ? bytes.load(std::memory_order_relaxed) : 0; }
 
-    // Reports the bytes for the first object with this key that the heap marks since its last full collection began,
-    // which is when the heap zeroes the extra memory it has visited and moves to the next marking version.
+    // The bytes for the first object with this key that the heap marks since its last full collection began, which
+    // is when the heap zeroes the extra memory it has visited and moves to the next marking version. Else 0.
     template<typename Visitor>
-    ALWAYS_INLINE void visit(Visitor& visitor, JSC::JSCell* owner) const
+    ALWAYS_INLINE size_t sizeToVisit(Visitor& visitor, JSC::JSCell* owner) const
     {
         // Any other visitor counts no extra memory.
         if constexpr (!std::is_same_v<Visitor, JSC::SlotVisitor>) {
             UNUSED_PARAM(visitor);
             UNUSED_PARAM(owner);
+            return 0;
         } else {
             auto* stamp = key.load(std::memory_order_acquire);
             if (!stamp) [[likely]]
-                return;
+                return 0;
             size_t size = bytes.load(std::memory_order_acquire);
             // The JavaScript thread clears `key` before it writes `bytes`.
             if (key.load(std::memory_order_acquire) != stamp || !visitor.isFirstVisit())
-                return;
+                return 0;
             uint64_t cycle = (static_cast<uint64_t>(visitor.markingVersion()) << 32) | static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&owner->vm()) >> 4);
-            if (stamp->load(std::memory_order_relaxed) != cycle && stamp->exchange(cycle, std::memory_order_relaxed) != cycle)
-                visitor.reportExtraMemoryVisited(size);
+            if (stamp->load(std::memory_order_relaxed) == cycle || stamp->exchange(cycle, std::memory_order_relaxed) == cycle)
+                return 0;
+            return size;
         }
     }
 };

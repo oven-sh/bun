@@ -1297,7 +1297,7 @@ ${
     ? `    // Hidden: \`analyzeHeap\` reports them by name.
 ${type.internalFields.map(field => `    visitor.appendHidden(thisObject->m_${field});\n`).join("")}`
     : ""
-}${type.estimatedSize ? `    visitor.reportExtraMemoryVisited(${cppExtraMemorySize(type, "gc")});\n` : ""}${type.sharedPayload ? `    ${cppSharedPayload(type, "thisObject->wrapped()")}->visit(visitor, thisObject);\n` : ""}}
+}${type.estimatedSize ? `    visitor.reportExtraMemoryVisited(${cppExtraMemorySize(type, "gc")}${type.sharedPayload ? ` + ${cppSharedPayload(type, "thisObject->wrapped()")}->sizeToVisit(visitor, thisObject)` : ""});\n` : ""}}
 
 DEFINE_VISIT_CHILDREN(${cpp});
 `

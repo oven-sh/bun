@@ -791,6 +791,7 @@ pub(crate) fn merge_small_chunks(
     let is_live_js = |source_index: u32| {
         this.graph.files_live.is_set(source_index as usize)
             && css_asts[source_index as usize].is_none()
+            && !this.is_copied_css_stub(source_index)
     };
 
     // Which entries statically contain a live `import()` of each dynamic entry.

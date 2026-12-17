@@ -326,6 +326,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) is_module_hidden: bool,
     pub(crate) commonjs_named_exports_needs_conversion: u32,
     pub(crate) had_commonjs_named_exports_this_visit: bool,
+    pub(crate) part_has_inferred_pure_call: bool,
     pub(crate) commonjs_replacement_stmts: StmtNodeList,
     /// How many `this` expressions the visit pass has seen.
     pub(crate) this_expr_count: u32,
@@ -509,6 +510,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) last_calls: Vec<bun_ast::Loc>,
     pub(crate) derived_constructor: Option<bun_ast::Loc>,
     pub(crate) has_await_binding: bool,
+    /// Cached by `is_use_of_variable_named_await`.
+    pub(crate) may_declare_await: Option<bool>,
     pub(crate) labeled_functions: Vec<Ref>,
     pub(crate) unused_expression_names: HashMap<usize, js_ast::LocRef>,
     pub(crate) loop_body: js_ast::StmtData,
@@ -658,8 +661,10 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) after_arrow_body_loc: bun_ast::Loc,
 
     pub(crate) const_values: bun_ast::ast_result::ConstValuesMap,
-    /// What `const_values` lacks because the variable is assigned above its declaration.
-    pub(crate) assigned_macro_results: Vec<(Ref, Expr)>,
+    /// Variables that are assigned and constants of an earlier "case". A macro runs before either matters.
+    pub(crate) build_time_values: bun_ast::ast_result::ConstValuesMap,
+    pub(crate) is_in_macro_args: bool,
+    pub(crate) is_in_specifier: bool,
 
     // These are backed by stack fallback allocators in _parse, and are uninitialized until then.
     pub(crate) binary_expression_stack: ListManaged<'a, BinaryExpressionVisitor>,
@@ -1805,7 +1810,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let symbols = self.symbols.as_mut_slice();
 
         debug_assert_eq!(symbol_use_refs.len(), symbol_use_values.len());
+        let commonjs_refs = [self.exports_ref, self.module_ref, self.require_ref];
+        let may_be_commonjs = self.options.bundle
+            && self.esm_export_keyword.len == 0
+            && self.top_level_await_keyword.len == 0;
         for (r#ref, prev) in symbol_use_refs.iter().zip(symbol_use_values) {
+            // These counts decide the format of the file, or are compared with `namespace_tracked_uses`.
+            if self.part_has_inferred_pure_call
+                && ((may_be_commonjs && commonjs_refs.contains(r#ref))
+                    || self.dynamic_import_namespace_locals.contains_key(r#ref))
+            {
+                continue;
+            }
             symbols[r#ref.inner_index() as usize].use_count_estimate = symbols
                 [r#ref.inner_index() as usize]
                 .use_count_estimate
@@ -2173,7 +2189,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if self.options.features.inlining
             && self.may_have_const_value.contains(ref_)
-            && let Some(&replacement) = self.const_values.get(&ref_)
+            && let Some(replacement) = self.const_value(ref_)
         {
             if !ident.must_keep_due_to_with_stmt()
                 && !used_as.is_assigned_or_deleted()
@@ -4626,8 +4642,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && (self.define.parsed_extensions.iter()).any(|ext| path.text.ends_with(ext)))
         });
         if self.options.features.commonjs_at_runtime
-            && (record.loader)
-                .is_none_or(|it| it.is_implied_by_extension(bun_paths::extension(path.text)))
+            && record.loader.is_none_or(|it| {
+                let own = js_ast::Loader::of_specifier(path.text).unwrap_or(js_ast::Loader::Js);
+                it.is_implied_by(own) || it.is_implied_by_extension(bun_paths::extension(path.text))
+            })
         {
             record.set_attributes(Default::default());
         }
@@ -4816,6 +4834,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.symbol_call_uses.clear();
 
         self.had_commonjs_named_exports_this_visit = false;
+        self.part_has_inferred_pure_call = false;
 
         let arena = self.arena;
         let mut opts = PrependTempRefsOpts::default();
@@ -6701,8 +6720,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         use js_ast::g::PropertyKind;
 
         let Some(function) = prop.value.and_then(|value| value.data.e_function()) else {
-            // Models that import each other use `declare`, and reading such a name would throw.
-            if prop.kind != PropertyKind::Declare || !self.names_a_binding(prop.ts_metadata) {
+            // Unlike in tsc: `Object` for an alias would hide the type of the field that `declare` narrows.
+            if prop.kind != PropertyKind::Declare {
                 array.push(self.type_metadata(b"design:type", prop.ts_metadata, loc));
             }
             return;
@@ -6729,25 +6748,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// Says that the use of `ref_` that was just recorded is in a type annotation.
     pub(crate) fn note_metadata_use(&mut self, ref_: Ref) {
-        if self.is_import_item.contains(ref_) {
+        // Other output imports by name: the namespace object of a barrel file takes quadratic time to make.
+        if self.options.bundle && self.is_import_item.contains(ref_) {
             let count = self.metadata_use_counts.get(&ref_).map_or(1, |it| it + 1);
             self.metadata_use_counts.insert(ref_, count);
         }
-    }
-
-    fn names_a_binding(&self, ts_metadata: bun_ast::ts::Metadata) -> bool {
-        let root = match ts_metadata {
-            bun_ast::ts::Metadata::MIdentifier(ref_) => Some(ref_),
-            bun_ast::ts::Metadata::MDot(refs) => refs.first().copied(),
-            _ => None,
-        };
-        root.is_some_and(|ref_| {
-            let name = self.load_name_from_ref(ref_);
-            let mut namespaces = self.open_scopes().filter_map(|it| it.ts_namespace.as_ref());
-            (self.symbol_in_scope(name))
-                .is_some_and(|symbol| symbol.kind != js_ast::symbol::Kind::Unbound)
-                || namespaces.any(|it| it.exported_members.contains(name))
-        })
     }
 
     /// Unlike `find_symbol`, this has no side effects.
@@ -7226,10 +7231,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// Returns false for a top-level `await` in dead code, which a bundle leaves out.
+    /// Returns false for a top-level `await` in dead code, if the output format cannot have one.
     #[cold]
     pub(crate) fn keep_top_level_await(&mut self, loc: bun_ast::Loc) -> bool {
-        if self.options.bundle && self.is_control_flow_dead {
+        if self.is_control_flow_dead && !self.options.features.top_level_await {
             return false;
         }
         self.live_top_level_await_keyword = js_lexer::range_of_identifier(self.source, loc);
@@ -8493,6 +8498,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
 
             derived_constructor: None,
             has_await_binding: false,
+            may_declare_await: None,
             labeled_functions: Vec::new(),
             unused_expression_names: HashMap::default(),
             stmt_expr_value: null_expr_data(),
@@ -8588,6 +8594,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             is_module_hidden: false,
             commonjs_named_exports_needs_conversion: u32::MAX,
             had_commonjs_named_exports_this_visit: false,
+            part_has_inferred_pure_call: false,
             commonjs_replacement_stmts: js_ast::StmtNodeList::EMPTY,
             this_expr_count: 0,
             parse_pass_symbol_uses: None,
@@ -8654,7 +8661,9 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             relocated_top_level_vars: BumpVec::new_in(arena),
             after_arrow_body_loc: bun_ast::Loc::EMPTY,
             const_values: Default::default(),
-            assigned_macro_results: Vec::new(),
+            build_time_values: Default::default(),
+            is_in_macro_args: false,
+            is_in_specifier: false,
             binary_expression_stack: BumpVec::new_in(arena),
             ref_to_ts_namespace_member: Default::default(),
             ts_namespace: RecentlyVisitedTSNamespace {

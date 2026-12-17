@@ -3067,7 +3067,11 @@ pub mod bv2_impl {
                 ) {
                     // The entry point keeps its place in the order of the request until the answer lands.
                     let slot = self.graph.entry_points.len();
-                    let files = crate::entry_point_globs::expand_one(entry_point, self.file_map);
+                    let files = crate::entry_point_globs::expand_one(
+                        entry_point,
+                        self.file_map,
+                        bun_glob::walk::Globstar::StopsAtSymlinks,
+                    );
                     let end = slot + files.as_ref().map_or(1, Vec::len);
                     self.graph.entry_points.resize(end, bun_ast::Index::INVALID);
                     if let Some(files) = files {

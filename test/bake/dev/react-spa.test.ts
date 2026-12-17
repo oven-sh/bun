@@ -99,6 +99,7 @@ const reactAndRefreshStub = {
 devTest("react in html", {
   fixture: "react-spa-simple",
   async test(dev) {
+    writeFileSync(dev.join("App.module.css"), `.title { color: red }`);
     await using c = await dev.client();
 
     expect(await c.elemText("h1")).toBe("Hello World");
@@ -119,6 +120,24 @@ devTest("react in html", {
     await c.expectMessage("reload");
 
     expect(await c.elemText("h1")).toBe("Yay");
+
+    // https://github.com/oven-sh/bun/issues/18258
+    await dev.write(
+      "App.tsx",
+      `
+        import { useState } from "react";
+        import classes from "./App.module.css";
+        export default function App() {
+          const [count, setCount] = useState(0);
+          return <h1 onClick={() => setCount(count + 1)}>{count} {Object.values(classes).join()}</h1>;
+        }
+      `,
+    );
+    await c.expectElemText("h1", "0 title_cmaZow");
+    await c.click("h1");
+    await c.expectElemText("h1", "1 title_cmaZow");
+    await dev.write("App.module.css", `.title, .large { color: red }`);
+    await c.expectElemText("h1", "1 title_cmaZow,large_cmaZow");
   },
 });
 // https://github.com/oven-sh/bun/issues/17447

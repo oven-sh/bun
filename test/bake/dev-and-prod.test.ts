@@ -137,6 +137,66 @@ devAndProductionTest("inline script and styles appear", {
     await c.style("body").backgroundColor.expect.toBe("red");
   },
 });
+devAndProductionTest("a script imports the names of a stylesheet", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import styles, { a, "kebab-case" as kebab } from "./a.module.css";
+      import * as namespace from "./a.module.css";
+      import plain from "./plain.css";
+      import empty from "./empty.module.css";
+      import { renamed, whole } from "./exports";
+      import required from "./required.cjs";
+      console.log(JSON.stringify(Object.entries(styles)));
+      console.log([a, kebab, namespace.a, namespace.default === styles].join());
+      console.log(JSON.stringify([plain, empty]));
+      console.log([renamed, whole === styles].join());
+      console.log(JSON.stringify(required));
+      import("./lazy.module.css").then(lazy => console.log([lazy.lazy, lazy.default.lazy].join()));
+    `,
+    "exports.ts": `export { a as renamed, default as whole } from "./a.module.css";`,
+    "required.cjs": `module.exports = require("./required.module.css");`,
+    "a.module.css": `
+      .a { color: red }
+      .kebab-case { animation: fade 1s }
+      .composed { composes: a; composes: base from "./base.module.css"; composes: page from global }
+      .__proto__, .default, .\\"\\2028 é, #id, :global(.page) { top: 0 }
+      @keyframes fade { to { opacity: 0 } }
+    `,
+    "base.module.css": `.base { left: 0 }`,
+    "plain.css": `.plain { color: green }`,
+    "empty.module.css": ``,
+    "required.module.css": `.required { color: blue }`,
+    "lazy.module.css": `.lazy { color: blue }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(
+      JSON.stringify([
+        ["a", "a_BLNoTg"],
+        ["kebab-case", "kebab-case_BLNoTg"],
+        ["composed", "a_BLNoTg base_1Cz41w page composed_BLNoTg"],
+        ["__proto__", "__proto___BLNoTg"],
+        ["default", "default_BLNoTg"],
+        ['"\u2028é', '"\u2028é_BLNoTg'],
+        ["id", "id_BLNoTg"],
+        ["fade", "fade_BLNoTg"],
+      ]),
+      "a_BLNoTg,kebab-case_BLNoTg,a_BLNoTg,true",
+      "[{},{}]",
+      "a_BLNoTg,true",
+      `{"required":"required_oWBYhQ"}`,
+      "lazy_zrZbVw,lazy_zrZbVw",
+    );
+    await c.style(".a_BLNoTg").color.expect.toBe("red");
+    await c.style(".base_1Cz41w").left.expect.toBe("0px");
+    await c.style(".plain").color.expect.toBe("green");
+    await c.style(".required_oWBYhQ").color.expect.toBe("#00f");
+    await c.style(".lazy_zrZbVw").color.expect.toBe("#00f");
+  },
+});
 // TODO: revive production
 devTest("standard decorators runtime import", {
   files: {

@@ -1588,36 +1588,11 @@ pub fn new_lazy_export_ast<'bump>(
     source: &'bump bun_ast::Source<'bump>,
     helper_call: &'static [u8],
 ) -> Option<js_ast::Ast<'bump>> {
-    new_lazy_export_ast_impl(
-        bump,
-        define,
-        opts,
-        log_to_copy_into,
-        expr,
-        source,
-        helper_call,
-        js_ast::symbol::List::new_in(bump),
-    )
-}
-
-pub fn new_lazy_export_ast_impl<'bump>(
-    bump: &'bump bun_alloc::Arena,
-    define: &'bump Define,
-    opts: ParserOptions<'bump, '_>,
-    log_to_copy_into: &bun_ast::Log,
-    expr: Expr,
-    source: &'bump bun_ast::Source<'bump>,
-    helper_call: &'static [u8],
-    symbols: js_ast::symbol::List<'bump>,
-) -> Option<js_ast::Ast<'bump>> {
     let temp_log = bun_ast::Log::init();
     let lexer = js_lexer::Lexer::init_without_reading(&temp_log, source, bump);
     let range = lexer.range();
-    let result = JavaScriptParser::init(bump, source, define, lexer, opts).lazy_export_ast(
-        expr,
-        helper_call,
-        symbols,
-    );
+    let result = JavaScriptParser::init(bump, source, define, lexer, opts)
+        .lazy_export_ast(expr, helper_call);
     let mut ast = match result {
         Ok(ast) => ast,
         Err(err) => {

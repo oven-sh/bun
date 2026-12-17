@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { readdirSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { itBundled } from "../expectBundled";
 
 describe("css", () => {
@@ -754,6 +754,27 @@ describe("css", () => {
       `);
     },
   });
+});
+
+test("css-module/BadComposesIsReportedOnceWhereItIsWritten", async () => {
+  using dir = tempDir("css-module-bad-composes", {
+    "entry.module.css": [
+      `.a { composes: b }`,
+      `.b { composes: c from "./other.module.css" }`,
+      `.id { composes: id from "./other.module.css" }`,
+      `.missing { composes: missing from "./other.module.css" }`,
+    ].join("\n"),
+    "other.module.css": [`#id { top: 0 }`, `.c { composes: missing }`].join("\n"),
+  });
+  const { logs } = await Bun.build({ entrypoints: [join(String(dir), "entry.module.css")], throw: false });
+  const where = ({ position }: { position: BuildMessage["position"] }) =>
+    `${basename(position!.file)}:${position!.line} ${position!.lineText}`;
+  expect(logs.map(where).sort()).toEqual([
+    `entry.module.css:3 .id { composes: id from "./other.module.css" }`,
+    `entry.module.css:4 .missing { composes: missing from "./other.module.css" }`,
+    `other.module.css:2 .c { composes: missing }`,
+  ]);
+  expect(logs.flatMap(log => (log as any).notes).map(where)).toEqual([`other.module.css:1 #id { top: 0 }`]);
 });
 
 // `bun build --no-bundle` prints a module file with no link step. Class

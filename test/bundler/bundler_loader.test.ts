@@ -1082,9 +1082,7 @@ describe("bundler", async () => {
       },
     });
 
-    // CSS imports are delivered out-of-band by the dev server, so the JS
-    // chunk only contains the importing module. This used to panic while
-    // linking the CSS file's lazy-export JS stub.
+    // This used to panic while linking the CSS file's lazy-export JS stub.
     itBundled("bake-dev/loader-css-module-import", {
       format: "internal_bake_dev",
       outdir: "/out",
@@ -1097,9 +1095,12 @@ describe("bundler", async () => {
       },
       onAfterBundle(api) {
         const jsFile = readdirSync(api.outdir).find(x => x.endsWith(".js"))!;
-        expect(api.readFile(join("/out", jsFile))).toContain('"entry.ts"');
+        const js = api.readFile(join("/out", jsFile));
+        expect(js).toContain('"entry.ts"');
+        expect(js).toContain('"styles.module.css"(');
+        expect(js).toContain('foo: "foo_-MSaAA"');
         const cssFile = readdirSync(api.outdir).find(x => x.endsWith(".css"))!;
-        expect(api.readFile(join("/out", cssFile))).toContain("color: red");
+        expect(api.readFile(join("/out", cssFile))).toContain(".foo_-MSaAA {");
       },
     });
   });

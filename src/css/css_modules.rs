@@ -2,13 +2,12 @@ use core::fmt::Arguments;
 
 use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVec as BumpVec;
-use bun_ast::{ImportRecord, Loader, Log, Range, Ref, Source};
+use bun_ast::{ImportRecord, Loader, Log, Range, Ref, Source, alloc_print, range_data};
 use bun_collections::ArrayHashMap;
 use bun_core::StackCheck;
 use bun_core::fmt::quote;
 
 use crate as css;
-use css::css_parser::LocalEntry;
 use css::css_properties::css_modules::{Composes, Specifier};
 use css::{BundlerStyleSheet, CssRef};
 
@@ -260,7 +259,9 @@ impl<'a, 'bump> ComposesVisitor<'a, 'bump> {
     ) -> &[ExportedName<'bump>] {
         self.visited.clear_retaining_capacity();
         self.names.clear();
-        self.visit_local(sheet, local, source_index, log);
+        self.out_of_stack = false;
+        // A composed class reports its own errors when its turn comes.
+        self.visit_local(sheet, local, source_index, Some(log));
         &self.names
     }
 
@@ -269,7 +270,7 @@ impl<'a, 'bump> ComposesVisitor<'a, 'bump> {
         sheet: &BundlerStyleSheet<'bump>,
         local: CssRef,
         source_index: u32,
-        log: &Log,
+        log: Option<&Log>,
     ) {
         let ref_ = local.to_real_ref(source_index);
         if self.visited.insert(ref_, ()).is_some() {
@@ -280,6 +281,16 @@ impl<'a, 'bump> ComposesVisitor<'a, 'bump> {
             debug_assert!(local.can_be_composed());
             for compose in &entry.composes {
                 self.visit_compose(sheet, compose, source_index, log);
+                if self.out_of_stack {
+                    if let Some(log) = log {
+                        log.add_error_fmt(
+                            self.graph.source(source_index),
+                            compose.loc,
+                            format_args!("Maximum \"composes\" depth exceeded"),
+                        );
+                    }
+                    break;
+                }
             }
         }
         self.names.push(ExportedName::Local(ref_));
@@ -290,100 +301,83 @@ impl<'a, 'bump> ComposesVisitor<'a, 'bump> {
         sheet: &BundlerStyleSheet<'bump>,
         compose: &Composes<'bump>,
         source_index: u32,
-        log: &Log,
+        log: Option<&Log>,
     ) {
         if !self.stack_check.is_safe_to_recurse() {
             self.out_of_stack = true;
-            log.add_error_fmt(
-                self.graph.source(source_index),
-                compose.loc,
-                format_args!("Maximum \"composes\" depth exceeded"),
-            );
             return;
         }
-        match compose.from {
+        let graph = self.graph;
+        let (other_sheet, other_index) = match compose.from {
             // it is imported
             Some(Specifier::ImportRecordIndex(import_record_index)) => {
-                let other_index = self
-                    .graph
+                let other_index = graph
                     .import_record(source_index, import_record_index)
                     .source_index;
                 if !other_index.is_valid() {
                     return;
                 }
                 let other_index = other_index.get();
-                let Some(other_sheet) = self.graph.stylesheet(other_index) else {
-                    log.add_error_fmt(
-                        self.graph.source(source_index),
-                        compose.loc,
-                        format_args!(
-                            "Cannot use the \"composes\" property with the {} file (it is not a CSS file)",
-                            quote(self.graph.source(other_index).path.pretty),
-                        ),
-                    );
+                let Some(other_sheet) = graph.stylesheet(other_index) else {
+                    if let Some(log) = log {
+                        log.add_error_fmt(
+                            graph.source(source_index),
+                            compose.loc,
+                            format_args!(
+                                "Cannot use the \"composes\" property with the {} file (it is not a CSS file)",
+                                quote(graph.source(other_index).path.pretty),
+                            ),
+                        );
+                    }
                     return;
                 };
-                for name in compose.names.slice() {
-                    if let Some(other) = other_sheet.local_scope.get(name.v) {
-                        self.visit_composed(other_sheet, name.v, other, other_index, compose, log);
-                    }
-                }
+                (other_sheet, other_index)
             }
             // `foo` in `composes: foo from global` is not renamed
             Some(Specifier::Global) => {
                 for name in compose.names.slice() {
                     self.names.push(ExportedName::Global(name.v));
                 }
+                return;
             }
             // it is from the current file
-            None => {
-                for name in compose.names.slice() {
-                    let Some(local) = sheet.local_scope.get(name.v) else {
-                        log.add_error_fmt(
-                            self.graph.source(source_index),
-                            compose.loc,
-                            format_args!(
-                                "The name {} never appears in {} as a CSS modules locally scoped class name. Note that \"composes\" only works with single class selectors.",
-                                quote(name.v),
-                                quote(self.graph.source(source_index).path.pretty),
-                            ),
-                        );
-                        continue;
-                    };
-                    self.visit_composed(sheet, name.v, local, source_index, compose, log);
+            None => (sheet, source_index),
+        };
+        for name in compose.names.slice() {
+            match (other_sheet.local_scope.get(name.v), log) {
+                (Some(other), _) if other.ref_.can_be_composed() => {
+                    self.visit_local(other_sheet, other.ref_, other_index, None)
                 }
+                (_, None) => {}
+                (Some(other), Some(log)) => log.add_range_error_fmt_with_notes(
+                    Some(graph.source(source_index)),
+                    Range {
+                        loc: compose.loc,
+                        ..Default::default()
+                    },
+                    Box::new([range_data(
+                        Some(graph.source(other_index)),
+                        Range {
+                            loc: other.loc,
+                            ..Default::default()
+                        },
+                        alloc_print(format_args!("The definition of {} is here.", quote(name.v))),
+                    )]),
+                    format_args!(
+                        "The composes property cannot be used with {}, because it is not a single class name.",
+                        quote(name.v),
+                    ),
+                ),
+                (None, Some(log)) => log.add_error_fmt(
+                    graph.source(source_index),
+                    compose.loc,
+                    format_args!(
+                        "The name {} never appears in {} as a CSS modules locally scoped class name. Note that \"composes\" only works with single class selectors.",
+                        quote(name.v),
+                        quote(graph.source(other_index).path.pretty),
+                    ),
+                ),
             }
         }
-    }
-
-    fn visit_composed(
-        &mut self,
-        sheet: &BundlerStyleSheet<'bump>,
-        name: &[u8],
-        local: &LocalEntry,
-        source_index: u32,
-        compose: &Composes,
-        log: &Log,
-    ) {
-        if !local.ref_.can_be_composed() {
-            log.add_range_error_fmt_with_note(
-                Some(self.graph.source(source_index)),
-                Range {
-                    loc: compose.loc,
-                    ..Default::default()
-                },
-                format_args!(
-                    "The composes property cannot be used with {}, because it is not a single class name.",
-                    quote(name),
-                ),
-                format_args!("The definition of {} is here.", quote(name)),
-                Range {
-                    loc: local.loc,
-                    ..Default::default()
-                },
-            );
-            return;
-        }
-        self.visit_local(sheet, local.ref_, source_index, log);
     }
 }

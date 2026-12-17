@@ -73,6 +73,37 @@ devTest("source map emitted for hmr chunk", {
     await c.expectMessage("some text here", "Hello, world!", "magic");
   },
 });
+devTest("source map skips the module of a stylesheet", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import before from "./before";
+      import styles from "./a.module.css";
+      import after from "./after";
+      console.log(before, styles, after);
+    `,
+    "before.ts": `export default "magic 1";`,
+    "after.ts": `export default "magic 2";`,
+    "a.module.css": `.a { color: red }`,
+  },
+  async test(dev) {
+    using sourceMap = await extractSourceMapHtml(dev, await dev.fetch("/").text());
+    expect(sourceMap.script).toInclude("a_BLNoTg");
+    for (const [file, text] of [
+      ["before.ts", "magic 1"],
+      ["after.ts", "magic 2"],
+    ]) {
+      expect(sourceMap.originalPositionFor(indexOfLineColumn(sourceMap.script, text))).toEqual({
+        source: Bun.pathToFileURL(dev.join(file)).href,
+        name: null,
+        line: 1,
+        column: "export default ".length,
+      });
+    }
+  },
+});
 
 // Only Linux has such names, and the printer asserts that a module's name is WTF-8.
 test.skipIf(!isLinux || isDebug || isASAN)("source map emitted for a file whose name is not UTF-8", async () => {

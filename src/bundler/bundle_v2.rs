@@ -14,15 +14,16 @@ use bun_threading::WaitGroup;
 // `bake_types` / `dispatch` are canonically defined in `bv2_impl` below
 // (the full versions); re-exported here so the crate-root `lib.rs` modules and
 // the outer `BundleV2` struct see exactly the same types as the impl bodies.
+pub use crate::css_stubs::CssExports;
 pub use bv2_impl::api;
 pub use bv2_impl::bake_types;
 pub use bv2_impl::dispatch;
 pub(crate) use bv2_impl::write_metafile_output;
 pub use bv2_impl::{
     CompileResult, ContentHasher, ImportTracker, PartRange, StableRef, WrapKind,
-    generic_path_with_pretty_initialized, target_from_hashbang,
+    generic_path_with_pretty_initialized, pretty_path_without_ssr_prefix, target_from_hashbang,
 };
-pub use bv2_impl::{DevServerInput, DevServerOutput, ImportTrackerIterator, ImportTrackerStatus};
+pub use bv2_impl::{DevServerOutput, ImportTrackerIterator, ImportTrackerStatus};
 // Flatten the impl-body module into this file's namespace so external callers
 // (`bun_runtime::cli::*`, `linker_context::*`) reference items as
 // `bundle_v2::Foo` rather than naming the implementation submodule.
@@ -387,6 +388,7 @@ pub mod bv2_impl {
     use crate::Index;
     use crate::JSAst;
     use crate::bun_fs as Fs;
+    use crate::linker_context::find_imported_files_in_css_order::find_imported_files_in_css_order;
     use crate::options_impl::TargetExt;
     use crate::transpiler::Transpiler;
 
@@ -457,6 +459,8 @@ pub mod bv2_impl {
         }
         /// INTERNAL_PREFIX ++ "/asset" = "/_bun/asset".
         pub(crate) const ASSET_PREFIX: &str = "/_bun/asset";
+        /// Starts the pretty path, and so the module id, of a file in `Graph::Ssr`.
+        pub const SSR_PREFIX: &[u8] = b"ssr:";
 
         /// TYPE_ONLY moved
         /// down to bundler (T5); bake (in runtime, T6) constructs values of this type.
@@ -475,10 +479,8 @@ pub mod bv2_impl {
             pub(crate) const CLIENT: u8 = 1 << 0;
             pub(crate) const SERVER: u8 = 1 << 1;
             pub(crate) const SSR: u8 = 1 << 2;
-            /// When set, `.CLIENT` is also set.
-            pub(crate) const CSS: u8 = 1 << 3;
             /// The html file of a route. When set, `.CLIENT` is also set.
-            pub(crate) const HTML: u8 = 1 << 4;
+            pub(crate) const HTML: u8 = 1 << 3;
             #[inline]
             pub(crate) fn client(self) -> bool {
                 self.0 & Self::CLIENT != 0
@@ -490,10 +492,6 @@ pub mod bv2_impl {
             #[inline]
             pub(crate) fn ssr(self) -> bool {
                 self.0 & Self::SSR != 0
-            }
-            #[inline]
-            pub(crate) fn css(self) -> bool {
-                self.0 & Self::CSS != 0
             }
             #[inline]
             pub(crate) fn html(self) -> bool {
@@ -3284,7 +3282,6 @@ pub mod bv2_impl {
             &mut self,
             dev_server: dispatch::DevServerHandle,
             files: &bake_types::EntryPointList,
-            css_data: &mut ArrayHashMap<Index, CssEntryPointMeta>,
         ) -> Result<(), Error> {
             self.enqueue_entry_points_common()?;
 
@@ -3297,7 +3294,15 @@ pub mod bv2_impl {
             debug_assert_eq!(files.set.keys().len(), files.set.values().len());
             for (abs_path, flags) in files.set.keys().iter().zip(files.set.values().iter()) {
                 let server_target = self.transpiler.options.target;
-                let client_loader = flags.html().then_some(Loader::Html);
+                let path_loader = self.requested_file_loader(&Fs::Path::init(abs_path), None);
+                // Only for stylesheets: a route or an entry point is used in ways that no import tells.
+                let loader_for = |graph| {
+                    (dev_server.loader_of_importers(abs_path, graph, path_loader))
+                        .filter(|it| *it != path_loader && (it.is_css() || path_loader.is_css()))
+                };
+                let client_loader = (flags.html().then_some(Loader::Html))
+                    .or_else(|| loader_for(bake::Graph::Client));
+                let server_loader = loader_for(bake::Graph::Server);
 
                 struct TargetCheck {
                     should_dispatch: bool,
@@ -3313,12 +3318,12 @@ pub mod bv2_impl {
                     TargetCheck {
                         should_dispatch: flags.server(),
                         target: server_target,
-                        loader: None,
+                        loader: server_loader,
                     },
                     TargetCheck {
                         should_dispatch: flags.ssr(),
                         target: Target::ServerComponentsSsr,
-                        loader: None,
+                        loader: server_loader,
                     },
                 ];
 
@@ -3370,42 +3375,15 @@ pub mod bv2_impl {
                     }
                 };
 
-                if flags.client() {
-                    'brk: {
-                        let Some(source_index) = self.enqueue_entry_item(
+                for target_info in &targets_to_check {
+                    if target_info.should_dispatch {
+                        let _ = self.enqueue_entry_item(
                             &resolved,
                             true,
-                            Target::Browser,
-                            client_loader,
-                        )?
-                        else {
-                            break 'brk;
-                        };
-                        if flags.css() {
-                            css_data.put_no_clobber(
-                                Index::init(source_index),
-                                CssEntryPointMeta {
-                                    imported_on_server: false,
-                                },
-                            );
-                        }
+                            target_info.target,
+                            target_info.loader,
+                        )?;
                     }
-                }
-                if flags.server() {
-                    let _ = self.enqueue_entry_item(
-                        &resolved,
-                        true,
-                        self.transpiler.options.target,
-                        None,
-                    )?;
-                }
-                if flags.ssr() {
-                    let _ = self.enqueue_entry_item(
-                        &resolved,
-                        true,
-                        Target::ServerComponentsSsr,
-                        None,
-                    )?;
                 }
             }
             Ok(())
@@ -5219,43 +5197,30 @@ pub mod bv2_impl {
             &mut self,
             dev_server: dispatch::DevServerHandle,
             bake_entry_points: &bake_types::EntryPointList,
-        ) -> Result<DevServerInput, Error> {
+        ) -> Result<(), Error> {
             self.dev_server = Some(dev_server);
             self.unique_key = generate_unique_key();
-
-            /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
-
-            let mut ctx = DevServerInput {
-                css_entry_points: ArrayHashMap::new(),
-            };
-            self.enqueue_entry_points_dev_server(
-                dev_server,
-                bake_entry_points,
-                &mut ctx.css_entry_points,
-            )?;
-
-            /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
-
-            Ok(ctx)
+            self.enqueue_entry_points_dev_server(dev_server, bake_entry_points)
         }
 
         /// The inner result is that of `finalize_bundle`.
         pub fn finish_from_bake_dev_server(
             &mut self,
             dev_server: &dispatch::DevServerHandle,
-            mut start: DevServerInput,
             had_sent_hmr_event: &mut bool,
         ) -> Result<Result<(), AllocError>, AllocError> {
             /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
 
             self.dynamic_import_entry_points = ArrayHashMap::new();
             let mut html_files: ArrayHashMap<Index, ()> = ArrayHashMap::new();
+            let css_file_count = self.graph.css_file_count as usize;
+            let mut css_total_files: Vec<Index> = Vec::with_capacity(css_file_count);
+            let mut css_failures: ArrayHashMap<Index, bun_ast::Log> = ArrayHashMap::new();
+            let mut css_entry_points: ArrayHashMap<Index, CssEntryPointMeta> = ArrayHashMap::new();
 
             // Separate non-failing files into two lists: JS and CSS
             let js_reachable_files: &[Index] = 'reachable_files: {
-                let css_file_count = self.graph.css_file_count as usize;
-                let mut css_total_files: Vec<Index> = Vec::with_capacity(css_file_count);
-                start.css_entry_points.reserve(css_file_count);
+                css_entry_points.reserve(css_file_count);
                 let mut js_files: Vec<Index> =
                     Vec::with_capacity(self.graph.ast.len() - css_file_count - 1);
 
@@ -5289,20 +5254,8 @@ pub mod bv2_impl {
                                 // TODO: it could be possible for a plugin to change
                                 // the type of loader from whatever it was into a
                                 // css-compatible loader.
-                                dev_server
-                                    .handle_parse_task_failure(
-                                        crate::Error::InvalidCssImport,
-                                        bake::Graph::Client,
-                                        sources[index].path.text,
-                                        &raw const log,
-                                        self,
-                                    )
-                                    .map_err(|_| AllocError)?;
-                                // Since there is an error, do not treat it as a
-                                // valid CSS chunk.
-                                let _ = start.css_entry_points.swap_remove(&Index::init(
-                                    u32::try_from(index).expect("int cast"),
-                                ));
+                                css_failures
+                                    .put(Index::init(u32::try_from(index).expect("int cast")), log);
                             }
                         } else {
                             // HTML files are special cased because they correspond
@@ -5320,30 +5273,41 @@ pub mod bv2_impl {
 
                             // Discover all CSS roots.
                             for record in import_records.as_mut_slice() {
+                                // An onLoad plugin or a `data:` URL makes a file CSS after its imports were patched.
+                                if !record.source_index.is_valid()
+                                    && !record.path.is_disabled
+                                    && !record.flags.intersects(
+                                        bun_ast::ImportRecordFlags::IS_UNUSED
+                                            | bun_ast::ImportRecordFlags::IS_EXTERNAL
+                                            | bun_ast::ImportRecordFlags::IMPORTS_STYLESHEET,
+                                    )
+                                    && let Some(other) =
+                                        self.graph.build_graphs[target].get_path(&record.path)
+                                    && loaders[other as usize].is_css()
+                                {
+                                    record.source_index = Index::init(other);
+                                }
                                 if !record.source_index.is_valid() {
                                     continue;
                                 }
                                 if !loaders[record.source_index.get() as usize].is_css() {
                                     continue;
                                 }
+                                record
+                                    .flags
+                                    .insert(bun_ast::ImportRecordFlags::IMPORTS_STYLESHEET);
                                 if ast.parts[record.source_index.get() as usize].len() == 0 {
                                     // The record can still hold the specifier as written, and without
                                     // an index the dev server finds the stylesheet by this path.
-                                    let path = sources[record.source_index.get() as usize].path;
-                                    if path.is_file() && path.text != record.path.text {
-                                        record.path = path;
-                                        record.flags.insert(
-                                            bun_ast::ImportRecordFlags::HAS_PATH_OF_FAILED_STYLESHEET,
-                                        );
-                                    }
+                                    record.path = sources[record.source_index.get() as usize].path;
                                     record.source_index = Index::INVALID;
                                     // The importer isn't bundled again when the stylesheet is fixed, so its
                                     // output must treat this import the same as a stylesheet that didn't fail.
-                                    record.path.is_disabled = true;
+                                    record.path.is_disabled = loaders[index] == Loader::Html;
                                     continue;
                                 }
 
-                                let entry = start.css_entry_points.entry(record.source_index);
+                                let entry = css_entry_points.entry(record.source_index);
                                 if target != Target::Browser {
                                     entry.insert(CssEntryPointMeta {
                                         imported_on_server: true,
@@ -5355,11 +5319,6 @@ pub mod bv2_impl {
                                 }
                             }
                         }
-                    } else {
-                        // Treat empty CSS files for removal.
-                        let _ = start
-                            .css_entry_points
-                            .swap_remove(&Index::init(u32::try_from(index).expect("int cast")));
                     }
                 }
 
@@ -5367,12 +5326,14 @@ pub mod bv2_impl {
                 // failed files do not remember their loader, and plugins can
                 // asynchronously decide a file is CSS.
                 let css = &self.graph.css_asts;
+                let targets = self.graph.ast.items_target();
                 for entry_point in &self.graph.entry_points {
                     if css[entry_point.get() as usize].is_some() {
-                        start.css_entry_points.put(
+                        css_entry_points.put(
                             Index::init(entry_point.get()),
                             CssEntryPointMeta {
-                                imported_on_server: false,
+                                imported_on_server: targets[entry_point.get() as usize]
+                                    != Target::Browser,
                             },
                         );
                     }
@@ -5444,7 +5405,7 @@ pub mod bv2_impl {
             }
 
             let mut chunks: Vec<Chunk> =
-                Vec::with_capacity(1 + start.css_entry_points.count() + html_files.count());
+                Vec::with_capacity(1 + css_entry_points.count() + html_files.count());
 
             // First is a chunk to contain all JavaScript modules.
             chunks.push(Chunk {
@@ -5462,21 +5423,30 @@ pub mod bv2_impl {
             });
 
             // Then all the distinct CSS bundles (these are JS->CSS, not CSS->CSS)
-            let mut css_too_deep = Vec::new();
-            for entry_point in start.css_entry_points.keys() {
-                match crate::linker_context::find_imported_files_in_css_order::find_imported_files_in_css_order(&linker, &[*entry_point]) {
-                    Ok(order) => chunks.push(Chunk {
-                        entry_point: chunk::EntryPoint::non_entry_point(
-                            entry_point.get(),
-                            entry_point.get(),
-                        ),
-                        content: chunk::Content::Css(chunk::CssChunk {
-                            imports_in_chunk_in_order: order,
-                        }),
-                        ..Chunk::default()
+            for entry_point in css_entry_points.keys() {
+                // The chunk of a file that failed is empty, but still updates what the file depends on.
+                let order = if css_failures.contains(entry_point) {
+                    Vec::new()
+                } else {
+                    find_imported_files_in_css_order(&linker, &[*entry_point]).unwrap_or_else(
+                        |too_deep| {
+                            let log = bun_ast::Log::init();
+                            too_deep.add_to_log(self.graph.input_files.items_source(), &log);
+                            css_failures.put(*entry_point, log);
+                            Vec::new()
+                        },
+                    )
+                };
+                chunks.push(Chunk {
+                    entry_point: chunk::EntryPoint::non_entry_point(
+                        entry_point.get(),
+                        entry_point.get(),
+                    ),
+                    content: chunk::Content::Css(chunk::CssChunk {
+                        imports_in_chunk_in_order: order,
                     }),
-                    Err(too_deep) => css_too_deep.push((*entry_point, too_deep)),
-                }
+                    ..Chunk::default()
+                });
             }
 
             // Then all HTML files
@@ -5508,26 +5478,15 @@ pub mod bv2_impl {
 
             /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
 
+            let css_exports = linker.css_exports_for_dev_server(
+                &css_total_files,
+                &chunks[1..first_html_chunk],
+                &mut css_failures,
+            );
+
             // Nothing reads it after printing.
             outputs[0].renamer = Default::default();
             let linker_graph = linker.into_graph();
-
-            // An `@import` chain that is too deep has no chunk. It is reported like an invalid import.
-            for (entry_point, too_deep) in css_too_deep {
-                let sources = self.graph.input_files.items_source();
-                let log = bun_ast::Log::init();
-                too_deep.add_to_log(sources, &log);
-                dev_server
-                    .handle_parse_task_failure(
-                        crate::Error::InvalidCssImport,
-                        bake::Graph::Client,
-                        sources[entry_point.get() as usize].path.text,
-                        &raw const log,
-                        self,
-                    )
-                    .map_err(|_| AllocError)?;
-                let _ = start.css_entry_points.ordered_remove(&entry_point);
-            }
 
             let finalized = dev_server.finalize_bundle(
                 self,
@@ -5536,7 +5495,9 @@ pub mod bv2_impl {
                     chunk_outputs: outputs,
                     html_compile_results,
                     linker_graph: &linker_graph,
-                    css_file_list: start.css_entry_points,
+                    css_file_list: css_entry_points,
+                    css_exports,
+                    css_failures,
                 },
                 had_sent_hmr_event,
             );
@@ -6528,6 +6489,11 @@ pub mod bv2_impl {
                     continue;
                 }
 
+                let path_loader = path
+                    .loader(&self.transpiler_for_target(target).options.loaders)
+                    .unwrap_or(Loader::File);
+                let resolved_loader = path_loader.overridden_by(import_record.loader);
+
                 let mut html_import = HtmlImport::No;
                 if let Some(dev_server) = self.dev_server_handle() {
                     'brk: {
@@ -6577,6 +6543,13 @@ pub mod bv2_impl {
                         // An onResolve callback can name a module that the watcher never reports: the cache cannot tell when it is stale.
                         if !matches!(ctx.plugin_answer, PluginAnswer::Path(_))
                             && let Some(entry) = dev_server.is_file_cached(path.text, bake_graph)
+                            && !((resolved_loader.is_css() || path_loader.is_css())
+                                && dev_server.can_change_loader(
+                                    path.text,
+                                    bake_graph,
+                                    path_loader,
+                                    resolved_loader,
+                                ))
                         {
                             let rel = bun_paths::Path::relative(
                                 Fs::FileSystem::get().top_level_dir(),
@@ -6610,10 +6583,12 @@ pub mod bv2_impl {
                                 import_record.path = self
                                     .path_with_pretty_initialized(path, target)
                                     .expect("oom");
-                                if loader == Loader::Html
-                                    || entry.kind == bake_types::CacheKind::Css
-                                {
+                                if loader == Loader::Html {
                                     import_record.path.is_disabled = true;
+                                } else if entry.kind == bake_types::CacheKind::Css {
+                                    import_record
+                                        .flags
+                                        .insert(bun_ast::ImportRecordFlags::IMPORTS_STYLESHEET);
                                 }
                             }
                             continue 'outer;
@@ -6621,11 +6596,7 @@ pub mod bv2_impl {
                     }
                 }
 
-                let path_loader = path
-                    .loader(&self.transpiler_for_target(target).options.loaders)
-                    .unwrap_or(Loader::File);
                 let import_record_loader = 'brk: {
-                    let resolved_loader = path_loader.overridden_by(import_record.loader);
                     // When an HTML file references a URL asset (e.g. <link rel="manifest" href="./manifest.json" />),
                     // the file must be copied to the output directory as-is. If the resolved loader would
                     // parse/transform the file (e.g. .json, .toml) rather than copy it, force the .file loader
@@ -7650,7 +7621,7 @@ pub mod bv2_impl {
                             let abs_path: &'a [u8] = this.graph.input_files.items_source()
                                 [err.source_index.get() as usize]
                                 .path
-                                .text;
+                                .key_for_incremental_graph();
                             dev_server
                                 .handle_parse_task_failure(
                                     err.err,
@@ -7897,7 +7868,7 @@ pub mod bv2_impl {
 
         // `pretty` is only displayed, never opened, so it can be longer than MAX_PATH_BYTES.
         let ssr_prefix: &[u8] = if target == options::Target::ServerComponentsSsr {
-            b"ssr:"
+            bake_types::SSR_PREFIX
         } else {
             b""
         };
@@ -7919,6 +7890,17 @@ pub mod bv2_impl {
             &prefixed
         };
         path_clone.dupe_alloc_fix_pretty(bump).map_err(Into::into)
+    }
+
+    /// The pretty path that the file has in the other graphs.
+    pub fn pretty_path_without_ssr_prefix<'b>(
+        path: &bun_paths::fs::Path<'b>,
+        target: options::Target,
+    ) -> &'b [u8] {
+        match path.pretty.strip_prefix(bake_types::SSR_PREFIX) {
+            Some(rest) if target == options::Target::ServerComponentsSsr => rest,
+            _ => path.pretty,
+        }
     }
 
     /// `pretty` stays an alias of `text` if it is one: some readers compare the pointers.
@@ -8014,14 +7996,8 @@ pub mod bv2_impl {
 
     #[derive(Clone, Copy)]
     pub struct CssEntryPointMeta {
-        /// When this is true, a stub file is added to the Server's IncrementalGraph
+        /// When this is true, the file is added to the Server's IncrementalGraph
         pub imported_on_server: bool,
-    }
-
-    /// The lifetime of this structure is tied to the bundler's arena
-    #[derive(Default)]
-    pub struct DevServerInput {
-        pub(crate) css_entry_points: ArrayHashMap<Index, CssEntryPointMeta>,
     }
 
     /// `'a` is the bundler's arena, and `'r` borrows the compile results and the graph.
@@ -8034,6 +8010,10 @@ pub mod bv2_impl {
         pub html_compile_results: &'r mut [CompileResult],
         pub linker_graph: &'r LinkerGraph<'a>,
         pub css_file_list: ArrayHashMap<Index, CssEntryPointMeta>,
+        /// One for each CSS chunk.
+        pub css_exports: Vec<crate::css_stubs::CssExports>,
+        /// The errors of CSS files that parsed, but do not fit what they import.
+        pub css_failures: ArrayHashMap<Index, bun_ast::Log>,
     }
 
     pub(crate) fn generate_unique_key() -> u64 {

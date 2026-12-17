@@ -87,6 +87,8 @@ const starGetters = new WeakSet<() => any>();
 const unboundCommonJS = new Set<HMRModule>();
 /** The records that `link` made, until the loader starts the module. A hot update does not run them. */
 const linkOnly = new Set<HMRModule>();
+/** Server. A file with a build error has no module, and the update that fixes it has to find these. A page reloads. */
+const importersOfMissing = new Map<Id, Set<HMRModule>>();
 /** The modules outside the bundle that an `export *` loaded, for example "node:path". */
 const starBuiltins = new Map<Id, any>();
 
@@ -179,6 +181,8 @@ export class HMRModule {
   depAccepts: Record<Id, HotAccept> | null = null;
   /** All modules that have imported this module */
   importers = new Set<HMRModule>();
+  /** `require()` or `import()` loaded it, which an importer that runs again may not call. */
+  isLoadedByCall = false;
   /** import.meta.hot.data rewrites to this */
   data: any = {};
 
@@ -196,6 +200,7 @@ export class HMRModule {
   require(id: Id) {
     try {
       const mod = loadModuleSync(id, true, this);
+      mod.isLoadedByCall = true;
       return mod.esm ? requireESM(mod) : mod.cjs.exports;
     } catch (e: any) {
       if (e instanceof AsyncImportError) {
@@ -211,6 +216,7 @@ export class HMRModule {
     if (compiling) return compiling.then(() => this.dynamicImport(id, opts));
     const found = loadModuleAsync(id, true, this);
     if (found) {
+      registry.get(id)!.isLoadedByCall = true;
       if ((found as HMRModule).id === id) return Promise.resolve(getEsmExports(found as HMRModule));
       return (found as Promise<HMRModule>).then(getEsmExports);
     }
@@ -419,7 +425,10 @@ export function loadModuleSync(id: Id, isUserDynamic: boolean, importer: HMRModu
     }
   }
   const loadOrEsmModule = unloadedModuleRegistry[id];
-  if (!loadOrEsmModule) throwNotFound(id, isUserDynamic);
+  if (!loadOrEsmModule) {
+    addImporterOfMissing(id, importer);
+    throwNotFound(id, isUserDynamic);
+  }
 
   if (typeof loadOrEsmModule === "function") {
     // CommonJS
@@ -482,6 +491,7 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
   }
   const loadOrEsmModule = unloadedModuleRegistry[id];
   if (!loadOrEsmModule) {
+    addImporterOfMissing(id, importer);
     if (isUserDynamic) return null!;
     throwNotFound(id, isUserDynamic);
   }
@@ -606,7 +616,10 @@ function link(root: HMRModule) {
       const id = deps[top.i] as Id;
       top.i += 2 + (deps[top.i + 1] as number);
       const unloadedDep = unloadedModuleRegistry[id];
-      if (!unloadedDep) throwNotFound(id, false);
+      if (!unloadedDep) {
+        addImporterOfMissing(id, mod);
+        throwNotFound(id, false);
+      }
       let dep = registry.get(id);
       if (!dep) {
         dep = prepareModule(dep, id, typeof unloadedDep === "function", mod);
@@ -949,6 +962,11 @@ function urlOfWasmFile(id: Id) {
   return (unloadedModuleRegistry[id] as WasmFile | undefined)?.wasmUrl;
 }
 
+/** The module of a stylesheet has a hash of its exports. */
+function cssNamesOf(unloaded: UnloadedModule | undefined) {
+  return (unloaded as { cssNames?: string } | undefined)?.cssNames;
+}
+
 /** Starts to compile the current contents of `id`, and defines the module that exports the result. */
 function ensureModuleSource(id: Id): ModuleSource {
   const unloaded: UnloadedModule | undefined = unloadedModuleRegistry[id];
@@ -967,8 +985,7 @@ function ensureModuleSource(id: Id): ModuleSource {
   if (previous?.state === State.Error) previous.state = State.Stale;
 
   try {
-    const isInBundle = unloaded || id.endsWith(".css");
-    const isUrl = side === "client" && !isInBundle && /^(\.{0,2}\/|(https?|data|blob):)/.test(id);
+    const isUrl = side === "client" && !unloaded && /^(\.{0,2}\/|(https?|data|blob):)/.test(id);
     const url = isUrl ? id : urlOfWasmFile(id);
     if (url === undefined) {
       throw Object.assign(new SyntaxError(`Source phase import object is not defined for module '${id}'`), {
@@ -1060,10 +1077,27 @@ type HMREvent =
   | "bun:ws:disconnect"
   | "bun:ws:connect";
 
+const enum Change {
+  /** A stylesheet also comes with a module that starts to import it. */
+  None,
+  /** Importers that do not accept the module get their bindings updated. */
+  Patches,
+  /** They have read class names that are gone, or did not run without the module. */
+  Outdates,
+}
+
+function changeBetween(before: UnloadedModule | undefined, after: UnloadedModule): Change {
+  const names = cssNamesOf(after);
+  if (!before || names !== cssNamesOf(before)) return Change.Outdates;
+  return names === undefined ? Change.Patches : Change.None;
+}
+
 interface HotUpdate {
   toReload: Set<HMRModule>;
   toAccept: { cb: HotAccept; key: Id }[];
   toDispose: Set<HMRModule>;
+  /** The modules from a `Change.Outdates` up to the boundaries. */
+  outdated: Set<HMRModule>;
   /** Updated modules with a path to a root that nothing on it accepts. */
   failures: Set<Id> | null;
 }
@@ -1074,11 +1108,16 @@ function acceptedIdOf(id: Id): Id {
 }
 
 /** Also moves the source map of each updated module to `sourceMapId`, and lets modules that have `data` accept. */
-function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: SourceMapURL | undefined): HotUpdate {
+function findBoundaries(
+  modules: Record<Id, UnloadedModule>,
+  changes: Map<Id, Change>,
+  sourceMapId: SourceMapURL | undefined,
+): HotUpdate {
   const toReload = new Set<HMRModule>();
   const toAccept: HotUpdate["toAccept"] = [];
   let failures: Set<Id> | null = null;
   const toDispose = new Set<HMRModule>();
+  const outdated = new Set<HMRModule>();
 
   // Discover all HMR boundaries
   outer: for (const key of Object.keys(modules)) {
@@ -1090,8 +1129,13 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
       registrySourceMapIds.set(key, sourceMapId);
     }
 
+    for (const importer of importersOfMissing.get(key) ?? []) {
+      prepareModule(registry.get(key), key, typeof modules[key] === "function", importer).state = State.Stale;
+    }
+    importersOfMissing.delete(key);
+
     const existing = registry.get(key);
-    if (!existing) continue;
+    if (!existing || changes.get(key) === Change.None) continue;
     if (linkOnly.has(existing)) {
       // It did not run. The loader instantiates the new code when it gets there.
       if (existing.execute !== null) unlink(existing);
@@ -1099,6 +1143,7 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
     }
 
     toReload.add(existing);
+    const outdates = changes.get(key) === Change.Outdates;
 
     // Discover all HMR boundaries
     const visited = new Set<HMRModule>();
@@ -1129,17 +1174,30 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
         }
       }
 
+      if (outdates && hadSelfAccept) {
+        outdated.add(mod);
+        // A load that is under way would complete with what it has read.
+        if (mod.isLoadedByCall || mod.state === State.Waiting || mod.state === State.Evaluating) {
+          toReload.add(mod);
+        }
+        if (mod.onDispose) {
+          toDispose.add(mod);
+        }
+      }
+
       // All importers will be visited
       if (hadSelfAccept && mod.importers.size === 0) {
         failures ??= new Set();
         failures.add(key);
-        continue outer;
+        if (!outdates) continue outer;
       }
 
+      const changed = outdates ? mod : existing;
       for (const importer of mod.importers) {
-        const cb = importer.depAccepts?.[acceptedIdOf(key)];
+        const cb = importer.depAccepts?.[acceptedIdOf(changed.id)];
         if (cb) {
-          toAccept.push({ cb, key });
+          toReload.add(changed);
+          if (!toAccept.some(it => it.cb === cb && it.key === changed.id)) toAccept.push({ cb, key: changed.id });
         } else if (hadSelfAccept) {
           if (visited.has(importer)) continue;
           visited.add(importer);
@@ -1149,7 +1207,7 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
     }
   }
 
-  return { toReload, toAccept, toDispose, failures };
+  return { toReload, toAccept, toDispose, outdated, failures };
 }
 
 /** `module` and the importers above it, up to one that nothing imports. Importers can form a circle. */
@@ -1157,13 +1215,15 @@ function pathToRoot(module: HMRModule): Id[] {
   const visited = new Set([module]);
   const path = [module];
   const toVisit = [module.importers.values()];
+  const isStylesheet = cssNamesOf(unloadedModuleRegistry[module.id]) !== undefined;
   while (path.length > 0) {
     if (path[path.length - 1].importers.size === 0) return path.map(mod => mod.id);
+    const changed = isStylesheet ? path[path.length - 1] : module;
     const { done, value: importer } = toVisit[toVisit.length - 1].next();
     if (done) {
       path.pop();
       toVisit.pop();
-    } else if (!visited.has(importer) && !importer.selfAccept && !importer.depAccepts?.[acceptedIdOf(module.id)]) {
+    } else if (!visited.has(importer) && !importer.selfAccept && !importer.depAccepts?.[acceptedIdOf(changed.id)]) {
       visited.add(importer);
       path.push(importer);
       toVisit.push(importer.importers.values());
@@ -1231,19 +1291,26 @@ function disposeModules(toDispose: Set<HMRModule>): Promise<void>[] {
 }
 
 /** Returns a promise for each module that still loads, or that threw. */
-function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
+function reloadModules(toReload: Set<HMRModule>, outdated: Set<HMRModule>): Promise<HMRModule>[] {
   const promises: Promise<HMRModule>[] = [];
-  // An importer may come before the source that it instantiates.
-  for (const mod of toReload) {
-    if (mod.id.startsWith(sourceIdPrefix)) mod.state = State.Stale;
-  }
-  for (const mod of toReload) {
+  const markStale = (mod: HMRModule) => {
+    const { selfAccept } = mod;
     mod.state = State.Stale;
     // `link` instantiated it from the code that this update replaces.
     if (mod.execute !== null) unlink(mod);
-    const selfAccept = mod.selfAccept;
     mod.selfAccept = null;
     mod.depAccepts = null;
+    return selfAccept;
+  };
+  // These run when something imports them.
+  outdated.forEach(markStale);
+  // An importer may come before these and run them, as with the source that it instantiates.
+  const early = new Map<HMRModule, HotAcceptFunction | null>();
+  for (const mod of toReload) {
+    if (mod.state === State.Stale || mod.id.startsWith(sourceIdPrefix)) early.set(mod, markStale(mod));
+  }
+  for (const mod of toReload) {
+    const selfAccept = early.has(mod) ? early.get(mod) : markStale(mod);
 
     let modOrPromise: HMRModule | Promise<HMRModule>;
     try {
@@ -1253,6 +1320,7 @@ function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
       promises.push(Promise.reject(e));
       continue;
     }
+    modOrPromise = mod.loading ?? modOrPromise;
     if (modOrPromise === mod) {
       if (selfAccept) {
         selfAccept(getEsmExports(mod));
@@ -1274,6 +1342,8 @@ function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
 
 /** Called when modules are replaced. */
 export async function replaceModules(modules: Record<Id, UnloadedModule>, sourceMapId?: SourceMapURL) {
+  const changes = new Map<Id, Change>();
+  for (const id in modules) changes.set(id, changeBetween(unloadedModuleRegistry[id], modules[id]));
   Object.assign(unloadedModuleRegistry, modules);
 
   compileModuleSources(modules);
@@ -1282,7 +1352,7 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
 
   emitEvent("bun:beforeUpdate", null);
 
-  const { toReload, toAccept, toDispose, failures } = findBoundaries(modules, sourceMapId);
+  const { toReload, toAccept, toDispose, outdated, failures } = findBoundaries(modules, changes, sourceMapId);
 
   // If roots were hit, print a nice message before reloading.
   if (failures) reportFailures(failures);
@@ -1298,7 +1368,7 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
     }
   }
 
-  const promises = reloadModules(toReload);
+  const promises = reloadModules(toReload, outdated);
   if (promises.length > 0) {
     await Promise.all(promises);
   }
@@ -1356,6 +1426,11 @@ export function emitEvent(event: HMREvent, data: any) {
 
 export function onEvent(event: HMREvent, cb) {
   (eventHandlers[event] ??= [])!.push(cb);
+}
+
+function addImporterOfMissing(id: Id, importer: HMRModule | null) {
+  if (side === "client" || !importer) return;
+  importersOfMissing.set(id, (importersOfMissing.get(id) ?? new Set()).add(importer));
 }
 
 function throwNotFound(id: Id, isUserDynamic: boolean) {

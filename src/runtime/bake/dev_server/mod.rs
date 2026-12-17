@@ -380,8 +380,6 @@ pub(crate) struct CurrentBundle {
     /// Backs the small `AstVec`s built during bundle setup
     /// (`start_async_bundle`'s AST scope); dropped with the bundle.
     pub(crate) _ast_alloc_state: Option<Box<bun_alloc::ast_alloc::AstAllocState>>,
-    /// Information BundleV2 needs to finalize the bundle
-    pub(crate) start_data: bundler::bundle_v2::DevServerInput,
     /// Started when the bundle was queued
     pub(crate) timer: Instant,
     /// If any files in this bundle were due to hot-reloading, some extra work

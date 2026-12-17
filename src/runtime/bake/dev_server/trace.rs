@@ -29,12 +29,13 @@ impl DevServer {
         let mut route = self.router.route_ptr(route_index);
         let router_type = self.router.type_ptr_const(route.r#type);
 
-        // Both framework entry points are considered
-        self.graphs.trace_imports(
-            from_opaque_file_id::<{ bake::Side::Server }>(router_type.server_file),
-            gts,
-            TraceImportGoal::FindCss,
-        );
+        if goal != TraceImportGoal::FindClientModules {
+            self.graphs.trace_imports(
+                from_opaque_file_id::<{ bake::Side::Server }>(router_type.server_file),
+                gts,
+                goal,
+            );
+        }
         if let Some(id) = router_type.client_file {
             self.graphs
                 .trace_imports(from_opaque_file_id::<{ bake::Side::Client }>(id), gts, goal);

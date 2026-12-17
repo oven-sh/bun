@@ -43,10 +43,12 @@ not_called_by_tests! {
     __bun_dispatch__DevServerHandle__Bake__register_barrel_export
     __bun_dispatch__DevServerHandle__Bake__put_or_overwrite_asset
     __bun_dispatch__DevServerHandle__Bake__log_for_resolution_failures
+    __bun_dispatch__DevServerHandle__Bake__loader_of_importers
     __bun_dispatch__DevServerHandle__Bake__is_file_cached
     __bun_dispatch__DevServerHandle__Bake__handle_parse_task_failure
     __bun_dispatch__DevServerHandle__Bake__finalize_bundle
     __bun_dispatch__DevServerHandle__Bake__finish_async_bundle
+    __bun_dispatch__DevServerHandle__Bake__can_change_loader
     __bun_dispatch__DevServerHandle__Bake__barrel_needed_exports
     __bun_dispatch__DevServerHandle__Bake__asset_hash
     URL__getFileURLString

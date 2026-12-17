@@ -530,6 +530,42 @@ export default function () {
     expect(await Bun.file(path.join(String(dir), "dist/index.html")).text()).toBe("2 Button");
   });
 
+  test.concurrent("a css module has the same names in all graphs", async () => {
+    const framework = {
+      fileSystemRouterTypes: [{ root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" }],
+      serverComponents: { ...minimalFramework.serverComponents!, separateSSRGraph: true },
+    };
+    using dir = tempDir("bake-production-css-module-names", {
+      "app.ts": `export default { app: { framework: ${JSON.stringify(framework)} } };`,
+      "server.ts": `export const prerender = meta => ({ files: { "/index.html": meta.pageModule.default() } });`,
+      "routes/index.ts": `
+        import server from "../a.module.css";
+        import ssr from "../ssr" with { bunBakeGraph: "ssr" };
+        export default () => [server.a, server.fade, ssr.a, ssr.fade].join();
+      `,
+      "ssr.ts": `export { default } from "./a.module.css";`,
+      "a.module.css": `.a { animation: fade 1s } @keyframes fade { to { opacity: 0 } }`,
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--app", "./app.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+    expect(await Bun.file(path.join(String(dir), "dist/index.html")).text()).toBe(
+      "a_BLNoTg,fade_BLNoTg,a_BLNoTg,fade_BLNoTg",
+    );
+    const keyframes = new Set<string>();
+    for await (const file of new Bun.Glob("dist/**/*.css").scan({ cwd: String(dir), absolute: true })) {
+      for (const [name] of (await Bun.file(file).text()).matchAll(/fade_[\w-]+/g)) keyframes.add(name);
+    }
+    expect([...keyframes]).toEqual(["fade_BLNoTg"]);
+  });
+
   test.concurrent.each([
     ["an exported function", `export function Button() {}`],
     ["an export clause", `function Button() {}\nexport { Button };`],

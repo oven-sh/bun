@@ -403,12 +403,10 @@ describe("bundler", () => {
         // TODO: renable when we support :local and :global
         // 'Cannot use global name "y" with "composes"',
         // 'Cannot use global name "x" with "composes"',
-      ],
-      "/file.module.css": [
         'The name "y" never appears in "file.module.css"',
         'The name "z" never appears in "file.module.css"',
+        'The name "x" never appears in "file.css"',
       ],
-      "/file.css": ['The name "x" never appears in "file.css"'],
     },
     bundleWarnings: {
       "/styles.module.css": [
@@ -660,11 +658,7 @@ describe("bundler", () => {
       },
       entryPoints: ["/entry.js"],
       outdir: "/out",
-      bundleErrors: testCase.expectedError
-        ? testCase.name === "ImportedNonClass"
-          ? { "/other.module.css": [testCase.expectedError] }
-          : { "/styles.module.css": [testCase.expectedError] }
-        : undefined,
+      bundleErrors: testCase.expectedError ? { "/styles.module.css": [testCase.expectedError] } : undefined,
       bundleWarnings: testCase.expectedWarning ? { "/styles.module.css": [testCase.expectedWarning] } : undefined,
       onAfterBundle(api) {
         // Check that the output files were generated correctly

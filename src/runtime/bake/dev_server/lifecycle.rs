@@ -431,16 +431,7 @@ impl Drop for DevServer {
         }
 
         // WebSockets should be deinitialized before other parts.
-        for &s in ::core::mem::take(&mut self.active_websocket_connections).keys() {
-            // SAFETY: a socket is live until it is closed. The borrow ends before that.
-            let socket = unsafe { &mut *s };
-            socket.release(self);
-            socket.dev = ::core::ptr::null_mut();
-            if let Some(websocket) = socket.underlying {
-                // SAFETY: `on_open` stored this upgraded socket, and the `Close` event removes its entry from the map.
-                unsafe { bun_uws::AnyWebSocket::from_us_socket(websocket) }.close();
-            }
-        }
+        self.close_hmr_sockets();
 
         self.graph_safety_lock.lock();
 

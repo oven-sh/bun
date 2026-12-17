@@ -53,7 +53,8 @@ not_called_by_tests! {
     JSBundlerPlugin__hasOnBeforeParsePlugins
     JSBundlerPlugin__freezeFilters
     JSBundlerPlugin__callOnBeforeParsePlugins
-    JSBundlerPlugin__anyMatches
+    JSBundlerPlugin__anyLoadMatches
+    JSBundlerPlugin__anyResolveMatches
     Yarr__RegularExpression__deinit
 }
 

@@ -267,6 +267,18 @@ describe("Bun.build", () => {
     expect(await bunRun(join(String(dir), "build.js"))).toSpawn("../chunks/");
   });
 
+  test("an empty root is the working directory", async () => {
+    using dir = tempDir("bun-build-api-empty-root", {
+      "src/entry.js": "",
+      "build.js": `
+        process.chdir(import.meta.dir);
+        for (const root of ["", ".", undefined])
+          console.log((await Bun.build({ entrypoints: ["./src/entry.js"], root })).outputs[0].path);
+      `,
+    });
+    expect(await bunRun(join(String(dir), "build.js"))).toSpawn("src/entry.js\nsrc/entry.js\n./entry.js");
+  });
+
   test("a file imported by its default type and with { type: 'file' } is one output", async () => {
     using dir = tempDir("bun-build-api-file-twice", {
       "entry.ts": `
@@ -1429,7 +1441,7 @@ describe("Bun.build", () => {
     expect(x.logs[0].message).toContain("Maximum call stack size exceeded while generating code for this file");
   });
 
-  // The linker walks the graph on the bundler thread, which has a 2 MiB stack.
+  // The linker walks the graph on the bundler thread.
   // Run Bun.build() in a child process so a stack overflow shows up as a signal exit.
   const deepGraphTimeout = 60_000;
   async function buildDeepGraphInChild(files: Record<string, string>, entrypoint: string) {
@@ -1464,25 +1476,43 @@ describe("Bun.build", () => {
   }
 
   test.concurrent(
-    "bundles a chain of 3000 CSS @imports or fails with a build error",
+    "bundles a chain of 3000 CSS @imports",
     async () => {
-      // The depth limit depends on the build, so accept either result.
       const length = 3000;
       const files: Record<string, string> = {};
       for (let i = 0; i < length; i++) {
         files[`c${i}.css`] = (i + 1 < length ? `@import "./c${i + 1}.css";\n` : "") + `.c${i} { color: red; }\n`;
       }
       const result = await buildDeepGraphInChild(files, "c0.css");
-      if (result.success) {
-        expect(result.logs).toEqual([]);
-        const order = Array.from(result.entryText!.matchAll(/\.c(\d+) \{/g), match => Number(match[1]));
-        expect(order).toEqual(Array.from({ length }, (_, i) => length - 1 - i));
-      } else {
-        expect(result.logs).toEqual(['Maximum call stack size exceeded while following this "@import" chain']);
-      }
+      expect(result.logs).toEqual([]);
+      const order = Array.from(result.entryText!.matchAll(/\.c(\d+) \{/g), match => Number(match[1]));
+      expect(order).toEqual(Array.from({ length }, (_, i) => length - 1 - i));
     },
     deepGraphTimeout,
   );
+
+  test.concurrent("a `define` that is nested deeper than the stack of the bundler thread is an error", async () => {
+    using dir = tempDir("build-api-deep-define", { "index.js": `console.log(1);` });
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const define = { DEEP: Buffer.alloc(4_000_000, "[").toString() };
+         const { success, logs } = await Bun.build({ entrypoints: ["./index.js"], define, throw: false });
+         console.log(JSON.stringify({ success, logs: logs.map(log => log.message) }));`,
+      ],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: JSON.stringify({ success: false, logs: ["JSON document is too deeply nested"] }) + "\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 
   test.concurrent("bundles a `composes` cycle that doesn't include the exported class", async () => {
     const result = await buildDeepGraphInChild(

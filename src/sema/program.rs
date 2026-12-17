@@ -46,6 +46,7 @@ use crate::check::errors::{SuggestionLookup, is_close};
 use crate::check::spans::{Spans, skip_trivia, skip_trivia_back};
 use crate::components::Components;
 use crate::content_mapper::{self, DiagnosticDirective, ExternalDiagnostic, SpanMap};
+use crate::fold::slice_in;
 use crate::hir::{self, *};
 use crate::json::Json;
 use crate::resolve::{
@@ -163,14 +164,6 @@ const BYTES_PER_IDENTIFIER: u32 = 40;
 fn count_identifiers(hir: &hir::File) -> u32 {
     let tags = hir.exprs.iter().map(|it| it.kind.tag());
     tags.filter(|&tag| tag == ExprTag::Ident).count() as u32
-}
-
-/// Copies `list` into `arena`. An empty list allocates nothing.
-fn slice_in<'s, T: Copy>(list: &[T], arena: &'s Arena) -> &'s [T] {
-    if list.is_empty() {
-        return &[];
-    }
-    arena.alloc_slice_copy(list)
 }
 
 /// Calls `work(index, module)` for every module, in parallel on the host's threads. `index` doesn't
@@ -4523,7 +4516,7 @@ fn only_imported_unparsed(hir: &hir::File, atoms: &Interner, options: &Options) 
         StmtKind::ExportStar { spec, .. } => Some((spec, attributes)),
         _ => None,
     });
-    // `module_of_export` publishes such a file without its types.
+    // `module_of_export` has to find such a file to warn about its types.
     let exports = (exports.chain(stars)).filter(|_| !options.build_files.publishes_types);
     let mut unmatched: FxHashMap<Atom, isize> = FxHashMap::default();
     for (spec, attributes) in imports.chain(exports).chain(calls) {

@@ -2606,6 +2606,7 @@ impl<'a> Transpiler<'a> {
                     &self.options,
                     self.log(),
                     &result.source,
+                    loader,
                     &result.ast,
                 );
                 let format = match self.options.target {

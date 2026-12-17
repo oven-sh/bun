@@ -4,7 +4,8 @@ import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { closeSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
-import { canTrim } from "../bundler/compile-trim-features";
+import "../bundler/compile-trim-features";
+import { without } from "./harness/capabilities";
 import { built, spawned } from "./harness/commands";
 import { test } from "./supported";
 
@@ -53,8 +54,9 @@ test.skipIf(!isWindows)("Bun leaves room for the sections that a build adds", ()
 });
 
 for (const flags of [[], ["--aot"], ["--trim"], ["--aot", "--trim"]]) {
-  const isSkipped = !isWindows || (flags.includes("--trim") && !canTrim);
-  test.skipIf(isSkipped)(
+  const canBuild = isWindows && !(flags.includes("--trim") && without("--trim support"));
+  const declared = canBuild ? test : test.skip;
+  declared(
     `an executable built with ${JSON.stringify(flags)} runs`,
     async () => {
       using dir = tempDir("section-headers", { "program.js": `console.log("ran");` });
@@ -77,7 +79,7 @@ for (const flags of [[], ["--aot"], ["--trim"], ["--aot", "--trim"]]) {
 }
 
 // The sections that --trim removes have no data in the file. Other code in the process can still read through them.
-test.skipIf(!isWindows || !canTrim)(
+test.skipIf(!isWindows || !!without("--trim support"))(
   "every page of every section of a trimmed executable can be read",
   async () => {
     using dir = tempDir("removed-sections", {

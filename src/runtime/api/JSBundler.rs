@@ -1556,7 +1556,10 @@ pub(crate) mod js_bundler {
                 let path: Utf8Bytes = 'brk: {
                     if let Some(slice) = config.get_optional_slice(global_this, b"root")? {
                         is_root_written = true;
-                        break 'brk slice;
+                        break 'brk match slice.slice() {
+                            b"" => Utf8Bytes::Borrowed(b"."),
+                            _ => slice,
+                        };
                     }
 
                     let entry_points = this.entry_points.keys();

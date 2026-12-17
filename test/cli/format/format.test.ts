@@ -2822,7 +2822,7 @@ describe.concurrent("bun fmt", () => {
 
     test.each<Row>([
       ["less", "@a:   b // (c\n  d;\n", "@a:   b // (c\n  d;\n", "@a: b // (c\n  d; .a: hover{b: c};\n"],
-      ["less", "@a :   b // [c\n;\n", "@a :   b // [c\n;\n", "@a: b // [c\n  ; .a: hover{b: c};\n"],
+      ["less", "@A :   b // [c\n;\n", "@A :   b // [c\n;\n", "@A: b // [c\n  ; .a: hover{b: c};\n"],
       ["less", "@a://b (c\n  d;\n", "@a://b (c\n  d;\n", "@a: //b (c\n  d; .a: hover{b: c};\n"],
       ["less", "@a: b// ((c)\n;\n", "@a: b// ((c)\n;\n", "@a: b// ((c)\n;\n.a:hover{b:c};\n"],
       ["less", "@a: f(\n  b // {\n);\n", "@a: f(\n  b // {\n);\n", "@a: f(\n    b // {\n  )\n  ; .a: hover{b: c};\n"],
@@ -2859,6 +2859,12 @@ describe.concurrent("bun fmt", () => {
         '@a: image-url( // (b\n  "c");\n',
         '@a: image-url( // (b\n  "c");\n',
         '@a: image-url(\n    // (b\n    "c"\n  )\n  ; .a: hover{b: c};\n',
+      ],
+      [
+        "less",
+        "@a: myurl( // (b\n  c);\n",
+        "@a: myurl( // (b\n  c);\n",
+        "@a: myurl(\n    // (b\n    c\n  )\n  ; .a: hover{b: c};\n",
       ],
       [
         "less",
@@ -3107,7 +3113,7 @@ describe.concurrent("bun fmt", () => {
       ],
       [
         "scss",
-        "@media /* a */ #{$b}{c{d:e}}\n",
+        "@MEDIA /* a */ #{$b}{c{d:e}}\n",
         "@media /* a */ #{$b} {\n  c {\n    d: e;\n  }\n}\n",
         "@media #{$b} {\n  c {\n    d: e;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
       ],
@@ -3216,8 +3222,8 @@ describe.concurrent("bun fmt", () => {
       ],
       [
         "less",
-        "@media a // b;\n  and (c) // d]\n{e{f:g}}\n",
-        "@media a // b;\nand (c) // d]\n{\n  e {\n    f: g;\n  }\n}\n",
+        "@media a // b;\n  and (c) // d] [{]\n{e{f:g}}\n",
+        "@media a // b;\nand (c) // d] [{]\n{\n  e {\n    f: g;\n  }\n}\n",
       ],
       ["less", "@media a, // b;\n  @{C} {d{e:f}}\n", "@media a, // b;\n@{C} {\n  d {\n    e: f;\n  }\n}\n"],
       // These aren't queries.

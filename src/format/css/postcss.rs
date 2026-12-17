@@ -619,6 +619,10 @@ pub(crate) fn is_media_at_rule(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"media") || name.eq_ignore_ascii_case(b"custom-media")
 }
 
+fn text_before(css: &[u8], offset: u32) -> &[u8] {
+    css.get(..offset as usize).unwrap_or_default()
+}
+
 /// True if `token` has a `//` that isn't in a `url()`. `brackets` are the open ones.
 fn has_slashes_outside_of_url(css: &[u8], token: Token, brackets: &[(u8, u32)]) -> bool {
     let is_name = |it: &u8| {
@@ -629,7 +633,7 @@ fn has_slashes_outside_of_url(css: &[u8], token: Token, brackets: &[(u8, u32)]) 
     token.kind == TokenKind::Word
         && bun_core::strings::contains(token.range.of(css), b"//")
         && !(brackets.last())
-            .and_then(|&(_, at)| Range::new(0, at).of(css).split_last_chunk::<3>())
+            .and_then(|&(_, at)| text_before(css, at).split_last_chunk::<3>())
             .is_some_and(|(before, name)| {
                 name.eq_ignore_ascii_case(b"url") && !before.last().is_some_and(is_name)
             })
@@ -637,7 +641,7 @@ fn has_slashes_outside_of_url(css: &[u8], token: Token, brackets: &[(u8, u32)]) 
 
 /// True if `token` has the `//` of a Less comment, which `postcss-less` reads as code, unlike `http://a` and `\//`.
 fn starts_less_comment(css: &[u8], token: Token, brackets: &[(u8, u32)]) -> bool {
-    let before = Range::new(0, token.range.start).of(css);
+    let before = text_before(css, token.range.start);
     let is_scheme = |it: &[u8]| {
         it.last().is_some_and(u8::is_ascii_alphabetic)
             && it
@@ -671,9 +675,7 @@ fn punctuation(
                     )?),
                 TokenKind::Control(b'(') => brackets.push((b')', at)),
                 TokenKind::Control(b'[') => brackets.push((b']', at)),
-                TokenKind::Control(b'{')
-                    if !brackets.is_empty() || Range::new(0, at).of(css).ends_with(b"@") =>
-                {
+                TokenKind::Control(b'{') if text_before(css, at).ends_with(b"@") => {
                     brackets.push((b'}', at))
                 }
                 TokenKind::Control(it) if brackets.last().is_some_and(|last| last.0 == it) => {
@@ -984,7 +986,7 @@ impl<'a> Parser<'a> {
         let mut open_before_comment: Option<usize> = None;
         // Calls of mixins and `each` get here too.
         let is_less_at_rule =
-            self.syntax == Syntax::Less && Range::new(0, name.start).of(self.css).ends_with(b"@");
+            self.syntax == Syntax::Less && text_before(self.css, name.start).ends_with(b"@");
         let mut end_for_less = None;
 
         while !self.tokenizer.end_of_file() {
@@ -1031,7 +1033,10 @@ impl<'a> Parser<'a> {
             if let Some(end) = end_for_less
                 && self.is_misread(name, token, end, !brackets.is_empty())
             {
-                self.node(id).head = Range::new(name.start.saturating_sub(1), end.range.start);
+                self.node(id).head = Range {
+                    start: name.start.saturating_sub(1),
+                    end: end.range.start,
+                };
                 self.tokenizer.restart(end.range.end as usize);
                 brackets.clear();
                 token = end;
@@ -1158,7 +1163,7 @@ impl<'a> Parser<'a> {
             && end.is(b'{')
             && matches!(self.texts.of(name), b"media" | b"container")
             && !(token.is(b';')
-                && is_followed_by_selector(Range::new(0, end.range.end).of(self.css), token))
+                && is_followed_by_selector(text_before(self.css, end.range.end), token))
     }
 
     fn other(&mut self, start: Token) -> Result<(), Rejected> {

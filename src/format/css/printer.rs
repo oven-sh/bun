@@ -1065,7 +1065,15 @@ impl<'a> Printer<'a, '_> {
         let semicolon = self.semicolon_of_at_rule(statement.scope);
         if !node.head.is_empty() {
             let (head, spaces) = node.head.split_at(node.head.trim_ascii_end().len());
-            self.sink.text(head);
+            // In Less it may be the name of a variable.
+            match head.get(1 + node.name.len()..) {
+                Some(params) if self.syntax() != Syntax::Less => {
+                    self.sink.token("@");
+                    self.sink.text(&maybe_to_lower_case(node.name));
+                    self.sink.text(params);
+                }
+                _ => self.sink.text(head),
+            }
             // A form feed ends an SCSS comment.
             if ends_with_unescaped_backslash(head) || bun_core::strings::contains_char(spaces, 0x0C)
             {

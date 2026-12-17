@@ -4195,6 +4195,12 @@ void GlobalObject::handleRejectedPromises()
 
     JSC::VM& virtual_machine = vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(virtual_machine);
+    auto countAsReporter = [&](int delta) {
+        if (virtual_machine.isThreadVM()) [[unlikely]]
+            Bun__JSThreads__countReporterOfRejections(WebCore::clientData(virtual_machine)->bunVM, delta);
+    };
+    countAsReporter(1);
+    auto uncount = makeScopeExit([&] { countAsReporter(-1); });
     do {
         // Move the whole list out under one cellLock, then iterate linearly —
         // the same pattern JSC's VM::didExhaustMicrotaskQueue and WebCore's
@@ -4211,6 +4217,7 @@ void GlobalObject::handleRejectedPromises()
                 if (tryLeaveRejectionToThreadOfPromise(this, m_aboutToBeNotifiedRejectedPromises, promise, rejectionOwners.at(i).getObject()))
                     continue;
                 JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, JSC::ThreadScheduler::waitForDeliveries>(virtual_machine, promise);
+                // This thread is being terminated. Nothing else ends that wait with an exception.
                 if (scope.exception())
                     return;
                 if (promise->isHandled())

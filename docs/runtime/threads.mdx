@@ -452,7 +452,7 @@ Steps that run none of your code wait too: those of `Promise.all()`, `allSettled
 
 In a program with threads, `for await` behaves like `await iterator.next()`. If an async generator calls `enterWith()` after an `await`, the loop keeps its own store, as it does in Node.js. Without threads, the loop continues with the generator's store. For the same reason, `require()` can load some modules with a top-level `for await` that it refuses without threads.
 
-The promises from `asyncJoin()`, `asyncHold()`, `asyncWait()` and `Atomics.waitAsync()` always settle on the thread that asked for them.
+The promises from `asyncJoin()`, `asyncHold()`, `asyncWait()` and `Atomics.waitAsync()` always settle on the thread that asked for them. Two `asyncJoin()` promises of one thread can settle in either order.
 
 An event listener runs on the thread that calls `emit()`, but `await events.once()` continues on yours. If several threads call `next()` on one async generator, its body can run on any of them, so all of them can wait while one is blocked.
 
@@ -460,7 +460,7 @@ A `Thread` stays alive while its `Bun.build()` waits for a plugin's `setup()` or
 
 Register a bundler plugin's callbacks from one thread at a time, or one can be lost. The thread of the build copies the `contents` of `onLoad()`, so don't reuse a buffer that another thread has answered with. What `share()` and `broadcast()` of `node:stream/iter` return is kept to its thread. `shareSync()` has no such check: use it on one thread at a time.
 
-Before a thread reports a rejection as unhandled, it waits for the callbacks that other threads have been woken for, since one of them may handle it. It blocks meanwhile, for about 100 ms at most. If a thread can take longer to reach its `await`, add a handler first: `promise.catch(() => {})`.
+Before a thread reports a rejection as unhandled, it waits for the callbacks that other threads have been woken for, since one of them may handle it. It blocks meanwhile, for about 100 ms at most, and runs none of its own callbacks. Once such a wait has run out, no thread waits for the next second. To be safe when you hand a promise to another thread, add a handler first: `promise.catch(() => {})`.
 
 When a thread rejects a promise that another thread created, the report of an unhandled rejection can wait for the creator's turn to end. If the creator has ended, it can wait for later threads on the same native thread instead, such as one that keeps computing, or that blocks after it has used promises, callbacks or `bun:ffi`. It never comes if they stay busy or blocked, so add a handler to a promise that outlives its thread.
 

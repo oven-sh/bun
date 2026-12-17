@@ -230,6 +230,7 @@ describe("a deadlock of a Thread's join()", () => {
     `const child = ${child("")}; child.unref(); child.exited.then(resolve)`,
     "new Thread(() => AbortSignal.timeout(200)).join().onabort = resolve",
     "globalThis.registry = new FinalizationRegistry(resolve); for (let i = 0; i < 100; i++) registry.register({})",
+    "globalThis.two = [resolve, Object].map(it => new FinalizationRegistry(it)); Array.from({ length: 100 }, () => ({})).forEach(it => (two[0].register(it), two[1].register({}, it)))",
     "process.on('unhandledRejection', resolve); Bun.sleepSync(200); Promise.reject()",
     ...(isWindows
       ? []
@@ -405,6 +406,42 @@ test.concurrent("a test run fails for a rejection that is left beside a reaction
     stderr: expect.stringContaining("error: leaked"),
     exitCode: 1,
   });
+});
+
+describe("a rejection that a Thread is holding back is not lost", () => {
+  // Nothing shows that the Thread has begun to wait, but it has nothing else to do by then.
+  const leak = `
+    const [{ promise, resolve }, state] = [Promise.withResolvers(), { isLeaked: 0 }];
+    setImmediate(() => new Thread(() => (resolve(), Promise.reject(new Error("leaked")), Atomics.store(state, "isLeaked", 1))));
+    await promise;
+    while (!Atomics.load(state, "isLeaked"));
+    Bun.sleepSync(200);`;
+  test.concurrent.each([
+    ["at an exit", [], `${leak} process.exit();`],
+    ["at the end of a test", ["test"], `test("leaks", async () => { ${leak} });`],
+  ])("%s", async (_, command, source) => {
+    using dir = tempDir("threads-same-thread", { "a.test.js": source });
+    const cmd = [bunExe(), ...command, "--useJSThreads", join(String(dir), "a.test.js")];
+    expect(await run(cmd, { BUN_JSC_jsThreadWaitForHandlers: "400" })).toMatchObject({
+      stderr: expect.stringContaining("error: leaked"),
+      exitCode: 1,
+    });
+  });
+});
+
+test.concurrent("--isolate calls no listener of a Thread that awaits", async () => {
+  const source = `test("leaves", async () => {
+    const { port } = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+    await new Promise(connected => new Thread(async () => {
+      (await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {}, close: () => console.log("closed") } })).unref();
+      await new Promise(connected);
+    }));
+    await Bun.sleep(10);
+  });`;
+  using dir = tempDir("threads-same-thread", { "a.test.js": source, "b.test.js": source });
+  const { stdout, exitCode } = await run([bunExe(), "test", "--useJSThreads", "--isolate", String(dir)]);
+  expect(stdout).not.toContain("closed");
+  expect(exitCode).toBe(0);
 });
 
 test.concurrent("--isolate does not let a join() return for a Thread that still awaits", async () => {

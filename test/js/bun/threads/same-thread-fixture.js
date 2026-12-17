@@ -195,6 +195,18 @@ const cases = {
     eq(order, [1, 2, 3]);
   },
 
+  "they do with another thread's between them": () =>
+    everywhere(async () => {
+      for (let round = 0; round < 50; round++) {
+        const [source, order] = [deferred(), []];
+        const first = Promise.all([source.promise]).then(() => order.push("second step"));
+        new Thread(() => void Array.from({ length: 1000 }, () => source.promise.then(id))).join();
+        const last = source.promise.then(() => order.push("first step"));
+        await Promise.all([first, last, onThread(source.resolve)]);
+        eq(order, ["first step", "second step"]);
+      }
+    }),
+
   async "many threads race to await and to settle"() {
     const rounds = Array.from({ length: 300 }, deferred);
     async function play(player) {
@@ -765,6 +777,31 @@ const cases = {
     }
   },
 
+  async "a rejection is not unhandled while its handler's thread is reporting another"() {
+    const [reported, handed, added, sent] = [[], deferred(), createGate(), createGate()];
+    process.on("unhandledRejection", reason => (reported.push(reason), Bun.sleepSync(5)));
+    const done = onThread(() => {
+      const caught = handed.promise.then(([rejected]) => rejected.catch(id));
+      (added.open(), sent.wait(), Promise.reject("own"));
+      return caught;
+    });
+    added.wait();
+    handed.resolve([Promise.reject("handed over")]);
+    sent.open();
+    await done;
+    eq(reported, ["own"]);
+  },
+
+  "no deadlock while a listener for a rejection has left a job"() {
+    for (let round = 0; round < 10; round++) {
+      new Thread(async () => {
+        await Bun.sleep(1);
+        Promise.reject();
+        await once(process, "unhandledRejection");
+      }).join();
+    }
+  },
+
   "a rejection is not unhandled any later than that": () =>
     everywhere(async () => {
       const [source, state, reported] = [deferred(), { added: 0, ran: 0 }, once(process, "unhandledRejection")];
@@ -786,7 +823,8 @@ const cases = {
 
   "a rejection is reported although a reaction is stuck": () =>
     everywhere(async () => {
-      await onThread(id);
+      // Into a task. After an immediate or a timer, a busy event loop can sleep before the listener's jobs.
+      await new Promise(resolve => setImmediate(() => new Thread(resolve)));
       for (const blocks of ["before", "in the reaction"]) {
         const [source, added, gate, reported] = [
           deferred(),

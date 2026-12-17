@@ -7,7 +7,7 @@
 use core::cell::Cell;
 use core::ffi::{c_int, c_void};
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering, fence};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -91,6 +91,7 @@ pub struct Group {
     unrefd_waits_begun: AtomicU64,
     unrefd_waits_ended: AtomicU64,
     wakers_of_heirs: Arc<()>,
+    threads_reporting_rejections: AtomicI32,
 }
 
 struct SharedError {
@@ -160,6 +161,7 @@ impl Group {
             unrefd_waits_begun: AtomicU64::new(0),
             unrefd_waits_ended: AtomicU64::new(0),
             wakers_of_heirs: Arc::new(()),
+            threads_reporting_rejections: AtomicI32::new(0),
             errors_for_test_runner: Guarded::default(),
         }
     }
@@ -440,6 +442,29 @@ fn wait_until(patience: Duration, is_done: &dyn Fn() -> bool) -> bool {
     true
 }
 
+// HOST_EXPORT(Bun__JSThreads__countReporterOfRejections, c)
+pub fn count_reporter_of_rejections(vm: &VirtualMachine, delta: i32) {
+    let group = vm.js_thread_group().expect("a thread has a group");
+    (group.threads_reporting_rejections).fetch_add(delta, Ordering::SeqCst);
+}
+
+/// Before the root exits or ends a test. A Thread can hold one back for a moment: see `waitForDeliveries()`.
+#[inline(never)]
+pub fn wait_for_rejections_of_threads(vm: &VirtualMachine) {
+    let Some(group) = vm.js_thread_group().filter(|_| !vm.is_js_thread()) else {
+        return;
+    };
+    let is_done = || {
+        group.threads_reporting_rejections.load(Ordering::SeqCst) == 0
+            || is_any_exiting(vm)
+            || !vm.script_allowed()
+    };
+    if !is_done() {
+        // A listener can be waiting for the root.
+        wait_until(Duration::from_secs(1), &is_done);
+    }
+}
+
 /// Waits while another thread is exiting, until that terminates this one. False if it is this thread's turn already.
 // HOST_EXPORT(Bun__JSThreads__takeTurnToExit, c)
 pub fn take_turn_to_exit(vm: &VirtualMachine) -> bool {
@@ -453,6 +478,7 @@ pub fn take_turn_to_exit(vm: &VirtualMachine) -> bool {
     if exiting.load(Ordering::Relaxed) == this {
         return false;
     }
+    wait_for_rejections_of_threads(vm);
     let may_go_on = || {
         !vm.script_allowed()
             || (exiting.compare_exchange(NO_THREAD, this, Ordering::Acquire, Ordering::Relaxed))
@@ -974,6 +1000,14 @@ fn wait_while_dormant(vm: &VirtualMachine) {
         vm.uws_loop().ref_();
         vm.auto_tick_active();
         vm.uws_loop().unref();
+    }
+    // A tick ends with the listeners for rejections, and leaves the jobs that they have queued.
+    perform_checkpoint(vm);
+    if !vm.script_allowed()
+        || vm.is_event_loop_alive_despite_errors()
+        || !Bun__JSThreads__isStillAwaiting(vm.jsc_vm())
+    {
+        return;
     }
     seats::give_up_poller_if_empty(vm);
     // `has_work_left` takes the idle polls of all Threads of the VM off this loop's count.

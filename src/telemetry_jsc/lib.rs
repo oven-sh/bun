@@ -33,6 +33,6 @@ pub use native::{NativeSpan, SpanCell};
 pub use outcome::{Aborted, Failed, Outcome, PendingException, Thrown};
 pub use promise::PromiseSpan;
 pub use span::Span;
-pub use state::{VmState, VmTask, flush};
+pub use state::{VmState, VmTask, flush, timer_may_run_script};
 
 pub enum LinkedSignatures {}

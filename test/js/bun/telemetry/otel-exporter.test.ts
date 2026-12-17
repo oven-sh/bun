@@ -1045,6 +1045,47 @@ describe.concurrent("OTLP/HTTP exporter", () => {
     expect(result).toEqual({ stdout: "", stderr: "", exitCode: 7 });
   });
 
+  test("a top-level await that a function exporter settles gets its batch", async () => {
+    const result = await run(
+      `const { promise, resolve } = Promise.withResolvers();
+       Bun.otel.start({ exporters: [{ export: resolve }] });
+       Bun.otel.span("s", () => {});
+       console.log((await promise).length);`,
+      { OTEL_BSP_SCHEDULE_DELAY: "50" },
+    );
+    expect(result).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+  });
+
+  test("a top-level await that nothing settles ends once a function exporter has its batch", async () => {
+    const result = await run(
+      `Bun.otel.start({ exporters: [{ export: spans => console.log(spans.length) }] });
+       process.on("beforeExit", () => console.log("beforeExit"));
+       Bun.otel.span("s", () => {});
+       await new Promise(() => {});`,
+      { OTEL_BSP_SCHEDULE_DELAY: "50" },
+    );
+    expect(result).toEqual({
+      stdout: "1\nbeforeExit\n",
+      stderr: expect.stringContaining("unsettled top-level await"),
+      exitCode: 13,
+    });
+  });
+
+  test("a top-level await that nothing settles does not wait for the delay of a batch for a collector", async () => {
+    using c = collector();
+    const result = await run(
+      `Bun.otel.span("s", () => {});
+       await new Promise(() => {});`,
+      { BUN_OTEL: "1", OTEL_EXPORTER_OTLP_ENDPOINT: c.url, OTEL_BSP_SCHEDULE_DELAY: "600000" },
+    );
+    expect({ ...result, spans: c.spans().map(s => s.name) }).toEqual({
+      stdout: "",
+      stderr: expect.stringContaining("unsettled top-level await"),
+      exitCode: 13,
+      spans: ["s"],
+    });
+  });
+
   test("exit does not wait for the function exporter of a worker that is blocked", async () => {
     const result = await run(
       `if (Bun.isMainThread) {

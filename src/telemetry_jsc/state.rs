@@ -379,6 +379,18 @@ pub fn flush(when: Flush) {
     }
 }
 
+/// Whether the timer of this thread's VM is still to call an exporter that is a function.
+pub fn timer_may_run_script() -> bool {
+    bun_telemetry::configured()
+        && bun_removable_features::removable_body_behind_value!(Telemetry, {
+            VmState::current().is_some_and(|state| {
+                state.timer.state.get() == TimerState::ACTIVE
+                    && !state.js_exporters.borrow().is_empty()
+                    && processor::global().has_work()
+            })
+        })
+}
+
 fn flush_configured(when: Flush) {
     static HAS_MAIN_THREAD_EXITED: AtomicBool = AtomicBool::new(false);
     let vm = VirtualMachine::get_or_null();

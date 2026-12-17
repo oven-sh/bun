@@ -988,7 +988,7 @@ fn timers_left() -> TimersLeft {
         return TimersLeft::default();
     };
     TimersLeft {
-        armed: all.timers.has_program_timer(),
+        armed: all.timers.has_program_timer() || bun_telemetry_jsc::timer_may_run_script(),
         holds_loop_ref: all.active_timer_count.get() > 0,
     }
 }

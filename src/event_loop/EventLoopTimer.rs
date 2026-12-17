@@ -166,8 +166,9 @@ impl Tag {
             | Tag::DateHeaderTimer
             | Tag::BunTest
             | Tag::EventLoopDelayMonitor
-            | Tag::GcRepeating
-            | Tag::TelemetryFlush => true,
+            | Tag::GcRepeating => true,
+            // But for an exporter that is a function, which `timers_left` asks about.
+            Tag::TelemetryFlush => true,
             Tag::TimeoutObject
             | Tag::ImmediateObject
             | Tag::StatWatcherScheduler

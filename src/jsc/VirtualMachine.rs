@@ -2464,7 +2464,7 @@ pub struct WorkerExecArgvFlags {
 
 #[derive(Copy, Clone, Default)]
 pub struct TimersLeft {
-    /// A real-clock timer is armed, not counting `Tag::is_housekeeping` ones.
+    /// A real-clock timer that can run script is armed.
     pub armed: bool,
     /// All ref'd JS timers share one loop ref, including fake ones that nothing fires.
     pub holds_loop_ref: bool,

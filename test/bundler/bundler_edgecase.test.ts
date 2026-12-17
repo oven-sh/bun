@@ -1319,9 +1319,9 @@ describe("bundler", () => {
          const fn2 = require('./not_in_node_modules');
          console.log(fn2());
          import fn3 from 'fresh';
-         console.log(fn());
+         console.log(fn3());
          import fn4 from './not_in_node_modules';
-         console.log(fn2());
+         console.log(fn4());
        `,
       "/node_modules/fresh/index.js": /* js */ `
          module.exports = function() {
@@ -1996,7 +1996,7 @@ describe("bundler", () => {
     packages: "external",
     target: "bun",
     run: {
-      file: "/src/entry.ts",
+      file: "/out/entry.js",
       stdout: `
         Hello World
       `,

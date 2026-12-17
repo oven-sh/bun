@@ -31,12 +31,14 @@ describe("bundler", () => {
           import plain, { Glob } from "bun";
           import { default as aliased } from "bun";
           import * as star from "bun";
+          import both, * as starOfBoth from "bun";
           import reexported from "./reexport.mjs";
           console.log(plain === Bun, Glob === Bun.Glob, aliased === Bun, star === Bun, reexported === Bun);
+          console.log(both === Bun, starOfBoth === Bun);
         `,
         "/reexport.mjs": `export { default } from "bun";`,
       },
-      run: { stdout: "true true true true true" },
+      run: { stdout: "true true true true true\ntrue true" },
     });
   }
   for (const backend of ["cli", "api"] as const) {

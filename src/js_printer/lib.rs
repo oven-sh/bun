@@ -2685,23 +2685,22 @@ pub(crate) mod __gated_printer {
             self.indent();
 
             let properties = slice_of(class.properties);
-            let mut moved_constructor = None;
+            let mut moved_method = None;
             for (i, item) in properties.iter().enumerate() {
                 if let Some(name) =
                     name_to_keep.take_if(|_| keep_names::is_static_initializer(item))
                 {
-                    // Unlike in esbuild, its parameters stay ahead of the block. Its place has no other effect.
-                    moved_constructor =
-                        (i..properties.len()).find(|&i| keep_names::is_constructor(&properties[i]));
-                    if let Some(constructor) = moved_constructor {
+                    // Unlike in esbuild, the first parameters stay ahead of the block.
+                    moved_method = keep_names::method_to_move_before(properties, i);
+                    if let Some(method) = moved_method {
                         self.print_semicolon_if_needed();
                         self.print_indent();
-                        self.print_property(&properties[constructor]);
+                        self.print_property(&properties[method]);
                         self.print_newline();
                     }
                     self.print_class_name_block(class, name);
                 }
-                if moved_constructor == Some(i) {
+                if moved_method == Some(i) {
                     continue;
                 }
                 self.print_semicolon_if_needed();

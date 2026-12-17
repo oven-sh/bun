@@ -628,7 +628,17 @@ describe("bundler", () => {
     keepNames: true,
     minifyWhitespace: true,
     target: "bun",
-    run: { stdout: "A undefined\nB b\nC c\nD d\nE e\nF f\nD E 6" },
+    run: { stdout: "A undefined\nB b\nC c\nD d\nE x\nF f\nD E 6" },
+  });
+  itBundled("minify/KeepNamesEvaluatesComputedKeysInOrder", {
+    files: {
+      "/entry.js": /* js */ `
+        class Example { static [console.log("field")] = console.log(this.name); [console.log("method")]() {} }
+      `,
+    },
+    keepNames: true,
+    minifyIdentifiers: true,
+    run: { stdout: "field\nmethod\nExample" },
   });
   itBundled("minify/KeepNamesNoBundle", {
     files: { "/entry.js": keptNames },

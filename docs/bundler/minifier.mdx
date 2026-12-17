@@ -691,6 +691,8 @@ const unused = define({});
 // removed entirely
 ```
 
+Bun ignores the annotation inside a legal comment (`/*!`, `//!`, `@license` or `@preserve`).
+
 Bun ignores the annotation on a function declaration if the file assigns to that name in any scope, or calls `eval`.
 
 ### Identifier renaming

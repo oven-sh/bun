@@ -27,6 +27,7 @@ describe("minified syntax", () => {
       ],
       // Libraries find the parameters and the body in `fn.toString()` by the parentheses
       ArrowParameters: [["x = [a => b(a), async (a) => b(a)]", "x=[(a)=>b(a),async(a)=>b(a)];"]],
+      IndexedArray: [["x([0, class extends a {}][1])", "x(class extends a{});"]],
       FoldAfterInlining: [["x = () => { let dev = false; return dev ? a() : b() }", "x=()=>{return b()};"]],
       // A bookmarklet that evaluates to a string replaces the page
       ArrowCallStays: [["(() => { a.b = 'c' })()", `(()=>{a.b="c"})();`]],
@@ -78,6 +79,13 @@ describe("minified syntax", () => {
     "for (a of [1, 2]) switch (a) { case 1: if (a) break; log(0); break; default: log(a) }",
     "try { throw 1 } catch (c) { var c = 2 } return c",
     "try { throw 1 } catch (c) { return eval('c') }",
+    "a = { toString() { log(1) } }; !class { static [a] = -1n }; return 1",
+    "a = { toString() { log(1) } }; void class { [a]() {} }; return 1",
+    "a = { toString() { log(1) } }; return [class { static [a] = 1 }, 2][1]",
+    "!class extends a {}; return 1",
+    "((c = c) => {})(); return 1",
+    "(function (c = [typeof d], d) {})(); return 1",
+    "((c, d = c, e = () => e) => {})(); return 1",
     "(function () { try { class C extends a {} } catch { log(1) } })(); return 2",
     "try { return Boolean(class extends a {}) } catch { return false }",
     "try { const C = class extends a {}; return C ? 'yes' : 'no' } catch { return 'no' }",

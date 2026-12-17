@@ -360,6 +360,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             tag.can_be_unwrapped_if_unused =
                 p.infers_pure_calls() && p.is_declared_without_side_effects(&tag.expr);
+            p.part_has_inferred_pure_call |=
+                tag.can_be_unwrapped_if_unused && !p.is_control_flow_dead;
         }
 
         // Visit the interpolation values before the macro dispatch below: its
@@ -964,7 +966,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let item = *array.items.get(index)?;
         if array.items.len() > 1
             && ((array.items.iter()).any(|item| matches!(item.data, Data::ESpread(_)))
-                || !self.expr_can_be_removed_if_unused(&target))
+                || !(array.items.iter().enumerate())
+                    .all(|(i, item)| i == index || self.can_skip_evaluating(item)))
         {
             return None;
         }
@@ -1080,7 +1083,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                         if let Some(side_effects) = SideEffects::to_boolean(p, &e_.value.data) {
                             if !side_effects.could_have_side_effects
-                                || p.expr_can_be_removed_if_unused(&e_.value)
+                                || p.can_skip_evaluating(&e_.value)
                             {
                                 *e = p.new_expr(
                                     E::Boolean {
@@ -1118,7 +1121,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                     }
                     Op::UnVoid => {
-                        if p.expr_can_be_removed_if_unused(&e_.value) {
+                        if p.can_skip_evaluating(&e_.value) {
                             *e = p.new_expr(E::Undefined {}, e_.value.loc);
                             return;
                         }
@@ -1535,8 +1538,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut e_ = expr.data.e_call().expect("infallible: variant checked");
         js_ast::prefetch_after(&raw const *e_);
         js_ast::prefetch_after(e_.args.as_ptr());
-        let import_meta_glob = (p.has_import_meta && p.is_import_meta_glob_call(&e_))
-            .then(|| p.read_import_meta_glob_call(&e_, expr.loc));
+        let mut import_meta_glob = None;
+        if p.has_import_meta && p.is_import_meta_glob_call(&e_) {
+            match p.is_control_flow_dead {
+                // Dead code can be printed, and `import.meta` is a syntax error in a script.
+                true => e_.target.data = Data::ENull(E::Null {}),
+                false => import_meta_glob = Some(p.read_import_meta_glob_call(&e_, expr.loc)),
+            }
+        }
 
         p.then_catch_chain = ThenCatchChain {
             next_target: e_.target.data,
@@ -1833,6 +1842,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && p.is_known_pure_call(&e_)
             && !p.returns_result_of_script(&e_)
         {
+            p.part_has_inferred_pure_call |= !p.is_control_flow_dead;
             e_.can_be_unwrapped_if_unused = E::CallUnwrap::IfUnused;
         }
 

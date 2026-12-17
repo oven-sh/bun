@@ -107,6 +107,8 @@ pub(crate) struct LinkerContext<'l, 'a> {
 
     /// User entry points (by source index) that reach a split browser `import()`: their chunk registers the chunk graph.
     pub(crate) preload_entries: AutoBitSet,
+    /// See `find_copied_css_stubs`. Its length is 0 if there are none.
+    pub(crate) copied_css_stubs: bun_collections::DynamicBitSet,
     /// Files whose only top-level effect, `init_x()` / `require_x()` calls,
     /// `merge_small_chunks` proved to be no-ops where it moved them: a chunk
     /// their chunk imports makes the same calls first.
@@ -396,6 +398,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             renamer_rows: None,
             compile_results: Vec::new(),
             preload_entries: AutoBitSet::init_empty(0).expect("static AutoBitSet"),
+            copied_css_stubs: Default::default(),
             inits_already_done: None,
             entry_point_part_indices: Vec::new(),
         };

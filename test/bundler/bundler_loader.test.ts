@@ -1050,6 +1050,18 @@ describe("bundler", async () => {
       },
     });
 
+    itBundled("bake-dev/loader-css-module-require", {
+      format: "internal_bake_dev",
+      files: {
+        "/entry.ts": `console.log(require("./a.module.css"));`,
+        "/a.module.css": `.button { color: red }`,
+      },
+      outdir: "/out",
+      onAfterBundle(api) {
+        api.expectFile("/out/entry.js").toContain('button: "button_');
+      },
+    });
+
     itBundled("bake-dev/loader-empty-cjs-import", {
       format: "internal_bake_dev",
       files: {

@@ -4,8 +4,8 @@
     "src/jsc/bindings/highway_brotli.cpp": "07660766ba7aba22"
   },
   "brotli_quick": {
-    "src/highway/brotli_quick.rs": "8f320127b4d58ab0",
-    "src/jsc/bindings/highway_brotli_quick.cpp": "7b34c52375fb8402"
+    "src/highway/brotli_quick.rs": "823995b4fd6feca4",
+    "src/jsc/bindings/highway_brotli_quick.cpp": "9f45f6267cc8a134"
   },
   "brotli_(commands|enter|lengths|lists|machine|panics|rfc|trees|window|wrappers)": {
     "src/highway/brotli_decoder.rs": "f8e3049345d2f13d",

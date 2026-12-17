@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/net/symbols.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 40309142a58a93df7f0254d9e9c3809901ab288eb031c291ffb9004214f74d0a.
+// Written against that file with the SHA-256 aff9f150c6a2fd0b8bf09e4542ff9c4273b5a8937f85814198b4a0814debc2df.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 export default {
@@ -38,6 +38,8 @@ export default {
   kStandaloneWrap: Symbol("kStandaloneWrap"),
   // The socket that is pushing what its handle has read, and that chunk, while it does.
   readInProgress: { socket: undefined, chunk: undefined },
+  // node:http puts a function here as it loads: whether its responses write to the connection of a socket, past the stream.
+  nodeHttp: { ownsConnection: undefined },
 
   // Registered symbols: other modules name them by their keys. `bun run` asks the registry for one where a module spells it, and a test that has
   // replaced Symbol.for hears that: in such a run the modules ask there too, and nothing is asked here.
@@ -71,6 +73,7 @@ export default {
   readonly kUpgradeClientTLS: unique symbol;
   readonly kStandaloneWrap: unique symbol;
   readonly readInProgress: { socket: unknown; chunk: unknown };
+  readonly nodeHttp: { ownsConnection: ((socket: $Node.HttpServerSocket) => boolean) | undefined };
   readonly bunTlsSymbol: unique symbol;
   readonly bunSocketServerOptions: unique symbol;
   readonly kNativeSecureContextCtor: unique symbol;

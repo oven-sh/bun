@@ -62,6 +62,7 @@ const {
   kUpgradeClientTLS,
   readInProgress,
   kVerifyError,
+  nodeHttp,
 } = require("internal/net/symbols");
 const { addServerAbortSignalOption } = require("internal/net/server_abort_signal");
 const AsyncContextFrame = require("internal/async_context_frame");
@@ -928,8 +929,8 @@ function isResetBehindEnd(self) {
     !self.destroyed &&
     !self.writableFinished &&
     self[kHandleClosed] === undefined &&
-    !self[kSharesWrites] &&
     !self[kCarriesHttp2] &&
+    !nodeHttp.ownsConnection?.(self) &&
     self.listenerCount("error") > 0 &&
     self.listenerCount(kReadError) === 0
   );

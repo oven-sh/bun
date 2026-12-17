@@ -34,4 +34,6 @@ export default {
   kStandaloneWrap: Symbol("kStandaloneWrap"),
   // The socket that is pushing what its handle has read, and that chunk, while it does.
   readInProgress: { socket: undefined as unknown, chunk: undefined as unknown },
+  // node:http puts a function here as it loads: whether its responses write to the connection of a socket, past the stream.
+  nodeHttp: { ownsConnection: undefined as ((socket) => boolean) | undefined },
 };

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 f5f58d66c6875297e2093b86df69ef9fa1db54c38ba6f6bc75a3c260e4a95766.
+// Written against that file with the SHA-256 9d1d3dce04265902068beb105894e39d20e99609f1b894dd93fb020a0ca0a1d2.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -59,6 +59,7 @@ const kCarriesHttp2: typeof netSymbols.kCarriesHttp2 = netSymbols.kCarriesHttp2;
 const kPreHandshakeWrite: typeof netSymbols.kPreHandshakeWrite = netSymbols.kPreHandshakeWrite;
 const kPsk: typeof netSymbols.kPsk = netSymbols.kPsk;
 const readInProgress = netSymbols.readInProgress;
+const nodeHttp = netSymbols.nodeHttp;
 const kReadStop: typeof netSymbols.kReadStop = netSymbols.kReadStop;
 const kSecureConnectDone: typeof netSymbols.kSecureConnectDone = netSymbols.kSecureConnectDone;
 const kSNIError: typeof netSymbols.kSNIError = netSymbols.kSNIError;
@@ -1316,8 +1317,8 @@ function isResetBehindEnd(self) {
     !self.destroyed &&
     !self.writableFinished &&
     self[kHandleClosed] === undefined &&
-    !self[kSharesWrites] &&
     !self[kCarriesHttp2] &&
+    !nodeHttp.ownsConnection?.(self) &&
     self.listenerCount("error") > 0 &&
     self.listenerCount(kReadError) === 0
   );

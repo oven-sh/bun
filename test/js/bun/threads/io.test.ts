@@ -282,3 +282,17 @@ test.concurrent.each(
     exitCode: 0,
   });
 });
+
+test("a TLS upgrade on another thread does not let pskCallback run for buffered data", async () => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--useJSThreads", join(import.meta.dir, "tls-upgrade-fixture.mjs")],
+    env,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+    stdout: JSON.stringify({ alone: "alpn", first: "alpn", second: "alpn" }),
+    stderr: "",
+    exitCode: 0,
+  });
+});

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 5f94f42ec42dfbd76966ab1d18e3d1177cfd303de96fcb6eb13717c13e4ac1a3.
+// Written against that file with the SHA-256 6b1bc41394ca718988091f47d93051ae6cfd9366f973e338e92f8a9e5e5fd123.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -300,6 +300,7 @@ declare global {
       [kSNIError]?: unknown;
       [kALPNError]?: unknown;
       [kQueuedByCallbacks]?: number;
+      [kFeedingInitialData]?: boolean;
       [khandshakeTimer]?: Timer;
       [kerrorEmitted]?: boolean;
       [kTLSServer]?: NetServer;
@@ -716,6 +717,7 @@ const kpendingSession = Symbol("pendingSession");
 const kALPNError = Symbol("kALPNError");
 // How much of writableLength came from SNICallback and ALPNCallback.
 const kQueuedByCallbacks = Symbol("kQueuedByCallbacks");
+const kFeedingInitialData = Symbol("kFeedingInitialData");
 const kPerfHooksNetConnectContext = Symbol("kPerfHooksNetConnectContext");
 const khandshakeTimer = Symbol("khandshakeTimer");
 const kerrorEmitted = Symbol("kerrorEmitted");
@@ -925,8 +927,6 @@ function attachClientTLS(
     self.destroy(error as Error);
   }
 }
-// The socket whose upgradeTLS() is feeding `initialData`.
-let adoptedByUpgrade: $Node.Socket | undefined;
 function adoptServerTLS(self: $Node.Socket, connection: $Node.Socket, options: $Node.TLSUpgradeOptions<$Node.Socket>) {
   if (self.destroyed) return;
   const handle = connection._handle;
@@ -944,13 +944,12 @@ function adoptServerTLS(self: $Node.Socket, connection: $Node.Socket, options: $
       options.initialData = connection.read(connection.readableLength) || undefined;
       // Stands in for the raw half until upgradeTLS() returns: the handshake callbacks can run under it.
       handle[kAdoptedTLSRaw] = self;
-      const outer = adoptedByUpgrade;
-      adoptedByUpgrade = self;
+      self[kFeedingInitialData] = true;
       let pair;
       try {
         pair = handle.upgradeTLS(options);
       } finally {
-        adoptedByUpgrade = outer;
+        self[kFeedingInitialData] = false;
       }
       if (self.destroyed) return;
       adoptTLSPair(self, connection, pair);
@@ -1518,7 +1517,7 @@ const SocketHandlers = {
     const self = socket.data;
     const psk = self[kPsk];
     // While upgradeTLS() is feeding `initialData`, the peer answered a flight it hasn't seen, and the socket can't tell its addresses yet.
-    if (self.destroyed || !psk || !self._handle || adoptedByUpgrade === self) return;
+    if (self.destroyed || !psk || !self._handle || self[kFeedingInitialData]) return;
     if (self.isServer) self.servername = socket.getServername();
     const answer = require("internal/tls").askPskCallback(self, psk.callback, peerName);
     // The close of a transport comes later. A client's can be that of an earlier connection.

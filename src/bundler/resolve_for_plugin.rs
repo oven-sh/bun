@@ -2,6 +2,7 @@
 
 use bun_ast::{ImportKind, Log, SideEffects};
 use bun_resolver::{ExternalKind, Resolver};
+use bun_sys::EntryKind;
 
 use crate::bundle_v2::BundleV2;
 use crate::bundle_v2::api::JSBundler::ResolveSuccess;
@@ -88,7 +89,16 @@ fn hash_of_listing(dir: &[u8]) -> Option<u64> {
     let mut hash = 0;
     while let Some(entry) = entries.next().ok()? {
         let name = entry.name.slice_u8();
-        hash ^= bun_wyhash::hash(name);
+        let kind = match entry.kind() {
+            EntryKind::SymLink | EntryKind::Unknown => {
+                bun_sys::fstatat(dir.fd(), entry.name.as_zstr())
+                    .map_or(EntryKind::Unknown, |target| {
+                        bun_sys::kind_from_mode(target.st_mode as _)
+                    })
+            }
+            kind => kind,
+        };
+        hash ^= bun_wyhash::hash_with_seed(kind as u64, name);
         if name == b"package.json" {
             hash ^= bun_wyhash::hash(&bun_sys::File::read_from(dir.fd(), name).unwrap_or_default());
         }

@@ -285,6 +285,45 @@ devTest("resolve() reads a package.json that the plugin has just rewritten", {
     await dev.fetch("/").equals("new");
   },
 });
+devTest("resolve() notices an entry that changes under the same name", {
+  framework: minimalFramework,
+  pluginFile: `
+    import fs from 'node:fs';
+    const out = name => require('node:path').join(import.meta.dir, 'out', name);
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          let result;
+          const finds = async name => !!(await build.resolve(out(name), { kind: 'import-statement' })).path;
+          const probe = async () => {
+            fs.mkdirSync(out('dir.js'));
+            fs.symlinkSync(out('other/target.js'), out('link.js'), 'file');
+            const found = [await finds('link.js')];
+            fs.writeFileSync(out('other/target.js'), '');
+            found.push(await finds('link.js'), await finds('dir.js'));
+            fs.rmdirSync(out('dir.js'));
+            fs.writeFileSync(out('dir.js'), '');
+            found.push(await finds('dir.js'));
+            return { contents: 'export default ' + JSON.stringify(found) };
+          };
+          build.onLoad({ filter: /probe\\.ts$/ }, () => (result ??= probe()));
+        },
+      }
+    ];
+  `,
+  files: {
+    "out/other/.keep": ``,
+    "probe.ts": ``,
+    "routes/index.ts": `
+      import found from '../probe';
+      export default () => Response.json(found);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals([false, true, false, true]);
+  },
+});
 devTest("resolve() keeps one listing of a directory, however often it misses", {
   framework: minimalFramework,
   pluginFile: `

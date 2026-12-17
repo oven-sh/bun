@@ -168,7 +168,8 @@ const without = (...kept: string[]) => features.filter(feature => !kept.includes
 
   test.skipIf(!isLinux && !isWindows)("most of the data is removed with the features that read it", async () => {
     const [kept, forcedOut] = [await build("names-Intl.ts", []), await build("names-Intl.ts", without())];
-    expect(sizeLeftIn(kept.file) - sizeLeftIn(forcedOut.file)).toBeGreaterThan(4_000_000);
+    // 6.31 MB of data leave, and code with them. Windows keeps the classes "locale" and "zone", so it is 4.46 MB there.
+    expect(sizeLeftIn(kept.file) - sizeLeftIn(forcedOut.file)).toBeGreaterThan(isWindows ? 4_400_000 : 6_500_000);
   });
 
   test.skipIf(!isLinux && !isWindows)(

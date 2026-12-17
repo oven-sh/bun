@@ -97,6 +97,12 @@ test/js/bun/test/mock/mock-hoist.test.ts: errors > a vi.mock() factory can read 
 test/js/bun/test/mock/mock-hoist.test.ts: errors > a vi.mock() factory can read a later const though an earlier file or a preload loaded the module: []
 test/js/bun/test/mock/mock-hoist.test.ts: errors > an import statement in a CommonJS file is still rejected
 test/js/bun/test/mock/mock-hoist.test.ts: imports that stay static > export from, and an import that an export clause names
+test/js/bun/test/mock/mock-hoist.test.ts: in a file that a test imports > also where a factory takes the original
+test/js/bun/test/mock/mock-hoist.test.ts: in a file that a test imports > an export named `then` is not called
+test/js/bun/test/mock/mock-hoist.test.ts: in a file that a test imports > it imports the index that re-exports it
+test/js/bun/test/mock/mock-hoist.test.ts: in a file that a test imports > require() loads it
+test/js/bun/test/mock/mock-hoist.test.ts: in a file that a test imports > two that import each other
+test/js/bun/test/mock/mock-hoist.test.ts: in a file that a test imports > what the test imports next runs after that file
 test/js/bun/test/mock/mock-hoist.test.ts: modes > a file restored from the transpiler cache: ["--isolate"]
 test/js/bun/test/mock/mock-hoist.test.ts: modes > a file restored from the transpiler cache: ["--isolate=modules"]
 test/js/bun/test/mock/mock-hoist.test.ts: modes > a file restored from the transpiler cache: []

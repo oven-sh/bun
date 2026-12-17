@@ -857,6 +857,8 @@ A PostgreSQL or MySQL transaction of `Bun.SQL` doesn't keep its thread alive bet
 
 An idle socket that is unref'd emits `"error"` with `ECONNRESET` and then `"close"`, but no `"end"`. A `for await`, `pipeline()`, `once(socket, "end")` or HTTP request that is waiting on it fails. That thread doesn't report the error as uncaught, because the main thread would have exited in its place. If `fn` rejects with it, `asyncJoin()` does too, and on any other thread it's an ordinary error. If `fn` waits for `"end"` and not for `"error"`, it never settles, and `asyncJoin()` hangs.
 
+An open TLS connection is reset when its thread ends, so the peer can lose the last writes, even after their callbacks have run. That includes the responses of an unref'd server. If the data must arrive, don't unref the socket or the server, and close it when you're done.
+
 A `node:quic` endpoint stays open when its thread ends. `connect()` opens one for each thread, so keep `session.endpoint` and `close()` it when the thread is done.
 
 A timer that a `"close"` or `"error"` listener starts while its thread is ending usually doesn't fire. Nor does one in code that such a listener resumes, so if `fn` awaits the event and then a timer, `asyncJoin()` can hang. A connection that it opens can fail before it sends anything, even if the peer would have answered. The error is `ECANCELED`, or an `AbortError` from `fetch()`, and it's uncaught unless you handle it. A listener that connects again at once, without a timer, can keep the thread from ever ending, so remove it when the thread is done. The `connect()` of a `RedisClient` rejects while its thread is ending, and doesn't call `onclose`. Retrying at once when it rejects still keeps the thread from ending.

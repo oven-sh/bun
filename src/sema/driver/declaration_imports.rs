@@ -59,6 +59,13 @@ pub enum Meaning {
     Value,
 }
 
+/// The names of a file that have to get along with each other.
+#[derive(Clone, Copy)]
+enum Names {
+    Local,
+    Exported,
+}
+
 /// A module specifier or a `/// <reference path>` of a declaration file.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Import {
@@ -432,15 +439,15 @@ fn resolve_imports_in(
                 declared,
                 DeclaredImport::Unresolved | DeclaredImport::Package(_)
             );
-        let meaning_of = |name: Atom, clashes_with: Flags| match checker
-            .exports_own_type(file, atoms.bytes(name))
-        {
-            true => Meaning::Value,
-            false => meaning_in(&parsed, name, clashes_with),
+        let is_type = |name: Atom, among: Names| {
+            checker.exports_own_type(file, atoms.bytes(name))
+                || checker.leaves_type_to_global(file, specifier, atoms.bytes(name))
+                || declares_type(&parsed, name, among)
         };
+        let meaning_of = |name: Atom, among: Names| meaning_in(&parsed, (name, among), &is_type);
         let required = at_top.and_then(|it| match parsed[it].kind {
             StmtKind::ImportEquals(it) if is_untyped && kind == SpecifierKind::Require => {
-                Some(meaning_of(parsed[it].name, Flags::empty()))
+                Some(meaning_of(parsed[it].name, Names::Local))
             }
             _ => None,
         });
@@ -621,18 +628,40 @@ fn range_of_any(parsed: &File<'_>, pos: u32) -> Option<(u32, u32)> {
     (!infers && (is_typeof || !is_tested)).then_some(range)
 }
 
-/// `export { A } from "a"; export interface A {}` only takes the value. `clashes_with`: what such a type is marked with.
-fn meaning_in(parsed: &File<'_>, name: Atom, clashes_with: Flags) -> Meaning {
-    let declares_type = |it: StmtId| {
+fn declares_type(parsed: &File<'_>, name: Atom, among: Names) -> bool {
+    parsed.ids(parsed.body).any(|it| {
         let declared = match parsed[it].kind {
             StmtKind::Interface(it) => parsed[it].name,
             StmtKind::TypeAlias(it) => parsed[it].name,
             _ => return false,
         };
         let modifiers = parsed.modifiers_to_flags(parsed.stmt_modifiers(it));
-        declared == name && modifiers.contains(clashes_with)
+        match among {
+            Names::Local => name == declared,
+            Names::Exported if modifiers.contains(Flags::DEFAULT) => name == known::default,
+            Names::Exported => name == declared && modifiers.contains(Flags::EXPORT),
+        }
+    })
+}
+
+/// `export { A } from "a"; export interface A {}` only takes the value, and so does `import { A as B } from "a"; export { B as A }`.
+fn meaning_in(
+    parsed: &File<'_>,
+    (name, among): (Atom, Names),
+    is_type: &dyn Fn(Atom, Names) -> bool,
+) -> Meaning {
+    let is_passed_on = || {
+        let lists = parsed.exports.iter().filter(|it| !it.has_module_specifier);
+        let mut exports = lists.flat_map(|it| it.items.iter().map(|it| &parsed[it]));
+        exports.any(|it| {
+            it.local == name
+                && (is_in_block(parsed, it.start) || is_type(it.exported, Names::Exported))
+        }) || parsed.import_equals.iter().any(|it| match it.target {
+            ImportEqualsTarget::Entity(it) => it.iter().map(|it| parsed[it].text).eq([name]),
+            ImportEqualsTarget::Require(_) => false,
+        })
     };
-    match parsed.ids(parsed.body).any(declares_type) {
+    match is_type(name, among) || matches!(among, Names::Local) && is_passed_on() {
         true => Meaning::Value,
         false => Meaning::ValueAndType,
     }
@@ -661,9 +690,9 @@ fn untyped_clause(
     (parsed, text): (&File<'_>, &[u8]),
     atoms: &Interner<'_>,
     (statement, specifier): (StmtId, u32),
-    meaning_of: &dyn Fn(Atom, Flags) -> Meaning,
+    meaning_of: &dyn Fn(Atom, Names) -> Meaning,
 ) -> Option<(u32, Vec<u8>)> {
-    let untyped_as = |name: Atom, clashes_with: Flags| match meaning_of(name, clashes_with) {
+    let untyped_as = |name: Atom, among: Names| match meaning_of(name, among) {
         Meaning::ValueAndType => &b"untyped as "[..],
         Meaning::Value => b"untypedValue as ",
     };
@@ -676,7 +705,7 @@ fn untyped_clause(
                 (parsed[it].named.iter()).map(|it| (parsed[it].type_only, parsed[it].local));
             let names = whole.into_iter().chain(named).filter(|it| it.1.is_some());
             let names = names.map(|(is_type_only, name)| {
-                let untyped_as = untyped_as(name, Flags::empty());
+                let untyped_as = untyped_as(name, Names::Local);
                 [b" ", keyword(is_type_only), untyped_as, atoms.bytes(name)].concat()
             });
             let names = names.collect::<Vec<_>>().join(&b',');
@@ -688,7 +717,7 @@ fn untyped_clause(
             let (mut clause, mut copied) = (Vec::new(), start);
             for it in parsed[it].items.iter().map(|it| &parsed[it]) {
                 clause.extend(slice(copied, it.local_pos)?);
-                clause.extend(untyped_as(it.exported, Flags::EXPORT));
+                clause.extend(untyped_as(it.exported, Names::Exported));
                 copied = it.pos;
             }
             clause.extend(slice(copied, specifier)?);
@@ -703,7 +732,7 @@ fn untyped_clause(
             let quoted = end_of_string_literal(text, alias_pos as usize);
             let quoted = quoted.and_then(|end| slice(alias_pos, end as u32));
             let name = quoted.unwrap_or_else(|| atoms.bytes(alias));
-            let untyped_as = untyped_as(alias, Flags::EXPORT);
+            let untyped_as = untyped_as(alias, Names::Exported);
             Some((star_pos, [b"{ ", untyped_as, name, b" } from "].concat()))
         }
         // The block of a `declare module` can't import a file (TS2439).

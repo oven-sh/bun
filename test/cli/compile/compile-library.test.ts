@@ -1261,6 +1261,110 @@ export * from "peer" with { type: import("./gone") };
       `"index.d.ts" has no types for "./gone"`,
     ],
     [
+      "a name without types is no type if it's exported as one that the file declares",
+      ["src/index.js"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, skipLibCheck: true },
+        }),
+        "src/index.js": `export const a = 1, c = 1, other = 1, own = 1, augmented = 1, free = 1, alias = 1, ns = 1;
+export default 2;
+`,
+        "src/index.d.ts": `import { a, b, c, d, e, f, g } from "./gone";
+import "./augments";
+export { a, c, e as other } from "./gone";
+export { b as default, c as own, d as augmented, e as free };
+export default interface a {}
+export interface own {}
+export interface other {}
+export import alias = f;
+export declare namespace ns {
+  export { g };
+}
+`,
+        "src/augments.d.ts": `export {};\ndeclare module "./index" {\n  interface augmented {}\n}\n`,
+      },
+      {
+        "_untyped.d.ts": untyped,
+        "augments.d.ts": `export {};\ndeclare module "./index.js" {\n  interface augmented {}\n}\n`,
+        "index.d.ts": `import { untypedValue as a, untypedValue as b, untypedValue as c, untypedValue as d, untyped as e, untypedValue as f, untypedValue as g } from "./_untyped.js";
+import "./augments.js";
+export { untyped as a, untyped as c, untypedValue as other } from "./_untyped.js";
+export { b as default, c as own, d as augmented, e as free };
+export default interface a {}
+export interface own {}
+export interface other {}
+export import alias = f;
+export declare namespace ns {
+  export { g };
+}
+`,
+      },
+      "",
+      `"index.d.ts" has no types for "./gone"`,
+    ],
+    [
+      "a default interface is exported as default by the file that is written for a block",
+      ["src/index.ts"],
+      {
+        ...withoutTypes,
+        "node_modules/virtual/index.js": `exports.a = 1;\n`,
+        "src/index.ts": `import "old";\nexport { a } from "virtual";\n`,
+        "src/old.d.ts": `declare module "old";\n`,
+        "src/env.d.ts": `declare module "virtual" {
+  export { a, default } from "old";
+  export default interface a {}
+}
+`,
+      },
+      {
+        "_untyped.d.ts": untyped,
+        "index.d.ts": `export { a } from "./virtual.js";\n`,
+        "virtual.d.ts": `export { untyped as a, untypedValue as default } from "./_untyped.js";
+export default interface a {}
+`,
+      },
+      "",
+      `"virtual.d.ts" has no types for "old"`,
+    ],
+    [
+      "a name without types leaves the global type that has its name alone",
+      ["src/index.ts"],
+      {
+        ...withoutTypes,
+        "src/index.ts": `import { Date, a } from "old";
+export { Date, a };
+export { a as Map } from "old";
+export const time = (date: Date): number => date.getTime();
+`,
+        "src/old.d.ts": `declare module "old";\n`,
+      },
+      {
+        "_untyped.d.ts": untyped,
+        "index.d.ts": `import { untypedValue as Date, untyped as a } from "./_untyped.js";
+export { Date, a };
+export { untypedValue as Map } from "./_untyped.js";
+export declare const time: (date: Date) => number;
+`,
+      },
+      "",
+      `"index.d.ts" has no types for "old"`,
+    ],
+    [
+      "a name without types hides the global type if no file declares its module",
+      ["src/index.js"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, skipLibCheck: true },
+        }),
+        "src/index.js": `export const Date = 1;\n`,
+        "src/index.d.ts": `export { Date } from "./gone";\n`,
+      },
+      { "_untyped.d.ts": untyped, "index.d.ts": `export { untyped as Date } from "./_untyped.js";\n` },
+      "",
+      `"index.d.ts" has no types for "./gone"`,
+    ],
+    [
       "a name without types is any in a CommonJS file among ES modules",
       ["src/index.cts"],
       {

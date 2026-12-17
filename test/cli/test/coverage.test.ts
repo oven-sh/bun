@@ -2060,6 +2060,11 @@ describe.concurrent("what is counted", () => {
         const all = (v?: unknown) => [«2»v ?? «1»OBJECT, «2»v ?? «1»OBJECT.a, «2»v ?? «1»LIST, v ? «1»DEFINED : «1»DEFINED.a];
         all(), «1»all(1) && «1»DOTTED["a"];
       `,
+      "branches/defaults.ts": `
+        import { echo } from "../macro.ts" with { type: "macro" };
+        const { a = «1»1, c: { d = «1»3 } } = echo({ a: undefined, c: { d: undefined } }), [b = «1»2] = echo([undefined]);
+        globalThis.a = [«1»a === 1 || «0»0, «1»echo(b) === 2 || «0»0, «1»d === 3 || «0»0];
+      `,
       "branches/numbers.ts": `[0, 1].map(v => [v ? «1»OFFSET! ** 2 : «1»0, «2»v && «1»LIMIT!.toFixed(v)]);`,
       "branches/define.ts": `globalThis.a = LONG, v => [«0»v ?? «0»1, «0»v ?? «0»1, «0»v ?? «0»1];`,
       "branches/json.ts": `import { json } from "../macro.ts" with { type: "macro" };\nglobalThis.a = json(), v => [«0»v ?? «0»1, «0»v ?? «0»1, «0»v ?? «0»1];`,
@@ -2068,6 +2073,7 @@ describe.concurrent("what is counted", () => {
     const long = JSON.stringify({ items: Array(100).fill([]) });
     const macro = `
       export const object = () => ({ a: 1, list: [2, 3] });
+      export const echo = value => value;
       export const json = () => Response.json(${long});`;
     const flags = ["--define", `DEFINED={"a":[{}]}`, "--define", `LONG=${long}`, "--define", "DOTTED.a=1"];
     flags.push("--define=OFFSET=-1", "--define=LIMIT=5");

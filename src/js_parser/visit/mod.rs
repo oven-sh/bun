@@ -676,7 +676,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// A default that is not a literal is ignored, because a macro could no longer be given the variable.
     fn value_or_default(value: Expr, default: Option<Expr>) -> Expr {
-        match (value.data, default) {
+        match (value.data, default.map(Expr::without_counters)) {
             (ExprData::EUndefined(_), Some(default))
                 if default.unwrap_inlined().is_primitive_literal()
                     && default.can_be_const_value() =>

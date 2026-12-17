@@ -87,7 +87,15 @@ pub struct StandaloneModuleGraph {
     pub startup_module_count: u32,
     pub runtime_options: RuntimeOptions,
     pub compiled_program: Option<CompiledProgram>,
+    source_paths: Vec<SourcePath>,
     pub(crate) sources_on_disk: bun_threading::Guarded<StringArrayHashMap<Option<Box<[u8]>>>>,
+}
+
+/// A path that a bundled program may have from `__filename` or `__dirname`.
+struct SourcePath {
+    path: &'static [u8],
+    /// Index into `files`.
+    file: u32,
 }
 
 /// Runtime defaults chosen at build time (`Flags::HAS_RUNTIME_OPTIONS` record: `u32 flags`, `u32 value`).
@@ -156,6 +164,14 @@ pub fn target_base_public_path(target: bun_core::Environment::OperatingSystem) -
 }
 
 impl StandaloneModuleGraph {
+    /// What `fork()` starts for `path`, a file of the machine that built a bundled program: the entry point that was made of it,
+    /// or else the one that contains it. `None` for a program compiled ahead of time.
+    pub fn find_module_built_from(&self, path: &[u8]) -> Option<&'static [u8]> {
+        let is_found = |it: &&SourcePath| compare_source_paths(it.path, path).is_eq();
+        let found = self.source_paths.iter().find(is_found)?;
+        Some(self.files.values().get(found.file as usize)?.name)
+    }
+
     // by normalized file path
     pub fn find(&self, name: &[u8]) -> Option<&File> {
         if !is_bun_standalone_file_path(name) {
@@ -1226,7 +1242,9 @@ bitflags::bitflags! {
         const HAS_LINKED_BYTECODE_PAYLOAD   = 1 << 13;
         /// After the linked-payload record: the record of the program compiled ahead of time (`compiled_program.rs`).
         const HAS_COMPILED_PROGRAM          = 1 << 14;
-        // _padding: u17
+        /// After the record of the compiled program: `u32 count`, then `count` × `{ u32 file-table index, u32 length, path }` (`SourcePath`).
+        const HAS_SOURCE_PATHS              = 1 << 15;
+        // _padding: u16
     }
 }
 
@@ -1266,6 +1284,7 @@ impl StandaloneModuleGraph {
                 startup_module_count: 0,
                 runtime_options: RuntimeOptions::default(),
                 compiled_program: None,
+                source_paths: Vec::new(),
                 sources_on_disk: bun_threading::Guarded::default(),
             });
         }
@@ -1459,6 +1478,28 @@ impl StandaloneModuleGraph {
         } else {
             None
         };
+        let mut source_paths: Vec<SourcePath> = Vec::new();
+        if offsets.flags.contains(Flags::HAS_SOURCE_PATHS) && record_at + 4 <= raw_len {
+            let count = read_u32(record_at);
+            record_at += 4;
+            for _ in 0..count {
+                if record_at + 8 > raw_len {
+                    break;
+                }
+                let file = read_u32(record_at);
+                let path = StringPointer {
+                    offset: (record_at + 8) as u32,
+                    length: read_u32(record_at + 4),
+                };
+                record_at += 8 + path.length as usize;
+                if record_at > raw_len {
+                    break;
+                }
+                // SAFETY: the range was just checked, and no writable region overlaps the record.
+                let path = unsafe { slice_to(raw_const, raw_len, path) };
+                source_paths.push(SourcePath { path, file });
+            }
+        }
         if linked_bytecode_payload.length != 0 {
             // Like a module's `bytecode`, an internal module's runs from its cache entry to the end of the payload.
             builtin_bytecode.retain_mut(|(_, bytes, entry_offset)| {
@@ -1630,6 +1671,7 @@ impl StandaloneModuleGraph {
             startup_module_count: startup_module_count.min(module_count as u32),
             runtime_options,
             compiled_program,
+            source_paths,
             sources_on_disk: bun_threading::Guarded::default(),
         })
     }
@@ -1774,6 +1816,46 @@ fn max_graph_bytes() -> usize {
     limit
 }
 
+/// The record of `Flags::HAS_SOURCE_PATHS`. Empty if the program holds no such path.
+fn source_paths_record(module_files: &[&OutputFile], entry_point_id: usize) -> Vec<u8> {
+    let mut paths: StringArrayHashMap<usize> = StringArrayHashMap::new();
+    // A file that an entry point is made of stands for that entry point, whichever others contain it.
+    let is_entry_point = |file: &OutputFile| file.output_kind == options::OutputKind::EntryPoint;
+    let runs_here = |file: &OutputFile| file.side != Some(options::Side::Client);
+    let files = || (module_files.iter().enumerate()).filter(|(_, file)| runs_here(file));
+    for (index, file) in files().filter(|(_, file)| is_entry_point(file)) {
+        if let Some(path) = file.source_paths.first() {
+            paths.entry_ref(path).or_insert(index);
+        }
+    }
+    // Any other belongs to the program itself, unless only another entry point contains it. A chunk can't be started.
+    let program = module_files
+        .get(entry_point_id)
+        .map(|&file| (entry_point_id, file));
+    for (index, file) in program
+        .into_iter()
+        .chain(files().map(|(index, &file)| (index, file)))
+    {
+        let index = match is_entry_point(file) {
+            true => index,
+            false => entry_point_id,
+        };
+        for path in &file.source_paths {
+            paths.entry_ref(path).or_insert(index);
+        }
+    }
+    let mut record: Vec<u8> = Vec::new();
+    if paths.count() > 0 {
+        record.extend_from_slice(&(paths.count() as u32).to_le_bytes());
+    }
+    for (path, &index) in paths.iter() {
+        record.extend_from_slice(&(index as u32).to_le_bytes());
+        record.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        record.extend_from_slice(path);
+    }
+    record
+}
+
 pub(crate) fn to_bytes(
     target: &CompileTarget,
     prefix: &[u8],
@@ -1857,6 +1939,10 @@ pub(crate) fn to_bytes(
     string_builder.cap += (2 + bun_bundler::bytecode_order::REGION_COUNT) * size_of::<u32>();
     string_builder.cap += size_of::<Offsets>();
     string_builder.count_z(compile_exec_argv);
+    string_builder.cap += size_of::<u32>();
+    for path in output_files.iter().flat_map(|file| &file.source_paths) {
+        string_builder.cap += 2 * size_of::<u32>() + path.len();
+    }
     if let Some(program) = program {
         string_builder.cap += compiled_program::capacity(program);
     }
@@ -2254,6 +2340,11 @@ pub(crate) fn to_bytes(
             &module_files,
         )?;
         flags |= Flags::HAS_COMPILED_PROGRAM;
+    }
+    let source_paths = source_paths_record(&module_files, entry_point_id);
+    if !source_paths.is_empty() {
+        let _ = string_builder.append_count(&source_paths);
+        flags |= Flags::HAS_SOURCE_PATHS;
     }
     if !target.is_host_platform()
         && output_files

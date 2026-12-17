@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir, testsAtOnce } from "harness";
-import { rm } from "node:fs/promises";
+import { readdir, rm } from "node:fs/promises";
 import { availableParallelism } from "os";
 import { join } from "path";
 import { isHardened, locksEnvironment } from "../aot/hardened";
@@ -266,7 +266,7 @@ ${text}.on("exit", code => console.log("exit", code));
   },
 );
 
-// `__dirname` is the folder of the sources at the build. Without --aot the executable doesn't know that folder.
+// `__dirname` is the folder of the sources at the build.
 test.concurrent.each(unsupported ? [[]] : [[], ["--aot"]])(
   "fork() in an executable with { cwd: __dirname } and a file that the executable holds %p",
   async (...flags: string[]) => {
@@ -300,14 +300,7 @@ child.on("exit", code => console.log("exit", code));
     };
     expect(await run()).toEqual({ stdout: "kid\nexit 0\n", stderr: "", exitCode: 0 });
     await rm(join(String(source), "kid.cjs"));
-    const { stdout, stderr, exitCode } = await run();
-    if (flags.includes("--aot")) {
-      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "kid\nexit 0\n", stderr: "", exitCode: 0 });
-    } else {
-      // The file is missing from a folder that may have nothing to do with the build.
-      expect(stdout).not.toContain("kid\n");
-      expect(stdout).toContain("exit 1\n");
-    }
+    expect(await run()).toEqual({ stdout: "kid\nexit 0\n", stderr: "", exitCode: 0 });
   },
   TIMEOUT,
 );
@@ -401,6 +394,182 @@ for (const [script, cwd] of [
       stderr: "",
       exitCode: 0,
     });
+  },
+  TIMEOUT,
+);
+
+// Each of these started the program itself again, which forks again. IS_CHILD ends that after one round.
+describe.concurrent.each([[], ["--splitting"]])(
+  "fork() of an absolute path in an executable %p",
+  (...flags: string[]) => {
+    const kid = (name: string) =>
+      `console.log(${JSON.stringify(name)}, ...process.argv.slice(2));\nprocess.disconnect();\n`;
+    const files = {
+      "src/main.cjs": `
+      const { fork } = require("node:child_process");
+      const { once } = require("node:events");
+      const path = require("node:path");
+      const library = require("./library.cjs");
+      if (process.env.IS_CHILD) {
+        console.log("the program again");
+        process.exit(3);
+      }
+      const paths = {
+        joined: path.join(__dirname, "kid.js"),
+        typescript: path.join(__dirname, "lib", "typed.js"),
+        "no extension": path.join(__dirname, "kid"),
+        "not normalized": __dirname + "/lib/../kid.js",
+        "left out": path.join(__dirname, "other.js"),
+        // It throws once the file is gone.
+        get resolved() {
+          return require.resolve("./other.js");
+        },
+        own: __filename,
+        "own, joined": path.join(__dirname, "main.cjs"),
+        library: library.filename,
+        executable: process.execPath,
+        embedded: path.join(path.dirname(process.argv[1]), "other.js"),
+      };
+      (async () => {
+        for (const name of process.argv.slice(2)) {
+          const child = fork(paths[name], ["one"], { env: { ...process.env, IS_CHILD: "1" } });
+          console.log(name, "exit", (await once(child, "exit"))[0]);
+        }
+      })();
+    `,
+      "src/library.cjs": `exports.filename = __filename;\n`,
+      "src/kid.js": kid("kid"),
+      "src/lib/typed.ts": kid("typed") + "const unused: number = 1;\n",
+      "src/other.js": kid("other"),
+    };
+    async function build() {
+      const dir = tempDir("compile-fork-absolute", files);
+      const executable = join(String(dir), isWindows ? "app.exe" : "app");
+      await using build = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "build",
+          "--compile",
+          ...flags,
+          "./src/main.cjs",
+          "./src/kid.js",
+          "./src/lib/typed.ts",
+          "--outfile",
+          executable,
+        ],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [built, warned, code] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
+      if (code !== 0) throw new Error(built + warned);
+      const run = async (...names: string[]) => {
+        await using proc = Bun.spawn({
+          cmd: [executable, ...names],
+          cwd: String(dir),
+          env: bunEnv,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { lines: stdout.trim().split(/\r?\n/), stderr, exitCode };
+      };
+      return { dir, run };
+    }
+
+    test(
+      "starts the entry point that was built from it",
+      async () => {
+        const { dir, run } = await build();
+        using _ = dir;
+        const names = ["joined", "typescript", "no extension", "not normalized"];
+        const expected = {
+          lines: names.flatMap(name => [`${name === "typescript" ? "typed" : "kid"} one`, `${name} exit 0`]),
+          stderr: "",
+          exitCode: 0,
+        };
+        expect(await run(...names)).toEqual(expected);
+        await rm(join(String(dir), "src"), { recursive: true });
+        expect(await run(...names)).toEqual(expected);
+      },
+      TIMEOUT,
+    );
+
+    test(
+      "runs a file on disk that the executable doesn't hold, or fails",
+      async () => {
+        const { dir, run } = await build();
+        using _ = dir;
+        const names = ["left out", "resolved"];
+        if (!locksEnvironment) {
+          expect(await run(...names)).toEqual({
+            lines: names.flatMap(name => ["other one", `${name} exit 0`]),
+            stderr: "",
+            exitCode: 0,
+          });
+        }
+        await rm(join(String(dir), "src"), { recursive: true });
+        const { lines, stderr, exitCode } = await run("left out", "embedded");
+        expect(lines).toEqual(["left out exit 1", "embedded exit 1"]);
+        if (!locksEnvironment) expect(stderr.match(/Module not found ".*other\.js"/g)).toHaveLength(2);
+        expect(exitCode).toBe(0);
+      },
+      TIMEOUT,
+    );
+
+    test(
+      "starts the program again for a path of its own",
+      async () => {
+        const { dir, run } = await build();
+        using _ = dir;
+        const names = ["own", "own, joined", "library", "executable"];
+        const expected = {
+          lines: names.flatMap(name => ["the program again", `${name} exit 3`]),
+          stderr: "",
+          exitCode: 0,
+        };
+        expect(await run(...names)).toEqual(expected);
+        await rm(join(String(dir), "src"), { recursive: true });
+        expect(await run(...names)).toEqual(expected);
+      },
+      TIMEOUT,
+    );
+  },
+);
+
+// `bun worker` is a script of package.json, and `bun init` a command.
+test.concurrent.skipIf(locksEnvironment)(
+  "fork() in an executable takes no name for a command of bun or a script of package.json",
+  async () => {
+    using dir = tempDir("compile-fork-command", {
+      "main.js": `
+        import { fork } from "node:child_process";
+        import { once } from "node:events";
+        for (const name of ["worker", "init"]) {
+          console.log(name, "exit", (await once(fork(name, ["-y"]), "exit"))[0]);
+        }
+      `,
+      "run/package.json": JSON.stringify({ scripts: { worker: "echo the script of package.json" } }),
+    });
+    const executable = join(String(dir), isWindows ? "app.exe" : "app");
+    await using build = Bun.spawn({
+      cmd: [bunExe(), "build", "--compile", "./main.js", "--outfile", executable],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [built, warned, code] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
+    if (code !== 0) throw new Error(built + warned);
+    const cwd = join(String(dir), "run");
+    await using proc = Bun.spawn({ cmd: [executable], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout.split(/\r?\n/)).toEqual(["worker exit 1", "init exit 1", ""]);
+    expect(stderr).toContain('Module not found "./worker"');
+    expect(stderr).toContain('Module not found "./init"');
+    expect(await readdir(cwd)).toEqual(["package.json"]);
+    expect(exitCode).toBe(0);
   },
   TIMEOUT,
 );

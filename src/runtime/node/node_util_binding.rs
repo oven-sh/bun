@@ -9,7 +9,9 @@ use bun_jsc::{JSValue, bun_string_jsc};
 use bun_paths::Path;
 use bun_removable_features::{Feature, is_removed};
 use bun_resolver::StandaloneModuleGraph as _;
-use bun_resolver::compiled_program::{FILE_IN_PLACE_OF_EXECUTABLE, ProgramFileStart};
+use bun_resolver::compiled_program::{
+    FILE_IN_PLACE_OF_EXECUTABLE, ProgramFileStart, compare_source_paths,
+};
 use bun_resolver::resolver::rewritten_file_extensions;
 use bun_sys::UV_E;
 
@@ -78,22 +80,29 @@ fn as_relative_specifier(path: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
-/// Doesn't ask the resolver, whose cached listings can be older than the script.
-fn exists_with_script_extension(path: &[u8]) -> bool {
-    let exists_with = |stem: &[u8], extensions: &[&[u8]]| {
+fn find_with_script_extension<T>(path: &[u8], find: impl Fn(&Path) -> Option<T>) -> Option<T> {
+    let find_with = |stem: &[u8], extensions: &[&[u8]]| {
         (extensions.iter())
             .filter(|&&extension| extension != b".json")
-            .any(|&extension| {
+            .find_map(|&extension| {
                 let mut file = Path::from(stem);
                 file.extend_from_slice(extension);
-                let found = bun_sys::exists_at_type(bun_sys::Fd::cwd(), &file);
-                matches!(found, Ok(bun_sys::ExistsAtType::File))
+                find(&file)
             })
     };
     let (stem, extension) = path.split_at(path.len() - bun_paths::extension(path).len());
     let in_node_modules = || strings::contains(path, bun_paths::NODE_MODULES_NEEDLE);
-    exists_with(path, MODULE_EXTENSION_ORDER)
-        || exists_with(stem, rewritten_file_extensions(extension, in_node_modules))
+    find_with(path, MODULE_EXTENSION_ORDER)
+        .or_else(|| find_with(stem, rewritten_file_extensions(extension, in_node_modules)))
+}
+
+/// Doesn't ask the resolver, whose cached listings can be older than the script.
+fn exists_with_script_extension(path: &[u8]) -> bool {
+    let find_file = |file: &Path| {
+        let found = bun_sys::exists_at_type(bun_sys::Fd::cwd(), file);
+        matches!(found, Ok(bun_sys::ExistsAtType::File)).then_some(())
+    };
+    find_with_script_extension(path, find_file).is_some()
 }
 
 pub(crate) fn module_to_fork_in_executable(
@@ -101,22 +110,25 @@ pub(crate) fn module_to_fork_in_executable(
     cwd: Option<&[u8]>,
     has_be_bun: bool,
 ) -> Option<ForkInExecutable> {
-    const FILE_AS_BUN: ForkInExecutable = ForkInExecutable {
-        own_module: None,
-        script_on_disk: None,
-        needs_be_bun: true,
-    };
     let program_file =
         (FILE_IN_PLACE_OF_EXECUTABLE.get()).filter(|file| file.start == ProgramFileStart::ByFlag);
     // What an executable runs as `bun` starts `bun` too, whatever environment it passes on.
     let is_bun = bun_core::env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false);
+    let file_as_bun = || {
+        let script = as_relative_specifier(bun_paths::without_trailing_sep(path));
+        Some(ForkInExecutable {
+            own_module: None,
+            script: Some(BunString::clone_utf8(&script)),
+            needs_be_bun: program_file.is_none() || is_bun,
+        })
+    };
     if program_file.is_none() {
         // With BUN_BE_BUN=1 an executable is `bun`, which takes the path of a file.
         if has_be_bun {
             return None;
         }
         if is_bun {
-            return Some(FILE_AS_BUN);
+            return file_as_bun();
         }
     }
     let vm = VirtualMachine::get();
@@ -132,7 +144,6 @@ pub(crate) fn module_to_fork_in_executable(
             let from_own_directory = Path::relative(directory.as_bytes(), &absolute);
             Some((absolute.to_vec(), from_own_directory.into_portable()))
         });
-    let given_path = path;
     let path: &[u8] = match &from_directory_of_child {
         Some((_, path)) => path,
         None => path,
@@ -145,8 +156,20 @@ pub(crate) fn module_to_fork_in_executable(
         || (graph.compiled_program.is_none()
             && !is_removed(Feature::Tools)
             && !cfg!(bun_locked_environment));
-    let mut is_on_disk = false;
+    let absolute_path = match &from_directory_of_child {
+        Some((absolute, _)) => Some(Path::from(&absolute[..])),
+        None => bun_paths::is_absolute(path).then(|| Path::resolve(&[path])),
+    };
+    let built_from_path = absolute_path.and_then(|path| {
+        (graph.find_module_built_from(&path))
+            .or_else(|| find_with_script_extension(&path, |it| graph.find_module_built_from(it)))
+    });
+    // `fork(__filename)` starts the program again, with the path as its first argument.
+    if built_from_path == Some(graph.main_module_path()) {
+        return None;
+    }
     let module = bun_jsc::web_worker::find_module_in_executable(vm, &as_relative_specifier(path))
+        .or(built_from_path)
         .or_else(|| find_by_source_path(path))
         .or_else(|| {
             let directory = bun_sys::getcwd_alloc().ok()?;
@@ -160,9 +183,9 @@ pub(crate) fn module_to_fork_in_executable(
             if program.is_some_and(|program| program.root_on_build_machine().is_some()) {
                 return bun_jsc::web_worker::find_module_in_executable(vm, absolute);
             }
-            is_on_disk = can_run_script_on_disk
-                && (bun_sys::exists(absolute) || exists_with_script_extension(absolute));
-            if is_on_disk {
+            if can_run_script_on_disk
+                && (bun_sys::exists(absolute) || exists_with_script_extension(absolute))
+            {
                 return None;
             }
             let absolute = bun_paths::to_portable(absolute);
@@ -181,31 +204,18 @@ pub(crate) fn module_to_fork_in_executable(
         let words = flag.into_iter().chain([[b"--bun-fork=", module].concat()]);
         return Some(ForkInExecutable {
             own_module: Some(words.map(|word| BunString::clone_utf8(&word)).collect()),
-            script_on_disk: None,
+            script: None,
             needs_be_bun: is_bun,
         });
     }
-    if is_on_disk {
-        let script = as_relative_specifier(bun_paths::without_trailing_sep(given_path));
-        return Some(ForkInExecutable {
-            own_module: None,
-            script_on_disk: Some(BunString::clone_utf8(&script)),
-            needs_be_bun: program_file.is_none() || is_bun,
-        });
-    }
-    // `process.execPath` is `bun` already.
-    if program_file.is_some() && !is_bun {
+    let is_own_executable = || {
+        let executable = bun_core::self_exe_path();
+        executable.is_ok_and(|executable| compare_source_paths(executable.as_bytes(), path).is_eq())
+    };
+    if program_file.is_none() && is_own_executable() {
         return None;
     }
-    // `__filename` of a bundle is the path that the file had at the build, and the file may still lie there:
-    // `fork(__filename)` starts the program again.
-    if graph.compiled_program.is_none()
-        && from_directory_of_child.is_none()
-        && bun_paths::is_absolute(path)
-    {
-        return None;
-    }
-    Some(FILE_AS_BUN)
+    file_as_bun()
 }
 
 /// `extractedSplitNewLines` for ASCII/Latin1 strings.

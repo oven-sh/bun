@@ -1157,6 +1157,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
             file.load_order = position;
             file.loads_at_startup = position < startup_count;
         }
+        add_source_paths(c, chunks, &mut output_files.output_files);
     }
 
     // The internal modules the executable will carry bytecode for, as its builtins section has them.
@@ -1860,6 +1861,45 @@ fn chunk_load_order(
         position[chunk_index as usize] = i as u32;
     }
     (position, startup_count.unwrap_or(0))
+}
+
+/// `fork(__filename)` and `fork(path.join(__dirname, "worker.js"))` name files of the machine that builds the executable.
+/// A program without such a path gets none from here.
+fn add_source_paths(
+    c: &LinkerContext<'_, '_>,
+    chunks: &[Chunk<'_>],
+    files: &mut [options::OutputFile],
+) {
+    let sources = c.parse_graph().input_files.items_source();
+    let parts = c.graph.ast.items_parts();
+    let holds_own_path = |source_index: u32| {
+        let live = &c.graph.parts_live[source_index as usize];
+        (parts[source_index as usize].as_slice().iter().enumerate())
+            .any(|(i, part)| part.tag == bun_ast::PartTag::DirnameFilename && live.is_set(i))
+    };
+    let named: Vec<Vec<u32>> = (chunks.iter())
+        .map(|chunk| match chunk.content.is_javascript() {
+            true => (chunk.files_with_parts_in_chunk.keys().iter().copied())
+                .filter(|&source_index| holds_own_path(source_index))
+                .collect(),
+            false => Vec::new(),
+        })
+        .collect();
+    if named.iter().all(Vec::is_empty) {
+        return;
+    }
+    for ((chunk, mut named), file) in chunks.iter().zip(named).zip(files) {
+        if chunk.is_entry_point() && chunk.content.is_javascript() {
+            let entry_point = chunk.entry_point.source_index();
+            named.retain(|&source_index| source_index != entry_point);
+            named.insert(0, entry_point);
+        }
+        file.source_paths = (named.into_iter())
+            .map(|source_index| &sources[source_index as usize].path)
+            .filter(|path| path.is_file())
+            .map(|path| Box::from(path.text))
+            .collect();
+    }
 }
 
 use crate::EntryPoint;

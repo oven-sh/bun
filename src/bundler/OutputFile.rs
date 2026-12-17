@@ -43,6 +43,9 @@ pub struct OutputFile {
     pub bytecode_entry_offset: u32,
     /// Of the JavaScript of an entry point, with `is_library`.
     pub exports: BundleExports,
+    /// Of JavaScript in an executable that holds `__filename` or `__dirname`: the files in it that the program may name by their paths,
+    /// with the one that an entry point is made of in front.
+    pub source_paths: Vec<Box<[u8]>>,
 }
 
 #[derive(Default)]
@@ -81,6 +84,7 @@ impl OutputFile {
             prelinked_module_index: u32::MAX,
             bytecode_entry_offset: 0,
             exports: BundleExports::default(),
+            source_paths: Vec::new(),
         }
     }
 }
@@ -224,6 +228,7 @@ impl OutputFile {
             prelinked_module_index: u32::MAX,
             bytecode_entry_offset: 0,
             exports: BundleExports::default(),
+            source_paths: Vec::new(),
         }
     }
 
@@ -235,6 +240,7 @@ impl OutputFile {
             value: Value::Noop,
             referenced_css_chunks: Box::default(),
             exports: BundleExports::default(),
+            source_paths: Vec::new(),
             ..*self
         }
     }

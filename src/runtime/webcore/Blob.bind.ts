@@ -16,6 +16,7 @@ export const Blob = b.class({
   rustTraits: ["crate::webcore::blob::BlobExt"],
   rustTarget: "bun_jsc::webcore_types::Blob",
   estimatedSize: true,
+  sharedPayload: true,
   types: [table.viewType("Blob"), table.viewType("bun.BunFile"), table.exactType("$Bindgen.Blob")],
   lockedMembers: ["prototype"],
   construct: { args: { parts: b.any, options: b.any }, ...js, length: 0 },

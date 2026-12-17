@@ -161,7 +161,10 @@ impl DOMFormData {
                 + match value {
                     Value::String(string) => string.byte_length(),
                     Value::File(file) => {
-                        size_of::<File>() + size_of::<RefCountedBlob>() + file.blob.estimated_size()
+                        size_of::<File>()
+                            + size_of::<RefCountedBlob>()
+                            + file.blob.estimated_size()
+                            + file.blob.store_memory_cost()
                     }
                 }
         });

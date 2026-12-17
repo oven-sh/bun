@@ -754,6 +754,7 @@ is collected, make the class [`refCounted`](#refcounted).
 | `writable`       | `false` makes the native functions read-only. It is not the `writable` of a cached getter                                      |
 | `memoryCost`     | [`fn memory_cost(&self) -> usize`](#memory), for a heap snapshot                                                               |
 | `estimatedSize`  | [`fn estimated_size(&self) -> usize`](#memory), for the GC                                                                     |
+| `sharedPayload`  | [bytes that other objects hold too](#memory), which the GC counts once                                                         |
 | `construct`      | `new Name(..)`. Without it JavaScript cannot make one; Rust can, with `payload.into_js(heap)`.                                 |
 | `call`           | `Name(..)` without `new`, which otherwise throws. It is `fn call(..)`, with no receiver.                                       |
 | `callInstance`   | `instance(..)`. It is `fn call_instance(&self, ..)`, and `typeof instance` is `"function"`.                                    |
@@ -1152,6 +1153,22 @@ change once the object is created, or atomics: if the size changes, keep it in a
 
 When the size grows, the member that grew it calls `heap.report_extra_memory(this, grown)`, like
 `JSWebAssemblyMemory::growSuccessCallback` in WebKit. Objects that grow without saying so pile up once they are dropped.
+
+`estimated_size` is for bytes that only this object holds. If each of two objects that hold the same bytes reports
+them, the GC counts them twice, and if only one does, they are not counted once that one is collected. For such bytes
+a `refCounted` class with `estimatedSize` sets `sharedPayload: true`:
+
+| Rust                                                  | Who calls it                                            |
+| ----------------------------------------------------- | ------------------------------------------------------- |
+| `fn shared_payload(&self) -> &bindgen::SharedPayload` | the GC, each time the object is marked; a heap snapshot |
+| `fn claim_shared_payload(&self) -> usize`             | the JavaScript thread, once, when the object is created |
+
+A `SharedPayload` is a field of the struct. `publish(Some((key, bytes)))` stores what the object holds now, and
+`publish(None)` that it holds no such bytes. Every object that holds the same bytes publishes the same key, which is
+`SharedPayload::key_of(pointer)` of what owns them. A collection counts the bytes for the first object that it marks
+with a key, and a heap snapshot shows them for each object. `claim_shared_payload` runs before the first
+`estimated_size`, so it can work out both sizes. It returns the bytes if no object has reported them as allocated
+yet, else 0: what owns the bytes keeps a flag. `blob::Store` is the example.
 
 ### `ownClocks`
 

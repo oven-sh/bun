@@ -66,6 +66,9 @@ struct SharedPayload {
     std::atomic<void*> key;
     std::atomic<size_t> bytes;
 
+    // For a heap snapshot, which shows the bytes for each object that holds them.
+    size_t size() const { return key.load(std::memory_order_relaxed) ? bytes.load(std::memory_order_relaxed) : 0; }
+
     // Reports the bytes for the first object that a collection marks with this key. The heap forgets its opaque roots
     // where it zeroes the extra memory it has visited: at the start of a full collection.
     template<typename Visitor>

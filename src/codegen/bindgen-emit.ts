@@ -1013,9 +1013,7 @@ const cppSharedPayload = (type: ClassType, wrapped: string) => `${symbolName(typ
 
 /** What a heap snapshot adds for a `sharedPayload`: each object that holds the bytes shows them. */
 function cppSharedPayloadBytes(type: ClassType): string {
-  return type.sharedPayload
-    ? ` + ${cppSharedPayload(type, "thisObject->wrapped()")}->bytes.load(std::memory_order_relaxed)`
-    : "";
+  return type.sharedPayload ? ` + ${cppSharedPayload(type, "thisObject->wrapped()")}->size()` : "";
 }
 
 /** The C++ type of an argument or a result that is passed between C++ and Rust without conversion. */

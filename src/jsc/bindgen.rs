@@ -1402,15 +1402,6 @@ impl SharedPayload {
             self.key.store(key, Ordering::Release);
         }
     }
-
-    /// What a marking thread would count.
-    #[inline]
-    pub fn bytes(&self) -> usize {
-        if self.key.load(Ordering::Relaxed) == 0 {
-            return 0;
-        }
-        self.bytes.load(Ordering::Relaxed)
-    }
 }
 
 /// The Rust struct of a generated class, stored inside its JS wrapper and dropped by the sweeper.

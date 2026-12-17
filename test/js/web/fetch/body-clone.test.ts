@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir, tempDirWithFiles } from "harness";
 import { closeSync, openSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
@@ -1807,4 +1807,123 @@ describe("clone() of a body that fails mid-stream", () => {
       }
     },
   );
+});
+
+describe("the bytes that a Blob, a Request and a Response share are reported once, by whichever is alive", () => {
+  const size = 8 * 1024 * 1024;
+
+  // Each case makes the objects to keep, in a process of its own: garbage of another case would change the numbers.
+  async function measure(kept: string) {
+    const source = `
+      const { estimateShallowMemoryUsageOf, gcAndSweep, heapStats } = require("bun:jsc");
+      const size = ${size};
+      const bytes = () => new Uint8Array(size).fill(66);
+      const request = () => new Request("https://example.com", { method: "POST", body: bytes() });
+      gcAndSweep();
+      const before = heapStats().extraMemorySize;
+      const kept = await (async () => ${kept})();
+      gcAndSweep();
+      const reported = heapStats().extraMemorySize - before;
+      console.log(JSON.stringify({ reported, shallow: kept.slice(0, 2).map(estimateShallowMemoryUsageOf) }));
+    `;
+    using dir = tempDir("shared-store", {});
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", source],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim() === "" ? stderr : "", exitCode }).toEqual({ stdout: "", exitCode: 0 });
+    return JSON.parse(stdout) as { reported: number; shallow: number[] };
+  }
+
+  const once = (reported: number) => {
+    expect(reported).toBeGreaterThanOrEqual(size);
+    expect(reported).toBeLessThan(2 * size);
+  };
+
+  describe.concurrent("the GC counts a body that only a copy still holds", () => {
+    it.each([
+      ["Response.clone()", "[new Response(bytes()).clone()]"],
+      ["Request.clone()", "[request().clone()]"],
+      ["new Request(request)", "[new Request(request())]"],
+      ["new Response(blob)", "[new Response(new Blob([bytes()]))]"],
+      [
+        "new Response(formData)",
+        "(form => (form.append('a', new Blob([bytes()])), [new Response(form)]))(new FormData())",
+      ],
+      [
+        "a File of response.formData()",
+        "(form => (form.append('a', new Blob([bytes()]), 'a'), new Response(form).formData().then(form => [form.get('a')])))(new FormData())",
+      ],
+    ])("%s", async (_, kept) => {
+      const { reported, shallow } = await measure(kept);
+      once(reported);
+      expect(shallow[0]).toBeGreaterThanOrEqual(size);
+    });
+
+    it("a small slice of a Blob", async () => {
+      once(
+        (await measure("(blob => Array.from({ length: 100 }, () => blob.slice(0, 10)))(new Blob([bytes()]))")).reported,
+      );
+    });
+
+    it("the clone of a body that was read", async () => {
+      const kept =
+        "(async response => { const clone = response.clone(); await response.bytes(); return [clone, response]; })(new Response(bytes()))";
+      const { reported, shallow } = await measure(kept);
+      once(reported);
+      expect(shallow[0]).toBeGreaterThanOrEqual(size);
+      expect(shallow[1]).toBeLessThan(size);
+    });
+  });
+
+  describe.concurrent("the GC counts the bytes once for all that hold them", () => {
+    it.each([
+      [
+        "a Response and 100 clones",
+        "(response => [response, ...Array.from({ length: 100 }, () => response.clone())])(new Response(bytes()))",
+      ],
+      [
+        "a Request and 100 clones",
+        "(request => [request, ...Array.from({ length: 100 }, () => request.clone())])(request())",
+      ],
+      [
+        "a Blob and 100 slices",
+        "(blob => [blob, ...Array.from({ length: 100 }, () => blob.slice())])(new Blob([bytes()]))",
+      ],
+      [
+        "a Blob and 100 Responses of it",
+        "(blob => [blob, ...Array.from({ length: 100 }, () => new Response(blob))])(new Blob([bytes()]))",
+      ],
+      [
+        "a Response and the Blob of its body",
+        "(async response => [await response.blob(), response])(new Response(bytes()))",
+      ],
+    ])("%s", async (_, kept) => {
+      const { reported, shallow } = await measure(kept);
+      once(reported);
+      expect(shallow[0]).toBeGreaterThanOrEqual(size);
+    });
+  });
+
+  describe.concurrent("the GC counts nothing", () => {
+    it.each([
+      [
+        "for a body and its clone once both are read",
+        "(async response => { const clone = response.clone(); await response.bytes(); await clone.bytes(); return [response, clone]; })(new Response(bytes()))",
+      ],
+      ["for a body that was read", "(async response => (await response.bytes(), [response]))(new Response(bytes()))"],
+      [
+        "for the bytes of a file",
+        `(async () => { await Bun.write("big.bin", bytes()); return [new Response(Bun.file("big.bin")), Bun.file("big.bin")]; })()`,
+      ],
+    ])("%s", async (_, kept) => {
+      const { reported, shallow } = await measure(kept);
+      expect(reported).toBeLessThan(size);
+      expect(shallow[0]).toBeLessThan(size);
+    });
+  });
 });

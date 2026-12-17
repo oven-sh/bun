@@ -203,7 +203,10 @@ pub enum BlobInterface {
 /// `#[repr(transparent)]`, so `#[repr(C)]` field layout is unchanged.
 #[repr(C)]
 pub struct Blob {
+    /// What the JS object reports to the GC beside `shared_payload`.
     pub reported_estimated_size: Cell<usize>,
+    /// The bytes of a [`Store`] that owns them, which every object that holds the store reports under one key.
+    pub shared_payload: crate::bindgen::SharedPayload,
     pub size: Cell<SizeType>,
     pub offset: Cell<SizeType>,
     pub store: JsCell<Option<RefPtr<Store>>>,
@@ -224,6 +227,7 @@ impl Default for Blob {
     fn default() -> Self {
         Self {
             reported_estimated_size: Cell::new(0),
+            shared_payload: Default::default(),
             size: Cell::new(0),
             offset: Cell::new(0),
             store: JsCell::new(None),
@@ -311,6 +315,7 @@ impl Blob {
     /// the caller adopts the existing +1. `None` if already detached.
     #[inline]
     pub fn take_store(&self) -> Option<RefPtr<Store>> {
+        self.shared_payload.publish(None);
         self.store.replace(None)
     }
 
@@ -352,10 +357,17 @@ impl Blob {
         }
     }
 
+    /// What the store owns, for a heap snapshot: each Blob that holds it shows the bytes.
+    pub fn store_memory_cost(&self) -> usize {
+        let payload = self.store().and_then(|store| store.shared_payload());
+        payload.map_or(0, |(_, size)| size)
+    }
+
     /// Release the store ref without
     /// dropping `self`.
     #[inline]
     pub fn detach(&self) {
+        self.shared_payload.publish(None);
         self.store.set(None);
     }
 
@@ -364,6 +376,7 @@ impl Blob {
     pub fn dupe(&self) -> Blob {
         Blob {
             reported_estimated_size: Cell::new(self.reported_estimated_size.get()),
+            shared_payload: Default::default(),
             size: Cell::new(self.size.get()),
             offset: Cell::new(self.offset.get()),
             store: JsCell::new(self.store.get().clone()),
@@ -501,6 +514,8 @@ pub mod store {
         pub mime_type: MimeType,
         ref_count: bun_ptr::ThreadSafeRefCount<Store>,
         pub is_all_ascii: IsAllAscii,
+        /// An object has reported the bytes to a GC as allocated.
+        claimed: AtomicBool,
     }
 
     /// Tri-state "are the bytes all ASCII", learned lazily by whichever
@@ -832,6 +847,7 @@ pub mod store {
                 mime_type,
                 ref_count: bun_ptr::ThreadSafeRefCount::init(),
                 is_all_ascii: IsAllAscii::default(),
+                claimed: AtomicBool::new(false),
             }
         }
 
@@ -858,6 +874,36 @@ pub mod store {
                     }
                 }
                 Data::S3(s3) => Some(s3.pathlike.slice()),
+            }
+        }
+
+        /// The key and the size of the bytes that the store owns, for [`crate::bindgen::SharedPayload`]. A Blob, a
+        /// Request and a Response that hold the store all report them, so they are counted while any of these lives.
+        /// `None` for what is not on the heap: a file, an S3 object, static bytes.
+        pub fn shared_payload(&self) -> Option<(usize, usize)> {
+            let Data::Bytes(bytes) = &self.data else {
+                return None;
+            };
+            if matches!(bytes.storage, Storage::Static(_)) {
+                return None;
+            }
+            let size =
+                core::mem::size_of::<Self>() + bytes.stored_name.len() + bytes.len() as usize;
+            Some((crate::bindgen::SharedPayload::key_of(self), size))
+        }
+
+        /// The size of [`Self::shared_payload`] for the first object that holds the store, which reports the bytes to
+        /// the GC as allocated. Zero for the others.
+        pub fn claim_shared_payload(&self) -> usize {
+            match self.shared_payload() {
+                Some((_, size))
+                    if !self
+                        .claimed
+                        .swap(true, core::sync::atomic::Ordering::Relaxed) =>
+                {
+                    size
+                }
+                _ => 0,
             }
         }
 

@@ -192,10 +192,10 @@ pub fn print_subject_alt_name(cert: &X509) -> Result<Option<Vec<u8>>, SubjectAlt
 }
 
 /// `false` if there is no entry, or one cannot be printed.
-pub fn for_each_info_access(
+pub fn for_each_info_access<E: From<AllocError>>(
     cert: &X509,
-    mut f: impl FnMut(&[u8], AltName<'_>) -> Result<(), AllocError>,
-) -> Result<bool, AllocError> {
+    mut f: impl FnMut(&[u8], AltName<'_>) -> Result<(), E>,
+) -> Result<bool, E> {
     let _pop = MarkPopErrorOnReturn::new();
     let info_access = cert.info_access();
     let mut has_any = false;

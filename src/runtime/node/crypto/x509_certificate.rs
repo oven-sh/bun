@@ -18,6 +18,7 @@ use bun_crypto::{ParseCertificatesError, x509};
 use bun_jsc::ErrorCode;
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result};
 use bun_jsc::js_object::Identifier;
+use bun_jsc::legacy_certificate::SharedMembers;
 
 use super::byte_source::{ByteSource, Bytes};
 use super::key_object::KeyObject;
@@ -25,12 +26,15 @@ use super::util::{
     Buffer, EXPECTED_STRING_OR_VIEW, Text, default_error_message, error_with_code, lookup_keyword,
     operation_failed, take_crypto_error, validate_options,
 };
+use crate::generated_bindgen::x509_certificate::js_X509Certificate;
 
 pub(crate) struct X509Certificate {
     x509: OwnedX509,
     /// Cached: computing it encodes the certificate.
     estimated_size: usize,
 }
+
+type Object<'a> = JsWrapper<'a, X509Certificate>;
 
 #[cold]
 fn x509_operation_failed<'a>(heap: &JsHeap<'a>) -> Error<'a> {
@@ -128,7 +132,7 @@ impl X509Certificate {
         }
     }
 
-    pub(crate) fn create<'a>(heap: &JsHeap<'a>, x509: OwnedX509) -> JsWrapper<'a, Self> {
+    pub(crate) fn create<'a>(heap: &JsHeap<'a>, x509: OwnedX509) -> Object<'a> {
         Self::new(x509).into_js(heap.default_realm())
     }
 
@@ -327,8 +331,47 @@ impl X509Certificate {
         heap.try_create_latin1_string(&self.x509.to_pem().ok_or(AllocError)?)
     }
 
-    pub(crate) fn to_legacy_object<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a>> {
-        heap.create_legacy_certificate(&self.x509)
+    pub(crate) fn to_legacy_object<'a>(
+        &self,
+        this: Object<'a>,
+        cx: &mut JsScope<'a>,
+    ) -> Result<'a, JsLocal<'a>> {
+        use js_X509Certificate as js;
+        let heap = &cx.heap;
+        let cached = |get: fn(Object<'a>, &JsHeap<'a>) -> Option<JsLocal<'a>>,
+                      set: fn(Object<'a>, &JsHeap<'a>, Text<'a>),
+                      create: fn(&Self, &JsHeap<'a>) -> Result<'a, Text<'a>>| {
+            match get(this, heap).and_then(JsLocal::as_string) {
+                Some(text) => Ok(text),
+                None => create(self, heap).inspect(|&text| set(this, heap, text)),
+            }
+        };
+        let shared = SharedMembers {
+            subject_alt_name: match js::subject_alt_name(this, heap) {
+                None => (heap.create_x509_subject_alt_name(&self.x509)?)
+                    .inspect(|&names| js::set_subject_alt_name(this, heap, names)),
+                names => names,
+            },
+            valid_from: cached(js::valid_from, js::set_valid_from, Self::get_valid_from)?,
+            valid_to: cached(js::valid_to, js::set_valid_to, Self::get_valid_to)?,
+            fingerprint: cached(js::fingerprint, js::set_fingerprint, Self::get_fingerprint)?,
+            fingerprint256: cached(
+                js::fingerprint256,
+                js::set_fingerprint256,
+                Self::get_fingerprint256,
+            )?,
+            fingerprint512: cached(
+                js::fingerprint512,
+                js::set_fingerprint512,
+                Self::get_fingerprint512,
+            )?,
+            serial_number: cached(
+                js::serial_number,
+                js::set_serial_number,
+                Self::get_serial_number,
+            )?,
+        };
+        cx.create_legacy_certificate(&self.x509, &shared)
     }
 
     fn create_time_string<'a>(

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe } from "harness";
 import { X509Certificate, createPrivateKey, createPublicKey, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
@@ -439,7 +440,31 @@ describe("X509Certificate.subjectAltName", () => {
       }),
     );
     expect(cert.toLegacyObject().subjectaltname).toBe("DNS:");
+    expect(() => cert.subjectAltName).toThrow("Failed to format subject alternative name");
   });
+});
+
+test.each([
+  ["with", wildcardSanCertPem],
+  ["without", cnOnlyCertPem],
+])("toLegacyObject() and the getters agree in either order, %s subjectAltName", (_, pem) => {
+  const fromGetters = (cert: X509Certificate) => ({
+    subjectaltname: cert.subjectAltName,
+    valid_from: cert.validFrom,
+    valid_to: cert.validTo,
+    fingerprint: cert.fingerprint,
+    fingerprint256: cert.fingerprint256,
+    fingerprint512: cert.fingerprint512,
+    serialNumber: cert.serialNumber,
+  });
+  const gettersFirst = new X509Certificate(pem);
+  const expected = fromGetters(gettersFirst);
+  expect(gettersFirst.toLegacyObject()).toMatchObject(expected);
+
+  const objectFirst = new X509Certificate(pem);
+  expect(objectFirst.toLegacyObject()).toMatchObject(expected);
+  expect(objectFirst.toLegacyObject()).toMatchObject(expected);
+  expect(fromGetters(objectFirst)).toEqual(expected);
 });
 
 describe("X509Certificate getters that fail", () => {
@@ -553,6 +578,37 @@ describe("X509Certificate names and object identifiers", () => {
   ])("an attribute whose value is a %s is decoded", (_, value, text) => {
     const subject = dn([CN, value], [CN, utf8("second")]);
     expect<object>(createCertificate({ subject }).toLegacyObject().subject).toEqual({ CN: [text, "second"] });
+  });
+
+  test("what comes again is collected in the legacy object, and runs no inherited setter", async () => {
+    const OU = "2.5.4.11";
+    const subject = dn([OU, utf8("a")], [CN, utf8("x")], [OU, utf8("b")], [OU, utf8("c")]);
+    const access = (method: number, uri: string) => seq(oid(`1.3.6.1.5.5.7.48.${method}`), tlv(0x86, Buffer.from(uri)));
+    const entries = seq(access(1, "a"), access(2, "x"), access(1, "b"), access(1, "c"));
+    const cert = createCertificate({ subject, extensions: [extension(AIA, entries)] });
+    // An indexed setter on a prototype slows down every array of the process for good.
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const cert = new (require("node:crypto").X509Certificate)(process.env.CERT);
+         let calls = 0;
+         for (const key of ["OU", "OCSP - URI", 0, 1, 2]) Object.defineProperty(Object.prototype, key, { set: () => calls++ });
+         const { subject, infoAccess } = cert.toLegacyObject();
+         console.log(JSON.stringify({ subject, infoAccess, calls }));`,
+      ],
+      env: { ...bunEnv, CERT: cert.toString() },
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout.trim()).toBe(
+      JSON.stringify({
+        subject: { OU: ["a", "b", "c"], CN: "x" },
+        infoAccess: { "OCSP - URI": ["a", "b", "c"], "CA Issuers - URI": ["x"] },
+        calls: 0,
+      }),
+    );
+    expect(exitCode).toBe(0);
   });
 
   test("an attribute whose value has no text is left out of the legacy object", () => {

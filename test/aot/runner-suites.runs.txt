@@ -6,6 +6,7 @@
 # In these a test of the fixture fails for it: what the body of an importer took from the mocked module stays (`export const captured = value`,
 # `const dep = require("dep")`), two instances are wanted at one time, or the test counts the runs. What an importer reads late follows the mock.
 test/js/bun/test/mock/mock-module.test.ts: a module mocked without a factory > a mocked package that another package imports > later files mock a package that a library loaded while the first file mocked it
+test/js/bun/test/mock/mock-module.test.ts: a module mocked without a factory > a mocked package that another package imports > vi.mock() in a helper reaches importers that have already run > from a hook, after vi.importActual() []
 test/js/bun/test/mock/mock-module.test.ts: a module mocked without a factory > a mocked package that another package imports > vi.mock() in a helper reaches importers that have already run > from a hook, after vi.resetModules() and a garbage collection ["--isolate"]
 test/js/bun/test/mock/mock-module.test.ts: a module mocked without a factory > a mocked package that another package imports > vi.mock() in a helper reaches importers that have already run > from a hook, after vi.resetModules() and a garbage collection ["--isolate=modules"]
 test/js/bun/test/mock/mock-module.test.ts: a module mocked without a factory > a mocked package that another package imports > vi.mock() in a helper reaches importers that have already run > from a hook, after vi.resetModules() and a garbage collection []

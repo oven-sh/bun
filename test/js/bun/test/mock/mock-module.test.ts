@@ -1802,6 +1802,27 @@ describe.concurrent("a module mocked without a factory", () => {
         );
       });
 
+      test.each(isolationFlags)("from a hook, after vi.importActual() %j", async args => {
+        const test = (imports: string) => `
+          import { beforeEach, expect, test, vi } from "bun:test";
+          ${imports}
+          beforeEach(() => void vi.mock("esm", () => ({ who: () => "mock" })));
+          test("reads", () => expect(who()[0]).toBe("mock"));
+        `;
+        await expectFixturesToPass(
+          {
+            ...helper,
+            "a.test.js": test(`await vi.importActual("esm"); const { who } = await import("./app.js");`),
+            "b.test.js": reads("real", `import { who } from "./app.js";`),
+            "c.test.js": test(`await vi.importActual("esm"); const { who } = await import("./app.js");`),
+            "d.test.js": reads("real", `import { who } from "./app.js";`),
+            "e.test.js": test(`const { who } = await vi.importActual("./app.js");`),
+          },
+          5,
+          args,
+        );
+      });
+
       test.each(isolationFlags)("from a hook, but not what a preload loaded %j", async args => {
         const test = `
           import { beforeEach, expect, test, vi } from "bun:test";

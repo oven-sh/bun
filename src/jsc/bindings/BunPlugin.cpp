@@ -6924,7 +6924,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     if (keepsLoadedModule && loaded.esmNamespace && hasUnevaluatedImporter(globalObject, loaded.esmNamespace->moduleRecord(), callerPath(vm, callframe)))
         keepsLoadedModule = false;
     // Nothing loads the test file again, or what it has linked already, so only a patch reaches that too.
-    if (keepsLoadedModule && !isDoMock && !wasLoadedByImportActual && isInNodeModules(specifier) && loaded.esmNamespace && isLinkedToOwnCode(globalObject, loaded.esmNamespace->moduleRecord(), callerPath(vm, callframe)))
+    if (keepsLoadedModule && !isDoMock && isInNodeModules(specifier) && loaded.esmNamespace && isLinkedToOwnCode(globalObject, loaded.esmNamespace->moduleRecord(), callerPath(vm, callframe)))
         keepsLoadedModule = false;
 #if ENABLE(AOT)
     bool didEvictPreloadMock = false;
@@ -7972,6 +7972,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionImportActualModule, (JSC::JSGlobalObject * le
         Bun::recordRepeatedFileRun(globalObject, specifier.key, "an earlier test file mocked a later run of it"_s);
     isLoaded |= loaded.compiledModule && JSC::AOT::hasStartedLoading(globalObject, *loaded.compiledModule) && !JSC::AOT::wasReleasedByLoader(globalObject, *loaded.compiledModule);
 #endif
+    globalObject->onLoadPlugins.modulesImportedByTestFile.add(specifier.key);
     // What a preload loads is given back to the next test file under its own key.
     if (!isLoaded && !JSMock__isInPreload(globalObject))
         globalObject->onLoadPlugins.loadedByImportActual.add(specifier.key);

@@ -659,7 +659,7 @@ pub(crate) mod command {
     /// ambiguous (bare name like `run`/`x`, a leading `-flag`, a `node`/`bunx`
     /// shim, no args at all) falls through to `which()` unchanged.
     #[inline]
-    fn looks_like_run_entrypoint(arg: &[u8]) -> bool {
+    pub(crate) fn looks_like_run_entrypoint(arg: &[u8]) -> bool {
         // Empty or option-like: let `which()`'s leading-flag skip loop handle it.
         let Some(&first) = arg.first() else {
             return false;
@@ -735,24 +735,39 @@ pub(crate) mod command {
             }
         }
 
-        // `bun --cwd <dir> lint`: `<dir>` is the value of a flag.
         let starts_with_flag = argv.get(1).is_some_and(|it| it.starts_with(b"-"));
-        if starts_with_flag && let Some(it) = super::script_or_command::command_after_flags() {
-            first_arg_name = it;
+        if starts_with_flag {
+            use super::script_or_command::{NAME_AFTER_FLAGS, command_after_flags};
+            match command_after_flags(first_arg_name) {
+                Some(it) => first_arg_name = NAME_AFTER_FLAGS.get_or_init(|| it),
+                None => return Tag::AutoCommand,
+            }
         }
 
+        match command_named(first_arg_name) {
+            Tag::BuildCommand if starts_with_flag => {
+                super::script_or_command::command_that_reads_like_build()
+            }
+            tag if FormerScript::of(tag)
+                .is_some_and(super::script_or_command::is_of_the_project) =>
+            {
+                Tag::AutoCommand
+            }
+            tag => tag,
+        }
+    }
+
+    /// The command that `name` spells, or `AutoCommand`.
+    pub(crate) fn command_named(name: &[u8]) -> Tag {
         type RootCommandMatcher = strings::ExactSizeMatcher<12>;
-        let x = RootCommandMatcher::r#match(first_arg_name);
+        let x = RootCommandMatcher::r#match(name);
         // PERF: `if x == const` is a chain of compares rather than a jump
         // table on the packed u96 — profile if it shows up on a hot path.
         if x == RootCommandMatcher::case(b"init") {
             return Tag::InitCommand;
         }
         if x == RootCommandMatcher::case(b"build") || x == RootCommandMatcher::case(b"bun") {
-            return match starts_with_flag {
-                true => super::script_or_command::command_that_reads_like_build(),
-                false => Tag::BuildCommand,
-            };
+            return Tag::BuildCommand;
         }
         if x == RootCommandMatcher::case(b"discord") {
             return Tag::DiscordCommand;
@@ -779,7 +794,7 @@ pub(crate) mod command {
             return Tag::ReplCommand;
         }
         if x == RootCommandMatcher::case(b"i") || x == RootCommandMatcher::case(b"install") {
-            for arg in argv.iter() {
+            for arg in bun::argv().iter() {
                 if arg == b"-g" || arg == b"--global" {
                     return Tag::AddCommand;
                 }
@@ -836,28 +851,16 @@ pub(crate) mod command {
             return Tag::AuditCommand;
         }
         if x == RootCommandMatcher::case(b"compile") {
-            return match super::script_or_command::is_of_the_project(FormerScript::Compile) {
-                true => Tag::AutoCommand,
-                false => Tag::CompileCommand,
-            };
+            return Tag::CompileCommand;
         }
         if x == RootCommandMatcher::case(b"check") {
-            return match super::script_or_command::is_of_the_project(FormerScript::Check) {
-                true => Tag::AutoCommand,
-                false => Tag::CheckCommand,
-            };
+            return Tag::CheckCommand;
         }
         if x == RootCommandMatcher::case(b"lint") {
-            return match super::script_or_command::is_of_the_project(FormerScript::Lint) {
-                true => Tag::AutoCommand,
-                false => Tag::LintCommand,
-            };
+            return Tag::LintCommand;
         }
         if x == RootCommandMatcher::case(b"fmt") {
-            return match super::script_or_command::is_of_the_project(FormerScript::Fmt) {
-                true => Tag::AutoCommand,
-                false => Tag::FormatCommand,
-            };
+            return Tag::FormatCommand;
         }
         if x == RootCommandMatcher::case(b"info") {
             return Tag::InfoCommand;

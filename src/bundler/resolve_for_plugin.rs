@@ -27,7 +27,7 @@ impl BundleV2<'_> {
         if let Some(files) = self.file_map {
             let importer = bun_paths::Path::from_parts(&[resolve_dir, b"importer"]);
             let arena = bun_alloc::Arena::new();
-            if let Some(result) = files.resolve(&arena, &importer, specifier, kind) {
+            if let Some(result) = files.resolve(&arena, &importer, None, specifier, kind) {
                 return Some(to_answer(&result, specifier));
             }
         }

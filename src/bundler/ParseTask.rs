@@ -80,6 +80,8 @@ pub struct ParseTask<'a> {
     pub(crate) loader: Option<Loader>,
     /// Of the import that the file is loaded for.
     pub(crate) import_attributes: Option<bun_ast::ImportAttributes<'a>>,
+    /// The `resolveDir` that an onLoad callback returned.
+    pub(crate) resolve_dir: Option<Box<[u8]>>,
     pub(crate) jsx: options::jsx::Pragma,
     pub(crate) source_index: Index,
     pub task: ThreadPoolLib::Task,
@@ -275,6 +277,7 @@ impl<'a> ParseTask<'a> {
             is_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
+            resolve_dir: None,
         }
     }
 
@@ -318,6 +321,7 @@ impl Default for ParseTask<'_> {
             is_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
+            resolve_dir: None,
         }
     }
 }
@@ -615,6 +619,7 @@ pub mod parse_worker {
             is_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
+            resolve_dir: None,
         };
         let source = Source {
             path: bun_paths::fs::Path {
@@ -1218,7 +1223,7 @@ pub mod parse_worker {
                 if let Err(e) = css_ast.minify(
                     bump,
                     &bun_css::MinifyOptions {
-                        targets: bun_css::Targets::for_bundler_target(topts.target),
+                        targets: topts.css_targets(topts.target),
                         unused_symbols: Default::default(),
                     },
                     &extra,
@@ -2133,6 +2138,7 @@ pub mod parse_worker {
         opts.macro_remap = Some(macro_remap);
         opts.package_version = task.package_version.slice();
         opts.import_meta_glob = import_meta_glob;
+        opts.resolve_dir = (task.resolve_dir.as_deref()).map(|dir| &*bump.alloc_slice_copy(dir));
 
         opts.features.allow_runtime = !task.source_index.is_runtime();
         opts.features.unwrap_commonjs_to_esm =

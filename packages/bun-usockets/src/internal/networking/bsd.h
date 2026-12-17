@@ -297,8 +297,8 @@ us_fd_t bsd_create_listen_socket(const char *host, int port, int options, int* e
 
 us_fd_t bsd_create_listen_socket_unix(const char *path, size_t pathlen, int* error);
 
-/* Creates an UDP socket bound to the hostname and port */
-us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *err);
+/* Creates an UDP socket bound to the hostname and port. See us_socket_group_listen for the out-params. */
+us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *error, int *dns_error);
 
 us_fd_t bsd_create_connect_socket(struct sockaddr_storage *addr, struct sockaddr_storage *local_addr);
 

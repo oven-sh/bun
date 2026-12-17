@@ -382,6 +382,7 @@ impl DevServer {
             script_requests: Vec::new(),
             resolution_failure_entries: Default::default(),
             pending_request,
+            _in_flight: BundleInFlight::new(self.vm()),
         });
 
         self.next_bundle.route_queue.clear_retaining_capacity();

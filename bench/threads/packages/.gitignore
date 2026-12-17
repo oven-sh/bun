@@ -1,0 +1,5 @@
+node_modules
+out
+db
+package-lock.json
+bun.lock

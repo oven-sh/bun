@@ -1,0 +1,238 @@
+{
+  "stateReadFromSource": "Found by reading the source, not confirmed by instrumentation, and not exhaustive. Files are under node_modules. Indirect dependencies are not pinned.",
+  "measured": "Bun 1.5.0, release build, Linux x64, 10 cores: node run.mjs <bun> both --threads=1,8,serial --runs=3 --jobs=3 --timeout=15. A case with a \"launches\" comment gets that many processes for each 8-thread run.",
+  "cases": {
+    "acorn": {
+      "kind": "none seen",
+      "stateReadFromSource": [{"file": "acorn/dist/acorn.js", "variables": ["regexpCache", "skipWhiteSpace.lastIndex"]}],
+      "note": "Both are harmless: the cache stores equal values, and lastIndex is set before each match.",
+      "source": {"1": {"ok": 3}, "8": {"ok": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"ok": 3}, "serial": {"ok": 3}}
+    },
+    "app-express": {
+      "kind": "current-state variable",
+      "stateReadFromSource": [{"file": "router/lib/layer.js", "variables": ["this.params", "this.path"]}, {"file": "iconv-lite/lib/index.js", "variables": ["module.exports.encodings"]}],
+      "note": "The threads share one app.",
+      "source": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}}
+    },
+    "app-pg": {
+      "kind": "scratch buffer",
+      "stateReadFromSource": [{"file": "pg-protocol/dist/serializer.js", "variables": ["writer"]}],
+      "source": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}}
+    },
+    "app-react": {
+      "kind": "current-state variable",
+      "stateReadFromSource": [{"file": "react/cjs/react.production.js", "variables": ["ReactSharedInternals.H"]}, {"file": "react-dom/cjs/react-dom-server-legacy.browser.production.js", "variables": ["currentlyRenderingComponent", "workInProgressHook", "currentActiveSnapshot", "context._currentValue2"]}],
+      "note": "From source, the .development.js files load instead.",
+      "source": {"1": {"ok": 3}, "8": {"wrong": 1, "throw": 2}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"throw": 1, "wrong": 2}, "serial": {"ok": 3}}
+    },
+    "css-tree": {
+      "kind": "current-state variable",
+      "stateReadFromSource": [{"file": "css-tree/cjs/parser/create.cjs", "variables": ["parser"]}, {"file": "css-tree/cjs/utils/List.cjs", "variables": ["releasedCursors"]}],
+      "source": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}}
+    },
+    "execa": {
+      "kind": "process-wide state",
+      "stateReadFromSource": [{"file": "signal-exit/dist/mjs/index.js", "variables": ["#loaded", "#emitter.count", "listeners", "process.emit", "process.reallyExit"]}],
+      "source": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}}
+    },
+    "express-import": {
+      "kind": "lazy init",
+      "stateReadFromSource": [{"file": "iconv-lite/lib/index.js", "variables": ["module.exports.encodings"]}],
+      "source": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}}
+    },
+    "express-require": {
+      "kind": "lazy init",
+      "stateReadFromSource": [{"file": "iconv-lite/lib/index.js", "variables": ["module.exports.encodings"]}],
+      "source": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}}
+    },
+    "express+main": {
+      "kind": "lazy init",
+      "stateReadFromSource": [{"file": "iconv-lite/lib/index.js", "variables": ["module.exports.encodings"]}],
+      "source": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}}
+    },
+    "graceful-fs": {
+      "kind": "none seen",
+      "stateReadFromSource": [{"file": "graceful-fs/graceful-fs.js", "variables": ["retryTimer"]}],
+      "note": "Harmless here: every close stores undefined.",
+      "source": {"1": {"ok": 3}, "8": {"ok": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"ok": 3}, "serial": {"ok": 3}}
+    },
+    "handlebars": {
+      "kind": "current-state variable",
+      "stateReadFromSource": [{"file": "handlebars/dist/cjs/handlebars/compiler/parser.js", "variables": ["lexer"]}],
+      "source": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}}
+    },
+    "highlight.js": {
+      "kind": "lazy init",
+      "stateReadFromSource": [{"file": "highlight.js/lib/core.js", "variables": ["mode.isCompiled", "mode.keywords", "matcher.lastIndex", "matcher.regexIndex"]}],
+      "note": "Once a language is compiled, the position of its matcher still races.",
+      "source": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"wrong": 1, "throw": 2}, "serial": {"ok": 3}}
+    },
+    "katex": {
+      "kind": "lazy init",
+      "stateReadFromSource": [{"file": "katex/dist/katex.mjs", "variables": ["fontMetricsBySizeIndex"]}],
+      "source": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}}
+    },
+    "lru-cache": {
+      "kind": "current-state variable",
+      "stateReadFromSource": [{"file": "lru-cache/dist/esm/node/index.min.js", "variables": ["#o"]}],
+      "note": "Stack.#constructing before minification.",
+      "source": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}}
+    },
+    "magic-string": {
+      "kind": "scratch buffer",
+      "stateReadFromSource": [{"file": "magic-string/dist/index.mjs", "variables": ["scratch"]}],
+      "source": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}}
+    },
+    "mysql2": {
+      "kind": "cache",
+      "stateReadFromSource": [{"file": "mysql2/lib/parsers/parser_cache.js", "variables": ["parserCache"]}, {"file": "mysql2/lib/parsers/string.js", "variables": ["decoderCache"]}, {"file": "iconv-lite/lib/index.js", "variables": ["module.exports.encodings"]}],
+      "note": "The caches are written inside lru.min.",
+      "source": {"1": {"ok": 3}, "8": {"wrong": 2, "throw": 1}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"wrong": 1, "throw": 2}, "serial": {"ok": 3}}
+    },
+    "noble-hashes": {
+      "kind": "scratch buffer",
+      "stateReadFromSource": [{"file": "@noble/hashes/sha2.js", "variables": ["SHA256_W", "SHA512_W_H", "SHA512_W_L"]}],
+      "source": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}}
+    },
+    "pg-import": {
+      "kind": "scratch buffer",
+      "stateReadFromSource": [{"file": "pg-protocol/dist/serializer.js", "variables": ["writer"]}],
+      "source": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}}
+    },
+    "pg-require": {
+      "kind": "scratch buffer",
+      "stateReadFromSource": [{"file": "pg-protocol/dist/serializer.js", "variables": ["writer"]}],
+      "source": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}}
+    },
+    "pg+main": {
+      "kind": "scratch buffer",
+      "stateReadFromSource": [{"file": "pg-protocol/dist/serializer.js", "variables": ["writer"]}],
+      "source": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}}
+    },
+    "postgres": {
+      "kind": "scratch buffer",
+      "stateReadFromSource": [{"file": "postgres/src/bytes.js", "variables": ["buffer", "b.i"]}],
+      "source": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}}
+    },
+    "prettier": {
+      "kind": "current-state variable",
+      "stateReadFromSource": [{"file": "prettier/plugins/typescript.mjs", "variables": ["bt"]}, {"file": "prettier/index.mjs", "variables": ["init_production_plugins", "plugins"]}],
+      "note": "bt is the minified parsingContext, one of the bundled parser's variables. From source, the lazy init in index.mjs usually fails first. It also fails when an await moves the caller to another thread.",
+      "source": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}}
+    },
+    "proper-lockfile": {
+      "kind": "none seen",
+      "stateReadFromSource": [{"file": "proper-lockfile/lib/lockfile.js", "variables": ["locks"]}],
+      "note": "Harmless here: threads write different keys, or one key while they hold the lock on disk.",
+      "source": {"1": {"ok": 3}, "8": {"ok": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"ok": 3}, "serial": {"ok": 3}}
+    },
+    "react-import": {
+      "kind": "current-state variable",
+      "stateReadFromSource": [{"file": "react/cjs/react.production.js", "variables": ["ReactSharedInternals.H"]}, {"file": "react-dom/cjs/react-dom-server-legacy.browser.production.js", "variables": ["currentlyRenderingComponent", "workInProgressHook", "currentActiveSnapshot", "context._currentValue2"]}],
+      "note": "From source, the .development.js files load instead.",
+      "source": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"throw": 2, "wrong": 1}, "serial": {"ok": 3}}
+    },
+    "react-require": {
+      "kind": "current-state variable",
+      "stateReadFromSource": [{"file": "react/cjs/react.production.js", "variables": ["ReactSharedInternals.H"]}, {"file": "react-dom/cjs/react-dom-server-legacy.browser.production.js", "variables": ["currentlyRenderingComponent", "workInProgressHook", "currentActiveSnapshot", "context._currentValue2"]}],
+      "note": "From source, the .development.js files load instead.",
+      "source": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}}
+    },
+    "react+main": {
+      "kind": "current-state variable",
+      "stateReadFromSource": [{"file": "react/cjs/react.production.js", "variables": ["ReactSharedInternals.H"]}, {"file": "react-dom/cjs/react-dom-server-legacy.browser.production.js", "variables": ["currentlyRenderingComponent", "workInProgressHook", "currentActiveSnapshot", "context._currentValue2"]}],
+      "note": "From source, the .development.js files load instead.",
+      "source": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}}
+    },
+    "signal-exit": {
+      "kind": "process-wide state",
+      "stateReadFromSource": [{"file": "signal-exit/dist/mjs/index.js", "variables": ["#loaded", "#emitter.count", "listeners", "process.emit", "process.reallyExit"]}],
+      "source": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}}
+    },
+    "source-map-js": {
+      "kind": "cache",
+      "stateReadFromSource": [{"file": "source-map-js/lib/util.js", "variables": ["cache"]}],
+      "note": "In lruMemoize.",
+      "source": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}}
+    },
+    "stylelint": {
+      "kind": "current-state variable",
+      "stateReadFromSource": [{"file": "css-tree/lib/parser/create.js", "variables": ["parser"]}, {"file": "css-tree/lib/utils/List.js", "variables": ["releasedCursors"]}, {"file": "stylelint/lib/rules/index.mjs", "variables": ["ruleCache"]}],
+      "note": "It also fails when awaiting a promise of ruleCache moves the caller to another thread, which can keep the calls from overlapping.",
+      "source": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}}
+    },
+    "svgo": {
+      "kind": "current-state variable",
+      "stateReadFromSource": [{"file": "css-tree/lib/parser/create.js", "variables": ["parser"]}, {"file": "css-tree/lib/utils/List.js", "variables": ["releasedCursors"]}, {"file": "csso/node_modules/css-tree/lib/parser/create.js", "variables": ["parser"]}, {"file": "svgo/plugins/_transforms.js", "variables": ["regNumericValues"]}],
+      "source": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}}
+    },
+    "svgo-transforms": {
+      "kind": "/g regex",
+      "stateReadFromSource": [{"file": "svgo/plugins/_transforms.js", "variables": ["regNumericValues"]}],
+      "source": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"wrong": 3}, "serial": {"ok": 3}}
+    },
+    "ttlcache": {
+      "kind": "none seen",
+      "stateReadFromSource": [],
+      "note": "Each thread has its own cache.",
+      "source": {"1": {"ok": 3}, "8": {"ok": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"ok": 3}, "serial": {"ok": 3}}
+    },
+    "typescript": {
+      "kind": "current-state variable",
+      "stateReadFromSource": [{"file": "typescript/lib/typescript.js", "variables": ["scanner2", "sourceText", "currentToken", "parsingContext"]}],
+      "note": "In the Parser namespace.",
+      "source": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}}
+    },
+    "zod-import": {
+      "kind": "current-state variable",
+      "stateReadFromSource": [{"file": "zod/v4/core/core.js", "variables": ["_zodDesc"]}, {"file": "zod/v4/core/errors.js", "variables": ["_issuesDesc"]}, {"file": "zod/v4/core/util.js", "variables": ["installing"]}],
+      "source": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}}
+    },
+    "zod-require": {
+      "kind": "current-state variable",
+      "stateReadFromSource": [{"file": "zod/v4/core/core.cjs", "variables": ["_zodDesc"]}, {"file": "zod/v4/core/errors.cjs", "variables": ["_issuesDesc"]}, {"file": "zod/v4/core/util.cjs", "variables": ["installing"]}],
+      "source": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}}
+    },
+    "zod+main": {
+      "kind": "current-state variable",
+      "stateReadFromSource": [{"file": "zod/v4/core/core.js", "variables": ["_zodDesc"]}, {"file": "zod/v4/core/errors.js", "variables": ["_issuesDesc"]}, {"file": "zod/v4/core/util.js", "variables": ["installing"]}],
+      "source": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}},
+      "compiled": {"1": {"ok": 3}, "8": {"throw": 3}, "serial": {"ok": 3}}
+    }
+  }
+}

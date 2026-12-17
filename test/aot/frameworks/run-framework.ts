@@ -3,7 +3,7 @@ import { bunEnv, bunExe, isASAN, isWindows, nodeExe, tempDir } from "harness";
 import { cpSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
-import { moreBuildFlags } from "../harness/commands";
+import { limitOfARun, limitWithASAN, moreBuildFlags } from "../harness/commands";
 import { run as runCommand } from "../harness/run";
 import { test } from "../supported";
 
@@ -86,12 +86,22 @@ async function run(cwd: string, cmd: string[], variables: typeof env = env) {
   return { output: exitCode === 0 ? "" : stdout + stderr, exitCode };
 }
 
+// A server answers its first request in a second or two, and makes a page again in less. One that does neither in this time never will.
+const patience = isASAN ? limitWithASAN : limitOfARun;
+
+// Next's server.js reads `parseInt(process.env.PORT, 10) || 3000`, so no server is given port 0. Two run at once, and the system may give one port twice.
+const portsGiven = new Set<number>();
 async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-  await new Promise(resolve => server.close(resolve));
-  return port;
+  for (;;) {
+    const server = createServer();
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    await new Promise(resolve => server.close(resolve));
+    if (!portsGiven.has(port)) {
+      portsGiven.add(port);
+      return port;
+    }
+  }
 }
 
 const visible = (html: string) =>
@@ -115,24 +125,30 @@ const keptHeaders = [
   "allow",
 ];
 
-async function ask(base: string, requests: string): Promise<string[]> {
+/**
+ * `requests`: the lines of requests/<name>.txt, each `<what> <path> [<a header, a body or a text>] -> <status>`.
+ * `statuses`: the same lines with the status that the server gave, or with why no answer came.
+ */
+async function ask(base: string, requests: string[]) {
   const answers: string[] = [];
-  for (const line of requests.split("\n").filter(Boolean)) {
-    const [method, written, extra] = line.split(" ") as [string, string, string?];
-    if (method === "WAIT") {
-      await Bun.sleep(Number(written));
-      continue;
-    }
+  const statuses: string[] = [];
+  for (const line of requests) {
+    const [, asked] = /^(.+) -> \d+$/.exec(line) ?? [];
+    if (!asked) throw new Error(`"${line}" does not end in a status`);
+    const [method, written, extra] = asked.split(" ") as [string, string, string?];
     const headers: Record<string, string> = {};
     let body: string | FormData | undefined;
     let path = written;
+    // No event says when Next has made a page again. Its text alone shows it, so UNTIL asks until the text is there.
+    const awaited = method === "UNTIL" ? decodeURIComponent(extra!) : undefined;
     if (method === "POST") {
       body = extra;
       headers["content-type"] = "application/json";
-    } else if (extra) {
+    } else if (extra && awaited === undefined) {
       const colon = extra.indexOf(":");
       headers[extra.slice(0, colon)] = decodeURIComponent(extra.slice(colon + 1));
     }
+    // Next redirects a request for a payload whose path lacks `?_rsc`.
     if (method === "RSC") headers["rsc"] = "1";
     try {
       if (path.includes("/BUILD/")) {
@@ -156,16 +172,26 @@ async function ask(base: string, requests: string): Promise<string[]> {
         }
       }
       const sent =
-        method === "RSC" || method === "BYTES" ? "GET" : method === "FORM" || method === "ACTION" ? "POST" : method;
-      const response = await fetch(base + path, { method: sent, headers, body, redirect: "manual" });
-      const text =
-        method === "BYTES"
-          ? await response.bytes().then(bytes => `${bytes.length} bytes, ${Bun.hash(bytes).toString(16)}`)
-          : await response.text();
-      answers.push(
-        `${method} ${written} -> ${response.status} ${keptHeaders.map(name => `${name}=${(response.headers.get(name) ?? "-").replaceAll(base, "<base>")}`).join(" ")}`,
-      );
-      answers.push(
+        method === "RSC" || method === "BYTES" || method === "UNTIL"
+          ? "GET"
+          : method === "FORM" || method === "ACTION"
+            ? "POST"
+            : method;
+      // Once the signal has timed out a fetch throws, which ends an UNTIL that never comes true.
+      const tooLate = awaited === undefined ? undefined : AbortSignal.timeout(patience);
+      let response: Response;
+      let text: string;
+      for (;;) {
+        response = await fetch(base + path, { method: sent, headers, body, redirect: "manual", signal: tooLate });
+        text =
+          method === "BYTES"
+            ? await response.bytes().then(bytes => `${bytes.length} bytes, ${Bun.hash(bytes).toString(16)}`)
+            : await response.text();
+        if (awaited === undefined || visible(text).includes(awaited)) break;
+        await Bun.sleep(5);
+      }
+      const answered = [
+        `${asked} -> ${response.status} ${keptHeaders.map(name => `${name}=${(response.headers.get(name) ?? "-").replaceAll(base, "<base>")}`).join(" ")}`,
         method === "RSC"
           ? text
               .split("\n")
@@ -173,19 +199,30 @@ async function ask(base: string, requests: string): Promise<string[]> {
               .join(" ")
               .replace(/"b":"[^"]*"/, '"b":"<build>"')
           : visible(text).replaceAll(base, "<base>"),
-      );
+      ];
       if (method === "ACTION") {
         const cookie = (response.headers.get("set-cookie") ?? "").split(";")[0]!;
-        answers.push(visible(await (await fetch(base + path, { headers: { cookie } })).text()));
+        answered.push(visible(await (await fetch(base + path, { headers: { cookie } })).text()));
       }
+      statuses.push(`${asked} -> ${response.status}`);
+      answers.push(...answered);
     } catch (error) {
-      answers.push(`${method} ${written} -> ${(error as Error).message.replaceAll(base, "<base>")}`);
+      const unanswered = `${asked} -> ${(error as Error).message.replaceAll(base, "<base>")}`;
+      statuses.push(unanswered);
+      answers.push(unanswered);
     }
   }
-  return answers;
+  return { answers, statuses };
 }
 
-async function serve(cwd: string, cmd: string[], requests: string, more: Record<string, string> = {}) {
+/** The errors that a server named on stderr. Around them plain Bun quotes the source and an executable does not, and the frames below name other paths. */
+const errorsNamed = (stderr: string) =>
+  stderr
+    .split("\n")
+    .map(line => line.replace(/^[\s⨯]+/, ""))
+    .filter(line => /^(error|[A-Za-z]*Error)\b/.test(line));
+
+async function serve(cwd: string, cmd: string[], requests: string[], more: Record<string, string> = {}) {
   const port = await freePort();
   await using server = Bun.spawn({
     cmd,
@@ -194,22 +231,39 @@ async function serve(cwd: string, cmd: string[], requests: string, more: Record<
     stdout: "pipe",
     stderr: "pipe",
   });
+  // Read from the start: a server that cannot write to a full pipe stops.
+  const printed = Promise.all([server.stdout.text(), server.stderr.text()]);
   const base = `http://127.0.0.1:${port}`;
+  const tooLate = AbortSignal.timeout(patience);
   for (;;) {
     try {
-      await (await fetch(base + "/", { redirect: "manual" })).arrayBuffer();
+      await (await fetch(base + "/", { redirect: "manual", signal: tooLate })).arrayBuffer();
       break;
     } catch {
       const ended = server.signalCode ?? server.exitCode;
-      if (ended !== null)
-        throw new Error(`the server ended with ${ended}: ${await server.stdout.text()}${await server.stderr.text()}`);
+      if (ended !== null) throw new Error(`the server ended with ${ended}: ${(await printed).join("")}`);
+      if (tooLate.aborted) {
+        server.kill("SIGKILL");
+        throw new Error(`the server answered nothing in ${patience / 1000} s: ${(await printed).join("")}`);
+      }
       await Bun.sleep(5);
     }
   }
-  const answers = await ask(base, requests);
+  const asked = await ask(base, requests);
   server.kill();
-  await server.exited;
-  return { answers, stderr: await server.stderr.text() };
+  const [[, stderr]] = await Promise.all([printed, server.exited]);
+  return {
+    ...asked,
+    ended: { exitCode: server.exitCode, signal: server.signalCode },
+    errors: errorsNamed(stderr),
+    stderr,
+  };
+}
+
+/** Both to their end, also where one fails: a server that is left running holds its folder and its port. */
+async function both<One, Other>(one: Promise<One>, other: Promise<Other>): Promise<[One, Other]> {
+  await Promise.allSettled([one, other]);
+  return [await one, await other];
 }
 
 export function testFramework(name: keyof typeof frameworks, form: "in place" | "one file" = "in place") {
@@ -233,7 +287,9 @@ export function testFramework(name: keyof typeof frameworks, form: "in place" | 
       using dir = tempDir(`aot-framework-${name}`, {});
       const site = join(String(dir), "site");
       cpSync(join(import.meta.dir, "apps", name), site, { recursive: true });
-      const requests = readFileSync(join(import.meta.dir, "requests", `${name}.txt`), "utf8");
+      const requests = readFileSync(join(import.meta.dir, "requests", `${name}.txt`), "utf8")
+        .split(/\r?\n/)
+        .filter(Boolean);
       for (const [path, base64] of Object.entries(framework.binaryFiles ?? {}))
         writeFileSync(join(site, path), Buffer.from(base64, "base64"));
 
@@ -274,9 +330,8 @@ export function testFramework(name: keyof typeof frameworks, form: "in place" | 
         ? join(String(dir), "copied")
         : join(site, framework.directory);
       if (framework.isCopiedToServerByItself) renameSync(join(site, framework.directory), directory);
-      const { answers: expected } = await serve(directory, [bunExe(), framework.entryPoint], requests);
-      expect(expected.join("\n")).not.toContain("Unable to connect");
 
+      // No server has run in the folder yet. One that has leaves its caches there: they would be embedded, and the executable would answer from them.
       const executable = join(String(dir), "executable");
       const build = [
         bunExe(),
@@ -296,20 +351,35 @@ export function testFramework(name: keyof typeof frameworks, form: "in place" | 
         await ended("the same on one thread", run(directory, [...build, "--aot-threads=1"]));
       expect(built).toEqual({ output: "", exitCode: 0 });
 
-      renameSync(site, join(String(dir), "moved-away"));
-      if (framework.isCopiedToServerByItself) renameSync(directory, join(String(dir), "copy-moved-away"));
+      const movedAway = join(String(dir), "moved-away");
+      renameSync(site, movedAway);
+      const sources = framework.isCopiedToServerByItself
+        ? join(String(dir), "copy-moved-away")
+        : join(movedAway, framework.directory);
+      if (framework.isCopiedToServerByItself) renameSync(directory, sources);
       // Next's server.js calls process.chdir(__dirname).
       mkdirSync(directory, { recursive: true });
 
-      const { answers, stderr } = await serve(
-        directory,
-        [executable],
-        requests,
-        framework.evaluatesText ? {} : { BUN_JSC_crashIfInterpreterIsUsed: "1" },
+      const [plain, compiled] = await both(
+        serve(sources, [bunExe(), framework.entryPoint], requests),
+        serve(
+          directory,
+          [executable],
+          requests,
+          framework.evaluatesText ? {} : { BUN_JSC_crashIfInterpreterIsUsed: "1" },
+        ),
       );
+      const compared = (server: typeof plain) => ({
+        answers: server.answers,
+        ended: server.ended,
+        errors: server.errors,
+      });
       // A server answers 500 and says why on stderr alone.
-      if (!Bun.deepEquals(answers, expected)) console.error(`the server's stderr:\n${stderr}`);
-      expect(answers).toEqual(expected);
+      if (!Bun.deepEquals(plain.statuses, requests) || !Bun.deepEquals(compared(compiled), compared(plain)))
+        console.error(`the stderr of plain Bun:\n${plain.stderr}\nthe stderr of the executable:\n${compiled.stderr}`);
+      // The executable is held to what plain Bun answers, and plain Bun to the statuses in requests/: a request goes on asking what it was written to ask.
+      expect(plain.statuses).toEqual(requests);
+      expect(compared(compiled)).toEqual(compared(plain));
     },
     1_200_000,
   );

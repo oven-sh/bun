@@ -1,46 +1,47 @@
-GET /
-GET /data x-asked-by:smoke
-GET /person/21?greeting=hi
-GET /person/abc
-GET /api/hello?name=ada
-POST /api/hello {"numbers":[1,2,3]}
-GET /old
-GET /rewritten
-GET /hello.txt
-GET /nowhere
-RSC /person/5
-GET /legacy?q=pages
-GET /built-once
-GET /api/legacy?a=1&a=2
-POST /api/legacy {"sent":true}
-GET /_next/data/BUILD/legacy.json?q=data
-GET /who cookie:who=grace;%20other=1
-GET /api/cookie
-GET /post/first
-GET /post/third
-RSC /post/second
-GET /missing
-GET /lazy
-GET /api/stream
-GET /again
-WAIT 1500
-GET /again
-GET /again
-GET /api/edge
-GET /go
-GET /go?forever=1
-FORM /api/form
-GET /api/instrumented
-GET /grouped
-GET /broken
-GET /robots.txt
-GET /sitemap.xml
-ACTION /action
-HEAD /person/3
-OPTIONS /api/hello
-GET /person/21 accept-encoding:identity
-GET /hello.txt range:bytes=2-5
-BYTES /picture.png
-BYTES /_next/image?url=%2Fpicture.png&w=32&q=75
-BYTES /_next/image?url=%2Fpicture.png&w=48&q=75
-GET /_next/image?url=%2Fnowhere.png&w=32&q=75
+GET / -> 200
+GET /data x-asked-by:smoke -> 200
+GET /person/21?greeting=hi -> 200
+GET /person/abc -> 404
+GET /api/hello?name=ada -> 200
+POST /api/hello {"numbers":[1,2,3]} -> 201
+GET /old -> 307
+GET /rewritten -> 200
+GET /hello.txt -> 200
+GET /nowhere -> 404
+RSC /person/5 -> 307
+RSC /person/5?_rsc -> 200
+GET /legacy?q=pages -> 200
+GET /built-once -> 200
+GET /api/legacy?a=1&a=2 -> 200
+POST /api/legacy {"sent":true} -> 201
+GET /_next/data/BUILD/legacy.json?q=data -> 200
+GET /who cookie:who=grace;%20other=1 -> 200
+GET /api/cookie -> 200
+GET /post/first -> 200
+GET /post/third -> 200
+RSC /post/second -> 307
+RSC /post/second?_rsc -> 200
+GET /missing -> 404
+GET /lazy -> 200
+GET /api/stream -> 200
+GET /again -> 200
+UNTIL /again by%20the%20server -> 200
+GET /again -> 200
+GET /api/edge -> 200
+GET /go -> 307
+GET /go?forever=1 -> 308
+FORM /api/form -> 200
+GET /api/instrumented -> 200
+GET /grouped -> 200
+GET /broken -> 500
+GET /robots.txt -> 200
+GET /sitemap.xml -> 200
+ACTION /action -> 200
+HEAD /person/3 -> 200
+OPTIONS /api/hello -> 204
+GET /person/21 accept-encoding:identity -> 200
+GET /hello.txt range:bytes=2-5 -> 206
+BYTES /picture.png -> 200
+BYTES /_next/image?url=%2Fpicture.png&w=32&q=75 -> 200
+BYTES /_next/image?url=%2Fpicture.png&w=48&q=75 -> 200
+GET /_next/image?url=%2Fnowhere.png&w=32&q=75 -> 404

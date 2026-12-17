@@ -103,7 +103,9 @@ public:
     // False means no parent's m_children holds this module, so addChild need not search. Unlike isListedAsChild, it stays true once set.
     bool hasBeenAddedAsChild { false };
     // The code of the file has begun to run. `hasEvaluated` is also set for a module that only got its exports, and the program can write it: `module.loaded`.
-    bool hasBegunToRun { false };
+    bool hasBegunToRun : 1 { false };
+    // The code of the file is on the stack.
+    bool isRunning : 1 { false };
     // Of the module object of a file of an ahead-of-time executable: the number of the file in the executable. Its `exports`, `parent` and `children` are the engine's to answer.
     static constexpr uint32_t noCompiledModule = UINT32_MAX;
     uint32_t compiledModule { noCompiledModule };
@@ -255,6 +257,7 @@ inline bool hasCommonJSExtension(WTF::StringView path)
 // A .cjs or .cts file without exports is an ES module where it is imported, because its text decides. This says whether a require() has
 // run the file before: then the import has nothing to run again.
 bool hasRunAsCommonJS(Zig::GlobalObject*, JSC::JSModuleLoader*, const JSC::Identifier& key);
+bool isRunningAsCommonJS(Zig::GlobalObject*, JSC::JSModuleLoader*, const JSC::Identifier& key);
 
 class RequireResolveFunctionPrototype final : public JSC::JSNonFinalObject {
 public:

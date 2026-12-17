@@ -72,6 +72,7 @@
 #include "ZigSourceProvider.h"
 #include <JavaScriptCore/FunctionPrototype.h>
 #include "JSCommonJSModule.h"
+#include <wtf/Scope.h>
 #include "ModuleGraph.h"
 #include <JavaScriptCore/JSBoundFunction.h>
 #include <JavaScriptCore/JSLexicalEnvironment.h>
@@ -225,6 +226,10 @@ void noteModuleLoadedForLint(JSGlobalObject*, JSValue file, JSObject* module);
 static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JSCommonJSModule* moduleObject, JSString* dirname, JSValue filename)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
+    // The file can drop the last reference to its module.
+    JSC::EnsureStillAliveScope keepAlive(moduleObject);
+    moduleObject->isRunning = true;
+    auto fileEnds = WTF::makeScopeExit([&] { moduleObject->isRunning = false; });
     SourceCode code = WTF::move(moduleObject->sourceCode);
     // JSC's code cache has the unlinked code of a source it has seen. Optimized JIT code belongs to a linked
     // CodeBlock, and evaluating the source again links another wrapper. So a graph calls the wrapper that
@@ -417,19 +422,30 @@ static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObj
     return true;
 }
 
+static JSCommonJSModule* findInRequireMap(Zig::GlobalObject* globalObject, JSModuleLoader* loader, const Identifier& key)
+{
+    JSMap* requireMap = requireMapOf(globalObject, moduleGraphOfLoader(globalObject, loader));
+    if (!requireMap->size())
+        return nullptr;
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue entry = requireMap->get(globalObject, jsString(vm, key.string()));
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    return dynamicDowncast<JSCommonJSModule>(entry);
+}
+
 bool hasRunAsCommonJS(Zig::GlobalObject* globalObject, JSModuleLoader* loader, const Identifier& key)
 {
     if (!hasCommonJSExtension(key.string())) [[likely]]
         return false;
-    JSMap* requireMap = requireMapOf(globalObject, moduleGraphOfLoader(globalObject, loader));
-    if (!requireMap->size())
-        return false;
-    auto& vm = JSC::getVM(globalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue entry = requireMap->get(globalObject, jsString(vm, key.string()));
-    RETURN_IF_EXCEPTION(scope, false);
-    auto* module = dynamicDowncast<JSCommonJSModule>(entry);
+    auto* module = findInRequireMap(globalObject, loader, key);
     return module && module->hasBegunToRun;
+}
+
+bool isRunningAsCommonJS(Zig::GlobalObject* globalObject, JSModuleLoader* loader, const Identifier& key)
+{
+    auto* module = findInRequireMap(globalObject, loader, key);
+    return module && module->isRunning;
 }
 
 bool JSCommonJSModule::load(JSC::VM& vm, Zig::GlobalObject* globalObject)

@@ -840,6 +840,25 @@ A thread that is ending can cancel the timers of an async `Bun.build()` plugin o
 
 `process.send()` serializes the message at once, and the main thread's event loop sends it and calls the callback. Only the main thread can pass a handle.
 
+### WebSockets of a server
+
+`server.publish()` and the methods of a `ServerWebSocket`, such as `send()`, throw a `ConcurrentAccessError` on any thread but the server's. Return the message from the thread, and send it after `asyncJoin()`, which continues on your thread:
+
+```ts
+const server = Bun.serve({
+  fetch: (request, server) => void server.upgrade(request),
+  websocket: {
+    open: ws => void ws.subscribe("chat"),
+    async message(ws, message) {
+      const html = await new Thread(render, message).asyncJoin();
+      server.publish("chat", html);
+    },
+  },
+});
+```
+
+Messages go out in the order in which their threads finish. To send progress while a thread runs, collect the updates under a `Lock` and send them from a timer.
+
 ## Requests, blobs and signals
 
 Any thread can use a `Blob`, `File`, `Bun.file()`, `TextDecoder`, `URLPattern`, `Bun.Glob`, `Bun.CryptoHasher`, `Bun.Archive` or `Bun.S3Client`, and can read the properties of an `Event`. An `EventTarget`, `WebSocket`, `MessagePort`, `Worker`, `HTMLRewriter`, `Bun.FileSystemRouter` or `Bun.Transpiler` is kept to the thread that created it. Each thread has its own `performance` marks and measures.

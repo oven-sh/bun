@@ -5,6 +5,7 @@
 // pipeline glue. Kept separate so a kernel regression points straight here.
 
 import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
 import zlib from "node:zlib";
 
 // ─── plumbing (PNG build/read; same shape as image.test.ts) ─────────────────
@@ -537,6 +538,22 @@ describe("png({palette:true}) keeps the colours that fit and splits the rest by 
       const palette = pngPlte(out).entries;
       expect(palette).toHaveLength(256);
       expect(new Set(palette.map(e => e.join())).size).toBe(256);
+    });
+
+    test("the table is the one these colours are picked for", async () => {
+      const source = await Bun.file(join(import.meta.dir, "../../../../src/runtime/image/quantize.rs")).text();
+      expect(source).toContain("let mut slots = [Slot::default(); 512];");
+      expect(source).toContain("let mut i = (key.wrapping_mul(0x9E37_79B1) >> 23) as usize;");
+      expect(source).toContain("i = (i + 1) & 511;");
+    });
+
+    // Key 0 starts at slot 0, and the second of these colours goes round from slot 511 and passes it.
+    test.each([3, undefined])("transparent black (key 0) is a colour of its own, colors %p", async colors => {
+      const order: Rgba[] = [[0, 0, 0, 0], ...lastSlot(2)];
+      const src = makePng(3, 3, (x, y) => order[(x + y) % 3]);
+      const out = await new Bun.Image(src).png({ palette: true, colors }).bytes();
+      expect(pngPlte(out).entries).toEqual(order);
+      expect((await decode(out)).data).toEqual(decodePng(src).data);
     });
   });
 

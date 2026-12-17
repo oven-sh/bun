@@ -3,7 +3,7 @@
 use bun_ast::G::Decl;
 use bun_ast::b::B as BData;
 use bun_ast::symbol::{Kind, follow_symbols};
-use bun_ast::{Expr, ExprData, OpCode, Range, Ref, Stmt, StmtData};
+use bun_ast::{Expr, ExprData, Loc, OpCode, Range, Ref, Stmt, StmtData};
 use bun_core::strings;
 
 use crate::p::P;
@@ -77,37 +77,86 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
         let without_value = stmts.iter().map(|it| count(it, &|_| false)).sum::<usize>();
         self.is_module_initialized = without_value < linked + 1;
-        let harmless = (stmts.iter())
-            .map(|stmt| match stmt.data {
-                // "if (typeof module === 'undefined') var module = {}"
-                StmtData::SIf(s) if self.result_of_module_check(s.test) == Some(false) => {
-                    match s.yes.data {
-                        StmtData::SBlock(block) => {
-                            block.stmts.iter().map(|it| count(it, &|_| true)).sum()
-                        }
-                        _ => count(&s.yes, &|_| true),
+        let has_only_harmless = |is_for_require: bool| {
+            let harmless = (stmts.iter())
+                .map(|stmt| match stmt.data {
+                    // "if (typeof module === 'undefined') var module = {}"
+                    StmtData::SIf(s) => {
+                        let dead = match self.result_of_module_check(s.test) {
+                            Some(false) => Some(s.yes),
+                            Some(true) if is_for_require => s.no,
+                            _ => None,
+                        };
+                        dead.map_or(0, |dead| match dead.data {
+                            StmtData::SBlock(block) => {
+                                block.stmts.iter().map(|it| count(it, &|_| true)).sum()
+                            }
+                            _ => count(&dead, &|_| true),
+                        })
                     }
-                }
-                _ => count(stmt, &|value| self.evaluates_to_module(value)),
-            })
-            .sum::<usize>();
-        self.is_module_hidden = harmless < linked + 1;
+                    _ => count(stmt, &|value| {
+                        self.evaluates_to_module(value, is_for_require)
+                    }),
+                })
+                .sum::<usize>();
+            harmless > linked
+        };
+        let is_hidden = !has_only_harmless(false);
+        let require_hidden_from = if !is_hidden || !self.options.bundle {
+            Loc::EMPTY
+        } else if has_only_harmless(true) {
+            Loc { start: i32::MAX }
+        } else {
+            let keeps_module = |stmt: &&Stmt| match stmt.data {
+                StmtData::SLocal(local) => local.decls.iter().all(|it| match it.binding.data {
+                    BData::BIdentifier(id) if is_module(id.r#ref) => {
+                        (it.value).is_none_or(|value| self.evaluates_to_module(value, true))
+                    }
+                    BData::BIdentifier(_) => true,
+                    _ => false,
+                }),
+                StmtData::SExpr(_) | StmtData::SFunction(_) | StmtData::SClass(_) => true,
+                _ => false,
+            };
+            let end = stmts.iter().take_while(keeps_module).count();
+            stmts.get(end).map_or(Loc::EMPTY, |it| it.loc)
+        };
+        self.is_module_hidden = is_hidden;
+        self.module_require_hidden_from = require_hidden_from;
+    }
+
+    /// Whether the `module.require` at this place is not that of the CommonJS wrapper, or may not be.
+    pub(crate) fn is_module_require_hidden(&self, loc: Loc) -> bool {
+        let end = self.module_require_hidden_from.start;
+        // "module.require('x'); var module = {}"
+        let runs_before = loc.start < end && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow;
+        self.is_module_hidden && end != i32::MAX && !runs_before
     }
 
     fn is_named_module(&self, expr: Expr) -> bool {
         matches!(expr.data, ExprData::EIdentifier(id) if self.load_name_from_ref(id.ref_) == b"module")
     }
 
-    /// "module || {}" or "typeof module === 'object' ? module : {}"
-    fn evaluates_to_module(&self, expr: Expr) -> bool {
-        match expr.data {
-            ExprData::EBinary(e)
-                if matches!(e.op, OpCode::BinLogicalOr | OpCode::BinNullishCoalescing) =>
-            {
-                self.is_named_module(e.left)
+    /// "module || {}" or "typeof module === 'object' ? module : {}".
+    /// For `module.require()` also "typeof module === 'object' && module || {}" and the like.
+    fn evaluates_to_module(&self, expr: Expr, is_for_require: bool) -> bool {
+        let is_module = |it| {
+            if is_for_require {
+                self.evaluates_to_module(it, true)
+            } else {
+                self.is_named_module(it)
             }
+        };
+        match expr.data {
+            ExprData::EBinary(e) => match e.op {
+                OpCode::BinLogicalOr | OpCode::BinNullishCoalescing => is_module(e.left),
+                OpCode::BinLogicalAnd if is_for_require => {
+                    self.result_of_module_check(e.left) == Some(true) && is_module(e.right)
+                }
+                _ => false,
+            },
             ExprData::EIf(e) => (self.result_of_module_check(e.test))
-                .is_some_and(|is_true| self.is_named_module(if is_true { e.yes } else { e.no })),
+                .is_some_and(|is_true| is_module(if is_true { e.yes } else { e.no })),
             _ => self.is_named_module(expr),
         }
     }

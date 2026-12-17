@@ -399,12 +399,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
 
                     if !p.is_control_flow_dead && id.ref_.eql(p.module_ref) {
+                        if name == b"require" && used_as.is_assigned() {
+                            p.module_require_hidden_from = bun_ast::Loc::EMPTY;
+                        }
                         // Rewrite "module.require()" to "require()" for Webpack compatibility.
                         // See https://github.com/webpack/webpack/pull/7750 for more info.
                         // This also makes correctness a little easier.
                         if used_as == UsedAs::CallTarget
                             && name == b"require"
-                            && !p.is_module_hidden
+                            && !p.is_module_require_hidden(name_loc)
                             && !(p.is_module_initialized
                                 && p.reassignments.may_assign(b"module", p.define))
                         {

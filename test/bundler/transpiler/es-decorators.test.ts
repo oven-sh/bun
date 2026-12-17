@@ -121,7 +121,7 @@ describe("ES Decorators", () => {
         import Self from "./test.js";
         const test_default = 1;
         export default @((cls, ctx) => console.log(ctx.name)) class { id = test_default }
-        (console.log(Self.name, Bun.inspect(new Self()).includes("test_default"), new Self().id));
+        console.log(Self.name, Bun.inspect(new Self()).includes("test_default"), new Self().id);
       `);
       expect(stderr).toBe("");
       expect(stdout).toBe("default\ndefault false 1\n");

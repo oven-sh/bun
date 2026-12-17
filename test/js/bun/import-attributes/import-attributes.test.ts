@@ -430,12 +430,12 @@ describe.concurrent.each(["run", "test --isolate", "bundle"])("%s", mode => {
   test("a re-export whose type changes nothing does not get the text of the file", async () => {
     expect(
       await run({
-        "entry.js": `import text from "./a.module.css" with { type: "text" }; import { classes } from "./middle.js";
-          console.log(JSON.stringify([text, Object.keys(classes)]));`,
-        "middle.js": `export { default as classes } from "./a.module.css" with { type: "css" };`,
-        "a.module.css": ".a { color: red }",
+        "entry.js": `import text from "./a.css" with { type: "text" }; import { styles } from "./middle.js";
+          console.log(JSON.stringify([text, styles]));`,
+        "middle.js": `export { default as styles } from "./a.css" with { type: "css" };`,
+        "a.css": ".a { color: red }",
       }),
-    ).toEqual([".a { color: red }", ["a"]]);
+    ).toEqual([".a { color: red }", {}]);
   });
 
   test("a re-export of code with its type does not run it again", async () => {

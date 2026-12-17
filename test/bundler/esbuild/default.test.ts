@@ -3751,6 +3751,26 @@ describe.concurrent("bundler", () => {
       runtimeFiles: { "/test.js": `(0, eval)(await Bun.file(import.meta.dir + "/out.js").text());` },
       run: { file: "/test.js", stdout: "2\n3" },
     });
+    itBundled(`default/TopLevelAwait${format.toUpperCase()}DeadBesideTheName`, {
+      files: {
+        "/entry.ts": `import "./comment.js"; enum Kind { async, await } if (false) await (init); console.log(Kind.await);`,
+        "/comment.js": `// like function await(x)\nif (false) await init();`,
+      },
+      format,
+      run: { stdout: "1" },
+    });
+    itBundled(`default/TopLevelAwait${format.toUpperCase()}AsNameBeforeExpression`, {
+      files: {
+        "/entry.js": `require("./line.cjs"); require("./hoisted.js"); require("./block.js"); require("./parameter.js");`,
+        "/line.cjs": `var type = typeof await\nconsole.log(type)`,
+        "/hoisted.js": `var f = await\nfunction await(x) { return x; }\nconsole.log(f(1))`,
+        "/block.js": `try { var await = x => x; } catch {} console.log(await(2));`,
+        "/parameter.js": `globalThis.await = x => x; function f(a = await(3)) { return a; } console.log(f());`,
+      },
+      format,
+      runtimeFiles: { "/test.js": `(0, eval)(await Bun.file(import.meta.dir + "/out.js").text());` },
+      run: { file: "/test.js", stdout: "undefined\n1\n2\n3" },
+    });
   }
   itBundled("default/TopLevelAwaitForbiddenRequireDeadBranch", {
     files: {
@@ -3762,7 +3782,17 @@ describe.concurrent("bundler", () => {
         export const a = String(1);
       `,
     },
+    format: "iife",
     run: { stdout: "1" },
+  });
+  itBundled("default/TopLevelAwaitESMDeadBranchKeepsOrder", {
+    files: {
+      "/entry.js": `import("./boot.js");`,
+      "/boot.js": `import "./setup.js"; import "./app.js";`,
+      "/setup.js": `console.log("setup"); await 0;`,
+      "/app.js": `if (false) await 0; console.log("app");`,
+    },
+    run: { stdout: "setup\napp" },
   });
   itBundled("default/TopLevelAwaitESM", {
     files: {

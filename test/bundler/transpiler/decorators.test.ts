@@ -788,6 +788,30 @@ describe("members of a decorated class", () => {
     expect([new A(true).a, new A(false).a]).toEqual([1, 1]);
   });
 
+  test("a constructor whose only super() is dead can return another object", () => {
+    class Base {}
+    class A extends Base {
+      constructor(public a) {
+        if (false) super();
+        return { a: a + 1 };
+      }
+    }
+    expect(new A(1)).toEqual({ a: 2 });
+  });
+
+  test("a super() in dead code does not cost a closure", () => {
+    class Base {}
+    class A extends Base {
+      @dec a = 1;
+      constructor(public b) {
+        if (true) super();
+        else super(b);
+      }
+    }
+    expect({ ...new A(2) }).toEqual({ a: 1, b: 2 });
+    expect(String(A)).not.toContain("=>");
+  });
+
   test("the initializer of a declared field is dropped", () => {
     class A {
       @dec declare readonly a = 1;

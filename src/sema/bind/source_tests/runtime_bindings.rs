@@ -344,6 +344,8 @@ fn annex_b_blocked() {
     for text in [
         "import f = require('x'); { function f() {} } f;",
         "namespace N { export const b = 1; } import f = N.b; { function f() {} } f;",
+        "import g = require('x'); { function f() {} } g;",
+        "{ function f() {} } export = 1;",
     ] {
         analyzed("a.cts", text, |s| {
             assert_eq!(s.bound.runtime.annex_b_functions(), [], "{text}");

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 aa2ed6c492f793d4f45f84c7b2cf1718a9af5887e799e9f93707e37ede385a77.
+// Written against that file with the SHA-256 b67fa75921796baff089a7934c37ec68d5b0c31979178126ce7226dc52e905f7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -231,6 +231,7 @@ declare global {
       _hadError: boolean;
       _closeAfterHandlingError: boolean;
       _pendingData: string | Uint8Array | null | undefined;
+      _writeGeneric(writev: boolean, data: any, encoding: any, callback: WriteCallback): any;
       _pendingEncoding: BufferEncoding | "" | undefined;
       _peername: SocketName | null;
       _sockname: SocketName | null;
@@ -3105,21 +3106,7 @@ Socket.prototype.destroySoon = function destroySoon(this: $Node.Socket) {
 //TODO: migrate to native
 // Writable calls this with two chunks or more.
 Socket.prototype._writev = function _writev(this: $Node.Socket, data, callback: WriteCallback) {
-  // An HTTP message ends with an empty write, whose callback is its 'finish'. A lone string needs no copy, and nobody can change it while part of it waits.
-  let only;
-  let count = 0;
-  for (let i = 0; i < data.length; i++) {
-    if (data[i].chunk.length !== 0 && ++count === 1) only = data[i];
-  }
-  if (count === 1) {
-    const { chunk, encoding } = only;
-    if (typeof chunk === "string") return this._write(chunk, encoding, callback);
-  }
-  for (let i = 0; i < data.length; i++) {
-    const { chunk, encoding } = data[i];
-    data[i] = typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
-  }
-  return this._write(Buffer.concat(data), "buffer", callback);
+  return this._writeGeneric(true, data, "", callback);
 };
 
 Socket.prototype._write = function _write(
@@ -3128,7 +3115,35 @@ Socket.prototype._write = function _write(
   encoding: BufferEncoding,
   callback: WriteCallback,
 ) {
-  $debug("Socket.prototype._write");
+  return this._writeGeneric(false, chunk, encoding, callback);
+};
+
+function joinChunks(data): { chunk: Chunk; encoding: any } {
+  // An HTTP message ends with an empty write, whose callback is its 'finish'. A lone string needs no copy, and nobody can change it while part of it waits.
+  let only;
+  let count = 0;
+  for (let i = 0; i < data.length; i++) {
+    if (data[i].chunk.length !== 0 && ++count === 1) only = data[i];
+  }
+  if (count === 1 && typeof only.chunk === "string") return only;
+  for (let i = 0; i < data.length; i++) {
+    const { chunk, encoding } = data[i];
+    data[i] = typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
+  }
+  return { chunk: Buffer.concat(data), encoding: "buffer" };
+}
+
+// Node writes through this, and @mswjs/interceptors replaces it to read what a connection that it takes over is sent.
+Socket.prototype._writeGeneric = function _writeGeneric(
+  this: $Node.Socket,
+  writev: boolean,
+  data,
+  encoding: any,
+  callback: WriteCallback,
+) {
+  $debug("Socket.prototype._writeGeneric");
+  let chunk: Chunk = data;
+  if (writev) ({ chunk, encoding } = joinChunks(data));
   // If we are still connecting, then buffer this for later.
   // The Writable logic will buffer up any more writes while
   // waiting for this one to be done.
@@ -3140,7 +3155,7 @@ Socket.prototype._write = function _write(
     }
     this.once("connect", function connect(this: $Node.Socket) {
       this.off("close", onClose);
-      this._write(chunk, encoding, callback);
+      this._writeGeneric(false, chunk, encoding, callback);
     });
     this.once("close", onClose);
     return;

@@ -759,7 +759,7 @@ export function runOnResolvePlugins(
         const key = `${isServerSide}:${namespace}:${path}`;
         if (suffix) {
           (this.modulesWithSuffix ??= new Set()).$add(key);
-        } else {
+        } else if (namespace === "file" || this.modulesWithSuffix?.$has(key)) {
           // A file that was saved together with its importer is not loaded again for this import.
           (this.lastPluginData ??= new Map()).$set(key, pluginData);
         }
@@ -815,8 +815,10 @@ export function runOnLoadPlugins(
       const last = (this.lastPluginData ??= new Map());
       const key = `${isServerSide}:${namespace}:${path}`;
       if (attributesOfImport) {
-        if (pluginData === undefined && this.modulesWithSuffix?.$has(key)) pluginData = last.$get(key);
-        last.$set(key, pluginData);
+        const hasSuffix = this.modulesWithSuffix?.$has(key);
+        if (pluginData === undefined && hasSuffix) pluginData = last.$get(key);
+        // A plugin can make up new virtual modules for each save.
+        if (namespace === "file" || hasSuffix) last.$set(key, pluginData);
       } else if (pluginData === undefined) {
         // A style sheet that the server imports is loaded again for the browser.
         pluginData = last.$get(last.$has(key) ? key : `${!isServerSide}:${namespace}:${path}`);

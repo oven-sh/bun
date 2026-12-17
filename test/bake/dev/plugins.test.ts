@@ -182,7 +182,7 @@ devTest('both loads of a "use client" module get its attributes and pluginData',
     await dev.fetch("/").equals(["server,32,data", "client,32,data"]);
   },
 });
-devTest("the pluginData from onLoad does not outlast its bundle", {
+devTest("pluginData does not outlast its bundle", {
   framework: minimalFramework,
   pluginFile: `
     globalThis.returned = [];
@@ -195,13 +195,11 @@ devTest("the pluginData from onLoad does not outlast its bundle", {
             return { contents: 'export { default } from "virtual-' + text + '"', pluginData: text === '0' ? 'first' : undefined };
           });
           build.onResolve({ filter: /^virtual-/ }, args => {
-            return { path: args.path, namespace: 'v', pluginData: args.path + ' ' + args.pluginData };
-          });
-          build.onLoad({ filter: /./, namespace: 'v' }, args => {
-            const pluginData = {};
+            const pluginData = { text: args.path + ' ' + args.pluginData };
             returned.push(new WeakRef(pluginData));
-            return { contents: args.pluginData, loader: 'text', pluginData };
+            return { path: args.path, namespace: 'v', pluginData };
           });
+          build.onLoad({ filter: /./, namespace: 'v' }, args => ({ contents: args.pluginData.text, loader: 'text' }));
         },
       }
     ];

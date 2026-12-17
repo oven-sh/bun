@@ -259,6 +259,7 @@ fn print_elapsed() {
     Output::flush();
 }
 
+#[optimize(size)]
 pub fn prune(manager: &mut PackageManager, original_cwd: &[u8]) -> crate::Result<()> {
     let quiet = manager.options.log_level == LogLevel::Silent;
     let dry_run = manager.options.dry_run;

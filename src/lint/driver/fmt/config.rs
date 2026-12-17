@@ -83,6 +83,18 @@ pub(crate) enum Conventions {
     Oxfmt,
 }
 
+impl Conventions {
+    /// True if `--check` or `--list-different` on standard input exits with code 0 after the text doesn't parse or
+    /// `--parser` names no parser. Prettier's `listDifferent` prints the `error.message` of what `check` throws and
+    /// sets no exit code. A file name that no parser is inferred from isn't decided here: see `format_stdin`.
+    pub(crate) fn exits_zero_on_failed_check(self, is_read_only: bool) -> bool {
+        match self {
+            Conventions::Prettier => is_read_only,
+            Conventions::Native | Conventions::Oxfmt => false,
+        }
+    }
+}
+
 /// The formatter's options.
 const OPTIONS: [&[u8]; 28] = [
     b"cursorOffset",

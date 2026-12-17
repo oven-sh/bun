@@ -275,6 +275,8 @@ No path to give? Name the parser instead. Your config still applies, except for 
 bun run generate-types | bun fmt --parser typescript > types.ts
 ```
 
+`--check` reads standard input too. A syntax error there exits with `2`, unless a Prettier config applies: then the error is printed and the exit code is `0`, as with Prettier.
+
 ## Git hooks
 
 `--staged` formats only the files you're about to commit and stages them again, so you don't need `lint-staged`.

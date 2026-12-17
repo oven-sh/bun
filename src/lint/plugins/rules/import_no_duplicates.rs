@@ -1,6 +1,7 @@
 use crate::import_resolve::{Resolved, Resolvers};
 use bun_core::strings;
 use bun_lint::modules::ModuleSystem;
+use bun_lint::paths;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use bun_lint_oxlint::import::{ImportImportName, import_declarations, import_entries_of};
@@ -196,13 +197,20 @@ impl NoDuplicates {
                 Node::File(_) => u32::MAX,
                 parent => parent.span().start,
             };
-            Some((block, self.import_map(it), &**resolved.get(&it.spec())?, it))
+            let path = &**resolved.get(&it.spec())?;
+            // The plugin compares only the files.
+            let name = match file.language().has_no_foreign_config() {
+                true => name_in_shared_types(it.spec().bytes(), path),
+                false => b"",
+            };
+            Some(((block, self.import_map(it), path, name), it))
         };
-        let mut keyed: Vec<(u32, u8, &[u8], Import<'a>)> = imports().filter_map(key).collect();
-        utils::sort::sort_unstable_by_key(&mut keyed, |it| (it.0, it.1, it.2, it.3.span().start));
-        for group in keyed.chunk_by(|a, b| (a.0, a.1, a.2) == (b.0, b.1, b.2)) {
-            if let [(_, _, module, _), _, ..] = group {
-                let imports: Imports<'a> = group.iter().map(|it| it.3).collect();
+        type GroupKey<'k> = (u32, u8, &'k [u8], &'k [u8]);
+        let mut keyed: Vec<(GroupKey, Import<'a>)> = imports().filter_map(key).collect();
+        utils::sort::sort_unstable_by_key(&mut keyed, |it| (it.0, it.1.span().start));
+        for group in keyed.chunk_by(|a, b| a.0 == b.0) {
+            if let [((_, _, module, _), _), _, ..] = group {
+                let imports: Imports<'a> = group.iter().map(|it| it.1).collect();
                 self.check_duplicates(&imports, Some(*module), cx);
             }
         }
@@ -279,11 +287,16 @@ impl NoDuplicates {
         let [first, _, ..] = imports else {
             return;
         };
+        let name_of = |it: &Import<'a>| module.map(|module| name_in_shared_types(it.spec().bytes(), module));
+        let is_one_module = imports.iter().all(|it| name_of(it) == name_of(first));
         let Some(first) = first.spec_span() else {
             return;
         };
         let tool = if module.is_none() { Tool::Oxlint } else { Tool::Eslint };
-        let fix = |fixer| merge_imports_fix(fixer, self.prefer_inline, tool, imports);
+        let fix = |fixer| match is_one_module {
+            true => merge_imports_fix(fixer, self.prefer_inline, tool, imports),
+            false => None,
+        };
         // The plugin reports every import. oxlint reports the first, with a label on each of the others.
         if let Some(module) = module {
             cx.report(first, IMPORTED_MULTIPLE_TIMES)
@@ -318,6 +331,28 @@ impl NoDuplicates {
         (imports.iter().skip(1).filter_map(|it| it.spec_span()))
             .fold(report, |report, other| report.label(other, ""))
             .fix(fix);
+    }
+}
+
+/// True for `a`, `a/b` and `#a`, which a package.json or a tsconfig.json can map to any file.
+fn is_bare(specifier: &[u8]) -> bool {
+    !specifier.starts_with(b".") && !paths::is_absolute(specifier)
+}
+
+/// `a.d.ts`, `a.d.mts`, `a.d.cts`, `a.d.css.ts`
+fn is_declaration_file(path: &[u8]) -> bool {
+    let name = strings::last_index_of_char(path, b'/').map_or(path, |it| &path[it + 1..]);
+    [&b".d.mts"[..], b".d.cts"].iter().any(|it| name.ends_with(it))
+        || name.ends_with(b".ts") && strings::contains(name, b".d.")
+}
+
+/// Returns what tells `specifier` apart from others that resolve to the file `resolved`. A package can have one
+/// declaration file for several modules: `"./*": { "types": "./all.d.ts", "default": "./*.js" }`. Empty if only the file
+/// matters.
+fn name_in_shared_types<'a>(specifier: &'a [u8], resolved: &[u8]) -> &'a [u8] {
+    match is_bare(specifier) && is_declaration_file(resolved) {
+        true => strings::split_once_char(specifier, b'?').map_or(specifier, |it| it.0),
+        false => b"",
     }
 }
 

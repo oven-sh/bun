@@ -42,6 +42,30 @@ async function expectSameAsBunTest(files: Record<string, string>, args?: string[
 }
 
 describe.skipIf(!supported)("bun test --aot", () => {
+  test.concurrent("the class names of a CSS module don't depend on the directory", async () => {
+    using dir = tempDir("test-aot-css-module", {
+      "package.json": "{}",
+      "packages/ui/package.json": "{}",
+      "packages/ui/src/a.module.css": ".a { color: red }",
+      "packages/ui/src/a.test.ts": `
+        import { test } from "bun:test";
+        import styles from "./a.module.css";
+        test("t", () => console.log("name:", styles.a));
+      `,
+    });
+    const inPackage = join(String(dir), "packages", "ui");
+    const runs = await Promise.all([
+      runTests(inPackage, false),
+      runTests(String(dir), true),
+      runTests(inPackage, true),
+      runTests(join(inPackage, "src"), true),
+    ]);
+    const names = runs.map(({ stdout }) => stdout.match(/^name: (a_\S+)$/m)?.[1]);
+    expect(names[0]).toBeString();
+    expect(names).toEqual(Array(4).fill(names[0]));
+    expect(runs.map(({ exitCode }) => exitCode)).toEqual([0, 0, 0, 0]);
+  });
+
   test.concurrent("passes, failures, skips, todos and hooks in several files", async () => {
     const { stderr, exitCode } = await expectSameAsBunTest({
       "a.test.ts": `

@@ -114,8 +114,13 @@ impl<'a> CssModuleFile<'a> {
             .intern(path_text)
             .or_else(|| as_interned_path(path_text));
         let mut path = Path::init(interned.unwrap_or_else(|| bump.alloc_slice_copy(path_text)));
-        // The pretty path must fit a path buffer. Worst case is "../" per `hashed_below` component plus `path_text`.
-        if path_text.len() + 2 * hashed_below.len() < bun_paths::MAX_PATH_BYTES {
+        // The pretty path must fit a path buffer. Worst case is "../" per `hashed_below` component plus `path_text`,
+        // but a file below `hashed_below` needs none.
+        let len_of_climb = match path_text.starts_with(hashed_below) {
+            true => 0,
+            false => 2 * hashed_below.len(),
+        };
+        if path_text.len() + len_of_climb < bun_paths::MAX_PATH_BYTES {
             path = generic_path_with_pretty_initialized(
                 &path,
                 host.transpiler().options.target,

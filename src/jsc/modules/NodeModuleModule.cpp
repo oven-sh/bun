@@ -1119,7 +1119,7 @@ JSC_DEFINE_CUSTOM_SETTER(setNodeModuleStat, (JSGlobalObject * lexicalGlobalObjec
     return true;
 }
 
-extern "C" int32_t Bun__NodeCompileCache__enable(const BunString* dir, int32_t portable, int32_t readOnly, Bun::OwnedString* outDirectory, Bun::OwnedString* outMessage);
+extern "C" int32_t Bun__NodeCompileCache__enable(JSGlobalObject*, const BunString* dir, int32_t portable, int32_t readOnly, Bun::OwnedString* outDirectory, Bun::OwnedString* outMessage);
 extern "C" BunString Bun__NodeCompileCache__getDir();
 extern "C" void Bun__NodeCompileCache__flush();
 
@@ -1165,7 +1165,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionEnableCompileCache, __attribu
     Bun::OwnedString outDirectory;
     Bun::OwnedString outMessage;
     int32_t status = Bun__NodeCompileCache__enable(
-        directory.isNull() ? nullptr : &directoryStr, portable, readOnly, &outDirectory, &outMessage);
+        globalObject, directory.isNull() ? nullptr : &directoryStr, portable, readOnly, &outDirectory, &outMessage);
+    RETURN_IF_EXCEPTION(scope, {});
 
     auto* result = JSC::constructEmptyObject(globalObject);
     Bun::putDirectNamed(vm, result, "status"_s, JSC::jsNumber(status));

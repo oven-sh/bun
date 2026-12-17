@@ -950,3 +950,16 @@ describe.skipIf(isWindows)("cpSync with dereference, over a link to the same fil
     expect(fs.readFileSync(`${dir}/to/file`, "utf8")).toBe("a");
   });
 });
+
+test.skipIf(isWindows).each([
+  ["file/x", false, "lstat"],
+  ["file/x", true, "stat"],
+  ["link", true, "stat"],
+])("cpSync to %s, which is below a file, with dereference: %p", (name, dereference, syscall) => {
+  using dir = tempDir("cp-below-file", { source: "a", file: "b" });
+  fs.symlinkSync("file/x", join(String(dir), "link"));
+  const path = join(String(dir), name);
+  expect(() => fs.cpSync(join(String(dir), "source"), path, { dereference })).toThrow(
+    expect.objectContaining({ code: "ENOTDIR", syscall, path }),
+  );
+});

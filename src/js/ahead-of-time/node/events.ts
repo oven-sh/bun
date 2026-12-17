@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 989082cc8943a6ed320c70328be475b8ff6c141fb222ae5c86e7b6f048ab89d0.
+// Written against that file with the SHA-256 4ba62c0f131feede690cc24559eb4f0414df213fcd16e7a4b3e31d76c874cf37.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -393,6 +393,7 @@ const emit = function emit(this: $Node.EventEmitter, type: $Node.EventName, ...a
 
   if (type === "error") {
     ("unlikely");
+    // The other text copies `args`, which only helps the JIT.
     return emitError(this, args);
   }
   const { _events: events } = this;

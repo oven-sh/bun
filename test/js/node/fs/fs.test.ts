@@ -1583,6 +1583,17 @@ it("statSync throwIfNoEntry", () => {
   expect(lstatSync(path, { throwIfNoEntry: false })).toBeUndefined();
 });
 
+it.skipIf(isWindows)("throwIfNoEntry: false covers ENOTDIR for stat, and not for lstat", async () => {
+  const path = join(import.meta.path, "x");
+  const options = { throwIfNoEntry: false };
+  expect(statSync(path, options)).toBeUndefined();
+  expect(statSync(path, { ...options, bigint: true })).toBeUndefined();
+  expect(await promises.stat(path, options)).toBeUndefined();
+  expect(await promisify(fs.stat)(path, options)).toBeUndefined();
+  expect(() => statSync(path)).toThrow(expect.objectContaining({ code: "ENOTDIR" }));
+  expect(() => lstatSync(path, options)).toThrow(expect.objectContaining({ code: "ENOTDIR" }));
+});
+
 it("statSync throwIfNoEntry: true", () => {
   const path = join(tmpdirSync(), "does", "not", "exist");
   expect(() => statSync(path, { throwIfNoEntry: true })).toThrow("no such file or directory");

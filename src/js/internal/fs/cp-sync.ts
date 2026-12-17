@@ -248,7 +248,13 @@ function checkPathsSync(src: string, dest: string, opts: CpOptions): CheckedPath
 function getStatsSync(src: string, dest: string, opts: CpOptions) {
   const statFunc = opts.dereference ? statSync : lstatSync;
   const srcStat = statFunc(src, { bigint: true });
-  const destStat = statFunc(dest, { bigint: true, throwIfNoEntry: false }) as BigIntStats | undefined;
+  let destStat: BigIntStats | undefined;
+  try {
+    // Unlike lstatSync(), a statSync() that does not throw for ENOENT hides ENOTDIR too.
+    destStat = statFunc(dest, { bigint: true, throwIfNoEntry: opts.dereference }) as BigIntStats | undefined;
+  } catch (err: any) {
+    if (err.code !== "ENOENT") throw err;
+  }
   return { srcStat, destStat };
 }
 

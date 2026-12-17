@@ -6,6 +6,9 @@
 #include "ErrorCode.h"
 #include "GeneratedBlob.h"
 #include "GeneratedBlockList.h"
+#include "GeneratedDOMURL.h"
+#include "GeneratedEventTarget.h"
+#include "GeneratedFetchHeaders.h"
 #include "GeneratedHistogram.h"
 #include "JSBuffer.h"
 #include "JSCryptoKey.h"
@@ -808,6 +811,14 @@ static bool isClonedAsPlainObject(JSGlobalObject* globalObject, JSObject* object
     return false;
 }
 
+// Node.js has these classes in JavaScript, so V8 writes their own properties.
+static bool isPlainObjectInNode(JSObject* object)
+{
+    using namespace Bindgen::Generated;
+    return object->inherits<JSURL>() || object->inherits<JSURLSearchParams>() || object->inherits<JSHeaders>()
+        || object->inherits<JSAbortController>() || object->inherits<JSEventTarget>();
+}
+
 NEVER_INLINE void JSV8Serializer::writeOtherObject(JSGlobalObject* globalObject, JSObject* object)
 {
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
@@ -850,7 +861,7 @@ NEVER_INLINE void JSV8Serializer::writeOtherObject(JSGlobalObject* globalObject,
         return writePlainObject(globalObject, object);
     if (isKey || isPort)
         return writeHostObject(globalObject, object);
-    if (isClonedAsPlainObject(globalObject, object))
+    if (isClonedAsPlainObject(globalObject, object) || (Bun__pretendsToBeNode && isPlainObjectInNode(object)))
         return writePlainObject(globalObject, object);
     throwUncloneable(globalObject, object);
 }

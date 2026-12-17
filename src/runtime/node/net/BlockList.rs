@@ -1,4 +1,4 @@
-use core::cmp::Ordering;
+use core::cmp::{Ordering, Reverse};
 use core::net::IpAddr;
 use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::collections::BTreeMap;
@@ -188,7 +188,7 @@ struct Rules {
     ranges: Vec<Range>,
     /// The newest is the last.
     subnets: Vec<Subnet>,
-    outermost: OutermostSubnets,
+    subnet_index: SubnetIndex,
 }
 
 impl Rules {
@@ -197,19 +197,13 @@ impl Rules {
     }
 
     fn add_subnet(&mut self, subnet: Subnet) {
-        self.outermost.add(subnet.bounds());
+        self.subnet_index.add(subnet.bounds());
         self.subnets.push(subnet);
     }
 
     fn remove_subnet(&mut self, subnet: &Subnet) {
-        let (first, last) = subnet.bounds();
-        if remove_newest(&mut self.subnets, subnet) && self.outermost.0.get(&first) == Some(&last) {
-            self.outermost.0.remove(&first);
-            for bounds in self.subnets.iter().map(Subnet::bounds) {
-                if (first..=last).contains(&bounds.0) {
-                    self.outermost.add(bounds);
-                }
-            }
+        if remove_newest(&mut self.subnets, subnet) {
+            self.subnet_index.remove(subnet.bounds());
         }
     }
 }
@@ -219,25 +213,52 @@ fn remove_newest<T: PartialEq>(rules: &mut Vec<T>, rule: &T) -> bool {
     index.map(|index| rules.remove(index)).is_some()
 }
 
-/// The last address by the first, of the subnets that are inside no other. Two subnets either nest or are apart.
+/// Two subnets either nest or are apart.
 #[derive(Default)]
-struct OutermostSubnets(BTreeMap<u128, u128>);
+struct SubnetIndex {
+    /// The last address by the first, of the subnets that are inside no other.
+    outermost: BTreeMap<u128, u128>,
+    /// How many of the other subnets have these bounds. A subnet sorts before those inside it.
+    covered: BTreeMap<(u128, Reverse<u128>), usize>,
+}
 
-impl OutermostSubnets {
+impl SubnetIndex {
     fn contains(&self, first: u128, last: u128) -> bool {
-        (self.0.range(..=first).next_back()).is_some_and(|(_, end)| last <= *end)
+        (self.outermost.range(..=first).next_back()).is_some_and(|(_, end)| last <= *end)
     }
 
     fn add(&mut self, (first, last): (u128, u128)) {
         if self.contains(first, last) {
+            *self.covered.entry((first, Reverse(last))).or_default() += 1;
             return;
         }
-        while let Some((&inner, _)) = self.0.range(..=last).next_back()
-            && inner >= first
-        {
-            self.0.remove(&inner);
+        for (first, last) in self.outermost.extract_if(first..=last, |_, _| true) {
+            *self.covered.entry((first, Reverse(last))).or_default() += 1;
         }
-        self.0.insert(first, last);
+        self.outermost.insert(first, last);
+    }
+
+    fn remove(&mut self, (first, last): (u128, u128)) {
+        let key = (first, Reverse(last));
+        if let Some(count) = self.covered.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                self.covered.remove(&key);
+            }
+            return;
+        }
+        self.outermost.remove(&first);
+        let mut covered_until = None;
+        let uncover = |&(first, Reverse(last)): &_, count: &mut usize| {
+            if covered_until.is_none_or(|end| end < first) {
+                covered_until = Some(last);
+                self.outermost.insert(first, last);
+                *count -= 1;
+            }
+            *count == 0
+        };
+        let inside = key..=(last, Reverse(last));
+        self.covered.extract_if(inside, uncover).for_each(drop);
     }
 }
 
@@ -533,7 +554,7 @@ impl BlockList {
         let rules = self.da_rules.lock();
         let bits = address_bits(address);
         rules.addresses.contains(&bits)
-            || rules.outermost.contains(bits, bits)
+            || rules.subnet_index.contains(bits, bits)
             || rules.ranges.iter().any(|Range { start, end }| {
                 compare(address, start).is_some_and(Ordering::is_ge)
                     && compare(address, end).is_some_and(Ordering::is_le)

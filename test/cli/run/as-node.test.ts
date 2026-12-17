@@ -765,6 +765,23 @@ describe.concurrent("started as node", () => {
     return { stdout: clean(stdout), stderr: clean(stderr), exitCode };
   }
 
+  test("advanced IPC and v8.serialize() write the own properties of a URL, and of classes like it", async () => {
+    const files = {
+      "child.js": `process.once("message", message => process.send(message, () => process.disconnect()));`,
+      "main.js": `
+        const { serialize, deserialize } = require("v8");
+        const url = Object.assign(new URL("http://localhost/"), { own: 1 });
+        const values = [url, url, url.searchParams, new Headers({ a: "b" }), new AbortController(), AbortSignal.abort(), new EventTarget()];
+        const show = copy => console.log(JSON.stringify([copy[0] === copy[1], ...copy.slice(1)]));
+        show(deserialize(serialize(values)));
+        const child = require("child_process").fork("child.js", { serialization: "advanced" });
+        require("assert").throws(() => child.send(new WeakMap()), /could not be cloned/);
+        child.on("message", show).send(values);`,
+    };
+    const line = `[true,{"own":1},{},{},{},{},{}]\n`;
+    expect(await node(files, ["main.js"])).toEqual({ stdout: line + line, stderr: "", exitCode: 0 });
+  });
+
   test.each([
     [["-v"], `${process.version}\n`],
     [["--version"], `${process.version}\n`],
@@ -1098,6 +1115,18 @@ throw error;`,
       custom
       "
     `);
+  });
+
+  test.each(["-e", "-"])("%s resolves NODE_COMPILE_CACHE before the script runs", async flag => {
+    const source = `const start = process.cwd();
+      process.chdir("bin");
+      console.log(require("path").relative(start, require("module").getCompileCacheDir() + "/.."));`;
+    const stdin = flag === "-" ? source : undefined;
+    expect(await node({}, [flag, source], stdin, { NODE_COMPILE_CACHE: "cache" })).toEqual({
+      stdout: "cache\n",
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   test("-e keeps the compile cache that it enables", async () => {

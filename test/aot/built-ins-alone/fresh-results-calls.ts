@@ -701,7 +701,6 @@ export const notCalled: Record<string, string> = {
   "%DTLSContext%": ofOneModule("node:dtls"),
   "native:Bindgen:node_cluster_binding.bind.ts:clusterSockName": ofOneModule("internal/net/bound_handle"),
   "native:Bindgen:node_module_binding.bind.ts:stripTypeScriptTypes": ofOneModule("internal/modules/typescript"),
-  "native:Bindgen:node_timing.bind.ts:loopCounters": ofOneModule("node:perf_hooks"),
   "native:Bindgen:node_timing.bind.ts:loopTimes": ofOneModule("node:perf_hooks"),
   "native:Bindgen:node_tls_binding.bind.ts:getCertificateCompressionAlgorithms": ofOneModule("node:tls"),
   "native:Bindgen:DOMURL.bind.ts:previewURLSearchParamsIterator": ofOneModule("internal/util/inspect"),

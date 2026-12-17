@@ -685,13 +685,14 @@ Url.prototype.format = function format(this: $Node.Url) {
     auth += "@";
   }
 
+  // These can be of any type. An object counts as present even if its string is empty.
   var protocol: string = this.protocol || "",
     pathname: string = this.pathname || "",
     hash: string = this.hash || "",
     host = "",
     query = "";
 
-  if (protocol && protocol.substr(-1) !== ":") {
+  if (protocol && (protocol = "" + protocol).substr(-1) !== ":") {
     protocol += ":";
   }
 
@@ -700,6 +701,7 @@ Url.prototype.format = function format(this: $Node.Url) {
   if (thisHost) {
     host = auth + thisHost;
   } else if ((thisHostname = this.hostname)) {
+    thisHostname = "" + thisHostname;
     host =
       auth + (thisHostname.includes(":") && !isIpv6Hostname(thisHostname) ? "[" + thisHostname + "]" : thisHostname);
     const thisPort = this.port;
@@ -722,7 +724,7 @@ Url.prototype.format = function format(this: $Node.Url) {
   const { slashes } = this;
   if (slashes || slashedProtocol[protocol]) {
     if (slashes || host) {
-      if (pathname && pathname.charAt(0) !== "/") {
+      if (pathname && (pathname = "" + pathname).charAt(0) !== "/") {
         pathname = "/" + pathname;
       }
       host = "//" + host;
@@ -732,25 +734,17 @@ Url.prototype.format = function format(this: $Node.Url) {
     }
   }
 
-  if (hash && hash.charAt(0) !== "#") {
+  if (hash && (hash = "" + hash).charAt(0) !== "#") {
     hash = "#" + hash;
   }
-  if (search && search.charAt(0) !== "?") {
+  if (search && (search = "" + search).charAt(0) !== "?") {
     search = "?" + search;
   }
 
-  if (
-    typeof pathname !== "string" ||
-    StringPrototypeIndexOf.$call(pathname, "?") !== -1 ||
-    StringPrototypeIndexOf.$call(pathname, "#") !== -1
-  ) {
-    pathname = pathname.replace(/[?#]/g, function (match) {
-      return encodeURIComponent(match);
-    });
-  }
-  if (typeof search !== "string" || StringPrototypeIndexOf.$call(search, "#") !== -1) {
-    search = search.replace(/#/g, "%23");
-  }
+  pathname = "" + pathname;
+  if (StringPrototypeIndexOf.$call(pathname, "?") !== -1) pathname = pathname.replaceAll("?", "%3F");
+  if (StringPrototypeIndexOf.$call(pathname, "#") !== -1) pathname = pathname.replaceAll("#", "%23");
+  if (StringPrototypeIndexOf.$call(search, "#") !== -1) search = search.replaceAll("#", "%23");
 
   return protocol + host + pathname + search + hash;
 };

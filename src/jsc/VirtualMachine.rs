@@ -3854,6 +3854,8 @@ impl VirtualMachine {
         }
 
         if let MainEntryPoint::Node(main) = self.main_entry_point.get() {
+            // Before the script can change the working directory.
+            crate::node_compile_cache::init_from_env_unless_standalone();
             let global = self.global();
             self.has_loaded.set(true);
             let result = jsc::from_js_host_call(global, || {

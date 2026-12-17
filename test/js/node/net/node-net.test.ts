@@ -104,6 +104,25 @@ describe("net.BlockList subnet rules", () => {
     }
   });
 
+  it("counts repeated subnets at each depth, up to the last address", () => {
+    const list: any = new BlockList();
+    const top = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:";
+    const blocked = () => ["0", "ff00", "fff0", "ffff"].map(end => +list.check(top + end, "ipv6")).join("");
+    list.addCIDRs(["ffff/128", "ffff/128", "ff00/120", "0/112", "ff00/120", "ff00/128"].map(end => top + end));
+    for (const [end, expected] of [
+      ["fff0/124", "1111"],
+      ["0/112", "0111"],
+      ["ff00/120", "0111"],
+      ["ff00/120", "0101"],
+      ["ffff/128", "0101"],
+      ["ffff/128", "0100"],
+      ["ff00/128", "0000"],
+    ]) {
+      list.removeCIDR(top + end);
+      expect([end, blocked()]).toEqual([end, expected]);
+    }
+  });
+
   // Expected values verified against Node.js v24.
   it("matches IPv4-mapped IPv6 subnet rules against IPv4 and mapped addresses", () => {
     const blockList = new BlockList();

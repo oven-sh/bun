@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 78d4c60b701664cc2249b226cf3d0bd9ebde9bf4e73fe015e5d5d4360a2fc5f7.
+// Written against that file with the SHA-256 abe963f9366bf15b3e939c8d041d6f4a22371e041cb5400824683244da9ebae4.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -547,6 +547,7 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
     const count = args.length | 0;
     const frame: TickFrame = $getInternalField(asyncContext, 0);
     if (count > 3 || hooked) {
+      // The other text copies `args`, which only helps the JIT.
       const tock = { callback: cb, args: count !== 0 ? args : undefined, frame };
       if (hooked) {
         // node fires one TickObject init per process.nextTick() call, at

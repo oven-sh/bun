@@ -2539,3 +2539,9 @@ it("getCiphers() returns a new array each time", () => {
   expect(names).toContain("aes-256-gcm");
   expect(crypto.getCiphers()).toEqual(names);
 });
+
+it("getHashes() returns a new array each time", () => {
+  const names = crypto.getHashes().splice(0);
+  expect(names).toContain("sha256");
+  expect(crypto.getHashes()).toEqual(names);
+});

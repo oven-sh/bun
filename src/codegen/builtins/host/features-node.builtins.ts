@@ -479,7 +479,15 @@ export default b.declarations(
   ),
   extendAll(
     ["PerformanceTimeline"],
-    ...nativeBindings("Bindgen", "node_timing.bind.ts", "didLoadPerfHooks", "loopCounters", "loopTimes", "milestone"),
+    ...nativeBindings(
+      "Bindgen",
+      "node_timing.bind.ts",
+      "didLoadPerfHooks",
+      "loopCounter",
+      "loopCounterBigInt",
+      "loopTimes",
+      "milestone",
+    ),
     ...nativeBindings("NewCppFunction", "GCPerformanceEntries.cpp", "jsFunctionSetGCPerformanceEntryListener"),
   ),
   extendAll(["SourceMaps"], ...nativeBindings("Bindgen", "sourcemap.bind.ts", "ownSourceMap", "readSourceMap")),

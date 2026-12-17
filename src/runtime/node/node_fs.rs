@@ -693,9 +693,13 @@ fn stat_failure(mut err: sys::Error, path: &[u8], args: &args::Stat) -> Maybe<St
             return Ok(stats);
         }
     }
-    // `throwIfNoEntry` does not apply to ENOTDIR, which `error_for_caller` reports.
-    let is_absent = || cfg!(windows) || !lies_below_embedded_file(written);
-    if err.get_errno() == E::ENOENT && !args.throw_if_no_entry && is_absent() {
+    // As in Node, `throwIfNoEntry` does not cover the ENOTDIR of `lstat`. Below an embedded file, `error_for_caller` reports it.
+    let is_absent = || match err.get_errno() {
+        E::ENOENT | E::ENOTDIR if err.syscall != sys::Tag::lstat => true,
+        E::ENOENT => cfg!(windows) || !lies_below_embedded_file(written),
+        _ => false,
+    };
+    if !args.throw_if_no_entry && is_absent() {
         return Ok(StatOrNotFound::NotFound);
     }
     Err(err.with_path(written))

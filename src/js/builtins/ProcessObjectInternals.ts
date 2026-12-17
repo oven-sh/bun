@@ -569,7 +569,12 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
     const count = args.length | 0;
     const frame: TickFrame = $getInternalField(asyncContext, 0);
     if (count > 3 || hooked) {
-      const tock = { callback: cb, args: count !== 0 ? args : undefined, frame };
+      // If `args` itself left this function, the JIT would allocate it for every tick.
+      const list = count !== 0 ? $newArrayWithSize(count) : undefined;
+      // An array of only numbers would turn its integers into doubles.
+      if (count !== 0) $putByValDirect(list!, 0, undefined);
+      for (let i = 0; i < count; i++) $putByValDirect(list!, i, args[i]);
+      const tock = { callback: cb, args: list, frame };
       if (hooked) {
         // node fires one TickObject init per process.nextTick() call, at
         // construction time (before the callback runs).

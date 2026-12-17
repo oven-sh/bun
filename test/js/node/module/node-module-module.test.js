@@ -381,6 +381,41 @@ console.log("survived", require("./late.js"));`,
   delete compileCacheEnv.NODE_COMPILE_CACHE_PORTABLE;
   delete compileCacheEnv.NODE_DISABLE_COMPILE_CACHE;
 
+  test.each([
+    [`env.NODE_COMPILE_CACHE = "set"`, {}, "ENABLED set"],
+    [`env.NODE_COMPILE_CACHE = "set\\0cut"`, {}, "ENABLED set"],
+    [`env.NODE_COMPILE_CACHE = ""`, {}, "ENABLED tmp/node-compile-cache"],
+    [`env.TMPDIR = env.TEMP = "set"`, {}, "ENABLED set/node-compile-cache"],
+    [`env.NODE_DISABLE_COMPILE_CACHE = "1"`, {}, "DISABLED"],
+    [`env.NODE_COMPILE_CACHE_READONLY = "1"`, {}, "FAILED"],
+    [`Object.prototype.NODE_COMPILE_CACHE = "inherited"`, {}, "ENABLED tmp/node-compile-cache"],
+    [`assert(env.NODE_COMPILE_CACHE)`, { ".env": "NODE_COMPILE_CACHE=dotenv" }, "ENABLED tmp/node-compile-cache"],
+  ])("enableCompileCache after %s with %j", async (change, files, expected) => {
+    using dir = tempDir("compile-cache-env", { "tmp/.keep": "", ...files });
+    const code = `const { env } = process, assert = require("assert"), { enableCompileCache, constants } = require("module");
+      ${change};
+      const { status, directory = "." } = enableCompileCache();
+      const [name] = Object.entries(constants.compileCacheStatus).find(it => it[1] === status);
+      console.log(name, require("path").relative(".", directory));`;
+    const tmp = path.join(String(dir), "tmp");
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", code],
+      cwd: String(dir),
+      env: { ...compileCacheEnv, TMPDIR: tmp, TEMP: tmp },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect([stdout.trim().replaceAll("\\", "/"), stderr, exitCode]).toEqual([expected, "", 0]);
+  });
+
+  test("the env of a Worker does not lift NODE_DISABLE_COMPILE_CACHE", async () => {
+    const source = `console.log(require("module").enableCompileCache().message)`;
+    const code = `new (require("worker_threads").Worker)(${JSON.stringify(source)}, { eval: true, env: {} })`;
+    expect(await bunRun(["-e", code], { NODE_DISABLE_COMPILE_CACHE: "1" })).toSpawn(
+      "Disabled by NODE_DISABLE_COMPILE_CACHE",
+    );
+  });
+
   let compileCacheTagPromise;
   function compileCacheTag() {
     return (compileCacheTagPromise ??= (async () => {

@@ -238,7 +238,12 @@ const emitWithoutRejectionCapture = function emit(type, ...args) {
   $debug(`${this.constructor?.name || "EventEmitter"}.emit`, type);
 
   if (type === "error") {
-    return emitError(this, args);
+    // If `args` itself left this function, the JIT would allocate it for every event.
+    const errorArgs = $newArrayWithSize(args.length);
+    // An array of only numbers would turn its integers into doubles.
+    if (args.length !== 0) $putByValDirect(errorArgs, 0, undefined);
+    for (let i = 0; i < args.length; i++) $putByValDirect(errorArgs, i, args[i]);
+    return emitError(this, errorArgs);
   }
   var { _events: events } = this;
   if (events === undefined) return false;

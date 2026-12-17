@@ -279,6 +279,25 @@ describe("url.format", () => {
     }
   });
 
+  test.each([
+    [{ pathname: 5 }, "5"],
+    [{ protocol: "http", host: "a", pathname: 5 }, "http://a/5"],
+    [{ protocol: 1, hostname: 2, pathname: true, search: 3, hash: 4 }, "1:2true?3#4"],
+    [{ pathname: ["a", "b"] }, "a,b"],
+    [{ search: new URLSearchParams("a=b") }, "?a=b"],
+    [{ search: new URLSearchParams() }, "?"],
+    [{ search: ["a#b"] }, "?a%23b"],
+    [{ pathname: 0, search: 0, hash: false }, ""],
+  ])("converts the parts of %j to strings", (parts, expected) => {
+    assert.strictEqual(url.format(parts), expected);
+  });
+
+  test("leaves RegExp's static properties alone", () => {
+    /before/.test("before");
+    const formatted = url.format({ pathname: "?a#?#", search: "#" });
+    assert.deepStrictEqual([RegExp.input, formatted], ["before", "%3Fa%23%3F%23?%23"]);
+  });
+
   test("format encodes every hash character in the search component", () => {
     // A search string containing more than one "#" must have all of them
     // percent-encoded; otherwise re-parsing the formatted URL truncates the

@@ -27,17 +27,14 @@
 #include "JSDOMExceptionHandling.h"
 #include "JSDOMOperation.h"
 #include "JSDOMPromiseDeferred.h"
+#include "TryEnterCode.h"
 
 #include <JavaScriptCore/ErrorHandlingScope.h>
 #include <JavaScriptCore/ErrorInstance.h>
 #include <JavaScriptCore/Exception.h>
 #include <JavaScriptCore/ExceptionHelpers.h>
-#include <JavaScriptCore/ExecutableBaseInlines.h>
-#include <JavaScriptCore/FunctionCodeBlock.h>
-#include <JavaScriptCore/LLIntThunks.h>
 #include <JavaScriptCore/ScriptCallStack.h>
 #include <JavaScriptCore/ScriptCallStackFactory.h>
-#include <JavaScriptCore/VMEntryScopeInlines.h>
 #include "headers.h"
 
 #include "CachedScript.h"
@@ -103,24 +100,6 @@ extern "C" bool WebCore__reportException(JSGlobalObject* globalObject, EncodedJS
 {
     auto& vm = JSC::getVM(globalObject);
     return reportAndTakeTermination(globalObject, unthrown ? JSC::Exception::create(vm, JSValue::decode(unthrown), JSC::Exception::StackCaptureAction::DoNotCaptureStack) : vm.exceptionForInspection());
-}
-
-// A function that has code already is entered as callMicrotask() of JSMicrotask.cpp enters it, without a ProtoCallFrame.
-template<auto vmEntry, typename... Arguments>
-static ALWAYS_INLINE std::optional<JSValue> tryEnterCode(JSGlobalObject* globalObject, ThrowScope& scope, JSObject* function, const CallData& callData, EncodedJSValue thisValue, Arguments... arguments)
-{
-    auto& vm = scope.vm();
-    if (callData.type != CallData::Type::JS || globalObject->hasDebugger() || vm.disallowVMEntryCount || scope.exception())
-        return std::nullopt;
-    VMEntryScope entryScope(vm, callData.js.scope->realm());
-    auto* executable = callData.js.functionExecutable;
-    auto* codeBlock = executable->hasJITCodeForCall() ? executable->codeBlockForCall() : nullptr;
-    constexpr unsigned argumentCountIncludingThis = 1 + sizeof...(arguments);
-    if (!codeBlock || codeBlock->numParameters() > argumentCountIncludingThis || !vm.isSafeToRecurseSoft()) [[unlikely]]
-        return std::nullopt;
-    auto returned = vmEntry(executable->generatedJITCodeAddressForCall(), &vm, codeBlock, function, JSValue::decode(thisValue), nullptr, JSValue::decode(arguments)...);
-    vm.didEnterVM = true;
-    return JSValue::decode(returned);
 }
 
 extern "C" EncodedJSValue JSC__JSObject__callDirectly(JSObject* function, JSGlobalObject* globalObject, EncodedJSValue thisValue, EncodedJSValue argument)

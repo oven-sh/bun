@@ -81,6 +81,8 @@ pub(crate) fn find(name: &[u8]) -> Option<&'static NodeOption> {
 fn find_alias(name: &[u8], suffix: &[u8]) -> Option<&'static [&'static str]> {
     ALIASES
         .iter()
+        // strip_suffix() calls memcmp even for an empty suffix, where it is slow.
+        .filter(|(from, _)| from.len() == name.len() + suffix.len())
         .find_map(|(from, to)| (from.as_bytes().strip_suffix(suffix) == Some(name)).then_some(*to))
 }
 

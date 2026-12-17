@@ -1922,10 +1922,15 @@ describe("bundler", () => {
     });
   }
 
-  itBundled(
-    "splitting/EvaluationOrderOfFileWithRemovedNeighbor",
-    runsBeforePatch(`import "./removed.js"; export const value = 1`, { "/removed.js": `export const unused = -1n` }),
-  );
+  itBundled("splitting/EvaluationOrderOfFileWithRemovedNeighbor", {
+    ...runsBeforePatch(`import "./removed.js"; export const value = 1`, { "/removed.js": `export const unused = -1n` }),
+    metafile: true,
+    onAfterBundle(api) {
+      const outputs = JSON.stringify(JSON.parse(api.readFile("/metafile.json")).outputs);
+      expect(outputs).toContain("natives.js");
+      expect(outputs).not.toContain("removed.js");
+    },
+  });
 
   itBundled("splitting/EvaluationOrderOfFileWithStaticBlockRestructured", {
     ...runsBeforePatch(`export class value { static { Symbol("brand") } }`),

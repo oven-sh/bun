@@ -1797,6 +1797,16 @@ impl<'a> Resolver<'a> {
 
             result.primary_side_effects_data =
                 primary_side_effects(dir, path_in_dir, result.package_json, found_at);
+            // Unlike in esbuild, the project that links to a file can keep it too.
+            if !core::ptr::eq(dir, found_in)
+                && (result
+                    .package_json
+                    .and_then(|pkg| pkg.side_effects_of(found_at)))
+                .or_else(|| found_in.enclosing_package_json?.side_effects_of(found_at))
+                .is_none_or(|it| it == SideEffects::HasSideEffects)
+            {
+                result.primary_side_effects_data = SideEffects::HasSideEffects;
+            }
             result.package_json = (result.package_json)
                 .filter(|pkg| !pkg.name.is_empty() && !self.care_about_bin_folder)
                 .or(dir.enclosing_package_json);

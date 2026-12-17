@@ -78,6 +78,18 @@ describe("Bun.build", () => {
     });
   });
 
+  test.concurrent('"sideEffects" of its real folder does not drop a file that the project links to', async () => {
+    using dir = tempDir("bun-build-api-symlink-side-effects", {
+      "app/package.json": `{ "name": "app" }`,
+      "app/entry.js": `import "./link/setup.js";`,
+      "lib/package.json": `{ "name": "lib", "sideEffects": false }`,
+      "lib/src/setup.js": `console.log("setup");`,
+    });
+    symlinkSync(join(String(dir), "lib/src"), join(String(dir), "app/link"), "junction");
+    const { outputs } = await Bun.build({ entrypoints: [join(String(dir), "app/entry.js")] });
+    expect(await outputs[0].text()).toContain(`console.log("setup")`);
+  });
+
   test.concurrent("a file behind a symlink has the package.json and tsconfig.json of its real folder", async () => {
     using dir = tempDir("bun-build-api-symlink-attributes", {
       "app/package.json": `{ "name": "app", "sideEffects": false }`,

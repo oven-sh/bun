@@ -892,30 +892,24 @@ impl Parser<'_, '_> {
                 }
 
                 if let Some(auto_install_expr) = install_obj.get(b"auto") {
-                    if let Some(key) = auto_install_expr.as_string(self.bump) {
-                        self.ctx.debug.global_cache = match GlobalCache::MAP.get(key) {
-                            Some(v) => *v,
-                            None => {
-                                self.add_error(
-                                    auto_install_expr.loc,
-                                    b"Invalid auto install setting, must be true, false, \"auto\", \"force\", \"fallback\" or \"disable\"",
-                                )?;
-                                return Ok(());
-                            }
-                        };
-                    } else if let ExprData::EBoolean(b) = auto_install_expr.data {
-                        self.ctx.debug.global_cache = if b.value {
+                    let global_cache = if let ExprData::EBoolean(b) = auto_install_expr.data {
+                        Some(if b.value {
                             GlobalCache::allow_install
                         } else {
                             GlobalCache::disable
-                        };
+                        })
                     } else {
-                        self.add_error(
+                        auto_install_expr
+                            .as_string(self.bump)
+                            .and_then(|key| GlobalCache::MAP.get(key).copied())
+                    };
+                    let Some(global_cache) = global_cache else {
+                        return self.add_error(
                             auto_install_expr.loc,
                             b"Invalid auto install setting, must be true, false, \"auto\", \"force\", \"fallback\" or \"disable\"",
-                        )?;
-                        return Ok(());
-                    }
+                        );
+                    };
+                    self.ctx.debug.global_cache = global_cache;
                 }
 
                 if let Some(prefer_expr) = install_obj.get(b"prefer") {

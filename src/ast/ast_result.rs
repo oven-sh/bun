@@ -271,6 +271,7 @@ pub type TsEnumsMap =
 /// `import X ...; X.name` where `X` resolved to a module namespace while
 /// linking: `X` -> `name` -> the generated import symbol bound to that export.
 /// The printer emits that symbol in place of the property access.
+/// The key of a `dotted_type` is here, with `Ref::NONE`, if it names no value.
 pub type ImportMemberBindings =
     ArrayHashMap<Ref, StringHashMap<Ref, AstAlloc>, AutoContext, AstAlloc>;
 

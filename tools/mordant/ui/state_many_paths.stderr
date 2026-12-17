@@ -1,0 +1,21 @@
+warning: `is_a` and `is_b` of `S` hold one state: `is_a` and `is_b` are never both `true`
+  --> $DIR/state_many_paths.rs:38:16
+   |
+LL |     struct S { is_a: bool, is_b: bool }
+   |                ^^^^
+   |
+note: `is_a` can be `true` from here
+  --> $DIR/state_many_paths.rs:39:5
+   |
+LL |     wide!(false);
+   |     ^^^^^^^^^^^^
+note: `is_b` can be `true` from here
+  --> $DIR/state_many_paths.rs:39:5
+   |
+LL |     wide!(false);
+   |     ^^^^^^^^^^^^
+   = help: replace them with an enum of the 3 of 4 combinations that occur: none, `is_a`, `is_b`
+   = note: `#[warn(bool_cluster)]` on by default
+
+warning: 1 warning emitted
+

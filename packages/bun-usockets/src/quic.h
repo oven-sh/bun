@@ -71,10 +71,12 @@ int us_quic_driver_is_pending(us_quic_driver_t *d);
 /* What a server engine starts a handshake with, before SNI. Borrowed. */
 void us_quic_driver_set_ssl_ctx(us_quic_driver_t *d, struct ssl_ctx_st *ssl_ctx);
 
-/* A UDP socket for the driver's engines, and the `peer_ctx` of every lsquic_engine_packet_in call for it. Its user data is the us_quic_udp_t. */
-us_quic_udp_t *us_quic_udp_create(us_quic_driver_t *d, const char *host, int port, int flags, int *err,
+/* A UDP socket for the driver's engines, and the `peer_ctx` of every lsquic_engine_packet_in call for it. Its user data is the us_quic_udp_t.
+ * On failure it returns NULL, with the out-params as us_socket_group_listen describes them. */
+us_quic_udp_t *us_quic_udp_create(us_quic_driver_t *d, const char *host, int port, int flags, int *error, int *dns_error,
     void (*on_data)(struct us_udp_socket_t *, void *, int),
-    void (*on_recv_error)(struct us_udp_socket_t *, int, int));
+    void (*on_recv_error)(struct us_udp_socket_t *, int, int))
+    __attribute__((nonnull(1, 5, 6)));  /* host and on_recv_error nullable */
 void *us_quic_udp_owner(us_quic_udp_t *qu);
 /* NULL once the fd has closed. */
 struct us_udp_socket_t *us_quic_udp_socket(us_quic_udp_t *qu);
@@ -104,9 +106,10 @@ us_quic_socket_context_t *us_create_quic_socket_context(
     struct us_loop_t *loop, struct us_bun_socket_context_options_t options,
     unsigned int ext_size, unsigned int idle_timeout_s);
 
-/* Send GOAWAY on every connection and stop accepting new ones; the engine and
- * timer keep running so in-flight streams drain. The UDP socket closes with
- * the last connection, and on_released reports it. */
+/* Send GOAWAY on every connection and answer a new one with CONNECTION_REFUSED
+ * (on a shared port, leave it unanswered for another listener);
+ * the engine and timer keep running so in-flight streams drain. The UDP socket
+ * closes with the last connection, and on_released reports it. */
 void us_quic_socket_context_shutdown(us_quic_socket_context_t *ctx);
 /* 1 once the context has no open UDP socket and no connection left. */
 int us_quic_socket_context_is_released(us_quic_socket_context_t *ctx);
@@ -119,9 +122,11 @@ int us_quic_socket_context_add_server_name(us_quic_socket_context_t *ctx,
 void *us_quic_socket_context_ext(us_quic_socket_context_t *ctx);
 struct us_loop_t *us_quic_socket_context_loop(us_quic_socket_context_t *ctx);
 
+/* On failure it returns NULL, with the out-params as us_socket_group_listen describes them. */
 us_quic_udp_t *us_quic_socket_context_listen(
     us_quic_socket_context_t *ctx, const char *host, int port, int flags,
-    unsigned int stream_ext_size);
+    unsigned int stream_ext_size, int *error, int *dns_error)
+    __attribute__((nonnull(1, 6, 7)));  /* host nullable */
 
 void us_quic_listen_socket_close(us_quic_udp_t *ls);
 int us_quic_listen_socket_port(us_quic_udp_t *ls);
@@ -197,7 +202,7 @@ void us_quic_socket_context_on_stream_close(us_quic_socket_context_t *ctx,
 /* Stream I/O. Read happens via on_stream_data; write returns bytes accepted
  * (may be < len under flow-control backpressure). -1 isn't backpressure: the
  * send half is reset or finished, so no later write succeeds. */
-int us_quic_stream_write(us_quic_stream_t *s, const char *data, unsigned int len);
+int us_quic_stream_write(us_quic_stream_t *s, const char *data, size_t len);
 /* Receive backpressure, see lsquic_stream_hold_window() in lsquic.h. */
 void us_quic_stream_hold_window(us_quic_stream_t *s, int hold);
 /* -1 when the send half is finished (a FIN or a RESET_STREAM is out): no on_stream_writable follows. */

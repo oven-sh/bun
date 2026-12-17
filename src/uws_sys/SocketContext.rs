@@ -322,6 +322,7 @@ pub mod c {
         pub safe fn us_ssl_ctx_live_count() -> c_long;
         // safe: no args; computed once per process and never freed.
         pub safe fn us_get_default_ca_store_digest() -> &'static [u8; 32];
+        pub safe fn us_ssl_ctx_set_has_session_name(ctx: &SSL_CTX, has_name: core::ffi::c_int);
         /// Appends the certificates in the NUL-terminated PEM `content` to
         /// `ctx`'s trust store; returns 0 when nothing could be added.
         pub fn us_ssl_ctx_add_ca_cert(
@@ -341,7 +342,7 @@ pub mod c {
             out_cert_len: *mut usize,
             out_ca: *mut *mut core::ffi::c_char,
             out_ca_len: *mut usize,
-            err_reason: *mut *const core::ffi::c_char,
+            err_reason: &mut Option<CStrRef<'static>>,
         ) -> core::ffi::c_int;
     }
 }

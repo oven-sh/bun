@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
+import { Worker } from "node:worker_threads";
 import {
   threadIdWhereItsOutputIsRead,
   untilBehindTheEndOfTheThread,
@@ -48,18 +49,41 @@ describe("node:worker_threads: the worker writes to its stdout and stderr and ca
   test(
     "terminate() in a 'data' listener that is called behind the end of the thread resolves with the exit code",
     async () => {
+      // Holds the thread back once it has let the constructor go on, so that the first attempts come ahead of its end.
+      const endsLater = `
+        process.on("exit", () => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100));
+        ${source}`;
       await untilBehindTheEndOfTheThread(async hold => {
-        const worker = workerThatEndsInsideItsConstructor(source, hold, { stdout: true });
+        const worker = workerThatEndsInsideItsConstructor(endsLater, hold, { stdout: true });
         const threadId = threadIdWhereItsOutputIsRead(worker);
         const code = await new Promise(resolve => {
           worker.stdout.once("data", () => void worker.terminate().then(resolve));
         });
-        expect(code).toBe(3);
+        // Ahead of the end terminate() may come while the 'exit' listeners run: 1, as in Node.js.
+        if (threadId() === -1) expect(code).toBe(3);
+        else expect(code).toBeOneOf([1, 3]);
         return threadId();
       });
     },
     patience,
   );
+
+  test("terminate() while the 'exit' listeners of process.exit() run resolves with 1, as in Node.js", async () => {
+    const state = new Int32Array(new SharedArrayBuffer(8));
+    const worker = new Worker(
+      `const { workerData } = require("node:worker_threads");
+      process.on("exit", () => {
+        Atomics.store(workerData, 0, 1);
+        Atomics.notify(workerData, 0);
+        Atomics.wait(workerData, 1, 0, 3000);
+      });
+      process.exit(3);`,
+      { eval: true, workerData: state },
+    );
+    const exit = new Promise((resolve, reject) => worker.on("exit", resolve).on("error", reject));
+    await Promise.race([Atomics.waitAsync(state, 0, 0).value, exit]);
+    expect([await worker.terminate(), await exit]).toEqual([1, 1]);
+  });
 
   test(
     "the process prints all of it where the streams are not asked for",

@@ -6,7 +6,8 @@ use core::ffi::c_uint;
 
 use bun_uws as uws;
 
-use crate::webcore::CookieMap;
+use crate::server::jsc::JSGlobalObject;
+use crate::webcore::{CookieMapRef, DrainResult, ReadableStream, body};
 
 use super::request_context::RequestContext;
 
@@ -105,7 +106,7 @@ macro_rules! dispatch {
             CtxTag::HttpsMux => arm!(HttpsMuxCtx),
         }
     }};
-    // Raw-pointer variant: hands the typed `*mut T` to `$body`. For `end_chunk`,
+    // Raw-pointer variant: hands the typed `*mut T` to `$body`. For a callee
     // which may release the context in its own frame.
     ($self:expr, $default:expr, ptr |$T:ident, $ptr:ident| $body:expr) => {{
         let this = $self;
@@ -130,6 +131,12 @@ impl AnyRequestContextRef {
     pub(super) fn new(ctx: AnyRequestContext) -> Self {
         dispatch!(ctx, (), |ctx| ctx.ref_());
         Self(ctx)
+    }
+
+    #[inline(never)]
+    pub(crate) fn do_render_with_body(self, value: &mut body::Value) {
+        bun_removable_features::removable_definition!(Serve, Self::do_render_with_body);
+        dispatch!(self.0, (), |ctx| ctx.do_render_with_body(value, None))
     }
 }
 
@@ -173,7 +180,7 @@ impl AnyRequestContext {
         dispatch!(self, false, |ctx| ctx.set_timeout(seconds))
     }
 
-    pub(crate) fn set_cookies(self, cookie_map: Option<&CookieMap>) {
+    pub(crate) fn set_cookies(self, cookie_map: CookieMapRef) {
         dispatch!(self, (), |ctx| ctx.set_cookies(cookie_map))
     }
 
@@ -208,6 +215,32 @@ impl AnyRequestContext {
 
     pub(crate) fn end_with_internal_server_error(self) {
         dispatch!(self, (), |ctx| ctx.end_with_internal_server_error())
+    }
+
+    pub(crate) fn on_start_buffering(self) {
+        dispatch!(self, (), |ctx| ctx.on_start_buffering())
+    }
+
+    pub(crate) fn on_start_streaming_request_body(self) -> DrainResult {
+        dispatch!(self, DrainResult::Aborted, |ctx| ctx
+            .on_start_streaming_request_body())
+    }
+
+    pub(crate) fn on_request_body_readable_stream_available(
+        self,
+        global_this: &JSGlobalObject,
+        readable: ReadableStream,
+    ) {
+        dispatch!(self, (), |ctx| ctx
+            .on_request_body_readable_stream_available(global_this, readable))
+    }
+
+    pub(super) fn on_file_stream_complete(self) {
+        dispatch!(self, (), ptr | T, ptr | T::on_file_stream_complete(ptr))
+    }
+
+    pub(super) fn on_abort(self, resp: uws::AnyResponse) {
+        dispatch!(self, (), ptr | T, ptr | T::on_abort(ptr, resp))
     }
 
     pub fn on_request_body_stream_drained(self) {

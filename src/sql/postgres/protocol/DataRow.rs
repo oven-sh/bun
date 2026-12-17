@@ -1,3 +1,5 @@
+use bun_core::LosslessFrom;
+
 use crate::postgres::AnyPostgresError;
 use crate::postgres::protocol::new_reader::NewReader;
 
@@ -16,7 +18,7 @@ pub fn decode<C: Copy>(
     if remaining_bytes < 2 {
         return Err(AnyPostgresError::InvalidMessage);
     }
-    let remaining_fields: usize = usize::from(reader.short()?);
+    let remaining_fields = u32::from(reader.short()?);
     remaining_bytes -= 2;
 
     for index in 0..remaining_fields {
@@ -25,7 +27,6 @@ pub fn decode<C: Copy>(
         }
         let byte_length = reader.int4()?;
         remaining_bytes -= 4;
-        let index = u32::try_from(index).expect("int cast");
         let more = match byte_length {
             0 => for_each(context, index, Some(b"")),
             NULL_INT4 => for_each(context, index, None),
@@ -34,7 +35,7 @@ pub fn decode<C: Copy>(
                     return Err(AnyPostgresError::InvalidMessage);
                 }
                 remaining_bytes -= byte_length;
-                let bytes = reader.bytes(usize::try_from(byte_length).expect("int cast"))?;
+                let bytes = reader.bytes(usize::lossless_from(byte_length))?;
                 for_each(context, index, Some(bytes))
             }
         };
@@ -43,7 +44,7 @@ pub fn decode<C: Copy>(
             Ok(false) => break,
             // The rest of the row is skipped first, so the caller can fail this row alone.
             Err(err) => {
-                reader.skip(usize::try_from(remaining_bytes).expect("int cast"))?;
+                reader.skip(usize::lossless_from(remaining_bytes));
                 return Err(err);
             }
         }

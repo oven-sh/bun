@@ -800,7 +800,11 @@ it("process.execPath", () => {
 
 it("process.uptime()", () => {
   expect(process.uptime()).toBeGreaterThan(0);
-  expect(Math.floor(process.uptime())).toBe(Math.floor(performance.now() / 1000));
+  const before = performance.now() / 1000;
+  const uptime = process.uptime();
+  const after = performance.now() / 1000;
+  expect(uptime).toBeGreaterThanOrEqual(before);
+  expect(uptime).toBeLessThanOrEqual(after);
 });
 
 it("process.umask()", () => {
@@ -882,7 +886,7 @@ it("process.versions", async () => {
   expect(process.versions.sqlite).toMatch(/^3\.\d+\.\d+$/);
 
   // The version of TypeScript that `bun check` behaves like.
-  expect(process.versions.typescript).toMatch(/^\d+\.\d+\.\d+$/);
+  expect(process.versions.typescript).toMatch(/^\d+\.\d+\.\d+(-[a-z]+(\.\d+)?)?$/);
 
   expect(process.versions.uv).toBe(isWindows ? "1.51.0" : "1.48.0");
   expect(process.report.getReport().header.componentVersions.uv).toBe(process.versions.uv);
@@ -2704,6 +2708,9 @@ it("process.execArgv", async () => {
     ["index.ts --bun -a -b -c", [], ["--bun", "-a", "-b", "-c"]],
     ["--bun index.ts index.ts", ["--bun"], ["index.ts"]],
     ["run -e bruh -b index.ts foo -a -b -c", ["-e", "bruh", "-b"], ["foo", "-a", "-b", "-c"]],
+    ["--title run index.ts foo", ["--title", "run"], ["foo"]],
+    ["--title run run index.ts foo", ["--title", "run"], ["foo"]],
+    ["--title --filter run index.ts foo", ["--title", "--filter"], ["foo"]],
   ];
 
   for (const [cmd, execArgv, argv] of fixtures) {
@@ -3125,11 +3132,23 @@ describe.concurrent("process.exit()", () => {
   });
 });
 
-it("process.memoryUsage.arrayBuffers", () => {
-  const initial = process.memoryUsage().arrayBuffers;
-  const array = new ArrayBuffer(1024 * 1024 * 16);
-  array.buffer;
-  expect(process.memoryUsage().arrayBuffers).toBeGreaterThanOrEqual(initial + 16 * 1024 * 1024);
+it("process.memoryUsage.arrayBuffers", async () => {
+  // In a process of its own, where no buffer of another test is collected between the readings.
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const initial = process.memoryUsage().arrayBuffers;
+      globalThis.array = new ArrayBuffer(1024 * 1024 * 16);
+      console.log(process.memoryUsage().arrayBuffers - initial);`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(Number(stdout)).toBeGreaterThanOrEqual(16 * 1024 * 1024);
+  expect(exitCode).toBe(0);
 });
 
 it("should handle user assigned `default` properties", async () => {

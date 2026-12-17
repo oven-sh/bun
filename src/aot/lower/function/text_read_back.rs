@@ -9,10 +9,11 @@ use bun_sema::hir::{
 use bun_sema::node::{Node, NodeData};
 use bun_sema::resolve::ScriptKind;
 use bun_sema::session::Session;
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::text::EndsOfTexts;
 use crate::ir::generated::SourceRange;
 use crate::load::objects_created_below::is_created_below;
 use crate::load::test_runner_names::{skip_to_written_use, written_name_of_local};
@@ -95,10 +96,16 @@ impl ChangesOfText {
             _ => None,
         });
         let folded = decisions.decided().iter().map(|&(it, _)| it);
+        let goes_on = decisions.operators_that_go_on_to_the_right().iter();
+        let operands_passed = goes_on.filter_map(|&it| match hir[it].kind {
+            ExprKind::Binary { left, .. } => Some(left),
+            _ => None,
+        });
         ChangesOfText {
             dead: statements.chain(expressions).collect(),
             decided: folded
                 .chain(tests_with_dead_branch)
+                .chain(operands_passed)
                 .map(|it| (start_of(hir, it), end_of_expr(hir, it)))
                 .collect(),
             ..ChangesOfText::of_replaced(replaced)
@@ -453,16 +460,14 @@ fn make_readers<'r, 's>(
             script_kind: Some(script_kind),
             experimental_decorators: hir.legacy_decorators,
             every_file_is_a_module: hir.is_forced_module,
-            reads_jsdoc: false,
+            jsdoc: JsDocComments::Ignored,
             accepts_legacy_octal: true,
             ignores_pure_comments: false,
         },
     };
-    let kind_of_file = match (hir.is_js, hir.kind) {
-        (true, FileKind::Tsx) => ScriptKind::Jsx,
-        (true, _) => ScriptKind::Js,
-        (false, FileKind::Tsx) => ScriptKind::Tsx,
-        (false, _) => ScriptKind::Ts,
+    let kind_of_file = match hir.kind {
+        FileKind::Code(kind) => kind,
+        FileKind::Declaration | FileKind::Json => ScriptKind::Ts,
     };
     Readers {
         of_file: read_as(kind_of_file),
@@ -471,9 +476,8 @@ fn make_readers<'r, 's>(
 }
 
 /// The functions of a file that are printed, beside what the file says of them.
-#[derive(Default)]
 pub(super) struct FunctionsToReadBack {
-    pub(super) printed: Option<PrintedFunctions>,
+    pub(super) printed: PrintedFunctions,
     /// Where each function is written and printed.
     pub(super) functions: Vec<(SourceRange, SourceRange)>,
     pub(super) jsx: Vec<(u32, u32)>,
@@ -538,7 +542,7 @@ pub(super) fn find_difference_in_printed_functions(
     path: &[u8],
     count_read_back: &mut u64,
 ) -> Option<Difference> {
-    let printed = beside.printed.as_ref()?;
+    let printed = &beside.printed;
     let session = Session::new();
     let atoms_of_text = Interner::new_in(&session);
     let Readers {
@@ -680,6 +684,7 @@ pub(super) fn find_difference_in_kept_texts(
         !dead.hold(part.start) && !is_name_that_may_go && (is_kept || left_out.hold(part.start))
     };
     let texts = Stretches::new(texts);
+    let ends = EndsOfTexts::new(hir);
     let rewritten = hir
         .fns
         .iter()
@@ -707,7 +712,7 @@ pub(super) fn find_difference_in_kept_texts(
         };
         let original = &hir.text[start as usize..end as usize];
         let kept_start = ranges.map_start(start);
-        let text = &kept[kept_start as usize..ranges.map_end(end) as usize];
+        let text = &kept[kept_start as usize..ends.map(ranges, start, end) as usize];
         if rewritten.iter().any(|&at| start <= at && at < end) {
             return None;
         }
@@ -781,7 +786,7 @@ mod tests {
             script_kind: None,
             experimental_decorators: false,
             every_file_is_a_module: false,
-            reads_jsdoc: false,
+            jsdoc: JsDocComments::Ignored,
             accepts_legacy_octal: false,
             ignores_pure_comments: false,
         };
@@ -813,7 +818,7 @@ mod tests {
             script_kind: None,
             experimental_decorators: false,
             every_file_is_a_module: false,
-            reads_jsdoc: false,
+            jsdoc: JsDocComments::Ignored,
             accepts_legacy_octal: false,
             ignores_pure_comments: false,
         };
@@ -827,9 +832,10 @@ mod tests {
         let mut functions = PrintedFunctions::default();
         functions.text = printed.as_bytes().to_vec();
         let beside = FunctionsToReadBack {
-            printed: Some(functions),
+            printed: functions,
             functions: vec![(range_of(written), range_of(printed))],
-            ..FunctionsToReadBack::default()
+            jsx: Vec::new(),
+            text_replaced: Vec::new(),
         };
         let changes = ChangesOfText::default();
         find_difference_in_printed_functions(

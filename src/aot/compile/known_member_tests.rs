@@ -21,9 +21,7 @@ fn with_left_out_declarations<R>(
     then: impl FnOnce(&Files<'_>, &LeftOutDeclarations) -> R,
 ) -> R {
     with_loaded_build(files, &default_settings(), |build, loaded| {
-        let Ok(bound) = build.bind_modules(loaded) else {
-            panic!("the modules were not bound");
-        };
+        let bound = build.bind_modules(loaded);
         let files = loaded.project(ProjectId::Application).loaded.files();
         then(files, &bound.projects.application.left_out.declarations)
     })

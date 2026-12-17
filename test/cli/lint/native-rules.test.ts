@@ -171,6 +171,100 @@ describe.concurrent("every built-in rule", () => {
     }
   });
 
+  test("reports the syntax that's new in TypeScript 7.1 like the older syntax next to it", async () => {
+    const rules = await listed();
+    const all = bunfig(Object.fromEntries(rules.map(it => [`${it.scope}/${it.value}`, setting(it.value, "error")])));
+    // Each file comes in two versions whose lines correspond.
+    const pairs: Record<string, [is71: string, older: string]> = {
+      "module.d.ts": [
+        `declare module "*.css" with { type: "css" } {
+  const sheet: CSSStyleSheet;
+  export default sheet;
+}
+declare module "*.txt" with { type: "text" };
+declare module "*.bin" with {};
+`,
+        `declare module "*.css" {
+  const sheet: CSSStyleSheet;
+  export default sheet;
+}
+declare module "*.txt";
+declare module "*.bin";
+`,
+      ],
+      "import.ts": [
+        `import source used from "./used.wasm";
+import source onlyType from "./only-type.wasm";
+import source unused from "./unused.wasm";
+import value from "./used.wasm";
+export type T = typeof onlyType;
+export const a = [used, value, import.source("./dynamic.wasm")];
+export { used };
+`,
+        `import used from "./used.wasm";
+import onlyType from "./only-type.wasm";
+import unused from "./unused.wasm";
+import value from "./used.wasm";
+export type T = typeof onlyType;
+export const a = [used, value, import("./dynamic.wasm")];
+export { used };
+`,
+      ],
+      "private.ts": [
+        `export class C {
+  #read = 1;
+  #unused = 2;
+  shown = 3;
+  m(other: C): number {
+    const x: typeof this.#read = 1;
+    const y: typeof other.#read = 2;
+    return x + y;
+  }
+}
+`,
+        `export class C {
+  #read = 1;
+  #unused = 2;
+  shown = 3;
+  m(other: C): number {
+    const x: typeof this.shown = 1;
+    const y: typeof other.shown = 2;
+    return x + y;
+  }
+}
+`,
+      ],
+    };
+    const version = (at: 0 | 1) => Object.fromEntries(Object.entries(pairs).map(([name, pair]) => [name, pair[at]]));
+    const [is71, older, fixed] = await Promise.all([
+      lint({ ...version(0), ...all }, ["-f", "json"]),
+      lint({ ...version(1), ...all }, ["-f", "json"]),
+      lint({ ...version(0), ...all }, ["-f", "json", "--fix-dry-run"]),
+    ]);
+    expect(is71.stderr).not.toContain("error:");
+    // An import in the source phase has no type-only form, can't be merged with another import and can't be turned into
+    // a re-export.
+    const notForPhases = [
+      "import.ts:1 import/no-duplicates",
+      "import.ts:1 unicorn/prefer-export-from",
+      "import.ts:2 @typescript-eslint/consistent-type-imports",
+      "import.ts:4 import/no-duplicates",
+      "import.ts:4 no-duplicate-imports",
+    ];
+    // `typeof this.#read` uses `#read`.
+    const notIfQueried = ["private.ts:2 @typescript-eslint/no-unused-private-class-members"];
+    const expected = problems(older.stdout);
+    expect(expected).toEqual(expect.arrayContaining([...notForPhases, ...notIfQueried]));
+    expect(expected).toContain("private.ts:3 @typescript-eslint/no-unused-private-class-members");
+    expect(problems(is71.stdout)).toEqual(expected.filter(it => ![...notForPhases, ...notIfQueried].includes(it)));
+    // No fix removes or breaks it.
+    const outputs = (JSON.parse(fixed.stdout) as { filePath: string; output?: string }[]).map(it => it.output ?? "");
+    expect(problems(fixed.stdout).filter(it => it.endsWith(" null"))).toEqual([]);
+    for (const kept of [/import source used from/, /import source onlyType from/, /typeof this\.#read/]) {
+      expect(outputs.some(output => kept.test(output))).toBe(true);
+    }
+  });
+
   test("typescript-eslint rules run on JavaScript files", async () => {
     const { stdout, stderr, exitCode } = await lint(
       {
@@ -1929,6 +2023,49 @@ describe.concurrent("ESLint and oxlint configs keep their own behavior", () => {
       ["-f", "unix"],
     );
     expect(stdout).toContain("[Error/unicorn(no-null)]");
+    expect(exitCode).toBe(1);
+  });
+
+  test("with an oxlint config, no-dupe-else-if lists the last branch that one test covers first", async () => {
+    const { stdout, exitCode } = await lint(
+      {
+        "a.js": "if (a || b) {x} else if (a) {y} else if (b) {z}\n",
+        ".oxlintrc.json": JSON.stringify({ categories: { correctness: "off" }, rules: { "no-dupe-else-if": "error" } }),
+      },
+      ["-f", "json"],
+    );
+    const offsets = JSON.parse(stdout).diagnostics.map((it: any) => it.labels.map((label: any) => label.span.offset));
+    expect(offsets).toEqual([
+      [4, 41],
+      [4, 25],
+    ]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("no-dupe-else-if and accessor-pairs answer the same for short and for long lists", async () => {
+    const lengths = Array.from({ length: 24 }, (_, i) => i + 1);
+    const list = (length: number, item: (i: number) => string) => Array.from({ length }, (_, i) => item(i)).join("");
+    const { stdout, exitCode } = await lint(
+      {
+        "a.ts": lengths
+          .map(
+            length =>
+              `${list(length, i => `if (a${i}) {x} else `)}if (a0) {x} else if (a${length - 1} && b) {x}` +
+              ` class C${length} { ${list(length, i => `m${i}() {} `)}get #a() { return 1 } set [#a](v) {} }\n`,
+          )
+          .join(""),
+        "eslint.config.mjs": `export default [{
+          files: ["*.ts"],
+          languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } } },
+          rules: { "no-dupe-else-if": 2, "accessor-pairs": 2 },
+        }];`,
+      },
+      ["-f", "json"],
+    );
+    const messages = JSON.parse(stdout).flatMap((it: any) => it.messages);
+    expect(messages.map((it: any) => `${it.line} ${it.ruleId}`)).toEqual(
+      lengths.flatMap(line => Array(2).fill(`${line} no-dupe-else-if`)),
+    );
     expect(exitCode).toBe(1);
   });
 });

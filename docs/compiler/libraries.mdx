@@ -106,3 +106,21 @@ cd dist && bun pm pack            # greeter-1.0.0.tgz
 cd ../../app && bun add ../greeter/dist/greeter-1.0.0.tgz
 bun compile ./main.ts --explain   # shows where types are missing
 ```
+
+### Publish CommonJS
+
+Pass `--format=cjs` to publish CommonJS, or if your entry point assigns to `module.exports`. The package has no `"aot"` condition. In Node.js, both `require("greeter")` and `import { greet } from "greeter"` work.
+
+```bash terminal icon="terminal"
+bun build --library --format=cjs
+```
+
+### Check the published types
+
+[Are the Types Wrong?](https://arethetypeswrong.github.io) checks that TypeScript finds the right types for your package. Run it on the tarball.
+
+```bash terminal icon="terminal"
+bunx @arethetypeswrong/cli dist/greeter-1.0.0.tgz --profile esm-only
+```
+
+`--profile esm-only` skips the checks for `require()`. Leave it out for a CommonJS package.

@@ -12,6 +12,7 @@ use bun_sys::beneath::{self, Symlinks};
 use bun_sys::{Dir, E, Fd, FdDirExt as _, File, Mode, O, S, Stat, Tag, TimeLike};
 #[cfg(unix)]
 use bun_sys::{Tmpfile, UnlinkOnDrop};
+use bun_zip::EntryKind;
 
 use crate::Failure;
 #[cfg(windows)]
@@ -42,10 +43,11 @@ pub(crate) fn selects(filter: Filter<'_>, destination: &[u8]) -> bool {
 
 /// A symlink can stand for a directory.
 #[optimize(size)]
-pub(crate) fn is_excluded(filter: Filter<'_>, path: &[u8], is_file: bool) -> bool {
+pub(crate) fn is_excluded(filter: Filter<'_>, path: &[u8], kind: EntryKind) -> bool {
     let mut as_directory = Path::from(path);
     as_directory.extend_from_slice(b"/");
-    filter(path) == Verdict::Excluded || (!is_file && filter(&as_directory) == Verdict::Excluded)
+    filter(path) == Verdict::Excluded
+        || (kind != EntryKind::File && filter(&as_directory) == Verdict::Excluded)
 }
 
 /// Whether `filter` selects what the symlink at `path` leads to.
@@ -68,7 +70,7 @@ fn selects_target(filter: Filter<'_>, path: &[u8], target: &[u8]) -> bool {
 #[cfg(unix)]
 fn may_lead(filter: Option<Filter<'_>>, path: &[u8], target: &[u8]) -> bool {
     filter.is_none_or(|filter| {
-        !is_excluded(filter, path, false) && selects_target(filter, path, target)
+        !is_excluded(filter, path, EntryKind::Symlink) && selects_target(filter, path, target)
     })
 }
 
@@ -166,7 +168,7 @@ fn make_legal_on_macos(mut path: &mut [u8]) {
 }
 
 /// Where an entry is extracted, written with `/`, and with one at the end of a directory. `None` for one to skip.
-pub fn destination_of(name: &[u8], is_directory: bool) -> Result<Option<Vec<u8>>, AllocError> {
+pub fn destination_of(name: &[u8], kind: EntryKind) -> Result<Option<Vec<u8>>, AllocError> {
     let mut path = resolved(name)?;
     if path.is_empty() {
         return Ok(None);
@@ -177,7 +179,7 @@ pub fn destination_of(name: &[u8], is_directory: bool) -> Result<Option<Vec<u8>>
     if cfg!(target_os = "macos") {
         make_legal_on_macos(&mut path);
     }
-    if is_directory {
+    if kind == EntryKind::Directory {
         path.push(b'/');
     }
     Ok(Some(path))

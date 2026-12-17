@@ -1,4 +1,4 @@
-import type { Socket } from "bun";
+import type { Socket, TCPSocketListener } from "bun";
 import { connect, fileURLToPath, SocketHandler, spawn } from "bun";
 import {
   createSocketPair,
@@ -45,21 +45,39 @@ const refusedShape: ErrorShape = { name: "Error", code: "ECONNREFUSED", message:
 // so a concurrent `port: 0` listener can't be assigned the same port. `localAddress` makes the
 // holder bind() first. Linux can reuse a port that connect() picked as the local port of a later
 // connect(), and a connect to its own port succeeds.
+// It is held on both addresses of "localhost". The listeners at the other end share a number, so
+// that neither answers for a server that has it on the other address.
 async function refusedPort() {
-  const sink = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-  const holder = await Bun.connect({
-    hostname: "127.0.0.1",
-    port: sink.port,
-    localAddress: "127.0.0.1",
-    socket: { data() {} },
-  } as any);
-  return {
-    port: holder.localPort,
-    [Symbol.dispose]() {
-      holder.terminate();
-      sink.stop(true);
-    },
-  };
+  for (;;) {
+    using stack = new DisposableStack();
+    try {
+      const sinks: TCPSocketListener[] = [];
+      for (const hostname of ["127.0.0.1", "::1"]) {
+        try {
+          sinks.push(stack.use(Bun.listen({ hostname, port: sinks[0]?.port ?? 0, socket: { data() {} } })));
+        } catch (error: any) {
+          // Anything else: there is no ::1.
+          if (error.code === "EADDRINUSE" || !sinks.length) throw error;
+        }
+      }
+      let localPort = 0;
+      for (const { hostname, port } of sinks) {
+        const holder = await Bun.connect({
+          hostname,
+          port,
+          localAddress: hostname,
+          localPort,
+          socket: { data() {} },
+        } as any);
+        stack.defer(() => holder.terminate());
+        localPort = holder.localPort;
+      }
+      const held = stack.move();
+      return { port: localPort, [Symbol.dispose]: () => held.dispose() };
+    } catch (error: any) {
+      if (error.code !== "EADDRINUSE") throw error;
+    }
+  }
 }
 
 describe.concurrent("socket", () => {
@@ -443,12 +461,14 @@ describe.concurrent("socket", () => {
           `
           import { sweepSocketTimers } from "bun:internal-for-testing";
           const accepted = Promise.withResolvers(), fired = Promise.withResolvers();
+          // The event loop's clock. On macOS the system adjusts its rate, and not that of performance.now().
+          const now = () => setTimeout(() => {}, 0)._idleStart;
           let setAt;
           function timeout(socket) {
-            if (setAt) return fired.resolve(performance.now() - setAt);
+            if (setAt) return fired.resolve(now() - setAt);
             // The sweep began a while before this call, which the 4 seconds count from.
             Bun.sleepSync(100);
-            setAt = performance.now();
+            setAt = now();
             socket.timeout(4);
           }
           using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: accepted.resolve, timeout, data() {} } });
@@ -462,8 +482,7 @@ describe.concurrent("socket", () => {
         stderr: "inherit",
       });
       const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-      // libuv's timers count whole milliseconds.
-      expect(Number(stdout)).toBeWithin(isWindows ? 3999 : 4000, 7500);
+      expect(Number(stdout)).toBeWithin(4000, 7500);
       expect(exitCode).toBe(0);
     },
     20_000,
@@ -2298,6 +2317,7 @@ it("a TLS close that waits for unsent ciphertext ends at a fixed deadline", asyn
     for (let wrote = step.length; wrote === step.length; total += Math.max(wrote, 0)) wrote = socket.write(step);
     reported.push(total);
   };
+  const missing = (peer: number) => reported[peer] - peers[peer].data.received;
   const end = (socket: Socket) => {
     // The owner's own timeout is over with its close.
     socket.timeout(1);
@@ -2345,9 +2365,12 @@ it("a TLS close that waits for unsent ciphertext ends at a fixed deadline", asyn
   const openAfterDestroy = fdIsOpen(destroyedFd);
   if (refuses) refuseSilent();
   await once(destroyed, "close");
-  // The kernel takes the unsent rest after a while, and the next write with it. The close_notify then goes out too, and
-  // all that this close waits for is the reply of a peer that reads none of it.
-  for (let tries = 0; tries < 200 && late.write("a") !== 1; tries++) await Bun.sleep(10);
+  // With nothing ahead of it the close_notify goes out at once, and all that this close waits for is the reply of a
+  // peer that doesn't read it.
+  while (missing(LATE) > 0) {
+    peers[LATE].resume();
+    await Bun.sleep(1);
+  }
   // With no timeout of the owner's that could end the wait by chance.
   late.end();
 
@@ -2360,10 +2383,10 @@ it("a TLS close that waits for unsent ciphertext ends at a fixed deadline", asyn
       // unsent ciphertext out, the wait for that peer's close_notify is a second one. What a peer sends in place of its
       // close_notify puts nothing off.
       if (sweeps < 3) {
-        const received = peers[DRIPPING].data.received;
+        const left = missing(DRIPPING);
         peers[DRIPPING].resume();
         peers[LATE].write("still here");
-        for (let tries = 0; tries < 1000 && peers[DRIPPING].data.received === received; tries++) await Bun.sleep(1);
+        for (let tries = 0; tries < 1000 && left > 0 && missing(DRIPPING) === left; tries++) await Bun.sleep(1);
       }
       sweeps++;
       sweepSocketTimers(1);
@@ -2371,7 +2394,6 @@ it("a TLS close that waits for unsent ciphertext ends at a fixed deadline", asyn
     const closedAtSweep = await Promise.all(closed);
     const after = { fdIsOpen: fdIsOpen(destroyedFd), wrote: probeBatching(probe) };
     const batches = socketFaultInjection.available();
-    const missing = (peer: number) => reported[peer] - peers[peer].data.received;
     // Whether the peers stalled their writers at all is up to the kernel's buffers.
     const measured = {
       reported,
@@ -8486,7 +8508,7 @@ describe.concurrent("end(data) larger than the send buffer", () => {
 
   // In its own process: the rule that refuses the sends is process-wide.
   it.skipIf(isWindows || !socketFaultInjection.available())(
-    "write() in data() is refused while close() still sends what the TLS layer holds",
+    "write() in data() is refused while end() still sends what the TLS layer holds",
     async () => {
       await using proc = Bun.spawn({
         cmd: [
@@ -8530,7 +8552,7 @@ describe.concurrent("end(data) larger than the send buffer", () => {
           const [socket, peer] = await Promise.all([opened.promise, peerOpened.promise]);
           socket.write(Buffer.alloc(4 << 20, "a"));
           socketFaultInjection.set({ syscall: "send", action: "errno", errno: "EAGAIN", repeat: -1, fd: socket.fd });
-          socket.close();
+          socket.end();
           peer.write("x");
           await read.promise;
           socketFaultInjection.clear();

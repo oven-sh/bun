@@ -1,6 +1,7 @@
 #include "root.h"
 
 #include "ZigGlobalObject.h"
+#include <wtf/Scope.h>
 #include "CodeGenerationFromStrings.h"
 #include "BunModuleRegistry.h"
 #include "BuiltinModuleKeys.h"
@@ -81,6 +82,7 @@
 #include "GeneratedResponse.h"
 #include "GeneratedTextDecoder.h"
 #include "GeneratedURLPattern.h"
+#include "BunModuleSource.h"
 #include "BunPlugin.h"
 #include "BunProcess.h"
 #include "BunSecureContextCache.h"
@@ -94,6 +96,9 @@
 #include "CallSite.h"
 #include "CallSitePrototype.h"
 #include "FormatStackTraceForJS.h"
+#include "AsyncStackTrace.h"
+#include "JavaScriptCore/ModuleProgramCodeBlock.h"
+#include "JavaScriptCore/ModuleProgramExecutable.h"
 #include "JSCommonJSModule.h"
 #include "JSCommonJSExtensions.h"
 #include <JavaScriptCore/ConsoleClient.h>
@@ -116,16 +121,14 @@
 #include "GeneratedEventTarget.h"
 #include "JSDOMGuardedObject.h"
 #include "JSDOMFile.h"
-#include "JSDOMFormData.h"
+#include "GeneratedFormData.h"
 #include "JSDOMOperation.h"
-#include "JSDOMURL.h"
+#include "GeneratedDOMURL.h"
 #include "JSEnvironmentVariableMap.h"
 #include "JSEventEmitter.h"
-#include "JSFetchHeaders.h"
+#include "GeneratedFetchHeaders.h"
 #include "JSFFIFunction.h"
 #include "JSFFICString.h"
-#include "webcore/JSMIMEParams.h"
-#include "webcore/JSMIMEType.h"
 #include "JSNextTickQueue.h"
 #include "JSSocketHandlers.h"
 #include "streams/JSReadableByteStreamController.h"
@@ -142,12 +145,11 @@
 #include "sqlite/NodeSqlite.h"
 #include "JSStringDecoder.h"
 #include "ModuleGraph.h"
-#include "JSTextEncoder.h"
+#include "GeneratedTextEncoder.h"
 #include "streams/JSTextEncoderStream.h"
 #include "streams/JSTextDecoderStream.h"
 #include "streams/JSTransformStream.h"
 #include "streams/JSTransformStreamDefaultController.h"
-#include "JSURLSearchParams.h"
 #include "JSWasmStreamingCompiler.h"
 #include <JavaScriptCore/WebAssemblyCompileOptions.h>
 #include "streams/JSWritableStream.h"
@@ -196,7 +198,6 @@
 #include "JSAsymmetricKeyObjectPrototype.h"
 #include "JSPublicKeyObject.h"
 #include "JSPrivateKeyObject.h"
-#include "webcore/JSMIMEParams.h"
 #include "JSS3File.h"
 #include "S3Error.h"
 #include "ProcessBindingBuffer.h"
@@ -207,8 +208,6 @@
 #include "JSConnectionsList.h"
 #include <exception>
 #include <mutex>
-#include "JSBunRequest.h"
-#include "ServerRouteList.h"
 
 #if ENABLE(REMOTE_INSPECTOR)
 #include "JavaScriptCore/RemoteInspectorServer.h"
@@ -345,7 +344,9 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
         locksBuiltinsWithoutImage = locksBuiltins;
         if (locksBuiltins)
             JSC::AOT::lockBuiltinsWithoutImage();
+#if OS(DARWIN) || defined(BUN_SYSTEM_ICU)
         Bun__ensureICUDefaultLocale();
+#endif
         JSC::Config::enableRestrictedOptions();
         // JSC options come from BUN_JSC_* (applied in the callback below), not JSC_*.
         JSC::Config::disableEnvironmentOptions();
@@ -400,6 +401,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
             JSC::Options::useAwaitDictionary() = true;
             JSC::Options::useExplicitResourceManagement() = true;
             JSC::Options::useImportDefer() = true;
+            JSC::Options::useSourcePhaseImports() = true;
             JSC::Options::useTemporal() = true;
             JSC::Options::useAOT() = runsCompiledCode;
             // Upstream enabled Wasm Memory64 by default (0d0080ea539d); keep
@@ -943,9 +945,19 @@ static bool isModuleLoadSettled(JSC::ModuleRegistryEntry* entry)
     auto* record = entry->record();
     if (!record)
         return false;
-    if (auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(record))
+    auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(record);
+    // Only source phase imports have asked for it, so the record stays as it was made. A load through its importer leaves requests on the record.
+    if (entry->isRequestedAtSourcePhaseOnly() && (!cyclic || (cyclic->status() == JSC::CyclicModuleRecord::Status::New && cyclic->resolvedRequests().isEmpty() && cyclic->loadedModules().isEmpty())))
+        return true;
+    if (cyclic)
         return cyclic->status() == JSC::CyclicModuleRecord::Status::Evaluated;
     return record->moduleEnvironmentMayBeNull() != nullptr;
+}
+
+// Suspended on an `await` of its own, not on a module that it imports.
+static bool isSuspendedOnOwnAwait(JSC::CyclicModuleRecord* record)
+{
+    return record->status() == JSC::CyclicModuleRecord::Status::EvaluatingAsync && record->hasTLA() && !record->pendingAsyncDependencies().value_or(0);
 }
 
 // Lets the next importer load them again. Returns "\nnote: " lines naming the modules the others were stuck on.
@@ -964,7 +976,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) BunString Bun__evict
         auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(entry->record());
         if (!entry->record())
             fetching.append(key.string());
-        else if (cyclic && cyclic->status() == JSC::CyclicModuleRecord::Status::EvaluatingAsync && cyclic->hasTLA() && !cyclic->pendingAsyncDependencies().value_or(0)) {
+        else if (cyclic && isSuspendedOnOwnAwait(cyclic)) {
             int64_t order = loader->asyncEvaluationOrderForKey(key);
             size_t index = awaiting.size();
             while (index && awaiting[index - 1].first > order)
@@ -1024,6 +1036,130 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) BunString Bun__evict
     if (count > maxNotes)
         notes.append("\nnote: and "_s, count - maxNotes, " more"_s);
     return Bun::toStringRef(notes.toString()).leak();
+}
+
+static bool isAwaitKeywordAt(WTF::StringView source, unsigned offset)
+{
+    static constexpr auto keyword = "await"_s;
+    auto isIdentifierPart = [](char16_t character) {
+        return isASCIIAlphanumeric(character) || character == '_' || character == '$' || !isASCII(character);
+    };
+    if (offset + keyword.length() > source.length() || source.substring(offset, keyword.length()) != WTF::StringView(keyword))
+        return false;
+    if (offset && isIdentifierPart(source[offset - 1]))
+        return false;
+    return offset + keyword.length() == source.length() || !isIdentifierPart(source[offset + keyword.length()]);
+}
+
+// The resume point in front of `resume` in the body: where the await before this one went on.
+static unsigned resumePointBefore(JSC::CodeBlock* codeBlock, unsigned resume)
+{
+    unsigned previous = 0;
+    const auto& table = codeBlock->unlinkedSwitchJumpTable(codeBlock->numberOfUnlinkedSwitchJumpTables() - 1);
+    if (table.isList())
+        return previous;
+    for (int32_t offset : table.m_branchOffsets) {
+        if (offset > 0 && static_cast<unsigned>(offset) < resume)
+            previous = std::max(previous, static_cast<unsigned>(offset));
+    }
+    return previous;
+}
+
+// Where the `await` that `record` is suspended on stands in its source, after source maps. False when that cannot be told (a record without bytecode or without source text, an await that no rule below finds), which leaves `url` as it was.
+static bool positionOfAwait(JSC::JSGlobalObject* globalObject, JSC::CyclicModuleRecord* record, JSC::LineColumn& lineColumn, WTF::String& url)
+{
+    auto* moduleRecord = dynamicDowncast<JSC::JSModuleRecord>(record);
+    if (!moduleRecord)
+        return false;
+    // A suspended body still has the executable that it resumes in, so nothing is made here.
+    auto* executable = moduleRecord->getOrMakeExecutable(globalObject);
+    JSC::CodeBlock* codeBlock = executable ? executable->codeBlock() : nullptr;
+    if (!codeBlock)
+        return false;
+    auto resume = Bun::bytecodeIndexOfSuspension(codeBlock, moduleRecord->internalField(JSC::AbstractModuleRecord::Field::State).get());
+    if (!resume.offset() || resume.offset() >= codeBlock->instructions().size())
+        return false;
+
+    // No position is recorded for an `await`. The last expression that recorded one before the body suspended tells where the keyword is in the text that was compiled.
+    auto* provider = codeBlock->source().provider();
+    WTF::StringView source = provider->source();
+    auto expression = codeBlock->expressionInfoForBytecodeIndex(resume);
+    unsigned start = expression.divot - expression.startOffset;
+    unsigned end = expression.divot + expression.endOffset;
+    if (expression.startOffset > expression.divot || end > source.length())
+        return false;
+
+    std::optional<unsigned> keyword;
+    // The operand of this await, or a part of it: the keyword stands in front of it on its line (`await f()`, `for await (const x of f())`).
+    if (expression.instPC >= resumePointBefore(codeBlock, resume.offset())) {
+        for (unsigned i = start; i-- && source[i] != '\n';) {
+            if (isAwaitKeywordAt(source, i)) {
+                keyword = i;
+                break;
+            }
+        }
+    }
+    // An operand that records nothing (`await promise`): the keyword is what follows the expression that ran before it.
+    if (!keyword) {
+        unsigned next = end;
+        while (next < source.length() && (isASCIIWhitespace(source[next]) || source[next] == ';' || source[next] == ')' || source[next] == ','))
+            next++;
+        if (!isAwaitKeywordAt(source, next))
+            return false;
+        keyword = next;
+    }
+
+    lineColumn = { 1, 1 };
+    for (unsigned i = 0; i < *keyword; i++) {
+        if (source[i] == '\n') {
+            lineColumn.line++;
+            lineColumn.column = 1;
+        } else
+            lineColumn.column++;
+    }
+    Bun::computeLineColumnWithSourcemap(globalObject->vm(), provider, lineColumn, url);
+    return true;
+}
+
+// Whether a checkpoint has something to run: a scheduled tick, a queued microtask, or a rejection that is still to be reported.
+extern "C" [[ZIG_EXPORT(nothrow)]] bool Bun__hasJobsForCheckpoint(Zig::GlobalObject* globalObject)
+{
+    auto* nextTickQueue = globalObject->m_nextTickQueue.get();
+    return (nextTickQueue && !nextTickQueue->isEmpty()) || !globalObject->vm().defaultMicrotaskQueue().isEmpty() || globalObject->hasRejectedPromisesToReport();
+}
+
+// Calls `callback` for each module that is suspended on a top-level await, with the file and the place of the `await`: line 0 if the place is unknown.
+extern "C" __attribute__((minsize)) void Bun__forEachSuspendedTopLevelAwait(Zig::GlobalObject* globalObject, void* context, void (*callback)(void* context, const BunString* url, int32_t line, int32_t column))
+{
+    struct Suspended {
+        int64_t order;
+        String specifier;
+        JSC::CyclicModuleRecord* record;
+    };
+    Vector<Suspended> modules;
+    auto* loader = globalObject->moduleLoader();
+    Bun::forEachModuleRegistrySpecifier(loader, [&](UniquedStringImpl* specifier, JSC::ModuleRegistryEntry* entry) {
+        auto* record = dynamicDowncast<JSC::CyclicModuleRecord>(entry->record());
+        if (record && isSuspendedOnOwnAwait(record))
+            modules.append({ loader->asyncEvaluationOrderForKey(JSC::Identifier::fromUid(getVM(globalObject), specifier)), String(specifier), record });
+    });
+#if ENABLE(AOT)
+    if (Bun::hasCompiledModules()) {
+        JSC::AOT::forEachTLASuspendedModule(globalObject, [&](int64_t order, const String& specifier) {
+            if (!modules.containsIf([&](auto& module) { return module.specifier == specifier; }))
+                modules.append({ order, specifier, nullptr });
+        });
+    }
+#endif
+    std::stable_sort(modules.begin(), modules.end(), [](auto& a, auto& b) { return a.order < b.order; });
+    for (auto& module : modules) {
+        String url = module.specifier;
+        JSC::LineColumn lineColumn {};
+        if (!module.record || !positionOfAwait(globalObject, module.record, lineColumn, url))
+            lineColumn = {};
+        BunString bunURL = Bun::toString(url);
+        callback(context, &bunURL, static_cast<int32_t>(lineColumn.line), static_cast<int32_t>(lineColumn.column));
+    }
 }
 
 // The loader whose registry require.cache / require() of `requirer` (a CommonJS module, or
@@ -1418,6 +1554,8 @@ const JSC::GlobalObjectMethodTable& GlobalObject::globalObjectMethodTable()
         &trustedScriptStructure, // trustedScriptStructure
         &requireBuiltinModule,
         &JS2Native::nativeBinding,
+        nullptr, // moduleHost
+        &Bun::moduleLoaderModuleSource,
     };
     return table;
 }
@@ -1458,6 +1596,8 @@ const JSC::GlobalObjectMethodTable& EvalGlobalObject::globalObjectMethodTable()
         &trustedScriptStructure, // trustedScriptStructure
         &requireBuiltinModule,
         &JS2Native::nativeBinding,
+        nullptr, // moduleHost
+        &Bun::moduleLoaderModuleSource,
     };
     return table;
 }
@@ -1499,6 +1639,7 @@ const JSC::GlobalObjectMethodTable& StandaloneGlobalObject::globalObjectMethodTa
         &requireBuiltinModule,
         &JS2Native::nativeBinding,
         &Bun::compiledModuleHost,
+        &Bun::moduleLoaderModuleSource,
     };
     return table;
 }
@@ -1569,7 +1710,7 @@ void GlobalObject::promiseRejectionTracker(JSGlobalObject* obj, JSC::JSPromise* 
     case JSPromiseRejectionOperation::Reject:
         // Whose rejection this is (a Bun.ModuleGraph's or the global object's) is
         // decided now, in the context it is rejected in, and travels with it.
-        globalObj->m_aboutToBeNotifiedRejectedPromises.append(obj->vm(), globalObj, promise, Bun::moduleGraphRejecting(globalObj));
+        globalObj->m_aboutToBeNotifiedRejectedPromises.append(obj->vm(), globalObj, promise, Bun::moduleGraphRejecting(globalObj), globalObj->m_asyncContextData.get()->getInternalField(0));
         break;
     case JSPromiseRejectionOperation::Handle:
         // Reported as unhandled before it got this handler: queue the rejectionHandled event.
@@ -1698,9 +1839,6 @@ WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CompressionStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CountQueuingStrategy)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CryptoKey);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(DecompressionStream);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(DOMFormData);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(DOMURL);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(FetchHeaders);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableByteStreamController)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStream)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStreamBYOBReader)
@@ -1708,12 +1846,10 @@ WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStreamBYOBRequest)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStreamDefaultController)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStreamDefaultReader)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(SubtleCrypto);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TextEncoder);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TextEncoderStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TextDecoderStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TransformStream)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TransformStreamDefaultController)
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(URLSearchParams);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(WritableStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(WritableStreamDefaultController);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(WritableStreamDefaultWriter);
@@ -1991,9 +2127,7 @@ extern "C" JSC::EncodedJSValue Bun__makeArrayBufferWithBytesNoCopy(JSC::JSGlobal
     if (Bun::rejectBytesNoCopyAboveArrayBufferLimit(globalObject, scope, ptr, len, deallocator, deallocatorContext)) [[unlikely]]
         return {};
 
-    auto buffer = ArrayBuffer::createFromBytes({ static_cast<const uint8_t*>(ptr), len }, createSharedTask<void(void*)>([=](void* p) {
-        if (deallocator) deallocator(p, deallocatorContext);
-    }));
+    auto buffer = ArrayBuffer::createFromBytesInPlace({ static_cast<const uint8_t*>(ptr), len }, Bun::destructorForBytesNoCopy(deallocator, deallocatorContext));
 
     JSArrayBuffer* jsBuffer = JSArrayBuffer::create(vm, globalObject->arrayBufferStructure(ArrayBufferSharingMode::Default), WTF::move(buffer));
     RETURN_IF_EXCEPTION(scope, {});
@@ -2008,9 +2142,7 @@ extern "C" JSC::EncodedJSValue Bun__makeTypedArrayWithBytesNoCopy(JSC::JSGlobalO
     if (Bun::rejectBytesNoCopyAboveArrayBufferLimit(globalObject, scope, ptr, len, deallocator, deallocatorContext)) [[unlikely]]
         return {};
 
-    auto buffer_ = ArrayBuffer::createFromBytes({ static_cast<const uint8_t*>(ptr), len }, createSharedTask<void(void*)>([=](void* p) {
-        if (deallocator) deallocator(p, deallocatorContext);
-    }));
+    auto buffer_ = ArrayBuffer::createFromBytesInPlace({ static_cast<const uint8_t*>(ptr), len }, Bun::destructorForBytesNoCopy(deallocator, deallocatorContext));
     RefPtr<ArrayBuffer>&& buffer = WTF::move(buffer_);
     if (!buffer) {
         throwOutOfMemoryError(globalObject, scope);
@@ -2399,17 +2531,18 @@ ALWAYS_INLINE void runBodySharedByFeatures(Body&& body)
 } // namespace
 
 #if ENABLE(AOT)
-// src/crash_handler/build_id.rs: a note of 16 bytes, then the 16 bytes of the build ID.
-extern "C" const uint8_t Bun__buildIdNote[32];
+extern "C" void Bun__buildId(uint8_t out[16]);
 
 static String buildIDAsUUID()
 {
+    uint8_t bytes[16];
+    Bun__buildId(bytes);
     std::array<Latin1Character, 36> text;
     size_t length = 0;
     for (size_t i = 0; i < 16; ++i) {
         if (i == 4 || i == 6 || i == 8 || i == 10)
             text[length++] = '-';
-        uint8_t byte = Bun__buildIdNote[16 + i];
+        uint8_t byte = bytes[i];
         text[length++] = "0123456789abcdef"[byte >> 4];
         text[length++] = "0123456789abcdef"[byte & 15];
     }
@@ -2517,12 +2650,6 @@ void GlobalObject::finishCreation(VM& vm)
              BUN_BEGIN_REMOVABLE_ENTRY_POINT(X509, Abort, void)
              setupPrivateKeyObjectClassStructure(init);
              BUN_END_REMOVABLE_ENTRY_POINT
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSMIMEParamsClassStructure), [](LazyClassStructure::Initializer& init) {
-             WebCore::setupJSMIMEParamsClassStructure(init);
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSMIMETypeClassStructure), [](LazyClassStructure::Initializer& init) {
-             WebCore::setupJSMIMETypeClassStructure(init);
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_JSConnectionsListClassStructure), [](LazyClassStructure::Initializer& init) {
              BUN_BEGIN_REMOVABLE_ENTRY_POINT(HttpParser, Abort, void)
@@ -2785,17 +2912,6 @@ void GlobalObject::finishCreation(VM& vm)
                  Bun::NapiPrototype::createStructure(init.vm, init.owner, init.owner->objectPrototype()));
              BUN_END_REMOVABLE_ENTRY_POINT
          } },
-        { OBJECT_OFFSETOF(GlobalObject, m_ServerRouteListStructure), [](const LazyProperty<JSGlobalObject, Structure>::Initializer& init) {
-             BUN_BEGIN_REMOVABLE_ENTRY_POINT(Serve, Abort, void)
-             init.set(Bun::createServerRouteListStructure(init.vm, static_cast<Zig::GlobalObject*>(init.owner)));
-             BUN_END_REMOVABLE_ENTRY_POINT
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSBunRequestStructure), [](const LazyProperty<JSGlobalObject, Structure>::Initializer& init) {
-             auto* structure = Bun::createJSBunRequestStructure(init.vm, static_cast<Zig::GlobalObject*>(init.owner));
-             init.set(structure);
-             if (init.vm.hasCompiledCode()) [[unlikely]]
-                 JSC::AOT::hostDidCreateStructure(init.owner, structure);
-         } },
         { OBJECT_OFFSETOF(GlobalObject, m_HandleScopeImplStructure), [](const LazyProperty<JSGlobalObject, Structure>::Initializer& init) {
              BUN_BEGIN_REMOVABLE_ENTRY_POINT(NativeAddons, Abort, void)
              init.set(Bun::HandleScopeImpl::createStructure(init.vm, init.owner));
@@ -2903,9 +3019,6 @@ void GlobalObject::finishCreation(VM& vm)
              // As for `process` below: require("bun") comes to the object without the name.
              if (init.vm.hasCompiledCode()) [[unlikely]]
                  JSC::AOT::hostDidCreateGlobalMember(init.owner, JSC::Identifier::fromString(init.vm, "Bun"_s).impl(), bunObject);
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSBunRequestParamsPrototype), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
-             init.set(Bun::createJSBunRequestParamsPrototype(init.vm, static_cast<Zig::GlobalObject*>(init.owner)));
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_subtleCryptoObject), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
              auto& global = *static_cast<Zig::GlobalObject*>(init.owner);
@@ -3384,6 +3497,80 @@ private:
     }
 };
 
+// Private native functions, all `DontDelete | ReadOnly`.
+struct PrivateFunction {
+    WebCore::BunBuiltinNames::Name name;
+    uint8_t length;
+    JSC::EncodedJSValue(JSC_HOST_CALL_ATTRIBUTES* function)(JSC::JSGlobalObject*, JSC::CallFrame*);
+};
+static constexpr PrivateFunction privateFunctionsWithoutName[] = {
+    { WebCore::BunBuiltinNames::Name::k_makeGetterTypeError, 2, makeGetterTypeErrorForBuiltins },
+    { WebCore::BunBuiltinNames::Name::k_makeDOMException, 2, makeDOMExceptionForBuiltins },
+    { WebCore::BunBuiltinNames::Name::k_peekPromiseStatus, 1, jsBunPeekPromiseStatus },
+    { WebCore::BunBuiltinNames::Name::k_peekPromiseSettledValue, 1, jsBunPeekPromiseSettledValue },
+    { WebCore::BunBuiltinNames::Name::k_pokePromiseAsHandled, 1, jsBunPokePromiseAsHandled },
+    { WebCore::BunBuiltinNames::Name::k_webStreamClosedPromise, 1, jsWebStreamClosedPromise },
+    { WebCore::BunBuiltinNames::Name::k_webStreamControllerError, 2, jsWebStreamControllerError },
+    { WebCore::BunBuiltinNames::Name::k_esmNamespaceForCjs, 2, functionEsmNamespaceForCjs },
+    { WebCore::BunBuiltinNames::Name::k_esmRegistryDelete, 2, functionEsmRegistryDelete },
+    { WebCore::BunBuiltinNames::Name::k_esmRegistryEvaluatedKeys, 1, functionEsmRegistryEvaluatedKeys },
+    { WebCore::BunBuiltinNames::Name::k_esmRegistryHasEvaluated, 2, functionEsmRegistryHasEvaluated },
+    { WebCore::BunBuiltinNames::Name::k_requireCacheWillSet, 3, functionRequireCacheWillSet },
+    { WebCore::BunBuiltinNames::Name::k_isHiddenFromRequireCache, 1, functionIsHiddenFromRequireCache },
+    { WebCore::BunBuiltinNames::Name::k_requireCacheDidDelete, 2, functionRequireCacheDidDelete },
+    { WebCore::BunBuiltinNames::Name::k_requireCacheCompiledEntry, 2, functionRequireCacheCompiledEntry },
+    { WebCore::BunBuiltinNames::Name::k_esmLoadSync, 2, functionEsmLoadSync },
+    { WebCore::BunBuiltinNames::Name::k_makeErrorWithCode, 2, jsFunctionMakeErrorWithCode },
+    { WebCore::BunBuiltinNames::Name::k_toClass, 1, jsFunctionToClass },
+    { WebCore::BunBuiltinNames::Name::k_inherits, 1, jsFunctionInherits },
+    { WebCore::BunBuiltinNames::Name::k_makeAbortError, 1, jsFunctionMakeAbortError },
+};
+
+// putDirectNativeFunction names these "anonymous". A stack taken while a module loads has the frame of requireCommonJS or requireNativeModule.
+static constexpr PrivateFunction anonymousPrivateFunctions[] = {
+    { WebCore::BunBuiltinNames::Name::k_createUninitializedArrayBuffer, 1, functionCreateUninitializedArrayBuffer },
+    { WebCore::BunBuiltinNames::Name::k_resolveSync, 1, functionImportMeta__resolveSyncPrivate },
+    { WebCore::BunBuiltinNames::Name::k_createInternalModuleById, 1, InternalModuleRegistry::jsCreateInternalModuleById },
+    { WebCore::BunBuiltinNames::Name::k_requireCommonJS, 5, Bun::jsFunctionRequireCommonJS },
+    { WebCore::BunBuiltinNames::Name::k_requireNativeModule, 1, Bun::jsFunctionRequireNativeModule },
+    { WebCore::BunBuiltinNames::Name::k_createCommonJSModule, 2, Bun::jsFunctionCreateCommonJSModule },
+    { WebCore::BunBuiltinNames::Name::k_evaluateCommonJSModule, 2, Bun::jsFunctionEvaluateCommonJSModule },
+    { WebCore::BunBuiltinNames::Name::k_evictIsolationSourceProviderCache, 1, jsFunctionEvictIsolationSourceProviderCache },
+};
+
+static JSC::EncodedJSValue materializePrivateGlobal(JSC::JSGlobalObject* globalObject, JSC::PropertyName name, JSC::JSValue value)
+{
+    auto& vm = JSC::getVM(globalObject);
+    AllowLazyMaterializationOfImmutableProperties allowMaterialization(vm);
+    globalObject->putDirect(vm, name, value, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    return JSValue::encode(value);
+}
+
+JSC_DEFINE_CUSTOM_GETTER(getPrivateFunction, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue, JSC::PropertyName name))
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto& builtinNames = WebCore::builtinNames(vm);
+    for (auto& entry : privateFunctionsWithoutName) {
+        if (builtinNames.privateName(entry.name).impl() == name.uid())
+            return materializePrivateGlobal(globalObject, name, JSFunction::create(vm, globalObject, entry.length, String(), entry.function, ImplementationVisibility::Public));
+    }
+    for (auto& entry : anonymousPrivateFunctions) {
+        if (builtinNames.privateName(entry.name).impl() == name.uid())
+            return materializePrivateGlobal(globalObject, name, JSFunction::create(vm, globalObject, entry.length, vm.propertyNames->anonymous.string(), entry.function, ImplementationVisibility::Public));
+    }
+    RELEASE_ASSERT_NOT_REACHED();
+}
+
+JSC_DEFINE_CUSTOM_GETTER(getPrivateArrayBuffer, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue, JSC::PropertyName name))
+{
+    return materializePrivateGlobal(globalObject, name, globalObject->arrayBufferConstructor());
+}
+
+JSC_DEFINE_CUSTOM_GETTER(getPrivateRequireMap, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue, JSC::PropertyName name))
+{
+    return materializePrivateGlobal(globalObject, name, uncheckedDowncast<Zig::GlobalObject>(globalObject)->requireMap());
+}
+
 void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
 {
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
@@ -3394,45 +3581,19 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
 
     // ----- Private/Static Properties -----
 
-    // Private native functions, all `DontDelete | ReadOnly` with no name.
-    using BuiltinName = WebCore::BunBuiltinNames::Name;
-    struct PrivateFunction {
-        BuiltinName name;
-        uint8_t length;
-        JSC::EncodedJSValue(JSC_HOST_CALL_ATTRIBUTES* function)(JSC::JSGlobalObject*, JSC::CallFrame*);
-    };
-    static constexpr PrivateFunction privateFunctions[] = {
-        { BuiltinName::k_makeGetterTypeError, 2, makeGetterTypeErrorForBuiltins },
-        { BuiltinName::k_makeDOMException, 2, makeDOMExceptionForBuiltins },
-        { BuiltinName::k_peekPromiseStatus, 1, jsBunPeekPromiseStatus },
-        { BuiltinName::k_peekPromiseSettledValue, 1, jsBunPeekPromiseSettledValue },
-        { BuiltinName::k_pokePromiseAsHandled, 1, jsBunPokePromiseAsHandled },
-        { BuiltinName::k_webStreamClosedPromise, 1, jsWebStreamClosedPromise },
-        { BuiltinName::k_webStreamControllerError, 2, jsWebStreamControllerError },
-        { BuiltinName::k_esmNamespaceForCjs, 2, functionEsmNamespaceForCjs },
-        { BuiltinName::k_esmRegistryDelete, 2, functionEsmRegistryDelete },
-        { BuiltinName::k_esmRegistryEvaluatedKeys, 1, functionEsmRegistryEvaluatedKeys },
-        { BuiltinName::k_esmRegistryHasEvaluated, 2, functionEsmRegistryHasEvaluated },
-        { BuiltinName::k_requireCacheWillSet, 3, functionRequireCacheWillSet },
-        { BuiltinName::k_isHiddenFromRequireCache, 1, functionIsHiddenFromRequireCache },
-        { BuiltinName::k_requireCacheDidDelete, 2, functionRequireCacheDidDelete },
-        { BuiltinName::k_requireCacheCompiledEntry, 2, functionRequireCacheCompiledEntry },
-        { BuiltinName::k_esmLoadSync, 2, functionEsmLoadSync },
-        { BuiltinName::k_makeErrorWithCode, 2, jsFunctionMakeErrorWithCode },
-        { BuiltinName::k_toClass, 1, jsFunctionToClass },
-        { BuiltinName::k_inherits, 1, jsFunctionInherits },
-        { BuiltinName::k_makeAbortError, 1, jsFunctionMakeAbortError },
-    };
+    // Compiled code reads these by name, and few programs read any. So each gets its value at the first read, from an accessor below, which
+    // such a read finds first. The variable stays, because the variables decide in which order the names of the global object are listed.
+    bool isInterpreterRemoved = JSC::isFeatureRemoved(JSC::RemovableFeature::Interpreter);
     Vector<GlobalPropertyInfo, 32> staticGlobals;
     staticGlobals.append(GlobalPropertyInfo { builtinNames.lazyPrivateName(),
         JSC::JSFunction::create(vm, this, 0, "@lazy"_s, JS2Native::jsDollarLazy, ImplementationVisibility::Public),
         PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | 0 });
-    for (auto& entry : privateFunctions)
-        staticGlobals.append(GlobalPropertyInfo(builtinNames.privateName(entry.name), JSFunction::create(vm, this, entry.length, String(), entry.function, ImplementationVisibility::Public), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
-    staticGlobals.append(GlobalPropertyInfo(vm.propertyNames->builtinNames().ArrayBufferPrivateName(), arrayBufferConstructor(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
+    for (auto& entry : privateFunctionsWithoutName)
+        staticGlobals.append(GlobalPropertyInfo(builtinNames.privateName(entry.name), isInterpreterRemoved ? jsUndefined() : JSFunction::create(vm, this, entry.length, String(), entry.function, ImplementationVisibility::Public), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
+    staticGlobals.append(GlobalPropertyInfo(vm.propertyNames->builtinNames().ArrayBufferPrivateName(), isInterpreterRemoved ? jsUndefined() : arrayBufferConstructor(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     staticGlobals.append(GlobalPropertyInfo(builtinNames.internalModuleRegistryPrivateName(), this->internalModuleRegistry(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     staticGlobals.append(GlobalPropertyInfo(builtinNames.processBindingConstantsPrivateName(), this->processBindingConstants(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
-    staticGlobals.append(GlobalPropertyInfo(builtinNames.requireMapPrivateName(), this->requireMap(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | 0));
+    staticGlobals.append(GlobalPropertyInfo(builtinNames.requireMapPrivateName(), isInterpreterRemoved ? jsUndefined() : this->requireMap(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | 0));
     staticGlobals.append(GlobalPropertyInfo(builtinNames.nativesPrivateName(), NativeGlobals::create(vm, this), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     addStaticGlobals(staticGlobals.mutableSpan());
 
@@ -3449,34 +3610,19 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
 
     putDirectBuiltinFunction(vm, this, builtinNames.overridableRequirePrivateName(), commonJSOverridableRequireCodeGenerator(vm), 0);
 
-    putDirectNativeFunction(vm, this, builtinNames.createUninitializedArrayBufferPrivateName(), 1, functionCreateUninitializedArrayBuffer, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
-    putDirectNativeFunction(vm, this, builtinNames.resolveSyncPrivateName(), 1, functionImportMeta__resolveSyncPrivate, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
-    putDirectNativeFunction(vm, this, builtinNames.createInternalModuleByIdPrivateName(), 1, InternalModuleRegistry::jsCreateInternalModuleById, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
-    // A stack taken while a module loads has the frame of one of these two. putDirectNativeFunction names them "anonymous".
-    putDirectNativeFunction(vm, this, builtinNames.requireCommonJSPrivateName(), 5, Bun::jsFunctionRequireCommonJS, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
-    putDirectNativeFunction(vm, this, builtinNames.requireNativeModulePrivateName(), 1, Bun::jsFunctionRequireNativeModule, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
-
-    putDirectNativeFunction(vm, this,
-        builtinNames.createCommonJSModulePrivateName(),
-        2,
-        Bun::jsFunctionCreateCommonJSModule,
-        ImplementationVisibility::Public,
-        NoIntrinsic,
-        PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete | 0);
-    putDirectNativeFunction(vm, this,
-        builtinNames.evaluateCommonJSModulePrivateName(),
-        2,
-        Bun::jsFunctionEvaluateCommonJSModule,
-        ImplementationVisibility::Public,
-        NoIntrinsic,
-        PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete | 0);
-    putDirectNativeFunction(vm, this,
-        builtinNames.evictIsolationSourceProviderCachePrivateName(),
-        1,
-        jsFunctionEvictIsolationSourceProviderCache,
-        ImplementationVisibility::Public,
-        NoIntrinsic,
-        PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete | 0);
+    if (isInterpreterRemoved) {
+        constexpr unsigned attributes = PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | PropertyAttribute::CustomValue;
+        auto* functionGetter = JSC::CustomGetterSetter::create(vm, getPrivateFunction, nullptr);
+        for (auto& entry : privateFunctionsWithoutName)
+            putDirectCustomAccessor(vm, builtinNames.privateName(entry.name), functionGetter, attributes);
+        for (auto& entry : anonymousPrivateFunctions)
+            putDirectCustomAccessor(vm, builtinNames.privateName(entry.name), functionGetter, attributes);
+        putDirectCustomAccessor(vm, vm.propertyNames->builtinNames().ArrayBufferPrivateName(), JSC::CustomGetterSetter::create(vm, getPrivateArrayBuffer, nullptr), attributes);
+        putDirectCustomAccessor(vm, builtinNames.requireMapPrivateName(), JSC::CustomGetterSetter::create(vm, getPrivateRequireMap, nullptr), attributes);
+    } else {
+        for (auto& entry : anonymousPrivateFunctions)
+            putDirectNativeFunction(vm, this, builtinNames.privateName(entry.name), entry.length, entry.function, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    }
 
     putDirectCustomAccessor(vm, static_cast<JSVMClientData*>(vm.clientData)->builtinNames().BufferPrivateName(), JSC::CustomGetterSetter::create(vm, JSBuffer_getter, nullptr), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | PropertyAttribute::CustomValue);
     putDirectCustomAccessor(vm, builtinNames.TransformStreamPrivateName(), CustomGetterSetter::create(vm, TransformStream_getter, nullptr), attributesForStructure(static_cast<unsigned>(PropertyAttribute::DontEnum)) | PropertyAttribute::CustomValue);
@@ -3559,6 +3705,13 @@ extern "C" [[ZIG_EXPORT(nothrow)]] double JSC__JSGlobalObject__jsDateNow(JSC::JS
 }
 
 // ====================== end conditional builtin globals ======================
+
+void GlobalObject::dropAsyncContextAtEventLoop()
+{
+    auto& vm = this->vm();
+    if (!vm.entryScope)
+        m_asyncContextData.get()->putInternalField(vm, 0, m_moduleGraphs ? Bun::moduleGraphAsyncContextAtEventLoop(this) : jsUndefined());
+}
 
 uint8_t GlobalObject::drainMicrotasks()
 {
@@ -3762,16 +3915,6 @@ void GlobalObject::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     FOR_EACH_GLOBALOBJECT_GC_MEMBER(VISIT_GLOBALOBJECT_GC_MEMBER)
 #undef VISIT_GLOBALOBJECT_GC_MEMBER
 
-    // This runs on a concurrent GC helper thread. Fetch the VM through the
-    // visitor (its collector's heap, guaranteed alive for the duration of
-    // marking) rather than thisObject->vm() which
-    // dereferences JSGlobalObject::m_vm and can read stale bytes if the cell
-    // was picked up via conservative scan mid-recycle (see the
-    // visitGlobalObjectMember(unique_ptr) guard above for the same window).
-    // A stale m_vm surfaces as a SEGV in TypeCastTraits<JSVMClientData>::isType
-    // when downcast<> calls the virtual isWebCoreJSClientData() on garbage.
-    WebCore::clientData(visitor.collector().heap().vm())->httpHeaderIdentifiers().template visit<Visitor>(visitor);
-
     thisObject->visitAdditionalChildrenInGCThread<Visitor>(visitor);
 }
 
@@ -3779,7 +3922,7 @@ extern "C" bool JSGlobalObject__setTimeZone(JSC::JSGlobalObject* globalObject, c
 {
     auto& vm = JSC::getVM(globalObject);
 
-    if (WTF::setTimeZoneOverride(Zig::toString(*timeZone))) {
+    if (JSC::callRemovable<JSC::RemovableFeature::Date, JSC::RemovedFeatureStub::ReturnDefault, WTF::setTimeZoneOverride>(Zig::toString(*timeZone))) {
         Bun::resetDateCachesAfterTimeZoneChange(vm);
         return true;
     }
@@ -3825,14 +3968,18 @@ void GlobalObject::handleRejectedPromises()
 
     JSC::VM& virtual_machine = vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(virtual_machine);
+    auto* asyncContextData = m_asyncContextData.get();
+    JSValue outerAsyncContext = asyncContextData->getInternalField(0);
+    auto restoresAsyncContext = WTF::makeScopeExit([&] { asyncContextData->putInternalField(virtual_machine, 0, outerAsyncContext); });
     do {
         // Move the whole list out under one cellLock, then iterate linearly —
         // the same pattern JSC's VM::didExhaustMicrotaskQueue and WebCore's
         // RejectedPromiseTracker use.
         JSC::MarkedArgumentBuffer promises;
         JSC::MarkedArgumentBuffer rejectionOwners;
-        m_aboutToBeNotifiedRejectedPromises.drainTo(this, promises, rejectionOwners);
-        RELEASE_ASSERT(!promises.hasOverflowed() && !rejectionOwners.hasOverflowed());
+        JSC::MarkedArgumentBuffer asyncContexts;
+        m_aboutToBeNotifiedRejectedPromises.drainTo(this, promises, rejectionOwners, asyncContexts);
+        RELEASE_ASSERT(!promises.hasOverflowed() && !rejectionOwners.hasOverflowed() && !asyncContexts.hasOverflowed());
         for (size_t i = 0, size = promises.size(); i < size; ++i) {
             auto* promise = static_cast<JSC::JSPromise*>(promises.at(i).asCell());
             if (promise->isHandled())
@@ -3840,6 +3987,11 @@ void GlobalObject::handleRejectedPromises()
             // From here on a handler on this promise is late: promiseRejectionTracker(Handle) owes it 'rejectionHandled'.
             m_aboutToBeNotifiedRejectedPromises.markReported(this, promise);
 
+            // As in Node.js, 'unhandledRejection' runs in the context that the promise was rejected in.
+            JSValue asyncContext = asyncContexts.at(i);
+            if (m_moduleGraphs && !asyncContext.isUndefined()) [[unlikely]]
+                asyncContext = Bun::asyncContextWithoutModuleGraphs(this, asyncContext);
+            asyncContextData->putInternalField(virtual_machine, 0, asyncContext.isUndefined() ? outerAsyncContext : asyncContext);
             Bun__handleRejectedPromise(this, promise, JSValue::encode(rejectionOwners.at(i)));
             if (auto ex = scope.exception()) {
                 if (virtual_machine.isTerminationException(ex)) [[unlikely]]
@@ -3956,6 +4108,10 @@ extern "C" bool Bun__standaloneModuleHasModuleInfo(const Latin1Character*, size_
 extern "C" bool Bun__hasStandaloneModuleGraph();
 extern "C" int ModuleLoader__builtinAliasIndex(const Latin1Character*, size_t);
 extern "C" bool Bun__hasPlugins(Zig::GlobalObject*);
+extern "C" void Bun__willFetch(void* bunVM, const BunString* importer);
+extern "C" void Bun__didFetch(void* bunVM);
+extern "C" void Bun__didFetchImport(void* bunVM, const BunString* key);
+extern "C" void Bun__willImport(void* bunVM, const BunString* key, const BunString* importer);
 JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject,
     JSModuleLoader* loader, JSValue key,
     JSValue referrer, RefPtr<JSC::ScriptFetcher>, bool useImportMap)
@@ -4072,6 +4228,11 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         }
 #endif
     }
+    if (isImportStatement && loader == globalObject->moduleLoader()) {
+        auto keyBun = Bun::toString(resolved);
+        auto referrerBun = Bun::toString(referrerString);
+        Bun__willImport(globalObject->bunVM(), &keyBun, &referrerBun);
+    }
     return resolvedKey;
 }
 
@@ -4107,7 +4268,8 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
     JSModuleLoader* loader,
     JSString* moduleNameValue,
     RefPtr<JSC::ScriptFetchParameters>&& parameters,
-    const SourceOrigin& sourceOrigin)
+    const SourceOrigin& sourceOrigin,
+    JSC::ModulePhase phase)
 {
     VM& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -4154,7 +4316,23 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
     if (scope.exception()) [[unlikely]]
         return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
 
-    if (Bun::hasCompiledModules() && !Bun::moduleGraphOfLoader(globalObject, loader)) [[unlikely]] {
+    // The loader runs a compiled CommonJS module to make its record.
+    if (phase == JSC::ModulePhase::Source && Bun::hasCompiledModules()) [[unlikely]] {
+        if (auto module = Bun::compiledModuleForPath(key.string()); module && !JSC::AOT::isDataFile(*module)) {
+            Bun::moduleLoaderModuleSource(globalObject, loader, key, nullptr);
+            RETURN_IF_EXCEPTION(scope, JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope));
+        }
+    }
+
+    // The members of a module that the program names only here may not be compiled.
+    if (phase == JSC::ModulePhase::Defer && !Bun::moduleGraphOfLoader(globalObject, loader)) [[unlikely]] {
+        Bun::willRequire(globalObject, moduleNameValue, JSC::AOT::LoadKind::Import);
+        if (scope.exception()) [[unlikely]]
+            return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
+    }
+
+    // A compiled module is imported without the loader, and that import has no phase.
+    if (Bun::hasCompiledModules() && !Bun::moduleGraphOfLoader(globalObject, loader) && phase == JSC::ModulePhase::Evaluation) [[unlikely]] {
         Bun::willRequire(globalObject, moduleNameValue, JSC::AOT::LoadKind::Import);
         if (scope.exception()) [[unlikely]]
             return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
@@ -4172,7 +4350,7 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
             return imported;
     }
 
-    auto result = loader->requestImportModuleForKey(globalObject, key, referrer, WTF::move(parameters), nullptr, /* deferred */ false, referrerAsyncOrder);
+    auto result = loader->requestImportModuleForKey(globalObject, key, referrer, WTF::move(parameters), nullptr, phase, referrerAsyncOrder);
     if (scope.exception()) [[unlikely]] {
         return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
     }
@@ -4190,9 +4368,8 @@ JSC::JSPromise* GlobalObject::moduleLoaderImportModule(JSGlobalObject* jsGlobalO
     JSString* moduleNameValue,
     RefPtr<JSC::ScriptFetchParameters> parameters,
     const SourceOrigin& sourceOrigin,
-    bool deferred)
+    JSC::ModulePhase phase)
 {
-    UNUSED_PARAM(deferred);
     auto* globalObject = static_cast<Zig::GlobalObject*>(jsGlobalObject);
 
     VM& vm = JSC::getVM(globalObject);
@@ -4200,7 +4377,7 @@ JSC::JSPromise* GlobalObject::moduleLoaderImportModule(JSGlobalObject* jsGlobalO
     Bun::noteImportCallForLint(globalObject);
 
     {
-        JSC::JSPromise* result = NodeVM::importModule(globalObject, moduleNameValue, parameters, sourceOrigin);
+        JSC::JSPromise* result = NodeVM::importModule(globalObject, moduleNameValue, parameters, sourceOrigin, phase);
         RETURN_IF_EXCEPTION(scope, nullptr);
         if (result) {
             return result;
@@ -4209,10 +4386,10 @@ JSC::JSPromise* GlobalObject::moduleLoaderImportModule(JSGlobalObject* jsGlobalO
 
     if (JSObject* hook = globalObject->diagnosticsHook(Bun::DiagnosticsHook::ModuleImport)) [[unlikely]] {
         RELEASE_AND_RETURN(scope, Bun::traceImportCall(globalObject, hook, moduleNameValue, sourceOrigin, [&] {
-            return importModuleWithLoader(globalObject, loader, moduleNameValue, WTF::move(parameters), sourceOrigin);
+            return importModuleWithLoader(globalObject, loader, moduleNameValue, WTF::move(parameters), sourceOrigin, phase);
         }));
     }
-    RELEASE_AND_RETURN(scope, importModuleWithLoader(globalObject, loader, moduleNameValue, WTF::move(parameters), sourceOrigin));
+    RELEASE_AND_RETURN(scope, importModuleWithLoader(globalObject, loader, moduleNameValue, WTF::move(parameters), sourceOrigin, phase));
 }
 
 static JSC::JSPromise* rejectedInternalPromise(JSC::JSGlobalObject* globalObject, JSC::JSValue value)
@@ -4342,6 +4519,10 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         return unlessFetchedMeanwhile(rejectedInternalPromise(globalObject, result ? result : JSC::jsUndefined()));
     }
 
+    // JSC registers what an import statement asks for before it fetches it, and not what import() asks for.
+    auto* bunVM = static_cast<Zig::GlobalObject*>(globalObject)->bunVM();
+    auto importer = Bun::toString(referrer);
+    Bun__willFetch(bunVM, isFirstFetch ? &importer : nullptr);
     JSValue result = Bun::fetchESMSourceCodeAsync(
         static_cast<Zig::GlobalObject*>(globalObject),
         graph,
@@ -4350,6 +4531,14 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         &moduleKeyBun,
         &source,
         typeAttributeString.isEmpty() ? nullptr : &typeAttribute);
+    if (isFirstFetch) {
+        auto* fetched = result && !graph && !Bun::hasCompiledModules() ? dynamicDowncast<JSC::JSPromise>(result) : nullptr;
+        auto* code = fetched && fetched->status() == JSC::JSPromise::Status::Fulfilled ? dynamicDowncast<JSC::JSSourceCode>(fetched->result()) : nullptr;
+        auto type = code ? code->sourceCode().provider()->sourceType() : JSC::SourceProviderSourceType::Synthetic;
+        if (type == JSC::SourceProviderSourceType::Module || type == JSC::SourceProviderSourceType::BunTranspiledModule)
+            Bun__didFetchImport(bunVM, &moduleKeyBun);
+    }
+    Bun__didFetch(bunVM);
 
     if (scope.exception()) [[unlikely]]
         return didThrow();
@@ -4602,6 +4791,9 @@ extern "C" JSModuleRecord* Bun__createPrelinkedModuleRecordForPipeline(Zig::Glob
         return record;
     }
     loader->setPrelinkedRecord(vm, moduleIndex, record);
+    // Only source phase imports have asked for this module, and they load none of its imports. JSC's walk loads those when another import asks.
+    if (auto* entry = loader->getRegisteredMayBeNull(key, ScriptFetchParameters::Type::JavaScript); entry && entry->isRequestedAtSourcePhaseOnly())
+        return record;
     registerPrelinkedSubgraph(globalObject, loader, *graph, record, nullptr);
     RETURN_IF_EXCEPTION(scope, nullptr);
     return record;
@@ -4637,6 +4829,11 @@ static void collectStandaloneClosure(Zig::GlobalObject* globalObject, JSModuleLo
         for (size_t i = 0; i < requests.size(); ++i) {
             auto& request = requests[i];
             if (request.m_attributes && request.m_attributes->type() != ScriptFetchParameters::Type::JavaScript) {
+                closure.complete = false;
+                continue;
+            }
+            // A source phase import loads none of the imports of its module. JSC's pipeline makes that record: it knows which modules no other import asked for.
+            if (request.m_phase == JSC::ModulePhase::Source) {
                 closure.complete = false;
                 continue;
             }
@@ -4810,6 +5007,8 @@ JSC::JSObject* GlobalObject::moduleLoaderCreateImportMetaProperties(JSGlobalObje
     RefPtr<JSC::ScriptFetcher>)
 {
     auto* importMeta = Zig::ImportMetaObject::create(globalObject, key);
+    if (!importMeta) [[unlikely]]
+        return nullptr;
     importMeta->setModuleGraph(globalObject->vm(), Bun::moduleGraphOfLoader(globalObject, loader));
     // A module that the loader holds has a record. Only the engine asks without one, for a module of the executable.
     importMeta->isOfCompiledModule = !record && Bun::hasCompiledModules();
@@ -4918,9 +5117,9 @@ JSC::JSValue EvalGlobalObject::moduleLoaderEvaluate(JSGlobalObject* lexicalGloba
 #if ENABLE(WEBASSEMBLY)
 extern "C" JSC::EncodedJSValue Zig__GlobalObject__getBodyStreamOrBytesForWasmStreaming(JSGlobalObject*, EncodedJSValue response, JSC::Wasm::StreamingCompiler* compiler);
 
-extern "C" void JSC__Wasm__StreamingCompiler__addBytes(JSC::Wasm::StreamingCompiler* compiler, const uint8_t* spanPtr, size_t spanSize)
+extern "C" void JSC__Wasm__StreamingCompiler__addBytes(JSC::Wasm::StreamingCompiler* compiler, FfiSlice<uint8_t> bytes)
 {
-    compiler->addBytes(std::span(spanPtr, spanSize));
+    compiler->addBytes(bytes.span());
 }
 
 static NEVER_INLINE void handleResponseOnStreamingAction(JSGlobalObject* lexicalGlobalObject, JSC::JSPromise* promise, JSC::JSValue source, JSC::Wasm::CompilerMode mode, JSC::JSObject* importObject, std::optional<JSC::WebAssemblyCompileOptions>&& compileOptions)

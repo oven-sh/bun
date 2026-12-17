@@ -1,5 +1,7 @@
 use bun_lint::prelude::*;
+use rustc_hash::{FxHashMap, FxHasher};
 use smallvec::SmallVec;
+use std::hash::{Hash, Hasher};
 
 /// Disallow duplicate conditions in if-else-if chains.
 pub struct NoDupeElseIf;
@@ -90,36 +92,92 @@ fn previous_if(statement: Stmt<'_>) -> Option<Stmt<'_>> {
     matches!(parent.as_if(), Some((_, _, Some(no))) if no == statement).then_some(parent)
 }
 
-impl NoDupeElseIf {
-    /// `current` is the `if` whose `else` is `statement`.
-    #[inline(never)]
-    fn check<'a>(&self, statement: Stmt<'a>, mut current: Stmt<'a>, cx: &mut Cx<'a, Self>) {
-        let Some((test, ..)) = statement.as_if() else {
-            return;
-        };
-        let mut list_to_check: SmallVec<[OrOperands<'a>; 4]> = SmallVec::new();
-        list_to_check.push(split_by_or_and(test));
-        if test.binary_op() == Some(BinOp::And) {
-            list_to_check.extend(split(BinOp::And, test).into_iter().map(split_by_or_and));
+/// The same for expressions that are [`equal`].
+fn hash(e: Expr<'_>) -> u64 {
+    let mut hasher = FxHasher::default();
+    let is_commutative = matches!(e.binary_op(), Some(BinOp::Or | BinOp::And));
+    let mut pending: SmallVec<[Expr<'_>; 8]> = SmallVec::new();
+    pending.push(e);
+    while let Some(e) = pending.pop() {
+        (e.tag() as u8, e.binary_op().map(|it| it as u8), e.as_number().map(f64::to_bits)).hash(&mut hasher);
+        (e.as_ident(), e.as_string(), e.member_name().map(Ident::name)).hash(&mut hasher);
+        if is_commutative {
+            break;
         }
-        loop {
-            let Some((current_test, ..)) = current.as_if() else {
-                return;
-            };
-            let current_operands = split_by_or_and(current_test);
-            for operands in &mut list_to_check {
-                operands.retain(|operand| !current_operands.iter().any(|it| is_subset(it, operand)));
+        if let Some(call) = e.as_call_like() {
+            pending.push(call.callee());
+            pending.extend(call.args());
+        }
+        pending.extend([e.object(), e.index(), e.operand(), e.right(), e.left()].into_iter().flatten());
+    }
+    hasher.finish()
+}
+
+/// The tests of a chain so far.
+#[derive(Default)]
+struct Earlier<'a> {
+    /// The operands of each test's `||`, in order.
+    operands: SmallVec<[(Expr<'a>, Operands<'a>); 2]>,
+    /// Each of `operands` by one of the operands of its `&&`: what it is a subset of has that one too. Empty while they are few.
+    by_hash: FxHashMap<u64, SmallVec<[u32; 1]>>,
+}
+
+impl<'a> Earlier<'a> {
+    fn add(&mut self, test: Expr<'a>) {
+        const SHORT_CHAIN: usize = 2;
+        let indexed = if self.by_hash.is_empty() { 0 } else { self.operands.len() };
+        self.operands.extend(split_by_or_and(test).into_iter().map(|it| (test, it)));
+        if self.operands.len() <= SHORT_CHAIN {
+            return;
+        }
+        for (index, (_, operand)) in self.operands.iter().enumerate().skip(indexed) {
+            let hashes = operand.iter().map(|&it| hash(it));
+            if let Some(rarest) = hashes.min_by_key(|it| self.by_hash.get(it).map_or(0, SmallVec::len)) {
+                self.by_hash.entry(rarest).or_default().push(index as u32);
             }
-            if list_to_check.iter().any(|operands| operands.is_empty()) {
-                // oxlint reports at the earlier test that covers the last remaining condition.
-                cx.report(if cx.language().is_oxlint { current_test } else { test }, UNEXPECTED)
-                    .labels_with(|labels| labels.push(test, "this branch will never be executed"));
-                return;
+        }
+    }
+
+    /// The nearest test from which on the tests cover all of `operands`.
+    fn covering(&self, operands: &OrOperands<'a>) -> Option<Expr<'a>> {
+        let nearest = |operand: &Operands<'a>| {
+            let covers = |index: &u32| is_subset(&self.operands[*index as usize].1, operand);
+            if self.by_hash.is_empty() {
+                return (0..self.operands.len() as u32).rfind(covers);
             }
-            match previous_if(current) {
-                Some(previous) => current = previous,
-                None => return,
+            let lists = operand.iter().filter_map(|&it| self.by_hash.get(&hash(it)));
+            lists.filter_map(|it| it.iter().copied().rfind(covers)).max()
+        };
+        let farthest = operands.iter().map(nearest).min()??;
+        Some(self.operands[farthest as usize].0)
+    }
+}
+
+impl NoDupeElseIf {
+    /// `first` is not the `else` of an `if`.
+    #[inline(never)]
+    fn check_chain<'a>(&self, first: Stmt<'a>, cx: &mut Cx<'a, Self>) {
+        let mut earlier = Earlier::default();
+        let mut found: SmallVec<[(Expr<'a>, Expr<'a>); 1]> = SmallVec::new();
+        let mut current = first.as_if();
+        while let Some((previous_test, _, Some(no))) = current
+            && let next @ Some((test, ..)) = no.as_if()
+        {
+            earlier.add(previous_test);
+            current = next;
+            let mut list_to_check: SmallVec<[OrOperands<'a>; 4]> = SmallVec::new();
+            list_to_check.push(split_by_or_and(test));
+            if test.binary_op() == Some(BinOp::And) {
+                list_to_check.extend(split(BinOp::And, test).into_iter().map(split_by_or_and));
             }
+            let covering = list_to_check.iter().filter_map(|it| earlier.covering(it));
+            found.extend(covering.max_by_key(|it| it.span().start).map(|it| (it, test)));
+        }
+        // Of the reports at one position, the last branch comes first.
+        for (earlier_test, test) in found.into_iter().rev() {
+            // oxlint reports at the earlier test that covers the last remaining condition.
+            cx.report(if cx.language().is_oxlint() { earlier_test } else { test }, UNEXPECTED)
+                .labels_with(|labels| labels.push(test, "this branch will never be executed"));
         }
     }
 }
@@ -134,8 +192,11 @@ impl Rule for NoDupeElseIf {
     }
 
     fn stmt<'a>(&self, statement: Stmt<'a>, cx: &mut Cx<'a, Self>) {
-        if let Some(previous) = previous_if(statement) {
-            self.check(statement, previous, cx);
+        if let Some((_, _, Some(no))) = statement.as_if()
+            && no.tag() == StmtTag::If
+            && previous_if(statement).is_none()
+        {
+            self.check_chain(statement, cx);
         }
     }
 }

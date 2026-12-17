@@ -15,9 +15,6 @@ impl<'bump, R> StartingStyleRule<'bump, R> {
         dest: &mut Printer,
         ctx: Option<&StyleContext<'_, 'bump>>,
     ) -> Result<(), PrintErr> {
-        // #[cfg(feature = "sourcemap")]
-        // dest.add_mapping(self.loc);
-
         dest.write_str("@starting-style")?;
         dest.block(|d| {
             d.newline()?;

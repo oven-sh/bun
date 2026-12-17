@@ -2,7 +2,7 @@
 # So an element that was present before the call counts as proven to be present after it.
 # A read that is proven to find its element has no branch on the hole, so the raw word is passed on as a value.
 # The hole of an array of doubles reads as NaN, and the hole of an array of int32 values reads as no value at all.
-# With --aot-harden=ignore-told-ranges (testing=CheckBoundsAtRunTime), the emitter checks that the word is not a hole. If it is, the process crashes with a named error.
+# With --aot-harden=bounds-checks (testing=CheckBoundsAtRunTime), the emitter checks that the word is not a hole. If it is, the process crashes with a named error.
 # RUN(RIGHT): run-in-shell mechanisms=all testing=CheckBoundsAtRunTime
 # RIGHT: number 2.5 undefined undefined false 3
 # RIGHT-NEXT: exited with 0

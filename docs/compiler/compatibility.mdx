@@ -14,7 +14,8 @@ The differences come from doing the work at build time. The executable only cont
 | [Reads files next to its source](#files-beside-your-code)         | Embed them with `--asset`                  |
 | [Starts a copy of itself](#start-a-copy-of-your-program)          | Leave the script path out of the arguments |
 | [Imports a path it builds at runtime](#dynamic-imports)           | Start the path with a folder               |
-| [Reads `process.env.NODE_ENV`](#build-time-constants)             | Set it when you build, too                 |
+| [Reads `process.env.NODE_ENV`](#build-time-constants)             | Pass `--development` for `development`     |
+| [Needs `.env` or `bunfig.toml`](#config-files) at runtime         | Turn them on when you build                |
 | [Patches built-ins](#built-in-objects-are-read-only) like `Array` | Add methods instead of replacing them      |
 | [Uses `eval` or `new Function`](#code-from-strings)               | Keep that code out of hot paths            |
 | [Hooks `require()`](#loader-hooks-and-the-module-cache)           | Use `paths` in `tsconfig.json`             |
@@ -25,7 +26,7 @@ The build [warns about many of these](#build-warnings). To run your tests as com
 
 ## Files beside your code
 
-The build includes every file that you `import` or `require()`. It doesn't include files that you read with `node:fs` or `Bun.file()`. Embed those with [`--asset`](/compiler/executables#embed-directories), which takes a file or a folder.
+The build includes every file that you `import` or `require()`, and every `.wasm` file that it can see you read, as in `fetch(new URL("./add.wasm", import.meta.url))`. It doesn't include other files that you read with `node:fs` or `Bun.file()`. Embed those with [`--asset`](/compiler/executables#embed-directories), which takes a file or a folder.
 
 ```js render.js icon="/icons/javascript.svg"
 import fs from "node:fs";
@@ -54,7 +55,7 @@ bun compile ./render.js
 warn: TS100098: This reads "template.html", but the executable has no file at that path. Embed it with --asset template.html
 ```
 
-The same goes for your source code. To read a compiled file as text, pass it to `--asset` or import it `with { type: "text" }`.
+The same goes for your source code, as in `Bun.file(import.meta.path)`. To read a compiled file as text, pass it to `--asset` or import it `with { type: "text" }`.
 
 <Note>
   Try your executable on a machine that doesn't have your source code. `__dirname` points to where the file was when you
@@ -67,26 +68,37 @@ Writing to a path under `import.meta.dir` fails with `EROFS` or `ENOENT`. `__dir
 
 ### Files for other programs
 
-Only your own process can see embedded files. Child processes, `Bun.$`, `Bun.build()` and `fs.watch()` need a file on disk. Ship those files next to the executable and find them through `process.execPath`:
+Only your own process can see embedded files. Child processes, `Bun.$`, `Bun.build()`, `fs.watch()` and the C files for `cc()` need a file on disk. Ship those files next to the executable and find them through `process.execPath`:
 
 ```ts
 const root = Bun.isStandaloneExecutable ? path.dirname(process.execPath) : import.meta.dir;
 spawn("python3", [path.join(root, "tool.py")]);
 ```
 
+With [`--no-compile-runtime`](/compiler/aot#share-one-runtime-between-programs), `process.execPath` is `bun`. Pass the folder in an argument or an environment variable.
+
+A program that you start is the exception. `spawn()` and `execFile()` of an embedded file write it to the folder for temporary files and run it there:
+
+```ts
+// bun compile ./app.ts --asset ./bin/tool
+spawn(path.join(import.meta.dir, "bin/tool"), ["--version"]);
+```
+
 ### Files that packages read
 
-When a package in `node_modules` reads one of its own files, such as a font or its `package.json`, the build embeds the file if it can see the read. `--explain` lists these files. Workspace packages, linked packages, dotfiles, lockfiles and symlinks always need `--asset`.
+When a package in `node_modules` reads one of its own files, such as a font or its `package.json`, the build embeds the file if it can see the read. `--explain` lists these files. The same goes for its native addons, the shared libraries beside them, and the programs that it starts. Workspace packages, linked packages, dotfiles, lockfiles and symlinks always need `--asset`.
 
 To read your own `package.json`, `import` it or pass `--asset package.json`.
 
 A few packages build their paths at runtime, so they need your help:
 
-| Package             | What goes wrong                           | Fix                                                                  |
-| ------------------- | ----------------------------------------- | -------------------------------------------------------------------- |
-| `express`           | `res.render()` can't find the view engine | `app.engine("ejs", require("ejs").__express)`, and `--asset ./views` |
-| `require-directory` | Throws `ENOENT`                           | Pass the folder's files as entry points                              |
-| `pino`              | `pino.transport()` can't start its worker | Use `pino.destination()`, or pass the files below as entry points    |
+| Package             | What goes wrong                                   | Fix                                                                                                          |
+| ------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `express`           | `res.render()` can't find the view engine         | `app.engine("ejs", require("ejs").__express)`, and `--asset ./views`                                         |
+| `require-directory` | Throws `ENOENT`                                   | Pass the folder's files as entry points                                                                      |
+| `pino`              | `pino.transport()` can't start its worker         | Use `pino.destination()`, or pass the files below as entry points                                            |
+| `typescript`        | Type checks say `Cannot find global type 'Array'` | `--asset ./node_modules/typescript/lib`                                                                      |
+| `jest-worker`       | A call fails with `Call retries were exceeded`    | Pass your worker file as an entry point, and `jest-worker/build/workers/processChild.js` for child processes |
 
 ```bash terminal icon="terminal"
 bun compile ./app.ts ./node_modules/thread-stream/lib/worker.js ./node_modules/pino/lib/worker.js ./node_modules/pino/file.js
@@ -106,6 +118,7 @@ Compiled files live in a virtual folder, `/$bunfs/root` (`B:\~BUN\root` on Windo
 | `__dirname`, `__filename`                  | Where the file was when you built       |
 | The same, with `--obfuscate`               | `/$bunfs/root/lib` and the file in it   |
 | `process.execPath`                         | The executable                          |
+| The same, with `--no-compile-runtime`      | The `bun` that runs the program         |
 
 To check whether a file is the entry point, use `import.meta.main` or `require.main === module`. `process.argv[1] === __filename` works too, unless you pass `__filename` to another function that does the comparison.
 
@@ -128,7 +141,9 @@ if (process.argv[2] === "child") {
 }
 ```
 
-`fork()` runs your entry point too, whichever file you pass. The child finds that path in `process.argv[2]`. Unless your program checks for it, each child forks another. To run a different file, use a [`Worker`](/runtime/workers).
+With [`--no-compile-runtime`](/compiler/aot#share-one-runtime-between-programs), `process.execPath` is `bun`. Use `fork(process.argv[1], ["child"])`.
+
+The build follows the path that you pass to `fork()`, or to `cluster.setupPrimary()` as `exec`, and compiles the file it names. When the path isn't written in your code, add the file as another entry point: `bun build --compile --aot ./app.ts ./child.ts`.
 
 ## Dynamic imports
 
@@ -193,27 +208,37 @@ Next.js and Angular load your pages by dynamic paths. [Libraries](/compiler/libr
 
 ## Build-time constants
 
-The build replaces `process.env.NODE_ENV`, `process.env.BUN_ENV`, `process.platform` and `process.arch` with their values, as `bun build --compile` does. Setting `NODE_ENV` when you run the executable doesn't change `process.env.NODE_ENV`:
+The build replaces `process.env.NODE_ENV`, `process.env.BUN_ENV`, `process.platform` and `process.arch` with their values. `process.env.NODE_ENV` is `production`, even if you set `NODE_ENV` when you build or run:
 
 ```ts env.ts icon="/icons/typescript.svg"
 console.log(process.env.NODE_ENV);
 ```
 
 ```bash terminal icon="terminal"
-bun compile ./env.ts && NODE_ENV=production ./env
+bun compile ./env.ts && NODE_ENV=development ./env
 ```
 
 ```txt
-development
+production
 ```
 
-Set it when you build, or pass `--production`:
+For a development build, pass `--development`:
 
 ```bash terminal icon="terminal"
-NODE_ENV=production bun compile ./env.ts
+bun compile ./env.ts --development
 ```
 
-Other ways to read the variable, like `const { NODE_ENV } = process.env` or `Bun.env.NODE_ENV`, still get the value at runtime. Keep setting it there as well.
+Other ways to read the variable, like `const { NODE_ENV } = process.env` or `Bun.env.NODE_ENV`, still get the value at runtime. So does code that the executable loads from disk. Keep setting it there as well.
+
+## Config files
+
+The executable doesn't read `.env` or `bunfig.toml` from the folder it runs in. To read them, pass these flags:
+
+```bash terminal icon="terminal"
+bun compile ./server.ts --compile-autoload-dotenv --compile-autoload-bunfig
+```
+
+To read `.env.production`, also set `NODE_ENV=production` when you run it.
 
 ## Built-in objects are read-only
 
@@ -238,7 +263,7 @@ error: TS100014: this assignment always throws: built-in objects are read-only i
 The build stops if the assignment always runs. If it might not run, you get a warning instead, and the line throws a `TypeError` at runtime:
 
 ```txt
-TypeError: Cannot assign to Array.prototype.push because built-in objects are read-only in a compiled executable
+TypeError: Cannot assign to Array.prototype.push because built-in objects are read-only in a compiled executable (bun compile differs from bun run here: https://bun.com/docs/compiler/compatibility)
 ```
 
 You can:
@@ -259,6 +284,7 @@ You can't:
 - Add anything to `Object.prototype`
 - Add some members that the language looks up by itself: `Array.prototype.then`, `Array.prototype.toJSON`, `Array.prototype[Symbol.toPrimitive]`
 - Change what a built-in inherits from: `Object.setPrototypeOf(Array.prototype, null)`
+- Use a method of `Object.prototype` as a property name after changing what it prints: `obj[Object.prototype.valueOf]` with another `Function.prototype.toString`. In some programs, this throws a `TypeError`
 - Replace these globals: `Object`, `Array`, `String`, `Number`, `Boolean`, `BigInt`, `Symbol`, `RegExp`, `Map`, `Set`, `WeakSet`, `Math`, `JSON`, `Reflect`, `Proxy`, `Atomics`, `ArrayBuffer`, the typed arrays, `globalThis`, `process`
 - Change `process.versions`, `process.release` or `process.isBun`
 
@@ -270,7 +296,7 @@ If the line that throws is in a package, look for the package in [Libraries](/co
 
 ## Code from strings
 
-`eval`, `new Function` and `node:vm` work.
+`eval`, `new Function` and `node:vm` work. If the only way your program reaches `Function` is through a value the build knows nothing about, as in `JSON.parse(text).constructor.constructor(code)`, the call throws an `EvalError`.
 
 ```ts strings.ts icon="/icons/typescript.svg"
 const add = new Function("a", "b", "return a + b");
@@ -302,7 +328,7 @@ If your program doesn't need `eval`, build with [`--disallow-code-generation-fro
 The build leaves out the parts of Bun's APIs that your code never uses. If code from a string calls one of them, it throws:
 
 ```txt
-Error: Bun.$ was not compiled into this executable because your code never uses it. To keep it, use it somewhere in your code.
+Error: Bun.$ was not compiled into this executable because your code never uses it. To keep it, use it somewhere in your code. (bun compile differs from bun run here: https://bun.com/docs/compiler/compatibility)
 ```
 
 Mention the API once in your own code to keep it:
@@ -314,6 +340,8 @@ void Bun.$;
 ## WebAssembly
 
 The build compiles `.wasm` files that you import or read by a constant path, and modules that are in your source as base64 strings. Bun interprets modules that your program downloads, generates or finds by a dynamic path, and they run much slower than under `bun run`.
+
+[`import source` and `import.source()`](/runtime/module-resolution#import-phases) embed and compile the file too. Under `bun run`, an `import source` that fails does so before any module runs. With `--aot`, modules that were imported before the importing file have already run.
 
 ## Loader hooks and the module cache
 
@@ -379,15 +407,13 @@ TypeError: null is not an object (evaluating 'null.c')   --no-compile-function-s
 
 These differences are rare, and most of them come without a warning.
 
-| In your program                                           | `bun run`                               | An executable                        |
-| --------------------------------------------------------- | --------------------------------------- | ------------------------------------ |
-| Reading a `const` before its declaration runs             | Can return the value                    | Throws a `ReferenceError`            |
-| `{ function inner() {} }` in sloppy-mode CommonJS         | `inner` stays inside the block          | `inner` is visible after the block   |
-| `fn.caller` and `fn.arguments`, outside strict mode       | The caller and the arguments            | `null`                               |
-| `useDefineForClassFields`                                 | From the working directory's `tsconfig` | From the `tsconfig` nearest the file |
-| `require("./notes.txt")`                                  | An object with the text as `default`    | The text                             |
-| `export { default } from "./a.txt" with { type: "json" }` | Ignores the `type`                      | Parses the file as JSON              |
-| `import()` in an ES module that `require()` loads         | Runs during the `require()`             | Runs after it returns, as in Node.js |
+| In your program                                     | `bun run`                               | An executable                        |
+| --------------------------------------------------- | --------------------------------------- | ------------------------------------ |
+| Reading a `const` before its declaration runs       | Can return the value                    | Throws a `ReferenceError`            |
+| `fn.caller` and `fn.arguments`, outside strict mode | The caller and the arguments            | `null`                               |
+| `useDefineForClassFields`                           | From the working directory's `tsconfig` | From the `tsconfig` nearest the file |
+| `require("./notes.txt")`                            | An object with the text as `default`    | The text                             |
+| `import()` in an ES module that `require()` loads   | Runs during the `require()`             | Runs after it returns, as in Node.js |
 
 ## Not supported
 
@@ -399,8 +425,8 @@ These differences are rare, and most of them come without a warning.
 | Breakpoints and `debugger`                                      | Debug the source with `bun --inspect-brk ./app.ts`                                         |
 | `--inspect` in `BUN_OPTIONS`, `BUN_INSPECT`                     | Build with `--compile-inspector`                                                           |
 | `--preload` or `--import` in `BUN_OPTIONS`                      | Import the file from your entry point, or build with `--compile-inspector`                 |
-| `preload` in `bunfig.toml`                                      | Ignored unless you build with `--compile-inspector`. Import the file from your entry point |
-| The same, with `--no-compile-function-source` or `--obfuscate`  | The executable won't start. Build with `--no-compile-autoload-bunfig`                      |
+| `preload` in `bunfig.toml`                                      | Import that file, or build with both `--compile-autoload-bunfig` and `--compile-inspector` |
+| The same, with `--no-compile-function-source` or `--obfuscate`  | The executable won't start. Leave out `--compile-autoload-bunfig`                          |
 | `--unhandled-rejections` or `--sql-preconnect` in `BUN_OPTIONS` | Pass the flag at build time with `--compile-exec-argv`                                     |
 | `ShadowRealm`                                                   | Use a `node:vm` context                                                                    |
 | `cc()` from `bun:ffi`, on Linux 6.7 and later                   | Compile the C file first, then `dlopen()` it                                               |
@@ -427,6 +453,7 @@ A warning doesn't stop the build, but the line it points at may fail at runtime.
 | `TS100165`                         | Code reads a symlink inside an `--asset` folder                                                      | Pass the symlink to `--asset` as well                                                                                                        |
 | `TS100173`                         | Code needs the file on disk                                                                          | [Ship it next to the executable](#files-for-other-programs). For `fork()`, see [Start a copy of your program](#start-a-copy-of-your-program) |
 | `TS100174`                         | A package searches for a `package.json` that isn't embedded                                          | Embed it with `--asset`                                                                                                                      |
-| `TS100175`                         | A package lists a folder that is only partly embedded                                                | Embed the folder with `--asset`                                                                                                              |
+| `TS100175`                         | A package may use a folder that is only partly embedded                                              | Embed the folder with `--asset`                                                                                                              |
 | `TS100177`                         | The `type` option of a `require()` isn't a literal                                                   | Write it out: `require("./a.json", { type: "file" })`                                                                                        |
+| `TS100309`                         | The options of an `import.defer()` or `import.source()` aren't a literal                             | Write them out: `{ with: { type: "json" } }`                                                                                                 |
 | `TS100302`                         | Code reads `fn.caller` or `fn.arguments`                                                             | Pass what you need as an argument                                                                                                            |

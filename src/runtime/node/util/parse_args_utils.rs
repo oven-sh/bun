@@ -74,7 +74,9 @@ pub(crate) enum TokenSubtype {
     /// e.g. '--foo'
     LoneLongOption,
     /// e.g. '--foo=barconst'
-    LongOptionAndValue,
+    LongOptionAndValue {
+        equal_index: usize,
+    },
 
     Positional,
 }
@@ -93,10 +95,9 @@ pub(crate) fn classify_token(arg: &String, options: &[OptionDefinition]) -> Toke
         }
     } else if len > 2 {
         if arg.starts_with_ascii(b"--") {
-            return if arg.index_of_ascii_char(b'=').unwrap_or(0) >= 3 {
-                TokenSubtype::LongOptionAndValue
-            } else {
-                TokenSubtype::LoneLongOption
+            return match arg.index_of_ascii_char(b'=') {
+                Some(equal_index @ 3..) => TokenSubtype::LongOptionAndValue { equal_index },
+                _ => TokenSubtype::LoneLongOption,
             };
         } else if arg.starts_with_ascii(b"-") {
             let first_char = arg.substring_with_len(1, 2);

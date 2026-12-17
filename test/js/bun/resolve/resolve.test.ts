@@ -568,6 +568,82 @@ describe("NODE_PATH test", () => {
     expect(exitCode).toBe(0);
     expect(stdout.toString().trim()).toBe("NODE_PATH from lib works");
   });
+
+  it.concurrent("should find a package that is installed after a failed lookup", async () => {
+    using dir = tempDir("node-path-installed-later", {
+      "index.cjs": `
+        try {
+          require.resolve("@scope/plugin");
+        } catch {
+          require("fs").renameSync(__dirname + "/downloaded", __dirname + "/modules/@scope");
+        }
+        console.log(require("@scope/plugin"));`,
+      "modules": {},
+      "downloaded/plugin/package.json": `{ "name": "@scope/plugin" }`,
+      "downloaded/plugin/index.js": `module.exports = "loaded";`,
+    });
+    expect(
+      await bunRun(["--no-install", join(String(dir), "index.cjs")], { NODE_PATH: join(String(dir), "modules") }),
+    ).toMatchObject({ stdout: "loaded", stderr: "", exitCode: 0 });
+  });
+
+  it.concurrent("should not take a version off the name of a folder", async () => {
+    using dir = tempDir("node-path-version", {
+      "index.cjs": `console.log(require("pkg@1"), require("pkg"));`,
+      "modules/pkg@1/index.js": `module.exports = "v1";`,
+      "modules/pkg/package.json": `{ "exports": "./main.js" }`,
+      "modules/pkg/main.js": `module.exports = "v2";`,
+    });
+    expect(
+      await bunRun(["--no-install", join(String(dir), "index.cjs")], { NODE_PATH: join(String(dir), "modules") }),
+    ).toMatchObject({ stdout: "v1 v2", stderr: "", exitCode: 0 });
+  });
+
+  it.concurrent('should follow "exports"', async () => {
+    using dir = tempDir("node-path-exports", {
+      "index.cjs": `console.log(require("pkg"), require("pkg/sub"), require("pkg/main.js"));`,
+      "modules/pkg/package.json": `{ "main": "main.js", "exports": { ".": "./dist/index.js", "./sub": "./dist/sub.js" } }`,
+      "modules/pkg/main.js": `module.exports = "main";`,
+      "modules/pkg/sub.js": `module.exports = "sub";`,
+      "modules/pkg/dist/index.js": `module.exports = "dist/index";`,
+      "modules/pkg/dist/sub.js": `module.exports = "dist/sub";`,
+    });
+    expect(
+      await bunRun(["--no-install", join(String(dir), "index.cjs")], { NODE_PATH: join(String(dir), "modules") }),
+    ).toMatchObject({ stdout: "dist/index dist/sub main", stderr: "", exitCode: 0 });
+  });
+});
+
+it.concurrent('a self-reference has the "exports" of a package.json that was read again', async () => {
+  using dir = tempDir("self-reference-edited", {
+    "package.json": `{ "name": "app", "exports": { "./a": "./a.js" } }`,
+    "a.js": `module.exports = "a";`,
+    "b.js": `module.exports = "b";`,
+    "src/routes/load.cjs": `module.exports = name => require(name);`,
+    "index.cjs": `
+      const load = require("./src/routes/load.cjs");
+      console.log(load("app/a"));
+      require("fs").writeFileSync(__dirname + "/package.json", '{ "name": "app", "exports": { "./b": "./b.js" } }');
+      // Like a change under --hot, a failed lookup takes the folder out of the cache.
+      try { require("./missing.js"); } catch {}
+      console.log(load("app/b"));`,
+  });
+  const result = await bunRun(["--no-install", join(String(dir), "index.cjs")]);
+  expect(result).toMatchObject({ stdout: "a\nb", stderr: "", exitCode: 0 });
+});
+
+it.concurrent.each([
+  ["#/a.js", { "#/*": "./src/*" }],
+  ["#/a", { "#/a": { browser: "./missing.js", default: "./src/a.js" } }],
+  ["#null", { "#null": [null, "./src/a.js"] }],
+  ["#invalid", { "#invalid": ["../outside.js", "./src/a.js"] }],
+])('finds %s in "imports": %j', async (specifier, imports) => {
+  using dir = tempDir("package-imports", {
+    "package.json": JSON.stringify({ imports }),
+    "index.cjs": `import("${specifier}").then(a => console.log(a.default, require("${specifier}")));`,
+    "src/a.js": `module.exports = "a";`,
+  });
+  expect(await bunRun(join(String(dir), "index.cjs"))).toMatchObject({ stdout: "a a", stderr: "", exitCode: 0 });
 });
 
 it("can resolve with source directories that do not exist", () => {
@@ -3227,3 +3303,42 @@ test.concurrent(
     expect(await bunRun(join(String(dir), "entry.js"))).toSpawn("missing\nfound");
   },
 );
+
+test("workers concurrently resolve the same files through a symlinked directory", async () => {
+  const symlinkCount = isDebug || isASAN ? 5 : 150;
+  const fileCount = 200;
+  using dir = tempDir("resolve-workers-symlink", {
+    ...Object.fromEntries(Array.from({ length: fileCount }, (_, file) => [`real/${file}.js`, ""])),
+    "entry.cjs": `
+      const { Worker, isMainThread, workerData } = require("node:worker_threads");
+      const workerCount = 4;
+      if (isMainThread) {
+        const arrivals = new SharedArrayBuffer(4);
+        for (let i = 0; i < workerCount; i++) new Worker(__filename, { workerData: arrivals });
+        process.on("exit", () => console.log(new Int32Array(arrivals)[0] / workerCount));
+      } else {
+        const arrivals = new Int32Array(workerData);
+        let round = 0;
+        // Only the first resolve of a file writes its real path, so the workers have to reach it together.
+        function waitForAllWorkers() {
+          const expected = workerCount * ++round;
+          if (Atomics.add(arrivals, 0, 1) + 1 === expected) return Atomics.notify(arrivals, 0);
+          for (let spins = 0, current; (current = Atomics.load(arrivals, 0)) < expected; spins++) {
+            if (spins > 2000) Atomics.wait(arrivals, 0, current);
+          }
+        }
+        for (let symlink = 0; symlink < ${symlinkCount}; symlink++) {
+          for (let file = 0; file < ${fileCount}; file++) {
+            if (file % 2 === 0) waitForAllWorkers();
+            const resolved = Bun.resolveSync("./symlink" + symlink + "/" + file + ".js", __dirname);
+            if (resolved !== require("node:path").join(__dirname, "real", file + ".js")) console.log(resolved);
+          }
+        }
+      }
+    `,
+  });
+  for (let symlink = 0; symlink < symlinkCount; symlink++) {
+    symlinkSync(join(String(dir), "real"), join(String(dir), `symlink${symlink}`), "junction");
+  }
+  expect(await bunRun(join(String(dir), "entry.cjs"))).toSpawn(String((symlinkCount * fileCount) / 2));
+});

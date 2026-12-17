@@ -47,6 +47,8 @@ jsxFragment = "Fragment"
 jsxImportSource = "react"
 ```
 
+A field that you set here [takes precedence](/runtime/jsx#configuration) over the same field in your project's `tsconfig.json`, so set only the fields that you want to change.
+
 Refer to the tsconfig docs for more information on these fields.
 
 - [`jsx`](https://www.typescriptlang.org/tsconfig#jsx)
@@ -100,6 +102,8 @@ Bun supports the following loaders:
 - `ts`
 - `tsx`
 - `css`
+- `local-css`
+- `global-css`
 - `file`
 - `json`
 - `toml`
@@ -107,6 +111,9 @@ Bun supports the following loaders:
 - `napi`
 - `base64`
 - `dataurl`
+- `binary`
+- `empty`
+- `copy`
 - `text`
 
 ### `telemetry`
@@ -669,6 +676,7 @@ Every flag that makes sense as a default is also a key, in camelCase: `--max-war
 | `maxWarnings`                   | number                                | `--max-warnings`                                    |
 | `denyWarnings`                  | boolean                               | `--deny-warnings`                                   |
 | `quiet`                         | boolean                               | `--quiet`                                           |
+| `verbose`                       | boolean                               | `--verbose`                                         |
 | `silent`                        | boolean                               | `--silent`                                          |
 | `format`                        | name                                  | `-f`, `--format`                                    |
 | `all`                           | boolean                               | `--all`                                             |

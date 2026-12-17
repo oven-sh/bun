@@ -52,11 +52,13 @@ describe.each([1, 8])("at %d threads", threads => {
     expect(await check({ "a.ts": a }, threads)).toEqual({ errors: ["a.ts:1:15 TS2484"], exitCode: 1 });
   });
 
+  // TypeScript 7.0.2 also reports TS4025 for `E` in the type of `x`, at a.ts:3:17. Under `noEmit`, 7.1 reports the
+  // errors of declaration files only if there are no other errors, and this program always has TS2484.
   test("an export of the same name from another file doesn't make the file's own one visible", async () => {
     const files = {
       "a.ts": 'export { E } from "./b";\nexport enum E { a }\nexport const x: E = E.a;\n',
       "b.ts": "export enum E { a }\n",
     };
-    expect(await check(files, threads)).toEqual({ errors: ["a.ts:1:10 TS2484", "a.ts:3:17 TS4025"], exitCode: 1 });
+    expect(await check(files, threads)).toEqual({ errors: ["a.ts:1:10 TS2484"], exitCode: 1 });
   });
 });

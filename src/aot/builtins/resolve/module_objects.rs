@@ -8,10 +8,10 @@ use super::{
 };
 use crate::builtins::table::{self, BuiltinFlags, BuiltinId, Mutability};
 use bun_sema::atom::known;
-use bun_sema::bind::{Binding, CommonJsVariable, Parent};
+use bun_sema::bind::{Binding, CommonJsVariable, Parent, is_condition_or_unused};
 use bun_sema::fold::{Constant, FoldedValue};
 use bun_sema::hir::{
-    self, BinOp, ExprId, ExprKind, MemberKey, NodeData, PatId, PatKind, PropKey, PropKind, StmtId,
+    self, BinOp, ExprId, ExprKind, MemberKey, NodeData, PatId, PatKind, PropKey, PropKind,
     StmtKind, UnOp,
 };
 use bun_sema::import_sites::{OwnRequire, answers_with_require, find_own_require, is_made_require};
@@ -67,17 +67,6 @@ pub(super) fn find_listed_module(holder: ResolvedValue, key: MemberKey) -> Optio
         }
         MemberKey::Computed(_) if is_list => Some(some_module_object()),
         MemberKey::Computed(_) | MemberKey::Name(_) | MemberKey::PrivateName(_) => None,
-    }
-}
-
-fn is_test_or_dropped(hir: &hir::File<'_>, node: ExprId, statement: StmtId) -> bool {
-    match hir[statement].kind {
-        StmtKind::Expr(_) => true,
-        StmtKind::If { test, .. }
-        | StmtKind::While { test, .. }
-        | StmtKind::DoWhile { test, .. } => node == test,
-        StmtKind::For { test, update, .. } => node == test || node == update,
-        _ => false,
     }
 }
 
@@ -143,7 +132,7 @@ impl Resolver<'_, '_> {
             }
             let parent = match bound.parent_of_expr(node) {
                 Parent::Expr(parent) => parent,
-                Parent::Stmt(statement) => return is_test_or_dropped(hir, node, statement),
+                Parent::Stmt(statement) => return is_condition_or_unused(hir, node, statement),
                 _ => return false,
             };
             match hir[parent].kind {

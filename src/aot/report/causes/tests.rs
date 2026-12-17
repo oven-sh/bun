@@ -1040,7 +1040,7 @@ fn exposed_object_is_reported_where_it_leaves() {
             PassedOn,
         ),
         (
-            "const ^a = new A(); for (;;) ^b.c; eval(d); console.log(a)",
+            "const ^a = new A(); eval(d); for (;;) ^b.c; console.log(a)",
             &[],
             SeenByEval,
         ),

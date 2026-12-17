@@ -9178,31 +9178,13 @@ function f180 module=m27 kind=Module role=Library flags=[IsChecked] thisType={ty
     v2 = Convert v1 declared={type=f182 flags=[IsFromCompiler]} @0
     v3 = NewClosure function=f183 @0
     v4 = Convert v3 declared={type=f183 flags=[IsFromCompiler]} @0
-    v5 = NativeBinding builtin=NativeCppNodeURLCppBunCreateNodeURLBinding @162
-    v6 = Convert v5 declared={type=undefined|null|Array<undefined|null|function> flags=[OmitsNull, OmitsUndefined]} @162
-    v7 = IteratorOpen v6 elementCount=3 [isDestructuring] @58
-    Jump -> next b1() @58
-  b1() handler=b3():
-    v8 = IteratorResume v7 stepIndex=0 @58
-    v9 = ResultAt v8 @58
-    v10 = ResultAt v8 index=1 @58
-    v11 = IteratorResume v7 stepIndex=1 @58
-    v12 = ResultAt v11 @58
-    v13 = ResultAt v11 index=1 @58
-    v14 = IteratorResume v7 stepIndex=2 @58
-    v15 = ResultAt v14 @58
-    v16 = ResultAt v14 index=1 @58
-    Jump -> next b2() @91
-  b2():
-    IteratorClose v7 @58
-    v18 = GetModuleVariable variable=g43 @1948
-    v19 = NewObject -, v10, v13, v16, v18, v4, v2 layout=L22 fields=[0, 1, 2, 3, 4, 5] @1893
-    v20 = FinishObject v19 @1893
-    Return v20 @1893
-  b3() role=IterationCleanup subject=v7:
-    v21 = CatchException @58
-    IteratorClose v7 completion=Throw @58
-    Rethrow v21 @58
+    v5 = NativeBinding builtin=NativeBindgenNode_url_bindingBindTsDomainToASCII @22
+    v6 = NativeBinding builtin=NativeBindgenNode_url_bindingBindTsDomainToUnicode @101
+    v7 = NativeBinding builtin=NativeBindgenNode_url_bindingBindTsIdnaToASCII @178
+    v8 = GetModuleVariable variable=g43 @1948
+    v9 = NewObject -, v5, v6, v7, v8, v4, v2 layout=L22 fields=[0, 1, 2, 3, 4, 5] @1893
+    v10 = FinishObject v9 @1893
+    Return v10 @1893
 }
 function f181 name="isURL" module=m27 position=1508 role=Library flags=[IsChecked, HasExplicitName] length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=boolean}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame] {
   b0(v0: anything):

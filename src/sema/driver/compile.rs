@@ -23,12 +23,13 @@ pub use log_message::log_message;
 pub use parts::PartsOfVisit;
 pub use roles::{decide_roles, keep_verified_roles};
 pub use threads::{
-    drop_thread_caches, run_on_one_thread_while, run_on_region_thread, run_on_threads_while,
-    wake_idle_region_threads,
+    drop_on_region_thread, drop_thread_caches, run_on_one_thread_while, run_on_region_thread,
+    run_on_threads_while, wake_idle_region_threads,
 };
 
 use self::effects::ProgramOrigins;
 pub use self::effects::says_that_name_is_not_found;
+use self::load::reach_by_imports;
 #[cfg(test)]
 use crate::RoundReport;
 use crate::{CompilerOption, Diagnostic, Incomplete, Libs, Progress};
@@ -36,9 +37,10 @@ use bun_sema::atom::Interner;
 use bun_sema::check::aot::{Effect, FileOrigin, LeftOutBodies};
 use bun_sema::check::commit::CyclesEntered;
 use bun_sema::check::{Checker, Program, Requested};
+use bun_sema::config::{Roots, SplitFilePath};
 use bun_sema::fold::FoldInputs;
-use bun_sema::program::{FileId, FileRole, Files, FindsEntryPoints, IN_CONFIGURATION, Sym};
-use bun_sema::resolve::{CodeFailure, CodeOptions};
+use bun_sema::program::{FileId, FileRole, Files, FindsEntryPoints, IN_CONFIGURATION, Run, Sym};
+use bun_sema::resolve::{CodeFailure, CodeOptions, Host};
 use bun_sema::session::SessionSlot;
 use bun_sema::util::SharedSort;
 use bun_threading::Guarded;
@@ -60,6 +62,7 @@ pub struct CompileRequest<'a, 's> {
     pub fold: &'a FoldInputs<'s>,
     pub atoms: Interner<'s>,
     pub libs: Libs<'a>,
+    pub run: Option<&'s Run<'s>>,
     pub project_origin: FileOrigin,
     pub threads: NonZeroUsize,
     pub progress: Option<&'a Progress>,
@@ -83,6 +86,7 @@ pub struct LoadedProgram<'s> {
     bun_types: BunTypes,
     has_configuration_file: bool,
     files_that_project_excludes: Vec<FileId>,
+    roots_of_project: Option<Roots>,
     files_left_to_loader: OnceLock<Box<[FileId]>>,
 }
 
@@ -220,6 +224,21 @@ impl<'s> LoadedProgram<'s> {
             .is_ok()
     }
 
+    pub fn find_files_checked_by_project(
+        &self,
+        host: &dyn Host,
+        is_named_by_program: impl Fn(FileId) -> bool,
+    ) -> Vec<bool> {
+        let is_listed = |file: FileId| {
+            let path = SplitFilePath::new(self.files.module(file).file_name());
+            let roots = self.roots_of_project.as_ref();
+            roots.is_some_and(|roots| roots.has(&path, &|it| host.is_file(it)))
+        };
+        let file_ids = (0..self.files.modules.len()).map(|index| FileId(index as u32));
+        let roots = file_ids.filter(|&file| is_named_by_program(file) || is_listed(file));
+        reach_by_imports(self.files, roots.collect())
+    }
+
     fn program_origins(&self) -> ProgramOrigins<'_, 's> {
         ProgramOrigins {
             files: Some(self.files),
@@ -311,13 +330,18 @@ pub struct CheckedProgram<T> {
 pub(crate) type AfterFile<'a, 's> =
     dyn Fn(&mut Checker<'_, 's>, FileId, &PartsOfVisit<'_, 's>) + Sync + 'a;
 
+/// What a pass that asks about its files does beside checking them.
+pub(crate) struct Questions<'a, 's> {
+    pub after_file: &'a AfterFile<'a, 's>,
+    pub note_cycles_entered: Option<&'a (dyn Fn(FileId, CyclesEntered) + Sync)>,
+}
+
 pub(crate) struct FileWork<'a, 's> {
     pub requested: &'a (dyn Fn(FileId) -> Requested + Sync),
-    pub after_file: Option<&'a AfterFile<'a, 's>>,
+    pub questions: Option<Questions<'a, 's>>,
     pub after_commit: &'a (dyn Fn(FileId) + Sync),
     pub frees_tree: &'a (dyn Fn(FileId) -> bool + Sync),
     pub is_last_pass: &'a (dyn Fn() -> bool + Sync),
-    pub note_cycles_entered: Option<&'a (dyn Fn(FileId, CyclesEntered) + Sync)>,
     pub cycles_entered_before: &'a (dyn Fn() -> CyclesEntered + Sync),
     pub first_round: u32,
     pub left_out_bodies: Option<&'a LeftOutBodies>,

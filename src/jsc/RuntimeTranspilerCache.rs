@@ -68,7 +68,7 @@ bun_core::declare_scope!(cache, visible);
 /// Version 35: `bun test` hoists `vi.mock` / `jest.mock` / `vi.hoisted` above imports (#10428).
 /// Version 36: `import.meta.glob()` is expanded (#6060).
 /// Version 37: Primitive literal declarations are hoisted with mocks. An `import.meta.glob()` that can't be expanded throws.
-/// Version 38: `inject_jest_globals` participates in the features hash, but only for files that use the `bun test` API.
+/// Version 38: `TestRunRole::injects_globals` participates in the features hash, but only for files that use the `bun test` API.
 /// Version 39: Looking up any `bun test` global, or having a statement hoisted, counts as using that API.
 /// Version 40: Vitest globals leave out `jest`, `xit`, `xtest`, `xdescribe`. Files importing "vitest" get their own features hash.
 /// Version 41: Long hexadecimal, octal and binary literals are rounded to the nearest double.
@@ -90,7 +90,19 @@ bun_core::declare_scope!(cache, visible);
 /// prologue of the file first.
 /// Version 53: The name of a Node.js builtin in `import()` is printed as it is written.
 /// Version 54: `return new Error()` keeps its `new`, and `const x = f(); return x` its variable.
-const EXPECTED_VERSION: u32 = 54;
+/// Version 55: After `emitDecoratorMetadata` names an export of a merged namespace, later uses are printed as its property.
+/// Version 56: The React Compiler folds numbers as JavaScript computes them.
+/// Version 57: ModuleInfo has two bits for the phase of a requested module, and a sentinel name for `import source`.
+/// Version 58: Sloppy code is printed for what it means, and functions keep their names.
+/// Version 59: A variable that gives a function or a class its name stays.
+/// Version 60: Reading a method of `import.meta.hot` does not remove the next call.
+/// Version 61: The parser and the printer follow esbuild 0.28.
+/// Version 62: A variable named `undefined` does not change how `NaN` is printed.
+/// Version 63: The source map has the position of the call of an immediately called function.
+/// A call of `module.require` makes a file CommonJS, and "type": "commonjs" in package.json is not for `.mjs` and `.mts` files.
+/// Version 64: `module.require()` stays next to another variable named `require`.
+/// Version 65: A `require()` in dead code is printed as `null`.
+const EXPECTED_VERSION: u32 = 65;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a
@@ -800,7 +812,7 @@ impl bun_js_parser::TranspilerCache for RuntimeTranspilerCache {
     fn get(
         &mut self,
         source: &Source<'_>,
-        parser_options: &ParserOptions<'_>,
+        parser_options: &ParserOptions<'_, '_>,
         used_jsx: bool,
     ) -> CacheLookup<'_> {
         if !FeatureFlags::RUNTIME_TRANSPILER_CACHE {

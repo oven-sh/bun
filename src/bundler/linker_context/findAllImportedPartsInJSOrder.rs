@@ -15,13 +15,14 @@ use bun_core::perf;
 pub(crate) fn find_all_imported_parts_in_js_order<'a>(
     this: &LinkerContext<'_, 'a>,
     chunks: &mut [Chunk<'a>],
-) -> Result<(), crate::Error> {
+) {
     let _trace = perf::trace("Bundler.findAllImportedPartsInJSOrder");
     if chunks.is_empty() {
-        return Ok(());
+        return;
     }
 
-    // With code splitting a live JS file is in exactly one chunk. The walk
+    // With code splitting a live JS file belongs to at most one chunk. A copied
+    // CSS stub belongs to none, and prints in each chunk that reads it. The walk
     // below orders each chunk's cross-chunk imports by where it reaches the
     // files that run something when loaded; the rest (and every file without
     // code splitting) map to `u32::MAX`.
@@ -54,8 +55,8 @@ pub(crate) fn find_all_imported_parts_in_js_order<'a>(
     }
 
     // One chunk per task. Each task writes only its own `Chunk` and, for
-    // server-component files, that file's `entry_point_chunk_index` slot (a
-    // file belongs to exactly one chunk), and reads the graph columns.
+    // server-component files, that file's `entry_point_chunk_index` slot
+    // (atomically: a file can print in several chunks), and reads the graph columns.
     let ctx = Ctx {
         c: this,
         chunk_of_file: &chunk_of_file,
@@ -81,7 +82,6 @@ pub(crate) fn find_all_imported_parts_in_js_order<'a>(
         },
         chunks,
     );
-    Ok(())
 }
 
 fn run_walks<'a>(
@@ -141,6 +141,13 @@ pub(crate) fn find_imported_parts_in_js_order(
     if chunk.files_with_parts_in_chunk.contains(&runtime) {
         layout.place(PartRun {
             source_index: runtime,
+            begin: 0,
+            end: u32::MAX,
+        });
+    }
+    for source_index in this.css_stubs_copied_into(chunk) {
+        layout.place(PartRun {
+            source_index,
             begin: 0,
             end: u32::MAX,
         });
@@ -260,15 +267,16 @@ impl WalkPlan {
 
         if code_splitting {
             // A file is in the chunk that has its entry bits as key, also when it prints nothing there.
+            // A copied CSS stub is not: see `css_stubs_copied_into`.
             let file_entry_bits = c.graph.files.items_entry_bits();
             let css = &c.parse_graph().css_asts;
             let mut chunk_of_key: StringHashMap<u32> = StringHashMap::default();
             for (chunk_index, chunk) in chunks.iter().enumerate() {
                 if matches!(chunk.content, chunk::Content::Javascript(_)) {
-                    bun_core::handle_oom(chunk_of_key.put(
+                    chunk_of_key.put(
                         chunk.entry_bits().bytes(entry_points.len()),
                         chunk_index as u32,
-                    ));
+                    );
                 }
             }
             plan.chunk_of_file = vec![u32::MAX; files_len];
@@ -276,6 +284,7 @@ impl WalkPlan {
                 let file = source_index.get() as usize;
                 if c.graph.files_live.is_set(file)
                     && css[file].is_none()
+                    && !c.is_copied_css_stub(source_index.get())
                     && let Some(&chunk_index) =
                         chunk_of_key.get(file_entry_bits[file].bytes(entry_points.len()))
                 {
@@ -488,7 +497,7 @@ impl ReadOrder {
                 continue;
             }
             let node = node_of_file.len() as u32;
-            bun_core::handle_oom(node_of_file.put(file, (node, first)));
+            node_of_file.put(file, (node, first));
             pending.extend(not_hoisted.map(|index| (node, first_id + index)));
         }
         let files_len = node_of_file.len();
@@ -507,13 +516,12 @@ impl ReadOrder {
                     }
                     continue;
                 }
-                let entry = bun_core::handle_oom(node_of_part.get_or_put(dependent));
-                if !entry.found_existing {
-                    *entry.value_ptr = edges.len() as u32;
-                    pending.push((*entry.value_ptr, dependent));
+                let reader = *node_of_part.entry(dependent).or_insert_with(|| {
+                    let reader = edges.len() as u32;
+                    pending.push((reader, dependent));
                     edges.push(Vec::new());
-                }
-                let reader = *entry.value_ptr;
+                    reader
+                });
                 edges[node as usize].push(reader);
             }
         }
@@ -757,7 +765,7 @@ impl LoadTimeReads {
 
 /// What happens where a part prints.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum LoadEffect {
+pub(crate) enum LoadEffect {
     /// Nothing: function declarations, imports, re-exports.
     Hoisted,
     /// A binding gets a value that evaluates nothing (`Expr::can_be_moved`): a function, a literal.
@@ -766,7 +774,7 @@ enum LoadEffect {
 }
 
 impl LoadEffect {
-    fn of(part: &bun_ast::Part) -> LoadEffect {
+    pub(crate) fn of(part: &bun_ast::Part) -> LoadEffect {
         let of_moved = |can_be_moved: bool| {
             if can_be_moved {
                 LoadEffect::Assigns
@@ -911,12 +919,16 @@ fn for_each_edge(
 ) {
     let records = c.graph.ast.items_import_records()[source_index as usize].as_slice();
     let css = &c.parse_graph().css_asts;
-    if css[source_index as usize].is_some()
-        || c.parse_graph().input_files.items_loader()[source_index as usize] == Loader::Html
-    {
-        // A CSS or HTML file has no parts; every record counts.
+    let is_page = c.parse_graph().input_files.items_loader()[source_index as usize] == Loader::Html;
+    let calls_wrapper = || {
+        records
+            .iter()
+            .any(|script| c.wrapped_script(script).is_some())
+    };
+    if is_page && !calls_wrapper() {
+        // The parts of a page print nothing but the calls; every record but a stylesheet counts.
         for record in records {
-            if record.source_index.is_valid() {
+            if record.source_index.is_valid() && css[record.source_index.get() as usize].is_none() {
                 each(0, false, Edge::Import(record.source_index.get()));
             }
         }
@@ -931,8 +943,12 @@ fn for_each_edge(
         let part_index = part_index as u32;
         for &record_id in part.import_record_indices.slice() {
             let record: &ImportRecord = &records[record_id as usize];
-            let is_statement = record.kind == ImportKind::Stmt;
-            if !record.source_index.is_valid() || !(is_statement || is_live) {
+            // Every record of a page counts, except for a stylesheet.
+            let is_statement = record.kind == ImportKind::Stmt || is_page;
+            if !record.source_index.is_valid()
+                || !(is_statement || is_live)
+                || (is_page && css[record.source_index.get() as usize].is_some())
+            {
                 continue;
             }
             each(
@@ -940,15 +956,6 @@ fn for_each_edge(
                 !is_statement,
                 edge_of_record(c, source_index, part, record),
             );
-        }
-        // A chunk prints its own copy of the CSS class names that it uses, also when the `import` is in another chunk.
-        if is_live {
-            for dependency in part.dependencies.iter() {
-                let other = dependency.source_index.get();
-                if css[other as usize].is_some() {
-                    each(part_index, true, Edge::Import(other));
-                }
-            }
         }
     }
 }
@@ -1107,8 +1114,6 @@ enum WalkFrame {
     Enter { source_index: IndexInt, loader: u32 },
     /// The walk is past what `run` waits for: `run` goes at the end of `owned[slot].runs`.
     Place { run: PartRun, slot: u32 },
-    /// The class-name object of a CSS file goes at the end of `owned[slot].runs`, unless the list has it.
-    PlaceCss { source_index: IndexInt, slot: u32 },
 }
 
 struct OwnedChunk {
@@ -1158,7 +1163,6 @@ impl EntryWalk {
         let mut seen = bun_core::handle_oom(AutoBitSet::init_empty(c.graph.files.len()));
         let mut left = bun_core::handle_oom(AutoBitSet::init_empty(c.graph.files.len()));
         let mut stack: Vec<WalkFrame> = Vec::new();
-        let mut css_placed: HashMap<u64, ()> = HashMap::default();
         let root = c.graph.entry_points.items_source_index()[self.entry_id as usize];
         self.walk(
             c,
@@ -1166,7 +1170,6 @@ impl EntryWalk {
             &mut seen,
             &mut left,
             &mut stack,
-            &mut css_placed,
             trial.as_deref_mut(),
             root,
         );
@@ -1189,7 +1192,6 @@ impl EntryWalk {
                         &mut seen,
                         &mut left,
                         &mut stack,
-                        &mut css_placed,
                         trial.as_deref_mut(),
                         source_index,
                     );
@@ -1206,7 +1208,6 @@ impl EntryWalk {
         seen: &mut AutoBitSet,
         left: &mut AutoBitSet,
         stack: &mut Vec<WalkFrame>,
-        css_placed: &mut HashMap<u64, ()>,
         mut trial: Option<&mut Trial>,
         root: IndexInt,
     ) {
@@ -1215,7 +1216,6 @@ impl EntryWalk {
         let files_live = &c.graph.files_live;
         let entry_bits = c.graph.files.items_entry_bits();
         let flags = c.graph.meta.items_flags();
-        let css = &c.parse_graph().css_asts;
         let loads = |source_index: IndexInt, loader: u32| {
             files_live.is_set(source_index as usize)
                 && entry_bits[source_index as usize].is_set(loader as usize)
@@ -1264,17 +1264,6 @@ impl EntryWalk {
                     }
                     continue;
                 }
-                WalkFrame::PlaceCss { source_index, slot } => {
-                    let key = u64::from(slot) << 32 | u64::from(source_index);
-                    if !bun_core::handle_oom(css_placed.get_or_put(key)).found_existing {
-                        self.owned[slot as usize].runs.push(PartRun {
-                            source_index,
-                            begin: 0,
-                            end: u32::MAX,
-                        });
-                    }
-                    continue;
-                }
                 WalkFrame::Enter {
                     source_index,
                     loader,
@@ -1311,25 +1300,6 @@ impl EntryWalk {
                     }
                     return;
                 }
-                let is_css = css[other as usize].is_some();
-                if is_css {
-                    let Some(slot) = slot else { return };
-                    // The chunk of the importer loads the CSS file, whatever load reached the importer.
-                    let chunk_loads_css = if c.graph.code_splitting {
-                        files_live.is_set(other as usize)
-                            && entry_bits[other as usize]
-                                .has_intersection(&entry_bits[source_index as usize])
-                    } else {
-                        loads(other, entry_id)
-                    };
-                    if !chunk_loads_css {
-                        return;
-                    }
-                    let key = u64::from(slot) << 32 | u64::from(other);
-                    if css_placed.contains(&key) {
-                        return;
-                    }
-                }
                 if let Some(slot) = slot
                     && splits
                     && part_index > begin
@@ -1344,15 +1314,9 @@ impl EntryWalk {
                     });
                     begin = part_index;
                 }
-                stack.push(match slot {
-                    Some(slot) if is_css => WalkFrame::PlaceCss {
-                        source_index: other,
-                        slot,
-                    },
-                    _ => WalkFrame::Enter {
-                        source_index: other,
-                        loader,
-                    },
+                stack.push(WalkFrame::Enter {
+                    source_index: other,
+                    loader,
                 });
             };
 
@@ -1513,11 +1477,14 @@ fn reached_chunks_in_order(
 
     let entry_bits = chunk.entry_bits();
     let file_entry_bits = c.graph.files.items_entry_bits();
-    let css = &c.parse_graph().css_asts;
 
     // Start where the load enters this chunk.
     let mut roots: Vec<IndexInt> = chunk.files_with_parts_in_chunk.keys().to_vec();
     roots.sort_by_number(|&source_index| order.entered[source_index as usize]);
+    let entry_point = chunk.entry_point.source_index();
+    if chunk.is_entry_point() && !chunk.files_with_parts_in_chunk.contains(&entry_point) {
+        roots.insert(0, entry_point);
+    }
 
     let mut reached: Vec<u32> = Vec::new();
     let mut reached_set = AutoBitSet::init_empty(chunks_len)?;
@@ -1550,11 +1517,7 @@ fn reached_chunks_in_order(
             }
             visited.set(source_index as usize);
 
-            let is_file_in_chunk = if css[source_index as usize].is_none() {
-                entry_bits.eql(&file_entry_bits[source_index as usize])
-            } else {
-                entry_bits.has_intersection(&file_entry_bits[source_index as usize])
-            };
+            let is_file_in_chunk = entry_bits.eql(&file_entry_bits[source_index as usize]);
             let mark = stack.len();
             edges.for_each_import(source_index, is_file_in_chunk, |other| {
                 stack.push(Frame::Enter(other));

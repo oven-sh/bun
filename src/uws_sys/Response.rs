@@ -23,6 +23,21 @@ use crate::{UsIoVec, us_socket_t};
 use bun_core::Fd;
 use bun_core::ip_address::IpText;
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum AddressFamily {
+    Ipv4,
+    Ipv6,
+}
+
+impl AddressFamily {
+    pub fn upper(self) -> &'static str {
+        match self {
+            Self::Ipv4 => "IPv4",
+            Self::Ipv6 => "IPv6",
+        }
+    }
+}
+
 // ─── Forward-declared opaques (cycle-break: were `bun_uws::*`, tier > 0) ───
 /// Remote socket address, with the IP address stored inline as text.
 ///
@@ -32,7 +47,7 @@ use bun_core::ip_address::IpText;
 pub struct SocketAddress {
     ip: IpText,
     pub port: i32,
-    pub is_ipv6: bool,
+    pub family: AddressFamily,
 }
 
 impl From<SocketAddr> for SocketAddress {
@@ -40,7 +55,10 @@ impl From<SocketAddr> for SocketAddress {
         SocketAddress {
             ip: IpText::new(address.ip()),
             port: address.port().into(),
-            is_ipv6: address.is_ipv6(),
+            family: match address {
+                SocketAddr::V4(_) => AddressFamily::Ipv4,
+                SocketAddr::V6(_) => AddressFamily::Ipv6,
+            },
         }
     }
 }
@@ -460,22 +478,6 @@ impl PartialEq for AnyResponse<'_> {
     }
 }
 
-/// Mirrors `UWSResponseKind` in headers-handwritten.h.
-#[repr(i32)]
-enum Kind {
-    Tcp = 0,
-    Ssl = 1,
-    H2 = 2,
-    H3 = 3,
-}
-
-/// A unique, invariant `'r` pairs the kind with the `ErasedResponse` of the same `with_erased` call.
-#[repr(transparent)]
-pub struct ResponseKind<'r>(Kind, PhantomData<Cell<&'r ()>>);
-
-#[repr(transparent)]
-pub struct ErasedResponse<'r>(*mut c_void, PhantomData<Cell<&'r ()>>);
-
 /// A response with an erased lifetime. A cell can drop it through `&self` while a result of `get` is still live.
 pub struct StoredResponse(AnyResponse<'static>);
 
@@ -572,20 +574,6 @@ impl<'a> AnyResponse<'a> {
     #[inline]
     pub fn as_ptr(self) -> *mut c_void {
         any_dispatch!(self, |r| std::ptr::from_ref(r).cast_mut().cast())
-    }
-
-    pub fn with_erased<R>(
-        self,
-        f: impl for<'r> FnOnce(ResponseKind<'r>, ErasedResponse<'r>) -> R,
-    ) -> R {
-        let kind = match self {
-            AnyResponse::TCP(_) => Kind::Tcp,
-            AnyResponse::SSL(_) => Kind::Ssl,
-            AnyResponse::H2(_) => Kind::H2,
-            AnyResponse::H3(_) => Kind::H3,
-        };
-        let res = ErasedResponse(self.as_ptr(), PhantomData);
-        f(ResponseKind(kind, PhantomData), res)
     }
 
     pub fn get_remote_socket_info(self) -> Option<SocketAddress> {

@@ -5,7 +5,7 @@ use core::ffi::c_char;
 #[cfg(debug_assertions)]
 use crate::{CallFrame, VirtualMachineRef as VirtualMachine};
 #[cfg(debug_assertions)]
-use bun_core::strings;
+use bun_core::{LosslessFrom, strings};
 #[cfg(debug_assertions)]
 use bun_crash_handler::Error;
 
@@ -200,13 +200,7 @@ fn print_source_at_address(
         Err(e) => return Err(e),
     };
 
-    let symbol_info: SymbolInfo = match get_symbol_at_address(module, address) {
-        Ok(s) => s,
-        Err(Error::MissingDebugInfo) => {
-            return print_unknown_source(debug_info, out_stream, address, tty_config);
-        }
-        Err(e) => return Err(e),
-    };
+    let symbol_info: SymbolInfo = get_symbol_at_address(module, address);
 
     // jsc_llint_begin/end are link-time symbols; `&raw const` avoids creating a reference to extern static
     let llint_begin = (&raw const jsc_llint_begin) as usize;
@@ -334,7 +328,7 @@ fn print_line_info(
             Ok(()) => {
                 if sl.column > 0 {
                     // The caret already takes one char
-                    let space_needed = usize::try_from(sl.column - 1).expect("int cast");
+                    let space_needed = usize::lossless_from(sl.column - 1);
 
                     // splatByteAll(' ', n)
                     out_stream.extend(core::iter::repeat_n(b' ', space_needed));
@@ -450,7 +444,7 @@ fn get_module_for_address<'a>(di: &'a mut SelfInfo, addr: usize) -> Result<&'a m
 }
 #[cfg(debug_assertions)]
 #[inline]
-fn get_symbol_at_address(module: &mut Module, addr: usize) -> Result<SymbolInfo, Error> {
+fn get_symbol_at_address(module: &mut Module, addr: usize) -> SymbolInfo {
     module.get_symbol_at_address(addr)
 }
 #[cfg(debug_assertions)]

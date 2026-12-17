@@ -237,7 +237,6 @@ pub use bun_windows_sys::WCHAR;
 pub use bun_windows_sys::externs::STARTF_USESTDHANDLES;
 /// `ENABLE_VIRTUAL_TERMINAL_PROCESSING` (consoleapi.h).
 pub const ENABLE_VIRTUAL_TERMINAL_PROCESSING: DWORD = 0x0004;
-pub const MOVEFILE_COPY_ALLOWED: DWORD = 0x2;
 pub const MOVEFILE_REPLACE_EXISTING: DWORD = 0x1;
 pub const MOVEFILE_WRITE_THROUGH: DWORD = 0x8;
 /// `FSCTL_SET_SPARSE` (winioctl.h).
@@ -501,6 +500,24 @@ fn path_ref(path: &WStr) -> Result<WStrRef<'_>, Win32Error> {
 pub fn CreateEventW() -> Result<OwnedHandle, Win32Error> {
     let event = kernel32::CreateEventW(None, TRUE, FALSE, None);
     OwnedHandle::try_from(event).map_err(|_| Win32Error::get())
+}
+
+/// `object_name` is a full NT object name.
+pub fn NtOpenEvent(object_name: &[u16], desired_access: DWORD) -> Result<OwnedHandle, NTSTATUS> {
+    let mut handle: HANDLE = ptr::null_mut();
+    let object = nt::Object::Named {
+        root: None,
+        name: object_name,
+    };
+    let rc = nt::with_object_attributes(object, |attributes| {
+        // SAFETY: both pointers are valid for the call.
+        unsafe { ntdll::NtOpenEvent(&raw mut handle, desired_access, attributes) }
+    });
+    if !NT_SUCCESS(rc) {
+        return Err(rc);
+    }
+    // SAFETY: an out-param that success fills with a new handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
 pub fn set_event(event: &OwnedHandle) {
@@ -1355,16 +1372,9 @@ pub fn DeleteFileBun(sub_path_w: &[u16], options: DeleteFileOptions) -> bun_sys:
         windows::FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT // would we ever want to delete the target instead?
     };
 
-    let object_name = if sub_path_w.starts_with(&[b'.' as u16, 0]) {
-        // Windows does not recognize this, but it does work with empty string.
-        &sub_path_w[..0]
-    } else {
-        sub_path_w
-    };
-
     let opened = NtCreateFile(
         options.dir.filter(|_| !bun_paths::is_absolute(sub_path_w)),
-        object_name,
+        sub_path_w,
         NtCreateFileOptions {
             access_mask: windows::SYNCHRONIZE | windows::DELETE,
             disposition: windows::FILE_OPEN,

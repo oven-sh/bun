@@ -19,7 +19,7 @@
 #include "internal/internal.h"
 #include "quic.h"
 #include <errno.h>
-#include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -472,11 +472,8 @@ void us_internal_timer_sweep(struct us_loop_t *loop) {
  * (us_internal_timer_sweep). */
 static const int MAX_LOW_PRIO_SOCKETS_PER_LOOP_ITERATION = 5;
 
-/* An accepted socket's handlers run inside the accept loop, so a batch ends for timers and other sockets to run. The listener's poll is
- * level-triggered and reports the rest on the next tick. Past the minimum a batch gets the time that the loop spent on anything but
- * batches since the listener's last one: a fixed count is a fixed rate on a busy loop, and the accept queue overflows. */
-static const int MIN_ACCEPTS_PER_BATCH = 32;
-static const uint64_t MAX_ACCEPT_BATCH_NS = 50 * 1000 * 1000;
+/* Once this many sockets of an accept batch linger, it ends with what is queued by then. The next tick's poll reports the rest. */
+static const int LINGERING_ACCEPTS_TO_END_BATCH = 32;
 
 void us_internal_handle_low_priority_sockets(struct us_loop_t *loop) {
     struct us_internal_loop_data_t *loop_data = &loop->data;
@@ -785,11 +782,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
 #endif
 #endif
                 } else {
-                    int accepted = 0, lingering = 0, last = INT_MAX;
-                    const uint64_t start = us_internal_monotonic_ns();
-                    const uint64_t budget = start - loop->data.accept_batches_ns - listen_socket->last_batch_ns;
-                    const uint64_t deadline = start + (budget < MAX_ACCEPT_BATCH_NS ? budget : MAX_ACCEPT_BATCH_NS);
-                    listen_socket->last_batch_ns += budget;
+                    int64_t accepted = 0, lingering = 0, last = INT64_MAX;
                     do {
                         struct us_poll_t *accepted_p = us_create_poll(loop, sizeof(struct us_socket_t) - sizeof(struct us_poll_t) + listen_socket->socket_ext_size);
                         us_poll_init(accepted_p, client_fd, POLL_TYPE_SOCKET);
@@ -841,14 +834,13 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                         }
 
                         /* Only the poll gives these descriptors back, so they pile up if the peers that were just answered fill the queue again. */
-                        if (s && s->lingering && ++lingering == MIN_ACCEPTS_PER_BATCH) {
+                        if (s && s->lingering && ++lingering == LINGERING_ACCEPTS_TO_END_BATCH) {
                             const int queued = bsd_accept_queue_length(us_poll_fd(p));
                             if (queued >= 0) last = accepted + queued;
                         }
 
-                    } while ((++accepted < MIN_ACCEPTS_PER_BATCH || (accepted <= last && us_internal_monotonic_ns() < deadline)) &&
+                    } while (++accepted <= last &&
                              (client_fd = bsd_accept_socket(us_poll_fd(p), &addr, listen_socket->shared)) != LIBUS_SOCKET_ERROR);
-                    loop->data.accept_batches_ns += us_internal_monotonic_ns() - start;
                 }
             }
         break;

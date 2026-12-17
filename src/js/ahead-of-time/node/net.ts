@@ -1043,6 +1043,7 @@ function writeAfterFIN(
 
   return false;
 }
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(writeAfterFIN);
 // For `open`, whose throw goes to `error`.
 function startPsk(self: $Node.Socket, socket: SocketHandle) {
   const identityHint = self[kPsk]?.identityHint;
@@ -2596,6 +2597,13 @@ Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
       // https://github.com/nodejs/node/blob/c5cfdd48497fe9bd8dbd55fd1fca84b321f48ec1/lib/net.js#L311
       // https://github.com/nodejs/node/blob/c5cfdd48497fe9bd8dbd55fd1fca84b321f48ec1/lib/net.js#L1126
       this._undestroy();
+      if (USES_THREADS && require("internal/threads").failsForWrappedStream(this, connection)) {
+        // The transport of an earlier session may still be flushing.
+        this[kupgraded] = null;
+        this._parent = null;
+        this.connecting = true;
+        return this;
+      }
       linkUpgraded(this as $Node.TLSSocket, connection);
       // upgradeTLS() takes an established socket.
       if (upgradeDuplex || !this.connecting) attachClientTLS(this, connection, tls, upgradeDuplex);

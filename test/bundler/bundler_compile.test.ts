@@ -179,6 +179,15 @@ describe("bundler", () => {
     loader: { ".json": "copy" },
     run: { stdout: "1 3 62" },
   });
+  itBundled("compile/CopyLoaderUnknownExtension", {
+    compile: true,
+    files: {
+      "/entry.ts": `import path from "./a.dat"; console.log(await Bun.file(path).text());`,
+      "/a.dat": `throw 1`,
+    },
+    loader: { ".dat": "copy" },
+    run: { stdout: "throw 1" },
+  });
   for (const bytecode of [false, true]) {
     itBundled(`compile/CopyLoaderStaticImports${bytecode ? "+bytecode" : ""}`, {
       compile: true,

@@ -197,6 +197,13 @@ public:
         // Calls callbacks while `answer` is null or undefined. Returns an object, a pending or rejected promise, or empty if all declined.
         static JSC::JSValue ask(JSC::JSGlobalObject* globalObject, Matches& matches, JSC::JSValue answer);
 
+        // The next module under this key runs after the mocks of what it imports.
+        void forgetThatRanBeforeMock(const String& key)
+        {
+            for (auto& ran : importersThatRanBeforeMock.values())
+                ran.remove(key);
+        }
+
         bool hasVirtualModules() const { return virtualModules != nullptr; }
 
         void addModuleMock(JSC::VM& vm, const String& path, JSC::JSObject* mock);

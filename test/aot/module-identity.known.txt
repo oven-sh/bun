@@ -13,6 +13,8 @@ held | rerun-each-without-mock namespace-barrel collected cold | silent | late.r
 held | rerun-each-without-mock namespace-barrel collected warm | silent | late.run2:first | 14
 held | rerun-each-without-mock namespace-barrel kept cold | silent | late.run2:first | 14
 held | rerun-each-without-mock namespace-barrel kept warm | silent | late.run2:first | 14
+looped | require dependency mock.module restore partial-factory required-again named-file-mocks-after arrows typescript | reported elsewhere | other:user | 13
+shared | require dependency mock.module restore partial-factory required-again named-file-mocks-after arrows typescript | reported | other:user | 13
 straight | default dependency mock.module reset | needless notice
 straight | default dependency vi.doMock reset named-file-before | needless notice
 straight | default dependency vi.doMock reset | needless notice
@@ -49,6 +51,8 @@ straight | namespace named-barrel vi.mock reset async-factory required-again nam
 straight | namespace namespace-barrel vi.doMock reset required-again namespace-file-after named-preload spy-on-newest typescript | reported | other:kept.again | 1
 straight | require dependency jest.doMock reset async-factory named-file-after spy-on-newest arrows typescript | needless notice
 straight | require dependency mock.module reset | needless notice
+straight | require dependency mock.module restore async-factory named-file-after spy-on-oldest typescript | silent | other:user | 15
+straight | require dependency mock.module restore partial-factory required-again named-file-mocks-after arrows typescript | silent | other:user | 13
 straight | require dependency vi.doMock reset named-file-before | needless notice
 straight | require dependency vi.doMock reset | needless notice
 straight | require itself mock.module reset | needless notice

@@ -401,7 +401,9 @@ static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObj
     //
     //    fn(exports, require, module, __filename, __dirname) { /* code */ }(exports, require, module, __filename, __dirname)
     //
+    moduleObject->isEvaluating = true;
     JSC::profiledCall(globalObject, ProfilingReason::API, fn, callData, moduleObject, args);
+    moduleObject->isEvaluating = false;
     RETURN_IF_EXCEPTION(scope, false);
     noteModuleLoadedForLint(globalObject, filename, moduleObject);
     RETURN_IF_EXCEPTION(scope, false);

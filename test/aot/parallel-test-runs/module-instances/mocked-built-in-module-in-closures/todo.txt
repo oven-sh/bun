@@ -1,0 +1,6 @@
+"c0 dan,an,an,an 2" | "c0 dan,an,an,an 3": `bun test` keeps a module that ran before what it imports was mocked. A compiled run releases it when the mock's test file ends, and runs it again
+"c1 dan,an,an,an 2" | "c1 dan,an,an,an 3": `bun test` keeps a module that ran before what it imports was mocked. A compiled run releases it when the mock's test file ends, and runs it again
+"c2 /,/,/,/ 2" | "c2 /,/,/,/ 3": `bun test` keeps a module that ran before what it imports was mocked. A compiled run releases it when the mock's test file ends, and runs it again
+"c3 /,/,/,/ 2" | "c3 /,/,/,/ 3": `bun test` keeps a module that ran before what it imports was mocked. A compiled run releases it when the mock's test file ends, and runs it again
+"c4 /,/,/,/ 2" | "c4 /,/,/,/ 3": `bun test` keeps a module that ran before what it imports was mocked. A compiled run releases it when the mock's test file ends, and runs it again
+"c5 /,/,/,/ 2" | "c5 /,/,/,/ 3": `bun test` keeps a module that ran before what it imports was mocked. A compiled run releases it when the mock's test file ends, and runs it again

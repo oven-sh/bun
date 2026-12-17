@@ -53,6 +53,7 @@ test/js/bun/test/mock/mock-module.test.ts: a test file mocks a module that a pre
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks a module that a preload has loaded > in one process > with mock.module(), the mock reaches modules the preload loaded and not mocked
 test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > await mock.module("./dep", async () => ({ dep: () => "mock" }));
 test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > but not what ran under the mock, or got it from a later require()
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > but not what was still running, or ran again, under the mock
 test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > jest.doMock("./dep", () => ({ dep: () => "mock" }));
 test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > mock.module("./dep", () => ({ dep: () => "first" })); mock.module("./dep", () => ({ dep: () => "mock" }));
 test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > vi.mock("./dep", () => ({ dep: () => "mock" }));

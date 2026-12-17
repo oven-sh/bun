@@ -60,7 +60,7 @@ type Outcome = Awaited<ReturnType<typeof outcomeOf>>;
 export { each };
 
 // In a compiled run the top-level code of a file runs once, also for the next test file, and the run says at its end which files that was. So a compiled run may print other lines than `bun test` here, and
-// then it has to say so.
+// then it has to say so. It may also run a file again that `bun test` keeps: one that ran before the mock.
 export function mocksFromOneTestFileToTheNextIn(part: number, parts: number) {
   each(mocksFromOneTestFileToTheNext(), part, parts, (name, plain, compiled) => {
     expect({ ...compiled, printed: [], didNotRunAgain: 0 }).toEqual({ ...plain, printed: [] });

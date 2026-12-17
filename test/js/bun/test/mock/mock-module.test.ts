@@ -4404,6 +4404,52 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
       );
     });
 
+    test("but not what was still running, or ran again, under the mock", async () => {
+      const file = `
+        import { expect, mock, test } from "bun:test";
+        const { between } = require("./between.cjs");
+        const { seen } = require("./model.cjs");
+      `;
+      await expectFixturesToPass(
+        {
+          "preload.ts": `
+            import { mock } from "bun:test";
+            globalThis.mockDep = () => {
+              if (globalThis.mocks) mock.module(globalThis.mocks, () => ({ dep: "mock" }));
+            };
+          `,
+          "dep.cjs": `exports.dep = "real";`,
+          "reads-dep.cjs": `require("./dep.cjs");`,
+          "between.cjs": `
+            require("./reads-dep.cjs");
+            globalThis.mockDep();
+            exports.between = require("./dep.cjs").dep;
+          `,
+          "model.cjs": `exports.seen = require("./dep.cjs").dep;`,
+          "0.test.ts": `globalThis.mocks = import.meta.resolveSync("./dep.cjs");`,
+          "1.test.ts": `${file}
+            test("is still running", () => {
+              globalThis.mocks = undefined;
+              expect(between).toBe("mock");
+            });
+          `,
+          "2.test.ts": `${file}
+            test("ran before", () => expect([between, seen]).toEqual(["real", "real"]));
+            test("runs again", () => {
+              mock.module("./dep.cjs", () => ({ dep: "mock" }));
+              delete require.cache[require.resolve("./model.cjs")];
+              expect(require("./model.cjs").seen).toBe("mock");
+            });
+          `,
+          "3.test.ts": `${file}
+            test("real again", () => expect([between, seen]).toEqual(["real", "real"]));
+          `,
+        },
+        4,
+        ["--preload", "./preload.ts"],
+      );
+    });
+
     test("but not what ran under the mock, or got it from a later require()", async () => {
       await expectFixturesToPass(
         {

@@ -188,6 +188,8 @@ public:
     }
 
     bool hasEvaluated = false;
+    // hasEvaluated is set before the module's code runs. This one is set only while it does.
+    bool isEvaluating = false;
 
     JSCommonJSModule(JSC::VM& vm, JSC::Structure* structure, JSC::JSString* id, JSC::JSValue filename, JSC::JSString* dirname)
         : Base(vm, structure)

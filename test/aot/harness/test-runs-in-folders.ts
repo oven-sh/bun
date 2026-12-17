@@ -7,6 +7,7 @@
 // Where nothing can say that nothing more comes, the test runs the event loop some 20 times (spinEventLoop): what a failure or a settled factory brings about comes in the first of them.
 // A file flags.txt in the folder holds flags for both runs: `--isolate`.
 // A file todo.txt in the folder, lines of the form `"<words>" | "<the words for them>": <why>`: the two runs differ today, and in that alone: one says the first words of a line where the other says the second.
+// Without the first words, `"" | "<line>": <why>`, one says a line that the other leaves out.
 // The project is run all the same. It fails by any other difference, and once the two runs agree: the file goes out.
 // A file says.json in the folder, { why, printed, tests, exitCode }: `bun test` has more than one answer here, by how busy the machine is: the tests leave a call in flight that nobody awaits, and the run ends
 // when they have ended. A compiled run has one answer, the one that `bun test` gives most often: it alone is run, and held to what the file says.
@@ -57,12 +58,19 @@ function markOf(folder: string) {
   if (!existsSync(join(folder, "todo.txt"))) return undefined;
   const lines = readFileSync(join(folder, "todo.txt"), "utf8").trimEnd().split(/\r?\n/);
   const marks = lines.map(line => {
-    const [, one, other] = /^"([^"]+)" \| "([^"]+)": \S/.exec(line) ?? [];
+    const [, one, other] = /^"([^"]*)" \| "([^"]+)": \S/.exec(line) ?? [];
     if (other === undefined) throw new Error(`${folder}/todo.txt has a line that is not of the form \`"<words>" | "<the words for them>": <why>\``);
     return [one, other];
   });
-  return (outcome: unknown) =>
-    JSON.parse(marks.reduce((text, [one, other]) => text.replaceAll(one, other), JSON.stringify(outcome)));
+  const leftOut = new Set(marks.filter(([one]) => one === "").map(([, other]) => other));
+  const replaced = marks.filter(([one]) => one !== "");
+  return ({ printed, ...outcome }: { printed: string[] }) =>
+    JSON.parse(
+      replaced.reduce(
+        (text, [one, other]) => text.replaceAll(one, other),
+        JSON.stringify({ ...outcome, printed: printed.filter(line => !leftOut.has(line)) }),
+      ),
+    );
 }
 
 function saidOf(folder: string) {

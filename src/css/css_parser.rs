@@ -342,7 +342,16 @@ fn parse_custom_at_rule_prelude<'bump, T: CustomAtRuleParser<'bump>>(
     }
 
     input.skip_whitespace();
-    let tokens = input.parse_with_raw_url_tokens(|i| TokenListFns::parse(i, options, 0))?;
+    let start = input.state();
+    // esbuild bundles no `url()` in a prelude, but in `@function --f(--a: url(a.png))` it is a value that gets loaded.
+    let has_values = input
+        .expect_function()
+        .is_ok_and(|it| it.starts_with(b"--"));
+    input.reset(&start);
+    let tokens = match has_values {
+        true => TokenListFns::parse(input, options, 0)?,
+        false => input.parse_with_raw_url_tokens(|i| TokenListFns::parse(i, options, 0))?,
+    };
     Ok(AtRulePrelude::Unknown { name, tokens })
 }
 
@@ -1448,7 +1457,7 @@ mod rule_parsers {
             let mut iter = RuleBodyParser::new(input, self);
             while let Some(result) = iter.next() {
                 if let Err(e) = result {
-                    if !iter.parser.options.error_recovery {
+                    if iter.parser.options.error_recovery != ErrorRecovery::All {
                         return Err(e);
                     }
                     iter.parser.options.warn(&e);
@@ -1951,9 +1960,34 @@ mod rule_parsers {
             this: &mut Self,
             input: &mut Parser<'_, 'bump>,
         ) -> CssResult<'bump, Self::Prelude> {
+            let start = input.state();
+            input.input.has_scope_switch = false;
+            let mut selector_parser = selector_parser::SelectorParser {
+                is_nesting_allowed: true,
+                options: this.options,
+            };
+            let selectors = if this.is_in_style_rule || this.is_in_scope_rule {
+                SelectorList::parse_relative(
+                    &mut selector_parser,
+                    input,
+                    selector_parser::ParseErrorRecovery::DiscardList,
+                    this.nesting_requirement(),
+                )
+            } else {
+                SelectorList::parse(
+                    &mut selector_parser,
+                    input,
+                    selector_parser::ParseErrorRecovery::DiscardList,
+                    selector_parser::NestingRequirement::None,
+                )
+            };
+
             let mut is_block_global = input.flags.contains(ParserOpts::GLOBAL_SCOPE);
-            if input.flags.css_modules() {
-                let (start, flags) = (input.state(), input.flags);
+            // In esbuild any bare `:global` lasts into the block, so one pass is enough. Here only one that
+            // ends the prelude does: `:global .a { animation: b }` refers to the local `b`.
+            if input.input.has_scope_switch {
+                let (end, flags) = (input.state(), input.flags);
+                input.reset(&start);
                 let (mut has_switch, mut has_selector) = (false, false);
                 loop {
                     input.skip_whitespace();
@@ -1973,30 +2007,11 @@ mod rule_parsers {
                         is_block_global,
                     });
                 }
-                input.reset(&start);
+                input.reset(&end);
             }
 
-            let mut selector_parser = selector_parser::SelectorParser {
-                is_nesting_allowed: true,
-                options: this.options,
-            };
-            let selectors = if this.is_in_style_rule || this.is_in_scope_rule {
-                SelectorList::parse_relative(
-                    &mut selector_parser,
-                    input,
-                    selector_parser::ParseErrorRecovery::DiscardList,
-                    this.nesting_requirement(),
-                )
-            } else {
-                SelectorList::parse(
-                    &mut selector_parser,
-                    input,
-                    selector_parser::ParseErrorRecovery::DiscardList,
-                    selector_parser::NestingRequirement::None,
-                )
-            }?;
             Ok(StyleRulePrelude {
-                selectors: Some(selectors),
+                selectors: Some(selectors?),
                 is_block_global,
             })
         }
@@ -2601,14 +2616,16 @@ mod stylesheet_impl {
                 &mut local_properties,
             );
             if (options.css_modules.as_ref()).is_some_and(|config| config.is_global_by_default) {
-                parser.flags.insert(ParserOpts::GLOBAL_SCOPE);
+                parser
+                    .flags
+                    .insert(ParserOpts::GLOBAL_SCOPE | ParserOpts::GLOBAL_BLOCK);
             }
             let mut rule_list_parser = StyleSheetParser::new(&mut parser, &mut rule_parser);
 
             while let Some(result) = rule_list_parser.next() {
                 if let Err(e) = result {
                     let result_options = rule_list_parser.parser.options;
-                    if result_options.error_recovery {
+                    if result_options.error_recovery == ErrorRecovery::All {
                         result_options.warn(&e);
                         continue;
                     }
@@ -2918,6 +2935,16 @@ impl<'a> WarningSource<'a> {
     }
 }
 
+/// What is a warning and not an error.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ErrorRecovery {
+    None,
+    /// What `ParserOptions::reject` reports.
+    IneffectiveRules,
+    /// Also invalid rules and declarations, which are ignored.
+    All,
+}
+
 pub struct ParserOptions<'a> {
     /// Names the file in CSS module hashes.
     pub filename: &'a [u8],
@@ -2928,8 +2955,7 @@ pub struct ParserOptions<'a> {
     /// The source index to assign to all parsed rules. Impacts the source map
     /// when the style sheet is serialized.
     pub(crate) source_index: u32,
-    /// Whether to ignore invalid rules and declarations rather than erroring.
-    pub error_recovery: bool,
+    pub error_recovery: ErrorRecovery,
     /// A list that will be appended to when a warning occurs.
     logger: Option<&'a Log>,
     /// Feature flags to enable.
@@ -2952,10 +2978,9 @@ impl<'a> ParserOptions<'a> {
     /// For text that parses but can have no effect. The parser goes on, and the build fails.
     #[cold]
     pub(crate) fn reject(&self, text: &str, at: SourceLocation, notes: Box<[bun_ast::Data]>) {
-        let kind = if self.error_recovery {
-            bun_ast::Kind::Warn
-        } else {
-            bun_ast::Kind::Err
+        let kind = match self.error_recovery {
+            ErrorRecovery::None => bun_ast::Kind::Err,
+            ErrorRecovery::IneffectiveRules | ErrorRecovery::All => bun_ast::Kind::Warn,
         };
         if let Some(log) = self.logger {
             log.add_fmt_at(kind, self.source.locate(at), format_args!("{text}"), notes);
@@ -2968,7 +2993,7 @@ impl<'a> ParserOptions<'a> {
             source: WarningSource::default(),
             css_modules: None,
             source_index: 0,
-            error_recovery: false,
+            error_recovery: ErrorRecovery::None,
             logger: log,
             flags: ParserFlags::default(),
         }
@@ -3010,6 +3035,8 @@ bitflags::bitflags! {
         const CLIP_COLORS = 0b1000;
         /// Lengths and percentages have the range `[0,∞]`: a math function below zero means zero, a literal is invalid.
         const NON_NEGATIVE = 0b10000;
+        /// `GLOBAL_SCOPE`, as it was before any bare `:global` or `:local` in this selector.
+        const GLOBAL_BLOCK = 0b100000;
     }
 }
 impl ParserOpts {
@@ -3285,7 +3312,8 @@ impl<'a, 'bump> Parser<'a, 'bump> {
         func: impl FnOnce(&mut Parser<'_, 'bump>) -> CssResult<'bump, R>,
     ) -> CssResult<'bump, R> {
         let saved = self.flags;
-        self.flags.set(ParserOpts::GLOBAL_SCOPE, global);
+        self.flags
+            .set(ParserOpts::GLOBAL_SCOPE | ParserOpts::GLOBAL_BLOCK, global);
         let result = func(self);
         self.flags = saved;
         result
@@ -3823,6 +3851,8 @@ pub struct ParserInput<'bump> {
     /// instead of re-scanning (and re-recursing through) the truncated
     /// suffix once per backtracking alternative per nesting level.
     unclosed_block_at_eof: Option<UnclosedBlockAtEof>,
+    /// The selector of this rule has a bare `:global` or `:local`.
+    pub(crate) has_scope_switch: bool,
     math_fn_parse_failures: u64,
     /// Monotonic count of raw token-list parse failures
     /// (`TokenList::parse_into`). A token-list parse is context-free: it
@@ -3835,6 +3865,8 @@ pub struct ParserInput<'bump> {
     token_list_parse_failures: u64,
     /// See `StylesheetExtra::may_revert_rule`.
     may_revert_rule: bool,
+    /// Monotonic count. See `Calc::parse_or_keep_as_written`.
+    pub(crate) extreme_calc_numbers: u64,
 }
 
 /// See `ParserInput::unclosed_block_at_eof`.
@@ -3857,9 +3889,11 @@ impl<'bump> ParserInput<'bump> {
             stack_check: StackCheck::init(),
             out_of_stack: false,
             unclosed_block_at_eof: None,
+            has_scope_switch: false,
             math_fn_parse_failures: 0,
             token_list_parse_failures: 0,
             may_revert_rule: false,
+            extreme_calc_numbers: 0,
         }
     }
 }
@@ -5807,7 +5841,7 @@ pub mod serializer {
         writer: &mut W,
     ) -> bun_io::Result<()> {
         let mut chunk_start: usize = 0;
-        for (i, &b) in value.iter().enumerate() {
+        for (i, b) in bytes_that_may_be_escaped(value) {
             let hex = match b {
                 0..=b' ' | 0x7F => true,
                 b'(' | b')' | b'"' | b'\'' | b'\\' => false,
@@ -5864,8 +5898,26 @@ pub mod serializer {
 
     /// Whether `slash` is in a `</style`, which would end the `<style>` element that the output is put in.
     fn is_in_closing_style_tag(text: &[u8], slash: usize) -> bool {
-        (slash.checked_sub(1).and_then(|start| text.get(start..)))
-            .is_some_and(|tag| strings::starts_with_case_insensitive_ascii(tag, b"</style"))
+        slash >= 1
+            && text.get(slash - 1) == Some(&b'<')
+            && (text.get(slash + 1..slash + 6)).is_some_and(|it| it.eq_ignore_ascii_case(b"style"))
+    }
+
+    /// In a URL or a string, with their indices. A data URL can be large.
+    fn bytes_that_may_be_escaped(text: &[u8]) -> impl Iterator<Item = (usize, u8)> {
+        static MAY_BE_ESCAPED: [bool; 256] = {
+            let mut table = [false; 256];
+            let mut byte = 0u8;
+            while byte.is_ascii() {
+                table[byte as usize] = matches!(
+                    byte,
+                    0..=b' ' | 0x7F | b'(' | b')' | b'"' | b'\'' | b'\\' | b'/'
+                );
+                byte += 1;
+            }
+            table
+        };
+        (text.iter().copied().enumerate()).filter(|&(_, byte)| MAY_BE_ESCAPED[byte as usize])
     }
 
     pub(crate) fn hex_escape<W: WriteAll + ?Sized>(
@@ -5904,7 +5956,7 @@ pub mod serializer {
 
         pub(crate) fn write_str(&mut self, str: &[u8]) -> bun_io::Result<()> {
             let mut chunk_start: usize = 0;
-            for (i, &b) in str.iter().enumerate() {
+            for (i, b) in bytes_that_may_be_escaped(str) {
                 let escaped: Option<&[u8]> = match b {
                     b'"' => Some(b"\\\""),
                     b'\\' => Some(b"\\\\"),

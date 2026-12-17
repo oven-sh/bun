@@ -169,6 +169,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         members: fn(&Pragma) -> &MemberList,
     ) -> Expr {
         let parts = copy_parts(self.arena, members(&self.options.jsx).iter());
+
+        // With a second use, its initializer is not inlined into the pure call and "a.h()" keeps its "this"
+        if let [name, ..] = parts
+            && let ref_ = self.find_symbol_with_record_usage::<false>(loc, name).r#ref
+            && ref_.is_valid()
+            && !self.const_values.contains_key(&ref_)
+            && self.symbols[ref_.inner_index() as usize].kind != symbol::Kind::Import
+        {
+            self.record_usage(ref_);
+        }
         self.instantiate_define_parts(loc, parts, UsedAs::Value)
     }
 

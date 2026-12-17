@@ -1466,6 +1466,7 @@ describe("bundler", () => {
       "/tsconfig.json": `{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }`,
       "/node_modules/dual/package.json": `{ "exports": { "import": "./index.mjs", "require": "./index.cjs" } }`,
       "/node_modules/dual/index.cjs": `exports.__esModule = true; exports.default = () => "ok"`,
+      "/node_modules/dual/index.mjs": `export default () => "ok"`,
     },
     packages: "external",
     target: "node",

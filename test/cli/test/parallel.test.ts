@@ -926,23 +926,24 @@ test("--parallel --coverage drops the counts that a test makes up if they do not
       const string = text => [text.length, ...Buffer.from(text)];
       const part = (before, after, ...bytes) => writeSync(3, Buffer.concat([u32(12 + bytes.length), Buffer.from([7]), u32(bytes.length), Buffer.from(bytes), u32(before), u32(after)]));
       const send = (...bytes) => part(0, 0, ...bytes);
-      const [js, css] = [1, 4], largest = [255, 255, 255, 255, 255, 255, 255, 255, 255, 1];
+      const [js, css] = [[0, 0], [4, 0]], largest = [255, 255, 255, 255, 255, 255, 255, 255, 255, 1];
       test("a", () => {
-        part(0, 1, js, 0, 0, 0, ...string("/unfinished.js"), ...string("a;"), 1);
-        send(js, 0, 0, 0, ...string("/fits.js"), ...string("a;"), 0);
-        send(js, 0, 0, 0, ...string("/fits.js"), ...string("a;"), 254, ...largest.slice(1));
-        send(js, 0, 0, 0, ...string("/fits.js"), ...string("a;"), 254, ...largest.slice(1));
-        send(js, 0, 0, 0, ...string("/too-few.js"), ...string("a;"));
-        send(js, 0, 0, 0, ...string("/too-many.js"), ...string("a;"), 1, 1);
-        send(css, 0, 0, 0, ...string("/no-code.css"), ...string("a;"), 1);
-        send(js, 2, 0, 0, ...string("/no-origin.js"), ...string("a;"), 1);
-        send(js, 0, 0, 0, ...string("/cut.js"), ...string("a;"), 128);
-        send(js, 0, 0, 0, ...string("/long-number.js"), ...string("a;"), 255, ...largest);
-        send(js, 0, 0, 0, ...string("/long-text.js"), ...largest);
-        send(js, 0, 0, 0, ...largest);
-        send(js, 0, 0, 128);
-        send(js, 0, 128);
-        send(js);
+        part(0, 1, ...js, 0, 0, 0, ...string("/unfinished.js"), ...string("a;"), 1);
+        send(...js, 0, 0, 0, ...string("/fits.js"), ...string("a;"), 0);
+        send(...js, 0, 0, 0, ...string("/fits.js"), ...string("a;"), 254, ...largest.slice(1));
+        send(...js, 0, 0, 0, ...string("/fits.js"), ...string("a;"), 254, ...largest.slice(1));
+        send(...js, 0, 0, 0, ...string("/too-few.js"), ...string("a;"));
+        send(...js, 0, 0, 0, ...string("/too-many.js"), ...string("a;"), 1, 1);
+        send(...css, 0, 0, 0, ...string("/no-code.css"), ...string("a;"), 1);
+        send(0, 3, 0, 0, 0, ...string("/no-decorators.js"), ...string("a;"), 1);
+        send(...js, 2, 0, 0, ...string("/no-origin.js"), ...string("a;"), 1);
+        send(...js, 0, 0, 0, ...string("/cut.js"), ...string("a;"), 128);
+        send(...js, 0, 0, 0, ...string("/long-number.js"), ...string("a;"), 255, ...largest);
+        send(...js, 0, 0, 0, ...string("/long-text.js"), ...largest);
+        send(...js, 0, 0, 0, ...largest);
+        send(...js, 0, 0, 128);
+        send(...js, 0, 128);
+        send(...js);
         send();
       });`,
     "b.test.js": `import {test} from "bun:test"; test("b", () => {});`,
@@ -975,7 +976,7 @@ test.each(
   using dir = tempDir("parallel-coverage-cut-short", {
     "a.test.js": `import {test} from "bun:test"; import {writeSync} from "fs"; import {crash_handler} from "bun:internal-for-testing";
       // What a worker sends for the empty file "/a".
-      test("first", () => void (${hasCounts} && writeSync(3, Buffer.from([13, 0, 0, 0, 7, 9, 0, 0, 0, 1, 0, 0, 0, 2, 47, 97, 0, 1]))));
+      test("first", () => void (${hasCounts} && writeSync(3, Buffer.from([14, 0, 0, 0, 7, 10, 0, 0, 0, 0, 0, 0, 0, 0, 2, 47, 97, 0, 1]))));
       ${end === "crashed" ? `test("crash", () => crash_handler.fastfail());` : last}`,
     "b.test.js": `import {test} from "bun:test"; ${last}`,
     "lib.js": "",

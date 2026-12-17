@@ -145,8 +145,8 @@ impl Counts {
 
     /// For another process.
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
-        out.push(self.text.origin as u8);
         out.extend(self.text.syntax.to_bytes());
+        out.push(self.text.origin as u8);
         write_number(out, self.text.runs_as);
         write_number(out, self.age);
         for part in [&self.text.path, &self.text.bytes] {
@@ -159,7 +159,7 @@ impl Counts {
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Option<Counts> {
-        let (&[origin, syntax @ ..], mut bytes) = bytes.split_first_chunk::<3>()?;
+        let (&[syntax @ .., origin], mut bytes) = bytes.split_first_chunk::<3>()?;
         let origin = *[Origin::Disk, Origin::Memory].get(origin as usize)?;
         let (runs_as, age) = (read_number(&mut bytes)?, read_number(&mut bytes)?);
         let (path, text) = (read_bytes(&mut bytes)?, read_bytes(&mut bytes)?);

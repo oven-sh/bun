@@ -91,6 +91,8 @@ new (class { constructor(public a?: 1) { type T = 1; "use strict"; } })();
 /** @jsx Object */
 const v = Object();
 <a {v} {v.w} {v?.w} {v["w"]} {"w"} {Object(«1»v || «0»1).w} {...«1»v || «0»1} />;
+<a /* istanbul ignore next */ {Object(v || 1).w} /* istanbul ignore next */ b={v || 1} // istanbul ignore next
+  {...v || 1} c={«1»v || «0»1} />;
 `,
   // They start before what they start with.
   "parentheses.ts": `
@@ -116,6 +118,9 @@ const keep = (...marked: any[]) => {};
 «1»keep && «1»<any>/* istanbul ignore next */keep;
 «1»keep && «1»@keep /* istanbul ignore next */class {};
 «1»keep && (/* istanbul ignore next */keep);
+(/* istanbul ignore next */keep)(«1»keep || «0»1);
+(/* istanbul ignore next */keep)[«1»"name" || «0»1].length;
+(«1»keep ?? «0»1) ?? «0»2;
 «1»keep && /* istanbul ignore next */(keep);
 `,
   "places.js": `
@@ -683,16 +688,20 @@ export default (Object);
   "export-cast.cts": `
 «1»export = <any>Object;
 `,
+  "namespaces.ts": `
+«1»namespace Outer { «1»namespace Inner { «1»Object; } }
+«1»namespace Declared { /*! */ export declare class A {} }
+«1»namespace Alias { export import A = Outer; namespace Types.Only {} }
+«1»abstract class Fields { @(() => { «1»Object; }) declare a = 1; @(() => { «1»Object; }) abstract b; }
+`,
+  "parsed-twice.ts": `
+«1»Object ? (Object) : a => { function b() {} «0»b; };
+«1»() => «0»import("a", (() => «0»1)());
+`,
   "labels.cjs": `
 «1»a: «1»b: function labeled() { «0»labeled; }
 «1»c: /* istanbul ignore next */ d: function ignored() { ignored; }
 «1»module;
-`,
-  "label-and-variable.cjs": `
-var first, second;
-«1»a: function first() {}
-«1»return module;
-«0»b: function second() {}
 `,
   "hints.ts": `
 const keep = «1»(...made: any[]) => «2»(...marked: any[]) => {};
@@ -702,6 +711,7 @@ const keep = «1»(...made: any[]) => «2»(...marked: any[]) => {};
 «1»<any>/* istanbul ignore next */keep(() => 1), () => «0»1;
 «1»(/* istanbul ignore next */String)[(() => «1»"raw")()]\`\`;
 «1»(/* istanbul ignore next */keep)[(() => «1»"a")()]++;
+«1»<T,>/* istanbul ignore next */(a: T) => «0»a;
 «1»namespace Outer./* istanbul ignore next */Inner { keep; }
 `,
   "empty.cjs": `
@@ -916,8 +926,12 @@ function notHead(
 export /* istanbul ignore next */ function afterExport() {}
 export /* istanbul ignore next */ class AfterExport { method() {} }
 function body() /* istanbul ignore next */ «body 0»{}
+class Elements { /* istanbul ignore next */ static a() {} set /* istanbul ignore next */ b(c) «set Elements.b 0»{} 0x10() «Elements.16 0»{} }
 `,
   // They are not the function around CommonJS.
+  "arrow.mjs": `
+(exports, require, module) => «? 0»{};
+`,
   "parameters.mjs": `
 (function (exports, module) «? 0»{});
 `,
@@ -1011,6 +1025,7 @@ export class Made {
   constructor(@mark(() => «0»8) public given = 9) { «2»this.plain; }
   @mark() method(@mark(() => «0»10) value: number) { «0»return value; }
 }
+«1»class Declared { @(() => { «1»mark; }) declare a; }
 «1»class Derived extends Made {
   own = «1»11;
   constructor() { «1»mark; «1»super(); «1»mark; }

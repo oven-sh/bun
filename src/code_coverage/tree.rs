@@ -71,7 +71,10 @@ struct ByLoc {
 impl ByLoc {
     fn new(text: &[u8], saved: &[Span]) -> ByLoc {
         let locs = Numbered::new(text.len(), saved.iter().map(|it| it.loc as usize));
-        let number = |it: &Span| locs.number_of(it.loc as usize).unwrap_or_default() as usize;
+        let number = |it: &Span| {
+            let (Ok(number) | Err(number)) = locs.number_of(it.loc as usize);
+            number as usize
+        };
         let (mut starts, mut end) = (vec![0; locs.count as usize + 1], 0);
         for it in saved {
             starts[number(it)] += 1;
@@ -209,11 +212,9 @@ impl<'a> Tree<'a> {
         self.operands.outermost(e.loc)
     }
 
-    /// After the brace or from the `case` at `loc`.
+    /// From the `case`, or after the brace of the body, at `loc`.
     pub(crate) fn tokens_of_list(&self, loc: Loc) -> Tokens {
-        let is_brace = self.text.get(loc.i()) == Some(&b'{');
-        let (Ok(number) | Err(number)) =
-            (self.lists.locs).number_of(loc.i() + usize::from(is_brace));
+        let (Ok(number) | Err(number)) = self.lists.locs.number_of(loc.i());
         let Span { start, next, .. } = self.lists.spans[number as usize];
         Tokens { start, next }
     }
@@ -246,7 +247,7 @@ impl<'a> Tree<'a> {
     }
 
     fn starts_with(&self, span: &Span, token: u8) -> bool {
-        span.start != span.loc && self.text[span.start as usize] == token
+        self.text[span.start as usize] == token
     }
 
     /// For an operand of `&&`, `||` or `??` that is such an expression too, or for a name on its own.

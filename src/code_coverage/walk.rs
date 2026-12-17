@@ -31,8 +31,7 @@ pub(crate) fn add_counters(tree: &Tree<'_>) -> Option<u32> {
     let walk = Walk::new(tree, None);
     let walk = Walk { sites, ..walk }.run();
     let places = Some(walk.number_places()).filter(|it| it.counters() <= MAX_COUNTERS)?;
-    // What is in parentheses comes later.
-    for site in walk.sites?.into_iter().rev() {
+    for site in walk.sites? {
         site.add_counters(tree, &places);
     }
     Some(places.counters())
@@ -268,21 +267,14 @@ impl<'a, 't> Walk<'a, 't> {
         let all = self.tree.stmts.iter();
         let mut all = all.filter(|it| !matches!(it.data, StmtData::SComment(_)));
         let only = all.next().filter(|_| all.next().is_none())?;
-        let (args, body) = match only.data.s_expr()?.value.data {
-            ExprData::EFunction(mut it) => {
-                (it.func.args, StoreRef::from_bump(&mut it.func.body.stmts))
-            }
-            ExprData::EArrow(mut it) if !it.prefer_expr => {
-                (it.args, StoreRef::from_bump(&mut it.body.stmts))
-            }
-            _ => return None,
-        };
-        let names = args.iter().map(|it| match it.binding.data {
+        let mut wrapper = only.data.s_expr()?.value.data.e_function()?;
+        let names = wrapper.func.args.iter().map(|it| match it.binding.data {
             B::BIdentifier(it) => self.tree.name_of(it.r#ref),
             _ => b"",
         });
         let expected: [&[u8]; 3] = [b"exports", b"require", b"module"];
-        names.take(expected.len()).eq(expected).then_some(body)
+        (names.take(expected.len()).eq(expected))
+            .then(|| StoreRef::from_bump(&mut wrapper.func.body.stmts))
     }
 
     fn add_site(&mut self, site: Site) {
@@ -773,8 +765,7 @@ impl<'a, 't> Walk<'a, 't> {
     fn pattern(&mut self, pattern: Binding, at: At) {
         match pattern.data {
             B::BObject(it) => {
-                let all = it.properties.slice_mut().iter_mut();
-                for it in all.filter(|it| !it.key.is_missing()) {
+                for it in it.properties.slice_mut() {
                     let at = self.hinted_at(|tree| start_of_property(tree, &it.key), at);
                     self.walk(&mut it.key, at);
                     self.binding(it.value, &mut it.default_value, at);
@@ -965,9 +956,6 @@ impl<'a, 't> Walk<'a, 't> {
         self.walk_all(class.ts_decorators.slice_mut(), at);
         self.walk_all(&mut class.extends, at);
         for it in class.properties.slice_mut() {
-            if matches!(it.kind, PropertyKind::Declare | PropertyKind::Abstract) {
-                continue;
-            }
             let start = self.for_report(|tree| tree.tokens_of_item(it.loc_in_class()).start);
             let at = self.hinted(start, at);
             if let Some(mut block) = it.class_static_block {
@@ -977,6 +965,9 @@ impl<'a, 't> Walk<'a, 't> {
             }
             self.walk_all(it.ts_decorators.slice_mut(), at);
             let name = self.key(&mut it.key, at);
+            if matches!(it.kind, PropertyKind::Declare | PropertyKind::Abstract) {
+                continue;
+            }
             let name = Name { owner, name };
             let known_to = match it.key.map(|it| it.data) {
                 Some(ExprData::EPrivateIdentifier(_)) if it.value.is_some() => KnownTo::Bun,
@@ -1178,9 +1169,11 @@ fn as_logical(e: &Expr) -> Option<StoreRef<E::Binary>> {
 
 /// The transpiler makes an object of the `a` of such a `namespace a.b`. TypeScript does not.
 fn has_only_types(namespace: StoreRef<S::Namespace>) -> bool {
+    let is_namespace =
+        |it: &Stmt| matches!(it.data, StmtData::SNamespace(_) | StmtData::STypeScript(_));
     let mut pending = vec![namespace];
     while let Some(it) = pending.pop() {
-        if it.stmts.is_empty() {
+        if !it.stmts.iter().any(is_namespace) {
             return false;
         }
         for s in it.stmts.iter() {

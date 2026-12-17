@@ -1655,6 +1655,13 @@ describe.concurrent("what is counted", () => {
     return check(programs, { "a.test.ts": imports(programs) });
   });
 
+  test("// @bun @bun-cjs", () => {
+    const programs = {
+      "statements/a.js": "// @bun @bun-cjs\n//! a\n(function (exports, require, module) { «1»module; })",
+    };
+    return check(programs, { "a.test.ts": imports(programs), "b.test.ts": "" }, { flags: ["--parallel=2"] });
+  });
+
   test("import()", () => check(corpus, { "a.test.ts": each(corpus, it => `await import(${it});`) }));
 
   // An `import` reads every export.
@@ -1966,6 +1973,11 @@ describe.concurrent("what is counted", () => {
 
   test("a class that is moved to the start of a module that throws", () => {
     const programs = { "statements/moved.js": `«1»null.a;\n«1»class A {}\n/** @typedef {A} B */\n«1»class C {}` };
+    return check(programs, { "a.test.ts": `await import("./statements/moved.js").catch(() => {});` });
+  });
+
+  test("the label of a function that is moved to the start of a module that throws", () => {
+    const programs = { "statements/moved.js": `var a, b;\n«1»c: function a() {}\n«1»null.a;\n«0»d: function b() {}` };
     return check(programs, { "a.test.ts": `await import("./statements/moved.js").catch(() => {});` });
   });
 
@@ -2456,7 +2468,7 @@ export const never = (v: number) => (v ? 1 : 2);
   });
 
   test("json has what Istanbul lacks after what it has", async () => {
-    const line = `a ??= b; try {} catch {} class A { #e() {} f() {} } /* istanbul ignore if */ if (a || b);`;
+    const line = `a ??= b; try {} catch {} class A { #e() {} f() {} accessor g = h; #i = j; } /* istanbul ignore if */ if (a || b);`;
     using dir = tempDir("cov-json-order", { "lib.js": line, "a.test.ts": "" });
     const { exitCode } = await bun(String(dir), ["test", "--coverage-reporter=json", "--coverage-include=lib.js"]);
     const [file] = Object.values<any>(await Bun.file(path.join(String(dir), "coverage", "coverage-final.json")).json());
@@ -2473,7 +2485,7 @@ export const never = (v: number) => (v ? 1 : 2);
         ["catch", "catch", "catch"],
       ],
       functions: ["A.f", "A.#e"],
-      statements: ["a", "try", "if", "class"],
+      statements: ["a", "try", "j", "if", "class", "h"],
     });
     expect(exitCode).toBe(0);
   });
@@ -2501,6 +2513,7 @@ export const never = (v: number) => (v ? 1 : 2);
         ["var~{~a~=~(~b~)~}~=~c~", "c", "a=(b)", "b"],
         ["var~ a~=~(~b~:~T~=~(~c~)~)~=>~(~d~)~", "(b:T=(c))=>(d)", "d", "(", "b:T=(c)", "c"],
         ["var~ a~=~b~&&~<c~ d~={~e~}~/>~", "b&&<c d={e}/>", "b", "<c d={e}/>"],
+        ["var~ b~=~class~{~async~ public~ c~(~)~{~}~}~", "class{async public c(){}}", "a", "{}"],
         ["var~ a~=~{~async~*~[~b~]~(~)~{~}~}~", "{async*[b](){}}", "a", "{}"],
         [
           "var~ a~=~{~*~b~(~)~{~}~,~get~ c~(~)~{~}~,~[~(~d~)~]~(~)~{~}~}~",
@@ -2543,7 +2556,7 @@ export const never = (v: number) => (v ? 1 : 2);
     },
   );
 
-  test.each([" <!-- a", "\n--> a", Buffer.alloc(300, " ").toString()])(
+  test.each([" <!-- a", "\n--> a", "\u2028", Buffer.alloc(300, " ").toString()])(
     "json has the end of a range before %j",
     async gap => {
       using dir = tempDir("cov-json-end", { "lib.cjs": `if (a) é${gap}\nb`, "a.test.ts": "" });

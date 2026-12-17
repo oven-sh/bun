@@ -2290,8 +2290,7 @@ mod _async_tasks {
         /// This is used when joining the file paths for error messages.
         pub(crate) root_path: ZBox,
 
-        /// The scan is the one read of the `fs.Dir` that gave its root: `null` follows the last
-        /// entry, and a root that is gone since it was opened has no entries.
+        /// The scan is the one read of the `fs.Dir` that gave its root: `null` follows the last entry, and a root that is gone since it was opened has no entries.
         pub(crate) for_dir: bool,
 
         state: bun_threading::Guarded<ReaddirState>,
@@ -2438,9 +2437,7 @@ mod _async_tasks {
             )
         }
 
-        /// `root`: the directory that `root_path` was opened as, from the `fs.Dir` whose one read
-        /// the scan is. The scan closes it and ends the list with `null`. Without one the scan
-        /// opens `root_path`.
+        /// `root`: the directory that `root_path` was opened as, from the `fs.Dir` whose one read the scan is. The scan closes it. Without one the scan opens `root_path`.
         pub(crate) fn create_with_root(
             cx: &bun_jsc::JsThread<'_>,
             root: Option<sys::File>,
@@ -6361,8 +6358,7 @@ impl NodeFS {
         Ok(())
     }
 
-    /// `root` is the open directory that `root_path` names. All other paths are relative to it, so it stays open until the end.
-    /// `for_dir`: an `fs.Dir` opened `root`, which has no entries if it is gone since then.
+    /// All other paths are relative to `root`, the open directory that `root_path` names, so it stays open until the end. `for_dir`: an `fs.Dir` opened it, and it has no entries if it is gone since then.
     #[allow(clippy::needless_pass_by_value)] // closed when the walk ends
     fn readdir_with_entries_recursive_sync<T: ReaddirEntry>(
         root: sys::File,

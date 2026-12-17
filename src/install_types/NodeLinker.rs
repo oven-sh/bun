@@ -28,7 +28,7 @@ impl NodeLinker {
 
 // ══════════════════════════════════════════════════════════════════════════
 // npm::Registry constants
-// Ground truth: src/install/npm.rs — Registry::DEFAULT_URL / default_url_hash
+// Ground truth: src/install/npm.rs — Registry::DEFAULT_URL
 // `ini` (T3) and `options_types` need the default registry URL without
 // pulling in the full `bun_install` package manager.
 // ══════════════════════════════════════════════════════════════════════════
@@ -41,21 +41,6 @@ pub mod npm {
 
     impl Registry {
         pub const DEFAULT_URL: &'static str = "https://registry.npmjs.org/";
-
-        /// `bun.Wyhash11.hash(0, strings.withoutTrailingSlash(default_url))`
-        /// — i.e. hash of `b"https://registry.npmjs.org"` (no trailing `/`).
-        // Computed on use because `bun_wyhash::Wyhash11::hash` is not a
-        // `const fn` (only `Wyhash::hash_const` — a different algorithm —
-        // exists). Cheap and cold; not worth a cached static.
-        #[inline]
-        pub fn default_url_hash() -> u64 {
-            use bun_wyhash::Wyhash11;
-            // strings.withoutTrailingSlash strips exactly one trailing '/'.
-            Wyhash11::hash(
-                0,
-                &Self::DEFAULT_URL.as_bytes()[..Self::DEFAULT_URL.len() - 1],
-            )
-        }
     }
 }
 

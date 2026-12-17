@@ -244,6 +244,7 @@ impl Options<'_, '_> {
                 standard_decorators: f.standard_decorators,
                 remove_cjs_module_wrapper: f.remove_cjs_module_wrapper,
                 lower_using: f.lower_using,
+                lower_import_source: f.lower_import_source,
                 ascii_only: f.ascii_only,
                 inline_script: f.inline_script,
                 bundler_feature_flags: None,
@@ -1333,6 +1334,16 @@ impl<'a, 'log> Parser<'a, 'log> {
                         let appended = p.append_part(&mut parts, sliced)?;
 
                         if should_move && appended {
+                            before.push(parts.pop().expect("infallible: part was appended"));
+                        }
+                    }
+                    js_ast::StmtData::SFunction(function)
+                        if function.func.name.is_some_and(|name| {
+                            p.is_labeled_function_beside_variable(name.ref_)
+                        }) =>
+                    {
+                        let sliced = arena.alloc_slice_copy(&[*stmt]);
+                        if p.append_part(&mut parts, sliced)? {
                             before.push(parts.pop().expect("infallible: part was appended"));
                         }
                     }

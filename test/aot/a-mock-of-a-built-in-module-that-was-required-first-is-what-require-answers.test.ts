@@ -5,7 +5,7 @@ import { testOneByOne as test } from "./supported";
 
 // Under `bun run` the first require("bun:sqlite") leaves a module object in require.cache, and that object answers every later require().
 // mock.module() stores what its factory made into a module object that is there, so the next require() answers that very object.
-// Where there is none yet, require() answers the `default` of an object with `__esModule`, as a copy of bun:sqlite is, and else the object that the factory made.
+// Where there is none yet, require() answers the object that the factory made too, also one with `__esModule`, as a copy of bun:sqlite is.
 const steps: Record<string, (name: string, at: number) => string> = {
   // require() in the test file, in a CommonJS file, and in a file that is written while the test runs
   r: name => `tell("r", require("${name}"));`,
@@ -97,9 +97,9 @@ for (const name of ["bun:sqlite", "ws", "bun:jsc"]) {
   const toldAsOneProgram = casesIn(asOneProgram, orders);
   test(`require("${name}") in every order of require, import and mock`, async () => {
     const plain = toldAsOneProgram(await asOneProgram.ran());
-    // The object that the factory made and its `default` are among the answers. The namespace object that an import got first is not.
+    // The answer is the object that the factory made, not the namespace object that an import got first.
     const lastAnswerOf = (order: string) => plain[orders.indexOf(order)].split(" ").at(-1);
-    expect(["ra", "ib", "ia"].map(lastAnswerOf)).toEqual(["R=A1", "R=B1.default", "R=A1"]);
+    expect(["ra", "ib", "ia", "b"].map(lastAnswerOf)).toEqual(["R=A1", "R=B1", "R=A1", "R=B0"]);
     expect(plain.filter(line => !line.includes(": pass "))).toEqual([]);
     expect(toldAsOneProgram(await asOneProgram.ran(["--debug-aot"]))).toEqual(plain);
   });

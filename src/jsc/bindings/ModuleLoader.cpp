@@ -439,14 +439,11 @@ static OnLoadResult handleOnLoadResult(Zig::GlobalObject* globalObject, JSC::JSV
     return handleOnLoadResultNotPromise(globalObject, objectValue, specifier, typeAttribute, wasModuleMock);
 }
 
-// Returns empty when require() should return the module namespace object instead.
-static JSValue commonJSExportsOfObjectModule(Zig::GlobalObject* globalObject, JSC::JSObject* object, bool wasModuleMock)
+// For a plugin's `loader: "object"`. Returns empty when require() should return the module namespace object instead.
+static JSValue commonJSExportsOfObjectModule(Zig::GlobalObject* globalObject, JSC::JSObject* object)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-
-    if (auto* mockedCommonJSModule = wasModuleMock ? dynamicDowncast<JSCommonJSModule>(object) : nullptr)
-        RELEASE_AND_RETURN(scope, mockedCommonJSModule->exportsObject());
 
     auto esModuleValue = object->getIfPropertyExists(globalObject, vm.propertyNames->__esModule);
     RETURN_IF_EXCEPTION(scope, {});
@@ -456,7 +453,7 @@ static JSValue commonJSExportsOfObjectModule(Zig::GlobalObject* globalObject, JS
         if (defaultValue && !defaultValue.isUndefined())
             return defaultValue;
     }
-    return wasModuleMock ? object : JSValue();
+    return {};
 }
 
 template<bool allowPromise>
@@ -538,17 +535,10 @@ static JSValue handleVirtualModuleResult(
 
     case OnLoadResultTypeObject: {
         JSC::JSObject* object = onLoadResult.value.object.getObject();
-        JSC::JSObject* exportsObject = wasModuleMock ? Bun::resultOfModuleMock(object) : object;
-        if (commonJSModule && exportsObject) {
-            JSValue exports = commonJSExportsOfObjectModule(globalObject, exportsObject, wasModuleMock);
+        if (commonJSModule && (!wasModuleMock || Bun::resultOfModuleMock(object))) {
+            JSValue exports = wasModuleMock ? Bun::commonJSExportsOfModuleMock(globalObject, object) : commonJSExportsOfObjectModule(globalObject, object);
             if (scope.exception()) [[unlikely]] {
                 return rejectOrResolve({});
-            }
-            // Not the `default` of an object marked `__esModule`.
-            if (wasModuleMock && (exports == exportsObject || exportsObject->inherits<JSCommonJSModule>())) {
-                exports = Bun::commonJSExportsOfModuleMock(globalObject, object);
-                if (scope.exception()) [[unlikely]]
-                    return rejectOrResolve({});
             }
             if (exports) {
                 commonJSModule->setExportsObject(exports);
@@ -690,7 +680,7 @@ BuiltinModule fetchBuiltinModuleWithoutResolution(
                 JSC::throwException(globalObject, scope, createAsyncModuleRequiredError(globalObject, specifier->toWTFString(BunString::ZeroCopy)));
                 return {};
             }
-            JSValue exports = commonJSExportsOfObjectModule(globalObject, result, true);
+            JSValue exports = Bun::commonJSExportsOfModuleMock(globalObject, moduleMock.getObject());
             RETURN_IF_EXCEPTION(scope, {});
             return { Kind::Exports, exports };
         }

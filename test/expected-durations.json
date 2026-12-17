@@ -524,7 +524,7 @@
     "default": 580,
     "asan": 1100
   },
-  "aot/a-restored-preload-mock-answers-its-default.test.ts": {
+  "aot/a-restored-preload-mock-answers-its-exports.test.ts": {
     "default": 470,
     "asan": 2000
   },

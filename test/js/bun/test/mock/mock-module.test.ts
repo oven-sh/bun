@@ -2962,6 +2962,99 @@ describe.concurrent("factories", () => {
   });
 });
 
+// https://github.com/oven-sh/bun/issues/48137
+describe.concurrent("require() gets the factory's object, also when it's marked __esModule", () => {
+  const files = { "dep.ts": `export const named = "real"; export default { real: true };` };
+
+  test.each(["mock.module", "jest.mock", "jest.doMock", "vi.mock", "vi.doMock"])("%s()", async mockFunction => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "a.test.ts": `
+          import { expect, jest, mock, test, vi } from "bun:test";
+
+          test.each(["./dep.ts", "node:os"])("%s, which nothing has loaded", async specifier => {
+            const fake = () => "fake";
+            ${mockFunction}(specifier, () => ({ __esModule: true, default: fake, named: "mock" }));
+            const required = require(specifier);
+            expect(Object.keys(required)).toEqual(["__esModule", "default", "named"]);
+            expect(required.default).toBe(fake);
+            expect(required.named).toBe("mock");
+
+            const namespace = await import(specifier);
+            expect(namespace.default).toBe(fake);
+            expect(namespace.named).toBe("mock");
+          });
+
+          test("jest.requireMock()", () => {
+            expect(jest.requireMock("./dep.ts").named).toBe("mock");
+          });
+        `,
+      },
+      3,
+    );
+  });
+
+  test("with a default alone", async () => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "a.test.ts": `
+          import { expect, mock, test } from "bun:test";
+
+          test("a default", () => {
+            const fake = () => "fake";
+            mock.module("./dep.ts", () => ({ __esModule: true, default: fake }));
+            expect(require("./dep.ts")).toEqual({ __esModule: true, default: fake });
+          });
+        `,
+      },
+      1,
+    );
+  });
+
+  test.each([`import "./dep.ts";`, `require("./dep.ts");`])("behind %s", async load => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "a.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          ${load}
+
+          test("a loaded module", () => {
+            const fake = () => "fake";
+            mock.module("./dep.ts", () => ({ __esModule: true, default: fake, named: "mock" }));
+            expect(require("./dep.ts").named).toBe("mock");
+            expect(require("./dep.ts").default).toBe(fake);
+          });
+        `,
+      },
+      1,
+    );
+  });
+
+  test("a later mock reaches the CommonJS modules that have required it", async () => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "app.cjs": `
+          const dep = require("./dep.ts");
+          exports.read = () => [dep.default(), dep.named];
+        `,
+        "a.test.ts": `
+          import { expect, mock, test } from "bun:test";
+
+          test.each(["first", "second"])("%s", row => {
+            mock.module("./dep.ts", () => ({ __esModule: true, default: () => row, named: row }));
+            expect(require("./app.cjs").read()).toEqual([row, row]);
+          });
+        `,
+      },
+      2,
+    );
+  });
+});
+
 describe.concurrent("a later mock reaches the CommonJS modules that have required the module", () => {
   const modules = {
     "db.cjs": `exports.find = () => "real"; exports.close = () => "real close";`,

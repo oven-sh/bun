@@ -1955,7 +1955,7 @@
     "aot/a-module-that-was-taken-out-is-imported-by-one-that-was-not.test.ts",
     "aot/a-require-beside-an-unsettled-mock-of-what-a-preload-hook-ran-is-told.test.ts",
     "aot/a-reset-after-an-unmock-keeps-the-run-of-the-preload.test.ts",
-    "aot/a-restored-preload-mock-answers-its-default.test.ts",
+    "aot/a-restored-preload-mock-answers-its-exports.test.ts",
     "aot/a-test-file-that-leaves-require-cache-is-named-where-it-did-not-run-again.test.ts",
     "aot/an-executable-goes-on-behind-an-external-file-that-asks-for-next-tick.test.ts",
     "aot/an-import-in-flight-keeps-a-mock-that-ends.test.ts",

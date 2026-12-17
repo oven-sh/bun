@@ -56,6 +56,17 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     code: `var require = () => "local"; console.log(module.require("node:path").posix.sep, require("node:path"));`,
     output: "/ local",
   },
+  "a require() in dead code that stays": {
+    code: `
+      if (false) {
+        function load(fs = require("fs"), { [require("fs")]: a = require("fs") } = {}) {}
+        function* generator(fs = require("fs")) {}
+        async function wait(fs = require(load ? "fs" : "path")) {}
+        switch (require("fs")) { case require("path"): var b; }
+      }
+      console.log(typeof load, b);`,
+    output: "undefined undefined",
+  },
   "module.require in a with statement": {
     code: `with ({ require: () => ({}) }) console.log(module.require("node:path").posix?.sep);`,
     output: "/",

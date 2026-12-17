@@ -960,6 +960,37 @@ describe.concurrent("literals", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each(["main.ts", "out.js"])("as the default for what a macro leaves undefined, in %s", async file => {
+    using dir = tempDir("decimal-literal", {
+      "macro.ts": `export const object = () => ({ a: undefined, b: 2 }), array = () => [undefined, 2];`,
+      "main.ts": `import { object, array } from "./macro.ts" with { type: "macro" };
+        const { a = 1.5m, b = 1m } = object(), [c = -1.5m, d = 1m] = array();
+        let { a: e = 2m } = object();
+        e = e.add(1m);
+        console.log([a, b, c, d, e, a === a, c === c].join());`,
+    });
+    if (file === "out.js") {
+      const build = await spawn([bunExe(), "build", "main.ts", "--minify", "--outfile=out.js"], String(dir), literals);
+      expect(build).toMatchObject({ stderr: "", exitCode: 0 });
+    }
+    const { stdout, stderr, exitCode } = await spawn([bunExe(), file], String(dir), literals);
+    expect(stderr).toBe("");
+    expect(stdout).toEndWith("1.5,2,-1.5,2,3,true,true\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test("such a default cannot be handed to another macro", async () => {
+    using dir = tempDir("decimal-literal", {
+      "macro.ts": `export const object = () => ({ a: undefined }), same = value => value;`,
+      "main.ts": `import { object, same } from "./macro.ts" with { type: "macro" };
+        const { a = 1.5m } = object();
+        console.log(same(a));`,
+    });
+    const { stderr, exitCode } = await spawn([bunExe(), "main.ts"], String(dir), literals);
+    expect(stderr).toContain("Cannot convert identifier to JS");
+    expect(exitCode).toBe(1);
+  });
+
   test("the transpiler cache does not hand them to a process without the option", async () => {
     using dir = tempDir("decimal-literal", { "main.js": `console.log(String(1.5m)); // ${Buffer.alloc(60_000, "x")}` });
     const cache = {

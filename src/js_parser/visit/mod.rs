@@ -632,6 +632,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// The result of a macro is inlined for a "let" too. An assignment that comes later is an error.
     fn put_const_value(&mut self, ref_: Ref, value: Expr) {
+        // It is one object, so it stays in a variable like any other.
+        if value.data.is_decimal_literal() {
+            return;
+        }
         let symbol = &self.symbols[ref_.inner_index() as usize];
         if symbol.kind == SymbolKind::Constant || !symbol.has_been_assigned_to() {
             self.const_values.put(ref_, value);
@@ -674,8 +678,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn value_or_default(value: Expr, default: Option<Expr>) -> Expr {
         match (value.data, default) {
             (ExprData::EUndefined(_), Some(default))
-                if default.unwrap_inlined().is_primitive_literal()
-                    && default.can_be_const_value() =>
+                if default.data.is_decimal_literal()
+                    || (default.unwrap_inlined().is_primitive_literal()
+                        && default.can_be_const_value()) =>
             {
                 default
             }

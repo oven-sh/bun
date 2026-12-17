@@ -168,9 +168,9 @@ export { join };
       dts: true,
     });
     expect(built.logs.map(log => [log.level, log.message])).toEqual([
-      ["warn", `"index.d.ts" has no types for "./legacy.js"`],
+      ["warn", `"./legacy.js" has no types, so your users get "any" for it`],
     ]);
-    expect(readFileSync(join(root, "out/index.d.ts"), "utf8")).toBe(`export { untyped as a } from "./_untyped.js";\n`);
+    expect(readFileSync(join(root, "out/index.d.ts"), "utf8")).toBe(`export { a } from "./legacy.js";\n`);
   });
 
   test("minify.syntax and minify.whitespace: every file", async () => {

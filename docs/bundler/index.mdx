@@ -1531,7 +1531,6 @@ Bun copies the hand-written `.d.ts` files that your types import. It adds these 
 | `_.svg.d.ts`                  | The types in your `declare module "*.svg"`                                                         |
 | `env.globals.d.ts`            | The global types in `env.d.ts`                                                                     |
 | `_node_modules/`              | The types of bundled packages                                                                      |
-| `_untyped*`                   | `any`, for imports that have no types. Bun warns about them                                        |
 | `_.._/`                       | The types of files outside `root`                                                                  |
 | `index-2.d.ts`, `index.d.cts` | The types of the entry point, if they don't match the bundle. `index.d.ts` re-exports what matches |
 
@@ -1540,6 +1539,7 @@ Point `"types"` in your `package.json` at `index.d.ts`, and the `"aot"` conditio
 - **The CLI needs `--outdir`.** `Bun.build()` without `outdir` writes nothing and returns the files in `outputs`. They have `kind: "declaration"` or `kind: "aot-source"`.
 - **Add `outdir` to `exclude` in `tsconfig.json`.** Otherwise `bun check` and `tsc` see the globals that you publish twice.
 - **`dts` can't be used with `compile`.**
+- **An import that has no types stays as you wrote it,** like with `tsc`, and your users get `any`. Bun warns if it bundles the code. To accept that, put `/** @ts-ignore */` above the import.
 - **A JavaScript entry point gets a `.d.ts` file only.** Bun copies the one that you wrote: the one beside it, or the one that `"types"` names in `package.json`. If there is none, Bun infers it from the code and its JSDoc comments.
 - **A JSON, TOML, YAML or XML entry point gets the type of its value.** To write the types of `data.yaml` yourself, put them in `data.d.yaml.ts` or `data.yaml.d.ts`. A date in TOML is `{}`. With `--no-bundle`, these entry points get no types.
 - **Some options leave out `index.aot.ts`.** With `--minify-identifiers` (which `--minify` includes), `--no-bundle`, `--sourcemap=inline` or a `--format` other than `esm`, Bun writes the `.d.ts` files and warns about the rest.

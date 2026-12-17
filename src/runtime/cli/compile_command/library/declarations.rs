@@ -1,26 +1,27 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use bun_ast::{Loader, Loc, Log, Range};
+use bstr::BStr;
+use bun_ast::{Data, Kind, Loader, Loc, Log, Msg, Range, range_data};
 use bun_bundler::options::{OutputFile, OutputFileValue, OutputKind, write_sanitized_parent_dirs};
 use bun_core::fmt::{format_json_string_utf8, quote};
 use bun_core::strings;
 use bun_options_types::Format;
 use bun_paths::Path;
-use bun_sema::check::ExportKind;
+use bun_sema::check::{ExportKind, Untyped};
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::written_by_build;
 use bun_sema::resolve::{
     get_declaration_file_extension, is_declaration_file_name, is_javascript, is_relative,
-    match_pattern,
+    mangle_scoped, match_pattern, split_package_name,
 };
 use bun_sema::util::SharedSort;
 use bun_sema_driver::declaration_imports::{
     Declarations, Described, Import, ImportKind, ImportedDefault, Target, Written, write_imports,
 };
-use bun_sema_driver::host::package_around;
+use bun_sema_driver::host::{package_around, to_native};
 
 use super::package_files::find_own_names;
-use crate::cli::check_command::{DeclarationFile, Origin};
+use crate::cli::check_command::{DeclarationFile, Origin, has_types};
 
 const DECLARATION_EXTENSIONS: [(&[u8], &[u8]); 8] = [
     (b".tsx", b".d.ts"),
@@ -98,9 +99,7 @@ pub(crate) fn add_declaration_files(
             _ => Reason::None,
         };
         let path = match file.origin {
-            Origin::Described(Described::Ambient(_) | Described::Untyped(_)) => {
-                bun_paths::basename(&file.source).to_vec()
-            }
+            Origin::Described(Described::Ambient(_)) => bun_paths::basename(&file.source).to_vec(),
             Origin::Described(Described::Globals(_)) => {
                 let star = strings::last_index_of_char(&file.source, b'*').unwrap_or_default();
                 path_inside(root_directory, &[&file.source[..star], b".ts"].concat())
@@ -126,6 +125,7 @@ pub(crate) fn add_declaration_files(
         .map(|placed| (&placed.file.source[..], &placed.path[..]))
         .chain((in_outdir.iter()).map(|(source, (path, _))| (&source[..], &path[..])))
         .collect();
+    warn_about_missing_types(&placed, log);
     let added = placed.iter().map(|Placed { path, file, reason }| {
         let Declarations { text, imports, .. } = &file.declarations;
         let module_format = if path.ends_with(b".d.cts")
@@ -135,7 +135,6 @@ pub(crate) fn add_declaration_files(
         } else {
             ModuleFormat::Esm
         };
-        warn_about_missing_types(path, &file.declarations, log);
         let write = |it: &Import| written_import(it, path, &paths);
         let mut text = write_imports(text, imports, module_format, &write);
         let is_beside_bundle = bundles_a_script && *reason == Reason::EntryPoint;
@@ -151,35 +150,87 @@ pub(crate) fn add_declaration_files(
     kept.into_iter().collect()
 }
 
-fn warn_about_missing_types(
-    path: &[u8],
-    Declarations { text, imports, .. }: &Declarations,
-    log: &Log,
-) {
-    let untyped: BTreeMap<&[u8], &Import> = (imports.iter().filter(|it| it.lacks_types()))
-        .map(|it| (&text[it.start as usize + 1..it.end as usize - 1], it))
-        .collect();
-    if let Some((first, import)) = untyped.first_key_value() {
-        let (path, first, more) = (quote(path), quote(first), and_more(untyped.len() - 1));
-        let fix = match import.kind == ImportKind::Value && import.end_of_attributes > import.end {
-            true => "Import it, and export a constant that has a type",
-            false => "Install the types, or write them in a .d.ts file",
-        };
-        log.add_range_warning_fmt_with_note(
-            None,
-            Range::NONE,
-            format_args!("{path} has no types for {first}{more}"),
-            format_args!("Imported names are \"any\", and \"export *\" exports nothing. {fix}"),
-            Range::NONE,
-        );
+/// About the files that the entry points lead to. Nobody sees the types of the others.
+fn warn_about_missing_types(placed: &[Placed], log: &Log) {
+    if !Kind::Warn.should_print(log.level.get()) {
+        return;
+    }
+    let mut warned = BTreeSet::new();
+    for index in find_reachable(placed, |it| it == Reason::EntryPoint) {
+        let Placed { path, file, .. } = &placed[index];
+        let Declarations { text, imports, .. } = &file.declarations;
+        for import in imports {
+            let Some((why, location)) = import.untyped() else {
+                continue;
+            };
+            let specifier = &text[import.start as usize + 1..import.end as usize - 1];
+            let directory = bun_paths::dirname(path).filter(|_| is_relative(specifier));
+            if !warned.insert((directory, specifier)) {
+                continue;
+            }
+            let is_asset = is_relative(specifier)
+                && bun_paths::extension(specifier).len() > 1
+                && !has_types(specifier);
+            let lost = match is_asset {
+                true => "",
+                false => "They also lose inherited members and what \"export *\" passes on. ",
+            };
+            let path = quote(path);
+            let effect = format!("{lost}Without \"skipLibCheck\", they get an error in {path}");
+            let (problem, effect) = match why {
+                // They can have the file, or its types.
+                Untyped::Loaded => (
+                    " for this import attribute, so your users get \"any\" or the wrong types",
+                    None,
+                ),
+                _ => (", so your users get \"any\"", Some(effect)),
+            };
+            let notes = [effect, how_to_add_types(why, specifier, is_asset)];
+            let note = |it: String| range_data(None, Range::NONE, it.into_bytes());
+            let text = format!("{} has no types{problem} for it", quote(specifier));
+            log.add_and_count(Msg {
+                kind: Kind::Warn,
+                data: Data {
+                    text: text.into_bytes().into(),
+                    location: location.clone(),
+                },
+                notes: notes.into_iter().flatten().map(note).collect(),
+                ..Default::default()
+            });
+        }
     }
 }
 
-fn and_more(count: usize) -> String {
-    match count {
-        0 => String::new(),
-        count => format!(" and {count} more"),
-    }
+fn how_to_add_types(why: &Untyped, specifier: &[u8], is_asset: bool) -> Option<String> {
+    let cwd = bun_resolver::fs::FileSystem::get().top_level_dir();
+    let relative = |path: &[u8]| Path::relative(cwd, to_native(path)).into_portable();
+    let shown = |path: &[u8]| quote(relative(path).as_bytes()).to_string();
+    let declare = |name: &[u8]| format!("declare module {} {{ ... }}", quote(name));
+    Some(match why {
+        Untyped::Source(path) => format!(
+            "Write the types in {}, or turn on \"allowJs\" in tsconfig.json",
+            shown(&declaration_path_beside(path))
+        ),
+        Untyped::Package => format!(
+            "Run \"bun add -d @types/{}\" if that exists, or write the types in a .d.ts file: {}",
+            BStr::new(&mangle_scoped(split_package_name(specifier).0)),
+            declare(specifier)
+        ),
+        Untyped::Shorthand(path, name) => format!(
+            "{} declares it without types. Write them there: {}",
+            shown(path),
+            declare(name)
+        ),
+        Untyped::InstalledShorthand | Untyped::Loaded => {
+            "Import it, and export a constant that has a type".into()
+        }
+        Untyped::Unknown if is_asset => {
+            let pattern = [b"*", bun_paths::extension(specifier)].concat();
+            format!("Write the types in a .d.ts file: {}", declare(&pattern))
+        }
+        Untyped::Unknown if is_relative(specifier) => return None,
+        Untyped::Unknown => format!("Write the types in a .d.ts file: {}", declare(specifier)),
+    })
 }
 
 fn source_of(bundle: &OutputFile) -> Vec<u8> {
@@ -215,7 +266,11 @@ fn place_beside_bundles(
         let is_declared =
             |it: &&mut Placed| !matches!(it.file.origin, Origin::Described(Described::Json(_)));
         if let Some(first) = missing.first().filter(|_| types.iter().all(is_declared)) {
-            let (output, first, more) = (quote(&output), quote(first), and_more(missing.len() - 1));
+            let (output, first) = (quote(&output), quote(first));
+            let more = match missing.len() - 1 {
+                0 => String::new(),
+                count => format!(" and {count} more"),
+            };
             let warning =
                 format_args!("{output} does not export {first}{more}, which its types declare");
             let note = format_args!(
@@ -437,24 +492,27 @@ fn keep_own_names(placed: &mut [Placed], names: &[Vec<u8>], root_directory: &[u8
 }
 
 fn keep_what_is_imported(placed: &mut Vec<Placed>) {
-    let index_of: BTreeMap<Vec<u8>, usize> = (placed.iter().enumerate())
-        .map(|(index, placed)| (placed.file.source.clone(), index))
-        .collect();
-    let mut pending: Vec<usize> = (0..placed.len())
-        .filter(|&index| placed[index].reason != Reason::None)
-        .collect();
-    while let Some(importer) = pending.pop() {
-        let imported: Vec<usize> = (placed[importer].file.imported_sources())
-            .filter_map(|source| index_of.get(source).copied())
-            .collect();
-        for index in imported {
-            if placed[index].reason == Reason::None {
-                placed[index].reason = Reason::Imported;
-                pending.push(index);
-            }
-        }
+    for index in find_reachable(placed, |it| it != Reason::None) {
+        placed[index].reason = placed[index].reason.min(Reason::Imported);
     }
     placed.retain(|placed| placed.reason != Reason::None);
+}
+
+/// The indices of the files whose reason `is_root`, and of what they lead to.
+fn find_reachable(placed: &[Placed], is_root: fn(Reason) -> bool) -> BTreeSet<usize> {
+    let index_of: BTreeMap<&[u8], usize> = (placed.iter().enumerate())
+        .map(|(index, placed)| (&placed.file.source[..], index))
+        .collect();
+    let mut pending: Vec<usize> = (0..placed.len())
+        .filter(|&index| is_root(placed[index].reason))
+        .collect();
+    let mut reachable: BTreeSet<usize> = pending.iter().copied().collect();
+    while let Some(importer) = pending.pop() {
+        let imported = placed[importer].file.imported_sources();
+        let imported = imported.filter_map(|source| index_of.get(source).copied());
+        pending.extend(imported.filter(|&index| reachable.insert(index)));
+    }
+    reachable
 }
 
 /// A declaration file has the format of the bundles. Among ES modules, it's CommonJS if only that can say what it
@@ -507,18 +565,11 @@ fn name_by_format(placed: &mut [Placed], bundles: &[&OutputFile], format: Option
     let of_bundles = beside_bundle
         .as_ref()
         .map(|it| get_declaration_file_extension(it));
-    // A script keeps its name, so it can be CommonJS among ES modules, which it can't import (TS1479).
-    let has_both_formats = of_bundles == Some(b".d.mts")
-        || (placed.iter())
-            .any(|it| !it.file.declarations.is_module && it.path.ends_with(b".d.cts"));
-    let is_untyped =
-        |it: &Placed| matches!(it.file.origin, Origin::Described(Described::Untyped(_)));
     let extensions: Vec<Option<&[u8]>> = (placed.iter())
         .map(|it| match commonjs.contains(&it.file.source[..]) {
             _ if keeps_its_name(it) => None,
             _ if !it.file.declarations.is_module && !whole.contains(&it.file.source[..]) => None,
             true if format != Some(Format::Cjs) => Some(&b".d.cts"[..]),
-            _ if has_both_formats && is_untyped(it) => Some(&b".d.cts"[..]),
             _ => of_bundles,
         })
         .collect();

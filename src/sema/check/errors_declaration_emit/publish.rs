@@ -24,6 +24,21 @@ pub enum DeclaredImport<'p> {
     Unresolved,
 }
 
+/// Why a specifier is [`DeclaredImport::Unresolved`].
+pub enum Untyped {
+    /// It names JavaScript of the project, at this path.
+    Source(Vec<u8>),
+    /// It names JavaScript of the installed package whose name it starts with.
+    Package,
+    /// `declare module "name";` in the file of the project at this path, and that name.
+    Shorthand(Vec<u8>, Vec<u8>),
+    /// `declare module "*.a";` in an installed package.
+    InstalledShorthand,
+    /// `with { type: "text" }` makes another value of it than its own types say.
+    Loaded,
+    Unknown,
+}
+
 /// Where the JavaScript gets what a module specifier names, wherever `paths` has its types.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Linkage {
@@ -336,6 +351,44 @@ impl<'p, 's> Checker<'p, 's> {
             }
             _ => DeclaredImport::Package(None),
         }
+    }
+
+    pub fn why_untyped(&self, file: FileId, specifier: &[u8]) -> Untyped {
+        let files = self.files();
+        let atom = files.atoms.lookup(specifier).unwrap_or(Atom::NONE);
+        let ambient = (files.module_of_specifier(file, atom))
+            .filter(|&it| files.is_shorthand_ambient_module_symbol(it));
+        if let Some((by, _, name)) = ambient.and_then(|it| self.ambient_blocks(it).next()) {
+            return match self.is_installed(by) {
+                true => Untyped::InstalledShorthand,
+                false => Untyped::Shorthand(self.file_path(by).to_vec(), name.to_vec()),
+            };
+        }
+        let module = files.module(file);
+        let Some(index) = module.untyped_imports.iter().position(|it| it.0 == atom) else {
+            return Untyped::Unknown;
+        };
+        let (path, package) = module.untyped_import_files[index];
+        let (path, package) = (
+            files.atoms.bytes(path),
+            package.map(|it| files.atoms.bytes(it)),
+        );
+        // A workspace links its packages into `node_modules`.
+        let is_own = is_relative(specifier) || path.starts_with(self.package_json_directory(file));
+        match package {
+            Some(name) if name == split_package_name(specifier).0 => Untyped::Package,
+            None if is_own && !files.is_in_node_modules(path) => Untyped::Source(path.to_vec()),
+            _ => Untyped::Unknown,
+        }
+    }
+
+    /// The text of `file`, and where it first has `specifier`, unless a content mapper generated the text.
+    pub fn find_specifier(&self, file: FileId, specifier: &[u8]) -> (&'p [u8], Option<u32>) {
+        let hir = self.hir(file);
+        let mut uses = hir.specifier_uses.iter();
+        let found = uses.find(|it| self.atoms().bytes(it.spec) == specifier);
+        let found = found.filter(|_| self.files().module(file).content_mapped.is_none());
+        (&hir.text[..], found.map(|it| it.pos))
     }
 
     /// The file that `/// <reference path="reference" />` or `types="./reference"` names in `file`, or in the
@@ -727,25 +780,6 @@ impl<'p, 's> Checker<'p, 's> {
         (self.flags(ty) & tf::ANY == 0).then(|| names.collect())
     }
 
-    /// True if `file`, or a file that augments it, declares a type that it exports as `name`.
-    pub fn exports_own_type(&self, file: FileId, name: &[u8]) -> bool {
-        let files = self.files();
-        let name = (files.atoms.lookup(name)).filter(|_| files.module(file).is_module());
-        let export = name.and_then(|it| files.export(files.file_symbol(file), it));
-        export.is_some_and(|it| files.flags(it).intersects(SymFlags::TYPE))
-    }
-
-    pub fn is_global_type(&self, name: &[u8]) -> bool {
-        let files = self.files();
-        (files.atoms.lookup(name)).is_some_and(|it| files.global_type_symbol(it).is_some())
-    }
-
-    pub fn has_module(&self, file: FileId, specifier: &[u8]) -> bool {
-        let files = self.files();
-        (files.atoms.lookup(specifier))
-            .is_some_and(|it| files.module_of_specifier(file, it).is_some())
-    }
-
     /// True if `export * from` can't have what `imported` exports (TS2498).
     pub fn has_export_assignment(&self, imported: &DeclaredImport<'_>) -> bool {
         let files = self.files();
@@ -756,6 +790,16 @@ impl<'p, 's> Checker<'p, 's> {
             _ => return false,
         };
         files.export(module, known::export_equals).is_some()
+    }
+
+    /// True if the `export =` of `file` leads to a module that has no types.
+    pub fn assigns_untyped_export(&mut self, file: FileId) -> bool {
+        let files = self.files();
+        match self.resolve_external_module_symbol(files.file_symbol(file)) {
+            AliasTarget::Symbol(it) => files.is_shorthand_ambient_module_symbol(it),
+            AliasTarget::Property(..) => false,
+            AliasTarget::Unknown => true,
+        }
     }
 
     /// By `stripInternal`.

@@ -700,35 +700,7 @@ export { default as again } from "./inner/one.json" with { type: "text" };`,
   "namespace-of-commonjs.ts": [`export * as all from "./exports.js";`, "ns.all.a"],
   "default-of-commonjs.ts": [`export { default as one } from "./module-function.js";`, "ns.one()"],
   "bundled.ts": [`export { a, type A } from "bundled";`, "ns.a", "1 as ns.A"],
-  "untyped.ts": [`// @ts-expect-error\nexport { a as untyped } from "untyped";\nexport const a = 1;`, "ns.a"],
-  "untyped-as-type.js": [
-    `export { a as A } from "untyped";\nexport * as all from "untyped";`,
-    "((a: ns.A, b: ns.A<string>): number => a * b)(ns.A, ns.all.a)",
-  ],
-  "untyped-with-type.ts": [`// @ts-expect-error\nexport { a } from "untyped";\nexport type a = 1;`, "ns.a as ns.a"],
-  "untyped-in-types.ts": [
-    `// @ts-expect-error
-import * as all from "untyped";
-// @ts-expect-error
-import { a, b } from "untyped";
-export type A = all.A;
-export type B<T> = T extends a ? 1 : 2;
-export type C = b<1, 2, 3, 4, 5>;
-export class D extends all.a.constructor {}
-// @ts-expect-error
-type Imported = import("untyped").A;
-export type E = [Exclude<1, Imported>, 1 extends Imported ? 2 : 1, Partial<a>, Parameters<Imported>[0]];
-export type F = unknown extends a ? (value: number) => number : never;
-// @ts-expect-error
-export type G<T> = T | import("untyped").A<G<T>>;
-export const call = <T extends a>(callback: (value: T) => number) => callback(1 as T);`,
-    "((a: ns.A, b: ns.B<1>, c: ns.C): number => a * b * c)(1, 1, 1)",
-    "new ns.D().toFixed.length as number",
-    "((...[a, b, c, d]: ns.E): number => a * b * c * d)(1, 1, 1, 1)",
-    "ns.call(value => value * 1)",
-    "((callback: ns.F) => callback(1))(value => value)",
-    "((a: ns.G<1>): number => a)(1)",
-  ],
+  "untyped.ts": [`/** @ts-ignore */\nexport { a as untyped } from "untyped";\nexport const a = 1;`, "ns.a"],
   "globals.ts": [`export const a: Size = 1;\nexport const b: Sizes.Inner = 1;`, "ns.a", "ns.b"],
   "global-value.ts": [`Object.assign(globalThis, { count: 1 });\nexport default count;`, "DEFAULT"],
   "stems.ts": [`export { a } from "./inner/stem.js";\nexport { b } from "./inner/stem.mjs";`, "ns.a", "ns.b"],

@@ -69,6 +69,18 @@ test("scripts/darwin-ci, which is copied to the hosts alone, names a release bra
   expect(readFileSync(join(root, "scripts/buildkite.ts"), "utf8")).toContain(`${pattern}.exec(`);
 });
 
+test(".buildkite/ci.ts declares hasProtectedDarwinFleet as the hosts' pre-bootstrap hook reads it", () => {
+  expect(readFileSync(join(root, ".buildkite/ci.ts"), "utf8")).toMatch(
+    /^const hasProtectedDarwinFleet: boolean = (true|false);/m,
+  );
+});
+
+test("scripts/darwin-ci: a bare Mac's nightly empties the symbol cache of coresymbolicationd before it reboots", () => {
+  expect(readFileSync(join(root, "scripts/darwin-ci/lib/agent.ts"), "utf8")).toMatch(
+    /^ +"rm -rf \S+\/com\.apple\.coresymbolicationd\/\*",$[^\]]*^ +"shutdown -r now",\s+\]\.join\("; "\)/m,
+  );
+});
+
 // Not a pin. The nightly wipes the machine it runs on and reboots it, so no test runs it: its text is read.
 test("scripts/agent.ts: a Mac's nightly empties the symbol cache of coresymbolicationd before it reboots", () => {
   // `|| true` is a part of it: a removal that fails must not stop the reboot.

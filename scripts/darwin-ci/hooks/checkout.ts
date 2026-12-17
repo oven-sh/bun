@@ -1,4 +1,4 @@
-// Fetches the commit and leaves checking it out to the guest (guest/job.sh).
+// Fetches the commit and leaves checking it out to the guest (hooks/command.ts).
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { config } from "../lib/config";

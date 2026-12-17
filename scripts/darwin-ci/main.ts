@@ -5,6 +5,7 @@ import {
   bareAgentFlags,
   installBareAgent,
   installTartAgent,
+  joinFleet,
   removeAgent,
   type TartAgentOptions,
 } from "./lib/agent";
@@ -22,7 +23,7 @@ import {
   setHostname,
   tailnetSummary,
 } from "./lib/host";
-import { consoleUser, fail, runInheritOrThrow, step } from "./lib/shell";
+import { consoleUser, fail, runInheritOrThrow, step, succeeds } from "./lib/shell";
 
 const usage = `usage:
   main.ts provision <hostname> <tart|bare> [--tags <tailscale tags>]   converge a freshly imaged host
@@ -96,6 +97,13 @@ async function setupUser(): Promise<void> {
 async function provision(name: string, mode: "tart" | "bare"): Promise<void> {
   const fleet = parseFleet();
   const agent = mode === "tart" ? agentOptions() : undefined;
+  if (agent && process.arch !== "arm64") fail("tart mode needs Apple Silicon; use bare on Intel");
+  const refs = ["heads", "tags"].map(kind => `refs/${kind}/${values.ref}`);
+  if (!(await succeeds(["git", "ls-remote", "--exit-code", config.bun.repo, ...refs])))
+    fail(`cannot find --ref ${JSON.stringify(values.ref)} in ${config.bun.repo}`);
+  // without a token, no agent could replace the current one
+  await agentToken();
+  await joinFleet(fleet);
 
   step("remote management off, sshd key-only");
   await disableRemoteManagement();
@@ -108,8 +116,6 @@ async function provision(name: string, mode: "tart" | "bare"): Promise<void> {
   await joinTailnet(name, values.tags);
 
   step("stop the current agent");
-  // without a token, no agent could replace it
-  await agentToken();
   await removeAgent();
 
   step(`buildkite-agent ${config.buildkiteAgent.version}`);
@@ -140,7 +146,6 @@ async function logInCiUser(): Promise<boolean> {
 }
 
 async function provisionTart(agent: TartAgentOptions): Promise<void> {
-  if (process.arch !== "arm64") fail("tart mode needs Apple Silicon; use bare on Intel");
   const user = config.ciUser;
   const main = `${config.installDir}/main.ts`;
 

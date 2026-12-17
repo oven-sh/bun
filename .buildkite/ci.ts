@@ -516,7 +516,7 @@ const hasProtectedDarwinFleet: boolean = false;
 function getDarwinQueue(): string {
   const isProtected =
     hasProtectedDarwinFleet &&
-    (isMainBranch() || getReleaseVersion() !== undefined) &&
+    isProtectedBranch() &&
     darwinHosts.protectedSources.test(process.env.BUILDKITE_SOURCE ?? "");
   return darwinHosts.queues[isProtected ? "protected" : "open"];
 }
@@ -990,10 +990,8 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
       os === "windows"
         ? `pwsh -NoProfile -File .\\scripts\\vs-shell.ps1 node .\\scripts\\runner.node.ts ${args.join(" ")}`
         : os === "darwin"
-          ? // The command hook installed on the tart hosts (scripts/darwin-ci/hooks/command.ts)
-            // recognises a test step by this file name. runner.node.mjs only
-            // imports runner.node.ts; call that directly once the hosts have a
-            // hook that knows the new name.
+          ? // Tart hosts provisioned before scripts/darwin-ci had fleets need this file name.
+            // runner.node.mjs only imports runner.node.ts; call that directly once none is left.
             `./scripts/runner.node.mjs ${args.join(" ")}`
           : `./scripts/runner.node.ts ${args.join(" ")}`,
   };

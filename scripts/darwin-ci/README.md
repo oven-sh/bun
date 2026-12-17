@@ -26,7 +26,13 @@ A host of either mode belongs to one fleet. On a `protected` host,
 
 `hasProtectedDarwinFleet` in `.buildkite/ci.ts` sends those branches to their
 queue. Provision the `protected` hosts first, then turn it on in `main` and in
-each release branch that is still built.
+each release branch that is still built. They only take commits that have it on.
+
+Only a freshly imaged host can join the `protected` fleet.
+
+A build of one of those branches has its macOS jobs refused when its commit is not
+among the branch's last 2000 first-parent commits, or when it is not on the `bun`
+pipeline. Build such a commit under another branch name.
 
 ## Layout
 
@@ -53,6 +59,7 @@ toolchain it installed, so re-run it when toolchain pins move. An `open` host on
 a beta macOS joins `test-darwin-beta`.
 
 Both stop the host's current agent, so it takes no job until they finish.
+`scripts/agent.ts install` is for the Macs of other queues, and would replace it.
 
 The script is `build/ci-images/darwin-<arch>/bootstrap.sh`, written by
 `scripts/build/ci-images/spec.ts` from a checkout of `--ref` on the host.
@@ -66,9 +73,9 @@ Everything here runs on whatever bun `host.sh` pinned when it last ran on the
 host, so it sticks to `Bun.spawn` with argv arrays and stays off `Bun.$`.
 
 A tart host fetches a job's commit, and only the guest checks it out. Repository
-hooks, plugins and `artifact_paths` do not apply. A tart or `protected` host
+hooks, plugins and `artifact_paths` do not apply. A host of either mode
 refuses a job with an environment variable other than Buildkite's own and
-`jobVariables` in `lib/config.ts`.
+`jobVariables` in `lib/config.ts`, as they were when it was provisioned.
 `hooks/annotate-failure` is a link to the repository's pre-exit hook, copied when
 the host is provisioned.
 

@@ -52,6 +52,12 @@ async function runInGuest(): Promise<number> {
 
   console.log("--- :package: sync checkout");
   await g.syncTo(checkout, "work");
+  const checkedOut = await g.run(`git -C work reset --quiet --hard ${shellQuote(env.BUILDKITE_COMMIT ?? "")} --`);
+  if (checkedOut !== 0) {
+    // 255 is ssh's own failure; after one of git's, the next job fetches from scratch
+    if (checkedOut !== 255) rmSync(join(checkout, ".git"), { recursive: true, force: true });
+    return checkedOut;
+  }
   await g.push(join(import.meta.dir, "..", "guest", "job.sh"), "job.sh");
   await pushEnv(g);
 

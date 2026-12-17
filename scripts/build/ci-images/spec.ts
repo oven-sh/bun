@@ -54,7 +54,7 @@ export const imageRecordName = "bun-image.txt";
  * the build's sysroot lookups, the download cache, the step that runs Intel
  * SDE or qemu-user. Two readers cannot import it and say it again:
  * scripts/agent.ts, which runs on the machines by itself, and
- * scripts/darwin-ci/guest/job.sh, which is shell, both put the Linux and macOS
+ * scripts/darwin-ci, which is copied to the Macs alone, both put the Linux and macOS
  * `rust` directory's bin on PATH.
  *
  * The agent's user and its own directories (home, cache and logs) are not here

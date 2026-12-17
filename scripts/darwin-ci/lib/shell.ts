@@ -96,7 +96,7 @@ export async function poll<T>(
   return undefined;
 }
 
-export async function withRetries(attempt: () => Promise<void>): Promise<void> {
+export async function withRetries<T>(attempt: () => Promise<T>): Promise<T> {
   for (const seconds of [2, 4, 8, 16, 32]) {
     try {
       return await attempt();

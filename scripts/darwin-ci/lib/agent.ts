@@ -1,7 +1,8 @@
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { ciUserExists, ciUserHome, ciUserId } from "./ci-user";
 import { config, releaseTier, type Fleet } from "./config";
-import { brewPrefix } from "./host";
+import { brewPrefix, installSelf } from "./host";
 import { plist } from "./launchd";
 import { consoleUser, fail, output, poll, probe, run, sleep, spawn, succeeds, sudoRead, sudoWrite } from "./shell";
 
@@ -10,7 +11,14 @@ const path = `/usr/local/bin:/opt/homebrew/bin:${systemPath}`;
 const agentLabel = "com.buildkite.buildkite-agent";
 const cleanupLabel = "com.buildkite.cleanup";
 const bareLabel = "buildkite-agent";
-const bareConfigPath = "/etc/buildkite-agent.cfg";
+const configPath = "/etc/buildkite-agent.cfg";
+const fleetFile = "/var/root/darwin-ci-fleet";
+const asCiUser = ["sudo", "-u", config.ciUser, "-H"];
+const launchdJobs = [
+  `/Library/LaunchDaemons/${bareLabel}.plist`,
+  `/Library/LaunchDaemons/${cleanupLabel}.plist`,
+  `/Library/LaunchAgents/${agentLabel}.plist`,
+];
 
 const environmentAllowlist = [
   "enable-environment-variable-allowlist=true",
@@ -25,13 +33,35 @@ export async function agentToken(): Promise<string> {
   );
 }
 
+export async function joinFleet(fleet: Fleet): Promise<void> {
+  const current = await sudoRead(fleetFile);
+  if (fleet === "protected" && current !== fleet) {
+    const found = await Promise.all(
+      [...launchdJobs, config.installDir].map(file => succeeds(["sudo", "test", "-e", file])),
+    );
+    if (current || found.includes(true)) fail("only a freshly imaged host can join the protected fleet");
+  }
+  await sudoWrite(fleetFile, fleet, "600");
+}
+
 /** Of either mode. The host takes no job, also after a reboot, until an agent is installed again. */
 export async function removeAgent(): Promise<void> {
   await unload(`system/${cleanupLabel}`);
   await unload(`system/${bareLabel}`);
-  if (await ciUserExists()) await unload(`gui/${await ciUserId()}/${agentLabel}`);
-  const daemons = [bareLabel, cleanupLabel].map(label => `/Library/LaunchDaemons/${label}.plist`);
-  await run(["sudo", "rm", "-f", ...daemons, `/Library/LaunchAgents/${agentLabel}.plist`, bareConfigPath]);
+  if (await ciUserExists()) {
+    await unload(`gui/${await ciUserId()}/${agentLabel}`);
+    await run([...asCiUser, "rm", "-rf", join(await ciUserHome(), ".buildkite-agent")], { cwd: "/" });
+  }
+  // of an agent that scripts/agent.ts installed
+  const library = ["Preferences/buildkite-agent.cfg", "Services/buildkite-agent", "Caches/buildkite-agent"];
+  await run([
+    "sudo",
+    "rm",
+    "-rf",
+    ...launchdJobs,
+    configPath,
+    ...library.map(name => join(homedir(), "Library", name)),
+  ]);
 }
 
 export type TartAgentOptions = { fleet: Fleet; release: number; spawn: number };
@@ -40,24 +70,25 @@ export async function installTartAgent({ fleet, release, spawn: workers }: TartA
   const user = config.ciUser;
   if ((await consoleUser()) !== user)
     fail(`${user} is not logged in at the console; run setup-user, reboot, then retry`);
-  const asCiUser = ["sudo", "-u", user, "-H"];
   const baked = await succeeds([...asCiUser, config.tart.bin, "get", config.tart.image]);
   if (!baked) fail(`no ${config.tart.image} image for ${user}; run bake as ${user} first`);
 
   const home = await ciUserHome();
   const uid = await ciUserId();
-  const configPath = join(home, ".buildkite-agent", "buildkite-agent.cfg");
   const builds = join(home, "tart-builds");
   const logs = join(home, "Library", "Logs", "buildkite-agent");
   const hooks = join(config.installDir, "hooks");
-  const owner = `${user}:staff`;
+  const token = await agentToken();
 
-  await run(["sudo", "install", "-d", "-o", user, "-g", "staff", builds, logs, join(home, ".buildkite-agent")]);
+  await joinFleet(fleet);
+  await removeAgent();
+  await installSelf();
+  await run([...asCiUser, "mkdir", "-p", builds, logs], { cwd: "/" });
 
   await sudoWrite(
     configPath,
     [
-      `token="${await agentToken()}"`,
+      `token="${token}"`,
       `name="%hostname-tart-${release}-%spawn"`,
       `tags="queue=${config.queues[fleet]},os=darwin,arch=aarch64,distro=macOS,release=${release},release-tier=${releaseTier(release)},tart=true"`,
       `hooks-path="${hooks}"`,
@@ -70,11 +101,9 @@ export async function installTartAgent({ fleet, release, spawn: workers }: TartA
       `cancel-signal-timeout=30s`,
       "",
     ].join("\n"),
-    "600",
-    owner,
+    "640",
+    "root:staff",
   );
-
-  await removeAgent();
 
   // a LaunchAgent in the auto-login user's GUI session, because Virtualization.framework will not start guests outside one
   await sudoWrite(
@@ -101,7 +130,7 @@ export async function installTartAgent({ fleet, release, spawn: workers }: TartA
     `launchctl bootout gui/${uid}/${agentLabel}`,
     "sleep 40",
     `for vm in $(${tartAsCiUser} list --source local --quiet | grep '^bk-'); do ${tartAsCiUser} delete $vm; done`,
-    `rm -rf ${builds}/* /tmp/bk-*.log`,
+    `${asCiUser.join(" ")} rm -rf ${builds}/* /tmp/bk-*.log`,
     "shutdown -r now",
   ].join("; ");
 
@@ -119,7 +148,7 @@ export async function installTartAgent({ fleet, release, spawn: workers }: TartA
 
   await sleep(4000);
   console.log(
-    (await probe(["sudo", "tail", "-4", join(logs, "buildkite-agent.log")])) ?? "(agent log not written yet)",
+    (await probe([...asCiUser, "tail", "-4", join(logs, "buildkite-agent.log")])) ?? "(agent log not written yet)",
   );
 }
 
@@ -135,7 +164,6 @@ export async function bareAgentFlags(fleet: Fleet): Promise<string> {
 
 export async function installBareAgent(fleet: Fleet): Promise<void> {
   const user = config.ciUser;
-  const asCiUser = ["sudo", "-u", user, "-H"];
   const token = await agentToken();
   const home = await ciUserHome();
   const log = "/var/log/buildkite-agent.log";
@@ -149,9 +177,9 @@ export async function installBareAgent(fleet: Fleet): Promise<void> {
   // the toolchain script puts Node's headers in the admin's home
   await run(
     [
-      "sh",
+      "bash",
       "-c",
-      'tar -cf - -C "$HOME" Library/Caches/node-gyp | "$@"',
+      'set -o pipefail; tar -cf - -C "$HOME" Library/Caches/node-gyp | "$@"',
       "sh",
       ...asCiUser,
       "tar",
@@ -165,10 +193,10 @@ export async function installBareAgent(fleet: Fleet): Promise<void> {
 
   // one worker: the test suite assumes it has the machine to itself
   await sudoWrite(
-    bareConfigPath,
+    configPath,
     [
       `token="${token}"`,
-      ...(fleet === "protected" ? environmentAllowlist : []),
+      ...environmentAllowlist,
       `hooks-path="${join(config.installDir, "hooks-bare")}"`,
       `build-path="${builds}"`,
       `git-mirrors-path="${join(home, "git-mirrors")}"`,
@@ -198,7 +226,7 @@ export async function installBareAgent(fleet: Fleet): Promise<void> {
       ProgramArguments: [
         "/bin/sh",
         "-c",
-        `flags=$(cd ${config.installDir} && /usr/local/bin/bun ./main.ts agent-flags --fleet ${fleet}) && exec ${config.buildkiteAgent.bin} start --config ${bareConfigPath} $flags`,
+        `flags=$(cd ${config.installDir} && /usr/local/bin/bun ./main.ts agent-flags --fleet ${fleet}) && exec ${config.buildkiteAgent.bin} start --config ${configPath} $flags`,
       ],
       WorkingDirectory: home,
       RunAtLoad: true,

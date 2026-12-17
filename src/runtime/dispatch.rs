@@ -383,7 +383,7 @@ pub(crate) fn run_task(
         }
         task_tag::DeadContextStopAgain => DeadContextStopAgain::run(vm),
         task_tag::DomContext => {
-            // Each graph queues this task, so the list cannot grow between two fires of the GC timer.
+            // `DomContext::stop` queues this task, so a loop that makes graphs does not wait for the GC timer.
             // SAFETY: no borrow of a context outlasts the task that took it.
             unsafe { vm.free_collected_graph_contexts() };
             payload!(task, DomContextTask).run(global)?;

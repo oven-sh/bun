@@ -56,7 +56,8 @@ pub struct ScriptExecutionContext {
     /// The client sockets script of a graph's context opened (`Bun.connect`,
     /// WebSocket, SQL, Valkey). A VM's own contexts use `RareData`'s.
     socket_groups: core::cell::OnceCell<Box<crate::rare_data::SocketGroups>>,
-    stop_again_queued: Cell<bool>,
+    /// Another [`stop`](Self::stop) is going to run.
+    pub(crate) stop_again_queued: Cell<bool>,
     /// A graph's context: what owns this one.
     dom_context: WeakDomContext,
     /// A graph's context: its [`ScriptTimer`]s that have not been freed. A VM's own contexts walk the timer heap.
@@ -205,11 +206,6 @@ impl ScriptExecutionContext {
         if let Some(groups) = self.socket_groups.get() {
             groups.close_all(reason);
         }
-    }
-
-    /// Whether another [`stop`](Self::stop) was already going to run; it is now.
-    pub(crate) fn stop_again_is_queued(&self) -> bool {
-        self.stop_again_queued.replace(true)
     }
 
     fn track_timer(&self, timer: *const EventLoopTimer) {

@@ -722,7 +722,50 @@ test.concurrent.each([2, 3, 4])(
   60_000,
 );
 
-test.concurrent("ModuleGraph GC: a disposed graph collected during Bun.file().writer() closes the writer", async () => {
+test.concurrent.each([
+  [
+    "Bun.file().writer() closes the writer",
+    `const file = Bun.file(${JSON.stringify(file("written.txt"))});
+    enterLastAsyncContext();
+    const writer = file.writer({ get path() { leaveAndCollectGraph(); } });
+    await new Promise(setImmediate);
+    writer.write("x");
+    await writer.end();
+    console.log(JSON.stringify(await file.text()));`,
+    '""\n',
+  ],
+  [
+    "S3File.writer() leaves end() pending",
+    `const credentials = { accessKeyId: "id", secretAccessKey: "key" };
+    const file = Bun.S3Client.file("file", { endpoint: "http://127.0.0.1:1", bucket: "bucket", ...credentials });
+    enterLastAsyncContext();
+    const writer = file.writer({ get type() { leaveAndCollectGraph(); } });
+    writer.write("x");
+    const ended = writer.end();
+    await new Promise(setImmediate);
+    console.log(Bun.peek.status(ended));`,
+    "pending\n",
+  ],
+  [
+    "a Bun.SQL dial closes the socket",
+    `const server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+    // Only an open connection keeps the process alive.
+    server.unref();
+    const sql = new Bun.SQL({
+      adapter: "postgres",
+      hostname: "127.0.0.1",
+      port: server.port,
+      max: 1,
+      tls: { rejectUnauthorized: false },
+      connectionTimeout: 0,
+      password: () => ({ toString: () => (enterLastAsyncContext(), "password") }),
+    });
+    Object.defineProperty(sql.options.tls, "checkServerIdentity", { get: leaveAndCollectGraph });
+    const connected = sql.connect();
+    process.on("exit", () => console.log(asyncContexts.length, Bun.peek.status(connected)));`,
+    "0 pending\n",
+  ],
+])("ModuleGraph GC: a disposed graph collected during %s", async (_, code, expected) => {
   await using proc = Bun.spawn({
     cmd: [
       bunExe(),
@@ -737,18 +780,18 @@ test.concurrent("ModuleGraph GC: a disposed graph collected during Bun.file().wr
         for (const length = asyncContexts.length; asyncContexts.length === length; )
           try { vm.runInThisContext(source, { timeout: 5 }); } catch {}
       }
+      function leaveAndCollectGraph() {
+        // Options are also read before the graph's context is entered and after it is left.
+        if (asyncContexts.length !== 1) return;
+        enterLastAsyncContext();
+        Bun.gc(true);
+      }
       (() => {
         using graph = new Bun.ModuleGraph();
         asyncContexts.push(graph.run(() => AsyncLocalStorage.snapshot()));
       })();
       await new Promise(setImmediate);
-      const file = Bun.file(${JSON.stringify(file("written.txt"))});
-      enterLastAsyncContext();
-      const writer = file.writer({ get path() { enterLastAsyncContext(); Bun.gc(true); } });
-      await new Promise(setImmediate);
-      writer.write("x");
-      await writer.end();
-      console.log(JSON.stringify(await file.text()));
+      ${code}
       `,
     ],
     env: bunEnv,
@@ -756,7 +799,7 @@ test.concurrent("ModuleGraph GC: a disposed graph collected during Bun.file().wr
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: '""\n', stderr: "", exitCode: 0 });
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
 });
 
 test.concurrent.each([

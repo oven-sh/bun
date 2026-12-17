@@ -599,6 +599,7 @@ pub fn apply_template(
     }
 }
 
+/// Copies `list` into `arena`. An empty list allocates nothing.
 pub(crate) fn slice_in<'s, T: Copy>(list: &[T], arena: &'s Arena) -> &'s [T] {
     if list.is_empty() {
         return &[];

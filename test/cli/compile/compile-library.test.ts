@@ -204,6 +204,108 @@ describe.concurrent("bun build --library", () => {
     });
   });
 
+  const more = (count: number, line: (name: string) => string) =>
+    Array.from({ length: count }, (_, i) => line(`more${i}`));
+  const inSrc = (name: string) => `src/${name}.ts`;
+  const projectWith = (files: string[], fields: object = {}, others: Record<string, string> = {}) =>
+    tempDir("library-names", {
+      "tsconfig.json": tsconfig,
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", ...fields }),
+      ...Object.fromEntries(files.map(file => [file, `export const from: string = "${file}";\n`])),
+      ...others,
+    });
+  const nine = ["src/index.ts", ...more(8, inSrc)];
+  const namesIn = (folder: string) => Object.fromEntries(more(8, it => folder + it).map(it => [`./${it}`, it]));
+  const ofNine = { ".": "index", ...namesIn("") };
+  const { "./more7": _last, ...ofEight } = ofNine as Record<string, string>;
+  const { "./more3": _main, ...besideMain } = namesIn("");
+  // "helpers/" is as long as "index.ts".
+  const nested = [...more(8, name => `helpers/${name}.ts`), "index.ts"];
+  const ofNested = { ".": "index", ...namesIn("helpers/") };
+
+  // [name, files, arguments, the file of each export, folder to run in, fields of package.json]
+  test.each<[string, string[], string[], Record<string, string>, string?, object?]>([
+    ["eight in one folder", nine.slice(0, 8), nine.slice(0, 8), ofEight],
+    ["nine in one folder", nine, nine, ofNine],
+    ["a pattern that finds nine", nine, ["src/*.ts"], ofNine],
+    ["nine absolute paths", nine, nine.map(file => `<dir>/${file}`), ofNine],
+    ["nine without an extension", nine, nine.map(file => file.slice(0, -3)), ofNine],
+    ["nine from another folder", nine, nine.map(file => `../${file}`), ofNine, "scripts"],
+    ["nine from a folder below them", nine, ["../*.ts"], ofNine, "src/empty"],
+    ["nine, of which one is a dot", nine.map(file => basename(file)), [".", "./more*.ts"], ofNine],
+    [
+      "nine, of which main names a bundle",
+      more(9, inSrc),
+      ["src/*.ts"],
+      { ".": "more3", ...besideMain, "./more8": "more8" },
+      "",
+      { main: "dist/more3.js" },
+    ],
+    [
+      "nine that exports names",
+      nine,
+      [],
+      ofNine,
+      "",
+      { exports: Object.fromEntries(Object.entries(ofNine).map(([name, to]) => [name, `./${inSrc(to)}`])) },
+    ],
+    ["nine in two levels", nested, nested, ofNested],
+    ["nine in two levels of src", nested.map(file => `src/${file}`), ["src/**/*.ts"], ofNested],
+    // Not the common ancestor, but what fewer get too.
+    ...[1, 9].map((count): [string, string[], string[], Record<string, string>] => [
+      `${count} and a folder whose name begins alike`,
+      [...nine.slice(0, count), "src-cli/main.ts"],
+      ["./src/*.ts", "./src-cli/main.ts"],
+      { ...Object.fromEntries(Object.entries(ofNine).slice(0, count)), "./_.._/src-cli/main": "_.._/src-cli/main" },
+    ]),
+    ["nine and --root", nine, [...nine, "--root=."], { "./src": "src/index", ...namesIn("src/") }],
+  ])("the names in exports: %s", async (_, files, typed, expected, from = "", fields = {}) => {
+    using dir = projectWith(files, fields, { "scripts/.keep": "", "src/empty/.keep": "" });
+    const dist = join(String(dir), "dist");
+    const args = typed.map(it => it.replace("<dir>", String(dir)));
+    const built = await bun(join(String(dir), from), "build", "--library", ...args, "--outdir", dist);
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const exports = Object.fromEntries(Object.entries(expected).map(([name, to]) => [name, conditions(to)]));
+    expect(json(join(dist, "package.json")).exports).toEqual({ ...exports, "./package.json": "./package.json" });
+    const written = Object.values(exports).flatMap(it => Object.values(it).map(file => file.slice(2)));
+    expect(filesIn(dist)).toEqual([...written, "package.json"].sort());
+  });
+
+  test.each([8, 9, 17].flatMap(count => [[count, "a", "a/index"] as const, [count, "a/index", "a"] as const]))(
+    "of %d entry points, %s comes before %s and has their name",
+    async (count, first, second) => {
+      const files = [...more(count - 2, inSrc), inSrc(first), inSrc(second)];
+      using dir = projectWith(files);
+      const built = await bun(String(dir), "build", "--library", "--root=src", ...files);
+      expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      const { main, types, exports } = json(join(String(dir), "dist/package.json"));
+      expect([main, types, exports["./a"]]).toEqual([`./${first}.js`, `./${first}.d.ts`, conditions(first)]);
+    },
+  );
+
+  test("a page that is the ninth bundle leaves an entry point its name", async () => {
+    using dir = projectWith(
+      [...nine, "src/page.ts"],
+      {},
+      {
+        "src/index.ts": `// @ts-expect-error\nimport page from "./more0.html";\nexport const from: unknown = page;\n`,
+        "src/more0.html": `<script type="module" src="./page.ts"></script>`,
+      },
+    );
+    const built = await bun(String(dir), "build", "--library", ...nine.slice(0, 8));
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(filesIn(join(String(dir), "dist")).filter(file => /^more0-\w+\.js$/.test(file))).toHaveLength(1);
+    expect(json(join(String(dir), "dist/package.json")).exports["./more0"]).toEqual(conditions("more0"));
+  });
+
+  test("--dts alone still names nine entry points from the working directory", async () => {
+    using dir = projectWith(nine, { compilerOptions: { strict: true, lib: ["esnext"] } });
+    const built = await bun(String(dir), "build", "--dts", ...nine, "--outdir", "dist");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const written = nine.flatMap(file => Object.values(conditions(file.slice(0, -3))).map(it => it.slice(2)));
+    expect(filesIn(join(String(dir), "dist"))).toEqual(written.sort());
+  });
+
   const where = {
     "src/where/browser.ts": `export const where: string = "browser";\n`,
     "src/where/server.ts": `export const where: string = "server";\n`,

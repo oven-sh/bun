@@ -211,6 +211,7 @@ describe("bundler", () => {
       CommonJSEntry: [`module.exports = 1; console.log('ran')`, "ran"],
       WrappedESMEntry: [`export let a = Math.min(1); import('./in.js').then(ns => console.log(ns.a))`, "1"],
       RequireAsValue: [`export {}; const r = [require][0]; console.log(r('pkg'), require(['pkg'][0]))`, "123 123"],
+      ModuleExportsOfESMEntry: [`export let a = 1; console.log(JSON.stringify(module.exports))`, `{"a":1}`],
       ExternalImport: [`import pkg from 'pkg'; console.log(pkg)`, "123"],
       IsMain: [`module.exports = 1; console.log(require.main === module)`, "true"],
     };
@@ -502,6 +503,15 @@ describe("bundler", () => {
       run: { stdout: "1\n2\n3\n4" },
     });
   }
+  itBundled("extra/ExportStarFromExternalBun", {
+    files: {
+      "in.js": `import { version } from './re-export'; console.log(version === Bun.version)`,
+      "re-export.js": `export * from 'bun'`,
+    },
+    target: "node",
+    external: ["bun"],
+    run: { stdout: "true" },
+  });
   itBundled("extra/ExportStarFromBun", {
     files: {
       "in.js": `import { version } from './re-export'; console.log(version === Bun.version)`,

@@ -1241,6 +1241,7 @@ impl Tag {
     #[cfg(not(windows))]
     pub(crate) const getifaddrs: Tag = Tag(116);
     pub(crate) const socket: Tag = Tag(117);
+    pub const opendir: Tag = Tag(118);
     // `inotify_init1`/`inotify_add_watch` fold under the generic `.watch`
     // tag; `INotifyWatcher.rs` spells it `.inotify`. Alias to `.watch`
     // so the JS-facing `err.syscall == "watch"` string stays node-compatible.
@@ -1248,7 +1249,7 @@ impl Tag {
     /// The tag name — spelling is frozen (JS-facing
     /// `err.syscall` string; node-compat code matches on it).
     pub fn name(self) -> &'static str {
-        const NAMES: [&str; 118] = [
+        const NAMES: [&str; 119] = [
             "TODO",
             "dup",
             "access",
@@ -1368,6 +1369,7 @@ impl Tag {
             "getsockname",
             "getifaddrs",
             "socket",
+            "opendir",
         ];
         NAMES.get(self.0 as usize).copied().unwrap_or("unknown")
     }

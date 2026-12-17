@@ -84,53 +84,44 @@ fn shown(pixel: [u8; 4]) -> [u8; 4] {
     if pixel[3] == 0 { [0; 4] } else { pixel }
 }
 
-/// One slot of an open-addressing table from a colour to its palette index.
-#[derive(Clone, Copy, Default)]
-struct Slot {
-    /// The pixel's four bytes, little-endian on every target.
-    key: u32,
-    index: u8,
-    used: bool,
-}
-
 /// The palette when the image has at most `want` colours, in first-seen order. Fills `indices`.
 fn exact_palette(pixels: &[[u8; 4]], want: usize, indices: &mut [u8]) -> Option<Vec<u8>> {
-    // `want` ≤ 256 keys in 512 slots: the table is never full and a probe passes at most 256.
-    let mut slots = [Slot::default(); 512];
-    let mut seen: Vec<u8> = Vec::with_capacity(want * 4);
+    let mut seen: Vec<[u8; 4]> = Vec::with_capacity(want);
+    // An open-addressing table of indices into `seen`. `want` ≤ 256 of them in 512 slots: the
+    // table is never full and a probe passes at most 256.
+    const SLOT_BITS: u32 = 9;
+    let mut slots: [Option<u8>; 1 << SLOT_BITS] = [None; 1 << SLOT_BITS];
     // Flat images are runs of one colour: the previous pixel's answer.
-    let mut last: Option<(u32, u8)> = None;
-    for (p, out) in pixels.iter().zip(indices.iter_mut()) {
-        let key = u32::from_le_bytes(*p);
+    let mut last: Option<([u8; 4], u8)> = None;
+    for (&pixel, out) in pixels.iter().zip(indices.iter_mut()) {
         *out = match last {
-            Some((last_key, idx)) if last_key == key => idx,
+            Some((last_pixel, idx)) if last_pixel == pixel => idx,
             _ => {
-                // Multiplicative hash: the top 9 bits depend on every byte of the key.
-                let mut i = (key.wrapping_mul(0x9E37_79B1) >> 23) as usize;
-                while slots[i].used && slots[i].key != key {
-                    i = (i + 1) & 511;
-                }
-                let slot = &mut slots[i];
-                if !slot.used {
-                    if seen.len() == want * 4 {
-                        return None;
+                // Multiplicative hash: the top bits depend on every byte of the pixel.
+                let key = u32::from_le_bytes(pixel);
+                let mut i = (key.wrapping_mul(0x9E37_79B1) >> (u32::BITS - SLOT_BITS)) as usize;
+                let idx = loop {
+                    match slots[i] {
+                        Some(idx) if seen[usize::from(idx)] == pixel => break idx,
+                        Some(_) => i = (i + 1) & (slots.len() - 1),
+                        None => {
+                            if seen.len() == want {
+                                return None;
+                            }
+                            // Under `want` ≤ 256 colours are in `seen`: the index fits a byte.
+                            let idx = seen.len() as u8;
+                            slots[i] = Some(idx);
+                            seen.push(pixel);
+                            break idx;
+                        }
                     }
-                    // Fewer than `want` ≤ 256 colours are in `seen`, so the next index fits a byte.
-                    let index = (seen.len() / 4) as u8;
-                    *slot = Slot {
-                        key,
-                        index,
-                        used: true,
-                    };
-                    seen.extend_from_slice(p);
-                }
-                let idx = slot.index;
-                last = Some((key, idx));
+                };
+                last = Some((pixel, idx));
                 idx
             }
         };
     }
-    Some(seen)
+    Some(seen.into_flattened())
 }
 
 /// Count, sums and sums of squares of a set of pixels: enough for its mean and squared error.

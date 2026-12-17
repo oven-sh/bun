@@ -542,9 +542,11 @@ describe("png({palette:true}) keeps the colours that fit and splits the rest by 
 
     test("the table is the one these colours are picked for", async () => {
       const source = await Bun.file(join(import.meta.dir, "../../../../src/runtime/image/quantize.rs")).text();
-      expect(source).toContain("let mut slots = [Slot::default(); 512];");
-      expect(source).toContain("let mut i = (key.wrapping_mul(0x9E37_79B1) >> 23) as usize;");
-      expect(source).toContain("i = (i + 1) & 511;");
+      expect(source).toContain("const SLOT_BITS: u32 = 9;");
+      expect(source).toContain("let mut slots: [Option<u8>; 1 << SLOT_BITS] = [None; 1 << SLOT_BITS];");
+      expect(source).toContain("let key = u32::from_le_bytes(pixel);");
+      expect(source).toContain("let mut i = (key.wrapping_mul(0x9E37_79B1) >> (u32::BITS - SLOT_BITS)) as usize;");
+      expect(source).toContain("Some(_) => i = (i + 1) & (slots.len() - 1),");
     });
 
     // Key 0 starts at slot 0, and the second of these colours goes round from slot 511 and passes it.

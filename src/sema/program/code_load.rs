@@ -361,6 +361,8 @@ pub(super) struct CodeTarget<'r> {
     pub(super) shared_type: Option<SharedTypeSite>,
     /// The load does not spell the name. The build has followed it through values.
     pub(super) is_name_followed: bool,
+    /// Its types are not those of the file that the specifier names.
+    pub(super) is_module_of_phase: bool,
 }
 
 impl<'r> CodeTarget<'r> {
@@ -375,6 +377,7 @@ impl<'r> CodeTarget<'r> {
             is_loaded_with_importer: false,
             shared_type: None,
             is_name_followed: false,
+            is_module_of_phase: false,
         }
     }
 }
@@ -401,6 +404,8 @@ pub(super) struct LoadedCode<'s, 'r> {
     pub(super) implied: Vec<CodeResolution<'r>>,
     pub(super) targets: Vec<CodeTarget<'r>>,
     pub(super) targets_by_specifier: FxHashMap<(Atom, CodeImportKind), u32>,
+    /// In order. Empty for a file without a `CodeHost::resolve_dir_of`.
+    pub(super) sites_outside_resolve_dir: Vec<usize>,
     pub(super) types_answers: Vec<(Atom, ResolutionMode, u32)>,
     pub(super) is_in_types_program: bool,
     pub(super) requests: ImportRequests,

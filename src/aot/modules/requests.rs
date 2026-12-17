@@ -520,9 +520,6 @@ impl FileScanner<'_, '_> {
     }
 
     fn scan_site(&mut self, index: u32, site: &ImportSite, answer: CodeAnswer<'_>) -> ScannedSite {
-        if self.is_source_phase_import(site) {
-            return ScannedSite::Erased;
-        }
         let finds_nothing = matches!(site.kind, ImportSiteKind::ImportCall(_))
             && matches!(answer, CodeAnswer::NotFound(_));
         let is_followed_further = is_followed_further_than_bundler(self.files, self.file, site);
@@ -548,12 +545,6 @@ impl FileScanner<'_, '_> {
             | ImportSpecifier::OneOf(_)
             | ImportSpecifier::Unknown => self.scan_computed_site(site, answer, asks_loader),
         }
-    }
-
-    /// The load stage refuses the statement, and a file that only a Worker may start then throws where it is loaded.
-    fn is_source_phase_import(&self, site: &ImportSite) -> bool {
-        matches!(site.kind, ImportSiteKind::Import(import)
-            if self.hir[import].phase == hir::ImportPhase::Source)
     }
 
     fn leave_site_to_loader(
@@ -853,7 +844,11 @@ impl FileScanner<'_, '_> {
 
     fn collect_requests(&self, sites: &[ScannedSite]) -> Vec<RequestDraft> {
         let mut requests = RequestList::default();
-        for (site, answer) in self.compiled.analysis.import_sites.iter().zip(sites) {
+        let answered = self.compiled.analysis.import_sites.iter().zip(sites);
+        // A source is bound when the file is linked: a module in a cycle with the file may read it.
+        let of_phases =
+            (answered.clone()).filter(|it| it.0.kind.phase_of_written_module(self.hir).is_some());
+        for (site, answer) in of_phases.chain(answered) {
             let target = match answer {
                 ScannedSite::Module(target) => *target,
                 _ => continue,
@@ -982,12 +977,8 @@ fn diagnostic_node(hir: &hir::File<'_>, site: &ImportSite) -> NodeData {
 
 pub(super) fn import_phase(hir: &hir::File<'_>, import: ImportId) -> ImportPhase {
     match hir[import].phase {
-        hir::ImportPhase::Evaluation => ImportPhase::Evaluation,
+        hir::ImportPhase::Evaluation | hir::ImportPhase::Source => ImportPhase::Evaluation,
         hir::ImportPhase::Defer => ImportPhase::Defer,
-        hir::ImportPhase::Source => {
-            debug_assert!(false, "the scan erases a source phase import");
-            ImportPhase::Defer
-        }
     }
 }
 

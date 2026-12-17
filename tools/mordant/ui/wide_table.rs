@@ -131,6 +131,7 @@ const NAME_OF_ALLOWED: &[u64] = ALLOWED_TABLE;
 #[allow(wide_table)]
 const ALLOWED_TABLE: &[u64] = &counting::<500>(1);
 
+#[allow(never_set)]
 static mut LENT: &mut [u64; 200] = &mut counting(1);
 static BORROWS_WHAT_CHANGES: &[u64; 200] = unsafe { &*LENT };
 

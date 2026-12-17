@@ -136,6 +136,68 @@ describe("minified syntax", () => {
     expect(Math.max(...code.split(/[;:]/).map(run => run.split(/\?|\|\|/).length))).toBeLessThan(140);
   });
 
+  test.each([
+    ["if (a === #) {} else ", "log(a)"],
+    ["if (a === #) {} else ", "return 1"],
+    ["if (a === #) {} else if (a === -#) return #; else ", "return 1"],
+    ["if (!(a !== #)) {} else ", "return 1"],
+    ["if (!a[#]) return #; else ", "return 1"],
+    ["if (!a[#]) throw #; else ", "throw 1"],
+    ["if (!a[#]) for (;;) return #; else ", "return 1"],
+  ])("a long chain of `%s` before `%s` does not nest deeply", (link, last) => {
+    // An unoptimized build runs out of stack in the parser at about 800
+    const length = 600 / link.match(/\bif\b/g)!.length;
+    const chain = Array.from({ length }, (_, i) => link.replaceAll("#", String(i + 1))).join("");
+    const before = `function f(log, a) { ${chain} ${last} }`;
+    const after = minify(before);
+    // "else if" and "a ? 1 : b ? 2 : 3" do not add a level, but "a ? b ? 3 : 2 : 1" does
+    expect(after.replaceAll("else if", "").match(/\bif\b|\?a/g)!.length).toBeLessThan(300);
+
+    const ones = (length: number) => Array.from({ length }, () => 1);
+    for (const a of [1, 200, length, -200, -length, 2000, ones(0), ones(200), ones(length), ones(length + 1)]) {
+      const run = (code: string) => {
+        const logged: unknown[] = [];
+        try {
+          return [new Function(`${code}; return f`)()((value: unknown) => logged.push(value), a), logged];
+        } catch (thrown) {
+          return [String(thrown)];
+        }
+      };
+      expect(run(after)).toEqual(run(before));
+    }
+  });
+
+  test.each([
+    ["a[#] ? ", "1", " : 0"],
+    ["a[#] ? ", "log(a.length)", " : 0"],
+    ["a[#] ? ", "a[#]", " : b"],
+    ["a[#] && (", "a.length", ")"],
+    ["a[#] || (", "a.length", ")"],
+    ["a[#] ?? (", "a.length", ")"],
+  ])("a long nest of `%s%s%s` gets few parentheses", (open, inner, close) => {
+    const length = 400;
+    const opens = Array.from({ length }, (_, i) => open.replace("#", String(i))).join("");
+    const nest = opens + inner.replace("#", "0") + Buffer.alloc(close.length * length, close);
+    const before = `function f(log, a, b) { return ${nest} }`;
+    const after = minify(before);
+    let depth = 0;
+    let deepest = 0;
+    for (const [token] of after.matchAll(/[()]/g)) {
+      depth += token === "(" ? 1 : -1;
+      deepest = Math.max(deepest, depth);
+    }
+    expect(deepest).toBeLessThan(10);
+
+    const filled = (count: number, value: unknown) => Array.from({ length: count }, () => value);
+    for (const a of [filled(0, 1), filled(200, 1), filled(length, 1), filled(length, 0), filled(length, null)]) {
+      const run = (code: string) => {
+        const logged: unknown[] = [];
+        return [new Function(`${code}; return f`)()((value: unknown) => logged.push(value), a, 2), logged];
+      };
+      expect(run(after)).toEqual(run(before));
+    }
+  });
+
   test("branches with long tests do not become one expression", () => {
     const branch = `if (${Array(100).fill("a()").join("||")}) return 1;`;
     const code = minify(`function f(a) { ${Array(20).fill(branch).join("")} a() }`);
@@ -515,6 +577,16 @@ describe("bundler", () => {
     minifyIdentifiers: true,
     target: "bun",
   });
+  itBundled("minify/ImportedConstantsAreFoldedIfThatIsShorter", {
+    files: {
+      "/entry.js": `import { a, b } from "./b.js"; f(100 / a, 0.1 * a, a + 1, a * 2, a << 1, a << 24, b >>> 0, b ** a, a - b);`,
+      "/b.js": `export const a = 3, b = -1;`,
+    },
+    minifySyntax: true,
+    minifyWhitespace: true,
+    minifyRestructure: true,
+    onAfterBundle: api => api.expectFile("/out.js").toBe("f(100/3,.1*3,4,6,6,3<<24,-1>>>0,(-1)**3,4);\n"),
+  });
   itBundled("minify/KeepNamesPreservesNames", {
     files: {
       "/entry.js": /* js */ `
@@ -600,6 +672,24 @@ describe("bundler", () => {
       });
     }
   }
+  itBundled("minify/KeepNamesLeavesTheFirstParametersOfAClass", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as other from "./other.js";
+        class A {}
+        class B { constructor(b) {} field }
+        class C { constructor(c) {} static method() {} field }
+        class D { constructor(d) {} field; static seen = this.name }
+        for (const it of [A, B, C, D]) console.log(it.name, /\\((.*?)\\)/.exec(it)?.[1]);
+        console.log(D.seen, Object.keys(other).length);
+      `,
+      "/other.js": `export class A {} export class B {} export class C {} export class D {}`,
+    },
+    keepNames: true,
+    minifyWhitespace: true,
+    target: "bun",
+    run: { stdout: "A undefined\nB b\nC c\nD d\nD 4" },
+  });
   itBundled("minify/KeepNamesNoBundle", {
     files: { "/entry.js": keptNames },
     bundling: false,

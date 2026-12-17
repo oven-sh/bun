@@ -2440,6 +2440,15 @@ export default class {
       }
     });
 
+    it.each(["source x", "defer * as x"])("drops `import %s` only where eliminated exports alone used it", clause => {
+      for (const loader of ["js", "ts"]) {
+        const elim = new Bun.Transpiler({ loader, exports: { eliminate: ["loader"] } });
+        const code = `import ${clause} from "./db"; export const loader = () => x.y;`;
+        expect([elim.transformSync(code), elim.scan(code).imports]).toEqual(["", []]);
+        expect(elim.transformSync(`${code} use(x);`)).toBe(`import ${clause} from "./db";\nuse(x);\n`);
+      }
+    });
+
     it("keeps the import of a re-export that is replaced", () => {
       const replace = new Bun.Transpiler({ loader: "js", exports: { replace: { loader: 1 } } });
       expect(replace.transformSync("export { loader } from './db';")).toBe(
@@ -6511,6 +6520,8 @@ describe("printer", () => {
     ["x = [+void 0, void 0]", "x = [NaN, undefined]"],
     ["x = (NaN) => [+void 0, a % +void 0]", "x = (NaN) => [0 / 0, a % (0 / 0)]"],
     ["x = (undefined) => [void 0, (void 0).a]", "x = (undefined) => [void 0, (void 0).a]"],
+    ["x = (undefined) => NaN", "x = (undefined) => NaN"],
+    ["x = (NaN) => [undefined]", "x = (NaN) => [undefined]"],
     ["with (a) x = [+void 0, void 0]; x = void 0", "with (a) x = [0 / 0, void 0]; x = undefined"],
   ])("only names a constant that nothing can shadow in %s", (code, expected) => {
     expect(print(code, { deadCodeElimination: true })).toBe(expected);

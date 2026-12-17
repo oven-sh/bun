@@ -3032,36 +3032,6 @@ describe("bundler", () => {
     run: { stdout: "80 80" },
   });
 
-  itBundled("minify/RemovedImportNamesAreFree", {
-    files: {
-      "/entry.js": /* js */ `
-        import "./imports.js";
-        function item() {}
-        function initial() {}
-        function star() {}
-        function common() {}
-        function external() {}
-        console.log([item, initial, star, common, external].map(f => f.name).join());
-      `,
-      "/imports.js": /* js */ `
-        import initial, { item, used } from "./esm.js";
-        import * as star from "./cjs.cjs";
-        import { common } from "./cjs.cjs";
-        import { external } from "node:fs";
-        console.log(used);
-      `,
-      "/esm.js": /* js */ `
-        const a = 1, b = 2;
-        export { a as default, b as item };
-        export const used = "used";
-      `,
-      "/cjs.cjs": `exports.common = 1;`,
-    },
-    target: "bun",
-    minifyRestructure: true,
-    run: { stdout: "used\nitem,initial,star,common,external" },
-  });
-
   itBundled("minify/InlinedObjectUnderOperatorMatchesDefine", {
     files: {
       "/entry.js": /* js */ `

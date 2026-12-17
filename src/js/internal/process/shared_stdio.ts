@@ -23,7 +23,13 @@ function writeForConsole(data: any): number | Promise<number> {
 function createSinkOfConsole(): any {
   function write(data: any) {
     const written = writeOutput(data);
-    return typeof written === "number" ? written : Buffer.byteLength(data);
+    if (typeof written === "number") return written;
+    // It has failed at once, so no other write has this promise.
+    if ($peekPromiseStatus(written) === 2) {
+      $pokePromiseAsHandled(written);
+      throw $peekPromiseSettledValue(written);
+    }
+    return Buffer.byteLength(data);
   }
   return { write, flush() {} };
 }

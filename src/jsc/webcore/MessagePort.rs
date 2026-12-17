@@ -45,6 +45,8 @@ bitflags::bitflags! {
         const HAD_REF_WHEN_CLOSED = 1 << 10;
         /// By `moveMessagePortToContext()`.
         const IN_VM_CONTEXT = 1 << 11;
+        /// Only of `parentPort`: the global scope has listeners of messages.
+        const GLOBAL_SCOPE_LISTENS = 1 << 12;
     }
 }
 
@@ -161,7 +163,8 @@ impl MessagePort {
 
     #[inline]
     fn is_listening(&self) -> bool {
-        (self.flags.get()).contains(Flags::STARTED | Flags::HAS_MESSAGE_LISTENER)
+        self.has(Flags::STARTED)
+            && self.has(Flags::HAS_MESSAGE_LISTENER | Flags::GLOBAL_SCOPE_LISTENS)
     }
 
     /// It cannot be transferred.
@@ -274,7 +277,7 @@ impl MessagePort {
         let id =
             self.notify_async_hooks(&cx.heap, AsyncHooksEvent::MessagePortBefore, this.to_js());
         cx.take_termination()?;
-        EventTarget::fire(this.base(), cx, event)?;
+        self.fire_message_event(this, cx, event)?;
         if !id.is_empty() && id.is_number() {
             self.notify_async_hooks(&cx.heap, AsyncHooksEvent::SignalAfter, id);
         }
@@ -353,6 +356,14 @@ impl MessagePort {
         }
     }
 
+    /// The global scope of a worker gets the messages of a `parentPort` that has no listener.
+    pub(super) fn set_global_scope_listens(&self, listens: bool) {
+        self.set(Flags::GLOBAL_SCOPE_LISTENS, listens);
+        if listens && self.has(Flags::STARTED) && !self.has(Flags::DETACHED) {
+            self.attach();
+        }
+    }
+
     fn take_message(&self) -> Option<Envelope> {
         let mut taken = self.taken.borrow_mut();
         if taken.is_empty() {
@@ -397,7 +408,23 @@ impl MessagePort {
             Ok(event) => event,
             Err(failure) => message_error_for(cx, failure)?,
         };
-        EventTarget::fire(this.base(), cx, event)
+        self.fire_message_event(this, cx, event)
+    }
+
+    fn fire_message_event<'a>(
+        &self,
+        this: Object<'a>,
+        cx: &mut JsScope<'a>,
+        event: JsWrapper<'a, Event>,
+    ) -> Completion {
+        let is_for_global_scope =
+            self.has(Flags::GLOBAL_SCOPE_LISTENS) && !self.has(Flags::HAS_MESSAGE_LISTENER);
+        let target = if is_for_global_scope {
+            GlobalScope::target(&cx.heap)
+        } else {
+            this.base()
+        };
+        EventTarget::fire(target, cx, event)
     }
 
     /// With the microtask checkpoint that follows.

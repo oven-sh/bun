@@ -32,8 +32,14 @@ static OVERRIDES: Overrides = Overrides {
 
 fn did_change_listeners<'a>(target: Target<'a>, heap: &JsHeap<'a>, _: Change<'a>) {
     let target = target.payload_guard();
+    let awaits_messages = target.has_listeners(heap, EventName::Message);
     if let Some(context) = target.context() {
-        context.set_global_scope_awaits_messages(target.has_listeners(heap, EventName::Message));
+        context.set_global_scope_awaits_messages(awaits_messages);
+    }
+    let parent_port = GlobalScope::existing(heap).and_then(|it| js::parent_port(it, heap));
+    if let Some(port) = parent_port {
+        port.payload_guard()
+            .set_global_scope_listens(awaits_messages);
     }
 }
 
@@ -152,6 +158,9 @@ impl GlobalScope {
 
     pub(super) fn set_parent_port<'a>(heap: &JsHeap<'a>, port: JsWrapper<'a, MessagePortRef>) {
         js::set_parent_port(Self::of(heap), heap, port);
+        let has_listeners = Self::existing_target(heap)
+            .is_some_and(|it| (it.payload_guard()).has_listeners(heap, EventName::Message));
+        port.payload_guard().set_global_scope_listens(has_listeners);
     }
 
     pub(crate) fn set_entry_evaluated_hook<'a>(heap: &JsHeap<'a>, hook: JsLocal<'a, JSObject>) {

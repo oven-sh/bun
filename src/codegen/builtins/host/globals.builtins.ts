@@ -648,6 +648,7 @@ const serverOptionNames = [
   "hmr",
   "console",
   "chromeDevToolsAutomaticWorkspaceFolders",
+  "allowedHosts",
   "routes",
   "static",
   "dir",
@@ -860,6 +861,7 @@ const bundlerOptionNames = [
   "compile",
   "conditions",
   "copyright",
+  "cssTarget",
   "define",
   "deprecatedNamespaceObjectSetters",
   "description",
@@ -1915,7 +1917,7 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
-  // FormatStackTraceForJS.cpp: it answers the text of the stack, or throws where its first operand is no error.
+  // FormatStackTraceForJS.cpp: it answers the text of the stack, or throws where its first operand is no object.
   b.hostFunction(
     formatsStackCell,
     "FormatStackTraceForJS.cpp",

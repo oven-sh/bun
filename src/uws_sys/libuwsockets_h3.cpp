@@ -53,12 +53,10 @@ bool uws_h3_app_add_server_name(uws_h3_app_t* app, const char* hostname,
     return ((H3App*)app)->addServerNameWithOptions(hostname, options);
 }
 
-us_quic_udp_t* uws_h3_app_listen_with_config(uws_h3_app_t* app, const char* host, uint16_t port, int32_t options)
+us_quic_udp_t* uws_h3_app_listen_with_config(uws_h3_app_t* app, const char* host, uint16_t port, int32_t options,
+    int* error, int* dns_error)
 {
-    std::string h = host && host[0] ? std::string(host) : std::string {};
-    us_quic_udp_t* socket;
-    ((H3App*)app)->listen(h, port, options, [&](us_quic_udp_t* ls) { socket = ls; });
-    return socket;
+    return ((H3App*)app)->listen(host && host[0] ? host : nullptr, port, options, error, dns_error);
 }
 
 int uws_h3_listen_socket_port(us_quic_udp_t* ls) { return us_quic_listen_socket_port(ls); }

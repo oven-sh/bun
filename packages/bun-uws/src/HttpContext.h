@@ -360,7 +360,9 @@ private:
         }
 
         /* Do not accept any data while in shutdown state. node:http is half-open: the socket of 'connect' or 'upgrade' and the body of the request in flight still read after socket.end(). */
-        if (us_socket_is_shut_down((us_socket_t *) s) && !(IsNodeHttp && httpResponseData->isParserDetached()) && !readsBodyBehindOwnFin(httpResponseData)) {
+        /* A TLS socket that onHandshake did not open, or that only lingers, gets no data. */
+        bool isRefused = SSL && !httpResponseData->filteredOpen;
+        if (isRefused || (us_socket_is_shut_down((us_socket_t *) s) && !(IsNodeHttp && httpResponseData->isParserDetached()) && !readsBodyBehindOwnFin(httpResponseData))) {
             return s;
         }
 

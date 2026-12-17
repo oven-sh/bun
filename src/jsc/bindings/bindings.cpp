@@ -4744,7 +4744,7 @@ void JSC__JSGlobalObject__handleRejectedPromises(JSC::JSGlobalObject* arg0)
 
 extern "C" bool JSC__JSGlobalObject__hasRejectedPromises(Zig::GlobalObject* globalObject)
 {
-    return globalObject->hasRejectedPromises();
+    return globalObject->hasRejectedPromisesToReport();
 }
 
 extern "C" size_t Bun__holdRejectedPromises(Zig::GlobalObject* globalObject)

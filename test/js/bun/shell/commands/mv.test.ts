@@ -8,6 +8,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   rmSync,
@@ -98,11 +99,32 @@ describe("mv", async () => {
     expect(read("dst")).toBe("new a");
   });
 
-  test.skipIf(isWindows).each(["d/.", "d/sub/.."])("-n %s fails", async source => {
+  test.each(["d/.", "d/sub/.."])("-n %s fails", async source => {
     using dir = tempDir("mv-n-dot", { d: { sub: {}, a: "a" }, out: {} });
     const { exitCode } = await $`mv -n ${source} out`.cwd(String(dir)).quiet();
     expect(existsSync(join(String(dir), "d", "a"))).toBe(true);
     expect(exitCode).not.toBe(0);
+  });
+
+  test.concurrent.each([
+    [["d/a", ""], 2],
+    [["-n", "d/a", ""], 2],
+    [["d/a", "d/b", ""], 1],
+    [["", "../moved"], 2],
+    [["", "../out"], 2],
+    [["-n", "", "../out"], 2],
+  ])("an empty operand is not the working directory: %j", async (args, code) => {
+    using dir = tempDir("mv-empty-operand", { cwd: { d: { a: "a", b: "b" } }, out: {} });
+    const { exitCode, stderr } = await $`mv ${args}`.cwd(join(String(dir), "cwd")).quiet();
+    expect(readdirSync(String(dir), { recursive: true }).sort()).toEqual([
+      "cwd",
+      join("cwd", "d"),
+      join("cwd", "d", "a"),
+      join("cwd", "d", "b"),
+      "out",
+    ]);
+    expect(stderr.toString()).toEndWith("No such file or directory\n");
+    expect(exitCode).toBe(code);
   });
 
   test("fails when a source name is longer than the path buffers", async () => {

@@ -240,7 +240,7 @@ console.log("How...dashing?");
   text-align: center;
   max-width: 800px;
   margin: 2rem auto;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Noto Sans, Ubuntu, Cantarell, Helvetica Neue, sans-serif;
+  font-family: system-ui, sans-serif;
 }
 
 button {
@@ -2584,4 +2584,46 @@ test.concurrent.skipIf(isWindows).each([
     naming: { entry: "serve.[ext]", chunk: prefix + "[name]-[hash].[ext]" },
   });
   expect(await bunRun(join(String(dir), "out", "serve.js"))).toSpawn("200");
+});
+
+describe.concurrent("bunfig [serve.static] cssTarget", () => {
+  async function serve(development: string, setting: string) {
+    using dir = tempDir("html-css-target", {
+      "index.html": `<!DOCTYPE html><html><head><link rel="stylesheet" href="./a.css"></head></html>`,
+      "a.css": `.a { color: lab(50% 20 30); .b { top: 0 } }`,
+      "bunfig.toml": `[serve.static]\n${setting}`,
+      "serve.ts": /*js*/ `
+        import index from "./index.html";
+        const server = Bun.serve({ port: 0, development: ${development}, routes: { "/": index } });
+        const html = await (await fetch(server.url)).text();
+        console.log(await (await fetch(new URL(html.match(/href="([^"]+\\.css)"/)[1], server.url))).text());
+        await server.stop(true);
+      `,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "serve.ts"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { css: stdout.replace(/\/\*.*?\*\/|\s/g, "").replaceAll(";}", "}"), stderr, exitCode };
+  }
+
+  describe.each(["false", "true", "{ hmr: false }"])("development: %s", development => {
+    test.each([
+      ["", ".a{color:lab(50%2030)}.a.b{top:0}"],
+      [`cssTarget = ["firefox120", "chrome90"]`, ".a{color:#a16945;color:lab(50%2030)}.a.b{top:0}"],
+      [`cssTarget = "esnext"`, ".a{color:lab(50%2030);&.b{top:0}}"],
+    ])("%p", async (setting, css) => {
+      expect(await serve(development, setting)).toMatchObject({ css, exitCode: 0 });
+    });
+  });
+
+  test.each([
+    [`"chrome90,netscape4"`, `Invalid cssTarget "netscape4"`],
+    ["[]", "Expected cssTarget to have at least one target"],
+    ["[1]", "expected string"],
+  ])("%s is an error", async (value, message) => {
+    expect(await serve("false", `cssTarget = ${value}`)).toEqual({
+      css: "",
+      stderr: expect.stringContaining(message),
+      exitCode: 1,
+    });
+  });
 });

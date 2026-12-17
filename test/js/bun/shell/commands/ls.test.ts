@@ -22,6 +22,16 @@ test.skipIf(!isWindows)("a file below a device path is not a directory", async (
   expect((await $`cd ${file}`.quiet()).stderr.toString()).toBe(`cd: not a directory: ${file}\n`);
 });
 
+test("an empty operand is not the working directory", async () => {
+  using dir = tempDir("ls-empty-operand", { "a.txt": "" });
+  const { stdout, stderr, exitCode } = await $`ls ${""}`.cwd(String(dir)).quiet();
+  expect({ stdout: stdout.toString(), stderr: stderr.toString(), exitCode }).toEqual({
+    stdout: "",
+    stderr: "ls: No such file or directory\n",
+    exitCode: 1,
+  });
+});
+
 let tempdir: string;
 let allFiles: string[] = [];
 

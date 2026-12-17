@@ -16,6 +16,7 @@ class TCP {
   reading = false;
   readStop = this.readStart;
   writeAsciiString = this.writeLatin1String;
+  hasWritten = false;
 
   constructor(tlsSocket: any) {
     this.#tlsSocket = tlsSocket;
@@ -42,6 +43,7 @@ class TCP {
   writeBuffer(req: any, data: Uint8Array) {
     const tlsSocket = this.#tlsSocket;
     if (!tlsSocket._handle) return UV_EBADF;
+    if (data.length > 0) this.hasWritten = true;
     const written = writeBypassingTLS(tlsSocket._handle, data);
     if (written < 0) return written === US_PLAINTEXT_CLOSED ? UV_EPIPE : UV_ENOBUFS;
     if (written < data.length) {

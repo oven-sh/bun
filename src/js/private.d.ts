@@ -773,7 +773,8 @@ declare namespace $Node {
   // src/jsc/bindings/JSBundlerPlugin.cpp. The functions of src/js/builtins/BundlerPlugin.ts run with it as `this`.
   interface BundlerPlugin {
     onLoad: Map<string, [RegExp, BundlerPlugin.OnLoadCallback][]> | undefined;
-    onResolve: Map<string, [RegExp, BundlerPlugin.OnResolveCallback, hasNamespace: boolean][]> | undefined;
+    /** In registration order. `namespace` is `undefined` for a callback that runs for an importer in any namespace. */
+    onResolve: [filter: RegExp, BundlerPlugin.OnResolveCallback, namespace: string | undefined][] | undefined;
     promises: Promise<unknown>[] | undefined;
     $onEndCallbacks: BundlerPlugin.OnEndCallback[] | undefined;
     /** Runs the `onDispose` callbacks once `running` have settled: by default, the `onStart` callbacks. */
@@ -804,6 +805,8 @@ declare namespace $Node {
       internalID: number,
       sourceCode: string | ArrayBufferView | ArrayBuffer | null,
       loaderKey: number | null,
+      /** Absolute, or empty if the callback did not return one. */
+      resolveDir: string | null,
     ): void;
     onResolveAsync(
       internalID: number,
@@ -814,8 +817,8 @@ declare namespace $Node {
       suffix?: string,
     ): void;
     addError(internalID: number, error: unknown): void;
-    /** `kind`: 0 for onResolve, 1 for onLoad. */
-    addFilter(filter: RegExp, namespace: string, kind: number): void;
+    /** `kind`: 0 for onResolve, 1 for onLoad. `namespace`: `undefined` is for onResolve only, see `onResolve`. */
+    addFilter(filter: RegExp, namespace: string | undefined, kind: number): void;
     onBeforeParse(filter: RegExp, namespace: string, addon: unknown, symbol: string, external?: unknown): void;
     generateDeferPromise(internalID: number): Promise<void>;
   }
@@ -840,6 +843,7 @@ declare namespace $Node {
       loader?: string;
       /** With `loader: "object"`. */
       exports?: Record<string, unknown>;
+      resolveDir?: string;
       pluginData?: unknown;
     }
     type OnLoadCallback = (

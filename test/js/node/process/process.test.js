@@ -1260,13 +1260,13 @@ describe.concurrent(() => {
         const source = `process.title; await new Promise(resolve => setTimeout(resolve, 1).unref()); ${rest}`;
         expect(await bunRun(["-e", source])).toMatchObject({ stdout: "done", exitCode });
       });
+    });
 
-      it.skipIf(isWindows)("of a signal", async () => {
-        const source = `process.once("beforeExit", () => process.kill(process.pid, "SIGUSR2"));
-          await new Promise(resolve => process.once("SIGUSR2", resolve));
-          ${rest}`;
-        expect(await bunRun(["-e", source])).toMatchObject({ stdout: "done", exitCode });
-      });
+    it.skipIf(isWindows)("a signal sent from a listener comes too late for a top-level await, as in Node", async () => {
+      const source = `process.once("beforeExit", () => process.kill(process.pid, "SIGUSR2"));
+        await new Promise(resolve => process.once("SIGUSR2", resolve));
+        console.log("done");`;
+      expect(await bunRun(["-e", source])).toMatchObject({ stdout: "", exitCode: 13 });
     });
 
     it("a throw from work scheduled inside beforeExit still reaches uncaughtException", async () => {
@@ -3064,6 +3064,9 @@ it("process.execArgv", async () => {
     ["index.ts --bun -a -b -c", [], ["--bun", "-a", "-b", "-c"]],
     ["--bun index.ts index.ts", ["--bun"], ["index.ts"]],
     ["run -e bruh -b index.ts foo -a -b -c", ["-e", "bruh", "-b"], ["foo", "-a", "-b", "-c"]],
+    ["--title run index.ts foo", ["--title", "run"], ["foo"]],
+    ["--title run run index.ts foo", ["--title", "run"], ["foo"]],
+    ["--title --filter run index.ts foo", ["--title", "--filter"], ["foo"]],
   ];
 
   for (const [cmd, execArgv, argv] of fixtures) {

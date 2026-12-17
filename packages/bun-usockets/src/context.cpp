@@ -74,6 +74,24 @@ void us_socket_group_deinit(struct us_socket_group_t *group) {
     }
 }
 
+static void close_without_waiting(struct us_socket_t *s, int thread_ends) {
+    /* Its owner ended this stream, so nothing of it is held back: every wait is over, and the kernel goes on delivering what it took. */
+    if (s->ssl && us_internal_ssl_sealed_close_notify(s)) {
+        us_internal_socket_close_raw(s, LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN, 0);
+        return;
+    }
+    /* A reset after a write that fell short: the owner may hold the rest. No close_notify from a thread that ends, whose answer nothing would read. */
+    const int cut_short = s->ssl ? s->flags.last_write_failed : !thread_ends && s->owner_holds_tail && !s->lingering;
+    us_socket_close(s, cut_short ? LIBUS_SOCKET_CLOSE_CODE_CONNECTION_RESET : thread_ends ? LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN : LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN, 0);
+    /* A TLS socket may have *deferred* that: us_internal_ssl_close with
+     * code==0 sends close_notify and, on WANT_READ, waits for the peer's
+     * reply. Callers (e.g. Listener.deinit) free the embedding storage
+     * next, which would leave s->group dangling. */
+    if (!us_socket_is_closed(s)) {
+        us_internal_socket_close_raw(s, LIBUS_SOCKET_CLOSE_CODE_CONNECTION_RESET, 0);
+    }
+}
+
 /* Close every connecting/connected socket in the group; if `also_listeners`,
  * close listen sockets too. Process-exit callers pass 0: a us_listen_socket_t
  * is 1:1 owned by a Zig Listener / uWS App that holds a raw pointer to it and
@@ -113,21 +131,7 @@ void us_socket_group_close_all_ex(struct us_socket_group_t *group, int also_list
     while (group->iterator) {
         struct us_socket_t *s = group->iterator;
         group->iterator = s->next;
-        /* Its owner ended this stream, so nothing of it is held back: every wait is over, and the kernel goes on delivering what it took. */
-        if (s->ssl && us_internal_ssl_sealed_close_notify(s)) {
-            us_internal_socket_close_raw(s, LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN, 0);
-            continue;
-        }
-        /* A reset after a write that fell short: the owner may hold the rest. No close_notify from a thread that ends, whose answer nothing would read. */
-        const int cut_short = s->ssl ? s->flags.last_write_failed : !thread_ends && s->owner_holds_tail && !s->lingering;
-        us_socket_close(s, cut_short ? LIBUS_SOCKET_CLOSE_CODE_CONNECTION_RESET : thread_ends ? LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN : LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN, 0);
-        /* A TLS socket may have *deferred* that: us_internal_ssl_close with
-         * code==0 sends close_notify and, on WANT_READ, waits for the peer's
-         * reply. Callers (e.g. Listener.deinit) free the embedding storage
-         * next, which would leave s->group dangling. */
-        if (!us_socket_is_closed(s)) {
-            us_internal_socket_close_raw(s, LIBUS_SOCKET_CLOSE_CODE_CONNECTION_RESET, 0);
-        }
+        close_without_waiting(s, thread_ends);
     }
     group->iterator = 0;
 
@@ -144,8 +148,7 @@ void us_socket_group_close_all_ex(struct us_socket_group_t *group, int also_list
          * survives a dispatch: re-scan from the head after every close. The
          * group->iterator trick from the walk above doesn't apply here — the
          * low-prio close branch never touches it. `budget` keeps a deferred
-         * TLS close (never observed for parked mid-handshake sockets; the
-         * assert below encodes that) from turning the re-scan into a spin. */
+         * TLS close from turning the re-scan into a spin. */
         struct us_internal_loop_data_t *ld = &group->loop->data;
         for (uint32_t budget = group->low_prio_count; budget && group->low_prio_count; budget--) {
             struct us_socket_t *q = ld->low_prio_head;
@@ -155,7 +158,7 @@ void us_socket_group_close_all_ex(struct us_socket_group_t *group, int also_list
             if (!q) {
                 break;
             }
-            us_socket_close(q, thread_ends ? LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN : LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN, 0);
+            close_without_waiting(q, thread_ends);
         }
         US_ASSERT(group->low_prio_count == 0);
     }

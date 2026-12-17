@@ -1,6 +1,6 @@
 import { spawn } from "bun";
 import { dlopen } from "bun:ffi";
-import { describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, gcTick, isDebug, isLinux, isMacOS, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { spawn as nodeSpawn } from "node:child_process";
 import { once } from "node:events";
@@ -591,10 +591,10 @@ describe.skipIf(isWindows).each(["advanced", "json"] as const)("a child's last m
 
 // EVFILT_PROC refuses a process that is gone. A pidfd takes it, so Linux shows what to expect.
 describe.skipIf(!isMacOS && !isLinux).concurrent("a child that exits before it is watched", () => {
-  async function run(parent: string, ...flags: string[]) {
+  async function run(parent: string, flags: string[] = [], env: Record<string, string> = {}) {
     using dir = tempDir("gone-before-watched", {
       "parent.js": `
-        const { existsSync, readFileSync, writeSync } = require("fs");
+        const { existsSync, readFileSync, writeFileSync, writeSync } = require("fs");
         ${until}
         const log = line => writeSync(1, line + "\\n");
         const pidOfChild = () => readFileSync("pid", "latin1").trim();
@@ -627,7 +627,7 @@ describe.skipIf(!isMacOS && !isLinux).concurrent("a child that exits before it i
     });
     await using proc = Bun.spawn({
       cmd: [bunExe(), ...flags, "parent.js"],
-      env: { ...bunEnv, BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: undefined },
+      env: { ...bunEnv, ...env, BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: undefined },
       cwd: String(dir),
       stdout: "pipe",
       stderr: "pipe",
@@ -694,7 +694,7 @@ describe.skipIf(!isMacOS && !isLinux).concurrent("a child that exits before it i
           throw new Error("uncaught");
         });
       `,
-      "--hot",
+      ["--hot"],
     );
     expect(result).toEqual({ ...printed("exited 3"), stderr: expect.stringContaining("error: uncaught") });
   });
@@ -710,6 +710,115 @@ describe.skipIf(!isMacOS && !isLinux).concurrent("a child that exits before it i
       }
     `);
     expect(result).toEqual(printed("reaped"));
+  });
+
+  // EVFILT_PROC refuses it from the start of its exit, and wait4() has it at the end. The library holds it in between.
+  const cc = Bun.which("cc") || Bun.which("clang");
+  describe.skipIf(!isMacOS || !cc)("and is not done exiting", () => {
+    let library: ReturnType<typeof tempDir>;
+    beforeAll(async () => {
+      library = tempDir("hold-exit", {
+        "hold.c": `
+          #include <fcntl.h>
+          #include <signal.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <sys/wait.h>
+          #include <unistd.h>
+          static int is_held(pid_t pid) {
+            int held = 0;
+            FILE *file = fopen("pid", "r");
+            if (file) { fscanf(file, "%d", &held); fclose(file); }
+            return pid == held && access("release", F_OK);
+          }
+          static void touch(const char *name) { close(open(name, O_WRONLY | O_CREAT, 0600)); }
+          static pid_t held_wait4(pid_t pid, int *status, int options, struct rusage *usage) {
+            if (is_held(pid)) {
+              if (options & WNOHANG) return 0;
+              touch("waiting");
+              while (is_held(pid)) usleep(1000);
+            }
+            return wait4(pid, status, options, usage);
+          }
+          static int noted_kill(pid_t pid, int signal) {
+            if (is_held(pid)) touch("signalled");
+            return kill(pid, signal);
+          }
+          __attribute__((constructor)) static void not_in_children(void) { unsetenv("DYLD_INSERT_LIBRARIES"); }
+          __attribute__((used, section("__DATA,__interpose"))) static const struct {
+            const void *replacement, *original;
+          } interpose[] = {
+            {(const void *)held_wait4, (const void *)wait4},
+            {(const void *)noted_kill, (const void *)kill},
+          };
+        `,
+      });
+      await Bun.$`${cc} -dynamiclib -o hold.dylib hold.c`.cwd(String(library)).env(bunEnv).quiet();
+    });
+    afterAll(() => library?.[Symbol.dispose]());
+
+    const runHeld = (parent: string) =>
+      run(
+        `
+          function onceWaitedFor(then) {
+            const poll = setInterval(() => existsSync("waiting") && (clearInterval(poll), then()), 1);
+          }
+          ${parent}
+        `,
+        [],
+        { DYLD_INSERT_LIBRARIES: path.join(String(library), "hold.dylib") },
+      );
+
+    it("is reported once it is", async () => {
+      const result = await runHeld(`
+        const proc = spawnZombie("echo 1 >&3", {
+          ipc(message) {
+            log("ipc " + message);
+            onceWaitedFor(() => (log("held " + proc.exitCode), writeFileSync("release", "")));
+          },
+          onExit: (_, code) => log("onExit " + code),
+        });
+      `);
+      expect(result).toEqual(printed("ipc 1", "held null", "onExit 3"));
+    });
+
+    it("gets no signal before the loop has looked at it", async () => {
+      const result = await runHeld(`
+        const proc = spawnZombie("", { onExit: (_, code) => log("onExit " + code) });
+        proc.kill();
+        log("signalled " + existsSync("signalled"));
+        writeFileSync("release", "");
+      `);
+      expect(result).toEqual(printed("signalled false", "onExit 3"));
+    });
+
+    it("does not keep the process alive after unref()", async () => {
+      const result = await runHeld(`
+        spawnZombie("").unref();
+        onceWaitedFor(() => {
+          log("held");
+          setTimeout(() => (log("kept alive"), process.exit(1)), 2000).unref();
+        });
+      `);
+      expect(result).toEqual(printed("held"));
+    });
+
+    it("is reaped after its Worker has ended", async () => {
+      const result = await runHeld(`
+        if (Bun.isMainThread) {
+          new Worker(__filename).addEventListener("close", () => {
+            log("before " + stateOf(pidOfChild()));
+            writeFileSync("release", "");
+            until(() => stateOf(pidOfChild()) === "reaped");
+            log("reaped");
+          });
+        } else {
+          spawnZombie("");
+          process.exit(0);
+        }
+      `);
+      expect(result).toEqual(printed("before Z", "reaped"));
+    });
   });
 });
 

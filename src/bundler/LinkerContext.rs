@@ -1879,13 +1879,15 @@ impl<'a> LinkerContext<'_, 'a> {
             bundling: true,
             // TODO: IIFE
             indent: Default::default(),
-            commonjs_named_exports: Some(&ast.commonjs_named_exports),
+            commonjs_exports: Some(js_printer::CommonJSExports {
+                named: &ast.commonjs_named_exports,
+                module_ref: if ast.flags.contains(AstFlags::USES_MODULE_REF) {
+                    ast.module_ref
+                } else {
+                    Ref::NONE
+                },
+            }),
             commonjs_named_exports_ref: ast.exports_ref,
-            commonjs_module_ref: if ast.flags.contains(AstFlags::USES_MODULE_REF) {
-                ast.module_ref
-            } else {
-                Ref::NONE
-            },
             commonjs_named_exports_deoptimized: flags.wrap == WrapKind::Cjs,
             commonjs_module_exports_assigned_deoptimized: ast
                 .flags

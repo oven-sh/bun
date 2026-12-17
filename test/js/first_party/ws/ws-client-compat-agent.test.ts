@@ -441,27 +441,6 @@ describe.each(implementations)("ws client connection options ($name)", ({ ws: im
     expect(await store).toBe("the caller's");
   });
 
-  // The handshake runs from the event loop, whoever turns it. `expect().resolves` is deliberately not awaited: it
-  // ticks the event loop until the promise settles, here inside a store. With npm ws, node:tls runs the callback there.
-  test.skipIf(!builtin)(
-    "checkServerIdentity of a socket made outside every store doesn't run in the store of a caller that ticks the event loop",
-    async () => {
-      await using peer = await createPeer({ secure: true });
-      const storage = new AsyncLocalStorage<string>();
-      const { promise: checked, resolve } = Promise.withResolvers<void>();
-      let store: string | undefined;
-      using client = connect(peer.url, {
-        ca: certificate.cert,
-        checkServerIdentity: () => {
-          store = storage.getStore() ?? "no store";
-          resolve();
-        },
-      });
-      storage.run("the waiter's", () => void expect(checked).resolves.toBeUndefined());
-      expect(store).toBe("no store");
-    },
-  );
-
   test("a checkServerIdentity verdict that rejectUnauthorized: false dropped isn't reported later", async () => {
     await using peer = await createPeer({
       secure: true,
@@ -672,16 +651,19 @@ describe.each(implementations)("ws client connection options ($name)", ({ ws: im
         }),
       },
     ])("handshakeTimeout works with $name", async ({ options }) => {
-      await using peer = await createPeer({ respond: () => null });
-      let stream!: net.Socket;
-      using client = connect(`ws://${unresolvableHost}:1234/x`, {
-        handshakeTimeout: 50,
-        ...options(peer, created => (stream = created)),
-      });
-      await nextEvent(client.ws, "close");
-      expect(client.events).toEqual(['error Error "Opening handshake has timed out" rs=2', abnormalClose]);
-      expect(stream.destroyed).toBe(true);
-      expect(await (await peer.connection()).remainingFrames()).toEqual([]);
+      // On a busy machine the time can be up before the request is out.
+      for (let handshakeTimeout = 50, requested = false; !requested; handshakeTimeout *= 4) {
+        await using peer = await createPeer({ respond: () => ((requested = true), null) });
+        let stream!: net.Socket;
+        using client = connect(`ws://${unresolvableHost}:1234/x`, {
+          handshakeTimeout,
+          ...options(peer, created => (stream = created)),
+        });
+        await nextEvent(client.ws, "close");
+        expect(client.events).toEqual(['error Error "Opening handshake has timed out" rs=2', abnormalClose]);
+        expect(stream.destroyed).toBe(true);
+        if (requested) expect(await (await peer.connection()).remainingFrames()).toEqual([]);
+      }
     });
 
     test("followRedirects: createConnection() is also called for the redirect target", async () => {

@@ -6,6 +6,7 @@
 //!   converter computes the range itself, `range` comes right after `type`. See [`alternates`].
 //! - oxlint: `type`, the fields in the order of oxc's structs, `start`, `end`, `range`, `parent`. `loc` is inherited. A
 //!   JavaScript file has the same nodes as a TypeScript file, with `null` for whatever is absent.
+//! - Without an ESLint or oxlint config: typescript-estree's, with `start` and `end` before `range`.
 //!
 //! The orders were read off the nodes that espree 11, typescript-estree 8.71.1 and oxlint 1.87 produce for 63,000
 //! files.
@@ -13,9 +14,10 @@
 use super::ast::{self, STRINGS};
 use super::wire;
 use crate::code_path::estree::Tree;
-use crate::estree::{Field, NodeType, Value};
+use crate::estree::{Dialect, Field, NodeType, Role, Value};
 use crate::utils::sort;
 use bun_core::strings;
+use bun_sort::SharedSort;
 use rustc_hash::FxHashMap;
 
 /// A property's content, if it isn't a field. Field numbers are below these.
@@ -114,18 +116,31 @@ enum Layout {
     /// an `Identifier`'s decorators, `?` and type, or a call's type arguments. `ast.rs` doesn't write these. See
     /// [`ast::shortens_nodes`].
     OxlintJavaScript,
+    /// typescript-estree's nodes with `start` and `end`, for a file with no ESLint or oxlint config to match.
+    TypeScriptWithStartEnd,
 }
 
 impl Layout {
-    const ALL: [Layout; 4] = [
+    const ALL: [Layout; 5] = [
         Layout::TypeScript,
         Layout::Espree,
         Layout::Oxlint,
         Layout::OxlintJavaScript,
+        Layout::TypeScriptWithStartEnd,
     ];
 
-    fn is_espree(self) -> bool {
-        self == Layout::Espree
+    fn dialect(self) -> Dialect {
+        match self {
+            Layout::Espree => Dialect::Espree,
+            Layout::TypeScript
+            | Layout::Oxlint
+            | Layout::OxlintJavaScript
+            | Layout::TypeScriptWithStartEnd => Dialect::TypeScript,
+        }
+    }
+
+    fn is_typescript(self) -> bool {
+        matches!(self, Layout::TypeScript | Layout::TypeScriptWithStartEnd)
     }
 
     fn is_oxlint(self) -> bool {
@@ -134,7 +149,7 @@ impl Layout {
 
     fn exceptions(self) -> &'static [u8] {
         match self {
-            Layout::TypeScript => TYPESCRIPT,
+            Layout::TypeScript | Layout::TypeScriptWithStartEnd => TYPESCRIPT,
             Layout::Espree => ESPREE,
             Layout::Oxlint | Layout::OxlintJavaScript => OXLINT,
         }
@@ -171,13 +186,13 @@ impl Names {
 
 /// True if a node omits the field entirely when it has no value, where other fields are `undefined`. Rules check
 /// whether a `Literal` has a `regex`. espree also omits `directive` on a statement that isn't a directive.
-fn can_be_omitted(node_type: NodeType, field: Field, is_espree: bool) -> bool {
+fn can_be_omitted(node_type: NodeType, field: Field, dialect: Dialect) -> bool {
     matches!(
         (node_type, field),
         (NodeType::Literal, Field::Regex | Field::Bigint)
             | (NodeType::JSXText, Field::Bigint)
             | (NodeType::TSModuleDeclaration, Field::Body)
-    ) || (is_espree && field == Field::Directive)
+    ) || (dialect == Dialect::Espree && field == Field::Directive)
 }
 
 /// The properties between `type` and the ones that every node ends with, each as a name and content. `fields` are the
@@ -208,7 +223,7 @@ fn fields_in_order(
     }
     let mut names = shown.to_vec();
     names.retain(|it| !hidden.contains(it));
-    if layout == Layout::TypeScript {
+    if layout.is_typescript() {
         sort::sort_by_cached_key(&mut names, |it| it.to_ascii_lowercase());
         names.extend_from_slice(hidden);
     }
@@ -236,7 +251,7 @@ fn visitor_key_order(layout: Layout) -> Vec<(&'static [u8], u32)> {
     });
     espree.push((b"ExperimentalRestProperty", u32::MAX - ARGUMENT));
     espree.push((b"ExperimentalSpreadProperty", u32::MAX - ARGUMENT));
-    espree.sort_unstable();
+    espree.shared_sort();
     if layout == Layout::TypeScript {
         sort::sort_by_cached_key(&mut typescript, |(name, _)| name.to_ascii_lowercase());
         espree.append(&mut typescript);
@@ -273,7 +288,7 @@ fn oxlint_visitor_key_order(mut all: Vec<(&'static [u8], u32)>) -> Vec<(&'static
     let has_keys = |number: u32| match NodeType::ALL.get(number as usize) {
         Some(it) => {
             let mut fields = it.fields().iter();
-            fields.any(|it| it.is_child && !it.is_hidden && !it.is_espree_only)
+            fields.any(|it| it.is_child() && it.is_in(Dialect::TypeScript))
         }
         None => number != u32::MAX - NO_KEYS,
     };
@@ -314,27 +329,22 @@ pub(super) fn write(out: &mut Vec<u8>) {
     for &node_type in NodeType::ALL {
         words.push(names.add(node_type.name().as_bytes()));
         for (layout, exceptions) in Layout::ALL.into_iter().zip(&exceptions) {
-            let is_espree = layout.is_espree();
+            let dialect = layout.dialect();
             let is_short = layout == Layout::OxlintJavaScript && ast::is_short(node_type);
             let (mut fields, mut hidden, mut shown) = (Vec::new(), Vec::new(), Vec::new());
             let (mut children, mut omittable) = (0, 0);
             for it in node_type.fields() {
-                if it.is_hidden {
+                if it.role == Role::Hidden {
                     hidden.push(it.field.name().as_bytes());
                 }
-                let is_shown = !it.is_hidden
-                    && !(if is_espree {
-                        it.is_typescript_only
-                    } else {
-                        it.is_espree_only
-                    });
+                let is_shown = it.role != Role::Hidden && it.is_in(dialect);
                 if is_shown {
                     shown.push(it.field.name().as_bytes());
                 }
-                if is_shown && !(is_short && it.is_typescript_only) {
+                if is_shown && !(is_short && it.only_in == Some(Dialect::TypeScript)) {
                     let bit = 1 << fields.len();
-                    children |= u32::from(it.is_child) * bit;
-                    omittable |= u32::from(can_be_omitted(node_type, it.field, is_espree)) * bit;
+                    children |= u32::from(it.is_child()) * bit;
+                    omittable |= u32::from(can_be_omitted(node_type, it.field, dialect)) * bit;
                     fields.push(it.field.name().as_bytes());
                 }
             }
@@ -359,6 +369,16 @@ pub(super) fn write(out: &mut Vec<u8>) {
                     &[TYPE_PROPERTY],
                     &[RANGE_PROPERTY, LOC_PROPERTY, PARENT_PROPERTY],
                 ),
+                Layout::TypeScriptWithStartEnd => (
+                    &[TYPE_PROPERTY],
+                    &[
+                        START_PROPERTY,
+                        END_PROPERTY,
+                        RANGE_PROPERTY,
+                        LOC_PROPERTY,
+                        PARENT_PROPERTY,
+                    ],
+                ),
                 Layout::Oxlint | Layout::OxlintJavaScript => (
                     &[TYPE_PROPERTY],
                     &[
@@ -371,24 +391,28 @@ pub(super) fn write(out: &mut Vec<u8>) {
             };
             let properties: Vec<Property> =
                 [outer_properties.0, &middle[..], outer_properties.1].concat();
-            let alternate: Vec<Property> = match (layout, node_type) {
-                (Layout::TypeScript, NodeType::TSModuleDeclaration) => {
+            // `range` where the converter puts it, and `start` and `end` before it.
+            let range: &[Property] = match layout {
+                Layout::TypeScriptWithStartEnd => &[START_PROPERTY, END_PROPERTY, RANGE_PROPERTY],
+                _ => &[RANGE_PROPERTY],
+            };
+            let alternate: Vec<Property> = match (layout.is_typescript(), node_type) {
+                (true, NodeType::TSModuleDeclaration) => {
                     let order = b"kind,body,declare,global,id";
                     let middle = fields_in_order(layout, Some(order), &fields, &hidden, &shown);
                     [outer_properties.0, &middle[..], outer_properties.1].concat()
                 }
                 // `convertTypeAnnotation` and `convertTSTypeParametersToTypeParametersDeclaration` compute both.
-                (
-                    Layout::TypeScript,
-                    NodeType::TSTypeAnnotation | NodeType::TSTypeParameterDeclaration,
-                ) => [
-                    &[TYPE_PROPERTY, LOC_PROPERTY, RANGE_PROPERTY],
+                (true, NodeType::TSTypeAnnotation | NodeType::TSTypeParameterDeclaration) => [
+                    &[TYPE_PROPERTY, LOC_PROPERTY],
+                    range,
                     &middle[..],
                     &[PARENT_PROPERTY],
                 ]
                 .concat(),
-                (Layout::TypeScript, _) => [
-                    &[TYPE_PROPERTY, RANGE_PROPERTY],
+                (true, _) => [
+                    &[TYPE_PROPERTY],
+                    range,
                     &middle[..],
                     &[LOC_PROPERTY, PARENT_PROPERTY],
                 ]

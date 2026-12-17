@@ -3,8 +3,8 @@ use bun_lint::prelude::*;
 /// Disallow unnecessary concatenation of literals or template literals.
 pub struct NoUselessConcat;
 
-const UNEXPECTED_CONCAT: Message =
-    Message::new("unexpectedConcat", "Unexpected string concatenation of literals.");
+const UNEXPECTED_CONCAT: &Message =
+    &Message::new("unexpectedConcat", "Unexpected string concatenation of literals.");
 
 /// Returns the operands, if `e` is a `+`.
 fn as_concatenation(e: Expr<'_>) -> Option<(Expr<'_>, Expr<'_>)> {
@@ -28,7 +28,7 @@ impl Rule for NoUselessConcat {
             return;
         };
         // oxlint doesn't look through parentheses.
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let looks_into = |e: Expr| !(is_oxlint && e.is_parenthesized());
         // `foo + "a" + "b"`
         while let Some((_, inner)) = as_concatenation(left).filter(|_| looks_into(left)) {

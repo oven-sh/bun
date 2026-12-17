@@ -1,0 +1,30 @@
+Let an embedder name the allocator of the buffers for TLS records
+(BORINGSSL_RECORD_BUFFER_MALLOC), whose contents a peer chooses.
+
+--- a/ssl/ssl_buffer.cc
++++ b/ssl/ssl_buffer.cc
+@@ -27,6 +27,15 @@
+ #include "internal.h"
+ 
+ 
++#if defined(BORINGSSL_RECORD_BUFFER_MALLOC)
++// An embedder that keeps memory whose contents a peer chooses apart from other
++// memory names its allocator here. `OPENSSL_system_free` must be able to free
++// what it returns.
++extern "C" void *BORINGSSL_RECORD_BUFFER_MALLOC(size_t size);
++#else
++#define BORINGSSL_RECORD_BUFFER_MALLOC OPENSSL_system_malloc
++#endif
++
+ BSSL_NAMESPACE_BEGIN
+ 
+ // BIO uses int instead of size_t. No lengths will exceed uint16_t, so this will
+@@ -70,7 +79,7 @@ bool SSLBuffer::EnsureCap(size_t header_len, size_t new_cap) {
+     // sensitive data, we allocate with `OPENSSL_system_malloc` rather than
+     // `OPENSSL_malloc` and avoid zeroing on free.
+     new_buf = reinterpret_cast<uint8_t *>(
+-        OPENSSL_system_malloc(new_cap + SSL3_ALIGN_PAYLOAD - 1));
++        BORINGSSL_RECORD_BUFFER_MALLOC(new_cap + SSL3_ALIGN_PAYLOAD - 1));
+     if (new_buf == nullptr) {
+       OPENSSL_PUT_ERROR(SSL, ERR_R_MALLOC_FAILURE);
+       return false;

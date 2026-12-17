@@ -1,7 +1,7 @@
 //! Caches the parts of a type that tsgo stores in fields of the type and assigns on first use:
 //! `ConditionalType.checkType`, `extendsType`, `resolvedTrueType` and `resolvedFalseType`, `MappedType.constraintType`
-//! and `resolvedApparentType`, and `Type.alias`. Also caches the restrictive and permissive instantiations, which tsgo
-//! stores per type in `cachedTypes`.
+//! and `resolvedApparentType`, and `Type.alias`. Also caches the restrictive and permissive instantiations and the
+//! non-distributed form of a conditional type, which tsgo stores per type in `cachedTypes`.
 //!
 //! In this checker a conditional or mapped type is a type node plus a mapper. Deriving a part means looking up the type
 //! of a node and instantiating it. `TypeLinks` caches the derived part per type, so the next read is a single load.
@@ -27,7 +27,7 @@
 use super::*;
 use crate::table::{Id, Packed};
 use smallvec::SmallVec;
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::sync::atomic::AtomicU32;
 
 /// `Type.alias.typeArguments`
@@ -47,7 +47,11 @@ pub(super) enum Kind {
 }
 
 /// Number of cells in a row. A conditional type uses all of them.
-const PARTS: usize = 4;
+const PARTS: usize = 5;
+
+/// The cell of `cachedTypes[CachedTypeKindNonDistributedConditionalType]` in the row of a conditional type, after
+/// those of `cond_piece`.
+pub(super) const NON_DISTRIBUTED_CONDITIONAL_TYPE: usize = 4;
 
 /// `restrictiveMapper`, `permissiveMapper` and `uniqueLiteralMapper`, which are the same for every type.
 #[derive(Copy, Clone, Debug)]
@@ -89,30 +93,45 @@ impl ByType {
     pub(super) fn get(&self, ty: TypeId) -> u32 {
         match ty.local_number() {
             Some(index) => self.own.get(index as usize).copied().unwrap_or(0),
-            None => match self.pages.get(ty.0 as usize / PAGE) {
-                Some(&page) if page != 0 => self.published[page as usize - 1][ty.0 as usize % PAGE],
-                _ => 0,
-            },
+            None => {
+                let page = self.pages.get(ty.0 as usize / PAGE).copied().unwrap_or(0);
+                match self.published.get((page as usize).wrapping_sub(1)) {
+                    Some(numbers) => numbers[ty.0 as usize % PAGE],
+                    None => 0,
+                }
+            }
         }
     }
 
     pub(super) fn set(&mut self, ty: TypeId, number: u32) {
         let Some(index) = ty.local_number() else {
             let at = ty.0 as usize / PAGE;
-            if at >= self.pages.len() {
-                self.pages.resize(at + 1, 0);
-            }
-            if self.pages[at] == 0 {
-                self.published.push([0; PAGE]);
-                self.pages[at] = self.published.len() as u32;
-            }
-            self.published[self.pages[at] as usize - 1][ty.0 as usize % PAGE] = number;
+            let page = match self.pages.get(at) {
+                Some(&page) if page != 0 => page,
+                _ => self.add_page(at),
+            };
+            self.published[page as usize - 1][ty.0 as usize % PAGE] = number;
             return;
         };
         if index as usize >= self.own.len() {
             self.own.resize(index as usize + 1, 0);
         }
         self.own[index as usize] = number;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add_page(&mut self, at: usize) -> u32 {
+        if at >= self.pages.len() {
+            self.pages.resize(at + 1, 0);
+        }
+        if self.published.len() == self.published.capacity() {
+            self.published.reserve_exact(3 * self.published.len() + 4);
+        }
+        self.published.push([0; PAGE]);
+        let page = self.published.len() as u32;
+        self.pages[at] = page;
+        page
     }
 }
 
@@ -129,7 +148,8 @@ pub(super) struct TypeLinks {
     /// 0 if nothing is cached for the type. Otherwise (1 + the index of its row in `parts`) * 2 + its `Kind`.
     rows: ByType,
     /// Each cell is a `Packed` value, or 0 if it's empty. A conditional type's cells are indexed by the `which`
-    /// argument of `cond_piece`, a mapped type's by `MappedPart`.
+    /// argument of `cond_piece`, and `NON_DISTRIBUTED_CONDITIONAL_TYPE` follows. A mapped type's are indexed by
+    /// `MappedPart`.
     parts: Vec<[u32; PARTS]>,
     /// 0 if nothing is cached for the type. Otherwise 1 + the index of its row in `with_fixed_mappers`.
     fixed_mapper_rows: ByType,
@@ -143,8 +163,7 @@ pub(super) struct TypeLinks {
     uncached_derivations: u64,
     /// True if the task has added to `Program::circular_mapped_constraints`. See `Checker::mapped_keys`.
     has_found_circular_mapped_constraint: bool,
-    /// In a `RefCell` because aliases are looked up through `&Checker`.
-    aliases: RefCell<Aliases>,
+    aliases: Cell<Option<Box<Aliases>>>,
 }
 
 impl TypeLinks {
@@ -161,15 +180,18 @@ impl TypeLinks {
             has_found_circular_mapped_constraint,
             aliases,
         } = self;
-        let Aliases { of, cached } = aliases.get_mut();
+
         rows.clear();
         parts.clear();
         fixed_mapper_rows.clear();
         with_fixed_mappers.clear();
         (*restrictive_resets, *uncached_derivations) = (0, 0);
         *has_found_circular_mapped_constraint = false;
-        of.clear();
-        cached.clear();
+        if let Some(aliases) = aliases.get_mut() {
+            let Aliases { of, cached } = &mut **aliases;
+            of.clear();
+            cached.clear();
+        }
     }
 
     /// Returns 0 if the part isn't cached.
@@ -203,7 +225,10 @@ impl TypeLinks {
     #[inline]
     fn with_fixed_mapper(&self, mapper: FixedMapper, ty: TypeId) -> u32 {
         match self.fixed_mapper_rows.get(ty) {
-            0 => 0,
+            0 => {
+                cold_path();
+                0
+            }
             row => self.with_fixed_mappers[row as usize - 1][mapper as usize],
         }
     }
@@ -247,21 +272,27 @@ impl TypeLinks {
     /// Returns `t.alias.symbol`, or `None` if it hasn't been requested yet.
     #[inline]
     pub(super) fn alias_symbol(&self, ty: TypeId) -> Option<Option<Sym>> {
-        let aliases = self.aliases.borrow();
-        match aliases.of.get(ty) {
+        let aliases = self.aliases.replace(None)?;
+        let symbol = match aliases.of.get(ty) {
             0 => None,
             1 => Some(None),
             at => Some(Some(aliases.cached[at as usize - 2])),
-        }
+        };
+        self.aliases.set(Some(aliases));
+        symbol
     }
 
     pub(super) fn cache_alias_symbol(&self, ty: TypeId, alias: Option<Sym>) {
-        let aliases = &mut *self.aliases.borrow_mut();
-        let Some(symbol) = alias else {
-            return aliases.of.set(ty, 1);
+        let mut aliases = self.aliases.take().unwrap_or_default();
+        let number = match alias {
+            Some(symbol) => {
+                aliases.cached.push(symbol);
+                aliases.cached.len() as u32 + 1
+            }
+            None => 1,
         };
-        aliases.cached.push(symbol);
-        aliases.of.set(ty, aliases.cached.len() as u32 + 1);
+        aliases.of.set(ty, number);
+        self.aliases.set(Some(aliases));
     }
 }
 
@@ -312,6 +343,7 @@ impl<'p, 's> Checker<'p, 's> {
         is_settled: impl FnOnce(&Self, &V) -> bool,
     ) -> (V, Option<Stored>) {
         if !self.index_infos_in_instantiation.is_empty() || self.is_innermost_tainted() {
+            cold_path();
             self.links.uncached_derivations += 1;
             return (derive(self), None);
         }
@@ -363,8 +395,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// True if `type_from_node` reads the type of `node` from `Program::type_node_types` and that entry is final.
     pub(super) fn is_type_node_settled(&self, file: FileId, node: TypeNodeId) -> bool {
         let q = Query::TypeNode(file, node);
-        (self.p.type_node_types.get(&self.task, &(file, node))).is_some()
-            && !(self.may_be_in_flight(q) && self.stack.contains(&q))
+        (self.p.type_node_types.get(&self.task, &(file, node))).is_some() && !self.is_in_flight(q)
     }
 }
 
@@ -458,10 +489,10 @@ mod tests {
         let last = MappedPart::ApparentType as usize;
         links.set_cell(mapped, Kind::Mapped, last, 50, Stored::new());
         links.set_cell(conditional, Kind::Conditional, 0, 60, Stored::new());
-        let row = |ty, kind| [0, 1, 2, 3].map(|at| links.cell(ty, kind, at));
-        assert_eq!(row(conditional, Kind::Conditional), [60, 0, 40, 0]);
+        let row = |ty, kind| [0, 1, 2, 3, 4].map(|at| links.cell(ty, kind, at));
+        assert_eq!(row(conditional, Kind::Conditional), [60, 0, 40, 0, 0]);
         assert_eq!(row(conditional, Kind::Mapped), [0; PARTS]);
-        assert_eq!(row(mapped, Kind::Mapped), [0, 50, 0, 0]);
+        assert_eq!(row(mapped, Kind::Mapped), [0, 50, 0, 0, 0]);
         assert_eq!(row(mapped, Kind::Conditional), [0; PARTS]);
         assert_eq!(row(TypeId(8), Kind::Mapped), [0; PARTS]);
     }

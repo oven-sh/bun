@@ -346,7 +346,7 @@ function _addListener(target, type, fn, prepend) {
   if (!events) {
     events = target._events = Object.create(null);
     target._eventsCount = 0;
-  } else if (events.newListener) {
+  } else if (events.newListener !== undefined) {
     target.emit("newListener", type, fn.listener ?? fn);
     // A newListener handler can replace `_events` (e.g. a once wrapper's
     // removeListener dropping the count to 0 installs a fresh object).
@@ -810,11 +810,7 @@ function listenersController() {
   };
 }
 
-const getEventListenersForEventTarget = $newCppFunction(
-  "JSEventTargetNode.cpp",
-  "jsFunctionNodeEventsGetEventListeners",
-  1,
-);
+const getEventListenersForEventTarget = $bindgen("EventTarget.bind.ts", "getEventListeners");
 
 function getEventListeners(emitter, type) {
   if ($isCallable(emitter?.listeners)) {
@@ -845,11 +841,7 @@ function setMaxListeners(n = defaultMaxListeners, ...eventTargets) {
 }
 Object.defineProperty(setMaxListeners, "name", { value: "setMaxListeners" });
 
-const jsEventTargetGetEventListenersCount = $newCppFunction(
-  "JSEventTarget.cpp",
-  "jsEventTargetGetEventListenersCount",
-  2,
-);
+const countEventListenersOfEventTarget = $bindgen("EventTarget.bind.ts", "countEventListeners");
 
 function listenerCount(emitter, type) {
   if ($isCallable(emitter.listenerCount)) {
@@ -857,7 +849,7 @@ function listenerCount(emitter, type) {
   }
 
   // EventTarget
-  const evt_count = jsEventTargetGetEventListenersCount(emitter, type);
+  const evt_count = countEventListenersOfEventTarget(emitter, type);
   if (evt_count !== undefined) return evt_count;
 
   throw $ERR_INVALID_ARG_TYPE("emitter", ["EventEmitter", "EventTarget"], emitter);

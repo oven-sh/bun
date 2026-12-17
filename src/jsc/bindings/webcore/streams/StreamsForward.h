@@ -30,9 +30,14 @@ namespace Zig {
 class GlobalObject;
 }
 
+namespace Bun::Bindgen::Generated {
+class JSReadableSinkController; // a native sink's controller (GeneratedSink.h)
+}
+
 namespace WebCore {
 
-class AbortSignal;
+using Bun::Bindgen::Generated::JSReadableSinkController;
+
 // NOTE: JSDOMGlobalObject is deliberately NOT forward-declared here. In Bun it is not a
 // class but a type alias (`using JSDOMGlobalObject = Zig::GlobalObject;` in
 // ZigGlobalObject.h), so `class JSDOMGlobalObject;` is a typedef-redefinition error.
@@ -123,7 +128,7 @@ enum class SourceKind : uint8_t {
 };
 
 // Which arm runs a writable controller's write/close/abort algorithms.
-// The Bun JSSink layer never uses a WritableStream, so it adds no arm.
+// Bun's native sinks never use a WritableStream, so they add no arm.
 enum class SinkKind : uint8_t {
     JavaScript, // user underlyingSink
     Nothing, // new WritableStream() with no sink
@@ -167,7 +172,7 @@ enum class ControllerKind : uint8_t {
     Default, // JSReadableStreamDefaultController
     Byte, // JSReadableByteStreamController
     Direct, // JSDirectStreamController (Bun `type:"direct"`, JS-consumption path)
-    NativeSink, // a generated JSReadable*Controller JSSink cell (Bun native-sink path)
+    NativeSink, // a JSReadableSinkController (Bun native-sink path)
 };
 
 // Readers & read requests
@@ -241,9 +246,6 @@ static_assert(sizeof(StreamingUTF8DecodeState) == 4);
 // dictionary conversion.
 enum class ReadableStreamType : uint8_t { Bytes };
 
-// WebIDL `enum ReadableStreamReaderMode { "byob" }` (getReader(options).mode)
-enum class ReadableStreamReaderMode : uint8_t { Byob };
-
 } // namespace WebStreams
 } // namespace Bun
 
@@ -253,7 +255,6 @@ namespace WebCore {
 using Bun::WebStreams::BunStreamMode;
 using Bun::WebStreams::ControllerKind;
 using Bun::WebStreams::DirectSinkKind;
-using Bun::WebStreams::ReadableStreamReaderMode;
 using Bun::WebStreams::ReadableStreamState;
 using Bun::WebStreams::ReadableStreamType;
 using Bun::WebStreams::ReaderType;

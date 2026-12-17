@@ -84,7 +84,7 @@ impl Host for Tester<'_> {
             atoms: &Interner::new_in(&names),
             memory: &names,
             skipped_in_comments: &bun_threading::Guarded::new(Vec::new()),
-            out_of_stack: &bun_threading::Guarded::new(Vec::new()),
+            not_type_checked: &bun_threading::Guarded::new(Vec::new()),
             without_include: &bun_threading::Guarded::new(Vec::new()),
             broken_fixes: &bun_threading::Guarded::new(Vec::new()),
             handed_back: &bun_threading::Guarded::new(Vec::new()),
@@ -107,7 +107,7 @@ impl Host for Tester<'_> {
                     );
                     linted.messages
                 }
-                Some(framework) if config.language.is_oxlint => {
+                Some(framework) if config.language.is_oxlint() => {
                     let linted = context.verify_scripts(framework, case.path, case.code, &config);
                     linted.messages
                 }
@@ -197,6 +197,7 @@ fn configuration_case(registry: &Registry, case: &Json) -> Json {
                 plugins_from: None,
                 cascade: 1,
                 named: &[],
+                eslint_major: 8,
             },
             &mut [LegacyFile {
                 path: paths::join(base_path, b".eslintrc.json"),

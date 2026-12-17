@@ -10,6 +10,7 @@
 //! `getDefaultReactImports`, `getNamedReactImports` and the two functions that add to them have one
 //! user, `hook-use-state`, which reads the imports itself.
 
+use crate::util_props::is_required_prop_type;
 use bun_lint::prelude::*;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
 use bun_lint::utils::{estree_parent, estree_span, normalize, sort};
@@ -119,34 +120,45 @@ impl<'a> Queue<'a> {
 
 // ───────────────────────────── what the stages store ─────────────────────────────
 
-/// `type` of a declared prop type.
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) enum PropTypeKind {
-    Shape,
-    Exact,
-    Object,
-    Union,
+/// `type` of a declared prop type, with its `children`.
+#[derive(Clone, Default)]
+pub(crate) enum PropTypeKind<'a> {
+    /// Neither is set.
+    #[default]
+    Any,
+    Shape(DeclaredPropTypes<'a>),
+    Exact(DeclaredPropTypes<'a>),
+    Object(DeclaredPropTypes<'a>),
+    Union(Vec<DeclaredPropType<'a>>),
 }
 
-/// `children` of a declared prop type.
-#[derive(Clone, Default)]
-pub(crate) enum Children<'a> {
+/// `isRequired` of a declared prop type.
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Requirement {
     #[default]
-    None,
-    Named(DeclaredPropTypes<'a>),
-    Union(Vec<DeclaredPropType<'a>>),
+    Unspecified,
+    Required,
+    Optional,
+}
+
+impl Requirement {
+    pub(crate) fn of(prop_type: Expr<'_>) -> Requirement {
+        match is_required_prop_type(prop_type) {
+            true => Requirement::Required,
+            false => Requirement::Optional,
+        }
+    }
 }
 
 /// The result of `buildReactDeclarationTypes` and `DeclarePropTypesForTSTypeAnnotation`. The
 /// default is `{}`, which accepts everything.
 #[derive(Clone, Default)]
 pub(crate) struct DeclaredPropType<'a> {
-    pub(crate) kind: Option<PropTypeKind>,
-    pub(crate) children: Children<'a>,
+    pub(crate) kind: PropTypeKind<'a>,
     pub(crate) full_name: Option<Cow<'a, [u8]>>,
     pub(crate) name: Option<Cow<'a, [u8]>>,
     pub(crate) node: Option<Node<'a>>,
-    pub(crate) is_required: Option<bool>,
+    pub(crate) requirement: Requirement,
 }
 
 /// `declaredPropTypes`, or a shape's `children`. Upstream uses a plain JavaScript object. This only
@@ -236,27 +248,40 @@ impl<'a> DeclaredPropTypes<'a> {
     }
 }
 
+/// The syntax that reads a prop.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum PropRead {
+    /// `props.a`, `props[1]`
+    Member,
+    /// `{ a } = props`, where `node.kind === "init"`
+    PatternKey,
+    /// The same with a number: `{ 1: a } = props`
+    NumericPatternKey,
+}
+
 /// An element of `usedPropTypes`.
 #[derive(Clone)]
 pub(crate) struct UsedPropType<'a> {
     pub(crate) name: &'a [u8],
-    /// `typeof name !== "string"`: a pattern's key `1`, as opposed to the `"1"` of `props[1]`.
-    pub(crate) is_number: bool,
     pub(crate) all_names: SmallVec<[&'a [u8]; 2]>,
     /// The range of `node`.
     pub(crate) at: Span,
-    /// `node.kind === "init"`
-    pub(crate) is_property: bool,
+    pub(crate) read_by: PropRead,
 }
 
 impl<'a> UsedPropType<'a> {
+    /// `typeof name !== "string"`: a pattern's key `1`, as opposed to the `"1"` of `props[1]`.
+    pub(crate) fn is_number(&self) -> bool {
+        self.read_by == PropRead::NumericPatternKey
+    }
+
     /// The key upstream's `usedPropTypesAreEquivalent` compares: `name` and `allNames.join("")`.
     fn equivalence(&self) -> (&'a [u8], bool, Cow<'a, [u8]>) {
         let all_names = match self.all_names.as_slice() {
             [only] => Cow::Borrowed(*only),
             all_names => Cow::Owned(all_names.concat()),
         };
-        (self.name, self.is_number, all_names)
+        (self.name, self.is_number(), all_names)
     }
 }
 
@@ -296,12 +321,19 @@ pub(crate) enum DefaultProps<'a> {
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct ComponentId(u32);
 
+/// How sure the detection is that a node is a component.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Confidence {
+    Banned,
+    Maybe,
+    Certain,
+}
+
 /// A value of upstream's list.
 pub(crate) struct Component<'a> {
     /// [`normalize`]d.
     pub(crate) node: Node<'a>,
-    /// 0: banned, 1: maybe, 2: yes.
-    pub(crate) confidence: u8,
+    pub(crate) confidence: Confidence,
     pub(crate) declared_prop_types: Option<DeclaredPropTypes<'a>>,
     pub(crate) ignore_props_validation: bool,
     /// Append-only. See [`Component::merge_used_prop_types`].
@@ -358,19 +390,20 @@ pub(crate) struct ComponentList<'a> {
 }
 
 impl<'a> ComponentList<'a> {
-    /// Adds a node to the list, or updates it if it's already there. A confidence of 0 is permanent.
-    pub(crate) fn add(&mut self, node: Node<'a>, confidence: u8) -> ComponentId {
+    /// Adds a node to the list, or updates it if it's already there. A ban is permanent.
+    pub(crate) fn add(&mut self, node: Node<'a>, confidence: Confidence) -> ComponentId {
         let known = self.by_id.get(&get_id(node)).copied();
         let (id, before, after) = match known {
             Some(id) => {
                 let component = self.component_mut(id);
                 let before = component.confidence;
-                component.confidence = if confidence == 0 || before == 0 {
-                    0
-                } else {
-                    before.max(confidence)
-                };
-                (id, before, component.confidence)
+                component.confidence =
+                    if confidence == Confidence::Banned || before == Confidence::Banned {
+                        Confidence::Banned
+                    } else {
+                        before.max(confidence)
+                    };
+                (id, Some(before), component.confidence)
             }
             None => {
                 let id = ComponentId(self.list.len() as u32);
@@ -385,11 +418,11 @@ impl<'a> ComponentList<'a> {
                     default_props: None,
                     equivalents: Equivalents::default(),
                 });
-                (id, 0, confidence)
+                (id, None, confidence)
             }
         };
         // A node that starts before `node` can't be inside it, so the cache stays valid for it.
-        if (before >= 1) != (after >= 1)
+        if (before >= Some(Confidence::Maybe)) != (after >= Confidence::Maybe)
             && At::span_and_depth(node).0.start <= self.max_queried_start
         {
             self.enclosing_cache = AncestorMemo::default();
@@ -406,7 +439,7 @@ impl<'a> ComponentList<'a> {
     ) -> Option<ComponentId> {
         let &id = by_id.get(&get_id(node))?;
         let item = list.get(id.0 as usize)?;
-        (item.confidence >= 1).then_some(id)
+        (item.confidence != Confidence::Banned).then_some(id)
     }
 
     /// The component for `node`. `None` if it isn't in the list or is banned.
@@ -440,7 +473,11 @@ impl<'a> ComponentList<'a> {
         let mut enclosing_memo: AncestorMemo<'a, Option<ComponentId>> = AncestorMemo::default();
 
         // Find props used in components for which we are not confident
-        for uncertain in self.list.iter().filter(|it| it.confidence < 2) {
+        for uncertain in self
+            .list
+            .iter()
+            .filter(|it| it.confidence != Confidence::Certain)
+        {
             let component =
                 enclosing_memo.find_with(uncertain.node, estree_parent, |child, parent| {
                     // Stop moving up if we reach a decorator
@@ -453,7 +490,7 @@ impl<'a> ComponentList<'a> {
                 continue;
             };
             let used = uncertain.used_prop_types.iter().flatten();
-            let mut new_used_props = used.filter(|it| !it.is_property).cloned();
+            let mut new_used_props = used.filter(|it| it.read_by == PropRead::Member).cloned();
             let (props_list, equivalents) = used_prop_types.entry(component).or_default();
             equivalents.merge_used_prop_types(props_list, &mut new_used_props);
         }
@@ -461,7 +498,7 @@ impl<'a> ComponentList<'a> {
         // Assign used props in not confident components to the parent component
         let mut list = Vec::new();
         for (component, id) in self.list.iter_mut().zip(0u32..) {
-            if component.confidence < 2 {
+            if component.confidence != Confidence::Certain {
                 continue;
             }
             list.push(ComponentId(id));
@@ -474,7 +511,10 @@ impl<'a> ComponentList<'a> {
 
     /// Number of components with full confidence.
     pub(crate) fn length(&self) -> usize {
-        self.list.iter().filter(|it| it.confidence >= 2).count()
+        self.list
+            .iter()
+            .filter(|it| it.confidence == Confidence::Certain)
+            .count()
     }
 
     pub(crate) fn component(&self, id: ComponentId) -> &Component<'a> {

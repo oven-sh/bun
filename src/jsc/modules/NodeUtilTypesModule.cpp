@@ -1,6 +1,6 @@
 #include "BunClientData.h"
 #include "GeneratedResolveMessage.h"
-#include "JSDOMURL.h"
+#include "GeneratedDOMURL.h"
 #include "JSDOMWrapper.h"
 #include "node/crypto/JSKeyObject.h"
 #include <JavaScriptCore/DateInstance.h>
@@ -14,13 +14,14 @@
 #include <JavaScriptCore/JSSetIterator.h>
 #include <JavaScriptCore/ObjectPrototypeInlines.h>
 #include <cmath>
-#include "JSEventTarget.h"
+#include "GeneratedEventTarget.h"
 #include "JavaScriptCore/TopExceptionScope.h"
 #include "_NativeModule.h"
 
 #include "napi_external.h"
 #include "webcrypto/JSCryptoKey.h"
 #include "webcrypto/JSJsonWebKey.h"
+#include <JavaScriptCore/AOTHost.h>
 #include <JavaScriptCore/AggregateError.h>
 #include <JavaScriptCore/AsyncFunctionPrototype.h>
 #include <JavaScriptCore/BigIntObject.h>
@@ -745,14 +746,30 @@ static bool compareBranch(JSC::JSGlobalObject* globalObject, JSC::MarkedArgument
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
     }
 
-    const bool actualIsURL = actual.isCell() && actual.asCell()->inherits<WebCore::JSDOMURL>();
-    const bool expectedIsURL = expected.isCell() && expected.asCell()->inherits<WebCore::JSDOMURL>();
+    const bool actualIsCryptoKey = actual.isCell() && actual.asCell()->inherits<WebCore::JSCryptoKey>();
+    const bool expectedIsCryptoKey = expected.isCell() && expected.asCell()->inherits<WebCore::JSCryptoKey>();
+    if (actualIsCryptoKey || expectedIsCryptoKey) {
+        if (!actualIsCryptoKey || !expectedIsCryptoKey)
+            return false;
+        auto& actualKey = uncheckedDowncast<WebCore::JSCryptoKey>(actual.asCell())->wrapped();
+        auto& expectedKey = uncheckedDowncast<WebCore::JSCryptoKey>(expected.asCell())->wrapped();
+        if (!Bun::KeyObject::cryptoKeysEqual(actualKey, expectedKey))
+            return false;
+        return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
+    }
+
+    const bool actualIsURL = actual.isCell() && actual.asCell()->inherits<Bun::Bindgen::Generated::JSURL>();
+    const bool expectedIsURL = expected.isCell() && expected.asCell()->inherits<Bun::Bindgen::Generated::JSURL>();
     if (actualIsURL || expectedIsURL) {
         if (!actualIsURL || !expectedIsURL)
             return false;
-        auto& actualURL = uncheckedDowncast<WebCore::JSDOMURL>(actual.asCell())->wrapped();
-        auto& expectedURL = uncheckedDowncast<WebCore::JSDOMURL>(expected.asCell())->wrapped();
-        if (actualURL.href() != expectedURL.href())
+        JSValue actualHref = uncheckedDowncast<Bun::Bindgen::Generated::JSURL>(actual.asCell())->href(globalObject);
+        RETURN_IF_EXCEPTION(scope, false);
+        JSValue expectedHref = uncheckedDowncast<Bun::Bindgen::Generated::JSURL>(expected.asCell())->href(globalObject);
+        RETURN_IF_EXCEPTION(scope, false);
+        bool isSameHref = JSValue::strictEqual(globalObject, actualHref, expectedHref);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (!isSameHref)
             return false;
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
     }
@@ -958,6 +975,13 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsAsyncFunction,
     GET_FIRST_VALUE
 
     auto* function = dynamicDowncast<JSFunction>(value);
+#if ENABLE(AOT)
+    if (value.isCell() && value.asCell()->vm().hasCompiledCode()) {
+        auto declaredAs = JSC::AOT::declaredAs(value.asCell());
+        if (declaredAs != JSC::AOT::DeclaredAs::NotCompiled)
+            return JSValue::encode(jsBoolean(declaredAs == JSC::AOT::DeclaredAs::AsyncFunction || declaredAs == JSC::AOT::DeclaredAs::AsyncGeneratorFunction));
+    }
+#endif
     if (!function || function->isHostFunction())
         return JSValue::encode(jsBoolean(false));
 
@@ -984,6 +1008,13 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsGeneratorFunction,
 {
     GET_FIRST_VALUE
     auto* function = dynamicDowncast<JSFunction>(value);
+#if ENABLE(AOT)
+    if (value.isCell() && value.asCell()->vm().hasCompiledCode()) {
+        auto declaredAs = JSC::AOT::declaredAs(value.asCell());
+        if (declaredAs != JSC::AOT::DeclaredAs::NotCompiled)
+            return JSValue::encode(jsBoolean(declaredAs == JSC::AOT::DeclaredAs::GeneratorFunction || declaredAs == JSC::AOT::DeclaredAs::AsyncGeneratorFunction));
+    }
+#endif
     if (!function || function->isHostFunction())
         return JSValue::encode(jsBoolean(false));
 
@@ -1000,6 +1031,10 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsGeneratorObject,
 {
     GET_FIRST_CELL
 
+#if ENABLE(AOT)
+    if (cell->vm().hasCompiledCode() && JSC::AOT::isGeneratorObject(cell))
+        return JSValue::encode(jsBoolean(true));
+#endif
     return JSValue::encode(jsBoolean(cell->type() == JSGeneratorType || cell->type() == JSAsyncGeneratorType));
 }
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsPromise,
@@ -1084,6 +1119,11 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsModuleNamespaceObject,
         JSC::CallFrame* callframe))
 {
     GET_FIRST_CELL
+
+#if ENABLE(AOT)
+    if (cell->vm().hasCompiledCode() && JSC::AOT::isModuleNamespace(cell))
+        return JSValue::encode(jsBoolean(true));
+#endif
     return JSValue::encode(jsBoolean(cell->type() == ModuleNamespaceObjectType));
 }
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsAnyArrayBuffer,
@@ -1228,7 +1268,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsEventTarget,
         JSC::CallFrame* callframe))
 {
     GET_FIRST_CELL
-    return JSValue::encode(jsBoolean(cell->inherits<WebCore::JSEventTarget>()));
+    return JSValue::encode(jsBoolean(cell->inherits<Bun::Bindgen::Generated::JSEventTarget>()));
 }
 
 namespace Zig {

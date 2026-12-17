@@ -8,8 +8,6 @@ JSC_DECLARE_HOST_FUNCTION(functionBunSleep);
 JSC_DECLARE_HOST_FUNCTION(functionBunDeepEquals);
 JSC_DECLARE_HOST_FUNCTION(functionBunDeepMatch);
 JSC_DECLARE_HOST_FUNCTION(functionBunNanoseconds);
-JSC_DECLARE_HOST_FUNCTION(functionPathToFileURL);
-JSC_DECLARE_HOST_FUNCTION(functionFileURLToPath);
 
 JSC::JSValue constructBunFetchObject(JSC::VM& vm, JSC::JSObject* bunObject);
 JSC::JSObject* createBunObject(JSC::VM& vm, JSC::JSObject* globalObject);

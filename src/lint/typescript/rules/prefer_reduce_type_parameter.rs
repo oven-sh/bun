@@ -7,7 +7,7 @@ use bun_lint::utils::ts_utils::is_static_member_access_of_value;
 /// Enforce using type parameter when calling `Array#reduce` instead of using a type assertion.
 pub struct PreferReduceTypeParameter;
 
-const PREFER_TYPE_PARAMETER: Message = Message::new(
+const PREFER_TYPE_PARAMETER: &Message = &Message::new(
     "preferTypeParameter",
     "Unnecessary assertion: Array#reduce accepts a type parameter for the default value.",
 );
@@ -54,15 +54,15 @@ impl Rule for PreferReduceTypeParameter {
         let (ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. }) = callee.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
-        let is_reduce = match is_oxlint {
+        let tool = cx.language().tool();
+        let is_reduce = match tool {
             // tsgolint uses the checker's `getAccessedPropertyName`.
-            true => {
+            Tool::Oxlint => {
                 // Not `(a?.reduce)(f, x)`, where the parentheses end the chain.
                 !callee.is_chain_root()
                     && matches!(callee.file().type_checker().get_accessed_property_name(callee), Some(b"reduce"))
             }
-            false => is_static_member_access_of_value(callee, &["reduce"]),
+            Tool::Eslint => is_static_member_access_of_value(callee, &["reduce"]),
         };
         if !is_reduce {
             return;
@@ -76,7 +76,7 @@ impl Rule for PreferReduceTypeParameter {
         cx.report(second_arg, PREFER_TYPE_PARAMETER).fix(|fixer| {
             let file = fixer.file();
             let outer = second_arg.span();
-            let (mut fixes, type_annotation) = if is_oxlint {
+            let (mut fixes, type_annotation) = if tool == Tool::Oxlint {
                 // tsgolint produces `reduce<const>(..)`, which doesn't parse.
                 let Some(asserted) = asserted_type else {
                     return Vec::new();

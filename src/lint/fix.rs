@@ -174,11 +174,27 @@ fn has_file_level_tag(content: &[u8]) -> bool {
 }
 
 /// True if `content`, a comment's text, begins a license header.
-fn starts_license(content: &[u8]) -> bool {
+pub fn starts_license(content: &[u8]) -> bool {
+    const STARTS: [&[u8]; 10] = [
+        b"copyright",
+        // Without a year it can be the third item of a list.
+        b"(c) 19",
+        b"(c) 20",
+        "\u{a9}".as_bytes(),
+        b"licensed under ",
+        // Apache's
+        b"licensed to ",
+        // Mozilla's
+        b"this source code form is subject to ",
+        // GNU's
+        b"this file is part of ",
+        b"mit license",
+        b"the mit license",
+    ];
     let is_star = |byte: &&u8| matches!(byte, b'*') || byte.is_ascii_whitespace();
     let stars = content.iter().take_while(is_star).count();
     let text = content.get(stars..).unwrap_or_default();
-    strings::starts_with_case_insensitive_ascii(text, b"copyright")
+    (STARTS.iter()).any(|it| strings::starts_with_case_insensitive_ascii(text, it))
         || strings::contains(content, b"SPDX-License-Identifier")
 }
 
@@ -222,14 +238,22 @@ fn is_file_level_token(comment: &Token) -> bool {
 /// True if `comment` is a directive for the next line, statement or expression. The reader can be a compiler, a linter,
 /// a formatter, a coverage tool or a bundler.
 fn is_next_line_directive(comment: &Token) -> bool {
-    const DIRECTIVES: [&[u8]; 22] = [
+    starts_next_line_directive(comment.text())
+}
+
+/// The same for the `text` of a comment.
+pub fn starts_next_line_directive(text: &[u8]) -> bool {
+    const DIRECTIVES: [&[u8]; 25] = [
         b"@ts-expect-error",
         b"@ts-ignore",
+        b"@deno-types",
         // `$FlowFixMe`, `$FlowIgnore`, `$FlowExpectedError`, `$FlowIssue`
         b"$Flow",
         b"eslint-disable-next-line",
         b"oxlint-disable-next-line",
         b"tslint:disable-next-line",
+        b"nx-ignore-next-line",
+        b"cspell:disable-next-line",
         b"biome-ignore",
         b"deno-lint-ignore",
         b"deno-fmt-ignore",
@@ -250,7 +274,6 @@ fn is_next_line_directive(comment: &Token) -> bool {
     ];
     // TypeScript also reads `/// @ts-ignore` and `/** @ts-ignore */`.
     let is_before_content = |byte: &&u8| matches!(byte, b'/' | b'*') || byte.is_ascii_whitespace();
-    let text = comment.text();
     let start = text.iter().take_while(is_before_content).count();
     let content = text.get(start..).unwrap_or_default();
     // TypeScript matches by prefix, so `@ts-ignore-next-line` works too.
@@ -411,10 +434,7 @@ impl<'a> Fixer<'a> {
 
     /// `replaceText`, `replaceTextRange`
     pub fn replace<'t>(self, at: impl Spanned, text: impl IntoText<'t>) -> Fix {
-        Fix {
-            span: at.span(),
-            text: text.into_text().into_owned(),
-        }
+        Fix::owned(at.span(), text.into_text())
     }
 
     /// `remove`, `removeRange`
@@ -427,22 +447,27 @@ impl<'a> Fixer<'a> {
 
     /// `insertTextBefore`, `insertTextBeforeRange`
     pub fn insert_before<'t>(self, at: impl Spanned, text: impl IntoText<'t>) -> Fix {
-        Fix {
-            span: Span::empty(at.span().start),
-            text: text.into_text().into_owned(),
-        }
+        Fix::owned(Span::empty(at.span().start), text.into_text())
     }
 
     /// `insertTextAfter`, `insertTextAfterRange`
     pub fn insert_after<'t>(self, at: impl Spanned, text: impl IntoText<'t>) -> Fix {
-        Fix {
-            span: Span::empty(at.span().end),
-            text: text.into_text().into_owned(),
-        }
+        Fix::owned(Span::empty(at.span().end), text.into_text())
     }
 }
 
 /// The return type of the function passed to [`Report::fix`](crate::context::Report::fix).
+impl Fix {
+    #[cold]
+    #[inline(never)]
+    fn owned(span: Span, text: std::borrow::Cow<'_, [u8]>) -> Fix {
+        Fix {
+            span,
+            text: text.into_owned(),
+        }
+    }
+}
+
 pub trait IntoFix {
     /// ESLint's `mergeFixes`: merges all the fixes into one. Returns `None` if there are none, or if two overlap.
     fn into_fix(self, file: &File) -> Option<Fix>;

@@ -965,7 +965,7 @@ describe("apply", () => {
     // TODO: simple, multiline, multiple hunks
   });
 
-  // Each of these hits an error path in `parse_apply_args`. The native code must
+  // Each of these hits an error path in `apply`. The native code must
   // surface the failure as a catchable JS exception; it used to return a normal
   // value while the exception was still pending, which aborts debug/ASAN builds
   // with "Unexpected exception observed" (releaseAssertNoException).
@@ -976,7 +976,6 @@ describe("apply", () => {
         "-e",
         `import { patchInternals } from "bun:internal-for-testing";
          try { patchInternals.apply("@@"); console.log("no-error"); } catch (e) { console.log("invalid-patchfile: " + e.message); }
-         try { patchInternals.apply(); console.log("no-error"); } catch (e) { console.log("missing-argument: " + e.message); }
          try { patchInternals.apply("@@", "bun-patch-test-nonexistent-dir"); console.log("no-error"); } catch (e) { console.log("bad-dir: " + e.code); }
          try { patchInternals.apply({ toString() { throw new Error("coerce-fail"); } }, process.cwd()); console.log("no-error"); } catch (e) { console.log("bad-patchfile-arg: " + e.message); }`,
       ],
@@ -988,8 +987,7 @@ describe("apply", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toBe("");
     expect(stdout.trim().split("\n")).toEqual([
-      "invalid-patchfile: bad_header_line failed to parse patchfile",
-      "missing-argument: apply: expected at least 1 argument, got 0",
+      "invalid-patchfile: failed to parse patchfile: bad_header_line",
       "bad-dir: ENOENT",
       "bad-patchfile-arg: coerce-fail",
     ]);
@@ -1746,16 +1744,16 @@ describe("parse", () => {
 
   // No tool that makes patches for packages writes these, and the change in them would be lost.
   test.each([
-    ["a hunk of no file", "@@ -1 +1 @@\n-a\n+b\n", "no_path_given_for_hunk"],
+    ["a hunk of no file", "@@ -1 +1 @@\n-a\n+b\n", "a hunk follows no file path"],
     [
       "a binary patch",
       "diff --git a/a.bin b/a.bin\nindex 2de83dd..842652c 100644\nGIT binary patch\nliteral 3\nKcmZQzWC8#H2LJ>B\n\nliteral 3\nKcmZQzWCj2L2ml2D\n\n",
-      "git_binary_patch_not_supported",
+      'binary patches ("GIT binary patch") are not supported',
     ],
     [
       "a binary patch of a new file",
       "diff --git a/a.bin b/a.bin\nnew file mode 100644\nindex 0000000..842652c\nGIT binary patch\nliteral 3\nKcmZQzWC8#H2LJ>B\n\nliteral 0\nHcmV?d00001\n\n",
-      "git_binary_patch_not_supported",
+      'binary patches ("GIT binary patch") are not supported',
     ],
   ])("refuses %s", (_name, patchfile, error) => {
     expect(() => parse(patchfile)).toThrow(error);

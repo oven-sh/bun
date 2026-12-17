@@ -6,7 +6,7 @@
 //! shims from a proc-macro instead.
 
 use proc_macro::TokenStream;
-use proc_macro2::{Span, TokenStream as TokenStream2};
+use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::{
     FnArg, Ident, ItemFn, LitStr, Token,
@@ -14,107 +14,6 @@ use syn::{
     parse_macro_input,
     spanned::Spanned,
 };
-
-// ──────────────────────────────────────────────────────────────────────────
-// #[bun_jsc::host_fn] / #[bun_jsc::host_fn(export = "Name")]
-// ──────────────────────────────────────────────────────────────────────────
-
-#[derive(Default)]
-struct HostFnArgs {
-    export: Option<LitStr>,
-}
-
-impl Parse for HostFnArgs {
-    fn parse(input: ParseStream) -> syn::Result<Self> {
-        let mut out = HostFnArgs::default();
-        while !input.is_empty() {
-            let ident: Ident = input.parse()?;
-            match ident.to_string().as_str() {
-                "export" => {
-                    input.parse::<Token![=]>()?;
-                    out.export = Some(input.parse()?);
-                }
-                other => {
-                    return Err(syn::Error::new(
-                        ident.span(),
-                        format!("unknown #[host_fn] argument `{other}`"),
-                    ));
-                }
-            }
-            if input.peek(Token![,]) {
-                input.parse::<Token![,]>()?;
-            }
-        }
-        Ok(out)
-    }
-}
-
-/// Emit an extern shim with the JSC calling convention.
-/// The body is duplicated under two `#[cfg]` arms because Rust does not accept
-/// a macro/const in ABI-string position.
-///
-/// `export_name = None` means no `#[export_name]` is emitted (Rust mangling
-/// applies).
-fn jsc_extern_fn(
-    export_name: Option<&str>,
-    sig_args: &TokenStream2,
-    ret: &TokenStream2,
-    body: &TokenStream2,
-) -> TokenStream2 {
-    let export_attr = export_name.map(|n| {
-        let lit = LitStr::new(n, Span::call_site());
-        quote! { #[unsafe(export_name = #lit)] }
-    });
-    quote! {
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        #export_attr
-        #[doc(hidden)]
-        pub unsafe extern "sysv64" fn #sig_args -> #ret { #body }
-
-        #[cfg(not(all(windows, target_arch = "x86_64")))]
-        #export_attr
-        #[doc(hidden)]
-        pub unsafe extern "C" fn #sig_args -> #ret { #body }
-    }
-}
-
-/// Applies to a `fn(global: &JSGlobalObject, frame: &CallFrame) -> JsResult<JSValue>`.
-#[proc_macro_attribute]
-pub fn host_fn(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let args = parse_macro_input!(attr as HostFnArgs);
-    let func = parse_macro_input!(item as ItemFn);
-    expand_host_fn(&args, &func).into()
-}
-
-fn expand_host_fn(args: &HostFnArgs, func: &ItemFn) -> TokenStream2 {
-    let fn_name = &func.sig.ident;
-
-    // No default export name: the bare ident of a common name (`parse`, `crc32`) collides at link time.
-    let export: Option<String> = args.export.as_ref().map(|l| l.value());
-    let shim_ident = format_ident!("__jsc_host_{}", fn_name);
-
-    let shim = jsc_extern_fn(
-        export.as_deref(),
-        &quote! {
-            #shim_ident(
-                __global: *mut ::bun_jsc::JSGlobalObject,
-                __frame: *mut ::bun_jsc::CallFrame,
-            )
-        },
-        &quote! { ::bun_jsc::JSValue },
-        &quote! {
-            // SAFETY: JSC guarantees both pointers are live for the call.
-            let __g = unsafe { &*__global };
-            let __f = unsafe { &*__frame };
-            ::bun_jsc::host_fn::host_fn_result(__g, || #fn_name(__g, __f))
-        },
-    );
-
-    quote! {
-        #func
-        #shim
-    }
-}
 
 // ──────────────────────────────────────────────────────────────────────────
 // #[bun_jsc::host_call] — bare ABI rewrite for non-JSHostFn signatures
@@ -379,47 +278,4 @@ fn classify_uws_arg(ty: &syn::Type) -> UwsArg {
         }
     }
     UwsArg::PassThrough(ty.clone())
-}
-
-/// `#[derive(JsAffine)]` — the struct/enum may be (part of) a job's `Js`
-/// half (`bun_jsc::JobContext::Js`): every field must itself be
-/// `JsAffine`, which the expansion checks with one bound per field type, so
-/// a field that owns process memory (a `Vec`, a `Box`, a C library handle) is
-/// a compile error here rather than a leak-or-UAF decision at teardown.
-#[proc_macro_derive(JsAffine)]
-pub fn derive_js_affine(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as syn::DeriveInput);
-    let name = &input.ident;
-    let (impl_g, ty_g, where_g) = input.generics.split_for_impl();
-    let mut field_tys: Vec<&syn::Type> = Vec::new();
-    match &input.data {
-        syn::Data::Struct(s) => field_tys.extend(s.fields.iter().map(|f| &f.ty)),
-        syn::Data::Enum(e) => {
-            for v in &e.variants {
-                field_tys.extend(v.fields.iter().map(|f| &f.ty));
-            }
-        }
-        syn::Data::Union(u) => {
-            return syn::Error::new_spanned(u.union_token, "JsAffine: unions are not supported")
-                .to_compile_error()
-                .into();
-        }
-    }
-    let checks = field_tys.iter().map(|ty| {
-        quote! { __assert_js_affine::<#ty>(); }
-    });
-    // The field checks sit in an associated const on the type itself, so its
-    // generic parameters are in scope and nothing is left unused.
-    quote! {
-        // SAFETY: every field is `JsAffine` (checked below).
-        unsafe impl #impl_g ::bun_jsc::job::JsAffine for #name #ty_g #where_g {}
-        #[doc(hidden)]
-        impl #impl_g #name #ty_g #where_g {
-            pub const __JS_AFFINE_FIELDS: () = {
-                const fn __assert_js_affine<T: ?Sized + ::bun_jsc::job::JsAffine>() {}
-                #(#checks)*
-            };
-        }
-    }
-    .into()
 }

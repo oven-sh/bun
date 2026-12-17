@@ -1,6 +1,8 @@
 #pragma once
-#include "Bindgen/IDLTypes.h"
+#include "Bindgen/BindgenIDLTypes.h"
 #include "BunIDLConvertBase.h"
+#include "JSDOMConvertNumbers.h"
+#include <JavaScriptCore/DateInstance.h>
 #include <JavaScriptCore/JSBigIntInlines.h>
 #include <JavaScriptCore/MathCommon.h>
 #include <limits>
@@ -139,6 +141,42 @@ struct WebCore::Converter<Bun::Bindgen::IDLStrictDouble> : Bun::DefaultTryConver
         Ctx& ctx)
     {
         ctx.throwNotNumber(globalObject, scope);
+    }
+};
+
+template<>
+struct WebCore::Converter<Bun::Bindgen::IDLStrictFiniteDouble> : Bun::DefaultContextConverter<Bun::Bindgen::IDLStrictFiniteDouble> {
+    static constexpr bool conversionHasSideEffects = false;
+
+    template<Bun::IDLConversionContext Ctx>
+    static double convert(JSC::JSGlobalObject& globalObject, JSC::JSValue value, Ctx& ctx)
+    {
+        if (value.isNumber()) [[likely]]
+            return WebCore::convert<WebCore::IDLDouble>(globalObject, value);
+        auto scope = DECLARE_THROW_SCOPE(JSC::getVM(&globalObject));
+        ctx.throwNotNumber(globalObject, scope);
+        return {};
+    }
+};
+
+template<>
+struct WebCore::Converter<Bun::Bindgen::IDLStrictDoubleOrDate> : Bun::DefaultTryConverter<Bun::Bindgen::IDLStrictDoubleOrDate> {
+    static constexpr bool conversionHasSideEffects = false;
+
+    template<Bun::IDLConversionContext Ctx>
+    static std::optional<double> tryConvert(JSC::JSGlobalObject&, JSC::JSValue value, Ctx&)
+    {
+        if (value.isNumber())
+            return value.asNumber();
+        if (auto* date = dynamicDowncast<JSC::DateInstance>(value))
+            return date->internalNumber();
+        return std::nullopt;
+    }
+
+    template<Bun::IDLConversionContext Ctx>
+    static void throwConversionFailed(JSC::JSGlobalObject& globalObject, JSC::ThrowScope& scope, Ctx& ctx)
+    {
+        ctx.throwTypeMustBe(globalObject, scope, "a number or Date"_s);
     }
 };
 

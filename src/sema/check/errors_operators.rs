@@ -2,20 +2,19 @@
 //! 2860 2861, 7057, and 2364 for `=`.
 //!
 //! Mirrors `checkAssignmentOperator` for `=`, `checkAssertion`, `checkSatisfiesExpression`, `checkTemplateExpression`,
-//! `resolveTaggedTemplateExpression`, `checkInstanceOfExpression` and `checkYieldExpression` in TypeScript 7.0.2's
+//! `resolveTaggedTemplateExpression`, `checkInstanceOfExpression` and `checkYieldExpression` in TypeScript 7.1's
 //! checker.go, and `checkGrammarBigIntLiteral` and `checkGrammarBindingElement` in its grammarchecks.go.
 
 use super::*;
 use crate::bind::Parent;
+use crate::check::services::SignatureKind;
+use crate::check::symbols::IterationProtocol;
 use crate::resolve::ScriptTarget;
 
 impl Checker<'_, '_> {
     /// Runs `check_plain_assignment` for every `a = b`.
     pub(super) fn check_plain_assignments(&mut self, file: FileId) {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        if hir.kind == FileKind::Declaration {
-            return;
-        }
         let index = self.exprs_by_kind(file);
         for &e in index.of(ExprTag::Assign) {
             if let ExprKind::Assign {
@@ -30,9 +29,7 @@ impl Checker<'_, '_> {
 
     /// From `checkAssertion`: 1355.
     pub(super) fn check_const_assertion(&mut self, file: FileId, operand: ExprId) {
-        if !matches!(self.hir(file)[operand].kind, ExprKind::Missing)
-            && !self.is_valid_const_assertion_argument(file, operand)
-        {
+        if !self.is_valid_const_assertion_argument(file, operand) {
             self.error(file, self.hir(file).child(operand), 1355, &[]);
         }
     }
@@ -57,22 +54,23 @@ pub(super) fn check_grammar_rest_element(
     default: ExprId,
 ) {
     if !is_last {
-        c.error(file, name, 2462, &[]);
+        c.early_error_on_node(file, name, 2462, &[]);
     } else if has_property_name {
-        c.error(file, name, 2566, &[]);
+        c.early_error_on_node(file, name, 2566, &[]);
     } else if default.is_some()
         && let Some(start) = start_of_equals_before(c, file, default)
     {
-        c.error_at((file, start, 0), 1186, &[]);
+        c.early_error_at((file, start, 0), 1186, &[]);
     }
 }
 
 // ───────────────────────────── source text ─────────────────────────────
 
-/// `GetEmitScriptTarget`: defaults to the latest standard.
+/// `GetEmitScriptTarget`: defaults to the latest standard. A build writes nothing for an older engine.
 pub(super) fn language_version(c: &Checker<'_, '_>) -> ScriptTarget {
     match c.p.files.options.target {
-        ScriptTarget::None => ScriptTarget::ES2025,
+        _ if c.p.files.is_compile_build() => ScriptTarget::ESNext,
+        ScriptTarget::None => ScriptTarget::ES2026,
         reported => reported,
     }
 }
@@ -123,7 +121,9 @@ pub(super) fn start_of_dots_before(
 /// `isLiteralExpressionOfObject`
 pub(super) fn is_literal_expression_of_object(hir: &File, e: ExprId) -> bool {
     let is_literal = match hir[e].kind {
-        ExprKind::Object(_) | ExprKind::Array(_) | ExprKind::Regex | ExprKind::Class(_) => true,
+        ExprKind::Object(_) | ExprKind::Array(_) | ExprKind::Regex { .. } | ExprKind::Class(_) => {
+            true
+        }
         ExprKind::Fn(f) => hir[f].kind == FnKind::Expr,
         _ => false,
     };
@@ -139,7 +139,7 @@ pub(super) fn invalid_reference_code(
     invalid: u32,
     optional_chain: u32,
 ) -> Option<u32> {
-    match hir[skip_assertions(hir, e)].kind {
+    match hir.checked_kind(skip_assertions(hir, e)) {
         ExprKind::Ident(_)
         | ExprKind::Missing
         | ExprKind::Dot {
@@ -175,6 +175,7 @@ pub(super) fn check_satisfies(
     expr: ExprId,
     source: TypeId,
     ty: TypeNodeId,
+    diagnostic_output: Option<&mut Vec<Reported>>,
 ) {
     let target = c.type_from_node(file, ty);
     if c.is_assignable(source, target) {
@@ -188,7 +189,7 @@ pub(super) fn check_satisfies(
         Some((file, expr)),
         false,
         Some(1360),
-        None,
+        diagnostic_output,
     );
 }
 
@@ -209,8 +210,8 @@ pub(super) fn check_tagged_template(c: &mut Checker<'_, '_>, file: FileId, call:
     let data = c.hir(file)[call];
     let tag = c.type_of_expr(file, data.callee);
     let apparent = c.apparent_type(tag);
-    let calls = c.signatures(apparent, false).len();
-    let constructs = c.signatures(apparent, true).len();
+    let calls = c.signatures(apparent, SignatureKind::Call).len();
+    let constructs = c.signatures(apparent, SignatureKind::Construct).len();
     // `resolveUntypedCall`, `resolveErrorCall`: the template is checked like an untagged one.
     if calls == 0 || c.is_untyped_function_call(tag, apparent, calls, constructs) {
         check_template_spans(c, file, data.args);
@@ -228,7 +229,10 @@ pub(super) fn check_instance_of_expression(
     left: ExprId,
     right: ExprId,
 ) {
-    let l = c.type_of_expr(file, left);
+    let (l, r) = (c.type_of_expr(file, left), c.type_of_expr(file, right));
+    if l == TypeId::SILENT_NEVER || r == TypeId::SILENT_NEVER {
+        return;
+    }
     if !c.is_any(l) && c.is_all_assignable_to_primitives(l) {
         c.error(file, c.hir(file).child(left), 2358, &[]);
     }
@@ -297,7 +301,7 @@ fn is_result_unused(hir: &File, bound: &Bound, mut e: ExprId) -> bool {
 
 /// The end of `checkYieldExpression`: 7057. Nothing specifies the type `yield` evaluates to, and that type matters.
 pub(super) fn check_yield_result(c: &mut Checker<'_, '_>, file: FileId, e: ExprId) {
-    if !c.p.files.options.no_implicit_any {
+    if !c.module_options(file).no_implicit_any {
         return;
     }
     let (hir, bound) = (c.hir(file), c.bound(file));
@@ -311,7 +315,7 @@ pub(super) fn check_yield_result(c: &mut Checker<'_, '_>, file: FileId, e: ExprI
     // `getContextualIterationType`
     if let Some(expected) = c.declared_or_contextual_return_type(file, func, ContextFlags::empty())
         && (!c.is_any(expected)
-            && c.iteration_types(expected, f.flags.contains(Flags::ASYNC))
+            && c.iteration_types(expected, IterationProtocol::of(f.flags))
                 .is_some())
     {
         return;

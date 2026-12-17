@@ -20,32 +20,32 @@ enum Mode {
     Module,
 }
 
-const FUNCTION: Message = Message::new("function", "Use the function form of 'use strict'.");
-const GLOBAL: Message = Message::new("global", "Use the global form of 'use strict'.");
-const MULTIPLE: Message = Message::new("multiple", "Multiple 'use strict' directives.");
-const NEVER: Message = Message::new("never", "Strict mode is not permitted.");
-const UNNECESSARY: Message = Message::new("unnecessary", "Unnecessary 'use strict' directive.");
-const MODULE: Message = Message::new("module", "'use strict' is unnecessary inside of modules.");
-const IMPLIED: Message = Message::new(
+const FUNCTION: &Message = &Message::new("function", "Use the function form of 'use strict'.");
+const GLOBAL: &Message = &Message::new("global", "Use the global form of 'use strict'.");
+const MULTIPLE: &Message = &Message::new("multiple", "Multiple 'use strict' directives.");
+const NEVER: &Message = &Message::new("never", "Strict mode is not permitted.");
+const UNNECESSARY: &Message = &Message::new("unnecessary", "Unnecessary 'use strict' directive.");
+const MODULE: &Message = &Message::new("module", "'use strict' is unnecessary inside of modules.");
+const IMPLIED: &Message = &Message::new(
     "implied",
     "'use strict' is unnecessary when implied strict mode is enabled.",
 );
-const UNNECESSARY_IN_CLASSES: Message = Message::new(
+const UNNECESSARY_IN_CLASSES: &Message = &Message::new(
     "unnecessaryInClasses",
     "'use strict' is unnecessary inside of classes.",
 );
-const NON_SIMPLE_PARAMETER_LIST: Message = Message::new(
+const NON_SIMPLE_PARAMETER_LIST: &Message = &Message::new(
     "nonSimpleParameterList",
     "'use strict' directive inside a function with non-simple parameter list throws a syntax error since ES2016.",
 );
-const WRAP: Message = Message::new(
+const WRAP: &Message = &Message::new(
     "wrap",
     "Wrap {{name}} in a function with 'use strict' directive.",
 );
 
 impl Mode {
     /// The message for a directive that the mode doesn't allow.
-    fn message(self) -> Message {
+    fn message(self) -> &'static Message {
         match self {
             Mode::Never => NEVER,
             Mode::Global => GLOBAL,
@@ -97,9 +97,16 @@ fn is_simple_parameter_list(func: Func<'_>) -> bool {
 struct Surroundings {
     /// The body of a class.
     is_in_class: bool,
-    is_in_function: bool,
-    /// A function with a `'use strict'` directive.
-    is_in_strict_function: bool,
+    functions: OuterFunctions,
+}
+
+/// Whether there are any, and whether one of them has a `'use strict'` directive.
+#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum OuterFunctions {
+    #[default]
+    None,
+    WithoutDirective,
+    WithDirective,
 }
 
 /// Maps a node to the innermost enclosing function with a body, or class whose body contains the node.
@@ -116,8 +123,10 @@ impl Surroundings {
         }) {
             match container {
                 Node::Func(outer) => {
-                    surroundings.is_in_function = true;
-                    surroundings.is_in_strict_function |= has_use_strict_directive(outer);
+                    surroundings.functions = surroundings.functions.max(match has_use_strict_directive(outer) {
+                        true => OuterFunctions::WithDirective,
+                        false => OuterFunctions::WithoutDirective,
+                    });
                 }
                 _ => surroundings.is_in_class = true,
             }
@@ -133,7 +142,7 @@ pub struct State<'a> {
     containers: Containers<'a>,
 }
 
-fn report_directive<'a>(cx: &Cx<'a, Strict>, directive: Stmt<'a>, message: Message, fix: bool) {
+fn report_directive<'a>(cx: &Cx<'a, Strict>, directive: Stmt<'a>, message: &'static Message, fix: bool) {
     let report = cx.report(directive, message);
     if fix {
         report.fix(|fixer| fixer.remove(directive));
@@ -148,7 +157,7 @@ impl Strict {
             return;
         }
         let surroundings = Surroundings::of(func, &mut cx.state.containers);
-        if surroundings.is_in_function || surroundings.is_in_class {
+        if surroundings.functions != OuterFunctions::None || surroundings.is_in_class {
             return;
         }
         if is_simple_parameter_list(func) {
@@ -213,7 +222,7 @@ impl Rule for Strict {
             return;
         } else {
             let surroundings = Surroundings::of(func, &mut cx.state.containers);
-            if surroundings.is_in_strict_function {
+            if surroundings.functions == OuterFunctions::WithDirective {
                 report_directive(cx, first, UNNECESSARY, true);
             } else if surroundings.is_in_class {
                 report_directive(cx, first, UNNECESSARY_IN_CLASSES, true);

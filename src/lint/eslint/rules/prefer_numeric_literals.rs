@@ -5,7 +5,7 @@ use bun_lint::utils::ast_utils::{TokenOrText, can_tokens_be_adjacent};
 /// Disallow `parseInt()` and `Number.parseInt()` in favor of binary, octal, and hexadecimal literals.
 pub struct PreferNumericLiterals;
 
-const USE_LITERAL: Message = Message::new(
+const USE_LITERAL: &Message = &Message::new(
     "useLiteral",
     "Use {{system}} literals instead of {{functionName}}().",
 );
@@ -79,7 +79,7 @@ impl Rule for PreferNumericLiterals {
             .fix(|fixer| {
                 let (file, span) = (fixer.file(), e.span());
                 // oxlint doesn't check for comments.
-                let has_comments = !file.language().is_oxlint && file.comments_in(e).next().is_some();
+                let has_comments = !file.language().is_oxlint() && file.comments_in(e).next().is_some();
                 if has_comments || !is_same_as_literal(value.bytes(), radix) {
                     return None;
                 }

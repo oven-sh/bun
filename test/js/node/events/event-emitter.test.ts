@@ -1,7 +1,8 @@
 import { sleep } from "bun";
 import { describe, expect, mock, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
 import { createRequire } from "module";
+import { join } from "path";
 
 // this is also testing that imports with default and named imports in the same statement work
 // our transpiler transform changes this to a var with import.meta.require
@@ -1144,6 +1145,66 @@ test("once() wrapper releases its target after firing", async () => {
   });
 });
 
+// `this._events` can be the only reference to the native emitter of a receiver, and the conversion of the
+// event name runs user code. In a subprocess because a collected emitter is a use after free.
+describe("native EventEmitter stays alive while a call drops the last reference to it", () => {
+  // [method, its result for one "x" listener, how often that listener runs]
+  test.concurrent.each([
+    ["listenerCount", 1, 0],
+    ["listeners", 1, 0],
+    ["rawListeners", 1, 0],
+    ["emit", true, 1],
+    ["removeAllListeners", "this", 0],
+  ] as const)("%s", async (method, result, fired) => {
+    const src = `
+      const proto = Object.getPrototypeOf(process);
+      const cases = [];
+      for (let i = 0; i < 5; i++) {
+        const holder = {};
+        const state = { fired: 0 };
+        proto.on.call(holder, "x", () => state.fired++);
+        state.emitter = holder._events;
+        state.ref = new WeakRef(state.emitter);
+        delete holder._events;
+        cases.push(state);
+      }
+      // In a later task no frame of this script holds an emitter, and a WeakRef no longer keeps its target.
+      setImmediate(() => {
+        const out = [];
+        for (const state of cases) {
+          const receiver = {
+            get _events() {
+              return state.emitter;
+            },
+          };
+          let alive;
+          const result = proto[${JSON.stringify(method)}].call(receiver, {
+            toString() {
+              state.emitter = undefined;
+              Bun.gc(true);
+              alive = state.ref.deref() !== undefined;
+              return "x";
+            },
+          });
+          out.push({
+            alive,
+            result: Array.isArray(result) ? result.length : result === receiver ? "this" : result,
+            fired: state.fired,
+          });
+        }
+        console.log(JSON.stringify(out));
+      });
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", src], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: JSON.stringify(Array.from({ length: 5 }, () => ({ alive: true, result, fired }))) + "\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
 describe("native EventEmitter propagates an exception from a `_events` getter", () => {
   // The native EventEmitter prototype (process's) reads `this._events` when `this` is not a native
   // emitter; a throwing getter must propagate rather than become "invalid this".
@@ -1205,4 +1266,58 @@ describe("native EventEmitter propagates an exception from a `_events` getter", 
     nativeProto.emit.call(obj, "x");
     expect(fired).toBe(1);
   });
+});
+
+// The loop stands in module code, where the JIT enters it while it runs. An array of 48 or 64 bytes a call is 12 collections or more.
+test.each([
+  ["one listener, no argument", `emitter.on("x", listener);`, `emitter.emit("x")`],
+  ["one listener, one argument", `emitter.on("x", listener);`, `emitter.emit("x", i)`],
+  ["one listener, four arguments", `emitter.on("x", listener);`, `emitter.emit("x", i, i, i, i)`],
+  ["two listeners, one argument", `emitter.on("x", listener); emitter.on("x", () => {});`, `emitter.emit("x", i)`],
+  [
+    "a listener that returns a promise",
+    `const settled = Promise.resolve(); emitter.on("x", () => settled);`,
+    `emitter.emit("x", i)`,
+  ],
+])(
+  "emit() compiled by the JIT makes no array of its arguments: %s",
+  async (_, listen, emit) => {
+    using dir = tempDir("emit-makes-no-array", {
+      "emit.js": `
+      const emitter = new (require("node:events"))();
+      let heard = 0;
+      const listener = () => { heard++; };
+      ${listen}
+      for (let i = 0; i < 2_000_000; i++) ${emit};
+      console.log(require("bun:jsc").numberOfDFGCompiles(emitter.emit));
+    `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), join(String(dir), "emit.js")],
+      env: { ...bunEnv, BUN_JSC_logGC: "1", BUN_JSC_useConcurrentJIT: "0", BUN_GC_TIMER_DISABLE: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(exitCode).toBe(0);
+    if (Number(stdout) === 0 || Number(stdout) >= 1_000_000) return; // This Bun runs without the optimizing JIT.
+    expect(stderr.match(/(Eden|Full)Collection/g)?.length ?? 0).toBeLessThan(6);
+  },
+  60_000,
+);
+
+// One more call for every event with several listeners is a sixth more in the interpreter.
+test("emit() itself calls each of several listeners", () => {
+  const emitter = new EventEmitter();
+  let stack = "";
+  emitter.on("x", () => {});
+  emitter.on("x", function second() {
+    stack = new Error().stack!;
+  });
+  emitter.emit("x");
+  const functions = stack
+    .split("\n")
+    .slice(1, 3)
+    .map(line => line.trim().split(" ")[1]);
+  expect(functions).toEqual(["second", "emit"]);
 });

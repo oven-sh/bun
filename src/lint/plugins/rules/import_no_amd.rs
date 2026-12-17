@@ -6,8 +6,8 @@ use bun_lint::utils::ancestor_memo::AncestorMemo;
 /// Forbid AMD `require` and `define` calls.
 pub struct NoAmd;
 
-const EXPECTED_IMPORTS: Message = Message::new("", "Expected imports instead of AMD {{name}}().");
-const OXLINT: Message = Message::new("", "Do not use AMD `require` and `define` calls.");
+const EXPECTED_IMPORTS: &Message = &Message::new("", "Expected imports instead of AMD {{name}}().");
+const OXLINT: &Message = &Message::new("", "Do not use AMD `require` and `define` calls.");
 
 impl Rule for NoAmd {
     const META: Meta = Meta::plugin(Plugin::Import, "no-amd", Kind::Suggestion);
@@ -36,7 +36,7 @@ impl Rule for NoAmd {
         if !callee.as_ident().is_some_and(|name| name.is_any(&["define", "require"])) {
             return;
         }
-        if !cx.language().is_oxlint {
+        if !cx.language().is_oxlint() {
             if Node::Expr(e).scope().is_top_level_of_module() {
                 cx.report(e, EXPECTED_IMPORTS).data("name", callee.text());
             }

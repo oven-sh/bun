@@ -2,10 +2,11 @@
 //! annotation.
 //!
 //! Mirrors `checkSourceElementUnreachable`, `checkAllCodePathsInNonVoidFunctionReturnOrThrow` and
-//! `checkGeneratorInstantiationAssignabilityToReturnType` in TypeScript 7.0.2's checker.go.
+//! `checkGeneratorInstantiationAssignabilityToReturnType` in TypeScript 7.1's checker.go.
 
 use super::*;
 use crate::bind::{FnOwner, Parent, UNREACHABLE};
+use crate::check::symbols::IterationProtocol;
 
 impl Checker<'_, '_> {
     /// `IsPotentiallyExecutableNode`
@@ -16,9 +17,9 @@ impl Checker<'_, '_> {
             StmtKind::Var(decls) => decls
                 .iter()
                 .any(|d| hir[d].kind != VarKind::Var || hir[d].init.is_some()),
-            // A block and `;` aren't executable, but `with (e) s` is stored as a block.
-            StmtKind::Block(_) => super::errors_statements::is_with_statement(hir, s),
-            StmtKind::Empty
+            // A block and `;` aren't executable.
+            StmtKind::Block(_)
+            | StmtKind::Empty
             | StmtKind::Fn(_)
             | StmtKind::Interface(_)
             | StmtKind::TypeAlias(_)
@@ -38,8 +39,8 @@ impl Checker<'_, '_> {
         let hir = self.hir(file);
         let flow = self.bound(file).flow_of_stmt(s);
         // `ShouldPreserveConstEnums`
-        let preserves_const_enums =
-            self.p.files.options.preserve_const_enums || self.p.files.options.isolated_modules;
+        let options = self.module_options(file);
+        let preserves_const_enums = options.preserve_const_enums || options.isolated_modules;
         match hir[s].kind {
             // The binder doesn't give a class, an enum or a namespace a flow node, so only the reachability that the
             // binder itself determines applies to them.
@@ -97,10 +98,10 @@ impl Checker<'_, '_> {
                 break;
             }
             last = next;
-            self.reported_unreachable_nodes.push(next);
+            self.reported_unreachable_nodes.insert(next);
         }
         let end = self.end_of_stmt(file, last);
-        let is_error = self.p.files.options.allow_unreachable_code == Some(false);
+        let is_error = self.module_options(file).allow_unreachable_code == Some(false);
         let diagnostic = self.new_diagnostic((file, hir[s].start, end), 7027, &[]);
         self.add_error_or_suggestion(is_error, diagnostic);
         true
@@ -125,6 +126,7 @@ impl Checker<'_, '_> {
         {
             return;
         }
+        self.check_type_node(file, node);
         let ty = self.type_from_node(file, node);
         if self.contextual_call_signature(file, func, ty).is_none() {
             let start = start_of_type(hir, node);
@@ -144,6 +146,21 @@ impl Checker<'_, '_> {
         self.maybe_void(t) || self.is_any(t) || t.is_undefined()
     }
 
+    /// `functionHasImplicitReturn` in `checkAllCodePathsInNonVoidFunctionReturnOrThrow` for a function without a return type.
+    /// It checks the callees of the calls in comma expressions (`getEffectsSignature`), but not of other calls.
+    pub(super) fn check_calls_in_comma_expressions(&mut self, file: FileId, func: FnId) {
+        let bound = self.bound(file);
+        if !bound.has_calls_in_comma_expressions {
+            return;
+        }
+        let end = bound.fns[func.idx()].end;
+        if end.is_some() && end != UNREACHABLE {
+            let outer = self.checking_end_of.replace((file, func));
+            self.is_reachable(file, end);
+            self.checking_end_of = outer;
+        }
+    }
+
     /// `checkAllCodePathsInNonVoidFunctionReturnOrThrow`
     pub(super) fn check_all_code_paths_in_non_void_function_return_or_throw(
         &mut self,
@@ -153,6 +170,7 @@ impl Checker<'_, '_> {
         let (hir, bound) = (self.hir(file), self.bound(file));
         let f = &hir[func];
         if !matches!(f.body, FnBody::Block(_))
+            || self.is_left_out(file, func)
             || matches!(
                 f.kind,
                 FnKind::Constructor | FnKind::Setter | FnKind::StaticBlock
@@ -193,10 +211,11 @@ impl Checker<'_, '_> {
             // A getter without a symbol: the setter's parameter annotation, falling back to the type inferred from the
             // body.
             Some(self.return_type_of_fn(file, func))
-        } else if self.p.files.options.no_implicit_returns {
+        } else if self.module_options(file).no_implicit_returns {
             None
         } else {
-            return;
+            self.check_calls_in_comma_expressions(file, func);
+            None
         };
         if let Some(t) = declared
             && (self.maybe_void(t) || self.is_any(t) || t.is_undefined())
@@ -208,21 +227,15 @@ impl Checker<'_, '_> {
             return;
         }
         let has_explicit_return = self.has_explicit_return(file, func);
-        let start = if error_node.is_some() {
-            start_of_type(hir, error_node)
-        } else {
-            self.error_range_of_fn(file, func).0
-        };
         let code = match declared {
             Some(TypeId::NEVER) => 2534,
             Some(_) if !has_explicit_return => 2355,
             Some(t)
-                if self.p.files.options.strict_null_checks
-                    && !self.is_assignable(TypeId::UNDEFINED, t) =>
+                if self.reports_null_checks(file) && !self.is_assignable(TypeId::UNDEFINED, t) =>
             {
                 2366
             }
-            _ if self.p.files.options.no_implicit_returns => {
+            _ if self.module_options(file).no_implicit_returns => {
                 if declared.is_none() {
                     if !has_explicit_return {
                         return;
@@ -235,6 +248,11 @@ impl Checker<'_, '_> {
                 7030
             }
             _ => return,
+        };
+        let start = if error_node.is_some() {
+            start_of_type(hir, error_node)
+        } else {
+            self.error_range_of_fn(file, func).0
         };
         let end = if error_node.is_some() {
             self.end_of_type_node_from(file, error_node, start)
@@ -252,24 +270,54 @@ impl Checker<'_, '_> {
     /// `checkSignatureDeclaration`, `checkGeneratorInstantiationAssignabilityToReturnType`: the generator type built
     /// from the iteration types of a generator function's return type annotation must be assignable to that annotation.
     pub(super) fn check_generator_return_annotation(&mut self, file: FileId, func: FnId) {
-        let hir = self.hir(file);
-        let f = &hir[func];
-        let has_body = has_body(f);
-        if !f.flags.contains(Flags::GENERATOR) || f.ret.is_none() || !has_body {
+        let Some((generator, declared)) = self.generator_comparison(file, func) else {
             return;
+        };
+        self.note_generator_compared(file, func, generator, declared);
+        let hir = self.hir(file);
+        let ret = hir[func].ret;
+        let start = start_of_type(hir, ret);
+        let error_node = (file, start, self.end_of_type_node_from(file, ret, start));
+        self.check_type_assignable_to(generator, declared, Some(error_node), None);
+    }
+
+    /// The two types that `check_generator_return_annotation` compares for `func`: the generator type, and the type of
+    /// the return type annotation. `None` if it compares nothing.
+    pub(super) fn generator_comparison(
+        &mut self,
+        file: FileId,
+        func: FnId,
+    ) -> Option<(TypeId, TypeId)> {
+        let f = &self.hir(file)[func];
+        if !f.flags.contains(Flags::GENERATOR) || f.ret.is_none() || !has_body(f) {
+            return None;
         }
         let declared = self.type_from_node(file, f.ret);
         // A `void` annotation gets 2505 instead.
         if declared == TypeId::VOID {
-            return;
+            return None;
         }
-        let is_async = f.flags.contains(Flags::ASYNC);
-        let start = start_of_type(hir, f.ret);
-        let error_node = (file, start, self.end_of_type_node_from(file, f.ret, start));
-        self.check_generator_instantiation_assignability_to_return_type(
-            declared,
-            is_async,
-            Some(error_node),
-        );
+        let protocol = IterationProtocol::of(f.flags);
+        let generator = self.generator_instantiation_of_return_type(declared, protocol);
+        Some((generator, declared))
+    }
+
+    /// True if the check of an earlier file has asked for `t`, as far as that's known: `callee` is a generator declared
+    /// in such a file, and `is_asked_by_check_of_generator`. That was the first request for `t` unless one of those
+    /// checks inferred the type arguments of a call of `callee` before it got to the declaration.
+    pub(super) fn is_asked_by_earlier_check_of_generator(
+        &mut self,
+        t: TypeId,
+        callee: SigId,
+    ) -> bool {
+        let (Some((file, func, MapperId::IDENTITY)), Some(visited)) =
+            (self.sig_decl(callee), self.task.file)
+        else {
+            return false;
+        };
+        let files = self.files();
+        files.rank_of_file(file) < files.rank_of_file(visited)
+            && self.reports_semantic_errors(file)
+            && self.is_asked_by_check_of_generator(t, file, func)
     }
 }

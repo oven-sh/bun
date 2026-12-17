@@ -1,20 +1,24 @@
-import type { SSLMode } from "./options";
+import type { DefinedPostgresOrMySQLOptions, SSLMode } from "./options";
 import type { Query as QueryType } from "./query";
 import type { ArrayType, DatabaseAdapter, SQLArrayParameter, TransactionCommands } from "./shared";
 
 type SQLResultArray<T> = import("./shared").SQLResultArray<T>;
+type AsyncContext = import("../../node/async_hooks").Frame | undefined;
 
 const {
   SQLQueryFlags,
   onQuerySettled,
   symbols: { _results },
 } = require("internal/sql/query");
-const { SQLDialect, SQLResultArray, isUnsafeTransactionStart } = require("internal/sql/shared");
+// The cast: the checker reports a class that extends a member of the generic `require` as its own base (TS2506).
+const { SQLDialect, SQLResultArray, isUnsafeTransactionStart } =
+  require("internal/sql/shared") as typeof import("./shared").default;
+const { describeAddress } = require("internal/sql/options");
 const AsyncContextFrame = require("internal/async_context_frame");
 const { isStoppedModuleGraphRunning } = require("internal/shared");
-const monotonicNowMs = $bindgen("Timer.bind.ts", "monotonicNowMs");
+const monotonicNowMs: () => number = $bindgen("Timer.bind.ts", "monotonicNowMs");
 /// how many times `bun --hot` has reloaded the program, -1 without --hot
-const hotReloadGeneration = $bindgen("jsc_hooks.bind.ts", "hotReloadGeneration");
+const hotReloadGeneration: () => number = $bindgen("jsc_hooks.bind.ts", "hotReloadGeneration");
 
 const enum PooledConnectionState {
   connecting = 0,
@@ -30,16 +34,8 @@ const enum PooledConnectionFlags {
 }
 export type { PooledConnection };
 
-interface NativeConnection {
-  close(): void;
-  flush(): void;
-  hold(): void;
-  unhold(): void;
-  /// a boolean: the server's word after its last complete reply
-  readonly inTransaction: unknown;
-  /// PostgreSQL, a boolean: the server asked for SASL in the login that is under way or was refused
-  readonly sasl?: unknown;
-}
+/// What the native connections of both drivers have.
+type NativeConnection = $Bindgen.MySQLConnection;
 
 /// A driver ignores the trailing arguments it does not take.
 export type NativeCreateConnection<ConnectionHandle> = (
@@ -49,7 +45,7 @@ export type NativeCreateConnection<ConnectionHandle> = (
   password: string,
   database: string,
   sslmode: SSLMode,
-  tls: Bun.TLSOptions | true | null, // true: an empty TLSOptions
+  tls: Bun.TLSOptions | null,
   query: string,
   path: string,
   onConnected: (err: Error | null, connection: ConnectionHandle) => void,
@@ -109,10 +105,10 @@ class PooledConnection<ConnectionHandle extends NativeConnection = any> {
   async #startConnection() {
     const adapter = this.adapter;
     this.connection = await createPooledConnectionHandle(
-      adapter.createNativeConnection,
+      adapter,
       adapter.connectionInfo,
       adapter.ownerCallback(this.#handleConnected.bind(this)),
-      adapter.ownerCallback(this.#handleClose.bind(this)),
+      adapter.ownerCallback(this.#handleNativeClose.bind(this)),
       adapter.ownerCallback(this.#handleRetire.bind(this)),
       this,
     );
@@ -150,6 +146,10 @@ class PooledConnection<ConnectionHandle extends NativeConnection = any> {
     this.connection = connection;
     this.state = PooledConnectionState.open;
     this.adapter.connectionOpened(this);
+  }
+
+  #handleNativeClose(err: Error | null) {
+    this.#handleClose(this.state === PooledConnectionState.connecting ? this.adapter.withAddress(err) : err);
   }
 
   #handleClose(err: Error | null) {
@@ -388,9 +388,9 @@ function tryOtherPassword(login: Login, err: Error | null, connection: Pick<Nati
  * Resolves the password (which may be a function and/or a promise) and calls
  * the driver's native createConnection with the normalized pool options.
  */
-async function createPooledConnectionHandle<ConnectionHandle>(
-  nativeCreateConnection: NativeCreateConnection<ConnectionHandle>,
-  options: Bun.SQL.__internal.DefinedPostgresOrMySQLOptions,
+async function createPooledConnectionHandle<ConnectionHandle extends NativeConnection>(
+  adapter: BaseSQLAdapter<ConnectionHandle, any>,
+  options: DefinedPostgresOrMySQLOptions,
   onConnected: (err: Error | null, connection: ConnectionHandle) => void,
   onClose: (err: Error | null) => void,
   onRetire: (() => void) | undefined,
@@ -420,7 +420,7 @@ async function createPooledConnectionHandle<ConnectionHandle>(
   // waits for this connection waits.
   if (isStoppedModuleGraphRunning()) return null;
 
-  let password: Bun.MaybePromise<string> | string | undefined | (() => Bun.MaybePromise<string>) = options.password;
+  let password: Promise<string> | string | undefined | (() => Promise<string> | string) = options.password;
 
   if (typeof password === "function") {
     password = password();
@@ -437,34 +437,38 @@ async function createPooledConnectionHandle<ConnectionHandle>(
   const prepared = saslprep(password);
   login.otherPassword ??= options.adapter === "postgres" && prepared !== password;
 
-  return nativeCreateConnection(
-    hostname,
-    Number(port),
-    username || "",
-    password,
-    database || "",
-    sslMode,
-    (tls || null) as Bun.TLSOptions | true | null,
-    query || "",
-    path || "",
-    onConnected,
-    onClose,
-    idleTimeout,
-    connectionTimeout,
-    maxLifetime,
-    !prepare,
-    !!allowPublicKeyRetrieval,
-    onRetire,
-    foundRows,
-    channelBinding === "disable" ? 0 : channelBinding === "require" ? 2 : 1,
-    transform?.column.from,
-    login.saslprep ? prepared : password,
-  );
+  try {
+    return adapter.createNativeConnection(
+      hostname,
+      Number(port),
+      username || "",
+      password,
+      database || "",
+      sslMode,
+      (tls || null) as Bun.TLSOptions | null,
+      query || "",
+      path || "",
+      onConnected,
+      onClose,
+      idleTimeout,
+      connectionTimeout,
+      maxLifetime,
+      !prepare,
+      !!allowPublicKeyRetrieval,
+      onRetire,
+      foundRows,
+      channelBinding === "disable" ? 0 : channelBinding === "require" ? 2 : 1,
+      transform?.column.from,
+      login.saslprep ? prepared : password,
+    );
+  } catch (err) {
+    throw adapter.withAddress(err);
+  }
 }
 
 /// A result of several: CALL <proc>() and a text of several statements.
 function addResult(query: QueryType<any, any>, result: SQLResultArray<unknown>) {
-  const results = query[_results];
+  const results: SQLResultArray<unknown> | SQLResultArray<unknown>[] | null | undefined = query[_results];
   if (!results) {
     query[_results] = result;
   } else if (SQLResultArray.isResult(results)) {
@@ -482,7 +486,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
   extends SQLDialect
   implements DatabaseAdapter<PooledConnection, ConnectionHandle, QueryHandle>
 {
-  public readonly connectionInfo: Bun.SQL.__internal.DefinedPostgresOrMySQLOptions;
+  public readonly connectionInfo: DefinedPostgresOrMySQLOptions;
   public readonly supportsReservedConnections = true;
 
   abstract readonly createNativeConnection: NativeCreateConnection<ConnectionHandle>;
@@ -518,10 +522,10 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
   /// AsyncLocalStorage context the SQL instance was created in. onconnect/onclose run
   /// inside it rather than in whatever context the native callback happens to fire in
   /// (none for a socket event, the close() caller's when the socket closes synchronously).
-  public readonly callbackAsyncContext: unknown;
+  public readonly callbackAsyncContext: AsyncContext;
   /// The Bun.ModuleGraph context frame the SQL instance was created inside of, if any:
   /// every connection of the pool is opened in it, so it belongs to that graph.
-  public readonly ownerGraphFrame: unknown;
+  public readonly ownerGraphFrame: AsyncContext;
 
   /// Calls `dial` as the SQL instance's owner, whoever is calling: a connection is its owner's,
   /// the Bun.ModuleGraph the instance was made in (a redial starts from a close event, which has
@@ -544,6 +548,14 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
     return AsyncContextFrame.run.bind(undefined, graphFrame, callback, undefined);
   }
 
+  /// For an error that native code has just made: its `stack` follows the message until it is first read.
+  public withAddress<T>(err: T): T {
+    if (err instanceof this.ErrorClass && (err as any).code === this.codePrefix + "CONNECTION_REFUSED") {
+      err.message = `Failed to connect to ${describeAddress(this.connectionInfo)}`;
+    }
+    return err;
+  }
+
   public runUserCallback(callback: ((err: Error | null) => void) | undefined, err: Error | null) {
     if (callback) {
       try {
@@ -554,7 +566,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
     }
   }
 
-  constructor(connectionInfo: Bun.SQL.__internal.DefinedPostgresOrMySQLOptions) {
+  constructor(connectionInfo: DefinedPostgresOrMySQLOptions) {
     super();
     this.connectionInfo = connectionInfo;
     this.ownerGraphFrame = AsyncContextFrame.currentGraphFrame();
@@ -780,7 +792,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
         connection.queryCount++;
         this.totalQueries++;
         this.readyConnections.delete(connection);
-        connection.connection.hold();
+        (connection.connection as NativeConnection).hold();
         waiter.onConnected(null, connection);
         return true;
       }
@@ -800,7 +812,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
     if (reserved) {
       connection.flags &= ~PooledConnectionFlags.reserved;
       // closes a connection whose maxLifetime ran out
-      connection.connection.unhold();
+      (connection.connection as NativeConnection).unhold();
     }
     if (this.#closeIfDrained() || connection.state !== PooledConnectionState.open) {
       return;
@@ -956,7 +968,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
       this.closedAtOnce = true;
       this.#teardown();
     } else if (timeout !== undefined && !this.#tornDown) {
-      const timer = setTimeout(BaseSQLAdapter.#closeTimerFired, timeout, this);
+      const timer: NodeJS.Timeout = setTimeout(BaseSQLAdapter.#closeTimerFired, timeout, this);
       timer.unref(); // dont block the event loop
       this.#closeTimers.push(timer);
     }

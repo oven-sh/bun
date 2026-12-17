@@ -8,8 +8,8 @@ use std::cell::RefCell;
 /// Require `let` or `const` instead of `var`.
 pub struct NoVar;
 
-const UNEXPECTED_VAR: Message =
-    Message::new("unexpectedVar", "Unexpected var, use let or const instead.");
+const UNEXPECTED_VAR: &Message =
+    &Message::new("unexpectedVar", "Unexpected var, use let or const instead.");
 
 /// ESLint's `getEnclosingFunctionScope`.
 fn get_enclosing_function_scope(scope: Scope<'_>) -> Option<Scope<'_>> {
@@ -374,8 +374,8 @@ impl Rule for NoVar {
             return;
         }
         let span = statement.span_without_export();
-        let is_oxlint = cx.language().is_oxlint;
-        let is_eslint = !is_oxlint && !cx.language().has_no_foreign_config;
+        let is_oxlint = cx.language().is_oxlint();
+        let is_eslint = !is_oxlint && !cx.language().has_no_foreign_config();
         // ESLint reports every ambient `var` that isn't directly in a `global` block, and projects have comments that
         // disable those reports. ESLint 8 reports that one too. oxlint reports `declare var`, but no `var` in an ambient
         // block.

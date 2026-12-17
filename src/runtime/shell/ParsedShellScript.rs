@@ -4,8 +4,8 @@ use core::sync::atomic::Ordering;
 use bun_core::String as BunString;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{
-    CallFrame, JSGlobalObject, JSPropertyIterator, JSPropertyIteratorOptions, JSValue, JsCell,
-    JsClass as _, JsResult, MarkedArgumentBuffer,
+    JSGlobalObject, JSPropertyIterator, JSPropertyIteratorOptions, JSValue, JsCell, JsClass as _,
+    JsResult, MarkedArgumentBuffer,
 };
 
 use super::env_map::EnvMap;
@@ -16,8 +16,8 @@ use super::{EnvStr, Interpreter};
 pub(crate) use crate::generated_bindgen::parsed_shell_script::js_ParsedShellScript as js;
 
 pub(crate) struct ParsedShellScript {
-    pub args: JsCell<Option<Box<ShellArgs>>>,
-    pub(crate) export_env: JsCell<Option<EnvMap>>,
+    pub args: JsCell<Option<ShellArgs<'static>>>,
+    pub(crate) export_env: JsCell<Option<EnvMap<'static>>>,
     pub(crate) quiet: Cell<bool>,
     pub(crate) cwd: JsCell<Option<BunString>>,
     /// Read-only after construction (set once before the JS wrapper exists).
@@ -56,7 +56,14 @@ impl ParsedShellScript {
     }
 
     // Returns a tuple; callers destructure it.
-    pub(crate) fn take(&self) -> (Box<ShellArgs>, bool, Option<BunString>, Option<EnvMap>) {
+    pub(crate) fn take(
+        &self,
+    ) -> (
+        ShellArgs<'static>,
+        bool,
+        Option<BunString>,
+        Option<EnvMap<'static>>,
+    ) {
         let args = self.args.replace(None).expect("args already taken");
         let quiet = self.quiet.get();
         let cwd = self.cwd.replace(None);
@@ -76,7 +83,8 @@ impl ParsedShellScript {
 
     pub(crate) fn set_env(&self, cx: &mut JsScope<'_>, env: JsLocal<'_>) -> JsResult<()> {
         let global = cx.global();
-        let Some(value1) = env.to_js().get_object() else {
+        let env = env.to_js();
+        let Some(value1) = env.get_object() else {
             return Err(global.throw_invalid_arguments(format_args!("env must be an object")));
         };
 
@@ -106,12 +114,10 @@ impl ParsedShellScript {
             let keyslice = env_bytes(global, "env key", &key)?;
             // errdefer free(keyslice) — Drop on early-return handles this.
             let slice = env_bytes(global, "env value", &value.to_bun_string(global)?)?;
-            let keyref = EnvStr::init_ref_counted(keyslice);
-            let valueref = EnvStr::init_ref_counted(slice);
-
-            env.insert(keyref, valueref);
-            keyref.deref();
-            valueref.deref();
+            env.insert(
+                EnvStr::init_ref_counted(keyslice),
+                EnvStr::init_ref_counted(slice),
+            );
         }
         // Dropping the previous Option<EnvMap> deinits it.
         self.export_env.set(Some(env));
@@ -150,33 +156,28 @@ fn env_bytes(global: &JSGlobalObject, name: &str, str: &BunString) -> JsResult<B
     Ok(bytes.into_boxed_slice())
 }
 
-/// `jsc.MarkedArgumentBuffer.wrap` generates a host-fn shim that allocates a
-/// `MarkedArgumentBuffer` on the C++ stack and forwards to the impl.
-pub(crate) const CREATE_PARSED_SHELL_SCRIPT: bun_jsc::JSHostFnZig =
-    bun_jsc::marked_argument_buffer_wrap!(create_parsed_shell_script_impl);
+pub(crate) fn create_parsed_shell_script<'a>(
+    cx: &mut JsScope<'a>,
+    strings: JsLocal<'a>,
+    template_args: JsLocal<'a>,
+) -> JsResult<JSValue> {
+    let global = cx.global();
+    MarkedArgumentBuffer::new(|buf| {
+        create_parsed_shell_script_impl(global, strings.to_js(), template_args.to_js(), buf)
+    })
+}
 
 fn create_parsed_shell_script_impl(
     global: &JSGlobalObject,
-    callframe: &CallFrame,
+    string_args: JSValue,
+    template_args_js: JSValue,
     marked_argument_buffer: &mut MarkedArgumentBuffer,
 ) -> JsResult<JSValue> {
-    // Box<ShellArgs> drops automatically on every early `return`/`?` below,
-    // so no scopeguard is needed.
-    let mut shargs: Box<ShellArgs> = ShellArgs::init();
-
-    let arguments = callframe.arguments();
-    if arguments.len() < 2 {
-        return Err(global.throw_not_enough_arguments("Bun.$", 2, arguments.len()));
-    }
-    let string_args = arguments[0];
-    let template_args_js = arguments[1];
     let mut template_args = template_args_js.array_iterator(global)?;
 
     // PERF: a stack-fallback allocation may be worth it — profile if hot.
     let mut jsstrings: Vec<BunString> = Vec::with_capacity(4);
 
-    // Uses a global Vec here to sidestep a self-referential borrow against
-    // `shargs`'s arena (it later moves into `ParsedShellScript`).
     let mut script: Vec<u8> = Vec::new();
     shell_cmd_from_js(
         global,
@@ -188,16 +189,7 @@ fn create_parsed_shell_script_impl(
     )?;
     let jsobjs_len = u32::try_from(marked_argument_buffer.size()).expect("int cast");
 
-    // Reshaped for borrowck — `out_parser`/`out_lex_result` borrow
-    // `shargs.__arena`, so they're scoped to a block that ends before
-    // `shargs.script_ast = script` below. The arena reference is taken via raw
-    // pointer so the `&shargs` borrow doesn't outlive the call (the returned
-    // `ast::Script` is lifetime-erased).
-    let arena_ptr: *const bun_alloc::Arena = shargs.arena();
-    let script_ast = {
-        // SAFETY: `shargs` lives on this stack frame for the whole block; arena
-        // is not moved/dropped while `out_parser`/`out_lex_result` borrow it.
-        let arena = unsafe { &*arena_ptr };
+    let shargs = ShellArgs::try_new(|arena| {
         let mut out_parser: Option<bun_shell_parser::Parser<'_>> = None;
         let mut out_lex_result: Option<bun_shell_parser::LexResult<'_>> = None;
         match Interpreter::parse(
@@ -208,7 +200,7 @@ fn create_parsed_shell_script_impl(
             &mut out_parser,
             &mut out_lex_result,
         ) {
-            Ok(ast) => ast,
+            Ok(ast) => Ok(ast),
             Err(err) => {
                 // `out_lex_result.is_some()` ⇔ `err == ParseError::Lex` — `Interpreter::parse`
                 // only populates `out_lex_result` on the Lex error path.
@@ -224,12 +216,10 @@ fn create_parsed_shell_script_impl(
                     return Err(global.throw(format_args!("{}", bstr::BStr::new(errstr))));
                 }
 
-                return Err(global.throw_error(err, "failed to lex/parse shell"));
+                Err(global.throw_error(err, "Failed to parse the shell script"))
             }
         }
-    };
-
-    shargs.set_script_ast(script_ast);
+    })?;
 
     let mut parsed_shell_script = ParsedShellScript {
         args: JsCell::new(Some(shargs)),

@@ -13,13 +13,13 @@
 //! HIR nodes that aren't tsgo nodes: the statement that wraps the contents of a `for` statement's head, the `Pat` of an
 //! omitted element, the `TupleElem` of a plain element, the `Assign` of `{ a = 1 }`, and the placeholders for the
 //! specifier of `import()` and for the empty `{}` of JSX. The heritage elements a class extends after the first have no
-//! `ExpressionWithTypeArguments` around them. A `WithStatement` is a `Block` of two statements.
+//! `ExpressionWithTypeArguments` around them.
 //! tsgo nodes that aren't represented yet, so `parent` skips them: `ParenthesizedType`, tokens.
 
 use crate::atom::{Atom, known};
 use crate::bind::{Decl, Parent};
 use crate::check::spans::{
-    jsx_identifier_end, skip_trivia, skip_trivia_back, start_of_token_before,
+    jsx_identifier_name_end, skip_trivia, skip_trivia_back, start_of_token_before,
 };
 use crate::hir::*;
 use crate::util::SharedSort;
@@ -28,6 +28,20 @@ use std::alloc::Global;
 use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU16, Ordering};
+
+/// `includeArrowFunctions` of `GetThisContainer`
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum IncludeArrowFunctions {
+    No,
+    Yes,
+}
+
+/// `includeClassComputedPropertyName` of `GetThisContainer`
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum IncludeClassComputedPropertyName {
+    No,
+    Yes,
+}
 
 macro_rules! kinds {
     ($($name:ident)*) => {
@@ -60,11 +74,11 @@ kinds! {
     NewKeyword NullKeyword ReturnKeyword SuperKeyword SwitchKeyword ThisKeyword ThrowKeyword TrueKeyword TryKeyword TypeOfKeyword
     VarKeyword VoidKeyword WhileKeyword WithKeyword ImplementsKeyword InterfaceKeyword LetKeyword PackageKeyword PrivateKeyword
     ProtectedKeyword PublicKeyword StaticKeyword YieldKeyword AbstractKeyword AccessorKeyword AsKeyword AssertsKeyword
-    AssertKeyword AnyKeyword AsyncKeyword AwaitKeyword BooleanKeyword ConstructorKeyword DeclareKeyword GetKeyword ImmediateKeyword
+    AssertKeyword AnyKeyword AsyncKeyword AwaitKeyword BooleanKeyword ConstructorKeyword DeclareKeyword GetKeyword
     InferKeyword IntrinsicKeyword IsKeyword KeyOfKeyword ModuleKeyword NamespaceKeyword NeverKeyword OutKeyword ReadonlyKeyword
     RequireKeyword NumberKeyword ObjectKeyword SatisfiesKeyword SetKeyword StringKeyword SymbolKeyword TypeKeyword UndefinedKeyword
     UniqueKeyword UnknownKeyword UsingKeyword FromKeyword GlobalKeyword BigIntKeyword OverrideKeyword OfKeyword DeferKeyword
-    QualifiedName ComputedPropertyName TypeParameter Parameter Decorator PropertySignature PropertyDeclaration MethodSignature
+    SourceKeyword QualifiedName ComputedPropertyName TypeParameter Parameter Decorator PropertySignature PropertyDeclaration MethodSignature
     MethodDeclaration ClassStaticBlockDeclaration Constructor GetAccessor SetAccessor CallSignature ConstructSignature
     IndexSignature TypePredicate TypeReference FunctionType ConstructorType TypeQuery TypeLiteral ArrayType TupleType OptionalType
     RestType UnionType IntersectionType ConditionalType InferType ParenthesizedType ThisType TypeOperator IndexedAccessType
@@ -94,6 +108,7 @@ kinds! {
 
 impl Kind {
     /// `IsFunctionLikeDeclaration`
+    #[inline]
     pub fn is_function_like_declaration(self) -> bool {
         use Kind::*;
         matches!(
@@ -118,6 +133,7 @@ impl Kind {
     }
 
     /// `IsFunctionLikeKind`
+    #[inline]
     pub fn is_function_like(self) -> bool {
         use Kind::*;
         self.is_function_like_declaration()
@@ -151,7 +167,6 @@ impl Kind {
                     | UndefinedKeyword
                     | NeverKeyword
                     | IntrinsicKeyword
-                    | ExpressionWithTypeArguments
                     | JSDocAllType
                     | JSDocNullableType
                     | JSDocNonNullableType
@@ -177,6 +192,7 @@ impl Kind {
     }
 
     /// `IsClassLike`
+    #[inline]
     pub fn is_class_like(self) -> bool {
         matches!(self, Kind::ClassDeclaration | Kind::ClassExpression)
     }
@@ -222,7 +238,7 @@ parts! {
     Extends = 6,
     /// The `HeritageClause` with the `implements` keyword.
     Implements = 7,
-    /// The `ExpressionWithTypeArguments` a class extends: `GetExtendsHeritageClauseElement`.
+    /// The `ExpressionWithTypeArguments` a class extends: `GetClassExtendsHeritageElement`.
     Base = 8,
     /// The `VariableDeclarationList`. In the head of a `for`, the statement it belongs to isn't a tsgo node.
     DeclarationList = 9,
@@ -247,8 +263,8 @@ parts! {
     NameLiteral = 19,
     /// `Namespace` of a `JsxNamespacedName`. It belongs to the HIR node of the tag name, or of the attribute.
     Namespace = 20,
-    /// The `QualifiedName` that ends with a name, which is a `PropertyAccessExpression` in a heritage clause. It
-    /// belongs to the HIR node of that name.
+    /// The `QualifiedName` that ends with a name, which is a `PropertyAccessExpression` in an
+    /// `ExpressionWithTypeArguments`. It belongs to the HIR node of that name.
     Qualified = 21,
     /// The literal of a `LiteralType`; the `SymbolKeyword` of `unique symbol`.
     Literal = 22,
@@ -282,6 +298,11 @@ impl Node {
     #[inline]
     pub fn is_some(self) -> bool {
         self.0 != u32::MAX
+    }
+    /// `None` for `NONE`.
+    #[inline]
+    pub fn some(self) -> Option<Node> {
+        self.is_some().then_some(self)
     }
     /// Returns the HIR node that this is, or is a part of.
     #[inline]
@@ -356,9 +377,9 @@ macro_rules! node_vectors {
             /// where `v` collects the parts that have children.
             fn children_of_all_rows<V: FnMut(Node) -> bool>(
                 &self,
-                v: &mut Children<'_, '_, V>,
+                v: &mut Children<'_, '_, true, V>,
                 current_node: &Cell<Node>,
-                open: &RefCell<Vec<Node>>,
+                open: &OpenParts,
             ) {
                 let bases = &self.bases.0;
                 $(for i in 0..self.$field.len() as u32 {
@@ -382,7 +403,11 @@ macro_rules! node_vectors {
                 if let Some(part) = node.part() {
                     return NodeData::Part(part, node.row());
                 }
-                let vector = bases.partition_point(|&base| base <= node.0) - 1;
+                let after = bases.binary_search_by(|&base| match base <= node.0 {
+                    true => std::cmp::Ordering::Less,
+                    false => std::cmp::Ordering::Greater,
+                });
+                let vector = after.unwrap_or_else(|after| after) - 1;
                 let index = node.0 - bases[vector];
                 match vector {
                     $($index => NodeData::$variant($id(index)),)*
@@ -450,6 +475,10 @@ pub trait ToNode: Copy {
     fn to_child(self, file: &File) -> Node {
         self.to_node(file)
     }
+    #[inline]
+    fn to_node_inline(self, file: &File) -> Node {
+        self.to_node(file)
+    }
 }
 
 macro_rules! rows_are_nodes {
@@ -482,7 +511,7 @@ impl ToNode for TupleElemId {
     /// An element without a name, `?` or `...` is represented by its type.
     fn to_node(self, file: &File) -> Node {
         match file.tuple_elems.get(self.idx()) {
-            Some(element) if element.name.is_none() && !element.optional && !element.rest => {
+            Some(element) if element.name.is_none() && element.form == TupleElemForm::Required => {
                 element.ty.row(file)
             }
             Some(_) => self.row(file),
@@ -500,8 +529,13 @@ impl ToNode for Node {
 
 impl ToNode for ExprId {
     fn to_node(self, file: &File) -> Node {
+        self.to_node_inline(file)
+    }
+
+    #[inline]
+    fn to_node_inline(self, file: &File) -> Node {
         match file.exprs.get(self.idx()).map(|e| e.kind) {
-            Some(ExprKind::Fn(f)) => f.to_node(file),
+            Some(ExprKind::Fn(f)) => node_of_function(file, f),
             Some(_) => self.row(file),
             None => Node::NONE,
         }
@@ -523,6 +557,11 @@ impl ToNode for FnId {
         let function = file.owners().fns.get(self.idx());
         function.copied().unwrap_or(Node::NONE)
     }
+}
+
+#[inline(never)]
+fn node_of_function(file: &File, f: FnId) -> Node {
+    f.to_node(file)
 }
 
 impl ToNode for ClassId {
@@ -612,15 +651,84 @@ impl ToNode for Parent {
     }
 }
 
-/// `Visitor`, and the file that the ids passed to it belong to.
-struct Children<'a, 's, V: FnMut(Node) -> bool + ?Sized> {
+/// `Visitor`, and the file that the ids passed to it belong to. `FOR_PARENTS`: false if a parenthesized expression is
+/// visited as its `ParenthesizedExpression`, which requires a search, and a name without child rows is visited too.
+struct Children<'a, 's, const FOR_PARENTS: bool, V: FnMut(Node) -> bool + ?Sized> {
     file: &'a File<'s>,
     visit: &'a mut V,
-    /// True if a parenthesized expression is visited as its `ParenthesizedExpression`, which requires a search.
-    with_parentheses: bool,
 }
 
-impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
+/// The kind of a member. `is_in_class` is called where that decides it.
+pub(crate) fn kind_of_member(kind: MemberKind, is_in_class: impl Fn() -> bool) -> Kind {
+    match kind {
+        MemberKind::Property if is_in_class() => Kind::PropertyDeclaration,
+        MemberKind::Property => Kind::PropertySignature,
+        MemberKind::Method if is_in_class() => Kind::MethodDeclaration,
+        MemberKind::Method => Kind::MethodSignature,
+        MemberKind::Getter => Kind::GetAccessor,
+        MemberKind::Setter => Kind::SetAccessor,
+        MemberKind::Constructor => Kind::Constructor,
+        MemberKind::CallSignature => Kind::CallSignature,
+        MemberKind::ConstructSignature => Kind::ConstructSignature,
+        MemberKind::IndexSignature => Kind::IndexSignature,
+        MemberKind::StaticBlock => Kind::ClassStaticBlockDeclaration,
+    }
+}
+
+struct OpenParts {
+    top: Cell<Node>,
+    below: RefCell<Vec<Node>>,
+    count_below: Cell<usize>,
+}
+
+impl Default for OpenParts {
+    fn default() -> Self {
+        OpenParts {
+            top: Cell::new(Node::NONE),
+            below: RefCell::default(),
+            count_below: Cell::new(0),
+        }
+    }
+}
+
+impl OpenParts {
+    #[inline]
+    fn push(&self, part: Node) {
+        let covered = self.top.replace(part);
+        if covered.is_some() {
+            self.push_below(covered);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_below(&self, part: Node) {
+        self.below.borrow_mut().push(part);
+        self.count_below.set(self.count_below.get() + 1);
+    }
+
+    #[inline]
+    fn pop(&self) -> Option<Node> {
+        let top = self.top.get();
+        if top.is_none() {
+            return None;
+        }
+        self.top.set(match self.count_below.get() {
+            0 => Node::NONE,
+            _ => self.pop_below(),
+        });
+        Some(top)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pop_below(&self) -> Node {
+        self.count_below.set(self.count_below.get() - 1);
+        self.below.borrow_mut().pop().unwrap_or(Node::NONE)
+    }
+}
+
+impl<const FOR_PARENTS: bool, V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, FOR_PARENTS, V> {
     /// `node.ForEachChild`. `data` is what `node` refers to. A caller that knows it statically gets specialized to that
     /// one match arm.
     #[inline(always)]
@@ -631,7 +739,10 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
             NodeData::File => self.list(file.body),
             NodeData::Part(part, row) => self.part_of(part, row),
             NodeData::Expr(e) => self.expr(e, node),
-            NodeData::Stmt(s) => self.span(file.stmt_modifiers(s)) || self.stmt(s, node),
+            NodeData::Stmt(s) => {
+                !file.modifiers_of_stmts.is_empty() && self.span(file.stmt_modifiers(s))
+                    || self.stmt(s, node)
+            }
             NodeData::Type(t) => self.ty(t, node),
             NodeData::Pat(p) => match file[p].kind {
                 PatKind::Missing | PatKind::Ident(_) => false,
@@ -660,8 +771,9 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
             }
             NodeData::Member(m) => {
                 let member = &file[m];
+                let visits_name = !FOR_PARENTS || matches!(member.key, PropKey::Computed(_));
                 self.span(member.modifiers)
-                    || self.one(file.name(node))
+                    || visits_name && self.one(file.name_of_member(m, node))
                     || member.func.is_some() && self.function(member.func, node)
                     // For an accessor and an index signature it duplicates the function's return type.
                     || member.func.is_none() && self.one(member.ty)
@@ -670,8 +782,11 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
             NodeData::Prop(p) => {
                 let (property, method) = (&file[p], file.method_of(p));
                 let value = file.exprs.get(property.value.idx()).map(|e| e.kind);
+                let visits_name = !FOR_PARENTS
+                    || property.kind == PropKind::Shorthand
+                    || matches!(property.key, PropKey::Computed(_));
                 !file.modifiers_of_props.is_empty() && self.span(file.prop_modifiers(p))
-                    || self.one(file.name(node))
+                    || visits_name && self.one(file.name_of_prop(p, node))
                     || self.one(file.jsdoc_type(JsDocTypeOwner::Prop(p)))
                     || match (property.kind, value) {
                         _ if method.is_some() => self.function(method, node),
@@ -705,8 +820,8 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
 
     /// `children` for the parts in `open`, and for the parts in those.
     #[inline]
-    fn children_of_parts(&mut self, current_node: &Cell<Node>, open: &RefCell<Vec<Node>>) {
-        while let Some(part) = { open.borrow_mut().pop() } {
+    fn children_of_parts(&mut self, current_node: &Cell<Node>, open: &OpenParts) {
+        while let Some(part) = open.pop() {
             current_node.set(part);
             if let Some(which) = part.part() {
                 self.part_of(which, part.row());
@@ -716,10 +831,10 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
 
     /// `visit`
     fn one(&mut self, id: impl ToNode) -> bool {
-        let node = if self.with_parentheses {
-            id.to_child(self.file)
+        let node = if FOR_PARENTS {
+            id.to_node_inline(self.file)
         } else {
-            id.to_node(self.file)
+            id.to_child(self.file)
         };
         node.is_some() && (self.visit)(node)
     }
@@ -732,18 +847,33 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
     /// `visitNodeList`
     fn list<T: ToNode + From<u32>>(&mut self, list: IdList<T>) -> bool {
         let file = self.file;
-        file.ids(list).any(|id| self.one(id))
+        for id in file.ids(list) {
+            if self.one(id) {
+                return true;
+            }
+        }
+        false
     }
 
     /// `visitNodeList`
     fn span<T: ToNode + From<u32>>(&mut self, span: Span<T>) -> bool {
-        span.iter().any(|id| self.one(id))
+        for id in span.iter() {
+            if self.one(id) {
+                return true;
+            }
+        }
+        false
     }
 
     /// `visitNodeList` for expressions or types that are each wrapped in `part`.
     fn wrapped<T: Row + From<u32>>(&mut self, list: IdList<T>, part: Part) -> bool {
         let file = self.file;
-        file.ids(list).any(|e| self.one(e.row(file).with(part)))
+        for e in file.ids(list) {
+            if self.one(e.row(file).with(part)) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Visits a JSX element's child or an attribute's initializer. Text, a string and an element are visited as
@@ -751,7 +881,7 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
     fn jsx_child(&mut self, e: ExprId) -> bool {
         match self.file.exprs.get(e.idx()).map(|e| e.kind) {
             None => false,
-            Some(ExprKind::Jsx(_)) => self.one(e),
+            Some(ExprKind::Jsx(_) | ExprKind::JsxText(_)) => self.one(e),
             Some(ExprKind::String(_)) if jsx_expression_around(self.file, e).is_none() => {
                 self.one(e)
             }
@@ -795,6 +925,7 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
             || self.span(func.params)
             || self.one(func.ret)
             || self.one(self.file.jsdoc_type(JsDocTypeOwner::Fn(f)))
+            || self.one(self.file.jsdoc_type(JsDocTypeOwner::Arguments(f)))
             || match func.body {
                 FnBody::None => false,
                 FnBody::Block(_) => self.one(node.with(Part::Body)),
@@ -807,7 +938,7 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
         let class = &self.file[c];
         let extends = class.extends.is_some() || !class.other_extends.is_empty();
         let implements = !class.implements.is_empty() || !class.other_implements.is_empty();
-        self.one(self.file.name(node))
+        !FOR_PARENTS && self.one(self.file.name(node))
             || self.span(class.type_params)
             || self.part(node, Part::Extends, extends)
             || self.part(node, Part::Implements, implements)
@@ -817,13 +948,13 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
     fn call(&mut self, c: CallId) -> bool {
         let call = &self.file[c];
         self.one(call.callee)
-            || self.list(self.file.list_at(call.type_args))
+            || !call.type_args.is_empty() && self.list(self.file.list_at(call.type_args))
             || self.list(call.args)
     }
 
     fn expr(&mut self, e: ExprId, node: Node) -> bool {
         let file = self.file;
-        match file[e].kind {
+        match file.checked_kind(e) {
             ExprKind::Missing
             | ExprKind::Ident(_)
             | ExprKind::PrivateIdentifier(_)
@@ -834,7 +965,8 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
             | ExprKind::False
             | ExprKind::Number(_)
             | ExprKind::BigInt(_)
-            | ExprKind::Regex => false,
+            | ExprKind::Regex { .. }
+            | ExprKind::JsxText(_) => false,
             ExprKind::String(_) => {
                 file.is_namespaced_tag_name(e)
                     && (self.one(node.with(Part::Namespace))
@@ -853,10 +985,11 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
             }
             ExprKind::Array(elements) => self.list(elements),
             ExprKind::Object(properties) => self.span(properties),
-            ExprKind::Fn(f) => self.one(file.name(node)) || self.function(f, node),
+            ExprKind::Fn(f) => !FOR_PARENTS && self.one(file.name(node)) || self.function(f, node),
             ExprKind::Class(c) => self.span(file[c].modifiers) || self.class(c, node),
             ExprKind::Dot { obj, .. } => {
-                !file.is_import_keyword(obj) && self.one(obj) || self.one(node.with(Part::Name))
+                !file.is_import_keyword(obj) && self.one(obj)
+                    || !FOR_PARENTS && self.one(node.with(Part::Name))
             }
             ExprKind::Index { obj, index, .. } => self.one(obj) || self.one(index),
             ExprKind::Call(c) | ExprKind::New(c) => self.call(c),
@@ -903,7 +1036,7 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
                         .any(|child| self.jsx_child(child))
                     || self.one(node.with(Part::Closing))
             }
-            ExprKind::ImportCall { args } => {
+            ExprKind::ImportCall { args, .. } => {
                 self.one(node.with(Part::Keyword))
                     || self.list(file.type_args_of_import_call(args))
                     // `import()`: the placeholder for the specifier isn't a node.
@@ -920,29 +1053,33 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
             StmtKind::Break(label) | StmtKind::Continue(label) => {
                 self.part(node, Part::Label, label.is_some())
             }
-            StmtKind::Expr(e) | StmtKind::Return(e) | StmtKind::Throw(e) => self.one(e),
+            StmtKind::Expr(e)
+            | StmtKind::Directive { expr: e, .. }
+            | StmtKind::Return(e)
+            | StmtKind::Throw(e) => self.one(e),
             StmtKind::ExportDefault(e) | StmtKind::ExportAssign(e) => {
                 self.one(file.jsdoc_type(JsDocTypeOwner::Export(s))) || self.one(e)
             }
             StmtKind::Var(_) => self.one(node.with(Part::DeclarationList)),
-            StmtKind::Fn(f) => self.one(file.name(node)) || self.function(f, node),
+            StmtKind::Fn(f) => !FOR_PARENTS && self.one(file.name(node)) || self.function(f, node),
             StmtKind::Class(c) => self.class(c, node),
             StmtKind::Interface(i) => {
                 let interface = &file[i];
                 let extends = !interface.extends.is_empty() || !interface.other_heritage.is_empty();
-                self.one(node.with(Part::Name))
+                !FOR_PARENTS && self.one(node.with(Part::Name))
                     || self.span(interface.type_params)
                     || self.part(node, Part::Extends, extends)
                     || self.span(interface.members)
             }
             StmtKind::TypeAlias(a) => {
-                self.one(node.with(Part::Name))
+                !FOR_PARENTS && self.one(node.with(Part::Name))
                     || self.span(file[a].type_params)
                     || self.one(file[a].ty)
             }
             StmtKind::Enum(e) => self.one(node.with(Part::Name)) || self.span(file[e].members),
             StmtKind::Module(m) => {
                 self.one(node.with(Part::Name))
+                    || self.one(file[m].attributes)
                     || match file.nested_namespace(m) {
                         Some(nested) => self.one(nested),
                         None => self.part(node, Part::Body, file[m].has_body),
@@ -962,11 +1099,7 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
             } => self.for_initializer(left) || self.one(expr) || self.one(body),
             StmtKind::While { test, body } => self.one(test) || self.one(body),
             StmtKind::DoWhile { body, test } => self.one(body) || self.one(test),
-            // The statement that wraps the object of a `with` isn't a node.
-            StmtKind::Block(statements) if file.is_with_statement(s) => {
-                let (object, body) = (file.id_at(statements, 0), file.id_at(statements, 1));
-                matches!(file[object].kind, StmtKind::Expr(e) if self.one(e)) || self.one(body)
-            }
+            StmtKind::With { object, body } => self.one(object) || self.one(body),
             StmtKind::Block(statements) => self.list(statements),
             StmtKind::Switch { expr, .. } => self.one(expr) || self.one(node.with(Part::Body)),
             StmtKind::Try {
@@ -1072,7 +1205,11 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
 
     fn part_of(&mut self, part: Part, row: Node) -> bool {
         let file = self.file;
-        let (statement, jsx) = (file.statement_at(row), file.jsx_at(row));
+        let data = file.data(row);
+        let statement = match data {
+            NodeData::Stmt(s) => Some(file[s].kind),
+            _ => None,
+        };
         match part {
             Part::Label
             | Part::BindingsName
@@ -1083,7 +1220,7 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
             | Part::Specifier
             | Part::Namespace
             | Part::LocalName => false,
-            Part::Keyword => self.part(row, Part::Name, file.is_deferred_import_call(row)),
+            Part::Keyword => self.part(row, Part::Name, file.is_import_call_with_phase(row)),
             Part::Literal => {
                 file.kind_of_part(part, row) == Kind::PrefixUnaryExpression
                     && self.one(row.with(Part::Operand))
@@ -1091,7 +1228,7 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
             Part::ConstType => self.one(row.with(Part::Name)),
             // The placeholder for the empty `{}` is positioned at the brace. The dots of `{...e}` belong to the
             // `JsxExpression`.
-            Part::JsxExpression => match file.data(row) {
+            Part::JsxExpression => match data {
                 NodeData::Expr(e) => match file[e].kind {
                     ExprKind::Missing if file.text.get(file[e].pos as usize) == Some(&b'{') => {
                         false
@@ -1108,8 +1245,7 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
                     self.one(row.with(Part::NameLiteral))
                 }
                 (_, NameKind::Jsx) => {
-                    file.colon_of_jsx_name(file.start_of_part(part, row))
-                        .is_some()
+                    file.kind_of_name(part, row) == Kind::JsxNamespacedName
                         && (self.one(row.with(Part::Namespace))
                             || self.one(row.with(Part::LocalName)))
                 }
@@ -1157,7 +1293,7 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
                 }) || self.one(row)
             }
             Part::Span => {
-                (match file.data(row) {
+                (match data {
                     NodeData::Expr(e) => self.one(e),
                     _ => self.one(row),
                 }) || self.one(row.with(Part::Tail))
@@ -1194,7 +1330,7 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
                 }
                 _ => false,
             },
-            Part::Opening => match jsx {
+            Part::Opening => match file.jsx_at(row) {
                 Some(jsx) => {
                     self.one(jsx.tag)
                         || self.list(jsx.type_args)
@@ -1202,8 +1338,8 @@ impl<V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, V> {
                 }
                 None => false,
             },
-            Part::Closing => jsx.is_some_and(|jsx| self.one(jsx.close_tag)),
-            Part::Attributes => jsx.is_some_and(|jsx| self.span(jsx.attrs)),
+            Part::Closing => (file.jsx_at(row)).is_some_and(|jsx| self.one(jsx.close_tag)),
+            Part::Attributes => (file.jsx_at(row)).is_some_and(|jsx| self.span(jsx.attrs)),
         }
     }
 }
@@ -1213,14 +1349,6 @@ impl<'s> File<'s> {
     #[inline]
     pub fn node(&self, id: impl ToNode) -> Node {
         id.to_node(self)
-    }
-
-    /// Returns the statement kind of `row`, if it's a statement.
-    fn statement_at(&self, row: Node) -> Option<StmtKind> {
-        match self.data(row) {
-            NodeData::Stmt(s) => Some(self[s].kind),
-            _ => None,
-        }
     }
 
     /// Returns the JSX element or fragment at `row`, if it's one.
@@ -1237,6 +1365,15 @@ impl<'s> File<'s> {
 
     #[inline]
     fn parents(&self) -> &Parents {
+        match (self.lazy.cells.parents).get() {
+            Some(parents) => parents,
+            None => self.init_parents(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_parents(&self) -> &Parents {
         (self.lazy.cells.parents).get_or_init(|| self.compute_parents())
     }
 
@@ -1247,6 +1384,105 @@ impl<'s> File<'s> {
             Some(&parent) => parent,
             None => self.parent_of_part(node),
         }
+    }
+
+    /// The nearest node above `node` that can hold a declaration. A walk of these skips the operators of a long expression and
+    /// the tests of a long `else if`.
+    pub fn nearest_holder(&self, node: Node) -> Node {
+        // Most are found in fewer steps than a table of the file is worth.
+        const STEPS_WITHOUT_TABLE: usize = 16;
+        let mut at = self.parent(node);
+        for _ in 0..STEPS_WITHOUT_TABLE {
+            if !self.holds_no_declaration(at) {
+                return at;
+            }
+            at = self.parent(at);
+        }
+        match self.holds_no_declaration(at) {
+            true => self.nearest_holders()[at.idx()],
+            false => at,
+        }
+    }
+
+    fn nearest_holders(&self) -> &[Node] {
+        (self.lazy.cells.nearest_holders).get_or_init(|| self.compute_nearest_holders())
+    }
+
+    fn compute_nearest_holders(&self) -> Box<[Node]> {
+        const UNKNOWN: Node = Node(u32::MAX - 1);
+        let rows = &self.parents().rows;
+        let mut holders = vec![UNKNOWN; rows.len()];
+        let mut below: Vec<usize> = Vec::new();
+        for start in 0..rows.len() {
+            let mut at = start;
+            let holder = loop {
+                if holders[at] != UNKNOWN {
+                    break holders[at];
+                }
+                below.push(at);
+                let parent = rows[at];
+                if !self.holds_no_declaration(parent) {
+                    break parent;
+                }
+                at = parent.idx();
+            };
+            for node in below.drain(..) {
+                holders[node] = holder;
+            }
+        }
+        holders.into()
+    }
+
+    fn holds_no_declaration(&self, node: Node) -> bool {
+        let is_declaration = |statement: StmtId| {
+            statement.is_some()
+                && matches!(
+                    self[statement].kind,
+                    StmtKind::Enum(_) | StmtKind::Module(_) | StmtKind::Fn(_) | StmtKind::Class(_)
+                )
+        };
+        match self.data(node) {
+            NodeData::Expr(_) | NodeData::Paren(_) => true,
+            NodeData::Stmt(statement) => match self[statement].kind {
+                StmtKind::If { yes, no, .. } => !is_declaration(yes) && !is_declaration(no),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// How many HIR nodes the most deeply nested one has above it.
+    pub fn deepest_nesting(&self) -> u32 {
+        const UNKNOWN: u32 = u32::MAX;
+        let rows = &self.parents().rows;
+        let mut depths = vec![UNKNOWN; rows.len()];
+        let mut below: Vec<usize> = Vec::new();
+        let mut deepest = 0;
+        for start in 0..rows.len() {
+            let mut at = start;
+            let mut above = loop {
+                if depths[at] != UNKNOWN {
+                    break Some(depths[at]);
+                }
+                below.push(at);
+                let mut parent = rows[at];
+                // A part may be around its own HIR node (`Part::Span`).
+                while parent.is_some() && parent.part().is_some() {
+                    parent = self.parent_of_part(parent);
+                }
+                match parent {
+                    Node::NONE => break None,
+                    parent => at = parent.idx(),
+                }
+            };
+            while let Some(node) = below.pop() {
+                let depth = above.map_or(0, |above| above + 1);
+                depths[node] = depth;
+                above = Some(depth);
+            }
+            deepest = deepest.max(depths[start]);
+        }
+        deepest
     }
 
     fn parent_of_part(&self, node: Node) -> Node {
@@ -1323,7 +1559,8 @@ impl<'s> File<'s> {
                     | ExprKind::Number(_)
                     | ExprKind::String(_)
                     | ExprKind::BigInt(_)
-                    | ExprKind::Regex
+                    | ExprKind::Regex { .. }
+                    | ExprKind::JsxText(_)
                     | ExprKind::ImportMeta
                     | ExprKind::NewTarget(_)
             ),
@@ -1376,7 +1613,7 @@ impl<'s> File<'s> {
         let mut rows = vec![Node::NONE; total as usize];
         let mut wrapper_parents = Vec::new();
         // The current HIR node or part, and the parts of that HIR node that have children.
-        let (current_node, open) = (Cell::new(Node::NONE), RefCell::new(Vec::new()));
+        let (current_node, open) = (Cell::new(Node::NONE), OpenParts::default());
         let mut visit_part = |child: Node, part: Part, rows: &mut [Node]| {
             let node = current_node.get();
             match part {
@@ -1390,6 +1627,11 @@ impl<'s> File<'s> {
                 }
                 // The name of an expression or a statement is an identifier.
                 Part::Name if child.row().0 < self.bases.0[2] => return,
+                Part::Name | Part::PropertyName
+                    if !self.may_have_child_rows(NodeData::Part(part, child.row()), child) =>
+                {
+                    return;
+                }
                 Part::Label
                 | Part::BindingsName
                 | Part::NameLiteral
@@ -1405,7 +1647,7 @@ impl<'s> File<'s> {
                 // Derived from the HIR node.
                 _ => {}
             }
-            open.borrow_mut().push(child);
+            open.push(child);
         };
         // Most children are HIR nodes. The parts are handled behind a `dyn`, so that the rest is small enough to inline.
         let visit_part: &mut dyn FnMut(Node, Part, &mut [Node]) = &mut visit_part;
@@ -1419,7 +1661,6 @@ impl<'s> File<'s> {
         let mut v = Children {
             file: self,
             visit: &mut visit,
-            with_parentheses: false,
         };
         self.children_of_all_rows(&mut v, &current_node, &open);
         // The parentheses are inserted afterwards, because their list is short, whereas a lookup in it for every
@@ -1433,7 +1674,9 @@ impl<'s> File<'s> {
             }
         }
         // The later entry wins here too.
-        wrapper_parents.shared_sort_by_key(|&(inner, _)| inner);
+        if !wrapper_parents.is_sorted_by_key(|&(inner, _)| inner) {
+            wrapper_parents.shared_sort_by_key(|&(inner, _)| inner);
+        }
         wrapper_parents.dedup_by(|later, retained| {
             let is_same = later.0 == retained.0;
             if is_same {
@@ -1507,25 +1750,46 @@ impl<'s> File<'s> {
         self[e].pos < open_parenthesis(self, operand).unwrap_or(self[operand].pos)
     }
 
-    /// A `with` statement is stored as a block of its object and its body, positioned at the keyword.
-    pub(crate) fn is_with_statement(&self, s: StmtId) -> bool {
-        let statement_text = self.text.get(self[s].start as usize..);
-        matches!(self[s].kind, StmtKind::Block(list) if list.len() == 2)
-            && statement_text.is_some_and(|text| text.starts_with(b"with"))
+    /// True if the const assertion `e` was made from a `@type {const}` tag (`makeNewCast`), so nothing of it but its
+    /// operand is in the source.
+    pub(crate) fn is_reparsed_const_assertion(&self, e: ExprId, operand: ExprId) -> bool {
+        let last = parentheses_around(self, operand).last();
+        let (pos, end) = last.map_or((self[operand].pos, self[operand].end), |p| (p.1, p.2));
+        (self[e].pos, self[e].end) == (pos, end)
     }
 
     /// Returns the position of the `:` of the `JsxNamespacedName` that starts at `pos`, or `None` if the name there is
-    /// a plain identifier.
+    /// a plain identifier. The name before the `:` can be missing, with or without a `#name` in its place.
     fn colon_of_jsx_name(&self, pos: u32) -> Option<u32> {
-        let colon = skip_trivia(&self.text, jsx_identifier_end(&self.text, pos as usize));
+        let end = jsx_identifier_name_end(&self.text, pos as usize);
+        let colon = skip_trivia(&self.text, end);
         (self.text.get(colon) == Some(&b':')).then_some(colon as u32)
+    }
+
+    /// Returns where the half `part` of the `JsxNamespacedName` of `row` is, and true if it's a missing identifier. A
+    /// missing one follows the `#name` that `parseJsxIdentifierName` consumed for it, or else is at a token that isn't
+    /// a name.
+    fn half_of_jsx_name(&self, part: Part, row: Node) -> (u32, bool) {
+        let name = self.start(self.parent_of_part(row.with(part)));
+        let token = match part {
+            Part::Namespace => name,
+            _ => match self.colon_of_jsx_name(name) {
+                Some(colon) => self.token_after(colon + 1),
+                None => return (0, false),
+            },
+        };
+        let end = jsx_identifier_name_end(&self.text, token as usize) as u32;
+        match self.text.get(token as usize) {
+            Some(b'#') if end > token => (end, true),
+            _ => (token, end == token),
+        }
     }
 
     /// True if `e` is a JSX tag name of the form `a:b`. Other strings are ruled out by position. A string literal
     /// starts with its quote, and `JsxText` starts after a `>` or a `}`.
     fn is_namespaced_tag_name(&self, e: ExprId) -> bool {
         let pos = self[e].pos as usize;
-        !matches!(self.text.get(pos), None | Some(b'"' | b'\'' | b'`' | b'#'))
+        !matches!(self.text.get(pos), None | Some(b'"' | b'\'' | b'`'))
             && matches!(
                 self.text[..skip_trivia_back(&self.text, pos)].last(),
                 Some(b'<' | b'/')
@@ -1542,11 +1806,10 @@ impl<'s> File<'s> {
                 .is_some_and(|rest| rest.starts_with(b"import"))
     }
 
-    /// `import.defer("m")`
-    fn is_deferred_import_call(&self, row: Node) -> bool {
-        !self.deferred_import_calls.is_empty()
-            && matches!(self.data(row), NodeData::Expr(e) if matches!(self[e].kind, ExprKind::ImportCall { args, .. }
-                if self.deferred_import_calls.iter().any(|call| call.0 == self.id_at(args, 0))))
+    /// `import.defer("m")`, `import.source("m")`
+    fn is_import_call_with_phase(&self, row: Node) -> bool {
+        matches!(self.data(row), NodeData::Expr(e) if matches!(self[e].kind, ExprKind::ImportCall { phase, .. }
+            if phase != ImportPhase::Evaluation))
     }
 
     fn is_self_closing(&self, j: JsxId) -> bool {
@@ -1563,7 +1826,7 @@ impl<'s> File<'s> {
     }
 
     /// Returns the key of a member, property, binding element or enum member, and its syntactic form.
-    pub(crate) fn key_of(&self, row: Node) -> (PropKey, NameKind) {
+    pub fn key_of(&self, row: Node) -> (PropKey, NameKind) {
         match self.data(row) {
             NodeData::Member(m) => {
                 let flags = self[m].flags;
@@ -1600,6 +1863,7 @@ impl<'s> File<'s> {
                 ExprKind::Ident(text)
                 | ExprKind::PrivateIdentifier(text)
                 | ExprKind::String(text)
+                | ExprKind::JsxText(text)
                 | ExprKind::BigInt(text) => text,
                 _ => Atom::NONE,
             },
@@ -1636,7 +1900,7 @@ impl<'s> File<'s> {
                 self.key_of(row).0.name().unwrap_or(Atom::NONE)
             }
             NodeData::Part(Part::Name, row) => match self.data(row) {
-                NodeData::Expr(e) => match self[e].kind {
+                NodeData::Expr(e) => match self.checked_kind(e) {
                     ExprKind::Dot { name, .. } | ExprKind::NewTarget(name) => name,
                     ExprKind::AsConst(_) => known::r#const,
                     ExprKind::Fn(f) => self[f].name,
@@ -1685,7 +1949,7 @@ impl<'s> File<'s> {
             }
         };
         match self.data(node) {
-            NodeData::Expr(e) => match self[e].kind {
+            NodeData::Expr(e) => match self.checked_kind(e) {
                 ExprKind::Dot { .. } | ExprKind::ImportMeta | ExprKind::NewTarget(_) => {
                     node.with(Part::Name)
                 }
@@ -1704,22 +1968,8 @@ impl<'s> File<'s> {
                 | StmtKind::ExportAsNamespace(_) => node.with(Part::Name),
                 _ => Node::NONE,
             },
-            NodeData::Member(m) => match self[m].kind {
-                MemberKind::Property
-                | MemberKind::Method
-                | MemberKind::Getter
-                | MemberKind::Setter => node.with(Part::Name),
-                _ => Node::NONE,
-            },
-            // The name of `{ a }` and of `{ a = 1 }` is an expression.
-            NodeData::Prop(p) if self[p].kind == PropKind::Shorthand => {
-                match self.exprs.get(self[p].value.idx()).map(|e| e.kind) {
-                    Some(ExprKind::Assign { target, .. }) => self.node(target),
-                    _ => self.node(self[p].value),
-                }
-            }
-            NodeData::Prop(p) if self[p].kind == PropKind::Spread => Node::NONE,
-            NodeData::Prop(_) => node.with(Part::Name),
+            NodeData::Member(m) => self.name_of_member(m, node),
+            NodeData::Prop(p) => self.name_of_prop(p, node),
             NodeData::EnumMember(_)
             | NodeData::TypeParam(_)
             | NodeData::ImportSpec(_)
@@ -1749,6 +1999,29 @@ impl<'s> File<'s> {
         }
     }
 
+    #[inline]
+    fn name_of_member(&self, m: MemberId, node: Node) -> Node {
+        match self[m].kind {
+            MemberKind::Property | MemberKind::Method | MemberKind::Getter | MemberKind::Setter => {
+                node.with(Part::Name)
+            }
+            _ => Node::NONE,
+        }
+    }
+
+    #[inline]
+    fn name_of_prop(&self, p: PropId, node: Node) -> Node {
+        match self[p].kind {
+            // The name of `{ a }` and of `{ a = 1 }` is an expression.
+            PropKind::Shorthand => match self.exprs.get(self[p].value.idx()).map(|e| e.kind) {
+                Some(ExprKind::Assign { target, .. }) => self.node(target),
+                _ => self.node(self[p].value),
+            },
+            PropKind::Spread => Node::NONE,
+            _ => node.with(Part::Name),
+        }
+    }
+
     /// `node.PropertyName()`
     pub fn property_name(&self, node: Node) -> Node {
         let exists = match self.data(node) {
@@ -1771,11 +2044,7 @@ impl<'s> File<'s> {
 
     /// `node.ForEachChild`: the children in source order, until `visit` returns true.
     pub fn for_each_child(&self, node: Node, visit: &mut dyn FnMut(Node) -> bool) -> bool {
-        let mut v = Children {
-            file: self,
-            visit,
-            with_parentheses: true,
-        };
+        let mut v = Children::<false, _> { file: self, visit };
         v.children(self.data(node), node)
     }
 
@@ -1786,6 +2055,15 @@ impl<'s> File<'s> {
 
     #[inline]
     fn owners(&self) -> &Owners {
+        match (self.lazy.cells.owners).get() {
+            Some(owners) => owners,
+            None => self.init_owners(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_owners(&self) -> &Owners {
         (self.lazy.cells.owners).get_or_init(|| self.compute_owners())
     }
 
@@ -1844,14 +2122,33 @@ impl<'s> File<'s> {
         }
     }
 
+    /// `kind` for a check that runs in almost every file, and would make each of them allocate `known_kinds`.
+    pub(crate) fn kind_uncached(&self, node: Node) -> Kind {
+        self.kind_from_hir(node)
+    }
+
     /// Returns the kind of each HIR node that `kind` has computed, and 0, which is `Kind::Unknown`, for the others.
     #[inline]
     fn known_kinds(&self) -> &[AtomicU16] {
+        match (self.lazy.cells.kinds).get() {
+            Some(kinds) => &**kinds,
+            None => self.init_known_kinds(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_known_kinds(&self) -> &[AtomicU16] {
         let total = self.bases.0[VECTORS] as usize;
         (self.lazy.cells.kinds).get_or_init(|| AtomicU16::zeroed_slice_in(total, Global))
     }
 
+    #[cold]
+    #[inline(never)]
     fn compute_kind(&self, node: Node) -> Kind {
+        if let Some(part) = node.part() {
+            return self.kind_of_part(part, node.row());
+        }
         let kind = self.kind_from_hir(node);
         if let Some(known) = self.known_kinds().get(node.idx()) {
             known.store(kind as u16, Ordering::Relaxed);
@@ -1880,20 +2177,8 @@ impl<'s> File<'s> {
             NodeData::Param(_) => Kind::Parameter,
             NodeData::TypeParam(_) => Kind::TypeParameter,
             NodeData::Member(m) => {
-                let is_in_class = self.class_of(self.parent(node)).is_some();
-                match self[m].kind {
-                    MemberKind::Property if is_in_class => Kind::PropertyDeclaration,
-                    MemberKind::Property => Kind::PropertySignature,
-                    MemberKind::Method if is_in_class => Kind::MethodDeclaration,
-                    MemberKind::Method => Kind::MethodSignature,
-                    MemberKind::Getter => Kind::GetAccessor,
-                    MemberKind::Setter => Kind::SetAccessor,
-                    MemberKind::Constructor => Kind::Constructor,
-                    MemberKind::CallSignature => Kind::CallSignature,
-                    MemberKind::ConstructSignature => Kind::ConstructSignature,
-                    MemberKind::IndexSignature => Kind::IndexSignature,
-                    MemberKind::StaticBlock => Kind::ClassStaticBlockDeclaration,
-                }
+                let is_in_class = || self.class_of(self.parent(node)).is_some();
+                kind_of_member(self[m].kind, is_in_class)
             }
             NodeData::Prop(p) => {
                 let is_attribute = self[p].name_kind == NameKind::Jsx;
@@ -1921,7 +2206,7 @@ impl<'s> File<'s> {
             NodeData::ImportSpec(_) => Kind::ImportSpecifier,
             NodeData::ExportSpec(_) => Kind::ExportSpecifier,
             NodeData::TupleElem(e) if self[e].name.is_some() => Kind::NamedTupleMember,
-            NodeData::TupleElem(e) if self[e].rest => Kind::RestType,
+            NodeData::TupleElem(e) if self[e].is_rest() => Kind::RestType,
             NodeData::TupleElem(_) => Kind::OptionalType,
             NodeData::Modifier(m) => match self[m].kind {
                 ModifierKind::Decorator(_) => Kind::Decorator,
@@ -1933,7 +2218,7 @@ impl<'s> File<'s> {
     }
 
     fn kind_of_part(&self, part: Part, row: Node) -> Kind {
-        let statement = match self.data(row) {
+        let statement = || match self.data(row) {
             NodeData::Stmt(s) => Some(self[s].kind),
             _ => None,
         };
@@ -1947,7 +2232,7 @@ impl<'s> File<'s> {
                 Kind::StringLiteral
             }
             Part::NameLiteral => Kind::NumericLiteral,
-            Part::Body => match statement {
+            Part::Body => match statement() {
                 Some(StmtKind::Module(_)) => Kind::ModuleBlock,
                 Some(StmtKind::Switch { .. }) => Kind::CaseBlock,
                 _ => Kind::Block,
@@ -1957,11 +2242,11 @@ impl<'s> File<'s> {
             Part::Base => Kind::ExpressionWithTypeArguments,
             Part::DeclarationList => Kind::VariableDeclarationList,
             Part::ImportClause => Kind::ImportClause,
-            Part::NamedBindings => match statement {
+            Part::NamedBindings => match statement() {
                 Some(StmtKind::Import(i)) if self[i].namespace.is_some() => Kind::NamespaceImport,
                 _ => Kind::NamedImports,
             },
-            Part::ExportClause => match statement {
+            Part::ExportClause => match statement() {
                 Some(StmtKind::ExportNamed(_)) => Kind::NamedExports,
                 _ => Kind::NamespaceExport,
             },
@@ -1994,7 +2279,7 @@ impl<'s> File<'s> {
             Part::JsxExpression => Kind::JsxExpression,
             Part::Specifier => Kind::StringLiteral,
             Part::Keyword => match self.data(row) {
-                NodeData::Expr(_) if self.is_deferred_import_call(row) => Kind::MetaProperty,
+                NodeData::Expr(_) if self.is_import_call_with_phase(row) => Kind::MetaProperty,
                 NodeData::Expr(_) => Kind::ImportKeyword,
                 NodeData::Type(_) => Kind::AssertsKeyword,
                 _ => Kind::AwaitKeyword,
@@ -2039,7 +2324,7 @@ impl<'s> File<'s> {
 
     fn kind_of_name(&self, part: Part, row: Node) -> Kind {
         match self.data(row) {
-            NodeData::Expr(e) => match self[e].kind {
+            NodeData::Expr(e) => match self.checked_kind(e) {
                 ExprKind::Dot { .. } if is_private_name_at(self, self.name_pos(e)) => {
                     Kind::PrivateIdentifier
                 }
@@ -2058,12 +2343,6 @@ impl<'s> File<'s> {
                 } => Kind::ThisType,
                 _ => Kind::Identifier,
             },
-            NodeData::Prop(p)
-                if self[p].name_kind == NameKind::Jsx
-                    && self.colon_of_jsx_name(self[p].pos).is_some() =>
-            {
-                Kind::JsxNamespacedName
-            }
             // `ModuleExportName`
             NodeData::ImportSpec(_) | NodeData::ExportSpec(_) => {
                 match self.text.get(self.start_of_part(part, row) as usize) {
@@ -2081,8 +2360,19 @@ impl<'s> File<'s> {
                 // `1n` as the name of a class member.
                 (PropKey::None, NameKind::NumericLiteral) => Kind::BigIntLiteral,
                 (_, NameKind::NumericLiteral) => Kind::NumericLiteral,
+                // The name of a JSX attribute. One that is a missing identifier isn't a `JsxNamespacedName`, whatever
+                // follows it.
+                (key, NameKind::Jsx) => {
+                    let start = self.start_of_part(part, row);
+                    match key != PropKey::Name(known::empty)
+                        && self.colon_of_jsx_name(start).is_some()
+                    {
+                        true => Kind::JsxNamespacedName,
+                        false => Kind::Identifier,
+                    }
+                }
                 // A name that doesn't declare anything (`getDeclarationName`) is stored as no name.
-                (_, NameKind::Identifier | NameKind::Jsx) => {
+                (_, NameKind::Identifier) => {
                     match self.text.get(self.start_of_part(part, row) as usize) {
                         Some(b'#') => Kind::PrivateIdentifier,
                         Some(b'0'..=b'9') => Kind::BigIntLiteral,
@@ -2098,13 +2388,9 @@ impl<'s> File<'s> {
     fn kind_of_expr(&self, e: ExprId, node: Node) -> Kind {
         let parent = || self.parent(node);
         let is_in = |kind: fn(&ExprKind) -> bool| matches!(self.data(parent()), NodeData::Expr(parent) if kind(&self[parent].kind));
-        match self[e].kind {
+        match self.checked_kind(e) {
             ExprKind::Missing if is_in(|parent| matches!(parent, ExprKind::Array(_))) => {
                 Kind::OmittedExpression
-            }
-            // `parseDecoratedExpression`: decorators before something that isn't a class.
-            ExprKind::Missing if self.text.get(self[e].pos as usize) == Some(&b'@') => {
-                Kind::MissingDeclaration
             }
             ExprKind::Missing | ExprKind::Ident(_) => Kind::Identifier,
             // `typeof this.a` is an entity name.
@@ -2117,6 +2403,7 @@ impl<'s> File<'s> {
             ExprKind::Number(_) => Kind::NumericLiteral,
             ExprKind::PrivateIdentifier(_) => Kind::PrivateIdentifier,
             ExprKind::String(_) if self.is_namespaced_tag_name(e) => Kind::JsxNamespacedName,
+            ExprKind::String(_) if self.jsx.is_empty() => self.kind_of_string_literal(e),
             // The name of a tag.
             ExprKind::String(_)
                 if matches!(parent().part(), Some(Part::Opening | Part::Closing)) =>
@@ -2130,13 +2417,11 @@ impl<'s> File<'s> {
                         _ => Kind::JsxText,
                     }
                 }
-                _ if self.text.get(self[e].pos as usize) == Some(&b'`') => {
-                    Kind::NoSubstitutionTemplateLiteral
-                }
-                _ => Kind::StringLiteral,
+                _ => self.kind_of_string_literal(e),
             },
+            ExprKind::JsxText(_) => Kind::JsxText,
             ExprKind::BigInt(_) => Kind::BigIntLiteral,
-            ExprKind::Regex => Kind::RegularExpressionLiteral,
+            ExprKind::Regex { .. } => Kind::RegularExpressionLiteral,
             ExprKind::Template { exprs, .. } if exprs.is_empty() => {
                 Kind::NoSubstitutionTemplateLiteral
             }
@@ -2151,7 +2436,12 @@ impl<'s> File<'s> {
             ExprKind::Fn(_) => Kind::FunctionExpression,
             ExprKind::Class(_) => Kind::ClassExpression,
             ExprKind::Dot { obj, .. } if self.is_import_keyword(obj) => Kind::MetaProperty,
-            ExprKind::Dot { .. } if self.is_in_type_query(self.parent(node)) => Kind::QualifiedName,
+            ExprKind::Dot { .. }
+                if !self.type_query_ranges().is_empty()
+                    && self.is_in_type_query(self.parent(node)) =>
+            {
+                Kind::QualifiedName
+            }
             ExprKind::Dot { .. } => Kind::PropertyAccessExpression,
             ExprKind::Index { .. } => Kind::ElementAccessExpression,
             ExprKind::Call(_) | ExprKind::ImportCall { .. } => Kind::CallExpression,
@@ -2185,11 +2475,18 @@ impl<'s> File<'s> {
         }
     }
 
+    fn kind_of_string_literal(&self, e: ExprId) -> Kind {
+        match self.text.get(self[e].pos as usize) {
+            Some(b'`') => Kind::NoSubstitutionTemplateLiteral,
+            _ => Kind::StringLiteral,
+        }
+    }
+
     fn kind_of_stmt(&self, s: StmtId) -> Kind {
         match self[s].kind {
             StmtKind::Empty => Kind::EmptyStatement,
             StmtKind::Debugger => Kind::DebuggerStatement,
-            StmtKind::Expr(_) => Kind::ExpressionStatement,
+            StmtKind::Expr(_) | StmtKind::Directive { .. } => Kind::ExpressionStatement,
             StmtKind::Var(_) => Kind::VariableStatement,
             StmtKind::Fn(_) => Kind::FunctionDeclaration,
             StmtKind::Class(_) => Kind::ClassDeclaration,
@@ -2207,7 +2504,7 @@ impl<'s> File<'s> {
             StmtKind::ForOf { .. } => Kind::ForOfStatement,
             StmtKind::While { .. } => Kind::WhileStatement,
             StmtKind::DoWhile { .. } => Kind::DoStatement,
-            StmtKind::Block(_) if self.is_with_statement(s) => Kind::WithStatement,
+            StmtKind::With { .. } => Kind::WithStatement,
             StmtKind::Block(_) => Kind::Block,
             StmtKind::Switch { .. } => Kind::SwitchStatement,
             StmtKind::Try { .. } => Kind::TryStatement,
@@ -2223,6 +2520,16 @@ impl<'s> File<'s> {
             StmtKind::ExportDefault(_) | StmtKind::ExportAssign(_) => Kind::ExportAssignment,
             StmtKind::ExportAsNamespace(_) => Kind::NamespaceExportDeclaration,
         }
+    }
+
+    /// True if there's a `?.` in the entity name `name`, which is an error.
+    pub fn is_optional_chain(&self, name: Span<NameId>) -> bool {
+        self.names[name.range()]
+            .array_windows()
+            .any(|[before, after]| {
+                let between = self.text.get(before.pos() as usize..after.pos() as usize);
+                between.is_some_and(|text| bun_core::strings::contains_char(text, b'?'))
+            })
     }
 
     fn kind_of_type(&self, t: TypeNodeId, node: Node) -> Kind {
@@ -2245,12 +2552,16 @@ impl<'s> File<'s> {
                 Keyword::This => Kind::ThisType,
                 Keyword::Intrinsic => Kind::IntrinsicKeyword,
             },
-            // An element of a heritage clause has the same syntax as a type reference.
-            TypeNodeKind::Ref { .. }
-                if matches!(
-                    self.parent(node).part(),
-                    Some(Part::Extends | Part::Implements)
-                ) =>
+            // `parseTypeHeritageClauseElement`, `isValidHeritageTypeReferenceExpression`: an element of a heritage clause
+            // is a type reference, unless its name has a `?.`. The class name of an `@implements` tag never has one
+            // (`parseJSDocHeritageTypeReference`). The name is tested first, because the parent needs the file's table
+            // of parents.
+            TypeNodeKind::Ref { name, .. }
+                if self.is_optional_chain(name)
+                    && matches!(
+                        self.parent(node).part(),
+                        Some(Part::Extends | Part::Implements)
+                    ) =>
             {
                 Kind::ExpressionWithTypeArguments
             }
@@ -2379,11 +2690,7 @@ impl<'s> File<'s> {
                 jsx_expression_around(self, e).map_or(0, |braces| braces.0)
             }
             (Part::Keyword, NodeData::Type(t)) => self[t].pos,
-            (Part::Namespace, _) => self.start(self.parent_of_part(row.with(part))),
-            (Part::LocalName, _) => {
-                let colon = self.colon_of_jsx_name(self.start(row.with(Part::Namespace)));
-                colon.map_or(0, |colon| self.token_after(colon + 1))
-            }
+            (Part::Namespace | Part::LocalName, _) => self.half_of_jsx_name(part, row).0,
             (Part::Qualified, NodeData::Name(mut first)) => {
                 while self[first].is_qualified() {
                     first = NameId(first.0 - 1);
@@ -2423,7 +2730,7 @@ impl<'s> File<'s> {
                 let rest = self.text.get(start as usize..).unwrap_or_default();
                 if rest.starts_with(b"const") { start } else { 0 }
             }
-            (Part::Name, NodeData::Expr(e)) => match self[e].kind {
+            (Part::Name, NodeData::Expr(e)) => match self.checked_kind(e) {
                 ExprKind::Dot { .. } => self.name_pos(e),
                 ExprKind::ImportMeta | ExprKind::ImportCall { .. } => {
                     self.token_after_dot(self[e].pos + b"import".len() as u32)
@@ -2495,7 +2802,7 @@ impl<'s> File<'s> {
             (Part::PropertyName, NodeData::PatProp(p)) => self[p].key_pos,
             (Part::Name, NodeData::EnumMember(m)) => self[m].pos,
             (Part::Name, NodeData::TypeParam(p)) => self[p].pos,
-            (Part::Name, NodeData::TupleElem(e)) if self[e].rest => {
+            (Part::Name, NodeData::TupleElem(e)) if self[e].is_rest() => {
                 self.token_after(self[e].start + b"...".len() as u32)
             }
             (Part::Name, NodeData::TupleElem(e)) => self[e].start,
@@ -2526,7 +2833,7 @@ impl File<'_> {
     /// `node.Expression()`
     pub fn expression(&self, node: Node) -> Node {
         match self.data(node) {
-            NodeData::Expr(e) => match self[e].kind {
+            NodeData::Expr(e) => match self.checked_kind(e) {
                 ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } => self.child(obj),
                 ExprKind::Call(c) | ExprKind::New(c) => self.child(self[c].callee),
                 ExprKind::Unary { operand: e, .. }
@@ -2542,6 +2849,7 @@ impl File<'_> {
             },
             NodeData::Stmt(s) => match self[s].kind {
                 StmtKind::Expr(e)
+                | StmtKind::Directive { expr: e, .. }
                 | StmtKind::Return(e)
                 | StmtKind::Throw(e)
                 | StmtKind::ExportDefault(e)
@@ -2551,10 +2859,8 @@ impl File<'_> {
                 | StmtKind::DoWhile { test: e, .. }
                 | StmtKind::ForIn { expr: e, .. }
                 | StmtKind::ForOf { expr: e, .. }
+                | StmtKind::With { object: e, .. }
                 | StmtKind::Switch { expr: e, .. } => self.child(e),
-                StmtKind::Block(statements) if self.is_with_statement(s) => {
-                    self.expression(self.node(self.id_at(statements, 0)))
-                }
                 _ => Node::NONE,
             },
             NodeData::Type(t) => match self[t].kind {
@@ -2659,31 +2965,37 @@ impl File<'_> {
             NodeData::Expr(e) => match self[e].kind {
                 ExprKind::Fn(f) => self[f].flags,
                 ExprKind::Class(c) => self[c].flags,
+                ExprKind::Assign { .. } => self.jsdoc_modifiers_of(e),
                 _ => Flags::empty(),
             },
             NodeData::Type(_) | NodeData::Prop(_) => {
                 let function = self.fns.get(self.function_of(node).idx());
                 function.map_or(Flags::empty(), |function| function.flags)
             }
-            NodeData::Stmt(s) => match self[s].kind {
-                StmtKind::Var(declarations) => declarations
-                    .iter()
-                    .next()
-                    .map_or(Flags::empty(), |d| self[d].flags),
-                StmtKind::Fn(f) => self[f].flags,
-                StmtKind::Class(c) => self[c].flags,
-                StmtKind::Interface(i) => self[i].flags,
-                StmtKind::TypeAlias(a) => self[a].flags,
-                StmtKind::Enum(e) => self[e].flags,
-                StmtKind::Module(m) => self[m].flags,
-                StmtKind::ImportEquals(i) => self[i].flags,
-                _ => self.modifiers_to_flags(self.stmt_modifiers(s)),
-            },
+            NodeData::Stmt(s) => self.flags_of_statement(s),
             NodeData::VarDecl(d) => self[d].flags,
             NodeData::Param(p) => self[p].flags,
             NodeData::TypeParam(p) => self[p].flags,
             NodeData::Member(m) => self[m].flags,
             _ => Flags::empty(),
+        }
+    }
+
+    #[inline]
+    fn flags_of_statement(&self, s: StmtId) -> Flags {
+        match self[s].kind {
+            StmtKind::Var(declarations) => declarations
+                .iter()
+                .next()
+                .map_or(Flags::empty(), |d| self[d].flags),
+            StmtKind::Fn(f) => self[f].flags,
+            StmtKind::Class(c) => self[c].flags,
+            StmtKind::Interface(i) => self[i].flags,
+            StmtKind::TypeAlias(a) => self[a].flags,
+            StmtKind::Enum(e) => self[e].flags,
+            StmtKind::Module(m) => self[m].flags,
+            StmtKind::ImportEquals(i) => self[i].flags,
+            _ => self.modifiers_to_flags(self.stmt_modifiers(s)),
         }
     }
 }
@@ -2730,6 +3042,7 @@ impl<R: std::ops::Deref<Target = [TextRange]>> RangeSet<R> {
 
 impl Kind {
     /// `IsClassElement`
+    #[inline]
     pub fn is_class_element(self) -> bool {
         use Kind::*;
         matches!(
@@ -2780,41 +3093,87 @@ impl File<'_> {
     /// `is_identifier_name` is true, only some are included.
     pub fn keyword_identifiers(&self) -> &[Node] {
         self.lazy.cells.keyword_identifiers.get_or_init(|| {
+            let mut positions: Vec<u32> = self.keyword_identifier_positions.to_vec();
+            if positions.is_empty() {
+                return Box::default();
+            }
+            positions.shared_sort_unstable();
+            positions.dedup();
             let mut found = Vec::new();
-            for &pos in self.keyword_identifier_positions.iter() {
-                // Descend from the file, at each level into the last child that doesn't start after `pos`.
-                let mut node = Node::FILE;
-                while node.is_some() {
-                    let (mut inside, mut starts) = (Node::NONE, 0);
-                    self.for_each_child(node, &mut |child| {
-                        if self.text(child).is_keyword_identifier()
-                            && self.kind(child) == Kind::Identifier
-                        {
-                            found.push(child);
-                        }
-                        let start = self.start(child);
-                        if (starts..=pos).contains(&start) {
-                            (inside, starts) = (child, start);
-                        }
-                        false
-                    });
-                    node = inside;
+            let mut children = Vec::new();
+            let count_before = |end: u32| positions.partition_point(|&position| position < end);
+            let written = match self.known_evaluations.is_empty() {
+                true => positions.len(),
+                false => count_before(self.written_text_end()),
+            };
+            // Descend from the file, for each position at each level into the last child that doesn't start after it.
+            let mut entered = vec![(Node::FILE, 0..written)];
+            // The texts follow the file, and their functions the arguments of calls in it.
+            for evaluation in self.known_evaluations.iter() {
+                let within = count_before(evaluation.start)..count_before(evaluation.end);
+                if !within.is_empty() {
+                    // In TypeScript, a type that is written nowhere is beside the function.
+                    let function = self.skip_type_assertions(evaluation.function);
+                    entered.push((self.node(function), within));
                 }
             }
-            found.shared_sort_unstable_by_key(|&node| (self.start(node), node));
+            while let Some((node, leading_here)) = entered.pop() {
+                children.clear();
+                self.for_each_child(node, &mut |child| {
+                    let start = self.start(child);
+                    if self.text(child).is_keyword_identifier()
+                        && self.kind(child) == Kind::Identifier
+                    {
+                        found.push((start, child));
+                    }
+                    children.push((start, child));
+                    false
+                });
+                if !children.is_sorted_by_key(|&(start, _)| start) {
+                    children.shared_sort_by_key(|&(start, _)| start);
+                }
+                let count_before = |from: usize, start: u32| {
+                    positions[from..leading_here.end].partition_point(|&position| position < start)
+                };
+                let mut from = match children.first() {
+                    Some(&(start, _)) => {
+                        leading_here.start + count_before(leading_here.start, start)
+                    }
+                    None => leading_here.end,
+                };
+                for (index, &(_, child)) in children.iter().enumerate() {
+                    if from == leading_here.end {
+                        break;
+                    }
+                    let end = match children.get(index + 1) {
+                        Some(&(next_start, _)) => from + count_before(from, next_start),
+                        None => leading_here.end,
+                    };
+                    if from < end {
+                        entered.push((child, from..end));
+                    }
+                    from = end;
+                }
+            }
+            found.shared_sort_unstable();
             found.dedup();
-            found.into()
+            found.into_iter().map(|(_, node)| node).collect()
         })
     }
 
     /// `IsPrologueDirective`
     fn is_prologue_directive(&self, node: Node) -> bool {
-        self.kind(node) == Kind::ExpressionStatement
-            && self.kind(self.expression(node)) == Kind::StringLiteral
+        self.kind_uncached(node) == Kind::ExpressionStatement
+            && self.kind_uncached(self.expression(node)) == Kind::StringLiteral
     }
 
     /// `FindUseStrictPrologue`
     pub fn find_use_strict_prologue(&self, statements: IdList<StmtId>) -> StmtId {
+        // In a file that is compiled types may follow the string, and stand in front of the statement.
+        let mut directives = self.directives(statements);
+        if let Some((statement, _)) = directives.find(|it| it.1 == known::use_strict) {
+            return statement;
+        }
         for statement in self.ids(statements) {
             let node = self.node(statement);
             if !self.is_prologue_directive(node) {
@@ -2839,9 +3198,8 @@ impl File<'_> {
                         ExprKind::Missing | ExprKind::Ident(known::empty)
                     )
                 }
-                NodeData::Part(Part::LocalName, _) => {
-                    let start = self.start(node) as usize;
-                    jsx_identifier_end(&self.text, start) == start
+                NodeData::Part(part @ (Part::Namespace | Part::LocalName), row) => {
+                    self.half_of_jsx_name(part, row).1
                 }
                 _ => self.text(node) == known::empty,
             }
@@ -3038,7 +3396,7 @@ impl File<'_> {
     /// True if `node` is an expression other than a function or a class. Most steps of a walk up to a container are
     /// over such a node, and this is cheaper than `kind`.
     #[inline]
-    fn is_plain_expression(&self, node: Node) -> bool {
+    pub fn is_plain_expression(&self, node: Node) -> bool {
         let bases = &self.bases.0;
         node.0.wrapping_sub(bases[0]) < bases[1] - bases[0]
             && !matches!(
@@ -3117,12 +3475,22 @@ impl File<'_> {
         }
     }
 
+    /// `GetThisContainer`, including neither arrow functions nor the computed property names of classes.
+    #[inline]
+    pub fn get_this_container(&self, node: Node) -> Node {
+        self.get_this_container_ex(
+            node,
+            IncludeArrowFunctions::No,
+            IncludeClassComputedPropertyName::No,
+        )
+    }
+
     /// `GetThisContainer`
-    pub fn get_this_container(
+    pub fn get_this_container_ex(
         &self,
         node: Node,
-        include_arrow_functions: bool,
-        include_class_computed_property_name: bool,
+        include_arrow_functions: IncludeArrowFunctions,
+        include_class_computed_property_name: IncludeClassComputedPropertyName,
     ) -> Node {
         self.this_container_from(
             self.parent(node),
@@ -3135,59 +3503,83 @@ impl File<'_> {
     pub fn this_container_from(
         &self,
         mut node: Node,
-        include_arrow_functions: bool,
-        include_class_computed_property_name: bool,
+        include_arrow_functions: IncludeArrowFunctions,
+        include_class_computed_property_name: IncludeClassComputedPropertyName,
     ) -> Node {
-        use Kind::*;
         loop {
-            while self.is_plain_expression(node) {
-                node = self.parent(node);
-            }
-            match self.kind(node) {
-                Unknown => return Node::NONE,
-                ComputedPropertyName => {
-                    let class = self.parent(self.parent(node));
-                    if include_class_computed_property_name && self.kind(class).is_class_like() {
-                        return node;
-                    }
-                    node = class;
-                }
-                Decorator => {
-                    let parent = self.parent(node);
-                    if self.kind(parent) == Parameter
-                        && self.kind(self.parent(parent)).is_class_element()
-                    {
-                        node = self.parent(parent);
-                    } else if self.kind(parent).is_class_element() {
-                        node = parent;
-                    }
-                }
-                ArrowFunction if include_arrow_functions => return node,
-                FunctionDeclaration
-                | FunctionExpression
-                | ModuleDeclaration
-                | ClassStaticBlockDeclaration
-                | PropertyDeclaration
-                | PropertySignature
-                | MethodDeclaration
-                | MethodSignature
-                | Constructor
-                | GetAccessor
-                | SetAccessor
-                | CallSignature
-                | ConstructSignature
-                | IndexSignature
-                | EnumDeclaration
-                | SourceFile => return node,
-                _ => {}
-            }
-            node = self.parent(node);
+            let step = self.this_container_or_node_around(
+                node,
+                include_arrow_functions,
+                include_class_computed_property_name,
+            );
+            node = match step {
+                ControlFlow::Continue(around) => around,
+                ControlFlow::Break(container) => return container,
+            };
         }
+    }
+
+    /// One step of `this_container_from`: breaks with the container if `node` is it, and else continues with the node to
+    /// look at next.
+    #[inline]
+    pub fn this_container_or_node_around(
+        &self,
+        mut node: Node,
+        include_arrow_functions: IncludeArrowFunctions,
+        include_class_computed_property_name: IncludeClassComputedPropertyName,
+    ) -> ControlFlow<Node, Node> {
+        use Kind::*;
+        if self.is_plain_expression(node) {
+            return ControlFlow::Continue(self.parent(node));
+        }
+        match self.kind(node) {
+            Unknown => return ControlFlow::Break(Node::NONE),
+            ComputedPropertyName => {
+                let class = self.parent(self.parent(node));
+                if include_class_computed_property_name == IncludeClassComputedPropertyName::Yes
+                    && self.kind(class).is_class_like()
+                {
+                    return ControlFlow::Break(node);
+                }
+                node = class;
+            }
+            Decorator => {
+                let parent = self.parent(node);
+                if self.kind(parent) == Parameter
+                    && self.kind(self.parent(parent)).is_class_element()
+                {
+                    node = self.parent(parent);
+                } else if self.kind(parent).is_class_element() {
+                    node = parent;
+                }
+            }
+            ArrowFunction if include_arrow_functions == IncludeArrowFunctions::Yes => {
+                return ControlFlow::Break(node);
+            }
+            FunctionDeclaration
+            | FunctionExpression
+            | ModuleDeclaration
+            | ClassStaticBlockDeclaration
+            | PropertyDeclaration
+            | PropertySignature
+            | MethodDeclaration
+            | MethodSignature
+            | Constructor
+            | GetAccessor
+            | SetAccessor
+            | CallSignature
+            | ConstructSignature
+            | IndexSignature
+            | EnumDeclaration
+            | SourceFile => return ControlFlow::Break(node),
+            _ => {}
+        }
+        ControlFlow::Continue(self.parent(node))
     }
 
     /// `GetNewTargetContainer`
     pub fn get_new_target_container(&self, node: Node) -> Node {
-        let container = self.get_this_container(node, false, false);
+        let container = self.get_this_container(node);
         match self.kind(container) {
             Kind::Constructor | Kind::FunctionDeclaration | Kind::FunctionExpression => container,
             _ => Node::NONE,
@@ -3204,7 +3596,12 @@ impl File<'_> {
         {
             node = parent;
         }
-        self.get_this_container(node, true, false) == Node::FILE
+        let container = self.get_this_container_ex(
+            node,
+            IncludeArrowFunctions::Yes,
+            IncludeClassComputedPropertyName::No,
+        );
+        container == Node::FILE
     }
 
     /// `isInParameterInitializerBeforeContainingFunction`
@@ -3263,6 +3660,14 @@ impl File<'_> {
             || kind == Kind::ClassStaticBlockDeclaration
     }
 
+    /// The side that `is_static` puts `node` on.
+    pub fn class_side(&self, node: Node) -> ClassSide {
+        match self.is_static(node) {
+            true => ClassSide::Static,
+            false => ClassSide::Instance,
+        }
+    }
+
     /// `IsParameterPropertyDeclaration(node, node.Parent)`
     pub fn is_parameter_property_declaration(&self, node: Node) -> bool {
         matches!(self.data(node), NodeData::Param(p) if self[p].flags.contains(Flags::PARAMETER_PROPERTY))
@@ -3280,6 +3685,15 @@ impl File<'_> {
     /// `node.Flags&NodeFlagsAmbient != 0`. An ambient node makes all its descendants ambient, except its own decorators
     /// and modifiers, which the parser has already parsed by the time it knows the node is ambient.
     pub fn is_ambient(&self, mut node: Node) -> bool {
+        if self.kind == FileKind::Declaration {
+            return true;
+        }
+        if !self.has_ambient_nodes()
+            || self.ambient_ranges_hold_every_ambient_node()
+                && !self.ambient_or_type_ranges().contain(self.start(node))
+        {
+            return false;
+        }
         let mut is_modifier = false;
         while node.is_some() {
             if !is_modifier && self.flags(node).contains(Flags::AMBIENT) {
@@ -3288,7 +3702,61 @@ impl File<'_> {
             is_modifier = matches!(self.data(node), NodeData::Modifier(_));
             node = self.parent(node);
         }
-        self.kind == FileKind::Declaration
+        false
+    }
+
+    /// `is_ambient(node.Parent)`. In most files nothing is ambient, so the parents aren't asked for.
+    pub fn is_parent_ambient(&self, node: Node) -> bool {
+        (self.kind == FileKind::Declaration || self.has_ambient_nodes())
+            && self.is_ambient(self.parent(node))
+    }
+
+    fn ambient_ranges_hold_every_ambient_node(&self) -> bool {
+        let cell = &self.lazy.cells.ambient_ranges_hold_every_ambient_node;
+        *cell.get_or_init(|| {
+            let ranges = self.ambient_or_type_ranges();
+            let lies_outside =
+                |flags: Flags, pos: u32| flags.contains(Flags::AMBIENT) && !ranges.contain(pos);
+            !self.params.iter().any(|it| lies_outside(it.flags, it.pos))
+                && !(self.type_params.iter()).any(|it| lies_outside(it.flags, it.start))
+                && !self.fns.iter().any(|it| lies_outside(it.flags, it.start))
+                && !self
+                    .classes
+                    .iter()
+                    .any(|it| lies_outside(it.flags, it.start))
+                && !self
+                    .var_decls
+                    .iter()
+                    .any(|it| lies_outside(it.flags, it.loc.pos))
+                && !self
+                    .modifiers
+                    .iter()
+                    .any(|it| lies_outside(it.kind.flag(), it.pos))
+        })
+    }
+
+    fn has_ambient_nodes(&self) -> bool {
+        *self.lazy.cells.has_ambient_nodes.get_or_init(|| {
+            let is_ambient = |flags: Flags| flags.contains(Flags::AMBIENT);
+            self.fns.iter().any(|it| is_ambient(it.flags))
+                || self.classes.iter().any(|it| is_ambient(it.flags))
+                || self.var_decls.iter().any(|it| is_ambient(it.flags))
+                || self.interfaces.iter().any(|it| is_ambient(it.flags))
+                || self.aliases.iter().any(|it| is_ambient(it.flags))
+                || self.enums.iter().any(|it| is_ambient(it.flags))
+                || self.modules.iter().any(|it| is_ambient(it.flags))
+                || self.import_equals.iter().any(|it| is_ambient(it.flags))
+                || self.params.iter().any(|it| is_ambient(it.flags))
+                || self.type_params.iter().any(|it| is_ambient(it.flags))
+                || self.members.iter().any(|it| is_ambient(it.flags))
+                || self.modifiers.iter().any(|it| is_ambient(it.kind.flag()))
+        })
+    }
+
+    pub(crate) fn is_evaluated_text(&self, node: Node) -> bool {
+        !self.known_evaluations.is_empty()
+            && self.is_in_known_evaluation(self.start(node))
+            && !self.is_in_known_evaluation(self.start(self.parent(node)))
     }
 
     /// `node.Flags&NodeFlagsAwaitContext != 0`, as set by the parser's first pass. Returns `Err` if it's the context of
@@ -3308,6 +3776,9 @@ impl File<'_> {
         let is_await = modifier == Flags::ASYNC;
         let (mut below, mut above) = (node, self.parent(node));
         loop {
+            if self.is_evaluated_text(below) {
+                return Ok(false);
+            }
             let kind = self.kind(above);
             match kind {
                 Kind::SourceFile => return Err(below),
@@ -3315,9 +3786,9 @@ impl File<'_> {
                 // `parseEnumDeclaration` exits both contexts for the members only. `parseModuleBlock` stays in the
                 // enclosing contexts.
                 Kind::EnumDeclaration if self.kind(below) == Kind::EnumMember => return Ok(false),
-                // `parseType` exits both contexts. The types a class implements are parsed as expressions.
+                // `parseType` exits both contexts. The elements of a heritage clause are parsed as expressions.
                 _ if matches!(self.data(above), NodeData::Type(_))
-                    && kind != Kind::ExpressionWithTypeArguments =>
+                    && self.kind(self.parent(above)) != Kind::HeritageClause =>
                 {
                     return Ok(false);
                 }
@@ -3336,12 +3807,22 @@ impl File<'_> {
                         return Ok(false);
                     }
                 }
-                // The part of an exported class after its type parameters.
+                // The part of an exported class after its type parameters, unless the class is in a block.
                 Kind::ClassDeclaration | Kind::ClassExpression
                     if is_await
                         && self.flags(above).contains(Flags::EXPORT)
                         && (matches!(self.data(below), NodeData::Member(_))
-                            || matches!(below.part(), Some(Part::Extends | Part::Implements))) =>
+                            || matches!(below.part(), Some(Part::Extends | Part::Implements)))
+                        && (self.find_ancestor(above, |n| {
+                            matches!(
+                                self.kind(n),
+                                Kind::Block
+                                    | Kind::ModuleBlock
+                                    | Kind::CaseClause
+                                    | Kind::DefaultClause
+                            )
+                        }))
+                        .is_none() =>
                 {
                     return Ok(true);
                 }
@@ -3379,15 +3860,27 @@ impl File<'_> {
     /// the `declare` declarations.
     fn ambient_or_type_ranges(&self) -> &RangeSet<Box<[TextRange]>> {
         self.lazy.cells.ambient_or_type_ranges.get_or_init(|| {
-            let statements = self.stmts.iter().enumerate().filter(|&(s, statement)| {
+            let has_ambient_nodes = self.has_ambient_nodes();
+            let is_ambient = |s: usize| {
+                let flags = self.flags_of_statement(StmtId(s as u32));
+                flags.contains(Flags::AMBIENT)
+            };
+            let has_type_statements = !self.interfaces.is_empty() || !self.aliases.is_empty();
+            let statements: &[Stmt] = match has_ambient_nodes || has_type_statements {
+                true => &self.stmts,
+                false => &[],
+            };
+            let statements = statements.iter().enumerate().filter(|&(s, statement)| {
                 matches!(
                     statement.kind,
                     StmtKind::Interface(_) | StmtKind::TypeAlias(_)
-                ) || self
-                    .flags(self.node(StmtId(s as u32)))
-                    .contains(Flags::AMBIENT)
+                ) || has_ambient_nodes && is_ambient(s)
             });
-            let members = self.members.iter();
+            let members: &[Member] = match has_ambient_nodes {
+                true => &self.members,
+                false => &[],
+            };
+            let members = members.iter();
             let members = members.filter(|member| member.flags.contains(Flags::AMBIENT));
             let literals = self.types.iter();
             let literals = literals.filter(|node| matches!(node.kind, TypeNodeKind::Object(_)));
@@ -3431,7 +3924,8 @@ impl File<'_> {
         if self.kind == FileKind::Declaration {
             return true;
         }
-        if !self.ambient_or_type_ranges().contain(self.start(node)) {
+        let ranges = self.ambient_or_type_ranges();
+        if ranges.is_empty() || !ranges.contain(self.start(node)) {
             return false;
         }
         let mut is_modifier = false;
@@ -3485,11 +3979,42 @@ impl File<'_> {
         found.is_some()
     }
 
-    /// `IsInTypeQuery`. The operand of a `typeof` in a type is stored as an expression. A node that starts outside
-    /// every `typeof` type needs no walk. That matters because the walk from each link of `a.b.b ..` is as long as the
-    /// rest of the chain.
-    pub fn is_in_type_query(&self, mut node: Node) -> bool {
-        let query_ranges = self.lazy.cells.type_query_ranges.get_or_init(|| {
+    /// See `Checker::unchecked_jsdoc_types`.
+    pub(crate) fn unchecked_jsdoc_types(&self) -> &RangeSet<Box<[TextRange]>> {
+        self.lazy.cells.unchecked_jsdoc_ranges.get_or_init(|| {
+            if !self.is_js() {
+                return RangeSet::new(std::iter::empty()).into_boxed();
+            }
+            let assigned = self.jsdoc_types.iter().filter_map(|&(owner, ty)| {
+                // `checkSourceElement(node.FunctionLikeData().FullSignature)`
+                (!matches!(owner, JsDocTypeOwner::Fn(_))).then_some(ty)
+            });
+            let class_names = self.augments_tags.iter().filter_map(|tag| {
+                // The `extends` clause has a copy of the type arguments, which is checked.
+                let name = &self[tag.class_name];
+                let mut moved = self.ids(self[tag.class].extends_args);
+                let is_moved = moved.any(|it| (name.pos..name.end).contains(&self[it].pos));
+                (!is_moved).then_some(tag.class_name)
+            });
+            let assigned = assigned.chain(class_names);
+            let operands = self.types.iter().filter_map(|node| match node.kind {
+                TypeNodeKind::JSDoc {
+                    ty,
+                    kind: JSDocTypeKind::Optional | JSDocTypeKind::Variadic,
+                    ..
+                } => Some(ty),
+                _ => None,
+            });
+            RangeSet::new(assigned.chain(operands).map(|ty| TextRange {
+                pos: self[ty].pos,
+                end: self[ty].end,
+            }))
+            .into_boxed()
+        })
+    }
+
+    fn type_query_ranges(&self) -> &RangeSet<Box<[TextRange]>> {
+        self.lazy.cells.type_query_ranges.get_or_init(|| {
             let queries = self.types.iter();
             let queries = queries.filter(|node| matches!(node.kind, TypeNodeKind::Typeof { .. }));
             // A range whose end is unknown extends to the end of the file.
@@ -3498,7 +4023,14 @@ impl File<'_> {
                 end: if node.end == 0 { u32::MAX } else { node.end },
             }))
             .into_boxed()
-        });
+        })
+    }
+
+    /// `IsInTypeQuery`. The operand of a `typeof` in a type is stored as an expression. A node that starts outside
+    /// every `typeof` type needs no walk. That matters because the walk from each link of `a.b.b ..` is as long as the
+    /// rest of the chain.
+    pub fn is_in_type_query(&self, mut node: Node) -> bool {
+        let query_ranges = self.type_query_ranges();
         // A name's start isn't known without the text, but it's inside the node it names.
         if query_ranges.is_empty() || !query_ranges.contain(self.start(node.row())) {
             return false;
@@ -3507,7 +4039,7 @@ impl File<'_> {
             match self.data(node) {
                 NodeData::Expr(e)
                     if matches!(
-                        self[e].kind,
+                        self.checked_kind(e),
                         ExprKind::Ident(_) | ExprKind::This | ExprKind::Dot { .. }
                     ) => {}
                 NodeData::Part(Part::Name, _) => {}

@@ -19,6 +19,8 @@ pub enum HardcodedModule {
     BunMain,
     #[strum(serialize = "bun:test")]
     BunTest,
+    #[strum(serialize = "bun:test/vitest")]
+    BunTestVitest,
     #[strum(serialize = "bun:wrap")]
     BunWrap,
     #[strum(serialize = "bun:sqlite")]
@@ -212,6 +214,7 @@ bun_core::comptime_string_map! {
         b"bun:jsc" => HardcodedModule::BunJsc,
         b"bun:main" => HardcodedModule::BunMain,
         b"bun:test" => HardcodedModule::BunTest,
+        b"bun:test/vitest" => HardcodedModule::BunTestVitest,
         b"bun:sqlite" => HardcodedModule::BunSqlite,
         b"bun:wrap" => HardcodedModule::BunWrap,
         b"bun:internal-for-testing" => HardcodedModule::BunInternalForTesting,
@@ -323,8 +326,15 @@ pub struct Alias {
     // (length-carrying NUL-terminated; module specifiers are bytes, not &str).
     pub path: &'static ZStr,
     pub tag: import_record::Tag,
-    pub node_builtin: bool,
-    pub node_only_prefix: bool,
+    pub provider: Provider,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Provider {
+    Bun,
+    Node,
+    /// Resolves only with the `node:` prefix.
+    NodeWithPrefixOnly,
 }
 
 /// Prepend `"node:"` to a literal at compile time iff it isn't already prefixed.
@@ -346,7 +356,7 @@ macro_rules! ensure_node_prefix {
         } else {
             ::core::concat!("node:", $path, "\0").as_bytes()
         };
-        ZStr::from_static(__B)
+        ZStr::from_slice_with_nul(__B)
     }};
 }
 
@@ -357,8 +367,7 @@ macro_rules! node_entry {
             Alias {
                 path: ensure_node_prefix!($path),
                 tag: import_record::Tag::Builtin,
-                node_builtin: true,
-                node_only_prefix: false,
+                provider: Provider::Node,
             },
         )
     };
@@ -371,8 +380,7 @@ macro_rules! node_entry_only_prefix {
             Alias {
                 path: ensure_node_prefix!($path),
                 tag: import_record::Tag::Builtin,
-                node_builtin: true,
-                node_only_prefix: true,
+                provider: Provider::NodeWithPrefixOnly,
             },
         )
     };
@@ -385,8 +393,7 @@ macro_rules! entry {
             Alias {
                 path: zstr!($path),
                 tag: import_record::Tag::Builtin,
-                node_builtin: false,
-                node_only_prefix: false,
+                provider: Provider::Bun,
             },
         )
     };
@@ -394,8 +401,7 @@ macro_rules! entry {
 
 // `comptime_string_map!` only accepts inline literal entries, so it cannot
 // consume const slices directly; instead the const tables stay the source of
-// truth (callers like `ModuleLoader` iterate them) and `lookup` goes through
-// lazily-built hash maps.
+// truth and `lookup` goes through lazily-built hash maps.
 
 type AliasKv = (&'static [u8], Alias);
 
@@ -537,8 +543,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:util"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -546,8 +551,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:util"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     //
@@ -558,8 +562,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_duplex"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -567,8 +570,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_passthrough"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -576,8 +578,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_readable"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -585,8 +586,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_transform"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -594,8 +594,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_wrap"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -603,8 +602,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_writable"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -612,8 +610,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_tls_wrap"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -621,8 +618,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_tls_common"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -630,8 +626,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_duplex"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -639,8 +634,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_passthrough"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -648,8 +642,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_readable"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -657,8 +650,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_transform"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -666,8 +658,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_wrap"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -675,8 +666,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_stream_writable"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -684,8 +674,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_tls_wrap"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
     (
@@ -693,8 +682,7 @@ const COMMON_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node:_tls_common"),
             tag: import_record::Tag::Builtin,
-            node_builtin: true,
-            node_only_prefix: false,
+            provider: Provider::Node,
         },
     ),
 ];
@@ -705,11 +693,11 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("bun"),
             tag: import_record::Tag::Bun,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
     entry!("bun:test"),
+    entry!("bun:test/vitest"),
     entry!("bun:bake"),
     entry!("bun:ffi"),
     entry!("bun:jsc"),
@@ -722,8 +710,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("internal:cluster/RoundRobinHandle"),
             tag: import_record::Tag::Builtin,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
     // Node internal modules for the vendored Node.js test suite (gated in
@@ -738,8 +725,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("bun:ffi"),
             tag: import_record::Tag::Builtin,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
     //
@@ -755,8 +741,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("ws"),
             tag: import_record::Tag::Builtin,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
     //
@@ -767,8 +752,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("abort-controller"),
             tag: import_record::Tag::Builtin,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
     //
@@ -778,8 +762,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("ws"),
             tag: import_record::Tag::Builtin,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
     (
@@ -787,8 +770,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("node-fetch"),
             tag: import_record::Tag::Builtin,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
     (
@@ -796,8 +778,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("undici"),
             tag: import_record::Tag::Builtin,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
 ];
@@ -808,24 +789,29 @@ const BUN_TEST_EXTRA_ALIAS_KVS: &[AliasKv] = &[
         Alias {
             path: zstr!("bun:test"),
             tag: import_record::Tag::Builtin,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
     (
         b"vitest",
         Alias {
-            path: zstr!("bun:test"),
+            path: zstr!("bun:test/vitest"),
             tag: import_record::Tag::Builtin,
-            node_builtin: false,
-            node_only_prefix: false,
+            provider: Provider::Bun,
         },
     ),
 ];
 
-// A lazily-built `HashMap` per alias table (see `lookup`); the const
-// slice-of-tables form is kept public because `ModuleLoader` iterates the raw
-// entries.
+// `is_test_module` must cover these, or a file importing one would share its transpiler cache entry with `bun run`.
+const _: () = {
+    let mut i = 0;
+    while i < BUN_TEST_EXTRA_ALIAS_KVS.len() {
+        assert!(import_record::is_test_module(BUN_TEST_EXTRA_ALIAS_KVS[i].0));
+        i += 1;
+    }
+};
+
+// A lazily-built `HashMap` per alias table (see `lookup`).
 const NODE_ALIASES: &[&[AliasKv]] = &[COMMON_ALIAS_KVS];
 pub const BUN_ALIASES: &[&[AliasKv]] = &[COMMON_ALIAS_KVS, BUN_EXTRA_ALIAS_KVS];
 const BUN_TEST_ALIASES: &[&[AliasKv]] = &[
@@ -835,10 +821,20 @@ const BUN_TEST_ALIASES: &[&[AliasKv]] = &[
 ];
 
 static EXPOSE_INTERNALS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ARE_INTERNALS_SEALED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Node's `--expose-internals`.
 pub fn expose_internals_enabled() -> bool {
-    EXPOSE_INTERNALS.load(std::sync::atomic::Ordering::Relaxed)
+    EXPOSE_INTERNALS.load(std::sync::atomic::Ordering::Relaxed) && !are_internals_sealed()
+}
+
+pub fn are_internals_sealed() -> bool {
+    ARE_INTERNALS_SEALED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn seal_internals() {
+    ARE_INTERNALS_SEALED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn set_expose_internals_enabled(enabled: bool) {
@@ -871,11 +867,8 @@ pub(crate) extern "C" fn Bun__streamIterEnabled() -> bool {
 }
 
 /// True when `name` is a stream/iter specifier that must stay invisible
-/// because `--experimental-stream-iter` was not passed. Consulted by every
-/// reader of the alias tables (`Alias::get` and `ModuleLoader`'s raw-table
-/// scan) so introspection APIs like `require.resolve.paths` agree with
-/// `require` about what is a builtin.
-pub fn stream_iter_alias_gated(name: &[u8]) -> bool {
+/// because `--experimental-stream-iter` was not passed.
+fn stream_iter_alias_gated(name: &[u8]) -> bool {
     is_stream_iter_alias(name) && !stream_iter_enabled()
 }
 
@@ -920,6 +913,10 @@ pub struct Cfg {
 }
 
 impl Alias {
+    pub const fn is_node_builtin(&self) -> bool {
+        matches!(self.provider, Provider::Node | Provider::NodeWithPrefixOnly)
+    }
+
     pub fn has(name: &[u8], target: Target, cfg: Cfg) -> bool {
         Self::get(name, target, cfg).is_some()
     }

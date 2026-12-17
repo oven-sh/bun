@@ -14,12 +14,11 @@
 //!
 //!   - `bun_threading::WorkPool::schedule_owned` / `OwnedTask`
 //!   - `bun_event_loop::Task::from_boxed` / `ConcurrentTask::create_boxed`
-//!   - `bun_libuv_sys::UvHandle::set_owned_data` / `take_owned_data`
 //!
 //! New code should reach for one of those. Direct `heap::into_raw`/`heap::take`
 //! calls are for the residual cases that don't fit a typed scheduler
 //! (intrusive refcounts, self-referential payloads where the raw pointer is
-//! observed after hand-off, FFI ownership protocols outside the three above).
+//! observed after hand-off, FFI ownership protocols outside the two above).
 //!
 //! All four are `#[inline(always)]` no-ops — identical machine code to the
 //! open-coded `Box::into_raw`/`from_raw`.
@@ -48,7 +47,7 @@ pub fn into_raw<T: ?Sized>(boxed: Box<T>) -> *mut T {
 ///
 ///   - an intrusive refcount on the payload (the trailing `deref()` / `unref()`
 ///     reclaims via `Box::from_raw` once the count hits zero),
-///   - a JSC `ExternalStringImpl` / `MarkedArrayBuffer` that owns the bytes and
+///   - a JSC `ExternalStringImpl` / `ArrayBuffer` that owns the bytes and
 ///     frees them on GC,
 ///   - a `WeakPtr` table that may have outstanding aliases,
 ///   - an enqueued work-pool task that reclaims in its `destroy()` / `run()`.
@@ -60,8 +59,7 @@ pub fn into_raw<T: ?Sized>(boxed: Box<T>) -> *mut T {
 /// should be reserved for genuine process-lifetime statics that are never freed.
 ///
 /// Prefer a paired typed helper that owns *both* halves of the round-trip when
-/// one applies (`bun_threading::WorkPool::schedule_owned`,
-/// `bun_libuv_sys::UvHandle::set_owned_data`, …);
+/// one applies (`bun_threading::WorkPool::schedule_owned`, …);
 /// `release` is for the residual cases (intrusive-refcount finalizers, FFI
 /// ownership protocols) where no such helper exists.
 #[inline(always)]
@@ -95,9 +93,7 @@ pub unsafe fn destroy<T: ?Sized>(ptr: *mut T) {
 /// fields typed `NonNull<T>` (per `docs/LIFETIMES.tsv` BACKREF/INTRUSIVE).
 #[inline(always)]
 pub fn alloc_nn<T>(value: T) -> core::ptr::NonNull<T> {
-    // `Box::leak` → `&mut T` → `NonNull::from`: zero unsafe, identical codegen
-    // to `NonNull::new_unchecked(Box::into_raw(_))`.
-    core::ptr::NonNull::from(Box::leak(Box::new(value)))
+    Box::into_non_null(Box::new(value))
 }
 
 /// Hand off an existing `Box<T>` as a `NonNull<T>`. Type-preserving — works
@@ -105,5 +101,5 @@ pub fn alloc_nn<T>(value: T) -> core::ptr::NonNull<T> {
 /// (via `.as_ptr()`). Zero-unsafe variant of `NonNull::new_unchecked(into_raw(b))`.
 #[inline(always)]
 pub fn into_raw_nn<T: ?Sized>(boxed: Box<T>) -> core::ptr::NonNull<T> {
-    core::ptr::NonNull::from(Box::leak(boxed))
+    Box::into_non_null(boxed)
 }

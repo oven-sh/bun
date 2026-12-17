@@ -3,7 +3,7 @@ use bun_lint::prelude::*;
 /// Disallow `null` comparisons without type-checking operators.
 pub struct NoEqNull;
 
-const UNEXPECTED: Message = Message::new("unexpected", "Use '===' to compare with null.");
+const UNEXPECTED: &Message = &Message::new("unexpected", "Use '===' to compare with null.");
 
 impl Rule for NoEqNull {
     const META: Meta = Meta::eslint("no-eq-null", Kind::Suggestion);
@@ -19,11 +19,11 @@ impl Rule for NoEqNull {
             // For oxc `(null)` isn't a `null`.
             && [left, right]
                 .iter()
-                .any(|it| it.tag() == ExprTag::Null && !(cx.language().is_oxlint && it.is_parenthesized()))
+                .any(|it| it.tag() == ExprTag::Null && !(cx.language().is_oxlint() && it.is_parenthesized()))
         {
             let report = cx.report(e, UNEXPECTED);
             // oxlint's fix replaces everything between the operands.
-            if cx.language().is_oxlint {
+            if cx.language().is_oxlint() {
                 let operator = if op == BinOp::EqEq { " === " } else { " !== " };
                 report.data("suggested_operator", operator.trim()).fix_dangerously(|fixer| {
                     fixer.replace(left.outer_span().between(right.outer_span()), operator)

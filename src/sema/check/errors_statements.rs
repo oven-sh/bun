@@ -12,7 +12,7 @@
 //!
 //! Mirrors `checkWithStatement`, `checkReturnStatement`, `checkIfStatement`, `checkForInStatement`,
 //! `checkForOfStatement`, `checkReferenceExpression`, `checkCatchClause`, `checkVariableStatement` and
-//! `checkVariableLikeDeclaration` in TypeScript 7.0.2's checker.go, `checkGrammarStatementInAmbientContext`,
+//! `checkVariableLikeDeclaration` in TypeScript 7.1's checker.go, `checkGrammarStatementInAmbientContext`,
 //! `checkGrammarForInOrForOfStatement`, `checkGrammarVariableDeclarationList`, `checkGrammarAwaitOrAwaitUsing`,
 //! `checkGrammarYieldExpression` and, for `using`, `checkGrammarModifiers` in its grammarchecks.go,
 //! `checkStrictModeWithStatement` in its binder.go, and `reparseTopLevelAwait` in its parser.go.
@@ -107,12 +107,6 @@ fn after_await(text: &[u8], at: u32) -> AfterAwait {
 
 // ───────────────────────────── syntax ─────────────────────────────
 
-/// A `with` statement is stored as a block of its object and its body, positioned at the keyword.
-pub(super) fn is_with_statement(hir: &File, s: StmtId) -> bool {
-    matches!(hir[s].kind, StmtKind::Block(list) if list.len() == 2)
-        && is_word_at(&hir.text, hir[s].start as usize, b"with")
-}
-
 /// The parts of `range` that aren't in any of `holes`.
 fn parts_outside(range: (u32, u32), mut holes: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     holes.shared_sort_unstable();
@@ -129,9 +123,6 @@ fn parts_outside(range: (u32, u32), mut holes: Vec<(u32, u32)>) -> Vec<(u32, u32
     parts
 }
 
-/// The diagnostics of binder.go. The binder visits every node, whether or not the checker does. 1184 isn't included:
-/// the binder only reports it for `export as namespace`, and wherever it's reported here it comes from the checker
-/// (`reportObviousModifierErrors`).
 pub(super) fn is_binder_diagnostic(code: u32) -> bool {
     matches!(
         code,
@@ -156,6 +147,14 @@ enum AwaitContext {
 
 // `nodeLinks.hasReportedStatementInAmbientContext`, next to those of errors_collisions.rs
 const HAS_REPORTED_STATEMENT_IN_AMBIENT_CONTEXT: u8 = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AwaitForm {
+    /// The declaration list of an `await using`.
+    Using,
+    /// An `await` expression.
+    Expression,
+}
 
 impl Checker<'_, '_> {
     // ───────────────────────────── statements ─────────────────────────────
@@ -216,8 +215,17 @@ impl Checker<'_, '_> {
 
     /// Marks `start` to `end` as a range `checkSourceFile` never visits. Diagnostics that a pass reports there are
     /// removed.
-    pub(super) fn never_check(&self, start: u32, end: u32) {
-        self.never_checked.borrow_mut().push((start, end));
+    pub(super) fn never_check(&self, file: FileId, start: u32, end: u32) {
+        // Not where a query checks an expression of another file.
+        if self.task.file == Some(file) {
+            self.never_checked.borrow_mut().push((start, end));
+        }
+    }
+
+    /// The ranges of `never_check` in the file that was checked last, where `Files::brings_declarations`. In a build they hold
+    /// the code that it leaves out.
+    pub fn never_checked_ranges(&self) -> &[(u32, u32)] {
+        &self.never_checked_in_last_file
     }
 
     /// `checkStrictModeWithStatement`, `checkStrictModeLabeledStatement`: 1101 1344. The binder visits every node,
@@ -226,11 +234,7 @@ impl Checker<'_, '_> {
         let (hir, bound) = (self.hir(file), self.bound(file));
         for (i, s) in hir.stmts.iter().enumerate() {
             let code = match s.kind {
-                StmtKind::Block(_)
-                    if !hir.with_bodies.is_empty() && is_with_statement(hir, StmtId(i as u32)) =>
-                {
-                    1101
-                }
+                StmtKind::With { .. } => 1101,
                 // A declaration can't be a jump target.
                 StmtKind::Labeled { body, .. }
                     if matches!(
@@ -256,13 +260,20 @@ impl Checker<'_, '_> {
                 _ => continue,
             };
             if !matches!(bound.parent_of_stmt(StmtId(i as u32)), Parent::None) {
-                self.error_at((file, s.start, 0), code, &[]);
+                let class = self.strict_mode_statement_error_class(file, StmtId(i as u32));
+                self.error_at((file, s.start, 0), code, &[]).class = class;
             }
         }
     }
 
     /// `checkWithStatement`: 1300 2410. The body isn't checked.
-    pub(super) fn check_with_statement(&mut self, file: FileId, s: StmtId, parts: IdList<StmtId>) {
+    pub(super) fn check_with_statement(
+        &mut self,
+        file: FileId,
+        s: StmtId,
+        object: ExprId,
+        body: StmtId,
+    ) {
         let hir = self.hir(file);
         let pos = hir[s].start;
         if !self.check_grammar_statement_in_ambient_context(file, s)
@@ -274,14 +285,11 @@ impl Checker<'_, '_> {
         {
             self.error_at((file, pos, 0), 1300, &[]);
         }
-        // The object is stored as a statement but isn't one.
-        if let StmtKind::Expr(object) = hir[hir.id_at(parts, 0)].kind {
-            self.check_expression(file, object);
-        }
+        self.check_expression(file, object);
         // Up to `node.Statement.Pos()`.
-        let end = hir[hir.id_at(parts, 1)].loc.pos;
+        let end = hir[body].loc.pos;
         self.grammar_error_at((file, pos, end), 2410, &[]);
-        self.leave_expressions_unvisited(file, hir.node(hir.id_at(parts, 1)));
+        self.leave_expressions_unvisited(file, hir.node(body));
     }
 
     /// Runs `leave_unvisited` for the outermost expressions below `node`.
@@ -303,9 +311,7 @@ impl Checker<'_, '_> {
             return;
         }
         for s in (0..hir.stmts.len() as u32).map(StmtId) {
-            if let StmtKind::Block(parts) = hir[s].kind
-                && is_with_statement(hir, s)
-                && let body = hir.id_at(parts, 1)
+            if let StmtKind::With { body, .. } = hir[s].kind
                 // An empty body has no contents, and its `pos` can be 0, which isn't its real position.
                 && !matches!(hir[body].kind, StmtKind::Empty)
             {
@@ -323,6 +329,7 @@ impl Checker<'_, '_> {
         let specifiers = hir.specifier_expressions.iter().copied();
         for specifier in specifiers.chain(required.filter(|e| e.is_some())) {
             self.never_check(
+                file,
                 self.start_of(file, specifier),
                 self.end_of_expr(file, specifier),
             );
@@ -341,7 +348,70 @@ impl Checker<'_, '_> {
         let mut visited = Vec::new();
         self.ranges_visited_by_queries(file, node, &mut visited);
         for (from, to) in parts_outside(range, visited) {
-            self.never_check(from, to);
+            self.never_check(file, from, to);
+        }
+    }
+
+    /// `node` is an import type, or it's below the type arguments of one, which `checkImportType` doesn't visit.
+    /// `getTypeFromTypeNode` resolves them if the import type refers to a generic type, and reports what's wrong with
+    /// them, down to the type literals, function types and mapped types. What's in those is resolved when a query needs
+    /// it.
+    pub(super) fn never_check_deferred_types(&mut self, file: FileId, node: Node) {
+        let hir = self.hir(file);
+        if let NodeData::Type(t) = hir.data(node) {
+            match hir[t].kind {
+                TypeNodeKind::Object(_) | TypeNodeKind::Fn(_) | TypeNodeKind::Mapped(_) => {
+                    // 2344 is reported at the type argument.
+                    let range = (hir[t].pos + 1, self.end_of_type_node(file, t));
+                    let instantiated = &self.p.instantiated_below_import_type_arguments;
+                    if instantiated.lock().contains(&(file, t)) {
+                        self.resolve_names_at_first_instantiation(file, t);
+                    }
+                    return self.never_check_unless_visited_by_query(file, node, range);
+                }
+                // `getTypeFromTypeQueryNode`: `checkExpressionWithTypeArguments` checks the type arguments.
+                TypeNodeKind::Typeof { expr, args, .. }
+                    if (self.p.type_node_types.get(&self.task, &(file, t))).is_some() =>
+                {
+                    // Only the file's own check reports a name that doesn't resolve (`note_unresolved_identifier`).
+                    self.type_of_expr(file, first_identifier(hir, expr));
+                    return self.check_type_nodes(file, args);
+                }
+                TypeNodeKind::Import { spec, args, .. } if spec.is_some() => {
+                    for argument in hir.ids(args) {
+                        if (self.p.type_node_types.get(&self.task, &(file, argument))).is_some() {
+                            self.never_check_deferred_types(file, hir.node(argument));
+                        } else {
+                            self.never_check(
+                                file,
+                                hir[argument].pos,
+                                self.end_of_type_node(file, argument),
+                            );
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        hir.for_each_child(node, &mut |child| {
+            self.never_check_deferred_types(file, child);
+            false
+        });
+    }
+
+    /// Removes `names_resolved_on_demand` from the ranges given to `never_check` from index `from` on.
+    pub(super) fn check_names_resolved_on_demand(&mut self, from: usize) {
+        let mut resolved = std::mem::take(&mut self.names_resolved_on_demand);
+        if resolved.is_empty() {
+            return;
+        }
+        resolved.shared_sort_unstable();
+        let never_checked = self.never_checked.get_mut();
+        for range in never_checked.split_off(from) {
+            let inside = &resolved[resolved.partition_point(|name| name.0 < range.0)..];
+            let inside = &inside[..inside.partition_point(|name| name.0 < range.1)];
+            never_checked.extend(parts_outside(range, inside.to_vec()));
         }
     }
 
@@ -361,7 +431,13 @@ impl Checker<'_, '_> {
                 NodeData::Type(t)
                     if (self.p.type_node_types.get(&self.task, &(file, t))).is_some() =>
                 {
+                    // What's in a type literal or a function type below `t` is resolved on demand too.
+                    self.never_check_deferred_types(file, child);
                     Some((hir[t].pos, self.end_of_type_node(file, t)))
+                }
+                // Only `getTypeFromTypeQueryNode` checks the operand of a type query.
+                NodeData::Type(t) if matches!(hir[t].kind, TypeNodeKind::Typeof { .. }) => {
+                    return false;
                 }
                 NodeData::Pat(name)
                     if matches!(hir[name].kind, PatKind::Ident(_))
@@ -379,8 +455,13 @@ impl Checker<'_, '_> {
         });
     }
 
-    /// The start of `checkReturnStatement`: 1108 18041. Returns the containing function if the returned expression
-    /// should be checked.
+    fn is_in_namespace(&self, file: FileId, s: StmtId) -> bool {
+        let hir = self.hir(file);
+        let is_namespace = |node| hir.kind(node) == Kind::ModuleDeclaration;
+        hir.find_ancestor(hir.node(s), is_namespace).is_some()
+    }
+
+    /// From `checkReturnStatement`: 1108 18041. Returns the containing function unless the statement is misplaced.
     pub(super) fn check_grammar_return_statement(
         &mut self,
         file: FileId,
@@ -388,17 +469,16 @@ impl Checker<'_, '_> {
     ) -> Option<FnId> {
         let hir = self.hir(file);
         if !self.check_grammar_statement_in_ambient_context(file, s) {
-            let code = match self.enclosing_fn(file, Parent::Stmt(s)) {
+            let at = (file, hir[s].start, 0);
+            match self.enclosing_fn(file, Parent::Stmt(s)) {
                 Some(func) if hir[func].kind != FnKind::StaticBlock => return Some(func),
-                Some(_) => 18041,
-                None => 1108,
+                Some(_) => self.early_grammar_error_at(at, 18041, &[]),
+                // `bun run` wraps a CommonJS module in a function, which the body of a namespace is not part of.
+                None if self.is_compiled_as_commonjs(file) && !self.is_in_namespace(file, s) => {
+                    self.grammar_error_at(at, 1108, &[])
+                }
+                None => self.early_grammar_error_at(at, 1108, &[]),
             };
-            self.grammar_error_at((file, hir[s].start, 0), code, &[]);
-        }
-        if let StmtKind::Return(e) = hir[s].kind
-            && e.is_some()
-        {
-            self.never_check(self.start_of(file, e), hir[s].loc.end);
         }
         None
     }
@@ -432,7 +512,7 @@ impl Checker<'_, '_> {
         if hir.kind(container) == Kind::ClassStaticBlockDeclaration
             && let Some(start) = await_after_for(&hir.text, hir[s].start)
         {
-            self.grammar_error_at((file, start, 0), 18038, &[]);
+            self.early_grammar_error_at((file, start, 0), 18038, &[]);
         }
     }
 
@@ -460,7 +540,7 @@ impl Checker<'_, '_> {
                 }
                 AwaitContext::Other => {
                     let related = self.function_to_mark_async(file, hir.node(s), true);
-                    let diagnostic = self.error_at((file, start, 0), 1103, &[]);
+                    let diagnostic = self.early_error_at((file, start, 0), 1103, &[]);
                     diagnostic.related_information.extend(related);
                     return true;
                 }
@@ -478,7 +558,11 @@ impl Checker<'_, '_> {
                         AwaitContext::TopLevel | AwaitContext::Other
                     )
                 {
-                    self.grammar_error_on_node(file, target, 1106, &[]);
+                    if self.is_for_async_of(file, s) {
+                        self.early_grammar_error_on_node(file, target, 1106, &[]);
+                    } else {
+                        self.grammar_error_on_node(file, target, 1106, &[]);
+                    }
                 }
                 return false;
             }
@@ -493,9 +577,18 @@ impl Checker<'_, '_> {
         if decls.len() > 1 {
             let second = hir[hir[decls.at(1)].pat].pos;
             let code = if is_for_in { 1091 } else { 1188 };
-            self.grammar_error_at((file, second, 0), code, &[])
+            self.early_grammar_error_at((file, second, 0), code, &[])
         } else if first.init.is_some() {
-            self.grammar_error_on_node(file, first.pat, if is_for_in { 1189 } else { 1190 }, &[])
+            // Annex B.3.5: `for (var a = 0 in o)` is JavaScript in sloppy mode.
+            let is_annex_b = is_for_in
+                && first.kind == VarKind::Var
+                && matches!(hir[first.pat].kind, PatKind::Ident(_));
+            if is_annex_b {
+                self.grammar_error_on_node(file, first.pat, 1189, &[])
+            } else {
+                let code = if is_for_in { 1189 } else { 1190 };
+                self.early_grammar_error_on_node(file, first.pat, code, &[])
+            }
         } else {
             first.ty.is_some()
                 && self.grammar_error_on_node(
@@ -523,14 +616,17 @@ impl Checker<'_, '_> {
                 keyword = skip_trivia(&hir.text, keyword + b"await".len());
             }
             let end = (keyword + word_at(&hir.text, keyword).len()) as u32;
-            return self.grammar_error_at((file, end, end), 1123, &[]);
+            return self.early_grammar_error_at((file, end, end), 1123, &[]);
         };
         // `checkGrammarForDisallowedTrailingComma`: in a file without syntax errors no other comma can follow the last
         // declaration.
         let end = self.end_of_var_decl_list(file, decls);
-        let comma = skip_trivia(&hir.text, end as usize) as u32;
+        let comma = match hir.text.get(end as usize) {
+            Some(b';') => end,
+            _ => skip_trivia(&hir.text, end as usize) as u32,
+        };
         if hir.text.get(comma as usize) == Some(&b',') {
-            return self.grammar_error_at((file, comma, comma + 1), 1009, &[]);
+            return self.early_grammar_error_at((file, comma, comma + 1), 1009, &[]);
         }
         let is_await = match hir[first].kind {
             VarKind::Using => false,
@@ -544,17 +640,28 @@ impl Checker<'_, '_> {
             _ => None,
         };
         let codes = match parent_statement_kind {
-            Some(StmtKind::ForIn { left, .. }) if left == s => Some([1493, 1494]),
-            _ if hir[first].flags.contains(Flags::AMBIENT) => Some([1545, 1546]),
+            Some(StmtKind::ForIn { left, .. }) if left == s => Some(([1493, 1494], true)),
+            _ if hir[first].flags.contains(Flags::AMBIENT) => Some(([1545, 1546], false)),
             // A clause's statements have the `switch` as their parent.
-            Some(StmtKind::Switch { .. }) => Some([1547, 1548]),
+            Some(StmtKind::Switch { .. }) => Some(([1547, 1548], true)),
             _ => None,
         };
-        if let Some(codes) = codes {
-            return self.grammar_error_at(at, codes[usize::from(is_await)], &[]);
+        if let Some((codes, is_early)) = codes {
+            let code = codes[usize::from(is_await)];
+            return if is_early {
+                self.early_grammar_error_at(at, code, &[])
+            } else {
+                self.grammar_error_at(at, code, &[])
+            };
         }
         is_await
-            && self.check_grammar_await_or_await_using(file, hir.node(s), start, |_| at.2, false)
+            && self.check_grammar_await_or_await_using(
+                file,
+                hir.node(s),
+                start,
+                &|_| at.2,
+                AwaitForm::Using,
+            )
     }
 
     /// `checkVariableStatement`, before the declarations.
@@ -564,7 +671,7 @@ impl Checker<'_, '_> {
         s: StmtId,
         decls: Span<VarDeclId>,
     ) {
-        if !self.check_grammar_modifiers(file, s)
+        if (self.hir(file).stmt_modifiers(s).is_empty() || !self.check_grammar_modifiers(file, s))
             && !self.check_grammar_variable_declaration_list(file, s, decls)
         {
             self.check_grammar_for_disallowed_block_scoped_variable_statement(file, s, decls);
@@ -587,7 +694,7 @@ impl Checker<'_, '_> {
             Some(VarKind::Var) | None => return,
         };
         if !self.container_allows_block_scoped_variable(file, s) {
-            self.error_at(
+            self.early_error_at(
                 (file, hir[s].start, hir[s].loc.end),
                 1156,
                 &[Arg::Text(keyword)],
@@ -609,8 +716,9 @@ impl Checker<'_, '_> {
                 | StmtKind::DoWhile { .. }
                 | StmtKind::For { .. }
                 | StmtKind::ForIn { .. }
-                | StmtKind::ForOf { .. } => return false,
-                _ => return !is_with_statement(hir, p),
+                | StmtKind::ForOf { .. }
+                | StmtKind::With { .. } => return false,
+                _ => return true,
             }
         }
         true
@@ -642,7 +750,7 @@ impl Checker<'_, '_> {
             return;
         }
         if caught.init.is_some() {
-            self.grammar_error_at((file, self.start_of(file, caught.init), 0), 1197, &[]);
+            self.early_grammar_error_at((file, self.start_of(file, caught.init), 0), 1197, &[]);
             return;
         }
         // `node.Locals()` is the scope around the block, and `Block.Locals()` is the one around its statements.
@@ -663,7 +771,12 @@ impl Checker<'_, '_> {
                 && symbol.flags.intersects(SymFlags::BLOCK_SCOPED_VARIABLE)
                 && let Some(&declaration) = symbol.decls.get(symbol.value_declaration as usize)
             {
-                self.grammar_error_on_node(file, declaration, 2492, &[Arg::Atom(caught_name)]);
+                self.early_grammar_error_on_node(
+                    file,
+                    declaration,
+                    2492,
+                    &[Arg::Atom(caught_name)],
+                );
             }
         }
     }
@@ -672,11 +785,38 @@ impl Checker<'_, '_> {
 
     /// `checkAwaitExpression`, before the operand.
     pub(super) fn check_grammar_await_expression(&mut self, file: FileId, e: ExprId) {
+        if self.is_in_body_of_async_function(file, e) {
+            return;
+        }
         let hir = self.hir(file);
         let start = hir[e].pos;
         if is_word_at(&hir.text, start as usize, b"await") {
             let end = |c: &Self| c.end_inside_parentheses(file, e);
-            self.check_grammar_await_or_await_using(file, hir.node(e), start, end, true);
+            self.check_grammar_await_or_await_using(
+                file,
+                hir.node(e),
+                start,
+                &end,
+                AwaitForm::Expression,
+            );
+        }
+    }
+
+    /// True if only expressions and statements are between `e` and the body of an `async` function: `await` is always
+    /// allowed there.
+    fn is_in_body_of_async_function(&self, file: FileId, e: ExprId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let mut at = bound.parent_of_expr(e);
+        loop {
+            at = match at {
+                Parent::Expr(above) => bound.parent_of_expr(above),
+                Parent::Stmt(above) if above.is_some() => bound.parent_of_stmt(above),
+                Parent::VarInit(declaration) => Parent::Stmt(bound.var_stmt[declaration.idx()]),
+                Parent::Prop(property) => Parent::Expr(bound.prop_owner[property.idx()]),
+                Parent::Case(case) => Parent::Stmt(bound.case_stmt[case.idx()]),
+                Parent::FnBody(function) => return hir[function].flags.contains(Flags::ASYNC),
+                _ => return false,
+            };
         }
     }
 
@@ -688,13 +828,13 @@ impl Checker<'_, '_> {
         file: FileId,
         node: Node,
         start: u32,
-        end: impl Fn(&Self) -> u32,
-        is_await_expression: bool,
+        end: &dyn Fn(&Self) -> u32,
+        form: AwaitForm,
     ) -> bool {
         let hir = self.hir(file);
         let node_context = self.await_context_of(file, node);
         // Where `await` isn't a keyword, `await (x)` is a call of an identifier with that name.
-        if is_await_expression
+        if form == AwaitForm::Expression
             && !matches!(
                 node_context,
                 AwaitContext::Allowed | AwaitContext::StaticBlock
@@ -703,29 +843,34 @@ impl Checker<'_, '_> {
         {
             return false;
         }
-        let codes = if is_await_expression {
-            [18037, 1375, 1378, 1308]
-        } else {
-            [18054, 2853, 2854, 2852]
+        let codes = match form {
+            AwaitForm::Expression => [18037, 1375, 1378, 1308],
+            AwaitForm::Using => [18054, 2853, 2854, 2852],
         };
         let mut has_error = match node_context {
             AwaitContext::Allowed => false,
             // "We report this regardless as to whether there are parse diagnostics."
             AwaitContext::StaticBlock => {
-                self.error_at((file, start, end(self)), codes[0], &[]);
+                self.early_error_at((file, start, end(self)), codes[0], &[]);
                 true
             }
             _ if has_parse_diagnostics(hir) => false,
             AwaitContext::TopLevel => self.check_top_level_await(file, start, codes[1], codes[2]),
             AwaitContext::Other => {
                 let related = self.function_to_mark_async(file, node, false);
-                let diagnostic = self.error_at((file, start, 0), codes[3], &[]);
+                let diagnostic = self.early_error_at((file, start, 0), codes[3], &[]);
                 diagnostic.related_information.extend(related);
                 true
             }
         };
-        if is_await_expression && hir.is_in_parameter_initializer_before_containing_function(node) {
-            self.error_at((file, start, end(self)), 2524, &[]);
+        if form == AwaitForm::Expression
+            && hir.is_in_parameter_initializer_before_containing_function(node)
+        {
+            self.early_error_at((file, start, end(self)), 2524, &[]);
+            has_error = true;
+        }
+        if form == AwaitForm::Expression && !has_error && self.is_await_refused_at(file, node) {
+            self.early_error_at((file, start, 0), 1308, &[]);
             has_error = true;
         }
         has_error
@@ -740,7 +885,7 @@ impl Checker<'_, '_> {
         is_no_module: u32,
         options_do_not_have_it: u32,
     ) -> bool {
-        let kind = self.p.files.options.module;
+        let kind = self.module_options(file).module;
         let is_module = self.is_effective_external_module(file);
         if !is_module {
             self.error_at((file, start, 0), is_no_module, &[]);
@@ -765,9 +910,9 @@ impl Checker<'_, '_> {
 
     /// `IsEffectiveExternalModule`
     pub(super) fn is_effective_external_module(&self, file: FileId) -> bool {
-        let (module, kind) = (self.files().module(file), self.p.files.options.module);
+        let (module, kind) = (self.files().module(file), self.module_options(file).module);
         // `isCommonJSContainingModuleKind`
-        module.hir.has_module_syntax
+        module.facts.has_module_syntax
             || (kind == ModuleKind::CommonJs || kind.is_node()) && module.is_commonjs()
     }
 
@@ -844,7 +989,26 @@ impl Checker<'_, '_> {
         } else {
             (file, at, self.error_end_of(file, decl.init))
         };
-        self.check_type_assignable_to(source, target, Some(at), Some(2850 + u32::from(is_await)));
+        if is_await {
+            self.check_type_assignable_to(source, target, Some(at), Some(2851));
+            return;
+        }
+        let mut diags = Vec::new();
+        if self.check_type_assignable_to_ex(source, target, Some(at), Some(2850), Some(&mut diags))
+        {
+            return;
+        }
+        let Some(mut diagnostic) = diags.into_iter().next() else {
+            return;
+        };
+        if self.get_global_type(known::AsyncDisposable, 0).is_some() {
+            let disposable = self.global_ref(known::AsyncDisposable, &[]);
+            let optional = self.union(&[disposable, TypeId::NULL, TypeId::UNDEFINED]);
+            if self.is_assignable(source, optional) {
+                diagnostic.message_chain.push(Reported::bare(at, 18116));
+            }
+        }
+        self.add_diagnostic(diagnostic);
     }
 
     /// Reports the errors in `e` that were discarded when `e` was first checked, two messages deep.
@@ -927,12 +1091,21 @@ impl Checker<'_, '_> {
     /// diagnostics are kept. Runs after all passes.
     pub(super) fn remove_diagnostics_in_unchecked_ranges(&mut self, file: FileId) {
         let hir = self.hir(file);
+        // Whether something has resolved the type node depends on which files were checked before.
+        let is_unvisited = |start| {
+            let mut nodes = self.unvisited_type_nodes.iter();
+            nodes.any(|&node| (hir[node].pos..hir[node].end).contains(&start))
+        };
+        if (self.reported.iter()).any(|d| d.file == file && is_unvisited(d.start)) {
+            self.discard_task_unless_it_sees_earlier_visits(file);
+        }
         let discarded = self.ranges_checked_discarding(file);
         let never_checked = [&self.never_checked.borrow()[..], &discarded[..]].concat();
+        let mut drops_discarded = false;
         if !never_checked.is_empty() {
             self.reported.retain(|d| {
-                !(never_checked.iter()).any(|&(from, to)| (from..to).contains(&d.start))
-                    || d.by_emit
+                let is_kept = d.file != file
+                    || !(never_checked.iter()).any(|&(from, to)| (from..to).contains(&d.start))
                     || d.by_another_node
                     // Reported on the node that isn't checked, and only by the check of its parent.
                     || matches!(d.code, 1039 | 1136 | 1141 | 1254)
@@ -945,8 +1118,14 @@ impl Checker<'_, '_> {
                             parsed.kind,
                             DiagnosticKind::Grammar | DiagnosticKind::Checker
                         ) && (parsed.start, parsed.code) == (d.start, d.code)
-                    })
+                    });
+                drops_discarded |=
+                    !is_kept && (discarded.iter()).any(|&(from, to)| (from..to).contains(&d.start));
+                is_kept
             });
+        }
+        if drops_discarded {
+            self.discard_task_unless_first();
         }
     }
 
@@ -977,7 +1156,7 @@ impl Checker<'_, '_> {
             }
             // `newIdentifier`: also after a dot.
             for &e in index.of(ExprTag::Dot) {
-                if matches!(hir[e].kind, ExprKind::Dot { name: n, .. } if n == name)
+                if matches!(hir.checked_kind(e), ExprKind::Dot { name: n, .. } if n == name)
                     && let Some(s) = self.statement_with_await_identifier(file, e)
                 {
                     flagged.push((s, false));

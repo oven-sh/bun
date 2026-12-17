@@ -4,6 +4,8 @@ use crate::webcore::jsc::{self as jsc, JSGlobalObject, JSString, JSValue};
 use bun_core::strings;
 use bun_jsc::HostReturn as _;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope};
+use core::mem::MaybeUninit;
+use std::collections::TryReserveError;
 
 use jsc::StringJsc as _;
 
@@ -96,11 +98,18 @@ impl TextDecoder {
         }
     }
 
+    // Out of line so that this loop and the UTF-8 arm of `decode_slice` are compiled apart.
+    #[inline(never)]
     fn decode_utf16<const BIG_ENDIAN: bool, const FLUSH: bool>(
         &mut self,
         bytes: &[u8],
-    ) -> (Vec<u16>, bool) {
-        let mut output: Vec<u16> = Vec::with_capacity(bytes.len() / 2);
+    ) -> Result<(Vec<u16>, bool), TryReserveError> {
+        // A unit per pair, one for an odd byte that is flushed and one for a carried surrogate: nothing below grows it.
+        let bytes_to_pair = bytes.len() + usize::from(self.lead_byte.is_some());
+        let capacity =
+            (bytes_to_pair + usize::from(FLUSH)) / 2 + usize::from(self.lead_surrogate.is_some());
+        let mut output: Vec<u16> = Vec::new();
+        output.try_reserve_exact(capacity)?;
 
         let mut remain = bytes;
         let mut saw_error = false;
@@ -142,17 +151,23 @@ impl TextDecoder {
             }
         }
 
-        (output, saw_error)
+        debug_assert!(output.len() <= capacity);
+        Ok((output, saw_error))
     }
 
     /// Feeds one chunk to the encoding_rs decoder shared across a stream's
     /// `{stream: true}` chunks. `InvalidByteSequence` is only reported in
     /// fatal mode; otherwise malformed bytes become U+FFFD in the output.
+    #[inline(never)]
     fn decode_with_encoding_rs<const FLUSH: bool>(
         fatal: bool,
         decoder: &mut encoding_rs::Decoder,
         bytes: &[u8],
     ) -> Result<Vec<u16>, strings::ToUTF16Error> {
+        bun_removable_features::removable_definition!(
+            LegacyEncodings,
+            Self::decode_with_encoding_rs::<FLUSH>
+        );
         // Nothing to decode. Also keeps the chunk away from encoding_rs 0.8.35,
         // whose big5, euc-kr and shift_jis decoders forget a pending lead byte
         // when fed an empty non-final chunk.
@@ -197,6 +212,15 @@ impl TextDecoder {
         Ok(decoded)
     }
 
+    /// All of `bytes`, as with `fatal` and `ignoreBOM`. On any thread.
+    pub(crate) fn decode_strictly(
+        encoding: EncodingLabel,
+        bytes: &[u8],
+    ) -> Result<Vec<u16>, strings::ToUTF16Error> {
+        let mut decoder = encoding.encoding_rs().new_decoder_without_bom_handling();
+        Self::decode_with_encoding_rs::<true>(true, &mut decoder, bytes)
+    }
+
     /// Not thrown here: to throw can run a debugger's JavaScript, which can reach the decoder.
     #[cold]
     fn invalid_data<'a>(&self, heap: &JsHeap<'a>) -> bindgen::Error<'a> {
@@ -209,6 +233,7 @@ impl TextDecoder {
         )
     }
 
+    #[inline]
     fn decode_chunk<'a>(
         &mut self,
         heap: &JsHeap<'a>,
@@ -219,6 +244,10 @@ impl TextDecoder {
         if !core::mem::replace(&mut self.do_not_flush, stream) {
             self.bom_seen = false;
             self.codec = None;
+            // A flush whose answer had no room left these.
+            self.buffered = Buffered::default();
+            self.lead_byte = None;
+            self.lead_surrogate = None;
         }
         if stream {
             self.decode_slice::<false>(heap, chunk)
@@ -227,6 +256,7 @@ impl TextDecoder {
         }
     }
 
+    /// An answer that is too long or cannot be allocated changes nothing that is carried to the next chunk, unless encoding_rs has read this one.
     fn decode_slice<'a, const FLUSH: bool>(
         &mut self,
         heap: &JsHeap<'a>,
@@ -234,8 +264,11 @@ impl TextDecoder {
     ) -> bindgen::Result<'a, JsLocal<'a, JSString>> {
         match self.encoding {
             EncodingLabel::LATIN1 => {
+                if buffer_slice.len() > bun_core::String::max_length() {
+                    return Err(heap.string_too_long());
+                }
                 if strings::is_all_ascii(buffer_slice) {
-                    return Ok(heap.create_latin1_string(buffer_slice));
+                    return heap.try_create_latin1_string(buffer_slice);
                 }
 
                 // It's unintuitive that we encode Latin1 as UTF16 even though the engine natively supports Latin1 strings...
@@ -243,11 +276,11 @@ impl TextDecoder {
                 //
                 // => The reason we need to encode it is because TextDecoder "latin1" is actually CP1252, while WebKit latin1 is 8-bit utf-16
                 let out_length = strings::element_length_cp1252_into_utf16(buffer_slice);
-                let mut units: Vec<u16> = Vec::with_capacity(out_length);
-                // SAFETY: `units` has `out_length` spare units; `buf` is only ever written.
-                let buf =
-                    unsafe { core::slice::from_raw_parts_mut(units.as_mut_ptr(), out_length) };
-                let out = strings::copy_cp1252_into_utf16(buf, buffer_slice);
+                let mut units: Vec<u16> = Vec::new();
+                units
+                    .try_reserve_exact(out_length)
+                    .map_err(|_| heap.memory_allocation_failed())?;
+                let out = strings::copy_cp1252_into_utf16(units.spare_capacity_mut(), buffer_slice);
                 // SAFETY: the copy above initialized `out.written` (≤ `out_length`) units.
                 unsafe { units.set_len(out.written) };
                 heap.create_utf16_string_from_vec(units)
@@ -256,11 +289,14 @@ impl TextDecoder {
                 // Prepend the partial UTF-8 sequence carried over from the
                 // previous `{stream: true}` chunk; the BOM check below must
                 // see the JOINED bytes (a BOM may be split across chunks).
-                let joined_owned: Box<[u8]>;
+                let mut joined_owned = Vec::new();
                 let buffered = self.buffered;
                 let joined: &[u8] = if buffered.len > 0 {
-                    joined_owned = [buffered.slice(), buffer_slice].concat().into_boxed_slice();
-                    self.buffered = Buffered::default();
+                    joined_owned
+                        .try_reserve_exact(buffered.slice().len() + buffer_slice.len())
+                        .map_err(|_| heap.memory_allocation_failed())?;
+                    joined_owned.extend_from_slice(buffered.slice());
+                    joined_owned.extend_from_slice(buffer_slice);
                     &joined_owned
                 } else {
                     buffer_slice
@@ -269,33 +305,25 @@ impl TextDecoder {
                 // https://encoding.spec.whatwg.org/#concept-td-serialize: suppress
                 // at most one LEADING U+FEFF per stream. A strict BOM prefix ("",
                 // EF, EF BB) is still ambiguous; `buffered` carries it to the next chunk.
-                const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
-                let set_bom_seen: bool;
-                let input: &[u8] = if self.ignore_bom || self.bom_seen {
-                    set_bom_seen = false;
-                    joined
-                } else if let Some(rest) = joined.strip_prefix(UTF8_BOM) {
-                    set_bom_seen = true;
-                    rest
-                } else if UTF8_BOM.starts_with(joined) {
-                    set_bom_seen = false;
-                    joined
-                } else {
-                    set_bom_seen = true;
-                    joined
+                let (input, set_bom_seen): (&[u8], bool) = match joined {
+                    _ if self.ignore_bom || self.bom_seen => (joined, false),
+                    [0xef, 0xbb, 0xbf, rest @ ..] => (rest, true),
+                    [] | [0xef] | [0xef, 0xbb] => (joined, false),
+                    _ => (joined, true),
                 };
 
                 // Dispatch the runtime `fatal` bool to a const-generic parameter.
                 let maybe_decode_result = if self.fatal {
-                    strings::to_utf16_alloc_maybe_buffered::<true, FLUSH>(input)
+                    strings::decode_utf8_alloc_maybe_buffered::<true, FLUSH>(input)
                 } else {
-                    strings::to_utf16_alloc_maybe_buffered::<false, FLUSH>(input)
+                    strings::decode_utf8_alloc_maybe_buffered::<false, FLUSH>(input)
                 };
 
-                let maybe_decode_result = match maybe_decode_result {
+                let (decoded, buf, len) = match maybe_decode_result {
                     Ok(v) => v,
                     Err(err) => {
                         if self.fatal && matches!(err, strings::ToUTF16Error::InvalidByteSequence) {
+                            self.buffered = Buffered::default();
                             return Err(self.invalid_data(heap));
                         }
 
@@ -308,30 +336,25 @@ impl TextDecoder {
                     }
                 };
 
+                let string = match decoded {
+                    // Copied as it is, so `input` may borrow. Experiment: using mimalloc directly is slightly slower
+                    strings::DecodedUtf8::Ascii => heap.try_create_latin1_string(input)?,
+                    strings::DecodedUtf8::Latin1(latin1) => {
+                        heap.create_latin1_string_from_vec(latin1)?
+                    }
+                    strings::DecodedUtf8::Utf16(utf16) => {
+                        heap.create_utf16_string_from_vec(utf16)?
+                    }
+                };
+
                 // "BOM seen" is only written by "serialize I/O queue", which a
                 // thrown fatal decode never reaches, so only commit it once the
                 // decode succeeded.
                 if set_bom_seen {
                     self.bom_seen = true;
                 }
-
-                if let Some((decoded, leftover, leftover_len)) = maybe_decode_result {
-                    debug_assert!(self.buffered.len == 0);
-                    if !FLUSH {
-                        if leftover_len != 0 {
-                            self.buffered = Buffered {
-                                buf: leftover,
-                                len: leftover_len,
-                            };
-                        }
-                    }
-                    return heap.create_utf16_string_from_vec(decoded);
-                }
-
-                // All-ASCII input needed no conversion. `create_latin1_string`
-                // copies, so `input` may borrow the caller's buffer or `joined_owned`.
-                // Experiment: using mimalloc directly is slightly slower
-                Ok(heap.create_latin1_string(input))
+                self.buffered = Buffered { buf, len };
+                Ok(string)
             }
 
             enc @ (EncodingLabel::Utf16Le | EncodingLabel::Utf16Be) => {
@@ -352,11 +375,13 @@ impl TextDecoder {
                     buffer_slice
                 };
 
+                let before = (self.lead_byte, self.lead_surrogate, self.bom_seen);
                 let (mut decoded, saw_error) = if big_endian {
                     self.decode_utf16::<true, FLUSH>(input)
                 } else {
                     self.decode_utf16::<false, FLUSH>(input)
-                };
+                }
+                .map_err(|_| heap.memory_allocation_failed())?;
 
                 if saw_error && self.fatal {
                     return Err(self.invalid_data(heap));
@@ -376,7 +401,9 @@ impl TextDecoder {
                     }
                 }
 
-                heap.create_utf16_string_from_vec(decoded)
+                heap.create_utf16_string_from_vec(decoded).inspect_err(|_| {
+                    (self.lead_byte, self.lead_surrogate, self.bom_seen) = before;
+                })
             }
 
             // Every other encoding goes through encoding_rs.
@@ -436,6 +463,7 @@ impl TextDecoder {
         })
     }
 
+    #[inline]
     pub(crate) fn decode<'a>(
         &mut self,
         heap: &JsHeap<'a>,
@@ -463,6 +491,19 @@ impl TextDecoder {
 // `TextDecoder` wrapper cell, no `decode` prototype lookup, no per-chunk
 // `{stream: true}` options object) and drives it through these.
 
+/// Whether the next `decode()` without `{stream: true}` decodes its bytes as UTF-8 from the start of a new
+/// stream, so that it keeps no state for later calls.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn TextDecoder__startsUTF8(
+    decoder: &TextDecoder,
+    removes_byte_order_mark: &mut MaybeUninit<bool>,
+    replaces_invalid_bytes: &mut MaybeUninit<bool>,
+) -> bool {
+    removes_byte_order_mark.write(!decoder.ignore_bom);
+    replaces_invalid_bytes.write(!decoder.fatal);
+    matches!(decoder.encoding, EncodingLabel::Utf8) && !decoder.do_not_flush
+}
+
 /// Validates `label` (WebIDL DOMString coercion — may run user JS) and
 /// returns a fresh decoder configured for the matching encoding. Returns null
 /// with an exception pending on `global` on a bad label.
@@ -477,17 +518,16 @@ pub(crate) extern "C" fn TextDecoder__createForStream(
     label: JSValue,
     fatal: bool,
     ignore_bom: bool,
-    out_utf8_fast_path: *mut bool,
-    out_encoding: *mut EncodingLabel,
-) -> *mut TextDecoder {
-    // SAFETY: both out-params are stack locals on the caller's frame.
-    unsafe { *out_utf8_fast_path = false };
+    out_utf8_fast_path: &mut MaybeUninit<bool>,
+    out_encoding: &mut MaybeUninit<EncodingLabel>,
+) -> Option<Box<TextDecoder>> {
+    out_utf8_fast_path.write(false);
     let encoding = if label.is_undefined() {
         EncodingLabel::Utf8
     } else {
         let converted = match bun_core::String::from_js(label, global) {
             Ok(s) => s,
-            Err(_) => return core::ptr::null_mut(),
+            Err(_) => return None,
         };
         let str = converted.to_utf8();
         match EncodingLabel::which(str.slice()) {
@@ -502,18 +542,16 @@ pub(crate) extern "C" fn TextDecoder__createForStream(
                         ),
                     )
                     .throw();
-                return core::ptr::null_mut();
+                return None;
             }
         }
     };
-    // SAFETY: as above.
-    unsafe { out_encoding.write(encoding) };
+    out_encoding.write(encoding);
     if matches!(encoding, EncodingLabel::Utf8) && !fatal {
-        // SAFETY: as above.
-        unsafe { *out_utf8_fast_path = true };
-        return core::ptr::null_mut();
+        out_utf8_fast_path.write(true);
+        return None;
     }
-    bun_core::heap::into_raw(Box::new(TextDecoder {
+    Some(Box::new(TextDecoder {
         fatal,
         ignore_bom,
         encoding,
@@ -524,46 +562,33 @@ pub(crate) extern "C" fn TextDecoder__createForStream(
 /// `TextDecoderStream.prototype.encoding`.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn TextDecoder__encodingToJS(
-    global: &JSGlobalObject,
+    heap: &JsHeap<'_>,
     encoding: EncodingLabel,
 ) -> JSValue {
-    // SAFETY: a host function of a stream called this with no `JsScope` borrowed.
-    unsafe { JsScope::with(global.as_mut_ptr(), |cx| encoding.to_js(&cx.heap).to_js()) }
+    encoding.to_js(heap).to_js()
 }
 
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn TextDecoder__destroyForStream(this: *mut TextDecoder) {
-    if !this.is_null() {
-        // SAFETY: `this` was returned by `TextDecoder__createForStream` and has not been
-        // freed (the C++ cell clears its pointer before calling).
-        unsafe { bun_core::heap::destroy(this) };
-    }
+pub(crate) extern "C" fn TextDecoder__destroyForStream(this: Option<Box<TextDecoder>>) {
+    drop(this);
 }
 
 /// The TextDecoderStream transform/flush step. `stream = true` for a mid-
-/// stream chunk, `false` for the final flush. `input` may be null iff
-/// `input_len == 0`. Returns a JSString on success, or `JSValue::zero` with
+/// stream chunk, `false` for the final flush. Returns a JSString on success, or `JSValue::zero` with
 /// the exception pending on `global`.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn TextDecoder__decodeForStream(
-    this: *mut TextDecoder,
+/// SAFETY: only the transform or flush algorithm of the stream that owns `this` calls it.
+// HOST_EXPORT(TextDecoder__decodeForStream, c)
+pub(crate) unsafe fn decode_for_stream(
+    this: *mut crate::webcore::TextDecoder,
     global: &JSGlobalObject,
-    input: *const u8,
-    input_len: usize,
+    input: &[u8],
     stream: bool,
 ) -> JSValue {
-    let slice = if input.is_null() {
-        &[][..]
-    } else {
-        // SAFETY: the caller passes a BufferSource's bytes; `slice` does not
-        // escape this call.
-        unsafe { core::slice::from_raw_parts(input, input_len) }
-    };
     // SAFETY: the stream's transform or flush algorithm called this with no `JsScope` borrowed, and holds the cell of `this`.
     unsafe {
         JsScope::with(global.as_mut_ptr(), |cx| {
             (*this)
-                .decode_chunk(&cx.heap, slice, stream)
+                .decode_chunk(&cx.heap, input, stream)
                 .map(JsLocal::to_js)
                 .map_err(|error| error.into_js_error(global))
         })

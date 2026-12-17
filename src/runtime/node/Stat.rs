@@ -1,11 +1,14 @@
 //! Stats and BigIntStats classes from node:fs
 
 use bun_core::Timespec;
-use bun_jsc::{CallFrame, JSGlobalObject, JSValue, JsResult};
+use bun_jsc::bindgen::JsScope;
+use bun_jsc::{JSGlobalObject, JSValue, JsResult};
+
+use crate::generated_bindgen::stat::Ino;
 
 // `bun.sys.PosixStat` — uv-shaped stat struct. Re-exported from `bun_sys` now
 // that the crate declares it; `PosixStat::init(&bun_sys::Stat)` handles the
-// libc-stat → uv_stat_t field copy on both POSIX and Windows there.
+// field copy on both POSIX and Windows there.
 pub(crate) use bun_sys::PosixStat;
 
 /// Stats and BigIntStats classes from node:fs. `BIG` selects BigIntStats vs Stats.
@@ -171,16 +174,33 @@ pub(crate) type StatsBig = StatType<true>;
 /// Test-only: build a Stats/BigIntStats from a raw u64 ino via the real
 /// statToJS path, so regression tests can exercise high-inode values without
 /// a filesystem that hands them out.
-#[bun_jsc::host_fn]
-pub(crate) fn create_stats_for_ino(
-    global: &JSGlobalObject,
-    frame: &CallFrame,
-) -> JsResult<JSValue> {
-    let [ino_arg, big_arg] = frame.arguments_as_array::<2>();
+pub(crate) fn create_stats_for_ino(cx: &mut JsScope<'_>, ino: Ino, big: bool) -> JsResult<JSValue> {
     // SAFETY: all-zero is a valid PosixStat (repr(C) POD with no NonNull/NonZero fields).
     let mut stat_: PosixStat = bun_core::ffi::zeroed();
-    stat_.ino = ino_arg.to_uint64_no_truncate();
-    Stats::init(&stat_, big_arg.to_boolean()).to_js_newly_created(global)
+    stat_.ino = match ino {
+        Ino::Number(number) => JSValue::js_number(number).to_uint64_no_truncate(),
+        Ino::Bigint(ino) => ino,
+    };
+    Stats::init(&stat_, StatsKind::from_bigint(big)).to_js_newly_created(cx.global())
+}
+
+/// Whether the fields of a `Stats` or a `StatFS` are numbers or BigInts.
+#[derive(Clone, Copy)]
+pub(crate) enum StatsKind {
+    Big,
+    Small,
+}
+
+impl StatsKind {
+    fn from_bigint(bigint: bool) -> Self {
+        if bigint { Self::Big } else { Self::Small }
+    }
+
+    /// Reads `options.bigint`.
+    pub(crate) fn from_options(global: &JSGlobalObject, options: JSValue) -> JsResult<Self> {
+        let bigint = options.get_boolean_strict(global, "bigint")?;
+        Ok(Self::from_bigint(bigint.unwrap_or(false)))
+    }
 }
 
 /// Union between `Stats` and `BigIntStats` where the type can be decided at runtime
@@ -191,11 +211,10 @@ pub(crate) enum Stats {
 
 impl Stats {
     #[inline]
-    pub(crate) fn init(stat_: &PosixStat, big: bool) -> Stats {
-        if big {
-            Stats::Big(StatsBig::init(stat_))
-        } else {
-            Stats::Small(StatsSmall::init(stat_))
+    pub(crate) fn init(stat_: &PosixStat, kind: StatsKind) -> Stats {
+        match kind {
+            StatsKind::Big => Stats::Big(StatsBig::init(stat_)),
+            StatsKind::Small => Stats::Small(StatsSmall::init(stat_)),
         }
     }
 

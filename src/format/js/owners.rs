@@ -5,7 +5,7 @@
 //! which expressions are parenthesized the same way.
 
 use super::ast_nodes::AstNodes;
-use super::attach::{Attached, Owner, Placement};
+use super::attach::{Attached, IgnoreEffect, Owner, Placement};
 use bun_lint::ast::{File, Node};
 use bun_lint::span::Span;
 
@@ -146,7 +146,7 @@ impl Owners {
             ) {
                 owners.comment_ids.push(index);
                 group.len += 1;
-                group.ignores_owner |= attachment.ignores_owner;
+                group.ignores_owner |= attachment.ignore == IgnoreEffect::IgnoresOwner;
             }
         }
         owners

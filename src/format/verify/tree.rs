@@ -92,7 +92,6 @@ lists! {
     modifiers_of_props: (PropId, Span<ModifierId>),
     with_bodies: (u32, u32),
     import_attributes: (u32, ExprId),
-    deferred_import_calls: (ExprId, u32),
     import_call_type_args: (ExprId, IdList<TypeNodeId>),
     comments: Comment,
     diagnostics: Diagnostic,
@@ -192,7 +191,7 @@ impl<'a> Program<'a> {
     /// True if the statement is a string literal without parentheses.
     #[optimize(size)]
     fn is_directive(&self, id: u32) -> bool {
-        matches!(self.stmts.get(id as usize), Some(Stmt { kind: StmtKind::Expr(e), .. })
+        matches!(self.stmts.get(id as usize), Some(Stmt { kind: StmtKind::Expr(e) | StmtKind::Directive { expr: e, .. }, .. })
             if matches!(self.exprs.get(e.idx()), Some(Expr { kind: ExprKind::String(_), pos, .. })
                 if self.text.get(*pos as usize) != Some(&b'`') && !self.is_parenthesized(*e)))
     }
@@ -918,6 +917,7 @@ impl Walk<'_, '_> {
         match (x, y) {
             (Empty, Empty) | (Debugger, Debugger) => Ok(()),
             (Expr(x), Expr(y))
+            | (Directive { expr: x, .. }, Directive { expr: y, .. })
             | (Return(x), Return(y))
             | (Throw(x), Throw(y))
             | (ExportDefault(x), ExportDefault(y))
@@ -987,6 +987,7 @@ impl Walk<'_, '_> {
                 let is_same = (i.flags, i.has_body, i.specifies_module)
                     == (j.flags, j.has_body, j.specifies_module);
                 self.check(is_same, "the keywords of a namespace")?;
+                self.ty(i.attributes, j.attributes)?;
                 self.stmt_list(i.body, j.body)
             }
             (
@@ -1077,6 +1078,16 @@ impl Walk<'_, '_> {
             }
             (Block(x), Block(y)) => self.stmt_list(x, y),
             (
+                With { object, body },
+                With {
+                    object: object2,
+                    body: body2,
+                },
+            ) => {
+                self.expr(object, object2)?;
+                self.stmt(body, body2)
+            }
+            (
                 Switch { expr, cases },
                 Switch {
                     expr: expr2,
@@ -1132,8 +1143,7 @@ impl Walk<'_, '_> {
                 self.atom(i.spec, j.spec, "a module specifier")?;
                 self.atom(i.default, j.default, "the name of a default import")?;
                 self.atom(i.namespace, j.namespace, "the name of a namespace import")?;
-                let is_same =
-                    (i.type_only, i.is_deferred, i.mode) == (j.type_only, j.is_deferred, j.mode);
+                let is_same = (i.type_only, i.phase, i.mode) == (j.type_only, j.phase, j.mode);
                 self.check(is_same, "the keywords of an import")?;
                 // Allowed: `import a, {} from "a"` becomes `import a from "a"`.
                 let has_braces = |it: &bun_sema::hir::Import| {
@@ -1568,7 +1578,7 @@ impl Walk<'_, '_> {
             | (False, False)
             | (ImportMeta, ImportMeta) => Ok(()),
             // Allowed: see `is_same_string`.
-            (String(p), String(q)) => {
+            (String(p), String(q)) | (JsxText(p), JsxText(q)) => {
                 let is_template =
                     |program: &Program<'_>, at: u32| program.text.get(at as usize) == Some(&b'`');
                 let is_a_template = is_template(self.a, x.pos);
@@ -1602,7 +1612,9 @@ impl Walk<'_, '_> {
             }
             // Allowed: it's lowercased.
             (BigInt(x), BigInt(y)) => self.bigint(x, y),
-            (Regex, Regex) => self.regex(self.a.slice(x.pos, x.end), self.b.slice(y.pos, y.end)),
+            (Regex { .. }, Regex { .. }) => {
+                self.regex(self.a.slice(x.pos, x.end), self.b.slice(y.pos, y.end))
+            }
             (Template { exprs: p }, Template { exprs: q }) => self.template((a, x, p), (y, q)),
             (TaggedTemplate(a), TaggedTemplate(b)) => {
                 let (x, y) = both!(self, calls, a, b, "a call is missing");
@@ -1742,21 +1754,18 @@ impl Walk<'_, '_> {
                 self.has_stack_left()?;
                 self.jsx(x, y)
             }
-            (ImportCall { args: p }, ImportCall { args: q }) => {
+            (
+                ImportCall { args: p, phase },
+                ImportCall {
+                    args: q,
+                    phase: phase2,
+                },
+            ) => {
                 let first = |program: &Program<'_>, list: IdList<ExprId>| {
                     program.ids_of(list).first().map(|&it| ExprId(it))
                 };
                 let (specifier, specifier2) = (first(self.a, p), first(self.b, q));
-                let is_deferred = |program: &Program<'_>, e| {
-                    program
-                        .deferred_import_calls
-                        .iter()
-                        .any(|it| Some(it.0) == e)
-                };
-                self.check(
-                    is_deferred(self.a, specifier) == is_deferred(self.b, specifier2),
-                    "the phase of an import",
-                )?;
+                self.check(phase == phase2, "the phase of an import")?;
                 let type_args = |program: &Program<'_>, e| {
                     program
                         .import_call_type_args
@@ -2140,15 +2149,7 @@ impl Walk<'_, '_> {
                 self.check(x.len() == y.len(), "the number of elements of a tuple")?;
                 for (e, g) in x.iter().zip(y.iter()) {
                     let (e, g) = both!(self, tuple_elems, e, g, "an element of a tuple is missing");
-                    let form = |it: &TupleElem| {
-                        (
-                            it.member_type,
-                            it.optional,
-                            it.rest,
-                            it.has_dots,
-                            it.written == it.ty,
-                        )
-                    };
+                    let form = |it: &TupleElem| (it.member_type, it.form, it.written == it.ty);
                     self.check(form(&e) == form(&g), "the form of an element of a tuple")?;
                     self.atom(e.name, g.name, "the name of an element of a tuple")?;
                     self.ty(e.written, g.written)?;
@@ -2190,14 +2191,7 @@ impl Walk<'_, '_> {
             (Infer(x), Infer(y)) => self.type_param(x, y),
             (Mapped(x), Mapped(y)) => {
                 let (i, j) = both!(self, mapped, x, y, "a mapped type is missing");
-                let marks = |it: &bun_sema::hir::Mapped| {
-                    (
-                        it.readonly,
-                        it.optional,
-                        it.is_readonly_with_plus,
-                        it.is_optional_with_plus,
-                    )
-                };
+                let marks = |it: &bun_sema::hir::Mapped| (it.readonly_token, it.question_token);
                 self.check(marks(&i) == marks(&j), "the modifiers of a mapped type")?;
                 self.type_param(i.param, j.param)?;
                 self.ty(i.name_ty, j.name_ty)?;
@@ -2216,21 +2210,14 @@ impl Walk<'_, '_> {
                 self.ty(index, index2)
             }
             (
-                JSDoc {
-                    ty,
-                    kind,
-                    is_postfix,
-                },
+                JSDoc { ty, kind, fixity },
                 JSDoc {
                     ty: ty2,
                     kind: kind2,
-                    is_postfix: is_postfix2,
+                    fixity: fixity2,
                 },
             ) => {
-                self.check(
-                    (kind, is_postfix) == (kind2, is_postfix2),
-                    "the kind of a type",
-                )?;
+                self.check((kind, fixity) == (kind2, fixity2), "the kind of a type")?;
                 self.has_stack_left()?;
                 self.ty(ty, ty2)
             }
@@ -2376,7 +2363,7 @@ fn import_as_text(program: &Program<'_>, id: u32) -> (Vec<u8>, Option<(u32, Expr
     }
     out.extend([
         u8::from(import.type_only),
-        u8::from(import.is_deferred),
+        import.phase as u8,
         import.mode as u8,
     ]);
     let mut names: Vec<Vec<u8>> = (program
@@ -2624,6 +2611,11 @@ impl<'p> Iterator for JsxChildren<'p> {
                 continue;
             };
             match self.program.exprs.get(child.idx()) {
+                Some(Expr {
+                    kind: ExprKind::JsxText(_),
+                    pos,
+                    end,
+                }) => self.text = self.program.slice(*pos, *end),
                 Some(Expr {
                     kind: ExprKind::String(value),
                     pos,

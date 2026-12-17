@@ -157,7 +157,7 @@ pub(crate) fn write_ts_literal_type<'a>(ty: TypeNode<'a>, f: &mut Formatter<'a>)
         TypeKind::StringLit(_) => {
             write!(
                 f,
-                FormatLiteralStringToken::new(text, false, StringLiteralParentKind::Expression)
+                FormatLiteralStringToken::new(text, StringLiteralParentKind::Expression)
             );
         }
         _ => {
@@ -208,9 +208,23 @@ pub(crate) fn write_ts_type_literal<'a>(
     ObjectLike::TSTypeLiteral(ty, members).fmt(f);
 }
 
+/// What a list of signatures is in, which decides their separators.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SignaturesOf {
+    TypeLiteral,
+    Interface,
+    /// `declare module "*.css" with { type: "css" }`: commas, as in the attributes of an import.
+    ModuleAttributes,
+}
+
 /// A type literal's members, with their separators.
 pub(crate) fn write_ts_signatures<'a>(members: List<'a, Member<'a>>, f: &mut Formatter<'a>) {
-    write_signatures(members, false, f);
+    write_signatures(members, SignaturesOf::TypeLiteral, f);
+}
+
+/// The import attributes of an ambient module, with their separators.
+pub(crate) fn write_ts_module_attributes<'a>(members: List<'a, Member<'a>>, f: &mut Formatter<'a>) {
+    write_signatures(members, SignaturesOf::ModuleAttributes, f);
 }
 
 /// An interface's members, with their separators.
@@ -218,10 +232,10 @@ pub(crate) fn write_ts_interface_signatures<'a>(
     members: List<'a, Member<'a>>,
     f: &mut Formatter<'a>,
 ) {
-    write_signatures(members, true, f);
+    write_signatures(members, SignaturesOf::Interface, f);
 }
 
-fn write_signatures<'a>(members: List<'a, Member<'a>>, is_interface: bool, f: &mut Formatter<'a>) {
+fn write_signatures<'a>(members: List<'a, Member<'a>>, owner: SignaturesOf, f: &mut Formatter<'a>) {
     let is_consistent = f.options().quote_properties.is_consistent();
     if is_consistent {
         let quote_needed = members.iter().any(|signature| {
@@ -244,7 +258,7 @@ fn write_signatures<'a>(members: List<'a, Member<'a>>, is_interface: bool, f: &m
         let content = FormatTSSignature {
             signature,
             next_signature: iter.peek().copied(),
-            is_interface,
+            owner,
         };
         // `a: 1⏎⏎// comment⏎; b: 2`: a Flow member ends before its separator, and Prettier's `isNextLineEmpty` starts
         // there.
@@ -274,7 +288,7 @@ fn separator_goes_after_comments(f: &Formatter<'_>) -> bool {
 struct FormatTSSignature<'a> {
     signature: Member<'a>,
     next_signature: Option<Member<'a>>,
-    is_interface: bool,
+    owner: SignaturesOf,
 }
 
 impl<'a> Format<'a> for FormatTSSignature<'a> {
@@ -286,13 +300,18 @@ impl<'a> Format<'a> for FormatTSSignature<'a> {
                 write!(f, signature);
                 // In Flow the separator isn't part of the member. In an interface or a declared class Prettier doesn't
                 // print one after an ignored member, which is a syntax error before another member.
-                if f.file().is_flow() && !(self.is_interface && self.next_signature.is_none()) {
+                if f.file().is_flow()
+                    && !(self.owner == SignaturesOf::Interface && self.next_signature.is_none())
+                {
                     self.write_separator(f);
                 }
                 return;
             }
             // Flow's `,` goes after the member's trailing comments.
-            if (f.file().is_flow() && !self.is_interface) || separator_goes_after_comments(f) {
+            if (f.file().is_flow() && self.owner != SignaturesOf::Interface)
+                || self.owner == SignaturesOf::ModuleAttributes
+                || separator_goes_after_comments(f)
+            {
                 write!(f, signature);
                 return self.write_separator(f);
             }
@@ -308,19 +327,19 @@ impl<'a> Format<'a> for FormatTSSignature<'a> {
 
 impl<'a> FormatTSSignature<'a> {
     fn write_separator(&self, f: &mut Formatter<'a>) {
-        // Types in a JavaScript file are Flow's.
-        if f.file().is_javascript() {
-            return match (self.is_interface, self.next_signature) {
-                (true, _) => write!(f, ";"),
-                (false, None) if super::flow::is_inexact_mark(self.signature) => {}
-                (false, Some(_)) => write!(f, ","),
-                (false, None) => write!(f, FormatTrailingCommas::ES5),
+        // Types in a JavaScript file are Flow's. A module's attributes have commas too.
+        if f.file().is_javascript() || self.owner == SignaturesOf::ModuleAttributes {
+            return match (self.owner, self.next_signature) {
+                (SignaturesOf::Interface, _) => write!(f, ";"),
+                (_, None) if super::flow::is_inexact_mark(self.signature) => {}
+                (_, Some(_)) => write!(f, ","),
+                (_, None) => write!(f, FormatTrailingCommas::ES5),
             };
         }
         match (f.options().semicolons, self.next_signature) {
             (Semicolons::Always, Some(_)) => write!(f, ";"),
             (Semicolons::Always, None) => write!(f, if_group_breaks(&";")),
-            (Semicolons::AsNeeded, None) if !self.is_interface => {}
+            (Semicolons::AsNeeded, None) if self.owner != SignaturesOf::Interface => {}
             (Semicolons::AsNeeded, _) if self.needs_semicolon() => write!(f, ";"),
             (Semicolons::AsNeeded, Some(_)) => write!(f, if_group_fits_on_line(&";")),
             (Semicolons::AsNeeded, None) => {}
@@ -613,7 +632,6 @@ impl<'a> ImportTypeComments<'a> {
                     f,
                     FormatLiteralStringToken::new(
                         f.source_text().text_for(&source),
-                        false,
                         StringLiteralParentKind::Expression
                     )
                 ),
@@ -768,9 +786,6 @@ fn write_import_type_options<'a>(
         options.braces_span(),
     );
     let entries = options.entries();
-    let is_expanded = |f: &Formatter<'a>, before_first: Span| {
-        f.options().expand == Expand::Auto && f.source_text().contains_newline(before_first)
-    };
     let has_space = f.options().bracket_spacing.value();
 
     let attributes = options.object().as_ast_nodes();
@@ -804,8 +819,10 @@ fn write_import_type_options<'a>(
                 soft_block_indent_with_maybe_space(&format_entries, has_space),
                 "}"
             ))
-            .should_expand(is_expanded(f, Span::before(inner.start, first.span())))
-            .stays_expanded(f.options().expand == Expand::Auto)
+            .expand_like_source(f.options().expand, || {
+                f.source_text()
+                    .contains_newline(Span::before(inner.start, first.span()))
+            })
         );
     });
     let format_property = format_with(|f| {
@@ -875,8 +892,10 @@ fn write_import_type_options<'a>(
             soft_block_indent_with_maybe_space(&format_property, has_space),
             "}"
         ))
-        .should_expand(is_expanded(f, Span::before(outer.start, keyword)))
-        .stays_expanded(f.options().expand == Expand::Auto)
+        .expand_like_source(f.options().expand, || {
+            f.source_text()
+                .contains_newline(Span::before(outer.start, keyword))
+        })
     );
 }
 

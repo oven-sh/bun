@@ -1,7 +1,9 @@
 //! Construction of union and intersection types.
 
 use super::*;
-use crate::util::{PositionSet, fx_hash};
+use crate::check::services::SignatureKind;
+use crate::util::{FxHashMap, FxHashSet, PositionSet, fx_hash};
+use bun_sort::{SharedSort, SortByNumber};
 
 /// A declaration's sort key for `compareNodes`: library files first, then by file, then by position.
 type DeclarationPosition = (bool, FileId, u32);
@@ -14,7 +16,8 @@ type Flat = smallvec::SmallVec<[TypeId; 16]>;
 struct MembersByFlags {
     /// `includes` in `addTypeToIntersection`.
     includes: u32,
-    /// The first member that has one of the `tf::UNIT` flags.
+    /// The first member that has one of the `tf::UNIT` flags, or the enum member that took the place of that plain
+    /// literal.
     unit: Option<TypeId>,
 }
 
@@ -31,12 +34,24 @@ impl MembersByFlags {
         }
     }
 
-    /// Adds the members of `other`.
-    fn add(&mut self, other: MembersByFlags) {
-        // No value has two different unit types. Setting the `object` flag next to the unit flags signals that to
-        // `has_disjoint_domains`.
-        if other.unit.is_some() && other.unit != self.unit && self.includes & tf::UNIT != 0 {
-            self.includes |= tf::NON_PRIMITIVE;
+    /// Adds the members of `other`, with what `addTypeToIntersection` adds to `includes` for them. That is the same in
+    /// any order of the members.
+    fn add(&mut self, other: MembersByFlags, c: &Checker<'_, '_>) {
+        if let Some(added) = other.unit
+            && other.unit != self.unit
+            && self.includes & tf::UNIT != 0
+        {
+            let has_enum_member = (self.includes | other.includes) & tf::ENUM_LITERAL != 0;
+            match self.unit.filter(|_| has_enum_member) {
+                // An enum member is a subtype of the plain literal with the same value, so it alone is left of the two.
+                Some(unit) if c.matching_non_enum_literal(added) == Some(unit) => {
+                    self.unit = other.unit;
+                }
+                Some(unit) if c.matching_non_enum_literal(unit) == Some(added) => {}
+                // No value has two other unit types. Setting the `object` flag next to the unit flags signals that to
+                // `has_disjoint_domains`.
+                _ => self.includes |= tf::NON_PRIMITIVE,
+            }
         }
         self.includes |= other.includes;
         self.unit = self.unit.or(other.unit);
@@ -55,16 +70,111 @@ enum Inspected {
     Constraints,
 }
 
+/// Not in tsgo. `x = new A(); .. x = new B(); ..`: each join adds a class to the union of the join before, and `removeSubtypes`
+/// removes a class only in favor of a class it derives from. So where none of the classes stands above another it compares
+/// the new one with all the others to remove nothing, which takes the square of the number of joins.
+#[derive(Default)]
+pub(super) struct UnrelatedClasses {
+    /// Classes without type parameters, none of which stands above another. The instance type of each has a property, and
+    /// none with a unit type.
+    classes: FxHashSet<Sym>,
+    /// All that stands above one of `classes`.
+    above: FxHashSet<Sym>,
+    /// Unions in which every member is the instance type of one of `classes`, or a primitive, and `void` doesn't stand beside
+    /// `undefined`.
+    unions: FxHashSet<TypeId>,
+}
+
+/// Not in tsgo. `[() => import("./a"), () => import("./b"), ..]`: what the members of a union give in the end. `ways` are the ways
+/// that lead from a member to an object type, each step the result of the only signature, which takes nothing (`None`; one
+/// such step at most), or the only type argument of a reference to a type that is covariant in it, and the name of the first required property of that
+/// object type with a unit type.
+/// `of_members` has for each member the number of its way and that unit type, a literal or a unique symbol. Two members with
+/// one way and different units are unrelated, as two object types with such a property are for `removeSubtypes`. That costs a thousandth of the
+/// comparison, which goes the same way through a relation for every step.
+struct UnitsBehindResults {
+    ways: Vec<(smallvec::SmallVec<[Option<Sym>; 4]>, Atom)>,
+    of_members: Vec<(u32, TypeId)>,
+}
+
+impl UnitsBehindResults {
+    const NOT_ASKED: u32 = u32::MAX;
+    const NO_WAY: u32 = u32::MAX - 1;
+
+    #[inline(always)]
+    fn are_known_to_differ(&self, source: usize, target: usize) -> bool {
+        let (source, target) = (self.of_members[source], self.of_members[target]);
+        source.0 == target.0 && source.0 < Self::NO_WAY && source.1 != target.1
+    }
+}
+
+/// Not in tsgo. A union that has the members of the union `from`, and `added` at the place `at`. What is made of the members
+/// of a union one by one (a property, its type, the signatures of that type) is made here of what was made for `from`, and
+/// of `added`: n unions that each have one member more than the one before take n steps then, and not n * n.
+///
+/// Shorter unions than `MIN_MEMBERS` are gone through where that takes less than looking up what is known of another union.
+#[derive(Copy, Clone)]
+pub(super) struct Growth {
+    pub(super) from: TypeId,
+    pub(super) added: TypeId,
+    pub(super) at: usize,
+}
+
+impl Growth {
+    pub(super) const MIN_MEMBERS: usize = 8;
+}
+
+pub(super) const MANY_MEMBERS: usize = 16;
+
+#[derive(Copy, Clone)]
+pub(super) struct Loss {
+    pub(super) from: TypeId,
+    pub(super) at: usize,
+    pub(super) name: Atom,
+    pub(super) key: TypeId,
+}
+
 /// A member of a union that's being merged, with the data `CompareTypes` looks at first.
 #[derive(Copy, Clone)]
 struct Ranked<'p> {
     ty: TypeId,
     /// `sort_order_flags`
     flags: u32,
-    /// `sort_name`, once `has_name` is set. Most members are never compared with a member of another run that has the
-    /// same flags.
-    name: Option<&'p [u8]>,
-    has_name: bool,
+    /// `None` until `look_up_name`. Most members are never compared with a member of another run that has the same
+    /// flags.
+    name: Option<SortName<'p>>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct SortName<'p> {
+    /// `start_of_name`
+    start: u64,
+    /// `sort_name`
+    text: Option<&'p [u8]>,
+}
+
+impl SortName<'_> {
+    #[inline]
+    fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        self.start
+            .cmp(&other.start)
+            .then_with(|| some_first(self.text, other.text))
+    }
+}
+
+fn start_of_name(name: Option<&[u8]>) -> u64 {
+    let Some(name) = name else {
+        return u64::MAX;
+    };
+    match name.first_chunk::<8>() {
+        Some(start) => u64::from_be_bytes(*start),
+        None => {
+            let start = name
+                .iter()
+                .fold(0u64, |start, &byte| start << 8 | u64::from(byte));
+            start.checked_shl(8 * (8 - name.len()) as u32).unwrap_or(0)
+        }
+    }
 }
 
 type Run<'p> = smallvec::SmallVec<[Ranked<'p>; 16]>;
@@ -283,7 +393,7 @@ impl<'p> PatternsByPrefix<'p> {
     }
 
     fn from_texts(mut sorted: Vec<(&'p [u8], u32)>, others: Vec<u32>) -> Self {
-        sorted.sort_unstable();
+        sorted.shared_sort();
         let mut parent = Vec::with_capacity(sorted.len());
         let mut prefixes: Vec<u32> = Vec::new();
         for (at, &(text, _)) in sorted.iter().enumerate() {
@@ -322,7 +432,7 @@ impl<'p> PatternsByPrefix<'p> {
                 at = self.parent[at as usize];
             }
         }
-        into.sort_unstable();
+        into.sort_numbers();
     }
 }
 
@@ -356,7 +466,7 @@ fn some_first<T: Ord>(a: Option<T>, b: Option<T>) -> std::cmp::Ordering {
 }
 
 fn sort_by_id(types: &mut [TypeId]) {
-    types.sort_unstable_by_key(|ty| ty.arrival_order());
+    types.sort_by_u32(|ty| ty.arrival_order());
 }
 
 /// A stable sort for `CompareTypes`. Comparing two instantiations of one alias is expensive, and the input is often
@@ -424,6 +534,10 @@ impl<'p, 's> Checker<'p, 's> {
         self.union_ex(types, true)
     }
 
+    pub(super) fn has_many_members(&self, ty: TypeId) -> bool {
+        matches!(self.data(ty), TypeData::Union(members) if members.len() >= MANY_MEMBERS)
+    }
+
     /// `merge_constrained`: true if `T & P1 | T & P2` reduces to `T`. It doesn't for intersections created without
     /// inspecting `T`'s constraint, which lack `ObjectFlagsIsConstrainedTypeVariable`.
     fn union_ex(&mut self, types: &[TypeId], merge_constrained: bool) -> TypeId {
@@ -436,7 +550,7 @@ impl<'p, 's> Checker<'p, 's> {
         let pair = match *types {
             [] => return (TypeId::NEVER, true),
             [one] => return (one, true),
-            // `addTypeToUnion` sets `TypeFlagsIncludesError`, so the error type is returned unchanged only from a list
+            // `addTypesToUnion` sets `TypeFlagsIncludesError`, so the error type is returned unchanged only from a list
             // of one.
             [a, b]
                 if a == b
@@ -465,9 +579,17 @@ impl<'p, 's> Checker<'p, 's> {
             if let Some(known) = self.recent_unions.get(a.0, b.0) {
                 return (TypeId(known), false);
             }
+            let is_large = self.has_many_members(a) || self.has_many_members(b);
+            if is_large && let Some(&known) = self.unions_of_large_unions.get(&(a, b)) {
+                self.recent_unions.put(a.0, b.0, known.0);
+                return (known, false);
+            }
             let (union, inspected) = self.create_union(types, merge_constrained);
             if inspected != Inspected::Constraints {
                 self.recent_unions.put(a.0, b.0, union.0);
+                if is_large {
+                    self.unions_of_large_unions.insert((a, b), union);
+                }
             }
             return (union, inspected == Inspected::Members);
         }
@@ -532,7 +654,7 @@ impl<'p, 's> Checker<'p, 's> {
         if members.first() == Some(&TypeId::UNRESOLVED) {
             return TypeId::UNRESOLVED;
         }
-        // `addTypeToUnion`: without strictNullChecks, null and undefined are never members. If there are no other
+        // `addTypesToUnion`: without strictNullChecks, null and undefined are never members. If there are no other
         // members, the result is never.
         if !self.p.files.options.strict_null_checks {
             members.retain(|m| !m.is_undefined() && !m.is_null());
@@ -540,9 +662,22 @@ impl<'p, 's> Checker<'p, 's> {
         self.union_of_type_set(types, members, is_sorted, FirstRequest::NONE)
     }
 
+    /// FOR SPEED: a long list with only the first occurrence of each union. The elements of a union of 50,000 tuples can
+    /// be the same few unions, each with thousands of members.
+    #[inline]
+    fn without_repeated_unions<'a>(&self, types: &'a [TypeId]) -> std::borrow::Cow<'a, [TypeId]> {
+        if types.len() < 64 {
+            return types.into();
+        }
+        cold_path();
+        let mut seen = crate::util::FxHashSet::default();
+        let is_kept = |ty: &TypeId| !self.is_union(*ty) || seen.insert(*ty);
+        types.iter().copied().filter(is_kept).collect()
+    }
+
     /// Adds the members of `types`, deduplicated and sorted by id.
     fn add_in_id_order(&self, members: &mut Flat, types: &[TypeId]) {
-        for &ty in types {
+        for &ty in self.without_repeated_unions(types).iter() {
             self.add_to_union(members, ty);
         }
         sort_by_id(members);
@@ -603,7 +738,7 @@ impl<'p, 's> Checker<'p, 's> {
             [only] => return (only, Inspected::Members),
             _ => {}
         }
-        // `addTypeToUnion`: without strictNullChecks, every type includes null and undefined, and they are never
+        // `addTypesToUnion`: without strictNullChecks, every type includes null and undefined, and they are never
         // members. If there are no other members, the result is null in preference to undefined, in its non-widening
         // form if any input was non-widening (`TypeFlagsIncludesNonWideningType`).
         if !self.p.files.options.strict_null_checks {
@@ -744,7 +879,26 @@ impl<'p, 's> Checker<'p, 's> {
         };
         // Members that aren't sorted have been in id order up to here.
         let union = self.union_of_type_set(actual, members, is_sorted, first_request);
+        self.note_growth(actual, union);
         (union, inspected)
+    }
+
+    fn note_growth(&mut self, actual: &[TypeId], union: TypeId) {
+        let [a, b] = *actual else {
+            return;
+        };
+        let (from, added) = match self.is_union(a) {
+            true => (a, b),
+            false => (b, a),
+        };
+        let (fewer, all) = (self.parts(from), self.parts(union));
+        if fewer.len() < 2 || all.len() != fewer.len() + 1 {
+            return;
+        }
+        let at = fewer.iter().zip(all).take_while(|(x, y)| x == y).count();
+        if all[at] == added && fewer[at..] == all[at + 1..] {
+            self.grown_unions.insert(union, Growth { from, added, at });
+        }
     }
 
     /// The end of `getUnionTypeWorker`. Returns the union of `members`, which are sorted, non-empty, and built from
@@ -773,7 +927,7 @@ impl<'p, 's> Checker<'p, 's> {
         for &u in &named {
             in_named.extend_from_slice(self.parts(u));
         }
-        in_named.sort_unstable_by_key(|m| m.arrival_order());
+        in_named.sort_short_by_number(|m| m.arrival_order());
         let is_in_named = |m: &TypeId| {
             in_named
                 .binary_search_by_key(&m.arrival_order(), |n| n.arrival_order())
@@ -808,11 +962,17 @@ impl<'p, 's> Checker<'p, 's> {
                 origin,
                 is_enum: false,
                 stored_under: None,
-                is_array_literal: false,
-                is_array_pattern: false,
+                array_clone: ArrayClone::No,
                 has_other_instantiation: false,
             },
         )
+    }
+
+    /// True if `addNamedUnions` adds something for `ty`.
+    pub(super) fn has_named_unions(&self, ty: TypeId) -> bool {
+        let mut named = smallvec::SmallVec::new();
+        self.add_named_unions(&mut named, &[ty]);
+        !named.is_empty()
     }
 
     /// `addNamedUnions`. `boolean` has no alias, even if an alias refers to it.
@@ -847,6 +1007,16 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let by_prefix = (patterns.len() >= PatternsByPrefix::MIN_PATTERNS)
             .then(|| PatternsByPrefix::new(self, &patterns));
+        // The first and the last text of a template literal type.
+        let atoms = self.atoms();
+        let ends: Vec<[&[u8]; 2]> = (patterns.iter())
+            .map(|&pattern| match self.data(pattern) {
+                TypeData::Template { texts, .. } => {
+                    [texts[0], texts[texts.len() - 1]].map(|text| atoms.bytes(text))
+                }
+                _ => [b"".as_slice(); 2],
+            })
+            .collect();
         let mut candidates: Vec<u32> = Vec::new();
         for m in std::mem::take(members) {
             // For a type with `TypeFlagsStringLiteral`: its value, and whether it's the plain string literal type of
@@ -877,12 +1047,20 @@ impl<'p, 's> Checker<'p, 's> {
                     ),
                 _ => is_plain && self.is_assignable(m, pattern),
             };
+            // FOR SPEED: the first test in `inferFromLiteralPartsToTemplateLiteral`, which most literals fail.
+            let mut is_matched_at = |at: usize| {
+                let [start, end] = ends[at];
+                text.len() >= start.len() + end.len()
+                    && text.starts_with(start)
+                    && text.ends_with(end)
+                    && is_matched_by(patterns[at])
+            };
             let matched = match &by_prefix {
                 Some(index) => {
                     index.candidates(text, &mut candidates);
-                    (candidates.iter()).any(|&at| is_matched_by(patterns[at as usize]))
+                    (candidates.iter()).any(|&at| is_matched_at(at as usize))
                 }
-                None => patterns.iter().any(|&pattern| is_matched_by(pattern)),
+                None => (0..patterns.len()).any(is_matched_at),
             };
             if !matched {
                 members.push(m);
@@ -984,7 +1162,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         if changed {
-            members.sort_unstable_by_key(|m| m.arrival_order());
+            members.sort_short_by_number(|m| m.arrival_order());
             members.dedup();
         }
     }
@@ -1012,16 +1190,28 @@ impl<'p, 's> Checker<'p, 's> {
         union
     }
 
+    pub fn union_members_compared(&self) -> u64 {
+        self.union_members_compared
+    }
+
     /// `getUnionTypeWorker` with `UnionReductionSubtype`.
     fn create_reduced_union(&mut self, types: &[TypeId]) -> TypeId {
         // An existing union is left unchanged.
         if let [only] = types {
             return *only;
         }
+        let before = self.non_cacheable_mark();
         let union = self.union(types);
         let TypeData::Union(members) = self.data(union) else {
             return union;
         };
+        if self.has_only_unrelated_members(types, members) {
+            if before == self.non_cacheable_mark() {
+                self.unions_without_subtypes.insert(union, false);
+                self.unrelated_classes.unions.insert(union);
+            }
+            return union;
+        }
         let mut members: Vec<TypeId> = members.to_vec();
         // `removeRedundantLiteralTypes`, reduceVoidUndefined: `void` includes `undefined`.
         if members.contains(&TypeId::VOID) {
@@ -1043,6 +1233,15 @@ impl<'p, 's> Checker<'p, 's> {
         for &ty in types {
             actual.extend_from_slice(self.parts(ty));
         }
+        // The sort asks for a position at every comparison.
+        let first_positions = (actual.len() > 64).then(|| {
+            let mut positions: FxHashMap<TypeId, usize> = FxHashMap::default();
+            positions.reserve(actual.len());
+            for (position, &ty) in actual.iter().enumerate() {
+                positions.entry(ty).or_insert(position);
+            }
+            positions
+        });
         let is_created_by_expression = |c: &Self, m: TypeId| {
             matches!(
                 c.data(m),
@@ -1067,7 +1266,10 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 _ => is_created_by_expression(c, m),
             };
-            let position = || actual.iter().position(|&g| g == m).unwrap_or(usize::MAX);
+            let position = || match &first_positions {
+                Some(positions) => positions.get(&m).copied().unwrap_or(usize::MAX),
+                None => actual.iter().position(|&g| g == m).unwrap_or(usize::MAX),
+            };
             created_by_expression.then(position)
         };
         let mut compare = |&x: &TypeId, &y: &TypeId| {
@@ -1080,6 +1282,34 @@ impl<'p, 's> Checker<'p, 's> {
             m == TypeId::EMPTY_OBJECT || self.is_object_type(m) && self.is_empty_object_type(m)
         });
         const HAS_PROPERTIES: u32 = tf::OBJECT | tf::INTERSECTION | tf::INSTANTIABLE_NON_PRIMITIVE;
+        // Two members of a union that came out of here whole were compared then, and neither was removed.
+        let reduced_before = types
+            .iter()
+            .copied()
+            .filter(|ty| {
+                self.unions_without_subtypes
+                    .get(ty)
+                    .is_some_and(|&with_primitives| with_primitives || !has_empty_object)
+            })
+            .max_by_key(|&ty| self.parts(ty).len());
+        let was_compared: Vec<bool> = match reduced_before {
+            Some(reduced) => {
+                let parts: crate::util::FxHashSet<TypeId> =
+                    self.parts(reduced).iter().copied().collect();
+                members.iter().map(|m| parts.contains(m)).collect()
+            }
+            None => vec![false; len],
+        };
+        // `x = new A(); .. x = new B(); ..`: each join adds a member to the union of the join before, and whoever goes through
+        // all the pairs of that union again to find that they were compared takes the cube of the number of joins.
+        let not_compared: Vec<usize> = (0..len).filter(|&j| !was_compared[j]).collect();
+        let literals = self.literals_of_union(&members);
+        // The places of the members that are removed here, descending: the members are gone through from the last.
+        let mut removed_places: Vec<usize> = Vec::new();
+        let mut units_behind_results = UnitsBehindResults {
+            ways: Vec::new(),
+            of_members: vec![(UnitsBehindResults::NOT_ASKED, TypeId::NEVER); len],
+        };
         let mut keep = vec![true; len];
         let mut count = 0usize;
         for i in (0..len).rev() {
@@ -1100,6 +1330,7 @@ impl<'p, 's> Checker<'p, 's> {
                     let rest = self.union(&others);
                     if self.is_strict_subtype(source, rest) {
                         keep[i] = false;
+                        removed_places.push(i);
                     }
                     continue;
                 }
@@ -1110,7 +1341,40 @@ impl<'p, 's> Checker<'p, 's> {
             } else {
                 None
             };
-            for j in 0..len {
+            let mut next = 0usize;
+            // The members that this one is held against. Every other member counts, and nothing else is done for it: it was
+            // compared with this one earlier, or it is a literal that requires a name that this literal lacks.
+            let mut not_compared = not_compared.iter().copied();
+            let mut held_against = match was_compared[i] {
+                true => None,
+                false => literals.held_against(i),
+            };
+            let passes_over_some = was_compared[i] || held_against.is_some();
+            while next < len {
+                if passes_over_some {
+                    let stop = match &mut held_against {
+                        Some(places) => places.next(),
+                        None => not_compared.next(),
+                    };
+                    let stop = stop.unwrap_or(len);
+                    let removed = removed_places.partition_point(|&place| place >= next)
+                        - removed_places.partition_point(|&place| place >= stop);
+                    let passed = stop - next - removed - (next <= i && i < stop) as usize;
+                    if count <= 100_000
+                        && 100_000 < count + passed
+                        && (100_000 / (len - i)) * len > 1_000_000
+                    {
+                        self.error_at_current_node(2590);
+                        return TypeId::ERROR;
+                    }
+                    count += passed;
+                    next = stop;
+                    if next == len {
+                        break;
+                    }
+                }
+                let j = next;
+                next += 1;
                 if i == j || !keep[j] {
                     continue;
                 }
@@ -1118,16 +1382,25 @@ impl<'p, 's> Checker<'p, 's> {
                 // At this rate the total would exceed a million comparisons. That's too complex to represent, so the
                 // result is the error type.
                 if count == 100_000 && (count / (len - i)) * len > 1_000_000 {
+                    cold_path();
                     self.error_at_current_node(2590);
                     return TypeId::ERROR;
                 }
                 count += 1;
+                self.union_members_compared += 1;
+                if units_behind_results.are_known_to_differ(i, j) {
+                    continue;
+                }
                 if let Some((name, unit)) = key_property
                     && self.flags(target) & HAS_PROPERTIES != 0
                     && let Some(other) = self.type_of_property(target, name)
                     && self.is_unit(other)
                     && self.with_freshness(other, false) != unit
                 {
+                    continue;
+                }
+                // A literal is no subtype of one that requires a name that it lacks. That costs a hundredth of the comparison.
+                if literals.lacks_required_property(i, j) {
                     continue;
                 }
                 // `emptyObjectType`, which has no symbol, isn't removed in favor of an empty type that has one.
@@ -1146,50 +1419,419 @@ impl<'p, 's> Checker<'p, 's> {
                     continue;
                 }
                 // A class type is removed only in favor of a class it derives from, regardless of
-                // structural similarity.
-                if self.is_strict_subtype(source, target)
-                    && (!self.is_class_instance(source)
-                        || !self.is_class_instance(target)
-                        || self.is_type_derived_from(source, target))
+                // structural similarity. That is asked first: it costs a hundredth of the comparison.
+                if self.is_class_instance(source)
+                    && self.is_class_instance(target)
+                    && !self.is_type_derived_from(source, target)
                 {
+                    continue;
+                }
+                if key_property.is_none() {
+                    self.look_for_unit_behind_results(&mut units_behind_results, &members, i);
+                    self.look_for_unit_behind_results(&mut units_behind_results, &members, j);
+                    if units_behind_results.are_known_to_differ(i, j) {
+                        continue;
+                    }
+                }
+                if self.is_strict_subtype(source, target) {
                     keep[i] = false;
+                    removed_places.push(i);
                     break;
                 }
             }
         }
-        if !is_reduced && keep.iter().all(|&k| k) {
-            return union;
+        let number_kept = keep.iter().filter(|&&k| k).count();
+        let reduced = if !is_reduced && number_kept == len {
+            union
+        } else {
+            let kept: Flat = members
+                .iter()
+                .zip(&keep)
+                .filter(|(_, k)| **k)
+                .map(|(&m, _)| m)
+                .collect();
+            self.union_of_type_set(types, kept, false, FirstRequest::NONE)
+        };
+        // A named union that has all the members that are left is the result as it is, with the members that were removed.
+        if before == self.non_cacheable_mark() && self.parts(reduced).len() == number_kept {
+            self.unions_without_subtypes
+                .insert(reduced, has_empty_object);
+            if !has_empty_object && self.join_unrelated_classes(self.parts(reduced)) {
+                self.unrelated_classes.unions.insert(reduced);
+            }
         }
-        let kept: Flat = members
-            .iter()
-            .zip(&keep)
-            .filter(|(_, k)| **k)
-            .map(|(&m, _)| m)
-            .collect();
-        self.union_of_type_set(types, kept, false, FirstRequest::NONE)
+        reduced
+    }
+
+    /// True if the members of the union of `types`, `members`, are primitives and classes none of which stands above another
+    /// (`UnrelatedClasses`): `removeSubtypes` removes none of them.
+    fn has_only_unrelated_members(&mut self, types: &[TypeId], members: &[TypeId]) -> bool {
+        // A union that came out of `removeSubtypes` whole and wasn't noted then has a member of another kind.
+        let is_of_another_kind = |ty: &TypeId| {
+            self.unions_without_subtypes.contains_key(ty)
+                && !self.unrelated_classes.unions.contains(ty)
+        };
+        if self.has_too_many_pairs(members) || types.iter().any(is_of_another_kind) {
+            return false;
+        }
+        // One more class beside members that are known to be such. A primitive may be the `undefined` that `void` includes.
+        let adds_to = |whole: TypeId, added: TypeId| {
+            self.unrelated_classes.unions.contains(&whole) && self.flags(added) & tf::OBJECT != 0
+        };
+        match *types {
+            [whole, added] if adds_to(whole, added) => self.join_unrelated_classes(&[added]),
+            [added, whole] if adds_to(whole, added) => self.join_unrelated_classes(&[added]),
+            _ => self.join_unrelated_classes(members),
+        }
+    }
+
+    /// Error 2590 of `removeSubtypes`, where it removes nothing and there's no empty object type: every member that isn't a
+    /// primitive, from the last to the first, is compared with all the others.
+    fn has_too_many_pairs(&self, members: &[TypeId]) -> bool {
+        let len = members.len();
+        if len * len <= 100_000 {
+            return false;
+        }
+        let is_compared = |m: &&TypeId| self.flags(**m) & tf::STRUCTURED_OR_INSTANTIABLE != 0;
+        // The one in whose turn the count reaches 100,000.
+        let turn = 100_000 / (len - 1) + 1;
+        turn <= members.iter().filter(is_compared).count() && (100_000 / turn) * len > 1_000_000
+    }
+
+    /// True if each of `members` is a primitive or the instance type of one of `UnrelatedClasses::classes`, which those that
+    /// can join. What it resolves on the way is what `removeSubtypes` resolves first for such members, in the same order:
+    /// whether one is empty, from the first on, then the first unit property, from the last back.
+    fn join_unrelated_classes(&mut self, members: &[TypeId]) -> bool {
+        let mut joining: smallvec::SmallVec<[(TypeId, Sym); 4]> = smallvec::SmallVec::new();
+        let (mut has_void, mut has_undefined, mut has_class) = (false, false, false);
+        for &member in members {
+            if self.is_primitive(member) && self.flags(member) & tf::STRUCTURED_OR_INSTANTIABLE == 0
+            {
+                has_void |= member == TypeId::VOID;
+                has_undefined |= member.is_undefined();
+                continue;
+            }
+            let TypeData::Ref {
+                target,
+                args: TypeArguments::Given(args),
+            } = self.data(member)
+            else {
+                return false;
+            };
+            if !args.is_empty() {
+                return false;
+            }
+            has_class = true;
+            if self.unrelated_classes.classes.contains(target) {
+                continue;
+            }
+            // Every object type derives from the global `Object`, and every function type from `Function`.
+            if !self.files().flags(*target).contains(SymFlags::CLASS)
+                || self.unrelated_classes.above.contains(target)
+                || self.is_reference_to_global(member, known::Object, 0)
+                || self.is_reference_to_global(member, known::Function, 0)
+            {
+                return false;
+            }
+            joining.push((member, *target));
+        }
+        // `void` includes `undefined`. Primitives alone are nothing to remember.
+        if has_void && has_undefined || !has_class {
+            return false;
+        }
+        let before = self.non_cacheable_mark();
+        if joining.iter().any(|it| self.is_empty_object_type(it.0)) {
+            return false;
+        }
+        // All that stands above those that join. Only what is stored is final.
+        let mut above: Vec<Sym> = Vec::new();
+        let mut listed = FxHashSet::default();
+        let mut visited = 0;
+        let mut classes = joining.iter().map(|it| it.1);
+        while let Some(class) = classes.next().or_else(|| {
+            visited += 1;
+            above.get(visited - 1).copied()
+        }) {
+            let Some(bases) = self.p.base_types.get_ref(&self.task, &class) else {
+                return false;
+            };
+            for &base in bases.iter() {
+                let TypeData::Ref { target: base, .. } = *self.data(base) else {
+                    return false;
+                };
+                if self.unrelated_classes.classes.contains(&base) {
+                    return false;
+                }
+                if listed.insert(base) {
+                    above.push(base);
+                }
+            }
+        }
+        if joining.iter().any(|it| listed.contains(&it.1))
+            || (joining.iter().rev()).any(|it| self.first_unit_property(it.0).is_some())
+            || before != self.non_cacheable_mark()
+        {
+            return false;
+        }
+        (self.unrelated_classes.classes).extend(joining.iter().map(|it| it.1));
+        self.unrelated_classes.above.extend(above);
+        true
     }
 
     /// `removeSubtypes`, keyProperty: returns the first property of `ty` whose type is a unit type, and that type.
     /// Resolves the types of the preceding properties on the way, like `removeSubtypes`.
     fn first_unit_property(&mut self, ty: TypeId) -> Option<(Atom, TypeId)> {
+        if let Some(&known) = self.first_unit_properties.get(&ty) {
+            return known;
+        }
+        let before = self.non_cacheable_mark();
+        let found = self.first_unit_property_uncached(ty);
+        if before == self.non_cacheable_mark() {
+            self.first_unit_properties.insert(ty, found);
+        }
+        found
+    }
+
+    fn first_unit_property_uncached(&mut self, ty: TypeId) -> Option<(Atom, TypeId)> {
         // `getPropertiesOfType`
         let apparent = self.reduced_apparent_type(ty);
         let apparent = match self.is_union(apparent) {
             true => self.union_as_object(apparent),
             false => apparent,
         };
+        if self.class_members_by_name.is_on
+            && let Some(found) = self.first_unit_property_of_unlisted_class(apparent)
+        {
+            return found;
+        }
         let members = self.members(apparent)?;
         for prop in &members.shape().props {
-            let prop_type = self.type_of_prop(prop, members.mapper);
-            if self.is_unit(prop_type) {
-                return Some((prop.name, self.with_freshness(prop_type, false)));
+            if let Some(unit) = self.unit_type_of_prop(prop, members.mapper) {
+                return Some((prop.name, self.with_freshness(unit, false)));
             }
         }
         None
     }
 
+    /// Reads what is resolved and resolves nothing, so that nothing is resolved earlier than the comparison would, or
+    /// that it never would. A member with something unresolved on its way is looked at again at its next comparison.
+    fn look_for_unit_behind_results(
+        &mut self,
+        units: &mut UnitsBehindResults,
+        members: &[TypeId],
+        place: usize,
+    ) {
+        if units.of_members[place].0 != UnitsBehindResults::NOT_ASKED {
+            return;
+        }
+        let mut steps: smallvec::SmallVec<[Option<Sym>; 4]> = smallvec::SmallVec::new();
+        let mut passed: smallvec::SmallVec<[TypeId; 4]> = smallvec::SmallVec::new();
+        let mut at = members[place];
+        let no_way = (UnitsBehindResults::NO_WAY, TypeId::NEVER);
+        let mut has_passed_signature = false;
+        loop {
+            // Two instantiations of one alias are related by the variances of the alias, whatever they hold.
+            let is_made_with_arguments =
+                (self.alias_of_type(at)).is_some_and(|(_, arguments)| !arguments.is_empty());
+            if passed.contains(&at) || !self.is_object_type(at) || is_made_with_arguments {
+                units.of_members[place] = no_way;
+                return;
+            }
+            passed.push(at);
+            if let &TypeData::Ref { target, .. } = self.data(at) {
+                let declared = self.declared_type(target);
+                match self.type_arguments(declared).len() {
+                    0 => break,
+                    1 => {}
+                    // By the variances of them all.
+                    _ => {
+                        units.of_members[place] = no_way;
+                        return;
+                    }
+                }
+                let Some(variances) = self.p.variances.get(&self.task, &target) else {
+                    return;
+                };
+                let (Some(&argument), [super::relate::COVARIANT]) =
+                    (self.type_arguments(at).first(), variances)
+                else {
+                    units.of_members[place] = no_way;
+                    return;
+                };
+                steps.push(Some(target));
+                at = argument;
+                continue;
+            }
+            if self.resolved_members(at).is_none() {
+                return;
+            }
+            let Some(signature) = self.single_call_signature(at) else {
+                break;
+            };
+            // Without parameters the comparison of two such signatures gets as far as their results.
+            let has_only_result = match *self.types().sig(signature) {
+                SigData::Decl { file, func, mapper } => {
+                    let declaration = &self.hir(file)[func];
+                    mapper == MapperId::IDENTITY
+                        && declaration.params.is_empty()
+                        && declaration.type_params.is_empty()
+                        && !std::mem::replace(&mut has_passed_signature, true)
+                }
+                _ => false,
+            };
+            if !has_only_result {
+                units.of_members[place] = no_way;
+                return;
+            }
+            let Some(result) = self.cached_return_type(signature) else {
+                return;
+            };
+            steps.push(None);
+            at = result;
+        }
+        if steps.is_empty() {
+            units.of_members[place] = no_way;
+            return;
+        }
+        let Some(properties) = self.resolved_members(at) else {
+            return;
+        };
+        units.of_members[place] = no_way;
+        if properties.mapper != MapperId::IDENTITY {
+            return;
+        }
+        for prop in &properties.shape().props {
+            let resolved = match prop.source {
+                _ if prop.mapper != MapperId::IDENTITY => return,
+                PropSource::Type(resolved) => Some(resolved),
+                PropSource::Symbol(symbol) => self.p.symbol_types.get(&self.task, &symbol),
+                _ => return,
+            };
+            let Some(resolved) = resolved else {
+                units.of_members[place].0 = UnitsBehindResults::NOT_ASKED;
+                return;
+            };
+            // A member of an enum is a subtype of the literal of its value, and `undefined` of everything without `strictNullChecks`.
+            let is_told_apart = self.is_unit(resolved)
+                && self.flags(resolved) & (tf::ENUM | tf::ENUM_LITERAL | tf::NULLABLE) == 0;
+            if !is_told_apart || prop.flags.contains(PropFlags::OPTIONAL) {
+                continue;
+            }
+            let way = (steps, prop.name);
+            let number = (units.ways.iter().position(|known| *known == way)).unwrap_or_else(|| {
+                units.ways.push(way);
+                units.ways.len() - 1
+            });
+            units.of_members[place] = (number as u32, self.with_freshness(resolved, false));
+            return;
+        }
+    }
+
     fn is_class_instance(&self, ty: TypeId) -> bool {
-        matches!(self.data(ty), TypeData::Ref { target, .. } if self.files().flags(*target).contains(SymFlags::CLASS))
+        match self.data(ty) {
+            TypeData::Ref { target, .. } => self.files().flags(*target).contains(SymFlags::CLASS),
+            TypeData::Synth(shape) => shape.constructed_by().0.is_some(),
+            _ => false,
+        }
+    }
+
+    /// The result of `filter` for the union `ty` of `members`, of which `kept` remain.
+    #[inline(never)]
+    fn filtered_union(&mut self, ty: TypeId, members: &[TypeId], kept: &[TypeId]) -> TypeId {
+        match kept[..] {
+            [] => TypeId::NEVER,
+            [only] => only,
+            _ => {
+                // Keeps what remains of a denormalized origin, unless a member inside one of its unions was
+                // removed.
+                let mut new_origin = OriginKey::None;
+                let left: Vec<TypeId>;
+                if let UnionOrigin::Union(origin) = self.origin(ty) {
+                    left = origin
+                        .iter()
+                        .copied()
+                        .filter(|u| self.is_union(*u) || kept.contains(u))
+                        .collect();
+                    if origin.len() - left.len() == members.len() - kept.len() {
+                        if let [only] = left[..] {
+                            return only;
+                        }
+                        new_origin = OriginKey::Union(&left);
+                    }
+                }
+                // `ObjectFlagsPrimitiveUnion` is forwarded.
+                let first_request = match self.is_primitive_union(ty) {
+                    true => FirstRequest::NONE,
+                    false => FirstRequest::WITHOUT_PRIMITIVE_UNION,
+                };
+                let types = self.types();
+                let union = types.as_first_request(first_request, || {
+                    types.intern_key_with(
+                        TypeKey::Union(kept),
+                        &ProvenanceKey {
+                            alias: None,
+                            origin: new_origin,
+                            is_enum: false,
+                            stored_under: None,
+                            array_clone: ArrayClone::No,
+                            has_other_instantiation: false,
+                        },
+                    )
+                });
+                if self.has_only_unrelated_classes(ty) {
+                    self.unrelated_classes.unions.insert(union);
+                }
+                union
+            }
+        }
+    }
+
+    /// True if `union` is one of `UnrelatedClasses::unions`.
+    pub(super) fn has_only_unrelated_classes(&self, union: TypeId) -> bool {
+        self.unrelated_classes.unions.contains(&union)
+    }
+
+    /// `filterType` for a union that has grown by a member: `so_far` is its result for `growth.from`, and `keeps_added`
+    /// what the filter says of the new member. What it returns has grown by that member too.
+    pub(super) fn filter_grown_union(
+        &mut self,
+        ty: TypeId,
+        growth: Growth,
+        so_far: TypeId,
+        keeps_added: bool,
+    ) -> Option<TypeId> {
+        if !matches!(self.origin(ty), UnionOrigin::None) {
+            return None;
+        }
+        let kept_so_far: &[TypeId] = match so_far.is_never() {
+            true => &[],
+            false => self.parts(so_far),
+        };
+        if !keeps_added {
+            return Some(self.filtered_union(ty, self.parts(ty), kept_so_far));
+        }
+        if so_far == growth.from {
+            return Some(ty);
+        }
+        // How many of the members in front of the new one were kept.
+        let mut at = 0;
+        for member in &self.parts(growth.from)[..growth.at] {
+            at += usize::from(kept_so_far.get(at) == Some(member));
+        }
+        let mut kept = Vec::with_capacity(kept_so_far.len() + 1);
+        kept.extend_from_slice(&kept_so_far[..at]);
+        kept.push(growth.added);
+        kept.extend_from_slice(&kept_so_far[at..]);
+        let union = self.filtered_union(ty, self.parts(ty), &kept);
+        if kept_so_far.len() >= 2 {
+            let (from, added) = (so_far, growth.added);
+            self.grown_unions.insert(union, Growth { from, added, at });
+        }
+        Some(union)
+    }
+
+    pub(super) fn growth_of(&self, union: TypeId) -> Option<Growth> {
+        self.grown_unions.get(&union).copied()
     }
 
     /// `filterType`
@@ -1210,49 +1852,7 @@ impl<'p, 's> Checker<'p, 's> {
                         kept.push(m);
                     }
                 }
-                match kept[..] {
-                    [] => TypeId::NEVER,
-                    [only] => only,
-                    _ => {
-                        // Keeps what remains of a denormalized origin, unless a member inside one of its unions was
-                        // removed.
-                        let mut new_origin = OriginKey::None;
-                        let left: Vec<TypeId>;
-                        if let UnionOrigin::Union(origin) = self.origin(ty) {
-                            left = origin
-                                .iter()
-                                .copied()
-                                .filter(|u| self.is_union(*u) || kept.contains(u))
-                                .collect();
-                            if origin.len() - left.len() == members.len() - kept.len() {
-                                if let [only] = left[..] {
-                                    return only;
-                                }
-                                new_origin = OriginKey::Union(&left);
-                            }
-                        }
-                        // `ObjectFlagsPrimitiveUnion` is forwarded.
-                        let first_request = match self.is_primitive_union(ty) {
-                            true => FirstRequest::NONE,
-                            false => FirstRequest::WITHOUT_PRIMITIVE_UNION,
-                        };
-                        let types = self.types();
-                        types.as_first_request(first_request, || {
-                            types.intern_key_with(
-                                TypeKey::Union(&kept),
-                                &ProvenanceKey {
-                                    alias: None,
-                                    origin: new_origin,
-                                    is_enum: false,
-                                    stored_under: None,
-                                    is_array_literal: false,
-                                    is_array_pattern: false,
-                                    has_other_instantiation: false,
-                                },
-                            )
-                        })
-                    }
-                }
+                self.filtered_union(ty, members, &kept)
             }
             TypeData::Intrinsic(
                 Intrinsic::Never
@@ -1308,6 +1908,50 @@ impl<'p, 's> Checker<'p, 's> {
         self.map_type_ex(ty, &mut f, true)
     }
 
+    #[inline(never)]
+    fn mapped_union(
+        &mut self,
+        ty: TypeId,
+        types: &[TypeId],
+        mapped: &[TypeId],
+        no_reductions: bool,
+    ) -> TypeId {
+        if *mapped == *types {
+            ty
+        } else if no_reductions {
+            self.union_unreduced(mapped)
+        } else {
+            self.union(mapped)
+        }
+    }
+
+    /// `mapTypeEx` of the union `ty`, whose members are `members`.
+    #[inline(never)]
+    fn map_union(
+        &mut self,
+        ty: TypeId,
+        members: &[TypeId],
+        f: &mut dyn FnMut(&mut Self, TypeId) -> TypeId,
+        no_reductions: bool,
+    ) -> TypeId {
+        let origin = self.origin(ty);
+        let may_hold_unions = matches!(origin, UnionOrigin::Union(_));
+        let types: &[TypeId] = match origin {
+            UnionOrigin::Union(origin) => origin,
+            _ => members,
+        };
+        let mut mapped: smallvec::SmallVec<[TypeId; 8]> =
+            smallvec::SmallVec::with_capacity(types.len());
+        for &s in types {
+            let mapped_member = match may_hold_unions.then(|| self.data(s)) {
+                Some(TypeData::Union(members)) => self.map_union(s, members, f, no_reductions),
+                _ => f(self, s),
+            };
+            mapped.push(mapped_member);
+        }
+        self.mapped_union(ty, types, &mapped, no_reductions)
+    }
+
     /// `mapTypeEx`
     fn map_type_ex<F: FnMut(&mut Self, TypeId) -> TypeId>(
         &mut self,
@@ -1316,27 +1960,7 @@ impl<'p, 's> Checker<'p, 's> {
         no_reductions: bool,
     ) -> TypeId {
         match self.data(ty) {
-            TypeData::Union(members) => {
-                let types: &[TypeId] = match self.origin(ty) {
-                    UnionOrigin::Union(origin) => origin,
-                    _ => members,
-                };
-                let mut mapped: smallvec::SmallVec<[TypeId; 8]> = smallvec::SmallVec::new();
-                for &s in types {
-                    mapped.push(if self.is_union(s) {
-                        self.map_type_ex(s, f, no_reductions)
-                    } else {
-                        f(self, s)
-                    });
-                }
-                if mapped[..] == *types {
-                    ty
-                } else if no_reductions {
-                    self.union_unreduced(&mapped)
-                } else {
-                    self.union(&mapped)
-                }
-            }
+            TypeData::Union(members) => self.map_union(ty, members, f, no_reductions),
             TypeData::Intrinsic(
                 Intrinsic::Never
                 | Intrinsic::SilentNever
@@ -1392,54 +2016,120 @@ impl<'p, 's> Checker<'p, 's> {
         self.intersection_ex(types, true, None)
     }
 
+    /// `getMatchingNonEnumLiteral`: the plain literal type with the value of an enum member. tsgo finds a number literal
+    /// type in a map by its value, where `NaN` finds nothing and `-0` finds `0`.
+    fn matching_non_enum_literal(&self, ty: TypeId) -> Option<TypeId> {
+        match *self.data(ty) {
+            TypeData::EnumLit {
+                value: EnumValue::String(value),
+                ..
+            } => Some(self.string_literal(value, false)),
+            TypeData::EnumLit {
+                value: EnumValue::Number(bits),
+                ..
+            } => {
+                let value = f64::from_bits(bits);
+                (!value.is_nan()).then(|| self.number_literal(value, false))
+            }
+            _ => None,
+        }
+    }
+
     /// `addTypesToIntersection`, `addTypeToIntersection`. Preserves the order, which matters for overloads, and only
-    /// removes duplicates. Returns `found` plus what the types add.
-    fn add_types_to_intersection(
+    /// removes duplicates. Returns `includes` plus what the types add.
+    fn add_types_to_intersection<const IS_LONG: bool>(
         &mut self,
         set: &mut Flat,
-        mut found: MembersByFlags,
+        members: &mut FxHashSet<TypeId>,
+        mut includes: u32,
         types: &[TypeId],
-    ) -> MembersByFlags {
+    ) -> u32 {
         for &ty in types {
             let ty = self.regular(ty);
             if let TypeData::Intersection(inner) = self.data(ty) {
-                found = self.add_types_to_intersection(set, found, inner);
+                cold_path();
+                includes = if IS_LONG {
+                    self.add_types_to_intersection::<true>(set, members, includes, inner)
+                } else if inner.len() > set.inline_size() {
+                    members.clear();
+                    members.extend(set.iter().copied());
+                    self.add_types_to_intersection::<true>(set, members, includes, inner)
+                } else {
+                    self.add_types_to_intersection::<false>(set, members, includes, inner)
+                };
                 continue;
             }
             // Only the first of the types that count as `{}` is added.
             if self.is_empty_anonymous_object_type(ty) {
-                if found.includes & tf::INCLUDES_EMPTY_OBJECT == 0 {
-                    found.includes |= tf::INCLUDES_EMPTY_OBJECT;
+                cold_path();
+                if includes & tf::INCLUDES_EMPTY_OBJECT == 0 {
+                    includes |= tf::INCLUDES_EMPTY_OBJECT;
                     set.push(ty);
                 }
                 continue;
             }
             let flags = self.flags(ty);
-            let one = MembersByFlags::of(ty, flags);
             if flags & (tf::ANY | tf::UNKNOWN) != 0 {
+                cold_path();
                 if ty == TypeId::UNRESOLVED {
-                    found.includes |= tf::INCLUDES_UNRESOLVED;
+                    includes |= tf::INCLUDES_UNRESOLVED;
                 }
                 if self.is_error_type(ty) {
-                    found.includes |= tf::INCLUDES_ERROR;
+                    includes |= tf::INCLUDES_ERROR;
                 }
                 if ty == TypeId::WILDCARD {
-                    found.includes |= tf::INCLUDES_WILDCARD;
+                    includes |= tf::INCLUDES_WILDCARD;
                 }
             } else if self.p.files.options.strict_null_checks || flags & tf::NULLABLE == 0 {
-                let member = one.unit.unwrap_or(ty);
-                if member != ty {
-                    found.includes |= tf::INCLUDES_MISSING_TYPE;
-                }
-                if !set.contains(&member) {
+                // The missing type is the member `undefined`.
+                let member = match ty {
+                    TypeId::MISSING => {
+                        cold_path();
+                        includes |= tf::INCLUDES_MISSING_TYPE;
+                        TypeId::UNDEFINED
+                    }
+                    _ => ty,
+                };
+                let is_new = match IS_LONG {
+                    true => members.insert(member),
+                    false => !set.contains(&member),
+                };
+                if is_new {
+                    if flags & tf::UNIT != 0 && includes & tf::UNIT != 0 {
+                        cold_path();
+                        // An enum member is a subtype of the plain literal with the same value: it takes the place of
+                        // that literal, and the literal isn't added next to it.
+                        if flags & tf::ENUM_LITERAL != 0 {
+                            if let Some(literal) = self.matching_non_enum_literal(member)
+                                && let Some(at) = set.iter().position(|&it| it == literal)
+                            {
+                                set[at] = member;
+                                if IS_LONG {
+                                    members.remove(&literal);
+                                }
+                                includes |= flags & tf::INCLUDES_MASK;
+                                continue;
+                            }
+                        } else if flags & (tf::STRING_LITERAL | tf::NUMBER_LITERAL) != 0
+                            && includes & tf::ENUM_LITERAL != 0
+                            && (set.iter())
+                                .any(|&it| self.matching_non_enum_literal(it) == Some(member))
+                        {
+                            if IS_LONG {
+                                members.remove(&member);
+                            }
+                            continue;
+                        }
+                        // No value has two other unit types. Setting the `object` flag next to the unit flags signals
+                        // that to `has_disjoint_domains`.
+                        includes |= tf::NON_PRIMITIVE;
+                    }
                     set.push(member);
                 }
-                found.add(one);
-                continue;
             }
-            found.includes |= one.includes;
+            includes |= flags & tf::INCLUDES_MASK;
         }
-        found
+        includes
     }
 
     /// `getIntersectionTypeEx`, with an alias.
@@ -1514,8 +2204,11 @@ impl<'p, 's> Checker<'p, 's> {
         alias: Option<(Sym, &[TypeId])>,
     ) -> TypeId {
         let mut set = Flat::with_capacity(types.len());
-        let found = self.add_types_to_intersection(&mut set, MembersByFlags::default(), types);
-        let includes = found.includes;
+        let mut members = FxHashSet::default();
+        let includes = match types.len() > set.inline_size() {
+            true => self.add_types_to_intersection::<true>(&mut set, &mut members, 0, types),
+            false => self.add_types_to_intersection::<false>(&mut set, &mut members, 0, types),
+        };
         if includes & tf::NEVER != 0 {
             return if set.contains(&TypeId::SILENT_NEVER) {
                 TypeId::SILENT_NEVER
@@ -1675,8 +2368,9 @@ impl<'p, 's> Checker<'p, 's> {
             || overlaps_another_domain(tf::VOID_LIKE)
     }
 
-    /// Returns `None` if `add_types_to_intersection` does more with `ty` than read flags: it replaces a fresh literal
-    /// type, asks an object type that can count as `{}` for its members, or meets `any`, `unknown` or `never`.
+    /// Returns `None` if `add_types_to_intersection` does more with `ty` than read flags and compare unit types: it
+    /// replaces a fresh literal type, asks an object type that can count as `{}` for its members, or meets `any`,
+    /// `unknown` or `never`.
     fn members_by_flags(&self, ty: TypeId) -> Option<MembersByFlags> {
         if !self.has_no_fresh_literal(ty) {
             return None;
@@ -1696,7 +2390,7 @@ impl<'p, 's> Checker<'p, 's> {
             if !is_read_by_flags {
                 return None;
             }
-            found.add(MembersByFlags::of(member, flags));
+            found.add(MembersByFlags::of(member, flags), self);
         }
         Some(found)
     }
@@ -1710,15 +2404,45 @@ impl<'p, 's> Checker<'p, 's> {
     fn checked_cross_product_union_size(&mut self, types: &[TypeId]) -> Option<usize> {
         let size = self.get_cross_product_union_size(types);
         if size >= 100_000 {
-            self.error_at_current_node(2590);
+            self.refuse_cross_product();
             return None;
         }
         Some(size)
     }
 
+    /// `checked_cross_product_union_size` of the set that `distribute_intersection` is left with.
+    fn checked_size_of_distribution(&mut self, set: &[TypeId]) -> Option<usize> {
+        let size = self.get_cross_product_union_size(set);
+        if size < 100_000 {
+            return Some(size);
+        }
+        // `is_primitive_union` says no to both, whatever `is_without_primitive_union` says.
+        let has_primitive_types_alone = |t: TypeId| {
+            let mut members = self.parts(t).iter();
+            members.all(|&member| self.is_member_of_primitive_union(member))
+        };
+        let is_refused_to_everybody =
+            set.len() == 2 && !set.iter().any(|&t| has_primitive_types_alone(t));
+        match is_refused_to_everybody {
+            true => self.refuse_cross_product_of_two_unions(),
+            false => self.refuse_cross_product(),
+        }
+        None
+    }
+
     /// `getCrossProductUnionSize`
     fn get_cross_product_union_size(&self, types: &[TypeId]) -> usize {
         (types.iter()).fold(1, |size, &t| size.saturating_mul(self.parts(t).len()))
+    }
+
+    /// `isUnionWithUndefined`, `isUnionWithNull` look at the first two members: `compareTypes` puts those like `undefined`
+    /// first and those like `null` next.
+    fn leading_nullish_members(&self, union: TypeId) -> impl Iterator<Item = TypeId> + use<'p> {
+        let members = self.parts(union);
+        let is_nullish = |m: &TypeId| m.is_undefined() || m.is_null();
+        let leading = members.iter().take_while(|m| is_nullish(m)).count();
+        debug_assert!(!members[leading..].iter().any(is_nullish));
+        members[..leading].iter().copied()
     }
 
     /// `getIntersectionType` for types some of which are unions. `actual`: the number of types in the request. Returns
@@ -1737,7 +2461,7 @@ impl<'p, 's> Checker<'p, 's> {
         // `(A | undefined) & (B | undefined)` is `A & B | undefined`, and likewise for `null`.
         if set
             .iter()
-            .all(|&t| self.is_union(t) && self.contains_undefined(t))
+            .all(|&t| self.is_union(t) && self.leading_nullish_members(t).any(|m| m.is_undefined()))
         {
             let undefined = if set.iter().any(|&t| self.contains_missing_type(t)) {
                 TypeId::MISSING
@@ -1753,7 +2477,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if set
             .iter()
-            .all(|&t| self.is_union(t) && self.parts(t).iter().any(|m| m.is_null()))
+            .all(|&t| self.is_union(t) && self.leading_nullish_members(t).any(|m| m.is_null()))
         {
             for t in &mut set {
                 *t = self.filter(*t, |_, m| !m.is_null());
@@ -1771,7 +2495,7 @@ impl<'p, 's> Checker<'p, 's> {
             return Some(self.intersection_ex(&[left, right], no_constraint_reduction, alias));
         }
         // `X & (A | B) & (C | D)` is `X & A & C | X & A & D | X & B & C | X & B & D`.
-        let size = self.checked_cross_product_union_size(&set)?;
+        let size = self.checked_size_of_distribution(&set)?;
         // `getCrossProductIntersections`
         let mut intersections: Vec<TypeId> = Vec::with_capacity(size);
         let mut constituents = set.to_vec();
@@ -1800,13 +2524,14 @@ impl<'p, 's> Checker<'p, 's> {
                 let start = starts.get(j).copied().unwrap_or(0);
                 let one = by_flags.get(start + chosen).copied().flatten();
                 combined = combined.zip(one).map(|(mut all, one)| {
-                    all.add(one);
+                    all.add(one, self);
                     all
                 });
             }
             if combined.is_some_and(|it| Self::has_disjoint_domains(it.includes, strict)) {
                 continue;
             }
+            cold_path();
             let one = self.intersection_ex(&constituents, no_constraint_reduction, None);
             if !one.is_never() {
                 intersections.push(one);
@@ -1893,18 +2618,22 @@ impl<'p, 's> Checker<'p, 's> {
     /// `ObjectFlagsPrimitiveUnion`: a union with no member that has `TypeFlagsNotPrimitiveUnion`. `object` is allowed.
     /// `void`, template literal types and `keyof T` aren't. `filterType` forwards the flag, so a union that it's the
     /// first to create from a union without the flag lacks it too.
-    fn is_primitive_union(&self, ty: TypeId) -> bool {
+    pub(super) fn is_primitive_union(&self, ty: TypeId) -> bool {
         let TypeData::Union(parts) = self.data(ty) else {
             return false;
         };
         if self.types().is_without_primitive_union(ty) {
             return false;
         }
-        parts.iter().all(|&p| {
-            let flags = self.flags(p);
-            flags & (tf::PRIMITIVE | tf::NON_PRIMITIVE) != 0
-                && flags & (tf::VOID | tf::TEMPLATE_LITERAL | tf::STRING_MAPPING) == 0
-        })
+        parts.iter().all(|&p| self.is_member_of_primitive_union(p))
+    }
+
+    /// It has no `TypeFlagsNotPrimitiveUnion`.
+    #[inline]
+    fn is_member_of_primitive_union(&self, ty: TypeId) -> bool {
+        let flags = self.flags(ty);
+        flags & (tf::PRIMITIVE | tf::NON_PRIMITIVE) != 0
+            && flags & (tf::VOID | tf::TEMPLATE_LITERAL | tf::STRING_MAPPING) == 0
     }
 
     /// `intersectUnionsOfPrimitiveTypes`: intersects multiple unions of primitives, which is what `keyof (A | B | C)`
@@ -1948,45 +2677,46 @@ impl<'p, 's> Checker<'p, 's> {
         true
     }
 
-    /// `eachUnionContains`. A union that has `string` contains `"a"`.
+    /// `eachUnionContains`: every union has `t` or what matches it. The plain literal with the value of an enum member
+    /// matches that member too.
     fn each_union_contains(&self, unions: &[TypeId], t: TypeId) -> bool {
-        for &union in unions {
-            let has = |expected: TypeId| self.contains_type(self.parts(union), expected);
-            if has(t) {
-                continue;
-            }
-            if t == TypeId::MISSING {
-                return has(TypeId::UNDEFINED);
-            }
-            if t == TypeId::UNDEFINED {
-                return has(TypeId::MISSING);
-            }
-            let flags = self.flags(t);
-            let primitive = if flags & tf::STRING_LITERAL != 0 {
-                TypeId::STRING
-            } else if flags & (tf::ENUM | tf::NUMBER_LITERAL) != 0 {
-                TypeId::NUMBER
-            } else if flags & tf::BIGINT_LITERAL != 0 {
-                TypeId::BIGINT
-            } else if flags & tf::UNIQUE_ES_SYMBOL != 0 {
-                TypeId::SYMBOL
-            } else {
-                return false;
-            };
-            if !has(primitive) {
-                return false;
-            }
+        unions.iter().all(|&union| {
+            self.union_contains_type(union, t)
+                || (self.matching_non_enum_literal(t))
+                    .is_some_and(|literal| self.contains_type(self.parts(union), literal))
+        })
+    }
+
+    /// `unionContainsType` with `matchSymbol`. A union that has `string` contains `"a"`, and `undefined` and the missing
+    /// type match each other.
+    pub(super) fn union_contains_type(&self, union: TypeId, t: TypeId) -> bool {
+        let has = |expected: TypeId| self.contains_type(self.parts(union), expected);
+        if has(t) {
+            return true;
         }
-        true
+        if t == TypeId::MISSING {
+            return has(TypeId::UNDEFINED);
+        }
+        if t == TypeId::UNDEFINED {
+            return has(TypeId::MISSING);
+        }
+        let flags = self.flags(t);
+        let primitive = if flags & tf::STRING_LITERAL != 0 {
+            TypeId::STRING
+        } else if flags & (tf::ENUM | tf::NUMBER_LITERAL) != 0 {
+            TypeId::NUMBER
+        } else if flags & tf::BIGINT_LITERAL != 0 {
+            TypeId::BIGINT
+        } else if flags & tf::UNIQUE_ES_SYMBOL != 0 {
+            TypeId::SYMBOL
+        } else {
+            return false;
+        };
+        has(primitive)
     }
 
     pub(super) fn is_unknown_empty_object(&self, ty: TypeId) -> bool {
         matches!(self.data(ty), TypeData::Synth(shape) if shape.literal == Literalness::OfUnknown)
-    }
-
-    /// Returns `ty` without `undefined` and the missing type.
-    pub fn without_undefined(&mut self, ty: TypeId) -> TypeId {
-        self.filter(ty, |_, m| !m.is_undefined())
     }
 
     pub fn contains_undefined(&self, ty: TypeId) -> bool {
@@ -2007,8 +2737,11 @@ impl<'p, 's> Checker<'p, 's> {
     /// The name of the symbol that `getTypeNameSymbol` returns. `alias`: `t.alias.symbol`.
     fn type_name(&self, ty: TypeId, alias: Option<Sym>) -> Option<&'p [u8]> {
         let files = self.files();
-        let name = match (alias, self.data(ty)) {
-            (Some(alias), _) => files.symbol(alias).name,
+        let name = match (alias, self.data(self.non_distributed(ty))) {
+            (Some(alias), _) => {
+                cold_path();
+                files.symbol(alias).name
+            }
             // The `this` type has its class's symbol.
             (None, &TypeData::Ref { target: sym, .. } | &TypeData::ThisParam(sym)) => {
                 files.symbol(sym).name
@@ -2021,6 +2754,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         // `InternalSymbolNameClass`, for a class expression without a name.
         Some(if name.is_none() {
+            cold_path();
             &b"\xFEclass"[..]
         } else if name == known::missing {
             &b"\xFEmissing"[..]
@@ -2038,15 +2772,15 @@ impl<'p, 's> Checker<'p, 's> {
             (sym.file, files.symbol(sym).decls.first().copied()?)
         };
         let pos = self.files().start_of_declaration(file, decl);
-        Some((!files.module(file).is_lib, file, pos))
+        Some((!files.module(file).is_lib(), file, pos))
     }
 
     /// The declaration position of `ty`'s symbol, or of the syntax it's the type of. A synthesized type has none here.
     fn sort_position(&self, ty: TypeId) -> Option<DeclarationPosition> {
         let at = |file: FileId, pos: u32| -> Option<DeclarationPosition> {
-            Some((!self.files().module(file).is_lib, file, pos))
+            Some((!self.files().module(file).is_lib(), file, pos))
         };
-        match *self.data(ty) {
+        match *self.data(self.non_distributed(ty)) {
             TypeData::Ref { target: sym, .. }
             | TypeData::ThisParam(sym)
             | TypeData::Enum { symbol: sym, .. }
@@ -2070,14 +2804,16 @@ impl<'p, 's> Checker<'p, 's> {
                 .and_then(|&(file, func)| at(file, self.hir(file)[func].start)),
             TypeData::Synth(ref shape) => match shape.symbol_declared_at {
                 Some((file, pos, _)) => at(file, pos),
-                // `getOrCreateTypeFromSignature`: the symbol has the signature's declaration. The symbol of
-                // `getInstantiatedTypePart` has none, and sorts after those that have one.
+                // `getInstantiatedTypePart`: the symbol has the declarations of the instantiated type's symbol.
+                None if shape.instantiation_expression().is_some() => {
+                    self.sort_position(shape.created_from?.0)
+                }
+                // `getOrCreateTypeFromSignature`: the symbol has the signature's declaration.
                 None if shape.literal == Literalness::No
-                    && shape.instantiation_expression.is_none()
                     && shape.props.is_empty()
-                    && shape.index.is_empty() =>
+                    && shape.index().is_empty() =>
                 {
-                    match (&shape.call[..], &shape.construct[..]) {
+                    match (shape.call(), shape.construct()) {
                         ([sig], []) | ([], [sig]) => {
                             let (file, func, _) = self.sig_decl(*sig)?;
                             at(file, self.hir(file)[func].start)
@@ -2100,16 +2836,18 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `t.symbol.Name` of an object type whose symbol has no declarations. `compareSymbols` puts
-    /// such a symbol after those that have one and before nil.
+    /// `t.symbol.Name` of an object type whose symbol has no declarations, or those of another symbol. `compareSymbols`
+    /// puts a symbol without declarations after those that have one and before nil.
     fn name_of_symbol_without_declarations(&self, ty: TypeId) -> Option<&'static [u8]> {
         match self.data(ty) {
-            TypeData::Synth(shape) if shape.instantiation_expression.is_some() => {
+            TypeData::Synth(shape) if shape.instantiation_expression().is_some() => {
                 Some(&b"\xFEinstantiationExpression"[..])
             }
             TypeData::Synth(shape) => matches!(
                 shape.literal,
-                Literalness::EmptyTypeLiteral | Literalness::SyntheticDefault
+                Literalness::EmptyTypeLiteral
+                    | Literalness::SyntheticDefault
+                    | Literalness::SyntheticDefaultLiteral
             )
             .then_some(&b"\xFEtype"[..]),
             TypeData::Anon {
@@ -2124,7 +2862,11 @@ impl<'p, 's> Checker<'p, 's> {
     /// (`fileIndexMap`), then the position. Library files come first.
     pub(super) fn position_in_program_order(&self, file: FileId, pos: u32) -> (bool, u32, u32) {
         let files = self.files();
-        (!files.module(file).is_lib, files.rank_of_file(file), pos)
+        (
+            !files.module(file).is_lib(),
+            files.index_in_program(file),
+            pos,
+        )
     }
 
     /// `t.symbol.Declarations[0]` of an object type, as a file and a position.
@@ -2203,13 +2945,110 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `compareTypeLists` of the types that two mappers map to, in the declaration order of the
-    /// type parameters.
+    /// type parameters. A pair for which `is_distributed_pair` is no type argument.
     fn compare_targets_of_type_mappers(&self, x: MapperId, y: MapperId) -> std::cmp::Ordering {
         let targets = |mapper: MapperId| -> Vec<TypeId> {
             let pairs = self.mapping_in_declaration_order(mapper);
-            pairs.iter().map(|pair| pair.1).collect()
+            let type_arguments = pairs
+                .iter()
+                .filter(|pair| !self.is_distributed_pair(**pair));
+            type_arguments.map(|pair| pair.1).collect()
         };
         self.compare_type_lists(&targets(x), &targets(y))
+    }
+
+    /// See `Program::order_clones_as_created`.
+    #[inline]
+    pub(super) fn orders_clones_as_created(&self) -> bool {
+        let orders = &self.p.orders_clones_as_created;
+        orders.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// True for a function type inside an instantiated type: its signatures have clones of their type parameters.
+    fn is_function_type_of_instantiation(&self, ty: TypeId) -> bool {
+        matches!(*self.data(ty), TypeData::Fns { mapper, .. } if mapper != MapperId::IDENTITY)
+    }
+
+    /// True if `ty` is such a type or a union with one.
+    pub(super) fn has_function_type_of_instantiation(&self, ty: TypeId) -> bool {
+        let mut parts = self.parts(ty).iter();
+        parts.any(|&part| self.is_function_type_of_instantiation(part))
+    }
+
+    /// False if `isTypeRelatedTo` answers whether `source` is assignable to `target` before it looks at a signature: for
+    /// `any`, `unknown`, the type itself and a union that has it.
+    pub(super) fn compares_signatures_with(&self, source: TypeId, target: TypeId) -> bool {
+        self.flags(target) & (tf::ANY | tf::UNKNOWN) == 0 && !self.parts(target).contains(&source)
+    }
+
+    /// Call where the walk of `file` gets to an expression of type `ty` whose check resolves the signatures of its type:
+    /// the callee of a call, and an argument or an initializer that `compares_signatures_with` the type it's checked
+    /// against. If `has_function_type_of_instantiation`, that's where tsgo creates the type parameters of those
+    /// signatures (`instantiateSignatureEx`), unless something has resolved them before.
+    pub(super) fn note_signatures_resolved(&mut self, file: FileId, ty: TypeId) {
+        if !self.has_function_type_of_instantiation(ty)
+            || self.task.file != Some(file)
+            || !self.task.commits()
+            || self.task.was_discarded()
+        {
+            return;
+        }
+        self.signatures_resolved_by_walk += 1;
+        let place = self.signatures_resolved_by_walk;
+        for &function_type in self.parts(ty) {
+            if !self.is_function_type_of_instantiation(function_type)
+                || !self.function_types_resolved_by_walk.insert(function_type)
+            {
+                continue;
+            }
+            for kind in [SignatureKind::Call, SignatureKind::Construct] {
+                for &signature in self.signatures(function_type, kind).iter() {
+                    for &type_parameter in self.sig_type_params(signature).iter() {
+                        let is_clone = matches!(*self.data(type_parameter), TypeData::TypeParam(_, _, mapper) if mapper != MapperId::IDENTITY);
+                        if !is_clone {
+                            continue;
+                        }
+                        self.clones_created.entry(type_parameter).or_insert(place);
+                    }
+                }
+            }
+        }
+    }
+
+    /// tsgo orders a type parameter and its clones by id: first the declared one, then the clones in the order in which
+    /// the same checker met them, which is only known once all earlier files are checked. So unions are sorted by what
+    /// the clones' mappers map to, and `members_as_met` puts them in the order in which the visited file met them.
+    fn compare_clones_of_type_parameter(
+        &self,
+        (a, x): (TypeId, MapperId),
+        (b, y): (TypeId, MapperId),
+    ) -> std::cmp::Ordering {
+        let by_targets = self.compare_targets_of_type_mappers(x, y);
+        if !self.sorts_clones_as_met.get() || x == MapperId::IDENTITY || y == MapperId::IDENTITY {
+            return by_targets;
+        }
+        let met = |clone: TypeId| self.clones_created.get(&clone).copied().unwrap_or(u32::MAX);
+        met(a).cmp(&met(b)).then(by_targets)
+    }
+
+    /// True if a message that is made here names the members of unions in the order in which the walk of the visited file
+    /// has met clones of type parameters. Not in the check of anything that another file's check may report too, because
+    /// the message would then depend on which of them does.
+    #[inline]
+    pub(super) fn names_members_as_met(&self) -> bool {
+        !self.clones_created.is_empty() && self.stack.is_empty() && self.task.commits()
+    }
+
+    /// The members of a union in the order in which a message names them, if `names_members_as_met` changes it.
+    pub(super) fn members_as_met(&self, members: &[TypeId]) -> Option<Vec<TypeId>> {
+        if !self.names_members_as_met() {
+            return None;
+        }
+        let mut sorted = members.to_vec();
+        self.sorts_clones_as_met.set(true);
+        self.sort_types(&mut sorted);
+        self.sorts_clones_as_met.set(false);
+        (sorted != members).then_some(sorted)
     }
 
     /// `compareTypeMappers` for a `SimpleTypeMapper` or an `ArrayTypeMapper` of instantiations of the same declaration,
@@ -2307,11 +3146,15 @@ impl<'p, 's> Checker<'p, 's> {
                         // nil comes last.
                         .then_with(|| has_symbol(b).cmp(&has_symbol(a))),
                 })
-                .then_with(|| originating_import(a).cmp(&originating_import(b)))
+                .then_with(|| {
+                    cold_path();
+                    originating_import(a).cmp(&originating_import(b))
+                })
                 .then_with(|| is_not_reference(a).cmp(&is_not_reference(b)));
             if by_symbol.is_ne() {
                 return by_symbol;
             }
+            cold_path();
         }
         // References that aren't deferred are ordered by their type arguments. Deferred ones with the same target are
         // ordered by the reference's source position, and instantiations of the same reference by their mappers, never
@@ -2352,6 +3195,8 @@ impl<'p, 's> Checker<'p, 's> {
                 ..
             } => 2,
             TypeData::Synth(ref shape) => u8::from(shape.is_regular),
+            // `getDistributedTypeFromTypeParameter`
+            TypeData::Marker(Marker::Distributed(_)) => 1,
             // `createArrayLiteralType`, `getTypeFromArrayBindingPattern`
             TypeData::Ref { .. } | TypeData::Tuple { .. } => {
                 u8::from(self.types().is_array_literal(t))
@@ -2359,6 +3204,10 @@ impl<'p, 's> Checker<'p, 's> {
             }
             _ => 0,
         };
+        #[cfg(feature = "baselines")]
+        if self.questions.have_begun() && self.differ_only_by_id(a, b) {
+            return self.compare_ids(a, b);
+        }
         let by_structure = match (self.data(a), self.data(b)) {
             (TypeData::Ref { target: s, args: x }, TypeData::Ref { target: t, args: y }) => {
                 s.cmp(t).then_with(|| arguments(x, y))
@@ -2447,7 +3296,13 @@ impl<'p, 's> Checker<'p, 's> {
             (
                 TypeData::Marker(Marker::Restrictive(x)),
                 TypeData::Marker(Marker::Restrictive(y)),
+            )
+            | (
+                TypeData::Marker(Marker::Distributed(x)),
+                TypeData::Marker(Marker::Distributed(y)),
             ) => types(*x, *y),
+            (TypeData::Marker(Marker::Distributed(x)), TypeData::TypeParam(..)) => types(*x, b),
+            (TypeData::TypeParam(..), TypeData::Marker(Marker::Distributed(y))) => types(a, *y),
             (TypeData::Marker(x), TypeData::Marker(y)) => {
                 let rank = |marker: &Marker| match *marker {
                     Marker::Super => (0, 0),
@@ -2458,6 +3313,7 @@ impl<'p, 's> Checker<'p, 's> {
                     Marker::Restrictive(_) => (5, 0),
                     Marker::TupleElement(index) => (6, index),
                     Marker::TupleThis => (7, 0),
+                    Marker::Distributed(_) => (8, 0),
                 };
                 rank(x).cmp(&rank(y))
             }
@@ -2488,7 +3344,9 @@ impl<'p, 's> Checker<'p, 's> {
                 TypeData::IndexedAccess {
                     obj: p, index: j, ..
                 },
-            ) => types(*o, *p).then_with(|| types(*i, *j)),
+            ) => types(*o, *p)
+                .then_with(|| types(*i, *j))
+                .then_with(|| self.compare_creation_of_accesses(a, b)),
             (
                 TypeData::Template { texts: s, types: x },
                 TypeData::Template { texts: t, types: y },
@@ -2504,8 +3362,8 @@ impl<'p, 's> Checker<'p, 's> {
             // `getInstantiationExpressionType`, one expression after the other.
             (TypeData::Synth(x), TypeData::Synth(y)) => match (x.created_from, y.created_from) {
                 (Some((l, r)), Some((m, s))) => {
-                    let node = |shape: &Shape| {
-                        let (file, pos) = match shape.instantiation_expression? {
+                    let node = |shape: &StoredShape| {
+                        let (file, pos) = match shape.instantiation_expression()? {
                             InstantiationExpression::Expr(file, e) => (file, self.hir(file)[e].pos),
                             InstantiationExpression::TypeNode(file, node) => {
                                 (file, self.hir(file)[node].pos)
@@ -2518,7 +3376,10 @@ impl<'p, 's> Checker<'p, 's> {
                         .then_with(|| types(l, m))
                         .then_with(|| types(r, s))
                 }
-                _ => match (x.single_signature_arguments, y.single_signature_arguments) {
+                _ => match (
+                    x.single_signature_arguments(),
+                    y.single_signature_arguments(),
+                ) {
                     (Some(x), Some(y)) => types(x, y),
                     (x, y) => y.is_some().cmp(&x.is_some()),
                 },
@@ -2536,9 +3397,8 @@ impl<'p, 's> Checker<'p, 's> {
                     ..
                 },
             ) => self.compare_type_mappers_of_conditional_types((*x, *m), (*y, *n)),
-            // tsgo orders a type parameter and its clones by id. The declared one comes first.
             (TypeData::TypeParam(_, _, x), TypeData::TypeParam(_, _, y)) => {
-                self.compare_targets_of_type_mappers(*x, *y)
+                self.compare_clones_of_type_parameter((a, *x), (b, *y))
             }
             // TypeScript 7.1: by source, mapped type and constraint. 7.0 falls back to the ids.
             (
@@ -2546,15 +3406,32 @@ impl<'p, 's> Checker<'p, 's> {
                     source: s,
                     mapped: m,
                     of: c,
+                    ..
                 },
                 TypeData::ReverseMapped {
                     source: t,
                     mapped: n,
                     of: d,
+                    ..
                 },
             ) => types(*s, *t)
                 .then_with(|| types(*m, *n))
                 .then_with(|| types(*c, *d)),
+            // `compareTypeNames`: the alias of `a.B` is named `B`. The path stands in for the symbol ids, which order `a.B`
+            // and `c.B`.
+            (
+                TypeData::UnresolvedName { name: s, args: x },
+                TypeData::UnresolvedName { name: t, args: y },
+            ) => {
+                let name_and_path = |path: Atom| {
+                    let path = atoms.bytes(path);
+                    let split = bun_core::strings::rsplit_once_char(path, b'.');
+                    (split.map_or(path, |it| it.1), path)
+                };
+                (name_and_path(*s).cmp(&name_and_path(*t))).then_with(|| lists(x, y))
+            }
+            (TypeData::UnresolvedName { .. }, _) => std::cmp::Ordering::Less,
+            (_, TypeData::UnresolvedName { .. }) => std::cmp::Ordering::Greater,
             // `ObjectFlagsObjectTypeKindMask`, then `compareTypeMappers`, where a type without a mapper comes last.
             (x, y) => {
                 let kind = |data: &TypeData| match data {
@@ -2597,12 +3474,15 @@ impl<'p, 's> Checker<'p, 's> {
             _ => (1, 0),
         };
         by_structure
-            .then_with(|| check_of_literal(a).cmp(&check_of_literal(b)))
+            .then_with(|| {
+                cold_path();
+                check_of_literal(a).cmp(&check_of_literal(b))
+            })
             .then_with(|| creation_step(a).cmp(&creation_step(b)))
     }
 
     /// `CompareTypes`: the order of a union's constituents, and of an origin that is a union. Where tsgo falls back to
-    /// the type ids, this falls back to `content_order`.
+    /// the type ids, this falls back to `Types::compare_contents`.
     #[inline]
     pub fn compare_types(&self, a: TypeId, b: TypeId) -> std::cmp::Ordering {
         match (self.data(a), self.data(b)) {
@@ -2631,8 +3511,27 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `CompareTypes` for `s` and `t`, which decide the order of two types. See `members_that_order_intersections`.
     fn compare_types_ordered_by(&self, s: TypeId, t: TypeId) -> std::cmp::Ordering {
-        self.compare_types_without_ids(s, t)
-            .then_with(|| self.content_order(s, t))
+        self.compare_types_without_ids(s, t).then_with(|| {
+            cold_path();
+            if s == t {
+                return std::cmp::Ordering::Equal;
+            }
+            self.types().compare_contents(s, t)
+        })
+    }
+
+    /// `T[K]` with and without `undefined` differ only in their ids. Where those aren't known, `compare_contents` puts the one
+    /// without first, since an annotation has usually created it.
+    #[cold]
+    fn compare_creation_of_accesses(&self, a: TypeId, b: TypeId) -> std::cmp::Ordering {
+        let order = self.types().serial(a).cmp(&self.types().serial(b));
+        // A file that isn't checked can still have a task, for its declarations, and then the serials depend on timing.
+        let mut sources =
+            (self.files().modules.iter()).filter(|it| matches!(it.facts.kind, FileKind::Code(_)));
+        match order.is_ne() && sources.nth(1).is_none() {
+            true => order,
+            false => std::cmp::Ordering::Equal,
+        }
     }
 
     /// See `Types::content_order`.
@@ -2642,7 +3541,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `slices.BinarySearchFunc(types, t, CompareTypes)`. Only a type and itself compare equal.
-    fn binary_search_types(&self, types: &[TypeId], t: TypeId) -> Result<usize, usize> {
+    pub(super) fn binary_search_types(&self, types: &[TypeId], t: TypeId) -> Result<usize, usize> {
         types.binary_search_by(|&member| self.compare_types(member, t))
     }
 
@@ -2666,7 +3565,12 @@ impl<'p, 's> Checker<'p, 's> {
     /// Sorts by `CompareTypes`.
     fn sort_types(&self, types: &mut [TypeId]) {
         if types.len() < 3 {
-            return types.sort_by(|&a, &b| self.compare_types(a, b));
+            if let [a, b] = types
+                && self.compare_types(*b, *a).is_lt()
+            {
+                std::mem::swap(a, b);
+            }
+            return;
         }
         let mut ranked: Run<'p> = types.iter().map(|&ty| self.ranked(ty)).collect();
         self.sort_ranked(&mut ranked);
@@ -2681,16 +3585,25 @@ impl<'p, 's> Checker<'p, 's> {
             ty,
             flags: self.sort_order_flags(ty),
             name: None,
-            has_name: false,
+        }
+    }
+
+    fn find_name(&self, ty: TypeId, flags: u32) -> SortName<'p> {
+        let text = self.sort_name(ty, flags);
+        SortName {
+            start: start_of_name(text),
+            text,
         }
     }
 
     #[inline]
-    fn look_up_name(&self, ranked: &mut Ranked<'p>) {
-        if !ranked.has_name {
-            ranked.name = self.sort_name(ranked.ty, ranked.flags);
-            ranked.has_name = true;
-        }
+    fn name_of_ranked(&self, ranked: &Ranked<'p>) -> SortName<'p> {
+        (ranked.name).unwrap_or_else(|| self.find_name(ranked.ty, ranked.flags))
+    }
+
+    #[inline]
+    fn look_up_name(&self, ranked: &mut Ranked<'p>) -> SortName<'p> {
+        *(ranked.name).get_or_insert_with(|| self.find_name(ranked.ty, ranked.flags))
     }
 
     /// Sorts by `CompareTypes`. Duplicates end up next to each other.
@@ -2701,13 +3614,21 @@ impl<'p, 's> Checker<'p, 's> {
         for ranked in types.iter_mut() {
             self.look_up_name(ranked);
         }
-        types.sort_by(|a, b| {
-            a.flags
-                .cmp(&b.flags)
-                .then_with(|| some_first(a.name, b.name))
-        });
+        let start = |it: &Ranked<'p>| (it.flags, self.name_of_ranked(it).start);
+        types.sort_short_by_number(start);
         let mut buffer = Vec::new();
+        for same_start in types.chunk_by_mut(|a, b| start(a) == start(b)) {
+            if same_start.len() > 1 && same_start.iter().any(|it| it.name != same_start[0].name) {
+                let mut compare = |a: &Ranked<'p>, b: &Ranked<'p>| -> std::cmp::Ordering {
+                    some_first(self.name_of_ranked(a).text, self.name_of_ranked(b).text)
+                };
+                merge_sort_by(same_start, &mut compare, &mut buffer);
+            }
+        }
         for same_name_group in types.chunk_by_mut(|a, b| (a.flags, a.name) == (b.flags, b.name)) {
+            if same_name_group.len() < 2 {
+                continue;
+            }
             let mut compare = |a: &Ranked<'p>, b: &Ranked<'p>| match a.ty == b.ty {
                 true => std::cmp::Ordering::Equal,
                 false => self.compare_types(a.ty, b.ty),
@@ -2722,6 +3643,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// Most of the types a union is built from are unions, whose members are sorted. The caller also has to look at
     /// the members if one of them is `any` or `unknown`, which absorb the whole union.
     fn add_in_order(&self, members: &mut Flat, actual: &[TypeId]) -> bool {
+        let actual = &*self.without_repeated_unions(actual);
         let mut runs = 0;
         for &ty in actual {
             // `any` and `unknown` have the lowest flags, so they come first.
@@ -2959,9 +3881,8 @@ impl<'p, 's> Checker<'p, 's> {
         if a.flags != b.flags {
             return a.flags.cmp(&b.flags);
         }
-        self.look_up_name(a);
-        self.look_up_name(b);
-        some_first(a.name, b.name).then_with(|| self.compare_types(a.ty, b.ty))
+        let (name_of_a, name_of_b) = (self.look_up_name(a), self.look_up_name(b));
+        (name_of_a.compare(&name_of_b)).then_with(|| self.compare_types(a.ty, b.ty))
     }
 
     /// `containsType` for the members of a union. It tests identity, and comparing two types costs more than a linear

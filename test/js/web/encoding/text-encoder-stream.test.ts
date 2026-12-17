@@ -165,9 +165,9 @@ test("cancelling the readable inside the chunk's toString() rejects the write in
   await writer.abort("bye"); // must settle
 });
 
-// Native-sink output path: when the readable is consumed by a native JSSink
+// Native-sink output path: when the readable is consumed by a native sink
 // (here HTTPResponseSink via Bun.serve), the encoder writes into a reusable
-// scratch buffer and straight to the sink's m_sinkPtr instead of wrapping each
+// scratch buffer and straight to the sink instead of wrapping each
 // chunk in a JSUint8Array.
 test("TextEncoderStream -> native HTTP response sink round-trips (incl. split surrogate)", async () => {
   await using server = Bun.serve({
@@ -212,6 +212,7 @@ test("TextEncoderStream -> TextDecoderStream -> TextEncoderStream round-trips ma
   const chunks = [
     "ascii-only-1",
     "mañana café ", // latin-1 non-ascii
+    Buffer.alloc(200, "x").fill(0xf1, 100).toString("latin1"), // ascii prefix, then latin-1 non-ascii
     "\u{1F499}".repeat(50), // surrogate pairs (BMP-out)
     "x".repeat(8000), // larger than one internal CHUNK span
     leading, // split surrogate across chunk boundary
@@ -277,13 +278,12 @@ test("TextEncoderStream -> TextDecoderStream -> TextEncoderStream -> native HTTP
 // input strings are allocated by JSC and are not subject to it, while every
 // encoder reservation above CAP_MB fails. Each input is shaped so that a
 // different reservation in the encoder is the one that fails. (Bun's own startup
-// needs allocations of up to about 1.5 MiB, so the cap cannot go much lower; the
-// Latin-1 growth cases encode three quarters of it through the debug build's
-// per-char loop, so it should not be much higher either.)
+// needs allocations of up to about 1.5 MiB, so the cap cannot go much lower.)
 describe.skipIf(!isASAN)("a failed output buffer allocation errors the stream instead of aborting", () => {
   const CAP_MB = 4;
   const env = {
     ...bunEnv,
+    WebKitMallocForceEnabled: "1",
     // detect_leaks=0: natives owned only by a JSC cell are invisible to
     // LeakSanitizer's reachability scan and would be reported at exit.
     ASAN_OPTIONS: [
@@ -301,17 +301,8 @@ describe.skipIf(!isASAN)("a failed output buffer allocation errors the stream in
       // Latin-1: the up-front reservation (one byte per input byte) is above the cap.
       latin1: () => Buffer.alloc(${2 * CAP_MB} * MiB, "a").toString("latin1"),
       // Latin-1: the up-front reservation (3/4 of the cap) fits, but every byte
-      // encodes to two, so the buffer fills up half way through and the reservation
-      // growing it (to at least 1.5x the input) fails.
+      // encodes to two, so the second reservation (twice the input) fails.
       latin1Grow: () => Buffer.alloc(${0.75 * CAP_MB} * MiB, 0xe9).toString("latin1"),
-      // Latin-1: an ASCII byte followed by an odd number of two-byte chars leaves a
-      // single spare byte, so a pass encodes nothing and the branch reserving room
-      // for one more char is the one that fails.
-      latin1Stuck: () => {
-        const bytes = Buffer.alloc(${0.75 * CAP_MB} * MiB + 2, 0xe9);
-        bytes[0] = 0x61;
-        return bytes.toString("latin1");
-      },
       // UTF-16 fast path: simdutf predicts three bytes per unit, 1.5x the cap.
       utf16: () => Buffer.alloc(${CAP_MB} * MiB, "\\u65e5", "utf16le").toString("utf16le"),
       // UTF-16 slow path, N ASCII units behind a lone surrogate (the surrogate
@@ -366,7 +357,6 @@ describe.skipIf(!isASAN)("a failed output buffer allocation errors the stream in
     expect(result).toEqual({
       latin1: { write: outOfMemory, read: outOfMemory },
       latin1Grow: { write: outOfMemory, read: outOfMemory },
-      latin1Stuck: { write: outOfMemory, read: outOfMemory },
       utf16: { write: outOfMemory, read: outOfMemory },
       utf16Invalid: { write: outOfMemory, read: outOfMemory },
       afterwards: smallEncoded,
@@ -422,7 +412,6 @@ describe.skipIf(!isASAN)("a failed output buffer allocation errors the stream in
     expect(result).toEqual({
       latin1: outOfMemory,
       latin1Grow: outOfMemory,
-      latin1Stuck: outOfMemory,
       utf16: outOfMemory,
       utf16Invalid: outOfMemory,
       afterwards: replacementEncoded.concat(smallEncoded),

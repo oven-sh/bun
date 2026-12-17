@@ -29,6 +29,15 @@ describe("web worker", () => {
       ).toThrow(/Invalid file URL/);
     });
 
+    test("names the entry that does not resolve", () => {
+      expect(() => new Worker("data:text/javascript,1", { preload: ["./does-not-exist-xyz.js"] })).toThrow(
+        expect.objectContaining({
+          name: "TypeError",
+          message: 'BuildMessage: Could not find the entry point "./does-not-exist-xyz.js"',
+        }),
+      );
+    });
+
     // Reaching the real limit needs 2.5 GB, so the child runs with a 64 KiB synthetic allocation limit
     // (2730 24-byte entries).
     test("throws a RangeError for more entries than the native list allows", async () => {
@@ -311,61 +320,19 @@ describe("web worker", () => {
     });
   });
 
-  test("worker with event listeners doesn't close event loop", done => {
-    const x = Bun.spawn({
-      cmd: [bunExe(), path.join(import.meta.dir, "many-messages-event-loop.js"), "worker-fixture-many-messages.js"],
-      env: bunEnv,
-      stdio: ["inherit", "pipe", "inherit"],
-    });
-
-    const timer = setTimeout(() => {
-      x.kill();
-      done(new Error("timeout"));
-    }, 1000);
-
-    x.exited.then(async code => {
-      clearTimeout(timer);
-      if (code !== 0) {
-        done(new Error("exited with non-zero code"));
-      } else {
-        const text = await new Response(x.stdout).text();
-        if (!text.includes("done")) {
-          console.log({ text });
-          done(new Error("event loop killed early"));
-        } else {
-          done();
-        }
-      }
-    });
-  });
-
-  test("worker with event listeners doesn't close event loop 2", done => {
-    const x = Bun.spawn({
-      cmd: [bunExe(), path.join(import.meta.dir, "many-messages-event-loop.js"), "worker-fixture-many-messages2.js"],
-      env: bunEnv,
-      stdio: ["inherit", "pipe", "inherit"],
-    });
-
-    const timer = setTimeout(() => {
-      x.kill();
-      done(new Error("timeout"));
-    }, 1000);
-
-    x.exited.then(async code => {
-      clearTimeout(timer);
-      if (code !== 0) {
-        done(new Error("exited with non-zero code"));
-      } else {
-        const text = await new Response(x.stdout).text();
-        if (!text.includes("done")) {
-          console.log({ text });
-          done(new Error("event loop killed early"));
-        } else {
-          done();
-        }
-      }
-    });
-  });
+  test.each(["worker-fixture-many-messages.js", "worker-fixture-many-messages2.js"])(
+    "worker with event listeners doesn't close event loop (%s)",
+    async fixture => {
+      await using x = Bun.spawn({
+        cmd: [bunExe(), path.join(import.meta.dir, "many-messages-event-loop.js"), fixture],
+        env: bunEnv,
+        stdio: ["inherit", "pipe", "inherit"],
+      });
+      const [stdout, exitCode] = await Promise.all([x.stdout.text(), x.exited]);
+      expect(stdout).toContain("done");
+      expect(exitCode).toBe(0);
+    },
+  );
 
   test("worker with process.exit", done => {
     const worker = new Worker(new URL("worker-fixture-process-exit.js", import.meta.url), {
@@ -435,7 +402,7 @@ describe("web worker", () => {
       const specifier = "./" + Buffer.alloc(100_000, "w").toString();
       const worker = new Worker(specifier);
       const [err] = await once(worker, "error");
-      expect(err.message).toBe(`BuildMessage: ModuleNotFound resolving "${specifier}" (entry point)`);
+      expect(err.message).toBe(`BuildMessage: Could not find the entry point "${specifier}"`);
     });
   });
 
@@ -626,6 +593,21 @@ describe("web worker", () => {
         w.terminate();
         await once(w, "close");
       }
+    });
+
+    // Times out if each waiter is found by a scan of all the others.
+    test("terminate() with many pending Atomics.waitAsync() calls", async () => {
+      const count = isDebug ? 20_000 : 200_000;
+      const src = `const view = new Int32Array(new SharedArrayBuffer(4));
+        let pending = 0;
+        for (let i = 0; i < ${count}; i++) pending += Atomics.waitAsync(view, 0, 0).async;
+        postMessage(pending);
+        setInterval(() => {}, 1000);`;
+      const w = new Worker(URL.createObjectURL(new Blob([src])));
+      const [msg] = await once(w, "message");
+      expect(msg.data).toBe(count);
+      w.terminate();
+      await once(w, "close");
     });
 
     // terminate() mid `import "node:*"`: the native module's export walk stops

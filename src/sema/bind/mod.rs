@@ -3,17 +3,39 @@
 //! thread.
 
 mod binder;
+mod closed_module;
+pub mod decorator_metadata;
 mod lint;
 mod parents;
+mod property_place;
+mod runtime;
+pub mod static_referent;
 
+pub use closed_module::specifiers_of_closed_module;
 pub use parents::{bind_for_format_in, try_bind_for_format_in};
+pub use property_place::{PropertyPlace, find_property_place};
+pub use runtime::{
+    AnnexBFunction, Binding, BindingInitializer, BindingKind, BindingStability, CodeUnit,
+    CommonJsVariable, EarlyRedeclaration, EvalScope, FunctionFlags, ImplicitReference,
+    ImplicitReferenceKind, InitialState, ParameterVarCopy, PrivateMembers, PrivateName,
+    PrivateNameId, RuntimeBindOptions, RuntimeBindings, RuntimeBindingsIn, RuntimeTablesIn,
+    StoreKind, SymbolStore, has_mapped_arguments, has_simple_parameter_list, is_among_parameters,
+};
+pub use static_referent::{
+    LinkedBinding, LoadedValue, MemberStores, NamespaceReferent, ReferentCertainty,
+    ReferentContext, ResolvedReferent, StaticReferent, UnknownReferent,
+    collect_exports_stored_by_calls, export_referent, index_member_stores, static_referent,
+    symbol_referent,
+};
 
 use crate::atom::{Atom, known};
+use crate::fold::{DefineRoot, PathInPlace};
 use crate::hir::*;
-use crate::session::{Arena, ArenaHashMap, ArenaVec, transfer_arena, vec_from_iter_in};
-use crate::util::{FxBuild, FxHashMap, SharedSort};
+use crate::session::{Arena, ArenaVec, transfer_arena};
+use crate::util::{FxHashMap, SharedSort, out_of_bounds};
 use smallvec::SmallVec;
 use std::hint::cold_path;
+use std::ops::ControlFlow;
 
 define_id!(SymbolId, ScopeId, TableId, FlowId);
 
@@ -228,7 +250,7 @@ pub fn is_module_exports(hir: &File, e: ExprId) -> bool {
 
 /// Same, but ignores the parentheses around `e`.
 pub fn is_module_exports_inside_parentheses(hir: &File, e: ExprId) -> bool {
-    let (obj, name) = match hir[e].kind {
+    let (obj, name) = match hir.checked_kind(e) {
         ExprKind::Dot { obj, name, .. } => (obj, name),
         ExprKind::Index { obj, index, .. } => (obj, string_literal_text(hir, index)),
         _ => return false,
@@ -240,7 +262,7 @@ pub fn is_module_exports_inside_parentheses(hir: &File, e: ExprId) -> bool {
 
 /// `GetAssignmentDeclarationKind`, for the kinds that only JavaScript has.
 pub fn assignment_declaration_kind(hir: &File, e: ExprId) -> JsDeclarationKind {
-    if !hir.is_js {
+    if !hir.is_js() {
         return JsDeclarationKind::None;
     }
     let (target, value) = match hir[e].kind {
@@ -266,7 +288,7 @@ pub fn assignment_declaration_kind(hir: &File, e: ExprId) -> JsDeclarationKind {
         return JsDeclarationKind::ModuleExports;
     }
     // `GetElementOrPropertyAccessName`
-    let (obj, name) = match hir[target].kind {
+    let (obj, name) = match hir.checked_kind(target) {
         ExprKind::Dot { obj, name, .. } => (
             obj,
             (!is_private_name_at(hir, hir.name_pos(target))).then_some(name),
@@ -295,7 +317,7 @@ pub fn assignment_declaration_kind(hir: &File, e: ExprId) -> JsDeclarationKind {
 /// `IsBindableStaticNameExpression` with `excludeThisKeyword`: `a`, `a.b`, `a["b"]`, `a[0]`.
 fn is_bindable_static_name(hir: &File, e: ExprId) -> bool {
     !is_parenthesized(hir, e)
-        && match hir[e].kind {
+        && match hir.checked_kind(e) {
             ExprKind::Ident(_) => true,
             ExprKind::Dot { obj, .. } => {
                 !is_private_name_at(hir, hir.name_pos(e)) && is_bindable_static_name(hir, obj)
@@ -322,7 +344,7 @@ pub fn define_property_call(hir: &File, e: ExprId) -> Option<(ExprId, ExprId)> {
         obj,
         name: known::defineProperty,
         ..
-    } = hir[call.callee].kind
+    } = hir.checked_kind(call.callee)
     else {
         return None;
     };
@@ -332,6 +354,21 @@ pub fn define_property_call(hir: &File, e: ExprId) -> Option<(ExprId, ExprId)> {
         && is_string_or_numeric_literal_like(hir, key)
         && is_bindable_static_name(hir, object))
     .then_some((object, key))
+}
+
+/// The first `require(..)`, `module.exports = ..` or `exports.a = ..` of a file, which makes one that neither imports nor
+/// exports a CommonJS module.
+pub fn find_commonjs_indicator(hir: &File) -> Option<ExprId> {
+    (0..hir.exprs.len() as u32).map(ExprId).find(|&e| {
+        matches!(hir[e].kind, ExprKind::Call(_) | ExprKind::Assign { .. })
+            && (require_argument(hir, e).is_some()
+                || matches!(
+                    assignment_declaration_kind(hir, e),
+                    JsDeclarationKind::ModuleExports
+                        | JsDeclarationKind::ExportsProperty(_)
+                        | JsDeclarationKind::ObjectDefinePropertyExports
+                ))
+    })
 }
 
 /// `IsRequireCall`: returns the argument if `e` is `require(x)`.
@@ -400,11 +437,18 @@ pub enum GrowingDecls {
 }
 
 impl GrowingDecls {
+    #[inline]
     fn push(&mut self, decl: Decl) {
         match self {
             GrowingDecls::None => *self = GrowingDecls::One(decl),
-            GrowingDecls::One(first) => *self = GrowingDecls::Many(vec![*first, decl]),
-            GrowingDecls::Many(all) => all.push(decl),
+            GrowingDecls::One(first) => {
+                cold_path();
+                *self = GrowingDecls::Many(vec![*first, decl]);
+            }
+            GrowingDecls::Many(all) => {
+                cold_path();
+                all.push(decl);
+            }
         }
     }
 }
@@ -424,12 +468,18 @@ impl std::ops::Deref for GrowingDecls {
 /// Read access to a file's symbols in either storage. See [`Storage::Symbols`].
 pub trait SymbolList {
     fn get(&self, index: usize) -> Option<Symbol<'_>>;
+    fn flags(&self, index: usize) -> Option<SymFlags>;
 }
 
 impl SymbolList for Vec<GrowingSymbol> {
     #[inline]
     fn get(&self, index: usize) -> Option<Symbol<'_>> {
         self[..].get(index).map(GrowingSymbol::get)
+    }
+
+    #[inline]
+    fn flags(&self, index: usize) -> Option<SymFlags> {
+        self[..].get(index).map(|symbol| symbol.flags)
     }
 }
 
@@ -496,6 +546,11 @@ impl SymbolList for Symbols<'_> {
     fn get(&self, index: usize) -> Option<Symbol<'_>> {
         self.get(index)
     }
+
+    #[inline]
+    fn flags(&self, index: usize) -> Option<SymFlags> {
+        self.list.get(index).map(|symbol| symbol.flags)
+    }
 }
 
 impl<'s> Symbols<'s> {
@@ -547,25 +602,27 @@ impl<'s> Symbols<'s> {
     /// the merge adds for each `import * as ns`. Without that space the merge, which is single-threaded, would have to
     /// copy the lists.
     fn of(symbols: &[GrowingSymbol], arena: &'s Arena) -> Symbols<'s> {
-        let is_plain = |it: &&GrowingSymbol| {
+        let is_plain = |it: &GrowingSymbol| {
             it.exports.is_none()
                 && it.members.is_none()
                 && it.export_symbol.is_none()
                 && matches!(it.value_declaration, 0 | u32::MAX)
         };
-        let plain = symbols.iter().filter(is_plain).count();
-        let many = symbols.iter().filter(|it| it.decls.len() > 1).count();
         let is_namespace = |decl: &Decl| matches!(decl, Decl::ImportNamespace(_));
-        let namespaces = symbols
-            .iter()
-            .filter(|it| it.decls.iter().any(is_namespace));
-        let namespaces = namespaces.count();
+        let (mut plain, mut many, mut namespaces) = (0usize, 0usize, 0usize);
+        for it in symbols {
+            let decls = &it.decls[..];
+            plain += usize::from(is_plain(it));
+            many += usize::from(decls.len() > 1);
+            namespaces += usize::from(decls.iter().any(is_namespace));
+        }
         let mut all = Symbols {
             list: ArenaVec::new_in(arena),
             rest: ArenaVec::new_in(arena),
             many: ArenaVec::new_in(arena),
         };
         all.list.reserve_exact(symbols.len() + namespaces);
+        crate::util::prefault(all.list.spare_capacity_mut());
         all.rest.reserve_exact(symbols.len() - plain + namespaces);
         all.many.reserve_exact(many);
         for symbol in symbols {
@@ -595,13 +652,33 @@ impl<'s> Symbols<'s> {
     }
 
     /// Appends `symbol`. Two or more declarations are copied into `arena`.
+    #[inline]
     pub fn push(&mut self, symbol: Symbol<'_>, arena: &'s Arena) {
         let decls = match *symbol.decls {
-            [] => StoredDecls::None,
+            [] => {
+                cold_path();
+                StoredDecls::None
+            }
             [decl] => StoredDecls::One(decl),
             ref all => {
+                cold_path();
                 self.many.push(arena.alloc_slice_copy(all));
                 StoredDecls::Many(self.many.len() as u32 - 1)
+            }
+        };
+        let is_plain =
+            symbol.exports.is_none() && symbol.members.is_none() && symbol.export_symbol.is_none();
+        let rest = match symbol.value_declaration {
+            0 if is_plain => FIRST_IS_VALUE,
+            u32::MAX if is_plain => NO_VALUE,
+            value_declaration => {
+                self.rest.push(RestOfSymbol {
+                    value_declaration,
+                    exports: symbol.exports,
+                    members: symbol.members,
+                    export_symbol: symbol.export_symbol,
+                });
+                self.rest.len() as u32 - 1
             }
         };
         self.list.push(StoredSymbol {
@@ -609,19 +686,11 @@ impl<'s> Symbols<'s> {
             flags: symbol.flags,
             decls,
             parent: symbol.parent,
-            rest: NO_VALUE,
+            rest,
         });
-        self.set_rest(
-            self.list.len() - 1,
-            RestOfSymbol {
-                value_declaration: symbol.value_declaration,
-                exports: symbol.exports,
-                members: symbol.members,
-                export_symbol: symbol.export_symbol,
-            },
-        );
     }
 
+    #[inline]
     fn set_rest(&mut self, index: usize, rest: RestOfSymbol) {
         let slot = &mut self.list[index].rest;
         let is_plain =
@@ -666,10 +735,15 @@ impl<'s> Symbols<'s> {
 
     /// Copies the lists into `arena`, for a program that shares the file with other programs.
     fn copy_in<'a>(&'a self, arena: &'a Arena) -> Symbols<'a> {
+        fn copy_of<'a, T: Copy>(list: &[T], arena: &'a Arena) -> ArenaVec<'a, T> {
+            let mut copy = ArenaVec::with_capacity_in(list.len(), arena);
+            copy.extend_from_slice(list);
+            copy
+        }
         Symbols {
-            list: vec_from_iter_in(self.list.iter().copied(), arena),
-            rest: vec_from_iter_in(self.rest.iter().copied(), arena),
-            many: vec_from_iter_in(self.many.iter().copied(), arena),
+            list: copy_of(&self.list, arena),
+            rest: copy_of(&self.rest, arena),
+            many: copy_of(&self.many, arena),
         }
     }
 }
@@ -742,6 +816,12 @@ pub enum ScopeKind {
     PropertyDeclaration(MemberId, FnId),
     /// Same for the property's type.
     PropertyType(MemberId, FnId),
+    /// `With`, `FieldInitializer`, `ClassDecorators` and `ImplicitBlock` declare nothing and exist only with `BindOptions::runtime`.
+    With(StmtId),
+    FieldInitializer(MemberId),
+    /// Encloses code that is written in the class and runs outside it: `Bound::runtime_parent_scope`.
+    ClassDecorators(ClassId),
+    ImplicitBlock(FnId),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -787,8 +867,25 @@ pub enum AccessKind {
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum AssignmentKind {
     None,
+    /// The type of such a target is the declared type, regardless of narrowing.
     Definite,
     Compound,
+}
+
+impl AssignmentKind {
+    #[inline]
+    pub(crate) fn of_target(target: Option<AssignmentTarget>) -> AssignmentKind {
+        match target {
+            None => AssignmentKind::None,
+            Some(
+                AssignmentTarget::Assign(None | Some(BinOp::And | BinOp::Or | BinOp::Nullish))
+                | AssignmentTarget::ForInOrOf,
+            ) => AssignmentKind::Definite,
+            Some(AssignmentTarget::Assign(Some(_)) | AssignmentTarget::Unary) => {
+                AssignmentKind::Compound
+            }
+        }
+    }
 }
 
 /// Declares an enum whose variants carry one id or nothing, plus a 32-bit packed form of it. The first variant packs to 0.
@@ -813,7 +910,7 @@ macro_rules! packed {
         }
 
         $(#[$packed_doc])*
-        #[derive(Copy, Clone, PartialEq, Eq, Default)]
+        #[derive(Copy, Clone, PartialEq, Eq, Hash, Default)]
         pub struct $packed(u32);
 
         const _: () = {
@@ -825,11 +922,16 @@ macro_rules! packed {
             impl From<$name> for $packed {
                 #[inline]
                 fn from(it: $name) -> $packed {
-                    match it {
-                        $name::$none => $packed(Tag::$none as u32),
-                        $($name::$unit => $packed(Tag::$unit as u32),)*
-                        $($name::$variant(id) => $packed(id.0 << TAG_BITS | Tag::$variant as u32),)*
-                    }
+                    let tag = match it {
+                        $name::$none => Tag::$none,
+                        $($name::$unit => Tag::$unit,)*
+                        $($name::$variant(_) => Tag::$variant,)*
+                    };
+                    let id = match it {
+                        $name::$none $(| $name::$unit)* => 0,
+                        $($name::$variant($id(id)))|* => id,
+                    };
+                    $packed(id << TAG_BITS | tag as u32)
                 }
             }
 
@@ -849,6 +951,12 @@ macro_rules! packed {
                 }
             }
         };
+
+        impl std::fmt::Debug for $packed {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.get().fmt(f)
+            }
+        }
     };
 }
 
@@ -896,6 +1004,22 @@ packed! {
     }
 }
 
+impl Parent {
+    /// True if this is a file or an ambient module with a string name, where `export =` and `export default` belong.
+    pub fn allows_export_assignment(self, hir: &File) -> bool {
+        match self {
+            Parent::File => true,
+            Parent::Module(m) => !matches!(hir[m].name, ModuleName::Ident(_)),
+            _ => false,
+        }
+    }
+
+    /// `isContainedByNamespace` of a statement whose parent this is: it's directly in a `namespace`.
+    pub fn is_namespace(self, hir: &File) -> bool {
+        matches!(self, Parent::Module(m) if matches!(hir[m].name, ModuleName::Ident(_)))
+    }
+}
+
 impl From<DecoratorOwner> for Parent {
     #[inline]
     fn from(decorated: DecoratorOwner) -> Parent {
@@ -914,6 +1038,19 @@ pub enum FnOwner {
     Stmt(StmtId),
     Member(MemberId),
     Type(TypeNodeId),
+}
+
+impl FnOwner {
+    pub(crate) fn text_of_expression_or_declaration(
+        self,
+        hir: &File<'_>,
+    ) -> Option<std::ops::Range<u32>> {
+        match self {
+            FnOwner::Expr(written) => Some(hir[written].pos..hir[written].end),
+            FnOwner::Stmt(declared) => Some(hir[declared].loc.pos..hir[declared].loc.end),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -974,6 +1111,18 @@ impl PatParent {
             PatParent::Prop(_, prop) => hir[prop].default,
             PatParent::Elem(_, elem) => hir[elem].default,
             PatParent::None => ExprId::NONE,
+        }
+    }
+
+    /// What `initializer` has as its parent.
+    #[inline]
+    fn parent_of_initializer(self) -> Parent {
+        match self {
+            PatParent::Var(d) => Parent::VarInit(d),
+            PatParent::Param(p) => Parent::ParamDefault(p),
+            PatParent::Prop(_, prop) => Parent::PatPropDefault(prop),
+            PatParent::Elem(_, elem) => Parent::PatElemDefault(elem),
+            PatParent::None => Parent::None,
         }
     }
 
@@ -1152,22 +1301,21 @@ struct Loop {
     nested: u32,
 }
 
-/// Computes `BoundIn::flow_depth` and `BoundIn::has_loop_types_that_depend_on_order`.
-///
-/// A flow walk goes backward through the graph. At a loop label it also follows the back edge, which walks the loop body
-/// again while the first pass over that body is still on the stack. Nested loops stack up the same way, so a node inside
-/// three loops can be on the stack four times. The bound is the longest path without back edges, plus one body length
-/// for each level of loop nesting.
 fn measure_flow(flow: &[Flow], edges: &[FlowId], shared: &[u64]) -> (u32, bool) {
     // Longest backward path from each node, ignoring back edges. A back edge points to a higher index, and so does `NONE`.
     let mut below = vec![0u32; flow.len()];
     let (mut loops, mut reduced): (Vec<Loop>, Vec<(u32, u32)>) = (Vec::new(), Vec::new());
     let mut longest = 0;
     for (i, node) in flow.iter().enumerate() {
-        let before = node.antecedents(edges).iter();
-        let before = before.filter(|it| it.idx() < i);
-        below[i] = 1 + before.map(|it| below[it.idx()]).max().unwrap_or(0);
-        longest = longest.max(below[i]);
+        let mut longest_before = 0u32;
+        for before in node.antecedents(edges) {
+            if before.idx() < i {
+                longest_before = longest_before.max(below[before.idx()]);
+            }
+        }
+        let length = 1 + longest_before;
+        below[i] = length;
+        longest = longest.max(length);
         match *node {
             Flow::Loop { .. } => loops.push(Loop {
                 label: i as u32,
@@ -1228,8 +1376,8 @@ fn measure_flow(flow: &[Flow], edges: &[FlowId], shared: &[u64]) -> (u32, bool) 
     let through_loops = deeper_from
         .iter()
         .map(|it| it.1.saturating_add(above[it.0 as usize] + 1));
-    let deepest = longest.max(through_loops.max().unwrap_or(0));
-    (deepest, depends_on_order)
+    let depth = longest.max(through_loops.max().unwrap_or(0));
+    (depth, depends_on_order)
 }
 
 /// One `finally` block that control can fall out of, as `has_loop_types_that_depend_on_order` sees it.
@@ -1395,17 +1543,17 @@ pub struct FnInfo {
     pub enclosing: FnId,
     /// The `return` statements, as a range of `Bound::ids`.
     pub returns: IdList<StmtId>,
-    /// The yield expressions `forEachYieldExpression` finds, including those in the static blocks
-    /// of classes nested in it. A static block itself has none.
-    pub yields: IdList<ExprId>,
     /// `Unreachable` if control can't fall off the end.
     pub end: FlowId,
-    /// `ReturnFlowNode`: the exit of a constructor, a static block or a function that the enclosing
-    /// control flow continues through. A `return` or falling off the end leads here.
-    pub exit: FlowId,
     /// `NodeFlagsContainsThis`: it contains a `this` expression or type, possibly inside arrow
     /// functions, function types or signatures.
     pub contains_this: bool,
+    /// It's a signature or a function type inside a conditional type.
+    pub is_in_conditional_type: bool,
+    /// `isContextSensitiveFunctionLikeDeclaration`
+    pub is_context_sensitive: bool,
+    /// A parameter without a type annotation has a default or a pattern for a name, or the function has a rest parameter and a body.
+    pub may_infer_parameter_types: bool,
 }
 
 /// The syntactic position of an `infer T`, for the positions `getInferredTypeParameterConstraint`
@@ -1435,18 +1583,94 @@ pub struct Redeclaration {
     pub code: u32,
 }
 
+/// The `S::List`s of a `BoundIn`.
+macro_rules! long_lists {
+    ($each:ident) => {
+        $each!(
+            scopes,
+            tables,
+            entries,
+            name_slots,
+            nested_names,
+            ids,
+            specifiers,
+            expr_parent,
+            stmt_parent,
+            type_scope,
+            type_by_alias,
+            pat_parent,
+            pat_symbol,
+            prop_owner,
+            member_symbol,
+            member_owner,
+            member_scope,
+            param_fn,
+            type_param_symbol,
+            type_param_scope,
+            fns,
+            requires_scope_change,
+            fn_symbol,
+            class_symbol,
+            class_owner,
+            class_scope,
+            interface_symbol,
+            interface_scope,
+            interface_contains_this,
+            alias_symbol,
+            alias_scope,
+            var_stmt,
+            assignments,
+            case_stmt,
+            case_fallthrough,
+            import_scope,
+            export_scope,
+            free_idents,
+            alias_idents,
+            idents_out_of_namespaces,
+            flow,
+            flow_edges,
+            flow_shared,
+            context_sensitive,
+            expr_kinds,
+            expr_kind_counts,
+            kind_counts
+        );
+    };
+}
+
+/// How much of a file its side tables cover.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub enum BindExtent {
+    #[default]
+    Whole,
+    /// `Host::read_part_seen_by_every_file`
+    Part,
+    /// `Bound::unbound_in`
+    Unbound,
+}
+
 /// Side tables parallel to the vectors of a [`File`].
 #[derive(Default)]
 pub struct BoundIn<S: Storage> {
+    /// Holds the long lists of side tables that own them.
+    pub block: S::Block,
     /// The HIR was too deep to bind. No other field is filled in.
     pub ran_out_of_stack: bool,
+    pub extent: BindExtent,
+    /// A name in front of a function's body resolves to a declaration in it: `function f(): typeof a { const a = 1; }`.
+    /// Or a local of a constructor keeps a name in a property from resolving (`property_with_invalid_initializer`).
+    pub has_signature_that_names_a_local: bool,
     pub symbols: S::Symbols,
     pub scopes: S::List<Scope>,
-    /// Each table is a contiguous range of `entries`, in symbol creation order.
-    pub tables: S::List<(u32, u32)>,
+    /// Each table is a contiguous range of `entries`, in insertion order like `ast.SymbolTable`: a name that gets
+    /// another symbol keeps its place. This is where it ends. It starts where the table before it ends. See
+    /// `range_of_table`.
+    pub tables: S::List<u32>,
     pub entries: S::List<(Atom, SymbolId)>,
-    /// The index in `entries` of each name of a table with more than `SCANNED` names.
-    pub large_tables: S::Map<(TableId, Atom), u32>,
+    /// A hash table of the names in the tables with more than `SCANNED` names. A slot has 1 + the index of the name in
+    /// `entries`, or 0 if it's free. See `name_slot`. The number of slots is a power of two, or zero if there's no such
+    /// table.
+    pub name_slots: S::List<u32>,
     /// A Bloom filter with one hash function over the names in the `locals` of the scopes that have
     /// no `symbol` and aren't the file scope. Its length in words is a power of two, or zero if
     /// those scopes declare nothing. See `scope_to_resolve_from`.
@@ -1493,12 +1717,12 @@ pub struct BoundIn<S: Storage> {
     /// `node.Symbol` of a `Decl::Expando` and of an object literal, where `NONE` means it hasn't
     /// been created yet. See `symbol_of_expando_initializer`.
     pub expr_symbol: S::Ids<SymbolId>,
-    pub expr_parent: S::List<PackedParent>,
+    pub expr_parent: S::Trimmable<PackedParent>,
     /// The flow node at a name, a `this`, a `super`, and a narrowable `a.b` or `a[b]`
     /// (`isNarrowableReference`).
     /// `UNREACHABLE` for everything else.
     pub expr_flow: S::Ids<FlowId>,
-    pub stmt_parent: S::List<PackedParent>,
+    pub stmt_parent: S::Trimmable<PackedParent>,
     /// The enclosing scope of a statement.
     pub stmt_scope: S::Ids<ScopeId>,
     /// The enclosing scope of a type.
@@ -1528,8 +1752,14 @@ pub struct BoundIn<S: Storage> {
     /// The scope that declares a type parameter (its class, interface, function, alias, ...).
     pub type_param_scope: S::List<ScopeId>,
     pub fns: S::List<FnInfo>,
+    /// The yield expressions `forEachYieldExpression` finds in a function, including those in the static blocks of
+    /// classes nested in it, as a range of `ids`. A static block itself has none. Sorted by function. See `yields_of`.
+    pub yields: S::Few<(FnId, IdList<ExprId>)>,
+    /// `ReturnFlowNode`: the exit of a constructor, a static block or a function that the enclosing control flow
+    /// continues through. A `return` or falling off the end leads here. Sorted by function. See `exit_of`.
+    pub exits: S::Few<(FnId, FlowId)>,
     /// Indexed by function. True if `requiresScopeChange` is true for some parameter, in which case
-    /// names in its parameters resolve to variables of its body.
+    /// names in its parameters resolve to variables and functions of its body.
     pub requires_scope_change: S::List<bool>,
     /// `node.Symbol`. For an unnamed function expression and for an arrow function, `NONE` means it
     /// hasn't been created yet. See `symbol_of_expando_initializer`.
@@ -1558,12 +1788,20 @@ pub struct BoundIn<S: Storage> {
     pub assignments: S::List<(SymbolId, ExprId)>,
     /// The expressions that are (part of) the operand of a `typeof` in a type. Sorted.
     pub type_query_operands: S::Few<ExprId>,
+    /// The object and array literals that are the target of an assignment, or part of one: those that
+    /// `bindAssignmentTargetFlow` goes through. Sorted.
+    pub assignment_patterns: S::Few<ExprId>,
+    /// Every expression is bound, so `assignment_patterns` lacks none.
+    pub lists_assignment_patterns: bool,
     /// The expressions at or under a node that is in tsgo's AST but that `checkSourceFile` never
     /// reaches: an element of an `extends` clause of a class after the first, the `e` of `[e]` in
     /// an enum, the `X` of `for (var of X)`. Sorted.
     pub unchecked_exprs: S::Few<ExprId>,
     /// The type nodes under one of those, and the type arguments of a `super` call. Sorted.
     pub unchecked_types: S::Few<TypeNodeId>,
+    /// The ranges of the outermost type literals, function types and mapped types in the type arguments of import
+    /// types. Sorted. See `is_resolved_on_demand`.
+    pub resolved_on_demand: S::Few<(u32, u32)>,
     /// The position of each `infer T` whose position implies a constraint on `T`. Ordered by type
     /// parameter.
     pub infer_positions: S::Few<(TypeParamId, InferPosition)>,
@@ -1572,6 +1810,9 @@ pub struct BoundIn<S: Storage> {
     /// The symbol of each `this[k] = v` with a dynamic name, and the table that declares it, in
     /// binding order. See `computed_symbol_in_table`.
     pub computed_symbols: S::Few<(TableId, SymbolId)>,
+    /// `getTargetOfImportClause`: the variable that the name of each `import source x from "m"` is an alias of. It's in
+    /// no table.
+    pub source_phase_targets: S::Few<(ImportId, SymbolId)>,
     pub case_stmt: S::List<StmtId>,
     /// The flow node at the start of each statement.
     pub stmt_flow: S::Ids<FlowId>,
@@ -1608,6 +1849,9 @@ pub struct BoundIn<S: Storage> {
     /// scope. It takes the whole program to tell whether the alias is a value. Sorted by
     /// expression.
     pub alias_idents: S::List<(ExprId, ScopeId)>,
+    /// The identifiers in a namespace or an enum that resolve to a declaration outside of it, each with the scope of the
+    /// innermost such namespace or enum. Another file's declaration of it may export the name. Sorted by expression.
+    pub idents_out_of_namespaces: S::List<(ExprId, ScopeId)>,
     /// The `arguments` identifiers that refer to the arguments of an enclosing function. Sorted.
     pub arguments_objects: S::Few<ExprId>,
     /// The identifiers that have an `associatedDeclarationForContainingInitializerOrBindingName`
@@ -1621,11 +1865,13 @@ pub struct BoundIn<S: Storage> {
     /// nothing in this file declares it.
     pub names_resolved_for_arguments: S::Few<(Node, ScopeId, SymbolId)>,
 
-    pub flow: S::List<Flow>,
+    pub flow: S::Trimmable<Flow>,
     pub flow_edges: S::List<FlowId>,
     /// `FlowFlagsShared`, one bit per node of `flow`. Set if the node is the antecedent of more
     /// than one node.
     pub flow_shared: S::List<u64>,
+    /// `isContextSensitive`, one bit per expression.
+    pub context_sensitive: S::List<u64>,
     /// Upper bound on how deep `getTypeAtFlowNode` calls can nest in a walk of `flow`. See
     /// [`can_reach_flow_depth_limit`](Self::can_reach_flow_depth_limit).
     pub flow_depth: u32,
@@ -1634,6 +1880,8 @@ pub struct BoundIn<S: Storage> {
     /// the cached type depends on which reference was checked first. `has_loop_types_that_depend_on_order`, the function,
     /// lists the ways that can happen.
     pub has_loop_types_that_depend_on_order: bool,
+    /// A `Flow::Call` is an operand of a comma operator.
+    pub has_calls_in_comma_expressions: bool,
     /// Only [`bind_for_lint_in`] fills in this field and the ones after it. Otherwise they're
     /// empty.
     ///
@@ -1647,6 +1895,7 @@ pub struct BoundIn<S: Storage> {
     /// other counts. See [`kind_counts`]. If it isn't empty, every statement has a `stmt_parent`
     /// and every type has a `type_scope`.
     pub kind_counts: S::List<u32>,
+    pub runtime: RuntimeBindingsIn<S>,
 }
 
 /// The layout of [`BoundIn::kind_counts`].
@@ -1721,24 +1970,244 @@ impl<S: Storage> BoundIn<S> {
         }
     }
 
+    /// Whether the declaration is an enum or a namespace that makes an object, or adds to one, when it runs.
+    pub fn makes_container_object(&self, f: &File, decl: Decl) -> bool {
+        match decl {
+            Decl::Enum(it) => !f[it].flags.contains(Flags::AMBIENT),
+            Decl::Module(it) => self.makes_namespace_object(f, it),
+            _ => false,
+        }
+    }
+
+    /// Whether the declaration makes the object of a namespace, or adds to it, when it runs.
+    pub fn makes_namespace_object(&self, f: &File, m: ModuleId) -> bool {
+        matches!(f[m].name, ModuleName::Ident(_))
+            && !f[m].is_erased
+            && self.module_instance_state[m.idx()] != ModuleInstanceState::NonInstantiated
+    }
+
+    /// `namespace N { export = e }`: tsc refuses it, and `bun run` stores `module.exports` where the body of the namespace runs.
+    pub fn export_assignments_in_namespaces(&self, f: &File) -> impl Iterator<Item = StmtId> {
+        let count = match f.rare_syntax & rare::EXPORT_ASSIGNMENT {
+            0 => 0,
+            _ => f.stmts.len() as u32,
+        };
+        (0..count).map(StmtId).filter(move |&statement| {
+            matches!(f[statement].kind, StmtKind::ExportAssign(_))
+                && matches!(self.parent_of_stmt(statement), Parent::Module(namespace) if self.makes_namespace_object(f, namespace))
+        })
+    }
+
     #[inline]
     pub fn symbol(&self, id: SymbolId) -> Symbol<'_> {
-        let symbol = self.symbols.get(id.idx());
-        symbol.expect("the symbol belongs to this file")
+        match self.symbols.get(id.idx()) {
+            Some(symbol) => symbol,
+            None => out_of_bounds(),
+        }
+    }
+
+    #[inline]
+    pub fn ids<T: From<u32>>(
+        &self,
+        list: IdList<T>,
+    ) -> impl ExactSizeIterator<Item = T> + Clone + '_ {
+        self.ids[list.range()].iter().map(|&i| T::from(i))
+    }
+
+    /// `isContextSensitive`, or false if `e` is `NONE`. For `JsxAttributes`, see
+    /// `Checker::is_jsx_attributes_context_sensitive`.
+    #[inline]
+    pub fn is_context_sensitive(&self, e: ExprId) -> bool {
+        let word = self.context_sensitive.get(e.idx() / 64);
+        word.is_some_and(|word| word >> (e.idx() % 64) & 1 != 0)
+    }
+
+    /// `isContextSensitive(e)`, for the binder. The answers for the expressions in `e` are in place.
+    fn is_context_sensitive_given_operands(&self, hir: &File, e: ExprId) -> bool {
+        match hir[e].kind {
+            // There is no case for an accessor.
+            ExprKind::Fn(f) => {
+                !matches!(hir[f].kind, FnKind::Getter | FnKind::Setter)
+                    && self.fns[f.idx()].is_context_sensitive
+            }
+            ExprKind::Yield { value, .. } => self.is_context_sensitive(value),
+            // There is no case for a `SpreadAssignment` or a `ShorthandPropertyAssignment`.
+            ExprKind::Object(props) => props.iter().any(|p| {
+                matches!(hir[p].kind, PropKind::Init | PropKind::Method)
+                    && self.is_context_sensitive(hir[p].value)
+            }),
+            ExprKind::Array(items) => hir.ids(items).any(|i| self.is_context_sensitive(i)),
+            ExprKind::Cond { branches, .. } => {
+                let Branches { yes, no } = hir.branches(branches);
+                self.is_context_sensitive(yes) || self.is_context_sensitive(no)
+            }
+            ExprKind::Binary {
+                op: BinOp::Or | BinOp::Nullish,
+                left,
+                right,
+            } => self.is_context_sensitive(left) || self.is_context_sensitive(right),
+            _ => false,
+        }
+    }
+
+    /// `HasContextSensitiveParameters`
+    pub fn has_context_sensitive_parameters(&self, hir: &File, f: FnId) -> bool {
+        let func = &hir[f];
+        if !func.type_params.is_empty() {
+            return false;
+        }
+        // `node.Parameters()`, of which the `this` parameter is the first.
+        if func.this_param.is_some() && func.this_ty(hir).is_none()
+            || func.params.iter().any(|p| hir[p].ty.is_none())
+        {
+            return true;
+        }
+        func.kind != FnKind::Arrow && func.this_param.is_none() && self.fns[f.idx()].contains_this
+    }
+
+    /// `isContextSensitiveFunctionLikeDeclaration`, for the binder. `yields` is what `yields_of(f)` returns once the
+    /// file is bound. Everything else about `f`, and about the functions in it, is in place.
+    fn is_context_sensitive_function_like_declaration(
+        &self,
+        hir: &File,
+        f: FnId,
+        yields: IdList<ExprId>,
+    ) -> bool {
+        let func = &hir[f];
+        // `hasContextSensitiveReturnExpression`
+        let returns_one = || match func.body {
+            _ if !func.type_params.is_empty() || func.ret.is_some() => false,
+            FnBody::None => false,
+            FnBody::Expr(body) => self.is_context_sensitive(body),
+            FnBody::Block(_) => self
+                .ids(self.fns[f.idx()].returns)
+                .any(|s| match hir[s].kind {
+                    StmtKind::Return(value) => self.is_context_sensitive(value),
+                    _ => false,
+                }),
+        };
+        self.has_context_sensitive_parameters(hir, f)
+            || returns_one()
+            // `hasContextSensitiveYieldExpression`
+            || func.flags.contains(Flags::GENERATOR)
+                && self.ids(yields).any(|y| self.is_context_sensitive(y))
+    }
+
+    /// Returns the entry of `yields` for `f`, or an empty list.
+    pub fn yields_of(&self, f: FnId) -> IdList<ExprId> {
+        let found = self.yields.binary_search_by_key(&f, |it| it.0);
+        found.map_or(IdList::EMPTY, |at| self.yields[at].1)
+    }
+
+    /// Returns the entry of `exits` for `f`, or `NONE`.
+    pub fn exit_of(&self, f: FnId) -> FlowId {
+        let found = self.exits.binary_search_by_key(&f, |it| it.0);
+        found.map_or(FlowId::NONE, |at| self.exits[at].1)
+    }
+
+    #[inline]
+    pub fn symbol_flags(&self, id: SymbolId) -> SymFlags {
+        match self.symbols.flags(id.idx()) {
+            Some(flags) => flags,
+            None => out_of_bounds(),
+        }
     }
 
     /// Returns the parent of `e`, or `Parent::None` if `e` isn't an expression of this file.
     #[inline]
     pub fn parent_of_expr(&self, e: ExprId) -> Parent {
-        let parent = self.expr_parent.get(e.idx()).copied();
+        let parent = self.expr_parent.item(e.idx()).copied();
         parent.unwrap_or_default().get()
+    }
+
+    /// Returns the expression that `e` is a part of, if it's a part of one. For the value of a property, that's the object
+    /// literal.
+    pub fn parent_expr(&self, e: ExprId) -> Option<ExprId> {
+        match self.parent_of_expr(e) {
+            Parent::Expr(parent) => Some(parent),
+            Parent::Prop(p) => Some(self.prop_owner[p.idx()]),
+            _ => None,
+        }
     }
 
     /// Returns the parent of `s`, or `Parent::None` if `s` isn't a statement of this file.
     #[inline]
     pub fn parent_of_stmt(&self, s: StmtId) -> Parent {
-        let parent = self.stmt_parent.get(s.idx()).copied();
+        let parent = self.stmt_parent.item(s.idx()).copied();
         parent.unwrap_or_default().get()
+    }
+
+    /// True if `s` is the initializer of a `for` statement, or the left side of a `for`-`in` or `for`-`of` statement.
+    pub fn is_head_of_for(&self, hir: &File, s: StmtId) -> bool {
+        let Parent::Stmt(above) = self.parent_of_stmt(s) else {
+            return false;
+        };
+        matches!(
+            hir[above].kind,
+            StmtKind::For { init: head, .. }
+                | StmtKind::ForIn { left: head, .. }
+                | StmtKind::ForOf { left: head, .. } if head == s
+        )
+    }
+
+    /// Returns the statement that holds `e` if only expressions and a declarator are between them.
+    pub fn statement_of_expr(&self, mut e: ExprId) -> Option<StmtId> {
+        loop {
+            match self.parent_of_expr(e) {
+                Parent::Expr(above) => e = above,
+                Parent::Stmt(statement) => return statement.some(),
+                Parent::VarInit(declaration) => return self.var_stmt[declaration.idx()].some(),
+                _ => return None,
+            }
+        }
+    }
+
+    fn is_inside_expr(&self, hir: &File<'_>, inner: ExprId, outer: ExprId) -> bool {
+        if inner == outer || hir[inner].pos < hir[outer].pos || hir[inner].end > hir[outer].end {
+            return false;
+        }
+        let mut at = inner;
+        while let Parent::Expr(above) = self.parent_of_expr(at) {
+            if above == outer {
+                return true;
+            }
+            at = above;
+        }
+        false
+    }
+
+    /// Moves an assignment that is part of another one's value in front of it: `o.a = o.b = 0` creates `b` first.
+    pub fn move_inner_assignments_first<T>(
+        &self,
+        hir: &File<'_>,
+        items: Vec<T>,
+        assignment_of: impl Fn(&T) -> Option<ExprId>,
+    ) -> Vec<T> {
+        let is_part_of_expression = |item: &T| {
+            assignment_of(item).is_some_and(|assignment| {
+                matches!(self.parent_of_expr(assignment), Parent::Expr(_))
+            })
+        };
+        if !items.iter().any(is_part_of_expression) {
+            return items;
+        }
+        let mut ordered = Vec::with_capacity(items.len());
+        let mut enclosing: SmallVec<[(Option<ExprId>, T); 4]> = SmallVec::new();
+        for item in items {
+            let assignment = assignment_of(&item);
+            while let Some((outer, _)) = enclosing.last() {
+                let is_inside = matches!((*outer, assignment), (Some(outer), Some(inner)) if self.is_inside_expr(hir, inner, outer));
+                if is_inside {
+                    break;
+                }
+                ordered.extend(enclosing.pop().map(|(_, outer)| outer));
+            }
+            enclosing.push((assignment, item));
+        }
+        while let Some((_, outer)) = enclosing.pop() {
+            ordered.push(outer);
+        }
+        ordered
     }
 
     /// Returns `expr_symbol` for `e`, or `NONE` if `e` isn't an expression of this file.
@@ -1812,59 +2281,113 @@ impl<S: Storage> BoundIn<S> {
 
     /// True if the assignment `e` is how `{ name = value }` is stored: a
     /// `ShorthandPropertyAssignment` with an `ObjectAssignmentInitializer`.
+    #[inline]
     pub fn is_shorthand_property_assignment(&self, hir: &File, e: ExprId) -> bool {
         matches!(self.parent_of_expr(e), Parent::Prop(p) if hir[p].kind == PropKind::Shorthand)
     }
 
     /// `GetAssignmentTarget` and `accessKind` walk up the parents the same way, except that the
     /// latter looks through neither `!` nor `...`.
+    #[inline]
     fn assignment_target(
+        &self,
+        hir: &File,
+        e: ExprId,
+        sees_through_spread: bool,
+    ) -> Option<AssignmentTarget> {
+        match self.assignment_target_or_pattern_around(hir, e, sees_through_spread) {
+            ControlFlow::Continue(pattern) => {
+                self.assignment_target_of_pattern(hir, pattern, sees_through_spread)
+            }
+            ControlFlow::Break(target) => target,
+        }
+    }
+
+    #[inline(never)]
+    fn assignment_target_of_pattern(
         &self,
         hir: &File,
         mut e: ExprId,
         sees_through_spread: bool,
     ) -> Option<AssignmentTarget> {
+        // Most walks end within a few steps.
+        const STEPS_WITHOUT_LOOKUP: u32 = 4;
+        let mut steps = 1;
         loop {
-            match self.parent_of_expr(e) {
-                Parent::Expr(parent) if parent.is_some() => match hir[parent].kind {
-                    ExprKind::Assign { target, .. } if target != e => return None,
-                    // `{ name = value }` is a `ShorthandPropertyAssignment`.
-                    ExprKind::Assign { .. }
-                        if self.is_shorthand_property_assignment(hir, parent) =>
-                    {
-                        e = parent;
-                    }
-                    ExprKind::Assign { op, .. } => return Some(AssignmentTarget::Assign(op)),
-                    ExprKind::Unary {
-                        op: UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec,
-                        ..
-                    } => return Some(AssignmentTarget::Unary),
-                    ExprKind::Array(_) => e = parent,
-                    ExprKind::Spread(_) | ExprKind::NonNull(_) if sees_through_spread => e = parent,
-                    _ => return None,
-                },
-                // The value of `name: value` and of `...value`, and the assignment that
-                // `{ name = value }` is stored as.
-                Parent::Prop(p) => {
-                    let owner = self.prop_owner[p.idx()];
-                    if owner.is_none()
-                        || !matches!(hir[owner].kind, ExprKind::Object(_))
-                        || hir[p].kind == PropKind::Spread && !sees_through_spread
-                        || !matches!(
-                            hir[p].kind,
-                            PropKind::Init | PropKind::Shorthand | PropKind::Spread
-                        )
-                    {
-                        return None;
-                    }
-                    e = owner;
-                }
-                Parent::Stmt(s) if s.is_some() => {
-                    return target_of_for_in_or_of(hir, self.parent_of_stmt(s), s);
-                }
-                _ => return None,
+            e = match self.assignment_target_or_pattern_around(hir, e, sees_through_spread) {
+                ControlFlow::Continue(pattern) => pattern,
+                ControlFlow::Break(target) => return target,
+            };
+            steps += 1;
+            // FOR SPEED: a value that lies n literals deep would climb out of all n of them to learn that the outermost isn't
+            // assigned to.
+            if steps > STEPS_WITHOUT_LOOKUP
+                && self.lists_assignment_patterns
+                && matches!(hir[e].kind, ExprKind::Object(_) | ExprKind::Array(_))
+                && self.assignment_patterns.binary_search(&e).is_err()
+            {
+                return None;
             }
         }
+    }
+
+    /// One step of `GetAssignmentTarget`.
+    #[inline]
+    pub fn get_assignment_target_or_pattern_around(
+        &self,
+        hir: &File,
+        e: ExprId,
+    ) -> ControlFlow<Option<AssignmentTarget>, ExprId> {
+        self.assignment_target_or_pattern_around(hir, e, true)
+    }
+
+    #[inline]
+    fn assignment_target_or_pattern_around(
+        &self,
+        hir: &File,
+        e: ExprId,
+        sees_through_spread: bool,
+    ) -> ControlFlow<Option<AssignmentTarget>, ExprId> {
+        ControlFlow::Break(match self.parent_of_expr(e) {
+            Parent::Expr(parent) if parent.is_some() => match hir[parent].kind {
+                ExprKind::Assign { target, .. } if target != e => None,
+                // `{ name = value }` is a `ShorthandPropertyAssignment`.
+                ExprKind::Assign { .. } if self.is_shorthand_property_assignment(hir, parent) => {
+                    return ControlFlow::Continue(parent);
+                }
+                ExprKind::Assign { op, .. } => Some(AssignmentTarget::Assign(op)),
+                ExprKind::Unary {
+                    op: UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec,
+                    ..
+                } => Some(AssignmentTarget::Unary),
+                ExprKind::Array(_) => return ControlFlow::Continue(parent),
+                ExprKind::Spread(_) | ExprKind::NonNull(_) if sees_through_spread => {
+                    return ControlFlow::Continue(parent);
+                }
+                _ => None,
+            },
+            // The value of `name: value` and of `...value`, and the assignment that
+            // `{ name = value }` is stored as.
+            Parent::Prop(p) => {
+                let owner = self.prop_owner[p.idx()];
+                if owner.is_none()
+                    || !matches!(hir[owner].kind, ExprKind::Object(_))
+                    || hir[p].kind == PropKind::Spread && !sees_through_spread
+                    || !matches!(
+                        hir[p].kind,
+                        PropKind::Init | PropKind::Shorthand | PropKind::Spread
+                    )
+                {
+                    None
+                } else {
+                    return ControlFlow::Continue(owner);
+                }
+            }
+            Parent::Stmt(s) if s.is_some() => {
+                target_of_for_in_or_of(hir, self.parent_of_stmt(s), s)
+            }
+            _ => None,
+        })
     }
 
     /// `IsVariableDeclarationInitializedToRequire` for the variable declaration or the binding
@@ -1873,9 +2396,10 @@ impl<S: Storage> BoundIn<S> {
     /// `getExternalModuleMember` looks up. That's the text of `PropertyNameOrName()`, or `NONE` if
     /// it's neither an identifier nor a string literal.
     pub fn required_by(&self, hir: &File, pat: PatId) -> Option<(Atom, Option<Atom>)> {
-        if !hir.is_js {
+        if !hir.is_js() {
             return None;
         }
+        cold_path();
         let (pattern, property_name) = match self.pat_parent[pat.idx()] {
             PatParent::Var(d) => return Some((module_required_by(hir, d)?, None)),
             PatParent::Prop(pattern, p) => (pattern, Some(&hir[p])),
@@ -1890,22 +2414,46 @@ impl<S: Storage> BoundIn<S> {
     }
 
     /// `getExportSymbolOfValueSymbolIfExported`, before `getMergedSymbol`.
+    #[inline]
     pub fn export_symbol_of_value_symbol_if_exported(&self, symbol: SymbolId) -> SymbolId {
-        let local = self.symbol(symbol);
-        if local.flags.contains(SymFlags::EXPORT_VALUE) && local.export_symbol.is_some() {
-            local.export_symbol
-        } else {
-            symbol
+        if !self.symbol_flags(symbol).contains(SymFlags::EXPORT_VALUE) {
+            return symbol;
         }
+        self.symbol(symbol).export_symbol.some().unwrap_or(symbol)
     }
 
-    /// The table's entries, in symbol creation order.
+    /// The table's entries, in insertion order.
     pub fn table(&self, table: TableId) -> &[(Atom, SymbolId)] {
         if table.is_none() {
             return &[];
         }
-        let (start, len) = self.tables[table.idx()];
-        &self.entries[start as usize..(start + len) as usize]
+        &self.entries[range_of_table(&self.tables, table)]
+    }
+
+    #[inline]
+    fn entries_to_scan(&self, table: TableId) -> Option<&[(Atom, SymbolId)]> {
+        if table.is_none() {
+            return Some(&[]);
+        }
+        let range = range_of_table(&self.tables, table);
+        (range.len() <= Self::SCANNED).then(|| &self.entries[range])
+    }
+
+    /// The index of `name` in the entries of `table`, which is too large to scan.
+    #[inline]
+    fn position_in_large_table(&self, table: TableId, name: Atom) -> Option<usize> {
+        let entries = self.table(table);
+        let first = self.tables[table.idx()] - entries.len() as u32;
+        let mut at = name_slot(table, name, self.name_slots.len());
+        loop {
+            let index = self.name_slots[at].checked_sub(1)?;
+            // The index of a name in an earlier table wraps around to one that is out of range.
+            let position = index.wrapping_sub(first) as usize;
+            if entries.get(position).is_some_and(|entry| entry.0 == name) {
+                return Some(position);
+            }
+            at = (at + 1) & (self.name_slots.len() - 1);
+        }
     }
 
     /// `NameResolver.Resolve`: `IsSourceFile(location) || IsModuleDeclaration(location) &&
@@ -1952,7 +2500,10 @@ impl<S: Storage> BoundIn<S> {
             return false;
         }
         let f = match from {
-            ScopeKind::TypeParamList(f) | ScopeKind::Param(f) | ScopeKind::ReturnType(f) => f,
+            ScopeKind::TypeParamList(f) | ScopeKind::Param(f) | ScopeKind::ReturnType(f) => {
+                cold_path();
+                f
+            }
             // The `infer` type parameters of a conditional type are visible only from its true
             // branch.
             ScopeKind::Extends => return false,
@@ -1963,8 +2514,9 @@ impl<S: Storage> BoundIn<S> {
         if (meaning & flags).intersects(SymFlags::TYPE) {
             seen = flags.contains(SymFlags::TYPE_PARAMETER);
         }
-        if (meaning & flags).intersects(SymFlags::VARIABLE) {
-            // A parameter redeclared by a `var` still counts as a parameter.
+        if (meaning & flags).intersects(SymFlags::VARIABLE | SymFlags::FUNCTION) {
+            // A parameter redeclared by a `var` still counts as a parameter. A function never shares
+            // a symbol with a parameter, so it is always in the body.
             let in_body = !flags.contains(SymFlags::PARAMETER);
             // `useOuterVariableScopeInParameter`
             if matches!(from, ScopeKind::Param(_))
@@ -2006,49 +2558,76 @@ fn module_required_by(hir: &File, d: VarDeclId) -> Option<Atom> {
     required_specifier(hir, init)
 }
 
-/// Builds `BoundIn::large_tables`.
-pub(crate) fn large_table_entries(
-    tables: &[(u32, u32)],
-    entries: &[(Atom, SymbolId)],
-) -> impl Iterator<Item = ((TableId, Atom), u32)> {
-    let large = (0..)
-        .zip(tables)
-        .filter(|it| it.1.1 as usize > BoundBuilder::SCANNED);
-    large.flat_map(|(id, &(start, len))| {
-        let names = &entries[start as usize..(start + len) as usize];
-        (start..)
-            .zip(names)
-            .map(move |(entry_index, entry)| ((TableId(id), entry.0), entry_index))
-    })
+/// Returns the range of `BoundIn::entries` that is `table`. `tables` is `BoundIn::tables`.
+#[inline]
+fn range_of_table(tables: &[u32], table: TableId) -> std::ops::Range<usize> {
+    let before = table.idx().checked_sub(1);
+    before.map_or(0, |before| tables[before] as usize)..tables[table.idx()] as usize
+}
+
+/// Returns the slot of `BoundIn::name_slots` where the search for `name` in `table` starts. It continues with the next
+/// slot, and after the last slot with the first.
+#[inline]
+fn name_slot(table: TableId, name: Atom, slots: usize) -> usize {
+    let key = u64::from(table.0) << 32 | u64::from(name.0);
+    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & (slots - 1)
+}
+
+/// Builds `BoundIn::name_slots`, at most three quarters full.
+pub(crate) fn fill_name_slots(tables: &[u32], entries: &[(Atom, SymbolId)], slots: &mut Vec<u32>) {
+    let large = || {
+        let all =
+            (0..tables.len() as u32).map(|id| (TableId(id), range_of_table(tables, TableId(id))));
+        all.filter(|it| it.1.len() > BoundBuilder::SCANNED)
+    };
+    let names: usize = large().map(|it| it.1.len()).sum();
+    slots.clear();
+    if names == 0 {
+        return;
+    }
+    slots.resize((names * 4).div_ceil(3).next_power_of_two(), 0);
+    for (table, range) in large() {
+        for index in range {
+            let mut at = name_slot(table, entries[index].0, slots.len());
+            while slots[at] != 0 {
+                at = (at + 1) & (slots.len() - 1);
+            }
+            slots[at] = index as u32 + 1;
+        }
+    }
 }
 
 /// Builds `BoundIn::nested_names`, at 8 bits per name.
 pub(crate) fn nested_names_of(
     scopes: &[Scope],
-    tables: &[(u32, u32)],
+    tables: &[u32],
     entries: &[(Atom, SymbolId)],
 ) -> Vec<u64> {
-    let is_nested = |s: &&Scope| s.symbol.is_none() && s.parent.is_some() && s.locals.is_some();
-    let nested = || {
-        scopes
-            .iter()
-            .filter(is_nested)
-            .map(|s| tables[s.locals.idx()])
-    };
-    let count: usize = nested().map(|(_, len)| len as usize).sum();
+    let is_nested = |s: &Scope| s.symbol.is_none() && s.parent.is_some() && s.locals.is_some();
+    let mut count = 0usize;
+    for s in scopes {
+        if is_nested(s) {
+            count += range_of_table(tables, s.locals).len();
+        }
+    }
     if count == 0 {
         return Vec::new();
     }
     let mut filter = vec![0u64; (count / 8 + 1).next_power_of_two()];
-    let names = nested().flat_map(|(start, len)| &entries[start as usize..(start + len) as usize]);
-    for &(name, _) in names {
-        let (word, bit) = bit_of_nested_name(filter.len(), name);
-        filter[word] |= bit;
+    for s in scopes {
+        if !is_nested(s) {
+            continue;
+        }
+        for &(name, _) in &entries[range_of_table(tables, s.locals)] {
+            let (word, bit) = bit_of_nested_name(filter.len(), name);
+            filter[word] |= bit;
+        }
     }
     filter
 }
 
 /// The word index and the bit for `name` in a `nested_names` of `words` words.
+#[inline]
 fn bit_of_nested_name(words: usize, name: Atom) -> (usize, u64) {
     // Atoms are numbered sequentially, so Fibonacci hashing spreads them out.
     let hash = u64::from(name.0).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
@@ -2070,6 +2649,18 @@ impl Bound<'_> {
             .collect()
     }
 
+    pub fn first_declaration_of_literal_member(&self, p: PropId) -> PropId {
+        let Some(symbol) = self.property_symbol.get(&Decl::Property(p)) else {
+            return p;
+        };
+        let mut declarations = self.symbol(*symbol).decls.iter();
+        let first = declarations.find_map(|declaration| match *declaration {
+            Decl::Property(first) => Some(first),
+            _ => None,
+        });
+        first.unwrap_or(p)
+    }
+
     /// True if `m`, which has a name, has a symbol other than the one its container has under that
     /// name.
     pub fn is_member_not_in_table(&self, m: MemberId) -> bool {
@@ -2085,14 +2676,7 @@ impl Bound<'_> {
 
     /// `getAssignmentTargetKind`
     pub fn get_assignment_target_kind(&self, hir: &File, e: ExprId) -> AssignmentKind {
-        match self.get_assignment_target(hir, e) {
-            None => AssignmentKind::None,
-            Some(
-                AssignmentTarget::Assign(None | Some(BinOp::And | BinOp::Or | BinOp::Nullish))
-                | AssignmentTarget::ForInOrOf,
-            ) => AssignmentKind::Definite,
-            Some(_) => AssignmentKind::Compound,
-        }
+        AssignmentKind::of_target(self.get_assignment_target(hir, e))
     }
 
     /// `accessKind`
@@ -2104,9 +2688,26 @@ impl Bound<'_> {
         }
     }
 
-    /// `IsWriteAccess`
-    pub fn is_write_access(&self, hir: &File, e: ExprId) -> bool {
+    /// `IsWriteAccess`, for the checker. It looks through no `as`, no `!` and no `...`: whoever compiles asks `is_stored_to`.
+    pub(crate) fn is_write_access(&self, hir: &File, e: ExprId) -> bool {
         self.access_kind(hir, e) != AccessKind::Read
+    }
+
+    /// `e`, or the outermost of the type assertions around it: `(e as T)!`.
+    pub fn outermost_type_assertion(&self, hir: &File, mut e: ExprId) -> ExprId {
+        while let Parent::Expr(parent) = self.parent_of_expr(e)
+            && hir.type_assertion_operand(parent) == Some(e)
+        {
+            e = parent;
+        }
+        e
+    }
+
+    /// Whether the program that runs stores to `e`. The type assertions around a target leave nothing behind there, and a rest element is stored to like any other:
+    /// `(e as T) = v`, `e! += v`, `[...e] = v`, `({ ...e } = v)`, `for ((<T>e) of v);`.
+    pub fn is_stored_to(&self, hir: &File, e: ExprId) -> bool {
+        let target = self.outermost_type_assertion(hir, e);
+        self.get_assignment_target(hir, target).is_some()
     }
 
     /// `IsWriteOnlyAccess`
@@ -2170,7 +2771,7 @@ impl Bound<'_> {
                 {
                     return None;
                 }
-                match hir[left].kind {
+                match hir.checked_kind(left) {
                     ExprKind::Ident(_) => Some(hir[left].pos),
                     ExprKind::Dot { .. } => Some(hir.name_pos(left)),
                     // `IsStringOrNumericLiteralLike(SkipParentheses(argument))`
@@ -2207,6 +2808,17 @@ impl Bound<'_> {
                 .is_ok()
     }
 
+    /// True if `pos` is in a type literal, a function type or a mapped type in the type arguments of an import type.
+    /// `checkImportType` doesn't visit the type arguments. `getTypeFromTypeNode` resolves them with the import type, but
+    /// what's in one of these types is resolved when something needs it.
+    #[inline]
+    pub fn is_resolved_on_demand(&self, pos: u32) -> bool {
+        let ranges = &self.resolved_on_demand[..];
+        !ranges.is_empty()
+            && (ranges[..ranges.partition_point(|range| range.0 <= pos)].last())
+                .is_some_and(|range| pos < range.1)
+    }
+
     /// `IsInstantiatedModule`
     pub fn is_instantiated_module(&self, m: ModuleId, preserve_const_enums: bool) -> bool {
         match self.module_instance_state[m.idx()] {
@@ -2217,13 +2829,21 @@ impl Bound<'_> {
     }
 
     /// True if the file has a `typeof x` type.
+    #[inline]
     pub(crate) fn has_type_queries(&self) -> bool {
         !self.type_query_operands.is_empty()
     }
 
     /// `IsInTypeQuery`: the type of `e` is queried, but `e` isn't read.
+    #[inline]
     pub fn is_in_type_query(&self, e: ExprId) -> bool {
-        self.type_query_operands.binary_search(&e).is_ok()
+        self.has_type_queries() && self.is_type_query_operand(e)
+    }
+
+    #[inline(never)]
+    fn is_type_query_operand(&self, e: ExprId) -> bool {
+        let operands = &self.type_query_operands;
+        operands.binary_search_by(|it| it.cmp(&e)).is_ok()
     }
 
     /// True if `e` is `arguments` and refers to the arguments object.
@@ -2347,27 +2967,33 @@ impl Bound<'_> {
     }
 
     pub fn lookup(&self, table: TableId, name: Atom) -> Option<SymbolId> {
-        let entries = self.table(table);
-        if entries.len() <= Self::SCANNED {
-            return entries.iter().find(|e| e.0 == name).map(|e| e.1);
+        match self.entries_to_scan(table) {
+            Some(entries) => entries.iter().find(|e| e.0 == name).map(|e| e.1),
+            None => self.lookup_in_large_table(table, name),
         }
-        let entry_index = *self.large_tables.get(&(table, name))?;
-        Some(self.entries[entry_index as usize].1)
+    }
+
+    #[inline(never)]
+    fn lookup_in_large_table(&self, table: TableId, name: Atom) -> Option<SymbolId> {
+        let position = self.position_in_large_table(table, name)?;
+        Some(self.table(table)[position].1)
+    }
+
+    /// The index of `name` in `table`'s entries.
+    pub fn position_in_table(&self, table: TableId, name: Atom) -> Option<usize> {
+        match self.entries_to_scan(table) {
+            Some(entries) => entries.iter().position(|e| e.0 == name),
+            None => self.position_in_large_table(table, name),
+        }
     }
 
     #[inline]
-    pub fn ids<T: From<u32>>(
-        &self,
-        list: IdList<T>,
-    ) -> impl ExactSizeIterator<Item = T> + Clone + '_ {
-        self.ids[list.range()].iter().map(|&i| T::from(i))
-    }
-
     pub fn is_shared(&self, flow: FlowId) -> bool {
         let word = self.flow_shared.get(flow.idx() / 64);
         word.is_some_and(|word| word >> (flow.idx() % 64) & 1 != 0)
     }
 
+    #[inline]
     pub fn edges(&self, start: u32, len: u32) -> &[FlowId] {
         &self.flow_edges[start as usize..(start + len) as usize]
     }
@@ -2460,30 +3086,38 @@ impl Bound<'_> {
     }
 }
 
-fn map_to_arena<'s, K: Eq + std::hash::Hash, V>(
-    map: FxHashMap<K, V>,
-    arena: &'s Arena,
-) -> ArenaHashMap<'s, K, V> {
-    let mut exact = ArenaHashMap::with_capacity_and_hasher_in(map.len(), FxBuild, arena);
-    exact.extend(map);
-    exact
-}
-
 fn few_map_to_arena<K: Ord, V>(map: FxHashMap<K, V>, arena: &Arena) -> ArenaFewMap<'_, K, V> {
     ArenaFewMap::from_iter_in(map.into_iter(), arena)
 }
 
+#[inline]
+fn few_in_arena<T>(list: Vec<T>, arena: &Arena) -> ArenaFew<'_, T> {
+    match list.is_empty() {
+        true => ArenaFew::default(),
+        false => few_to_arena(list, arena),
+    }
+}
+
 impl BoundBuilder {
+    /// Moves the side tables into `arena`, with every list at its final size.
+    #[cfg(test)]
+    pub fn into_arena<'s>(mut self, arena: &'s Arena) -> Bound<'s> {
+        self.move_to_arena(arena)
+    }
+
     /// Resets it to `BoundBuilder::default()`, except that the lists keep their capacity.
     fn clear(&mut self) {
         // Destructures every field so that a newly added one can't be forgotten.
         let BoundIn {
+            block: (),
             ran_out_of_stack,
+            extent,
+            has_signature_that_names_a_local,
             symbols,
             scopes,
             tables,
             entries,
-            large_tables,
+            name_slots,
             nested_names,
             ids,
             file_symbol,
@@ -2537,15 +3171,21 @@ impl BoundBuilder {
             var_stmt,
             assignments,
             type_query_operands,
+            assignment_patterns,
+            lists_assignment_patterns,
             unchecked_exprs,
             unchecked_types,
+            resolved_on_demand,
             infer_positions,
             expando_declarations,
             computed_symbols,
+            source_phase_targets,
             case_stmt,
             stmt_flow,
             case_fallthrough,
             hoisted_vars,
+            yields,
+            exits,
             rejected_decorators,
             unused_labels,
             import_scope,
@@ -2557,6 +3197,7 @@ impl BoundBuilder {
             classes_of_private_names,
             free_idents,
             alias_idents,
+            idents_out_of_namespaces,
             arguments_objects,
             identifiers_in_parameters,
             jsdoc_param_errors,
@@ -2564,18 +3205,23 @@ impl BoundBuilder {
             flow,
             flow_edges,
             flow_shared,
+            context_sensitive,
             flow_depth,
             has_loop_types_that_depend_on_order,
+            has_calls_in_comma_expressions,
             expr_kinds,
             expr_kind_counts,
             kind_counts,
+            runtime,
         } = self;
         *ran_out_of_stack = Default::default();
+        *extent = Default::default();
+        *has_signature_that_names_a_local = Default::default();
         symbols.clear();
         scopes.clear();
         tables.clear();
         entries.clear();
-        large_tables.clear();
+        name_slots.clear();
         nested_names.clear();
         ids.clear();
         *file_symbol = Default::default();
@@ -2629,15 +3275,21 @@ impl BoundBuilder {
         var_stmt.clear();
         assignments.clear();
         type_query_operands.clear();
+        assignment_patterns.clear();
+        *lists_assignment_patterns = Default::default();
         unchecked_exprs.clear();
         unchecked_types.clear();
+        resolved_on_demand.clear();
         infer_positions.clear();
         expando_declarations.clear();
         computed_symbols.clear();
+        source_phase_targets.clear();
         case_stmt.clear();
         stmt_flow.clear();
         case_fallthrough.clear();
         hoisted_vars.clear();
+        yields.clear();
+        exits.clear();
         rejected_decorators.clear();
         unused_labels.clear();
         import_scope.clear();
@@ -2649,6 +3301,7 @@ impl BoundBuilder {
         classes_of_private_names.clear();
         free_idents.clear();
         alias_idents.clear();
+        idents_out_of_namespaces.clear();
         arguments_objects.clear();
         identifiers_in_parameters.clear();
         jsdoc_param_errors.clear();
@@ -2656,143 +3309,173 @@ impl BoundBuilder {
         flow.clear();
         flow_edges.clear();
         flow_shared.clear();
+        context_sensitive.clear();
         *flow_depth = Default::default();
         *has_loop_types_that_depend_on_order = Default::default();
+        *has_calls_in_comma_expressions = Default::default();
         expr_kinds.clear();
         expr_kind_counts.clear();
         kind_counts.clear();
+        runtime.clear();
     }
 
     /// Moves the side tables into `arena`, with every list at its final size. Leaves `self` empty,
     /// and the lists that are long in most files keep their capacity.
     fn move_to_arena<'s>(&mut self, arena: &'s Arena) -> Bound<'s> {
-        Bound {
+        let mut room = 0;
+        macro_rules! measure {
+            ($($list:ident),*) => { $(room += ListBlock::room_for(&self.$list);)* };
+        }
+        long_lists!(measure);
+        room += Narrow::room_for(&self.expr_symbol) + Narrow::room_for(&self.expr_flow);
+        room += Narrow::room_for(&self.stmt_scope) + Narrow::room_for(&self.stmt_flow);
+        let mut block = ListBlock::new_in(arena, room);
+        let mut bound = Bound {
+            // First in the block, next to the HIR's, so that `Files::trim_bodies` frees whole pages.
+            expr_parent: block.take(&mut self.expr_parent, arena).into(),
+            stmt_parent: block.take(&mut self.stmt_parent, arena).into(),
+            flow: block.take(&mut self.flow, arena).into(),
+            expr_symbol: Narrow::moved_into(&mut block, arena, &mut self.expr_symbol),
+            expr_flow: Narrow::moved_into(&mut block, arena, &mut self.expr_flow),
+            stmt_scope: Narrow::moved_into(&mut block, arena, &mut self.stmt_scope),
+            stmt_flow: Narrow::moved_into(&mut block, arena, &mut self.stmt_flow),
+            block: ListBlock::default(),
             ran_out_of_stack: self.ran_out_of_stack,
+            extent: self.extent,
+            has_signature_that_names_a_local: self.has_signature_that_names_a_local,
             symbols: {
                 let exact = Symbols::of(&self.symbols, arena);
                 self.symbols.clear();
                 exact
             },
-            scopes: copy_to_arena(&mut self.scopes, arena),
-            tables: copy_to_arena(&mut self.tables, arena),
-            entries: copy_to_arena(&mut self.entries, arena),
-            large_tables: map_to_arena(std::mem::take(&mut self.large_tables), arena),
-            nested_names: copy_to_arena(&mut self.nested_names, arena),
-            ids: copy_to_arena(&mut self.ids, arena),
+            scopes: block.take(&mut self.scopes, arena),
+            tables: block.take(&mut self.tables, arena),
+            entries: block.take(&mut self.entries, arena),
+            name_slots: block.take(&mut self.name_slots, arena),
+            nested_names: block.take(&mut self.nested_names, arena),
+            ids: block.take(&mut self.ids, arena),
             file_symbol: self.file_symbol,
-            export_stars: few_to_arena(std::mem::take(&mut self.export_stars), arena),
-            ambient_modules: few_to_arena(std::mem::take(&mut self.ambient_modules), arena),
-            pattern_ambient_modules: few_to_arena(
+            export_stars: few_in_arena(std::mem::take(&mut self.export_stars), arena),
+            ambient_modules: few_in_arena(std::mem::take(&mut self.ambient_modules), arena),
+            pattern_ambient_modules: few_in_arena(
                 std::mem::take(&mut self.pattern_ambient_modules),
                 arena,
             ),
-            global_augmentations: few_to_arena(
+            global_augmentations: few_in_arena(
                 std::mem::take(&mut self.global_augmentations),
                 arena,
             ),
-            redeclarations: few_to_arena(std::mem::take(&mut self.redeclarations), arena),
-            umd_globals: few_to_arena(std::mem::take(&mut self.umd_globals), arena),
-            specifiers: copy_to_arena(&mut self.specifiers, arena),
-            module_augmentations: few_to_arena(
+            redeclarations: few_in_arena(std::mem::take(&mut self.redeclarations), arena),
+            umd_globals: few_in_arena(std::mem::take(&mut self.umd_globals), arena),
+            specifiers: block.take(&mut self.specifiers, arena),
+            module_augmentations: few_in_arena(
                 std::mem::take(&mut self.module_augmentations),
                 arena,
             ),
-            ambient_specifiers: few_to_arena(std::mem::take(&mut self.ambient_specifiers), arena),
+            ambient_specifiers: few_in_arena(std::mem::take(&mut self.ambient_specifiers), arena),
             commonjs_indicator: self.commonjs_indicator,
             module_exports_property: self.module_exports_property,
-            expr_symbol: Narrow::moved_in(arena, &mut self.expr_symbol),
-            expr_parent: copy_to_arena(&mut self.expr_parent, arena),
-            expr_flow: Narrow::moved_in(arena, &mut self.expr_flow),
-            stmt_parent: copy_to_arena(&mut self.stmt_parent, arena),
-            stmt_scope: Narrow::moved_in(arena, &mut self.stmt_scope),
-            type_scope: copy_to_arena(&mut self.type_scope, arena),
-            type_by_alias: copy_to_arena(&mut self.type_by_alias, arena),
+            type_scope: block.take(&mut self.type_scope, arena),
+            type_by_alias: block.take(&mut self.type_by_alias, arena),
             this_in_type_literal: ArenaFewMap::from_iter_in(
                 self.this_in_type_literal.drain().map(|node| (node, ())),
                 arena,
             ),
-            pat_parent: copy_to_arena(&mut self.pat_parent, arena),
-            pat_symbol: copy_to_arena(&mut self.pat_symbol, arena),
-            prop_owner: copy_to_arena(&mut self.prop_owner, arena),
-            member_symbol: copy_to_arena(&mut self.member_symbol, arena),
+            pat_parent: block.take(&mut self.pat_parent, arena),
+            pat_symbol: block.take(&mut self.pat_symbol, arena),
+            prop_owner: block.take(&mut self.prop_owner, arena),
+            member_symbol: block.take(&mut self.member_symbol, arena),
             property_symbol: few_map_to_arena(std::mem::take(&mut self.property_symbol), arena),
-            member_owner: copy_to_arena(&mut self.member_owner, arena),
-            member_scope: copy_to_arena(&mut self.member_scope, arena),
-            param_fn: copy_to_arena(&mut self.param_fn, arena),
-            type_param_symbol: copy_to_arena(&mut self.type_param_symbol, arena),
-            type_param_scope: copy_to_arena(&mut self.type_param_scope, arena),
-            fns: copy_to_arena(&mut self.fns, arena),
-            requires_scope_change: copy_to_arena(&mut self.requires_scope_change, arena),
-            fn_symbol: copy_to_arena(&mut self.fn_symbol, arena),
-            class_symbol: copy_to_arena(&mut self.class_symbol, arena),
-            class_owner: copy_to_arena(&mut self.class_owner, arena),
-            class_scope: copy_to_arena(&mut self.class_scope, arena),
-            interface_symbol: copy_to_arena(&mut self.interface_symbol, arena),
-            interface_scope: copy_to_arena(&mut self.interface_scope, arena),
-            interface_contains_this: copy_to_arena(&mut self.interface_contains_this, arena),
-            enum_scope: few_to_arena(std::mem::take(&mut self.enum_scope), arena),
-            module_scope: few_to_arena(std::mem::take(&mut self.module_scope), arena),
-            alias_symbol: copy_to_arena(&mut self.alias_symbol, arena),
-            alias_scope: copy_to_arena(&mut self.alias_scope, arena),
-            enum_symbol: few_to_arena(std::mem::take(&mut self.enum_symbol), arena),
-            enum_member_symbol: few_to_arena(std::mem::take(&mut self.enum_member_symbol), arena),
-            enum_member_owner: few_to_arena(std::mem::take(&mut self.enum_member_owner), arena),
-            module_symbol: few_to_arena(std::mem::take(&mut self.module_symbol), arena),
-            module_instance_state: few_to_arena(
+            member_owner: block.take(&mut self.member_owner, arena),
+            member_scope: block.take(&mut self.member_scope, arena),
+            param_fn: block.take(&mut self.param_fn, arena),
+            type_param_symbol: block.take(&mut self.type_param_symbol, arena),
+            type_param_scope: block.take(&mut self.type_param_scope, arena),
+            fns: block.take(&mut self.fns, arena),
+            requires_scope_change: block.take(&mut self.requires_scope_change, arena),
+            fn_symbol: block.take(&mut self.fn_symbol, arena),
+            class_symbol: block.take(&mut self.class_symbol, arena),
+            class_owner: block.take(&mut self.class_owner, arena),
+            class_scope: block.take(&mut self.class_scope, arena),
+            interface_symbol: block.take(&mut self.interface_symbol, arena),
+            interface_scope: block.take(&mut self.interface_scope, arena),
+            interface_contains_this: block.take(&mut self.interface_contains_this, arena),
+            enum_scope: few_in_arena(std::mem::take(&mut self.enum_scope), arena),
+            module_scope: few_in_arena(std::mem::take(&mut self.module_scope), arena),
+            alias_symbol: block.take(&mut self.alias_symbol, arena),
+            alias_scope: block.take(&mut self.alias_scope, arena),
+            enum_symbol: few_in_arena(std::mem::take(&mut self.enum_symbol), arena),
+            enum_member_symbol: few_in_arena(std::mem::take(&mut self.enum_member_symbol), arena),
+            enum_member_owner: few_in_arena(std::mem::take(&mut self.enum_member_owner), arena),
+            module_symbol: few_in_arena(std::mem::take(&mut self.module_symbol), arena),
+            module_instance_state: few_in_arena(
                 std::mem::take(&mut self.module_instance_state),
                 arena,
             ),
-            var_stmt: copy_to_arena(&mut self.var_stmt, arena),
-            assignments: copy_to_arena(&mut self.assignments, arena),
-            type_query_operands: few_to_arena(std::mem::take(&mut self.type_query_operands), arena),
-            unchecked_exprs: few_to_arena(std::mem::take(&mut self.unchecked_exprs), arena),
-            unchecked_types: few_to_arena(std::mem::take(&mut self.unchecked_types), arena),
-            infer_positions: few_to_arena(std::mem::take(&mut self.infer_positions), arena),
-            expando_declarations: few_to_arena(
+            var_stmt: block.take(&mut self.var_stmt, arena),
+            assignments: block.take(&mut self.assignments, arena),
+            type_query_operands: few_in_arena(std::mem::take(&mut self.type_query_operands), arena),
+            assignment_patterns: few_in_arena(std::mem::take(&mut self.assignment_patterns), arena),
+            lists_assignment_patterns: self.lists_assignment_patterns,
+            unchecked_exprs: few_in_arena(std::mem::take(&mut self.unchecked_exprs), arena),
+            unchecked_types: few_in_arena(std::mem::take(&mut self.unchecked_types), arena),
+            resolved_on_demand: few_in_arena(std::mem::take(&mut self.resolved_on_demand), arena),
+            infer_positions: few_in_arena(std::mem::take(&mut self.infer_positions), arena),
+            expando_declarations: few_in_arena(
                 std::mem::take(&mut self.expando_declarations),
                 arena,
             ),
-            computed_symbols: few_to_arena(std::mem::take(&mut self.computed_symbols), arena),
-            case_stmt: copy_to_arena(&mut self.case_stmt, arena),
-            stmt_flow: Narrow::moved_in(arena, &mut self.stmt_flow),
-            case_fallthrough: copy_to_arena(&mut self.case_fallthrough, arena),
-            hoisted_vars: few_to_arena(std::mem::take(&mut self.hoisted_vars), arena),
-            rejected_decorators: few_to_arena(std::mem::take(&mut self.rejected_decorators), arena),
-            unused_labels: few_to_arena(std::mem::take(&mut self.unused_labels), arena),
-            import_scope: copy_to_arena(&mut self.import_scope, arena),
-            import_equals_scope: few_to_arena(std::mem::take(&mut self.import_equals_scope), arena),
-            export_scope: copy_to_arena(&mut self.export_scope, arena),
+            computed_symbols: few_in_arena(std::mem::take(&mut self.computed_symbols), arena),
+            source_phase_targets: few_in_arena(
+                std::mem::take(&mut self.source_phase_targets),
+                arena,
+            ),
+            case_stmt: block.take(&mut self.case_stmt, arena),
+            case_fallthrough: block.take(&mut self.case_fallthrough, arena),
+            hoisted_vars: few_in_arena(std::mem::take(&mut self.hoisted_vars), arena),
+            yields: few_in_arena(std::mem::take(&mut self.yields), arena),
+            exits: few_in_arena(std::mem::take(&mut self.exits), arena),
+            rejected_decorators: few_in_arena(std::mem::take(&mut self.rejected_decorators), arena),
+            unused_labels: few_in_arena(std::mem::take(&mut self.unused_labels), arena),
+            import_scope: block.take(&mut self.import_scope, arena),
+            import_equals_scope: few_in_arena(std::mem::take(&mut self.import_equals_scope), arena),
+            export_scope: block.take(&mut self.export_scope, arena),
             expr_scope: few_map_to_arena(std::mem::take(&mut self.expr_scope), arena),
             private_class: few_map_to_arena(std::mem::take(&mut self.private_class), arena),
-            private_names_outside_class_bodies: few_to_arena(
+            private_names_outside_class_bodies: few_in_arena(
                 std::mem::take(&mut self.private_names_outside_class_bodies),
                 arena,
             ),
-            classes_of_private_names: few_to_arena(
+            classes_of_private_names: few_in_arena(
                 std::mem::take(&mut self.classes_of_private_names),
                 arena,
             ),
-            free_idents: copy_to_arena(&mut self.free_idents, arena),
-            alias_idents: copy_to_arena(&mut self.alias_idents, arena),
-            arguments_objects: few_to_arena(std::mem::take(&mut self.arguments_objects), arena),
-            identifiers_in_parameters: few_to_arena(
+            free_idents: block.take(&mut self.free_idents, arena),
+            alias_idents: block.take(&mut self.alias_idents, arena),
+            idents_out_of_namespaces: block.take(&mut self.idents_out_of_namespaces, arena),
+            arguments_objects: few_in_arena(std::mem::take(&mut self.arguments_objects), arena),
+            identifiers_in_parameters: few_in_arena(
                 std::mem::take(&mut self.identifiers_in_parameters),
                 arena,
             ),
-            jsdoc_param_errors: few_to_arena(std::mem::take(&mut self.jsdoc_param_errors), arena),
-            names_resolved_for_arguments: few_to_arena(
+            jsdoc_param_errors: few_in_arena(std::mem::take(&mut self.jsdoc_param_errors), arena),
+            names_resolved_for_arguments: few_in_arena(
                 std::mem::take(&mut self.names_resolved_for_arguments),
                 arena,
             ),
-            flow: copy_to_arena(&mut self.flow, arena),
-            flow_edges: copy_to_arena(&mut self.flow_edges, arena),
-            flow_shared: copy_to_arena(&mut self.flow_shared, arena),
+            flow_edges: block.take(&mut self.flow_edges, arena),
+            flow_shared: block.take(&mut self.flow_shared, arena),
+            context_sensitive: block.take(&mut self.context_sensitive, arena),
             flow_depth: self.flow_depth,
             has_loop_types_that_depend_on_order: self.has_loop_types_that_depend_on_order,
-            expr_kinds: copy_to_arena(&mut self.expr_kinds, arena),
-            expr_kind_counts: copy_to_arena(&mut self.expr_kind_counts, arena),
-            kind_counts: copy_to_arena(&mut self.kind_counts, arena),
-        }
+            has_calls_in_comma_expressions: self.has_calls_in_comma_expressions,
+            expr_kinds: block.take(&mut self.expr_kinds, arena),
+            expr_kind_counts: block.take(&mut self.expr_kind_counts, arena),
+            kind_counts: block.take(&mut self.kind_counts, arena),
+            runtime: self.runtime.move_to_arena(arena),
+        };
+        bound.block = block;
+        bound
     }
 }
 
@@ -2801,12 +3484,15 @@ impl Bound<'_> {
     /// not copied. The program writes to the symbols, so they're copied to `arena`, like everything else.
     pub fn share<'s>(&'s self, arena: &'s Arena) -> Bound<'s> {
         Bound {
+            block: ListBlock::default(),
             ran_out_of_stack: self.ran_out_of_stack,
+            extent: self.extent,
+            has_signature_that_names_a_local: self.has_signature_that_names_a_local,
             symbols: self.symbols.copy_in(arena),
             scopes: Fixed::shared(&self.scopes),
             tables: Fixed::shared(&self.tables),
             entries: Fixed::shared(&self.entries),
-            large_tables: copy_of_map(&self.large_tables, arena),
+            name_slots: Fixed::shared(&self.name_slots),
             nested_names: Fixed::shared(&self.nested_names),
             ids: Fixed::shared(&self.ids),
             file_symbol: self.file_symbol,
@@ -2834,9 +3520,9 @@ impl Bound<'_> {
             commonjs_indicator: self.commonjs_indicator,
             module_exports_property: self.module_exports_property,
             expr_symbol: self.expr_symbol.shared(),
-            expr_parent: Fixed::shared(&self.expr_parent),
+            expr_parent: Fixed::shared(&self.expr_parent).into(),
             expr_flow: self.expr_flow.shared(),
-            stmt_parent: Fixed::shared(&self.stmt_parent),
+            stmt_parent: Fixed::shared(&self.stmt_parent).into(),
             stmt_scope: self.stmt_scope.shared(),
             type_scope: Fixed::shared(&self.type_scope),
             type_by_alias: Fixed::shared(&self.type_by_alias),
@@ -2880,22 +3566,37 @@ impl Bound<'_> {
             ),
             var_stmt: Fixed::shared(&self.var_stmt),
             assignments: Fixed::shared(&self.assignments),
+            assignment_patterns: ArenaFew::from_iter_in(
+                self.assignment_patterns.iter().cloned(),
+                arena,
+            ),
+            lists_assignment_patterns: self.lists_assignment_patterns,
             type_query_operands: ArenaFew::from_iter_in(
                 self.type_query_operands.iter().cloned(),
                 arena,
             ),
             unchecked_exprs: ArenaFew::from_iter_in(self.unchecked_exprs.iter().cloned(), arena),
             unchecked_types: ArenaFew::from_iter_in(self.unchecked_types.iter().cloned(), arena),
+            resolved_on_demand: ArenaFew::from_iter_in(
+                self.resolved_on_demand.iter().cloned(),
+                arena,
+            ),
             infer_positions: ArenaFew::from_iter_in(self.infer_positions.iter().cloned(), arena),
             expando_declarations: ArenaFew::from_iter_in(
                 self.expando_declarations.iter().cloned(),
                 arena,
             ),
             computed_symbols: ArenaFew::from_iter_in(self.computed_symbols.iter().cloned(), arena),
+            source_phase_targets: ArenaFew::from_iter_in(
+                self.source_phase_targets.iter().cloned(),
+                arena,
+            ),
             case_stmt: Fixed::shared(&self.case_stmt),
             stmt_flow: self.stmt_flow.shared(),
             case_fallthrough: Fixed::shared(&self.case_fallthrough),
             hoisted_vars: ArenaFew::from_iter_in(self.hoisted_vars.iter().cloned(), arena),
+            yields: ArenaFew::from_iter_in(self.yields.iter().cloned(), arena),
+            exits: ArenaFew::from_iter_in(self.exits.iter().cloned(), arena),
             rejected_decorators: ArenaFew::from_iter_in(
                 self.rejected_decorators.iter().cloned(),
                 arena,
@@ -2919,6 +3620,7 @@ impl Bound<'_> {
             ),
             free_idents: Fixed::shared(&self.free_idents),
             alias_idents: Fixed::shared(&self.alias_idents),
+            idents_out_of_namespaces: Fixed::shared(&self.idents_out_of_namespaces),
             arguments_objects: ArenaFew::from_iter_in(
                 self.arguments_objects.iter().cloned(),
                 arena,
@@ -2935,25 +3637,19 @@ impl Bound<'_> {
                 self.names_resolved_for_arguments.iter().cloned(),
                 arena,
             ),
-            flow: Fixed::shared(&self.flow),
+            flow: Fixed::shared(&self.flow).into(),
             flow_edges: Fixed::shared(&self.flow_edges),
             flow_shared: Fixed::shared(&self.flow_shared),
+            context_sensitive: Fixed::shared(&self.context_sensitive),
             flow_depth: self.flow_depth,
             has_loop_types_that_depend_on_order: self.has_loop_types_that_depend_on_order,
+            has_calls_in_comma_expressions: self.has_calls_in_comma_expressions,
             expr_kinds: Fixed::shared(&self.expr_kinds),
             expr_kind_counts: Fixed::shared(&self.expr_kind_counts),
             kind_counts: Fixed::shared(&self.kind_counts),
+            runtime: self.runtime.share(),
         }
     }
-}
-
-fn copy_of_map<'s, K: Copy + Eq + std::hash::Hash, V: Copy>(
-    map: &ArenaHashMap<'_, K, V>,
-    arena: &'s Arena,
-) -> ArenaHashMap<'s, K, V> {
-    let mut exact = ArenaHashMap::with_capacity_and_hasher_in(map.len(), FxBuild, arena);
-    exact.extend(map.iter().map(|(&key, &value)| (key, value)));
-    exact
 }
 
 fn copy_of_few_map<'s, K: Copy + Ord, V: Copy>(
@@ -2964,9 +3660,94 @@ fn copy_of_few_map<'s, K: Copy + Ord, V: Copy>(
 }
 
 impl<'s> Bound<'s> {
+    /// Frees the long lists, which is most of the tables, and leaves them empty.
+    pub(crate) fn free_long_lists(&mut self) {
+        macro_rules! empty {
+            ($($list:ident),*) => { $(self.$list = Default::default();)* };
+        }
+        long_lists!(empty);
+        empty!(expr_symbol, expr_flow, stmt_scope, stmt_flow);
+        self.block = ListBlock::default();
+    }
+
     /// The side tables of a file without nodes.
     pub fn empty_in(arena: &'s Arena) -> Bound<'s> {
-        BoundBuilder::default().move_to_arena(arena)
+        macro_rules! empty {
+            ($($list:ident),*) => {
+                return Bound {
+                    $($list: Default::default(),)*
+                    block: ListBlock::default(),
+                    ran_out_of_stack: false,
+                    extent: BindExtent::Whole,
+                    has_signature_that_names_a_local: false,
+                    symbols: Symbols::of(&[], arena),
+                    file_symbol: Default::default(),
+                    export_stars: Default::default(),
+                    ambient_modules: Default::default(),
+                    pattern_ambient_modules: Default::default(),
+                    global_augmentations: Default::default(),
+                    redeclarations: Default::default(),
+                    umd_globals: Default::default(),
+                    module_augmentations: Default::default(),
+                    ambient_specifiers: Default::default(),
+                    commonjs_indicator: None,
+                    module_exports_property: Default::default(),
+                    expr_symbol: Default::default(),
+                    expr_flow: Default::default(),
+                    stmt_scope: Default::default(),
+                    this_in_type_literal: ArenaFewMap::from_iter_in(std::iter::empty(), arena),
+                    property_symbol: ArenaFewMap::from_iter_in(std::iter::empty(), arena),
+                    enum_scope: Default::default(),
+                    module_scope: Default::default(),
+                    enum_symbol: Default::default(),
+                    enum_member_symbol: Default::default(),
+                    enum_member_owner: Default::default(),
+                    module_symbol: Default::default(),
+                    module_instance_state: Default::default(),
+                    type_query_operands: Default::default(),
+                    assignment_patterns: Default::default(),
+                    lists_assignment_patterns: false,
+                    unchecked_exprs: Default::default(),
+                    unchecked_types: Default::default(),
+                    resolved_on_demand: Default::default(),
+                    infer_positions: Default::default(),
+                    expando_declarations: Default::default(),
+                    computed_symbols: Default::default(),
+                    source_phase_targets: Default::default(),
+                    stmt_flow: Default::default(),
+                    hoisted_vars: Default::default(),
+                    yields: Default::default(),
+                    exits: Default::default(),
+                    rejected_decorators: Default::default(),
+                    unused_labels: Default::default(),
+                    import_equals_scope: Default::default(),
+                    expr_scope: ArenaFewMap::from_iter_in(std::iter::empty(), arena),
+                    private_class: ArenaFewMap::from_iter_in(std::iter::empty(), arena),
+                    private_names_outside_class_bodies: Default::default(),
+                    classes_of_private_names: Default::default(),
+                    arguments_objects: Default::default(),
+                    identifiers_in_parameters: Default::default(),
+                    jsdoc_param_errors: Default::default(),
+                    names_resolved_for_arguments: Default::default(),
+                    flow_depth: 0,
+                    has_loop_types_that_depend_on_order: false,
+                    has_calls_in_comma_expressions: false,
+                    runtime: Default::default(),
+                }
+            };
+        }
+        long_lists!(empty);
+    }
+
+    /// In place of the side tables of a module that is bound once a file that is read refers to it.
+    pub fn unbound_in(arena: &'s Arena, mut specifiers: Vec<Atom>) -> Bound<'s> {
+        let mut block = ListBlock::new_in(arena, ListBlock::room_for(&specifiers));
+        Bound {
+            extent: BindExtent::Unbound,
+            specifiers: block.take(&mut specifiers, arena),
+            block,
+            ..Bound::empty_in(arena)
+        }
     }
 }
 
@@ -2978,6 +3759,7 @@ pub struct BindOptions {
     /// `GetEmitScriptTarget` is older than ES2020.
     pub before_es2020: bool,
     pub before_es2017: bool,
+    pub runtime: Option<RuntimeBindOptions>,
 }
 
 /// `bindSourceFile`
@@ -2987,8 +3769,19 @@ pub fn bind<'s>(
     atoms: &dyn crate::atom::Intern,
     arena: &'s Arena,
 ) -> Bound<'s> {
+    bind_below_defines(file, options, &[], atoms, arena)
+}
+
+/// `names_in_place`: `--define MODE=mode`: the free name, and the name that stands in its place. That one is bound in the scope at hand, as if it were written there.
+pub fn bind_below_defines<'s>(
+    file: &File,
+    options: BindOptions,
+    names_in_place: &[PathInPlace<'_>],
+    atoms: &dyn crate::atom::Intern,
+    arena: &'s Arena,
+) -> Bound<'s> {
     let mut buffers = binder::take_buffers();
-    let mut built = binder::Binder::run_in(file, options, atoms, &mut buffers);
+    let mut built = binder::Binder::run_in(file, options, names_in_place, atoms, &mut buffers);
     let bound = built.move_to_arena(arena);
     buffers.b = built;
     binder::return_buffers(buffers);

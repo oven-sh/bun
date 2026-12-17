@@ -6,7 +6,7 @@ use bun_lint::utils::ts_utils::get_for_statement_head_loc;
 /// Disallow iterating over an array with a for-in loop.
 pub struct NoForInArray;
 
-const FOR_IN_VIOLATION: Message = Message::new(
+const FOR_IN_VIOLATION: &Message = &Message::new(
     "forInViolation",
     "For-in loops over arrays skips holes, returns indices as strings, and may visit the prototype chain or other enumerable properties. Use a more robust iteration method such as for-of or array.forEach instead.",
 );
@@ -45,9 +45,9 @@ impl Rule for NoForInArray {
         let file = node.file();
         // tsgolint ends the head at the `)` before the body. That has to work even if the `)`'s line has a `//` in a
         // template or a regular expression, which `skip_trivia_back` mistakes for a comment.
-        let close_paren = match file.language().is_oxlint {
-            true => file.token_before(body),
-            false => None,
+        let close_paren = match file.language().tool() {
+            Tool::Oxlint => file.token_before(body),
+            Tool::Eslint => None,
         };
         let head = match close_paren {
             Some(close_paren) => Span::new(head.start, close_paren.span().end),

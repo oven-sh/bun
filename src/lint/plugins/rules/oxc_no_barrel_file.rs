@@ -1,5 +1,5 @@
 use crate::oxlint;
-use bun_lint::modules::{ModuleId, Modules, requests_of};
+use bun_lint::modules::{ModuleId, ModuleSystem, Modules, requests_of};
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use rustc_hash::FxHashSet;
@@ -9,8 +9,8 @@ pub struct NoBarrelFile {
     threshold: u32,
 }
 
-const NO_BARREL_FILE: Message =
-    Message::new("", "Barrel file detected, {{total}} modules are loaded which exceeds the threshold of {{threshold}}.");
+const NO_BARREL_FILE: &Message =
+    &Message::new("", "Barrel file detected, {{total}} modules are loaded which exceeds the threshold of {{threshold}}.");
 
 impl Rule for NoBarrelFile {
     const META: Meta = Meta::oxlint(Plugin::Oxc, "no-barrel-file", Kind::Suggestion).needs_modules();
@@ -54,7 +54,9 @@ impl Rule for NoBarrelFile {
                 }
                 // Count the module itself.
                 total += 1;
-                let remote_module = modules.and_then(|it| Some((it, it.resolve(file.path(), specifier.bytes(), false)?.module)));
+                let remote_module = modules.and_then(|it| {
+                    Some((it, it.resolve(file.path(), specifier.bytes(), ModuleSystem::Import)?.module))
+                });
                 if let Some(count) = remote_module.and_then(|(modules, module)| count_loaded_modules(modules, module)) {
                     total += count;
                     counts.extend(statement.module_specifier_span().map(|span| (span, count)));

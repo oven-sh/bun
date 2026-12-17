@@ -15,27 +15,27 @@ pub struct NoUnnecessaryBooleanLiteralCompare {
     allow_rule_to_run_without_strict_null_checks: bool,
 }
 
-const COMPARING_NULLABLE_TO_FALSE: Message = Message::new(
+const COMPARING_NULLABLE_TO_FALSE: &Message = &Message::new(
     "comparingNullableToFalse",
     "This expression unnecessarily compares a nullable boolean value to false instead of using the ?? operator to provide a default.",
 );
-const COMPARING_NULLABLE_TO_TRUE_DIRECT: Message = Message::new(
+const COMPARING_NULLABLE_TO_TRUE_DIRECT: &Message = &Message::new(
     "comparingNullableToTrueDirect",
     "This expression unnecessarily compares a nullable boolean value to true instead of using it directly.",
 );
-const COMPARING_NULLABLE_TO_TRUE_NEGATED: Message = Message::new(
+const COMPARING_NULLABLE_TO_TRUE_NEGATED: &Message = &Message::new(
     "comparingNullableToTrueNegated",
     "This expression unnecessarily compares a nullable boolean value to true instead of negating it.",
 );
-const DIRECT: Message = Message::new(
+const DIRECT: &Message = &Message::new(
     "direct",
     "This expression unnecessarily compares a boolean value to a boolean instead of using it directly.",
 );
-const NEGATED: Message = Message::new(
+const NEGATED: &Message = &Message::new(
     "negated",
     "This expression unnecessarily compares a boolean value to a boolean instead of negating it.",
 );
-const NO_STRICT_NULL_CHECK: Message = Message::new(
+const NO_STRICT_NULL_CHECK: &Message = &Message::new(
     "noStrictNullCheck",
     "This rule requires the `strictNullChecks` compiler option to be turned on to function correctly.",
 );
@@ -54,7 +54,7 @@ fn is_boolean_type(expression_type: Type) -> bool {
 
 /// A union that has `null` or `undefined`, has `true`, `false` or `boolean`, and has nothing else. tsgolint skips the
 /// last condition, so `boolean | string | undefined` is a nullable boolean there.
-fn is_nullable_boolean(expression_type: Type, is_oxlint: bool) -> bool {
+fn is_nullable_boolean(expression_type: Type, tool: Tool) -> bool {
     if !expression_type.is_union() {
         return false;
     }
@@ -64,7 +64,7 @@ fn is_nullable_boolean(expression_type: Type, is_oxlint: bool) -> bool {
             has_nullable_type = true;
         } else if is_boolean_type(ty) {
             has_non_nullish_type = true;
-        } else if !is_oxlint {
+        } else if tool == Tool::Eslint {
             return false;
         }
     }
@@ -93,10 +93,10 @@ fn get_boolean_comparison(node: Expr<'_>) -> Option<BooleanComparison<'_>> {
         (None, Some(value)) => (value, right),
         (None, None) => return None,
     };
-    let constraint_type = get_constraint_info(expression.ty()).constraint_type?;
+    let constraint_type = get_constraint_info(expression.ty()).constraint_type()?;
     let expression_is_nullable_boolean = match is_boolean_type(constraint_type) {
         true => false,
-        false if is_nullable_boolean(constraint_type, expression.file().language().is_oxlint) => true,
+        false if is_nullable_boolean(constraint_type, expression.file().language().tool()) => true,
         false => return None,
     };
     Some(BooleanComparison {
@@ -224,7 +224,7 @@ fn fix_as_tsgolint<'a>(fixer: Fixer<'a>, node: Expr<'a>, comparison: BooleanComp
     if is_nullable {
         // tsgolint also rewrites `boolean | string | undefined`, where `x === true` isn't `!!x`. A `void` member is
         // `undefined`, and an always-falsy member such as `0` is never `true`.
-        let constraint_type = get_constraint_info(expression.ty()).constraint_type?;
+        let constraint_type = get_constraint_info(expression.ty()).constraint_type()?;
         for member in constraint_type.types() {
             let is_boolean_or_nullish = is_boolean_type(member)
                 || member.has_flags(TypeFlags::UNDEFINED | TypeFlags::NULL | TypeFlags::VOID);
@@ -301,10 +301,10 @@ impl NoUnnecessaryBooleanLiteralCompare {
             (false, _) if comparison.negated => NEGATED,
             (false, _) => DIRECT,
         };
-        let is_oxlint = cx.language().is_oxlint;
-        cx.report(node, message).fix(|fixer| match is_oxlint {
-            true => fix_as_tsgolint(fixer, node, comparison),
-            false => Some(fix(fixer, node, comparison)),
+        let tool = cx.language().tool();
+        cx.report(node, message).fix(|fixer| match tool {
+            Tool::Oxlint => fix_as_tsgolint(fixer, node, comparison),
+            Tool::Eslint => Some(fix(fixer, node, comparison)),
         });
     }
 }

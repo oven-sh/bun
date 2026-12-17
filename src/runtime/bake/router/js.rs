@@ -1,19 +1,14 @@
 //! `JSFrameworkRouter`: a JS class for testing the router.
 
-use bun_paths::strings;
-
 use bun_alloc::{AllocError, Arena};
 use bun_collections::BoundedArray;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
-use bun_jsc::{CallFrame, JSGlobalObject, JSValue, JsResult, StringJsc, StrongOptional};
+use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc, StrongOptional};
 use bun_paths as paths;
 
 use super::*;
-use crate::generated_bindgen::filesystem_router::js_FrameworkFileSystemRouter as js;
-
-/// `generated_js2native.rs` calls `js_framework_router::get_bindings`.
-pub(crate) use self::JSFrameworkRouter as js_framework_router;
+use crate::generated_bindgen::framework_router::{RoutePattern, RoutePatternKind};
 
 /// This binding is currently only intended for testing FrameworkRouter, and not
 /// production usage. It uses a slower but easier to use pattern for object
@@ -31,29 +26,12 @@ pub(crate) struct StoredParseError {
 }
 
 impl JSFrameworkRouter {
-    pub(crate) fn get_bindings(global: &JSGlobalObject) -> JsResult<JSValue> {
-        let obj = JSValue::create_empty_object(global, 2);
-        obj.put(
-            global,
-            b"parseRoutePattern",
-            bun_jsc::JSFunction::create(
-                global,
-                "parseRoutePattern",
-                __jsc_host_parse_route_pattern,
-                1,
-                Default::default(),
-            ),
-        );
-        obj.put(global, b"FrameworkRouter", js::get_constructor(global));
-        Ok(obj)
-    }
-
     pub(crate) fn constructor(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<Self> {
         let global = cx.global();
         let options = options.to_js();
         if !options.is_object() {
             return Err(global.throw_invalid_arguments(format_args!(
-                "FrameworkRouter needs an object as it's first argument",
+                "FrameworkRouter needs an object as its first argument",
             )));
         }
 
@@ -67,14 +45,10 @@ impl JSFrameworkRouter {
             global,
         )?;
 
-        let abs_root: Box<[u8]> = strings::without_trailing_slash(paths::resolve_path::join_abs::<
-            paths::platform::Auto,
-        >(
-            // SAFETY: FileSystem::instance() returns the process-global singleton; live for the program.
-            bun_resolver::fs::FileSystem::get().top_level_dir(),
-            root.slice(),
-        ))
-        .into();
+        let top_level_dir = bun_resolver::fs::FileSystem::get().top_level_dir();
+        let abs_root: Box<[u8]> = paths::Path::resolve(&[top_level_dir, root.slice()])
+            .as_bytes()
+            .into();
 
         let types: Box<[Type]> = Box::new([Type {
             abs_root: abs_root.clone(),
@@ -96,12 +70,11 @@ impl JSFrameworkRouter {
         }]);
 
         let mut jsfr = JSFrameworkRouter {
-            router: FrameworkRouter::init_empty(&abs_root, types)?,
+            router: FrameworkRouter::init_empty(&abs_root, types),
             files: Vec::new(),
             stored_parse_errors: Vec::new(),
         };
 
-        let resolver = &mut global.bun_vm().as_mut().transpiler.resolver;
         // The handler only touches `files`/`stored_parse_errors`, so split-borrow
         // those two fields into a dedicated context (see `JSFrameworkRouterScanCtx`).
         {
@@ -114,7 +87,8 @@ impl JSFrameworkRouter {
                 files,
                 stored_parse_errors,
             };
-            router.scan(TypeIndex::init(0), resolver, &mut ctx)?;
+            (global.bun_vm().transpiler)
+                .with_mut(|t| router.scan(TypeIndex::init(0), &mut t.resolver, &mut ctx))?;
         }
 
         if !jsfr.stored_parse_errors.is_empty() {
@@ -149,12 +123,11 @@ impl JSFrameworkRouter {
                     let params_obj =
                         JSValue::create_empty_object(global, params_out.params.len() as usize);
                     for param in params_out.params.slice() {
-                        // key/value borrow from `path`/pattern, both live here (RawSlice invariant)
                         // A file named `[0].tsx` produces a param name that's an array index.
                         params_obj.put_may_be_index(
                             global,
-                            &bun_core::String::borrow_utf8(param.key.slice()),
-                            bun_string_jsc::create_utf8_for_js(global, param.value.slice())?,
+                            &bun_core::StringView::borrow_utf8(param.key),
+                            bun_string_jsc::create_utf8_for_js(global, param.value)?,
                         )?;
                     }
                     params_obj
@@ -176,7 +149,11 @@ impl JSFrameworkRouter {
     fn route_to_json(&self, global: &JSGlobalObject, route_index: RouteIndex) -> JsResult<JSValue> {
         let route = self.router.route_ptr(route_index);
         let obj = JSValue::create_empty_object(global, 4);
-        obj.put(global, b"part", Self::part_to_js(global, &route.part)?);
+        obj.put(
+            global,
+            b"part",
+            Self::part_to_js(global, &self.router.part_of(route))?,
+        );
         obj.put(
             global,
             b"page",
@@ -215,7 +192,11 @@ impl JSFrameworkRouter {
     ) -> JsResult<JSValue> {
         let route = self.router.route_ptr(route_index);
         let obj = JSValue::create_empty_object(global, 4);
-        obj.put(global, b"part", Self::part_to_js(global, &route.part)?);
+        obj.put(
+            global,
+            b"part",
+            Self::part_to_js(global, &self.router.part_of(route))?,
+        );
         obj.put(
             global,
             b"page",
@@ -239,29 +220,19 @@ impl JSFrameworkRouter {
         Ok(obj)
     }
 
-    pub(crate) fn parse_route_pattern(
-        global: &JSGlobalObject,
-        frame: &CallFrame,
-    ) -> JsResult<JSValue> {
+    pub(crate) fn parse_route_pattern<'a>(
+        cx: &mut JsScope<'a>,
+        style: JsLocal<'a>,
+        filepath: &[u8],
+    ) -> JsResult<Option<RoutePattern>> {
+        let global = cx.global();
         let arena = Arena::new();
 
-        if frame.arguments_count() < 2 {
-            return Err(global
-                .throw_invalid_arguments(format_args!("parseRoutePattern takes two arguments")));
-        }
-
-        let [style_js, filepath_js] = frame.arguments_as_array::<2>();
-        let filepath = filepath_js.to_utf8(global)?;
-        let style = Style::from_js(style_js, global)?;
+        let style = Style::from_js(style.to_js(), global)?;
 
         let mut log = TinyLog::empty();
-        let parsed = match style.parse(
-            filepath.slice(),
-            paths::extension(filepath.slice()),
-            &mut log,
-            true,
-            &arena,
-        ) {
+        let parsed = match style.parse(filepath, paths::extension(filepath), &mut log, true, &arena)
+        {
             Err(crate::Error::InvalidRoutePattern) => {
                 return Err(global.throw(format_args!(
                     "{} ({}:{})",
@@ -271,25 +242,24 @@ impl JSFrameworkRouter {
                 )));
             }
             Err(e) => return Err(e.into()),
-            Ok(None) => return Ok(JSValue::NULL),
+            Ok(None) => return Ok(None),
             Ok(Some(p)) => p,
         };
 
-        let mut rendered: Vec<u8> = Vec::with_capacity(filepath.slice().len());
+        let mut rendered: Vec<u8> = Vec::with_capacity(filepath.len());
         for part in parsed.parts {
             part.to_string_for_internal_use(&mut ByteFmtWriter::new(&mut rendered))
                 .expect("ByteFmtWriter is infallible");
         }
 
-        let out = bun_core::String::clone_utf8(&rendered);
-        let obj = JSValue::create_empty_object(global, 2);
-        obj.put(
-            global,
-            b"kind",
-            bun_core::String::static_(<&'static str>::from(parsed.kind)).to_js(global)?,
-        );
-        obj.put(global, b"pattern", out.into_js(global)?);
-        Ok(obj)
+        Ok(Some(RoutePattern {
+            kind: match parsed.kind {
+                ParsedPatternKind::Page => RoutePatternKind::Page,
+                ParsedPatternKind::Layout => RoutePatternKind::Layout,
+                ParsedPatternKind::Extra => RoutePatternKind::Extra,
+            },
+            pattern: rendered,
+        }))
     }
 
     fn part_to_js(global: &JSGlobalObject, part: &Part<'_>) -> JsResult<JSValue> {
@@ -309,13 +279,6 @@ impl JSFrameworkRouter {
         };
         self.files[id.get() as usize].to_js(global)
     }
-}
-
-// Note: free-function host-fn shim — `#[bun_jsc::host_fn]` (Free kind) emits a
-// shim that calls the bare ident, so this cannot live inside the `impl` block.
-#[bun_jsc::host_fn]
-fn parse_route_pattern(global: &JSGlobalObject, frame: &CallFrame) -> JsResult<JSValue> {
-    JSFrameworkRouter::parse_route_pattern(global, frame)
 }
 
 use bun_core::fmt::VecWriter as ByteFmtWriter;

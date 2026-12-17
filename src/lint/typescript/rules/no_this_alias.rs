@@ -6,11 +6,11 @@ pub struct NoThisAlias {
     allowed_names: Vec<Box<[u8]>>,
 }
 
-const THIS_ASSIGNMENT: Message = Message::new(
+const THIS_ASSIGNMENT: &Message = &Message::new(
     "thisAssignment",
     "Unexpected aliasing of 'this' to local variable.",
 );
-const THIS_DESTRUCTURE: Message = Message::new(
+const THIS_DESTRUCTURE: &Message = &Message::new(
     "thisDestructure",
     "Unexpected aliasing of members of 'this' to local variables.",
 );
@@ -18,13 +18,13 @@ const THIS_DESTRUCTURE: Message = Message::new(
 impl NoThisAlias {
     fn check<'a>(&self, this: Expr<'a>, cx: &mut Cx<'a, Self>) {
         // For oxc `(this)` isn't a `this`.
-        if cx.language().is_oxlint && this.is_parenthesized() {
+        if cx.language().is_oxlint() && this.is_parenthesized() {
             return;
         }
         // The target `this` is assigned to: its span, and its name if it's an identifier.
         let (id, name) = match this.parent() {
             // oxlint's span excludes the type.
-            Node::VarDecl(declaration) if cx.language().is_oxlint => {
+            Node::VarDecl(declaration) if cx.language().is_oxlint() => {
                 (declaration.pat().span(), declaration.pat().as_ident())
             }
             Node::VarDecl(declaration) => (declaration.binding_span(), declaration.pat().as_ident()),
@@ -33,7 +33,7 @@ impl NoThisAlias {
                 Some((_, target, value))
                     if value == this
                         && !utils::is_assignment_target(parent)
-                        && cx.language().is_oxlint
+                        && cx.language().is_oxlint()
                         && !matches!(target.tag(), ExprTag::Ident | ExprTag::Array | ExprTag::Object) =>
                 {
                     match target.skip_type_wrappers().as_ident() {
@@ -52,7 +52,7 @@ impl NoThisAlias {
             Some(name) => {
                 if !self.allowed_names.iter().any(|allowed| name == **allowed) {
                     cx.report(id, THIS_ASSIGNMENT)
-                        .hint("Use an arrow function instead. It has the this of the code around it.");
+                        .hint("Use an arrow function. It keeps the outer this.");
                 }
             }
             None => {

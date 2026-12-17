@@ -1,6 +1,6 @@
 //! The JavaScript values that a path from a node can lead to, and how JavaScript's operators treat them.
 
-use super::program::{JsType, Key, Literal, Names, Property};
+use super::program::{JsType, Key, Literal, LiteralType, Names, Property};
 use crate::ast::File;
 use crate::estree::{Dialect, FieldEntry, Nodes, Object, VNode, Value};
 use crate::span::Span;
@@ -158,9 +158,7 @@ impl<'a> Val<'a> {
     /// `value[key]`, for a value that isn't nullish.
     pub(super) fn get(self, key: Key, dialect: Dialect) -> Val<'a> {
         use Property as P;
-        // oxlint's nodes have `start` and `end` too.
-        let has_offsets =
-            |node: VNode| dialect == Dialect::Espree || node.file().language().is_oxlint;
+        let has_offsets = |node: VNode| crate::estree::has_start_end(node.file());
         let string = |text: &[u8]| match key.property {
             P::Length => Val::Number(f64::from(bun_core::strings::wtf8_len_utf16(text))),
             P::Index(index) => unit_at(text, index).map_or(Val::Undefined, Val::Short),
@@ -299,7 +297,9 @@ impl<'a> Val<'a> {
             Val::Number(value) => value,
             Val::BigInt(digits) => bun_core::fmt::js_string_to_number(digits),
             // Objects are converted to strings first.
-            _ if literal.is_number => self.with_string(bun_core::fmt::js_string_to_number),
+            _ if literal.written_as == LiteralType::Number => {
+                self.with_string(bun_core::fmt::js_string_to_number)
+            }
             _ => {
                 return Some(
                     self.with_string(|text| bun_core::strings::order_utf16(text, &literal.text)),

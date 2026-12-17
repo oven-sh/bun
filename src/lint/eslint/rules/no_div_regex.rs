@@ -3,7 +3,7 @@ use bun_lint::prelude::*;
 /// Disallow equal signs explicitly at the beginning of regular expressions.
 pub struct NoDivRegex;
 
-const UNEXPECTED: Message = Message::new(
+const UNEXPECTED: &Message = &Message::new(
     "unexpected",
     "A regular expression literal can be confused with '/='.",
 );
@@ -38,7 +38,7 @@ impl Rule for NoDivRegex {
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        if e.text().get(1) != Some(&b'=') || cx.language().is_oxlint && oxlint_has_quantifier_at(e.text(), 2) {
+        if e.text().get(1) != Some(&b'=') || cx.language().is_oxlint() && oxlint_has_quantifier_at(e.text(), 2) {
             return;
         }
         let start = e.span().start;

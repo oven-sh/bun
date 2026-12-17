@@ -12,10 +12,7 @@
 //! nominal type per name.
 
 use core::cmp::Ordering;
-use core::ffi::c_void;
 use core::marker::PhantomData;
-use core::mem::ManuallyDrop;
-use core::ptr::NonNull;
 
 use bun_core::strings;
 use bun_semver::version::VersionInt;
@@ -23,14 +20,38 @@ use bun_semver::{
     self as semver, ExternalString, String as SemverString, Version as SemverVersion,
 };
 
-// ─── Identity / sentinel ──────────────────────────────────────────────────
+/// Whether the install fails without a package.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Requirement {
+    /// A failure is not an error.
+    #[default]
+    Optional,
+    /// A failure is an error.
+    Required,
+}
 
-pub type PackageID = u32;
-pub type DependencyID = u32;
+// ─── Identity ─────────────────────────────────────────────────────────────
+
+bun_collections::define_id! {
+    /// A row of `Lockfile::packages`.
+    pub struct PackageID;
+}
+bun_collections::define_id! {
+    /// A row of `Buffers::dependencies` and of `Buffers::resolutions`.
+    pub struct DependencyID;
+}
+bun_collections::define_optional_id! {
+    /// What a dependency resolved to.
+    pub struct OptionalPackageID(PackageID);
+}
+bun_collections::define_optional_id! {
+    pub struct OptionalDependencyID(DependencyID);
+}
+impl PackageID {
+    pub const ROOT: Self = Self::new(0);
+}
 pub type PackageNameHash = u64;
 pub type TruncatedPackageNameHash = u32;
-pub const INVALID_PACKAGE_ID: PackageID = PackageID::MAX;
-pub const INVALID_DEPENDENCY_ID: DependencyID = DependencyID::MAX;
 
 // ─── ExternalSlice ────────────────────────────────────────────────────────
 // An `(off, len)` index pair into a
@@ -43,6 +64,13 @@ pub struct ExternalSlice<T> {
     pub len: u32,
     _marker: PhantomData<T>,
 }
+
+// SAFETY: two `u32`s, whatever `T` is.
+unsafe impl<T> bun_core::Zeroable for ExternalSlice<T> {}
+// SAFETY: two `u32`s, whatever `T` is.
+unsafe impl<T: 'static> bun_core::NoUninit for ExternalSlice<T> {}
+// SAFETY: two `u32`s, whatever `T` is.
+unsafe impl<T: 'static> bun_core::AnyBitPattern for ExternalSlice<T> {}
 
 // Manual impls: the `(off, len)` pair is unconditionally
 // copyable/comparable regardless of `Type`. `#[derive]` would add spurious
@@ -102,11 +130,6 @@ impl<T> ExternalSlice<T> {
         self.off == u32::MAX && self.len == u32::MAX
     }
 
-    #[inline]
-    pub fn contains(self, id: u32) -> bool {
-        id >= self.off && (id as u64) < self.len as u64 + self.off as u64
-    }
-
     /// Checks an offset and length that were read from a file. Call it before calling `get`.
     #[inline]
     pub fn is_within(self, in_: &[T]) -> bool {
@@ -153,6 +176,38 @@ impl<T> ExternalSlice<T> {
     }
 }
 
+/// What a table with one row for each [`DependencyID`] holds.
+pub trait DependencyColumn {}
+impl DependencyColumn for Dependency {}
+impl DependencyColumn for OptionalPackageID {}
+
+impl<T: DependencyColumn> ExternalSlice<T> {
+    #[inline]
+    pub fn contains(self, id: DependencyID) -> bool {
+        id.get() >= self.off && (id.get() as u64) < self.len as u64 + self.off as u64
+    }
+
+    #[inline]
+    pub fn ids(self) -> impl DoubleEndedIterator<Item = DependencyID> + ExactSizeIterator + Clone {
+        (self.begin()..self.end()).map(DependencyID::new)
+    }
+
+    /// This slice's rows of another table, with their ids.
+    #[inline]
+    pub fn rows_of<U>(
+        self,
+        table: &bun_collections::IdSlice<DependencyID, U>,
+    ) -> impl Iterator<Item = (DependencyID, &U)> {
+        (self.ids()).zip(&table.raw()[self.begin() as usize..self.end() as usize])
+    }
+
+    /// The id of the row at `index` in this slice.
+    #[inline]
+    pub fn at(self, index: usize) -> DependencyID {
+        DependencyID::new(self.off + index as u32)
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug)]
 pub struct ExternalStringMap {
@@ -164,7 +219,7 @@ pub type ExternalStringList = ExternalSlice<ExternalString>;
 pub type ExternalPackageNameHashList = ExternalSlice<PackageNameHash>;
 pub type VersionSlice = ExternalSlice<SemverVersion>;
 pub type DependencySlice = ExternalSlice<Dependency>;
-pub type ResolutionSlice = ExternalSlice<PackageID>;
+pub type ResolutionSlice = ExternalSlice<OptionalPackageID>;
 
 // ─── Dependency / Behavior ────────────────────────────────────────────────
 
@@ -237,6 +292,14 @@ impl Behavior {
     #[inline]
     pub fn is_required(self) -> bool {
         !self.is_optional()
+    }
+    #[inline]
+    pub fn requirement(self) -> Requirement {
+        if self.is_optional() {
+            Requirement::Optional
+        } else {
+            Requirement::Required
+        }
     }
 
     #[inline]
@@ -328,23 +391,6 @@ pub enum DependencyVersionTag {
     Catalog = 9,
 }
 
-/// Resolver-visible projection of `install::dependency::Version`. The resolver
-/// only reads `.tag` and round-trips the whole value through [`AutoInstaller`]
-/// methods; the parsed `Version.Value` union is install-internal and is stored
-/// here as an opaque inline buffer so the struct stays `Send`/`Clone`.
-///
-/// `#[repr(C)]` + identical field order make this layout-compatible with
-/// `bun_install::dependency::Version`; `bun_install::auto_installer` asserts
-/// `size_of`/`align_of` equality at compile time so the lockfile dependency
-/// buffer can be reinterpreted without copying.
-// ─── Dependency.Version.Value payload types ───────────────────────────────
-// MOVE_DOWN from `bun_install::dependency` — every variant is either a
-// `Semver.String` handle, a `Repository`, or a `Semver.Query.Group` (all
-// lower-tier `bun_semver` data), so the full union is spellable here. Putting
-// the real union in this crate lets the resolver inspect
-// `value.npm.version.is_exact()` directly and
-// round-trip the parsed value through [`AutoInstaller`] without type erasure.
-
 #[derive(Clone, Copy)]
 pub enum URI {
     Local(SemverString),
@@ -355,27 +401,18 @@ impl URI {
     pub(crate) fn eql(lhs: URI, rhs: URI, lhs_buf: &[u8], rhs_buf: &[u8]) -> bool {
         match (lhs, rhs) {
             (URI::Local(l), URI::Local(r)) | (URI::Remote(l), URI::Remote(r)) => {
-                strings::eql_long(l.slice(lhs_buf), r.slice(rhs_buf), true)
+                strings::eql_long(l.slice(lhs_buf), r.slice(rhs_buf))
             }
             _ => false,
         }
     }
 }
 
+#[derive(Clone)]
 pub struct NpmInfo {
     pub name: SemverString,
     pub version: semver::query::Group,
     pub is_alias: bool,
-}
-
-impl Clone for NpmInfo {
-    fn clone(&self) -> Self {
-        Self {
-            name: self.name,
-            version: self.version.clone(),
-            is_alias: self.is_alias,
-        }
-    }
 }
 
 impl NpmInfo {
@@ -402,109 +439,49 @@ impl TarballInfo {
     }
 }
 
-/// Untagged union; the discriminant
-/// lives in [`DependencyVersion::tag`]. The `npm` arm owns a `Box` linked list
-/// (`Semver.Query.Group`) and is `ManuallyDrop`-wrapped because the union has
-/// no tag; [`DependencyVersion`]'s `Drop`/`Clone` dispatch on `tag` to free /
-/// deep-copy it. `git`/`github` (`Repository`) hold no heap data.
-#[repr(C)]
-pub union DependencyVersionValue {
-    pub(crate) uninitialized: (),
-
-    pub npm: ManuallyDrop<NpmInfo>,
-    pub dist_tag: TagInfo,
-    pub tarball: TarballInfo,
-    pub folder: SemverString,
-
+/// In the order of [`DependencyVersionTag`].
+#[derive(Default, Clone, bun_core::EnumTag)]
+#[enum_tag(existing = DependencyVersionTag)]
+#[repr(u8)]
+pub enum DependencyVersionValue {
+    #[default]
+    Uninitialized,
+    Npm(NpmInfo),
+    DistTag(TagInfo),
+    Tarball(TarballInfo),
+    Folder(SemverString),
     /// Equivalent to npm link
-    pub symlink: SemverString,
-
-    pub workspace: SemverString,
-    pub git: ManuallyDrop<Repository>,
-    pub github: ManuallyDrop<Repository>,
-
+    Symlink(SemverString),
+    Workspace(SemverString),
+    Git(Repository),
+    Github(Repository),
     /// dep version without 'catalog:' protocol — empty string == default catalog
-    pub catalog: SemverString,
+    Catalog(SemverString),
 }
 
-impl Default for DependencyVersionValue {
-    #[inline]
-    fn default() -> Self {
-        DependencyVersionValue { uninitialized: () }
-    }
-}
-
-// No `Clone for DependencyVersionValue`: a tag-blind bitwise clone would double-free `npm`.
-
-#[repr(C)]
+#[derive(Default, Clone)]
 pub struct DependencyVersion {
-    pub tag: DependencyVersionTag,
     pub literal: SemverString,
     pub value: DependencyVersionValue,
 }
 
-impl Default for DependencyVersion {
-    fn default() -> Self {
-        Self {
-            tag: DependencyVersionTag::Uninitialized,
-            literal: SemverString::default(),
-            value: DependencyVersionValue { uninitialized: () },
-        }
-    }
-}
-
-impl Clone for DependencyVersion {
-    fn clone(&self) -> Self {
-        let value = match self.tag {
-            DependencyVersionTag::Npm => DependencyVersionValue {
-                // SAFETY: tag == Npm, so `npm` is the active arm.
-                npm: ManuallyDrop::new(unsafe { (*self.value.npm).clone() }),
-            },
-            // SAFETY: all non-`npm` arms hold no heap; a bitwise read is a true clone.
-            _ => unsafe { core::ptr::read(&raw const self.value) },
-        };
-        Self {
-            tag: self.tag,
-            literal: self.literal,
-            value,
-        }
-    }
-}
-
-impl Drop for DependencyVersion {
-    #[inline(never)]
-    fn drop(&mut self) {
-        if self.tag == DependencyVersionTag::Npm {
-            // SAFETY: tag == Npm, so `npm` is the active arm.
-            unsafe { ManuallyDrop::drop(&mut self.value.npm) };
-        }
-    }
-}
-
 impl DependencyVersion {
-    // Tag-checked accessors for the untagged [`DependencyVersionValue`] union.
-    // Every payload is POD/arena-backed (`SemverString` handles, `Repository`,
-    // `ManuallyDrop<NpmInfo>` over an arena-owned linked list), so reading the
-    // "wrong" variant is not UB — it yields garbage. `_mut` variants let the
-    // handful of mutate-in-place call sites (`runTasks.rs` package-name
-    // back-patching, `Package.rs` workspace resolution) write through the
-    // active arm without an `unsafe` block apiece.
-    bun_core::extern_union_accessors! {
-        tag: tag as DependencyVersionTag, value: value;
-        Npm       => npm: NpmInfo,            mut npm_mut;
-        DistTag   => dist_tag: TagInfo,       mut dist_tag_mut;
-        Tarball   => tarball: TarballInfo,    mut tarball_mut;
-        Folder    => folder: SemverString,    mut folder_mut;
-        Symlink   => symlink: SemverString,   mut symlink_mut;
-        Workspace => workspace: SemverString, mut workspace_mut;
-        Git       => git: Repository,         mut git_mut;
-        Github    => github: Repository,      mut github_mut;
-        Catalog   => catalog: SemverString,   mut catalog_mut;
+    #[inline]
+    pub fn tag(&self) -> DependencyVersionTag {
+        self.value.tag()
     }
 
     #[inline]
     pub fn try_npm(&self) -> Option<&NpmInfo> {
-        (self.tag == DependencyVersionTag::Npm).then(|| self.npm())
+        match &self.value {
+            DependencyVersionValue::Npm(npm) => Some(npm),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn is_npm_alias(&self) -> bool {
+        self.try_npm().is_some_and(|npm| npm.is_alias)
     }
 
     /// Returns false for non-npm tags.
@@ -514,29 +491,12 @@ impl DependencyVersion {
     }
 }
 
-/// Field order mirrors `bun_install::dependency::Dependency` (`name_hash`,
-/// `name`, `version`, `behavior`) and both are `#[repr(C)]` so the lockfile's
-/// `&[bun_install::Dependency]` is reinterpretable as `&[Self]` (asserted in
-/// `bun_install::auto_installer`).
-#[repr(C)]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Dependency {
     pub name_hash: PackageNameHash,
     pub name: SemverString,
     pub version: DependencyVersion,
     pub behavior: Behavior,
-}
-
-impl Clone for Dependency {
-    #[inline]
-    fn clone(&self) -> Self {
-        Self {
-            name_hash: self.name_hash,
-            name: self.name,
-            version: self.version.clone(),
-            behavior: self.behavior,
-        }
-    }
 }
 
 impl Dependency {
@@ -1011,14 +971,6 @@ impl Repository {
         self.resolved.order(rhs.resolved, lhs_buf, rhs_buf)
     }
 
-    pub fn count<B: bun_semver::StringBuilder>(&self, buf: &[u8], builder: &mut B) {
-        builder.count(self.owner.slice(buf));
-        builder.count(self.repo.slice(buf));
-        builder.count(self.committish.slice(buf));
-        builder.count(self.resolved.slice(buf));
-        builder.count(self.package_name.slice(buf));
-    }
-
     /// Re-interns each field
     /// into `builder`. Named `clone` so existing `repo.clone(buf, builder)`
     /// call sites resolve; bitwise copy goes through `Copy`/`*repo`.
@@ -1089,11 +1041,6 @@ impl<SemverInt: bun_semver::version::VersionInt> VersionedURLType<SemverInt> {
     #[inline]
     pub fn order(&self, other: &Self, lhs_buf: &[u8], rhs_buf: &[u8]) -> core::cmp::Ordering {
         self.version.order(other.version, lhs_buf, rhs_buf)
-    }
-
-    pub fn count<B: bun_semver::StringBuilder>(&self, buf: &[u8], builder: &mut B) {
-        self.version.count(buf, builder);
-        builder.count(self.url.slice(buf));
     }
 
     pub fn clone<B: bun_semver::StringBuilder>(&self, buf: &[u8], builder: &mut B) -> Self {
@@ -1183,9 +1130,6 @@ pub enum PreinstallState {
 pub struct Features {
     pub dependencies: bool,
     pub dev_dependencies: bool,
-    pub is_main: bool,
-    pub is_workspace: bool,
-    pub is_folder: bool,
     pub optional_dependencies: bool,
     pub peer_dependencies: bool,
     pub trusted_dependencies: bool,
@@ -1200,9 +1144,6 @@ impl Default for Features {
         Self {
             dependencies: true,
             dev_dependencies: false,
-            is_main: false,
-            is_workspace: false,
-            is_folder: false,
             optional_dependencies: false,
             peer_dependencies: true,
             trusted_dependencies: false,
@@ -1224,9 +1165,6 @@ impl Features {
         Self {
             dependencies: true,
             dev_dependencies: false,
-            is_main: false,
-            is_workspace: false,
-            is_folder: false,
             optional_dependencies: false,
             peer_dependencies: true,
             trusted_dependencies: false,
@@ -1240,7 +1178,6 @@ impl Features {
     pub(crate) const MAIN: Self = Self {
         check_for_duplicate_dependencies: true,
         dev_dependencies: true,
-        is_main: true,
         optional_dependencies: true,
         trusted_dependencies: true,
         patched_dependencies: true,
@@ -1250,14 +1187,12 @@ impl Features {
 
     pub const FOLDER: Self = Self {
         dev_dependencies: true,
-        is_folder: true,
         optional_dependencies: true,
         ..Self::base()
     };
 
     pub const WORKSPACE: Self = Self {
         dev_dependencies: true,
-        is_workspace: true,
         optional_dependencies: true,
         trusted_dependencies: true,
         ..Self::base()
@@ -1275,97 +1210,63 @@ impl Features {
     };
 }
 
-/// What the runtime installs to nudge the JS event loop when a network task completes.
-// Clone: bitwise OK — `context` is a non-owning opaque backref the runtime
-// installed; the fn-ptr is POD.
-#[derive(Default, Copy, Clone)]
-pub struct WakeHandler(pub Option<WakeTarget>);
-
-/// `handler`'s second parameter is a `*PackageManager`, which lives in a higher tier.
-#[derive(Copy, Clone)]
-pub struct WakeTarget {
-    pub context: NonNull<c_void>,
-    pub handler: fn(*mut c_void, *mut c_void),
-}
-
 // ─── DependencyGroup (lockfile::Package::DependencyGroup) ─────────────────
 //
-// Canonical {package.json key, snake_case field, Behavior bit} triple for the
-// four dependency sections. Callers that iterate sections build their OWN
-// ordered slice from the named constants below — there is intentionally no
-// single `ALL` array because iteration order is load-bearing and diverges per
-// caller (PackageJSONEditor precedence ≠ migration.rs scan order ≠ `bun pack`
-// edit order). `FOUR` is provided only as an *unordered set* for callers that
-// genuinely do not care about precedence.
+// Callers that iterate sections build their OWN ordered slice from the
+// variants below — there is intentionally no single `ALL` array because
+// iteration order is load-bearing and diverges per caller (PackageJSONEditor
+// precedence ≠ migration.rs scan order ≠ `bun pack` edit order).
 
-#[derive(Clone, Copy)]
-pub struct DependencyGroup {
-    pub prop: &'static [u8],
-    pub field: &'static [u8],
-    pub behavior: Behavior,
-}
-impl Default for DependencyGroup {
-    fn default() -> Self {
-        Self::DEPENDENCIES
-    }
+/// A section of package.json, ordered the way `bun update --interactive` lists them.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DependencyGroup {
+    #[default]
+    Dependencies,
+    Dev,
+    Peer,
+    Optional,
+    Workspaces,
 }
 impl DependencyGroup {
-    pub const DEPENDENCIES: Self = Self {
-        prop: b"dependencies",
-        field: b"dependencies",
-        behavior: Behavior::PROD,
-    };
-    pub const DEV: Self = Self {
-        prop: b"devDependencies",
-        field: b"dev_dependencies",
-        behavior: Behavior::DEV,
-    };
-    pub const OPTIONAL: Self = Self {
-        prop: b"optionalDependencies",
-        field: b"optional_dependencies",
-        behavior: Behavior::OPTIONAL,
-    };
-    pub const PEER: Self = Self {
-        prop: b"peerDependencies",
-        field: b"peer_dependencies",
-        behavior: Behavior::PEER,
-    };
-    pub const WORKSPACES: Self = Self {
-        prop: b"workspaces",
-        field: b"workspaces",
-        behavior: Behavior::WORKSPACE,
-    };
+    /// The four dependency sections, in the order `bun add` looks for an existing entry.
+    pub const FOUR: [Self; 4] = [Self::Dependencies, Self::Dev, Self::Optional, Self::Peer];
 
-    /// Unordered set of the four package.json dependency sections. Use the
-    /// named constants and build your own ordered array when iteration order
-    /// matters (it usually does — see module comment).
-    pub const FOUR: [Self; 4] = [Self::DEPENDENCIES, Self::DEV, Self::OPTIONAL, Self::PEER];
-
-    /// Reverse map a [`Behavior`] back to the package.json section key. Tests
-    /// dev → optional → peer → prod; falls through to `"dependencies"` for
-    /// PROD/WORKSPACE/BUNDLED/empty.
+    /// The key in package.json.
     #[inline]
-    pub fn prop_for_behavior(b: Behavior) -> &'static [u8] {
-        if b.is_dev() {
-            Self::DEV.prop
-        } else if b.is_optional() {
-            Self::OPTIONAL.prop
-        } else if b.is_peer() {
-            Self::PEER.prop
-        } else {
-            Self::DEPENDENCIES.prop
+    pub const fn prop(self) -> &'static [u8] {
+        match self {
+            Self::Dependencies => b"dependencies",
+            Self::Dev => b"devDependencies",
+            Self::Peer => b"peerDependencies",
+            Self::Optional => b"optionalDependencies",
+            Self::Workspaces => b"workspaces",
         }
     }
 
-    /// Exact-match a package.json section key back to its group.
     #[inline]
-    pub fn from_prop(prop: &[u8]) -> Option<Self> {
-        match prop {
-            b"dependencies" => Some(Self::DEPENDENCIES),
-            b"devDependencies" => Some(Self::DEV),
-            b"optionalDependencies" => Some(Self::OPTIONAL),
-            b"peerDependencies" => Some(Self::PEER),
-            _ => None,
+    pub const fn behavior(self) -> Behavior {
+        match self {
+            Self::Dependencies => Behavior::PROD,
+            Self::Dev => Behavior::DEV,
+            Self::Peer => Behavior::PEER,
+            Self::Optional => Behavior::OPTIONAL,
+            Self::Workspaces => Behavior::WORKSPACE,
+        }
+    }
+
+    /// Reverse map a [`Behavior`] back to the package.json section. Tests
+    /// dev → optional → peer → prod; falls through to `Dependencies` for
+    /// PROD/WORKSPACE/BUNDLED/empty.
+    #[inline]
+    pub fn for_behavior(b: Behavior) -> Self {
+        if b.is_dev() {
+            Self::Dev
+        } else if b.is_optional() {
+            Self::Optional
+        } else if b.is_peer() {
+            Self::Peer
+        } else {
+            Self::Dependencies
         }
     }
 }
@@ -1377,7 +1278,6 @@ pub enum EnqueueResult {
         package_id: PackageID,
         resolution: Resolution,
     },
-    Pending(DependencyID),
     NotFound,
     Failure(bun_core::Error),
 }
@@ -1399,7 +1299,7 @@ pub trait AutoInstaller {
     fn lockfile_package_resolutions(&self, id: PackageID) -> ResolutionSlice;
     fn lockfile_package_resolution(&self, id: PackageID) -> Resolution;
     fn lockfile_dependencies_buf(&self) -> &[Dependency];
-    fn lockfile_resolutions_buf(&self) -> &[PackageID];
+    fn lockfile_resolutions_buf(&self) -> &[OptionalPackageID];
     fn lockfile_string_bytes(&self) -> &[u8];
     /// `version_buf` holds the strings `version` was parsed against.
     fn lockfile_resolve(
@@ -1410,25 +1310,22 @@ pub trait AutoInstaller {
     ) -> Option<PackageID>;
 
     // ── PackageManager ops ────────────────────────────────────────────────
-    fn set_on_wake(&mut self, handler: WakeHandler);
     /// Returns the folder that `bun install` would link `name` to: a workspace, or the target of
     /// `file:` or `link:`. `package_json_dir` is `None` unless the package.json is the project's.
-    fn project_folder<'b>(
+    fn project_folder(
         &mut self,
         name: &[u8],
         version: &DependencyVersion,
         version_buf: &[u8],
         package_json_dir: Option<&[u8]>,
-        buf: &'b mut [u8],
-    ) -> Option<&'b [u8]>;
+    ) -> Option<bun_paths::Path>;
     /// Returns the package's folder in the cache. An npm package that is not cached yet is
     /// downloaded first, and the call blocks until that finishes.
-    fn path_for_resolution<'b>(
+    fn path_for_resolution(
         &mut self,
         package_id: PackageID,
         resolution: &Resolution,
-        buf: &'b mut [u8],
-    ) -> core::result::Result<&'b [u8], bun_core::Error>;
+    ) -> core::result::Result<bun_paths::Path, bun_core::Error>;
     fn get_preinstall_state(&self, package_id: PackageID) -> PreinstallState;
     /// `package_json_dir` means the same as in `project_folder`. The path of a `file:` tarball is
     /// relative to it.
@@ -1449,7 +1346,7 @@ pub trait AutoInstaller {
         name_hash: Option<u64>,
         version: &[u8],
         sliced: &bun_semver::SlicedString,
-        log: Option<&mut bun_ast::Log>,
+        log: Option<&bun_ast::Log>,
     ) -> Option<DependencyVersion>;
     /// A package's own `version`: records nothing.
     fn parse_dependency_with_tag(
@@ -1459,7 +1356,7 @@ pub trait AutoInstaller {
         version: &[u8],
         tag: DependencyVersionTag,
         sliced: &bun_semver::SlicedString,
-        log: Option<&mut bun_ast::Log>,
+        log: Option<&bun_ast::Log>,
     ) -> Option<DependencyVersion>;
     /// Pure string
     /// classification, but the table lives in `bun_install`.

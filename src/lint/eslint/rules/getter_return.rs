@@ -6,8 +6,8 @@ pub struct GetterReturn {
     allows_implicit: bool,
 }
 
-const EXPECTED: Message = Message::new("expected", "Expected to return a value in {{name}}.");
-const EXPECTED_ALWAYS: Message = Message::new(
+const EXPECTED: &Message = &Message::new("expected", "Expected to return a value in {{name}}.");
+const EXPECTED_ALWAYS: &Message = &Message::new(
     "expectedAlways",
     "Expected {{name}} to always return a value.",
 );
@@ -174,7 +174,7 @@ impl Rule for GetterReturn {
 impl GetterReturn {
     #[inline(never)]
     fn check<'a>(&self, func: Func<'a>, cx: &Cx<'a, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             if is_getter_for_oxlint(func) {
                 self.check_as_oxlint(func, cx);
             }

@@ -7,7 +7,7 @@
 //! Mirrors `isBlockScopedNameDeclaredBeforeUse`, `checkConstEnumAccess`, `checkElementAccessExpression`,
 //! `initializeChecker`, `addUndefinedToGlobalsOrErrorOnRedeclaration`, `getCannotFindNameDiagnosticForName`,
 //! `checkAndReportErrorForUsingTypeAsValue`, `maybeMappedType`, `allTypesAssignableToKindEx`,
-//! `onSuccessfullyResolvedSymbol`, `checkImportEqualsDeclaration` and `markJsxAliasReferenced` in TypeScript 7.0.2's
+//! `onSuccessfullyResolvedSymbol`, `checkImportEqualsDeclaration` and `markJsxAliasReferenced` in TypeScript 7.1's
 //! checker.go, and `Resolve` in its nameresolver.go.
 //!
 //! Runs after the passes that report unresolved names, because it rewords some of their diagnostics.
@@ -15,6 +15,7 @@
 use super::errors_names_and_exports::is_valid_type_only_alias_use_site;
 use super::*;
 use crate::bind::{Decl, ScopeId, ScopeKind};
+use crate::check::errors_jsx::JsxFactory;
 use crate::program::SymbolTable;
 
 /// `isInRightSideOfImportOrExportAssignment`
@@ -41,6 +42,7 @@ impl Checker<'_, '_> {
         // files too. The other passes only support source files.
         if hir.kind == FileKind::Declaration {
             self.check_built_in_global_names(file);
+            self.check_umd_globals(file);
             return;
         }
         self.check_built_in_global_names(file);
@@ -65,7 +67,7 @@ impl Checker<'_, '_> {
         // `resolveName(node, GetFirstIdentifier(node).Text(), SymbolFlagsAlias, nil, false, true)`
         let first = first_identifier(hir, e);
         let resolves_to_import = match hir[first].kind {
-            ExprKind::Ident(name) if files.options.verbatim_module_syntax => {
+            ExprKind::Ident(name) if self.module_options(file).verbatim_module_syntax => {
                 let scope = self.enclosing_scope_of_expr(file, first);
                 let lookup = &mut |table: SymbolTable, entry: Option<Sym>, meaning: SymFlags| {
                     // `excludeGlobals`
@@ -83,7 +85,7 @@ impl Checker<'_, '_> {
         for &(_, end) in non_null_ends_in(hir, e) {
             let (start, _) = self.get_error_range_for_node(file, node);
             self.error_at((file, start, end), 2475, &[]);
-            if files.options.isolated_modules_reported
+            if self.module_options(file).isolated_modules_reported
                 && self.aliases_is_ambient_const_enum(symbol)
                 && !is_valid_type_only_alias_use_site(hir, node)
             {
@@ -104,8 +106,8 @@ impl Checker<'_, '_> {
                 self.error(file, node, 2475, &[]);
             }
             // Imports of ambient `const` enums are checked in `checkAliasSymbol`.
-            if (files.options.isolated_modules_reported
-                || files.options.verbatim_module_syntax && ok && !resolves_to_import)
+            if (self.module_options(file).isolated_modules_reported
+                || self.module_options(file).verbatim_module_syntax && ok && !resolves_to_import)
                 && self.aliases_is_ambient_const_enum(symbol)
                 && !is_valid_type_only_alias_use_site(hir, node)
             {
@@ -165,10 +167,31 @@ impl Checker<'_, '_> {
     /// `Resolve`, at an enum declaration: 1281.
     fn check_names_from_other_files(&mut self, file: FileId) {
         let (hir, bound, files) = (self.hir(file), self.bound(file), self.files());
-        if !files.options.isolated_modules || hir.enums.is_empty() {
+        if !self.module_options(file).isolated_modules || hir.enums.is_empty() {
             return;
         }
-        for &(e, scope) in &bound.free_idents {
+        let enums = hir.enums.iter().zip(bound.enum_symbol.iter());
+        let merged = enums.filter(|&(_, &symbol)| {
+            symbol.is_some() && bound.symbol(symbol).flags.contains(SymFlags::MERGED)
+        });
+        let merged: Vec<_> = merged.map(|(it, _)| hir[it.stmt].loc).collect();
+        if merged.is_empty() {
+            return;
+        }
+        // A name that the file declares farther out.
+        let index = self.exprs_by_kind(file);
+        let idents = index.of(ExprTag::Ident).iter();
+        let declared = idents.filter_map(|&e| {
+            let pos = hir[e].pos;
+            if !merged.iter().any(|it| it.pos <= pos && pos < it.end) {
+                return None;
+            }
+            bound.symbol_of_expr(e).some()?;
+            self.value_of_other_declaration(file, e)?;
+            Some((e, self.enclosing_scope_of_expr(file, e)))
+        });
+        let declared: Vec<_> = declared.collect();
+        for (e, scope) in bound.free_idents.iter().copied().chain(declared) {
             let ExprKind::Ident(name) = hir[e].kind else {
                 continue;
             };
@@ -282,22 +305,22 @@ impl Checker<'_, '_> {
     /// fragment factory at an opening fragment.
     fn check_jsx_factories(&mut self, file: FileId) {
         let (hir, bound, files) = (self.hir(file), self.bound(file), self.files());
-        let options = &files.options;
+        let options = self.module_options(file);
         // `jsxFactoryRefErr`: otherwise `Resolve` doesn't report anything.
         if hir.jsx.is_empty() || options.jsx != crate::resolve::JsxEmit::React {
             return;
         }
         // `getJsxNamespaceContainerForImplicitImport`
-        let path = files.module(file).file_name();
+        let path = files.module(file).language_file_name();
         let implicit_import = crate::program::jsx_runtime_of(options, hir, &files.atoms)
-            .filter(|_| crate::resolve::is_jsx_file_name(path))
+            .filter(|_| crate::resolve::imports_jsx_runtime(path))
             .and_then(|spec| files.module_of_specifier(file, self.atoms().intern(&spec)));
         if implicit_import.is_some() {
             return;
         }
         let (factory, fragment_factory) = (
-            super::errors_jsx::jsx_namespace(files, self.atoms(), hir, false),
-            super::errors_jsx::jsx_namespace(files, self.atoms(), hir, true),
+            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, JsxFactory::Element),
+            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, JsxFactory::Fragment),
         );
         let looks_up_fragment_factory =
             fragment_factory != factory && self.atoms().bytes(fragment_factory) != b"null";
@@ -440,7 +463,7 @@ pub(super) fn resolves_to_umd_global(
     name: Atom,
     meaning: SymFlags,
 ) -> bool {
-    !files.options.allow_umd_global_access
+    !files.module_options(file).allow_umd_global_access
         && files.module(file).is_module()
         && umd_global(files, name).is_some_and(|global| {
             // `getSymbol`: an alias is matched by its target's meaning, which is every meaning if it can't be resolved.

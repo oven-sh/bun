@@ -1,10 +1,11 @@
+use bun_sort::SortByNumber;
 use bun_core::strings;
 use bun_lint::prelude::*;
 
 /// Disallow multiline strings.
 pub struct NoMultiStr;
 
-const MULTILINE_STRING: Message = Message::new(
+const MULTILINE_STRING: &Message = &Message::new(
     "multilineString",
     "Multiline support is limited to browsers supporting ES5 only.",
 );
@@ -26,7 +27,7 @@ fn is_in_jsx(e: Expr) -> bool {
 fn report_span(string: Span, file: &File) -> Span {
     let text = file.slice(string);
     let is_linebreak = |at: &usize| matches!(text.get(*at..), Some([b'\n' | b'\r', ..] | [0xE2, 0x80, 0xA8 | 0xA9, ..]));
-    match (1..text.len()).find(is_linebreak).filter(|_| file.language().is_oxlint) {
+    match (1..text.len()).find(is_linebreak).filter(|_| file.language().is_oxlint()) {
         Some(at) => Span::new(string.start + at as u32 - 1, string.start + at as u32),
         None => string,
     }
@@ -69,7 +70,7 @@ impl Rule for NoMultiStr {
 
     // Checks the strings that aren't expressions: keys, module specifiers, literal types.
     fn finish(&self, cx: &mut Cx<'_, Self>) {
-        cx.state.sort_unstable();
+        cx.state.sort_numbers();
         for token in cx.file().tokens() {
             if token.kind() == TokenKind::String
                 && strings::contains_js_line_break(token.text())

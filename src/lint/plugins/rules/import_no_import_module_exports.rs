@@ -1,6 +1,6 @@
 use crate::import_minimatch::Glob;
 use crate::import_package_path::read_pkg_up;
-use bun_lint::modules::{Lookup, Modules};
+use bun_lint::modules::{Lookup, ModuleSystem, Modules};
 use bun_lint::paths;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
@@ -11,7 +11,7 @@ pub struct NoImportModuleExports {
     exceptions: Vec<Glob>,
 }
 
-const NO_IMPORT: Message = Message::new(
+const NO_IMPORT: &Message = &Message::new(
     "",
     "Cannot use import declarations in modules that export using CommonJS \
      (module.exports = 'foo' or exports.bar = 'hi')",
@@ -27,10 +27,10 @@ fn get_entry_point(modules: &dyn Modules, file_name: &[u8]) -> Option<Vec<u8>> {
         return None;
     };
     // With no extensions to try, a path only resolves to itself, and only if it's a file.
-    let (lookup, is_require) = (Lookup::Node(SmallVec::new()), true);
+    let (lookup, module_system) = (Lookup::Node(SmallVec::new()), ModuleSystem::Require);
     let try_file = |path: Vec<u8>| {
         modules
-            .resolve_file(&pkg_path, &path, is_require, &lookup)
+            .resolve_file(&pkg_path, &path, module_system, &lookup)
             .filter(|it| *it == path)
     };
     let try_extensions = |path: &[u8]| {

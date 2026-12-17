@@ -21,7 +21,7 @@ bun_parsers.workspace = true
 bstr.workspace = true
 bitflags.workspace = true
 smallvec.workspace = true
-rustc-hash = "2"
+rustc-hash.workspace = true
 
 [lints]
 workspace = true

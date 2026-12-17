@@ -60,9 +60,9 @@ pub struct GenericBorder<S, const P: u8> {
 
 impl<S, const P: u8> super::GenericBorderImpl for GenericBorder<S, P>
 where
-    S: css::generic::Parse + css::generic::ToCss + Default + PartialEq,
+    S: for<'bump> css::generic::Parse<'bump> + css::generic::ToCss + Default + PartialEq,
 {
-    fn parse(input: &mut Parser) -> CssResult<Self> {
+    fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         // Order doesn't matter
         let mut color: Option<CssColor> = None;
         let mut style: Option<S> = None;
@@ -139,8 +139,7 @@ where
 
 impl<S, const P: u8> GenericBorder<S, P>
 where
-    S: css::generic::Parse
-        + css::generic::ToCss
+    S: css::generic::ToCss
         + Default
         + PartialEq
         + for<'b> css::generics::DeepClone<'b>
@@ -439,16 +438,39 @@ impl BorderShorthand {
     }
 
     fn is_valid(&self) -> bool {
-        self.width.is_some() && self.style.is_some() && self.color.is_some()
+        self.valid().is_some()
     }
 
-    /// Generic over the `P` const param so the same `BorderShorthand` data
+    fn valid(&self) -> Option<ValidBorder<'_>> {
+        Some(ValidBorder {
+            width: self.width.as_ref()?,
+            style: self.style.as_ref()?,
+            color: self.color.as_ref()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ValidBorder<'a> {
+    width: &'a BorderSideWidth,
+    style: &'a LineStyle,
+    color: &'a CssColor,
+}
+
+impl ValidBorder<'_> {
+    fn eql(self, rhs: ValidBorder<'_>) -> bool {
+        css::generic::eql(self.width, rhs.width)
+            && css::generic::eql(self.style, rhs.style)
+            && css::generic::eql(self.color, rhs.color)
+    }
+
+    /// Generic over the `P` const param so the same data
     /// can populate any of `BorderTop`/`BorderLeft`/.../`Border`.
-    fn to_border<const P: u8>(&self, arena: &Bump) -> GenericBorder<LineStyle, P> {
+    fn to_border<const P: u8>(self, arena: &Bump) -> GenericBorder<LineStyle, P> {
         GenericBorder {
-            width: css::generic::deep_clone(&self.width, arena).unwrap(),
-            style: css::generic::deep_clone(&self.style, arena).unwrap(),
-            color: css::generic::deep_clone(&self.color, arena).unwrap(),
+            width: css::generic::deep_clone(self.width, arena),
+            style: css::generic::deep_clone(self.style, arena),
+            color: css::generic::deep_clone(self.color, arena),
         }
     }
 }
@@ -459,7 +481,7 @@ impl BorderShorthand {
 
 bitflags::bitflags! {
     #[derive(Default, Clone, Copy)]
-    struct BorderProperty: u32 {
+    pub(crate) struct BorderProperty: u32 {
         const TOP_COLOR          = 1 << 0;
         const BOTTOM_COLOR       = 1 << 1;
         const LEFT_COLOR         = 1 << 2;
@@ -535,7 +557,7 @@ bitflags::bitflags! {
 }
 
 impl BorderProperty {
-    fn try_from_property_id(property_id: PropertyIdTag) -> Option<Self> {
+    pub(crate) const fn try_from_property_id(property_id: PropertyIdTag) -> Option<Self> {
         // An explicit match over every PropertyIdTag whose name starts
         // with "border" and has a matching const above — keep in sync when new
         // Border* PropertyIdTag variants are added.
@@ -595,7 +617,7 @@ impl BorderProperty {
 // ──────────────────────────────────────────────────────────────────────────
 
 #[derive(Default)]
-pub struct BorderHandler {
+pub struct BorderHandler<'bump> {
     border_top: BorderShorthand,
     border_bottom: BorderShorthand,
     border_left: BorderShorthand,
@@ -605,9 +627,11 @@ pub struct BorderHandler {
     border_inline_start: BorderShorthand,
     border_inline_end: BorderShorthand,
     category: PropertyCategory,
-    border_image_handler: BorderImageHandler,
-    border_radius_handler: BorderRadiusHandler,
+    border_image_handler: BorderImageHandler<'bump>,
+    border_radius_handler: BorderRadiusHandler<'bump>,
     flushed_properties: BorderProperty,
+    /// `border` also resets `border-image`, so `flush` writes one only if the rule did.
+    has_border_shorthand: bool,
     has_any: bool,
 }
 
@@ -623,15 +647,18 @@ mod border_handler_body {
 
     // Route the large `Property` enum construction through a non-inlined
     // callee so each temporary lives in the helper's frame, not in
-    // `flush_logical`'s 146 KB monolith (clippy::large_stack_frames).
+    // `flush_logical`'s 146 KB monolith (clippy::large_unopt_stack_frames).
     #[inline(never)]
-    fn dest_push_with(dest: &mut DeclarationList, mk: impl FnOnce() -> Property) {
+    fn dest_push_with<'bump>(
+        dest: &mut DeclarationList<'bump>,
+        mk: impl FnOnce() -> Property<'bump>,
+    ) {
         dest.push(mk());
     }
     #[inline(never)]
-    fn ctx_add_logical_with(
-        ctx: &mut PropertyHandlerContext,
-        mk: impl FnOnce() -> (Property, Property),
+    fn ctx_add_logical_with<'bump>(
+        ctx: &mut PropertyHandlerContext<'_, 'bump>,
+        mk: impl FnOnce() -> (Property<'bump>, Property<'bump>),
     ) {
         let (a, b) = mk();
         ctx.add_logical_rule(a, b);
@@ -642,12 +669,13 @@ mod border_handler_body {
         // BorderShorthand pointers are passed separately.
         flushed_properties: &'a mut BorderProperty,
         dest: &'a mut DeclarationList<'bump>,
-        ctx: &'a mut PropertyHandlerContext<'ctx>,
+        ctx: &'a mut PropertyHandlerContext<'ctx, 'bump>,
         // `arena` field dropped from PropertyHandlerContext; the
         // arena is recovered once via `dest.bump()` and threaded here.
         arena: &'bump Bump,
         logical_supported: bool,
         logical_shorthand_supported: bool,
+        has_border_shorthand: bool,
     }
 
     // `f.logicalProp(ltr, ltr_key, rtl, rtl_key, val)` — ltr_key/rtl_key were unused.
@@ -703,7 +731,7 @@ mod border_handler_body {
             let f = &mut *$f;
             let arena = f.arena;
             f.flushed_properties
-                .insert(BorderProperty::try_from_property_id(PropertyIdTag::$p).unwrap());
+                .insert(const { BorderProperty::try_from_property_id(PropertyIdTag::$p).unwrap() });
             dest_push_with(f.dest, || Property::$p(__val.deep_clone(arena)));
         }};
     }
@@ -713,10 +741,9 @@ mod border_handler_body {
         ($f:expr, $p:ident, $val:expr) => {{
             let mut val = $val;
             let f = &mut *$f;
-            if !f
-                .flushed_properties
-                .contains(BorderProperty::try_from_property_id(PropertyIdTag::$p).unwrap())
-            {
+            if !f.flushed_properties.contains(
+                const { BorderProperty::try_from_property_id(PropertyIdTag::$p).unwrap() },
+            ) {
                 let fbs = val.get_fallbacks(f.arena, &f.ctx.targets);
                 for fallback in css::generic::slice(&fbs) {
                     dest_push_with(f.dest, || Property::$p(fallback.clone()));
@@ -938,17 +965,10 @@ mod border_handler_body {
         // State.logicalShorthand
         macro_rules! logical_shorthand {
             ($P:ident, $prop_name:ident, $key:ident, $start:expr, $end:expr) => {{
-                let has_prop = $start.$key.is_some() && $end.$key.is_some();
-                if has_prop {
-                    fc_prop!(
-                        f,
-                        $prop_name,
-                        $P {
-                            start: $start.$key.take().unwrap(),
-                            end: $end.$key.take().unwrap(),
-                        }
-                    );
-                    $end.$key = None;
+                if let Some(start) = $start.$key.take_if(|_| $end.$key.is_some())
+                    && let Some(end) = $end.$key.take()
+                {
+                    fc_prop!(f, $prop_name, $P { start, end });
                 }
             }};
         }
@@ -965,18 +985,18 @@ mod border_handler_body {
         // State.side_diff
         macro_rules! side_diff {
             ($border:expr, $other:expr, $prop_name:ident, $width:ident, $style:ident, $color:ident) => {{
-                let eq_width = css::generic::eql(&$border.width, &$other.width);
-                let eq_style = css::generic::eql(&$border.style, &$other.style);
-                let eq_color = css::generic::eql(&$border.color, &$other.color);
+                let eq_width = css::generic::eql($border.width, $other.width);
+                let eq_style = css::generic::eql($border.style, $other.style);
+                let eq_color = css::generic::eql($border.color, $other.color);
 
                 // If only one of the sub-properties is different, only emit that.
                 // Otherwise, emit the full border value.
                 if eq_width && eq_style {
-                    fc_prop!(f, $color, css::generic::deep_clone(&$other.color, f.arena).unwrap());
+                    fc_prop!(f, $color, css::generic::deep_clone($other.color, f.arena));
                 } else if eq_width && eq_color {
-                    fc_prop!(f, $style, css::generic::deep_clone(&$other.style, f.arena).unwrap());
+                    fc_prop!(f, $style, css::generic::deep_clone($other.style, f.arena));
                 } else if eq_style && eq_color {
-                    fc_prop!(f, $width, css::generic::deep_clone(&$other.width, f.arena).unwrap());
+                    fc_prop!(f, $width, css::generic::deep_clone($other.width, f.arena));
                 } else {
                     fc_prop!(f, $prop_name, $other.to_border(f.arena));
                 }
@@ -1007,8 +1027,8 @@ mod border_handler_body {
         // State.side
         macro_rules! side {
             ($val:expr, $short:ident, $width:ident, $style:ident, $color:ident) => {{
-                if $val.is_valid() {
-                    fc_prop!(f, $short, $val.to_border(f.arena));
+                if let Some(border) = $val.valid() {
+                    fc_prop!(f, $short, border.to_border(f.arena));
                 } else {
                     if let Some(sty) = &$val.style {
                         fc_prop!(f, $style, sty.deep_clone(f.arena));
@@ -1029,133 +1049,158 @@ mod border_handler_body {
         // If both values of an inline logical property are equal, then we can just convert them to physical properties.
         macro_rules! inline_prop {
             ($key:ident, $left:ident, $right:ident) => {{
-                if inline_start.$key.is_some()
-                    && css::generic::eql(&inline_start.$key, &inline_end.$key)
+                if css::generic::eql(&inline_start.$key, &inline_end.$key)
+                    && let (Some(start), Some(end)) = (inline_start.$key.take(), inline_end.$key.take())
                 {
-                    fc_prop!(f, $left, inline_start.$key.take().unwrap());
-                    fc_prop!(f, $right, inline_end.$key.take().unwrap());
+                    fc_prop!(f, $left, start);
+                    fc_prop!(f, $right, end);
                 }
             }};
         }
 
-        if block_start.is_valid()
-            && block_end.is_valid()
-            && inline_start.is_valid()
-            && inline_end.is_valid()
+        let valid = match (block_start.valid(), block_end.valid(), inline_start.valid(), inline_end.valid()) {
+            (Some(top), Some(bottom), Some(left), Some(right)) => Some([top, bottom, left, right]),
+            _ => None,
+        };
+        let all_valid = valid.is_some();
+
+        if let Some([top, bottom, left, right]) = valid
+            && f.has_border_shorthand
         {
-            let top_eq_bottom = block_start.eql(block_end);
-            let left_eq_right = inline_start.eql(inline_end);
-            let top_eq_left = block_start.eql(inline_start);
-            let top_eq_right = block_start.eql(inline_end);
-            let bottom_eq_left = block_end.eql(inline_start);
-            let bottom_eq_right = block_end.eql(inline_end);
+            let top_eq_bottom = top.eql(bottom);
+            let left_eq_right = left.eql(right);
+            let top_eq_left = top.eql(left);
+            let top_eq_right = top.eql(right);
+            let bottom_eq_left = bottom.eql(left);
+            let bottom_eq_right = bottom.eql(right);
 
             if top_eq_bottom && top_eq_left && top_eq_right {
-                fc_prop!(f, Border, block_start.to_border(f.arena));
+                fc_prop!(f, Border, top.to_border(f.arena));
             } else if top_eq_bottom && top_eq_left {
-                fc_prop!(f, Border, block_start.to_border(f.arena));
-                side_diff!(block_start, inline_end, $inline_end_prop, $inline_end_width, $inline_end_style, $inline_end_color);
+                fc_prop!(f, Border, top.to_border(f.arena));
+                side_diff!(top, right, $inline_end_prop, $inline_end_width, $inline_end_style, $inline_end_color);
             } else if top_eq_bottom && top_eq_right {
-                fc_prop!(f, Border, block_start.to_border(f.arena));
-                side_diff!(block_start, inline_start, $inline_start_prop, $inline_start_width, $inline_start_style, $inline_start_color);
+                fc_prop!(f, Border, top.to_border(f.arena));
+                side_diff!(top, left, $inline_start_prop, $inline_start_width, $inline_start_style, $inline_start_color);
             } else if left_eq_right && bottom_eq_left {
-                fc_prop!(f, Border, inline_start.to_border(f.arena));
-                side_diff!(inline_start, block_start, $block_start_prop, $block_start_width, $block_start_style, $block_start_color);
+                fc_prop!(f, Border, left.to_border(f.arena));
+                side_diff!(left, top, $block_start_prop, $block_start_width, $block_start_style, $block_start_color);
             } else if left_eq_right && top_eq_left {
-                fc_prop!(f, Border, inline_start.to_border(f.arena));
-                side_diff!(inline_start, block_end, $block_end_prop, $block_end_width, $block_end_style, $block_end_color);
+                fc_prop!(f, Border, left.to_border(f.arena));
+                side_diff!(left, bottom, $block_end_prop, $block_end_width, $block_end_style, $block_end_color);
             } else if top_eq_bottom {
-                prop_diff!(block_start, {
+                prop_diff!(top, {
                     // Try to use border-inline shorthands for the opposite direction if possible
                     let mut handled = false;
                     if $is_logical {
                         let mut diff: u32 = 0;
-                        if !css::generic::eql(&inline_start.width, &block_start.width)
-                            || !css::generic::eql(&inline_end.width, &block_start.width)
+                        if !css::generic::eql(left.width, top.width)
+                            || !css::generic::eql(right.width, top.width)
                         {
                             diff += 1;
                         }
-                        if !css::generic::eql(&inline_start.style, &block_start.style)
-                            || !css::generic::eql(&inline_end.style, &block_start.style)
+                        if !css::generic::eql(left.style, top.style)
+                            || !css::generic::eql(right.style, top.style)
                         {
                             diff += 1;
                         }
-                        if !css::generic::eql(&inline_start.color, &block_start.color)
-                            || !css::generic::eql(&inline_end.color, &block_start.color)
+                        if !css::generic::eql(left.color, top.color)
+                            || !css::generic::eql(right.color, top.color)
                         {
                             diff += 1;
                         }
 
                         if diff == 1 {
-                            if !css::generic::eql(&inline_start.width, &block_start.width) {
+                            if !css::generic::eql(left.width, top.width) {
                                 fc_prop!(f, BorderInlineWidth, BorderInlineWidth {
-                                    start: inline_start.width.as_ref().unwrap().deep_clone(f.arena),
-                                    end: inline_end.width.as_ref().unwrap().deep_clone(f.arena),
+                                    start: left.width.deep_clone(f.arena),
+                                    end: right.width.deep_clone(f.arena),
                                 });
                                 handled = true;
-                            } else if !css::generic::eql(&inline_start.style, &block_start.style) {
+                            } else if !css::generic::eql(left.style, top.style) {
                                 fc_prop!(f, BorderInlineStyle, BorderInlineStyle {
-                                    start: inline_start.style.as_ref().unwrap().deep_clone(f.arena),
-                                    end: inline_end.style.as_ref().unwrap().deep_clone(f.arena),
+                                    start: left.style.deep_clone(f.arena),
+                                    end: right.style.deep_clone(f.arena),
                                 });
                                 handled = true;
-                            } else if !css::generic::eql(&inline_start.color, &block_start.color) {
+                            } else if !css::generic::eql(left.color, top.color) {
                                 fc_prop!(f, BorderInlineColor, BorderInlineColor {
-                                    start: inline_start.color.as_ref().unwrap().deep_clone(f.arena),
-                                    end: inline_end.color.as_ref().unwrap().deep_clone(f.arena),
+                                    start: left.color.deep_clone(f.arena),
+                                    end: right.color.deep_clone(f.arena),
                                 });
                                 handled = true;
                             }
                         } else if diff > 1
-                            && css::generic::eql(&inline_start.width, &inline_end.width)
-                            && css::generic::eql(&inline_start.style, &inline_end.style)
-                            && css::generic::eql(&inline_start.color, &inline_end.color)
+                            && css::generic::eql(left.width, right.width)
+                            && css::generic::eql(left.style, right.style)
+                            && css::generic::eql(left.color, right.color)
                         {
-                            fc_prop!(f, BorderInline, inline_start.to_border(f.arena));
+                            fc_prop!(f, BorderInline, left.to_border(f.arena));
                             handled = true;
                         }
                     }
 
                     if !handled {
-                        side_diff!(block_start, inline_start, $inline_start_prop, $inline_start_width, $inline_start_style, $inline_start_color);
-                        side_diff!(block_start, inline_end, $inline_end_prop, $inline_end_width, $inline_end_style, $inline_end_color);
+                        side_diff!(top, left, $inline_start_prop, $inline_start_width, $inline_start_style, $inline_start_color);
+                        side_diff!(top, right, $inline_end_prop, $inline_end_width, $inline_end_style, $inline_end_color);
                     }
                 }, true);
             } else if left_eq_right {
-                prop_diff!(inline_start, {
+                prop_diff!(left, {
                     // We know already that top != bottom, so no need to try to use border-block.
-                    side_diff!(inline_start, block_start, $block_start_prop, $block_start_width, $block_start_style, $block_start_color);
-                    side_diff!(inline_start, block_end, $block_end_prop, $block_end_width, $block_end_style, $block_end_color);
+                    side_diff!(left, top, $block_start_prop, $block_start_width, $block_start_style, $block_start_color);
+                    side_diff!(left, bottom, $block_end_prop, $block_end_width, $block_end_style, $block_end_color);
                 }, true);
             } else if bottom_eq_right {
-                prop_diff!(block_end, {
-                    side_diff!(block_end, block_start, $block_start_prop, $block_start_width, $block_start_style, $block_start_color);
-                    side_diff!(block_end, inline_start, $inline_start_prop, $inline_start_width, $inline_start_style, $inline_start_color);
+                prop_diff!(bottom, {
+                    side_diff!(bottom, top, $block_start_prop, $block_start_width, $block_start_style, $block_start_color);
+                    side_diff!(bottom, left, $inline_start_prop, $inline_start_width, $inline_start_style, $inline_start_color);
                 }, true);
             } else {
-                prop_diff!(block_start, {
-                    fc_prop!(f, $block_start_prop, block_start.to_border(f.arena));
-                    fc_prop!(f, $block_end_prop, block_end.to_border(f.arena));
-                    fc_prop!(f, $inline_start_prop, inline_start.to_border(f.arena));
-                    fc_prop!(f, $inline_end_prop, inline_end.to_border(f.arena));
-                }, false);
+                prop_diff!(top, {
+                    fc_prop!(f, $block_end_prop, bottom.to_border(f.arena));
+                    if !top_eq_left {
+                        fc_prop!(f, $inline_start_prop, left.to_border(f.arena));
+                    }
+                    if !top_eq_right {
+                        fc_prop!(f, $inline_end_prop, right.to_border(f.arena));
+                    }
+                }, true);
             }
+        } else if let Some([top, bottom, left, right]) = valid
+            && !$is_logical
+            && !(is_eq!(width) || is_eq!(style) || is_eq!(color))
+            && !(top.eql(bottom) && left.eql(right))
+        {
+            // Shorter than `border-style`, `border-width` and `border-color` of several values.
+            fc_prop!(f, $block_start_prop, top.to_border(f.arena));
+            fc_prop!(f, $block_end_prop, bottom.to_border(f.arena));
+            fc_prop!(f, $inline_start_prop, left.to_border(f.arena));
+            fc_prop!(f, $inline_end_prop, right.to_border(f.arena));
         } else {
-            shorthand!(BorderStyle, BorderStyle, style);
-            shorthand!(BorderWidth, BorderWidth, width);
-            shorthand!(BorderColor, BorderColor, color);
+            // Complete logical sides that differ are shorter as `border-block` and `border-inline`.
+            if !$is_logical
+                || !all_valid
+                || (block_start.eql(block_end)
+                    && block_start.eql(inline_start)
+                    && block_start.eql(inline_end))
+            {
+                shorthand!(BorderStyle, BorderStyle, style);
+                shorthand!(BorderWidth, BorderWidth, width);
+                shorthand!(BorderColor, BorderColor, color);
+            }
 
-            if $is_logical && block_start.eql(block_end) && block_start.is_valid() {
+            if $is_logical && block_start.eql(block_end) && let Some(border) = block_start.valid() {
                 if f.logical_supported {
                     if f.logical_shorthand_supported {
-                        fc_prop!(f, BorderBlock, block_start.to_border(f.arena));
+                        fc_prop!(f, BorderBlock, border.to_border(f.arena));
                     } else {
-                        fc_prop!(f, BorderBlockStart, block_start.to_border(f.arena));
-                        fc_prop!(f, BorderBlockEnd, block_start.to_border(f.arena));
+                        fc_prop!(f, BorderBlockStart, border.to_border(f.arena));
+                        fc_prop!(f, BorderBlockEnd, border.to_border(f.arena));
                     }
                 } else {
-                    fc_prop!(f, BorderTop, block_start.to_border(f.arena));
-                    fc_prop!(f, BorderBottom, block_start.to_border(f.arena));
+                    fc_prop!(f, BorderTop, border.to_border(f.arena));
+                    fc_prop!(f, BorderBottom, border.to_border(f.arena));
                 }
             } else {
                 if $is_logical
@@ -1172,17 +1217,17 @@ mod border_handler_body {
                 side!(block_end, $block_end_prop, $block_end_width, $block_end_style, $block_end_color);
             }
 
-            if $is_logical && inline_start.eql(inline_end) && inline_start.is_valid() {
+            if $is_logical && inline_start.eql(inline_end) && let Some(border) = inline_start.valid() {
                 if f.logical_supported {
                     if f.logical_shorthand_supported {
-                        fc_prop!(f, BorderInline, inline_start.to_border(f.arena));
+                        fc_prop!(f, BorderInline, border.to_border(f.arena));
                     } else {
-                        fc_prop!(f, BorderInlineStart, inline_start.to_border(f.arena));
-                        fc_prop!(f, BorderInlineEnd, inline_start.to_border(f.arena));
+                        fc_prop!(f, BorderInlineStart, border.to_border(f.arena));
+                        fc_prop!(f, BorderInlineEnd, border.to_border(f.arena));
                     }
                 } else {
-                    fc_prop!(f, BorderLeft, inline_start.to_border(f.arena));
-                    fc_prop!(f, BorderRight, inline_start.to_border(f.arena));
+                    fc_prop!(f, BorderLeft, border.to_border(f.arena));
+                    fc_prop!(f, BorderRight, border.to_border(f.arena));
                 }
             } else {
                 if $is_logical && !inline_start.is_valid() && !inline_end.is_valid() {
@@ -1205,12 +1250,12 @@ mod border_handler_body {
     }};
 }
 
-    impl BorderHandler {
+    impl<'bump> BorderHandler<'bump> {
         pub(crate) fn handle_property(
             &mut self,
-            property: &Property,
-            dest: &mut DeclarationList,
-            context: &mut PropertyHandlerContext,
+            property: &Property<'bump>,
+            dest: &mut DeclarationList<'bump>,
+            context: &mut PropertyHandlerContext<'_, 'bump>,
         ) -> bool {
             // `arena` field dropped from PropertyHandlerContext; the
             // arena is recovered via `dest.bump()` (DeclarationList = bumpalo::Vec).
@@ -1226,11 +1271,8 @@ mod border_handler_body {
 
                     if let Some(existing) = &self.$key.$prop {
                         if !existing.eql($val)
-                            && context.targets.browsers.is_some()
-                            && !css::generic::is_compatible(
-                                $val,
-                                &context.targets.browsers.unwrap(),
-                            )
+                            && let Some(browsers) = &context.targets.browsers
+                            && !css::generic::is_compatible($val, browsers)
                         {
                             self.flush(dest, context);
                         }
@@ -1423,14 +1465,26 @@ mod border_handler_body {
 
                     // Setting the `border` property resets `border-image`
                     self.border_image_handler.reset();
+                    self.has_border_shorthand = true;
                     self.has_any = true;
                 }
                 Property::Unparsed(val) => {
-                    if is_border_property(val.property_id.tag()) {
+                    if let Some(flag) = BorderProperty::try_from_property_id(val.property_id.tag())
+                    {
                         self.flush(dest, context);
-                        self.flush_unparsed(val, dest, context);
+                        if val.property_id.tag() == PropertyIdTag::Border {
+                            if val.is_always_valid() {
+                                self.border_image_handler.reset();
+                            } else {
+                                self.border_image_handler.flush(dest, context);
+                            }
+                        }
+                        self.flush_unparsed(val, flag, dest, context);
                     } else {
-                        if self.border_image_handler.will_flush(property) {
+                        if self
+                            .border_image_handler
+                            .will_flush(property, &context.targets)
+                        {
                             self.flush(dest, context);
                         }
                         return self
@@ -1442,7 +1496,10 @@ mod border_handler_body {
                     }
                 }
                 _ => {
-                    if self.border_image_handler.will_flush(property) {
+                    if self
+                        .border_image_handler
+                        .will_flush(property, &context.targets)
+                    {
                         self.flush(dest, context);
                     }
                     return self
@@ -1459,8 +1516,8 @@ mod border_handler_body {
 
         pub(crate) fn finalize(
             &mut self,
-            dest: &mut DeclarationList,
-            context: &mut PropertyHandlerContext,
+            dest: &mut DeclarationList<'bump>,
+            context: &mut PropertyHandlerContext<'_, 'bump>,
         ) {
             self.flush(dest, context);
             self.flushed_properties = BorderProperty::empty();
@@ -1468,15 +1525,22 @@ mod border_handler_body {
             self.border_radius_handler.finalize(dest, context);
         }
 
-        fn flush(&mut self, dest: &mut DeclarationList, context: &mut PropertyHandlerContext) {
+        fn flush(
+            &mut self,
+            dest: &mut DeclarationList<'bump>,
+            context: &mut PropertyHandlerContext<'_, 'bump>,
+        ) {
             if !self.has_any {
                 return;
             }
 
             self.has_any = false;
 
+            // A whole `border-image` behind it undoes the reset.
+            self.has_border_shorthand |= self.border_image_handler.will_flush_shorthand();
             self.flush_physical(dest, context);
             self.flush_logical(dest, context);
+            self.has_border_shorthand = false;
 
             let arena = dest.bump();
             self.border_top.reset(arena);
@@ -1492,8 +1556,8 @@ mod border_handler_body {
         #[inline(never)]
         fn flush_physical(
             &mut self,
-            dest: &mut DeclarationList,
-            context: &mut PropertyHandlerContext,
+            dest: &mut DeclarationList<'bump>,
+            context: &mut PropertyHandlerContext<'_, 'bump>,
         ) {
             let logical_supported = !context.should_compile_logical(Feature::LogicalBorders);
             let logical_shorthand_supported =
@@ -1509,6 +1573,7 @@ mod border_handler_body {
                 arena,
                 logical_supported,
                 logical_shorthand_supported,
+                has_border_shorthand: self.has_border_shorthand,
             };
 
             flush_category!(
@@ -1540,8 +1605,8 @@ mod border_handler_body {
         #[inline(never)]
         fn flush_logical(
             &mut self,
-            dest: &mut DeclarationList,
-            context: &mut PropertyHandlerContext,
+            dest: &mut DeclarationList<'bump>,
+            context: &mut PropertyHandlerContext<'_, 'bump>,
         ) {
             let logical_supported = !context.should_compile_logical(Feature::LogicalBorders);
             let logical_shorthand_supported =
@@ -1555,6 +1620,7 @@ mod border_handler_body {
                 arena,
                 logical_supported,
                 logical_shorthand_supported,
+                has_border_shorthand: self.has_border_shorthand,
             };
 
             flush_category!(
@@ -1585,29 +1651,29 @@ mod border_handler_body {
 
         fn flush_unparsed(
             &mut self,
-            unparsed: &UnparsedProperty,
-            dest: &mut DeclarationList,
-            context: &mut PropertyHandlerContext,
+            unparsed: &UnparsedProperty<'bump>,
+            flag: BorderProperty,
+            dest: &mut DeclarationList<'bump>,
+            context: &mut PropertyHandlerContext<'_, 'bump>,
         ) {
             let arena = dest.bump();
             let logical_supported = !context.should_compile_logical(Feature::LogicalBorders);
             if logical_supported {
                 let mut up = unparsed.deep_clone(arena);
-                context.add_unparsed_fallbacks(arena, &mut up);
-                self.flushed_properties
-                    .insert(BorderProperty::try_from_property_id(up.property_id.tag()).unwrap());
+                context.add_unparsed_fallbacks(arena, &mut up, dest.len());
+                self.flushed_properties.insert(flag);
                 dest.push(Property::Unparsed(up));
                 return;
             }
 
             macro_rules! prop {
                 ($id:ident) => {{
-                    let _ = &dest; // autofix
-                    let mut upppppppppp = unparsed.with_property_id(arena, PropertyId::$id);
-                    context.add_unparsed_fallbacks(arena, &mut upppppppppp);
-                    self.flushed_properties
-                        .insert(BorderProperty::try_from_property_id(PropertyIdTag::$id).unwrap());
-                    // Intentionally not pushed to dest (preserves existing behavior; likely a bug).
+                    let mut up = unparsed.with_property_id(arena, PropertyId::$id);
+                    context.add_unparsed_fallbacks(arena, &mut up, dest.len());
+                    self.flushed_properties.insert(
+                        const { BorderProperty::try_from_property_id(PropertyIdTag::$id).unwrap() },
+                    );
+                    dest.push(Property::Unparsed(up));
                 }};
             }
 
@@ -1651,68 +1717,11 @@ mod border_handler_body {
                 PropertyIdTag::BorderBlockEndStyle => prop!(BorderBottomStyle),
                 _ => {
                     let mut up = unparsed.deep_clone(arena);
-                    context.add_unparsed_fallbacks(arena, &mut up);
-                    self.flushed_properties.insert(
-                        BorderProperty::try_from_property_id(up.property_id.tag()).unwrap(),
-                    );
+                    context.add_unparsed_fallbacks(arena, &mut up, dest.len());
+                    self.flushed_properties.insert(flag);
                     dest.push(Property::Unparsed(up));
                 }
             }
         }
-    }
-
-    // ──────────────────────────────────────────────────────────────────────────
-    // is_border_property
-    // ──────────────────────────────────────────────────────────────────────────
-
-    fn is_border_property(property_id: PropertyIdTag) -> bool {
-        use PropertyIdTag as P;
-        matches!(
-            property_id,
-            P::BorderTopColor
-                | P::BorderBottomColor
-                | P::BorderLeftColor
-                | P::BorderRightColor
-                | P::BorderBlockStartColor
-                | P::BorderBlockEndColor
-                | P::BorderBlockColor
-                | P::BorderInlineStartColor
-                | P::BorderInlineEndColor
-                | P::BorderInlineColor
-                | P::BorderTopWidth
-                | P::BorderBottomWidth
-                | P::BorderLeftWidth
-                | P::BorderRightWidth
-                | P::BorderBlockStartWidth
-                | P::BorderBlockEndWidth
-                | P::BorderBlockWidth
-                | P::BorderInlineStartWidth
-                | P::BorderInlineEndWidth
-                | P::BorderInlineWidth
-                | P::BorderTopStyle
-                | P::BorderBottomStyle
-                | P::BorderLeftStyle
-                | P::BorderRightStyle
-                | P::BorderBlockStartStyle
-                | P::BorderBlockEndStyle
-                | P::BorderBlockStyle
-                | P::BorderInlineStartStyle
-                | P::BorderInlineEndStyle
-                | P::BorderInlineStyle
-                | P::BorderTop
-                | P::BorderBottom
-                | P::BorderLeft
-                | P::BorderRight
-                | P::BorderBlockStart
-                | P::BorderBlockEnd
-                | P::BorderInlineStart
-                | P::BorderInlineEnd
-                | P::BorderBlock
-                | P::BorderInline
-                | P::BorderWidth
-                | P::BorderStyle
-                | P::BorderColor
-                | P::Border
-        )
     }
 } // mod border_handler_body

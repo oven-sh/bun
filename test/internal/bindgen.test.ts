@@ -4,6 +4,7 @@ import { describe as describeAlways, expect, it as itAlways } from "bun:test";
 import { bunEnv, bunExe, runWithError, tempDir } from "harness";
 import { BlockList, SocketAddress } from "node:net";
 import { join } from "node:path";
+import { inspect, MIMEParams, MIMEType } from "node:util";
 import vm from "node:vm";
 import { rustIdent } from "../../src/codegen/bindgen-lib-internal.ts";
 import * as b from "../../src/codegen/bindgen-lib.ts";
@@ -109,16 +110,99 @@ itAlways("mistakes in a schema are errors when it loads", () => {
     "f: write what b.fn takes, without b.fn",
   );
   expect(() => b.namespace({ "not-a-name": {} })).toThrow("not-a-name: a function is named by an identifier");
+  for (const key of ["passThis", "passCallee", "export"]) {
+    expect(() => b.namespace({ f: { [key]: true } })).toThrow(`f: a function of a namespace has no ${key}`);
+  }
   expect(() => b.array(b.null)).toThrow("an array of nothing but null");
+  expect(() => b.array(b.i32.enforceRange(0, 100).nullable)).toThrow("the converter of a range takes no context");
   const stringOrBuffer = b.bytes({ from: ["string", "buffer"] });
   expect(() => b.array(stringOrBuffer)).toThrow("the bytes of a buffer are only for an argument");
   expect(() => b.dictionary({ bytes: stringOrBuffer })).toThrow("the bytes of a buffer are only for an argument");
   expect(() => b.union({ bytes: stringOrBuffer })).toThrow("the bytes of a buffer are only for an argument");
+  for (const [type, reason] of [
+    [b.i32.withValue, "b.bytes and .withValue are only for an argument"],
+    [b.i32.ifPassed, ".ifPassed is only for an argument"],
+    [b.string.owned, ".owned is only for an argument"],
+    [b.promisePtr("T"), "the context of a promise reaction is an argument, alone or with .withValue"],
+    [b.nativePromiseContext("T"), "the context of a promise reaction is an argument, alone or with .withValue"],
+  ] as const) {
+    expect(() => b.array(type)).toThrow(reason);
+    expect(() => b.dictionary({ member: type })).toThrow(`member: ${reason}`);
+    expect(() => b.fn({ returns: type, capability: "heap" })).toThrow(reason);
+  }
+  for (const type of [b.i32.withValue, b.string.owned, b.promisePtr("T")]) {
+    expect(() => b.union({ alternative: type, nothing: b.null })).toThrow("alternative: ");
+  }
+  expect(() => b.string.owned.optional).toThrow(".owned is only for an argument");
+  expect(() => b.promisePtr("T").nullable).toThrow("alone or with .withValue");
+  expect(() => b.dictionary({ text: b.string.owned.default("") })).toThrow("text: .owned is only for an argument");
+  expect(() => b.i32.withValue.withValue).toThrow("already .withValue");
+  expect(() => b.string.owned.owned).toThrow("already .owned");
+  expect(() => b.string.owned.local).toThrow(".local follows b.string");
+  expect(() => b.string.owned.view).toThrow(".view borrows the string and .owned keeps it");
+  expect(() => b.string.utf8.owned.view).toThrow(".view borrows the string and .owned keeps it");
+  expect(() => b.string.loose.view).toThrow(".view follows b.string or b.string.allowStringObject");
+  expect(() => b.array(b.string.view).idlType).toThrow("an array argument cannot hold borrowed views");
+  expect(() => b.i32.withValue.optional).toThrow("put .withValue last");
+  expect(() => b.i32.withValue.default(0)).toThrow("put .withValue last");
+  expect(() => b.i32.ifPassed.withValue).toThrow(".ifPassed has no argument to give when it is absent");
+  expect(() => b.any.withValue).toThrow(".withValue: the type is the argument itself");
+  expect(() => b.bytes({ from: ["buffer"], held: "handle" }).withValue).toThrow(
+    ".withValue: b.bytes already passes the argument",
+  );
+  expect(() => b.f64.loose.allowDate).toThrow(".allowDate follows b.f64");
+  expect(() => b.f64.allowDate.loose).toThrow(".loose follows b.f64");
+  for (const type of [b.any, b.string.loose, b.bytes({ from: ["buffer"] }), b.u8.validateInteger(0, 4)]) {
+    expect(() => type.otherAsNull).toThrow(
+      ".otherAsNull goes by the kind of a value, and this type does not: write it without .loose or nonObjectAsEmpty",
+    );
+  }
+  for (const [type, remedy] of [
+    [b.i32, "b.f64.otherAsNull takes every number"],
+    [b.enumeration(["a"]), "b.string.allowStringObject.otherAsNull takes every string"],
+    [b.dictionary({ x: b.f64 }), "give the dictionary allowArray"],
+  ] as const) {
+    expect(() => type.otherAsNull).toThrow(`this type throws for a value of a kind it takes: ${remedy}`);
+  }
+  expect(() => b.union({ number: b.f64, text: b.string }).otherAsNull).toThrow(
+    "a union takes the rest as its last alternative: ignored: b.any",
+  );
+  expect(() => b.union({ number: b.f64.otherAsNull })).toThrow("number: add ignored: b.any as an alternative");
+  expect(() => b.fn({ args: { context: b.nativePromiseContext("T"), value: b.i32 }, export: "Bun__reaction" })).toThrow(
+    "b.nativePromiseContext takes the pointer out of the cell",
+  );
+  expect(() => b.overloads({ args: { a: b.i32.ifPassed } }, { args: { a: b.string } })).toThrow(
+    ".ifPassed is not for overloads",
+  );
+  expect(() => b.fn({ returns: b.i32, rejects: true })).toThrow("rejects: the result is a promise");
+  for (const requiredArguments of [-1, 2, 0.5])
+    expect(() => b.fn({ args: { a: b.i32 }, requiredArguments })).toThrow(
+      `requiredArguments: ${requiredArguments} is not a count of the arguments`,
+    );
+  expect(() => b.fn({ args: { a: b.any.ifPassed }, requiredArguments: 1 })).toThrow(
+    "a: .ifPassed is never absent in one of the requiredArguments",
+  );
+  expect(b.fn({ args: { a: b.i32.optional, b: b.i32.optional }, requiredArguments: 1 }).length).toBe(1);
+  expect(() => b.overloads({ args: { a: b.i32 }, requiredArguments: 1 }, { args: { a: b.string } })).toThrow(
+    "every overload gives requiredArguments the same value",
+  );
+  const range = b.u8.validateInteger(0, 4);
+  for (const size of [range, range.optional, range.default(0), range.optional.withValue, b.u8.enforceRange(0, 4)]) {
+    expect(() => b.fn({ args: { size }, expected: { size: ["number"] }, capability: "heap" })).toThrow(
+      "expected: size is a range, which has its own errors",
+    );
+  }
+  expect(() => b.dictionary({ size: { type: range, expected: ["number"] } })).toThrow("expected: size is a range");
+  const point = b.dictionary({ x: b.f64 });
+  for (const later of [b.jsArray, b.callable, b.bufferSource, b.array(b.f64)]) {
+    expect(() => b.union({ point, later, text: b.string })).toThrow("later is never chosen");
+    expect(() => b.union({ object: b.object, later, text: b.string })).toThrow("later is never chosen");
+  }
   for (const held of ["handle", "copied", "pinned"] as const) {
     const bytes = b.bytes({ from: ["string", "buffer"], held });
-    expect(() => b.array(bytes)).toThrow("b.bytes is only for an argument");
-    expect(() => b.dictionary({ bytes })).toThrow("bytes: b.bytes is only for an argument");
-    expect(() => b.union({ bytes })).toThrow("bytes: b.bytes is only for an argument");
+    expect(() => b.array(bytes)).toThrow("b.bytes and .withValue are only for an argument");
+    expect(() => b.dictionary({ bytes })).toThrow("bytes: b.bytes and .withValue are only for an argument");
+    expect(() => b.union({ bytes })).toThrow("bytes: b.bytes and .withValue are only for an argument");
   }
   for (const held of ["handle", "copied", "pinned"] as const) {
     expect(() => b.bytes({ from: ["string", "buffer"], held }).optional).toThrow(
@@ -180,10 +264,8 @@ itAlways("mistakes in a schema are errors when it loads", () => {
     expect(() => b.fn({ args: { value } })).toThrow("value: .asBigInt is a result; an argument is b.u64.allowBigInt");
   }
   expect(() => b.f64.loose.asDate).toThrow(".asDate follows b.f64");
-  expect(() => b.string.loose.local).toThrow(".local follows b.string");
   expect(() => b.fn({ args: { value: b.f64.asDate.optional } })).toThrow("value: .asDate is a result");
   expect(() => b.fn({ args: { value: b.array(b.string.local) } })).toThrow("an array is a Vec");
-  expect(() => b.fn({ args: { value: b.string.local } })).toThrow("value: .local is a result");
   expect(() => b.fn({ args: { value: b.record(b.bool) } })).toThrow("value: b.record is a result");
   for (const value of [b.any, b.string.local, b.bufferSource]) {
     expect(() => b.record(value)).toThrow("the pairs of a record can be a Vec, where the GC does not see JS values");
@@ -253,14 +335,231 @@ itAlways("mistakes in a schema are errors when it loads", () => {
     'passStructure: creating the object takes capability: "heap" or "js"',
   );
   expect(() => b.class({ rustPath: "T", overridesToJS: true })).toThrow("overridesToJS is only for a refCounted class");
-  expect(() => b.class({ rustPath: "T", final: false })).toThrow(
-    "final: false is only for a refCounted class: otherwise the struct is stored in the object, where a subclass's fields would go",
+  expect(() => b.class({})).toThrow("a class has a rustPath");
+  const base = b.class({ rustPath: "T", final: false });
+  expect(() => b.class({ extends: b.class({ rustPath: "T" }) })).toThrow("extends: the base has final: false");
+  expect(() => b.class({ extends: b.class({ rustPath: "T", final: false, forBind: true }) })).toThrow(
+    "extends: the base is not forBind",
   );
+  const shared = b.class({ rustPath: "T", final: false, refCounted: true });
+  const withField = b.class({ extends: shared, internalFields: ["x"] });
+  expect(() => b.instance(() => withField).rustType({} as any)).toThrow(
+    "b.instance: not yet of a class that adds fields to a refCounted base",
+  );
+  const sharedWithField = b.class({ rustPath: "T", final: false, refCounted: true, internalFields: ["x"] });
+  expect(() => b.class({ extends: sharedWithField, internalFields: ["x"] })).toThrow("internal fields");
+  expect(() => b.class({ extends: b.class({ extends: shared, final: false }) })).toThrow(
+    "extends: a refCounted base extends nothing",
+  );
+  expect(() => b.class({ extends: shared, internalFields: ["x"], final: false })).toThrow(
+    "final: a class that adds fields to a refCounted base has no subclass",
+  );
+  expect(() => b.class({ extends: base, rustPath: "T" })).toThrow("extends with a rustPath: the base has a structSize");
+  const sized = { rustPath: "T", final: false, structSize: 8 } as const;
+  for (const options of [{ structSize: 4 }, { final: true }, { refCounted: true }])
+    expect(() => b.class({ ...sized, ...options })).toThrow(
+      "structSize: a multiple of 8, with final: false and without refCounted",
+    );
+  expect(() => b.class({ rustPath: "T", final: false, structForCppSubclass: "x" })).toThrow(
+    "structForCppSubclass takes a structSize",
+  );
+  expect(() => b.class({ extends: b.class({ ...sized, estimatedSize: true }), rustPath: "U" })).toThrow(
+    "extends with a rustPath: the base has no estimatedSize",
+  );
+  expect(() => b.class({ extends: b.class({ ...sized, extends: b.class(sized) }), rustPath: "U" })).toThrow(
+    "extends with a rustPath: the base extends nothing",
+  );
+  expect(() => b.class({ extends: b.class(sized), rustPath: "U", webIDL: true, construct: "illegal" })).toThrow(
+    "extends: both are webIDL, or neither",
+  );
+  expect(() => b.class({ extends: b.class(sized), rustPath: "U", construct: "illegal" })).toThrow(
+    "extends: the base has a constructor too",
+  );
+  expect(() => b.class({ extends: b.class({ ...sized, construct: {} }), rustPath: "U", construct: {} })).toThrow(
+    "construct: with extends it takes passStructure",
+  );
+  expect(() => b.class({ extends: b.class(sized), rustPath: "U", own: { x: { getter: b.bool } } })).toThrow(
+    "own: a class with extends does not have it",
+  );
+  expect(() => b.class({ rustPath: "T", ownClocks: ["now"] })).toThrow(
+    'ownClocks: with extends, a rustPath and construct: "illegal"',
+  );
+  for (const options of [{ errorCodeIfCalled: "ERR_X" }, { immutablePrototype: true }])
+    expect(() => b.class({ rustPath: "T", ...options })).toThrow(`${Object.keys(options)}: for webIDL`);
+  expect(() => b.class({ rustPath: "T", jsType: "X" as any })).toThrow("jsType: one of JSC::ObjectType, ");
+  expect(() => b.class({ rustPath: "T", jsType: "WebCore::JSEventType" })).toThrow("JSEventType is that of Event");
+  for (const [options, message] of [
+    [{ proto: { y: {}, x: { sameAs: "y", enumerable: false } } }, "x: unknown option enumerable"],
+    [{ static: { x: { function: b.fn({}), enumerable: false } } }, "x: unknown option enumerable"],
+    [{ static: { "@@hasInstance": { function: b.fn({}) } } }, "an @@ key is a property of the prototype"],
+    [{ proto: { "@@dispose": { writable: false } } }, "writable is for a function whose only key is a string"],
+    [{ proto: { x: { privateSymbol: "x", configurable: true } } }, "x: configurable is for a function whose only key"],
+    [{ proto: { x: { getter: b.u32, invalidThis: "accept" } } }, "x: the invalidThis of an accessor is"],
+    [{ proto: { x: { getter: b.u32, invalidThis: "undefined", pure: true } } }, "x: invalidThis is not with pure"],
+    [{ forBind: true, proto: { x: { getter: b.u32, invalidThis: "undefined" } } }, "x: a getter of a forBind class"],
+    [
+      { static: { x: { getter: b.u32, looksLikeData: true, ignoresAssignment: true } } },
+      "x: ignoresAssignment is not with looksLikeData",
+    ],
+    [
+      { webIDL: true, static: { x: [{ rustName: "y" }, { rustName: "z", args: { z: b.string } }] } },
+      "x: a method of a webIDL class has no overloads yet",
+    ],
+  ] as const)
+    expect(() => b.class({ rustPath: "T", construct: {}, ...(options as any) })).toThrow(message);
+  for (const options of [
+    { webIDL: true },
+    { prototypeBase: "Iterator" },
+    { prototypeBase: "Iterator", webIDL: true, construct: "illegal" },
+  ] as const)
+    expect(() => b.class({ rustPath: "T", ...options })).toThrow(
+      "construct: a webIDL class has a constructor object, but for an iterator",
+    );
+  for (const proto of [
+    { x: { sameAs: "y" } },
+    { y: { getter: b.u32 }, x: { sameAs: "y" } },
+    { y: { privateSymbol: "y" }, x: { sameAs: "y" } },
+    { "@@dispose": {}, x: { sameAs: "@@dispose" } },
+  ])
+    expect(() => b.class({ rustPath: "T", proto })).toThrow(
+      "x: sameAs names a native function of proto whose key is a string",
+    );
+  expect(() => b.class({ rustPath: "T", proto: { y: {}, x: { sameAs: "y" }, z: {} } })).toThrow(
+    "sameAs: it comes after the other properties",
+  );
+  expect(() => b.class({ rustPath: "T", construct: {}, static: { y: {}, x: { sameAs: "y" } as any } })).toThrow(
+    "x: sameAs is for a property of the prototype",
+  );
+  expect(() => b.class({ rustPath: "T", proto: { x: { function: b.fn({}) } as any } })).toThrow(
+    "x: function is for a property of the constructor",
+  );
+  expect(() => b.class({ rustPath: "T", construct: {}, static: { x: { function: {} as any } } })).toThrow(
+    "x: function is a b.fn or b.overloads",
+  );
+  expect(() =>
+    b.class({ rustPath: "T", construct: {}, static: { x: { getter: b.u32, invalidThis: "undefined" } as any } }),
+  ).toThrow("x: a static getter ignores its receiver");
+  expect(() =>
+    b.class({ rustPath: "T", proto: { x: { getter: b.u32, setter: true, invalidThis: "undefined" } } }),
+  ).toThrow('x: invalidThis: "undefined" is for a getter without a setter');
+  expect(() =>
+    b.class({ rustPath: "T", proto: { x: { getter: b.u32, setter: true, ignoresAssignment: true } } }),
+  ).toThrow("x: ignoresAssignment is for a getter without a setter");
+  expect(() =>
+    b.class({
+      rustPath: "T",
+      proto: {
+        x: [
+          { rustName: "y", args: { y: b.bool }, writable: false },
+          { rustName: "z", args: { z: b.string } },
+        ],
+      },
+    }),
+  ).toThrow("x: every overload gives writable the same value");
+  expect(() => b.string.owned.wtf).toThrow(".wtf stands in the place of .owned");
+  expect(() => b.string.utf8.owned.wtf).toThrow(".wtf follows b.string");
+  expect(() => b.fn({ returns: b.string.wtf })).toThrow(".wtf is only for an argument");
+  expect(() => b.enumeration(["a", ["b", "B"]], { spellings: true })).toThrow("spellings: all values have as many");
+  const onDemand = { passStructure: "onDemand", capability: "js", throws: true } as const;
+  expect(() => b.class({ rustPath: "T", construct: onDemand })).toThrow(
+    'passStructure: "onDemand" is for a webIDL class',
+  );
+  expect(() => b.class({ rustPath: "T", webIDL: true, construct: { ...onDemand, capability: "heap" } })).toThrow(
+    'passStructure: "onDemand" reads new.target.prototype',
+  );
+  expect(() => b.class({ rustPath: "T", proto: { x: { invalidThis: "accept", passThis: true } } })).toThrow(
+    'x: passThis needs an instance, and invalidThis is "accept"',
+  );
+  expect(() => b.class({ rustPath: "T", proto: { x: { getter: b.u32, looksLikeData: true } } })).toThrow(
+    "x: looksLikeData is for a static getter without a setter",
+  );
+  expect(() =>
+    b.class({
+      rustPath: "T",
+      internalFields: { x: b.string.local },
+      proto: { x: { internalField: "x", ifEmpty: null } },
+    }),
+  ).toThrow('x: an empty field of a string type reads as ""');
+  expect(() =>
+    b.class({ rustPath: "T", internalFields: { x: b.object }, proto: { x: { internalField: "x", setter: true } } }),
+  ).toThrow("x: x is a b.cell field, which only native code reads and writes");
+  expect(() => b.dictionary({ x: { type: b.i32.optional, private: true } })).toThrow(
+    "private is for a member of a webIDL dictionary",
+  );
+  expect(() => b.u8.enforceRange().clamp).toThrow(".clamp is another way");
+  expect(() => b.f64.finite.finite).toThrow(".finite follows b.f64 or b.f64.loose");
+  expect(() => b.string.loose.atom).toThrow(".atom follows b.string");
+  expect(() => b.rest(b.string.atom)).toThrow("b.rest takes what is passed as the JS value itself");
+  expect(() => b.class({ extends: base, estimatedSize: true })).toThrow(
+    "estimatedSize: a class with extends has what its base has",
+  );
+  expect(() => b.class({ extends: base, internalFields: ["x"] })).toThrow(
+    "internalFields: a class with extends has what its base has",
+  );
+  expect(() => b.class({ extends: base, proto: { x: { getter: b.u32, cache: true } } })).toThrow(
+    "cache: a class that has its base's struct adds no internal field",
+  );
+  for (const construct of [{}, "illegal"] as const)
+    expect(() => b.class({ extends: base, construct })).toThrow(
+      'extends: construct is "illegal", and the base has a constructor too',
+    );
+  expect(() => b.class({ extends: base, proto: { x: { mutates: true } } })).toThrow(
+    "a class that is or has a subclass has no mutates",
+  );
+  expect(() => b.class({ rustPath: "T", final: false, proto: { x: { mutates: true } } })).toThrow(
+    "a class that is or has a subclass has no mutates",
+  );
+  expect(() => b.class({ extends: base, proto: { x: { calledFromCpp: true } } })).toThrow(
+    "calledFromCpp: a class that has its base's struct declares no C++ member function",
+  );
+  const shape = b.class({ rustPath: "T", final: false, proto: { reset: {}, size: { getter: b.u32 } } });
+  const square = b.class({ extends: shape, proto: { close: {} } });
+  for (const [proto, rustFunction] of [
+    [{ reset: {} }, "reset"],
+    [{ size: { getter: b.u32 } }, "get_size"],
+    [{ close: {} }, "close"],
+  ] as const)
+    expect(() => b.class({ extends: shape, proto })).toThrow(`two members' Rust functions are both ${rustFunction}`);
+  b.class({ extends: shape, proto: { close: { rustName: "close" } } });
+  for (const [first, second] of [
+    [shape, square],
+    [square, shape],
+  ]) {
+    const both = "a class and one it extends are told apart here, but an instance is both: take the base";
+    expect(() => b.union({ first, second })).toThrow(both);
+    expect(() => b.overloads({ args: { x: first }, rustPath: "a" }, { args: { x: second }, rustPath: "b" })).toThrow(
+      both,
+    );
+  }
   expect(() => b.class({ rustPath: "T", forBind: true, prototypeBase: "Error" })).toThrow(
     "forBind has no prototypeBase: the prototype inherits from Function.prototype",
   );
   expect(() => b.class({ rustPath: "T", forBind: true, proto: { x: { getter: b.i32, setter: true } } })).toThrow(
     "forBind: a member is a function or a getter without a setter",
+  );
+  for (const conflicting of [{ forBind: true }, { prototypeBase: "Error" }] as const) {
+    expect(() => b.class({ rustPath: "T", callInstance: {}, ...conflicting })).toThrow(
+      "callInstance has no forBind or prototypeBase: the prototype inherits from Function.prototype",
+    );
+  }
+  const calledByProtoCaller = { returns: b.any, capability: "js", throws: true } as const;
+  expect(() => b.class({ rustPath: "T", protoCaller: "caller", proto: { f: calledByProtoCaller } })).not.toThrow();
+  for (const f of [
+    { ...calledByProtoCaller, returns: b.i32 },
+    { ...calledByProtoCaller, capability: "heap" },
+    { ...calledByProtoCaller, throws: false },
+    { ...calledByProtoCaller, args: { x: b.i32 } },
+    [
+      { ...calledByProtoCaller, rustName: "f_number", args: { x: b.i32 } },
+      { ...calledByProtoCaller, rustName: "f_string", args: { x: b.string } },
+    ],
+  ] as const) {
+    expect(() => b.class({ rustPath: "T", protoCaller: "caller", proto: { f } })).toThrow(
+      'protoCaller: a function of proto has no overloads, and has capability: "js", throws: true, returns: b.any and arguments that are b.any',
+    );
+  }
+  expect(() => b.class({ rustPath: "T", protoCaller: "caller", refCounted: true })).toThrow(
+    "protoCaller is not for a refCounted class",
   );
   expect(() => b.class({ rustPath: "T", call: {} })).toThrow("call needs a constructor object: add construct");
   // @ts-expect-error
@@ -277,7 +576,7 @@ itAlways("mistakes in a schema are errors when it loads", () => {
         ],
       },
     }),
-  ).toThrow("x: its overloads have one privateSymbol");
+  ).toThrow("x: every overload gives privateSymbol the same value");
   expect(() => b.class({ rustPath: "T", proto: { x: { rustName: "camelCase" } } })).toThrow(
     "camelCase: rustName is written in snake_case",
   );
@@ -292,7 +591,7 @@ itAlways("mistakes in a schema are errors when it loads", () => {
         ],
       },
     }),
-  ).toThrow("x: its overloads have one invalidThis");
+  ).toThrow("x: every overload gives invalidThis the same value");
   expect(() => b.class({ rustPath: "T", proto: { "@@x": { getter: b.i32 } } })).toThrow(
     "@@x: only a function has an @@ key",
   );
@@ -302,6 +601,73 @@ itAlways("mistakes in a schema are errors when it loads", () => {
   expect(() => b.class({ rustPath: "T", construct: {}, static: { "@@x": {} } })).toThrow(
     "@@x: an @@ key is a property of the prototype",
   );
+  expect(() => b.class({ rustPath: "T", proto: { x: { constant: 1.5 } } })).toThrow("x: a constant is an integer");
+  expect(() => b.class({ rustPath: "T", proto: { x: [{ calledFromCpp: true }, { args: { a: b.i32 } }] } })).toThrow(
+    "x: a calledFromCpp function has no overloads",
+  );
+  expect(() =>
+    b.class({ rustPath: "T", proto: { x: { args: { rest: b.any.variadic }, calledFromCpp: true } } }),
+  ).toThrow("x: a calledFromCpp function has no .variadic");
+  expect(() =>
+    b.class({ rustPath: "T", proto: { x: { returns: b.any, rejects: true, capability: "js", calledFromCpp: true } } }),
+  ).toThrow("x: a calledFromCpp function throws, so it has no rejects");
+  expect(() => b.class({ rustPath: "T", calledFromRust: { delete: {} } })).toThrow("delete is a C++ keyword");
+  expect(() => b.class({ rustPath: "T", proto: { x: { calledFromCpp: true } }, calledFromRust: { x: {} } })).toThrow(
+    "C++ member functions",
+  );
+  expect(() => b.class({ rustPath: "T", calledFromRust: { on_close: {} } })).toThrow(
+    "on_close: a C++ member function is named in camelCase",
+  );
+  expect(() => b.class({ rustPath: "T", calledFromRust: { x: { args: { text: b.string } } } })).toThrow(
+    "x: text is b.any, b.bool or a number",
+  );
+  expect(() => b.class({ rustPath: "T", calledFromRust: { x: { returns: b.i32 } } })).toThrow(
+    "x: returns b.any or nothing",
+  );
+  for (const bytes of [b.byteSpan, b.array(b.byteSpan)])
+    expect(() => b.class({ rustPath: "T", proto: { x: { args: { bytes }, calledFromCpp: true } } })).toThrow(
+      "bytes: b.byteSpan is not a JS value",
+    );
+  expect(() => b.class({ rustPath: "T", calledFromCpp: { x: { args: { bytes: b.byteSpan.optional } } } })).toThrow(
+    "x: bytes is b.any, b.bool, a number, b.byteSpan or b.string.local",
+  );
+  expect(() => b.class({ rustPath: "T", calledFromCpp: { x: { returns: b.string } } })).toThrow(
+    "x: returns b.any, b.bool, a number or nothing",
+  );
+  expect(() => b.class({ rustPath: "T", calledFromCpp: { x: { returns: b.i32, throws: true } } })).toThrow(
+    "x: a function that throws returns b.any or nothing",
+  );
+  expect(() => b.class({ rustPath: "T", proto: { _x: { calledFromCpp: true } } })).toThrow(
+    "_x: a C++ member function is named in camelCase",
+  );
+  expect(() => b.class({ rustPath: "T", calledFromRust: { x: { args: { default: b.any } } } })).toThrow(
+    "x: default is a C++ keyword",
+  );
+  const native = (options: object) => () => b.native({ rustPath: "T", cpp: "Bun::T", ...options });
+  expect(native({ cpp: "T" })).toThrow("b.native: T needs its namespace");
+  expect(native({ proto: {} })).toThrow("unknown option proto");
+  expect(native({ calledFromCpp: { ref: {} } })).toThrow("two C++ member functions are both ref");
+  expect(native({ calledFromCpp: { x: {} }, calledFromRust: { x: {} } })).toThrow("are both x");
+  expect(native({ calledFromCpp: { x: { throws: true } } })).toThrow("x: unknown option throws");
+  expect(native({ calledFromCpp: { x: { static: true, passThis: true } } })).toThrow("x: passThis needs a receiver");
+  expect(native({ calledFromCpp: { x: { args: { v: b.any } } } })).toThrow('x: b.any takes capability: "heap" or "js"');
+  expect(native({ calledFromCpp: { x: { args: { v: b.string.local } } } })).toThrow("x: v is b.any, b.bool, a number,");
+  expect(native({ calledFromCpp: { x: { returns: b.cppTask } } })).toThrow("x: returns b.bool, a number, b.self,");
+  expect(native({ calledFromRust: { x: { args: { v: b.self } } } })).toThrow("a number or b.byteSpan");
+  expect(native({ calledFromRust: { x: { returns: b.self.nullable } } })).toThrow("b.self, b.any or nothing");
+  for (const options of [{ args: { task: b.cppTask.optional } }, { returns: b.globalObject }])
+    expect(() => b.fn(options)).toThrow("are only for a function of b.native");
+  expect(() => b.cell("JSPromise", "JavaScriptCore/JSPromise.h")).toThrow("b.cell: JSPromise needs its namespace");
+  expect(() => b.class({ rustPath: "T", internalFields: { x: b.string as any } })).toThrow(
+    "x: an internal field is b.any, b.cell, b.string.local, b.string.atom, b.object, b.jsArray, b.callable or b.instance",
+  );
+  expect(() =>
+    b.class({
+      rustPath: "T",
+      internalFields: { x: b.cell("JSC::JSPromise", "JavaScriptCore/JSPromise.h") },
+      proto: { x: { internalField: "x" } },
+    }),
+  ).toThrow("x: x is a b.cell field, which only native code reads and writes");
   for (const refCounted of [false, true]) {
     expect(() =>
       b.class({
@@ -322,14 +688,104 @@ itAlways("mistakes in a schema are errors when it loads", () => {
     "a refCounted class has no mutates",
   );
   expect(() => b.class({ rustPath: "T", finalize: true })).toThrow("finalize is only for a refCounted class");
+  expect(() => b.class({ rustPath: "T", thisValue: "x", proto: { x: { mutates: true } } })).toThrow(
+    "a class with thisValue has no mutates",
+  );
   expect(() => b.string.allowStringObject.loose).toThrow(".loose already takes a String object");
   expect(() => b.string.loose.allowStringObject).toThrow(".loose already takes a String object");
+  expect(() => b.string.loose.usv).toThrow(".usv follows b.string");
+  expect(() => b.string.usv.loose).toThrow(".usv is already loose");
+  expect(() => b.string.owned.usv).toThrow("write b.string.usv.owned");
+  expect(() => b.dictionary({ x: b.i32 }, { webIDL: true })).toThrow(
+    "webIDL: every member must be optional or have a default",
+  );
+  expect(() => b.dictionary({ x: b.i32.optional }, { webIDL: true, nonObjectAsEmpty: true })).toThrow(
+    "webIDL refuses what nonObjectAsEmpty takes",
+  );
+  expect(() => b.class({ rustPath: "T", construct: { fresh: true } })).toThrow(
+    "fresh: without passStructure the object always is",
+  );
+  expect(() => b.class({ rustPath: "T", construct: [{}, { rustName: "other", args: { x: b.i32 } }] })).toThrow(
+    "construct: overloads are for a webIDL class",
+  );
+  expect(() => b.class({ rustPath: "T", webIDL: true })).toThrow("construct: a webIDL class has a constructor object");
+  expect(() => b.class({ rustPath: "T", webIDL: true, construct: {}, refCounted: true })).toThrow(
+    "refCounted: a webIDL class does not have it yet",
+  );
+  for (const [construct, message] of [
+    [[{}, { args: { x: b.i32 } }], "two members' Rust functions are both constructor"],
+    [[{}, { rustName: "other", args: { x: b.i32, y: b.i32 } }], "webIDL: no overload takes 1 arguments"],
+    [[{}, { rustName: "other", args: { x: b.any.variadic } }], "webIDL: an overload takes a known number of arguments"],
+    [
+      [{}, { rustName: "other", args: { x: b.i32 }, passStructure: true, capability: "heap" }],
+      "construct: every overload has the same passStructure",
+    ],
+    [
+      [{}, { rustName: "other", args: { x: b.i32 }, capability: "js" }],
+      "construct: every overload has the same capability",
+    ],
+    [
+      [{ args: { x: b.i32 } }, { rustName: "other" }],
+      "construct: an overload follows those that take or require fewer arguments",
+    ],
+    [
+      [{ args: { x: b.bool, y: b.bool } }, { rustName: "other", args: { x: b.bool.optional, y: b.string.optional } }],
+      "webIDL: the overloads that take 2 arguments share the types of all but the last",
+    ],
+  ] as const)
+    expect(() => b.class({ rustPath: "T", webIDL: true, construct })).toThrow(message);
+  expect(() =>
+    b.class({
+      rustPath: "T",
+      webIDL: true,
+      construct: {},
+      proto: { f: [{ args: { x: b.string } }, { rustName: "g", args: { x: b.f64 } }] },
+    }),
+  ).toThrow("f: a method of a webIDL class has no overloads yet");
   // No overload can have the argument left out, so `undefined` goes to the one that reports its own error.
   const textOrBytes = b.overloads({ args: { text: b.string } }, { args: { bytes: stringOrBuffer } });
   const { dispatch } = textOrBytes;
   expect("byKind" in dispatch && dispatch.byKind.get("undefined")).toBe(textOrBytes.signatures[1]);
   // What takes undefined can come before what does not.
   b.fn({ args: { encoding: b.string.nullable, callback: b.any, length: b.f64 } });
+});
+
+itAlways("the constructor of a webIDL class is chosen by the number of arguments, then by the kind of the last", () => {
+  const input = b.string.usv.optional;
+  const options = b.dictionary({ x: b.i32.optional }, { webIDL: true }).nullable.default({});
+  const { construct } = b.class({
+    rustPath: "T",
+    webIDL: true,
+    construct: [
+      { rustName: "short", args: { input, options } },
+      { rustName: "long", args: { input, base: b.string.usv, options } },
+    ],
+  });
+  const choose = (...kinds: string[]) => {
+    let node: any = construct!.dispatch;
+    while (!node.rustName) {
+      if (node.byKind) node = node.byKind.get(kinds[node.argument]) ?? node.byKind.get("other");
+      else node = node.argument < kinds.length ? node.passed : node.notPassed;
+    }
+    return node.rustName;
+  };
+  expect({
+    none: choose(),
+    one: choose("string"),
+    two: ["undefined", "null", "other", "string", "number", "boolean", "bigint", "symbol"].map(kind =>
+      choose("string", kind),
+    ),
+    three: choose("string", "undefined", "undefined"),
+    four: choose("string", "other", "undefined", "undefined"),
+    length: construct!.length,
+  }).toEqual({
+    none: "short",
+    one: "short",
+    two: ["short", "short", "short", "long", "long", "long", "long", "long"],
+    three: "long",
+    four: "long",
+    length: 0,
+  });
 });
 
 it("custom enforceRange boundaries", () => {
@@ -458,6 +914,21 @@ describe("integers", () => {
     );
   });
 
+  it(".clamp is ToNumber, then the nearest integer in range", () => {
+    const values = [-1, 0.5, 1.5, 2.5, "7", 65535.4, 1e9, Infinity, -Infinity, NaN, undefined, { valueOf: () => 3 }];
+    expect(values.map(it => bindgen.clampedInteger(it))).toEqual([0, 0, 2, 2, 7, 65535, 65535, 65535, 0, 0, 0, 3]);
+    expect(() => bindgen.clampedInteger(1n)).toThrow(TypeError);
+  });
+
+  it(".finite refuses NaN and the infinities", () => {
+    expect([bindgen.finiteDouble(-1.5), bindgen.looseFiniteDouble("2.5")]).toEqual([-1.5, 2.5]);
+    expect(() => bindgen.finiteDouble("1" as any)).toThrow(TypeError);
+    for (const value of [NaN, Infinity, -Infinity]) {
+      expect(() => bindgen.finiteDouble(value)).toThrow(TypeError);
+      expect(() => bindgen.looseFiniteDouble(String(value))).toThrow("The provided value is non-finite");
+    }
+  });
+
   it(".loose.allowBigInt is ToNumeric", () => {
     for (const value of [80, "80", [80], { valueOf: () => 80 }, 80n, Object(80n), { valueOf: () => 80n }]) {
       expect(bindgen.looseIntegerOrBigInt(value)).toBe(80);
@@ -552,6 +1023,29 @@ describe("strings", () => {
     expect(bindgen.utf8Optional(text)).toBe(text);
     expect(bindgen.utf8Owned(text)).toBe(text);
     expect(bindgen.stringEcho(text)).toBe(text);
+    expect(bindgen.stringViewEcho(text)).toBe(text);
+    expect(bindgen.stringViewCloneOutlivesBytes(text)).toBe(text);
+    expect(bindgen.stringOrObjectViewEcho(text)).toBe(text);
+  });
+
+  it("b.string.view reads a slice and a concatenation", () => {
+    for (const base of [Buffer.alloc(200, "0123456789").toString(), Buffer.alloc(320, "你好0123456789").toString()]) {
+      expect(bindgen.stringViewEcho(base.slice(3, 150))).toBe(base.substring(3, 150));
+      expect(bindgen.stringViewEcho(base.slice(3, 150).slice(5, 100))).toBe(base.substring(8, 103));
+      expect(bindgen.stringViewEcho(base + base.slice(1))).toBe(`${base}${base.substring(1)}`);
+    }
+  });
+
+  it("b.string.view takes a String object only after .allowStringObject", () => {
+    expect(bindgen.stringOrObjectViewEcho(new String("你好"))).toBe("你好");
+    expect(bindgen.stringOrObjectViewEcho(Object.assign(new String("ab"), { toString: () => "abc" }))).toBe("abc");
+    expect(bindgen.stringOrObjectViewEcho()).toBeUndefined();
+    for (const value of [null, 1, {}, ["a"]]) {
+      expect(() => bindgen.stringOrObjectViewEcho(value as any)).toThrow("text must be a string");
+    }
+    for (const value of [undefined, null, 1, {}, new String("boxed")]) {
+      expect(() => bindgen.stringViewEcho(value as any)).toThrow("text must be a string");
+    }
   });
 
   it("replaces an unpaired surrogate", () => {
@@ -595,6 +1089,33 @@ describe("strings", () => {
         },
       }),
     ).toThrow(new RangeError("from toString"));
+  });
+
+  it(".loose.local and .usv.local are the string that converting gives", () => {
+    const rope = (text: string) => text + Buffer.alloc(40, "x");
+    for (const echo of [bindgen.looseLocalEcho, bindgen.usvLocalEcho]) {
+      expect([echo("é"), echo(5), echo(null), echo({ toString: () => "😀" })]).toEqual(["é", "5", "null", "😀"]);
+      expect(echo(rope("a"))).toBe(rope("a"));
+      expect(() => echo(Symbol())).toThrow(TypeError);
+    }
+    expect(bindgen.looseLocalEcho("a\ud800")).toBe("a\ud800");
+    expect(bindgen.usvLocalEcho("a\ud800")).toBe("a\ufffd");
+  });
+
+  it("b.string.atom is the same for equal strings, however they were made", () => {
+    const wide = Buffer.from("blue", "utf16le").toString("utf16le");
+    for (const blue of ["blue", wide, "xblue".slice(1), ["bl", "ue"].join(""), { toString: () => "blue" }]) {
+      expect(bindgen.isSameAtom("blue", blue)).toBe(true);
+      expect(bindgen.isBlue(blue)).toBe(true);
+    }
+    expect([bindgen.isSameAtom("", ""), bindgen.isSameAtom(1, "1"), bindgen.isSameAtom("a", "b")]).toEqual([
+      true,
+      true,
+      false,
+    ]);
+    expect(bindgen.isBlue("red")).toBe(false);
+    expect(() => bindgen.isSameAtom(Symbol(), "")).toThrow("Cannot convert a symbol to a string");
+    expect(() => bindgen.isSameAtom("", Symbol())).toThrow("Cannot convert a Symbol value to a string");
   });
 
   it("tells an absent string from an empty one", () => {
@@ -690,7 +1211,238 @@ describe("b.any.variadic", () => {
   });
 });
 
+describe("functions", () => {
+  it("passThis and passCallee come before the arguments", () => {
+    const receiver = {};
+    const [thisValue, callee, value] = bindgen.thisAndCallee.call(receiver, 1);
+    expect(thisValue).toBe(receiver);
+    expect(callee).toBe(bindgen.thisAndCallee);
+    expect(value).toBe(1);
+    expect(bindgen.thisAndCallee.call(5, 1)[0]).toBe(5);
+    expect((0, bindgen.thisAndCallee)(1)[0]).toBeUndefined();
+    expect(bindgen.thisAndCallee.length).toBe(1);
+  });
+
+  it("export names the host function for Rust", () => {
+    expect(bindgen.doubled(21)).toBe(42);
+    const made = bindgen.makeDoubled();
+    expect(made).not.toBe(bindgen.doubled);
+    expect(made.name).toBe("doubled");
+    expect(made(21)).toBe(42);
+    expect(() => made("21")).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }));
+    expect(() => b.fn({ export: "not a name" })).toThrow("export: not a name is not a C identifier");
+    expect(() => b.fn({ export: "Bun__name", length: 1 })).toThrow(
+      "length: what makes an exported function gives its length",
+    );
+  });
+
+  it("promisePtr and nativePromiseContext give the pointer in the context of a promise reaction", () => {
+    expect(bindgen.readPromisePtr(bindgen.promisePtrContext)).toBe(42);
+    const cell = bindgen.makeNativePromiseContext();
+    const alive = bindgen.TestRefCounted.alive();
+    expect(bindgen.readNativePromiseContext(cell)).toBe(42);
+    expect(bindgen.TestRefCounted.alive()).toBe(alive - 1);
+    expect(bindgen.readNativePromiseContext(cell)).toBeNull();
+  });
+
+  it("$bindgen gives what a b.value returns", () => {
+    expect(bindgen.primes).toEqual([2, 3, 5]);
+  });
+
+  it("$bindgen gives a namespace as an object", () => {
+    expect(Object.keys(bindgen.testNamespace)).toEqual(["increment", "decrement", "negate"]);
+    expect(bindgen.testNamespace.increment(1)).toBe(2);
+    expect(bindgen.testNamespace.decrement(1)).toBe(0);
+  });
+
+  it("a function of a namespace has overloads", () => {
+    expect(bindgen.testNamespace.negate(2)).toBe(-2);
+    expect(bindgen.testNamespace.negate(true)).toBe(false);
+  });
+
+  it("overloads have passThis, passCallee and export, and tell a function from a number", () => {
+    const { callbackOrDelay } = bindgen;
+    expect(callbackOrDelay.call(undefined, () => {})).toBe("callback, this is undefined: true, given itself: false");
+    expect(callbackOrDelay.call(undefined, new Proxy(() => {}, {}))).toBe(
+      "callback, this is undefined: true, given itself: false",
+    );
+    expect(callbackOrDelay.call({}, class {})).toBe("callback, this is undefined: false, given itself: false");
+    expect(callbackOrDelay.call({}, callbackOrDelay)).toBe("callback, this is undefined: false, given itself: true");
+    expect(callbackOrDelay.call({}, 5)).toBe("delay 5, this is undefined: false");
+    expect(() => callbackOrDelay({})).toThrow(TypeError);
+  });
+
+  it(".ifPassed is absent only without the argument", () => {
+    expect(bindgen.textIfPassed()).toBe("none");
+    expect(bindgen.textIfPassed(undefined)).toBe("undefined");
+    expect(bindgen.textIfPassed(null)).toBe("null");
+    expect(bindgen.textIfPassed("a")).toBe("a");
+    expect(bindgen.textIfPassed.length).toBe(0);
+    expect(bindgen.isPassed()).toBe(false);
+    expect(bindgen.isPassed(1)).toBe(false);
+    expect(bindgen.isPassed(1, undefined)).toBe(true);
+  });
+
+  it(".otherAsNull is absent for every value of a kind the type does not take", () => {
+    const { presentArguments } = bindgen;
+    expect(presentArguments()).toEqual([]);
+    expect(presentArguments(1.5, "", () => {}, [], [1], new bindgen.TestCounter(1), {})).toEqual([
+      "number",
+      "text",
+      "callback",
+      "object",
+      "numbers",
+      "counter",
+      "options",
+    ]);
+    expect(presentArguments("1", 1, {}, 1, {}, {}, 1)).toEqual([]);
+    expect(presentArguments(null, Symbol(), null, null, "1", null, null)).toEqual([]);
+    expect(presentArguments(NaN, new String("s"), new Proxy(() => {}, {}))).toEqual(["number", "text", "callback"]);
+    expect(presentArguments(0, 0, 0, 0, [])).toEqual(["number", "numbers"]);
+    expect(() => presentArguments(0, 0, 0, 0, ["1"])).toThrow(TypeError);
+    const options = (value: unknown) => presentArguments(0, 0, 0, 0, 0, 0, value).slice(1);
+    expect(options({ size: 1, callback() {} })).toEqual(["options", "options.size", "options.callback"]);
+    expect(options({ size: "1", callback: {} })).toEqual(["options"]);
+    expect(options([])).toEqual(["options"]);
+    expect(options({ strict: 1 })).toEqual(["options", "options.strict"]);
+    expect(() => options({ strict: "1" })).toThrow("TestOtherAsNullOptions.strict must be a number");
+    expect(presentArguments.length).toBe(0);
+  });
+
+  it(".withValue also gives the argument", () => {
+    const text = { toString: () => "four" };
+    expect(bindgen.lengthWithValue(text)).toEqual([4, text]);
+    expect(bindgen.lengthWithValue(text)[1]).toBe(text);
+    const counter = new bindgen.TestCounter(1);
+    expect(bindgen.counterWithValue(counter)).toBe(counter);
+    expect(counter.count).toBe(2);
+    expect(() => bindgen.counterWithValue({})).toThrow(TypeError);
+  });
+
+  it("b.string.owned takes what b.string takes", () => {
+    expect(bindgen.keptString("kept")).toBe("kept");
+    expect(bindgen.keptString("")).toBe("");
+    expect(() => bindgen.keptString(1)).toThrow(TypeError);
+  });
+
+  it(".allowDate takes a Date as its time value", () => {
+    expect(bindgen.timeValue(5)).toBe(5);
+    expect(bindgen.timeValue(new Date(7))).toBe(7);
+    expect(bindgen.timeValue(new (class extends Date {})(9))).toBe(9);
+    expect(bindgen.timeValue(new Date(NaN))).toBeNaN();
+    expect(() => bindgen.timeValue("5")).toThrow("time must be a number or Date");
+    expect(() => bindgen.timeValue({ valueOf: () => 5 })).toThrow(TypeError);
+  });
+
+  it("rejects: what the body or a conversion throws rejects the promise", async () => {
+    expect(await bindgen.finiteLater(1)).toBe(1);
+    const [thrown, refused] = [bindgen.finiteLater(Infinity), bindgen.finiteLater("1")];
+    expect(thrown).toBeInstanceOf(Promise);
+    expect(refused).toBeInstanceOf(Promise);
+    await expect(thrown).rejects.toThrow("value must be finite");
+    await expect(refused).rejects.toThrow("value must be a number");
+  });
+
+  it("requiredArguments: a call with fewer throws, and undefined that was passed is converted", async () => {
+    const missing = (...names: string[]) =>
+      expect.objectContaining({
+        name: "TypeError",
+        code: "ERR_MISSING_ARGS",
+        message: `The ${names.join(" and ")} argument${names.length > 1 ? "s" : ""} must be specified`,
+      });
+    expect(() => bindgen.isPassedAfterRequired()).toThrow(missing('"first"'));
+    expect(bindgen.isPassedAfterRequired(undefined)).toBe(false);
+    expect(bindgen.isPassedAfterRequired(undefined, undefined)).toBe(true);
+
+    expect(() => bindgen.requiredPair()).toThrow(missing('"a"', '"b"'));
+    expect(() => bindgen.requiredPair(1)).toThrow(missing('"a"', '"b"'));
+    expect(() => bindgen.requiredPair(1, undefined)).toThrow("b must be a number");
+    expect(bindgen.requiredPair(1, 2)).toBe("two numbers 1 2");
+
+    expect(() => bindgen.requiredOverloaded()).toThrow(missing('"text"'));
+    expect(() => bindgen.requiredOverloaded("a")).toThrow("upper must be a boolean");
+    expect(bindgen.requiredOverloaded(1)).toBe("number 1");
+
+    const rejected = bindgen.requiredFiniteLater();
+    expect(rejected).toBeInstanceOf(Promise);
+    await expect(rejected).rejects.toEqual(missing('"value"'));
+    expect(await bindgen.requiredFiniteLater(1)).toBe(1);
+
+    const { TestCounter, TestMutates } = bindgen as any;
+    expect(() => new TestCounter().listen()).toThrow(missing('"listener"'));
+    expect(() => TestCounter.prototype.listen.call({})).toThrow(expect.objectContaining({ code: "ERR_INVALID_THIS" }));
+    expect(() => new TestMutates()).toThrow(missing('"count"'));
+    expect(() => new TestMutates(undefined)).toThrow("count must be a number");
+  });
+});
+
+describe("the members of a dictionary", () => {
+  it(".validateInteger can be absent", () => {
+    expect(bindgen.nodeOptionsSize({})).toBe(undefined);
+    expect(bindgen.nodeOptionsSize({ size: undefined })).toBe(undefined);
+    expect(bindgen.nodeOptionsSize({ size: 3 })).toBe(3);
+  });
+
+  it("reportedAs names the members, and expected says what Node expects of one", () => {
+    expect(() => bindgen.nodeOptionsSize({ size: "3" })).toThrow(
+      `The "options.size" property must be of type number. Received type string ('3')`,
+    );
+    expect(() => bindgen.nodeOptionsSize({ size: 11 })).toThrow(
+      `The value of "options.size" is out of range. It must be >= 1 && <= 10. Received 11`,
+    );
+    expect(() => bindgen.nodeOptionsSize({ flag: 1 })).toThrow(
+      `The "options.flag" property must be of type boolean. Received type number (1)`,
+    );
+    expect(() => bindgen.nodeOptionsSize(1)).toThrow("options must be an object");
+    expect(() => bindgen.bareOptionsSize({ size: null })).toThrow(
+      `The "size" argument must be of type number. Received null`,
+    );
+  });
+});
+
+describe("b.callable, b.jsArray, b.object and b.undefined", () => {
+  it("a union tells a function, an array and an object apart, and what is not an object skips a dictionary that is not last", () => {
+    expect(bindgen.describeHandle(undefined)).toBe("missing");
+    expect(bindgen.describeHandle()).toBe("missing");
+    expect(bindgen.describeHandle(null)).toBe("nothing");
+    expect(bindgen.describeHandle(() => {})).toBe("callback");
+    expect(bindgen.describeHandle([1])).toBe("list");
+    expect(bindgen.describeHandle(new (class extends Array {})())).toBe("list");
+    expect(bindgen.describeHandle(Array.prototype)).toBe("list");
+    expect(bindgen.describeHandle({ x: 2 })).toBe("point 2");
+    expect(bindgen.describeHandle(true)).toBe("text true");
+    expect(bindgen.describeHandle(3)).toBe("text 3");
+    expect(bindgen.describeHandle(4n)).toBe("text 4");
+    expect(bindgen.describeHandle("s")).toBe("text s");
+    expect(() => bindgen.describeHandle({})).toThrow("TestPoint.x is required");
+    expect(() => bindgen.describeHandle(Symbol())).toThrow(TypeError);
+  });
+
+  it("b.object takes every object", () => {
+    for (const value of [{}, [], () => {}, new Date(0), new String("s"), new Proxy({}, {})]) {
+      expect(bindgen.isObject(value)).toBe(true);
+      expect(bindgen.objectEcho(value)).toBe(value);
+    }
+    for (const value of [undefined, null, 1, "s", true, 1n, Symbol()]) {
+      expect(bindgen.isObject(value)).toBe(false);
+      expect(() => bindgen.objectEcho(value)).toThrow("value must be an object");
+    }
+  });
+
+  it("b.undefined and b.null are two alternatives, taken and returned", () => {
+    expect(bindgen.absenceEcho(undefined)).toBe(undefined);
+    expect(bindgen.absenceEcho(null)).toBe(null);
+    expect(bindgen.absenceEcho(1)).toBe(1);
+  });
+});
+
 describe("enumerations", () => {
+  it("a record names the variants", () => {
+    for (const value of ["rgb", "[rgb]", "{rgb}"]) expect(bindgen.bracketEcho(value)).toBe(value);
+    expect(bindgen.bracketEcho("{RGB}")).toBe("{rgb}");
+    expect(() => bindgen.bracketEcho("(rgb)")).toThrow(TypeError);
+  });
+
   it("parses and returns the canonical spelling", () => {
     expect(bindgen.nextColor("red")).toBe("green");
     expect(bindgen.nextColor("green")).toBe("blue");
@@ -886,6 +1638,14 @@ describe("dictionaries", () => {
         expect(bindgen.optionsEcho(make())).toStrictEqual(expected);
       });
     }
+  });
+
+  it("a private member is only seen by its private name", () => {
+    expect(bindgen.privateOptions({ shown: 1, kResistStopPropagation: 1, hidden: 1 } as any)).toEqual([true, false]);
+    expect(bindgen.privateOptionsFromBuiltin()).toEqual([false, true]);
+    expect(() => (bindgen.privateOptions as any)()).toThrow(
+      expect.objectContaining({ code: "ERR_MISSING_ARGS", message: "Not enough arguments" }),
+    );
   });
 
   it("does not see Object.prototype", () => {
@@ -1107,10 +1867,8 @@ describe("unions", () => {
     expect(calls).toEqual([]);
   });
 
-  it("Array.prototype, which b.array refuses, is not of the array kind", () => {
-    expect(() => bindgen.describeValue(Array.prototype)).toThrow(
-      "value must be of type number, boolean, string, or array of integer",
-    );
+  it("Array.prototype, which b.array takes, is of the array kind", () => {
+    expect(bindgen.describeValue(Array.prototype)).toBe("list []");
   });
 
   it("an enumeration takes strings, and b.any what nothing before it took", () => {
@@ -1138,6 +1896,9 @@ describe("unions", () => {
       "reference is never chosen",
     );
     expect(() => b.union({ one: b.blob, other: b.blob })).toThrow("other is never chosen");
+    const made = b.class({ rustPath: "T" });
+    expect(() => b.union({ one: made, other: made })).toThrow("other is never chosen");
+    b.union({ text: b.string, made, file: b.blob });
     expect(() => b.union({ none: b.null, flag: b.bool }).nullable).toThrow("already takes undefined");
     b.union({ text: b.string, boxed: b.string.utf8 });
   });
@@ -1169,8 +1930,12 @@ describe("overloads", () => {
     expect(bindgen.overloaded.length).toBe(1);
   });
 
-  it("a signature ignores the arguments it does not have", () => {
-    expect(bindgen.overloaded(1, "x")).toBe("number 1");
+  it("past its last argument a signature takes only undefined", () => {
+    expect(bindgen.overloaded(1, undefined)).toBe("number 1");
+    expect(() => bindgen.overloaded(1, "x")).toThrow("b must be a number");
+  });
+
+  it("the only signature left ignores the arguments it does not have", () => {
     expect(bindgen.overloaded([1], 5)).toBe("list [1.0]");
   });
 
@@ -1192,10 +1957,7 @@ describe("overloads", () => {
     expect(() => b.overloads({ args: { a: b.i32, b: b.bool } }, { args: { a: b.f64, b: b.bool } })).toThrow(
       "overload 2 is never chosen",
     );
-    // The shorter one ignores a second argument, so written first it takes every call.
-    expect(() => b.overloads({ args: { a: b.string } }, { args: { a: b.string, b: b.bool } })).toThrow(
-      "overload 2 is never chosen",
-    );
+    b.overloads({ args: { a: b.string } }, { args: { a: b.string, b: b.bool } });
     b.overloads({ args: { a: b.string, b: b.bool } }, { args: { a: b.string } });
     b.overloads({ args: { a: b.string, b: b.f64 } }, { args: { a: b.string, b: b.bool } });
     b.overloads({ args: { a: b.bool } }, { args: { a: b.any } });
@@ -1252,6 +2014,7 @@ describe("what is only a result", () => {
 describe("arrays", () => {
   it("in", () => {
     expect(bindgen.sumArray([])).toBe(0);
+    expect(bindgen.sumArray(Array.prototype)).toBe(0);
     expect(bindgen.sumArray([1, 2, 3])).toBe(6);
     expect(bindgen.sumArray(Array.from({ length: 1000 }, (_, i) => i))).toBe(499500);
     expect(() => bindgen.sumArray(new Set([4, 5]))).toThrow("numbers must be an array of integer");
@@ -2149,14 +2912,95 @@ describe("classes", () => {
       return { enumerable, configurable };
     };
 
-    it("enumerable and configurable are the class's, unless a getter has its own configurable", () => {
+    it("enumerable and configurable are the class's, unless a getter has its own", () => {
       const { prototype } = TestError;
       expect(attributes(prototype, "message")).toEqual({ enumerable: false, configurable: true });
       expect(attributes(prototype, "describe")).toEqual({ enumerable: false, configurable: true });
       expect(attributes(prototype, "nonConfigurableCode")).toEqual({ enumerable: false, configurable: false });
-      expect(Object.keys(prototype)).toEqual(["name"]);
+      expect(attributes(prototype, "enumerableCode")).toEqual({ enumerable: true, configurable: true });
+      expect(Object.keys(prototype)).toEqual(["enumerableCode", "name"]);
       expect(attributes(TestCounter.prototype, "count")).toEqual({ enumerable: true, configurable: false });
       expect(attributes(TestCounter.prototype, "increment")).toEqual({ enumerable: true, configurable: false });
+    });
+
+    it("with writable: false, a native function is read-only, unless its key is a symbol", () => {
+      const { prototype } = bindgen.TestReadOnly;
+      expect(Object.getOwnPropertyDescriptor(prototype, "answer")).toMatchObject({
+        writable: false,
+        enumerable: true,
+        configurable: false,
+      });
+      expect(Object.getOwnPropertyDescriptor(prototype, Symbol.dispose)).toMatchObject({
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+      expect(Object.getOwnPropertyDescriptor(TestCounter.prototype, "increment")!.writable).toBe(true);
+    });
+
+    it("a constant is a read-only number of the prototype", () => {
+      const { TestReadOnly } = bindgen;
+      expect(Object.getOwnPropertyDescriptor(TestReadOnly.prototype, "kind")).toEqual({
+        value: 3,
+        writable: false,
+        enumerable: true,
+        configurable: false,
+      });
+      expect(Object.getOwnPropertyDescriptor(TestReadOnly.prototype, "hiddenKind")).toEqual({
+        value: -1,
+        writable: false,
+        enumerable: false,
+        configurable: true,
+      });
+      expect(new TestReadOnly().kind).toBe(3);
+      expect(Object.keys(TestReadOnly.prototype)).toEqual(["answer", "kind"]);
+    });
+
+    it("C++ calls Rust and Rust calls C++ through member functions of the class", () => {
+      const { TestMemberFunctions } = bindgen;
+      const object = new TestMemberFunctions();
+      expect(Object.keys(TestMemberFunctions.prototype)).toEqual([
+        "twice",
+        "run",
+        "setNote",
+        "fail",
+        "promise",
+        "measure",
+      ]);
+      expect(object.twice(4)).toBe(8);
+      // twice(21), sum([1, 2, 3]), sum([]), callCount()
+      expect(object.run(21, false)).toEqual([42, 6, 0, 2]);
+      expect(() => object.run(21, true)).toThrow(new RangeError("thrown in Rust"));
+      expect(() => object.fail()).toThrow(new TypeError("thrown in C++"));
+      const value = {};
+      expect(object.setNote(value)).toBe(value);
+      const [length, self, calls] = object.measure("four");
+      expect([length, self === object, calls]).toEqual([4, true, 2]);
+    });
+
+    it("a calledFromCpp function converts its arguments the same way when C++ calls it", () => {
+      const object = new bindgen.TestMemberFunctions();
+      expect(() => object.twice("21")).toThrow("n must be a number");
+      expect(() => object.run("21", false)).toThrow("n must be a number");
+    });
+
+    it("C++ holds and calls a struct of b.native", () => {
+      expect(bindgen.exerciseNative()).toBeNull();
+      const [counted, protectedInCall, tasks] = [
+        [4, true, false, true, true, true],
+        [1, 0],
+        [3, 0],
+      ];
+      expect(bindgen.exerciseNative({})).toEqual([...counted, ...protectedInCall, true, true, ...tasks, 9]);
+      expect(bindgen.exerciseNative(1)[8]).toBe(false);
+    });
+
+    it("the GC visits a b.cell internal field", () => {
+      const object = new bindgen.TestMemberFunctions();
+      expect(object.promise()).toBeInstanceOf(Promise);
+      object.promise().tag = 1;
+      Bun.gc(true);
+      expect(object.promise().tag).toBe(1);
     });
 
     it("prototypeBase is what the prototype inherits from", () => {
@@ -2274,18 +3118,24 @@ describe("classes", () => {
 
     it("estimated_size is reported to the GC", () => {
       Bun.gc(true);
-      const before = heapStats().extraMemorySize;
-      const size = 1024 * 1024;
+      // More than everything else together, of which the next collection can free a part.
+      const size = heapStats().extraMemorySize + 512 * 1024 * 1024;
       const note = new Note("text", size);
       Bun.gc(true);
-      expect(heapStats().extraMemorySize - before).toBeGreaterThanOrEqual(size);
+      expect(heapStats().extraMemorySize).toBeGreaterThanOrEqual(size);
       expect(note.text).toBe("text");
     });
 
     it("creating objects with a large estimated_size triggers GC", () => {
       Bun.gc(true);
-      const count = 100;
-      for (let i = 0; i < count; i++) new Note("text", 8 * 1024 * 1024);
+      const size = 8 * 1024 * 1024;
+      let count = 100;
+      for (let i = 0; i < count; i++) new Note("text", size);
+      // Other threads mark, and the collection ends at an allocation of this one. The event loop would collect by itself.
+      for (; count < 300 && heapStats().objectTypeCounts[name] >= count; count++) {
+        Bun.sleepSync(10);
+        new Note("text", size);
+      }
       expect(heapStats().objectTypeCounts[name]).toBeLessThan(count);
     });
   });
@@ -2333,6 +3183,71 @@ describe("classes", () => {
     });
   });
 
+  describe("protoCaller", () => {
+    const { TestProtoCaller } = bindgen as any;
+
+    it("calls the functions of proto", () => {
+      const instance = new TestProtoCaller();
+      expect(instance.first("a", "b", "c")).toEqual([instance, TestProtoCaller.prototype.first, 3, "a"]);
+      expect(instance.first()).toEqual([instance, TestProtoCaller.prototype.first, 0, undefined]);
+      expect(instance.calls).toBe(2);
+    });
+
+    it("the function takes its arguments out of the list", () => {
+      const rest = (...args: unknown[]) => new TestProtoCaller().rest(...args).slice(2);
+      expect(rest()).toEqual([0, 0]);
+      expect(rest("a")).toEqual([1, 0]);
+      expect(rest("a", "b", "c")).toEqual([3, 2]);
+    });
+
+    it("gets what the function throws", () => {
+      const instance = new TestProtoCaller();
+      expect(() => instance.fail()).toThrow(new Error("fail() failed"));
+      expect(instance.calls).toBe(1);
+    });
+
+    it("doesn't call a function of static", () => {
+      expect(TestProtoCaller.second(1, 2)).toBe(2);
+    });
+
+    it("isn't called on another receiver", () => {
+      expect(() => TestProtoCaller.prototype.first.call({}, 1)).toThrow(
+        expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_THIS" }),
+      );
+    });
+  });
+
+  describe("callInstance", () => {
+    const { TestCallable } = bindgen as any;
+
+    it("an instance is a function", () => {
+      const three = new TestCallable(3);
+      expect(typeof three).toBe("function");
+      expect(three(4)).toBe(7);
+      expect(three.value).toBe(3);
+      expect(three).toBeInstanceOf(TestCallable);
+    });
+
+    it("the receiver of the call doesn't matter", () => {
+      const [three, five] = [new TestCallable(3), new TestCallable(5)];
+      expect(three.call(five, 4)).toBe(7);
+      expect(Reflect.apply(three, undefined, [4])).toBe(7);
+    });
+
+    it("converts the arguments", () => {
+      expect(() => new TestCallable(3)("4")).toThrow(TypeError);
+    });
+
+    it("an instance is not a constructor", () => {
+      const three = new TestCallable(3);
+      expect(() => new three()).toThrow(TypeError);
+    });
+
+    it("the prototype inherits from Function.prototype", () => {
+      expect(Object.getPrototypeOf(TestCallable.prototype)).toBe(Function.prototype);
+    });
+  });
+
   it("rustTraits, overridesToJS and final: false", () => {
     const { TestNonFinal } = bindgen as any;
     expect(new TestNonFinal(4).value).toBe(4);
@@ -2341,6 +3256,263 @@ describe("classes", () => {
     expect(doubled.value).toBe(8);
     const { get } = Object.getOwnPropertyDescriptor(TestNonFinal.prototype, "value")!;
     expect(() => get!.call({})).toThrow(TypeError);
+  });
+
+  describe("extends with a rustPath", () => {
+    const { TestAnimal, TestDog, makeDog, tricksOf, droppedAnimals } = bindgen as any;
+
+    it.each([(tricks: number) => new TestDog(tricks), makeDog])("an instance has both structs: %p", make => {
+      const dog = make(9);
+      expect(Object.getPrototypeOf(dog)).toBe(TestDog.prototype);
+      expect(dog).toBeInstanceOf(TestAnimal);
+      expect([dog.legs, dog.tricks, dog.isAlive]).toEqual([4, 9, true]);
+      expect([tricksOf(dog), tricksOf(new TestAnimal(2))]).toEqual([9, null]);
+      expect(() => tricksOf({})).toThrow(TypeError);
+      expect(() => TestDog.prototype.bark.call(new TestAnimal(2))).toThrow(
+        expect.objectContaining({ code: "ERR_INVALID_THIS" }),
+      );
+      // The cell, the fields and the struct of the base, then its own.
+      expect(estimateShallowMemoryUsageOf(dog)).toBe(24 + 3 * 8 + 16 + 3 * 8 + 8);
+    });
+
+    it("can be subclassed", () => {
+      class Puppy extends TestDog {}
+      const puppy = new (Puppy as any)(1);
+      expect([puppy instanceof Puppy, puppy.legs, tricksOf(puppy)]).toEqual([true, 4, 1]);
+    });
+
+    it("the GC visits the fields of both", () => {
+      const dogs = Array.from({ length: 20 }, (_, i) => {
+        const dog = new TestDog(i);
+        dog.meet("dog" + i, new TestAnimal(i), { i });
+        dog.keep({ i }, (legs: number) => [legs, i], [i]);
+        return dog;
+      });
+      Bun.gc(true);
+      expect(dogs.map(it => [it.name, it.friend.legs, it.fields(), it.toy, it.bark(), it.pack])).toEqual(
+        dogs.map((_, i) => ["dog" + i, i, ["dog" + i, i, { i }], { i }, [4, i], [i]]),
+      );
+    });
+
+    it("drops its own struct, then that of the base", () => {
+      Bun.gc(true);
+      droppedAnimals();
+      for (let i = 0; i < 100; i++) new TestDog(i);
+      Bun.gc(true);
+      expect(droppedAnimals()).toMatch(/^(da){50,}$/);
+    });
+
+    it("an empty field reads as its type and ifEmpty say", () => {
+      const animal = new TestAnimal(2);
+      expect([animal.name, animal.friend, animal.hiddenFriend]).toEqual(["", null, undefined]);
+      expect(animal.fields()).toEqual([false, false, false]);
+      animal.meet("a", animal, undefined);
+      expect(animal.friend).toBe(animal);
+      animal.meet("b", null, null);
+      expect(animal.fields()).toEqual(["b", false, null]);
+      expect(() => animal.meet("c", {}, 0)).toThrow(TypeError);
+      expect(Object.getOwnPropertyDescriptor(TestAnimal.prototype, "friend")!.set).toBeUndefined();
+    });
+
+    it("own, enumerable, static constants and looksLikeData", () => {
+      expect(Object.keys(TestAnimal.prototype)).toEqual([
+        "legs",
+        "name",
+        "friend",
+        "meet",
+        "legsOfStandIn",
+        "receiver",
+      ]);
+      for (const animal of [new TestAnimal(1), new TestDog(1)]) {
+        expect(Object.getOwnPropertyDescriptors(animal)).toEqual({
+          isAlive: { get: expect.any(Function), set: undefined, enumerable: true, configurable: false },
+        });
+      }
+      const constant = { writable: false, enumerable: true, configurable: false };
+      expect(Object.getOwnPropertyDescriptor(TestAnimal, "KINGDOM")).toEqual({ value: 7, ...constant });
+      const { born } = TestAnimal;
+      new TestAnimal(1);
+      expect(Object.getOwnPropertyDescriptor(TestAnimal, "born")).toEqual({ value: born + 1, ...constant });
+    });
+
+    it('standInForThis and invalidThis: "accept"', () => {
+      const { legsOfStandIn, receiver } = TestAnimal.prototype;
+      expect([legsOfStandIn.call(new TestAnimal(2)), legsOfStandIn.call(1)]).toEqual([2, 4]);
+      expect(() => legsOfStandIn.call("1")).toThrow(expect.objectContaining({ code: "ERR_INVALID_THIS" }));
+      for (const value of [undefined, null, 1, "a", {}, globalThis]) expect(receiver.call(value)).toBe(value);
+      expect(receiver()).toBeUndefined();
+    });
+  });
+
+  describe("extends", () => {
+    const { TestShape, TestSquare, makeShape, makeSquare, makeSquareWrapper, shapeFromJS, droppedShapes } =
+      bindgen as any;
+
+    it("the prototype and the constructor inherit from the base's", () => {
+      expect(Object.getPrototypeOf(TestSquare.prototype)).toBe(TestShape.prototype);
+      expect(Object.getPrototypeOf(TestSquare)).toBe(TestShape);
+      expect(Object.getPrototypeOf(TestShape)).toBe(Function.prototype);
+      expect(TestSquare.prototype.constructor).toBe(TestSquare);
+      expect(Object.keys(TestSquare.prototype)).toEqual(["area", "scale"]);
+      for (const Class of [TestShape, TestSquare])
+        expect(() => new Class()).toThrow(expect.objectContaining({ code: "ERR_ILLEGAL_CONSTRUCTOR" }));
+    });
+
+    it.each([makeSquare, makeSquareWrapper])("an instance is an instance of the base: %p", make => {
+      const square = make(3);
+      expect(Object.getPrototypeOf(square)).toBe(TestSquare.prototype);
+      expect(square).toBeInstanceOf(TestShape);
+      expect(Object.prototype.toString.call(square)).toBe("[object TestSquare]");
+      expect(shapeFromJS(square)).toEqual([true, true, false]);
+      expect(square.area).toBe(9);
+      expect(square.sides).toBe(4);
+      expect(square.describe()).toBe("4 sides");
+      expect(makeShape(4).hasSidesOf(square)).toBe(true);
+      expect(square.hasSidesOf(makeShape(3))).toBe(false);
+      expect(estimateShallowMemoryUsageOf(square)).toBe(estimateShallowMemoryUsageOf(makeShape(4)));
+    });
+
+    it("an instance of the base is not an instance", () => {
+      const shape = makeShape(3);
+      expect(Object.getPrototypeOf(shape)).toBe(TestShape.prototype);
+      expect(shape).not.toBeInstanceOf(TestSquare);
+      expect(shapeFromJS(shape)).toEqual([true, false, true]);
+      expect(shapeFromJS({})).toEqual([false, false, false]);
+      expect(shape.area).toBeUndefined();
+      const { get } = Object.getOwnPropertyDescriptor(TestSquare.prototype, "area")!;
+      for (const receiver of [shape, {}, TestSquare.prototype]) {
+        expect(() => get!.call(receiver)).toThrow(TypeError);
+        expect(() => TestSquare.prototype.scale.call(receiver, 2)).toThrow(
+          expect.objectContaining({
+            code: "ERR_INVALID_THIS",
+            message: expect.stringContaining("Expected this to be instanceof TestSquare"),
+          }),
+        );
+      }
+      // A prototype does not make it one.
+      Object.setPrototypeOf(shape, TestSquare.prototype);
+      expect(() => shape.scale(2)).toThrow(expect.objectContaining({ code: "ERR_INVALID_THIS" }));
+    });
+
+    it("b.self is the subclass", () => {
+      const scaled = makeSquare(2).scale(3);
+      expect(Object.getPrototypeOf(scaled)).toBe(TestSquare.prototype);
+      expect(scaled.area).toBe(36);
+    });
+
+    it("has the internal fields of the base", () => {
+      const square = makeSquare(5);
+      expect(square.label).toBeUndefined();
+      square.label = { text: "five" };
+      Bun.gc(true);
+      expect(square.label).toEqual({ text: "five" });
+      expect(square.area).toBe(25);
+    });
+
+    it("the struct is dropped when the object is collected", () => {
+      const before = droppedShapes();
+      (function () {
+        for (let i = 0; i < 100; i++) makeSquare(i);
+      })();
+      Bun.gc(true);
+      expect(droppedShapes() - before).toBeGreaterThan(50);
+    });
+
+    it("@@inspectCustom is Symbol.for('nodejs.util.inspect.custom')", () => {
+      const key = Symbol.for("nodejs.util.inspect.custom");
+      const { value, ...flags } = Object.getOwnPropertyDescriptor(TestSquare.prototype, key)!;
+      expect(flags).toEqual({ writable: true, enumerable: false, configurable: true });
+      expect(value.name).toBe("[nodejs.util.inspect.custom]");
+      expect(inspect(makeSquare(2))).toBe("a square of 2");
+    });
+  });
+
+  describe("what the classes of the Web APIs use", () => {
+    const descriptor = (object: object, key: PropertyKey) => Object.getOwnPropertyDescriptor(object, key)!;
+
+    it("sameAs", () => {
+      for (const { prototype } of [Headers, URLSearchParams, FormData, Bun.CookieMap, MIMEParams] as any[])
+        expect(descriptor(prototype, Symbol.iterator)).toEqual({
+          value: prototype.entries,
+          writable: true,
+          enumerable: false,
+          configurable: true,
+        });
+      expect(descriptor(MIMEType.prototype, "toJSON")).toEqual(descriptor(MIMEType.prototype, "toString"));
+    });
+
+    it('prototypeBase: "Iterator" and className', () => {
+      const iterator = new Headers().keys();
+      const prototype = Object.getPrototypeOf(iterator);
+      expect(Object.getPrototypeOf(prototype)).toBe(Iterator.prototype);
+      expect(Reflect.ownKeys(prototype)).toEqual(["next", Symbol.toStringTag]);
+      expect(Object.prototype.toString.call(iterator)).toBe("[object Headers Iterator]");
+      expect(() => prototype.next.call(new URLSearchParams().keys())).toThrow(
+        expect.objectContaining({ code: "ERR_INVALID_THIS", message: "Cannot call next() on a non-Iterator object" }),
+      );
+    });
+
+    it("has_original_iterator", () => {
+      const headers = new Headers({ a: "1" });
+      expect([...new Headers(headers)]).toEqual([["a", "1"]]);
+      headers[Symbol.iterator] = function* () {
+        yield ["b", "2"];
+      } as any;
+      expect([...new Headers(headers)]).toEqual([["b", "2"]]);
+    });
+
+    it("the invalidThis of an accessor", () => {
+      expect(descriptor(Headers.prototype, "count").get!.call({})).toBeUndefined();
+      const { get, set } = descriptor(MIMEType.prototype, "type");
+      const invalidThis = expect.objectContaining({ code: "ERR_INVALID_THIS" });
+      expect(() => get!.call({})).toThrow(invalidThis);
+      expect(() => set!.call({}, "text")).toThrow(invalidThis);
+    });
+
+    it("ignoresAssignment", () => {
+      "use strict";
+      const type = new MIMEType("text/plain");
+      (type as any).essence = "a/b";
+      expect(type.essence).toBe("text/plain");
+      expect(() => ((new URL("http://a") as any).origin = "b")).toThrow(TypeError);
+    });
+
+    it("a static function that b.fn declares", () => {
+      expect(descriptor(URL, "createObjectURL")).toEqual({
+        value: expect.any(Function),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      expect([URL.createObjectURL.name, URL.createObjectURL.length]).toEqual(["createObjectURL", 1]);
+    });
+
+    it(".wtf converts as .owned does", () => {
+      const params = new URLSearchParams();
+      params.append("\ud800" as any, { toString: () => "\u00e9" } as any);
+      expect([...params]).toEqual([["\ufffd", "\u00e9"]]);
+      expect(() => params.append(Symbol() as any, "")).toThrow(TypeError);
+    });
+
+    it("the fields that a class adds to a refCounted base are visited", async () => {
+      await using server = Bun.serve({
+        port: 0,
+        routes: {
+          "/:id": async request => {
+            (request.params as any).kept = { value: 1 };
+            request.cookies.set("a", "b");
+            await new Promise(resolve => setImmediate(resolve));
+            Bun.gc(true);
+            return Response.json([request instanceof Request, request.params, request.cookies.get("a")]);
+          },
+        },
+      });
+      expect(await (await fetch(new URL("/x", server.url))).json()).toEqual([
+        true,
+        { id: "x", kept: { value: 1 } },
+        "b",
+      ]);
+    });
   });
 
   describe("refCounted", () => {
@@ -2464,6 +3636,24 @@ describe("classes", () => {
       expect(TestRefCounted.alive()).toBe(before - 1);
     });
 
+    it("thisValue refers to the object until it is collected", () => {
+      const keepOne = () => {
+        const object = new TestRefCounted(1);
+        object.keep();
+        expect(TestRefCounted.keptObject()).toBe(object);
+      };
+      for (let i = 0; i < 100 && TestRefCounted.kept()[1] !== 1; i++) {
+        keepOne();
+        Bun.gc(true);
+      }
+      expect(TestRefCounted.kept()).toEqual([1, 1]);
+      // These take the cell that the object had.
+      const others = Array.from({ length: 1000 }, () => new TestRefCounted(2));
+      expect(TestRefCounted.keptObject()).toBeUndefined();
+      expect(others).toHaveLength(1000);
+      TestRefCounted.release();
+    });
+
     it("drops the struct when the object is collected and nothing else holds a ref", () => {
       const count = 1000;
       let all: unknown[] | null = Array.from({ length: count }, (_, i) => new TestRefCounted(i));
@@ -2485,9 +3675,55 @@ describe("classes", () => {
 
     it("the size of the object includes the struct", () => {
       // The cell, then size_of::<TestRefCounted>().
-      expect(estimateShallowMemoryUsageOf(new TestRefCounted(1))).toBe(48 + 12);
+      expect(estimateShallowMemoryUsageOf(new TestRefCounted(1))).toBe(48 + 32);
     });
   });
+});
+
+itAlways("the keys that only go with webIDL", () => {
+  // errorCodeIfCalled
+  const codeOf = (Class: any) => (runWithError(() => Class()) as NodeJS.ErrnoException).code;
+  expect([Event, AbortSignal, MessagePort, MessageChannel].map(codeOf)).toEqual([
+    "ERR_ILLEGAL_CONSTRUCTOR",
+    "ERR_ILLEGAL_CONSTRUCTOR",
+    "ERR_CONSTRUCT_CALL_INVALID",
+    "ERR_CONSTRUCT_CALL_REQUIRED",
+  ]);
+  // immutablePrototype
+  expect(Reflect.setPrototypeOf(EventTarget.prototype, null)).toBe(false);
+  // invalidThis: "throwAsNode"
+  expect(() => (BroadcastChannel.prototype as any)[inspect.custom].call({})).toThrow(
+    'Value of "this" must be of type BroadcastChannel',
+  );
+  expect(() => BroadcastChannel.prototype.close.call({})).toThrow(
+    "Can only call BroadcastChannel.close on instances of BroadcastChannel",
+  );
+  // prototypeBase, and constants
+  expect(Object.getPrototypeOf(DOMException.prototype)).toBe(Error.prototype);
+  for (const holder of [DOMException, DOMException.prototype])
+    expect(Object.getOwnPropertyDescriptor(holder, "ABORT_ERR")!.configurable).toBe(false);
+  // passStructure: "onDemand"
+  const order: string[] = [];
+  const newTarget = new Proxy(class {}, { get: (target, key) => (order.push(String(key)), target[key]) });
+  const options = {
+    get ports() {
+      return void order.push("ports");
+    },
+  };
+  Reflect.construct(MessageEvent, ["message", options], newTarget);
+  expect(order).toEqual(["ports", "prototype"]);
+});
+
+itAlways("ownClocks: optimized code reads the clock at each call", () => {
+  expect(Object.hasOwn(performance, "now")).toBe(true);
+  const start = performance.now();
+  let [last, calls] = [start, 0];
+  for (; calls < 200_000 || last === start; calls++) {
+    const now = performance.now();
+    if (now < last) throw new Error("it went back");
+    last = now;
+  }
+  expect(last).toBeGreaterThan(start);
 });
 
 itAlways("the name of a symbol-keyed method is [Symbol.x]", async () => {

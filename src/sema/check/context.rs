@@ -6,6 +6,8 @@ use super::shape::{IgnoreReturnTypes, IgnoreThisTypes, PartialMatch};
 use super::symbols::IterationUse;
 use super::*;
 use crate::bind::{Decl, FnOwner, Parent, PatParent};
+use crate::check::services::SignatureKind;
+use crate::check::symbols::IterationProtocol;
 use crate::util::SharedSort;
 use smallvec::SmallVec;
 
@@ -27,6 +29,14 @@ pub(super) enum ReportErrors {
     Yes,
 }
 
+/// The names of a pattern that `patternForType` finds.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum PatternNames {
+    AllKnown,
+    /// Some are only known at run time (`ObjectFlagsObjectLiteralPatternWithComputedProperties`).
+    SomeComputed,
+}
+
 /// `indexOfNode`: returns the index of `e` in `items`, which are in source order.
 pub(super) fn index_of_node(hir: &File, items: IdList<ExprId>, e: ExprId) -> Option<usize> {
     let pos = hir[e].pos;
@@ -44,6 +54,155 @@ pub(super) fn index_of_node(hir: &File, items: IdList<ExprId>, e: ExprId) -> Opt
         .take_while(|&i| hir[hir.id_at(items, i)].pos == pos)
         .find(|&i| hir.id_at(items, i) == e)
         .or_else(|| hir.ids(items).position(|i| i == e))
+}
+
+/// `contextualInfos`
+#[derive(Default)]
+pub(super) struct PushedContextualTypes {
+    infos: Vec<ContextualInfo>,
+    /// Among the lowest `examined` entries.
+    with_type_variables: SmallVec<[u32; 4]>,
+    examined: usize,
+    pushed_by_callers: u32,
+    /// Indexes into `infos` from `SEARCHED_ONE_BY_ONE` on, lowest first.
+    higher: FxHashMap<(FileId, ExprId), SmallVec<[u32; 1]>>,
+}
+
+impl PushedContextualTypes {
+    const SEARCHED_ONE_BY_ONE: usize = 64;
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.infos.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.infos.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn has_only_caches(&self) -> bool {
+        self.pushed_by_callers == 0
+    }
+
+    #[inline]
+    fn next_unexamined(&self) -> Option<Option<TypeId>> {
+        self.infos.get(self.examined).map(|info| info.t)
+    }
+
+    #[inline]
+    fn examined(&mut self, has_type_variables: bool) {
+        if has_type_variables {
+            self.with_type_variables.push(self.examined as u32);
+        }
+        self.examined += 1;
+    }
+
+    #[inline]
+    fn nodes_with_type_variables(&self, file: FileId) -> SmallVec<[ExprId; 4]> {
+        let infos = (self.with_type_variables.iter()).map(|&at| &self.infos[at as usize]);
+        let mut nodes = SmallVec::new();
+        for info in infos.filter(|info| info.file == file) {
+            nodes.push(info.node);
+        }
+        nodes
+    }
+
+    /// True if a type that may contain type variables is pushed for `node`, among the lowest `examined` entries.
+    fn has_type_variables(&self, file: FileId, node: ExprId) -> bool {
+        let lower = (self.with_type_variables)
+            .partition_point(|&at| (at as usize) < Self::SEARCHED_ONE_BY_ONE);
+        let is_lower = self.with_type_variables[..lower].iter().any(|&at| {
+            let info = &self.infos[at as usize];
+            info.file == file && info.node == node
+        });
+        let mut places = self.higher.get(&(file, node)).into_iter().flatten();
+        is_lower || places.any(|at| self.with_type_variables.binary_search(at).is_ok())
+    }
+
+    #[inline]
+    fn has_node_with_type_variables(&self, file: FileId) -> bool {
+        let mut infos = (self.with_type_variables.iter()).map(|&at| &self.infos[at as usize]);
+        infos.any(|info| info.file == file)
+    }
+
+    #[inline]
+    fn push(&mut self, info: ContextualInfo) {
+        let at = self.infos.len();
+        self.pushed_by_callers += u32::from(!info.is_cache);
+        if at >= Self::SEARCHED_ONE_BY_ONE {
+            let places = self.higher.entry((info.file, info.node)).or_default();
+            places.push(at as u32);
+        }
+        self.infos.push(info);
+    }
+
+    #[inline]
+    fn pop(&mut self) {
+        let Some(info) = self.infos.pop() else {
+            return;
+        };
+        let at = self.infos.len();
+        if self.examined > at {
+            self.examined = at;
+            if self.with_type_variables.last() == Some(&(at as u32)) {
+                self.with_type_variables.pop();
+            }
+        }
+        self.pushed_by_callers -= u32::from(!info.is_cache);
+        if at >= Self::SEARCHED_ONE_BY_ONE {
+            self.forget_highest_place_of(info);
+        }
+    }
+
+    fn forget_highest_place_of(&mut self, info: ContextualInfo) {
+        let key = (info.file, info.node);
+        if let Some(places) = self.higher.get_mut(&key) {
+            places.pop();
+            if places.is_empty() {
+                self.higher.remove(&key);
+            }
+        }
+    }
+
+    #[inline]
+    fn find(&self, file: FileId, node: ExprId, include_caches: bool) -> Option<ContextualInfo> {
+        let place = self.place_of(file, node, include_caches)?;
+        Some(self.infos[place])
+    }
+
+    #[inline]
+    pub(super) fn place_of(
+        &self,
+        file: FileId,
+        node: ExprId,
+        include_caches: bool,
+    ) -> Option<usize> {
+        let lower = &self.infos[..self.infos.len().min(Self::SEARCHED_ONE_BY_ONE)];
+        let found = lower.iter().position(|info| {
+            info.file == file && info.node == node && (include_caches || !info.is_cache)
+        });
+        if found.is_some() || self.infos.len() <= Self::SEARCHED_ONE_BY_ONE {
+            return found;
+        }
+        self.higher_place_of(file, node, include_caches)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn higher_place_of(&self, file: FileId, node: ExprId, include_caches: bool) -> Option<usize> {
+        let mut places = self
+            .higher
+            .get(&(file, node))?
+            .iter()
+            .map(|&at| at as usize);
+        places.find(|&at| include_caches || !self.infos[at].is_cache)
+    }
+
+    #[inline]
+    pub(super) fn are_literals_around_pushed(&mut self, place: usize) -> &mut Option<bool> {
+        &mut self.infos[place].are_literals_around_pushed
+    }
 }
 
 impl<'p, 's> Checker<'p, 's> {
@@ -78,8 +237,10 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Same for a direct child of `parent`.
     pub fn enclosing_fn(&self, file: FileId, mut parent: Parent) -> Option<FnId> {
+        // As in `enclosing_scope_of_expr`.
+        const UNCACHED_STEPS: usize = 32;
         let bound = self.bound(file);
-        loop {
+        for _ in 0..UNCACHED_STEPS {
             parent = match parent {
                 // FOR SPEED: most steps are these two.
                 Parent::Expr(e) if e.is_some() => bound.parent_of_expr(e),
@@ -90,6 +251,31 @@ impl<'p, 's> Checker<'p, 's> {
                 _ => self.parent_of_node(file, parent),
             };
         }
+        self.enclosing_fn_far_out(file, parent)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn enclosing_fn_far_out(&self, file: FileId, mut parent: Parent) -> Option<FnId> {
+        let bound = self.bound(file);
+        let mut passed = Vec::new();
+        let func = loop {
+            if let Some(at) = super::errors::Passed::of(parent) {
+                if let Some(&known) = self.fns_around.borrow().get(&(file, at)) {
+                    break known;
+                }
+                passed.push(at);
+            }
+            parent = match parent {
+                Parent::FnBody(f) => break Some(f),
+                Parent::ParamDefault(p) => break Some(bound.param_fn[p.idx()]),
+                Parent::None | Parent::File => break None,
+                _ => self.parent_of_node(file, parent),
+            };
+        };
+        let mut known = self.fns_around.borrow_mut();
+        known.extend(passed.into_iter().map(|at| ((file, at), func)));
+        func
     }
 
     /// Resolves the calls that determine the parameter types of the functions enclosing `e`,
@@ -162,7 +348,7 @@ impl<'p, 's> Checker<'p, 's> {
                     ExprKind::Call(c) | ExprKind::New(c) => {
                         if hir[c].callee != at
                             && self.p.calls.get(&self.task, &(file, parent)).is_none()
-                            && !self.stack.contains(&Query::Call(file, parent))
+                            && !self.is_in_flight(Query::Call(file, parent))
                         {
                             // No query is entered on the way up through calls nested in call arguments, so nothing else
                             // checks the stack.
@@ -226,7 +412,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// element.
     fn prepare_jsx(&mut self, file: FileId, e: ExprId) {
         if self.p.calls.get(&self.task, &(file, e)).is_none()
-            && !self.stack.contains(&Query::Call(file, e))
+            && !self.is_in_flight(Query::Call(file, e))
         {
             self.prepare_context(file, e);
             self.resolved_signature(file, e);
@@ -288,6 +474,30 @@ impl<'p, 's> Checker<'p, 's> {
             && self.is_reference_within_one_of_the_patterns(file, e, sym)
     }
 
+    /// True if the first identifier in `e` is declared in a pattern that contains `e`.
+    pub(super) fn refers_to_enclosing_pattern(&self, file: FileId, e: ExprId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        if e.is_none() {
+            return false;
+        }
+        let symbol = bound.symbol_of_expr(first_identifier(hir, e));
+        if symbol.is_none() {
+            return false;
+        }
+        let Some(&(crate::bind::Decl::Var(declared) | crate::bind::Decl::Param(declared))) =
+            bound.symbol(symbol).decls.first()
+        else {
+            return false;
+        };
+        let (PatParent::Prop(pattern, _) | PatParent::Elem(pattern, _)) =
+            bound.pat_parent[declared.idx()]
+        else {
+            return false;
+        };
+        hir.find_ancestor(hir.node(e), |n| n == hir.node(pattern))
+            .is_some()
+    }
+
     fn is_reference_within_one_of_the_patterns(
         &mut self,
         file: FileId,
@@ -328,6 +538,7 @@ impl<'p, 's> Checker<'p, 's> {
                 Query::Pat(..)
                     | Query::ParameterSymbol(..)
                     | Query::Symbol(_)
+                    | Query::TypeNode(..)
                     | Query::Return(..)
                     | Query::ReturnAtFirstLook(..)
             )
@@ -408,8 +619,7 @@ impl<'p, 's> Checker<'p, 's> {
                         origin: OriginKey::None,
                         is_enum: false,
                         stored_under: None,
-                        is_array_literal: false,
-                        is_array_pattern: true,
+                        array_clone: ArrayClone::OfPattern,
                         has_other_instantiation: false,
                     },
                 ))
@@ -479,7 +689,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let atoms = &self.atoms();
                 shape
                     .props
-                    .shared_sort_by(|a, b| atoms.bytes(a.name).cmp(atoms.bytes(b.name)));
+                    .shared_sort_by_as_go(|a, b| atoms.bytes(a.name).cmp(atoms.bytes(b.name)));
                 // `patternForType`
                 if for_context == IncludePatternInType::Yes {
                     shape.literal = if has_computed_names {
@@ -553,37 +763,45 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `patternForType`, as `checkObjectLiteral` queries it. Returns `Some` if `ty` was created
     /// from an object pattern as the contextual type of its initializer, or is the type of an
-    /// object literal that's an assignment target. `Some(true)` means the pattern has names that
-    /// are only known at run time (`ObjectFlagsObjectLiteralPatternWithComputedProperties`).
-    pub(super) fn pattern_of_type(&mut self, ty: TypeId) -> Option<bool> {
-        match *self.data(ty) {
+    /// object literal that's an assignment target.
+    pub(super) fn pattern_of_type(&mut self, ty: TypeId) -> Option<PatternNames> {
+        let (file, e) = match *self.data(ty) {
             TypeData::Synth(ref shape) => match shape.literal {
-                Literalness::Pattern => Some(false),
-                Literalness::PatternWithComputedNames => Some(true),
-                _ => None,
+                Literalness::Pattern => return Some(PatternNames::AllKnown),
+                Literalness::PatternWithComputedNames => return Some(PatternNames::SomeComputed),
+                // `object_literal_with_shape`
+                Literalness::Literal | Literalness::Partial => {
+                    let (file, _, e) = shape.symbol_declared_at?;
+                    (file, e)
+                }
+                _ => return None,
             },
             TypeData::Anon {
                 origin: Origin::ObjectLiteral(file, e, ..),
                 ..
-            } if self.is_assignment_target(file, e) => {
-                let hir = self.hir(file);
-                let ExprKind::Object(props) = hir[e].kind else {
-                    return None;
-                };
-                let keys = self.union(&[TypeId::STRING, TypeId::NUMBER, TypeId::SYMBOL]);
-                let mut has_computed_names = false;
-                for p in props.iter() {
-                    if let PropKey::Computed(k) = hir[p].key
-                        && self.member_name(file, hir[p].key).is_none()
-                    {
-                        let key = self.type_of_expr(file, k);
-                        has_computed_names |= self.is_assignable(key, keys);
-                    }
-                }
-                Some(has_computed_names)
-            }
-            _ => None,
+            } => (file, e),
+            _ => return None,
+        };
+        if e.is_none() || !self.is_assignment_target(file, e) {
+            return None;
         }
+        let hir = self.hir(file);
+        let ExprKind::Object(props) = hir[e].kind else {
+            return None;
+        };
+        let keys = self.union(&[TypeId::STRING, TypeId::NUMBER, TypeId::SYMBOL]);
+        let mut names = PatternNames::AllKnown;
+        for p in props.iter() {
+            if let PropKey::Computed(k) = hir[p].key
+                && self.member_name(file, hir[p].key).is_none()
+            {
+                let key = self.type_of_expr(file, k);
+                if self.is_assignable(key, keys) {
+                    names = PatternNames::SomeComputed;
+                }
+            }
+        }
+        Some(names)
     }
 
     /// `patternForType[t] != nil`
@@ -606,6 +824,16 @@ impl<'p, 's> Checker<'p, 's> {
     /// `pushCachedContextualType`
     pub(super) fn push_cached_contextual_type(&mut self, file: FileId, node: ExprId) {
         let t = self.contextual_type(file, node, ContextFlags::empty());
+        // `isConstContext` also requests the contextual type of the parentheses around `node`. No type is cached for those, so
+        // what it depends on is checked again, even if `node` is already being checked further down the stack.
+        // But `checkExpressionWithContextualType` pushes a type for the parentheses.
+        if is_parenthesized(self.hir(file), node)
+            && self.find_contextual_node(file, node, true).is_some()
+            && self.find_contextual_node(file, node, false).is_none()
+        {
+            cold_path();
+            self.contextual_type_from_parent(file, node, ContextFlags::empty());
+        }
         self.push_contextual_type(file, node, t, true);
     }
 
@@ -623,7 +851,33 @@ impl<'p, 's> Checker<'p, 's> {
             node,
             t,
             is_cache,
+            are_literals_around_pushed: None,
         });
+    }
+
+    /// True if `node` is one of `pushed_with_type_variables`, after `has_pushed_with_type_variables`.
+    pub(super) fn is_pushed_with_type_variables(&self, file: FileId, node: ExprId) -> bool {
+        self.contextual.has_type_variables(file, node)
+    }
+
+    /// The nodes of `file` with a pushed type that may contain type variables.
+    pub(super) fn pushed_with_type_variables(&mut self, file: FileId) -> SmallVec<[ExprId; 4]> {
+        self.examine_pushed_contextual_types();
+        self.contextual.nodes_with_type_variables(file)
+    }
+
+    #[inline]
+    pub(super) fn has_pushed_with_type_variables(&mut self, file: FileId) -> bool {
+        self.examine_pushed_contextual_types();
+        self.contextual.has_node_with_type_variables(file)
+    }
+
+    #[inline]
+    fn examine_pushed_contextual_types(&mut self) {
+        while let Some(t) = self.contextual.next_unexamined() {
+            let has_type_variables = t.is_some_and(|t| self.has_type_variables(t));
+            self.contextual.examined(has_type_variables);
+        }
     }
 
     /// `popContextualType`
@@ -634,22 +888,30 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `findContextualNode`. A node that's checked again while it's being checked has several
     /// entries. The search starts at the one pushed first.
+    #[inline]
     pub(super) fn find_contextual_node(
         &self,
         file: FileId,
         node: ExprId,
         include_caches: bool,
     ) -> Option<ContextualInfo> {
-        let mut infos = self.contextual.iter();
-        infos
-            .find(|info| {
-                info.file == file && info.node == node && (include_caches || !info.is_cache)
-            })
-            .copied()
+        self.contextual.find(file, node, include_caches)
     }
 
     /// `getContextualType`
+    #[inline]
     pub(super) fn contextual_type(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        context_flags: ContextFlags,
+    ) -> Option<TypeId> {
+        let ty = self.contextual_type_or_unresolved(file, e, context_flags)?;
+        (ty != TypeId::UNRESOLVED).then_some(ty)
+    }
+
+    /// Same, but `UNRESOLVED` where what says it is being resolved.
+    pub(super) fn contextual_type_or_unresolved(
         &mut self,
         file: FileId,
         e: ExprId,
@@ -657,7 +919,7 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> Option<TypeId> {
         let hir = self.hir(file);
         // `getContextualType`: a node inside a `with` statement has no contextual type.
-        if hir.is_in_with(hir[e].pos) {
+        if !hir.with_bodies.is_empty() && hir.is_in_with(hir[e].pos) {
             return None;
         }
         // "Cached contextual types are obtained with no ContextFlags, so we can only consult them
@@ -665,28 +927,31 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(info) = self.find_contextual_node(file, e, context_flags.is_empty()) {
             return info.t;
         }
-        let ty = self.contextual_type_from_parent(file, e, context_flags)?;
-        (ty != TypeId::UNRESOLVED).then_some(ty)
+        self.contextual_type_from_parent(file, e, context_flags)
     }
 
     /// `getContextualTypeForDecorator`
     fn type_of_decorator(&mut self, file: FileId, decorated: DecoratorOwner) -> Option<TypeId> {
         let sig = self.decorator_call_signature(file, decorated)?;
-        Some(self.type_of_signature(sig, false))
+        Some(self.type_of_signature(sig, SignatureKind::Call))
     }
 
+    #[inline(never)]
     fn contextual_type_from_parent(
         &mut self,
         file: FileId,
         e: ExprId,
         context_flags: ContextFlags,
     ) -> Option<TypeId> {
+        if !bun_core::StackCheck::init().is_safe_to_recurse() && self.is_stack_low() {
+            return None;
+        }
         let hir = self.hir(file);
         let bound = self.bound(file);
         // `getContextualType` has no case for a TypeQuery or QualifiedName parent. The binder
         // parents the operand of a `typeof` type to the enclosing function or property only so that
         // `this` resolves.
-        if bound.is_in_type_query(e) {
+        if !bound.type_query_operands.is_empty() && bound.is_in_type_query(e) {
             return None;
         }
         match bound.parent_of_expr(e) {
@@ -725,6 +990,12 @@ impl<'p, 's> Checker<'p, 's> {
                     && let crate::bind::ClassOwner::Expr(class) = bound.class_owner[c.idx()]
                 {
                     let expected = self.contextual_type(file, class, context_flags)?;
+                    // The class's own type may still be in progress.
+                    let symbol = self.symbol_of_type(expected);
+                    if symbol.and_then(|it| it.as_binder_symbol()) == Some(self.class_sym(file, c))
+                    {
+                        return None;
+                    }
                     let name = self.declared_member_name(file, hir[m].key)?;
                     return self.contextual_property(expected, name);
                 }
@@ -747,9 +1018,11 @@ impl<'p, 's> Checker<'p, 's> {
             },
             Parent::Prop(p) => {
                 // `getContextualTypeForObjectLiteralElement`: `element.Type()`
-                let annotation = hir.jsdoc_type(JsDocTypeOwner::Prop(p));
-                if annotation.is_some() {
-                    return Some(self.type_from_node(file, annotation));
+                if !hir.jsdoc_types.is_empty() {
+                    let annotation = hir.jsdoc_type(JsDocTypeOwner::Prop(p));
+                    if annotation.is_some() {
+                        return Some(self.type_from_node(file, annotation));
+                    }
                 }
                 let owner = bound.prop_owner[p.idx()];
                 let prop = &hir[p];
@@ -770,7 +1043,7 @@ impl<'p, 's> Checker<'p, 's> {
                 if prop.kind == PropKind::Spread {
                     return self.contextual_type(file, owner, context_flags);
                 }
-                let context = self.apparent_type_of_contextual_type(file, owner, context_flags)?;
+                let context = self.context_of_object_literal_member(file, owner, context_flags)?;
                 let name_expression = match prop.key {
                     PropKey::Computed(k) if is_dynamic_name(hir, k) => k,
                     // `symbol.Name`, as the binder has it. A missing name is the empty string.
@@ -925,11 +1198,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn check_initializer_cached(&mut self, file: FileId, initializer: ExprId) -> Option<TypeId> {
         let q = Query::Expr(file, initializer);
         let from = self.resolution_start.min(self.stack.len());
-        let outermost = match self.may_be_in_flight(q) {
-            true => self.stack[from..].iter().position(|&visit| visit == q),
-            false => None,
-        };
-        let Some(outermost) = outermost.map(|above| from + above) else {
+        let Some(outermost) = self.outermost_in_flight(q, from) else {
             let outer = self.suspend_recheck();
             let ty = self.type_of_declaration_initializer(file, initializer);
             self.end_recheck(outer);
@@ -947,7 +1216,7 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(&(.., ty)) = resolved.find(|it| it.1 == serial) {
             return Some(ty);
         }
-        let innermost = self.stack.iter().rposition(|&visit| visit == q);
+        let innermost = self.innermost_in_flight(q);
         if let Some(innermost) = innermost.filter(|&innermost| innermost != outermost)
             && self.is_half_of_stack_in_use()
         {
@@ -1045,12 +1314,17 @@ impl<'p, 's> Checker<'p, 's> {
         match &members_to_search {
             Some(members_to_search) => {
                 for at in members_to_search.iter() {
-                    types.extend(self.contextual_property_of_member(parts[at], name, name_type));
+                    if let Some(t) = self.contextual_property_of_member(parts[at], name, name_type)
+                    {
+                        types.push(t);
+                    }
                 }
             }
             None => {
                 for &part in parts {
-                    types.extend(self.contextual_property_of_member(part, name, name_type));
+                    if let Some(t) = self.contextual_property_of_member(part, name, name_type) {
+                        types.push(t);
+                    }
                 }
             }
         }
@@ -1268,6 +1542,34 @@ impl<'p, 's> Checker<'p, 's> {
         (!types.is_empty()).then(|| self.union_unreduced(&types))
     }
 
+    /// `apparent_type_of_contextual_type` of the object literal `literal`, for one of its members. `checkObjectLiteral`
+    /// requests it without flags before it checks a member. So a limit is reported at the literal, and the
+    /// instantiations don't count for the member.
+    fn context_of_object_literal_member(
+        &mut self,
+        file: FileId,
+        literal: ExprId,
+        context_flags: ContextFlags,
+    ) -> Option<TypeId> {
+        // With the inferences made so far, it can be another type.
+        let may_differ = !context_flags.is_empty()
+            && (self.get_inference_context(file, literal))
+                .is_some_and(|level| self.inference_contexts[level].context.is_some());
+        if may_differ || !self.is_in_flight(Query::Expr(file, literal)) {
+            return self.apparent_type_of_contextual_type(file, literal, context_flags);
+        }
+        let current = (CurrentNode::Expr(file, literal), self.stack.len());
+        let outer_expression = self.expression_without_query.replace(current);
+        let count = self.instantiation_count;
+        self.reset_instantiation_count();
+        let context = self.apparent_type_of_contextual_type(file, literal, context_flags);
+        if !self.task.was_discarded() {
+            self.instantiation_count = count;
+        }
+        self.expression_without_query = outer_expression;
+        context
+    }
+
     /// `getApparentTypeOfContextualType`
     pub(super) fn apparent_type_of_contextual_type(
         &mut self,
@@ -1320,12 +1622,23 @@ impl<'p, 's> Checker<'p, 's> {
             Some(sig) => self.outer_mapper_of_sig(sig),
             None => MapperId::IDENTITY,
         };
-        Some(self.map_type_unreduced(instantiated, |c, t| {
+        // FOR SPEED: each of n literals in a list of a union of n object types has that union as its contextual type.
+        let is_union_of_many =
+            matches!(self.data(instantiated), TypeData::Union(types) if types.len() > 8);
+        if is_union_of_many
+            && let Some(&known) =
+                (self.apparent_contextual_unions).get(&(instantiated, outer_mapper))
+        {
+            return Some(known);
+        }
+        let before = self.non_cacheable_mark();
+        let apparent = self.map_type_unreduced(instantiated, |c, t| {
             if c.mapped_origin(t).is_some() {
                 return t;
             }
             // `getApparentType`
             let constraint = if c.is_deferred(t) {
+                cold_path();
                 let constraint = c.base_constraint(t);
                 c.with_outer_type_arguments(t, constraint, outer_mapper)
             } else {
@@ -1339,7 +1652,11 @@ impl<'p, 's> Checker<'p, 's> {
                 let constraint = c.type_with_this_argument(constraint, t);
                 c.apparent_type(constraint)
             }
-        }))
+        });
+        if is_union_of_many && before == self.non_cacheable_mark() {
+            (self.apparent_contextual_unions).insert((instantiated, outer_mapper), apparent);
+        }
+        Some(apparent)
     }
 
     /// `getApparentTypeOfIntersectionType`. `apparent_type` skips it where the members of the
@@ -1400,8 +1717,9 @@ impl<'p, 's> Checker<'p, 's> {
                         let mut mapper_for = |c: &mut Self, t| c.fixing_mapper(returned, t);
                         c.instantiate_instantiable_types(contextual_type, &mut mapper_for)
                     });
+                    // `never` from `returnMapper` isn't used either. An intersection that only reduces to `never` is.
                     match ty {
-                        Some(ty) if has_content(c, ty) => c.without_boolean(ty),
+                        Some(ty) if has_content(c, ty) && !ty.is_never() => c.without_boolean(ty),
                         _ => contextual_type,
                     }
                 })
@@ -1431,6 +1749,26 @@ impl<'p, 's> Checker<'p, 's> {
         let result = f(self, &mut context);
         self.put_back_inference_context(level, context);
         Some(result)
+    }
+
+    /// `infer` in the context at `level`. It may resolve types that ask for the contextual type of a node under this context.
+    /// They see what it has inferred before.
+    pub(super) fn infer_in_visible_context(
+        &mut self,
+        level: usize,
+        source: TypeId,
+        target: TypeId,
+    ) {
+        let Some(mut context) = self.take_inference_context(level) else {
+            return;
+        };
+        if let Some(visible) = &mut self.inference_contexts[level].context {
+            let return_context = visible.return_context.take();
+            **visible = (*context).clone();
+            visible.return_context = return_context;
+        }
+        self.infer(&mut context, source, target, 0);
+        self.put_back_inference_context(level, context);
     }
 
     fn take_inference_context(&mut self, level: usize) -> Option<Box<Inference>> {
@@ -1609,20 +1947,37 @@ impl<'p, 's> Checker<'p, 's> {
             && self.reverse_mapped_source_stack.is_empty()
             && self.flow_loops.is_empty()
             && self.reporting_nonexistent.is_empty()
-            && self.stack.iter().all(|q| {
-                matches!(
-                    q,
-                    Query::Expr(..)
-                        | Query::Call(..)
-                        | Query::LiteralProp(..)
-                        | Query::Pat(..)
-                        | Query::ParameterSymbol(..)
-                        | Query::Symbol(_)
-                        | Query::Return(..)
-                        | Query::ReturnOfSignature(_)
-                        | Query::ReturnAtFirstLook(..)
-                )
-            })
+            && self.do_queries_in_progress_allow_caching()
+    }
+
+    fn do_queries_in_progress_allow_caching(&self) -> bool {
+        let (forbidding, serial) = self.query_that_forbids_caching.get();
+        if (self.frames.get(forbidding)).is_some_and(|frame| frame.serial == serial) {
+            return false;
+        }
+        let seen = self.queries_seen_to_allow_caching.get();
+        for (at, frame) in self.frames.iter().enumerate().rev() {
+            if frame.serial <= seen {
+                break;
+            }
+            if !matches!(
+                self.stack[at],
+                Query::Expr(..)
+                    | Query::Call(..)
+                    | Query::LiteralProp(..)
+                    | Query::Pat(..)
+                    | Query::ParameterSymbol(..)
+                    | Query::Symbol(_)
+                    | Query::Return(..)
+                    | Query::ReturnOfSignature(_)
+                    | Query::ReturnAtFirstLook(..)
+            ) {
+                self.query_that_forbids_caching.set((at, frame.serial));
+                return false;
+            }
+        }
+        self.queries_seen_to_allow_caching.set(self.work);
+        true
     }
 
     /// `discriminateContextualTypeByJSXAttributes`: narrows the union `context`, the contextual
@@ -1678,7 +2033,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `isPossiblyDiscriminantValue`: the kinds of expression whose type doesn't depend on their
     /// contextual type.
     fn is_possibly_discriminant_value(hir: &File, e: ExprId) -> bool {
-        match hir[e].kind {
+        match hir.checked_kind(e) {
             ExprKind::String(_)
             | ExprKind::Number(_)
             | ExprKind::BigInt(_)
@@ -1728,9 +2083,9 @@ impl<'p, 's> Checker<'p, 's> {
         // `getPropertiesOfType`
         let reduced = self.reduced(context);
         let mut visited: SmallVec<[Members<'p>; 2]> = SmallVec::new();
-        for &part in self.parts(reduced) {
-            let Some(members) = self.members(part) else {
-                break;
+        for &part in self.constituents_naming_properties(reduced) {
+            let Some(members) = self.listed_members_of_constituent(part) else {
+                continue;
             };
             for prop in &members.shape().props {
                 let name = prop.name;
@@ -1761,11 +2116,7 @@ impl<'p, 's> Checker<'p, 's> {
                     items.push((name, TypeId::UNDEFINED));
                 }
             }
-            // `getPropertiesOfUnionOrIntersectionType`: a property that all members have is a
-            // property of the first member without index signatures.
-            if self.structured(members).index_infos().is_empty() {
-                break;
-            }
+            // `getPropertiesOfUnionOrIntersectionType` reads several members only if each has an index signature.
             visited.push(members);
         }
     }
@@ -1834,6 +2185,31 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// `contextual_type` of a `||` or `??`. A chain of them nests on the left, as deep as it is long.
+    fn contextual_type_of_chain(
+        &mut self,
+        file: FileId,
+        mut e: ExprId,
+        context_flags: ContextFlags,
+    ) -> Option<TypeId> {
+        let hir = self.hir(file);
+        let bound = self.bound(file);
+        while let Parent::Expr(parent) = bound.parent_of_expr(e)
+            && let ExprKind::Binary {
+                op: BinOp::Or | BinOp::Nullish,
+                left,
+                ..
+            } = hir[parent].kind
+            && left == e
+            && self
+                .find_contextual_node(file, e, context_flags.is_empty())
+                .is_none()
+        {
+            e = parent;
+        }
+        self.contextual_type(file, e, context_flags)
+    }
+
     fn contextual_type_in_expr(
         &mut self,
         file: FileId,
@@ -1854,23 +2230,24 @@ impl<'p, 's> Checker<'p, 's> {
                 let func = self.get_containing_function(file, parent)?;
                 let declared =
                     self.declared_or_contextual_return_type(file, func, context_flags)?;
-                let is_async = hir[func].flags.contains(Flags::ASYNC);
+                let protocol = IterationProtocol::of(hir[func].flags);
                 if !star {
-                    let declared = self.members_with_iteration_return_type(declared, is_async);
+                    let declared = self.members_with_iteration_return_type(declared, protocol);
                     let types =
-                        self.iteration_type_of_generator_function_return_type(declared, is_async);
+                        self.iteration_type_of_generator_function_return_type(declared, protocol);
                     return types.y;
                 }
                 // An iterable that yields the contextual yield type.
-                let types = self.generator_return_types(declared, is_async);
+                let types = self.generator_return_types(declared, protocol);
                 let yielded = types.y.unwrap_or(TypeId::SILENT_NEVER);
                 let returned = self
                     .contextual_type(file, parent, context_flags)
                     .unwrap_or(TypeId::SILENT_NEVER);
                 let next = types.n.unwrap_or(TypeId::UNKNOWN);
-                let generator = self.generator_of(yielded, returned, next, false);
-                if is_async {
-                    let asynchronous = self.generator_of(yielded, returned, next, true);
+                let generator = self.generator_of(yielded, returned, next, IterationProtocol::Sync);
+                if protocol == IterationProtocol::Async {
+                    let asynchronous =
+                        self.generator_of(yielded, returned, next, IterationProtocol::Async);
                     return Some(self.union(&[generator, asynchronous]));
                 }
                 Some(generator)
@@ -1900,7 +2277,7 @@ impl<'p, 's> Checker<'p, 's> {
                 // A pattern's implied type isn't a contextual type for the right operand. The left
                 // operand's type is.
                 BinOp::Or | BinOp::Nullish => {
-                    let context = self.contextual_type(file, parent, context_flags);
+                    let context = self.contextual_type_of_chain(file, parent, context_flags);
                     if e == right && context.is_none_or(|t| self.is_expected_by_pattern(t)) {
                         return Some(self.get_type_of_expression(file, left));
                     }
@@ -1917,18 +2294,20 @@ impl<'p, 's> Checker<'p, 's> {
                 if annotation.is_some() {
                     return Some(self.type_from_node(file, annotation));
                 }
+                // `{ a = e }` is a `ShorthandPropertyAssignment`, the parent of `a` and of `e`:
+                // `getContextualTypeForObjectLiteralElement`.
+                if op.is_none()
+                    && matches!(self.bound(file).parent_of_expr(parent), Parent::Prop(p) if hir[p].kind == PropKind::Shorthand)
+                {
+                    return self.contextual_type(file, parent, context_flags);
+                }
                 if e != value || !matches!(op, None | Some(BinOp::Or | BinOp::Nullish | BinOp::And))
                 {
                     return None;
                 }
-                // `{ a = e }` is a `ShorthandPropertyAssignment`: `getContextualTypeForObjectLiteralElement`.
-                if matches!(self.bound(file).parent_of_expr(parent), Parent::Prop(p) if hir[p].kind == PropKind::Shorthand)
-                {
-                    return self.contextual_type(file, parent, context_flags);
-                }
                 let mut leftmost = target;
                 while !is_parenthesized(hir, leftmost) {
-                    leftmost = match hir[leftmost].kind {
+                    leftmost = match hir.checked_kind(leftmost) {
                         ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } => obj,
                         ExprKind::Call(c) | ExprKind::TaggedTemplate(c) => hir[c].callee,
                         ExprKind::As { expr, .. } | ExprKind::Satisfies { expr, .. } => expr,
@@ -2029,14 +2408,14 @@ impl<'p, 's> Checker<'p, 's> {
         target: ExprId,
     ) -> Option<TypeId> {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        if let ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } = hir[target].kind {
-            match hir[obj].kind {
+        if let ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } = hir.checked_kind(target) {
+            match hir.checked_kind(obj) {
                 // `f.id = value`, where that makes `id` a property of the function `f`.
                 ExprKind::Ident(name) => {
                     // The values exported by `module.exports = value` and `exports.a = value` have
                     // no contextual type.
-                    if self
-                        .symbol_of_identifier(file, obj, name)
+                    let symbol = self.symbol_of_identifier(file, obj, name);
+                    if symbol
                         .is_some_and(|s| self.files().flags(s).contains(SymFlags::MODULE_EXPORTS))
                     {
                         return None;
@@ -2052,19 +2431,15 @@ impl<'p, 's> Checker<'p, 's> {
                                     | crate::bind::JsDeclarationKind::ExportsProperty(_)
                             )
                     {
-                        // An annotated variable provides the contextual types of its properties.
-                        let symbol = bound.symbol_of_expr(obj);
-                        if symbol.is_some()
-                            && let Some(pat) =
-                                bound.symbol(symbol).decls.iter().find_map(|&d| match d {
-                                    crate::bind::Decl::Var(pat) => Some(pat),
-                                    _ => None,
-                                })
-                            && let PatParent::Var(d) = bound.pat_parent[pat.idx()]
-                            && hir[d].ty.is_some()
+                        // An annotated variable provides the contextual types of its properties. It's
+                        // in another file if a script declares a function with its name (2300).
+                        let declaration = symbol.and_then(|s| self.files().value_declaration(s));
+                        if let Some((of, Decl::Var(pat))) = declaration
+                            && let PatParent::Var(d) = self.bound(of).pat_parent[pat.idx()]
+                            && self.hir(of)[d].ty.is_some()
                         {
-                            let declared = self.type_from_node(file, hir[d].ty);
-                            return match hir[target].kind {
+                            let declared = self.type_from_node(of, self.hir(of)[d].ty);
+                            return match hir.checked_kind(target) {
                                 ExprKind::Dot { name, .. } => {
                                     self.contextual_property(declared, name)
                                 }
@@ -2097,7 +2472,7 @@ impl<'p, 's> Checker<'p, 's> {
                 ExprKind::This => {
                     let this = self.get_type_of_expression(file, obj);
                     let this = self.apparent_type(this);
-                    let name = match hir[target].kind {
+                    let name = match hir.checked_kind(target) {
                         ExprKind::Dot { name, .. } => Some(name),
                         ExprKind::Index { index, .. } => {
                             let key = self.type_of_expr(file, index);
@@ -2161,7 +2536,14 @@ impl<'p, 's> Checker<'p, 's> {
         for &part in self.parts(context) {
             if let TypeData::Tuple { flags, .. } = self.data(part) {
                 let elems = self.type_arguments(part);
-                let fixed = Self::fixed_length(flags);
+                let fixed = match self.fixed_length_asked_last {
+                    Some((asked, fixed)) if asked == part => fixed,
+                    _ => {
+                        let fixed = Self::fixed_length(flags);
+                        self.fixed_length_asked_last = Some((part, fixed));
+                        fixed
+                    }
+                };
                 if before_spreads && index < fixed {
                     let element = elems[index];
                     // An optional element also includes `undefined`, whether or not that is stored
@@ -2218,7 +2600,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
             let usage = IterationUse::Element;
             let element = self.iterated_type_or_element_type(usage, part, TypeId::UNDEFINED, None);
-            types.extend(element.filter(|&element| element != TypeId::UNRESOLVED));
+            if let Some(element) = element.filter(|&element| element != TypeId::UNRESOLVED) {
+                types.push(element);
+            }
         }
         if types.is_empty() {
             None
@@ -2229,16 +2613,76 @@ impl<'p, 's> Checker<'p, 's> {
 
     // ───────────────────────────── functions ─────────────────────────────
 
+    #[inline]
     pub(super) fn takes_context(&self, file: FileId, func: FnId) -> Option<ExprId> {
-        let f = &self.hir(file)[func];
-        match (f.kind, self.bound(file).fns[func.idx()].owner) {
+        let trees = self.trees_of_any_file(file);
+        match (trees.hir[func].kind, trees.bound.fns[func.idx()].owner) {
             (FnKind::Expr | FnKind::Arrow | FnKind::Method, FnOwner::Expr(owner)) => Some(owner),
             _ => None,
         }
     }
 
+    // Where Bun's types are not installed a package without types is of type `any`, which does not say what a function that it is given is called with.
+    pub(super) fn is_given_to_what_has_no_declaration(&mut self, file: FileId, func: FnId) -> bool {
+        if !self.lacks_installed_bun_types() {
+            return false;
+        }
+        let Some(mut given) = self.takes_context(file, func) else {
+            return false;
+        };
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let literal_around = |inner: ExprId| match bound.parent_of_expr(inner) {
+            Parent::Prop(p) => Some(bound.prop_owner[p.idx()]),
+            Parent::Expr(list) if matches!(hir[list].kind, ExprKind::Array(_)) => Some(list),
+            _ => None,
+        };
+        loop {
+            if let Some(context) = self.contextual_type(file, given, ContextFlags::empty()) {
+                if context != TypeId::ANY {
+                    return false;
+                }
+                while let Some(literal) = literal_around(given) {
+                    given = literal;
+                }
+                return !self.is_argument_of_declared_signature(file, given);
+            }
+            let Some(literal) = literal_around(given) else {
+                return false;
+            };
+            given = literal;
+        }
+    }
+
+    // A signature that declares a parameter as `any` does so with Bun's types too.
+    fn is_argument_of_declared_signature(&mut self, file: FileId, given: ExprId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let Parent::Expr(call) = bound.parent_of_expr(given) else {
+            return false;
+        };
+        let (ExprKind::Call(c) | ExprKind::New(c) | ExprKind::TaggedTemplate(c)) = hir[call].kind
+        else {
+            return false;
+        };
+        let Call { callee, chain, .. } = hir[c];
+        if callee == given {
+            return false;
+        }
+        // The type of a parameter is asked for while the call is resolved, so the call is not.
+        let callee = self.chain_receiver(file, callee, chain).0;
+        let callee = self.non_null_type(callee);
+        !self.signatures(callee, SignatureKind::Call).is_empty()
+            || !self.signatures(callee, SignatureKind::Construct).is_empty()
+    }
+
     /// `getContextualSignature`: the signature a function expression is expected to have.
     pub fn contextual_signature(&mut self, file: FileId, func: FnId) -> Option<SigId> {
+        if let Some(known) = self.contextual_signature_in_check
+            && known.function == (file, func)
+            && known.contextual_types == self.contextual.len()
+            && known.inference_contexts == self.inference_contexts.len()
+        {
+            return known.signature;
+        }
         let owner = self.takes_context(file, func)?;
         let context =
             self.apparent_type_of_contextual_type(file, owner, ContextFlags::SIGNATURE)?;
@@ -2287,6 +2731,16 @@ impl<'p, 's> Checker<'p, 's> {
             }
             found.push(sig);
         }
+        // One of the members can be what the enclosing call inferred from `func` itself. TypeScript knows what `func` returns
+        // once that call is resolved. Here another task may have resolved the call, and then the answer isn't known yet.
+        if found.len() > 1
+            && let Some(own) = found
+                .iter()
+                .position(|&sig| self.is_signature_of_declaration(sig, file, func))
+            && (self.p.fn_return_types.get(&self.task, &(file, func))).is_none()
+        {
+            found.remove(own);
+        }
         match found[..] {
             [] => None,
             [only] => Some(only),
@@ -2298,13 +2752,13 @@ impl<'p, 's> Checker<'p, 's> {
                     self.sig_params(first),
                     self.sig_this_type(first),
                 );
-                Some(self.types().intern_sig(SigData::Synth {
+                Some(self.types().intern_synth_sig(SynthSig {
                     type_params: self.list(&type_params),
                     params: self.list(&params),
                     ret: TypeId::UNRESOLVED,
                     this,
                     of: self.list(&found),
-                    is_union: true,
+                    composite: CompositeKind::Union,
                 }))
             }
         }
@@ -2320,22 +2774,23 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> Option<SigId> {
         let required = self.required_own_params(file, func);
         let mut fitting: SmallVec<[SigId; 4]> = SmallVec::new();
-        for s in self.signatures(ty, false) {
+        for s in self.signatures(ty, SignatureKind::Call) {
             if !self.is_arity_smaller(s, required) {
                 fitting.push(s);
             }
         }
+        self.remove_compiler_signatures(&mut fitting);
         match fitting[..] {
             [] => None,
             [only] => Some(only),
-            _ => self.intersected_signature(&fitting),
+            _ => self.intersected_signature(file, &fitting),
         }
     }
 
     /// `getIntersectedSignatures`: a single signature for a function that must satisfy all of
     /// `sigs`.
-    pub(super) fn intersected_signature(&mut self, sigs: &[SigId]) -> Option<SigId> {
-        if !self.p.files.options.no_implicit_any {
+    pub(super) fn intersected_signature(&mut self, file: FileId, sigs: &[SigId]) -> Option<SigId> {
+        if !self.module_options(file).no_implicit_any {
             return None;
         }
         let mut combined: Option<SigId> = None;
@@ -2348,7 +2803,7 @@ impl<'p, 's> Checker<'p, 's> {
                     if !self.type_parameters_identical(&left, &right) {
                         return None;
                     }
-                    self.combine_member_signatures(so_far, sig, false)
+                    self.combine_member_signatures(so_far, sig, CompositeKind::Intersection)
                 }
             });
         }
@@ -2389,14 +2844,48 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getInferenceContext`: the index in `inference_contexts` of the context `e` is checked
     /// under.
     pub(super) fn get_inference_context(&self, file: FileId, e: ExprId) -> Option<usize> {
-        self.inference_contexts
-            .iter()
+        let mut contexts = self.inference_contexts.iter();
+        if self.inference_contexts.are_many() {
+            let hir = self.hir(file);
+            let mut highest = None;
+            hir.find_ancestor(hir.node(e), |node| {
+                if let NodeData::Expr(e) = hir.data(node) {
+                    highest = highest.max(self.inference_contexts.highest_place_of(file, e));
+                }
+                false
+            });
+            if highest.is_some() {
+                return highest;
+            }
+            contexts = self.inference_contexts[..InferenceContexts::SEARCHED_ONE_BY_ONE].iter();
+        }
+        contexts
             .rposition(|info| info.file == file && self.is_node_descendant_of(file, e, info.node))
     }
 
     /// `IsNodeDescendantOf`
-    fn is_node_descendant_of(&self, file: FileId, e: ExprId, ancestor: ExprId) -> bool {
-        let hir = self.hir(file);
+    pub(super) fn is_node_descendant_of(&self, file: FileId, e: ExprId, ancestor: ExprId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let mut at = Parent::Expr(e);
+        loop {
+            at = match at {
+                Parent::Expr(above) if above == ancestor => return true,
+                // A node is created after its children.
+                Parent::Expr(above) if above.0 > ancestor.0 => return false,
+                Parent::Expr(above) => bound.parent_of_expr(above),
+                Parent::Stmt(above) if above.is_some() => bound.parent_of_stmt(above),
+                Parent::VarInit(declaration) => Parent::Stmt(bound.var_stmt[declaration.idx()]),
+                Parent::Case(case) => Parent::Stmt(bound.case_stmt[case.idx()]),
+                Parent::Prop(property) => Parent::Expr(bound.prop_owner[property.idx()]),
+                Parent::FnBody(function) => match bound.fns[function.idx()].owner {
+                    FnOwner::Expr(written) => Parent::Expr(written),
+                    FnOwner::Stmt(written) => Parent::Stmt(written),
+                    _ => break,
+                },
+                Parent::File => return false,
+                _ => break,
+            };
+        }
         let ancestor = hir.node(ancestor);
         hir.find_ancestor(hir.node(e), |n| n == ancestor).is_some()
     }
@@ -2431,6 +2920,15 @@ impl<'p, 's> Checker<'p, 's> {
         let pulled = self.contextual_signature(file, func);
         // `getResolvedSignature` of the enclosing call may have reached the function.
         self.context_checked(file, func).unwrap_or(pulled)
+    }
+
+    /// The signature from which that of `func` has its type parameters and its `this` parameter. The check of a file reaches
+    /// a function before anything in it. A question can come earlier, and finds neither.
+    pub(super) fn adopted_signature(&mut self, file: FileId, func: FnId) -> Option<SigId> {
+        match self.is_asked_before_check() {
+            true => self.context_checked(file, func)?,
+            false => self.assigned_contextual_signature(file, func),
+        }
     }
 
     /// `getContextuallyTypedParameterType` for parameter `index` of `func`. Once `func` is checked,
@@ -2485,6 +2983,28 @@ impl<'p, 's> Checker<'p, 's> {
         index: usize,
         sig: SigId,
     ) -> Option<TypeId> {
+        // `tryGetTypeAtPosition` requests the type of one parameter. A type in JavaScript that nothing requests isn't
+        // checked either.
+        if self.hir(file).is_js()
+            && let SigData::Decl {
+                file: of,
+                func: context,
+                ..
+            } = *self.types().sig(sig)
+            && self.hir(of).is_js()
+            && let Some(p) = self.hir(of)[context].params.iter().nth(index)
+            && !self.hir(of)[p].flags.contains(Flags::REST)
+            && !self.hir(file)[func]
+                .params
+                .iter()
+                .nth(index)
+                .is_some_and(|own| self.hir(file)[own].flags.contains(Flags::REST))
+        {
+            let ty = self.type_of_parameter_asked_for(sig, index);
+            if ty != TypeId::UNRESOLVED {
+                return Some(ty);
+            }
+        }
         let params = self.sig_params(sig);
         let own = self.hir(file)[func].params;
         if self.hir(file)[own.at(index)].flags.contains(Flags::REST) && index + 1 == own.len() {
@@ -2518,7 +3038,7 @@ impl<'p, 's> Checker<'p, 's> {
         // type again, this time with that resolution in progress, and caches the result.
         if let Some(sig) = self.contextual_signature(file, func)
             && !self.is_resolving_return_type(sig)
-            && !self.is_at_first_look(sig)
+            && !(self.is_at_first_look(sig) && self.ignores_first_look(sig, file, func))
         {
             let expected = self.return_type_not_in_resolution(sig);
             let (is_generator, is_async) = (
@@ -2545,7 +3065,11 @@ impl<'p, 's> Checker<'p, 's> {
                         None => false,
                     };
                 }
-                c.check_generator_instantiation_assignability_to_return_type(t, is_async, None)
+                c.check_generator_instantiation_assignability_to_return_type(
+                    t,
+                    IterationProtocol::of(f.flags),
+                    None,
+                )
             });
             return Some(fitting);
         }
@@ -2579,10 +3103,58 @@ impl<'p, 's> Checker<'p, 's> {
         match *self.types().sig(sig) {
             SigData::Decl { file, func, .. } => {
                 let q = Query::ReturnAtFirstLook(file, func);
-                self.may_be_in_flight(q) && self.stack.contains(&q)
+                self.is_in_flight(q)
             }
-            SigData::Synth { ref of, .. } => of.iter().any(|&s| self.is_at_first_look(s)),
+            SigData::Synth(SynthSig { of, .. }) => of.iter().any(|&s| self.is_at_first_look(s)),
             _ => false,
+        }
+    }
+
+    /// `sig`, the contextual signature of `func`, belongs to a function that's being checked for the first time. True if its
+    /// return type isn't a contextual type. In TypeScript it is, unless that function is `func` itself: no resolution has
+    /// been pushed for it, so it's resolved again, which can be circular. The values of a nested pattern with a default are
+    /// checked in another order here, so it isn't used for those either.
+    fn ignores_first_look(&self, sig: SigId, file: FileId, func: FnId) -> bool {
+        match *self.types().sig(sig) {
+            SigData::Decl {
+                file: of_file,
+                func: of_func,
+                ..
+            } => {
+                (of_file, of_func) == (file, func)
+                    || self.is_in_default_of_nested_pattern(of_file, of_func)
+                    || self.is_in_default_of_nested_pattern(file, func)
+            }
+            _ => true,
+        }
+    }
+
+    /// True if `func` is part of the default of a pattern that's an element of another pattern, or of the default of an
+    /// element of such a pattern.
+    fn is_in_default_of_nested_pattern(&self, file: FileId, func: FnId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let FnOwner::Expr(mut e) = bound.fns[func.idx()].owner else {
+            return false;
+        };
+        let mut pat = loop {
+            match bound.parent_of_expr(e) {
+                Parent::Expr(parent) => e = parent,
+                Parent::Prop(prop) => e = bound.prop_owner[prop.idx()],
+                Parent::PatPropDefault(prop) => break hir[prop].value,
+                Parent::PatElemDefault(elem) => break hir[elem].pat,
+                _ => return false,
+            }
+        };
+        loop {
+            let (parent, default) = match bound.pat_parent[pat.idx()] {
+                PatParent::Prop(parent, prop) => (parent, hir[prop].default),
+                PatParent::Elem(parent, elem) => (parent, hir[elem].default),
+                _ => return false,
+            };
+            if default.is_some() && !matches!(hir[pat].kind, PatKind::Ident(_)) {
+                return true;
+            }
+            pat = parent;
         }
     }
 
@@ -2591,7 +3163,7 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn is_resolving_return_type_of_declaration(&self, sig: SigId) -> bool {
         match *self.types().sig(sig) {
             SigData::Decl { file, func, .. } => self.is_resolving(Query::Return(file, func)),
-            SigData::Synth { ref of, .. } => of
+            SigData::Synth(SynthSig { of, .. }) => of
                 .iter()
                 .any(|&s| self.is_resolving_return_type_of_declaration(s)),
             _ => false,
@@ -2604,7 +3176,7 @@ impl<'p, 's> Checker<'p, 's> {
             SigData::Decl { mapper, .. } if self.is_instantiating(mapper) => {
                 self.is_resolving(Query::ReturnOfSignature(sig))
             }
-            SigData::Synth { ref of, .. } => {
+            SigData::Synth(SynthSig { of, .. }) => {
                 of.iter().any(|&s| self.is_resolving_return_type(s))
                     || self.is_resolving(Query::ReturnOfSignature(sig))
             }
@@ -2614,10 +3186,14 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getContextualTypeForReturnExpression`, `getContextualTypeForYieldOperand`: returns the
     /// union members of a generator's return type that have an iteration return type.
-    fn members_with_iteration_return_type(&mut self, declared: TypeId, is_async: bool) -> TypeId {
+    fn members_with_iteration_return_type(
+        &mut self,
+        declared: TypeId,
+        protocol: IterationProtocol,
+    ) -> TypeId {
         if self.is_union(declared) {
             self.filter(declared, |c, t| {
-                let types = c.iteration_type_of_generator_function_return_type(t, is_async);
+                let types = c.iteration_type_of_generator_function_return_type(t, protocol);
                 types.r.is_some()
             })
         } else {
@@ -2646,9 +3222,9 @@ impl<'p, 's> Checker<'p, 's> {
         let mut declared = self.declared_or_contextual_return_type(file, func, context_flags)?;
         if f.flags.contains(Flags::GENERATOR) {
             // Its return value is the last result delivered to the consumer of the iterator.
-            let is_async = f.flags.contains(Flags::ASYNC);
-            declared = self.members_with_iteration_return_type(declared, is_async);
-            let types = self.iteration_type_of_generator_function_return_type(declared, is_async);
+            let protocol = IterationProtocol::of(f.flags);
+            declared = self.members_with_iteration_return_type(declared, protocol);
+            let types = self.iteration_type_of_generator_function_return_type(declared, protocol);
             declared = types.r?;
         }
         if f.flags.contains(Flags::ASYNC) {

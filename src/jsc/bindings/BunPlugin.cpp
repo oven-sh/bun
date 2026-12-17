@@ -4716,7 +4716,6 @@ static void unmockModule(Zig::GlobalObject* globalObject, JSModuleMock* mock, co
     evict.isReplacedByLaterMock = laterMock;
 #endif
     unmockModule(globalObject, mock, specifier, evict, alsoEndsInPlainRun ? laterMock : nullptr);
-#if ENABLE(AOT)
     JSC::Exception* thrown = scope.exception();
     if (thrown && (!evict.didPatchThrow || !scope.tryClearException())) [[unlikely]]
         return;
@@ -4724,9 +4723,6 @@ static void unmockModule(Zig::GlobalObject* globalObject, JSModuleMock* mock, co
         if (thrown && !scope.exception()) [[unlikely]]
             throwException(globalObject, scope, thrown);
     });
-#else
-    RETURN_IF_EXCEPTION(scope, );
-#endif
 #if ENABLE(AOT)
     if (alsoEndsInPlainRun && mock->endsPatchOfPreload) [[unlikely]]
         Bun::recordRepeatedFileRun(globalObject, specifier, "the end of a mock undid the mock of a preload under it"_s);

@@ -636,25 +636,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if symbol.kind == SymbolKind::Constant || !symbol.has_been_assigned_to() {
             self.const_values.put(ref_, value);
         } else {
-            self.assigned_macro_results.push((ref_, value));
+            self.build_time_values.put(ref_, value);
         }
         self.may_have_const_value.insert(ref_);
     }
 
-    /// A macro runs before any assignment does.
-    #[cold]
-    pub(crate) fn visit_macro_args(&mut self, args: &mut [Expr]) {
-        let results = core::mem::take(&mut self.assigned_macro_results);
-        for &(ref_, value) in &results {
-            self.const_values.put(ref_, value);
+    pub(crate) fn const_value(&self, ref_: Ref) -> Option<Expr> {
+        if let Some(&value) = self.const_values.get(&ref_) {
+            return Some(value);
         }
-        for arg in args {
-            self.visit_expr(arg);
-        }
-        for (ref_, _) in &results {
-            self.const_values.fetch_swap_remove(ref_);
-        }
-        self.assigned_macro_results = results;
+        let is_bundled_path = self.is_in_specifier
+            && self.options.bundle
+            && self.symbols[ref_.inner_index() as usize].kind == SymbolKind::Constant;
+        (self.build_time_values.get(&ref_).copied())
+            .filter(|_| self.is_in_macro_args || is_bundled_path)
     }
 
     /// For the target of an assignment whose reads are inlined.
@@ -673,6 +668,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         crate::log_assignment_to_macro_result(self.log(), self.source, loc);
         None
+    }
+
+    /// A default that is not a literal is ignored, because a macro could no longer be given the variable.
+    fn value_or_default(value: Expr, default: Option<Expr>) -> Expr {
+        match (value.data, default) {
+            (ExprData::EUndefined(_), Some(default))
+                if default.unwrap_inlined().is_primitive_literal()
+                    && default.can_be_const_value() =>
+            {
+                default
+            }
+            _ => value,
+        }
     }
 
     pub(crate) fn visit_binding_and_expr_for_macro(&mut self, binding: Binding, expr: Expr) {
@@ -701,7 +709,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                             if self.options.features.inlining {
                                                 if let BData::BIdentifier(id) = property.value.data
                                                 {
-                                                    self.put_const_value(id.r#ref, query.expr);
+                                                    let value = Self::value_or_default(
+                                                        query.expr,
+                                                        property.default_value,
+                                                    );
+                                                    self.put_const_value(id.r#ref, value);
                                                 }
                                             }
                                         }
@@ -734,7 +746,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 *child_expr = self.new_expr(E::Missing {}, expr.loc);
                                 continue;
                             }
-                            self.visit_binding_and_expr_for_macro(item.binding, *child_expr);
+                            let value = Self::value_or_default(*child_expr, item.default_value);
+                            self.visit_binding_and_expr_for_macro(item.binding, value);
                         }
                     }
                 }

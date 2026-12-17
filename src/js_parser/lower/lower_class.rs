@@ -193,13 +193,16 @@ fn has_parameter_fields(prop: &Property) -> bool {
     args_of(prop).iter().any(|arg| arg.is_typescript_ctor_field)
 }
 
+fn is_instance_field(prop: &Property) -> bool {
+    prop.kind == PropertyKind::Normal
+        && (prop.flags).is_disjoint(Flags::Property::IsMethod | Flags::Property::IsStatic)
+}
+
 fn has_computed_instance_field(class: &G::Class) -> bool {
     let is_literal = |key: Expr| matches!(key.data, ExprData::EString(_) | ExprData::ENumber(_));
     class.properties.iter().any(|prop| {
-        prop.kind == PropertyKind::Normal
-            && prop.flags.contains(Flags::Property::IsComputed)
-            && !prop.flags.contains(Flags::Property::IsMethod)
-            && !prop.flags.contains(Flags::Property::IsStatic)
+        prop.flags.contains(Flags::Property::IsComputed)
+            && is_instance_field(prop)
             && !prop.key.is_some_and(is_literal)
     })
 }
@@ -343,6 +346,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             .find(|prop| is_constructor(prop))
             .and_then(function_of);
         let shim_super_ctor_calls = class.extends.is_some()
+            && ctor.is_some()
             && class.properties.iter().any(|prop| {
                 let analysis = info.analyze_property(prop);
                 has_parameter_fields(prop)
@@ -390,7 +394,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             || (class.has_auto_accessor && p.options.features.standard_decorators);
         let needs_lowering = class.decorators != G::ClassDecorators::None
             || class.has_auto_accessor
-            || !use_define_for_class_fields
+            || (!use_define_for_class_fields && class.properties.iter().any(is_instance_field))
             || (TYPESCRIPT && class.properties.iter().any(has_parameter_fields));
         if !needs_lowering {
             return None;
@@ -566,7 +570,12 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             }
         }
 
-        self.hoist_computed_properties(p, &mut elements);
+        if self.info.decorators == Decorators::Standard
+            || class.has_auto_accessor
+            || !self.out.computed_property_chain.is_missing()
+        {
+            self.hoist_computed_properties(p, &mut elements);
+        }
         let static_prologue_index = self.out.properties.len();
 
         if call_instance_method_extra_initializers {

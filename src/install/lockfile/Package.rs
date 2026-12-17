@@ -1108,6 +1108,11 @@ impl Diff {
                     if keeps_missing_workspaces
                         && !summary.overrides_changed
                         && !summary.catalogs_changed
+                        && let Some(folder) = pm.lockfile.workspace_paths.get(&from_dep.name_hash)
+                        && lockfile::pruned_workspaces::root_lists(
+                            &mut pm.workspace_package_json_cache,
+                            pm.lockfile.str(folder),
+                        )
                     {
                         summary.pruned_workspaces.push(from_dep.name_hash);
                         continue;
@@ -1479,6 +1484,7 @@ impl Diff {
                 && let Some(recorded) = &pm.lockfile.trusted_dependencies
             {
                 to_lockfile.trusted_dependencies = Some(Lockfile::recorded_default_trust(recorded));
+                to_lockfile.trust_is_unconfirmed = true;
             }
             // A frozen install can't record that the scripts ran, so every frozen install would run
             // them again.

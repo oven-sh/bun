@@ -250,6 +250,7 @@ pub fn install_with_manager(
                 manager.lockfile.linked_members = core::mem::take(&mut lockfile.linked_members);
                 // The lockfile's record of `trustedDependencies` doesn't decide either.
                 manager.lockfile.trusted_dependencies = lockfile.trusted_dependencies.take();
+                manager.lockfile.trust_is_unconfirmed = lockfile.trust_is_unconfirmed;
                 if manager.subcommand == Subcommand::Dedupe {
                     crate::dedupe::dedupe_after_differ(manager);
                 }

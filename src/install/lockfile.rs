@@ -171,6 +171,9 @@ pub struct Lockfile {
     /// Optional because `trustedDependencies` in package.json might be an
     /// empty list or it might not exist
     pub trusted_dependencies: Option<TrustedDependenciesSet>,
+    /// `trusted_dependencies` is from `recorded_default_trust` and no package.json confirms it, so
+    /// it only narrows the default list. Not saved.
+    pub(crate) trust_is_unconfirmed: bool,
     pub(crate) patched_dependencies: PatchedDependenciesMap,
     pub(crate) overrides: OverrideMap,
     pub catalogs: CatalogMap,
@@ -661,6 +664,7 @@ impl Lockfile {
         self.format = FormatVersion::current();
         self.scripts = Scripts::default();
         self.trusted_dependencies = None;
+        self.trust_is_unconfirmed = false;
         self.workspace_paths = NameHashMap::default();
         self.workspace_versions = VersionHashMap::default();
         self.self_contained_workspaces = ArrayHashMap::default();
@@ -1381,6 +1385,7 @@ impl Lockfile {
         drop(cloner);
 
         new.trusted_dependencies = old_trusted_dependencies;
+        new.trust_is_unconfirmed = old.trust_is_unconfirmed;
         new.scripts = old_scripts;
         new.meta_hash = old.meta_hash;
         new.converted_rows = old.converted_rows.take();
@@ -2168,6 +2173,7 @@ impl Lockfile {
             scratch: Scratch::init(),
             scripts: Scripts::default(),
             trusted_dependencies: None,
+            trust_is_unconfirmed: false,
             workspace_paths: NameHashMap::default(),
             workspace_versions: VersionHashMap::default(),
             self_contained_workspaces: ArrayHashMap::default(),
@@ -3524,6 +3530,9 @@ impl Lockfile {
         for relative_dir in
             core::iter::once(b"".as_slice()).chain(members.map(|p| p.slice(string_bytes)))
         {
+            if !relative_dir.is_empty() && !pruned_workspaces::root_lists(manifests, relative_dir) {
+                continue;
+            }
             let Some(package_json_path) = join_top_level_dir(&[relative_dir, b"package.json"])
             else {
                 continue;
@@ -3548,11 +3557,13 @@ impl Lockfile {
                 &bump,
             )?;
         }
+        self.trust_is_unconfirmed = false;
         if member_is_missing
             && trusted.is_none()
             && let Some(recorded) = &self.trusted_dependencies
         {
             trusted = Some(Self::recorded_default_trust(recorded));
+            self.trust_is_unconfirmed = true;
         }
         Ok(core::mem::replace(&mut self.trusted_dependencies, trusted))
     }
@@ -3571,7 +3582,12 @@ impl Lockfile {
                 Some(name) => !name.is_empty() && **name == *trusted_name,
                 None => false,
             };
-            return name_is_trusted && self.can_trust_by_name(alias, resolution);
+            if !name_is_trusted {
+                return false;
+            }
+            if !self.trust_is_unconfirmed {
+                return self.can_trust_by_name(alias, resolution);
+            }
         }
 
         // Only allow default trusted dependencies for npm packages. Check the

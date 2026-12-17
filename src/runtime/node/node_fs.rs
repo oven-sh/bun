@@ -2354,11 +2354,14 @@ mod _async_tasks {
                     ResultListEntryValue::Buffers(v) => ret::Readdir::Buffers(v.into_boxed_slice()),
                     ResultListEntryValue::Files(v) => ret::Readdir::Files(v.into_boxed_slice()),
                 };
-                match res.to_js(global_object) {
-                    Ok(list) if this.for_dir => {
-                        list.push(global_object, JSValue::NULL).map(|()| list)
-                    }
-                    list => list,
+                if this.for_dir {
+                    let read = ret::DirRead {
+                        entries: res,
+                        ended: true,
+                    };
+                    read.to_js(global_object)
+                } else {
+                    res.to_js(global_object)
                 }
             };
             completion.ensure_still_alive();

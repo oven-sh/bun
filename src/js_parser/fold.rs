@@ -422,7 +422,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // Rewrite "module.require()" to "require()" for Webpack compatibility.
                         // See https://github.com/webpack/webpack/pull/7750 for more info.
                         // This also makes correctness a little easier.
-                        if used_as == UsedAs::CallTarget && name == b"require" {
+                        if used_as == UsedAs::CallTarget
+                            && name == b"require"
+                            && !p.is_module_hidden
+                        {
                             // Only a bundle renames a local "require" that would shadow this one
                             if !p.options.bundle {
                                 let found =
@@ -436,6 +439,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             p.ignore_usage(p.module_ref);
                             return Some(p.value_for_require(name_loc));
                         } else if !p.commonjs_named_exports_deoptimized && name == b"exports" {
+                            if p.is_module_hidden {
+                                p.deoptimize_common_js_named_exports();
+                                return None;
+                            }
+
                             if used_as.is_assigned() {
                                 p.commonjs_module_exports_assigned_deoptimized = true;
                             }

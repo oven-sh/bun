@@ -1067,7 +1067,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         class: &mut G::Class,
         default_name_ref: Ref,
         form: Form,
-        name_from_context: Option<&'a [u8]>,
+        name_from_context: Option<E::EString>,
     ) -> Option<Box<LowerClassContext<'a, TYPESCRIPT>>> {
         debug_assert!(
             !self.scan_only,

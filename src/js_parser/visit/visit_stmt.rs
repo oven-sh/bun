@@ -440,7 +440,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         match &mut data.value {
             js_ast::StmtOrExpr::Expr(expr) => {
-                p.propagate_name(expr, |_| Some(js_ast::ClauseItem::DEFAULT_ALIAS));
+                p.propagate_name(expr, |_| {
+                    Some(E::EString::init(js_ast::ClauseItem::DEFAULT_ALIAS))
+                });
                 // `--minify-syntax` drops an unused name. The value would then be named after the generated binding.
                 let expr_name = match expr.data {
                     js_ast::ExprData::EFunction(func) => func.func.name,

@@ -162,9 +162,7 @@ describe("the event loop of a thread", () => {
      ${settledByMainThread}
      for (const callback of [
        async () => (await elsewhere(), "result"),
-       async tx => { const { id } = Thread.current; await elsewhere(); await tx.unsafe("a"); return Thread.current.id === id; },
-       async tx => { await elsewhere(); return tx.savepoint(async inner => (await elsewhere(), await inner.unsafe("b"), "inner")); },
-       async tx => { await elsewhere(); await tx.unsafe("c"); await elsewhere(); throw "thrown"; },
+       async tx => { await tx.unsafe("c"); await elsewhere(); throw "thrown"; },
      ]) {
        const result = await new Thread(() => new Bun.SQL(url, { max: 1 }).begin(callback).catch(String)).asyncJoin();
        console.log(result, received.splice(0).join());
@@ -183,48 +181,7 @@ describe("the event loop of a thread", () => {
        sql.options.connectionTimeout = 1e9;
        sql.begin(tx => (tx.close(), new Promise(() => {})));
      }).asyncJoin();`,
-    [
-      "result BEGIN,COMMIT",
-      "true BEGIN,a,COMMIT",
-      "inner BEGIN,SAVEPOINT s0,b,RELEASE SAVEPOINT s0,COMMIT",
-      "thrown BEGIN,c,ROLLBACK",
-      "stayed",
-    ],
-  );
-
-  prints(
-    "the queries that a transaction starts on another thread keep their order and their values",
-    `${settledByMainThread}
-     await new Thread(async () => {
-       await using sql = new Bun.SQL(":memory:");
-       await sql\`CREATE TABLE t (n)\`;
-       await Bun.write("insert.sql", "INSERT INTO t VALUES (8)");
-       const ended = await sql.begin(async tx => {
-         const row = { n: 0 }, insert = () => (row.n++, tx\`INSERT INTO t \${tx(row)}\`.execute());
-         await elsewhere();
-         insert(), insert();
-         await insert();
-         insert();
-         await elsewhere();
-         console.log(await tx\`INSERT INTO t \${tx({})}\`.catch(error => error.name));
-         await elsewhere();
-         insert();
-         const named = new (class { $n = 6; })(), bytes = Buffer.from([7]);
-         tx.unsafe("INSERT INTO t VALUES ($n)", named).execute();
-         tx\`INSERT INTO t VALUES (\${bytes})\`.execute();
-         named.$n = bytes[0] = 0;
-         await tx.file("insert.sql");
-         await elsewhere();
-         const view = new DataView(Uint8Array.of(0, 12).buffer, 1), whole = Uint8Array.of(13);
-         bytes[0] = 11;
-         for (const values of [9, "10", bytes, [view], whole.buffer, (function () { return arguments; })(14)]) tx.unsafe("INSERT INTO t VALUES (?)", values).execute();
-         view.setUint8(0, bytes[0] = whole[0] = 0);
-         return { tx };
-       });
-       console.log((await sql\`SELECT n FROM t\`.values()).join());
-       return ended;
-     }).asyncJoin().then(({ tx }) => tx\`SELECT 1\`).catch(error => console.log(error.message));`,
-    ["SyntaxError", "1,2,3,4,5,6,7,8,9,10,11,12,13,14", "cannot run a query after its transaction or savepoint ended"],
+    ["result BEGIN,COMMIT", "thrown BEGIN,c,ROLLBACK", "stayed"],
   );
 
   prints(

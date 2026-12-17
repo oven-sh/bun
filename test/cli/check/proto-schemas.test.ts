@@ -75,6 +75,32 @@ client.get({}, { timeout: "1" });
   const options = { ...typesOfBun, target: "esnext", module: "preserve" };
   const { output } = await check(files, options, "check", "--no-pretty");
   expect(output.match(/^\S+(?=,\d+\): error)/gm)).toEqual([14, 15, 16, 17, 18, 19].map(line => `main.ts(${line}`));
+  expect(output).not.toContain("bun:grpc");
+});
+
+test.concurrent.each([
+  ["are not installed. Run: bun add -d @types/bun", [], {}],
+  ["is not installed. Run: bun install", [], { "package.json": `{ "devDependencies": { "@types/bun": "1.0.0" } }` }],
+  [
+    "they are too old or tsconfig.json does not include them",
+    ["bun"],
+    {
+      "node_modules/@types/bun/package.json": `{ "name": "@types/bun", "types": "index.d.ts" }`,
+      "node_modules/@types/bun/index.d.ts": `declare module "bun:test" {}\n`,
+    },
+  ],
+])("there is a note if bun:grpc has no types: %s", async (remedy, types, installed) => {
+  const files = {
+    "main.ts": `export { S } from "./a.proto";\n`,
+    "a.proto": `syntax = "proto3";\nmessage A {}\nservice S { rpc Get(A) returns (A); }\n`,
+    ...installed,
+  };
+  const { output, exitCode } = await check(files, { types }, "check", "--no-pretty");
+  expect(output.match(/^note: .*/gm)?.sort((a, b) => +b.includes("gRPC") - +a.includes("gRPC"))).toEqual([
+    "note: The options, contexts and streams of gRPC services are not checked, because bun:grpc has no types.",
+    expect.stringContaining(remedy),
+  ]);
+  expect(exitCode).toBe(0);
 });
 
 test.concurrent.each([
@@ -192,16 +218,71 @@ test.concurrent("a declaration file beside a schema comes first", async () => {
   expect(output.match(/^\S+: error.*?:/gm)).toEqual(["main.ts(2,14): error TS2322:"]);
 });
 
+const otherLoaders = {
+  "main.ts": `import path from "./a.proto";\nimport type { User } from "./user.schema";\nexport const names: User["name"][] = [path, 1];\n`,
+  "files.d.ts": `declare module "*.proto" {\n  const path: string;\n  export default path;\n}\n`,
+  "a.proto": "not a schema",
+  "user.schema": schema,
+};
+
 test.concurrent("--loader decides what is a schema", async () => {
-  const files = {
-    "main.ts": `import path from "./a.proto";\nimport type { User } from "./user.schema";\nexport const names: User["name"][] = [path, 1];\n`,
-    "files.d.ts": `declare module "*.proto" {\n  const path: string;\n  export default path;\n}\n`,
-    "a.proto": "not a schema",
-    "user.schema": schema,
-  };
   const flags = ["--loader=.proto:file", "--loader=.schema:proto", "--outdir=out"];
-  const { output } = await check(files, {}, "build", "--check", ...flags, "main.ts");
+  const { output } = await check(otherLoaders, {}, "build", "--check", ...flags, "main.ts");
   expect(output.match(/error: TS\d+|main\.ts:\d+:\d+/g)).toEqual(["error: TS2322", "main.ts:3:45"]);
+});
+
+test.concurrent.each([
+  "check",
+  "check --aot main.ts",
+  "--check",
+  "run --check",
+  "lint --type-aware --type-check main.ts",
+])("bunfig.toml decides what is a schema: bun %s", async command => {
+  const files = { ...otherLoaders, "bunfig.toml": `[loader]\n".proto" = "file"\n".schema" = "proto"\n` };
+  const { output, exitCode } = await check(files, {}, ...command.split(" "));
+  expect(output.match(/TS\d+|Expected a message/g)).toEqual(["TS2322"]);
+  expect(exitCode).toBe(1);
+});
+
+test.concurrent.each(["--config=other.toml check", "--loader=.proto:file --loader=.schema:proto run --check"])(
+  "bunfig.toml comes after the command line: bun %s",
+  async command => {
+    const files = {
+      ...otherLoaders,
+      "bunfig.toml": `[loader]\n".schema" = "text"\n`,
+      "other.toml": `[loader]\n".proto" = "file"\n".schema" = "proto"\n`,
+    };
+    const { output, exitCode } = await check(files, {}, ...command.split(" "));
+    expect(output.match(/TS\d+|Expected a message/g)).toEqual(["TS2322"]);
+    expect(exitCode).toBe(1);
+  },
+);
+
+test.concurrent("bun check says what is wrong with [loader]", async () => {
+  const files = { "main.ts": `export {};\n`, "bunfig.toml": `[loader]\n".schema" = "protot"\n` };
+  const { output, exitCode } = await check(files, {}, "check");
+  expect(output).toContain("Invalid loader");
+  expect(exitCode).toBe(1);
+});
+
+test.concurrent("the rest of [loader] hides no error from bun check --aot", async () => {
+  const files = {
+    "main.ts": `import { a } from "./a.foo";\nexport const n: string = a;\n`,
+    "a.foo": `export const a: number = 1;\n`,
+    "bunfig.toml": `[loader]\n".foo" = "ts"\n`,
+  };
+  expect((await check(files, {}, "check", "--aot", "main.ts")).exitCode).toBe(1);
+});
+
+test.concurrent("an error without a file is not in a schema", async () => {
+  const { output, exitCode } = await check(
+    { "main.ts": "export {};" },
+    { types: ["none"] },
+    "--check",
+    "--loader=:proto",
+  );
+  expect(output).toContain("TS2688");
+  expect(exitCode).toBe(1);
 });
 
 // --aot trusts the types of what a schema compiles to, and nothing else reports an error in it.

@@ -15,7 +15,7 @@ use bun_bundler::options::{TypeChecked, loaders_from_transform_options};
 use bun_clap as clap;
 use bun_core::{Global, Output, ZStr, env_var};
 use bun_options_types::context::ContextData;
-use bun_options_types::schema::api::TransformOptions;
+use bun_options_types::schema::api::{self, TransformOptions};
 use bun_paths::Path;
 use bun_sema::resolve::CaseSensitivity;
 use bun_sema_driver::format::{self, Layout, Style};
@@ -626,6 +626,9 @@ impl CheckCommand {
     }
 
     fn exec_with(ctx: &mut ContextData, options: &Options) -> ! {
+        if !ctx.debug.loaded_bunfig && ctx.args.loaders.is_none() {
+            load_what_bunfig_says_of_schemas(ctx);
+        }
         if options.aot {
             // Nothing else that checks types needs the compiler. With `Throw` the trim table doesn't keep it for `Bun.build({ check: true })`.
             bun_removable_features::call_removable_or!(
@@ -654,6 +657,7 @@ impl CheckCommand {
             Provided {
                 // Only set here, because this function never returns.
                 ends_the_process: true,
+                schema_extensions: schema_extensions_of_the_runtime(&ctx.args),
                 content_mapper_transport: content_mapper_transport_of_command(
                     options.runs_external_code,
                 ),
@@ -662,6 +666,18 @@ impl CheckCommand {
             |report| (print_report(&report, options, &cwd), report),
         );
         Global::exit(u32::from(exit_code));
+    }
+}
+
+/// Like `tsc`, `bun check` goes by the names of files. What is a schema is the one thing that only Bun can say.
+fn load_what_bunfig_says_of_schemas(ctx: &mut ContextData) {
+    let named = super::lint_command::bunfig_before(b"check");
+    bun_bunfig::arguments::load_loaders(&working_directory(), named, ctx);
+    if let Some(table) = &mut ctx.args.loaders {
+        let entries = std::mem::take(&mut table.extensions).into_iter();
+        (table.extensions, table.loaders) = (entries.zip(table.loaders.iter().copied()))
+            .filter(|it| it.0.ends_with(b".proto") || it.1 == api::Loader::proto)
+            .unzip();
     }
 }
 
@@ -818,6 +834,10 @@ fn loaders_of_the_runtime(args: &TransformOptions) -> bun_ast::LoaderHashTable {
 fn schema_extensions(loaders: &bun_ast::LoaderHashTable) -> Option<Vec<Vec<u8>>> {
     let schemas = loaders.iter().filter(|it| *it.1 == bun_ast::Loader::Proto);
     Some(schemas.map(|(extension, _)| extension.to_vec()).collect())
+}
+
+pub(crate) fn schema_extensions_of_the_runtime(args: &TransformOptions) -> Option<Vec<Vec<u8>>> {
+    schema_extensions(&loaders_of_the_runtime(args))
 }
 
 /// True if `has_types`, or if `by_extension` lists the path's extension.
@@ -1117,7 +1137,7 @@ pub(crate) fn check_project_before(
 ) -> bool {
     bun_removable_features::removable_definition!(Check, check_project_before);
     let provided = Provided {
-        schema_extensions: schema_extensions(&loaders_of_the_runtime(args)),
+        schema_extensions: schema_extensions_of_the_runtime(args),
         before_read,
         content_mapper_transport: content_mapper_transport_of_command(command_runs_external_code()),
         ..Default::default()

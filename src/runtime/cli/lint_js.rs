@@ -1309,6 +1309,10 @@ impl Engines {
         let _ = self.0.start.cli_args.set(Arc::new(args));
     }
 
+    pub(crate) fn cli_args(&self) -> Option<&TransformOptions> {
+        self.0.start.cli_args.get().map(|it| &**it)
+    }
+
     /// Runs the `exit` handlers of every VM. Nothing is being linted anymore.
     pub(crate) fn end_all(&self) {
         self.0.end_all();

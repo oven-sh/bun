@@ -268,7 +268,7 @@ Bun looks for an imported schema in the directory of the importing file, then in
 
 ### Types in your editor
 
-`bun check`, `bun build --check` and `--aot` read the types from the schema. `bun check` prefers a `.proto.d.ts` file beside it. `tsc` and editors need declaration files. Write them with `--dts`, and add the directory to `rootDirs`.
+`bun check`, `bun build --check` and `--aot` read the types from the schema. `bun check` prefers a `.proto.d.ts` file beside it. It takes from `[loader]` in `bunfig.toml` which files are schemas. Call options, contexts and streams get their types from `@types/bun`. `tsc` and editors need declaration files. Write them with `--dts`, and add the directory to `rootDirs`.
 
 ```sh terminal icon="terminal"
 bun build --dts --target=bun --root . --outdir .types --entry-naming "[dir]/[name].proto.[ext]" ./protos/*.proto

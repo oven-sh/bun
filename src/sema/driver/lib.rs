@@ -2038,6 +2038,8 @@ pub struct Report {
     pub globals: Vec<GlobalsOf>,
     /// True if `@types/bun` is installed where a checked project would resolve it.
     pub has_bun_types_installed: bool,
+    /// True if what a schema compiles to imports `bun:grpc`, and nothing declares it.
+    pub services_lack_types: bool,
     /// By `package.json`.
     pub not_installed: Vec<NotInstalled>,
     /// The scripts of pages that checked files import, which aren't in those files' program.
@@ -2597,8 +2599,15 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
         processes.close();
     }
     let mut then = |mut report: Report| {
+        report.not_installed =
+            dependencies_not_installed(&disk, &cwd, &project, &report.diagnostics);
+        let is_in_compiled = |it: &Diagnostic| {
+            !it.path.is_empty() && disk.is_schema(&it.path) && it.found_at.is_none()
+        };
+        report.services_lack_types = (report.diagnostics.iter())
+            .any(|it| is_in_compiled(it) && format::is_about_bun_types(it));
         // Nobody can edit what a schema compiles to, so an old `target` or `lib` is not held against it.
-        report.drop_diagnostics(|it| disk.is_schema(&it.path) && it.found_at.is_none());
+        report.drop_diagnostics(is_in_compiled);
         let mut by_schema = std::mem::take(&mut *disk.schema_errors.lock());
         let in_programs = report.scripts_to_host_alone.iter();
         let mut schema_errors = Vec::from_iter(in_programs.filter_map(|it| by_schema.remove(it)));
@@ -2606,8 +2615,6 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
         report.diagnostics.splice(..0, schema_errors);
         report.case_sensitivity = disk.case_sensitivity();
         report.is_quiet = tristate(request.compiler_options, b"quiet") == Some(true);
-        report.not_installed =
-            dependencies_not_installed(&disk, &cwd, &project, &report.diagnostics);
         then(report);
     };
     if disk.ends_the_process {

@@ -129,8 +129,12 @@ bitflags::bitflags! {
         /// ```
         const WAS_ORIGINALLY_DELETE_OF_IDENTIFIER_OR_PROPERTY_ACCESS = 1 << 1;
 
+        /// The `typeof X` that decorator metadata has in front of `X.name`. It is not a use of the
+        /// import `X`, which is not in the bundle if the linker binds `X.name` to an export.
+        const GUARDS_IMPORT_PROPERTY_USE = 1 << 2;
+
         /// "-1m" is a literal. "-(0, 1m)" converts an object, and must not become "-1m".
-        const IS_SIGN_OF_DECIMAL_LITERAL = 1 << 2;
+        const IS_SIGN_OF_DECIMAL_LITERAL = 1 << 3;
     }
 }
 

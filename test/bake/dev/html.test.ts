@@ -204,6 +204,37 @@ devTest("a page that waits for a fix gets the edits to its scripts", {
     await c.expectMessage("three");
   },
 });
+devTest("a page that waits for a fix still does after it shows another URL", {
+  files: {
+    "a.html": emptyHtmlFile({ scripts: ["a.ts"], body: "<p>before</p>" }),
+    "a.ts": ``,
+    "b.html": emptyHtmlFile({}),
+    "style.css": `.a {\n color\n}`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/a");
+    await dev.write("a.html", emptyHtmlFile({ styles: ["style.css"], scripts: ["a.ts"], body: "<p>after</p>" }), {
+      errors: ["style.css:3:1: error: Unexpected end of input"],
+    });
+    await c.js`{ history.pushState(null, "", "/b"); history.pushState(null, "", "/a"); }`;
+    await c.expectReload(() => dev.write("style.css", `.a { color: red; }`));
+    expect(await c.elemText("p")).toBe("after");
+  },
+});
+devTest("a page that waits for the fix of a script runs it once", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `import "./a";`,
+    "a.ts": `import.meta.hot.accept();`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await dev.write("a.ts", `(`, { errors: null });
+    await dev.write("index.html", emptyHtmlFile({ scripts: ["index.ts"], body: "edited" }), { errors: null });
+    await c.expectReload(() => dev.write("a.ts", `console.log("fixed"); import.meta.hot.accept();`));
+    await c.expectMessage("fixed");
+  },
+});
 devTest("a page that its script imports as text is bundled again", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"], body: "before" }),
@@ -228,6 +259,24 @@ devTest("a page that shows the URL of another page keeps its stylesheets", {
     await using c = await dev.client("/a");
     await c.js`{ history.pushState(null, "", "/b"); }`;
     await dev.write("a.ts", `import "./empty"; import.meta.hot.accept();`);
+    await c.style(".a").color.expect.toBe("red");
+  },
+});
+devTest("a page keeps its stylesheets at the URL of a page that changed while nobody had it open", {
+  files: {
+    "a.html": emptyHtmlFile({ styles: ["a.css"], scripts: ["a.ts"] }),
+    "a.css": `.a { color: red; }`,
+    "a.ts": `import.meta.hot.accept();`,
+    "b.html": emptyHtmlFile({ scripts: ["b.ts"] }),
+    "b.css": `.b { color: red; }`,
+    "b.ts": `import "./b.css";`,
+  },
+  async test(dev) {
+    expect((await dev.fetch("/b")).status).toBe(200);
+    await using c = await dev.client("/a");
+    await dev.write("b.ts", `export {};`);
+    await c.js`{ history.pushState(null, "", "/b"); }`;
+    await dev.writeNoChanges("a.ts");
     await c.style(".a").color.expect.toBe("red");
   },
 });

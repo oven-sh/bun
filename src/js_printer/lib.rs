@@ -7376,9 +7376,7 @@ pub(crate) mod __gated_printer {
                     .first()
                     .and_then(|stmt| stmt.data.s_lazy_export())
             {
-                if self.options.wasm_file_for_dev_server.is_some() {
-                    self.print(b": Object.assign(function ");
-                }
+                self.print(b": Object.assign(function ");
                 self.print_fn_args(
                     Some(func.open_parens_loc),
                     slice_of(func.args),
@@ -7407,8 +7405,9 @@ pub(crate) mod __gated_printer {
                     self.unindent();
                 }
                 self.print_indent();
+                self.print(b"}, { isData: true");
                 if let Some(wasm) = self.options.wasm_file_for_dev_server.take() {
-                    self.print(b"}, { wasmUrl: ");
+                    self.print(b", wasmUrl: ");
                     let url = Expr {
                         data: *lazy,
                         loc: body_stmts[0].loc,
@@ -7425,10 +7424,8 @@ pub(crate) mod __gated_printer {
                             self.print_string_literal_utf8(&contents, false);
                         }
                     }
-                    self.print(b" }),\n");
-                } else {
-                    self.print(b"},\n");
                 }
+                self.print(b" }),\n");
                 return;
             }
             // ESM is represented by an array tuple [ dependencies, exports, starImports, load, async ];

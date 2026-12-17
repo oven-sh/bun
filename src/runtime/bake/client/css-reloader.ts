@@ -4,7 +4,6 @@
 //
 // - SSR injects <link> elements with the URLs that Bun provided
 // - CSR will remove or append new <link> elements
-// - These link elements are in <head>, unless the page came with one outside of it
 // - The URL bar contains the current route reflected by the UI
 //
 // With this, production mode is fully implemented in the framework, and
@@ -65,11 +64,15 @@ function onLinkLoad(this: HTMLLinkElement) {
 // This allows frameworks to add, remove and disable link tags. Removing a link
 // tag that Bun had reloaded needs to disable the wrapped sheet. The wrapper is
 // kept around in case the framework re-adds the link tag.
-function findLinks() {
+export function findLinks() {
   const found = new Map<CSS, HTMLLinkElement[]>();
-  for (const link of document.querySelectorAll<HTMLLinkElement>("link[rel=stylesheet]:not([disabled])")) {
+  for (const link of document.querySelectorAll<HTMLLinkElement>(
+    "link[rel~=stylesheet]:not([rel~=alternate], [disabled])",
+  )) {
     const id = idOfLink(link);
     if (!id) continue;
+    // The page has no </head>, the parser ended <head> early, or a script put it there.
+    if (!document.head.contains(link)) observe(document.documentElement);
     const css = getOrPutCss(id);
     found.set(css, [...(found.get(css) ?? []), link]);
     link.addEventListener("load", onLinkLoad);
@@ -82,16 +85,18 @@ function findLinks() {
   }
 }
 
-findLinks();
-// They are in <body> if the page has no </head>, or if the parser ended <head> early.
-const isEveryLinkInHead = [...cssStore.values()].every(css => css.links.every(link => document.head.contains(link)));
 // A mutation observer detects when the framework does client-side routing.
-new MutationObserver(findLinks).observe(isEveryLinkInHead ? document.head : document.documentElement, {
-  childList: true,
-  subtree: true,
-  attributes: true,
-  attributeFilter: ["disabled", "rel", "href"],
-});
+const observer = new MutationObserver(findLinks);
+function observe(root: Element) {
+  observer.observe(root, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["disabled", "rel", "href"],
+  });
+}
+observe(document.head);
+findLinks();
 
 export function editCssArray(array: string[], others: string[]) {
   for (const id of array) {

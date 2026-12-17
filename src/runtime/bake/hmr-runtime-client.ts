@@ -1,6 +1,6 @@
 // This file is the entrypoint to the hot-module-reloading runtime
 // In the browser, this uses a WebSocket to communicate with the bundler.
-import { editCssArray, editCssContent, offerCssContent } from "./client/css-reloader";
+import { editCssArray, editCssContent, findLinks, offerCssContent } from "./client/css-reloader";
 import { DataViewReader } from "./client/data-view";
 import { inspect } from "./client/inspect";
 import { hasFatalError, onRuntimeError, onServerErrorPayload } from "./client/overlay";
@@ -158,6 +158,7 @@ const handlers = {
   },
   [MessageId.hot_update](view) {
     const reader = new DataViewReader(view, 1);
+    findLinks();
 
     // The code generating each list is annotated with equivalent "List n"
     // comments in dev_server/finalize.rs's finalize_bundle function.
@@ -210,7 +211,7 @@ const handlers = {
         performRouteReload();
         // When the pages also run here (`config.route`), the same edit comes as JavaScript too:
         // apply it, so Fast Refresh updates the page in place.
-        if (isServerSideRouteUpdate && !config.route) return;
+        if (!onServerSideReload || (isServerSideRouteUpdate && !config.route)) return;
       }
     }
     // JavaScript modules
@@ -245,7 +246,8 @@ const handlers = {
   [MessageId.set_url_response](view) {
     const reader = new DataViewReader(view, 1);
     currentRouteIndex = reader.u32();
-    isRouteReloadWaitingForFix = false;
+    // Without a framework that renders the new route, the document is still the one that waits.
+    isRouteReloadWaitingForFix &&= !onServerSideReload;
     everyUpdateHadClientCode = true;
   },
   [MessageId.errors]: onServerErrorPayload,

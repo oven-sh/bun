@@ -120,9 +120,9 @@ impl DevServer {
             Graph::Client => AnyFileIndex::Client(
                 (self.graphs.client).insert_empty(importer_key, FileKind::Unknown),
             ),
-            Graph::Server | Graph::Ssr => AnyFileIndex::Server(
-                (self.graphs.server).insert_empty(importer_key, FileKind::Unknown),
-            ),
+            Graph::Server | Graph::Ssr => {
+                AnyFileIndex::Server(self.graphs.insert_stale(importer_key, renderer))
+            }
         };
 
         self.insert_directory_watch(dir, source_file, specifier);

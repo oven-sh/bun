@@ -309,6 +309,76 @@ devTest("a module in a namespace is bundled again once the file that it imports 
     await dev.write("missing.ts", ``, { errors: [] });
   },
 });
+for (const [graph, route] of [
+  ["server", `import "../a.tpl";`],
+  ["ssr", `import "../a.tpl" with { bunBakeGraph: "ssr" };`],
+]) {
+  devTest(`${graph}: a module in a namespace is bundled again once the file that it imports is created`, {
+    framework: {
+      fileSystemRouterTypes: [{ ...minimalFramework.fileSystemRouterTypes![0], clientEntryPoint: "./client.ts" }],
+      serverComponents: { ...minimalFramework.serverComponents!, separateSSRGraph: true },
+    },
+    pluginFile: `
+      export default [
+        {
+          name: "tpl",
+          setup(build) {
+            build.onResolve({ filter: /[.]tpl$/ }, () => ({ path: import.meta.dir + "/a.tpl", namespace: "tpl" }));
+            build.onLoad({ filter: /./, namespace: "tpl" }, () => ({
+              contents: "import './missing';",
+              loader: "js",
+              resolveDir: import.meta.dir,
+            }));
+          },
+        },
+      ];
+    `,
+    files: {
+      "routes/index.ts": route,
+      "routes/other.ts": `
+        export default (req, meta) =>
+          new Response(\`<!DOCTYPE html><script type="module" src="\${meta.modules[0]}"></script>\`, {
+            headers: { "Content-Type": "text/html" },
+          });
+      `,
+      "client.ts": ``,
+      "a.tpl": ``,
+    },
+    async test(dev) {
+      await using _c = await dev.client("/other");
+      expect((await dev.fetch("/")).status).toBe(500);
+      await dev.write("missing.ts", ``, { errors: [] });
+    },
+  });
+}
+devTest("a page drops a stylesheet that onLoad turns into a script", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      let loads = 0;
+      export default {
+        name: "style",
+        setup(build) {
+          build.onResolve({ filter: /^virtual:/ }, args => ({ path: args.path, namespace: "virtual" }));
+          build.onLoad({ filter: /./, namespace: "virtual" }, () =>
+            loads++ ? { contents: "export {};", loader: "js" } : { contents: ".a { color: red; }", loader: "css" },
+          );
+        },
+      };
+    `,
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `import "virtual:style"; import.meta.hot.accept();`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.style(".a").color.expect.toBe("red");
+    await dev.writeNoChanges("index.ts");
+    await c.style(".a").notFound();
+  },
+});
 devTest("a page keeps its styles when onResolve refuses an @import", {
   files: {
     "bunfig.toml": `
@@ -812,10 +882,9 @@ devTest("virtual json module shared by two importers is not re-sent when one imp
     await c.expectMessage("foo 1 shared", "index shared");
     await dev.patch("foo.ts", { find: "foo 1", replace: "foo 2" });
     await c.expectMessage("foo 2 shared", "accept foo.ts");
-    // A JSON module prints as `"key"(hmr) {`, not as `"key": [`.
     const chunk = await c.getMostRecentHmrChunk();
     expect(chunk).toContain('"foo.ts": [');
-    expect(chunk).not.toMatch(/"virtual:__foo__"\(hmr/);
+    expect(chunk).not.toContain('"virtual:__foo__": Object.assign(');
   },
 });
 devTest("disk module matched by an onResolve filter that returns nothing is not re-sent when one importer changes", {
@@ -900,7 +969,7 @@ for (const [kind, packageFiles] of [
       expect(await c.js<string>`read()`).toBe("a1 copies=1 runs=1");
       await dev.patch("a.ts", { find: "a1", replace: "a2" });
       const chunk = await c.getMostRecentHmrChunk();
-      expect([...chunk.matchAll(/^  ("(?:[^"\\]|\\.)*")(?:: \[|\()/gm)].map(m => JSON.parse(m[1]))).toEqual(["a.ts"]);
+      expect([...chunk.matchAll(/^  ("(?:[^"\\]|\\.)*")[:(]/gm)].map(m => JSON.parse(m[1]))).toEqual(["a.ts"]);
       expect(await c.js<string>`read()`).toBe("a2 copies=1 runs=1");
     },
   });
@@ -1341,7 +1410,7 @@ devTest("virtual module with imports, nested names and TypeScript syntax stays o
     );
     const expectOnly = async (file: string) => {
       const chunk = await c.getMostRecentHmrChunk();
-      expect([...chunk.matchAll(/^  ("(?:[^"\\]|\\.)*")(?:: \[|\()/gm)].map(m => JSON.parse(m[1]))).toEqual([file]);
+      expect([...chunk.matchAll(/^  ("(?:[^"\\]|\\.)*")[:(]/gm)].map(m => JSON.parse(m[1]))).toEqual([file]);
     };
     // Each save bundles the two virtual modules again with another set of modules.
     await dev.patch("foo.ts", { find: "foo 1", replace: "foo 2" });
@@ -1394,7 +1463,7 @@ devTest("virtual module whose source changes only in whitespace is still sent", 
 });
 
 const hmrChunkKeys = (chunk: string) =>
-  [...chunk.matchAll(/^  ("(?:[^"\\]|\\.)*")(?:: \[|\()/gm)].map(m => JSON.parse(m[1]) as string);
+  [...chunk.matchAll(/^  ("(?:[^"\\]|\\.)*")[:(]/gm)].map(m => JSON.parse(m[1]) as string);
 
 // The chunks of a bundle arrive importer first. An unchanged barrel arrives
 // before the changed module it re-exports, and still goes into the update,

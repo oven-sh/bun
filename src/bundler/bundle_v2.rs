@@ -481,10 +481,14 @@ pub mod bv2_impl {
                 _ => (key, None),
             }
         }
-        /// Every key that a module of `path` can have.
+        /// Every key that a module of `path` can have. Code is first, to run before the importers of the others.
         pub fn module_keys(path: &[u8]) -> impl Iterator<Item = Cow<'_, [u8]>> {
-            let loaders = (0..Loader::LENGTH).map(|it| Some(Loader::from_usize(it)));
-            (core::iter::once(None).chain(loaders)).map(|it| module_key(path, it))
+            let loaders = |is_code: bool| {
+                ((0..Loader::LENGTH).map(Loader::from_usize))
+                    .filter(move |it| it.is_javascript_like() == is_code)
+                    .map(Some)
+            };
+            (loaders(true).chain([None]).chain(loaders(false))).map(|it| module_key(path, it))
         }
         /// INTERNAL_PREFIX ++ "/asset" = "/_bun/asset".
         pub(crate) const ASSET_PREFIX: &str = "/_bun/asset";

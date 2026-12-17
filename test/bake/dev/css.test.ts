@@ -1089,7 +1089,7 @@ for (const [name, html] of [
           await dev.write("first.ts", importing);
         }
         await dev.write("styles.css", `.a { color: green; }`);
-        await dev.write("root.css", ``);
+        await dev.write("root.css", `.root { color: red; }`);
         await c.style(".a").color.expect.toBe("green");
       },
     });
@@ -1157,9 +1157,37 @@ for (const [name, html] of [
       const href = (await dev.fetch("/second").text()).match(/href="(.+?)"/)![1];
       await using c = await dev.client("/first");
       await mutate(c, `document.head.append(Object.assign(document.createElement("link"), { href: "${href}" }))`);
-      await mutate(c, `document.querySelector("link").rel = "stylesheet"`);
+      await mutate(c, `document.querySelector("link").rel = "preload stylesheet"`);
       await dev.write("styles.css", `.a { color: green; }`);
       await c.style(".a").color.expect.toBe("green");
+    },
+  });
+  devTest("css hot update of a link that is added to the body", {
+    files,
+    async test(dev) {
+      const href = (await dev.fetch("/second").text()).match(/href="(.+?)"/)![1];
+      await using c = await dev.client("/first");
+      await mutate(
+        c,
+        `document.body.append(Object.assign(document.createElement("link"), { rel: "stylesheet", href: "${href}" }))`,
+      );
+      await dev.write("styles.css", `.a { color: green; }`);
+      await c.style(".a").color.expect.toBe("green");
+      await removeLink(c);
+      await c.style(".a").notFound();
+    },
+  });
+  devTest("an edit doesn't turn on an alternate stylesheet", {
+    files,
+    async test(dev) {
+      const href = (await dev.fetch("/second").text()).match(/href="(.+?)"/)![1];
+      await using c = await dev.client("/first");
+      await mutate(
+        c,
+        `document.head.append(Object.assign(document.createElement("link"), { rel: "alternate stylesheet", href: "${href}" }))`,
+      );
+      await dev.write("styles.css", `.a { color: green; }`);
+      expect(await c.js<number>`document.adoptedStyleSheets.length`).toBe(0);
     },
   });
   devTest("a link that the page turns off once it has loaded stays off", {

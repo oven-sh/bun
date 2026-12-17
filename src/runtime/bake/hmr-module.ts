@@ -939,6 +939,10 @@ function peekEsmExports(m: HMRModule) {
   return m.esm ? m.exports : (m.exports ?? toESM(m));
 }
 
+function isData({ id }: HMRModule) {
+  return "isData" in unloadedModuleRegistry[id];
+}
+
 /** What the module of a WebAssembly file has. On the server it has one of the last two. */
 interface WasmFile {
   wasmUrl?: string;
@@ -1085,13 +1089,15 @@ function findDepAccept(importer: HMRModule, mod: HMRModule): Id | undefined {
   if (!depAccepts) return;
   const id = acceptedIdOf(mod.id);
   if (depAccepts[id]) return id;
-  if (mod.importers.has(importer)) return Object.keys(depAccepts).find(named => fileOf(named) === fileOf(id));
+  // The update reaches `importer` through the binding of an import statement.
+  if (importer.imports?.includes(mod)) return Object.keys(depAccepts).find(named => fileOf(named) === fileOf(id));
 }
 
 /** The callback is for the module without a type, or else the one that it names. A stylesheet has no module. */
 function isForCallback(importer: HMRModule, named: Id, key: Id, toAccept: HotUpdate["toAccept"]) {
   const file = fileOf(key);
-  if ([...staticImportsOf(importer.instantiated!)].includes(file)) return acceptedIdOf(key) === file;
+  const plain = registry.get(file);
+  if (plain && findDepAccept(importer, plain) === named) return acceptedIdOf(key) === file;
   if (unloadedModuleRegistry[named]) return acceptedIdOf(key) === named;
   return !toAccept.some(it => it.named === named && it.cb === importer.depAccepts![named]);
 }
@@ -1102,6 +1108,10 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
   const toAccept: HotUpdate["toAccept"] = [];
   let failures: Set<Id> | null = null;
   const toDispose = new Set<HMRModule>();
+
+  const updatedData = Object.keys(modules)
+    .flatMap(key => registry.get(key) ?? [])
+    .filter(isData);
 
   // Discover all HMR boundaries
   outer: for (const key of Object.keys(modules)) {
@@ -1122,6 +1132,11 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
     }
 
     toReload.add(existing);
+    // The importers of another module of the file go ahead of the boundaries, as they do for a file without code.
+    for (const data of isData(existing) ? [] : updatedData) {
+      if (fileOf(data.id) !== fileOf(key)) continue;
+      for (const it of data.importers) if (it.id in modules && !linkOnly.has(it)) toReload.add(it);
+    }
 
     // Discover all HMR boundaries
     const visited = new Set<HMRModule>();
@@ -1255,26 +1270,6 @@ function disposeModules(toDispose: Set<HMRModule>): Promise<void>[] {
   return disposePromises;
 }
 
-/** Moves the imports of a module ahead of it, and nothing else. A cycle keeps its order. */
-function withImportsFirst(toReload: Set<HMRModule>): Set<HMRModule> {
-  const reloadedAbove = new Map<HMRModule, Set<HMRModule>>();
-  for (const mod of toReload) {
-    const above = new Set([mod]);
-    for (const { importers } of above) for (const importer of importers) above.add(importer);
-    reloadedAbove.set(mod, new Set([...above].filter(it => toReload.has(it))));
-  }
-  const order = new Set<HMRModule>();
-  const add = (mod: HMRModule) => {
-    if (order.has(mod)) return;
-    for (const [other, above] of reloadedAbove) {
-      if (above.has(mod) && !reloadedAbove.get(mod)!.has(other)) add(other);
-    }
-    order.add(mod);
-  };
-  toReload.forEach(add);
-  return order;
-}
-
 /** Returns a promise for each module that still loads, or that threw. */
 function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
   const promises: Promise<HMRModule>[] = [];
@@ -1282,8 +1277,8 @@ function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
   for (const mod of toReload) {
     if (mod.id.startsWith(sourceIdPrefix)) mod.state = State.Stale;
   }
-  // An importer cannot load once its import threw. The browser then loads the page again, the server would lose the edit.
-  for (const mod of side === "client" ? withImportsFirst(toReload) : toReload) {
+  // Or before a file that is not code. It imports nothing, so it can go ahead of any module.
+  for (const mod of [...toReload].sort((a, b) => +isData(b) - +isData(a))) {
     mod.state = State.Stale;
     // `link` instantiated it from the code that this update replaces.
     if (mod.execute !== null) unlink(mod);
@@ -1300,6 +1295,7 @@ function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
       continue;
     }
     if (modOrPromise === mod) {
+      if (isData(mod)) patchImporters(mod);
       if (selfAccept) {
         selfAccept(getEsmExports(mod));
       }

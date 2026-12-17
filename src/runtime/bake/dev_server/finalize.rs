@@ -894,7 +894,8 @@ pub(super) fn finalize_bundle(
         if let route_bundle::Data::Framework(fw) = &mut route_bundle.data {
             fw.cached_css_file_array.clear_without_deallocation();
         }
-        if route_bundle.active_viewers == 0 || !will_hear_hot_update {
+        let is_viewed = route_bundle.active_viewers > 0 && will_hear_hot_update;
+        if !is_viewed && route_bundle.css_ids.is_none() {
             continue;
         }
 
@@ -903,6 +904,10 @@ pub(super) fn finalize_bundle(
         dev.trace_route_bundle_imports(i, ctx.gts, TraceImportGoal::FindCss);
         let css_ids = &mut dev.graphs.client.current_css_files;
         let previous = &mut dev.route_bundles[i].css_ids;
+        if !is_viewed {
+            *previous = Some(css_ids.clone());
+            continue;
+        }
         if failed_routes.is_set(i) {
             // A file that was deleted has lost its imports. The page keeps its styles until the fix.
             for css_id in previous.iter().flatten() {
@@ -915,6 +920,9 @@ pub(super) fn finalize_bundle(
         // A page that came from another route can differ from `previous`.
         let imports_changed =
             dev.graphs.incremental_result.had_adjusted_edges && route_bits.is_set(i);
+        if imports_changed && current_bundle!().had_reload_event {
+            previous.get_or_insert_default();
+        }
 
         match previous {
             Some(previous) if imports_changed || previous != css_ids => {
@@ -932,6 +940,7 @@ pub(super) fn finalize_bundle(
                         incremental_graph::Content::CssRoot(id) => Some(id),
                         _ => None,
                     })
+                    .chain(previous.iter().copied())
                     .filter(|id| !css_ids.contains(id))
                     .collect();
                 w_int!(i32, i32::try_from(others.len()).expect("int cast"));

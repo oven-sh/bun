@@ -2,7 +2,9 @@
 
 use super::*;
 
+use bun_bundler::bake_types::module_keys;
 use core::sync::atomic::AtomicPtr;
+use std::borrow::Cow;
 
 /// `DevServer.HotReloadEvent` — produced by the watcher thread.
 #[derive(Default)]
@@ -49,7 +51,8 @@ impl HotReloadEvent {
         // drop, so it does not hold a borrow of `dev` for the scope.
         let _g = dev.graph_safety_lock.guard();
 
-        // First handle directories, because this may mutate `event.files`
+        // Their files have not changed, so the other modules of those files are up to date.
+        let mut importer_keys: Vec<Box<[u8]>> = Vec::new();
         if dev.directory_watchers.watches.count() > 0 {
             for changed_dir_with_slash in self.dirs.keys() {
                 let changed_dir = bun_paths::without_trailing_sep(changed_dir_with_slash);
@@ -84,9 +87,7 @@ impl HotReloadEvent {
                             // this resolution result is not preserved as passing it
                             // into BundleV2 is too complicated. the resolution is
                             // cached, anyways.
-                            // Note: inlined `append_file` body for disjoint borrow
-                            // (`self.dirs.keys()` is held immutably across this loop).
-                            self.files.insert(source_file_path, ());
+                            importer_keys.push(source_file_path.into());
                             dev.directory_watchers.free_dependency_index(index);
                         } else {
                             // rebuild a new linked list for unaffected files
@@ -116,13 +117,21 @@ impl HotReloadEvent {
         }
 
         let changed_file_paths = self.files.keys();
-        dev.graphs
-            .server
-            .invalidate(changed_file_paths, entry_points);
-        dev.graphs
-            .client
-            .invalidate(changed_file_paths, entry_points);
-        (entry_points.set).retain(|key, _| !dev.is_module_of_unused_type(key));
+        let keys = || {
+            (changed_file_paths.iter().flat_map(|path| module_keys(path)))
+                .chain(importer_keys.iter().map(|key| Cow::Borrowed(&**key)))
+        };
+        dev.graphs.server.invalidate(keys(), entry_points);
+        dev.graphs.client.invalidate(keys(), entry_points);
+        entry_points.set.retain(|key, _| {
+            let is_unused = dev.is_module_of_unused_type(key);
+            if is_unused {
+                // It has them again once an import brings it back, which bundles it.
+                dev.graphs.server.disconnect_imports(key);
+                dev.graphs.client.disconnect_imports(key);
+            }
+            !is_unused
+        });
 
         if entry_points.set.count() == 0 {
             bun_core::debug_warn!("nothing to bundle");

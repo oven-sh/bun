@@ -576,7 +576,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         },
                     },
                 );
-                if self.coverage.is_some() {
+                if self.coverage_counters.is_some() {
                     decl.value = decl.value.map(|it| counted.with_counted_value(it));
                 }
             } else if can_replace_exports {
@@ -1691,7 +1691,6 @@ pub(crate) fn leading_directive_count(stmts: &[Stmt]) -> usize {
         match stmt.data {
             bun_ast::stmt::Data::SDirective(_) => count = i + 1,
             bun_ast::stmt::Data::SComment(_) => {}
-            _ if stmt.as_count().is_some() => {}
             _ => break,
         }
     }

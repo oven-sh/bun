@@ -791,7 +791,7 @@ pub struct ParseOptions<'a, 'b> {
     pub replace_exports: Option<&'b bun_ast::runtime::ReplaceableExportMap>,
     pub test_role: bun_ast::runtime::TestRunRole,
     /// `bun test --coverage` reports the file.
-    pub coverage: Option<bun_ast::coverage::FindPlaces>,
+    pub coverage: Option<bun_ast::coverage::AddCounters>,
     pub set_breakpoint_on_first_line: bool,
     pub ts_config: bun_options_types::tsconfig::TSConfig,
     pub remove_cjs_module_wrapper: bool,
@@ -1319,8 +1319,8 @@ impl<'a> Transpiler<'a> {
                 opts.features.minify_identifiers = self.options.minify_identifiers;
                 opts.features.minify_keep_names = self.options.keep_names;
                 opts.features.dead_code_elimination = self.options.dead_code_elimination;
-                if let Some(find_places) = this_parse.coverage {
-                    opts.features.count_coverage(find_places, loader);
+                if let Some(add_counters) = this_parse.coverage {
+                    opts.features.count_coverage(add_counters);
                 }
                 opts.features.remove_cjs_module_wrapper = this_parse.remove_cjs_module_wrapper;
                 // `Features.bundler_feature_flags` is currently owned

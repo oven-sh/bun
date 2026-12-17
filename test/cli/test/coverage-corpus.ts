@@ -110,6 +110,14 @@ f(null, Object);
   "export.cts": `
 export = «1»Object || «0»Array;
 `,
+  "hints.ts": `
+const keep = (...marked: any[]) => {};
+«1»keep && «1»(/* istanbul ignore next */String).raw\`\`;
+«1»keep && «1»<any>/* istanbul ignore next */keep;
+«1»keep && «1»@keep /* istanbul ignore next */class {};
+«1»keep && (/* istanbul ignore next */keep);
+«1»keep && /* istanbul ignore next */(keep);
+`,
   "places.js": `
 function everywhere(v, o) {
   let r;
@@ -661,6 +669,35 @@ interface Type {}
 export default Type;
 «1»Object();
 `,
+  "default-cast.ts": `
+«1»export default Object as any;
+`,
+  "default-async-cast.ts": `
+var async;
+«1»export default async as any;
+`,
+  "default-parentheses.ts": `
+export default (Object);
+«1»Object();
+`,
+  "export-cast.cts": `
+«1»export = <any>Object;
+`,
+  "labels.cjs": `
+«1»a: «1»b: function labeled() { «0»labeled; }
+«1»c: /* istanbul ignore next */ d: function ignored() { ignored; }
+«1»module;
+`,
+  "hints.ts": `
+const keep = «1»(...made: any[]) => «2»(...marked: any[]) => {};
+«1»class Decorated { @/* istanbul ignore next */(keep(() => 1)) a; }
+«1»<any>/* istanbul ignore next */(() => 1);
+«1»<any[]>/* istanbul ignore next */(() => 1);
+«1»<any>/* istanbul ignore next */keep(() => 1), () => «0»1;
+«1»(/* istanbul ignore next */String)[(() => «1»"raw")()]\`\`;
+«1»(/* istanbul ignore next */keep)[(() => «1»"a")()]++;
+«1»namespace Outer./* istanbul ignore next */Inner { keep; }
+`,
   "empty.cjs": `
 `,
   "sloppy.cjs": `
@@ -833,13 +870,15 @@ const cast = (() => «cast 0»{}) as any;
 const object = { method() «object.method 1»{}, get a() «get object.a 0»{ return 1; }, set a(v) «set object.a 0»{}, property: () => «object.property 0»{}, ["com" + "puted"]() «? 0»{}, "a, b"() «object.a_ b 0»{}, async *generator() «object.generator 0»{} };
 object.method();
 Object({ "a\\nb"() «a_b 0»{} });
-Object({ "c\\u0085\\u2028\\u2029\\ud800\\xe9"() «c____é 0»{} });
+Object({ "c\\u0085\\u2028\\u2029\\ud800\\xe9"() «c___\ufffdé 0»{} });
 class Shape { constructor() «Shape.constructor 1»{} area() «Shape.area 1»{} static of() «Shape.of 0»{} #hidden() «Shape.#hidden 0»{} get size() «get Shape.size 0»{ return 1; } field = () => «Shape.field 0»{}; static {} }
 const Unnamed = class { area() «Unnamed.area 0»{} };
 new Shape().area();
 function Old() «Old 0»{}
 Old.prototype.area = function () «Old.area 0»{};
 Old.of = function () «Old.of 0»{};
+Old["a-b"] = function () «Old.a-b 0»{};
+(Old as any).cast = function () «Old.cast 0»{};
 { function same() «same 0»{} }
 { function same() «same (2) 0»{} }
 [1].map(() => «? 1»{});

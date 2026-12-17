@@ -134,7 +134,7 @@ pub(crate) struct ParserSnapshot<'a> {
     should_fold_typescript_constant_expressions: bool,
     fn_or_arrow_data_parse: FnOrArrowDataParse,
     latest_arrow_arg_loc: bun_ast::Loc,
-    counted_token: usize,
+    spans: Option<Box<js_ast::coverage::Spans>>,
     forbid_suffix_after_as_loc: bun_ast::Loc,
     after_arrow_body_loc: bun_ast::Loc,
     esm_import_keyword: bun_ast::Range,
@@ -233,9 +233,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) latest_arrow_arg_loc: bun_ast::Loc,
     /// The right operand of the last binary expression that was in parentheses.
     pub(crate) latest_parenthesized_right_loc: bun_ast::Loc,
-    pub(crate) coverage: Option<js_ast::coverage::PlacesInFile>,
-    /// The start of the last token whose counter is taken.
-    pub(crate) counted_token: usize,
+    pub(crate) spans: Option<Box<js_ast::coverage::Spans>>,
+    pub(crate) coverage_counters: Option<u32>,
     pub(crate) forbid_suffix_after_as_loc: bun_ast::Loc,
     /// The parse pass builds the tree of scopes, and the visit pass opens them again.
     pub(crate) current_scope: &'a mut js_ast::Scope<'a>,
@@ -7137,7 +7136,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .should_fold_typescript_constant_expressions,
             fn_or_arrow_data_parse: self.fn_or_arrow_data_parse.clone(),
             latest_arrow_arg_loc: self.latest_arrow_arg_loc,
-            counted_token: self.counted_token,
+            spans: self.spans.take(),
             forbid_suffix_after_as_loc: self.forbid_suffix_after_as_loc,
             after_arrow_body_loc: self.after_arrow_body_loc,
             esm_import_keyword: self.esm_import_keyword,
@@ -7183,7 +7182,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             snapshot.should_fold_typescript_constant_expressions;
         self.fn_or_arrow_data_parse = snapshot.fn_or_arrow_data_parse;
         self.latest_arrow_arg_loc = snapshot.latest_arrow_arg_loc;
-        self.counted_token = snapshot.counted_token;
+        self.spans = snapshot.spans;
         self.forbid_suffix_after_as_loc = snapshot.forbid_suffix_after_as_loc;
         self.after_arrow_body_loc = snapshot.after_arrow_body_loc;
         self.esm_import_keyword = snapshot.esm_import_keyword;
@@ -8278,7 +8277,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             uses_module_ref,
             uses_exports_ref,
             uses_require_ref,
-            coverage_counters: self.coverage.as_ref().map(|it| it.counters),
+            coverage_counters: self.coverage_counters,
             commonjs_module_exports_assigned_deoptimized: self
                 .commonjs_module_exports_assigned_deoptimized,
             top_level_await_keyword: if self.options.bundle {
@@ -8581,8 +8580,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             allocated_names: BumpVec::new_in(arena),
             latest_arrow_arg_loc: bun_ast::Loc::EMPTY,
             latest_parenthesized_right_loc: bun_ast::Loc::EMPTY,
-            coverage: None,
-            counted_token: usize::MAX,
+            spans: opts.features.code_coverage.map(|_| Box::default()),
+            coverage_counters: None,
             forbid_suffix_after_as_loc: bun_ast::Loc::EMPTY,
             symbols: BumpVec::with_capacity_in(estimated_symbol_count, arena),
             ts_use_counts: BumpVec::new_in(arena),

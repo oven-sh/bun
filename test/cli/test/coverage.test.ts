@@ -1544,8 +1544,6 @@ const reasons = {
     "The source map in the output of a plugin is not about the text of the file. Line numbers are those of the output for",
 };
 const warning = (reason: string, names: string) => `warn: ${reason} ${names}`;
-/** Bun runs it. */
-const unparsed = "Object((a): => {});";
 
 type Kind = "branches" | "statements" | "functions" | "lines";
 const unmarked = (text: string) => text.replace(/«.*?»/g, "");
@@ -1992,8 +1990,53 @@ describe.concurrent("what is counted", () => {
       "statements/1477.ts": `«1»Array<1>.of(() => «0»1);`,
       "statements/2880.ts": `let a: import("a", { assert: { "resolution-mode": "import" } }).A = «1»1;`,
       "statements/18030.ts": `«1»class A { static #a = «1»A; static b = «1»A?.#a?.b?.c.#a(() => «0»1); }`,
+      "statements/no-type.ts": `«1»Object((a): => { «0»a; });`,
+      "statements/spread.js": `var async; «1»() => «0»async(...() => { «0»async; });`,
+      "statements/call.js": `var async = «1»Object;\n«1»async ()\n{ «1»async; }`,
+      "statements/attribute.jsx": `/** @jsxRuntime classic */\n/** @jsx Object */\n«1»<p extends a="b" />;`,
+      "statements/with.ts": `export * as a from "../a.json"\n  with { type: "json" };\n«1»Map;`,
+      "statements/let.cts": `var let; «1»if (!module) «0»let\n«1»module`,
     };
-    return check(programs, { "a.test.ts": imports(programs) });
+    return check(programs, { "a.test.ts": imports(programs), "a.json": "{}" });
+  });
+
+  const decorated = { "statements/decorated.ts": `«1»class A { @Object?.is a = «0»1; }` };
+  test.each<[string, string[]]>([
+    ["experimentalDecorators", []],
+    ["experimentalDecorators", ["--parallel=2"]],
+    ["emitDecoratorMetadata", ["--parallel=2"]],
+  ])("a decorator that takes %j, with %j", (option, flags) => {
+    const tsconfig = `{ "compilerOptions": { "${option}": true } }`;
+    return check(decorated, { "a.test.ts": imports(decorated), "b.test.ts": "", "tsconfig.json": tsconfig }, { flags });
+  });
+
+  test.each([imports, requires])(`a package with the "aot" condition, which has its own options`, loads => {
+    const others = {
+      "a.test.ts": loads(decorated),
+      "statements/package.json": `{ "exports": { "aot": "./a.ts" }, "compilerOptions": { "experimentalDecorators": true } }`,
+    };
+    return check(decorated, others, { flags: ["--conditions=aot"] });
+  });
+
+  test("both kinds of decorators in files that are not loaded", () => {
+    const programs = { ...decorated, "statements/standard.ts": `«0»Object(@Object class { accessor a = «0»1; });` };
+    return check(programs, { "a.test.ts": "" }, { flags: ["--coverage-include=**"], times: 0 });
+  });
+
+  test("the deepest file that require() can load", async () => {
+    using dir = tempDir("cov-deep", {
+      "bunfig.toml": bunfig(),
+      "a.test.js": `
+        for (let [low, high] = [1, 1 << 15]; high - low > low / 16; ) {
+          const depth = (low + high) >> 1;
+          await Bun.write(depth + ".js", Buffer.alloc(depth, "!") + "Object;");
+          try { require("./" + depth + ".js"), low = depth; } catch { high = depth; }
+        }`,
+    });
+    const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage"]);
+    expect(messagesOf(stderr)).toEqual([]);
+    expect(rowsOf(stderr).length).toBeGreaterThan(1);
+    expect(exitCode).toBe(0);
   });
 
   test("the values of macros and of --define", () => {
@@ -2435,6 +2478,84 @@ export const never = (v: number) => (v ? 1 : 2);
     expect(exitCode).toBe(0);
   });
 
+  test.each(["", " ", "/*)*/", " /**/ /**/\u2003\xa0\ufeff"])(
+    "json has the ends of ranges, with %j after tokens",
+    async gap => {
+      const rows: [code: string, ...ranges: string[]][] = [
+        ["a~;~", "a;"],
+        ["{~a~}~", "a"],
+        ["é~", "é"],
+        ["do~ a~;~while~(~b~)~", "do a;while(b)", "a;"],
+        ["l~:~m~:~function~ f~(~)~{~}~", "l:m:function f(){}", "m:function f(){}", "f", "{}"],
+        ["if~(~a~)~b~;~else~ if~(~c~)~d~", "if(a)b;else if(c)d", "b;", "if(c)d", "d"],
+        ["if~(~a~)~abstract~ class~ A~{~}~", "if(a)abstract class A{}", "abstract class A{}"],
+        ["switch~(~a~)~{~case~ 1~:~default~:~b~}~", "switch(a){case 1:default:b}", "b", "case 1:", "default:b"],
+        ["var~ a~=~(~(~b~)~)~,~c~=~(~d~,~e~)~", "b", "d,e"],
+        ["var~ a~=~(~b~)~as~ T~,~c~=~(~d~)~!~,~e~=~(~f~ satisfies~ T~)~", "(b)as T", "(d)!", "f satisfies T"],
+        ["var~ a~=~(~b~)~&&~(~c~||~(~d~)~)~", "(b)&&(c||(d))", "b", "c", "d"],
+        ["var~ a~=~(~b~||~c~)~!~&&~d~", "(b||c)!&&d", "(b||c)!", "d", "b||c", "b", "c"],
+        ["var~ a~=~(~b~)~.~c~??~d~ as~ T~", "(b).c??d as T", "(b).c", "d as T"],
+        ["var~ a~=~(~b~)~?~(~c~)~:~(~d~)~", "(b)?(c):(d)", "c", "d"],
+        ["var~ a~=~b~?~(~c~)~:~d~=>~e~:~f~", "b?(c):d=>e:f", "e", "(", "(c):d=>e", "f"],
+        ["var~ a~=~b~||=~(~c~)~", "b||=(c)", "c"],
+        ["var~{~a~=~(~b~)~}~=~c~", "c", "a=(b)", "b"],
+        ["var~ a~=~(~b~:~T~=~(~c~)~)~=>~(~d~)~", "(b:T=(c))=>(d)", "d", "(", "b:T=(c)", "c"],
+        ["var~ a~=~b~&&~<c~ d~={~e~}~/>~", "b&&<c d={e}/>", "b", "<c d={e}/>"],
+        ["var~ a~=~{~async~*~[~b~]~(~)~{~}~}~", "{async*[b](){}}", "a", "{}"],
+        [
+          "var~ a~=~{~*~b~(~)~{~}~,~get~ c~(~)~{~}~,~[~(~d~)~]~(~)~{~}~}~",
+          "{*b(){},get c(){},[(d)](){}}",
+          "*",
+          "{}",
+          "g",
+          "[",
+        ],
+        [
+          "var~ a~=~class~{~@~b~ public~ static~ set~ c~(~d~)~{~}~e~=~f~}~",
+          "class{@b public static set c(d){}e=f}",
+          "f",
+          "s",
+          "{}",
+        ],
+      ];
+      const codes = rows.map(([code]) => code.replaceAll("~", gap));
+      using dir = tempDir("cov-json-ends", {
+        ...Object.fromEntries(codes.map((it, row) => [`${row}.tsx`, it])),
+        "a.test.ts": "",
+      });
+      const { exitCode } = await bun(String(dir), ["test", "--coverage-reporter=json", "--coverage-include=*.tsx"]);
+      const json = await Bun.file(path.join(String(dir), "coverage", "coverage-final.json")).text();
+      const ranges = Object.values<any>(JSON.parse(json)).map(file => {
+        const [found, code] = [new Set<string>(), codes[parseInt(path.basename(file.path))]];
+        JSON.stringify(file, (_, it) =>
+          it.start?.line ? void found.add(code.slice(it.start.column, it.end.column)) : it,
+        );
+        return [code, [...found]];
+      });
+      const withGaps = (code: string, range: string) => {
+        const at = code.replaceAll("~", "").lastIndexOf(range);
+        return code.match(`^(?:.~?){${at}}((?:.~?){${range.length}}?)`)![1].replace(/~$/, "").replaceAll("~", gap);
+      };
+      expect(Object.fromEntries(ranges)).toEqual(
+        Object.fromEntries(rows.map(([code, ...ranges], row) => [codes[row], ranges.map(it => withGaps(code, it))])),
+      );
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  test.each([" <!-- a", "\n--> a", Buffer.alloc(300, " ").toString()])(
+    "json has the end of a range before %j",
+    async gap => {
+      using dir = tempDir("cov-json-end", { "lib.cjs": `if (a) é${gap}\nb`, "a.test.ts": "" });
+      const { exitCode } = await bun(String(dir), ["test", "--coverage-reporter=json", "--coverage-include=lib.cjs"]);
+      const [file] = Object.values<any>(
+        await Bun.file(path.join(String(dir), "coverage", "coverage-final.json")).json(),
+      );
+      expect(Object.values<any>(file.statementMap).map(it => it.end.column)).toEqual([8, 8, 1]);
+      expect(exitCode).toBe(0);
+    },
+  );
+
   test("a branch that starts on an ignored line has the arms on other lines", async () => {
     using dir = tempDir("cov-ignored-branch", {
       "bunfig.toml": bunfig(`coverageReporter = ["text", "lcov"]`),
@@ -2720,10 +2841,10 @@ describe.concurrent("coverageThreshold", () => {
     using dir = tempDir("cov-threshold", {
       "bunfig.toml": bunfig(`coverageThreshold = ${threshold}`, `coveragePathIgnorePatterns = "${ignored}"`),
       "a.js": "Object();",
-      "b.ts": unparsed,
-      "a.test.ts": `import "./a.js"; import "./b.ts";`,
+      "b.ts": "(",
+      "a.test.ts": `import "./a.js";`,
     });
-    const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage"]);
+    const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage-include=**"]);
     expect(rowsOf(stderr).at(-1)).toBe(notMeasured("b.ts"));
     expect(messagesOf(stderr)).toEqual([warning(reasons.unparsed, `"b.ts"`), ...errors]);
     expect(exitCode).toBe(errors.length);
@@ -3352,6 +3473,8 @@ describe.concurrent("the code that ran is not the text of the file", () => {
   });
 
   test("or it is, and cannot be parsed", async () => {
+    // JavaScriptCore accepts it. The transpiler does not, and is left out.
+    const unparsed = "// @bun\nclass A { static { var a; function a() {} } }";
     const names = [..."1234567"].map(it => `lib${it}.ts`);
     const test = names.map(it => `import "./${it}";`).join("");
     expect(await run({ ...Object.fromEntries(names.map(it => [it, unparsed])), "a.test.ts": test })).toEqual({

@@ -10,6 +10,7 @@ pub(crate) mod parse_stmt;
 pub mod parse_suffix;
 pub(crate) mod parse_typescript;
 pub(crate) mod reassignments;
+pub mod spans;
 
 use bun_collections::VecExt;
 
@@ -28,7 +29,6 @@ use crate::parser::{
     SkipTypeParameterResult, StmtList, TypeArgumentsIn, TypeParameterFlag,
 };
 use bun_ast as js_ast;
-use bun_ast::coverage::Event;
 use bun_ast::expr::EFlags;
 use bun_ast::op::Level;
 use bun_ast::{ArrayBinding, StrictModeKind};
@@ -75,11 +75,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return Err(crate::Error::StackOverflow);
         }
 
-        if let Some(counter) = self.take_counter() {
-            return self.parse_counted_expr(counter, level, errors, flags, expr);
-        }
-
-        if self.lexer.has_pure_comment_before || self.lexer.has_no_side_effects_comment_before {
+        if self.lexer.has_pure_comment_before
+            || self.lexer.has_no_side_effects_comment_before
+            || self.spans.is_some()
+        {
             return self.parse_annotated_expr(level, errors, flags, expr);
         }
         *expr = self.parse_prefix(level, errors.as_deref_mut(), flags)?;
@@ -107,7 +106,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let had_pure_comment_before =
             self.lexer.has_pure_comment_before && !self.options.ignore_dce_annotations;
         let had_no_side_effects_comment_before = self.lexer.has_no_side_effects_comment_before;
+        let start = self.lexer.loc();
         *expr = self.parse_prefix(level, errors.as_deref_mut(), flags)?;
+        let rest = self.lexer.loc();
         // `errors` is reborrowed via as_deref_mut for each call site.
 
         if had_no_side_effects_comment_before {
@@ -133,79 +134,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         self.parse_suffix(expr, level, errors, flags)?;
+        self.save_span_of_operand(expr.loc, start, rest);
         Ok(())
-    }
-
-    /// The one before the current token.
-    #[inline]
-    pub(crate) fn take_counter(&mut self) -> Option<u32> {
-        self.coverage.as_ref()?;
-        self.take_counter_slow()
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn take_counter_slow(&mut self) -> Option<u32> {
-        let start = self.lexer.start;
-        let counter = (self.coverage.as_ref()?).counter_at(start as u32, Event::Reached)?;
-        (core::mem::replace(&mut self.counted_token, start) != start).then_some(counter)
-    }
-
-    pub(crate) fn counted_expr(&mut self, counter: Option<u32>, right: Expr) -> Expr {
-        let Some(left) = counter.map(Expr::count) else {
-            return right;
-        };
-        let op = js_ast::OpCode::BinComma;
-        self.new_expr(E::Binary { op, left, right }, right.loc)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn parse_counted_expr(
-        &mut self,
-        counter: u32,
-        level: Level,
-        errors: Option<&mut DeferredErrors>,
-        flags: EFlags,
-        expr: &mut Expr,
-    ) -> Result<(), Error> {
-        self.parse_expr_common(level, errors, flags, expr)?;
-        *expr = self.counted_expr(Some(counter), *expr);
-        Ok(())
-    }
-
-    #[cold]
-    pub(crate) fn count_stmt(&mut self, counter: u32) -> Stmt {
-        let value = Expr::count(counter);
-        let stmt = S::SExpr {
-            value,
-            ..Default::default()
-        };
-        self.s(stmt, value.loc)
-    }
-
-    #[cold]
-    pub(crate) fn counted_stmt(&mut self, counter: u32, body: Option<Stmt>) -> Stmt {
-        let mut stmts = StmtList::new_in(self.arena);
-        stmts.push(self.count_stmt(counter));
-        stmts.extend(body);
-        let block = S::Block {
-            stmts: bun_ast::StoreSlice::from_bump(stmts),
-            close_brace_loc: js_ast::coverage::NO_BRACES,
-        };
-        self.s(block, body.map_or(bun_ast::Loc::EMPTY, |it| it.loc))
-    }
-
-    /// A statement that is a part of another.
-    #[inline(always)]
-    pub(crate) fn parse_body(
-        &mut self,
-        opts: &mut ParseStatementOptions<'a>,
-    ) -> Result<Stmt, Error> {
-        match self.take_counter() {
-            Some(counter) => (self.parse_stmt(opts)).map(|it| self.counted_stmt(counter, Some(it))),
-            None => self.parse_stmt(opts),
-        }
     }
 
     #[cold]
@@ -223,13 +153,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     #[cold]
-    pub(crate) fn parse_stmt_after_no_side_effects_comment(
+    pub(crate) fn parse_annotated_stmt(
         &mut self,
         opts: &mut ParseStatementOptions<'a>,
     ) -> Result<Stmt, Error> {
-        self.lexer.has_no_side_effects_comment_before = false;
-        let stmt = self.parse_stmt(opts)?;
-        self.attach_no_side_effects_comment_to_stmt(stmt);
+        let had_comment = core::mem::take(&mut self.lexer.has_no_side_effects_comment_before);
+        let start = self.lexer.loc();
+        let stmt = self.parse_stmt_by_token(opts)?;
+        if had_comment {
+            self.attach_no_side_effects_comment_to_stmt(stmt);
+        }
+        self.save_span_of_item(stmt.loc, start);
         Ok(stmt)
     }
 
@@ -441,16 +375,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 p.parse_property(js_ast::g::PropertyKind::Normal, &mut opts, None)?
             {
                 if let Some(starts) = &mut p.starts_for_parse_only {
-                    let named_at = match property.class_static_block_ref() {
-                        Some(block) => Some(block.loc),
-                        None => property.key.map(|key| key.loc),
-                    };
-                    if let Some(named_at) = named_at {
-                        starts
-                            .class_elements
-                            .insert(named_at.start, first_decorator_loc.start);
-                    }
+                    (starts.class_elements)
+                        .insert(property.loc_in_class().start, first_decorator_loc.start);
                 }
+                p.save_span_of_item(property.loc_in_class(), first_decorator_loc);
                 if property.flags.contains(Flags::Property::IsMethod)
                     && property
                         .flags
@@ -1699,6 +1627,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let is_prologue = core::mem::take(&mut opts.allow_directive_prologue);
         // `keep_directives` keeps the string that starts any list of statements, as it is written.
         let mut is_directive_prologue = is_prologue || p.options.keep_directives;
+        let first = p.lexer.loc();
 
         loop {
             for comment in p.lexer.comments_to_preserve_before.iter() {
@@ -1707,10 +1636,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 stmts.push(p.s(S::Comment { text }, loc));
             }
             p.lexer.comments_to_preserve_before.clear();
-
-            if let Some(counter) = p.take_counter() {
-                stmts.push(p.count_stmt(counter));
-            }
 
             if p.lexer.token == eend {
                 break;
@@ -1775,6 +1700,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
+        p.save_span_of_list(first);
         Ok(stmts)
     }
 

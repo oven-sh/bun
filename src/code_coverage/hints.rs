@@ -1,11 +1,9 @@
-use bun_ast::Loader;
 use bun_core::strings;
-use bun_sema::check::spans::{LanguageVariant, token_end};
-use bun_sema::hir::FileBuilder;
+use bun_sema::check::spans::{LanguageVariant, skip_trivia, token_end};
 
 use crate::positions::Positions;
-use crate::walk::token_after;
-use crate::with_tree;
+use crate::tree::Tree;
+use crate::{Syntax, with_tree};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Hint {
@@ -38,7 +36,7 @@ fn start_of_next_node(text: &[u8], token: u32) -> u32 {
     let end = token_end(text, token as usize, LanguageVariant::Standard);
     match text.get(token as usize..end).unwrap_or_default() {
         b"else" | b"?" | b":" | b"&&" | b"||" | b"??" | b"&&=" | b"||=" | b"??=" | b"=" | b"=>"
-        | b"," => token_after(text, end as u32),
+        | b"," => skip_trivia(text, end) as u32,
         _ => token,
     }
 }
@@ -71,17 +69,17 @@ fn find_comments(positions: &Positions<'_>) -> impl Iterator<Item = [u32; 4]> {
 }
 
 impl Hints {
-    pub(crate) fn of(hir: &FileBuilder, positions: &Positions<'_>) -> Hints {
+    pub(crate) fn of(tree: &Tree<'_>, positions: &Positions<'_>) -> Hints {
         let mut comments =
-            (hir.comments.iter()).map(|it| [it.pos, it.pos + 2, it.end, it.next_token_start]);
+            (tree.comments.iter()).map(|it| [it.start, it.start + 2, it.end, it.next_token]);
         Hints::find(&mut comments, positions)
     }
 
     /// In any language.
-    pub(crate) fn of_file(loader: Loader, file: &Positions<'_>) -> Hints {
+    pub(crate) fn of_file(syntax: Syntax, file: &Positions<'_>) -> Hints {
         let mut found = Hints::find(&mut find_comments(file), file);
-        if (found.ignores_lines() || found.ignores_file) && loader.is_javascript_like() {
-            with_tree(loader, file.text, |hir, _| found = Hints::of(hir, file));
+        if (found.ignores_lines() || found.ignores_file) && syntax.loader.is_javascript_like() {
+            with_tree(syntax, file.text, |it| found = Hints::of(it, file));
         }
         found
     }
@@ -179,6 +177,10 @@ impl Hints {
         let first = self.nodes.partition_point(|it| it.0 < node);
         let mut hints = self.nodes[first..].iter().take_while(|it| it.0 == node);
         hints.any(|it| it.1 == hint)
+    }
+
+    pub(crate) fn ignores_nodes(&self) -> bool {
+        !self.nodes.is_empty()
     }
 
     pub(crate) fn ignores_lines(&self) -> bool {

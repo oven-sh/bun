@@ -2,9 +2,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bun_ast::Loader;
-use bun_ast::coverage::{FindPlaces, Place, PlacedInText};
+use bun_ast::coverage::{AddCounters, Place, PlacedInText};
 use bun_collections::{StringArrayHashMap, StringSet};
+use bun_core::StackCheck;
 use bun_options_types::code_coverage_options::CodeCoverageOptions;
+use bun_options_types::tsconfig::TSConfig;
 use bun_paths::Path;
 use bun_removable_features::removable_definition;
 use bun_threading::Guarded;
@@ -12,7 +14,7 @@ use bun_threading::thread_pool::{Config, ThreadPool};
 
 use crate::files::{Counts, Files, Origin, Text};
 use crate::filter::{Filter, Project, absolute_path};
-use crate::find_places;
+use crate::{Syntax, add_counters, find_places};
 
 /// The coverage of this process.
 pub struct Collector {
@@ -80,21 +82,27 @@ pub struct Loading {
     collector: &'static Collector,
     path: Path,
     origin: Origin,
+    ts_config: TSConfig,
     pub is_covered: bool,
 }
 
 impl Loading {
-    pub fn find_places(&self) -> FindPlaces {
+    pub fn add_counters(&self) -> AddCounters {
         match self.collector.ignores_source_maps() {
-            true => |_, _| None,
-            false => find_places,
+            true => |_| None,
+            false => add_counters,
         }
+    }
+
+    fn text(&self, loader: Loader, text: &[u8]) -> Text {
+        let syntax = Syntax::new(loader, Some(self.ts_config));
+        Text::new(&self.path, self.origin, syntax, text)
     }
 
     pub fn will_print(&self, loader: Loader, text: &[u8], counters: Option<u32>) -> Transpiling {
         Transpiling {
             collector: self.collector,
-            text: Text::new(&self.path, self.origin, loader, text),
+            text: self.text(loader, text),
             placed: PlacedInText {
                 counters: counters.unwrap_or(0),
                 places: Vec::with_capacity(counters.unwrap_or(0) as usize),
@@ -108,7 +116,7 @@ impl Loading {
         placed: PlacedInText,
         printed: &[u8],
     ) -> Box<CountedText> {
-        let text = Text::new(&self.path, self.origin, loader, text);
+        let text = self.text(loader, text);
         self.collector.count_printed(text, placed, printed)
     }
 
@@ -148,7 +156,9 @@ impl Collector {
             of_other_processes: Guarded::default(),
             pool: ThreadPool::init(Config {
                 max_threads: bun_core::get_thread_count().into(),
-                ..Config::default()
+                // For all that this thread could parse.
+                stack_size: (u32::try_from(StackCheck::init().remaining()).unwrap_or(u32::MAX))
+                    .saturating_add(Config::default().stack_size),
             }),
         }
     }
@@ -171,7 +181,12 @@ impl Collector {
     }
 
     #[inline(never)]
-    pub fn will_load(&'static self, name: &[u8], loader: Loader, origin: Origin) -> Loading {
+    pub fn will_load(
+        &'static self,
+        name: &[u8],
+        (loader, ts_config): (Loader, TSConfig),
+        origin: Origin,
+    ) -> Loading {
         removable_definition!(CodeCoverage, Collector::will_load);
         let path = self.path_of(name, origin);
         Loading {
@@ -182,6 +197,7 @@ impl Collector {
                 && !self.filter.is_ignored(&path),
             path,
             origin,
+            ts_config,
         }
     }
 
@@ -203,9 +219,10 @@ impl Collector {
         origin: Origin,
         code: &[u8],
     ) -> Box<CountedText> {
-        let placed = find_places(Loader::Js, code).unwrap_or_default();
+        let syntax = Syntax::new(Loader::Js, None);
+        let placed = find_places(syntax, code).unwrap_or_default();
         self.count(
-            Text::new(path, origin, Loader::Js, code),
+            Text::new(path, origin, syntax, code),
             placed.as_written(),
             code,
         )

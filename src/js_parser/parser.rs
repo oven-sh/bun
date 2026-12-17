@@ -236,7 +236,7 @@ pub mod Runtime {
         pub dont_bundle_twice: bool,
 
         /// See `count_coverage`.
-        pub code_coverage: Option<(bun_ast::coverage::FindPlaces, bun_ast::Loader)>,
+        pub code_coverage: Option<bun_ast::coverage::AddCounters>,
         /// If it were not for `code_coverage`.
         pub would_minify_syntax: bool,
 
@@ -369,12 +369,8 @@ pub mod Runtime {
         }
 
         /// The tree gets the counters of `bun test --coverage`, and keeps its shape.
-        pub fn count_coverage(
-            &mut self,
-            find_places: bun_ast::coverage::FindPlaces,
-            loader: bun_ast::Loader,
-        ) {
-            self.code_coverage = Some((find_places, loader));
+        pub fn count_coverage(&mut self, add_counters: bun_ast::coverage::AddCounters) {
+            self.code_coverage = Some(add_counters);
             self.would_minify_syntax = core::mem::take(&mut self.minify_syntax);
             self.dead_code_elimination = false;
         }

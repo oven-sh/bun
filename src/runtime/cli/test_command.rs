@@ -2307,7 +2307,8 @@ extern "C" fn BunTest__countInternalModule(
     text: &bun_core::String,
 ) -> Option<Box<CountedText>> {
     let coverage = vm.coverage.get()?;
-    let loading = coverage.will_load(&name.to_utf8(), bun_ast::Loader::Js, Origin::Memory);
+    let syntax = (bun_ast::Loader::Js, Default::default());
+    let loading = coverage.will_load(&name.to_utf8(), syntax, Origin::Memory);
     (!text.is_utf16() && loading.is_covered).then(|| {
         // `@name` is a name there.
         loading.count_function_as_written(&strings::replace_owned(text.latin1(), b"@", b"_"))

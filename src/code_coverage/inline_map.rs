@@ -1,18 +1,18 @@
-use bun_ast::{Expr, ExprData, Loader, Log, Source, StoreResetGuard};
+use bun_ast::{Expr, ExprData, Log, Source};
 use bun_base64::vlq;
 use bun_core::{StringView, strings};
 use bun_parsers::json::ParsedJson;
 use bun_paths::{Path, dirname_or_root};
 use bun_resolver::data_url::DataURL;
-use bun_sema::hir::FileBuilder;
 use bun_sort::SortByNumber;
 use bun_url::whatwg::{Parsed, file_url_from_string, path_from_file_url};
 
 use crate::files::is_file;
 use crate::filter::real_path_or_same;
-use crate::find_places;
 use crate::positions::Positions;
 use crate::report::Warning;
+use crate::tree::Tree;
+use crate::{Syntax, find_places};
 
 /// The source map that a plugin appends to the code that it makes of a file. It says where to show what was counted.
 pub(crate) struct InlineMap {
@@ -28,10 +28,10 @@ struct Segment {
     file: (u32, u32),
 }
 
-fn find_url<'a>(hir: &FileBuilder, code: &'a [u8]) -> Option<&'a [u8]> {
-    let comments = hir.comments.iter().rev();
-    let mut last = comments.take_while(|it| it.next_token_start as usize >= code.len());
-    last.find_map(|it| match code.get(it.pos as usize..it.end as usize)? {
+fn find_url<'a>(tree: &Tree<'_>, code: &'a [u8]) -> Option<&'a [u8]> {
+    let comments = tree.comments.iter().rev();
+    let mut last = comments.take_while(|it| it.next_token as usize >= code.len());
+    last.find_map(|it| match code.get(it.start as usize..it.end as usize)? {
         [b'/', b'*', b'#' | b'@', inside @ .., b'*', b'/']
         | [b'/', b'/', b'#' | b'@', inside @ ..] => {
             inside.trim_ascii().strip_prefix(b"sourceMappingURL=")
@@ -133,17 +133,15 @@ fn decode(
 impl InlineMap {
     /// `starts`: of what has a counter of its own.
     pub(crate) fn find(
-        hir: &FileBuilder,
+        tree: &Tree<'_>,
         code: &Positions<'_>,
-        (path, loader, file): (&[u8], Loader, &Positions<'_>),
+        (path, syntax, file): (&[u8], Syntax, &Positions<'_>),
         starts: impl Iterator<Item = u32>,
     ) -> Result<InlineMap, Option<Warning>> {
-        let url = find_url(hir, code.text).filter(|it| it.starts_with(b"data:"));
+        let url = find_url(tree, code.text).filter(|it| it.starts_with(b"data:"));
         let url = url.ok_or(None)?;
         let json = (DataURL::parse_without_check(url).ok()).and_then(|it| it.decode_data().ok());
         let json = json.ok_or(Warning::HasInvalidMap)?;
-        bun_ast::initialize_store();
-        let _store = StoreResetGuard::new();
         let source = Source::init_path_string("sourcemap.json", &*json);
         let json =
             ParsedJson::parse_json(&source, &Log::init()).map_err(|_| Warning::HasInvalidMap)?;
@@ -154,18 +152,12 @@ impl InlineMap {
         let segments = (json.root.get(b"mappings"))
             .and_then(|it| decode(it.as_utf8_string_literal()?, &are_file, code, file))
             .ok_or(Warning::HasInvalidMap)?;
-        let has_no_code = || find_places(loader, file.text).is_some_and(|it| it.counters == 0);
+        let has_no_code = || find_places(syntax, file.text).is_some_and(|it| it.counters() == 0);
         // How tools say that they have none.
-        if segments.is_empty() && !(loader.is_javascript_like() && has_no_code()) {
+        if segments.is_empty() && !(syntax.loader.is_javascript_like() && has_no_code()) {
             return Err(None);
         }
-        let end_of_token_before = |start: u32| {
-            let comments = &hir.comments;
-            let first = comments.get(comments.partition_point(|it| it.next_token_start < start));
-            let start = first.map_or(start, |it| it.pos.min(start));
-            code.text[..start as usize].trim_ascii_end().len() as u32
-        };
-        let mut ends_of_heads: Vec<u32> = starts.map(end_of_token_before).collect();
+        let mut ends_of_heads: Vec<u32> = starts.map(|it| tree.end_of_token_before(it)).collect();
         ends_of_heads.sort_numbers();
         Ok(InlineMap {
             segments,

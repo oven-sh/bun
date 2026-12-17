@@ -243,6 +243,8 @@ pub struct Lexer<'a, 'log> {
     pub(crate) string_literal_start: usize,
     pub(crate) temp_buffer_u16: Vec<u16>,
     pub(crate) track_comments: bool,
+    /// Also those in JSX tags, `<!--` and `-->`.
+    pub(crate) track_every_comment: bool,
     pub(crate) track_react_suppressions: bool,
     /// `@name`, an intrinsic in the source of one of JavaScriptCore's builtins, is a name like any other.
     pub(crate) jsc_builtin_syntax: bool,
@@ -1986,6 +1988,13 @@ impl<'a, 'log> Lexer<'a, 'log> {
             }
             self.step();
         }
+        self.did_skip_comment();
+    }
+
+    fn did_skip_comment(&mut self) {
+        if self.track_every_comment {
+            self.all_comments.push(self.range());
+        }
     }
 
     /// This scans a "// comment" in a single pass over the input.
@@ -2154,6 +2163,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
             string_literal_start: 0,
             temp_buffer_u16: Vec::new(),
             track_comments: false,
+            track_every_comment: false,
             track_react_suppressions: false,
             jsc_builtin_syntax: false,
             all_comments: Vec::new(),
@@ -2367,6 +2377,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
                                     _ => {}
                                 }
                             }
+                            self.did_skip_comment();
                             continue;
                         }
                         0x2A => {
@@ -2398,6 +2409,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
                                     }
                                 }
                             }
+                            self.did_skip_comment();
                             continue;
                         }
                         _ => {

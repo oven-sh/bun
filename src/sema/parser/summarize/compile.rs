@@ -1,9 +1,7 @@
-use super::{
-    CompileSettings, ParseSettings, SCRATCH, parse_into_arena, take_scratch, with_own_atoms,
-};
+use super::{CompileSettings, ParseSettings, SCRATCH, parse_into_arena};
 use crate::{AppendedExpression, AppendedExpressionFilter};
 use bun_alloc::Arena;
-use bun_sema::atom::{Intern, Interner};
+use bun_sema::atom::Interner;
 use bun_sema::hir::{DiagnosticClass, ExprId, File, FileBuilder};
 use bun_sema::resolve::{Dialect, JsDocComments, ScriptKind};
 use bun_sema::session::Session;
@@ -57,36 +55,6 @@ pub fn parse_for_compile_in<'s>(
     text: &[u8],
     atoms: &Interner<'_>,
 ) -> File<'s> {
-    let how = settings_for_compile(options);
-    SCRATCH.with_borrow_mut(|all| {
-        let scratch = all[0].get_or_insert_default();
-        parse_into_arena(scratch, how, memory, text, atoms)
-    })
-}
-
-/// Accepts what `bun run` accepts. The tree depends on nothing but `script_kind` and `text`.
-pub fn with_file_as_written<R>(
-    script_kind: ScriptKind,
-    text: &[u8],
-    then: impl FnOnce(&mut FileBuilder, &dyn Intern) -> R,
-) -> R {
-    let mut how = settings_for_compile(&CompileParseOptions {
-        path: b"",
-        script_kind: Some(script_kind),
-        experimental_decorators: false,
-        every_file_is_a_module: true,
-        jsdoc: JsDocComments::Ignored,
-        accepts_legacy_octal: true,
-        ignores_pure_comments: true,
-    });
-    how.dialect.module_or_script = true;
-    if let Some(compile) = &mut how.compile {
-        compile.is_for_coverage = true;
-    }
-    with_own_atoms(take_scratch(), how, text, then)
-}
-
-fn settings_for_compile<'a>(options: &CompileParseOptions<'a>) -> ParseSettings<'a> {
     let script_kind = (options.script_kind).or_else(|| ScriptKind::from_file_name(options.path));
     let dialect = match script_kind.is_some_and(ScriptKind::is_javascript) {
         true => Dialect {
@@ -95,7 +63,7 @@ fn settings_for_compile<'a>(options: &CompileParseOptions<'a>) -> ParseSettings<
         },
         false => Dialect::default(),
     };
-    ParseSettings {
+    let how = ParseSettings {
         dialect,
         path: options.path,
         script_kind: options.script_kind,
@@ -107,7 +75,6 @@ fn settings_for_compile<'a>(options: &CompileParseOptions<'a>) -> ParseSettings<
         compile: Some(CompileSettings {
             accepts_legacy_octal: options.accepts_legacy_octal,
             ignores_pure_comments: options.ignores_pure_comments,
-            is_for_coverage: false,
         }),
         reads_as_bun_run: true,
         skips_function_blocks: false,
@@ -115,5 +82,9 @@ fn settings_for_compile<'a>(options: &CompileParseOptions<'a>) -> ParseSettings<
         end_of_head: None,
         drops_comments: false,
         may_use_helpers: false,
-    }
+    };
+    SCRATCH.with_borrow_mut(|all| {
+        let scratch = all[0].get_or_insert_default();
+        parse_into_arena(scratch, how, memory, text, atoms)
+    })
 }

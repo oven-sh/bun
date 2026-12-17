@@ -1,4 +1,3 @@
-use bun_ast::Loader;
 use bun_core::fmt::quote;
 use bun_core::strings::visible::width::exclude_ansi_colors::utf8 as width_of;
 use bun_core::{Output, err_generic, strings, warn};
@@ -14,7 +13,7 @@ use crate::filter::{Selection, without_query};
 use crate::format::{self, Row, Table};
 use crate::report::{Report, Summary, Warning};
 use crate::walk::{self, NoReport, ReplacedFile};
-use crate::with_tree;
+use crate::{Syntax, with_tree};
 
 struct Job<'a> {
     path: &'a [u8],
@@ -56,33 +55,36 @@ impl<'a> Job<'a> {
     fn report<'t>(
         &'t self,
         file: Option<&'t [u8]>,
-        loader: Loader,
+        syntax: Syntax,
     ) -> Result<Report<'t>, NoReport> {
-        let report = |loader, text, counts, replaced| {
-            with_tree(loader, text, |hir, atoms| {
-                walk::report(hir, atoms, text, counts, replaced)
-            })
-            .unwrap_or(Err(NoReport::IsNotMeasured(Warning::CannotBeParsed)))
+        let report = |syntax, text, counts, replaced| {
+            with_tree(syntax, text, |it| walk::report(it, text, counts, replaced))
+                .unwrap_or(Err(NoReport::IsNotMeasured(Warning::CannotBeParsed)))
         };
         if self.loaded.is_empty() {
             let file = file.ok_or(NoReport::IsNotMeasured(Warning::CannotBeRead))?;
-            return report(loader, file, None, None);
+            return report(syntax, file, None, None);
         }
         let path = without_query(self.path);
         let is_file = |it: &Counts| file == Some(strings::without_utf8_bom(&it.text.bytes));
         let is_overwritten = |it: &Counts| !is_file(it) && it.text.origin == Origin::Disk;
         let unless_ignored = |it: &'t Counts| {
             let replaced = (file.filter(|_| !is_file(it) && !is_overwritten(it)))
-                .map(|text| ReplacedFile { path, loader, text });
+                .map(|text| ReplacedFile { path, syntax, text });
             let counts = Some((it, self.loaded));
-            match report(it.text.loader, &it.text.bytes, counts, replaced) {
+            match report(it.text.syntax, &it.text.bytes, counts, replaced) {
                 Err(NoReport::IsIgnored) => None,
                 result => Some((it, result)),
             }
         };
         let mut versions = Vec::from_iter(self.loaded);
         index_sort::sort_slice_by_cached_key(&mut versions, |&it| {
-            (it.age, !is_file(it), &it.text.bytes, it.text.loader as u8)
+            (
+                it.age,
+                !is_file(it),
+                &it.text.bytes,
+                it.text.syntax.to_bytes(),
+            )
         });
         let mut versions = versions.into_iter();
         let (reported, result) = (versions.find_map(unless_ignored)).ok_or(NoReport::IsIgnored)?;
@@ -100,7 +102,8 @@ impl<'a> Job<'a> {
         let file = (self.loaded.is_empty() || !collector.ignores_source_maps())
             .then(|| files::read_if_file(path))
             .flatten();
-        let report = self.report(file.as_deref(), collector.filter.loader_by_extension(path))?;
+        let syntax = Syntax::new(collector.filter.loader_by_extension(path), None);
+        let report = self.report(file.as_deref(), syntax)?;
         let mut row = Row {
             name: collector.filter.name_of(self.path).as_bytes().into(),
             summary: report.summary(),

@@ -1568,7 +1568,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             {
                 let mut val = *val;
                 while let Some(counted) = val.as_counted() {
-                    stmts.extend(counted.left.as_count().map(|it| p.count_stmt(it)));
+                    stmts.extend(counted.left.as_count().map(Stmt::count));
                     val = counted.right;
                 }
                 data.value = None;

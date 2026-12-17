@@ -6,7 +6,6 @@ mod compile;
 
 pub use compile::{
     CompileParseOptions, parse_appended_expressions, parse_for_compile, parse_for_compile_in,
-    with_file_as_written,
 };
 
 use crate::parser::{FirstParseStage, ReparsePlace};
@@ -115,8 +114,6 @@ struct CompileSettings {
     accepts_legacy_octal: bool,
     /// `Options::ignores_pure_comments`
     ignores_pure_comments: bool,
-    /// `Options::is_for_coverage`
-    is_for_coverage: bool,
 }
 
 /// True if `path` ends in `.json` and no `script_kind` overrides that.
@@ -306,7 +303,6 @@ fn parse_file_as(
                 && (it.accepts_legacy_octal || ScriptKind::from_file_name(path).is_none())
         }),
         ignores_pure_comments: how.compile.is_some_and(|it| it.ignores_pure_comments),
-        is_for_coverage: how.compile.is_some_and(|it| it.is_for_coverage),
         skips_function_blocks: how.skips_function_blocks,
         reads_module_statements_alone: how.reads_module_statements_alone,
         end_of_head: how.end_of_head,
@@ -841,26 +837,14 @@ fn summarize_in_place<'s>(
         return_scratch(scratch);
         return then(Summary::InArena(Box::new(file)), atoms);
     }
-    with_own_atoms(scratch, how, text, |file, atoms| {
-        then(Summary::InPlace(file), atoms)
-    })
-}
-
-fn with_own_atoms<R>(
-    mut scratch: Box<Scratch>,
-    how: ParseSettings<'_>,
-    text: &[u8],
-    then: impl FnOnce(&mut FileBuilder, &dyn Intern) -> R,
-) -> R {
     let mut file = parse_file(&mut scratch, how, text, None);
-    let result = then(&mut file, &scratch.atoms(text));
+    then(Summary::InPlace(&mut file), &scratch.atoms(text));
     // Don't keep a very large file's capacity around for every later file.
     if text.len() >= 4 << 20 {
         *file = FileBuilder::default();
     }
     scratch.recycle(file);
     return_scratch(scratch);
-    result
 }
 
 /// Why a part can't be parsed.

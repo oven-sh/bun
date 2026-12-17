@@ -1,12 +1,11 @@
 use std::sync::Arc;
 
-use bun_ast::Loader;
 use bun_collections::StringArrayHashMap;
 use bun_core::strings::{BOM, contains_char};
 use bun_paths::Path;
 use bun_sys::{Fd, File};
 
-use crate::language;
+use crate::Syntax;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -20,25 +19,25 @@ pub enum Origin {
 pub(crate) struct Text {
     pub(crate) path: Box<[u8]>,
     pub(crate) origin: Origin,
-    pub(crate) loader: Loader,
+    pub(crate) syntax: Syntax,
     pub(crate) bytes: Box<[u8]>,
     /// A hash of what JavaScriptCore gets for it: the code and the places of the counters.
     pub(crate) runs_as: u64,
 }
 
 impl Text {
-    pub(crate) fn new(path: &[u8], origin: Origin, loader: Loader, bytes: &[u8]) -> Text {
+    pub(crate) fn new(path: &[u8], origin: Origin, syntax: Syntax, bytes: &[u8]) -> Text {
         Text {
             path: path.into(),
             origin,
-            loader,
+            syntax,
             bytes: bytes.into(),
             runs_as: 0,
         }
     }
 
     pub(crate) fn is_same(&self, other: &Text) -> bool {
-        language(self.loader) == language(other.loader) && self.bytes == other.bytes
+        self.syntax == other.syntax && self.bytes == other.bytes
     }
 }
 
@@ -131,10 +130,6 @@ fn read_bytes<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
     bytes.split_off(..length)
 }
 
-fn loader_with_number(number: u8) -> Option<Loader> {
-    ([Loader::Jsx, Loader::Js, Loader::Ts, Loader::Tsx].into_iter()).find(|&it| it as u8 == number)
-}
-
 impl Counts {
     /// `self` is one of `versions`.
     pub(crate) fn of_all_alike(&self, versions: &[Counts]) -> Vec<u64> {
@@ -150,7 +145,8 @@ impl Counts {
 
     /// For another process.
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
-        out.extend([self.text.loader as u8, self.text.origin as u8]);
+        out.push(self.text.origin as u8);
+        out.extend(self.text.syntax.to_bytes());
         write_number(out, self.text.runs_as);
         write_number(out, self.age);
         for part in [&self.text.path, &self.text.bytes] {
@@ -163,13 +159,13 @@ impl Counts {
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Option<Counts> {
-        let (&[loader, origin], mut bytes) = bytes.split_first_chunk()?;
+        let (&[origin, syntax @ ..], mut bytes) = bytes.split_first_chunk::<3>()?;
         let origin = *[Origin::Disk, Origin::Memory].get(origin as usize)?;
         let (runs_as, age) = (read_number(&mut bytes)?, read_number(&mut bytes)?);
         let (path, text) = (read_bytes(&mut bytes)?, read_bytes(&mut bytes)?);
         let text = Arc::new(Text {
             runs_as,
-            ..Text::new(path, origin, loader_with_number(loader)?, text)
+            ..Text::new(path, origin, Syntax::from_bytes(syntax)?, text)
         });
         let mut counts = Vec::with_capacity(bytes.len());
         while !bytes.is_empty() {

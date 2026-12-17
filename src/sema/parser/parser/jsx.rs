@@ -758,9 +758,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 // `parseJsxSpreadAttribute`
                 let start = self.pos();
                 self.next();
-                if !self.eat(T::DotDotDot) && !self.options.is_for_coverage {
-                    self.expect(T::DotDotDot);
-                }
+                self.expect(T::DotDotDot);
                 let value = self.jsx_expression();
                 self.expect(T::CloseBrace);
                 let pos = self.first_operand_pos(value);

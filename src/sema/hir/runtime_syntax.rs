@@ -151,7 +151,7 @@ impl<S: Storage> FileIn<S> {
         }
     }
 
-    pub fn is_kept_in_namespace(&self, statement: StmtId) -> bool {
+    fn is_kept_in_namespace(&self, statement: StmtId) -> bool {
         let Some(kind) = self.stmts.item(statement.idx()).map(|it| it.kind) else {
             return true;
         };

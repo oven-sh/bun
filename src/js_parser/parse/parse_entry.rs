@@ -1050,10 +1050,6 @@ impl<'a, 'log> Parser<'a, 'log> {
             }
         }
 
-        if let Some((find_places, loader)) = p.options.features.code_coverage {
-            p.coverage = find_places(loader, &p.source.contents);
-        }
-
         // Parse the file in the first pass, but do not bind symbols
         let mut opts = ParseStatementOptions {
             scope: StatementScope::Module,
@@ -1096,6 +1092,11 @@ impl<'a, 'log> Parser<'a, 'log> {
         if p.log().errors.get() > orig_error_count {
             return Err(crate::Error::SyntaxError);
         }
+
+        let stmts = match p.options.features.code_coverage {
+            Some(add) => p.add_counters(add, stmts),
+            None => stmts,
+        };
 
         // `keep_directives` leaves each directive where it is written.
         let (directives, stmts): (&'a [Stmt], &'a mut [Stmt]) = if p.options.keep_directives {

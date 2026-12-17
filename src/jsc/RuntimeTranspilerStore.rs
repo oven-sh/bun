@@ -623,11 +623,6 @@ impl TranspilerJob {
             _ => ModuleType::Unknown,
         };
 
-        // SAFETY: leaf scalar field read on `*vm`; see `vm` note above.
-        let loading = unsafe { (*vm).coverage.get() }
-            .map(|it| it.will_load(path.text, loader, bun_code_coverage::Origin::Disk));
-        let coverage = loading.as_ref().filter(|it| it.is_covered);
-
         let mut data_url_body = Vec::new();
         let mut parse_options = ParseOptions {
             arena: &arena,
@@ -650,7 +645,7 @@ impl TranspilerJob {
                 true => TestRunRole::Import,
                 false => TestRunRole::None,
             },
-            coverage: coverage.map(|it| it.find_places()),
+            coverage: None,
             set_breakpoint_on_first_line: debugger()
                 .is_some_and(|d| d.set_breakpoint_on_first_line)
                 && is_main
@@ -683,6 +678,14 @@ impl TranspilerJob {
         if let Some(own) = &this.aot_package_config {
             parse_options.apply_aot_package_config(own);
         }
+
+        let syntax = (loader, parse_options.ts_config);
+        // SAFETY: leaf scalar field read on `*vm`; see `vm` note above.
+        let loading = unsafe { (*vm).coverage.get() }
+            .map(|it| it.will_load(path.text, syntax, bun_code_coverage::Origin::Disk));
+        let coverage = loading.as_ref().filter(|it| it.is_covered);
+        parse_options.coverage = coverage.map(|it| it.add_counters());
+
         let parse_result = transpiler.parse_maybe_return_file_only::<false>(parse_options, None);
 
         if let Some(watcher) = &transpiler.resolver.watcher

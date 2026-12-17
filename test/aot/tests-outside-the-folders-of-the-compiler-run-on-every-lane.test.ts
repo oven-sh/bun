@@ -63,16 +63,19 @@ test("Debian and Ubuntu together run every test, also where Ubuntu leaves out th
   expect(ofCompiler.filter(ubuntuOnPullRequest!)).toEqual(ofCompiler.filter(ubuntu!));
 });
 
-test.each([
+test.concurrent.each([
   ["a pull request", "some/change", ["linux-aarch64-ubuntu-2504-test-bun", "linux-x64-ubuntu-2504-test-bun"]],
   ["the merge queue", "gh-readonly-queue/main/pr-1-0123456", []],
   ["main", "main", []],
 ])("the test steps of %s that leave out the tests of every lane", async (_, branch, expected) => {
-  using folder = tempDir("pipeline", { ".buildkite/.keep": "", "a.txt": "" });
+  using folder = tempDir("pipeline", { ".buildkite/.keep": "", "a.txt": "", "git.config": "" });
   // Outside Buildkite .buildkite/ci.ts writes the pipeline below the working directory and uploads nothing. It asks git for the branch.
-  const env = Object.fromEntries(
-    Object.entries(bunEnv).filter(([name]) => !/^(?:BUILDKITE|GITHUB|GIT|CI$)/.test(name)),
-  );
+  const env = {
+    ...Object.fromEntries(Object.entries(bunEnv).filter(([name]) => !/^(?:BUILDKITE|GITHUB|GIT|CI$)/.test(name))),
+    // The machine's own git configuration may sign commits or run hooks.
+    GIT_CONFIG_GLOBAL: join(String(folder), "git.config"),
+    GIT_CONFIG_SYSTEM: join(String(folder), "git.config"),
+  };
   const run = async (...cmd: string[]) => {
     await using child = Bun.spawn({ cmd, cwd: String(folder), env, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);

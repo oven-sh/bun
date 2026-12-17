@@ -3371,13 +3371,17 @@ function getRelevantTests(
   const filteredTests: string[] = [];
 
   // Whoever names tests gets them.
-  if (isCI && !filters?.length && !options.include?.length) {
-    const all = tests.length;
+  const onlySplitTests = options["only-tests-split-across-lanes"];
+  if ((isCI || onlySplitTests) && !filters?.length && !options.include?.length) {
+    const left = tests.filter(testPath => !runsOnThisLane(testPath, execPath));
+    const ofEveryLane = left.filter(testPath => !isSplitAcrossLanes.test(testPath.replaceAll("\\", "/"))).length;
     tests = tests.filter(testPath => runsOnThisLane(testPath, execPath));
-    if (tests.length < all && !isQuiet)
+    const others = linuxDistro === "debian" ? "Ubuntu" : linuxDistro === "ubuntu" ? "Debian" : "Debian and Ubuntu";
+    if (left.length > ofEveryLane && !isQuiet)
       console.log(
-        `Left to ${hasSanitizer(execPath) ? "the lanes without a sanitizer" : "Debian and Ubuntu"}: ${all - tests.length} tests of the ahead-of-time compiler`,
+        `Left to ${hasSanitizer(execPath) ? "the lanes without a sanitizer" : others}: ${left.length - ofEveryLane} tests of the ahead-of-time compiler`,
       );
+    if (ofEveryLane && !isQuiet) console.log(`Left to Debian: ${ofEveryLane} tests that run on every other lane`);
   }
 
   if (options["node-tests"]) {

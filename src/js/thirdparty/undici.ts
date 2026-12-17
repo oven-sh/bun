@@ -717,7 +717,7 @@ class BalancedPool extends Dispatcher {
     setRoute(
       this,
       () => describeAgent(copy, true),
-      () => ($isJSArray(upstreams) ? ArrayPrototypeMap.$call(upstreams, originOf) : [originOf(upstreams)]),
+      () => ArrayPrototypeMap.$call($isJSArray(upstreams) ? upstreams : [upstreams], originOf) as string[],
     );
   }
 }

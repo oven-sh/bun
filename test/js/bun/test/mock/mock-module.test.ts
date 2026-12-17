@@ -3029,13 +3029,25 @@ describe.concurrent("a later mock reaches the CommonJS modules that have require
             expect([run(), db.close()]).toEqual(["async", "extended"]);
           });
 
+          test("a factory whose object inherits from the current mock", () => {
+            mock.module("${specifier}", () => Object.create(require("${specifier}"), { own: { value: 1 } }));
+            expect([require("${specifier}").own, require("${specifier}").find()]).toEqual([1, "async"]);
+            expect([db.own, run()]).toEqual([undefined, "async"]);
+          });
+
+          test("a factory that wraps the current mock in a Proxy", () => {
+            mock.module("${specifier}", () => new Proxy(require("${specifier}"), {}));
+            expect(require("${specifier}").find()).toBe("async");
+            expect(run()).toBe("async");
+          });
+
           test("a factory that throws leaves the current mock", () => {
             expect(() => mock.module("${specifier}", () => { throw new Error("factory failed"); })).toThrow("factory failed");
             expect(run()).toBe("async");
           });
         `,
       },
-      8,
+      10,
     );
   });
 
@@ -3076,8 +3088,19 @@ describe.concurrent("a later mock reaches the CommonJS modules that have require
             expect(index.default.find()).toBe(row);
           });
         `,
+        "marked.test.ts": `
+          import { expect, mock, test } from "bun:test";
+
+          test("marked __esModule", async () => {
+            require("./db.cjs");
+            mock.module("./db.cjs", () => ({ __esModule: true, default: "default", find: 1 }));
+            const index = await import("./index.cjs");
+            expect([index.default, index.find]).toEqual(["default", 1]);
+          });
+        `,
       },
-      2,
+      3,
+      ["--isolate"],
     );
   });
 
@@ -3127,6 +3150,9 @@ describe.concurrent("a later mock reaches the CommonJS modules that have require
             expect(Object.getPrototypeOf(db)).toBe(Object.prototype);
             expect(Bun.inspect(db)).toBe(Bun.inspect(exports));
             expect(db.nested).toBe(exports.nested);
+            mock.module("./db.cjs", () => ({ rows: [1, { two: 2 }] }));
+            expect(structuredClone(db)).toEqual({ rows: [1, { two: 2 }] });
+            mock.module("./db.cjs", () => exports);
             expect(db.find()).toBe("mock");
             expect(db.find).toHaveBeenCalledTimes(1);
 
@@ -3140,14 +3166,22 @@ describe.concurrent("a later mock reaches the CommonJS modules that have require
             expect(spy).toHaveBeenCalledTimes(1);
             spy.mockRestore();
             expect(require("./app.cjs").run()).toBe("changed");
+
+            Object.freeze(db);
+            expect([Object.isFrozen(db), Object.isFrozen(exports)]).toEqual([true, true]);
+            expect(() => { "use strict"; db.late = 1; }).toThrow(TypeError);
+            expect("late" in db).toBe(false);
           });
 
           test("a function and an instance of a class are returned as they are", () => {
+            mock.module("./db.cjs", () => ({ find: () => "plain" }));
+            const { run } = require("./app.cjs");
             const fn = jest.fn(() => "called");
             mock.module("./db.cjs", () => fn);
             expect(require("./db.cjs")).toBe(fn);
             require("./db.cjs")();
             expect(require("./db.cjs")).toHaveBeenCalledTimes(1);
+            expect(run()).toBe("plain");
 
             class Database {
               #row = "private";
@@ -3157,6 +3191,10 @@ describe.concurrent("a later mock reaches the CommonJS modules that have require
             mock.module("./db.cjs", () => instance);
             expect(require("./db.cjs")).toBe(instance);
             expect(require("./db.cjs").find()).toBe("private");
+            expect(run()).toBe("plain");
+
+            mock.module("./db.cjs", () => ({ find: () => "plain again" }));
+            expect(run()).toBe("plain again");
           });
         `,
       },

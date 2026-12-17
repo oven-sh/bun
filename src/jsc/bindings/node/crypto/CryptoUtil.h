@@ -7,6 +7,9 @@
 #include <JavaScriptCore/VMGroup.h>
 #include "CryptoAlgorithmRegistry.h"
 #include "JSBufferEncodingType.h"
+#include <wtf/Scope.h>
+
+extern "C" void Bun__JSThreads__setComputesWhileBlocked(bool);
 
 namespace Bun {
 
@@ -14,6 +17,10 @@ namespace Bun {
 template<typename Work>
 auto withoutHeapAccess(const Work& work)
 {
+    if (!JSC::threadsEnabled()) [[likely]]
+        return work();
+    Bun__JSThreads__setComputesWhileBlocked(true);
+    auto reset = makeScopeExit([] { Bun__JSThreads__setComputesWhileBlocked(false); });
     JSC::BlockingScope blocking;
     return work();
 }

@@ -28,7 +28,12 @@ use crate::virtual_machine::{VirtualMachine, runtime_hooks};
 use crate::webcore::DomContext;
 
 unsafe extern "C" {
-    safe fn Bun__JSThreads__waitForEvents(vm: &VM, descriptor: isize, seconds: f64) -> bool;
+    safe fn Bun__JSThreads__waitForEvents(
+        vm: &VM,
+        descriptor: isize,
+        seconds: f64,
+        awaits_work: bool,
+    ) -> bool;
     safe fn Bun__JSThreads__isBeingTerminated(vm: &VM) -> bool;
     fn Bun__JSThreads__ring(mailbox: NonNull<c_void>);
     safe fn Bun__JSThreads__switchContext(vm: &VM, from: u32, to: u32);
@@ -269,6 +274,7 @@ struct Seat {
     /// The ID of its Thread, or of the one whose heir that is.
     owner: Cell<u64>,
     poller: Cell<Option<&'static Poller>>,
+    jobs_in_pool: Cell<u32>,
     // These are empty while it is in the VM.
     refs: Cell<u32>,
     queues: QueuesOfThread,
@@ -809,10 +815,19 @@ pub(crate) fn is_dispatch_suspended() -> bool {
     (SEATS.get()).is_some_and(|seats| seats.suspended_dispatches.get() > 0)
 }
 
+/// Of the current Thread. False on a VM that runs none.
+#[inline]
+pub(crate) fn count_jobs_in_pool(change: i32) -> bool {
+    let jobs = (SEATS.get()).map(|seats| &seats.current.get().jobs_in_pool);
+    jobs.inspect(|jobs| jobs.set(jobs.get().saturating_add_signed(change)))
+        .is_some()
+}
+
 fn wait(vm: &VirtualMachine, descriptor: isize, timeout: Option<&Timespec>) -> bool {
     let seconds = timeout.map_or(f64::INFINITY, |it| it.sec as f64 + it.nsec as f64 / 1e9);
+    let awaits_work = (SEATS.get()).is_some_and(|seats| seats.current.get().jobs_in_pool.get() > 0);
     with_thread_set_aside(vm, || {
-        Bun__JSThreads__waitForEvents(vm.jsc_vm(), descriptor, seconds)
+        Bun__JSThreads__waitForEvents(vm.jsc_vm(), descriptor, seconds, awaits_work)
     })
 }
 

@@ -56,6 +56,12 @@ extern "C" NEVER_INLINE void Bun__JSThreads__leaveBlocking(uint64_t token)
     errno = error;
 }
 
+extern "C" NEVER_INLINE void Bun__JSThreads__setComputesWhileBlocked(bool value)
+{
+    if (VM* vm = VMGroup::currentVM())
+        vm->groupMember()->computesWhileBlocked.store(value, std::memory_order_relaxed);
+}
+
 extern "C" void Bun__JSThreads__runBlocking(void* function, void (*call)(void*))
 {
     BlockingScope::run(WhileBlocked::ChangeAnything, [&] { call(function); });
@@ -419,9 +425,9 @@ extern "C" void Bun__JSThreads__switchContext(VM* vm, uint32_t from, uint32_t to
         state.context = WebCore::ScriptExecutionContext::createForRealm(WebCore::clientData(*vm)->defaultGlobalObject, Bun__JSThreads__newContextIdentifier());
 }
 
-extern "C" bool Bun__JSThreads__waitForEvents(VM* vm, intptr_t descriptor, double seconds)
+extern "C" bool Bun__JSThreads__waitForEvents(VM* vm, intptr_t descriptor, double seconds, bool awaitsWork)
 {
-    bool didWait = ThreadScheduler::waitForEvents(*vm, descriptor, Seconds { seconds });
+    bool didWait = ThreadScheduler::waitForEvents(*vm, descriptor, Seconds { seconds }, awaitsWork);
     if (vm->hasPendingTerminationException()) [[unlikely]] {
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(*vm);
         Bun::takeTerminationOutsideScript(*vm, scope);

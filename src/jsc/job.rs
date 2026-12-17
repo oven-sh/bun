@@ -37,7 +37,7 @@ use bun_threading::work_pool::{Batch, Task as WorkPoolTask, WorkPool};
 use crate::StopReason;
 use crate::virtual_machine::VirtualMachine;
 use crate::vm_handle::Ticket;
-use crate::{JSGlobalObject, JsResult};
+use crate::{JSGlobalObject, JsResult, js_threads};
 
 // ── tokens ────────────────────────────────────────────────────────────────
 
@@ -362,19 +362,33 @@ pub struct Job<C: OwnedJob> {
 }
 
 /// Keeps the event loop of the current Thread alive.
-struct LoopRef(SeatId);
+struct LoopRef {
+    seat: SeatId,
+    is_counted: bool,
+}
 
 impl LoopRef {
     #[inline]
-    fn new(vm: &VirtualMachine) -> Self {
+    fn new(vm: &VirtualMachine, pool: fn() -> &'static ThreadPool) -> Self {
         vm.uws_loop().ref_();
-        Self(SeatId::current())
+        Self {
+            seat: SeatId::current(),
+            // The other pools wait for the network.
+            is_counted: js_threads::enabled()
+                && core::ptr::eq(pool(), WorkPool::get())
+                && js_threads::seats::count_jobs_in_pool(1),
+        }
     }
 }
 
 impl Drop for LoopRef {
     fn drop(&mut self) {
-        self.0.visit(|| VirtualMachine::get().uws_loop().unref());
+        self.seat.visit(|| {
+            VirtualMachine::get().uws_loop().unref();
+            if self.is_counted {
+                js_threads::seats::count_jobs_in_pool(-1);
+            }
+        });
     }
 }
 
@@ -440,7 +454,7 @@ impl<C: OwnedJob> Job<C> {
                 },
             },
             concurrent_task: ConcurrentTask::default(),
-            _keep_alive: LoopRef::new(cx.vm()),
+            _keep_alive: LoopRef::new(cx.vm(), C::pool),
             off,
             js,
         }));

@@ -56,6 +56,7 @@ unsafe extern "C" {
         is_likely_brief: bool,
     );
     safe fn Bun__JSThreads__leaveBlocking(token: u64);
+    safe fn Bun__JSThreads__setComputesWhileBlocked(value: bool);
     fn Bun__JSThreads__runBlocking(function: *mut c_void, call: unsafe extern "C" fn(*mut c_void));
     safe fn Bun__JSThreads__lockCell(value: JSValue, shared: bool) -> Option<NonNull<AtomicU8>>;
     safe fn Bun__JSThreads__lockWord(word: &AtomicU8);
@@ -202,7 +203,10 @@ pub fn blocking_on<const N: usize, R>(inputs: [&[u8]; N], f: impl FnOnce([&[u8];
         (part, rest) = rest.split_at(input.len());
         part
     });
-    blocking(|| f(inputs))
+    Bun__JSThreads__setComputesWhileBlocked(true);
+    let result = blocking(|| f(inputs));
+    Bun__JSThreads__setComputesWhileBlocked(false);
+    result
 }
 
 /// One of `JSC::ThreadLocks`, held. It is recursive, and it is let go while this thread runs

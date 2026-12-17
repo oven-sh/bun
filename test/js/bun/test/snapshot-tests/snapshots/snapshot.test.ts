@@ -550,7 +550,8 @@ describe("a React element", () => {
       `,
     });
     const { stderr, exitCode } = await runTests(String(dir), { CI: "true" });
-    expect(stderr.match(/renders .*(?= \[)/g)).toEqual([
+    // A fast test has no time after its name.
+    expect(Array.from(stderr.matchAll(/^\(pass\) (.*?)(?: \[[\d.]+ms\])?$/gm), match => match[1])).toEqual([
       "renders <p>a</p>",
       "renders <p>b</p>",
       "renders <p><p>c</p>d</p>",

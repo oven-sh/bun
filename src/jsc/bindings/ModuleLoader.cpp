@@ -841,9 +841,12 @@ static JSValue requireFromIsolatedModuleCache(Zig::GlobalObject* globalObject, J
     return jsNumber(-1);
 }
 
-static bool hasAlreadyLoadedESMVersionSoWeShouldntTranspileItTwice(JSC::VM& vm, JSC::JSModuleLoader* loader, const String& specifier)
+static bool hasAlreadyLoadedESMVersionSoWeShouldntTranspileItTwice(Zig::GlobalObject* globalObject, JSC::JSModuleLoader* loader, const String& specifier)
 {
-    auto* entry = loader->registryEntry(JSC::Identifier::fromString(vm, specifier));
+    auto* entry = loader->registryEntry(JSC::Identifier::fromString(globalObject->vm(), specifier));
+    // The `type` of a re-export does not choose the loader of a require().
+    if (entry && entry->moduleType() == JSC::ScriptFetchParameters::Type::HostDefined && globalObject->loadersOfTypedImports.get(specifier).isHiddenFromRequire)
+        return false;
     return entry && entry->status() >= JSC::ModuleRegistryEntry::Status::Fetched;
 }
 
@@ -973,7 +976,7 @@ JSValue fetchCommonJSModule(
             return requireVirtualModule(globalObject, scope, loader, target, virtualModuleResult, res, &specifier, specifierWtfString, referrer, fetch, wasModuleMock);
     }
 
-    if (hasAlreadyLoadedESMVersionSoWeShouldntTranspileItTwice(vm, loader, specifierWtfString)) {
+    if (hasAlreadyLoadedESMVersionSoWeShouldntTranspileItTwice(globalObject, loader, specifierWtfString)) {
         RELEASE_AND_RETURN(scope, jsNumber(-1));
     }
 
@@ -1006,7 +1009,7 @@ JSValue fetchCommonJSModuleNonBuiltin(
     if (pluginContents) {
         // The engine refuses what it parses as JavaScript. With a loader of data, the text becomes a module without that.
         THROW_AND_RETURN_IF_CODE_GENERATION_FROM_STRINGS_IS_STRICT(globalObject, scope, {});
-        if (hasAlreadyLoadedESMVersionSoWeShouldntTranspileItTwice(vm, loader, specifierWtfString))
+        if (hasAlreadyLoadedESMVersionSoWeShouldntTranspileItTwice(globalObject, loader, specifierWtfString))
             RELEASE_AND_RETURN(scope, jsNumber(-1));
         JSValue cached = requireFromIsolatedModuleCache(globalObject, loader, target, specifierWtfString, typeAttribute, pluginContents);
         RETURN_IF_EXCEPTION(scope, {});

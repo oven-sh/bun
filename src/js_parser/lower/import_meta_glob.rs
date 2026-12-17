@@ -1206,8 +1206,10 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                 key_loc: loc,
                 value_loc: loc,
             }]);
-            self.import_records.items_mut()[import_record_index as usize]
-                .set_attributes(js_ast::ImportAttributes { entries });
+            self.set_statement_attributes(
+                import_record_index,
+                js_ast::ImportAttributes { entries },
+            );
         }
         let namespace_name = bun_alloc::arena_format!(
             in self.arena,

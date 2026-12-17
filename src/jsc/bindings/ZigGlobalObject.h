@@ -588,6 +588,14 @@ public:
     BunPlugin::OnLoad onLoadPlugins {};
     BunPlugin::OnResolve onResolvePlugins {};
 
+    // See keyOfTypedImport().
+    struct LoadersOfFile {
+        WTF::Vector<WTF::String, 1> inOrder;
+        std::optional<WTF::String> ofImports;
+        bool isHiddenFromRequire { false };
+    };
+    WTF::HashMap<WTF::String, LoadersOfFile> loadersOfTypedImports;
+
     size_t reloadCount = 0;
 
     void reload();

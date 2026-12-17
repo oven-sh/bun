@@ -3267,6 +3267,32 @@ fn normalize_specifier_for_loader<'a>(
     (slice, specifier, query)
 }
 
+/// The name of the loader that reads the file `key` for this `type`. All code is "js". Empty if unknown.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__loaderOfImport(
+    global: &JSGlobalObject,
+    key: &bun_core::String,
+    type_attribute: &bun_core::String,
+) -> bun_core::String {
+    let loader = Loader::from_type_attribute(&type_attribute.to_utf8()).or_else(|| {
+        let (jsc_vm, key) = (global.bun_vm(), key.to_utf8());
+        let (path, _, query) = normalize_specifier_for_loader(&jsc_vm.origin, &key);
+        let own = loader_for_path(
+            &Fs::Path::init(path),
+            &jsc_vm.transpiler.get().options.loaders,
+        );
+        options::ImportSuffix::find(query, own)
+            .map(options::ImportSuffix::loader)
+            .or(own)
+    });
+    let name = match loader {
+        Some(it) if it.is_javascript_like() || matches!(it, Loader::Napi | Loader::Wasm) => "js",
+        Some(it) => it.type_attribute(),
+        None => "",
+    };
+    bun_core::String::clone_utf8(name.as_bytes())
+}
+
 /// Result of [`get_loader_and_virtual_source`].
 struct LoaderResult<'a> {
     loader: Option<Loader>,

@@ -6072,7 +6072,7 @@ pub(crate) mod __gated_printer {
                     self.print_semicolon_after_statement();
 
                     if let Some(mi) = self.module_info() {
-                        let irp_id = mi.str(import_record.path.text);
+                        let irp_id = mi.str(&import_record.printed_specifier());
                         let fetch_parameters = mi.fetch_parameters(printed_type);
                         mi.request_module(irp_id, fetch_parameters);
                         if let Some(alias) = &s.alias {
@@ -6768,7 +6768,7 @@ pub(crate) mod __gated_printer {
             let Some(mi) = &mut self.module_info else {
                 return;
             };
-            let irp_id = mi.str(import_record.path.text);
+            let irp_id = mi.str(&import_record.printed_specifier());
             let fetch_parameters = mi.fetch_parameters(printed_type);
             mi.request_module(irp_id, fetch_parameters);
             for item in slice_of(s.items).iter() {
@@ -6789,7 +6789,7 @@ pub(crate) mod __gated_printer {
             let Some(mi) = &mut self.module_info else {
                 return;
             };
-            let irp_id = mi.str(record.path.text);
+            let irp_id = mi.str(&record.printed_specifier());
             let fetch_parameters = mi.fetch_parameters(printed_type);
             mi.request_module_with_phase(irp_id, fetch_parameters, record.phase);
 
@@ -6853,9 +6853,10 @@ pub(crate) mod __gated_printer {
             if self.maps_every_token() && import_record.range.len > 0 {
                 self.add_source_mapping(import_record.range.loc);
             }
-            let quote = best_quote_char_for_string(import_record.path.text, false);
+            let specifier = import_record.printed_specifier();
+            let quote = best_quote_char_for_string(&specifier, false);
             self.print(quote);
-            self.print_string_characters_utf8(import_record.path.text, quote);
+            self.print_string_characters_utf8(&specifier, quote);
             self.print(quote);
         }
 

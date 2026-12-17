@@ -438,6 +438,67 @@ describe.concurrent.each(["run", "test --isolate", "bundle"])("%s", mode => {
     ).toEqual([".a { color: red }", {}]);
   });
 
+  const asText = `import text from "./a.txt" with { type: "text" };`;
+  const asFile = `export { default as path } from "./a.txt" with { type: "file" };`;
+  test.each([
+    ["a later statement", `import "./barrel.js"; const { text } = await import("./text.js");`],
+    ["import()", `import "./barrel.js"; const text = (await import("./a.txt", { with: { type: "text" } })).default;`],
+    ["a required module", `require("./barrel.js"); const { text } = require("./text.js");`],
+    ["require()", `import "./barrel.js"; const loaded = require("./a.txt"), text = loaded.default ?? loaded;`],
+    ["the same file", asFile + asText],
+    ["the same file, with export * as", `export * as ns from "./a.txt" with { type: "file" };` + asText],
+  ])("the type of a re-export does not change an import in %s", async (_, code) => {
+    expect(
+      await run({
+        "entry.js": `${code} console.log(JSON.stringify([text]));`,
+        "barrel.js": asFile,
+        "text.js": `${asText} export { text };`,
+        "a.txt": "hello",
+      }),
+    ).toEqual(["hello"]);
+  });
+
+  test("each re-export of a file gets its own type, and shares the module of that type", async () => {
+    expect(
+      await run({
+        "entry.js": `import table from "./a.txt" with { type: "toml" };
+          const [a, b] = [await import("./a.js"), await import("./b.js")];
+          console.log(JSON.stringify([table, a.path.slice(-4), [...a.bytes], a.table === table, a.bytes === b.bytes]));`,
+        "a.js": `${asFile}
+          export { default as bytes } from "./a.txt" with { type: "bytes" };
+          export { default as table } from "./a.txt" with { type: "toml" };`,
+        "b.js": `export { default as bytes } from "./a.txt" with { type: "bytes" };`,
+        "a.txt": "a=1",
+      }),
+    ).toEqual([{ a: 1 }, ".txt", [97, 61, 49], true, true]);
+  });
+
+  test.skipIf(mode === "bundle").each([
+    [
+      "is read again once it is deleted from require.cache",
+      `await load(); await Bun.write(file, "changed"); delete require.cache[file];`,
+      "changed",
+    ],
+    [
+      "runs the code of a plugin once",
+      `const contents = "export default globalThis.runs = (globalThis.runs ?? 0) + 1";
+      Bun.plugin({ setup: build => void build.onLoad({ filter: /a\\.txt/ }, () => ({ contents, loader: "js" })) });
+      await load(); if (require(file).default !== 1) throw "it ran again";`,
+      1,
+    ],
+    ["is mocked", `await load(); require("bun:test").mock.module(file, () => ({ default: "mock" }));`, "mock"],
+  ])("a file that is re-exported with another type %s", async (_, code, expected) => {
+    expect(
+      await run({
+        "entry.js": `const file = require.resolve("./a.txt");
+          const load = async () => (await import("./barrel.js"), await import(file, { with: { type: "text" } }));
+          ${code} console.log(JSON.stringify([(await load()).default]));`,
+        "barrel.js": asFile,
+        "a.txt": "hello",
+      }),
+    ).toEqual([expected]);
+  });
+
   test("a re-export of code with its type does not run it again", async () => {
     expect(
       await run({

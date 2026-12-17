@@ -89,6 +89,25 @@ impl<'a> ImportRecord<'a> {
         self.attributes = attributes;
         self.loader = attributes.loader();
     }
+
+    /// JSC takes all types but "json" for one, and does not pass them to `moduleLoaderResolve`,
+    /// which reads the type from here.
+    #[inline]
+    pub fn printed_specifier(&self) -> std::borrow::Cow<'_, [u8]> {
+        match self.loader {
+            Some(loader)
+                if self.flags.contains(Flags::HAS_TYPE_IN_SPECIFIER) && loader != Loader::Json =>
+            {
+                let open: &[u8] = match self.flags.contains(Flags::IS_RE_EXPORT) {
+                    true => b" {export as ",
+                    false => b" {import as ",
+                };
+                let name = loader.type_attribute().as_bytes();
+                [self.path.text, open, name, b"}"].concat().into()
+            }
+            _ => self.path.text.into(),
+        }
+    }
 }
 
 bitflags::bitflags! {
@@ -192,6 +211,12 @@ bitflags::bitflags! {
 
         /// Dev server: the file passes this specifier to `import.meta.hot.accept`.
         const IS_HOT_ACCEPTED = 1 << 28;
+
+        /// A statement with a `type` in code for Bun's module loader. See `ImportRecord::printed_specifier`.
+        const HAS_TYPE_IN_SPECIFIER = 1 << 29;
+
+        /// An `export ... from` statement.
+        const IS_RE_EXPORT = 1 << 30;
     }
 }
 

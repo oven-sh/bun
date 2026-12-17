@@ -37,6 +37,32 @@ use crate::scan::scan_side_effects::SideEffects;
 type ListManaged<'bump, T> = BumpVec<'bump, T>;
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+    /// Outside of the current block, `arguments` is not a `let`, for example.
+    fn is_arguments_variable_of_function(&self) -> bool {
+        let hash = js_ast::Scope::get_member_hash(b"arguments");
+        for scope in self.outer_scopes.iter().rev() {
+            let member = scope.get_member_with_hash(b"arguments", hash);
+            let kind = member.map(|it| self.symbols[it.ref_.inner_index() as usize].kind);
+            if scope.kind_stops_hoisting() {
+                return matches!(
+                    kind,
+                    Some(
+                        SymbolKind::Arguments
+                            | SymbolKind::Hoisted
+                            | SymbolKind::HoistedFunction
+                            | SymbolKind::GeneratorOrAsyncFunction
+                    )
+                );
+            }
+            // A `var` in a block is a variable of the function.
+            let is_of_block = kind.is_some_and(|kind| kind != SymbolKind::Hoisted);
+            if is_of_block || scope.kind == ScopeKind::With {
+                return false;
+            }
+        }
+        false
+    }
+
     /// `{ function arguments$1() {} arguments = arguments$1; }`. Under its own name, the function
     /// in the block of a generator or an async function would replace the arguments object before
     /// the block runs.
@@ -937,6 +963,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let symbol = &mut self.symbols[name.ref_.inner_index() as usize];
         if symbol.original_name == ARGUMENTS_STR {
             symbol.original_name = b"_arguments";
+            self.rename_catch_parameters_named_arguments();
         }
         self.record_declared_symbol(hoisted_ref);
         self.record_scope_use(hoisted_ref);
@@ -945,6 +972,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             binding: self.b(B::Identifier { r#ref: hoisted_ref }, name.loc),
             value: Some(Expr::init_identifier(name.ref_, name.loc)),
         })
+    }
+
+    fn rename_catch_parameters_named_arguments(&mut self) {
+        let hash = js_ast::Scope::get_member_hash(ARGUMENTS_STR);
+        for scope in self.outer_scopes.iter().rev() {
+            if scope.kind_stops_hoisting() {
+                break;
+            }
+            if scope.kind == ScopeKind::CatchBinding
+                && let Some(parameter) = scope.get_member_with_hash(ARGUMENTS_STR, hash)
+            {
+                self.symbols[parameter.ref_.inner_index() as usize].original_name = b"_arguments";
+            }
+        }
     }
 
     fn hoisted_decls_to_stmt(&mut self, decls: &[G::Decl]) -> Option<Stmt> {
@@ -1331,6 +1372,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // moves this statement to the end when it generates code.
                             break 'list_getter &mut after;
                         }
+                        StmtData::SFunction(data)
+                            if data.func.name.is_some_and(|name| {
+                                p.is_labeled_function_beside_variable(name.ref_)
+                            }) =>
+                        {
+                            hoisted_start = Some(visited.len());
+                        }
                         StmtData::SFunction(data) => {
                             // Manually hoist block-level function declarations to preserve semantics.
                             // This is only done for function declarations that are not generators
@@ -1373,6 +1421,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     && !p.current_scope.contains_direct_eval
                                     && hoisted_ref
                                         .is_some_and(|it| p.load_name_from_ref(it) == ARGUMENTS_STR)
+                                    && p.is_arguments_variable_of_function()
                                 {
                                     function_named_arguments = Some(name);
                                 }
@@ -1424,6 +1473,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let mut let_decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
                 let mut non_fn_stmts: ListManaged<'a, Stmt> = ListManaged::new_in(p.arena);
                 let mut functions_beside_eval: Vec<(Ref, Stmt)> = Vec::new();
+                let mut labeled_functions: Vec<G::Decl> = Vec::new();
 
                 for stmt in before.iter().copied() {
                     match stmt.data {
@@ -1439,6 +1489,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // case we give up and do not preserve the semantics of the original code.
                             let name = data.func.name.unwrap();
                             let written_name = p.load_name_from_ref(name.ref_);
+                            if p.is_labeled_function_beside_variable(name.ref_) {
+                                Self::record_assignment(&mut p.symbols, name.ref_);
+                                data.func.name = None;
+                                let value = p.new_expr(E::Function { func: data.func }, stmt.loc);
+                                labeled_functions.push(G::Decl {
+                                    binding: p.b(B::Identifier { r#ref: name.ref_ }, name.loc),
+                                    value: Some(value),
+                                });
+                                continue;
+                            }
                             if p.current_scope.contains_direct_eval {
                                 functions_beside_eval.push((name.ref_, stmt));
                                 continue;
@@ -1487,6 +1547,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     ));
                 }
 
+                before.extend(p.hoisted_decls_to_stmt(&labeled_functions));
                 before.extend_from_slice(&non_fn_stmts);
 
                 // The block can use the function from its start, but the "var" only gets it

@@ -182,18 +182,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
 
                         // "if (a) return b; else if (c) return d; else return e;" => "if (a) return b; if (c) return d; return e;"
-                        let mut last = stmt;
-                        while let StmtData::SIf(mut s) = last.data
-                            && is_jump_statement(s.yes)
-                            && let Some(no) = s.no.take()
-                        {
-                            result.push(last);
-                            last = no;
+                        if !is_if_nested_too_deep(stmt) {
+                            let mut last = stmt;
+                            while let StmtData::SIf(mut s) = last.data
+                                && is_jump_statement(s.yes)
+                                && let Some(no) = s.no.take()
+                            {
+                                result.push(last);
+                                last = no;
+                            }
+                            self.append_if_or_label_body_preserving_scope(&mut result, last);
+                            is_control_flow_dead |=
+                                result.last().is_some_and(|&last| is_jump_statement(last));
+                            continue;
                         }
-                        self.append_if_or_label_body_preserving_scope(&mut result, last);
-                        is_control_flow_dead |=
-                            result.last().is_some_and(|&last| is_jump_statement(last));
-                        continue;
                     }
                 }
 
@@ -567,6 +569,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         match (yes.data, no, negated) {
             (StmtData::SExpr(_), ..) => {}
+            // Each link of an "else if" chain would add a level
+            (_, Some(no), _) if is_if_nested_too_deep(no) || is_jump_value_too_deep(no) => {}
             // "if (a) {} else throw b;" => "if (!a) throw b;"
             (StmtData::SEmpty(_), Some(other), _) => {
                 (test, yes, no) = (negated.unwrap_or_else(|| test.not()), other, None)
@@ -855,6 +859,33 @@ fn case_body_without_break(case: &Case) -> Option<&[Stmt]> {
         )
     });
     can_be_inlined.then_some(stmts)
+}
+
+/// This counts the links of an "else if" chain too, or else the links before a long one would nest again.
+fn is_if_nested_too_deep(stmt: Stmt) -> bool {
+    fn is_too_deep(stmt: Stmt, depth: usize) -> bool {
+        match stmt.data {
+            StmtData::SIf(s) => {
+                depth == MAX_NESTING
+                    || s.no.is_some_and(|no| is_too_deep(no, depth + 1))
+                    || is_too_deep(s.yes, depth + 1)
+            }
+            // "if (a) return; else if (b) c();" is now "{ if (a) return; if (b) c(); }"
+            StmtData::SBlock(block) => {
+                (block.stmts.last()).is_some_and(|&last| is_too_deep(last, depth))
+            }
+            _ => false,
+        }
+    }
+    is_too_deep(stmt, 0)
+}
+
+fn is_jump_value_too_deep(stmt: Stmt) -> bool {
+    match stmt.data {
+        StmtData::SReturn(s) => s.value.is_some_and(is_nested_too_deep),
+        StmtData::SThrow(s) => is_nested_too_deep(s.value),
+        _ => false,
+    }
 }
 
 /// Putting an operand in front of "a && b && c" copies all of it.

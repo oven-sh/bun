@@ -624,6 +624,34 @@ describe.concurrent("in a file that a test imports", () => {
     ).toEqual([["load slow", "slow", "mocked"]]);
   });
 
+  test("it waits for the original of a mock without a factory", async () => {
+    expect(
+      await events({
+        ...dep,
+        "service.ts": `
+          import { dep } from "./dep";
+          (globalThis.events ??= []).push("load service " + dep());
+          export const service = () => "real";
+        `,
+        "slow.ts": `await Bun.sleep(1); export const slow = () => "real"; export const kept = "kept";`,
+        "setup.ts": `
+          import { vi } from "vitest";
+          import { service } from "./service";
+          import { slow, kept } from "./slow";
+          vi.mock("./service");
+          vi.mock("./slow", { spy: true });
+          vi.mock("./dep", async () => { await Bun.sleep(1); return { dep: () => "mocked" }; });
+          events.push(service() ?? "automocked", slow(), vi.isMockFunction(slow), kept);
+        `,
+        "hoist.test.ts": `
+          import { test } from "bun:test";
+          import "./setup";
+          ${print}
+        `,
+      }),
+    ).toEqual([["load service mocked", "automocked", "real", true, "kept"]]);
+  });
+
   test("an export named `then` is not called", async () => {
     expect(
       await events({

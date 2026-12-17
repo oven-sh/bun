@@ -1498,7 +1498,9 @@ JSC_DEFINE_HOST_FUNCTION(Zig::functionImportMeta__importWithoutWaiting, (JSC::JS
     String referrer = makeString(url.fileSystemPath(), url.queryWithLeadingQuestionMark());
     auto key = loader->resolve(globalObject, JSC::Identifier::fromString(vm, specifier), JSC::Identifier::fromString(vm, referrer), nullptr, /* useImportMap */ true);
     RETURN_IF_EXCEPTION(scope, {});
-    plugins.modulesImportingWithoutWaiting.add(referrer);
+    // Once it has waited, its importers wait for it.
+    if (auto* entry = loader->registryEntry(JSC::Identifier::fromString(vm, referrer)); entry && isModuleEvaluating(entry->record()))
+        plugins.modulesImportingWithoutWaiting.add(referrer);
 
     auto* entryBefore = loader->registryEntry(key);
     if (entryBefore) {

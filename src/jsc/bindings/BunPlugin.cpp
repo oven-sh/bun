@@ -1022,7 +1022,8 @@ static JSC::JSPromise* importModuleFrom(Zig::GlobalObject* globalObject, const S
     return promise;
 }
 
-static JSValue importModuleKeySync(Zig::GlobalObject* globalObject, const String& key)
+// With `mayWait`, returns the promise of an import that has to wait. Otherwise that throws.
+static JSValue importModuleKeySync(Zig::GlobalObject* globalObject, const String& key, bool mayWait = false)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1055,6 +1056,8 @@ static JSValue importModuleKeySync(Zig::GlobalObject* globalObject, const String
         scope.throwException(globalObject, promise->result());
         return {};
     case JSC::JSPromise::Status::Pending:
+        if (mayWait)
+            return promise;
         break;
     }
     throwException(globalObject, scope, Bun::createAsyncModuleRequiredError(globalObject, key));
@@ -2350,8 +2353,10 @@ __attribute__((minsize)) JSValue JSModuleMock::callFactory(Zig::GlobalObject* gl
     }
 
     if (synchronous) {
-        JSValue moduleNamespace = importModuleKeySync(globalObject, key);
+        JSValue moduleNamespace = importModuleKeySync(globalObject, key, globalObject->onLoadPlugins.isImportingWithoutWaiting);
         RETURN_IF_EXCEPTION(scope, {});
+        if (moduleNamespace.inherits<JSC::JSPromise>())
+            return moduleNamespace;
         RELEASE_AND_RETURN(scope, automockExports(globalObject, this, moduleNamespace));
     }
 

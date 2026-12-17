@@ -215,6 +215,7 @@ public:
             waitingModuleMocks.clear();
             moduleMocksWithTurn.clear();
             modulesGivenTimeToRequestImports.clear();
+            modulesImportingWithoutWaiting.clear();
             loadRoots.clear();
             loadRootsDuringFactories.clear();
             loadRootFetches.clear();

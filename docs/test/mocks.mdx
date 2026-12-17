@@ -548,7 +548,7 @@ As in Vitest, `vi.doMock()` leaves a module that's already imported as it is. Wh
 
 In a file with hoisted calls, Bun turns the other imports into `await import()` and reads them through the module namespace, so they stay live. The exceptions are imports from `bun:test`, `vitest`, `@jest/globals` and `bun`, imports with attributes, `import defer`, `import source`, `export ... from`, and imports the file re-exports. Those stay static.
 
-If a module that a test imports has hoisted calls, it waits only for imports that can't finish right away, such as one with a top-level `await`. If there are none, what the test imports next runs after that module, as with static imports. In that module, `import "./register"` also stays static if an import or `export ... from` that stays static follows it, so that they run in the order they're written.
+If a module that a test imports has hoisted calls, it waits only for imports that can't finish right away, such as one with a top-level `await`. If there are none, what the test imports next runs after that module, as with static imports. In that module, `import "./register"` also stays static if an import or `export ... from` that stays static follows it, so that they run in the order they're written. Like those, it runs before the module's hoisted mocks, and what it loads is updated in place.
 
 Bun does the same in a test file or a `--preload` script that has no hoisted call, if it imports `vitest` or runs with `globals = "vitest"`. Vitest runs each import before it looks at the next one, so a module that the file imports first can mock what the next import loads:
 

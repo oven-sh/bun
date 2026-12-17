@@ -692,7 +692,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             }
 
             // after validation propagate async through all importers.
-            self.graph.propagate_async_dependencies()?;
+            self.graph.propagate_async_dependencies();
         }
 
         scan_imports_and_exports(self, log)?;
@@ -1912,6 +1912,7 @@ impl<'a> LinkerContext<'_, 'a> {
 
             to_esm_ref,
             to_commonjs_ref,
+            import_once_ref: self.runtime_function(b"__importOnce"),
             module_preload_ref: if self.module_preload() {
                 self.preload_runtime_ref
             } else {
@@ -4266,14 +4267,15 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         false
     }
 
-    /// The chunk of a lifted CommonJS module exports its namespace object as `default`.
+    /// The chunk of a lifted CommonJS module, or of an `import()`ed file with exports of one, exports its namespace object as `default`.
     pub(crate) fn chunk_default_export_is_namespace(
         meta_flags: crate::js_meta::Flags,
         ast_flags: AstFlags,
     ) -> bool {
-        meta_flags.needs_synthetic_default_export
-            && meta_flags.wrap != WrapKind::Cjs
-            && ast_flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+        meta_flags.default_export_is_namespace
+            || (meta_flags.needs_synthetic_default_export
+                && meta_flags.wrap != WrapKind::Cjs
+                && ast_flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM))
     }
 
     /// Resolves every named import in one file to its matching export,
@@ -4893,7 +4895,7 @@ impl InsideWrapperPrefix {
         let dependencies = self.sync_dependencies_end + usize::from(self.has_async_dependency);
         if self.stmts.len() == dependencies {
             return if is_async || self.has_async_dependency {
-                self.append_async_dependency(call_expr, promise_all_ref)
+                self.append_to_awaited(call_expr, is_async, promise_all_ref)
             } else {
                 self.append_sync_dependency(call_expr)
             };
@@ -4913,7 +4915,18 @@ impl InsideWrapperPrefix {
         ))
     }
 
+    /// `init_foo()` can throw if it isn't async. `__promiseAll([init_bar(), init_foo])` then still handles the promise of
+    /// `init_bar()`. What stands behind `init_foo` has to be called after it.
+    fn called_by_promise_all(call_expr: Expr) -> Expr {
+        let call = call_expr.data.e_call();
+        call.expect("infallible: variant checked").target
+    }
+
     fn append_async_dependency(&mut self, call_expr: Expr, promise_all_ref: Ref) {
+        self.append_to_awaited(call_expr, true, promise_all_ref)
+    }
+
+    fn append_to_awaited(&mut self, mut call_expr: Expr, is_async: bool, promise_all_ref: Ref) {
         if !self.has_async_dependency {
             self.has_async_dependency = true;
             self.stmts.insert(
@@ -4955,15 +4968,17 @@ impl InsideWrapperPrefix {
             .eql(promise_all_ref)
         {
             // `await __promiseAll` already in place, append to the array argument
-            call.args
-                .mut_(0)
-                .data
-                .e_array_mut()
-                .expect("infallible: variant checked")
-                .items
-                .push(call_expr);
+            let array = call.args.mut_(0).data.e_array_mut();
+            let items = &mut array.expect("infallible: variant checked").items;
+            if !is_async || items.last().is_some_and(|it| it.data.e_call().is_none()) {
+                call_expr = Self::called_by_promise_all(call_expr);
+            }
+            items.push(call_expr);
         } else {
             // convert single `await init_` to `await __promiseAll([init_1(), init_2()])`
+            if !is_async {
+                call_expr = Self::called_by_promise_all(call_expr);
+            }
 
             let promise_all = Expr::init(
                 E::Identifier {

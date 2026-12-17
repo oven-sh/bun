@@ -84,14 +84,14 @@ impl DevServer {
         specifier: &[u8],
         renderer: Graph,
         loader: bun_ast::Loader,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         use bun_ast::Loader;
         // When it does not resolve to a file path, there is nothing to track.
         if specifier.is_empty() {
-            return Ok(());
+            return;
         }
         if !bun_paths::is_absolute(import_source) {
-            return Ok(());
+            return;
         }
 
         match loader {
@@ -100,7 +100,7 @@ impl DevServer {
                     return self.track_missing_package(import_source, specifier, renderer);
                 }
                 if !(specifier.starts_with(b"./") || specifier.starts_with(b"../")) {
-                    return Ok(());
+                    return;
                 }
             }
             // Imports in CSS can resolve to relative files without './'
@@ -116,7 +116,7 @@ impl DevServer {
         let dir = bun_paths::without_trailing_sep(dirname_or_root(&joined));
 
         let _g = self.graph_safety_lock.guard();
-        let source_file = self.file_with_failed_import(import_source, renderer)?;
+        let source_file = self.file_with_failed_import(import_source, renderer);
         let specifier = if specifier.starts_with(b".") || bun_paths::is_absolute(specifier) {
             Box::from(specifier)
         } else {
@@ -124,18 +124,12 @@ impl DevServer {
         };
 
         self.insert_directory_watch(dir, source_file, specifier);
-        Ok(())
     }
 
     /// Installing the package changes package.json or a lockfile beside it, and the `node_modules` there.
-    fn track_missing_package(
-        &mut self,
-        import_source: &[u8],
-        specifier: &[u8],
-        renderer: Graph,
-    ) -> Result<(), bun_alloc::AllocError> {
+    fn track_missing_package(&mut self, import_source: &[u8], specifier: &[u8], renderer: Graph) {
         let _g = self.graph_safety_lock.guard();
-        let source_file = self.file_with_failed_import(import_source, renderer)?;
+        let source_file = self.file_with_failed_import(import_source, renderer);
         for folder in bun_paths::ancestors(dirname_or_root(import_source)) {
             let folder = bun_paths::without_trailing_sep(folder);
             let modules = Path::resolve(&[folder, b"node_modules"]);
@@ -145,25 +139,20 @@ impl DevServer {
             }
             if has_modules {
                 self.insert_directory_watch(&modules, source_file, specifier.into());
-                return Ok(());
+                return;
             }
         }
-        Ok(())
     }
 
-    fn file_with_failed_import(
-        &mut self,
-        path: &[u8],
-        renderer: Graph,
-    ) -> Result<AnyFileIndex, bun_alloc::AllocError> {
-        Ok(match renderer {
+    fn file_with_failed_import(&mut self, path: &[u8], renderer: Graph) -> AnyFileIndex {
+        match renderer {
             Graph::Client => {
-                AnyFileIndex::Client((self.graphs.client).insert_empty(path, FileKind::Unknown)?)
+                AnyFileIndex::Client((self.graphs.client).insert_empty(path, FileKind::Unknown))
             }
             Graph::Server | Graph::Ssr => {
-                AnyFileIndex::Server((self.graphs.server).insert_empty(path, FileKind::Unknown)?)
+                AnyFileIndex::Server((self.graphs.server).insert_empty(path, FileKind::Unknown))
             }
-        })
+        }
     }
 
     fn insert_directory_watch(

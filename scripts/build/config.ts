@@ -151,7 +151,6 @@ export interface Config {
   pgoUse: string | undefined;
   asan: boolean;
   assertions: boolean;
-  logs: boolean;
   /** x64-only: target nehalem (no AVX). Default true on x64 — the only x64 build we ship. */
   baseline: boolean;
   canary: boolean;
@@ -469,7 +468,6 @@ export interface PartialConfig {
   pgoUse?: string;
   asan?: boolean;
   assertions?: boolean;
-  logs?: boolean;
   baseline?: boolean;
   canary?: boolean;
   staticSqlite?: boolean;
@@ -1162,9 +1160,6 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     throw new BuildError("--pgo-generate and --pgo-use are mutually exclusive");
   }
 
-  // Logs: on by default in debug non-test
-  const logs = partial.logs ?? debug;
-
   const baseline = partial.baseline ?? x64;
 
   // Whether bun:sqlite and node:sqlite link the bundled sqlite3 directly
@@ -1529,7 +1524,6 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     pgoUse,
     asan,
     assertions,
-    logs,
     baseline,
     canary,
     smol,
@@ -1919,7 +1913,6 @@ export function formatConfig(cfg: Config, exe: string): string {
   if (cfg.pgoUse) features.push("pgo-use");
   if (cfg.asan) features.push("asan");
   if (cfg.assertions) features.push("assertions");
-  if (cfg.logs) features.push("logs");
   if (cfg.baseline) features.push("baseline");
   if (cfg.rustCodegenUnits !== undefined) features.push(`rust-codegen-units:${cfg.rustCodegenUnits}`);
   if (cfg.rustIncremental) features.push("rust-incremental");

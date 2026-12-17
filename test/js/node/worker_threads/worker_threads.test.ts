@@ -1393,7 +1393,7 @@ describe.concurrent("a node worker that reads parentPort gets no message on the 
       const sent = ["first", "second", "third"];
       for (const message of sent) w.postMessage(message);
       const messages: unknown[] = [];
-      for await (const [message] of on(w, "message")) {
+      for await (const [message] of on(w, "message", { close: ["exit"] })) {
         messages.push(message);
         if (messages.length === sent.length) break;
       }
@@ -1443,7 +1443,20 @@ test("parentPort can be read from the frozen module", async () => {
   expect(message).toBe(true);
 });
 
-test("parentPort is a plain property of the module once it has been read or written", async () => {
+test("parentPort can be written before it has been read", async () => {
+  const w = new Worker(
+    `"use strict";
+     const threads = require("node:worker_threads");
+     threads.parentPort = 1;
+     postMessage(Object.getOwnPropertyDescriptor(threads, "parentPort"));`,
+    { eval: true },
+  );
+  const [message] = await once(w, "message");
+  await w.terminate();
+  expect(message).toEqual({ value: 1, writable: true, enumerable: true, configurable: true });
+});
+
+test("parentPort is a plain property of the module once it has been read", async () => {
   const w = new Worker(
     `const threads = require("node:worker_threads");
      const { parentPort } = threads;

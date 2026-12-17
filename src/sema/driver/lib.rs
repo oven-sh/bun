@@ -47,10 +47,11 @@ use bun_sema::program::{
 pub use bun_sema::resolve::ScriptKind;
 use bun_sema::resolve::{
     AOT_CONDITION, CaseSensitivity, Host, ModuleDetection, Options, ParseOptions, ProjectFile,
-    ProjectFiles, ancestors, contains_path, displayed_path, get_relative_path_from_directory,
-    inside, is_declaration_file_name, is_javascript, is_javascript_file, is_relative, is_same_path,
-    join, output_declaration_file_name, parent_directory, run_with_current_helpers, to_path,
-    to_path_in, typescript_path,
+    ProjectFiles, ancestors, contains_path, displayed_path,
+    get_declaration_emit_extension_for_path, get_relative_path_from_directory, inside,
+    is_declaration_file_name, is_javascript, is_javascript_file, is_relative, is_same_path, join,
+    output_declaration_file_name, parent_directory, run_with_current_helpers, to_path, to_path_in,
+    typescript_path,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
@@ -3631,6 +3632,18 @@ fn check_project_of(
     };
     let case_sensitivity = disk.case_sensitivity();
     project.options.build_files.clone_from(&disk.build_files);
+    let has_formats = project.options.resolves_like_node();
+    let outputs = &mut project.options.build_files.outputs;
+    outputs.retain_mut(|(output, source)| {
+        *output = to_path(output, case_sensitivity).into_owned();
+        let extension = get_declaration_emit_extension_for_path;
+        // Under Node's rules another extension is another module format.
+        (!has_formats || extension(output) == extension(source))
+            // The source of another project needs the options of that project.
+            && (target.checked_elsewhere)
+                .is_none_or(|it| !it.contains(&*to_path(source, case_sensitivity)))
+    });
+    outputs.shared_sort_unstable();
     let named = target.named.map(|(extent, named)| {
         let adds_files = !request.plan_options.only_globals
             // Without a configuration file they are the project.

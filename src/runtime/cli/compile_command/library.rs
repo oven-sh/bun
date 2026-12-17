@@ -10,7 +10,9 @@ use bun_core::{Global, Output, strings};
 use bun_options_types::context::ContextData;
 use bun_paths::{Path, without_trailing_sep};
 
-pub(crate) use self::declarations::add_declaration_files;
+pub(crate) use self::declarations::{
+    add_declaration_files, declaration_path, declaration_path_beside,
+};
 pub(crate) use self::package_files::add_package_files;
 pub(crate) use self::typed_files::{TypedOutputs, add_typed_files};
 use super::configuration::{exit_without_entry_point, load_script_as_code};

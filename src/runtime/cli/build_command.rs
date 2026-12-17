@@ -232,6 +232,16 @@ impl BuildCommand {
             None
         };
 
+        let root_dir_as_written: Box<[u8]> = {
+            let entry_points = &this_transpiler.options.entry_points;
+            match (&*ctx.bundler_options.root_dir, ctx.bundler_options.library) {
+                (b"", true) => options::default_root_dir_of_library(entry_points),
+                (b"", false) => options::default_root_dir(entry_points),
+                (root_dir, _) => root_dir,
+            }
+            .into()
+        };
+
         if let Some(type_check) = type_check
             && ctx.bundler_options.transform_only
         {
@@ -239,8 +249,10 @@ impl BuildCommand {
             let entry_points = this_transpiler.options.entry_points.iter();
             let external = &this_transpiler.resolver.opts.external;
             let are_packages_external = ctx.args.packages == Some(api::PackagesMode::External);
+            let cwd = bun_resolver::fs::FileSystem::get().top_level_dir();
+            let root_dir = bun_paths::Path::resolve(&[cwd, &root_dir_as_written]);
             let checked = options::TypeChecked {
-                cwd: bun_resolver::fs::FileSystem::get().top_level_dir(),
+                cwd,
                 tsconfig: ctx.args.tsconfig_override.as_deref(),
                 conditions: &ctx.args.conditions,
                 loaders: &this_transpiler.options.loaders,
@@ -250,6 +262,10 @@ impl BuildCommand {
                 completion: None,
                 outdir: &ctx.bundler_options.outdir,
                 root_dir: None,
+                output_path_of: &|it| {
+                    let path = bun_paths::Path::resolve(&[cwd, it]);
+                    bun_paths::strip_prefix(&path, &root_dir).map(<[u8]>::to_vec)
+                },
                 linkage_of: &|it| {
                     (are_packages_external || options::is_marked_external(external, it))
                         .then_some(bun_sema::check::Linkage::External)
@@ -550,17 +566,7 @@ impl BuildCommand {
 
         let mut src_root_dir_buf = bun_paths::path_buffer_pool::get();
         let src_root_dir: &[u8] = 'brk1: {
-            let path: &[u8] = 'brk2: {
-                if !ctx.bundler_options.root_dir.is_empty() {
-                    break 'brk2 &ctx.bundler_options.root_dir;
-                }
-
-                let entry_points = &this_transpiler.options.entry_points;
-                match ctx.bundler_options.library {
-                    true => options::default_root_dir_of_library(entry_points),
-                    false => options::default_root_dir(entry_points),
-                }
-            };
+            let path: &[u8] = &root_dir_as_written;
 
             // `bun_sys::Dir` is the owning RAII
             // handle; its Drop closes the fd when this block ends.

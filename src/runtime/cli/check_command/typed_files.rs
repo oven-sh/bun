@@ -18,7 +18,7 @@ use bun_sema_driver::typed_files::{
 use bun_sema_driver::{Diagnostic, PlanOptions, Report, Request};
 use bun_threading::Guarded;
 
-use super::declarations::{LIBS_WITHOUT_CONFIGURATION, build_files, bundler_path};
+use super::declarations::{LIBS_WITHOUT_CONFIGURATION, OUTPUTS, build_files, bundler_path};
 use super::{Entries, Paths, already_read, request, script_kinds_by_extension, with_pages};
 
 const SKIPPED_TYPED_FILES: &str =
@@ -342,12 +342,13 @@ pub(crate) fn typed_files_for_build(
         };
         let mut texts = emitted.iter().map(|file| (to_native(&file.0), &file.1[..]));
         let inputs = modules.iter().map(|it| to_native(&it.path));
-        let build_files = build_files(
+        let mut build_files = build_files(
             cwd,
             bundler_outdir,
             &mut written.iter().filter_map(|it| it.entry_point),
             &mut inputs.filter(|it| javascript_path_beside(it).is_none()),
         );
+        build_files.outputs = std::mem::take(&mut *OUTPUTS.lock());
         let provided = Provided {
             already_read: already_read(cwd, &mut texts),
             build_files,

@@ -24,6 +24,9 @@ pub struct BuildFiles {
     pub packages: Vec<Vec<u8>>,
     /// `--dts` or `--library`
     pub publishes_types: bool,
+    /// The declaration file that it writes for an entry point, and the file to read in its place. In `Options` the
+    /// first is a `tspath.Path`, and they are sorted.
+    pub outputs: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// The last line of a TypeScript file that a build writes, if it declares globals. `source` is relative to the

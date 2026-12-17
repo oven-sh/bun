@@ -2659,7 +2659,7 @@ pub fn output_declaration_file_name(
 }
 
 /// `GetDeclarationEmitExtensionForPath`
-pub(crate) fn get_declaration_emit_extension_for_path(path: &[u8]) -> Vec<u8> {
+pub fn get_declaration_emit_extension_for_path(path: &[u8]) -> Vec<u8> {
     match known_extension(path) {
         b".mjs" | b".mts" | b".d.mts" => b".d.mts".to_vec(),
         b".cjs" | b".cts" | b".d.cts" => b".d.cts".to_vec(),
@@ -3896,6 +3896,7 @@ impl<'h> Resolver<'h> {
                 None => look.trace(6119, &[name, found, primary]),
             }
         }
+        let package_id = package_id.filter(|_| source.is_none());
         Some((source.unwrap_or(found), is_external, package_id))
     }
 
@@ -4122,7 +4123,10 @@ impl<'h> Resolver<'h> {
             }
         }
         // Under Node's rules for `import` a directory doesn't resolve, whether it exists or not.
-        if (is_traced || look.mode == ModuleFormat::CommonJs) && !self.is_dir(path) {
+        if (is_traced || look.mode == ModuleFormat::CommonJs)
+            && !self.is_dir(path)
+            && (self.source_of_project_reference_redirect(&inside(path, b"index.d.ts"))).is_none()
+        {
             look.trace(6148, &[Arg::Path(candidate)]);
             return None;
         }
@@ -4193,9 +4197,9 @@ impl<'h> Resolver<'h> {
 
     /// `projectReferenceDtsFakingVfs.FileExists`: the source file from which a referenced project
     /// would emit the declaration file `path`. Lets a package whose `exports` point at build output
-    /// be imported without building it.
+    /// be imported without building it. The same goes for what `bun build` is about to write.
     fn source_of_project_reference_redirect(&self, path: &[u8]) -> Option<Vec<u8>> {
-        if self.options.referenced_outputs.is_empty()
+        if self.options.referenced_outputs.is_empty() && self.options.build_files.outputs.is_empty()
             || !matches!(known_extension(path), b".d.ts" | b".d.mts" | b".d.cts")
         {
             return None;
@@ -4213,6 +4217,11 @@ impl<'h> Resolver<'h> {
         // drives and directories the way the system does, while `output_dir` spells them the way
         // the working directory and the configuration files do.
         let case_sensitivity = self.host.case_sensitivity();
+        let outputs = &self.options.build_files.outputs;
+        let output = to_path(path, case_sensitivity);
+        if let Ok(at) = outputs.binary_search_by(|it| it.0[..].cmp(&output)) {
+            return Some(outputs[at].1.clone());
+        }
         for (output_dir, root_dir) in &self.options.referenced_outputs {
             if !contains_path(output_dir, path, case_sensitivity) {
                 continue;

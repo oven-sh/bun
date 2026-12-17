@@ -5144,7 +5144,7 @@ impl Extension {
     fn of(host: &dyn Host, resolved: &ResolvedModule) -> Extension {
         let found = resolved.file_name;
         if is_javascript_file(host, found) {
-            match found.ends_with(b".jsx") {
+            match found.ends_with(b".jsx") && !resolved.is_project_reference_redirect {
                 true => Extension::Jsx,
                 false => Extension::Js,
             }
@@ -9368,7 +9368,8 @@ impl<'s> Files<'s> {
                 should_add_file: should_add_file
                     && redirect.is_none_or(|output| host.is_file(output)),
                 increases_depth: resolved.is_external_library_import,
-                package_id: resolved.package_id.filter(|_| redirect.is_none()),
+                package_id: (resolved.package_id)
+                    .filter(|_| redirect.is_none() && !resolved.is_project_reference_redirect),
                 is_importable: matches!(diagnostic, None | Some(6142)),
                 unsupported_extension,
             });

@@ -2488,6 +2488,23 @@ pub mod bv2_impl {
                     Some((sources[index].path.text, json))
                 })
                 .collect();
+            let cwd = Fs::FileSystem::get().top_level_dir();
+            let output_path_of = |entry_point: &Index| {
+                let (index, options) = (entry_point.get(), &self.transpiler.options);
+                let (ast, path) = (&self.graph.ast, sources[index as usize].path.text);
+                // An ES module that is made of CommonJS has other exports than its source.
+                if options.output_format == options::Format::Esm
+                    && ast.items_exports_kind()[index as usize] == bun_ast::ExportsKind::Cjs
+                {
+                    return None;
+                }
+                let name = self.graph.entry_point_original_names.get(&index);
+                let name = bun_paths::Path::resolve(&[cwd, name.copied().unwrap_or(path)]);
+                let target = ast.items_target()[index as usize];
+                Some((path, options.output_path_of(&name, target)?))
+            };
+            let output_paths = self.graph.entry_points.iter().filter_map(output_path_of);
+            let output_paths: std::collections::BTreeMap<_, _> = output_paths.collect();
             // The types are those of what is written, as in `bun check`, not of what a plugin makes
             // of it. What only a plugin provides is written nowhere else.
             let mut sources = (sources.iter().zip(loaders).zip(flags))
@@ -2518,7 +2535,7 @@ pub mod bv2_impl {
                 }
             };
             let checked = options::TypeChecked {
-                cwd: Fs::FileSystem::get().top_level_dir(),
+                cwd,
                 tsconfig: self.transpiler.options.tsconfig_override.as_deref(),
                 conditions: &self.transpiler.options.custom_conditions,
                 loaders: &self.transpiler.options.loaders,
@@ -2528,6 +2545,7 @@ pub mod bv2_impl {
                 completion: self.completion,
                 outdir: &self.transpiler.options.output_dir,
                 root_dir: Some(&self.transpiler.options.root_dir),
+                output_path_of: &|it| output_paths.get(it).cloned(),
                 linkage_of: &linkage_of,
                 declared_exports: &mut self.graph.declared_exports,
             };

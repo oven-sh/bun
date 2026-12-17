@@ -1637,7 +1637,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     args: ExprNodeList::init_one(arg),
                     ..Default::default()
                 },
-                arg.loc,
+                state.loc,
             );
         }
 

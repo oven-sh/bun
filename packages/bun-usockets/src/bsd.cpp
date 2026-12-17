@@ -925,7 +925,8 @@ static SOCKET win32_accept_shared(SOCKET fd, struct bsd_addr_t *addr) {
     if (getpeername(accepted.get(), (struct sockaddr *) addr, &addr->len) != 0) {
         addr->mem.ss_family = AF_UNSPEC;
     }
-    return accepted.release();
+    /* Only accept() is sure to hand the listener's mode on. */
+    return bsd_set_nonblocking(accepted.release());
 }
 #endif
 

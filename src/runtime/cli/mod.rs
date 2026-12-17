@@ -379,10 +379,8 @@ pub(crate) mod cli {
 
     fn dispatch(log: &'static bun_ast::Log) -> ! {
         // Not on the stack, where the GC takes a freed pointer left in its padding for a reference.
-        static CONTEXT: bun_core::RacyCell<core::mem::MaybeUninit<Command::ContextData>> =
-            bun_core::RacyCell::new(core::mem::MaybeUninit::uninit());
-        // SAFETY: `dispatch` runs once per process, and nothing else can name `CONTEXT`.
-        let slot = unsafe { &mut *CONTEXT.get() };
+        let slot = Box::leak(Box::<Command::ContextData>::new_zeroed());
+        bun_core::asan::ignore_object(slot.as_ptr().cast());
         if let Err(err) = Command::start(Command::UninitContext { slot, log }) {
             // Print accumulated diagnostics BEFORE the
             // generic `handle_root_error` "An internal error occurred (..)"
@@ -614,7 +612,7 @@ pub(crate) mod command {
     pub(crate) use bun_options_types::command_tag::{LOADS_CONFIG, USES_GLOBAL_OPTIONS};
     pub(crate) use bun_options_types::context::{Context, ContextData, HotReload};
 
-    /// `slot` is a static of `Cli::dispatch`.
+    /// `slot` is leaked by `Cli::dispatch`.
     pub(crate) struct UninitContext<'a> {
         pub(crate) slot: &'a mut core::mem::MaybeUninit<ContextData>,
         pub(crate) log: &'static bun_ast::Log,

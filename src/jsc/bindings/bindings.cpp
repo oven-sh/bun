@@ -111,6 +111,7 @@
 #include "JavaScriptCore/TypedArrayController.h"
 #include "JavaScriptCore/VM.h"
 #include "JavaScriptCore/WasmFaultSignalHandler.h"
+#include "ZeroStack.h"
 #include "ZigGlobalObject.h"
 #include "helpers.h"
 #include "JavaScriptCore/JSObjectInlines.h"
@@ -5029,24 +5030,6 @@ JSC::EncodedJSValue JSC__JSValue__toError_(JSC::EncodedJSValue JSValue0)
 }
 
 #pragma mark - JSC::VM
-
-// sanitizeStack only clears below the frames that call it, and those have slots that they never write,
-// like the argument home space on Windows x64. A cell's address left there keeps the cell alive.
-extern "C" NEVER_INLINE SUPPRESS_ASAN void Bun__zeroStackBelow()
-{
-    // The frames down to the collector take 2.3 KB in a debug build.
-    volatile uintptr_t words[3584 / sizeof(uintptr_t)];
-    for (auto& word : words)
-        word = 0;
-}
-
-extern "C" NEVER_INLINE SUPPRESS_ASAN void Bun__zeroStackForTestCommand()
-{
-    // The frame of TestCommand::exec takes 41 KB in a debug build.
-    volatile uintptr_t words[64 * 1024 / sizeof(uintptr_t)];
-    for (auto& word : words)
-        word = 0;
-}
 
 // Its frame has to lie on what VM::run_gc() zeroed.
 NEVER_INLINE size_t JSC__VM__runGC(JSC::VM* vm, bool sync)

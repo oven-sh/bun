@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9e089a3de7e4913e685358ef8771de0b43cc18f82a03f726fc460268259be795.
+// Written against that file with the SHA-256 5f1762ef22729be91c2efecac65f511b67a02876b494b9ca4593e2d09dd6ecd7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"

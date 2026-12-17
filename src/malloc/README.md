@@ -101,6 +101,11 @@ limit leaves (the start of a Worker, the growth of the range of cells) asks `mi_
 `mi_heap_new_typed` makes a heap that also never gives an address to a block of another size. Its domain's arenas are
 divided into groups of 4 MiB, and a group belongs to one heap and size for good. `free` still unmaps the memory.
 
+Most sizes hold a few KiB, and a group in use keeps a page table and a system page of records resident. So a size whose
+pages fit starts in a _plot_ of 256 KiB, which is also its own for good. Eight plots of one heap share a group, and the
+allocator never maps the 256 KiB behind each. An overflow that runs off a plot faults there. One that skips that far reaches
+the next plot or, from the last one, the next group, which can be another heap's.
+
 ## Locks
 
 No fast path takes one. `thread::fork` has all of them in the order in which they nest. The first allocation of

@@ -78,6 +78,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let p = self;
         let mut value: Expr = Expr::EMPTY;
         for decl in decls {
+            if decl.value.is_some() || mode == RelocateVarsMode::ForInOrForOf {
+                p.note_nested_var_assignment(&decl.binding);
+            }
             let binding =
                 Binding::to_expr(&decl.binding, p.arena, p, Self::wrap_identifier_hoisting);
             if let Some(decl_value) = decl.value {
@@ -98,6 +101,74 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             },
             value.loc,
         ))
+    }
+
+    /// Dev server: a `var` in a nested statement assigns the top-level `var` of that name.
+    pub(crate) fn note_nested_var_assignment(&mut self, binding: &Binding) {
+        if !self.options.features.hot_module_reloading {
+            return;
+        }
+        match binding.data {
+            js_ast::b::B::BMissing(_) => {}
+            js_ast::b::B::BIdentifier(id) => {
+                Self::record_assignment(&mut self.symbols, id.r#ref);
+            }
+            js_ast::b::B::BArray(array) => {
+                for item in array.items.iter() {
+                    self.note_nested_var_assignment(&item.binding);
+                }
+            }
+            js_ast::b::B::BObject(object) => {
+                for item in object.properties.iter() {
+                    self.note_nested_var_assignment(&item.value);
+                }
+            }
+        }
+    }
+
+    /// Dev server, native `using x = v`: `using tmp = v; var x = tmp;`, as the functions outside the body closure read `x`.
+    pub(crate) fn alias_top_level_using(
+        &mut self,
+        stmts: &mut bun_alloc::ArenaVec<'a, js_ast::Stmt>,
+        data: &S::Local,
+        loc: bun_ast::Loc,
+    ) {
+        for decl in data.decls.slice() {
+            let js_ast::b::B::BIdentifier(id) = decl.binding.data else {
+                unreachable!("a `using` declaration binds identifiers")
+            };
+            let name = self.symbols[id.r#ref.inner_index() as usize].original_name;
+            let resource = self.generate_temp_ref(Some(name));
+            bun_core::handle_oom(self.declared_symbols.append(js_ast::DeclaredSymbol {
+                ref_: resource,
+                is_top_level: true,
+            }));
+            self.record_usage(resource);
+            let resource_binding =
+                self.b(js_ast::b::Identifier { r#ref: resource }, decl.binding.loc);
+            stmts.push(self.s(
+                S::Local {
+                    kind: data.kind,
+                    decls: G::DeclList::init_one(G::Decl {
+                        binding: resource_binding,
+                        value: decl.value,
+                    }),
+                    ..Default::default()
+                },
+                loc,
+            ));
+            stmts.push(self.s(
+                S::Local {
+                    kind: js_ast::s::Kind::KVar,
+                    decls: G::DeclList::init_one(G::Decl {
+                        binding: decl.binding,
+                        value: Some(Expr::init_identifier(resource, decl.binding.loc)),
+                    }),
+                    ..Default::default()
+                },
+                loc,
+            ));
+        }
     }
 
     /// A package that is CommonJS has no `import.meta`. The printer puts an object in `import_meta_ref`.
@@ -183,6 +254,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Option<Expr> {
         let p = self;
         let name_static = E::Str::new(name);
+
+        let property_of_empty_object = || {
+            let dot = E::Dot {
+                target: Expr::init(E::Object::default(), target.loc),
+                name: name_static,
+                name_loc,
+                ..Default::default()
+            };
+            Expr::init(dot, loc)
+        };
 
         let can_track_dynamic_import_member = !used_as.is_assigned_or_deleted();
 
@@ -340,10 +421,28 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // Rewrite "module.require()" to "require()" for Webpack compatibility.
                         // See https://github.com/webpack/webpack/pull/7750 for more info.
                         // This also makes correctness a little easier.
-                        if used_as == UsedAs::CallTarget && name == b"require" {
+                        if used_as == UsedAs::CallTarget
+                            && name == b"require"
+                            && !p.is_module_hidden
+                        {
+                            // Only a bundle renames a local "require" that would shadow this one
+                            if !p.options.bundle {
+                                let found =
+                                    p.find_symbol_with_record_usage::<false>(name_loc, name);
+                                if found.is_inside_with_scope || !found.r#ref.eql(p.require_ref) {
+                                    return None;
+                                }
+                                // Keeps the file CommonJS
+                                p.record_usage(p.require_ref);
+                            }
                             p.ignore_usage(p.module_ref);
                             return Some(p.value_for_require(name_loc));
                         } else if !p.commonjs_named_exports_deoptimized && name == b"exports" {
+                            if p.is_module_hidden {
+                                p.deoptimize_common_js_named_exports();
+                                return None;
+                            }
+
                             if used_as.is_assigned() {
                                 p.commonjs_module_exports_assigned_deoptimized = true;
                             }
@@ -580,7 +679,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
 
                     if is_assigned {
-                        return None;
+                        // "import.meta" does not parse in CommonJS. A library replaces all of it, with a warning.
+                        let is_replaced = name == b"hot"
+                            && p.options.bundle
+                            && p.options.output_format == js_parser::options::Format::Cjs
+                            && !p.options.features.is_library;
+                        return is_replaced.then(property_of_empty_object);
                     }
 
                     // Inline import.meta properties for Bake
@@ -718,16 +822,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                     }
                     E::Special::HotDisabled if used_as.is_assigned() => {
-                        let target = Expr::init(E::Object::default(), target.loc);
-                        return Some(Expr::init(
-                            E::Dot {
-                                target,
-                                name: name_static,
-                                name_loc,
-                                ..Default::default()
-                            },
-                            loc,
-                        ));
+                        return Some(property_of_empty_object());
                     }
                     E::Special::HotEnabled | E::Special::HotDisabled => {
                         let enabled = p.options.features.hot_module_reloading;

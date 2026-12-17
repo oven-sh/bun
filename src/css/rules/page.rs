@@ -201,7 +201,7 @@ impl<'bump> PageRule<'bump> {
 
         while let Some(decl) = parser.next() {
             if let Err(e) = decl {
-                if parser.parser.options.error_recovery {
+                if parser.parser.options.error_recovery == css::css_parser::ErrorRecovery::All {
                     parser.parser.options.warn(&e);
                     continue;
                 }

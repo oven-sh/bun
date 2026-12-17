@@ -300,6 +300,8 @@ pub struct MatchResult {
     pub(crate) file_fd: FD,
     pub(crate) package_json: Option<&'static PackageJSON>,
     pub(crate) external_kind: ExternalKind,
+    /// The "browser" map of its package led to it.
+    pub(crate) is_remapped: bool,
 }
 
 impl Default for MatchResult {
@@ -310,6 +312,7 @@ impl Default for MatchResult {
             file_fd: FD::INVALID,
             package_json: None,
             external_kind: ExternalKind::NotExternal,
+            is_remapped: false,
         }
     }
 }

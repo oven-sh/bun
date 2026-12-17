@@ -112,8 +112,8 @@ impl File {
         self.0.state.set_writing(true);
     }
 
-    pub(super) fn write_sync(&self, bytes: &[u8]) -> sys::Result<()> {
-        sys::File::borrow(&self.0.fd.fd).write_all(bytes)
+    pub(super) fn write_sync(&self, bytes: &mut &[u8]) -> sys::Result<()> {
+        sys::File::borrow(&self.0.fd.fd).write_all_advancing(bytes)
     }
 
     pub(super) fn cancel_unstarted_write(&self) {

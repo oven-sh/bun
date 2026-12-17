@@ -732,7 +732,7 @@ pub mod fs {
         #[inline]
         pub fn assert_pretty_is_valid(&self) {
             #[cfg(all(windows, debug_assertions))]
-            if strings::contains_char(self.pretty, b'\\') {
+            if strings::contains_char(&self.pretty[..self.ignored_suffix_start()], b'\\') {
                 panic!(
                     "Expected pretty file path to have only forward slashes, got '{}'",
                     bstr::BStr::new(self.pretty)
@@ -829,10 +829,11 @@ pub mod fs {
         /// The `?query` or `#hash` that was left out to find the file. Each one makes a module of
         /// its own. It is kept as the end of `pretty`, since every import record holds a `Path`.
         pub fn ignored_suffix(&self) -> &'a [u8] {
-            &self.pretty[self
-                .pretty
-                .len()
-                .saturating_sub(self.ignored_suffix_len as usize)..]
+            &self.pretty[self.ignored_suffix_start()..]
+        }
+
+        fn ignored_suffix_start(&self) -> usize {
+            (self.pretty.len()).saturating_sub(self.ignored_suffix_len as usize)
         }
 
         /// For a path that does not have its `pretty` form yet.

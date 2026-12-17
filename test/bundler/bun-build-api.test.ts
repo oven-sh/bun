@@ -61,6 +61,22 @@ describe("Bun.build", () => {
     expect(await outputs[0].text()).toContain("console.log(1);");
   });
 
+  test.concurrent("a package of an isolated install is not read again in its store", async () => {
+    const store = "node_modules/.bun/pkg@1/node_modules/pkg";
+    using dir = tempDir("bun-build-api-isolated-store", {
+      "entry.js": `import "pkg";`,
+      [`${store}/package.json`]: `{ "name": "pkg", "sideEffects": ["./index.js"] }`,
+      [`${store}/index.js`]: `console.log("kept");`,
+      "node_modules/.bun/package.json": `{ <%= invalid %> }`,
+    });
+    symlinkSync(join(String(dir), store), join(String(dir), "node_modules/pkg"), "junction");
+    expect(await bunRun(["build", "--minify", join(String(dir), "entry.js")])).toMatchObject({
+      stdout: `console.log("kept");`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test.concurrent("a file behind a symlink has the package.json and tsconfig.json of its real folder", async () => {
     using dir = tempDir("bun-build-api-symlink-attributes", {
       "app/package.json": `{ "name": "app", "sideEffects": false }`,
@@ -79,16 +95,16 @@ describe("Bun.build", () => {
     expect((await bunRun(outputs[0].path)).stdout).toBe("div object");
   });
 
-  test.concurrent.each([false, true])(
-    "a file behind a symlink that has no tsconfig.json takes that of the link (one above both: %p)",
-    async above => {
+  test.concurrent.each([{}, { "tsconfig.json": `{}` }, { "lib/tsconfig.json": `{}` }])(
+    "a file behind a symlink has the decorators of the link, with %j",
+    async files => {
       using dir = tempDir("bun-build-api-symlink-tsconfig", {
-        ...(above && { "tsconfig.json": `{}` }),
+        ...files,
         "app/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
         "app/entry.ts": `import "./link/model";`,
-        "lib/model.ts": `const log = (_, key) => console.log(key); export class Model { @log save() {} }`,
+        "lib/src/model.ts": `const log = (_, key) => console.log(key); export class Model { @log save() {} }`,
       });
-      symlinkSync(join(String(dir), "lib"), join(String(dir), "app/link"), "junction");
+      symlinkSync(join(String(dir), "lib/src"), join(String(dir), "app/link"), "junction");
       const { outputs } = await Bun.build({
         entrypoints: [join(String(dir), "app/entry.ts")],
         outdir: join(String(dir), "out"),
@@ -96,6 +112,34 @@ describe("Bun.build", () => {
       expect((await bunRun(outputs[0].path)).stdout).toBe("save");
     },
   );
+
+  test.concurrent.each([
+    [{ useDefineForClassFields: false, emitDecoratorMetadata: true }, {}, "metadata"],
+    [
+      { useDefineForClassFields: true },
+      { useDefineForClassFields: false, emitDecoratorMetadata: true },
+      "metadata field",
+    ],
+    [{ emitDecoratorMetadata: false }, { useDefineForClassFields: false, emitDecoratorMetadata: true }, ""],
+  ])("a file behind a symlink keeps its own %j over the %j of the link", async (own, ofLink, expected) => {
+    using dir = tempDir("bun-build-api-symlink-own-settings", {
+      "app/tsconfig.json": JSON.stringify({ compilerOptions: { experimentalDecorators: true, ...ofLink } }),
+      "app/entry.ts": `import "./link/model";`,
+      "lib/tsconfig.json": JSON.stringify({ compilerOptions: own }),
+      "lib/src/model.ts": `
+        const seen = new Set();
+        Reflect.metadata = () => void seen.add("metadata");
+        const log = (_, key) => console.log(key);
+        class Model { field; @log save() {} }
+        console.log(...seen, ...Object.keys(new Model()));`,
+    });
+    symlinkSync(join(String(dir), "lib/src"), join(String(dir), "app/link"), "junction");
+    const { outputs } = await Bun.build({
+      entrypoints: [join(String(dir), "app/entry.ts")],
+      outdir: join(String(dir), "out"),
+    });
+    expect(await bunRun(outputs[0].path)).toMatchObject({ stdout: `save\n${expected}`.trim(), exitCode: 0 });
+  });
 
   // A symlink to a file needs a privilege on Windows.
   test.concurrent.each(isWindows ? ["foo"] : ["foo", "foo/index.js"])(
@@ -265,6 +309,18 @@ describe("Bun.build", () => {
     `;
     using dir = tempDir("bun-build-api-chdir", files);
     expect(await bunRun(join(String(dir), "build.js"))).toSpawn("../chunks/");
+  });
+
+  test("an empty root is the working directory", async () => {
+    using dir = tempDir("bun-build-api-empty-root", {
+      "src/entry.js": "",
+      "build.js": `
+        process.chdir(import.meta.dir);
+        for (const root of ["", ".", undefined])
+          console.log((await Bun.build({ entrypoints: ["./src/entry.js"], root })).outputs[0].path);
+      `,
+    });
+    expect(await bunRun(join(String(dir), "build.js"))).toSpawn("src/entry.js\nsrc/entry.js\n./entry.js");
   });
 
   test("a file imported by its default type and with { type: 'file' } is one output", async () => {
@@ -839,6 +895,26 @@ describe("Bun.build", () => {
     ).toThrow();
   });
 
+  test.each([
+    [1, "Expected cssTarget to be a string or an array of strings"],
+    [null, "Expected cssTarget to be a string or an array of strings"],
+    [["chrome120", 1], "Expected cssTarget to be a string or an array of strings"],
+    [[], "Expected cssTarget to have at least one target"],
+    ["", 'Invalid cssTarget ""'],
+    ["chrome", 'Invalid cssTarget "chrome"'],
+    ["chrome120,", 'Invalid cssTarget ""'],
+    ["chrome120,node20", 'Invalid cssTarget "node20"'],
+    ["safari16.", 'Invalid cssTarget "safari16."'],
+    ["safari16.4.0.1", 'Invalid cssTarget "safari16.4.0.1"'],
+    ["chrome65536", 'Invalid cssTarget "chrome65536"'],
+    ["chrome1_0", 'Invalid cssTarget "chrome1_0"'],
+    ["es2014", 'Invalid cssTarget "es2014"'],
+    ["es2024", 'Invalid cssTarget "es2024"'],
+    ["esnext1", 'Invalid cssTarget "esnext1"'],
+  ])("cssTarget: %j throws", (cssTarget, message) => {
+    expect(() => Bun.build({ entrypoints: ["hello"], cssTarget } as any)).toThrow(message);
+  });
+
   test("returns errors properly", async () => {
     Bun.gc(true);
     const build = await buildNoThrow({
@@ -1409,7 +1485,7 @@ describe("Bun.build", () => {
     expect(x.logs[0].message).toContain("Maximum call stack size exceeded while generating code for this file");
   });
 
-  // The linker walks the graph on the bundler thread, which has a 2 MiB stack.
+  // The linker walks the graph on the bundler thread.
   // Run Bun.build() in a child process so a stack overflow shows up as a signal exit.
   const deepGraphTimeout = 60_000;
   async function buildDeepGraphInChild(files: Record<string, string>, entrypoint: string) {
@@ -1444,25 +1520,43 @@ describe("Bun.build", () => {
   }
 
   test.concurrent(
-    "bundles a chain of 3000 CSS @imports or fails with a build error",
+    "bundles a chain of 3000 CSS @imports",
     async () => {
-      // The depth limit depends on the build, so accept either result.
       const length = 3000;
       const files: Record<string, string> = {};
       for (let i = 0; i < length; i++) {
         files[`c${i}.css`] = (i + 1 < length ? `@import "./c${i + 1}.css";\n` : "") + `.c${i} { color: red; }\n`;
       }
       const result = await buildDeepGraphInChild(files, "c0.css");
-      if (result.success) {
-        expect(result.logs).toEqual([]);
-        const order = Array.from(result.entryText!.matchAll(/\.c(\d+) \{/g), match => Number(match[1]));
-        expect(order).toEqual(Array.from({ length }, (_, i) => length - 1 - i));
-      } else {
-        expect(result.logs).toEqual(['Maximum call stack size exceeded while following this "@import" chain']);
-      }
+      expect(result.logs).toEqual([]);
+      const order = Array.from(result.entryText!.matchAll(/\.c(\d+) \{/g), match => Number(match[1]));
+      expect(order).toEqual(Array.from({ length }, (_, i) => length - 1 - i));
     },
     deepGraphTimeout,
   );
+
+  test.concurrent("a `define` that is nested deeper than the stack of the bundler thread is an error", async () => {
+    using dir = tempDir("build-api-deep-define", { "index.js": `console.log(1);` });
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const define = { DEEP: Buffer.alloc(4_000_000, "[").toString() };
+         const { success, logs } = await Bun.build({ entrypoints: ["./index.js"], define, throw: false });
+         console.log(JSON.stringify({ success, logs: logs.map(log => log.message) }));`,
+      ],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: JSON.stringify({ success: false, logs: ["JSON document is too deeply nested"] }) + "\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 
   test.concurrent("bundles a `composes` cycle that doesn't include the exported class", async () => {
     const result = await buildDeepGraphInChild(
@@ -2592,6 +2686,37 @@ export { greeting };`,
   });
 });
 
+describe("jsx option", () => {
+  afterEach(() => {
+    process.chdir(originalCwd);
+  });
+
+  // https://github.com/oven-sh/bun/issues/15844
+  test("an option that jsx states is not taken from the tsconfig.json of the project", async () => {
+    const dir = tempDirWithFiles("jsx-option-over-tsconfig", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "react-jsxdev", jsxImportSource: "from-tsconfig" } }),
+      "m.jsx": `console.log(<div />);`,
+    });
+    const fromPackage = (source: string) =>
+      `import { jsxDEV } from "${source}/jsx-dev-runtime"; console.log(/* @__PURE__ */ jsxDEV("div", {}, undefined, false, undefined, this));`;
+    process.chdir(dir);
+    const build = async (jsx: NonNullable<Bun.BuildConfig["jsx"]>) => {
+      const built = await Bun.build({ entrypoints: ["./m.jsx"], external: ["*"], jsx });
+      return (await built.outputs[0].text()).trim().split("\n").slice(1).join(" ");
+    };
+    expect({
+      classic: await build({ runtime: "classic", factory: "stated" }),
+      importSource: await build({ importSource: "stated" }),
+      // tsconfig.json still decides what `jsx` does not state.
+      factoryAlone: await build({ factory: "stated" }),
+    }).toEqual({
+      classic: `console.log(/* @__PURE__ */ stated("div", null));`,
+      importSource: fromPackage("stated"),
+      factoryAlone: fromPackage("from-tsconfig"),
+    });
+  });
+});
+
 // On release builds mimalloc's large-allocation arenas make RSS growth too
 // non-deterministic to draw a clean line between "leaking" and "not leaking"
 // for this path. Under debug/ASAN the allocator behaviour is stable enough to
@@ -2644,6 +2769,37 @@ test.skipIf(!isDebug && !isASAN)(
     // Observed (2 warmup + 8 measured, settled): ~220-250MB with the free,
     // ~590-650MB without it.
     expect(growth).toBeLessThan(400 * 1024 * 1024);
+  },
+  120_000,
+);
+
+// The path is too long for Windows.
+test.skipIf(isWindows)(
+  "Bun.build with preserveSymlinks does not leak a path for each import",
+  async () => {
+    const folder = Array(MAX_PATH_BYTES / 256 - 1)
+      .fill(Buffer.alloc(250, "a"))
+      .join("/");
+    const imports = 1000;
+    using dir = tempDir("preserve-symlinks-leak", {
+      [folder]: {},
+      "lib/tsconfig.json": `{ "compilerOptions": { "paths": { "@/*": ["./*"] } } }`,
+      "lib/a.js": "",
+      "lib/index.js": Array(imports).fill(`import "@/a.js";`).join(""),
+    });
+    const link = join(String(dir), folder, "link");
+    symlinkSync(join(String(dir), "lib"), link);
+    const buildsToLeak80MiB = Math.ceil((80 * 1024 * 1024) / (imports * link.length));
+    const code = `
+    async function build(count) {
+      while (count--) await Bun.build({ entrypoints: [${JSON.stringify(join(link, "index.js"))}], preserveSymlinks: true });
+      Bun.gc(true);
+      return process.memoryUsage.rss();
+    }
+    const before = await build(5);
+    console.log(JSON.stringify({ deltaMiB: ((await build(${buildsToLeak80MiB})) - before) / 1024 / 1024 }));
+  `;
+    await expectRssDeltaBelow(["-e", code], { release: 40, debug: 50 });
   },
   120_000,
 );

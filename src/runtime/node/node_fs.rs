@@ -80,6 +80,7 @@ use bun_jsc::PendingAbortSignal;
 
 // Wired to the real sibling modules under `super::` (rather than a
 // `bun_jsc::node` re-export shim) so this file compiles standalone.
+use super::node_fs_dir::{DirHandle, DirState};
 use super::stat::{Stats, StatsKind};
 use super::time_like::TimeLike;
 use super::types::{
@@ -1064,6 +1065,10 @@ mod _async_tasks {
         pub(crate) type Close = AsyncFSTask<ret::Close, args::Close, { NodeFSFunctionEnum::Close }>;
         pub(crate) type CopyFile =
             AsyncFSTask<ret::CopyFile, args::CopyFile<'static>, { NodeFSFunctionEnum::CopyFile }>;
+        pub(crate) type DirClose =
+            AsyncFSTask<ret::DirClose, args::DirClose, { NodeFSFunctionEnum::DirClose }>;
+        pub(crate) type DirRead =
+            AsyncFSTask<ret::DirRead, args::DirRead, { NodeFSFunctionEnum::DirRead }>;
         pub(crate) type Exists =
             AsyncFSTask<ret::Exists, args::Exists<'static>, { NodeFSFunctionEnum::Exists }>;
         pub(crate) type Fchmod =
@@ -1245,6 +1250,8 @@ mod _async_tasks {
         args::FdataSync = fd,
         args::Fsync = fd,
         args::Close,
+        args::DirClose,
+        args::DirRead,
     );
     // SAFETY: same as `impl_fs_argument!`.
     unsafe impl ThreadIsolatedArg for args::Read {}
@@ -1440,6 +1447,12 @@ mod _async_tasks {
         }
     }
     impl FsReturn for ret::Readdir {
+        #[inline]
+        fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+            self.to_js(global)
+        }
+    }
+    impl FsReturn for ret::DirRead {
         #[inline]
         fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
             self.to_js(global)
@@ -3479,6 +3492,163 @@ pub(crate) mod args {
         }
     }
 
+    #[cold]
+    fn not_a_dir_handle(ctx: &JSGlobalObject, value: JSValue) -> bun_jsc::JsError {
+        ctx.throw_invalid_argument_type_value2(b"handle", b"an instance of DirHandle", value)
+    }
+
+    /// `dirClose(handle)`. The handle is closed from here on, whenever the operation runs.
+    pub(crate) struct DirClose {
+        /// What the handle held. Dropping it closes the directory.
+        pub(crate) held: core::cell::Cell<Option<DirState>>,
+    }
+    impl DirClose {
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            let value = arguments.next_eat().unwrap_or(JSValue::UNDEFINED);
+            let Some(handle) = value.as_class_ref::<DirHandle>() else {
+                return Err(not_a_dir_handle(ctx, value));
+            };
+            Ok(DirClose {
+                held: core::cell::Cell::new(handle.request_close()),
+            })
+        }
+    }
+
+    /// `dirRead(handle, encoding, bufferSize, recursive)`.
+    pub(crate) struct DirRead {
+        pub(crate) dir: LentDir,
+        pub(crate) encoding: Encoding,
+        /// `None`: the `Dir` was opened without one.
+        pub(crate) buffer_size: Option<usize>,
+        pub(crate) recursive: bool,
+    }
+    impl DirRead {
+        /// With "buffer" an entry is its name alone, as `readdir` lists it.
+        pub(crate) fn tag(&self) -> ret::ReaddirTag {
+            match self.encoding {
+                Encoding::Buffer => ret::ReaddirTag::Buffers,
+                _ => ret::ReaddirTag::WithFileTypes,
+            }
+        }
+
+        pub(crate) fn from_js(
+            ctx: &JSGlobalObject,
+            arguments: &mut ArgumentsSlice,
+        ) -> JsResult<Self> {
+            let dir = LentDir::from_js(ctx, arguments)?;
+            let encoding = match arguments.next_eat() {
+                Some(value) => Encoding::assert(value, ctx, Encoding::Utf8)?,
+                None => Encoding::Utf8,
+            };
+            let buffer_size = match arguments.next_eat() {
+                Some(value) if !value.is_undefined() => {
+                    let range = 1..=bun_jsc::MAX_SAFE_INTEGER;
+                    Some(validators::validate_integer(ctx, value, "bufferSize", range)? as usize)
+                }
+                _ => None,
+            };
+            let recursive = arguments.next_eat().is_some_and(JSValue::to_boolean);
+            Ok(DirRead {
+                dir,
+                encoding,
+                buffer_size,
+                recursive,
+            })
+        }
+    }
+
+    /// What a `DirHandle` holds, lent to one read of its `Dir`. The handle gets it back when this is dropped, on the JS thread.
+    pub(crate) struct LentDir {
+        state: core::cell::RefCell<DirState>,
+        /// As the caller of `opendir` wrote it.
+        path: Box<[u8]>,
+        owner: DirOwner,
+    }
+
+    /// The handle that a [`LentDir`] goes back to.
+    enum DirOwner {
+        /// An argument of the call, which holds it.
+        Argument(JSValue),
+        /// A job outlives the call.
+        Rooted(bun_jsc::bindgen::StrongWrapper<DirHandle>),
+    }
+
+    impl LentDir {
+        fn from_js(ctx: &JSGlobalObject, arguments: &mut ArgumentsSlice) -> JsResult<Self> {
+            use bun_jsc::bindgen::{JsHeap, JsLocal, StrongWrapper};
+            let value = arguments.next_eat().unwrap_or(JSValue::UNDEFINED);
+            let local = JsLocal::new(JsHeap::from_global(ctx), value);
+            let Some(wrapper) = local.as_wrapper::<DirHandle>() else {
+                return Err(not_a_dir_handle(ctx, value));
+            };
+            let handle = wrapper.payload_guard();
+            // `Dir` lets one operation at a time reach its handle.
+            let Some(state) = handle.take_state() else {
+                return Err(ctx
+                    .err(
+                        bun_jsc::ErrorCode::ERR_DIR_CONCURRENT_OPERATION,
+                        format_args!(
+                            "Cannot do synchronous work on directory handle with concurrent asynchronous operations"
+                        ),
+                    )
+                    .throw());
+            };
+            let owner = if arguments.will_be_async() {
+                DirOwner::Rooted(StrongWrapper::new(wrapper, ctx))
+            } else {
+                DirOwner::Argument(value)
+            };
+            Ok(LentDir {
+                state: core::cell::RefCell::new(state),
+                path: handle.path().into(),
+                owner,
+            })
+        }
+
+        pub(crate) fn path(&self) -> &[u8] {
+            &self.path
+        }
+
+        /// The pool has the arguments of its job through a shared reference.
+        pub(crate) fn state(&self) -> core::cell::RefMut<'_, DirState> {
+            self.state.borrow_mut()
+        }
+
+        /// The directory of the disk, for a walk of the tree below it. The walk closes it, so nothing is left for a later read.
+        pub(crate) fn take_root(&self) -> Option<sys::File> {
+            let state = &mut *self.state.borrow_mut();
+            match core::mem::replace(state, DirState::Ended) {
+                DirState::Disk { dir, .. } => Some(sys::File::from_fd(dir.into_raw())),
+                other => {
+                    *state = other;
+                    None
+                }
+            }
+        }
+    }
+
+    impl Drop for LentDir {
+        fn drop(&mut self) {
+            let state = core::mem::replace(self.state.get_mut(), DirState::Ended);
+            match &self.owner {
+                DirOwner::Argument(handle) => {
+                    if let Some(handle) = handle.as_class_ref::<DirHandle>() {
+                        handle.put_back(state);
+                    }
+                }
+                // A VM that is closed still releases jobs, and its roots cannot be read any more. Dropping `state` closes the directory.
+                DirOwner::Rooted(handle) => {
+                    if VirtualMachine::get_or_null().is_some_and(|vm| !vm.closed()) {
+                        handle.payload().put_back(state);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) struct Open<'a> {
         pub path: PathLike<'a>,
         pub(crate) path_with_drive: Option<Path>,
@@ -4389,6 +4559,7 @@ pub(crate) mod ret {
     pub(crate) type Close = ();
     pub(crate) type CopyFile = ();
     pub(crate) type Cp = ();
+    pub(crate) type DirClose = ();
     pub(crate) type Exists = bool;
     pub(crate) type Fchmod = ();
     pub(crate) type Chmod = ();
@@ -4469,6 +4640,27 @@ pub(crate) mod ret {
                     JSValue::from_any(global_object, items)
                 }
             }
+        }
+    }
+
+    /// One read of an `fs.Dir`. JavaScript gets an array that is never empty: `null` follows the last entry of the directory.
+    pub(crate) struct DirRead {
+        pub(crate) entries: Readdir,
+        pub(crate) ended: bool,
+    }
+    impl DirRead {
+        pub(crate) fn to_js(self, global_object: &JSGlobalObject) -> JsResult<JSValue> {
+            let count = match &self.entries {
+                Readdir::WithFileTypes(items) => items.len(),
+                Readdir::Buffers(items) => items.len(),
+                Readdir::Files(items) => items.len(),
+            };
+            debug_assert!(self.ended || count > 0);
+            let array = self.entries.to_js(global_object)?;
+            if self.ended {
+                array.put_index(global_object, count as u32, JSValue::NULL)?;
+            }
+            Ok(array)
         }
     }
 
@@ -6416,6 +6608,100 @@ impl NodeFS {
         }
     }
 
+    /// What a `readSync` lists for a `Dir` without a `bufferSize`, as in node: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/fs/dir.js#L56
+    const DIR_ENTRIES_PER_SYNC_READ: usize = 32;
+    /// The most that a job of the pool lists for one. A job for each 32 entries would mostly ask the OS for nothing. One read of the OS can give hundreds, and a program that opens each folder as it is handed one would have that many open.
+    const DIR_ENTRIES_PER_JOB: usize = 128;
+
+    /// The next entries of the directory that `opendir` opened.
+    pub(crate) fn dir_read(&mut self, args: &args::DirRead, flavor: Flavor) -> Maybe<ret::DirRead> {
+        match args.tag() {
+            ret::ReaddirTag::Buffers => Self::dir_read_inner::<Box<[u8]>>(args, flavor),
+            _ => Self::dir_read_inner::<Dirent>(args, flavor),
+        }
+    }
+
+    fn dir_read_inner<T: ReaddirEntry>(
+        args: &args::DirRead,
+        flavor: Flavor,
+    ) -> Maybe<ret::DirRead> {
+        let written = args.dir.path();
+        let mut entries: Vec<T> = Vec::new();
+        // With `recursive` the one read is the walk of `readdir`, from the directory that is open.
+        if args.recursive
+            && let Some(root) = args.dir.take_root()
+        {
+            Self::readdir_with_entries_recursive_sync::<T>(
+                root,
+                written,
+                true,
+                args.encoding,
+                &mut entries,
+            )
+            .map_err(|err| err.with_path_and_syscall(written, sys::Tag::scandir))?;
+            return Ok(ret::DirRead {
+                entries: T::into_readdir(entries),
+                ended: true,
+            });
+        }
+
+        let state = &mut *args.dir.state();
+        let ended = match state {
+            DirState::Disk { dir, cursor } => {
+                let cursor = cursor.get_or_insert_with(|| Box::new(DirIterator::iterate(dir.fd())));
+                let origin = ListOrigin {
+                    path: written,
+                    parent: written,
+                    encoding: args.encoding,
+                };
+                let limit = match (args.buffer_size, flavor) {
+                    (Some(count), _) => ListLimit::Entries(count),
+                    (None, Flavor::Sync) => ListLimit::Entries(Self::DIR_ENTRIES_PER_SYNC_READ),
+                    (None, Flavor::Async) => ListLimit::Refill {
+                        cap: Self::DIR_ENTRIES_PER_JOB,
+                    },
+                };
+                match Self::list_entries::<T>(cursor, &origin, limit, &mut entries) {
+                    Ok(Listed::More) => false,
+                    Ok(Listed::Ended) => true,
+                    // The directory was removed since it was opened: it has no more entries, as in node.
+                    Err(err) if err.get_errno() == E::ENOENT => true,
+                    Err(err) => {
+                        return Err(err.with_path_and_syscall(written, sys::Tag::scandir));
+                    }
+                }
+            }
+            DirState::Graph { key } => {
+                entries = Self::dir_read_standalone::<T>(
+                    key,
+                    written,
+                    args.encoding,
+                    args.recursive,
+                    flavor,
+                );
+                true
+            }
+            DirState::Ended => true,
+            DirState::Closed => {
+                return Err(sys::Error::from_code(E::EBADF, sys::Tag::scandir).with_path(written));
+            }
+        };
+        if ended {
+            // Closes the directory on the thread that read it. The `Dir` asks for nothing after that.
+            *state = DirState::Ended;
+        }
+        Ok(ret::DirRead {
+            entries: T::into_readdir(entries),
+            ended,
+        })
+    }
+
+    /// Dropping what `args` took from the handle closes the directory, on the thread that runs the operation.
+    pub(crate) fn dir_close(&mut self, args: &args::DirClose, _: Flavor) -> Maybe<ret::DirClose> {
+        drop(args.held.take());
+        Ok(())
+    }
+
     /// Never creates a JS value, whatever the flavor.
     pub(crate) fn read_file(&mut self, args: &args::ReadFile, _: Flavor) -> Maybe<ret::ReadFile> {
         self.read_file_with_options(args, Flavor::Async, ReadFileStringType::Default)?
@@ -8144,6 +8430,8 @@ node_fs_ops! {
     Chown => chown, args::Chown<'static>, ret::Chown;
     Close => close, args::Close, ret::Close;
     CopyFile => copy_file, args::CopyFile<'static>, ret::CopyFile;
+    DirClose => dir_close, args::DirClose, ret::DirClose;
+    DirRead => dir_read, args::DirRead, ret::DirRead;
     Exists => exists, args::Exists<'static>, ret::Exists;
     Fchmod => fchmod, args::FChmod, ret::Fchmod;
     Fchown => fchown, args::Fchown, ret::Fchown;
@@ -8215,10 +8503,8 @@ pub(crate) enum ListLimit {
     /// To the end of the directory.
     None,
     /// At most this many entries.
-    #[expect(dead_code, reason = "`fs.readdir` lists to the end")]
     Entries(usize),
     /// At most `cap` entries, and none after the first one that it can tell a further read of the OS gave.
-    #[expect(dead_code, reason = "`fs.readdir` lists to the end")]
     Refill { cap: usize },
 }
 
@@ -8987,6 +9273,8 @@ pub(crate) enum NodeFSFunctionEnum {
     Chown,
     Close,
     CopyFile,
+    DirClose,
+    DirRead,
     Exists,
     Fchmod,
     Fchown,

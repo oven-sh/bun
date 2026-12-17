@@ -391,6 +391,7 @@ node_fs_bindings! {
     append_file_sync     / append_file     / append_file_cb     => AppendFile,        args::AppendFile<'static>, ret::AppendFile;
     close_sync           / close           / close_cb           => Close,             args::Close,               ret::Close;
     copy_file_sync       / copy_file       / copy_file_cb       => CopyFile,          args::CopyFile<'static>,   ret::CopyFile;
+    dir_close_sync       / dir_close       / dir_close_cb       => DirClose,          args::DirClose,            ret::DirClose;
     exists_sync          / exists          / exists_cb          => Exists,            args::Exists<'static>,     ret::Exists;
     chown_sync           / chown           / chown_cb           => Chown,             args::Chown<'static>,      ret::Chown;
     chmod_sync           / chmod           / chmod_cb           => Chmod,             args::Chmod<'static>,      ret::Chmod;
@@ -443,6 +444,52 @@ impl Binding {
     }
     // pub const statfs = callAsync(.statfs);
     // pub const statfsSync = callSync(.statfs);
+}
+
+// As for `readdir`, only the async side of `dirRead` is special: `schedule_dir_read`.
+impl Binding {
+    pub(crate) fn dir_read_sync(
+        &self,
+        cx: &mut JsScope<'_>,
+        args: &[JsLocal<'_>],
+    ) -> JsResult<JSValue> {
+        run_sync::<ret::DirRead, args::DirRead, { NodeFSFunctionEnum::DirRead }>(self, cx, args)
+    }
+
+    pub(crate) fn dir_read(&self, cx: &mut JsScope<'_>, args: &[JsLocal<'_>]) -> JsResult<JSValue> {
+        run_async::<args::DirRead>(cx, args, AsyncArm::Promise, schedule_dir_read)
+    }
+
+    pub(crate) fn dir_read_cb(
+        &self,
+        cx: &mut JsScope<'_>,
+        args: &[JsLocal<'_>],
+    ) -> JsResult<JSValue> {
+        run_async::<args::DirRead>(cx, args, AsyncArm::Callback, schedule_dir_read)
+    }
+}
+
+/// With `recursive`, the one read of a `Dir` of the disk is the scan of a recursive `readdir`, from the directory that is open.
+fn schedule_dir_read(
+    cx: &bun_jsc::JsThread<'_>,
+    read: ThreadIsolated<args::DirRead>,
+    vm: &VirtualMachine,
+    callback: Option<JSValue>,
+) -> JSValue {
+    if read.recursive
+        && let Some(root) = read.dir.take_root()
+    {
+        return AsyncReaddirRecursiveTask::create_with_root(
+            cx,
+            Some(root),
+            read.dir.path(),
+            read.tag(),
+            read.encoding,
+            vm,
+            callback,
+        );
+    }
+    async_::DirRead::schedule(cx, read, vm, callback)
 }
 
 pub(crate) fn binding<'a>(cx: &mut JsScope<'a>) -> JsWrapper<'a, Binding> {

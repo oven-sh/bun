@@ -64,6 +64,8 @@ const operations: Record<string, readonly [number, number]> = {
   chown: [4, 3],
   close: [1, 1],
   copyFile: [4, 3],
+  dirClose: [1, 1],
+  dirRead: [4, 4],
   exists: [2, 1],
   fchmod: [3, 2],
   fchown: [4, 3],
@@ -109,6 +111,11 @@ const statsIfFound = table.union(table.instance("Stats"), table.instance("BigInt
 /** What `FsReturn::fs_to_js` makes of the `ret::*` of the operation (node_fs.rs), where that is not `undefined`. */
 const results: Record<string, table.TableType> = {
   access: table.strictNull,
+  // `ret::DirRead`: after the last entry of the directory comes `null`.
+  dirRead: table
+    .instance("Array")
+    .holding({ element: table.union(table.instance("Buffer"), table.instance("Dirent"), table.strictNull).fresh })
+    .fresh,
   exists: table.bool,
   fstat: stats,
   lstat: statsIfFound,

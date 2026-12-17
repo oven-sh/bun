@@ -3965,26 +3965,53 @@ describe.concurrent("options", () => {
     });
   });
 
-  test("CI allows reading .only but rejects calling the saved function", async () => {
-    const wrapper = `
-      import { it, describe } from "vitest";
-      import { test, describe as suite } from "bun:test";
-      const methods = [it.only, describe.only, test.only, suite.only];
-      console.log(...methods.map(method => typeof method));
-    `;
-    const [read, call] = await Promise.all([
-      runTests({ "a.test.js": wrapper + `it("ordinary", () => {});` }, [], { CI: "true" }),
-      runTests({ "a.test.js": wrapper + `methods[0]("focused", () => {});` }, [], { CI: "true" }),
-    ]);
-    expect({ log: read.log, results: read.results, exitCode: read.exitCode }).toEqual({
+  const onlyImports = `
+    import { it, describe } from "vitest";
+    import { test, describe as suite } from "bun:test";
+  `;
+
+  test("CI allows wrappers to read .only", async () => {
+    const { log, results, exitCode } = await runTests(
+      {
+        "a.test.js": `${onlyImports}
+          const methods = [it.only, describe.only, test.only, suite.only];
+          console.log(...methods.map(method => typeof method));
+          it("ordinary", () => {});
+        `,
+      },
+      [],
+      { CI: "true" },
+    );
+    expect({ log, results, exitCode }).toEqual({
       log: ["function function function function"],
       results: ["(pass) ordinary"],
       exitCode: 0,
     });
-    expect(call.log).toEqual(read.log);
-    expect(call.stderr).toContain(".only is disabled in CI environments");
-    expect(call.exitCode).toBe(1);
   });
+
+  test.each(["it.only", "describe.only", "test.only", "suite.only", "it.only.each([1])"])(
+    "CI rejects a saved %s when called",
+    async method => {
+      const { log, errors, exitCode } = await runTests(
+        {
+          "a.test.js": `${onlyImports}
+            const focus = ${method};
+            console.log("saved");
+            focus("focused", () => {});
+          `,
+        },
+        [],
+        { CI: "true" },
+      );
+      expect({ log, errors, exitCode }).toEqual({
+        log: ["saved"],
+        errors: [
+          "error: .only is disabled in CI environments to prevent accidentally skipping tests. To override, set the environment variable CI=false.",
+        ],
+        exitCode: 1,
+      });
+    },
+  );
 
   test("{ only: true }", async () => {
     const files = {

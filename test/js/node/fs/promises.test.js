@@ -306,7 +306,7 @@ describe("fs.promises async stack through finally()", () => {
     });
   });
 
-  // FileHandle.prototype.close() awaits the native close through finally() itself.
+  // FileHandle.prototype.close() awaits the native close through finally() itself. Node lists no frame here.
   test("inside FileHandle.close()", async () => {
     const script = `
       const { closeSync } = require("fs");

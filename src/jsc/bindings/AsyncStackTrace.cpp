@@ -125,8 +125,8 @@ static NEVER_INLINE void collectAsyncStackFramesFromPromiseWithCompiledCode(JSC:
 // chain that tells us where the user's code is.
 //
 // It follows await, then()/catch()/finally(), `return promise`, Promise.race and
-// WebAssembly streaming, and stops at Promise.all/allSettled/any, Promise
-// subclasses and thenables.
+// WebAssembly streaming. It stops at Promise.all/allSettled/any, at a Promise subclass,
+// and at a thenable that passes its resolving functions to then().
 static void collectAsyncStackFramesFromPromise(JSC::VM& vm, JSC::JSCell* owner, JSC::JSPromise* promise, WTF::Vector<JSC::StackFrame>& results, size_t maxStackSize)
 {
     if (!JSC::Options::useAsyncStackTrace() || !promise)

@@ -1,5 +1,3 @@
-successfully downloaded text file (SHA: c1de531501fccc5fa185e8af29a804ece1af19a9)
-successfully downloaded text file (SHA: c1b0b1e3af87e2281f0017a7da0f0f9cab4d435b)
 ---
 title: Quickstart
 description: Build your first app with Bun
@@ -38,7 +36,7 @@ Build a minimal HTTP server with `Bun.serve`, run it locally, then evolve it by 
     + README.md
     ```
 
-    In a non-interactive shell, `bun init` skips the template prompt and scaffolds the Blank template directly. The `CLAUDE.md` / `.cursor` files above are only created when the corresponding agent is detected (Claude CLI for `CLAUDE.md`, Cursor for `.cursor/rules`). Verified on Bun 1.4.5 with neither installed: both are absent, while a `claude` binary on `PATH` triggers `CLAUDE.md` creation.
+    In a non-interactive shell, `bun init` skips the template prompt and scaffolds the Blank template directly. The `CLAUDE.md` / `.cursor` files above are only created when the corresponding agent is detected (Claude CLI for `CLAUDE.md`, Cursor for `.cursor/rules`). Verified on Bun 1.4.5 with neither installed: both are absent, while a `claude` binary on `PATH` triggers `CLAUDE.md` creation and `CURSOR_TRACE_ID=1` triggers `.cursor/rules` creation (a symlink to `CLAUDE.md` when both are present).
 
     The new `my-app` directory contains a basic Bun app.
 

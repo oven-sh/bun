@@ -878,6 +878,20 @@ public:
 
     bool isRestoredSpy() const { return isSpy && !m_spyTarget; }
 
+    // What to put on a property in place of `value`, which may be a spy that has been restored since it was read from there.
+    // Empty if that isn't known.
+    static JSValue originalOfRestoredSpy(JSValue value)
+    {
+        while (auto* spy = dynamicDowncast<JSMockFunction>(value)) {
+            if (!spy->isRestoredSpy())
+                return value;
+            value = spy->m_spyOriginal.get();
+        }
+        // Not a value that script can see.
+        bool isAccessor = value && value.isCell() && (value.asCell()->type() == GetterSetterType || value.asCell()->type() == CustomGetterSetterType);
+        return isAccessor ? JSValue() : value;
+    }
+
     // Puts the spied-on property back as it was; that can throw (a module namespace export, an indexed slot).
     void clearSpy(JSGlobalObject* globalObject, bool shouldReset = true)
     {
@@ -999,7 +1013,7 @@ private:
     void didUninstall()
     {
         m_spyTarget.clear();
-        m_spyOriginal.clear();
+        // Keeps m_spyOriginal, see originalOfRestoredSpy().
         m_spyIdentifier = JSC::Identifier();
         m_spyAttributes = 0;
         leave(List::Spies);
@@ -1326,9 +1340,7 @@ __attribute__((minsize)) void JSMockFunction::didFinishTestFile(Zig::GlobalObjec
             Bun__FakeTimers__takeOffStaleFakes(globalObject);
         for (size_t i = 0; i < coveredSpies.size(); ++i) {
             auto* spy = uncheckedDowncast<JSMockFunction>(coveredSpies.at(i));
-            if (!spy->m_spyTarget)
-                continue;
-            if (hasRestored)
+            if (hasRestored && spy->m_spyTarget)
                 spy->enter(List::Spies);
             else // The file has put something else on the property, which isn't the spy's to undo.
                 spy->didUninstall();
@@ -2976,10 +2988,9 @@ BUN_DEFINE_HOST_FUNCTION(JSMock__jsNow, (JSC::JSGlobalObject * globalObject, JSC
 
 extern "C" void Bun__FakeTimers__setSystemTime(JSC::JSGlobalObject* globalObject, double ms);
 
-extern "C" bool JSMock__isRestoredSpy(JSC::EncodedJSValue value)
+extern "C" JSC::EncodedJSValue JSMock__originalOfRestoredSpy(JSC::EncodedJSValue value)
 {
-    auto* mock = dynamicDowncast<JSMockFunction>(JSValue::decode(value));
-    return mock && mock->isRestoredSpy();
+    return JSValue::encode(JSMockFunction::originalOfRestoredSpy(JSValue::decode(value)));
 }
 
 BUN_DEFINE_HOST_FUNCTION(JSMock__jsSetSystemTime, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))

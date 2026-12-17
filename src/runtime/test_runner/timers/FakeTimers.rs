@@ -22,7 +22,7 @@ use bun_ptr::CellExt as _;
 unsafe extern "C" {
     safe fn JSMock__setOverridenDateNow(global: &JSGlobalObject, value: f64);
     safe fn JSMock__getCurrentUnixTimeMs() -> f64;
-    safe fn JSMock__isRestoredSpy(value: JSValue) -> bool;
+    safe fn JSMock__originalOfRestoredSpy(value: JSValue) -> JSValue;
     safe fn JSMock__isInPreloadForAllTestFiles(global: &JSGlobalObject) -> bool;
 }
 
@@ -817,11 +817,9 @@ impl FakeTimers {
             });
         }
         for Replaced { api, original, .. } in uninstalled {
-            // Restored while the timers were faked, it has already put back what it replaced.
-            if JSMock__isRestoredSpy(original.get()) {
-                continue;
+            if let Some(original) = without_restored_spies(original.get()) {
+                api.put(global, original);
             }
-            api.put(global, original.get());
         }
         drives
     }
@@ -873,8 +871,8 @@ impl FakeTimers {
                 continue;
             }
             let replaced_now = this.replaced.with_taken(|replaced| {
-                let original = replaced.iter().find(|replaced| replaced.api == api)?.original.get();
-                (!JSMock__isRestoredSpy(original)).then_some(original)
+                let replaced = replaced.iter().find(|replaced| replaced.api == api)?;
+                without_restored_spies(replaced.original.get())
             });
             let original = match replaced_now {
                 Some(original) => original,
@@ -882,7 +880,7 @@ impl FakeTimers {
                     let installed = api.owner(global).get(global, api.property())?;
                     let installed = installed.unwrap_or(JSValue::UNDEFINED);
                     original_of(originals, installed)
-                        .filter(|&original| !JSMock__isRestoredSpy(original))
+                        .and_then(without_restored_spies)
                         .unwrap_or(installed)
                 }
             };
@@ -934,8 +932,7 @@ impl FakeTimers {
             let installed = Bun__FakeTimers__getDirect(global, owner, &name);
             if !timer_all().fake_timers.is_installed(installed)
                 && let Some(original) = original_of(originals, installed)
-                // It may return `undefined`. A stale fake sets real timers.
-                && !JSMock__isRestoredSpy(original)
+                && let Some(original) = without_restored_spies(original)
             {
                 api.put(global, original);
             }
@@ -1388,6 +1385,12 @@ impl FakeTimers {
 
 fn original_of(originals: JSValue, value: JSValue) -> Option<JSValue> {
     let original = Bun__FakeTimers__originalOf(originals, value);
+    (!original.is_empty()).then_some(original)
+}
+
+/// A spy that was restored while it was off its property may return `undefined`, so put back what it had replaced.
+fn without_restored_spies(value: JSValue) -> Option<JSValue> {
+    let original = JSMock__originalOfRestoredSpy(value);
     (!original.is_empty()).then_some(original)
 }
 

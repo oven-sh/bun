@@ -14,7 +14,7 @@ async function run(files: Record<string, string>, args: string[] = []) {
     ],
     env: bunEnv,
     cwd: String(dir),
-    stdout: "pipe",
+    stdout: "ignore",
     stderr: "pipe",
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
@@ -270,6 +270,29 @@ describe.concurrent("what a test file leaves for the next one", () => {
         `,
       },
     },
+    "fake timers that a preload turns on over a spy of the test file can be turned off": {
+      args: ["--preload", "./preload.ts"],
+      files: {
+        "preload.ts": `
+          import { beforeAll, jest } from "bun:test";
+          globalThis.realSetTimeout = setTimeout;
+          beforeAll(() => void jest.useFakeTimers());
+        `,
+        "a.test.ts": `
+          import { expect, jest, spyOn, test } from "bun:test";
+          spyOn(globalThis, "setTimeout");
+          test("a", () => expect(jest.isFakeTimers()).toBe(true));
+        `,
+        "b.test.ts": `
+          import { expect, jest, test } from "bun:test";
+          test("b", () => {
+            expect(jest.isFakeTimers()).toBe(true);
+            jest.useRealTimers();
+            expect(setTimeout).toBe(realSetTimeout);
+          });
+        `,
+      },
+    },
     "a clock that a preload sets in beforeEach() is off while the next file loads": {
       args: ["--preload", "./preload.ts"],
       files: {
@@ -364,13 +387,16 @@ describe("a spy that is restored while fake timers are on", () => {
   });
 });
 
-test("unstubAllGlobals() doesn't put back a spy that was restored", () => {
-  const real = fetch;
-  const spy = spyOn(globalThis, "fetch");
-  vi.stubGlobal("fetch", () => {});
-  spy.mockRestore();
-  expect(vi.unstubAllGlobals()).toBe(vi);
-  expect(fetch).toBe(real);
+describe.each(["fetch", "crypto"] as const)("unstubAllGlobals() puts back what a restored spy on %s replaced", name => {
+  test.each([1, 2])("after %d stubGlobal() call(s)", calls => {
+    const real = globalThis[name];
+    const spy = spyOn(globalThis, name);
+    vi.stubGlobal(name, {});
+    spy.mockRestore();
+    if (calls === 2) vi.stubGlobal(name, {});
+    expect(vi.unstubAllGlobals()).toBe(vi);
+    expect(globalThis[name]).toBe(real);
+  });
 });
 
 describe("a spy on a Proxy that refuses to delete it", () => {

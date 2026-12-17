@@ -201,6 +201,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn meaning_of_await_before_token(&mut self) -> AwaitOrYield {
         if self.fn_or_arrow_data_parse.await_is_undecided
             && self.fn_or_arrow_data_parse.allow_await == AwaitOrYield::AllowIdent
+            && !self.is_postfix_update()
             && !self.is_binary_operator()
             && self.is_start_of_expression()
             && !self.is_call_of_await()
@@ -218,6 +219,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && (self.source.path.text.ends_with(b".cjs")
                 || has_text(b"function await(")
                 || has_text(b"function await ("))
+    }
+
+    /// Whether the "++" or "--" belongs to the name before it: "await++" and not "await ++x".
+    fn is_postfix_update(&mut self) -> bool {
+        matches!(self.lexer.token, T::TPlusPlus | T::TMinusMinus)
+            && !self.lexer.has_newline_before
+            && !self.next_token_matches(|p| {
+                !p.lexer.has_newline_before
+                    && !p.is_binary_operator()
+                    && crate::parse::parse_prefix::can_start_operand(p.lexer.token)
+            })
     }
 
     fn meaning_of_await_at_statement_start(&mut self) -> AwaitOrYield {

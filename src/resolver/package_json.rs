@@ -203,6 +203,8 @@ pub enum SideEffects {
     /// "sideEffects": ["./file.js", "side_effects/*.js"]. Relative to the package, with `/` for `\`, which a glob reads as an escape.
     Listed {
         exact: bun_collections::HashMap<StringHashMapUnownedKey, ()>,
+        /// Of files in any folder.
+        names: Box<bun_collections::HashMap<StringHashMapUnownedKey, ()>>,
         globs: Vec<glob::Prepared<Box<[u8]>>>,
     },
 }
@@ -219,7 +221,7 @@ fn any_glob_matches(globs: &[glob::Prepared<Box<[u8]>>], path: &[u8]) -> bool {
 }
 
 impl SideEffects {
-    fn parse(json: &js_ast::Expr) -> SideEffects {
+    fn parse(json: &js_ast::Expr, dir: &[u8]) -> SideEffects {
         let js_ast::ExprData::EArrayJSON(array) = &json.data else {
             return match json.as_bool() {
                 Some(true) => SideEffects::True,
@@ -229,6 +231,7 @@ impl SideEffects {
         };
 
         let mut exact = bun_collections::HashMap::default();
+        let mut names = bun_collections::HashMap::default();
         let mut globs = Vec::new();
         for item in array.get().items().iter().filter_map(|item| item.as_str()) {
             // https://github.com/webpack/webpack/blob/ed175cd22f89eb9fecd0a70572a3fd0be028e77c/lib/optimize/SideEffectsFlagPlugin.js
@@ -237,19 +240,33 @@ impl SideEffects {
                 true => b".",
                 false => b"**",
             };
-            let pattern: &[u8] = &Path::join(&[start, &item]).into_portable();
+            let mut pattern = Path::join(&[start, &item]);
+            if bun_paths::climbs_out(pattern.as_bytes()) {
+                pattern = Path::relative(dir, &Path::join(&[dir, &pattern]));
+            }
+            let pattern: &[u8] = &pattern.into_portable();
+            // "../**" leads back into the package.
+            let pattern = core::iter::successors(Some(pattern), |it| it.strip_prefix(b"../"))
+                .find(|it| *it == b"**" || it.starts_with(b"**/"))
+                .unwrap_or(pattern);
 
             // "./[id].js" is a glob and the name of a file.
-            let _ = exact.insert(StringHashMapUnownedKey::init(pattern), ());
-            if strings::index_of_any(pattern, b"*?[{").is_some()
-                || glob::has_extglob_prefix(pattern)
-            {
+            let (set, key) = match pattern.strip_prefix(b"**/") {
+                Some(name) if !strings::contains_char(name, b'/') => (&mut names, name),
+                _ => (&mut exact, pattern),
+            };
+            let _ = set.insert(StringHashMapUnownedKey::init(key), ());
+            if strings::index_of_any(key, b"*?[{").is_some() || glob::has_extglob_prefix(key) {
                 globs.push(glob::Prepared::new(pattern.into()));
             }
         }
-        match exact.is_empty() {
+        match exact.is_empty() && names.is_empty() {
             true => SideEffects::False,
-            false => SideEffects::Listed { exact, globs },
+            false => SideEffects::Listed {
+                exact,
+                names: Box::new(names),
+                globs,
+            },
         }
     }
 }
@@ -262,11 +279,16 @@ impl PackageJSON {
             SideEffects::Unspecified if self.name.is_empty() => return None,
             SideEffects::Unspecified | SideEffects::True => js_ast::SideEffects::HasSideEffects,
             SideEffects::False => js_ast::SideEffects::NoSideEffectsPackageJson,
-            SideEffects::Listed { exact, globs } => {
+            SideEffects::Listed {
+                exact,
+                names,
+                globs,
+            } => {
                 let dir = bun_paths::dirname_or_root(self.source.path.text);
                 let relative = Path::relative(dir, path);
                 let relative = with_slashes(&relative);
                 if exact.contains_key(&StringHashMapUnownedKey::init(&relative))
+                    || names.contains_key(&StringHashMapUnownedKey::init(bun_paths::basename(path)))
                     || any_glob_matches(globs, &relative)
                 {
                     js_ast::SideEffects::HasSideEffects
@@ -615,7 +637,8 @@ impl PackageJSON {
         }
 
         if let Some(side_effects) = json.get(b"sideEffects") {
-            package_json.side_effects = SideEffects::parse(&side_effects);
+            let dir = bun_paths::dirname_or_root(json_source.path.text);
+            package_json.side_effects = SideEffects::parse(&side_effects, dir);
         }
 
         if INCLUDE_DEPENDENCIES == IncludeDependencies::Main

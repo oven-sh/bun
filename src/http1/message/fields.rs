@@ -259,6 +259,9 @@ impl MessageParser {
                     // llhttp, and so a proxy that uses it, reads this as another coding than `chunked`.
                     if self.lists_codings {
                         self.check_coding_after_chunked(cursor)?;
+                        if self.is_request() {
+                            self.flag_of_word = Flags::empty();
+                        }
                     }
                     cursor.bump();
                     AfterWord

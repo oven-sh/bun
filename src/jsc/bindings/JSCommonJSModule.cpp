@@ -2011,6 +2011,8 @@ struct KeptCommonJSText {
     ResolvedSource source {};
     JSValue thrown;
     JSC::Weak<JSCell> thrownCell;
+    // Without threads the fetch would have had a provider of its own, which runs once even in a cycle.
+    bool standsInForProvider { false };
     bool ignoreESModuleAnnotation { false };
 };
 
@@ -2043,10 +2045,14 @@ static JSCommonJSModule* createModuleObjectForImport(Zig::GlobalObject* globalOb
 
 // Each thread fetches a file for itself, and they find its one module in the require map. Where the data of a typed require has
 // that place, they find it on the data's module.
-static void setModuleBehindData(VM& vm, JSCommonJSModule* data, JSValue module)
+static void setModuleBehindData(VM& vm, JSCommonJSModule* data, JSCommonJSModule* module)
 {
-    if (data && threadsEnabled()) [[unlikely]]
-        data->putDirect(vm, WebCore::builtinNames(vm).dataPrivateName(), module, 0);
+    if (!data || !threadsEnabled()) [[likely]]
+        return;
+    // The file can assign to module.filename.
+    if (module)
+        module->putDirect(vm, WebCore::builtinNames(vm).pathPrivateName(), module->filename(), 0);
+    data->putDirect(vm, WebCore::builtinNames(vm).dataPrivateName(), module ? module : jsUndefined(), 0);
 }
 
 static JSCommonJSModule* moduleBehindData(Zig::GlobalObject* globalObject, JSModuleGraph* graph, JSCommonJSModule* data, JSString* key)
@@ -2055,7 +2061,7 @@ static JSCommonJSModule* moduleBehindData(Zig::GlobalObject* globalObject, JSMod
     JSValue value = vm.group()->hasThreads() ? data->getDirect(vm, WebCore::builtinNames(vm).dataPrivateName()) : JSValue();
     auto* module = value ? dynamicDowncast<JSCommonJSModule>(value) : nullptr;
     // The same data can be under two keys, or in the require.cache of two graphs.
-    return module && module->moduleGraph() == graph && JSValue::strictEqual(globalObject, module->filename(), key) ? module : nullptr;
+    return module && module->moduleGraph() == graph && JSValue::strictEqual(globalObject, module->getDirect(vm, WebCore::builtinNames(vm).pathPrivateName()), key) ? module : nullptr;
 }
 
 static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph*, bool ignoreESModuleAnnotation, RefPtr<JSC::SourceProvider>&&, std::unique_ptr<KeptCommonJSText>&&);
@@ -2113,12 +2119,11 @@ std::optional<JSC::SourceCode> createCommonJSModule(
         sourceOrigin = sourceProvider->sourceOrigin();
         if (holdsData && threadsEnabled() && vm.group()->hasThreads()) [[unlikely]] {
             // Already now, or another thread's fetch would make a second provider, which replaces the source map.
-            auto* module = createModuleObjectForImport(globalObject, graph, filename, filename, sourceProvider.copyRef(), false);
+            behindData = createModuleObjectForImport(globalObject, graph, filename, filename, WTF::move(sourceProvider), false);
             RETURN_IF_EXCEPTION(scope, {});
-            module->ignoreESModuleAnnotation = ignoreESModuleAnnotation;
-            setModuleBehindData(vm, moduleObject, module);
-        }
-        if (holdsData)
+            setModuleBehindData(vm, moduleObject, behindData);
+            moduleObject = behindData;
+        } else if (holdsData)
             providerBehindData = WTF::move(sourceProvider);
         else {
             moduleObject = createModuleObjectForImport(globalObject, graph, requireMapKey, filename, WTF::move(sourceProvider));
@@ -2133,6 +2138,8 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     std::unique_ptr<KeptCommonJSText> text;
     if (threadsEnabled()) [[unlikely]]
         text = KeptCommonJSText::create(moduleObject, providerBehindData.get(), (behindData || (entry == moduleObject && !claim.isCyclic())) && !isBuiltIn ? &source : nullptr);
+    if (text && behindData) [[unlikely]]
+        text->standsInForProvider = true;
     return commonJSModuleSyntheticSourceCode(sourceOrigin, sourceURL, graph, ignoreESModuleAnnotation, WTF::move(providerBehindData), WTF::move(text));
 }
 
@@ -2167,7 +2174,12 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                 JSMap* requireMap = requireMapOf(globalObject, graph.get());
                 JSValue entry = requireMap->get(globalObject, keyValue);
                 RETURN_IF_EXCEPTION(scope, nullptr);
-                if (text && entry.isUndefined() && !claim.isCyclic() && vm.group()->hasThreads()) [[unlikely]] {
+                const bool standsInForProvider = text && std::exchange(text->standsInForProvider, false);
+                const bool mayRunText = text && (standsInForProvider || !claim.isCyclic()) && vm.group()->hasThreads();
+                if (standsInForProvider && entry.isUndefined()) [[unlikely]] {
+                    provider = text->providerToRunAgain(globalObject);
+                    RETURN_IF_EXCEPTION(scope, nullptr);
+                } else if (mayRunText && entry.isUndefined()) [[unlikely]] {
                     text->addModuleAgain(globalObject, graph.get(), asString(keyValue));
                     RETURN_IF_EXCEPTION(scope, nullptr);
                     entry = requireMap->get(globalObject, keyValue);
@@ -2188,7 +2200,7 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                         // If it was made last, the file's source map goes with it.
                         if (provider)
                             unusedProvider = WTF::move(provider);
-                    } else if (!provider && text && !claim.isCyclic() && vm.group()->hasThreads()) {
+                    } else if (!provider && text && mayRunText) {
                         provider = text->providerToRunAgain(globalObject);
                         RETURN_IF_EXCEPTION(scope, nullptr);
                     }
@@ -2221,7 +2233,7 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                                     moduleObject->m_filename.get());
                             }
                             if (auto exception = scope.exception()) {
-                                setModuleBehindData(vm, dataOfTypedRequire, jsUndefined());
+                                setModuleBehindData(vm, dataOfTypedRequire, nullptr);
                                 if (vm.hasPendingTerminationException()) [[unlikely]]
                                     return nullptr;
                                 (void)scope.tryClearException();

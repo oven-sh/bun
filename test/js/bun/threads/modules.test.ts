@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, withoutAsanQuarantine } from "harness";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -1403,6 +1403,45 @@ describe("a file that is required as a path and imported", () => {
   );
 
   prints(
+    "runs once if it assigns to module.filename",
+    {
+      "main.cjs": importedTwice(`[runs, ours.value, theirs.value]`),
+      "file.cjs": `ran("file"); module.filename = "other.cjs"; module.exports = slow({ value: 1 });`,
+    },
+    [{ file: 1 }, 1, 1],
+  );
+
+  test.concurrent("keeps no more of its text once a thread has started", async () => {
+    const megabytes = 64;
+    const text = `// @bun @bun-cjs\n(function(exports) { exports.value = 1; /* ${Buffer.alloc(2 ** 22, "x")} */ })`;
+    using dir = tempDir("threads-modules-text", {
+      "main.cjs": `
+        const rss = () => (Bun.gc(true), process.memoryUsage.rss() / 2 ** 20);
+        if (process.argv[2] === "thread") new Thread(() => {}).join();
+        (async () => {
+          const before = rss();
+          for (let i = 0; i < ${megabytes / 4}; i++) {
+            const { value } = await import(require("./file" + i + ".cjs", { type: "file" }));
+            if (value !== 1) throw new Error("the file has not run");
+            rss();
+          }
+          console.log(rss() - before);
+        })();`,
+      ...Object.fromEntries(Array.from({ length: megabytes / 4 }, (_, i) => [`file${i}.cjs`, text])),
+    });
+    const [withThread, without] = await Promise.all(
+      ["thread", "none"].map(async mode => {
+        const env = withoutAsanQuarantine({ ...bunEnv, BUN_JSC_useJSThreads: "1" });
+        await using proc = Bun.spawn({ cmd: [bunExe(), "main.cjs", mode], cwd: String(dir), env, stderr: "pipe" });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+        return parseFloat(stdout);
+      }),
+    );
+    expect(withThread - without).toBeLessThan(megabytes / (isASAN || isDebug ? 2 : 3));
+  });
+
+  prints(
     "keeps its source map",
     {
       "main.cjs": importedTwice(`[ours.wasMapped, ours.isMapped()]`),
@@ -1443,8 +1482,31 @@ describe("a file that is required as a path and imported", () => {
     ["default", "value"],
   );
 
+  for (const [name, then] of [
+    ["evicted", ""],
+    ["evicted and required again", `require("./file.cjs", { type: "file" });`],
+  ]) {
+    prints(
+      `has its exports and its id if it is ${name} after a fetch in a cycle`,
+      {
+        "main.cjs": `onThread(() => {}); require("./file.cjs");`,
+        "file.cjs": `
+        ran("file");
+        exports.value = [runs.file, module.id === __filename];
+        if (runs.file === 1) {
+          delete require.cache[__filename];
+          require(__filename, { type: "file" });
+          print(require("./back.mjs").value);
+        }`,
+        "back.mjs": `import "./evict.cjs"; export { value } from "./file.cjs";`,
+        "evict.cjs": `exports.value = 1; for (const key of Object.keys(require.cache)) delete require.cache[key]; ${then}`,
+      },
+      [2, true],
+    );
+  }
+
   prints(
-    "does not run inside itself",
+    "does not run inside itself on the main thread",
     {
       "main.cjs": `onThread(() => {}); import("./file.cjs").then(() => print(runs));`,
       "file.cjs": `

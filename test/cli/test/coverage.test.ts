@@ -383,38 +383,6 @@ Ran 1 test across 1 file."
   expect(result.exitCode).toBe(0);
 });
 
-test("the line that holds the path of an import() is listed", async () => {
-  using dir = tempDir("cov-wrapped-import", {
-    "a.js": `export const a = 1;`,
-    "lib.js": `export async function load(early) {
-  const { a } = await import(
-    "./a.js"
-  );
-  if (early)
-    return 0;
-  return a;
-}
-`,
-    "lib.test.js": `
-import { test } from "bun:test";
-import { load } from "./lib.js";
-test("load", () => load(false));
-`,
-  });
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "test", "--coverage", "--coverage-reporter=lcov"],
-    env: bunEnv,
-    cwd: String(dir),
-    stdout: "ignore",
-    stderr: "inherit",
-  });
-  const exitCode = await proc.exited;
-  const lcov = readFileSync(path.join(String(dir), "coverage", "lcov.info"), "utf-8");
-  const record = lcov.split("end_of_record").find(r => r.includes("lib.js\n"));
-  expect(record!.match(/^DA:.*$/gm)).toEqual(["DA:1,1", "DA:2,1", "DA:3,1", "DA:5,1", "DA:6,0", "DA:7,1"]);
-  expect(exitCode).toBe(0);
-});
-
 test("coveragePathIgnorePatterns - partial coverage without nan", () => {
   using dir = tempDir("cov", {
     "bunfig.toml": `

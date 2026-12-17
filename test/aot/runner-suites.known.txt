@@ -115,8 +115,6 @@ test/js/bun/test/mock/mock-module.test.ts: requiring the original of a module in
 test/js/bun/test/mock/mock-module.test.ts: source phase imports > a module that found no module source in a mock is loaded again once the mock has ended
 test/js/bun/test/vitest-flavor.test.ts: [test] globals = "vitest" > is part of the transpiler cache key
 test/js/bun/test/import-meta-env.test.ts: import.meta.env > in other realms
-# The next one's `assert` loads chai from the disk, which the flag refuses in a compiled run.
-test/js/bun/test/vitest-flavor.test.ts: exports > "assert" is there with --disallow-code-generation-from-strings=strict
 # These ask about the transpiler cache, which a compiled run doesn't use: they say nothing about compiled code.
 test/js/bun/test/test-auto-import-jest-globals.test.js: the transpiler cache > caches a test file: 
 test/js/bun/test/test-auto-import-jest-globals.test.js: the transpiler cache > caches a test file: import { jest } from "@jest/globals";

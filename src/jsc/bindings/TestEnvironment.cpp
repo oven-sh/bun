@@ -7,7 +7,6 @@
 #include "GeneratedDomContext.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/AOTRealmStartup.h>
-#include <JavaScriptCore/ProxyObject.h>
 
 const JSC::GlobalObjectMethodTable& methodTableOfProgram(int32_t executionContextId);
 
@@ -23,37 +22,6 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue Bun__TestGlobals__g
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(Bun::DeclaredModuleLoad::requireForCommandLine(globalObject, Bun::InternalModuleRegistry::InternalTestGlobals)));
-}
-
-JSC_DEFINE_CUSTOM_GETTER(trapOfChaiStandIn, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue, JSC::PropertyName trap))
-{
-    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
-    JSC::JSValue traps = Bun::DeclaredModuleLoad::requireForCommandLine(defaultGlobalObject(globalObject), Bun::InternalModuleRegistry::InternalTestChai);
-    RETURN_IF_EXCEPTION(scope, {});
-    RELEASE_AND_RETURN(scope, JSC::JSValue::encode(traps.get(globalObject, trap)));
-}
-
-JSC_DEFINE_HOST_FUNCTION(throwChaiIsMissing, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
-{
-    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
-    return JSC::throwVMError(globalObject, scope, "\"assert\" and \"should\" from \"vitest\" need the package \"chai\""_s);
-}
-
-// See src/js/internal/test/chai.ts, which loads when the first trap is read.
-extern "C" [[ZIG_EXPORT(check_slow)]] void Bun__TestChai__putStandIns(Zig::GlobalObject* globalObject, JSC::EncodedJSValue vitest)
-{
-    auto& vm = JSC::getVM(globalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* handler = JSC::constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());
-    auto* trap = JSC::CustomGetterSetter::create(vm, trapOfChaiStandIn, nullptr);
-    for (auto name : { "apply"_s, "defineProperty"_s, "deleteProperty"_s, "get"_s, "getOwnPropertyDescriptor"_s, "has"_s, "ownKeys"_s, "set"_s })
-        handler->putDirectCustomAccessor(vm, JSC::Identifier::fromString(vm, name), trap, JSC::PropertyAttribute::CustomValue | JSC::PropertyAttribute::ReadOnly);
-    for (auto name : { "assert"_s, "should"_s }) {
-        auto* target = JSC::JSFunction::create(vm, globalObject, 0, name, throwChaiIsMissing, JSC::ImplementationVisibility::Public);
-        auto* standIn = JSC::ProxyObject::create(globalObject, target, handler);
-        RETURN_IF_EXCEPTION(scope, );
-        asObject(JSC::JSValue::decode(vitest))->putDirect(vm, JSC::Identifier::fromString(vm, name), standIn);
-    }
 }
 
 namespace Bun {

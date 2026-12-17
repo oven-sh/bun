@@ -5,7 +5,7 @@ use bun_ast::expr::Data;
 use bun_ast::stmt::Data as StmtData;
 use bun_ast::{G, Stmt};
 use bun_core::strings;
-use bun_jsc::{JSGlobalObject, JSValue, JsError, JsResult};
+use bun_jsc::{JSGlobalObject, JSValue, JsResult};
 
 use super::pretty_format;
 
@@ -24,19 +24,12 @@ pub(crate) enum ContextParameter {
     TextLeftOut,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CustomToString {
-    ComesFirst,
-    Ignored,
-}
-
 pub(crate) const TEXT_LEFT_OUT: &str = "fixtures are chosen by the properties that a callback destructures, and this build has no function source to read them from (--no-compile-function-source)";
 
 unsafe extern "C" {
     safe fn Bun__JSFunction__sourceFromParameters(
         function: JSValue,
         is_arrow_function: &mut bool,
-        has_custom_to_string: &mut bool,
     ) -> bun_core::String;
     safe fn Bun__JSFunction__compiledSource(
         function: JSValue,
@@ -47,26 +40,18 @@ unsafe extern "C" {
 impl ContextParameter {
     pub(crate) fn of(global: &JSGlobalObject, function: JSValue, index: usize) -> JsResult<ContextParameter> {
         match Self::of_engine_text(function, index) {
-            Some(parameter) => Ok(parameter),
-            None => Self::of_to_string(global, function, index),
+            ContextParameter::Other(_) => Self::of_to_string(global, function, index),
+            parameter => Ok(parameter),
         }
     }
 
-    /// Runs no JavaScript. `None` for a function whose `toString` is not the built-in, or whose lookup threw: `of_to_string` is next.
-    pub(crate) fn of_engine_text(function: JSValue, index: usize) -> Option<ContextParameter> {
-        Self::of_source(function, index, CustomToString::ComesFirst)
-    }
-
+    /// Runs no JavaScript.
     #[optimize(size)]
-    fn of_source(function: JSValue, index: usize, custom: CustomToString) -> Option<ContextParameter> {
+    pub(crate) fn of_engine_text(function: JSValue, index: usize) -> ContextParameter {
         let mut is_arrow_function = false;
-        let mut has_custom_to_string = false;
-        let from_parameters = Bun__JSFunction__sourceFromParameters(function, &mut is_arrow_function, &mut has_custom_to_string);
-        if has_custom_to_string && custom == CustomToString::ComesFirst {
-            return None;
-        }
+        let from_parameters = Bun__JSFunction__sourceFromParameters(function, &mut is_arrow_function);
         if from_parameters.is_dead() {
-            return Some(Self::of_compiled(function, index));
+            return Self::of_compiled(function, index);
         }
         let from_parameters = from_parameters.to_utf8();
         // An async generator or async arrow accepts any body, except that `super.x` and `this.#x` need a class.
@@ -76,38 +61,21 @@ impl ContextParameter {
         } else {
             [(b"(async function*", b")"), (b"(class{async*m", b"})")]
         };
-        Some(
-            around
-                .iter()
-                .find_map(|(before, after)| {
-                    let text = [before, from_parameters.slice(), after].concat();
-                    Self::parse(&text, bun_ast::Loader::Js, is_arrow_function, index)
-                        .map(|function| function.unwrap_or(ContextParameter::Absent))
-                })
-                .unwrap_or(ContextParameter::Other(None)),
-        )
+        around
+            .iter()
+            .find_map(|(before, after)| {
+                let text = [before, from_parameters.slice(), after].concat();
+                Self::parse(&text, bun_ast::Loader::Js, is_arrow_function, index)
+                    .map(|function| function.unwrap_or(ContextParameter::Absent))
+            })
+            .unwrap_or(ContextParameter::Other(None))
     }
 
-    /// Vitest reads the parameters from what `toString()` returns, which a wrapper sets to the text of the function it wraps.
+    /// A wrapper like `(...args) => inner(...args)` sets `toString()` to the text of the function it wraps, which Vitest reads.
+    /// Only for a callback whose own parameter is `Other`, which every caller refuses. lodash's `partial()` shows the text
+    /// of a function whose parameters it fills in itself.
     #[cold]
     pub(crate) fn of_to_string(global: &JSGlobalObject, function: JSValue, index: usize) -> JsResult<ContextParameter> {
-        let shown = Self::of_shown_text(global, function, index)?;
-        if !matches!(shown, ContextParameter::Other(_) | ContextParameter::Absent) {
-            return Ok(shown);
-        }
-        // The text destructures nothing, so it can be a label, or a function whose parameters the wrapper fills in itself.
-        let own = Self::of_source(function, index, CustomToString::Ignored);
-        if global.has_exception() {
-            return Err(JsError::Thrown);
-        }
-        Ok(own.filter(|own| !matches!(own, ContextParameter::Other(_) | ContextParameter::TextLeftOut)).unwrap_or(shown))
-    }
-
-    fn of_shown_text(global: &JSGlobalObject, function: JSValue, index: usize) -> JsResult<ContextParameter> {
-        // Thrown by the lookup in `of_engine_text`.
-        if global.has_exception() {
-            return Err(JsError::Thrown);
-        }
         let function = function.without_async_context();
         let to_string = pretty_format::member(global, function, "toString")?;
         if !to_string.is_callable() {

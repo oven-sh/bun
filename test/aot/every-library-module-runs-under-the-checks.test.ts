@@ -35,7 +35,6 @@ const heldByNoExecutable = new Set<string>([
   "internal:serve_cli",
   "internal:process/pre_execution",
   "internal:test/binding",
-  "internal:test/chai",
   "internal:test/environment",
   "internal:test/globals",
   // Their names resolve only under a flag of the command line.

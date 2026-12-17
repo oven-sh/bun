@@ -518,10 +518,7 @@ In `bun test`, `"vitest"` is a built-in module, like `"bun:test"` and `"@jest/gl
 
 `"vitest"` also exports `suite`, `vitest`, `onTestFailed`, `assertType` and `TestRunner.getCurrentTest()`, which returns the running test's [`task`](#test-context). `TestRunner.getCurrentSuite()` returns the collector of the `describe` block whose callback is running, or of the file: its `tasks` are the tests and the collectors of the blocks registered in it so far. Of Vitest's collector, it has `type`, `name`, `mode`, `suite`, `file` and `tasks`. `tasks` is a view: a change to the array doesn't change which tests run. A test that `-t` filters out is listed with the mode `"skip"` as soon as it is registered. `"vitest"` exports `inject` too, which always returns `undefined`, because `bun test` has no `provide` option or global setup file to provide a value.
 
-`"vitest"` also exports chai's `assert` and `should`. They come from the `chai` package in your `node_modules`, which Vitest depends on. If `chai` isn't there, as with pnpm, Bun uses the copy next to `vitest`.
-
-- `import { assert } from "vitest"` gives chai's own function, and fails if chai isn't installed.
-- Any other import, such as `import * as` or a package that re-exports `"vitest"`, gives a proxy that loads the test file's chai when you first use it. It behaves the same, but isn't `===` to chai's function.
+`import { assert, should } from "vitest"` imports them from the `chai` package in your `node_modules`, which Vitest depends on. If `chai` isn't there, as with pnpm, Bun looks next to the installed `vitest`. They aren't available through `import * as`, `import()` or a re-export of `"vitest"`.
 
 In a file that imports from `"vitest"`, the globals (`test`, `describe`, `beforeEach`, ...) come from `"vitest"` too. Set [`globals = "vitest"`](/test/configuration#globals) in `bunfig.toml` to do that for every file.
 
@@ -552,7 +549,7 @@ A directive in one file of your project does the same as the `types` entry:
 - Load an entry only after you uninstall `vitest`. The entry and the package declare the same module, and their declarations conflict.
 - The types follow Vitest 5, where `Matchers` and `Assertion` have two type parameters, `R` and `T`. TypeScript rejects a `declare module "vitest"` block that declares them with Vitest 4's `<T = any>`.
 - The types declare what `bun test` implements. Vitest's other entry points, such as `vitest/node` and `vitest/config`, have no types, because Bun doesn't have those modules.
-- `assert` and `should` get their types from `@types/chai`. Without it, they are `any`.
+- `assert` and `should` get their types from `@types/chai`. Without it, they are `any`. TypeScript accepts them through any kind of import, but only a named import works at run time.
 - `inject()` has the type `ProvidedContext[key] | undefined`, because it returns `undefined`.
 
 ## Promises

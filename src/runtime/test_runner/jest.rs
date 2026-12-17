@@ -393,7 +393,6 @@ pub(crate) mod Jest {
                     create_hook(global_object, GenericHookTag::OnTestFailed, flavor, JSValue::UNDEFINED)?,
                 );
                 module.put(global_object, b"suite", describe_scope_functions);
-                jsc::cpp::Bun__TestChai__putStandIns(global_object, module)?;
                 module.put(global_object, b"TestRunner", crate::test_runner::test_context::create_test_runner(global_object));
                 if let Some(shared) = module.get(global_object, "vi")? {
                     let vi = JSValue::create_empty_object(global_object, 64);

@@ -59,11 +59,9 @@ export default b.declarations(
     "Bun.resolve",
     "Bun.resolveSync",
   ]),
-  // import() of a graph, the handlers under ".js" and the like: (module, filename) => .., and the proxies that load chai.
+  // import() of a graph, and the handlers under ".js" and the like: (module, filename) => ..
   marked("ReadLoadsCodeByName", [
     "Bun.ModuleGraph",
-    "bun:test/vitest.assert",
-    "bun:test/vitest.should",
     "%ModuleRequire%.extensions",
     "%ModuleRequirePrototype%.extensions",
     "node:module._extensions",

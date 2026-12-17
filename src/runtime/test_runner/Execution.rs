@@ -1233,8 +1233,7 @@ fn step_sequence_one(
                     // An around hook's first parameter is `runTest` or `runSuite`.
                     let index = usize::from(next_item.around.is_some());
                     let read = match ContextParameter::of_engine_text(callback, index) {
-                        Some(read) => read,
-                        None => match BunTest::enter_callback(buntest, global_this, &callback_data, || {
+                        ContextParameter::Other(_) => match BunTest::enter_callback(buntest, global_this, &callback_data, || {
                             ContextParameter::of_to_string(global_this, callback, index)
                         }) {
                             Ok(read) => read,
@@ -1244,6 +1243,7 @@ fn step_sequence_one(
                                 return Ok(None); // run again
                             }
                         },
+                        read => read,
                     };
                     parameter.get_or_init(|| read)
                 }

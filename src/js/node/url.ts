@@ -1163,7 +1163,7 @@ function encodePathChar(ch: string) {
 function createFileURL(filepath: string, windows: boolean, hostname?: string) {
   let outURL: URL;
   try {
-    const pathname = windows ? filepath.replace(/\\/g, "/") : filepath;
+    const pathname = windows ? filepath.replaceAll("\\", "/") : filepath;
     outURL = new URL("file://" + pathname.replace(encodePathCharsRe, encodePathChar));
   } catch {
     throw $ERR_INVALID_URL(filepath);

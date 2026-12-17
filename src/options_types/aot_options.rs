@@ -164,7 +164,7 @@ pub struct ReplacedByTests {
     pub builtins: Vec<u32>,
     /// The test files, as the runner has found them.
     pub test_files: Vec<Vec<u8>>,
-    /// The file of each `--preload`. One that nothing resolves: as it is written.
+    /// The file of each `--preload`, without and with the `"threads"` condition. One that nothing resolves: as it is written.
     pub preloads: Vec<Vec<u8>>,
 }
 

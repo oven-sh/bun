@@ -200,27 +200,88 @@ describe.concurrent("bun test", () => {
   );
 
   test.each([
-    ["--useJSThreads", "threads", { stderr: expect.stringContaining("1 pass"), exitCode: 0 }],
-    ["--useJSThreads", "plain", { stderr: expect.stringContaining("no test files are affected"), exitCode: 0 }],
-    ["--aot --useJSThreads", "threads", endOfCompiledTestRun(1)],
-    ["--aot", "plain", endOfCompiledTestRun(1)],
+    ["--useJSThreads", {}, "threads", { stderr: expect.stringContaining("1 pass"), exitCode: 0 }],
+    ["--useJSThreads", {}, "plain", { stderr: expect.stringContaining("no test files are affected"), exitCode: 0 }],
+    ["--bail", { BUN_JSC_useJSThreads: "1" }, "threads", { stderr: expect.stringContaining("1 pass"), exitCode: 0 }],
+    ["--aot --useJSThreads", {}, "threads", endOfCompiledTestRun(1)],
+    ["--aot --useJSThreads", { BUN_JSC_useJSThreads: "0" }, "threads", endOfCompiledTestRun(1)],
+    ["--aot", {}, "plain", endOfCompiledTestRun(1)],
+    ["--aot", { BUN_JSC_useJSThreads: "1" }, "plain", endOfCompiledTestRun(1)],
   ])(
-    "--changed with %s, after a change to the %s file",
-    async (flags, folder, end) => {
+    "--changed with %s and %j, after a change to the %s file",
+    async (flags, variables, folder, end) => {
       using it = await compiledProject({
         "package.json": JSON.stringify({ imports: { "#parts/*": either("./threads/*", "./plain/*") } }),
         "threads/a.mjs": `export default "threads";`,
         "plain/a.mjs": `export default "plain";`,
         "a.test.js": `
           const parts = import.meta.glob("#parts/*.mjs", { eager: true });
-          test("parts", () => new Thread(() => console.log(parts)).join());`,
+          test("parts", () => ${"BUN_JSC_useJSThreads" in variables ? "console.log(parts)" : "new Thread(() => console.log(parts)).join()"});`,
         "empty.gitconfig": "",
       });
-      const env = { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(it.cwd, "empty.gitconfig") };
+      const env = { ...variables, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(it.cwd, "empty.gitconfig") };
       for (const args of ["init", "add .", "-c user.name=test -c user.email=test@example.com commit -m first"])
         await it.succeed(["git", ...args.split(" ")], env);
       await Bun.write(join(it.cwd, folder, "a.mjs"), `export default "changed";`);
       expect(await it.spawn([bunExe(), "test", ...flags.split(" "), "--changed"], env)).toMatchObject(end);
+    },
+    compiles,
+  );
+
+  test.each([
+    ["--aot", "acbd"],
+    ["--aot --useJSThreads", "abcd"],
+    ["--aot --conditions=threads", "abcd"],
+  ])(
+    "%s --shard runs the files that it has compiled",
+    async (flags, order) => {
+      const large = `export default "${Buffer.alloc(1_000_000, "x")}";`;
+      const testOf = (name: string) => `
+        import text from "#parts/${name}.mjs";
+        test("part", () => new Thread(() => console.log("ran", import.meta.file, text.length)).join());`;
+      using it = await compiledProject({
+        "package.json": JSON.stringify({ imports: { "#parts/*": either("./threads/*", "./plain.mjs") } }),
+        "threads/one.mjs": large,
+        "threads/two.mjs": large,
+        "plain.mjs": `export default "";`,
+        "a.test.js": testOf("one"),
+        "b.test.js": testOf("one"),
+        "c.test.js": testOf("two"),
+        "d.test.js": testOf("two"),
+      });
+      let printed = "";
+      for (const shard of ["1/2", "2/2"]) {
+        const { stdout, ...end } = await it.spawn([bunExe(), "test", ...flags.split(" "), `--shard=${shard}`]);
+        expect(end).toEqual(endOfCompiledTestRun(2));
+        printed += stdout;
+      }
+      expect(printed.match(/^ran .*/gm)).toEqual(
+        isHardened ? null : [...order].map(name => `ran ${name}.test.js 1000000`),
+      );
+    },
+    compiles,
+  );
+
+  test.each([
+    ["new Thread(() => seen).join()", {}, "threads"],
+    ["seen", { BUN_JSC_useJSThreads: "1" }, "plain"],
+  ])(
+    "--aot knows the file of a preload, with %s and %j",
+    async (value, env, variant) => {
+      const preload = (name: string) =>
+        `import data from "../../d.dat" with { type: "text" }; globalThis.seen = ["${name}", data];`;
+      using it = await compiledProject({
+        ...manifest("setup", { exports: either("./threads.mjs", "./plain.mjs") }),
+        "node_modules/setup/threads.mjs": preload("threads"),
+        "node_modules/setup/plain.mjs": preload("plain"),
+        "d.dat": "text",
+        "a.test.js": `
+          import data from "./d.dat" with { type: "file" };
+          test("preload", () => expect([typeof data, ${value}]).toEqual(["string", ["${variant}", "text"]]));`,
+      });
+      expect(await it.spawn([bunExe(), "test", "--aot", "--preload", "setup", "a.test.js"], env)).toMatchObject(
+        endOfCompiledTestRun(1),
+      );
     },
     compiles,
   );

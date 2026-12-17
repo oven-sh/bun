@@ -1828,6 +1828,20 @@ impl<'a> LinkerContext<'_, 'a> {
         }
     }
 
+    /// What `import.meta.main` is in the code of `source_index` that `chunk` gets. Only an
+    /// entry point still has the read here: the parser made `false` of it in every other file.
+    pub(crate) fn main_read(&self, source_index: u32, chunk: &Chunk) -> js_printer::MainRead {
+        // Without code splitting, the output of an entry point has a copy of each entry point
+        // that it imports. The copy is not the main module when that output runs.
+        if chunk.is_entry_point() && !chunk.is_entry_point_file(source_index) {
+            return js_printer::MainRead::Literal(false);
+        }
+        // With code splitting, an entry point that another one imports is in a chunk that both
+        // outputs import, and the chunk answers for itself: `false` in Bun, `undefined` in a
+        // browser, and `true` in an ES module of Node.js (`__require.main == __require.module`).
+        js_printer::MainRead::Own
+    }
+
     pub(crate) fn print_code_for_file_in_chunk_js(
         &self,
         r: renamer::Renamer,
@@ -1842,6 +1856,7 @@ impl<'a> LinkerContext<'_, 'a> {
         source_index: Index,
         source: &Source,
         module_info: Option<&mut crate::analyze_transpiled_module::ModuleInfo>,
+        main_read: js_printer::MainRead,
     ) -> js_printer::PrintResult {
         let parts_to_print = &[Part {
             stmts: bun_ast::StoreSlice::new_mut(out_stmts),
@@ -1908,6 +1923,7 @@ impl<'a> LinkerContext<'_, 'a> {
                 && self.options.output_format == Format::Cjs,
             print_dce_annotations: self.options.emit_dce_annotations,
             has_run_symbol_renamer: true,
+            main_read,
             inline_script: ast.target == Target::Browser,
 
             to_esm_ref,

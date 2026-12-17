@@ -2827,6 +2827,97 @@ describe("bundler", () => {
       api.expectFile("/out.js").toMatch(/[^\.:]module/); // `.module` and `node:module` are not ok.
     },
   });
+  // https://github.com/oven-sh/bun/issues/51007
+  // The output of an entry point has a copy of every entry point that it imports. A copy is
+  // not the main module of the file that runs.
+  {
+    const mainChecks = `[import.meta.main, !import.meta.main, require.main === module, require.main !== module]`;
+    const files = {
+      "/alpha.ts": `
+        export const value = 42;
+        console.log("alpha", ...${mainChecks});
+      `,
+      "/beta.ts": `
+        import { value } from "./alpha.ts";
+        console.log("beta", value, ...${mainChecks});
+      `,
+    };
+    const run = [
+      { file: "/out/alpha.js", stdout: "alpha true false true false" },
+      { file: "/out/beta.js", stdout: "alpha false true false true\nbeta 42 true false true false" },
+    ];
+    for (const target of ["bun", "node"] as const) {
+      for (const format of ["esm", "cjs"] as const) {
+        itBundled(`edgecase/ImportMetaMainOfImportedEntryPoint+${target}+${format}`, {
+          files,
+          entryPoints: ["/alpha.ts", "/beta.ts"],
+          outdir: "/out",
+          target,
+          format,
+          run,
+        });
+      }
+      // With code splitting, the module of alpha is in a chunk that both outputs import. The
+      // chunk reads its own `import.meta.main`, which Bun never makes true. In Node.js it is
+      // `__require.main == __require.module`, which is true in every ES module.
+      itBundled(`edgecase/ImportMetaMainOfImportedEntryPointSplitting+${target}`, {
+        todo: true, // the chunk has to ask whether the output of alpha is the file that runs
+        files,
+        entryPoints: ["/alpha.ts", "/beta.ts"],
+        outdir: "/out",
+        target,
+        splitting: true,
+        run: run.map(expected => ({ ...expected, runtime: target })),
+      });
+    }
+    itBundled("edgecase/ImportMetaMainOfImportedEntryPointMinified", {
+      files,
+      entryPoints: ["/alpha.ts", "/beta.ts"],
+      outdir: "/out",
+      target: "bun",
+      minifySyntax: true,
+      minifyWhitespace: true,
+      run,
+    });
+    const reached = {
+      Require: `const { value } = require("./alpha.ts");`,
+      ExportFrom: `export * from "./alpha.ts"; import { value } from "./alpha.ts";`,
+      DynamicImport: `const { value } = await import("./alpha.ts");`,
+    };
+    for (const [how, statement] of Object.entries(reached)) {
+      itBundled(`edgecase/ImportMetaMainOfEntryPointReachedBy${how}`, {
+        files: {
+          "/alpha.ts": files["/alpha.ts"],
+          "/beta.ts": `${statement}\nconsole.log("beta", value, import.meta.main);`,
+        },
+        entryPoints: ["/alpha.ts", "/beta.ts"],
+        outdir: "/out",
+        target: "bun",
+        run: [
+          { file: "/out/alpha.js", stdout: "alpha true false true false" },
+          { file: "/out/beta.js", stdout: "alpha false true false true\nbeta 42 true" },
+        ],
+      });
+    }
+    // A CommonJS entry point that another one requires is in a `__commonJS` wrapper in its own
+    // output too. `module` is the module of the output there, not the one of the wrapper.
+    for (const target of ["bun", "node"] as const) {
+      itBundled(`edgecase/RequireMainOfRequiredCommonJSEntryPoint+${target}`, {
+        files: {
+          "/alpha.js": `module.exports.value = 42; if (require.main === module) console.log("alpha");`,
+          "/beta.js": `const { value } = require("./alpha.js"); if (require.main === module) console.log("beta", value);`,
+        },
+        entryPoints: ["/alpha.js", "/beta.js"],
+        outdir: "/out",
+        target,
+        format: "cjs",
+        run: [
+          { file: "/out/alpha.js", stdout: "alpha" },
+          { file: "/out/beta.js", stdout: "beta 42" },
+        ],
+      });
+    }
+  }
   itBundled("edgecase/IdentifierInEnum#13081", {
     files: {
       "/entry.ts": `

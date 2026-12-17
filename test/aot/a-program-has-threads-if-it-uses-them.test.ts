@@ -656,6 +656,8 @@ describe("types", () => {
     ["need no reference", uses, []],
     ["are added to the Lock of the DOM", `/// <reference lib="dom" />` + uses, []],
     ["are not there without threads", `export const Local = ThreadLocal;`, ["TS2304"]],
+    ["let a ThreadLocal hold anything", uses + `const l = new ThreadLocal(); l.value = []; l.value.push(1);`, []],
+    ["keep the argument of a ThreadLocal", uses + `new ThreadLocal<number>().value = "";`, ["TS2322"]],
     ["come with another class", `export const local = new ThreadLocal();`, []],
     ["come with globalThis.Thread", `const c = new Condition(); new globalThis.Thread(() => c.notify()).join();`, []],
     ["come with a pattern", `const { Thread: T } = globalThis; new T(() => new ThreadLocal<number>());`, []],

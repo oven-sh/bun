@@ -111,14 +111,14 @@ declare var Condition: {
  *
  * @experimental
  */
-interface ThreadLocal<T = unknown> {
+interface ThreadLocal<T = any> {
   /** `undefined` until the calling thread sets it. */
   value: T | undefined;
 }
 
 declare var ThreadLocal: {
   readonly prototype: ThreadLocal;
-  new <T = unknown>(): ThreadLocal<T>;
+  new <T = any>(): ThreadLocal<T>;
 };
 
 /** Thrown when a thread uses an object that belongs to another thread. */

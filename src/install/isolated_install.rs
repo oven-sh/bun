@@ -750,8 +750,7 @@ fn build_store(
             // workspace is a reference too.
             let node_tag = pkg_resolutions[node_pkg_id].tag;
             // A `workspace:` path outside the root's `workspaces` has no row, so no node below the
-            // root. Its references are left as they were: each expands the dependencies, and the
-            // version of the dependency says which of them can share a node.
+            // root. Its references are left as they were: each expands the dependencies.
             let mut is_rootless = false;
             skip_dependencies = match node_tag {
                 ResolutionTag::Root => true,
@@ -856,10 +855,9 @@ fn build_store(
                         break 'dont_dedupe;
                     }
 
-                    if is_rootless
-                        && (dedupe_dep.version.tag() == VersionTag::Workspace)
-                            != is_workspace_version
-                    {
+                    // The second pass tells a `workspace:` reference from any other reference
+                    // (`joins_owner`), so the two do not share a node.
+                    if (dedupe_dep.version.tag() == VersionTag::Workspace) != is_workspace_version {
                         break 'dont_dedupe;
                     }
 
@@ -1265,9 +1263,7 @@ fn build_store(
         let dep_id = node_dep_ids[entry.node_id].get();
         let entry_parent_id = entry.entry_parent_id.get();
 
-        // Set for the first reference to a workspace that the root did not queue. The reference
-        // gets no entry of its own: as before the workspace's node moved below the root, its
-        // dependents link to its one entry and wait for its scripts.
+        // Set for the first reference that joins the entry of its workspace. See `joins_owner`.
         let mut joined_owner: Option<store::entry::Id> = None;
 
         let dedupe_entry = dedupe.entry(pkg_id);
@@ -1277,10 +1273,35 @@ fn build_store(
             let curr_peers = &node_peers[entry.node_id];
             let curr_dep = &dependencies[curr_dep_id];
 
+            // For a reference to a workspace, the entry of the workspace's `workspaces` row.
+            let owner = if pkg_resolutions[pkg_id].tag == ResolutionTag::Workspace
+                && !curr_dep.behavior.is_workspace()
+            {
+                let mut rows = existing.get().iter();
+                let row = rows.find(|info| dependencies[info.dep_id].behavior.is_workspace());
+                row.map(|row| row.entry_id)
+            } else {
+                None
+            };
+            // A `workspace:` reference gets an entry of its own, which only links the folder. Any
+            // other reference gets none: the dependent links to the entry of the workspace and,
+            // if it is a workspace too, waits for its scripts. That is what these dependencies
+            // did when their nodes expanded the workspace, and what every dependency on a
+            // workspace that the root did not queue did.
+            let joins_owner = owner.is_some()
+                && (curr_dep.version.tag() != VersionTag::Workspace
+                    || (unselected_members.binary_search_by_key(&pkg_id, |member| member.0))
+                        .is_ok());
+
             for info in existing.get() {
                 let existing_dep = &dependencies[info.dep_id];
 
                 if existing_dep.behavior.is_workspace() != curr_dep.behavior.is_workspace() {
+                    continue;
+                }
+
+                // After the first reference that joined, `info` can name the workspace's entry.
+                if joins_owner != (owner == Some(info.entry_id)) {
                     continue;
                 }
 
@@ -1318,14 +1339,8 @@ fn build_store(
             }
 
             // nothing matched - create a new entry
-            let is_unselected = |member: &(PackageID, DependencyID)| member.0.cmp(&pkg_id);
-            if !curr_dep.behavior.is_workspace()
-                && unselected_members.binary_search_by(is_unselected).is_ok()
-            {
-                let mut owners = existing.get().iter();
-                let owner = owners.find(|info| dependencies[info.dep_id].behavior.is_workspace());
-                debug_assert!(owner.is_some());
-                joined_owner = owner.map(|owner| owner.entry_id);
+            if joins_owner {
+                joined_owner = owner;
             }
         }
 

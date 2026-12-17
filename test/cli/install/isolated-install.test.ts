@@ -2725,6 +2725,29 @@ describe.concurrent("lifecycle scripts of workspace members", () => {
       members: { app: { lib: "workspace:*" }, lib: { other: "workspace:*" }, other: { lib: "workspace:*" } },
     },
   ])("--filter: run after the scripts of $shape that the member depends on", async ({ members }) => {
+    const packageDir = await installMembers(members, { packages: ["packages/*"] }, ["--filter", "app"]);
+
+    expect(await file(join(packageDir, "packages", "app", "built.txt")).text()).toBe("built");
+  });
+
+  // `catalog:` is not a link to the member's folder only, as `workspace:` is: with or without --filter, the
+  // dependent waits.
+  test.each([
+    {
+      shape: "is its only dependent",
+      members: { app: { lib: "catalog:" }, lib: {} },
+    },
+    {
+      shape: "comes after a workspace: dependency on the member",
+      members: { aaa: { lib: "workspace:*" }, app: { lib: "catalog:" }, lib: {} },
+    },
+  ])("run after the scripts of a member that a catalog: dependency resolves to: $shape", async ({ members }) => {
+    const packageDir = await installMembers(members, { packages: ["packages/*"], catalog: { lib: "^1.0.0" } }, []);
+
+    expect(await file(join(packageDir, "packages", "app", "built.txt")).text()).toBe("built");
+  });
+
+  async function installMembers(members: Record<string, object>, workspaces: object, packages: string[]) {
     const scripts: Record<string, string | undefined> = {
       app: "cp ../lib/built.txt built.txt",
       lib: `${bunExe()} build.js`,
@@ -2733,7 +2756,7 @@ describe.concurrent("lifecycle scripts of workspace members", () => {
     const { packageDir } = await registry.createTestDir({
       bunfigOpts: { linker: "isolated" },
       files: {
-        "package.json": JSON.stringify({ name: "root", workspaces: ["packages/*"] }),
+        "package.json": JSON.stringify({ name: "root", workspaces }),
         "packages/lib/build.js": build,
         ...Object.fromEntries(
           Object.entries(members).map(([name, dependencies]) => [
@@ -2749,10 +2772,9 @@ describe.concurrent("lifecycle scripts of workspace members", () => {
       },
     });
 
-    await runBunInstall(installEnv(packageDir), packageDir, { packages: ["--filter", "app"] });
-
-    expect(await file(join(packageDir, "packages", "app", "built.txt")).text()).toBe("built");
-  });
+    await runBunInstall(installEnv(packageDir), packageDir, { packages });
+    return packageDir;
+  }
 
   test("a failing script fails the install and keeps the member", async () => {
     const { packageDir } = await registry.createTestDir({
@@ -4127,8 +4149,10 @@ async function workspacesWithRegistry(
           stderr: "pipe",
         });
         const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-        expect(stderr).not.toContain("error:");
-        expect(exitCode).toBe(0);
+        const errors = stderr.split("\n").filter(line => line.includes("error:"));
+        // A command that fails shows what it printed.
+        const output = exitCode === 0 ? "" : stdout + stderr;
+        expect({ errors, output, exitCode }).toEqual({ errors: [], output: "", exitCode: 0 });
         // With `--verbose`, the peer dependencies that got a version out of their range.
         const warnings = stderr.split("\n").filter(line => line.includes("incorrect peer dependency"));
         return { stdout, warnings: warnings.sort() };

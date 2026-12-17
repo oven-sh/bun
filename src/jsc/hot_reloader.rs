@@ -360,12 +360,12 @@ impl HotReloader {
     }
 }
 
-/// Until `path` stops naming `file`, the watch on the file itself reports its changes.
+/// Whether `path` names another file now. A deleted file stays in the watchlist until it does.
 #[cfg(not(windows))]
 fn was_replaced(file: &bun_sys::File, path: &Path) -> bool {
     match (bun_sys::fstat(file.handle()), bun_sys::stat(path)) {
         (Ok(old), Ok(new)) => (old.st_dev, old.st_ino) != (new.st_dev, new.st_ino),
-        _ => true,
+        _ => false,
     }
 }
 

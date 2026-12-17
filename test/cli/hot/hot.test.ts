@@ -1116,6 +1116,49 @@ it.skipIf(isWindows).each([
   }
 });
 
+// kqueue reports the deletion on the file itself, and Windows is covered above.
+it.skipIf(!isLinux).each(["--hot", "--watch"])(
+  "%s waits for a deleted import to come back after its folder was listed again",
+  async flag => {
+    using dir = tempDir("hot-deleted-import", {
+      "trace.log": "",
+      "src/lib/imported.js": `export default 0;`,
+      "src/fence/f.js": "",
+      "src/main.js": `
+        import version from "./lib/imported.js";
+        import "./fence/f.js";
+        try { require("./lib/missing.js"); } catch {}
+        console.log("version " + version + ".");
+        globalThis.timer ??= setInterval(() => {}, 1e6);
+      `,
+    });
+    const trace = join(String(dir), "trace.log");
+    const cwd = join(String(dir), "src");
+    await using runner = spawn({
+      cmd: [bunExe(), flag, "--no-clear-screen", "main.js"],
+      env: { ...bunEnv, BUN_WATCHER_TRACE: trace },
+      cwd,
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+    const stdout = follow(runner.stdout);
+    expect(await stdout("version 0.")).toBe(true);
+
+    unlinkSync(join(cwd, "lib", "imported.js"));
+    // The watcher logs each batch before handling it, so a batch is done once the next is logged.
+    for (let i = 0; i < 2; i++) {
+      const from = readFileSync(trace, "latin1").length;
+      mkdirSync(join(cwd, "fence", String(i)));
+      while (!readFileSync(trace, "latin1").slice(from).includes("fence/")) await Bun.sleep(1);
+    }
+
+    writeFileSync(join(String(dir), "next"), `export default 1;`);
+    renameSync(join(String(dir), "next"), join(cwd, "lib", "imported.js"));
+    expect(await stdout("version 1.")).toBe(true);
+  },
+);
+
 // The Windows watcher never reads the cached listing.
 it.skipIf(isWindows)("survives a directory event for a folder whose cached listing failed to read", async () => {
   using dir = tempDir("hot-dir-read-error", {

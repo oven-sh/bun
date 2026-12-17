@@ -3293,8 +3293,10 @@ describe.concurrent("after a failed require()", () => {
     ["a directory in place of a file", `fs.rmSync("a.js"); fs.mkdirSync("a.js")`, "./a", "MODULE_NOT_FOUND"],
     ["an edited package.json", `fs.writeFileSync("package.json", '{"imports":{"#a":"./a.js"}}')`, "#a", "a.js"],
   ])("%s is seen", async (_, change, specifier, expected) => {
-    const source = `find("missing"); find("./a"); ${change}; find("missing"); console.log(find("${specifier}"));`;
-    expect(await run({ "a.js": "", "package.json": "{}" }, source)).toBe(expected);
+    // Written at run time: test/aot/runner-suites compiles this program, which would embed a file that exists.
+    const source = `fs.writeFileSync("a.js", ""); find("missing"); console.log(find("./a"));
+      ${change}; find("missing"); console.log(find("${specifier}"));`;
+    expect(await run({ "package.json": "{}" }, source)).toBe(`a.js\n${expected}`);
   });
 
   test.skipIf(isWindows)("the new target of a symlink is seen", async () => {

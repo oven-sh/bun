@@ -2775,6 +2775,24 @@ describe.concurrent("bundledDependencies", () => {
     },
   );
 
+  // A name that is no folder name is refused before the lookup, so no copy stands in for it.
+  test.each([
+    ["../../bd", "1.0.0"],
+    ["../../bd", "workspace:*"],
+    ["../../bd", "link:not-registered"],
+    [".bin", "1.0.0"],
+  ])("a bundled dependency with the unsafe name %p (%s) fails the install", async (name, specifier) => {
+    using registry = await shippingRegistry([
+      { name: "outer", version: "1.0.0", dependencies: { [name]: specifier }, bundledDependencies: [name] },
+    ]);
+    const { packageDir, env } = await projectOn(registry, { outer: "1.0.0" });
+
+    const { err, saved, exitCode } = await attempt(packageDir, env);
+    expect(err).toContain(`error: invalid dependency name "${name}"`);
+    expect({ saved, exitCode }).toEqual({ saved: [false, false], exitCode: 1 });
+    expect(registry.requests.filter(path => !path.startsWith("/outer"))).toEqual([]);
+  });
+
   // An optional dependency may be missing, and a peer is not the package's own dependency.
   test.each([
     ["optionalDependencies", "warn", 0],

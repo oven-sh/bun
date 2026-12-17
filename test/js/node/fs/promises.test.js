@@ -462,8 +462,153 @@ test("fs.promises async stack with Promise.all", async () => {
 
   expect(caught).toBeDefined();
   expect(caught.code).toBe("ENOENT");
-  // Promise.all uses combinator context — must not crash.
-  expect(typeof caught.stack === "string" || caught.stack === undefined).toBe(true);
+  expect(asyncFrameNames(caught)[0]).toBe("caller");
+});
+
+// The reaction of an element has the context of the combinator as its cell. The promise that the combinator returned is in that context.
+describe("fs.promises async stack through Promise.all(), allSettled() and any()", () => {
+  const missing = missingUnderThisFile;
+  const again = e => {
+    throw e;
+  };
+  const firstReason = e => {
+    throw e.errors[0];
+  };
+  // Each gives a promise that rejects with the error of `element`.
+  const shapes = {
+    "Promise.all()": element => Promise.all([element]),
+    "Promise.all(), as the second element": element => Promise.all([new Promise(() => {}), element]),
+    "Promise.all(), as both elements": element => Promise.all([element, element]),
+    "Promise.all() inside Promise.all()": element => Promise.all([Promise.all([element])]),
+    "Promise.all(), then then()": element => Promise.all([element]).then(values => values),
+    "Promise.all() that an async function returns": element => (async () => Promise.all([element]))(),
+    "Promise.all(), then finally()": element => Promise.all([element]).finally(() => {}),
+    "finally(), then Promise.all()": element => Promise.all([element.finally(() => {})]),
+    "Promise.allSettled()": element =>
+      Promise.allSettled([element]).then(results => {
+        throw results[0].reason;
+      }),
+    "Promise.any()": element => Promise.any([element]).catch(firstReason),
+    // The second element is still pending when the first rejects. Node lists no user frame here. Bun follows the newest reaction of a promise.
+    "Promise.any(), while another element is pending": element =>
+      Promise.any([element, element.catch(again)]).catch(firstReason),
+    "Promise.allKeyed()": element => Promise.allKeyed({ key: element }),
+    "Promise.allSettledKeyed()": element =>
+      Promise.allSettledKeyed({ key: element }).then(results => {
+        throw results.key.reason;
+      }),
+    // Never lost: the cell of this reaction is the promise that race() returned.
+    "Promise.race()": element => Promise.race([element]),
+  };
+
+  describe.each(trackedContexts)("%s", (_, run) => {
+    // An option of the engine turns the keyed combinators on.
+    test.each(Object.keys(shapes).filter(name => !name.includes("Keyed") || Promise.allKeyed))("%s", async name => {
+      const behind = shapes[name];
+      async function inner() {
+        await readFile(missing);
+      }
+      async function onTheOperation() {
+        await behind(readFile(missing));
+      }
+      async function onAFunction() {
+        await behind(inner());
+      }
+      // The reactions of a promise with more than one are a list, not a field of the promise.
+      async function asTheNewestReaction() {
+        const promise = readFile(missing);
+        promise.catch(() => {});
+        await behind(promise);
+      }
+      expect({
+        onTheOperation: await rejectionOf(onTheOperation, run),
+        onAFunction: await rejectionOf(onAFunction, run),
+        asTheNewestReaction: await rejectionOf(asTheNewestReaction, run),
+      }).toEqual({
+        onTheOperation: { syscall: "open", asyncFrames: ["onTheOperation", "rejectionOf"] },
+        onAFunction: { syscall: "open", asyncFrames: ["inner", "onAFunction", "rejectionOf"] },
+        asTheNewestReaction: { syscall: "open", asyncFrames: ["asTheNewestReaction", "rejectionOf"] },
+      });
+    });
+  });
+
+  // Each function of a ring waits for the next. The walk ends where it meets one again.
+  test("a ring of promises lists each function once", async () => {
+    const script = `
+      const { stat } = require("fs/promises");
+      Error.stackTraceLimit = 400;
+      let whole;
+      async function inner() {
+        await 0;
+        await stat(${JSON.stringify(missing)});
+      }
+      async function waits() {
+        await 0;
+        await whole;
+      }
+      async function owns() {
+        await Promise.all([inner(), waits()]);
+      }
+      whole = owns();
+      whole.catch(e => console.log(e.syscall, (${asyncFrameNames})(e).join(" ")));
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "stat inner owns waits\n", stderr: "", exitCode: 0 });
+  });
+
+  // A hook is on for the whole process.
+  test("with an async hook enabled", async () => {
+    const script = `
+      const { readFile } = require("fs/promises");
+      require("async_hooks").createHook({ init() {}, promiseResolve() {} }).enable();
+      async function awaits() {
+        await Promise.all([readFile(${JSON.stringify(missing)})]);
+      }
+      awaits().catch(e => console.log(e.syscall, (${asyncFrameNames})(e).join(" ")));
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "open awaits\n", stderr: "", exitCode: 0 });
+  });
+
+  describe("an error that a script gives to a stream", () => {
+    // The read of the stream rejects with `error` while `consumer` waits for it behind the combinator.
+    async function consumer(behind, error) {
+      let controller;
+      const stream = new ReadableStream({
+        start(c) {
+          controller = c;
+        },
+      });
+      const read = behind(stream.getReader().read());
+      queueMicrotask(() => controller.error(error));
+      await read;
+    }
+    const combinators = ["Promise.all()", "Promise.allSettled()", "Promise.any()"];
+
+    test.each(combinators)("keeps its own frames behind %s", async name => {
+      function makes() {
+        return new Error("made by a script");
+      }
+      const error = makes();
+      expect(await consumer(shapes[name], error).catch(e => e)).toBe(error);
+      expect(error.stack.split("\n")[1]).toStartWith("    at makes (");
+    });
+
+    // The attach takes an error with no frames for one that native code made: the stack becomes "Error: made by a script\n    at async consumer".
+    // It does so behind a plain await already. https://github.com/oven-sh/bun/pull/46445 has the check.
+    test.todo.each(combinators)("keeps the stack that the script assigned behind %s", async name => {
+      const limit = Error.stackTraceLimit;
+      Error.stackTraceLimit = 0;
+      const error = new Error("made by a script");
+      Error.stackTraceLimit = limit;
+      const assigned = "Failure: made by a script\n    at fiber (library.js:1:1)";
+      error.stack = assigned;
+      expect(await consumer(shapes[name], error).catch(e => e)).toBe(error);
+      expect(error.stack).toBe(assigned);
+    });
+  });
 });
 
 it("an unused FileHandle.writer() does not prevent close()", async () => {

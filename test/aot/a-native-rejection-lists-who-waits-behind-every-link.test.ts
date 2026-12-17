@@ -24,6 +24,12 @@ const links = {
   "resolved by a thenable returned to finally": promise => Promise.resolve().finally(() => ({ then(resolve) { resolve(promise); } })),
   "compiled as a stream": promise => WebAssembly.compileStreaming(promise),
   "instantiated as a stream": promise => WebAssembly.instantiateStreaming(promise, {}),
+  "all": promise => Promise.all([promise]),
+  "allSettled": promise => Promise.allSettled([promise]).then(results => { throw results[0].reason; }),
+  "any": promise => Promise.any([promise]).catch(error => { throw error.errors[0]; }),
+  // The second element is still pending when the first rejects.
+  "any of two": promise => Promise.any([promise, promise.catch(again)]).catch(error => { throw error.errors[0]; }),
+  "all of all": promise => Promise.all([Promise.all([promise])]),
 };
 async function inner() { await operation(); }
 const sources = { operation, function: inner };
@@ -37,6 +43,8 @@ async function calls(source, link, isNewest) { await waits(source, link, isNewes
 async function waitsOnOperation() { await operation().then(value => value).then(value => value).catch(error => { throw error; }); }
 async function waitsOnFunction() { await inner().then(value => value).then(value => value).catch(error => { throw error; }); }
 async function callsChain(waits) { await waits(); }
+// Compiled, an async function that is called in the list of a combinator is an element without a promise.
+async function waitsOnAllOfCall() { await Promise.all([inner()]); }
 const names = error => typeof error.stack !== "string" ? "no stack" : error.stack.split("\\n").filter(line => line.includes("at async ")).map(line => line.trim().split(" ")[2]).join(" ") || "no frames";
 const rows = [];
 for (const [link, follow] of Object.entries(links))
@@ -44,6 +52,7 @@ for (const [link, follow] of Object.entries(links))
     for (const isNewest of [false, true])
       rows.push([\`\${link} | on the \${source} | \${isNewest ? "newest of two" : "alone"}\`, () => calls(start, follow, isNewest)]);
 rows.push(["written in a chain | on the operation", () => callsChain(waitsOnOperation)], ["written in a chain | on the function", () => callsChain(waitsOnFunction)]);
+rows.push(["called in the list of all | on the function", () => callsChain(waitsOnAllOfCall)]);
 // A store turns the tracking of async contexts on for the rest of the process, so the first pass ends before one exists.
 let storage;
 const passes = {
@@ -71,6 +80,7 @@ test("an error that native code rejects with lists who waits behind every link o
   const links = ["await", "then", "catch", "then of two", "then of none", "returned", "resolved with", "race"];
   links.push("finally", "finally of none", "returned to finally", "resolved by a thenable returned to finally");
   links.push("compiled as a stream", "instantiated as a stream");
+  links.push("all", "allSettled", "any", "any of two", "all of all");
   const frames = { operation: "", function: "inner " };
   const rows = links.flatMap(link =>
     Object.entries(frames).flatMap(([source, first]) =>
@@ -79,6 +89,7 @@ test("an error that native code rejects with lists who waits behind every link o
   );
   rows.push(["written in a chain | on the operation", "waitsOnOperation callsChain"]);
   rows.push(["written in a chain | on the function", "inner waitsOnFunction callsChain"]);
+  rows.push(["called in the list of all | on the function", "inner waitsOnAllOfCall callsChain"]);
   const passes = ["before a store exists", "in a store", "outside the store"];
   const expected = passes.flatMap(pass => rows.map(([title, names]) => `${title} | ${pass}: ${names}\n`)).join("");
   expect({ plain: plain.stdout, compiled: compiled.stdout }).toEqual({ plain: expected, compiled: expected });

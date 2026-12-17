@@ -355,8 +355,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let expr = *e;
         let mut e_ = expr.data.e_template().expect("infallible: variant checked");
         if let Some(tag) = e_.tag.as_mut() {
+            let was_name = matches!(tag.expr.data, Data::EIdentifier(..));
             p.visit_callee(&mut tag.expr, &mut tag.kind, UsedAs::TemplateTag);
-            if p.is_in_parameter_list() {
+            if was_name && p.is_in_parameter_list() {
                 tag.kind = E::CallKind::AsPrinted;
             }
             tag.can_be_unwrapped_if_unused =
@@ -515,7 +516,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         result
     }
 
-    /// No parentheses are added there: libraries end the list at the first ")" of `fn.toString()`.
+    /// No parentheses are added to a name there: libraries end the list at the first ")" of `fn.toString()`.
     fn is_in_parameter_list(&self) -> bool {
         self.current_scope.kind == js_ast::scope::Kind::FunctionArgs
     }

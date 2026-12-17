@@ -543,12 +543,12 @@ fn top_level_return_is_evidence() {
 }
 
 #[test]
-fn module_require_is_no_evidence() {
+fn module_require_is_weak_evidence() {
     let mut file = FileBuilder::default();
     let callee = add_member(&mut file, known::module, known::require);
     let body = [add_call(&mut file, callee)];
     let summary = analyze(file, &body);
-    assert_eq!(summary.format, ModuleFormat::Esm);
+    assert_eq!(summary.format, ModuleFormat::CommonJs);
     assert_eq!(summary.site_count, 1);
 
     let mut file = FileBuilder::default();

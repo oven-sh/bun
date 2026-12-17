@@ -334,31 +334,6 @@ pub(crate) fn write_with_assets<W: Write + ?Sized>(
     Ok(())
 }
 
-pub mod html_import_manifest {
-    use crate::{BundleV2, LinkerGraph, chunk::Chunk};
-
-    pub(crate) fn count_escaped_json(
-        index: u32,
-        bundle: &BundleV2<'_>,
-        linker_graph: &LinkerGraph<'_>,
-        chunks: &[Chunk],
-    ) -> usize {
-        let mut counter = bun_io::DiscardingWriter::new();
-        let _ = super::write_escaped_json(index, bundle, linker_graph, chunks, &mut counter);
-        counter.count
-    }
-
-    pub(crate) fn write_escaped_json(
-        index: u32,
-        bundle: &BundleV2<'_>,
-        linker_graph: &LinkerGraph<'_>,
-        chunks: &[Chunk],
-        out: &mut Vec<u8>,
-    ) -> Result<(), crate::Error> {
-        super::write_escaped_json(index, bundle, linker_graph, chunks, out)
-    }
-}
-
 /// The manifest's `input` / asset-key form of a source path: root-relative, `/`-separated.
 fn source_path_relative_to_root<'b>(
     buf: &'b mut Vec<u8>,

@@ -103,6 +103,17 @@ const operations: Operation[] = [
     passed: "empty",
     uses: ["console.log(Array.isArray(result), result.length, result[0] === undefined);"],
   },
+  // fs.promises.opendir() asks the binding as fs.opendir() does, with a callback: it is among `others`.
+  {
+    name: "opendir",
+    passed: "folder",
+    uses: [
+      "const entry = result.readSync();",
+      "console.log(result instanceof fs.Dir, result.path === folder, entry instanceof fs.Dirent, entry.name, entry.isFile(), result.readSync());",
+      "console.log(result.closeSync() === undefined);",
+    ],
+    forms: withoutPromise,
+  },
   {
     name: "mkdir",
     passed: 'join(folder, "made")',
@@ -287,6 +298,9 @@ const missing = 'join(folder, "missing.txt")';
 const failure = [
   "console.log(error instanceof Error, error.code, typeof error.errno, error.syscall, typeof error.path, typeof error.message);",
 ];
+// With two entries and a `bufferSize` of 1, a Dir that has read one entry still has its folder open. Which of the two comes first is the system's to say.
+const secondFile = 'fs.writeFileSync(join(folder, "other.txt"), "more");';
+const isOneOfTwo = '["file.txt", "other.txt"].includes(entry.name)';
 
 const others: [string, string[], string[]][] = [
   [
@@ -323,6 +337,11 @@ const others: [string, string[], string[]][] = [
     "fs-access-sync-of-a-missing-file-throws",
     ["%NodeJSFS%.prototype.accessSync"],
     [...scaffold, "try {", `  fs.accessSync(${missing});`, "} catch (error) {", ...indent(failure), "}", cleanup],
+  ],
+  [
+    "fs-opendir-sync-of-a-missing-folder-throws",
+    ["%NodeJSFS%.prototype.opendirSync"],
+    [...scaffold, "try {", `  fs.opendirSync(${missing});`, "} catch (error) {", ...indent(failure), "}", cleanup],
   ],
   [
     "fs-stat-sync-of-a-missing-file-answers-undefined-when-told-not-to-throw",
@@ -456,6 +475,65 @@ const others: [string, string[], string[]][] = [
       '  console.log(fs.readFileSync(file, "utf8"));',
       `  ${cleanup}`,
       "});",
+    ],
+  ],
+  [
+    "a-dir-reads-one-entry-of-two-and-closes",
+    ["%NodeJSFS%.prototype.opendirSync", "%NodeJSFS%.prototype.dirReadSync", "%NodeJSFS%.prototype.dirCloseSync"],
+    [
+      ...scaffold,
+      secondFile,
+      "const dir = fs.opendirSync(folder, { bufferSize: 1 });",
+      "const entry = dir.readSync();",
+      `console.log(entry instanceof fs.Dirent, ${isOneOfTwo}, entry.parentPath === folder, entry.isFile());`,
+      "console.log(dir.closeSync() === undefined);",
+      "try {",
+      "  dir.readSync();",
+      "} catch (error) {",
+      "  console.log(error.code);",
+      "}",
+      cleanup,
+    ],
+  ],
+  [
+    "a-dir-of-fs-promises-reads-one-entry-of-two-and-closes",
+    ["%NodeJSFS%.prototype.opendirCb", "%NodeJSFS%.prototype.dirRead", "%NodeJSFS%.prototype.dirClose"],
+    [
+      ...scaffold,
+      secondFile,
+      "const dir = await fs.promises.opendir(folder, { bufferSize: 1 });",
+      "const entry = await dir.read();",
+      `console.log(dir instanceof fs.Dir, entry instanceof fs.Dirent, ${isOneOfTwo}, entry.parentPath === folder);`,
+      "console.log((await dir.close()) === undefined);",
+      cleanup,
+    ],
+  ],
+  [
+    "a-dir-passes-an-entry-and-its-close-to-callbacks",
+    ["%NodeJSFS%.prototype.opendirCb", "%NodeJSFS%.prototype.dirRead", "%NodeJSFS%.prototype.dirClose"],
+    [
+      ...scaffold,
+      secondFile,
+      "fs.opendir(folder, { bufferSize: 1 }, (error, dir) => {",
+      "  dir.read(function (failure, entry) {",
+      `    console.log(failure === null, ${isOneOfTwo}, arguments.length);`,
+      "    dir.close(function (refusal) {",
+      "      console.log(refusal === null, arguments.length);",
+      `      ${cleanup}`,
+      "    });",
+      "  });",
+      "});",
+    ],
+  ],
+  [
+    "a-dir-is-iterated-to-its-end",
+    ["%NodeJSFS%.prototype.opendirSync", "%NodeJSFS%.prototype.dirRead"],
+    [
+      ...scaffold,
+      "const names = [];",
+      "for await (const entry of fs.opendirSync(folder)) names.push(entry.name);",
+      "console.log(names.join());",
+      cleanup,
     ],
   ],
   [

@@ -212,6 +212,13 @@ function openWatcher(method: "watch" | "watchFile"): Open {
   };
 }
 
+// What an `fs.Dir` is handed, and nothing else holds. One that is collected while it is open warns, so it is closed and never dropped.
+const openDirectory: Open = realm => {
+  const binding = bindingOf(realm, "native:Bindgen:node_fs_binding.bind.ts:binding");
+  const handle = binding.opendirSync(".");
+  return { value: handle, close: () => binding.dirCloseSync(handle) };
+};
+
 function openCompressor(path: string, mode: number, initialize: (handle: any) => void): Open {
   return realm => {
     const handle = new (bindingOf(realm, path))(mode);
@@ -350,6 +357,7 @@ const openers: (Open & { className?: string })[] = [
   openFileSystem,
   openWatcher("watch"),
   openWatcher("watchFile"),
+  openDirectory,
   openCompressor("native:Bindgen:node_zlib_binding.bind.ts:NativeZlib", 1, handle => handle.init(15, 6, 8, 0, new Uint32Array(2), noop, undefined)),
   openCompressor("native:Bindgen:node_zlib_binding.bind.ts:NativeBrotli", 9, handle => handle.init(new Uint32Array(10), new Uint32Array(2), noop, undefined)),
   openCompressor("native:Bindgen:node_zlib_binding.bind.ts:NativeZstd", 10, handle => handle.init(new Uint32Array(10).fill(-1), undefined, new Uint32Array(2), noop)),

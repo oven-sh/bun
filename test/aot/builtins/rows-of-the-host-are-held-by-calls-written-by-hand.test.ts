@@ -481,6 +481,72 @@ const casesOfCookies: Case[] = [
   },
 ];
 
+// node_fs.rs opendir() | dir_read(), node_fs_dir.rs. The store of differential.test.ts names no folder, and hands a handle only to a row that names its class: there each of these rows refuses.
+// Only a Dir of internal/fs/dir holds a handle, and one that is collected while it is open warns. Closed, it is of its class all the same.
+function closedHandle(handle: unknown): Seen[] {
+  fileSystem().dirCloseSync(handle);
+  return [{ value: handle }];
+}
+// The lists that are read off one handle, up to the one that ends with null: by then the handle holds nothing open.
+async function listsReadBy(method: "dirReadSync" | "dirRead", encoding?: string): Promise<Seen[]> {
+  using folder = tempDir("aot-rows-by-hand-folder", { first: "", second: "" });
+  const handle = fileSystem().opendirSync(String(folder));
+  const lists: unknown[][] = [];
+  do lists.push(await fileSystem()[method](handle, encoding, undefined, false));
+  while (lists.at(-1)!.at(-1) !== null);
+  return lists.map(value => ({ value }));
+}
+const casesOfDirectories: Case[] = [
+  {
+    row: "%NodeJSFS%.prototype.opendirSync",
+    mode: "Call",
+    place: "the result",
+    typesIn: result,
+    see: () => closedHandle(fileSystem().opendirSync(".")),
+  },
+  {
+    row: "%NodeJSFS%.prototype.opendir",
+    mode: "Call",
+    place: "the value of the promise",
+    typesIn: settledWith("PromiseValue"),
+    see: async () => closedHandle(await fileSystem().opendir(".")),
+  },
+  {
+    row: "%NodeJSFS%.prototype.opendir",
+    mode: "Call",
+    place: "the reason of the promise",
+    typesIn: settledWith("PromiseReason"),
+    see: () => reasonOf(fileSystem().opendir(missing)),
+    notBroughtOut: { RangeError: outOfMemory },
+  },
+  {
+    row: "%NodeJSFS%.prototype.opendirCb",
+    mode: "Call",
+    place: "the first operand of the callback",
+    typesIn: handedToCallback(0),
+    see: async () => {
+      const [refused] = await later(callback => fileSystem().opendirCb(callback, missing));
+      const [nothing, handle] = await later(callback => fileSystem().opendirCb(callback, "."));
+      fileSystem().dirCloseSync(handle);
+      return [{ value: refused }, { value: nothing }];
+    },
+  },
+  {
+    row: "%NodeJSFS%.prototype.opendirCb",
+    mode: "Call",
+    place: "the second operand of the callback",
+    typesIn: handedToCallback(1),
+    see: async () => closedHandle((await later(callback => fileSystem().opendirCb(callback, ".")))[1]),
+  },
+  ...(["dirReadSync", "dirRead"] as const).map((method): Case => ({
+    row: `%NodeJSFS%.prototype.${method}`,
+    mode: "Call",
+    place: method === "dirRead" ? "the value of the promise" : "the result",
+    typesIn: method === "dirRead" ? settledWith("PromiseValue") : result,
+    see: async () => [...(await listsReadBy(method)), ...(await listsReadBy(method, "buffer"))],
+  })),
+];
+
 const casesOfFFI: Case[] = [
   ...(
     [
@@ -672,6 +738,7 @@ const cases: Case[] = [
     see: () => seeStdin(member),
   })),
   ...casesOfCookies,
+  ...casesOfDirectories,
   ...casesOfFFI,
   ...casesOfFormData,
   ...casesOfGlob,

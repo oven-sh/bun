@@ -587,7 +587,7 @@ export const familiesNotCalled: { rows: RegExp; why: string }[] = [
   },
   {
     rows: /^%NodeJSFS%\.prototype\./,
-    why: "only internal/fs/binding holds the object, and node:fs hands on what its methods answer: %Stats%, %BigIntStats% and %Dirent% are judged as node:fs hands them out",
+    why: "only internal/fs/binding holds the object, and node:fs hands on what its methods answer: %Stats%, %BigIntStats% and %Dirent% are judged as node:fs hands them out. A %DirHandle% never leaves the Dir of internal/fs/dir that it was opened for",
   },
   {
     rows: /^(native:Bindgen:(node_net_binding|socket_body)\.bind\.ts:|%NativeFunctions%\.(Node_net_binding|Socket_body)BindTs)/,

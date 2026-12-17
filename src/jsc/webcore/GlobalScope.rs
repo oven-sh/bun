@@ -137,6 +137,12 @@ impl GlobalScope {
         port.payload_guard().set_global_scope_listens(has_listeners);
     }
 
+    pub(super) fn did_read_parent_port(heap: &JsHeap<'_>) {
+        if let Some(port) = Self::existing(heap).and_then(|it| js::parent_port(it, heap)) {
+            port.payload_guard().keep_messages_from_global_scope();
+        }
+    }
+
     pub(super) fn set_entry_evaluated_hook<'a>(heap: &JsHeap<'a>, hook: JsLocal<'a, JSObject>) {
         js::set_entry_evaluated_hook(Self::of(heap), heap, hook);
     }

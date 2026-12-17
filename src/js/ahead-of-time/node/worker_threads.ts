@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 6d899583d6b2a78b67a16e9e437f8b5350b8c67995c8f19210f59a57eedf5e41.
+// Written against that file with the SHA-256 a64b6adee8c1872ea1f977d5f6cdcb098bd59385226e1eca9a997dae7ef85a01.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -76,13 +76,14 @@ const {
   9: _setEntryEvaluatedHook,
   10: _isNodeWorker,
   11: _setParentPort,
-  12: _setStdioPorts,
+  12: _didReadParentPort,
+  13: _setStdioPorts,
   // The intrinsic web constructors, captured natively so user code replacing the
   // globals (e.g. happy-dom's registrator) before this module loads cannot break
   // worker_threads (#40268).
-  13: _MessagePort,
-  14: MessageChannel,
-  15: BroadcastChannel,
+  14: _MessagePort,
+  15: MessageChannel,
+  16: BroadcastChannel,
 } = $bindgen("Worker.bind.ts", "binding") as [
   unknown,
   number,
@@ -96,6 +97,7 @@ const {
   (hook: () => void) => void,
   boolean,
   (port: MessagePort) => void,
+  () => void,
   (ports: object) => void,
   typeof globalThis.MessagePort,
   typeof globalThis.MessageChannel,
@@ -661,11 +663,11 @@ if (
     parentPort = transferredParentPort;
     // node auto-starts parentPort, but delivery waits until the entry module has
     // evaluated (registering it natively is how start() knows to defer). What the
-    // parent posts goes to the listeners of parentPort. Only without one does it go
-    // to `self.onmessage` and the listeners of the global scope, which node lacks:
-    // libraries take that for a web worker's. The port arrives without a loop ref,
-    // so an unlistened parentPort does not by itself keep the thread alive (a
-    // 'message' listener refs it, as in node).
+    // parent posts goes to the listeners of parentPort, and waits for one once the
+    // program has read `parentPort`. Until then it goes to `self.onmessage` and the
+    // listeners of the global scope, which node lacks: libraries take that for a web
+    // worker's. The port arrives without a loop ref, so an unlistened parentPort does
+    // not by itself keep the thread alive (a 'message' listener refs it, as in node).
     _setParentPort(parentPort);
     parentPort.start();
   }
@@ -1332,10 +1334,21 @@ function makeHeapSnapshotStream(json: string) {
   return new _HeapSnapshotStream(json);
 }
 
-export default {
+function materializeParentPort<T>(value: T): T {
+  Object.$defineProperty(exports, "parentPort", { value, writable: true, enumerable: true, configurable: true });
+  return value;
+}
+
+const exports = {
   Worker,
   workerData,
-  parentPort,
+  get parentPort() {
+    _didReadParentPort();
+    return materializeParentPort(parentPort);
+  },
+  set parentPort(value) {
+    materializeParentPort(value);
+  },
   resourceLimits,
   isMainThread,
   // No bun thread is a node-internal (loader-hook) thread.
@@ -1355,3 +1368,4 @@ export default {
   threadId,
   threadName,
 };
+export default exports;

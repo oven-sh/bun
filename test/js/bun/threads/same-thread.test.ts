@@ -504,16 +504,21 @@ describe.concurrent("an error that is put off for a Thread that computes", () =>
 
   const shown = { stderr: expect.stringMatching(/^error: (.*Error: )?leaked/m), exitCode: 1 };
   describe.each(["process", "Worker"])("ends its %s although its thread never gets to it", group => {
-    test.each([
+    const withStuckRoot = [
       "leak(() => new Thread(wait, stop).join())",
       "leak(compute)",
-      "new Promise(it => setImmediate(() => new Thread(it))).then(fail); new Thread(compute); await new Promise(() => {})",
-      "new Thread(leak, () => wait(stop))",
       "new Thread(leak, compute).join()",
-      "new Thread(leak, () => (open(putOff), wait(stop))); wait(putOff); process.exit(0)",
       "send(); startFailing(() => wait(stop))",
-      "new Thread(() => (send(), startFailing(() => wait(stop))))",
       "new Thread(() => (send(), startFailing(() => {}))); wait(stop)",
+    ];
+    test.each([
+      ...withStuckRoot,
+      "new Promise(it => setImmediate(() => new Thread(it))).then(fail); new Thread(compute); await new Promise(() => {})",
+      "setInterval(() => {}, 1000); const it = Promise.withResolvers(); it.promise.then(fail); new Thread(() => (Bun.sleepSync(20), it.resolve())).join(); await new Promise(() => {})",
+      "setInterval(() => {}, 1000); new Promise(it => setImmediate(() => new Thread(it))).then(() => (new Thread(Bun.sleepSync, 5).join(), fail())); await new Promise(() => {})",
+      "new Thread(leak, () => wait(stop))",
+      "new Thread(leak, () => (open(putOff), wait(stop))); wait(putOff); process.exit(0)",
+      "new Thread(() => (send(), startFailing(() => wait(stop))))",
     ])("%s", async body => {
       const main = `
         function startFailing(afterwards) {
@@ -528,7 +533,7 @@ describe.concurrent("an error that is put off for a Thread that computes", () =>
           ${body};
         }`;
       expect(await runProgram({ "main.mjs": start + main })).toEqual({
-        stdout: "exit 1",
+        stdout: withStuckRoot.includes(body) ? "" : "exit 1",
         stderr: expect.stringMatching(/^error: .*leaked/m),
         exitCode: 1,
       });
@@ -816,6 +821,70 @@ describe.concurrent("an error that is put off for a Thread that computes", () =>
       test("own", () => { thread = new Thread(leak, () => (open(putOff), wait(stop))); wait(putOff); });
       test("next", () => (open(stop), thread.asyncJoin()));`;
     expect(await runTests(source)).toEqual({ failed: ["own"], isShown: true, exitCode: 1 });
+  });
+
+  const slowly = "Bun.sleepSync(30)";
+  test.each([
+    `receive(a, fail); await new Thread(a.resolve).asyncJoin();`,
+    `new Thread(() => (new Thread(() => [a.promise.then(() => (open(putOff), fail())), open(added)][0]), Atomics.waitAsync(words, putOff, 0).value.then(() => ${slowly}))); wait(added); a.resolve();`,
+    `receive(a, b.resolve); receive(c, fail); b.promise.then(c.resolve); a.resolve();`,
+    `receive(a, b.resolve); b.promise.then(fail); setImmediate(a.resolve);`,
+  ])("fails the run after the last test has left %s", async body => {
+    const source = `
+      const [a, b, c] = [1, 2, 3].map(() => Promise.withResolvers());
+      function receive({ promise }, then) {
+        Atomics.store(words, added, 0);
+        new Thread(() => [promise.then(() => (${slowly}, then())), open(added)][0]);
+        wait(added);
+      }
+      test("last", async () => { ${body} });`;
+    expect(await runTests(source, noDeadline)).toMatchObject({ isShown: true, exitCode: 1 });
+  });
+
+  test("and a failed run stays so if a Thread exits during the wait after the last test", async () => {
+    const source = `
+      const { promise, resolve } = Promise.withResolvers();
+      test("own", fail);
+      afterAll(() => {
+        new Thread(() => [promise.then(() => {}), open(added)][0]);
+        new Thread(() => (wait(added), resolve(), open(putOff), Bun.sleepSync(500), process.exit(0)));
+        wait(putOff);
+      });`;
+    expect(await runTests(source, noDeadline)).toEqual({ failed: ["own"], isShown: true, exitCode: 1 });
+  });
+
+  test("runs a describe() that is called during the wait before the first test", async () => {
+    const source = `
+      const [a, b] = [1, 2].map(() => Promise.withResolvers());
+      new Thread(() => [a.promise.then(() => (${slowly}, b.resolve(), ${slowly})), open(added)][0]);
+      b.promise.then(() => describe("late", () => test("test", fail)));
+      wait(added);
+      a.resolve();
+      test("innocent", () => {});`;
+    expect(await runTests(source, noDeadline)).toEqual({ failed: ["late"], isShown: true, exitCode: 1 });
+  });
+
+  test("is reported by a turn that has taken the reactions of two Threads", async () => {
+    const main = `
+      process.on("unhandledRejection", () => console.log("ok"));
+      const both = [1, 2].map(() => Promise.withResolvers());
+      Promise.all(both.map(it => it.promise)).then(fail);
+      for (const it of both) new Thread(() => (it.resolve(), Atomics.add(words, added, 1)));
+      while (Atomics.load(words, added) < 2);`;
+    expect(await runProgram({ "main.mjs": start + main }, noDeadline)).toEqual(ok);
+  });
+
+  test.skipIf(isWindows)("keeps its time while the process is suspended", async () => {
+    const main = `
+      const box = Promise.withResolvers();
+      new Thread(() => [box.promise.then(([it]) => (compute(), ${slowly}, it.catch(() => console.log("ok")))), open(added)][0]);
+      wait(added);
+      box.resolve([Promise.try(fail)]);
+      setImmediate(setImmediate, () => {
+        Bun.spawnSync(["sh", "-c", "kill -STOP $PPID; sleep 1.2; kill -CONT $PPID"]);
+        open(stop);
+      });`;
+    expect(await runProgram({ "main.mjs": start + main })).toEqual(ok);
   });
 
   test("can be joined by the first test", async () => {

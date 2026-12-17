@@ -2069,6 +2069,10 @@ impl CommandLineReporter {
         self.jest.summary.get()
     }
 
+    pub(crate) fn has_failures(&self) -> bool {
+        self.summary().fail > 0 || self.jest.unhandled_errors_between_tests.get() > 0
+    }
+
     pub(crate) fn update_summary(&self, update: impl FnOnce(&mut Summary)) {
         self.jest.summary.with_taken(update);
     }
@@ -4029,6 +4033,7 @@ impl TestCommand {
                 }
 
                 vm.event_loop().tick_immediate_tasks();
+                vm.finish_reactions_of_js_threads(&|| reporter.has_failures());
 
                 // Node parity: a node test file exits only when its loop drains.
                 // on_before_exit() drains and dispatches 'beforeExit' like `bun run`;
@@ -4077,7 +4082,7 @@ impl TestCommand {
             );
             // Must run after the cleanup above, so rejections from JS it runs are reported in this file.
             let _ = vm.global().handle_rejected_promises();
-            vm.judge_deferred_errors_between_tests();
+            vm.judge_deferred_errors_between_tests(reporter.has_failures());
 
             if Output::is_github_action() && reporter.worker.get().is_none() {
                 pretty_errorln!("<r>\n::endgroup::\n");

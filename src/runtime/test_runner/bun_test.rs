@@ -1147,9 +1147,6 @@ impl BunTest {
                     min_timeout = min_timeout.min_ignore_epoch(timeout);
                 }
                 StepResult::Complete => {
-                    if this.phase.get() == Phase::Collection {
-                        global_this.bun_vm().judge_deferred_errors_between_tests();
-                    }
                     if this.advance(global_this)? == Advance::Exit {
                         return Ok(());
                     }

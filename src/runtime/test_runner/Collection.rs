@@ -106,7 +106,12 @@ impl Collection {
             Self::run_one_completed(buntest, data);
         }
 
-        let Some(first) = Self::take_next_callback(buntest) else {
+        let next = Self::take_next_callback(buntest).or_else(|| {
+            // This runs reactions, which can call describe().
+            let has_waited = global_this.bun_vm().judge_deferred_errors_between_tests(buntest.reporter.has_failures());
+            has_waited.then(|| Self::take_next_callback(buntest))?
+        });
+        let Some(first) = next else {
             return StepResult::Complete;
         };
 

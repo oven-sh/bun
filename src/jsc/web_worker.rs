@@ -231,15 +231,25 @@ pub(crate) fn join_child_workers(children: &Children) {
 /// uncaught error: 'error' on the parent, exit code 1. The main thread goes on.
 /// Called inside an allocation: nothing here touches the JS heap or runs script.
 pub(crate) fn end_for_exhausted_heap(vm: &VirtualMachine) {
-    let Some(worker) = vm.worker_ref() else {
-        return;
+    end_with(vm, ErrorReport::OutOfMemory);
+}
+
+/// The same from any thread. False if the worker is ending already.
+pub(crate) fn end_for_uncaught_error(vm: &VirtualMachine, text: &BunString) -> bool {
+    let mut message = text.thread_isolated_copy();
+    message.make_thread_shareable();
+    let value = None;
+    end_with(vm, ErrorReport::Uncaught { message, value })
+}
+
+fn end_with(vm: &VirtualMachine, error: ErrorReport) -> bool {
+    let Some(worker) = vm.worker_ref().filter(|it| !it.has_requested_terminate()) else {
+        return false;
     };
-    if worker.has_requested_terminate() {
-        return;
-    }
     vm.exit_handler.exit_code.set(1);
-    worker.mailbox.report(ErrorReport::OutOfMemory);
+    worker.mailbox.report(error);
     worker.exit();
+    true
 }
 
 impl Drop for WorkerThread {

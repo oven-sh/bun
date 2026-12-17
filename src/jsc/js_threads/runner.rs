@@ -50,7 +50,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__waitWhileDormant(vm: &VM, work: UnrefedWork, wait: extern "C" fn());
     safe fn Bun__JSThreads__endDormant(vm: &VM);
     safe fn Bun__JSThreads__hasTurnToEnd(vm: &VM) -> bool;
-    safe fn Bun__JSThreads__judgeDeferredErrors(vm: &VM, runs_reactions: bool);
+    safe fn Bun__JSThreads__judgeDeferredErrors(vm: &VM, runs_reactions: bool) -> bool;
     safe fn Bun__JSThreads__takeOverdueErrors(global: &JSGlobalObject, only_fatal: bool)
     -> JSValue;
     safe fn Bun__Process__listensForError(global: &JSGlobalObject, is_rejection: bool) -> bool;
@@ -96,6 +96,8 @@ pub struct Group {
     failure_of_thread: AtomicU8,
     /// The Threads that have had one. `None` once an `exit` listener on one of them has chosen 0.
     failed_threads: Guarded<Option<Vec<u64>>>,
+    /// The exit code of `bun test` so far, only while it waits for Threads between tests.
+    failure_of_test_run: AtomicU8,
     is_exit_requested: AtomicBool,
     is_root_exiting: AtomicBool,
     errors_for_test_runner: Guarded<Vec<SharedError>>,
@@ -167,6 +169,7 @@ impl Group {
             failure_of_root: AtomicU8::new(root.code_of_fatal_error.get()),
             failure_of_thread: AtomicU8::new(0),
             failed_threads: Guarded::new(Some(Vec::new())),
+            failure_of_test_run: AtomicU8::new(0),
             is_exit_requested: AtomicBool::new(false),
             is_root_exiting: AtomicBool::new(false),
             unrefd_waits_begun: AtomicU64::new(0),
@@ -178,7 +181,9 @@ impl Group {
 
     fn failure(&self) -> u8 {
         let of_root = self.failure_of_root.load(Ordering::SeqCst);
-        of_root.max(self.failure_of_thread.load(Ordering::SeqCst))
+        of_root
+            .max(self.failure_of_thread.load(Ordering::SeqCst))
+            .max(self.failure_of_test_run.load(Ordering::SeqCst))
     }
 
     pub fn root_is_main_thread(&self) -> bool {
@@ -367,12 +372,41 @@ impl VirtualMachine {
         }
     }
 
-    /// Before a file's first test and after its last, so that no test gets the blame.
-    pub fn judge_deferred_errors_between_tests(&self) {
-        if self.js_thread_group().is_some() && self.script_allowed() {
-            Bun__JSThreads__judgeDeferredErrors(self.jsc_vm(), !self.jsc_vm().is_entered());
+    /// Before a file's first test and after its last, so that no test gets the blame. True if more can follow.
+    pub fn judge_deferred_errors_between_tests(&self, has_run_failed: bool) -> bool {
+        self.keeping_failure_of_test_run(has_run_failed, &|| {
+            let has_waited =
+                Bun__JSThreads__judgeDeferredErrors(self.jsc_vm(), !self.jsc_vm().is_entered());
             report_errors_to_test_runner(self.global());
+            has_waited
+        })
+    }
+
+    /// After a file's last test. On one thread, these reactions would have run as its microtasks.
+    pub fn finish_reactions_of_js_threads(&self, has_run_failed: &dyn Fn() -> bool) {
+        if self.js_thread_group().is_none() {
+            return;
         }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        // Failures and rejections reach this thread as tasks.
+        let run_tasks = || {
+            self.event_loop().tick();
+            Instant::now() < deadline
+        };
+        while self.judge_deferred_errors_between_tests(has_run_failed())
+            && self.keeping_failure_of_test_run(has_run_failed(), &run_tasks)
+        {}
+    }
+
+    /// Script that only runs because of `wait` can call `process.exit(0)`.
+    fn keeping_failure_of_test_run(&self, has_failed: bool, wait: &dyn Fn() -> bool) -> bool {
+        let Some(group) = self.js_thread_group().filter(|_| self.script_allowed()) else {
+            return false;
+        };
+        (group.failure_of_test_run).store(has_failed.into(), Ordering::SeqCst);
+        let result = wait();
+        group.failure_of_test_run.store(0, Ordering::SeqCst);
+        result
     }
 
     /// `bun test --isolate` is done with the realm.
@@ -1259,18 +1293,48 @@ pub fn raise_fatal_errors(vm: &VirtualMachine) {
     }
 }
 
-/// The threads are in system calls. A Worker cannot end before they return, and then gets to `raise_fatal_errors`.
+/// On the monitor, when the root has not got to `raise_fatal_errors`.
 ///
 /// # Safety
 /// `group` is the `Arc<Group>` of a live root.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__JSThreads__exitForFatalErrors(group: *const c_void) {
+unsafe extern "C" fn Bun__JSThreads__tryExitForFatalErrors(
+    group: *const c_void,
+    text: &bun_core::String,
+) -> bool {
+    const MONITOR: u64 = NO_THREAD - 1;
+
     // SAFETY: fn contract.
     let group = unsafe { &*group.cast::<Arc<Group>>() };
-    if group.root_is_main_thread && group.exiting.load(Ordering::Acquire) == NO_THREAD {
-        bun_core::Output::Source::configure_thread();
-        bun_core::Global::exit(1);
+    bun_core::Output::Source::configure_thread();
+    let exiting = &group.exiting;
+    if (exiting.compare_exchange(NO_THREAD, MONITOR, Ordering::Acquire, Ordering::Relaxed)).is_err()
+    {
+        return false;
     }
+    // SAFETY: fn contract. Its worker and its `JSC::VM` never change, and its exit code is atomic.
+    let root = unsafe { group.root.0.as_ref() };
+    if !group.root_is_main_thread {
+        let is_reported = crate::web_worker::end_for_uncaught_error(root, text);
+        Bun__JSThreads__terminate(root.jsc_vm());
+        return is_reported;
+    }
+    bun_core::pretty_errorln!("<r><red>error<r><d>:<r> {}", text);
+    bun_core::Output::flush();
+    // The rest is as in `exit_from_js_thread`.
+    group.failure_of_thread.fetch_max(1, Ordering::SeqCst);
+    root.exit_handler.exit_code.set(1);
+    group.is_exit_requested.store(true, Ordering::Release);
+    group.root_handle.request_termination();
+    Bun__JSThreads__terminate(root.jsc_vm());
+    let start = Instant::now();
+    while !group.is_root_exiting.load(Ordering::Acquire) {
+        if start.elapsed() > Duration::from_secs(1) {
+            bun_core::Global::exit(1);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
 }
 
 /// For its own errors, until the end of a top-level `await`. That can be waiting for the Thread that has failed.

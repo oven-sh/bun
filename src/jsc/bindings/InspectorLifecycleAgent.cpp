@@ -21,6 +21,7 @@
 #include <JavaScriptCore/IterationKind.h>
 #include <JavaScriptCore/TopExceptionScope.h>
 #include "BunProcess.h"
+#include "StringSizeLimit.h"
 #include "headers.h"
 
 namespace Inspector {
@@ -86,34 +87,40 @@ Protocol::ErrorStringOr<void> InspectorLifecycleAgent::disable()
     return {};
 }
 
-// The event is sent as one JSON string, which has to stay below String::MaxLength.
-static String toTruncatedString(const Bun::OwnedString& string)
-{
-    constexpr unsigned maxLength = 1024 * 1024;
-    return string.toWTFString().left(maxLength);
-}
-
 void InspectorLifecycleAgent::reportError(ZigException& exception)
 {
     if (!m_enabled)
         return;
 
-    String message = toTruncatedString(exception.message);
-    String name = toTruncatedString(exception.name);
+    // The event is sent as one JSON string, and WTF reserves six characters for each one that it quotes.
+    constexpr size_t quotedCharacterLength = 6;
+    constexpr unsigned truncatedLength = 64 * 1024;
+    // Every string can be added at the truncated length, and the rest of the event is shorter than one more.
+    size_t reservedLength = (exception.stack.source_lines_len + exception.stack.frames_len + 3) * truncatedLength * quotedCharacterLength;
+    auto toStringThatFits = [&](const Bun::OwnedString& owned) {
+        String string = owned.toWTFString();
+        if (Bun::exceedsStringLimit(reservedLength + string.length() * quotedCharacterLength))
+            return string.left(truncatedLength);
+        reservedLength += string.length() * quotedCharacterLength;
+        return string;
+    };
+
+    String message = toStringThatFits(exception.message);
+    String name = toStringThatFits(exception.name);
 
     Ref<JSON::ArrayOf<String>> urls = JSON::ArrayOf<String>::create();
     Ref<JSON::ArrayOf<int>> lineColumns = JSON::ArrayOf<int>::create();
     Ref<JSON::ArrayOf<String>> sourceLines = JSON::ArrayOf<String>::create();
 
     for (size_t i = 0; i < exception.stack.source_lines_len; i++) {
-        sourceLines->addItem(toTruncatedString(exception.stack.source_lines_ptr[i]));
+        sourceLines->addItem(toStringThatFits(exception.stack.source_lines_ptr[i]));
     }
 
     for (size_t i = 0; i < exception.stack.frames_len; i++) {
         ZigStackFrame* frame = &exception.stack.frames_ptr[i];
         lineColumns->addItem(frame->position.line_zero_based + 1);
         lineColumns->addItem(frame->position.column_zero_based + 1);
-        urls->addItem(toTruncatedString(frame->source_url));
+        urls->addItem(toStringThatFits(frame->source_url));
     }
 
     // error(const String& message, const String& name, Ref<JSON::ArrayOf<String>>&& urls, Ref<JSON::ArrayOf<int>>&& lineColumns, Ref<JSON::ArrayOf<String>>&& sourceLines);

@@ -866,7 +866,10 @@ test("LifecycleReporter.getModuleGraph reports an empty argv when process.argv i
   webSocket.close();
 });
 
-test("LifecycleReporter.error truncates a long message", async () => {
+test.concurrent.each([
+  ["sends a long message in full", undefined, 2 * 1024 * 1024],
+  ["truncates a message that does not fit in the event", String(8 * 1024 * 1024), 64 * 1024],
+])("LifecycleReporter.error %s", async (_, maxStringLength, length) => {
   await using child = spawn({
     cmd: [
       bunExe(),
@@ -874,7 +877,7 @@ test("LifecycleReporter.error truncates a long message", async () => {
       "-e",
       `setInterval(() => {}, 1000); reportError(new Error(Buffer.alloc(2 * 1024 * 1024, "a").toString()));`,
     ],
-    env: bunEnv,
+    env: { ...bunEnv, BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT: maxStringLength },
     stdout: "ignore",
     stderr: "pipe",
   });
@@ -905,7 +908,7 @@ test("LifecycleReporter.error truncates a long message", async () => {
   });
 
   const { message, name } = await reported.promise;
-  expect({ length: message.length, name }).toEqual({ length: 1024 * 1024, name: "Error" });
+  expect({ length: message.length, name }).toEqual({ length, name: "Error" });
 
   webSocket.close();
   child.kill();

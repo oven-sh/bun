@@ -108,8 +108,12 @@ pub(crate) fn check_executable<'a>(
     executable: &'a [u8],
     inputs: &mut dyn Iterator<Item = Input<'a>>,
 ) -> crate::Result<()> {
-    let cwd = bun_paths::fs::FileSystem::instance().top_level_dir();
-    let dir = &Path::resolve(&[cwd, bun_paths::dirname(executable).unwrap_or(b".")]);
+    let dir = Path::from(bun_paths::dirname(executable).unwrap_or(b"."));
+    let mut buf = bun_paths::path_buffer_pool::get();
+    // Not `Path::resolve`: the file system follows a link before a "..".
+    let Ok(dir) = bun_sys::realpath(&dir, &mut buf) else {
+        return Ok(());
+    };
     let name = bun_paths::basename(executable);
     let inputs = &mut inputs.filter(|input| {
         bun_paths::basename(input.path).eq_ignore_ascii_case(name)

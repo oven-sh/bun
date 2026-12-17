@@ -792,6 +792,17 @@ describe.concurrent("output files", () => {
       expect(fs.readFileSync(join(String(dir), "cli"), "utf8")).toBe("console.log(1);");
     });
 
+    test("is looked for where a link and '..' lead", async () => {
+      using dir = tempDir("output-files", { "src/deep/x.js": "", "src/a.js": "f();", "cwd/a.js": "f();" });
+      fs.symlinkSync("../src/deep", join(String(dir), "cwd/link"));
+      expect(await build(join(String(dir), "cwd"), "--compile ../src/a.js --outfile=link/../a.js")).toEqual({
+        stderr: `error: Refusing to overwrite input file "../src/a.js" ${hint}`,
+        exitCode: 1,
+        changed: [],
+      });
+      expect(fs.readFileSync(join(String(dir), "src/a.js"), "utf8")).toBe("f();");
+    });
+
     // A debug build takes seconds to copy itself.
     test.skipIf(isDebug || isASAN).each([
       ["--outfile=src/a.js --allow-overwrite", "src/a.js"],

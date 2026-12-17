@@ -102,6 +102,11 @@ pub trait CodeHost: Host {
         None
     }
 
+    /// On the platform that the program is for.
+    fn is_absolute_at_run_time(&self, specifier: &[u8]) -> bool {
+        bun_paths::is_absolute(specifier)
+    }
+
     fn create_module_from_data_url(&self, _url: &[u8]) -> Option<Vec<u8>> {
         None
     }

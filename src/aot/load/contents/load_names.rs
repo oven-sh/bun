@@ -3,6 +3,7 @@ use std::mem::take;
 use std::sync::OnceLock;
 
 use bun_ast::Target;
+use bun_options_types::aot_options::is_absolute_on;
 use bun_resolve_builtins::HardcodedModule::BUN_ALIASES;
 use bun_resolve_builtins::{Alias, Cfg};
 use bun_sema::atom::{Atom, Interner, known};
@@ -544,7 +545,7 @@ fn names_file_missing_at_build(
             specifier,
             kind: ExternalKind::UncompiledCode,
         }) => {
-            bun_paths::is_absolute(specifier)
+            is_absolute_on(input.platform, specifier)
                 && !bun_core::strings::contains_char(specifier, b'?')
                 && !(input.is_data)(specifier)
                 && !(input.is_file)(specifier)

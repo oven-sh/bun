@@ -11,6 +11,7 @@ use bstr::BStr;
 use bun_ast::{Loader, Loc, Log};
 use bun_core::CodeGenerationFromStrings;
 use bun_core::strings::{contains_char, is_all_whitespace, split_once_char};
+use bun_options_types::aot_options::is_absolute_on;
 use bun_paths::fs::PathName;
 use bun_paths::path_buffer_pool;
 use bun_resolve_builtins::Alias;
@@ -1681,6 +1682,10 @@ impl CodeHost for LoadHost<'_> {
             true => ExternalKind::UncompiledCode,
             false => ExternalKind::HostValue,
         })
+    }
+
+    fn is_absolute_at_run_time(&self, specifier: &[u8]) -> bool {
+        is_absolute_on(self.input.options.aot.platform, specifier)
     }
 
     fn holds_modules_with_queries(&self) -> bool {

@@ -221,6 +221,18 @@ impl TargetArchitecture {
     }
 }
 
+/// `None`: on the platform that the build runs on.
+pub fn is_absolute_on(platform: Option<TargetPlatform>, path: &[u8]) -> bool {
+    match (platform, path) {
+        (None, _) => bun_paths::is_absolute(path),
+        (Some(TargetPlatform::Windows), [b'/' | b'\\', ..]) => true,
+        (Some(TargetPlatform::Windows), [drive, b':', b'/' | b'\\', ..]) => {
+            drive.is_ascii_alphabetic()
+        }
+        (Some(_), _) => path.starts_with(b"/"),
+    }
+}
+
 /// `path`, which is a path of the machine that builds, as the program holds it: `node:path` of the target has to take it for the same kind of path.
 pub fn spell_for_target(platform: Option<TargetPlatform>, path: &[u8]) -> Cow<'_, [u8]> {
     match platform {
@@ -349,6 +361,27 @@ mod tests {
             (b"", b""),
         ] {
             assert_eq!(spell_windows_path_for_posix(windows), posix);
+        }
+    }
+
+    #[test]
+    fn path_is_absolute_by_the_rule_of_the_target() {
+        for (path, on_windows, elsewhere) in [
+            (&b"/a"[..], true, true),
+            (b"/:/a", true, true),
+            (b"C:/a", true, false),
+            (b"c:\\a", true, false),
+            (b"\\\\server\\share", true, false),
+            (b"C:a", false, false),
+            (b"$:/a", false, false),
+            (b"./a", false, false),
+            (b"a", false, false),
+            (b"", false, false),
+        ] {
+            let on = |platform| is_absolute_on(Some(platform), path);
+            assert_eq!(on(TargetPlatform::Windows), on_windows, "{path:?}");
+            assert_eq!(on(TargetPlatform::Linux), elsewhere, "{path:?}");
+            assert_eq!(on(TargetPlatform::Darwin), elsewhere, "{path:?}");
         }
     }
 

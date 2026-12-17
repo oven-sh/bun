@@ -297,6 +297,41 @@ describe.skipIf(!without("hardened build")).concurrent("--target", () => {
     }).toEqual({ dirname: true, pathOfAnotherSystem: false, folderOfBuild: false });
   });
 
+  test.skipIf(isWindows).each([
+    ["require", "main.cjs", "file.json", []],
+    ["require.resolve", "main.cjs", "file.json", []],
+    ["await import", "main.mjs", "file.json", []],
+    ["import.meta.require", "main.mjs", "file.json", []],
+    ["require", "main.cjs", "file.js", ["--aot-allow-code-from-disk"]],
+  ])("%s() in %s looks for %s at an absolute path of the target when it runs", async (load, main, file, options) => {
+    const program = (root: string) => ({ [main]: `console.log(${load}(${JSON.stringify(root + file)}));\n` });
+    using dir = tempDir("cross-compile-absolute", {
+      everywhere: program("/not-at-build/"),
+      slashes: program("C:/not-at-build/"),
+      backslashes: program("C:\\not-at-build\\"),
+    });
+    writeExecutableOfWindows(recordAt(findEngine()), join(String(dir), "template.exe"));
+    const flags = [`--target=bun-windows-${process.arch}`, "--compile-executable-path=../template.exe"];
+    const said = async (name: string, ...target: string[]) => {
+      const args = [main, ...options, ...target, `--outfile=out-${target.length}.exe`];
+      const result = await compile(join(String(dir), name), ...args);
+      built(result);
+      return result.stderr.match(/TS\d+/g);
+    };
+    const [everywhere, slashes, backslashes, slashesHere] = await Promise.all([
+      said("everywhere", ...flags),
+      said("slashes", ...flags),
+      said("backslashes", ...flags),
+      said("slashes"),
+    ]);
+    expect({ everywhere, slashes, backslashes, slashesHere }).toEqual({
+      everywhere: null,
+      slashes: null,
+      backslashes: null,
+      slashesHere: ["TS100150"],
+    });
+  });
+
   test.skipIf(isWindows)("require.resolve() of an absolute path answers for Windows with --obfuscate", async () => {
     using dir = tempDir("cross-compile-resolve", { "outside.txt": "", "app/inside.txt": "" });
     const folder = realpathSync(String(dir));

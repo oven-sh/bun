@@ -186,21 +186,17 @@ fn report_bunfig_load_failure_of(
     err: crate::Error,
     opened: &ZStr,
 ) -> ! {
-    if !bun_paths::is_absolute(opened.as_bytes()) {
-        let mut cwd = bun_paths::path_buffer_pool::get();
-        let absolute = (bun_sys::getcwd(&mut *cwd).ok()).and_then(|len| {
-            Path::resolve(&[&cwd[..len], opened.as_bytes()])
-                .check_len()
-                .ok()
+    let mut cwd = bun_paths::path_buffer_pool::get();
+    if !bun_paths::is_absolute(opened.as_bytes())
+        && let Ok(len) = bun_sys::getcwd(&mut *cwd)
+    {
+        let absolute = Path::resolve(&[&cwd[..len], opened.as_bytes()]);
+        log.msgs.with_taken(|msgs| {
+            let locations = msgs.iter_mut().filter_map(|it| it.data.location.as_mut());
+            for location in locations.filter(|it| *it.file == *opened.as_bytes()) {
+                location.file = absolute.as_bytes().into();
+            }
         });
-        if let Some(absolute) = absolute {
-            log.msgs.with_taken(|msgs| {
-                let locations = msgs.iter_mut().filter_map(|it| it.data.location.as_mut());
-                for location in locations.filter(|it| *it.file == *opened.as_bytes()) {
-                    location.file = absolute.as_bytes().into();
-                }
-            });
-        }
     }
     report_bunfig_load_failure(cmd, log, err)
 }

@@ -2267,11 +2267,13 @@ pub(crate) fn install_isolated_packages(
                                 break 'needs_install true;
                             }
                             // Like the hoisted linker, replace a tarball copy that holds other bytes than bun.lock pins.
-                            if matches!(pkg_res.tag, ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball) {
+                            if pkg_res.tag.is_tarball() || pkg_res.tag == ResolutionTag::Github {
                                 let tag_path = store_path.push_scoped(crate::package_install::BUN_TAG);
                                 let is_current = sys::File::read_from(Fd::cwd(), &tag_path).is_ok_and(|tag| {
-                                    crate::package_install::tarball_tag_matches(
+                                    crate::package_install::bun_tag_matches(
                                         &tag,
+                                        installer.lockfile(),
+                                        &pkg_res,
                                         &pkgs.items_meta()[pkg_id].integrity,
                                         installer.manager().skips_verify(pkg_res.tag),
                                     )

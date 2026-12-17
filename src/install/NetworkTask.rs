@@ -654,26 +654,24 @@ impl NetworkTask {
     pub(crate) fn for_tarball(
         &mut self,
         pm: &PackageManager,
-        tarball_: ExtractTarball,
+        mut tarball_: ExtractTarball,
         scope: &npm::registry::Scope,
         authorization: Authorization,
     ) -> Result<(), ForTarballError> {
-        let tarball_url = tarball_.url.slice();
-        let built_from_registry_url = tarball_url.is_empty();
-        let mut url_buf = if built_from_registry_url {
+        let built_from_registry_url = tarball_.url.slice().is_empty();
+        if built_from_registry_url {
             // SAFETY: `value` is the `Npm` variant on this code path —
             // `for_tarball` is only reached for npm tarball downloads
             // (callers gate on `resolution.tag == .npm`).
             let version = tarball_.resolution.npm().version;
-            Box::from(extract_tarball::build_url(
+            tarball_.url = stored_string(extract_tarball::build_url(
                 scope.url.href(),
                 tarball_.name.slice(),
                 version,
                 pm.lockfile.buffers.string_bytes.as_slice(),
-            )?)
-        } else {
-            Box::<[u8]>::from(tarball_url)
-        };
+            )?);
+        }
+        let mut url_buf = Box::<[u8]>::from(tarball_.url.slice());
         self.callback = Callback::Extract(tarball_);
 
         if !(url_buf.starts_with(b"https://") || url_buf.starts_with(b"http://")) {

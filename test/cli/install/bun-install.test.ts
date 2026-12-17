@@ -6193,18 +6193,11 @@ describe.concurrent("bun-install", () => {
       expect(ctx.requested).toBe(0);
       expect(await readdirSorted(join(ctx.package_dir, "node_modules"))).toEqual([".bin", ".cache", "uglify"]);
       expect(await readdirSorted(join(ctx.package_dir, "node_modules", ".bin"))).toHaveBins(["uglifyjs"]);
-      expect(await readdirSorted(join(ctx.package_dir, "node_modules", ".cache"))).toEqual([
-        "@GH@mishoo-UglifyJS-e219a9a@@@1",
-        "uglify",
-      ]);
-      expect(await readdirSorted(join(ctx.package_dir, "node_modules", ".cache", "uglify"))).toEqual([
-        "mishoo-UglifyJS-e219a9a@@@1",
-      ]);
-      expect(
-        resolve(
-          await readlink(join(ctx.package_dir, "node_modules", ".cache", "uglify", "mishoo-UglifyJS-e219a9a@@@1")),
-        ),
-      ).toBe(join(ctx.package_dir, "node_modules", ".cache", "@GH@mishoo-UglifyJS-e219a9a@@@1"));
+      const cache = join(ctx.package_dir, "node_modules", ".cache");
+      const index = await readdirSorted(join(cache, "uglify"));
+      expect(index).toEqual([expect.stringMatching(/^mishoo-UglifyJS-e219a9a@@@1_[0-9a-f]{32}$/)]);
+      expect(await readdirSorted(cache)).toEqual([`@GH@${index[0]}`, "uglify"]);
+      expect(resolve(await readlink(join(cache, "uglify", index[0])))).toBe(join(cache, `@GH@${index[0]}`));
       expect(await readdirSorted(join(ctx.package_dir, "node_modules", "uglify"))).toEqual([
         ".bun-tag",
         ".gitattributes",
@@ -6263,18 +6256,11 @@ describe.concurrent("bun-install", () => {
       expect(ctx.requested).toBe(0);
       expect(await readdirSorted(join(ctx.package_dir, "node_modules"))).toEqual([".bin", ".cache", "uglify"]);
       expect(await readdirSorted(join(ctx.package_dir, "node_modules", ".bin"))).toHaveBins(["uglifyjs"]);
-      expect(await readdirSorted(join(ctx.package_dir, "node_modules", ".cache"))).toEqual([
-        "@GH@mishoo-UglifyJS-e219a9a@@@1",
-        "uglify",
-      ]);
-      expect(await readdirSorted(join(ctx.package_dir, "node_modules", ".cache", "uglify"))).toEqual([
-        "mishoo-UglifyJS-e219a9a@@@1",
-      ]);
-      expect(
-        resolve(
-          await readlink(join(ctx.package_dir, "node_modules", ".cache", "uglify", "mishoo-UglifyJS-e219a9a@@@1")),
-        ),
-      ).toBe(join(ctx.package_dir, "node_modules", ".cache", "@GH@mishoo-UglifyJS-e219a9a@@@1"));
+      const cache = join(ctx.package_dir, "node_modules", ".cache");
+      const index = await readdirSorted(join(cache, "uglify"));
+      expect(index).toEqual([expect.stringMatching(/^mishoo-UglifyJS-e219a9a@@@1_[0-9a-f]{32}$/)]);
+      expect(await readdirSorted(cache)).toEqual([`@GH@${index[0]}`, "uglify"]);
+      expect(resolve(await readlink(join(cache, "uglify", index[0])))).toBe(join(cache, `@GH@${index[0]}`));
       expect(await readdirSorted(join(ctx.package_dir, "node_modules", "uglify"))).toEqual([
         ".bun-tag",
         ".gitattributes",
@@ -6528,18 +6514,11 @@ describe.concurrent("bun-install", () => {
       expect(join(ctx.package_dir, "node_modules", ".bin", "uglifyjs")).toBeValidBin(
         join("..", "uglify", "bin", "uglifyjs"),
       );
-      expect(await readdirSorted(join(ctx.package_dir, "node_modules", ".cache"))).toEqual([
-        "@GH@mishoo-UglifyJS-e219a9a@@@1",
-        "uglify",
-      ]);
-      expect(await readdirSorted(join(ctx.package_dir, "node_modules", ".cache", "uglify"))).toEqual([
-        "mishoo-UglifyJS-e219a9a@@@1",
-      ]);
-      expect(
-        resolve(
-          await readlink(join(ctx.package_dir, "node_modules", ".cache", "uglify", "mishoo-UglifyJS-e219a9a@@@1")),
-        ),
-      ).toBe(join(ctx.package_dir, "node_modules", ".cache", "@GH@mishoo-UglifyJS-e219a9a@@@1"));
+      const cache = join(ctx.package_dir, "node_modules", ".cache");
+      const index = await readdirSorted(join(cache, "uglify"));
+      expect(index).toEqual([expect.stringMatching(/^mishoo-UglifyJS-e219a9a@@@1_[0-9a-f]{32}$/)]);
+      expect(await readdirSorted(cache)).toEqual([`@GH@${index[0]}`, "uglify"]);
+      expect(resolve(await readlink(join(cache, "uglify", index[0])))).toBe(join(cache, `@GH@${index[0]}`));
       expect(await readdirSorted(join(ctx.package_dir, "node_modules", "uglify"))).toEqual([
         ".bun-tag",
         ".gitattributes",
@@ -6660,18 +6639,11 @@ describe.concurrent("bun-install", () => {
       expect(join(ctx.package_dir, "node_modules", ".bin", "uglifyjs")).toBeValidBin(
         join("..", "uglify", "bin", "uglifyjs"),
       );
-      expect(await readdirSorted(join(ctx.package_dir, "node_modules", ".cache"))).toEqual([
-        "@GH@mishoo-UglifyJS-e219a9a@@@1",
-        "uglify",
-      ]);
-      expect(await readdirSorted(join(ctx.package_dir, "node_modules", ".cache", "uglify"))).toEqual([
-        "mishoo-UglifyJS-e219a9a@@@1",
-      ]);
-      expect(
-        resolve(
-          await readlink(join(ctx.package_dir, "node_modules", ".cache", "uglify", "mishoo-UglifyJS-e219a9a@@@1")),
-        ),
-      ).toBe(join(ctx.package_dir, "node_modules", ".cache", "@GH@mishoo-UglifyJS-e219a9a@@@1"));
+      const cache = join(ctx.package_dir, "node_modules", ".cache");
+      const index = await readdirSorted(join(cache, "uglify"));
+      expect(index).toEqual([expect.stringMatching(/^mishoo-UglifyJS-e219a9a@@@1_[0-9a-f]{32}$/)]);
+      expect(await readdirSorted(cache)).toEqual([`@GH@${index[0]}`, "uglify"]);
+      expect(resolve(await readlink(join(cache, "uglify", index[0])))).toBe(join(cache, `@GH@${index[0]}`));
       expect(await readdirSorted(join(ctx.package_dir, "node_modules", "uglify"))).toEqual([
         ".bun-tag",
         ".gitattributes",
@@ -8361,7 +8333,7 @@ describe.concurrent("bun-install", () => {
           gitMirrorFolder,
           `@G@${repo.sha}`,
           "bar",
-          expect.stringMatching(/^bar@0\.0\.2@@localhost__[0-9a-f]{16}@@@1$/),
+          expect.stringMatching(/^bar@0\.0\.2@@localhost__[0-9a-f]{16}@@@1_[0-9a-f]{32}$/),
         ]);
         expect(await readdirSorted(join(ctx.package_dir, "node_modules", "tagged"))).toEqual(repo.files);
         expect(await file(join(ctx.package_dir, "node_modules", "tagged", ".bun-tag")).text()).toBe(repo.sha);
@@ -9994,11 +9966,16 @@ describe.concurrent("bun-install", () => {
         tsd: ["dist/cli.js"],
         typescript: ["bin/tsc", "bin/tsserver"],
       };
-      const locked = [...(await printed.stdout.text()).matchAll(/^"?(@?[^@"\n]+)@.*:\r?\n  version "([^"]+)"/gm)];
+      const locked = [
+        ...(await printed.stdout.text()).matchAll(
+          /^"?(@?[^@"\n]+)@.*:\r?\n  version "([^"]+)"\s+resolved \S+\s+integrity (\S+)/gm,
+        ),
+      ];
       expect(locked).toHaveLength(112);
       await Promise.all(
-        locked.flatMap(([, name, version]) => {
-          const cached = join(ctx.package_dir, "node_modules", ".cache", `${name}@${version}@@@1`);
+        locked.flatMap(([, name, version, integrity]) => {
+          const key = Buffer.from(integrity.split("-")[1], "base64").toString("hex", 0, 16);
+          const cached = join(ctx.package_dir, "node_modules", ".cache", `${name}@${version}@@@1_${key}`);
           return [
             write(join(cached, "package.json"), JSON.stringify({ name, version })),
             ...(bin_files[name] ?? []).map(path => write(join(cached, path), "#!/usr/bin/env node\n")),
@@ -11902,7 +11879,9 @@ describe.concurrent("bun-install", () => {
         }));
         expect(result).toEqual(installedFrom(directory, `Bearer ${token}`));
         // The cache folder is named after the hostname read from the stored URL.
-        expect(cache).toContainEqual(expect.stringMatching(/^no-deps@1\.0\.0@@127\.0\.0\.1__[0-9a-f]{16}@@@1$/));
+        expect(cache).toContainEqual(
+          expect.stringMatching(/^no-deps@1\.0\.0@@127\.0\.0\.1__[0-9a-f]{16}@@@1_[0-9a-f]{32}$/),
+        );
       });
 
       it(".npmrc registry= with the scheme followed by a single colon", async () => {
@@ -11993,7 +11972,7 @@ describe.concurrent("bun-install", () => {
     }
     const entries = async (root: string) =>
       (await readdirSorted(join(root, "cache"))).filter(name => name.startsWith("no-deps@"));
-    const entry = expect.stringMatching(/^no-deps@1\.0\.0@@127\.0\.0\.1__[0-9a-f]{16}@@@1$/);
+    const entry = expect.stringMatching(/^no-deps@1\.0\.0@@127\.0\.0\.1__[0-9a-f]{16}@@@1_[0-9a-f]{32}$/);
 
     it("tells two paths apart", async () => {
       const { server, requests, integrity } = await serveRegistries("/public/", "/private/");

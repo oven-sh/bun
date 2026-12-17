@@ -96,7 +96,7 @@ const entries = (cache: string) =>
 
 // ───────────────────────────── writing packs ─────────────────────────────
 
-const MAGIC = Buffer.from("BUNCACHEPACK\0v1\n");
+const MAGIC = Buffer.from("BUNCACHEPACK\0v2\n");
 const END = 0;
 const PACKAGE = 1;
 const FILE = 2;
@@ -413,8 +413,13 @@ const hostile: Hostile[] = [
   },
   {
     title: "another version",
-    pack: Buffer.concat([Buffer.from("BUNCACHEPACK\0v2\n"), end()]),
+    pack: Buffer.concat([Buffer.from("BUNCACHEPACK\0v3\n"), end()]),
     error: "not a bun cache pack",
+  },
+  {
+    title: "an older version",
+    pack: Buffer.concat([Buffer.from("BUNCACHEPACK\0v1\n"), end()]),
+    error: "an older version of Bun made this pack",
   },
   { title: "the magic alone", pack: MAGIC, error: "truncated" },
   { title: "no end record", pack: Buffer.concat([MAGIC, pkg(evil)]), error: "truncated" },
@@ -898,7 +903,9 @@ describe("bun pm cache pack", () => {
       expect(entryNames(restored)).toEqual([
         expect.stringMatching(/^@T@sha512-[0-9a-f]{32}@@@1$/),
         expect.stringMatching(/^@T@sha512-[0-9a-f]{32}@@@1$/),
-        ...Array.from({ length: installedCount - 2 }, () => expect.stringMatching(/@@localhost__[0-9a-f]{16}@@@1$/)),
+        ...Array.from({ length: installedCount - 2 }, () =>
+          expect.stringMatching(/@@localhost__[0-9a-f]{16}@@@1_[0-9a-f]{32}$/),
+        ),
       ]);
 
       // The index the extractor leaves next to each npm entry.

@@ -969,14 +969,46 @@ impl LinkBatch {
 
 // ───────────────────────────── impl PackageInstall ─────────────────────────────
 
-/// Contains a git package's commit or a tarball's integrity. Both linkers read it.
+/// Contains a git package's commit, a tarball's integrity, or both for GitHub. The integrity is left
+/// out unless the bytes are known to have it. Both linkers read it.
 pub(crate) const BUN_TAG: &[u8] = b".bun-tag";
+pub(crate) const GITHUB_TAG_SEPARATOR: u8 = b' ';
 
-/// Returns true if an installed tarball's `.bun-tag` matches the integrity in bun.lock.
-pub(crate) fn tarball_tag_matches(tag: &[u8], integrity: &Integrity, skips_verify: bool) -> bool {
-    // A copy installed with `--no-verify` has an empty tag.
-    strings::eql_long(integrity.sri(&mut [0; Integrity::MAX_SRI_LEN]), tag)
-        || (skips_verify && tag.is_empty())
+/// Replaces whatever is at `path`, without writing through a link.
+pub(crate) fn write_bun_tag(dir: &Dir, path: &ZStr, tag: &[u8]) -> sys::Result<()> {
+    let flags = sys::O::WRONLY | sys::O::CREAT | sys::O::EXCL | sys::O::CLOEXEC;
+    let create = || sys::File::openat(dir.fd(), path, flags, 0o664);
+    create()
+        .or_else(|_| dir.delete_tree(path).and_then(|()| create()))?
+        .write_all(tag)
+}
+
+/// Returns the commit and the integrity in the `.bun-tag` of a git or GitHub package.
+pub(crate) fn split_git_tag(tag: &[u8]) -> (&[u8], &[u8]) {
+    strings::split_once_char(tag, GITHUB_TAG_SEPARATOR).unwrap_or((tag, b""))
+}
+
+/// Returns true if the `.bun-tag` of an installed package matches what bun.lock pins.
+pub(crate) fn bun_tag_matches(
+    tag: &[u8],
+    lockfile: &Lockfile,
+    resolution: &Resolution,
+    integrity: &Integrity,
+    skips_verify: bool,
+) -> bool {
+    let is_pinned_tarball = |sri: &[u8]| {
+        strings::eql_long(integrity.sri(&mut [0; Integrity::MAX_SRI_LEN]), sri)
+            || (skips_verify && sri.is_empty())
+    };
+    match resolution.kind() {
+        resolution::Kind::Git(repo) => tag == lockfile.str(&repo.resolved),
+        resolution::Kind::Github(repo) => {
+            let (resolved, sri) = split_git_tag(tag);
+            resolved == lockfile.str(&repo.resolved)
+                && (!integrity.tag.is_supported() || is_pinned_tarball(sri))
+        }
+        _ => is_pinned_tarball(tag),
+    }
 }
 
 impl<'a> PackageInstall<'a> {
@@ -1036,20 +1068,16 @@ impl<'a> PackageInstall<'a> {
         skips_verify: bool,
         root_node_modules_dir: &Dir,
     ) -> bool {
+        let lockfile = self.lockfile;
+        let tag_matches =
+            |tag: &[u8]| bun_tag_matches(tag, lockfile, resolution, integrity, skips_verify);
         let verified = match resolution.kind() {
-            resolution::Kind::Git(repo) | resolution::Kind::Github(repo) => {
-                let lockfile = self.lockfile;
-                let resolved = repo.resolved.slice(&lockfile.buffers.string_bytes);
-                self.verify_bun_tag(
-                    &|tag| strings::eql_long(resolved, tag),
-                    root_node_modules_dir,
-                )
+            resolution::Kind::Git(_)
+            | resolution::Kind::Github(_)
+            | resolution::Kind::LocalTarball(_)
+            | resolution::Kind::RemoteTarball(_) => {
+                self.verify_bun_tag(&tag_matches, root_node_modules_dir)
             }
-            resolution::Kind::LocalTarball(_) | resolution::Kind::RemoteTarball(_) => self
-                .verify_bun_tag(
-                    &|tag| tarball_tag_matches(tag, integrity, skips_verify),
-                    root_node_modules_dir,
-                ),
             resolution::Kind::Root => self.verify_directory_exists(root_node_modules_dir),
             resolution::Kind::Symlink(_) | resolution::Kind::Workspace(_) => {
                 self.verify_link(root_node_modules_dir)

@@ -1103,8 +1103,9 @@ impl<'a> HoistedTree<'a> {
                     && without_build(&version) == without_build(expected.as_bytes())
             }
             ResolutionKind::Git(repo) | ResolutionKind::Github(repo) => {
-                sys::File::read_from(package.fd(), b".bun-tag")
-                    .is_ok_and(|tag| tag.as_slice() == repo.resolved.slice(buf))
+                sys::File::read_from(package.fd(), b".bun-tag").is_ok_and(|tag| {
+                    crate::package_install::split_git_tag(&tag).0 == repo.resolved.slice(buf)
+                })
             }
             ResolutionKind::Folder(_)
             | ResolutionKind::LocalTarball(_)
@@ -1734,6 +1735,7 @@ fn tarball_may_contain(
 ) -> bool {
     let lockfile: &Lockfile = &manager.lockfile;
     let res = &lockfile.packages.items_resolution()[pkg_id];
+    let integrity = &lockfile.packages.items_meta()[pkg_id].integrity;
     let mut buf = bun_paths::path_buffer_pool::get();
     let entry = match res.kind() {
         // Apart from bundled dependencies, Bun doesn't install the `node_modules` folder of a
@@ -1741,19 +1743,20 @@ fn tarball_may_contain(
         ResolutionKind::Workspace(_) | ResolutionKind::Folder(_) | ResolutionKind::Git(_) => {
             return false;
         }
-        ResolutionKind::Npm(npm) => {
+        ResolutionKind::Npm(_) => {
             let name = lockfile.packages.items_name()[pkg_id];
             crate::package_manager::cached_npm_package_folder_name(
                 manager,
                 &mut buf,
                 name.slice(&lockfile.buffers.string_bytes),
-                npm.version,
+                res,
+                integrity,
                 None,
             )
         }
-        ResolutionKind::Github(github) => {
-            crate::package_manager::cached_github_folder_name(manager, &mut buf, github, None)
-        }
+        ResolutionKind::Github(github) => crate::package_manager::cached_github_folder_name(
+            manager, &mut buf, github, integrity, None,
+        ),
         // A tarball dependency can contain anything.
         _ => return true,
     };

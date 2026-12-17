@@ -311,11 +311,15 @@ fn enqueue_download(
         _ => None,
     };
     let task_id = match (&github_url, resolution.kind()) {
-        (Some(url), _) => Task::Id::for_tarball(url),
-        (None, ResolutionKind::Npm(npm)) => {
+        (Some(url), ResolutionKind::Github(github)) => Task::Id::for_locked_github(
+            url,
+            this.lockfile.str(&github.resolved),
+            &this.lockfile.packages.items_meta()[package_id].integrity,
+        ),
+        (_, ResolutionKind::Npm(npm)) => {
             Task::Id::for_npm_package(this.lockfile.str(&name), npm.version)
         }
-        (None, _) => Task::Id::for_tarball(this.lockfile.str(resolution.remote_tarball())),
+        _ => Task::Id::for_tarball(this.lockfile.str(resolution.remote_tarball())),
     };
     if has_already_failed(this, task_id, dependency_id, package_id, &task_context) {
         return Err(ForTarballError::AlreadyFailed);

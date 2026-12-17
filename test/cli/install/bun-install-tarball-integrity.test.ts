@@ -1004,7 +1004,7 @@ describe.concurrent.each(
       await writeFile(join(other, "bun.lock"), lockfile.replaceAll(box.spec, mirror));
       await box.ok("other", "install");
       expect(await box.state("other")).toEqual(stateOf("real", real));
-      expect(await box.cacheEntries()).toEqual([expect.stringMatching(/^@T@[0-9a-f]{16}@@@1$/), real.cacheEntry]);
+      expect(await box.cacheEntries()).toEqual([expect.stringMatching(/^@T@[0-9a-f]{32}@@@1$/), real.cacheEntry]);
     });
 
     it("a second --no-verify install is a cache hit", async () => {

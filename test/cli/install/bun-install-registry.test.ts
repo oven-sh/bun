@@ -118,7 +118,7 @@ describe.concurrent("auto-install", () => {
     expect(await exited).toBe(0);
 
     const [version] = await readdirSorted(join(packageDir, ".bun-cache", "is-number"));
-    expect(version).toMatch(/^2\.0\.0@@localhost__[0-9a-f]{16}@@@1$/);
+    expect(version).toMatch(/^2\.0\.0@@localhost__[0-9a-f]{16}@@@1_[0-9a-f]{32}$/);
     expect(resolve(await readlink(join(packageDir, ".bun-cache", "is-number", version)))).toBe(
       join(packageDir, ".bun-cache", `is-number@${version}`),
     );

@@ -20,6 +20,8 @@ use bun_install::resolution::{Kind as ResolutionKind, Resolution, Tag as Resolut
 use bun_resolver::fs::FileSystem;
 
 use crate::cache_publish::{self, StagedEntry};
+use crate::content_key::ContentKey;
+use crate::package_install::{BUN_TAG, GITHUB_TAG_SEPARATOR, write_bun_tag};
 type Error = crate::Error;
 
 pub struct ExtractTarball {
@@ -66,8 +68,7 @@ impl ExtractTarball {
         Ok(result)
     }
 
-    /// Determined before extracting, because the cache entry of a `file:` or URL tarball is named
-    /// after it.
+    /// Determined before extracting, because the cache entry is named after it.
     pub(crate) fn lockfile_integrity(&self, compute: impl FnOnce() -> Integrity) -> Integrity {
         match self.resolution.tag {
             ResolutionTag::Github | ResolutionTag::RemoteTarball | ResolutionTag::LocalTarball => {
@@ -109,7 +110,7 @@ pub fn build_url_with_printer<R, E>(
     let registry = strings::trim_right(registry_, b"/");
 
     let mut name = full_name;
-    if name[0] == b'@' {
+    if name.starts_with(b"@") {
         if let Some(i) = strings::index_of_char(name, b'/') {
             name = &name[i as usize + 1..];
         }
@@ -348,30 +349,6 @@ impl ExtractTarball {
                     if !self.github_resolved.is_empty() {
                         resolved = self.github_resolved;
                     }
-
-                    // This tag is used to know which version of the package was
-                    // installed from GitHub. package.json version becomes sort of
-                    // meaningless in cases like this.
-                    if !resolved.is_empty() {
-                        // Create/truncate `.bun-tag`, then write the resolved tag.
-                        if sys::File::openat(
-                            extract_destination.fd(),
-                            bun_core::zstr!(".bun-tag"),
-                            sys::O::WRONLY
-                                | sys::O::CREAT
-                                | sys::O::TRUNC
-                                | if cfg!(windows) { 0 } else { sys::O::NOFOLLOW },
-                            0o664,
-                        )
-                        .and_then(|f| f.write_all(resolved))
-                        .is_err()
-                        {
-                            let _ = sys::unlinkat(
-                                extract_destination.fd(),
-                                bun_core::zstr!(".bun-tag"),
-                            );
-                        }
-                    }
                 }
                 _ => {
                     struct SkippedHeader(bool);
@@ -429,7 +406,7 @@ impl ExtractTarball {
     /// Rename the freshly-extracted temp directory into the cache, read
     /// `package.json` if required, and build the `ExtractData` result. Shared
     /// between the buffered and streaming extraction paths.
-    /// `resolved` names a GitHub cache entry, `integrity` a `file:` / URL tarball's.
+    /// `resolved` is a GitHub tarball's tag. `integrity` comes from `lockfile_integrity`.
     pub(crate) fn move_to_cache_directory(
         &self,
         log: &bun_ast::Log,
@@ -441,11 +418,39 @@ impl ExtractTarball {
     ) -> Result<ExtractData, Error> {
         let tmpname = staging.name();
         let tmpdir = self.temp_dir.handle.fd();
+        // A hash computed from these bytes is as good as a checked one.
+        let unchecked = self.skip_verify && self.integrity.tag.is_supported();
+        let verified = match self.resolution.tag {
+            _ if unchecked => Integrity::default(),
+            ResolutionTag::Npm => self.integrity,
+            _ => *integrity,
+        };
+        let key = ContentKey::verified(&verified)
+            .unwrap_or_else(|| ContentKey::unverified(self.url.slice(), &self.integrity));
+        let mut sri_buf = [0; Integrity::MAX_SRI_LEN];
+        let sri = verified.sri(&mut sri_buf);
+        let tag_path = Path::from_parts(&[tmpname, BUN_TAG]);
+        let tag_failed = |err: sys::Error| {
+            log.add_error_fmt(
+                None,
+                bun_ast::Loc::EMPTY,
+                format_args!(
+                    "could not write the .bun-tag of \"{}\": {}",
+                    bun_fmt::for_terminal(bstr::BStr::new(name)),
+                    bun_fmt::s(err.name()),
+                ),
+            );
+            crate::Error::InstallFailed
+        };
+        let set_bun_tag =
+            |tag: &[u8]| write_bun_tag(&self.temp_dir.handle, &tag_path, tag).map_err(tag_failed);
         TL_BUFS.with_borrow_mut(|bufs| {
             // The entire body lives inside the thread_local borrow closure.
             let folder_name_z: &ZStr = match self.resolution.kind() {
                 ResolutionKind::Npm(npm) => {
-                    if !bun_install::package_installer::alias_is_safe_install_target(name) {
+                    if !bun_install::dependency::is_safe_lockfile_package_name(name)
+                        || !bun_install::package_installer::alias_is_safe_install_target(name)
+                    {
                         log.add_error_fmt(
                             None,
                             bun_ast::Loc::EMPTY,
@@ -461,6 +466,7 @@ impl ExtractTarball {
                         name,
                         npm.version,
                         self.registry,
+                        key,
                         None,
                     )
                 }
@@ -477,38 +483,16 @@ impl ExtractTarball {
                         );
                         return Err(crate::Error::InstallFailed);
                     }
+                    set_bun_tag(&[resolved, sri].join(&GITHUB_TAG_SEPARATOR))?;
                     directories::cached_github_folder_name_print(
                         &mut bufs.folder_name_buf,
                         resolved,
+                        key,
                         None,
                     )
                 }
                 ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
-                    // A hash computed from these bytes is as good as a checked one.
-                    let unchecked = self.skip_verify && self.integrity.tag.is_supported();
-                    // `.bun-tag` does not claim a hash that `--no-verify` left unchecked.
-                    let tag = if unchecked {
-                        Integrity::default()
-                    } else {
-                        *integrity
-                    };
-                    // Records which bytes a copy in node_modules came from. See
-                    // `PackageInstall::verify`.
-                    let tag_path = &Path::from_parts(&[tmpname, b".bun-tag"]);
-                    if sys::File::openat(
-                        tmpdir,
-                        tag_path,
-                        sys::O::WRONLY
-                            | sys::O::CREAT
-                            | sys::O::TRUNC
-                            | if cfg!(windows) { 0 } else { sys::O::NOFOLLOW },
-                        0o664,
-                    )
-                    .and_then(|f| f.write_all(tag.sri(&mut [0; Integrity::MAX_SRI_LEN])))
-                    .is_err()
-                    {
-                        let _ = sys::unlinkat(tmpdir, tag_path);
-                    }
+                    set_bun_tag(sri)?;
                     directories::cached_tarball_folder_name_print(
                         &mut bufs.folder_name_buf,
                         integrity,
@@ -634,7 +618,7 @@ impl ExtractTarball {
 
             // create an index storing each version of a package installed
             if strings::index_of_char(basename, b'/').is_none()
-                && bun_install::dependency::is_safe_install_folder_name(name)
+                && bun_install::dependency::is_safe_lockfile_package_name(name)
             {
                 cache_publish::create_index_link(
                     cache_dir.fd(),
@@ -643,7 +627,9 @@ impl ExtractTarball {
                     match self.resolution.tag {
                         ResolutionTag::Github => &folder_name[b"@GH@".len()..],
                         // trim "name@" from the prefix
-                        ResolutionTag::Npm => &folder_name[name.len() + 1..],
+                        ResolutionTag::Npm => {
+                            &folder_name[directories::name_in_cache(name).len() + 1..]
+                        }
                         _ => folder_name,
                     },
                     final_path,

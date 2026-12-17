@@ -9,7 +9,8 @@ const registry = new TestRegistry({ recordRequests: true });
 beforeAll(() => registry.start());
 afterAll(() => registry.stop());
 const cached = (run_dir: string, name: string) => readdirSorted(join(run_dir, ".cache", name));
-const folderOf = (version: string) => expect.stringMatching(`^${RegExp.escape(version)}@@localhost__[0-9a-f]{16}@@@1$`);
+const folderOf = (version: string) =>
+  expect.stringMatching(`^${RegExp.escape(version)}@@localhost__[0-9a-f]{16}@@@1_[0-9a-f]{32}$`);
 const requestsFor = (name: string) => registry.requests.filter(({ path }) => path.includes(name)).length;
 
 it.concurrent("should download dependency to run local file", async () => {

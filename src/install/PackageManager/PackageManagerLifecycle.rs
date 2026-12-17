@@ -128,12 +128,14 @@ impl PackageManager {
                     ResolutionKind::Git(git) => directories::cached_git_folder_name_print_auto(
                         self, &mut buf, git, patch_hash,
                     ),
-                    ResolutionKind::Github(github) => {
-                        directories::cached_github_folder_name_print_auto(
-                            self, &mut buf, github, patch_hash,
-                        )
-                    }
-                    ResolutionKind::Npm(npm) => {
+                    ResolutionKind::Github(github) => directories::cached_github_folder_name(
+                        self,
+                        &mut buf,
+                        github,
+                        &pkg.meta.integrity,
+                        patch_hash,
+                    ),
+                    ResolutionKind::Npm(_) => {
                         let name = pkg
                             .name
                             .slice(self.lockfile.buffers.string_bytes.as_slice());
@@ -141,7 +143,8 @@ impl PackageManager {
                             self,
                             &mut buf,
                             name,
-                            npm.version,
+                            &pkg.resolution,
+                            &pkg.meta.integrity,
                             patch_hash,
                         )
                     }

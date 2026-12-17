@@ -1205,7 +1205,7 @@ describe.concurrent("no command sees the version that a peer moved away from", (
 // Bun v1.4.2 wrote fixtures/bun.lockb.v1.4.2-peers: `bun install` with zz-10, zz-11 and pf, then `bun add od@1.0.0`.
 // zz-10's peer accepts zz-9@1.0.1 and zz-9@1.0.2. The file has both, and stores the peer on 1.0.1. pf's peer is stored
 // on nd@1.1.0, which is in no tree: od's nd@1.0.1 is at the top. The registry of the file was `http://localhost:1/`,
-// so the tarballs have to be in the cache, which an install in `fill` puts there.
+// so the first install gets the tarballs through a proxy.
 describe.concurrent("a bun.lockb that Bun 1.4 wrote", () => {
   const graph: Record<string, Record<string, object>> = {
     "zz-10": { "2.1.0": { peerDependencies: { "zz-9": "~1.0.1" } } },
@@ -1218,11 +1218,6 @@ describe.concurrent("a bun.lockb that Bun 1.4 wrote", () => {
   };
   const lockb = readFileSync(join(import.meta.dir, "fixtures", "bun.lockb.v1.4.2-peers"));
   const app = (dependencies: object) => JSON.stringify({ name: "app", version: "1.0.0", dependencies });
-  const everyVersion = Object.fromEntries(
-    Object.entries(graph).flatMap(([name, versions]) =>
-      Object.keys(versions).map(version => [`${name}-${version}`, `npm:${name}@${version}`]),
-    ),
-  );
 
   async function serve() {
     const tarballs = new Map<string, Uint8Array>();
@@ -1250,14 +1245,14 @@ describe.concurrent("a bun.lockb that Bun 1.4 wrote", () => {
     });
   }
 
-  // The tests run at the same time, so each project has a cache of its own, in `project`.
-  async function bun(cwd: string, args: string[], project = cwd) {
+  // The tests run at the same time, so each project has a cache of its own.
+  async function bun(cwd: string, args: string[], extraEnv = {}) {
     await using proc = spawn({
       cmd: [bunExe(), ...args],
       cwd,
       stdout: "pipe",
       stderr: "pipe",
-      env: installEnv(project),
+      env: { ...installEnv(cwd), ...extraEnv },
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ args, stderr, exitCode }).toEqual({ args, stderr: expect.not.stringContaining("error:"), exitCode: 0 });
@@ -1270,7 +1265,6 @@ describe.concurrent("a bun.lockb that Bun 1.4 wrote", () => {
       "bun.lockb": lockb,
       "package.json": app({ od: "1.0.0", pf: "1.0.0", "zz-10": ">=0.0.2", "zz-11": "^3.1.0" }),
       "bunfig.toml": bunfig,
-      fill: { "package.json": app(everyVersion), "bunfig.toml": bunfig },
     });
   }
 
@@ -1289,8 +1283,7 @@ describe.concurrent("a bun.lockb that Bun 1.4 wrote", () => {
     using dir = project(server);
     const cwd = String(dir);
 
-    await bun(join(cwd, "fill"), ["install"], cwd);
-    await bun(cwd, ["install", "--frozen-lockfile"]);
+    await bun(cwd, ["install", "--frozen-lockfile"], { http_proxy: server.url.href, no_proxy: "", NO_PROXY: "" });
     expect(await bun(cwd, ["pm", "trust", "zz-11"])).toContain("1 script ran across 1 package");
     expect(await file(join(cwd, "bun.lockb")).bytes()).not.toEqual(lockb);
     // As in the fixture.

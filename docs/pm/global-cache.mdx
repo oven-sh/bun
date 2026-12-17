@@ -5,6 +5,8 @@ description: "How Bun stores and manages packages in its global cache"
 
 Bun stores every package downloaded from the registry in a global cache at `~/.bun/install/cache`, or the path set by the `BUN_INSTALL_CACHE_DIR` environment variable. Packages live in subdirectories named like `${name}@${version}`, so Bun can cache multiple versions of a package.
 
+Each name ends in the start of the tarball's integrity hash. A package that has no integrity hash, or that Bun downloaded with `--no-verify`, is cached by its URL instead.
+
 <Accordion title="Configuring cache behavior">
 
 ```toml bunfig.toml icon="settings"

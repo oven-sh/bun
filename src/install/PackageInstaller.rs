@@ -1411,7 +1411,7 @@ impl PackageInstaller<'_> {
         // If a newly computed integrity hash is available (e.g. for a GitHub
         // tarball) and the lockfile doesn't already have one, persist it so
         // the lockfile gets re-saved with the hash.
-        // Before the callbacks below: a `file:` / URL tarball's cache entry is named after it.
+        // Before the callbacks below: the cache entry is named after it.
         if data.integrity.tag.is_supported() {
             let pkg_metas = manager.lockfile.packages.items_meta_mut();
             if !pkg_metas[package_id].integrity.tag.is_supported() {
@@ -1446,6 +1446,19 @@ impl PackageInstaller<'_> {
                 else {
                     continue;
                 };
+                // A migrated lockfile can list one tarball under several names.
+                let pkgs = &mut manager.lockfile.packages;
+                let buf = manager.lockfile.buffers.string_bytes.as_slice();
+                let resolutions = pkgs.items_resolution();
+                if data.integrity.tag.is_supported()
+                    && !pkgs.items_meta()[callback_package_id]
+                        .integrity
+                        .tag
+                        .is_supported()
+                    && resolutions[callback_package_id].eql(&resolutions[package_id], buf, buf)
+                {
+                    pkgs.items_meta_mut()[callback_package_id].integrity = data.integrity;
+                }
                 this.node_modules.tree_id = context.tree_id;
                 // `DependencyInstallContext.path: Vec<u8>` — clone since `cb` is `&`.
                 this.node_modules.path.clone_from(&context.path);
@@ -1686,11 +1699,12 @@ impl PackageInstaller<'_> {
             | resolution::Kind::RemoteTarball(_) => {
                 let buf = self.folder_path_buf.as_mut_slice();
                 let len = match resolution.kind() {
-                    resolution::Kind::Npm(npm) => package_manager::cached_npm_package_folder_name(
+                    resolution::Kind::Npm(_) => package_manager::cached_npm_package_folder_name(
                         manager,
                         buf,
                         pkg_name.slice(string_buf!()),
-                        npm.version,
+                        resolution,
+                        &manager.lockfile.packages.items_meta()[package_id].integrity,
                         patch_contents_hash,
                     ),
                     resolution::Kind::Git(git) => package_manager::cached_git_folder_name(
@@ -1703,6 +1717,7 @@ impl PackageInstaller<'_> {
                         manager,
                         buf,
                         github,
+                        &manager.lockfile.packages.items_meta()[package_id].integrity,
                         patch_contents_hash,
                     ),
                     _ => package_manager::cached_tarball_folder_name(

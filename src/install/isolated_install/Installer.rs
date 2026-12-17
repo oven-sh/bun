@@ -1473,28 +1473,26 @@ impl<'a> Installer<'a> {
     ) -> &'b ZStr {
         let manager = self.manager();
         let pkg_res = self.resolution(entry_id);
+        let pkg_id = self.store.pkg_id(entry_id);
+        let integrity = &self.lockfile().packages.items_meta()[pkg_id].integrity;
         match pkg_res.kind() {
-            ResolutionKind::Npm(npm) => directories::cached_npm_package_folder_name(
+            ResolutionKind::Npm(_) => directories::cached_npm_package_folder_name(
                 manager,
                 buf,
                 self.pkg_name(entry_id),
-                npm.version,
+                pkg_res,
+                integrity,
                 patch_hash,
             ),
             ResolutionKind::Git(git) => {
                 directories::cached_git_folder_name(manager, buf, git, patch_hash)
             }
             ResolutionKind::Github(github) => {
-                directories::cached_github_folder_name(manager, buf, github, patch_hash)
+                directories::cached_github_folder_name(manager, buf, github, integrity, patch_hash)
             }
             ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
-                let pkg_id = self.store.pkg_id(entry_id);
                 directories::cached_tarball_folder_name(
-                    manager,
-                    buf,
-                    &self.lockfile().packages.items_meta()[pkg_id].integrity,
-                    pkg_res,
-                    patch_hash,
+                    manager, buf, integrity, pkg_res, patch_hash,
                 )
             }
             _ => unreachable!(),

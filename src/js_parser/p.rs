@@ -503,6 +503,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) last_calls: Vec<bun_ast::Loc>,
     pub(crate) derived_constructor: Option<bun_ast::Loc>,
     pub(crate) has_await_binding: bool,
+    pub(crate) labeled_functions: Vec<Ref>,
     pub(crate) unused_expression_names: HashMap<usize, js_ast::LocRef>,
     pub(crate) loop_body: js_ast::StmtData,
     /// See `can_skip_evaluating`.
@@ -3088,8 +3089,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // Is this unbound (i.e. a global access) or also hoisted?
                             if existing_kind == js_ast::symbol::Kind::Unbound
                                 || existing_kind == js_ast::symbol::Kind::Hoisted
-                                || (existing_kind == js_ast::symbol::Kind::Arguments
-                                    && is_sloppy_mode_block_level_fn_stmt)
+                                || existing_kind == js_ast::symbol::Kind::Arguments
                                 || (Symbol::is_kind_function(existing_kind)
                                     && (scope_kind == js_ast::scope::Kind::Entry
                                         || scope_kind == js_ast::scope::Kind::FunctionBody))
@@ -3114,9 +3114,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             }
 
                             // Otherwise if this isn't a catch identifier, it's a collision
-                            if existing_kind != js_ast::symbol::Kind::CatchIdentifier
-                                && existing_kind != js_ast::symbol::Kind::Arguments
-                            {
+                            if existing_kind != js_ast::symbol::Kind::CatchIdentifier {
                                 let r = js_lexer::range_of_identifier(self.source, value.loc);
                                 let mut msg = Vec::<u8>::new();
                                 let _ = write!(
@@ -4467,6 +4465,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     ref_ = existing.ref_;
                 }
                 MR::ReplaceWithNew => {
+                    if kind.is_function() {
+                        for &labeled in &self.labeled_functions {
+                            if js_ast::symbol::follow_symbols(&self.symbols, labeled)
+                                == existing.ref_
+                            {
+                                self.symbols[labeled.inner_index() as usize]
+                                    .set_remove_overwritten_function_declaration(true);
+                            }
+                        }
+                    }
                     self.symbols[symbol_idx].link.set(ref_);
 
                     let existing_kind = self.symbols[symbol_idx].kind;
@@ -6958,6 +6966,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         )
     }
 
+    pub(crate) fn is_labeled_function_beside_variable(&self, name: Ref) -> bool {
+        if !self.labeled_functions.contains(&name)
+            || self.symbols[name.inner_index() as usize].remove_overwritten_function_declaration()
+        {
+            return false;
+        }
+        let function = js_ast::symbol::follow_symbols(&self.symbols, name);
+        self.symbols.iter().enumerate().any(|(index, symbol)| {
+            let link = symbol.link.get();
+            let variable = match link.is_valid() {
+                true => js_ast::symbol::follow_symbols(&self.symbols, link).inner_index(),
+                false => index as u32,
+            };
+            symbol.kind == js_ast::symbol::Kind::Hoisted && variable == function.inner_index()
+        })
+    }
+
     pub(crate) fn wrap_identifier_hoisting(&mut self, loc: bun_ast::Loc, r#ref: Ref) -> Expr {
         self.relocated_top_level_vars
             .push(LocRef { loc, ref_: r#ref });
@@ -8122,6 +8147,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 );
             }
 
+            for part in parts.iter() {
+                for &used in part.symbol_uses.keys() {
+                    if !used.is_symbol() || !self.symbols[used.inner_index() as usize].has_link() {
+                        continue;
+                    }
+                    let declared = js_ast::symbol::follow_symbols(&self.symbols, used);
+                    let Some(declaring_parts) = top_level_symbols_to_parts.get(&declared) else {
+                        continue;
+                    };
+                    let mut copy = bun_alloc::AstAlloc::vec();
+                    copy.extend_from_slice(declaring_parts);
+                    top_level_symbols_to_parts
+                        .entry(used)
+                        .or_insert_with(|| copy);
+                }
+            }
+
             // Pulling in the exports of this module always pulls in the export part
             top_level_symbols_to_parts
                 .entry(self.exports_ref)
@@ -8507,6 +8549,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
 
             derived_constructor: None,
             has_await_binding: false,
+            labeled_functions: Vec::new(),
             unused_expression_names: HashMap::default(),
             stmt_expr_value: null_expr_data(),
             last_expr_stmt: 0..0,

@@ -1838,7 +1838,8 @@ describe("bundler", () => {
   itBundled(`extra/CommonJSSymbol5`, {
     files: {
       "in.js": `require('./foo')`,
-      "foo.js": `var require; if (require !== void 0) throw 'fail'`,
+      // As in Node.js, where "require" is a parameter. esbuild expects undefined.
+      "foo.js": `var require; if (typeof require !== 'function') throw 'fail'`,
     },
     run: true,
   });

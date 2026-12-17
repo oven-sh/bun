@@ -33,6 +33,13 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       test();`,
     output: "1\n2",
   },
+  "the text of a function in a block that is not hoisted": {
+    code: `
+      function test(f) { { function f() {} console.log(String(f)); } console.log(f); }
+      test(1);`,
+    output: "function f() {}\n1",
+    runs: ["run"],
+  },
   "module.require beside another require": {
     code: `
       const log = [];
@@ -369,6 +376,12 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
   "for await (async of x)": {
     code: `let async; (async () => { for await (async of [7]); console.log(async); })();`,
     output: "7",
+  },
+  "an assignment to import.meta.hot": {
+    file: "entry.mjs",
+    code: `import.meta.hot = console.log(1); [import.meta.hot] = [];`,
+    output: "1",
+    runs: ["run", "--format=cjs"],
   },
   "keys that are BigInts": {
     code: `class A { 1n = "a"; static 2n = "b"; 3n() { return "c"; } } console.log(new A()[1], A[2], new A()[3]());`,

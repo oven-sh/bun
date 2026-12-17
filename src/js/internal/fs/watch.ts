@@ -163,17 +163,21 @@ class FSWatcher extends EventEmitter {
     try {
       this.#watcher = fs.watch(path, options || {}, onEvent);
     } catch (e: any) {
-      // Node has the text of the caller's filename here. The binding made `e.path` from the bytes that it opened.
-      if (typeof path === "string") e.path = path;
-      else if (isUint8Array(path)) e.path = BufferPrototypeUtf8Slice.$call(path);
-      e.filename = path;
-      // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/fs/watchers.js#L317
-      // Only ENOENT is suppressed, and the watcher is left unstarted rather than
-      // reporting the failure. The option defaults to true, so an absent value
-      // still throws; any other falsy value suppresses.
-      if (options?.throwIfNoEntry !== undefined && !options.throwIfNoEntry && e.code === "ENOENT") {
-        this._handle = handle;
-        return;
+      // Node checks the arguments before it starts the handle, so only the error of the start has `path` and `filename`:
+      // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/fs/watchers.js#L318-L332
+      // Here an errno marks that error. An argument error has none, and neither has a thrown value that is no error.
+      if (e != null && typeof e.errno === "number") {
+        // Only ENOENT is suppressed, and the watcher is left unstarted rather than
+        // reporting the failure. The option defaults to true, so an absent value
+        // still throws; any other falsy value suppresses.
+        if (options?.throwIfNoEntry !== undefined && !options.throwIfNoEntry && e.code === "ENOENT") {
+          this._handle = handle;
+          return;
+        }
+        // Node has the text of the caller's filename here. The binding made `e.path` from the bytes that it opened.
+        if (typeof path === "string") e.path = path;
+        else if (isUint8Array(path)) e.path = BufferPrototypeUtf8Slice.$call(path);
+        e.filename = path;
       }
       hooks?.destroyResource(handle);
       throw e;

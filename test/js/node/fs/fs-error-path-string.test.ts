@@ -128,6 +128,40 @@ describe("fs.watch errors have a string in err.path", () => {
     });
   }
 
+  // Node checks the arguments before it starts the handle, so these errors have no path and no filename.
+  for (const [code, what, filename, options] of [
+    ["ERR_INVALID_ARG_TYPE", "the filename 123", 123],
+    ["ERR_INVALID_ARG_TYPE", "the filename null", null],
+    ["ERR_INVALID_ARG_TYPE", "the filename {}", {}],
+    ["ERR_INVALID_ARG_VALUE", "a filename with a null byte", "a\0b"],
+    ["ERR_INVALID_ARG_VALUE", "the encoding 'nope'", os.tmpdir(), { encoding: "nope" }],
+    ["ERR_INVALID_ARG_TYPE", "recursive: 1", os.tmpdir(), { recursive: 1 }],
+  ] as const) {
+    test(`${code} for ${what} has no path and no filename`, () => {
+      const error = watchError(filename, options);
+      assert.deepStrictEqual(
+        { code: error.code, path: "path" in error, filename: "filename" in error },
+        { code, path: false, filename: false },
+      );
+    });
+  }
+
+  // Node reads the options before it starts the handle too.
+  for (const value of [null, undefined, 5, "s", Object.freeze(new Error("frozen"))]) {
+    test(`fs.watch throws what a getter of the options throws (${String(value)}) as it is`, () => {
+      const dir = fixture();
+      for (const throwIfNoEntry of [undefined, false]) {
+        const options = {
+          throwIfNoEntry,
+          get persistent() {
+            throw value;
+          },
+        };
+        assert.strictEqual(watchError(dir, options), value);
+      }
+    });
+  }
+
   // Node's test-fs-watch-enoent.js reports an error to a watcher this way:
   // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/fs/watchers.js#L263-L275
   const UV_ENOENT = [...getSystemErrorMap()].find(([, [name]]) => name === "ENOENT")![0];

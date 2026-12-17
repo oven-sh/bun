@@ -40,6 +40,7 @@ use bun_core::fmt::PushFmt as _;
 use bun_core::{Global, Output, fast_random, fmt as bun_fmt};
 use bun_paths::{self as paths, Path};
 use bun_semver as semver;
+use bun_sort::SortByNumber as _;
 use bun_sys::{self as sys, Fd};
 use bun_wyhash::{Wyhash, Wyhash11};
 
@@ -633,9 +634,8 @@ fn build_store(
     // ctx_hash is 0 when the package has no leaking peers (or is a workspace).
     let mut early_dedupe: HashMap<EarlyDedupeKey, store::node::Id> = HashMap::default();
 
-    // A workspace has one `node_modules`, so one node expands its dependencies: the one for the
-    // root's `workspaces` row, below the root. Every other dependency on the workspace is a
-    // reference, a node without dependencies. Set once that node is queued.
+    // A workspace has one `node_modules`, so only the node for the root's `workspaces` row expands
+    // its dependencies. Set once that node is queued.
     let mut owner_queued = IdSet::<PackageID>::init_empty(lockfile.packages.len())?;
     // The `workspaces` rows that only `--filter` or `bun install <pkgs>` leaves out, by package.
     // The root does not queue them. The first reference to one queues its node below the root.
@@ -673,7 +673,7 @@ fn build_store(
         }
         owner_queued.set(res);
     }
-    unselected_rows.sort_unstable_by_key(|row| row.0);
+    unselected_rows.sort_by_number(|row| row.0);
     // Each workspace of `unselected_rows` that has a node, with the first reference to it.
     let mut unselected_members: Vec<(PackageID, DependencyID)> = Vec::new();
     // Popped once `node_queue` is empty, so that a deduplicated node's subtree stays final.
@@ -749,8 +749,8 @@ fn build_store(
             // The package decides, not the dependency's version: a range that resolves to a
             // workspace is a reference too.
             let node_tag = pkg_resolutions[node_pkg_id].tag;
-            // A `workspace:` path outside the root's `workspaces` has no row, so no node below the
-            // root. Its references are left as they were: each expands the dependencies.
+            // A `workspace:` path outside the root's `workspaces` has no row: each reference to it
+            // expands the dependencies.
             let mut is_rootless = false;
             skip_dependencies = match node_tag {
                 ResolutionTag::Root => true,
@@ -900,9 +900,8 @@ fn build_store(
             }
 
             if is_unselected {
-                // Where the root has it when nothing is left out: the `workspaces` rows come
-                // first, in `DepSorter` order. That is before every reference, so the second pass
-                // makes its entry first, and its dependencies take their turn at the hoisted names.
+                // The root's `workspaces` rows come first, in `DepSorter` order. The second pass
+                // gives the hoisted names to the first entry that asks, so the place matters.
                 let sorter = lockfile::DepSorter { lockfile };
                 let rank = node_nodes[edge.parent_id].partition_point(|&row| {
                     node_dep_ids[row].get().is_some_and(|row| {
@@ -1008,8 +1007,8 @@ fn build_store(
                         &mut linked,
                     )
                 {
-                    // Left out by `--filter` only. As when nothing is left out, the root provides
-                    // it to the peers below. It is not queued: a peer that takes it links it.
+                    // The root still provides what only `--filter` leaves out to the peers
+                    // below. It is not queued: a peer that takes it links it.
                     if node_id == store::node::Id::ROOT
                         && !dep.behavior.is_peer()
                         && !is_unlinked_member(dep_id)
@@ -1230,7 +1229,7 @@ fn build_store(
         );
     }
 
-    unselected_members.sort_unstable_by_key(|member| member.0);
+    unselected_members.sort_by_number(|member| member.0);
 
     let mut dedupe: HashMap<PackageID, Vec<DedupeInfo>> = HashMap::default();
 
@@ -1283,11 +1282,8 @@ fn build_store(
             } else {
                 None
             };
-            // A `workspace:` reference gets an entry of its own, which only links the folder. Any
-            // other reference gets none: the dependent links to the entry of the workspace and,
-            // if it is a workspace too, waits for its scripts. That is what these dependencies
-            // did when their nodes expanded the workspace, and what every dependency on a
-            // workspace that the root did not queue did.
+            // A `workspace:` reference gets an entry of its own, which is done from the start.
+            // Any other reference shares the workspace's entry, so the dependent waits for it.
             let joins_owner = owner.is_some()
                 && (curr_dep.version.tag() != VersionTag::Workspace
                     || (unselected_members.binary_search_by_key(&pkg_id, |member| member.0))

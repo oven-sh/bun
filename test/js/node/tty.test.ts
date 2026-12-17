@@ -687,6 +687,14 @@ describe.concurrent("stdio in a terminal", () => {
   }
   const eol = isWindows ? "\r\n" : "\n";
   const STATUS_CONTROL_C_EXIT = 0xc000013a;
+  // destroy() lets go of the terminal with any listeners gone, and with an error.
+  const releases = [
+    "pause()",
+    "unref()",
+    "destroy()",
+    "removeAllListeners().destroy()",
+    `on("error", () => {}).destroy(new Error("mine"))`,
+  ];
 
   describe("raw mode", () => {
     const rawReadScript = `process.stdin.setRawMode(true); process.stdin.setEncoding("utf8"); forwardData(process.stdin);`;
@@ -741,7 +749,7 @@ describe.concurrent("stdio in a terminal", () => {
       await child.expectData("kept");
     });
 
-    it.each(["pause()", "unref()", "destroy()"])("%s lets the process exit during a raw read", async call => {
+    it.each(releases)("%s lets the process exit during a raw read", async call => {
       await using child = await spawnChild(
         `${rawReadScript} await settleEventLoop(); process.stdin.${call}; control.end();`,
       );
@@ -795,7 +803,7 @@ describe.concurrent("stdio in a terminal", () => {
       await child.expectData(text + eol);
     });
 
-    it.each(["pause()", "unref()", "destroy()"])("%s lets the process exit during a line read", async call => {
+    it.each(releases)("%s lets the process exit during a line read", async call => {
       await using child = await spawnChild(
         `${lineReadScript} await settleEventLoop(); process.stdin.${call}; control.end();`,
       );
@@ -977,6 +985,37 @@ describe.concurrent("stdio in a terminal", () => {
     expect(await child.receive()).toBe("resumed");
     child.type("two\r");
     await child.expectData(isRaw ? "two\r" : `two${eol}`);
+  });
+
+  it.each([
+    ["removeAllListeners() and destroy()", ``, `process.stdin.removeAllListeners().destroy();`],
+    ["destroy(err)", ``, `process.stdin.on("error", () => {}).destroy(new Error("mine"));`],
+    // Ink removes its 'readable' listener after the program's destroy(), and readline.emitKeypressEvents() leaves a 'data' listener.
+    [
+      "destroy() and removeListener('readable')",
+      `const onReadable = () => {}; process.stdin.on("readable", onReadable);`,
+      `process.stdin.destroy(); process.stdin.removeListener("readable", onReadable);`,
+    ],
+  ])("a subprocess reads the input after %s", async (_, setup, release) => {
+    await using child = await spawnChild(
+      `
+        forwardData(process.stdin);
+        ${setup}
+        await settleEventLoop();
+        ${release}
+        const grandchild = Bun.spawn([process.execPath, "grandchild.js"], { stdio: ["inherit", "pipe", "inherit"] });
+        for await (const chunk of grandchild.stdout) send(["grandchild", String(Buffer.from(chunk))]);
+        await grandchild.exited;
+        control.end();
+      `,
+      {
+        "grandchild.js": `process.stdin.once("data", chunk => process.stdout.write(chunk, () => process.exit(0))); process.stdout.write("ready|");`,
+      },
+    );
+    await child.expectData("ready|", "grandchild");
+    child.type("one\r");
+    await child.expectData(`one${eol}`, "grandchild");
+    expect(await child.proc.exited).toBe(0);
   });
 
   it("readline edits a line and ends on Ctrl+D", async () => {

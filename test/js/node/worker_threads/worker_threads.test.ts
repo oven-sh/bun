@@ -652,6 +652,46 @@ describe("stdio is flushed when the worker exits synchronously", () => {
   });
 });
 
+// A captured stream that is read holds its port. destroy() lets go of it, whatever listeners are left.
+describe("destroy() of a stdio stream of a worker, after removeAllListeners()", () => {
+  test("process.stdin in the worker lets the worker exit", async () => {
+    const worker = new Worker(
+      `process.stdin.on("data", () => {});
+       setImmediate(() => {
+         process.stdin.removeAllListeners();
+         process.stdin.destroy();
+       });`,
+      { eval: true, stdin: true },
+    );
+    const [code] = await once(worker, "exit");
+    expect(code).toBe(0);
+  });
+
+  test.concurrent("worker.stdout lets a parent exit whose worker is unref'd", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const { Worker } = require("node:worker_threads");
+         const worker = new Worker("setInterval(() => {}, 1000);", { eval: true, stdout: true });
+         worker.stdout.on("data", () => {});
+         worker.unref();
+         setImmediate(() => {
+           worker.stdout.removeAllListeners();
+           worker.stdout.destroy();
+         });
+         process.on("exit", () => console.log("exit"));`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr }).toEqual({ stdout: "exit\n", stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+});
+
 describe("worker event", () => {
   test("is emitted on the next tick with the right value", () => {
     const { promise, resolve } = Promise.withResolvers();

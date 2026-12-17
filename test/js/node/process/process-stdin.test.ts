@@ -1,9 +1,9 @@
 import { createSocketPair } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isPosix, isWindows, tempDir } from "harness";
 import { exec, spawn } from "node:child_process";
 import { once } from "node:events";
-import { closeSync, openSync, readSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import type { Writable } from "node:stream";
 
@@ -443,7 +443,19 @@ test.concurrent("resuming after EOF is buffered behind unread data still deliver
 // The chunk and EOF arrive together, 'data' pauses with a part of the chunk unread, and
 // resume() comes after EOF was pushed (endedAtResume). Bun 1.3.14 emits 'end' here.
 describe.skipIf(isWindows)("pause() in 'data', EOF, then resume()", () => {
-  test.concurrent.each(["process.nextTick", "setImmediate"])("from %s still emits 'end'", async schedule => {
+  // [what runs before the input arrives, whether EOF is in when the resume() under test runs]
+  // A pause() and a resume() a turn later leave two reads in flight, so the chunk and EOF are
+  // pushed back to back. In one turn they leave one read.
+  const pairs = {
+    "in one turn": [`stdin.pause(); stdin.resume(); setImmediate(ready);`, false],
+    "in two turns": [`stdin.pause(); setImmediate(() => { stdin.resume(); setImmediate(ready); });`, true],
+  } as const;
+  test.concurrent.each(
+    (["in one turn", "in two turns"] as const).flatMap(pair =>
+      (["process.nextTick", "setImmediate"] as const).map(schedule => [pair, schedule] as const),
+    ),
+  )("after a pause() and resume() %s, resume() from %s still emits 'end'", async (pair, schedule) => {
+    const [prelude, endedAtResume] = pairs[pair];
     using dir = tempDir("stdin-pause-eof", {});
     const gate = join(String(dir), "gate");
     const [childEnd, parentEnd] = createSocketPair();
@@ -472,16 +484,13 @@ describe.skipIf(isWindows)("pause() in 'data', EOF, then resume()", () => {
             });
           });
           stdin.on("end", () => (result.end = true));
+          function ready() {
+            fs.writeSync(1, "READY\\n");
+            // Blocks this thread until the chunk and EOF are both in the socket.
+            while (!fs.existsSync(${JSON.stringify(gate)})) {}
+          }
           setImmediate(() => {
-            // A 'resume' event leaves a second read in flight, so the chunk and EOF
-            // are pushed back to back.
-            stdin.pause();
-            stdin.resume();
-            setImmediate(() => {
-              fs.writeSync(1, "READY\\n");
-              // Blocks this thread until the chunk and EOF are both in the socket.
-              while (!fs.existsSync(${JSON.stringify(gate)})) {}
-            });
+            ${prelude}
           });
           process.on("exit", () => fs.writeSync(1, JSON.stringify(result) + "\\n"));`,
         ],
@@ -505,7 +514,7 @@ describe.skipIf(isWindows)("pause() in 'data', EOF, then resume()", () => {
       const exitCode = await proc.exited;
       const result: StdioResult = { stdout, exitCode, stderr: exitCode === 0 ? undefined : await stderr };
       expect(result).toEqual({
-        stdout: "READY\n" + JSON.stringify({ data: "abcdefgh", endedAtResume: true, end: true }) + "\n",
+        stdout: "READY\n" + JSON.stringify({ data: "abcdefgh", endedAtResume, end: true }) + "\n",
         exitCode: 0,
       });
     } finally {
@@ -597,6 +606,956 @@ describe.skipIf(isWindows)("a file on stdin piped to a stdout under backpressure
       closeSync(parentEnd);
     }
   });
+});
+
+// destroy() releases the native reader whatever listeners exist, and a destroyed stdin takes
+// none back. Unless a case sends EOF, the parent holds the writer of fd 0 open until the child
+// is gone, so a child that exits did so because stdin let go of the event loop and not because
+// of EOF. A resume() that comes after 'close' reopens stdin: a Bun program may destroy it after
+// one prompt and read it again at the next. In Node.js it stays destroyed.
+describe("destroy()", () => {
+  // "pipe" is what Bun.spawn gives: a socket pair on POSIX. "shell pipe" is an anonymous
+  // pipe, as in `cmd | bun`.
+  type Kind = "pipe" | "shell pipe" | "tty" | "file";
+  const held: Kind[] = ["pipe", "tty", ...(isPosix ? ["shell pipe" as const] : [])];
+  // gate() tells the child that what was fed before it is written.
+  type Io = { feed: (data: string) => void; end: () => void; gate: () => void; proc: Bun.Subprocess };
+  // When the child prints the marker, the parent runs the action. The steps run in order.
+  type Step = [marker: string, action: (io: Io) => void];
+  type Report = {
+    events: string[];
+    destroyed: boolean;
+    locked: boolean;
+    fd0: boolean;
+    exitCode: number | null;
+    signalCode: unknown;
+  };
+
+  // The child reports once, when it exits. It calls done() after the last step of its case.
+  function child(body: string) {
+    return `
+      const stdin = process.stdin;
+      const events = [];
+      const onData = () => events.push("data");
+      const onReadable = () => events.push("readable");
+      const onClose = () => events.push("close");
+      process.on("uncaughtException", err => events.push("uncaught " + err.message));
+      process.on("exit", () => {
+        let fd0 = true;
+        try {
+          require("node:fs").fstatSync(0);
+        } catch {
+          fd0 = false;
+        }
+        const locked = Bun.stdin.stream().locked;
+        console.log("RESULT " + JSON.stringify({ events, destroyed: stdin.destroyed, locked, fd0 }));
+      });
+      // From here the child must exit by itself. A timer that is due runs even when it is
+      // unref'd, so only a loop that something still holds counts as alive.
+      function done() {
+        setTimeout(() => {
+          if (!require("bun:internal-for-testing").getEventLoopStats().loopActive) return;
+          events.push("STILL_ALIVE");
+          process.exit(1);
+        }, 1500).unref();
+      }
+      // Calls back when the parent has written its input: a child that is gone before that proves nothing about the input.
+      function fed(callback) {
+        if (require("node:fs").existsSync(process.env.STDIN_GATE)) callback();
+        else setImmediate(fed, callback);
+      }
+      ${body}
+    `;
+  }
+
+  function report(output: string, stderr: string, exitCode: number | null, signalCode: unknown): Report {
+    const result = output.match(/RESULT (\{[^}]*\})/);
+    // A child that did not report shows its raw output in the diff.
+    return { ...(result ? JSON.parse(result[1]) : { output, stderr }), exitCode, signalCode };
+  }
+
+  function ignoreEpipe(err: any) {
+    if (err?.code !== "EPIPE") throw err;
+  }
+
+  async function run(kind: Kind, body: string, steps: Step[] = []): Promise<Report> {
+    const script = child(body);
+    let next = 0;
+    const advance = (output: string, io: Io) => {
+      while (next < steps.length && output.includes(steps[next][0])) steps[next++][1](io);
+    };
+    const decoder = new TextDecoder();
+    let output = "";
+    using dir = tempDir("stdin-destroy", { "input.txt": "hello\n" });
+    const gate = join(String(dir), "gate");
+    const env = { ...bunEnv, STDIN_GATE: gate };
+    const openGate = () => {
+      try {
+        writeFileSync(gate, "");
+      } catch (err) {
+        // The directory is gone when the child ended before the step.
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+    };
+
+    if (kind === "tty") {
+      const reported = Promise.withResolvers<void>();
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", script],
+        env,
+        terminal: {
+          // Wide enough that ConPTY does not wrap the RESULT line.
+          cols: 200,
+          rows: 24,
+          data(terminal, chunk) {
+            output += decoder.decode(chunk, { stream: true });
+            const write = (data: string) => {
+              try {
+                terminal.write(data);
+              } catch (err) {
+                ignoreEpipe(err);
+              }
+            };
+            // Ctrl-D at the start of a line is EOF on a POSIX terminal.
+            advance(output, { feed: write, end: () => write("\x04"), gate: openGate, proc });
+            if (/RESULT \{[^}]*\}/.test(Bun.stripANSI(output))) reported.resolve();
+          },
+          exit() {
+            reported.resolve();
+          },
+        },
+      });
+      await Promise.all([reported.promise, proc.exited]);
+      proc.terminal?.close();
+      // The terminal puts CR LF, and on Windows VT sequences, around the line.
+      return report(Bun.stripANSI(output).replace(/[\r\n]/g, ""), "", proc.exitCode, proc.signalCode);
+    }
+
+    // The shell waits for cat, and cat waits for the parent to close its end.
+    const cmd =
+      kind === "shell pipe"
+        ? ["sh", "-c", `cat | { "$0" -e "$1"; echo "EXIT $?"; }`, bunExe(), script]
+        : [bunExe(), "-e", script];
+    await using proc = Bun.spawn({
+      cmd,
+      stdin: kind === "file" ? Bun.file(join(String(dir), "input.txt")) : "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      env,
+    });
+    const sink = kind === "file" ? undefined : (proc.stdin as Bun.FileSink);
+    let ended = false;
+    const io: Io = {
+      feed(data) {
+        try {
+          Promise.resolve(sink?.write(data)).catch(ignoreEpipe);
+          Promise.resolve(sink?.flush()).catch(ignoreEpipe);
+        } catch (err) {
+          ignoreEpipe(err);
+        }
+      },
+      end() {
+        if (ended) return;
+        ended = true;
+        try {
+          Promise.resolve(sink?.end()).catch(ignoreEpipe);
+        } catch (err) {
+          ignoreEpipe(err);
+        }
+      },
+      gate() {
+        // Behind the flush of what feed() wrote.
+        Promise.resolve(sink?.flush()).catch(ignoreEpipe).finally(openGate);
+      },
+      proc,
+    };
+    const drain = async () => {
+      for await (const chunk of proc.stdout) {
+        output += decoder.decode(chunk, { stream: true });
+        advance(output, io);
+        if (kind === "shell pipe" && /EXIT \d+/.test(output)) io.end();
+      }
+    };
+    const [stderr] = await Promise.all([proc.stderr.text(), drain(), proc.exited]);
+    const shellExit = output.match(/EXIT (\d+)/);
+    return report(output, stderr, shellExit ? Number(shellExit[1]) : proc.exitCode, proc.signalCode);
+  }
+
+  const released = (events: readonly string[]): Report => ({
+    events: [...events],
+    destroyed: true,
+    locked: false,
+    fd0: true,
+    exitCode: 0,
+    signalCode: null,
+  });
+
+  // [title, stdin kinds, what takes the reader, what lets go, events]
+  const strands: [string, readonly Kind[], string, string, string[]][] = [
+    ["destroy()", held, `stdin.once("close", onClose); stdin.on("data", onData);`, `stdin.destroy();`, ["close"]],
+    [
+      "removeAllListeners() and destroy()",
+      held,
+      `stdin.on("data", onData);`,
+      `stdin.removeAllListeners(); stdin.destroy();`,
+      [],
+    ],
+    [
+      "destroy() and removeAllListeners()",
+      held,
+      `stdin.on("data", onData);`,
+      `stdin.destroy(); stdin.removeAllListeners();`,
+      [],
+    ],
+    [
+      "pause(), removeAllListeners() and destroy()",
+      ["pipe"],
+      `stdin.on("data", onData);`,
+      `stdin.pause(); stdin.removeAllListeners(); stdin.destroy();`,
+      [],
+    ],
+    [
+      "removeAllListeners('close') and destroy()",
+      ["pipe"],
+      `stdin.on("data", onData);`,
+      `stdin.removeAllListeners("close"); stdin.destroy();`,
+      [],
+    ],
+    [
+      "removeAllListeners() and destroy(), after a 'readable' loop",
+      held,
+      `stdin.on("readable", () => { while (stdin.read() !== null); });`,
+      `stdin.removeAllListeners(); stdin.destroy();`,
+      [],
+    ],
+    ["destroy(err)", held, `stdin.on("data", onData);`, `stdin.destroy(new Error("mine"));`, ["uncaught mine"]],
+    // The other ways into destroy().
+    ["close()", ["pipe"], `stdin.on("data", onData);`, `stdin.removeAllListeners(); stdin.close();`, []],
+    [
+      "Symbol.asyncDispose",
+      ["pipe"],
+      `stdin.on("data", onData);`,
+      `stdin.removeAllListeners(); stdin[Symbol.asyncDispose]();`,
+      [],
+    ],
+    [
+      "Readable.prototype.destroy.call()",
+      ["pipe"],
+      `stdin.on("data", onData);`,
+      `stdin.removeAllListeners(); require("node:stream").Readable.prototype.destroy.call(stdin);`,
+      [],
+    ],
+    [
+      "cancel() of Readable.toWeb()",
+      ["pipe"],
+      `const web = require("node:stream").Readable.toWeb(stdin).getReader(); web.read();`,
+      `stdin.removeAllListeners(); web.cancel();`,
+      ["uncaught The operation was aborted"],
+    ],
+  ];
+  const strandTurns = {
+    "the first turn": (arm: string, release: string) => `${arm} ${release} done();`,
+    "a later turn": (arm: string, release: string) => `${arm} setImmediate(() => { ${release} done(); });`,
+  };
+  test.concurrent.each(
+    strands.flatMap(([title, kinds, arm, release, events]) =>
+      kinds.flatMap(kind =>
+        Object.entries(strandTurns).map(
+          ([turn, compose]) => [kind, title, turn, compose(arm, release), events] as const,
+        ),
+      ),
+    ),
+  )("%s stdin: %s in %s lets the process exit", async (kind, _title, _turn, body, events) => {
+    expect(await run(kind, body)).toEqual(released(events));
+  });
+
+  // The stream layer destroys stdin when a for await loop is left.
+  test.concurrent("a for await loop that is left lets the process exit", async () => {
+    const body = `
+      (async () => {
+        console.log("READY");
+        for await (const chunk of stdin) break;
+        done();
+      })();
+    `;
+    expect(await run("pipe", body, [["READY", io => io.feed("hello\n")]])).toEqual(released([]));
+  });
+
+  // pipeline() destroys its source when the destination fails.
+  test.concurrent("a pipeline whose destination fails lets the process exit", async () => {
+    const body = `
+      const { pipeline, Writable } = require("node:stream");
+      const failing = new Writable({ write(chunk, encoding, callback) { callback(new Error("sink")); } });
+      pipeline(stdin, failing, err => { events.push("pipeline " + err.message); done(); });
+      console.log("READY");
+    `;
+    expect(await run("pipe", body, [["READY", io => io.feed("hello\n")]])).toEqual(released(["pipeline sink"]));
+  });
+
+  // Without resume(), nothing takes the reader for a destroyed stdin.
+  test.concurrent.each([
+    ["ref()", `stdin.ref();`],
+    ["read(n)", `stdin.read(5);`],
+    ["on('readable')", `stdin.on("readable", onReadable);`],
+    [
+      "a for await loop",
+      `(async () => { try { for await (const chunk of stdin) events.push("chunk"); } catch {} })();`,
+    ],
+  ])("%s takes no reader for a stdin that was destroyed while paused", async (_name, take) => {
+    const body = `
+      stdin.pause();
+      setImmediate(() => {
+        stdin.destroy();
+        setImmediate(() => { ${take} console.log("READY"); fed(done); });
+      });
+    `;
+    expect(await run("pipe", body, [["READY", io => (io.feed("hello"), io.gate())]])).toEqual(released([]));
+  });
+
+  // A stdin that was flowing when it was destroyed stays destroyed, also at resume().
+  test.concurrent.each([
+    ["resume()", `stdin.resume();`],
+    ["on('data')", `stdin.on("data", onData);`],
+    ["ref()", `stdin.ref();`],
+    [
+      "pipe()",
+      `stdin.pipe(new (require("node:stream").Writable)({ write(chunk, encoding, callback) { events.push("piped"); callback(); } }));`,
+    ],
+    ["a readline interface", `require("node:readline").createInterface({ input: stdin }).on("line", onData);`],
+  ])("%s takes no reader for a stdin that was destroyed while it flowed", async (_name, take) => {
+    const body = `
+      stdin.resume();
+      setImmediate(() => {
+        stdin.destroy();
+        setImmediate(() => { ${take} console.log("READY"); fed(done); });
+      });
+    `;
+    expect(await run("pipe", body, [["READY", io => (io.feed("hello\n"), io.gate())]])).toEqual(released([]));
+  });
+
+  // The stream layer calls resume() by itself: a tick after a 'readable' listener goes while a
+  // 'data' listener was there, and when a piped destination drains. That call does not reopen stdin.
+  // readline.emitKeypressEvents() leaves such a 'data' listener, and Ink removes its 'readable' listener after the program's destroy().
+  test.concurrent.each([
+    [
+      "destroy() then removeAllListeners(), of a paused stdin",
+      `stdin.on("data", onData);
+       setImmediate(() => { stdin.pause(); stdin.destroy(); stdin.removeAllListeners(); done(); });`,
+    ],
+    [
+      "removeAllListeners() two turns after destroy(), of a paused stdin",
+      `stdin.on("data", onData);
+       setImmediate(() => {
+         stdin.pause();
+         stdin.destroy();
+         setImmediate(() => setImmediate(() => { stdin.removeAllListeners(); done(); }));
+       });`,
+    ],
+    [
+      "removeListener('readable') two turns after destroy(), of a paused stdin",
+      `stdin.on("data", onData);
+       stdin.on("readable", onReadable);
+       setImmediate(() => {
+         stdin.pause();
+         stdin.destroy();
+         setImmediate(() => setImmediate(() => { stdin.removeListener("readable", onReadable); done(); }));
+       });`,
+    ],
+    [
+      "destroy() then removeListener('readable')",
+      `stdin.on("data", onData);
+       stdin.on("readable", onReadable);
+       setImmediate(() => { stdin.destroy(); stdin.removeListener("readable", onReadable); done(); });`,
+    ],
+    [
+      "removeListener('readable') then destroy()",
+      `stdin.on("data", onData);
+       stdin.on("readable", onReadable);
+       setImmediate(() => { stdin.removeListener("readable", onReadable); stdin.destroy(); done(); });`,
+    ],
+  ])("%s, with a 'data' listener, lets the process exit", async (_title, body) => {
+    expect(await run("pipe", body)).toEqual(released([]));
+  });
+
+  test.concurrent("a piped destination that drains after destroy() does not reopen stdin", async () => {
+    const body = `
+      const { Writable } = require("node:stream");
+      let drain;
+      const slow = new Writable({ highWaterMark: 1, write(chunk, encoding, callback) { events.push("piped " + chunk); drain = callback; } });
+      stdin.pipe(slow);
+      stdin.on("pause", () => {
+        // Backpressure paused stdin. The 'close' comes first, and then the destination drains.
+        stdin.once("close", () => setImmediate(() => { drain(); done(); }));
+        stdin.destroy();
+      });
+      console.log("READY");
+    `;
+    expect(await run("pipe", body, [["READY", io => io.feed("hello")]])).toEqual(released(["piped hello"]));
+  });
+
+  // A reader that another holder has: resume() throws to its caller, and stdin stays destroyed.
+  test.concurrent("resume() of a destroyed stdin throws while another reader holds Bun.stdin.stream()", async () => {
+    const body = `
+      stdin.pause();
+      stdin.destroy();
+      setImmediate(() => {
+        const reader = Bun.stdin.stream().getReader();
+        setImmediate(() => {
+          try {
+            stdin.resume();
+            events.push("resumed");
+          } catch (err) {
+            events.push("threw " + err.code);
+          }
+          reader.releaseLock();
+          done();
+        });
+      });
+    `;
+    expect(await run("pipe", body)).toEqual(released(["threw ERR_INVALID_STATE"]));
+  });
+
+  // A Bun program may destroy stdin after one prompt and read it again at the next.
+  const prompts = (between: string, options = `{ input: stdin }`) => `
+    const readline = require("node:readline");
+    function ask(tag) {
+      return new Promise(resolve => {
+        const rl = readline.createInterface(${options});
+        rl.once("line", line => { rl.close(); stdin.destroy(); resolve(line); });
+        console.log("READY" + tag);
+      });
+    }
+    (async () => {
+      events.push("first " + (await ask(1)));
+      ${between}
+      ask(2).then(line => events.push("second " + line));
+      fed(done);
+    })();
+  `;
+  const answers: Step[] = [
+    ["READY1", io => io.feed("one\n")],
+    ["READY2", io => (io.feed("two\n"), io.gate())],
+  ];
+  // [title, stdin kinds, code, steps, report]
+  const reopens: [string, readonly Kind[], string, Step[], Partial<Report>][] = [
+    [
+      "two prompts with a turn of the loop between them read both answers",
+      ["pipe"],
+      prompts(`await new Promise(resolve => setImmediate(resolve));`),
+      answers,
+      { events: ["first one", "second two"] },
+    ],
+    [
+      "two prompts with a tick between them read both answers",
+      ["pipe"],
+      prompts(`await new Promise(resolve => process.nextTick(resolve));`),
+      answers,
+      { events: ["first one", "second two"] },
+    ],
+    // The second prompt resumes stdin before its 'close'.
+    [
+      "two prompts with nothing between them read the first answer",
+      ["pipe"],
+      prompts(``),
+      answers,
+      { events: ["first one"] },
+    ],
+    [
+      "two prompts with a microtask between them read the first answer",
+      ["pipe"],
+      prompts(`await Promise.resolve();`),
+      answers,
+      { events: ["first one"] },
+    ],
+    // With an output, readline reads keys. At the second prompt it adds no 'data' listener, and calls resume() alone.
+    [
+      "two prompts with an output read both answers",
+      ["tty"],
+      prompts(`await new Promise(resolve => setImmediate(resolve));`, `{ input: stdin, output: process.stdout }`),
+      [
+        ["READY1", io => io.feed("one\r")],
+        ["READY2", io => (io.feed("two\r"), io.gate())],
+      ],
+      { events: ["first one", "second two"] },
+    ],
+    [
+      "pause() and destroy(), then on('data') and resume() in a later turn, reads",
+      ["pipe"],
+      `stdin.pause();
+       setImmediate(() => {
+         stdin.destroy();
+         setImmediate(() => {
+           stdin.on("data", chunk => { events.push("data " + chunk); stdin.pause(); done(); });
+           stdin.resume();
+           console.log("READY");
+         });
+       });`,
+      [["READY", io => io.feed("hello")]],
+      { events: ["data hello"], destroyed: false },
+    ],
+    [
+      "destroy() of a stdin that never read, then on('data') in a later turn, reads",
+      ["pipe"],
+      `setImmediate(() => {
+         stdin.destroy();
+         setImmediate(() => {
+           stdin.on("data", chunk => { events.push("data " + chunk); stdin.pause(); done(); });
+           console.log("READY");
+         });
+       });`,
+      [["READY", io => io.feed("hello")]],
+      { events: ["data hello"], destroyed: false },
+    ],
+    // 'close' does not follow an 'error' that nothing handled.
+    [
+      "destroy(err) that nothing handles, then on('data') and resume() in a later turn, reads",
+      ["pipe"],
+      `stdin.pause();
+       setImmediate(() => {
+         stdin.destroy(new Error("mine"));
+         setImmediate(() => {
+           stdin.on("data", chunk => { events.push("data " + chunk); stdin.pause(); done(); });
+           stdin.resume();
+           console.log("READY");
+         });
+       });`,
+      [["READY", io => io.feed("hello")]],
+      { events: ["uncaught mine", "data hello"], destroyed: false },
+    ],
+    [
+      "resume() in the 'error' listener of destroy(err) reads nothing",
+      ["pipe"],
+      `stdin.pause();
+       stdin.on("error", err => { events.push("error " + err.message); stdin.on("data", onData); stdin.resume(); });
+       setImmediate(() => { stdin.destroy(new Error("mine")); console.log("READY"); fed(done); });`,
+      [["READY", io => (io.feed("hello"), io.gate())]],
+      { events: ["error mine"] },
+    ],
+    // removeAllListeners() also drops the listener that releases the reader on pause(). The reopen puts it back.
+    [
+      "removeAllListeners() and destroy(), then a prompt in a later turn, reads the answer",
+      ["pipe", "tty"],
+      `stdin.on("readable", () => { while (stdin.read() !== null); });
+       setImmediate(() => {
+         stdin.removeAllListeners();
+         stdin.destroy();
+         setImmediate(() => {
+           const rl = require("node:readline").createInterface({ input: stdin });
+           rl.once("line", line => { events.push("answer " + line); rl.close(); done(); });
+           console.log("READY");
+         });
+       });`,
+      [["READY", io => io.feed("one\n")]],
+      { events: ["answer one"], destroyed: false },
+    ],
+  ];
+  test.concurrent.each(
+    reopens.flatMap(([title, kinds, body, steps, expected]) =>
+      kinds.map(kind => [kind, title, body, steps, expected] as const),
+    ),
+  )("%s stdin: %s", async (kind, _title, body, steps, expected) => {
+    expect(await run(kind, body, steps)).toEqual({ ...released([]), ...expected });
+  });
+
+  test.concurrent("resume() after EOF takes no reader", async () => {
+    const body = `
+      stdin.on("data", onData);
+      stdin.on("end", () => {
+        events.push("end");
+        setImmediate(() => { stdin.resume(); stdin.ref(); stdin.on("readable", onReadable); done(); });
+      });
+      console.log("READY");
+    `;
+    expect(await run("pipe", body, [["READY", io => (io.feed("hello"), io.end())]])).toEqual(released(["data", "end"]));
+  });
+
+  // One process runs the files of `bun test`, and they share process.stdin.
+  test.concurrent("the second file of a bun test run reads stdin after the first destroyed it", async () => {
+    const file = (tag: string, answer: string) => `
+      import { expect, test } from "bun:test";
+      import readline from "node:readline";
+      test("reads a line", async () => {
+        const rl = readline.createInterface({ input: process.stdin });
+        const line = new Promise(resolve => rl.once("line", resolve));
+        console.log("READY-${tag}");
+        expect(await line).toBe(${JSON.stringify(answer)});
+        rl.close();
+        process.stdin.destroy();
+      });
+    `;
+    using dir = tempDir("stdin-two-files", { "a.test.ts": file("A", "one"), "b.test.ts": file("B", "two") });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "a.test.ts", "b.test.ts"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const stderr = proc.stderr.text();
+    const decoder = new TextDecoder();
+    let stdout = "";
+    let step = 0;
+    for await (const chunk of proc.stdout) {
+      stdout += decoder.decode(chunk, { stream: true });
+      if (step === 0 && stdout.includes("READY-A")) {
+        step = 1;
+        proc.stdin.write("one\n");
+        proc.stdin.flush();
+      }
+      if (step === 1 && stdout.includes("READY-B")) {
+        step = 2;
+        proc.stdin.write("two\n");
+        proc.stdin.flush();
+      }
+    }
+    const exitCode = await proc.exited;
+    expect({ pass: (await stderr).match(/^\s*(\d+) pass$/m)?.[1], exitCode }).toEqual({ pass: "2", exitCode: 0 });
+  });
+
+  // On main the 'close' listener destroyed stdin a tick after any 'close' event.
+  test.concurrent("emit('close') by the user does not destroy stdin", async () => {
+    const body = `
+      stdin.on("data", chunk => {
+        events.push("data " + chunk + " destroyed=" + stdin.destroyed);
+        stdin.destroy();
+        done();
+      });
+      stdin.emit("close");
+      console.log("READY");
+    `;
+    expect(await run("pipe", body, [["READY", io => io.feed("hello")]])).toEqual(
+      released(["data hello destroyed=false"]),
+    );
+  });
+
+  // With a construct step, the first read waits on a listener that removeAllListeners() drops.
+  test.concurrent.each([
+    ["pipe", "on('data')", `stdin.on("data", chunk => events.push("data " + chunk));`],
+    [
+      "pipe",
+      "on('readable')",
+      `stdin.on("readable", () => { const chunk = stdin.read(); if (chunk) events.push("data " + chunk); });`,
+    ],
+    // POSIX only: the case ends a terminal's input with Ctrl-D. A Windows console has no key that ends process.stdin.
+    ...(isPosix ? ([["tty", "on('data')", `stdin.on("data", chunk => events.push("data " + chunk));`]] as const) : []),
+  ] as const)("%s stdin: removeAllListeners() in the first turn, then %s, still reads", async (kind, _arm, arm) => {
+    const body = `
+      stdin.removeAllListeners();
+      ${arm}
+      stdin.on("end", () => events.push("end"));
+      console.log("READY");
+    `;
+    // A terminal in cooked mode gives the line with its newline, and echoes it.
+    const line = kind === "tty" ? "hello\n" : "hello";
+    const steps: Step[] = [
+      ["READY", io => io.feed(line)],
+      // The echo of the line shows that the terminal has taken it.
+      [kind === "tty" ? "hello\r\n" : "READY", io => io.end()],
+    ];
+    // EOF released the reader. The destroy after 'end' went with the listeners, so `destroyed` is not compared.
+    expect({ ...(await run(kind, body, steps)), destroyed: true }).toEqual(released(["data " + line, "end"]));
+  });
+
+  // A reader that is taken after the release reads: in the turn of destroy() too.
+  // pause() releases a tick later, so its stdin holds no reader here. destroy() releases at once.
+  const doors = {
+    "pause()": [`stdin.pause();`, false, []],
+    "destroy()": [`stdin.on("data", onData); stdin.destroy();`, true, []],
+    "removeAllListeners() and destroy()": [
+      `stdin.on("data", onData); stdin.removeAllListeners(); stdin.destroy();`,
+      true,
+      [],
+    ],
+    "destroy(err)": [`stdin.on("data", onData); stdin.destroy(new Error("mine"));`, true, ["uncaught mine"]],
+  } as const;
+  // [the loop, whether it still holds its lock when the process exits]
+  const nextReaders = {
+    "a reader of Bun.stdin.stream()": [
+      `const reader = Bun.stdin.stream().getReader();
+       for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) text += Buffer.from(chunk.value);`,
+      true,
+    ],
+    "Readable.fromWeb(Bun.stdin.stream())": [
+      `for await (const chunk of require("node:stream").Readable.fromWeb(Bun.stdin.stream())) text += chunk;`,
+      true,
+    ],
+    "the console iterator": [`for await (const line of console) text += line;`, false],
+  } as const;
+  const turns = {
+    "in the same turn": (code: string) => code,
+    // process.stdin has let go of all that it lets go of.
+    "two turns later": (code: string) => `setImmediate(() => setImmediate(() => { ${code} }));`,
+  };
+  test.concurrent.each(
+    Object.entries(doors).flatMap(([door, [code, destroyed, events]]) =>
+      Object.entries(nextReaders).flatMap(([reader, [read, locked]]) =>
+        Object.entries(turns).map(
+          ([turn, wrap]) => [reader, turn, door, code, wrap, read, destroyed, locked, events] as const,
+        ),
+      ),
+    ),
+  )(
+    "%s taken %s after %s reads stdin to its end",
+    async (_reader, _turn, _door, code, wrap, read, destroyed, locked, events) => {
+      const body = `
+        ${code}
+        ${wrap(`
+          (async () => {
+            let text = "";
+            ${read}
+            events.push("read " + text);
+          })();
+          // Nothing is written yet. Only the pending read holds the event loop.
+          setImmediate(() => {
+            events.push("held=" + require("bun:internal-for-testing").getEventLoopStats().loopActive);
+            console.log("READY");
+          });
+        `)}
+      `;
+      expect(await run("pipe", body, [["READY", io => (io.feed("one"), io.end())]])).toEqual({
+        ...released([...events, "held=true", "read one"]),
+        destroyed,
+        locked,
+      });
+    },
+  );
+
+  // After destroy(), a program can also read fd 0 with a reader of its own.
+  test.concurrent.each([
+    [
+      "pipe",
+      "Bun.file(0).stream()",
+      `const reader = Bun.file(0).stream().getReader();
+       reader.read().then(({ value }) => { events.push("fresh " + Buffer.from(value).toString().trim()); reader.cancel(); done(); });`,
+    ],
+    // It is destroyed in its 'data' callback. Destroyed later, a tty.ReadStream keeps a read pending: #47964.
+    [
+      "tty",
+      "new tty.ReadStream(0)",
+      `const fresh = new (require("node:tty").ReadStream)(0);
+       fresh.once("data", chunk => { events.push("fresh " + String(chunk).trim()); fresh.destroy(); done(); });`,
+    ],
+  ] as const)("%s stdin: %s reads fd 0 after removeAllListeners() and destroy()", async (kind, _name, fresh) => {
+    const body = `
+      stdin.once("data", chunk => {
+        events.push("data " + String(chunk).trim());
+        stdin.removeAllListeners();
+        stdin.destroy();
+        setImmediate(() => {
+          ${fresh}
+          console.log("READY2");
+        });
+      });
+      console.log("READY1");
+    `;
+    // Enter is CR. A POSIX terminal makes LF of it.
+    const steps: Step[] = [
+      ["READY1", io => io.feed("one\r")],
+      ["READY2", io => io.feed("two\r")],
+    ];
+    expect(await run(kind, body, steps)).toEqual(released(["data one", "fresh two"]));
+  });
+
+  // A reader of Bun.stdin.stream() holds the source when process.stdin, which never read, is
+  // destroyed. destroy() stops the source, as pause() does: the read does not settle, and the
+  // program can exit while the writer is open.
+  const forms = {
+    "removeAllListeners() and destroy()": [`stdin.removeAllListeners(); stdin.destroy();`, []],
+    "destroy(err)": [`stdin.destroy(new Error("mine"));`, ["uncaught mine"]],
+  } as const;
+  const holders: Record<string, [body: string, events: string[], steps: Step[]]> = {
+    "a reader that never read": [`globalThis.reader = Bun.stdin.stream().getReader(); FORM done();`, [], []],
+    "a reader with a read pending": [
+      `const reader = (globalThis.reader = Bun.stdin.stream().getReader());
+       reader.read().then(({ value }) => {
+         events.push("read " + Buffer.from(value));
+         reader.read().then(() => events.push("second read"));
+         FORM
+         done();
+       });
+       console.log("READY");`,
+      ["read hello"],
+      [["READY", io => io.feed("hello")]],
+    ],
+    "the console iterator": [
+      `(async () => {
+         for await (const line of console) { events.push("line " + line); FORM done(); }
+         events.push("loop done");
+       })();
+       console.log("READY");`,
+      ["line hello"],
+      [["READY", io => io.feed("hello\n")]],
+    ],
+  };
+  test.concurrent.each(
+    Object.entries(holders).flatMap(([holder, [body, before, steps]]) =>
+      Object.entries(forms).map(
+        ([form, [code, after]]) => [form, holder, body.replace("FORM", code), [...before, ...after], steps] as const,
+      ),
+    ),
+  )("%s lets a program exit that holds %s", async (_form, _holder, body, events, steps) => {
+    // The holder keeps its lock.
+    expect(await run("pipe", body, steps)).toEqual({ ...released(events), locked: true });
+  });
+
+  // POSIX only: the parent keeps a second descriptor of the child's end of a socket pair, and SIGUSR2 tells the child when to go.
+  describe.skipIf(!isPosix)("bytes that process.stdin did not read stay in the socket", () => {
+    // The child stays for two turns of the loop after the signal: a reader that still watched
+    // fd 0 has taken the bytes by then. The parent holds a copy of the child's end, and reads
+    // what is left when the child is gone.
+    const wait = `
+      // The process outlives its stdin, as a server does. It gives up if the signal never comes.
+      const alive = setTimeout(() => process.exit(2), 20_000);
+      process.on("SIGUSR2", () => {
+        setImmediate(() => setImmediate(() => {
+          clearTimeout(alive);
+          done();
+        }));
+      });
+    `;
+    async function leftAfter(body: string, before: string, after: string) {
+      const [childEnd, parentEnd] = createSocketPair();
+      let writerOpen = true;
+      try {
+        // What is written before the child starts is in the socket when it first touches stdin.
+        if (before) writeSync(parentEnd, before);
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "-e", child(`${wait} ${body}`)],
+          stdin: childEnd,
+          stdout: "pipe",
+          stderr: "pipe",
+          env: bunEnv,
+        });
+        const stderr = proc.stderr.text();
+        const decoder = new TextDecoder();
+        let output = "";
+        let step = 0;
+        for await (const chunk of proc.stdout) {
+          output += decoder.decode(chunk, { stream: true });
+          if (step === 0 && output.includes("READY1")) {
+            step = 1;
+            writeSync(parentEnd, "first");
+          }
+          if (step < 2 && output.includes("READY2")) {
+            step = 2;
+            if (after) writeSync(parentEnd, after);
+            proc.kill("SIGUSR2");
+          }
+        }
+        await proc.exited;
+        // The child is gone and the writer is closed: the read gives what is left, and then 0.
+        closeSync(parentEnd);
+        writerOpen = false;
+        const buffer = Buffer.alloc(2048);
+        const left = buffer.toString("utf8", 0, readSync(childEnd, buffer, 0, buffer.length, null));
+        return { ...report(output, await stderr, proc.exitCode, proc.signalCode), left };
+      } finally {
+        closeSync(childEnd);
+        if (writerOpen) closeSync(parentEnd);
+      }
+    }
+
+    test.concurrent.each([
+      [
+        "destroy(err) of a stdin that read",
+        `stdin.on("data", chunk => {
+          events.push("data " + chunk);
+          stdin.destroy(new Error("mine"));
+          console.log("READY2");
+        });`,
+        ["data first", "uncaught mine"],
+      ],
+      [
+        "removeAllListeners() and destroy() of a stdin that read",
+        `stdin.on("data", chunk => {
+          events.push("data " + chunk);
+          stdin.removeAllListeners();
+          stdin.destroy();
+          console.log("READY2");
+        });`,
+        ["data first"],
+      ],
+      // The reader is released, and its source reads on until process.stdin stops it.
+      [
+        "destroy() of a stdin that never read, after a read through Bun.stdin.stream()",
+        `const reader = Bun.stdin.stream().getReader();
+        reader.read().then(({ value }) => {
+          events.push("read " + Buffer.from(value));
+          reader.releaseLock();
+          stdin.destroy();
+          console.log("READY2");
+        });`,
+        ["read first"],
+      ],
+    ] as const)("bytes written after %s", async (_title, body, events) => {
+      expect(await leftAfter(`${body} console.log("READY1");`, "", "later")).toEqual({
+        ...released(events),
+        left: "later",
+      });
+    });
+
+    // A resume() that is queued when destroy() runs does not take the reader back for one read.
+    const queued = Buffer.alloc(1000, "q").toString();
+    test.concurrent.each([
+      ["on('data')", `stdin.on("data", onData);`],
+      ["resume()", `stdin.resume();`],
+      [
+        "pipe()",
+        `stdin.pipe(new (require("node:stream").Writable)({ write(chunk, encoding, callback) { events.push("piped"); callback(); } }));`,
+      ],
+    ])("bytes queued before %s and destroy() in one turn", async (_title, take) => {
+      expect(
+        await leftAfter(`setImmediate(() => { ${take} stdin.destroy(); console.log("READY2"); });`, queued, ""),
+      ).toEqual({
+        ...released([]),
+        left: queued,
+      });
+    });
+  });
+
+  // The terminal stays in cooked mode: a line is readable when its newline is typed, and its
+  // echo shows that the terminal has taken it. Two turns later the program starts a child that
+  // reads one line from the terminal that it inherits. A reader that still watched fd 0 has
+  // taken the line by then.
+  // POSIX only: `sh` reads the line, and SIGUSR2 starts it. test/js/node/tty.test.ts has the hand-off for every platform.
+  test.concurrent.skipIf(!isPosix).each([
+    ["removeAllListeners() and destroy()", `stdin.removeAllListeners(); stdin.destroy();`, []],
+    ["destroy(err)", `stdin.destroy(new Error("mine"));`, ["uncaught mine"]],
+  ] as const)(
+    "tty stdin: a line typed after %s goes to a child that inherits stdin",
+    async (_title, release, extra) => {
+      const body = `
+      const { execFileSync } = require("node:child_process");
+      // It gives up if the signal never comes.
+      const alive = setTimeout(() => process.exit(2), 20_000);
+      process.on("SIGUSR2", () => {
+        setImmediate(() => setImmediate(() => {
+          try {
+            const read = 'IFS= read -r line; printf %s "$line"';
+            events.push("child " + execFileSync("sh", ["-c", read], { stdio: ["inherit", "pipe", "inherit"], timeout: 3000 }));
+          } catch (err) {
+            events.push("child " + err.code);
+          }
+          clearTimeout(alive);
+          done();
+        }));
+      });
+      stdin.on("data", chunk => {
+        events.push("parent " + String(chunk).trim());
+        ${release}
+        console.log("READY2");
+      });
+      console.log("READY1");
+    `;
+      const steps: Step[] = [
+        ["READY1", io => io.feed("first\n")],
+        ["READY2", io => io.feed("later\n")],
+        ["later\r\n", io => io.proc.kill("SIGUSR2")],
+      ];
+      expect(await run("tty", body, steps)).toEqual(released(["parent first", ...extra, "child later"]));
+    },
+  );
 });
 
 test.concurrent("stdin should allow process to exit when paused", async () => {

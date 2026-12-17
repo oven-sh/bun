@@ -1889,6 +1889,49 @@ describe("node v26 stream semantics", () => {
     expect(received).toBe(65536 * 2 + 40000);
   });
 
+  // The stream layer calls resume() by itself in two places. For a stream that is destroyed
+  // and closed it does not: Node's resume() returns there, and the stream stays as it is.
+  it("removing a 'readable' listener does not resume a destroyed and closed stream", async () => {
+    const events = [];
+    const src = new Readable({ read() {} });
+    const onReadable = () => {};
+    src.on("readable", onReadable);
+    src.on("data", chunk => events.push("data " + chunk));
+    src.on("resume", () => events.push("resume"));
+    src.push("tail");
+    const closed = new Promise(resolve => src.once("close", resolve));
+    src.destroy();
+    await closed;
+    src.removeListener("readable", onReadable);
+    // The layer looks at its listeners in the next tick.
+    await new Promise(resolve => setImmediate(resolve));
+    expect({ events, readableFlowing: src.readableFlowing }).toEqual({ events: [], readableFlowing: false });
+  });
+
+  it("a drain does not resume a piped source that is destroyed and closed", async () => {
+    const events = [];
+    let drain;
+    const src = new Readable({ read() {} });
+    const dest = new Writable({
+      highWaterMark: 1,
+      write(chunk, encoding, callback) {
+        drain = callback;
+      },
+    });
+    src.pipe(dest);
+    src.push("a");
+    src.push("b");
+    // The destination holds "a", and its backpressure has paused the source.
+    await new Promise(resolve => src.once("pause", resolve));
+    src.on("resume", () => events.push("resume"));
+    const closed = new Promise(resolve => src.once("close", resolve));
+    src.destroy();
+    await closed;
+    drain();
+    await new Promise(resolve => setImmediate(resolve));
+    expect({ events, readableFlowing: src.readableFlowing }).toEqual({ events: [], readableFlowing: false });
+  });
+
   // Upstream: nodejs/node#60907 (test-stream-compose-operator.js).
   it("compose returns the composed Duplex directly", () => {
     expect(Object.hasOwn(Readable.prototype, "compose")).toBe(true);

@@ -1140,6 +1140,12 @@ impl Printer<'_, '_, '_, '_, '_> {
                 append_printed_name(imported_name.unwrap_or_default(), &mut self.text);
                 start
             }
+            ExprKind::Call(_) if let Some(text) = self.file.find_text_under_link(expression) => {
+                self.space_before_name();
+                let start = whole(self);
+                self.print(text);
+                start
+            }
             ExprKind::Missing => whole(self),
             ExprKind::Ident(name) => {
                 let written = written_name_of_local(self.file.queries.atom_bytes(name));
@@ -1556,6 +1562,13 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
     fn skip_to_written_expression(&self, expression: ExprId) -> ExprId {
         let written = self.skip_type_syntax(expression);
         match self.hir[written].kind {
+            ExprKind::Cond { branches, .. }
+                if self
+                    .find_what_load_asks(self.hir.branches(branches).no)
+                    .is_some() =>
+            {
+                self.hir.branches(branches).no
+            }
             ExprKind::Cond { .. } => {
                 skip_to_written_use(self.hir, |name| self.queries.atom_bytes(name), written)
             }

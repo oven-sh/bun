@@ -13,6 +13,7 @@
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSThread.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
+#include <JavaScriptCore/ModuleThreads.h>
 #include <JavaScriptCore/StrongInlines.h>
 #include <JavaScriptCore/ThreadSynchronization.h>
 #include <JavaScriptCore/VMGroup.h>
@@ -24,6 +25,21 @@ using namespace JSC;
 JSC_DEFINE_HOST_FUNCTION(jsIsOnSpawnedThread, (JSGlobalObject * globalObject, CallFrame*))
 {
     return JSValue::encode(jsBoolean(globalObject->vm().isThreadVM()));
+}
+
+// (step, module): the second is any object that stands for the module.
+JSC_DEFINE_HOST_FUNCTION(jsWithModuleClaim, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue step = callFrame->argument(0);
+    ModuleClaim claim(vm, callFrame->argument(1).asCell());
+    RETURN_IF_EXCEPTION(scope, {});
+    call(globalObject, step, getCallData(step), jsUndefined(), ArgList());
+    RETURN_IF_EXCEPTION(scope, {});
+    scope.release();
+    claim.finish(vm);
+    return JSValue::encode(jsUndefined());
 }
 
 extern "C" bool Bun__JSThreads__isEnding(void* bunVM);

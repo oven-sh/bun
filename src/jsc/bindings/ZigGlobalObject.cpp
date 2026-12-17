@@ -4418,6 +4418,15 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
             return imported;
     }
 
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        auto* graph = Bun::moduleGraphOfLoader(globalObject, loader);
+        if (phase == JSC::ModulePhase::Evaluation)
+            graph = JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, Bun::moduleGraphForLoad>(globalObject, graph, sourceOriginStringHolder, key.string(), Bun::typeAttributeOf(parameters.get()));
+        else if (graph && graph->isOfThread())
+            graph = nullptr;
+        loader = graph ? graph->loader() : globalObject->moduleLoader();
+    }
+
     auto result = loader->requestImportModuleForKey(globalObject, key, referrer, WTF::move(parameters), nullptr, phase, referrerAsyncOrder);
     if (scope.exception()) [[unlikely]] {
         return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
@@ -4511,16 +4520,12 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
 
     auto moduleKeyBun = Bun::toString(moduleKey);
     auto& sourceString = vm.propertyNames->undefinedKeyword.string();
-    auto typeAttributeString = String();
+    auto typeAttributeString = Bun::typeAttributeOf(parameters.get());
 
-    if (parameters) {
-        if (parameters->type() == ScriptFetchParameters::Type::HostDefined) {
-            typeAttributeString = parameters->hostDefinedImportType();
-        } else if (parameters->type() == ScriptFetchParameters::Type::JSON) {
-            typeAttributeString = "json"_s;
-        } else if (parameters->type() == ScriptFetchParameters::Type::WebAssembly) {
-            typeAttributeString = "webassembly"_s;
-        }
+    // A Thread's copy imports a module that is not copied.
+    if (auto* graph = JSC::threadsEnabled() ? Bun::moduleGraphOfLoader(globalObject, loader) : nullptr) [[unlikely]] {
+        if (!JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, Bun::moduleGraphForLoad>(static_cast<Zig::GlobalObject*>(globalObject), graph, referrer, moduleKey, typeAttributeString))
+            RELEASE_AND_RETURN(scope, JSC::loadRecordDirectly(globalObject, globalObject->moduleLoader(), JSC::Identifier::fromString(vm, moduleKey), referrer, WTF::move(parameters)));
     }
 
     auto source = Bun::toString(sourceString);
@@ -5071,6 +5076,13 @@ JSC::JSObject* GlobalObject::moduleLoaderCreateImportMetaProperties(JSGlobalObje
     JSModuleRecord* record,
     RefPtr<JSC::ScriptFetcher>)
 {
+    if (threadsEnabled() && !record && key.isString()) [[unlikely]] {
+        // `QUERY` in src/aot/load/thread_copies.rs
+        constexpr auto endOfFactory = "?%thread"_s;
+        String path = asString(key)->tryGetValue();
+        if (path.endsWith(endOfFactory))
+            key = jsString(globalObject->vm(), path.left(path.length() - endOfFactory.length()));
+    }
     auto* importMeta = Zig::ImportMetaObject::create(globalObject, key);
     if (!importMeta) [[unlikely]]
         return nullptr;
@@ -5113,6 +5125,14 @@ extern "C" void Bun__noteEntryEvaluation(Zig::GlobalObject* globalObject)
     noteModuleEvaluation(globalObject, globalObject->moduleLoader());
 }
 
+static NEVER_INLINE JSValue evaluateModuleWithThreads(JSGlobalObject* globalObject, JSModuleLoader* loader, JSValue key, JSValue record, RefPtr<JSC::ScriptFetcher>&& fetcher, JSValue sentValue, JSValue resumeMode)
+{
+    auto evaluate = [&] {
+        return loader->evaluateNonVirtual(globalObject, key, record, WTF::move(fetcher), sentValue, resumeMode);
+    };
+    return JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, Bun::runModuleInItsTurn>(defaultGlobalObject(globalObject), Bun::moduleGraphOfLoader(globalObject, loader), key, evaluate);
+}
+
 JSC::JSValue GlobalObject::moduleLoaderEvaluate(JSGlobalObject* lexicalGlobalObject,
     JSModuleLoader* moduleLoader, JSValue key,
     JSValue moduleRecordValue, RefPtr<JSC::ScriptFetcher> scriptFetcher,
@@ -5124,6 +5144,8 @@ JSC::JSValue GlobalObject::moduleLoaderEvaluate(JSGlobalObject* lexicalGlobalObj
     Bun::throwIfModuleGraphDisposed(lexicalGlobalObject, scope, Bun::moduleGraphOfLoader(lexicalGlobalObject, moduleLoader));
     RETURN_IF_EXCEPTION(scope, {});
     noteModuleEvaluation(defaultGlobalObject(lexicalGlobalObject), moduleLoader);
+    if (JSC::threadsEnabled()) [[unlikely]]
+        RELEASE_AND_RETURN(scope, evaluateModuleWithThreads(lexicalGlobalObject, moduleLoader, key, moduleRecordValue, WTF::move(scriptFetcher), sentValue, resumeMode));
     RELEASE_AND_RETURN(scope, moduleLoader->evaluateNonVirtual(lexicalGlobalObject, key, moduleRecordValue, WTF::move(scriptFetcher), sentValue, resumeMode));
 }
 
@@ -5143,8 +5165,9 @@ JSC::JSValue EvalGlobalObject::moduleLoaderEvaluate(JSGlobalObject* lexicalGloba
     Bun::throwIfModuleGraphDisposed(lexicalGlobalObject, scope, Bun::moduleGraphOfLoader(lexicalGlobalObject, moduleLoader));
     RETURN_IF_EXCEPTION(scope, {});
     noteModuleEvaluation(globalObject, moduleLoader);
-    JSC::JSValue result = moduleLoader->evaluateNonVirtual(lexicalGlobalObject, key, moduleRecordValue,
-        WTF::move(scriptFetcher), sentValue, resumeMode);
+    JSC::JSValue result = JSC::threadsEnabled()
+        ? evaluateModuleWithThreads(lexicalGlobalObject, moduleLoader, key, moduleRecordValue, WTF::move(scriptFetcher), sentValue, resumeMode)
+        : moduleLoader->evaluateNonVirtual(lexicalGlobalObject, key, moduleRecordValue, WTF::move(scriptFetcher), sentValue, resumeMode);
     // The new C++ loader propagates the module body's throw out of
     // evaluateNonVirtual; the old JS-side ModuleLoader.js swallowed it before
     // dispatching here. Don't call back into native code (which opens an

@@ -67,9 +67,13 @@ JSModuleGraph* moduleGraphForFunction(JSObject* function)
     auto* jsFunction = dynamicDowncast<JSFunction>(function);
     if (!jsFunction || jsFunction->isHostFunction())
         return nullptr;
-    VM& vm = jsFunction->vm();
-    for (JSScope* scope = jsFunction->scope(); scope; scope = scope->next()) {
-        if (auto* graph = moduleGraphOfOverlay(vm, scope))
+    return moduleGraphForScope(jsFunction->scope());
+}
+
+JSModuleGraph* moduleGraphForScope(JSScope* scope)
+{
+    for (; scope; scope = scope->next()) {
+        if (auto* graph = moduleGraphOfOverlay(scope->vm(), scope))
             return graph;
     }
     return nullptr;
@@ -86,6 +90,19 @@ static ModuleGraphState& moduleGraphState(Zig::GlobalObject* globalObject)
     return *state;
 }
 
+static SymbolTable* createOverlaySymbolTable(VM& vm, const Vector<Identifier>& sortedNames)
+{
+    SymbolTable* symbolTable = SymbolTable::create(vm);
+    auto add = [&](const Identifier& name) {
+        symbolTable->add(NoLockingNecessary, name.impl(), SymbolTableEntry(VarOffset(symbolTable->takeNextScopeOffset(NoLockingNecessary))));
+    };
+    for (auto& name : sortedNames)
+        add(name);
+    add(moduleLoaderSlotName(vm));
+    add(moduleGraphSlotName(vm));
+    return symbolTable;
+}
+
 static SymbolTable* overlaySymbolTable(Zig::GlobalObject* globalObject, const Vector<Identifier>& sortedNames, unsigned& shape)
 {
     VM& vm = globalObject->vm();
@@ -99,14 +116,7 @@ static SymbolTable* overlaySymbolTable(Zig::GlobalObject* globalObject, const Ve
     auto& symbolTables = moduleGraphState(globalObject).overlaySymbolTables;
     if (SymbolTable* existing = symbolTables.get(key))
         return existing;
-    SymbolTable* symbolTable = SymbolTable::create(vm);
-    auto add = [&](const Identifier& name) {
-        symbolTable->add(NoLockingNecessary, name.impl(), SymbolTableEntry(VarOffset(symbolTable->takeNextScopeOffset(NoLockingNecessary))));
-    };
-    for (auto& name : sortedNames)
-        add(name);
-    add(moduleLoaderSlotName(vm));
-    add(moduleGraphSlotName(vm));
+    SymbolTable* symbolTable = createOverlaySymbolTable(vm, sortedNames);
     symbolTables.set(key, symbolTable);
     return symbolTable;
 }
@@ -498,7 +508,7 @@ static JSValue enterContext(Zig::GlobalObject* globalObject, JSModuleGraph* grap
 
 ModuleGraphContextScope::ModuleGraphContextScope(Zig::GlobalObject* globalObject, JSModuleGraph* graph)
 {
-    if (graph)
+    if (graph && !graph->isOfThread())
         m_previous = enterContext(globalObject, graph);
     if (m_previous)
         m_globalObject = globalObject;
@@ -560,7 +570,7 @@ Structure* JSModuleGraph::createStructure(VM& vm, JSGlobalObject* globalObject, 
     return createClassStructure(vm, globalObject, prototype, TypeInfo(ObjectType, StructureFlags), info());
 }
 
-JSModuleGraph::JSModuleGraph(VM& vm, Structure* structure, Ref<WebCore::ScriptExecutionContext>&& context, JSModuleLoader* loader, unsigned overlayShape, JSObject* onError, JSModuleGraph* maker)
+JSModuleGraph::JSModuleGraph(VM& vm, Structure* structure, RefPtr<WebCore::ScriptExecutionContext>&& context, JSModuleLoader* loader, unsigned overlayShape, JSObject* onError, JSModuleGraph* maker)
     : Base(vm, structure)
     , m_context(WTF::move(context))
     , m_loader(loader, WriteBarrierEarlyInit)
@@ -582,10 +592,26 @@ JSModuleGraph* JSModuleGraph::create(VM& vm, Zig::GlobalObject* globalObject, St
     return cell;
 }
 
+JSModuleGraph* JSModuleGraph::createForThread(Zig::GlobalObject* globalObject, Ref<FilesOfApp>&& files)
+{
+    VM& vm = globalObject->vm();
+    // ModuleGraphState::overlayShapes counts up from 1.
+    constexpr unsigned overlayShape = 1u << 31;
+    auto* overlay = JSLexicalEnvironment::create(vm, globalObject, globalObject->globalLexicalEnvironment(), createOverlaySymbolTable(vm, {}), jsUndefined());
+    JSModuleLoader* loader = JSModuleLoader::create(globalObject, vm, overlay);
+    setOverlaySlot(vm, overlay, moduleLoaderSlotName(vm), loader);
+    Structure* structure = globalObject->JSModuleGraphStructure();
+    auto* cell = new (NotNull, allocateCell<JSModuleGraph>(vm)) JSModuleGraph(vm, structure, nullptr, loader, overlayShape, nullptr, nullptr);
+    cell->m_filesOfApp = WTF::move(files);
+    cell->finishCreation(vm, globalObject);
+    return cell;
+}
+
 void JSModuleGraph::destroy(JSCell* cell)
 {
     auto* graph = static_cast<JSModuleGraph*>(cell);
-    graph->m_context->moduleGraphDestroyed();
+    if (graph->m_context)
+        graph->m_context->moduleGraphDestroyed();
     graph->JSModuleGraph::~JSModuleGraph();
 }
 
@@ -595,6 +621,8 @@ void JSModuleGraph::finishCreation(VM& vm, JSGlobalObject* globalObject)
     ASSERT(inherits(info()));
     m_requireMap.set(vm, this, JSMap::create(vm, globalObject->mapStructure()));
     setOverlaySlot(vm, overlay(), moduleGraphSlotName(vm), this);
+    if (isOfThread())
+        return;
     m_context->setModuleGraph(globalObject, this);
     // The graph's context travels with the async context: the top-level code of the graph's
     // modules runs in it however their evaluation is reached, and run() enters it.

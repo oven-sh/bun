@@ -24,6 +24,7 @@ use bun_sema::resolve::ExternalKind;
 use bun_sema::util::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 
+use super::copies::Sought;
 use crate::builtins::id::{BuiltinId, RuntimeModule};
 use crate::builtins::table::{self, Platforms, Scope};
 use crate::builtins::{Mutability, Resolved};
@@ -351,7 +352,12 @@ pub(crate) fn lower_import_call(
         Some(replaced) => lowering.lower_in_place_of_evaluation(replaced, &mut |lowering| {
             lower_written_import(lowering, call, args)
         }),
-        None => lower_written_import(lowering, call, args),
+        None => {
+            let of_enclosing_site = lowering.enter_load(call);
+            let imported = lower_written_import(lowering, call, args);
+            lowering.finder_of_copies = of_enclosing_site;
+            imported
+        }
     }
 }
 
@@ -567,6 +573,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         phase: Option<ImportPhase>,
         known: KnownOfName,
     ) -> ValueId {
+        if self.finder_of_copies.is_some() && !known.all_names_are_known {
+            return self.emit_copy_or(Sought::Imported(specifier), &mut |this| {
+                this.emit_import_by_name(specifier, options, phase, known)
+            });
+        }
         let helper = match phase {
             Some(ImportPhase::Source) => BuiltinId::CompilerHelpersImportSourceByName,
             Some(ImportPhase::Defer) => BuiltinId::CompilerHelpersImportDeferredByName,
@@ -591,6 +602,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         module: ModuleRef,
         options: Option<ValueId>,
     ) -> ValueId {
+        if self.finder_of_copies.is_some() {
+            return self.emit_copy_or(Sought::Module(module), &mut |this| {
+                this.emit_import_through_facade(module, options)
+            });
+        }
         let modules = self.file.inputs.modules;
         // Nothing is known of the namespace that a call with options gives.
         let options = match options {
@@ -622,7 +638,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         chain_exit: Option<BlockId>,
     ) -> Option<ValueId> {
         let of_enclosing_site = self.created_require_of_site.take();
+        let finder_of_enclosing_site = self.enter_load(call);
         let lowered = self.try_lower_module_call_of_site(call, chain_exit);
+        self.finder_of_copies = finder_of_enclosing_site;
         self.created_require_of_site = of_enclosing_site;
         lowered
     }
@@ -1925,6 +1943,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     fn emit_require_of_candidate(&mut self, module: ModuleRef, specifier: StringId) -> ValueId {
+        if self.finder_of_copies.is_some() {
+            return self.emit_copy_or(Sought::Module(module), &mut |this| {
+                this.emit_require_of_candidate(module, specifier)
+            });
+        }
         let referrer = self.current_module();
         let mut requests = self.file.inputs.modules.requests_of(referrer).iter();
         let is_evaluated = requests.any(|request| {
@@ -1948,6 +1971,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         else {
             return self.emit_require_that_build_answers(site, specifier);
         };
+        if self.finder_of_copies.is_some() {
+            return self.emit_copy_or(Sought::Module(module), &mut |this| {
+                this.emit_require(site, specifier)
+            });
+        }
         let is_call_of_require = site.form != SiteCall::SkipsCache
             && !matches!(
                 module,
@@ -2875,6 +2903,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         specifier: ValueId,
         known: KnownOfName,
     ) -> ValueId {
+        if self.finder_of_copies.is_some() && matches!(load, ComputedLoad::Require { .. }) {
+            return self.emit_copy_or(Sought::Required(specifier, referrer), &mut |this| {
+                this.emit_load_by_name(load, referrer, specifier, known)
+            });
+        }
         let (all_are_known, no_library_module) =
             (known.all_names_are_known, known.names_no_library_module);
         let requirer_object = match load {

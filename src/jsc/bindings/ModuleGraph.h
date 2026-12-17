@@ -10,6 +10,7 @@
 #include <JavaScriptCore/WeakGCMap.h>
 #include <JavaScriptCore/WriteBarrier.h>
 #include "GeneratedDomContext.h"
+#include "ThreadModules.h"
 #include <wtf/Deque.h>
 
 namespace Zig {
@@ -39,6 +40,9 @@ public:
     template<typename, JSC::SubspaceAccess mode> static JSC::GCClient::IsoSubspace* subspaceFor(JSC::VM&);
     // `maker`: the graph in whose context this one is being made (null: the host's).
     static JSModuleGraph* create(JSC::VM&, Zig::GlobalObject*, JSC::Structure*, JSC::JSModuleLoader*, unsigned overlayShape, JSC::JSObject* onError, JSModuleGraph* maker);
+    // The copies that one Thread has loaded (ThreadModules.h). Script never sees it. It has no context: timers and I/O belong to
+    // whoever runs its code. It shares no linked code, in whose caches the classes of the copies would take turns.
+    static JSModuleGraph* createForThread(Zig::GlobalObject*, Ref<FilesOfApp>&&);
     static JSC::Structure* createStructure(JSC::VM&, JSC::JSGlobalObject*, JSC::JSValue prototype);
     DECLARE_EXPORT_INFO;
     DECLARE_VISIT_CHILDREN;
@@ -56,9 +60,11 @@ public:
     JSModuleGraph* maker() const { return m_maker.get(); }
     // Key of the first module import()ed: import.meta.main / require.main. Undefined before.
     JSC::JSValue mainPath() const { return m_mainPath ? JSC::JSValue(m_mainPath.get()) : JSC::jsUndefined(); }
-    bool disposed() const { return m_context->isStopped(); }
+    bool isOfThread() const { return !m_context; }
+    FilesOfApp& filesOfApp() const { return *m_filesOfApp; }
+    bool disposed() const { return m_context && m_context->isStopped(); }
     // The context that owns what the graph's script opens.
-    WebCore::ScriptExecutionContext& context() const { return m_context.get(); }
+    WebCore::ScriptExecutionContext& context() const { return *m_context; }
 
     // require.cache of the graph's require(): one object, made on first use.
     JSC::JSValue requireCache() const { return m_requireCache.get(); }
@@ -84,10 +90,11 @@ public:
     void clearRequireCache(Zig::GlobalObject*);
 
 private:
-    JSModuleGraph(JSC::VM&, JSC::Structure*, Ref<WebCore::ScriptExecutionContext>&&, JSC::JSModuleLoader*, unsigned overlayShape, JSC::JSObject* onError, JSModuleGraph* maker);
+    JSModuleGraph(JSC::VM&, JSC::Structure*, RefPtr<WebCore::ScriptExecutionContext>&&, JSC::JSModuleLoader*, unsigned overlayShape, JSC::JSObject* onError, JSModuleGraph* maker);
     void finishCreation(JSC::VM&, JSC::JSGlobalObject*);
 
-    Ref<WebCore::ScriptExecutionContext> m_context;
+    RefPtr<WebCore::ScriptExecutionContext> m_context;
+    RefPtr<FilesOfApp> m_filesOfApp;
     JSC::WriteBarrier<JSC::JSModuleLoader> m_loader;
     JSC::WriteBarrier<JSC::JSMap> m_requireMap;
     JSC::WriteBarrier<JSC::Unknown> m_requireCache;
@@ -148,6 +155,7 @@ JSModuleGraph* moduleGraphRejecting(Zig::GlobalObject*);
 JSModuleGraph* currentModuleGraph(Zig::GlobalObject*);
 // The graph of the module that `function` was defined in, or null if it isn't in a graph.
 JSModuleGraph* moduleGraphForFunction(JSC::JSObject* function);
+JSModuleGraph* moduleGraphForScope(JSC::JSScope*);
 // The frame the running script's Bun.ModuleGraph context was entered with; null when it is in none.
 JSC::JSObject* currentModuleGraphFrame(Zig::GlobalObject*);
 

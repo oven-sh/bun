@@ -2,10 +2,12 @@
 
 use super::bind_stage::lies_in_left_out_code;
 use super::program_reach::{LeftOutCode, package_of};
+use super::{BoundBuild, LoadedBuild};
 use crate::builtins::table::{self, BuiltinFlags, BuiltinId};
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{Diagnostic, Diagnostics, ProgramView, Span};
 use crate::load::sources::{ParsedSource, parsed_source};
+use crate::load::thread_copies::{self, Plan, PlanInput};
 use bun_sema::bind::{Binding, CommonJsVariable, FnOwner, MemberOwner, Parent, PatParent};
 use bun_sema::check::aot::FunctionRef;
 use bun_sema::hir::{ExprId, ExprKind, MemberKey, PropKey};
@@ -196,6 +198,18 @@ pub(super) fn kept_code_can_observe_threads(files: &Files<'_>, left_out: &LeftOu
                 .mentions_that_observe_threads()
                 .iter()
                 .any(is_kept)
+    })
+}
+
+pub(super) fn plan_copies(loaded: &LoadedBuild<'_, '_>, bound: &BoundBuild) -> Option<Plan> {
+    let (loaded, bound) = (&loaded.projects.application, &bound.projects.application);
+    let files = loaded.loaded.files();
+    thread_copies::plan_copies(&PlanInput {
+        files,
+        sources: &loaded.sources,
+        graph: &bound.graph,
+        host: loaded.host,
+        is_left_out: &|file, call| is_left_out(files, &bound.left_out, file, call),
     })
 }
 

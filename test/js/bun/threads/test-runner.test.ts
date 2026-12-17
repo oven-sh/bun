@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
 import { endOfCompiledTestRun } from "./compiled-test-run";
+import { tempDirWithSharedLoads } from "./shared-modules";
 
 test.concurrent("the test runner waits for promises that other threads settle", async () => {
   await using proc = Bun.spawn({
@@ -110,8 +111,8 @@ const compiledRuns: Record<string, Record<string, string>> = {
       import { expect, test } from "bun:test";
       const distinct = fn => new Set(Array.from({ length: 4 }, () => new Thread(fn)).map(thread => thread.join())).size;
       test("require", () => {
-        expect([distinct(() => require("./once.cjs").value), globalThis.runs]).toEqual([1, 1]);
-        expect(distinct(() => { try { require("./throws.cjs"); } catch (error) { return error; } })).toBe(4);
+        expect([distinct(() => shared.require("./once.cjs").value), globalThis.runs]).toEqual([1, 1]);
+        expect(distinct(() => { try { shared.require("./throws.cjs"); } catch (error) { return error; } })).toBe(4);
       });`,
   },
   "a file that a test has rewritten loads modules that are not compiled": {
@@ -189,7 +190,7 @@ const flagsForMocks = (files: Record<string, string>) =>
 test.concurrent.each(Object.entries(compiledRuns))(
   "in a compiled run, %s",
   async (_, files) => {
-    using dir = tempDir("threads-test-runner", files);
+    using dir = tempDirWithSharedLoads("threads-test-runner", files);
     await using proc = Bun.spawn({
       cmd: [bunExe(), "test", "--aot", ...flagsForMocks(files), "./one.test.js"],
       env: bunEnv,
@@ -256,7 +257,7 @@ describe("a thread that uses node:test is in the file that the main thread is in
 });
 
 async function expectCompiledRunToPass(files: Record<string, string>, env = {}) {
-  using dir = tempDir("threads-test-runner", files);
+  using dir = tempDirWithSharedLoads("threads-test-runner", files);
   await using proc = Bun.spawn({
     cmd: [bunExe(), "test", "--aot", ...flagsForMocks(files)],
     env: { ...bunEnv, ...env },
@@ -300,7 +301,7 @@ test.concurrent.each([
       import { expect, mock, test } from "bun:test";
       ${setup}
       ${meet}
-      const loads = [${threads.map(thread => `[${rounds.map(round => `() => import("./root${round}-${thread}.js")`)}]`)}];
+      const loads = [${threads.map(thread => `[${rounds.map(round => `() => shared.import("./root${round}-${thread}.js")`)}]`)}];
       async function loadAll(loads) {
         const seen = [];
         for (const [round, load] of loads.entries()) {
@@ -375,8 +376,8 @@ test.concurrent(
           }),
         });
         const threads = [
-          new Thread(() => import("./a.mjs").finally(() => go(3))),
-          new Thread(() => (until(1), import("./b.mjs"))),
+          new Thread(() => shared.import("./a.mjs").finally(() => go(3))),
+          new Thread(() => (until(1), shared.import("./b.mjs"))),
         ];
         expect((await Promise.all(threads.map(thread => thread.asyncJoin()))).map(it => it.value)).toEqual([1, 1]);
         expect(asked).toEqual(["./a.stand-in.mjs", "./b.stand-in.mjs", "./c.stand-in.mjs"]);

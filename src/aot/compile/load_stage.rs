@@ -838,7 +838,12 @@ impl<'a> Build<'a> {
                 asset_reads,
                 finish_asset_reads: &finish_asset_reads,
             };
-            let result = self.load_and_compile(shared, &project, then);
+            let mut result = self.load_and_compile(shared, &project, then);
+            if let Some(plan) = self.planned_copies.take() {
+                host.add_thread_copies(plan);
+                self.forget_first_load();
+                result = self.load_and_compile(shared, &project, then);
+            }
             finish_asset_reads();
             if asset_reads == AssetReads::FinishedLater {
                 self.diagnostics.add_load_messages(shared.messages);
@@ -847,6 +852,26 @@ impl<'a> Build<'a> {
         });
         self.leftovers.push(host.into_leftovers());
         result
+    }
+
+    /// What it has said stays: the same words at the same place are printed once.
+    #[cold]
+    fn forget_first_load(&mut self) {
+        let mut fresh = Build::new(
+            self.options,
+            self.provider,
+            self.caches,
+            self.limits.clone(),
+        );
+        std::mem::swap(self, &mut fresh);
+        self.threads = fresh.threads;
+        self.chosen_threads = fresh.chosen_threads;
+        self.diagnostics = fresh.diagnostics;
+        self.clock = fresh.clock;
+        self.leftovers = fresh.leftovers;
+        self.thread_use = fresh.thread_use;
+        self.hands_code_over_beside_program = fresh.hands_code_over_beside_program;
+        self.clock.start(Stage::Load);
     }
 
     fn load_and_compile<'s, R>(

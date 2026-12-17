@@ -143,7 +143,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             _ => None,
         };
         let name = self.file.intern_bytes(import.export_name());
-        let required = self.emit_required_jsx_import(import, name);
+        let required = (self.emit_linked_jsx_import(import))
+            .or_else(|| self.emit_required_jsx_import(import, name));
         Callee {
             function: required
                 .unwrap_or_else(|| module::emit_import_binding_asked(self, binding, name, asked)),

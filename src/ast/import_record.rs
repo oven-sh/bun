@@ -192,6 +192,9 @@ bitflags::bitflags! {
 
         /// Dev server: the file passes this specifier to `import.meta.hot.accept`.
         const IS_HOT_ACCEPTED = 1 << 28;
+
+        /// A `require()` that is in no function.
+        const IS_TOP_LEVEL_REQUIRE = 1 << 29;
     }
 }
 

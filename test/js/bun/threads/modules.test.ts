@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { launcherOf, tempDirWithSharedLoads } from "./shared-modules";
 
 const helpers = /* js */ `
   // How often each module has been evaluated.
@@ -34,11 +35,17 @@ async function spawn(cwd: string, ...cmd: string[]) {
   return { stdout: stdout.trim(), stderr, exitCode };
 }
 
-/** Runs the first file, which prints `expected`. */
+/** Runs the first file, which prints `expected`, as a file of a package: what threads load from there is shared. */
 function prints(name: string, files: Record<string, string>, expected: unknown, flags: string[] = []) {
   test.concurrent(name, async () => {
-    using dir = tempDir("threads-modules", { ...files, "helpers.mjs": helpers, "node_modules/.keep": "" });
-    expect(await spawn(String(dir), bunExe(), "--preload=./helpers.mjs", ...flags, Object.keys(files)[0])).toEqual({
+    const [main] = Object.keys(files);
+    using dir = tempDir("threads-modules", {
+      ...files,
+      ...launcherOf(main),
+      "helpers.mjs": helpers,
+      "node_modules/.keep": "",
+    });
+    expect(await spawn(String(dir), bunExe(), "--preload=./helpers.mjs", ...flags, `launcher/${main}`)).toEqual({
       stdout: JSON.stringify(expected),
       stderr: "",
       exitCode: 0,
@@ -452,6 +459,7 @@ loads++;
 `;
   };
   using dir = tempDir("threads-evicted-source-map", {
+    ...launcherOf("main.mjs"),
     "bundled.js": bundle(8001),
     "changed.js": bundle(8002),
     "main.mjs": `
@@ -491,7 +499,7 @@ loads++;
       console.log(JSON.stringify({ loads, wrong, line: printedLine(changed.fail) }));
     `,
   });
-  expect(await spawn(String(dir), bunExe(), "main.mjs")).toEqual({
+  expect(await spawn(String(dir), bunExe(), "launcher/main.mjs")).toEqual({
     stdout: JSON.stringify({ loads: 32, wrong: [0, 0, 0, 0], line: 8002 }),
     stderr: "",
     exitCode: 0,
@@ -595,24 +603,28 @@ describe("threads load with the settings of the main thread", () => {
     [four([2, 3, true]), [2, 3, true], { sync: 1, late: 1 }, ["late dynamic-import", "sync import-statement"]],
   );
 
-  test.concurrent("--hot watches what a thread has loaded", async () => {
-    using dir = tempDir("threads-modules-hot", {
-      "main.mjs": `console.log(new Thread(() => require("./lib.cjs")).join());`,
-      "lib.cjs": `module.exports = "first";`,
-    });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "--useJSThreads", "--hot", "--no-clear-screen", "main.mjs"],
-      cwd: String(dir),
-      env: bunEnv,
-    });
-    let output = "";
-    for await (const chunk of proc.stdout.pipeThrough(new TextDecoderStream())) {
-      output += chunk;
-      if (output.includes("second")) break;
-      if (output === "first\n") writeFileSync(join(String(dir), "lib.cjs"), `module.exports = "second";`);
-    }
-    expect(output).toContain("second");
-  });
+  test.concurrent.each(["launcher/main.mjs", "main.mjs"])(
+    "--hot watches what a thread of %s has loaded",
+    async main => {
+      using dir = tempDir("threads-modules-hot", {
+        ...launcherOf("main.mjs"),
+        "main.mjs": `console.log(new Thread(() => require("./lib.cjs")).join());`,
+        "lib.cjs": `module.exports = "first";`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "--useJSThreads", "--hot", "--no-clear-screen", main],
+        cwd: String(dir),
+        env: bunEnv,
+      });
+      let output = "";
+      for await (const chunk of proc.stdout.pipeThrough(new TextDecoderStream())) {
+        output += chunk;
+        if (output.includes("second")) break;
+        if (output === "first\n") writeFileSync(join(String(dir), "lib.cjs"), `module.exports = "second";`);
+      }
+      expect(output).toContain("second");
+    },
+  );
 });
 
 prints(
@@ -856,7 +868,7 @@ prints(
 );
 
 test.concurrent.each([[[]], [["--isolate"]]])("module mocks in bun test %j", async flags => {
-  using dir = tempDir("threads-modules-mocks", {
+  using dir = tempDirWithSharedLoads("threads-modules-mocks", {
     "helpers.mjs": helpers,
     "a.mjs": `export const value = "real";`,
     "b.mjs": `export const value = "real";`,
@@ -867,7 +879,7 @@ test.concurrent.each([[[]], [["--isolate"]]])("module mocks in bun test %j", asy
       test("threads", async () => {
         mock.module("./a.mjs", () => (ran("a"), until("all", 4), { value: "a" }));
         mock.module("./b.mjs", async () => (ran("b"), await Bun.sleep(1), { value: "b" }));
-        const load = async i => (i & 1 ? require("./a.mjs") : await import("./a.mjs")).value + (await import("./uses.mjs")).value;
+        const load = async i => (i & 1 ? require("./a.mjs") : await import("./a.mjs")).value + (await shared.import("./uses.mjs")).value;
         print([await Promise.all(inParallel(load)), await load(0), runs, onThread(() => caught(() => mock.module("./a.mjs", () => ({})))).name]);
       });`,
   });

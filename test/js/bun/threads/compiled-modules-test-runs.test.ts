@@ -2,6 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { bunExe, isASAN, isDebug, tempDir } from "harness";
 import { commandsIn, helpers, many } from "./compiled-modules";
 import { endOfCompiledTestRun } from "./compiled-test-run";
+import { tempDirWithSharedLoads } from "./shared-modules";
 
 const dir = tempDir("threads-compiled-modules-test-runs", {});
 const { run } = commandsIn(() => dir);
@@ -13,7 +14,7 @@ test.serial(
   "threads import through the loader at once in a test run",
   async () => {
     const names = Array.from({ length: isDebug || isASAN ? 40 : 200 }, (_, index) => `lib${index}`);
-    using tests = tempDir("threads-compiled-loader", {
+    using tests = tempDirWithSharedLoads("threads-compiled-loader", {
       // With a require() of its importer, even one that never runs, a graph goes through the loader that all threads share.
       ...Object.fromEntries(
         names.flatMap(name => [
@@ -25,7 +26,7 @@ test.serial(
       "a.test.js": `
         import { expect, test } from "bun:test";
         import { signal, until } from "./helpers.cjs";
-        const loads = [${names.map(name => `() => import("./${name}.mjs")`)}];
+        const loads = [${names.map(name => `() => shared.import("./${name}.mjs")`)}];
         const arrived = new Int32Array(1);
         function work(part) {
           const pending = loads.filter((_, i) => i % 4 === part).map(load => load());
@@ -51,9 +52,9 @@ test.serial(
       import { inParallel, until } from "./helpers.cjs";
       mock.module("./mocked.mjs", ${factory});
       test("mock", async () => {
-        expect(await Promise.all(inParallel(async () => (await import("./above.mjs")).seen))).toEqual(Array(4).fill("mock"));
+        expect(await Promise.all(inParallel(async () => (await shared.import("./above.mjs")).seen))).toEqual(Array(4).fill("mock"));
       });`;
-    using tests = tempDir("threads-compiled-mocks", {
+    using tests = tempDirWithSharedLoads("threads-compiled-mocks", {
       "helpers.cjs": helpers,
       "mocked.mjs": `export const value = "real";`,
       "above.mjs": `import { value } from "./mocked.mjs"; export const seen = value;`,
@@ -76,7 +77,7 @@ test.serial.each(["without", "after"])(
       "main.test.js": `
         import { expect, mock, test } from "bun:test";
         ${when === "after" ? `mock.module("./mocked.mjs", () => ({ value: 2 })); await import("./mocked.mjs");` : ""}
-        const rounds = [${rounds.map(round => `[() => import("./a${round}.mjs"), () => import("./b${round}.mjs")]`).join()}];
+        const rounds = [${rounds.map(round => `[() => shared.import("./a${round}.mjs"), () => shared.import("./b${round}.mjs")]`).join()}];
         const count = async load => Object.keys(await load()).length;
         test("counts", async () => {
           for (const [a, b] of rounds) {
@@ -93,7 +94,7 @@ test.serial.each(["without", "after"])(
       files[`a${round}.mjs`] = `import "./file${round}.cjs"; ${exportsFrom(0)}`;
       files[`b${round}.mjs`] = `export * from "./a${round}.mjs"; ${exportsFrom(40)}`;
     }
-    using own = tempDir("threads-compiled-test-run-imports", files);
+    using own = tempDirWithSharedLoads("threads-compiled-test-run-imports", files);
     const flags = when === "after" ? ["--useJSThreads"] : [];
     expect(await run(bunExe(), "test", `--cwd=${own}`, "--aot", ...flags)).toMatchObject(endOfCompiledTestRun(1));
   },
@@ -103,17 +104,17 @@ test.serial.each(["without", "after"])(
 test.serial(
   "threads have loads of their own in a compiled test run without mocks",
   async () => {
-    using tests = tempDir("threads-compiled-own-loads", {
+    using tests = tempDirWithSharedLoads("threads-compiled-own-loads", {
       "main.test.js": `
         import { expect, test } from "bun:test";
         import { main, thread } from "./start.cjs";
         const isOnMain = Thread.current === main;
         test("start", async () => expect([isOnMain, await thread.asyncJoin()]).toEqual([true, 1]));
         test("cycle", async () => {
-          new Thread(() => require("./file.cjs")).join();
+          new Thread(() => shared.require("./file.cjs")).join();
           expect((await import("./file.cjs")).late).toBe(2);
         });`,
-      "start.cjs": `exports.main = Thread.current; (exports.thread = new Thread(() => require("./other.mjs").value)).join();`,
+      "start.cjs": `exports.main = Thread.current; (exports.thread = new Thread(() => shared.require("./other.mjs").value)).join();`,
       "other.mjs": `import "./start.cjs"; export const value = 1;`,
       "file.cjs": `exports.early = 1; exports.late = require("./back.mjs").early + 1;`,
       "back.mjs": `import * as file from "./file.cjs"; export const early = file.early;`,
@@ -126,10 +127,10 @@ test.serial(
 test.serial(
   "a file that registers a plugin and throws on a thread keeps its error in a compiled test run",
   async () => {
-    using tests = tempDir("threads-compiled-registers", {
+    using tests = tempDirWithSharedLoads("threads-compiled-registers", {
       "main.test.js": `
         import { expect, test } from "bun:test";
-        const load = () => import("./registers.cjs").catch(error => error.message);
+        const load = () => shared.import("./registers.cjs").catch(error => error.message);
         test("once", async () => expect([await new Thread(load).asyncJoin(), await load()]).toEqual(["1", "1"]));`,
       "registers.cjs": `
         exports.run = globalThis.runs = (globalThis.runs ?? 0) + 1;
@@ -155,11 +156,11 @@ test.serial.each([
 ])(
   "a thread sees %s below a possible cycle in a compiled test run",
   async (_, specifier, preload) => {
-    using tests = tempDir("threads-compiled-replaced", {
+    using tests = tempDirWithSharedLoads("threads-compiled-replaced", {
       "preload.js": preload,
       "main.test.js": `
         import { expect, test } from "bun:test";
-        test("seen", async () => expect(await new Thread(async () => (await import("./root.mjs")).seen).asyncJoin()).toBe("replaced"));`,
+        test("seen", async () => expect(await new Thread(async () => (await shared.import("./root.mjs")).seen).asyncJoin()).toBe("replaced"));`,
       "root.mjs": `import "./back.cjs"; import { EOL } from "${specifier}"; export const seen = EOL;`,
       "back.cjs": `if (globalThis.never) require("./root.mjs");`,
       "original.mjs": `export const EOL = "original";`,
@@ -223,7 +224,7 @@ test.serial(
       "d.cjs": requires("e.mjs", "c.cjs"),
       "e.mjs": `import "./a.mjs"; step();`,
     };
-    using tests = tempDir("threads-compiled-cleared-plugins", {
+    using tests = tempDirWithSharedLoads("threads-compiled-cleared-plugins", {
       ...Object.fromEntries(rounds.map(round => [round, cycle])),
       "main.test.js": `
         import { test } from "bun:test";
@@ -237,7 +238,7 @@ test.serial(
           try { await load(); } catch {}
         }
         test("rounds", async () => {
-          for (const [own, ...others] of [${rounds.map(it => `[() => import("./${it}/d.cjs"), () => require("./${it}/d.cjs"), () => import("./${it}/a.mjs")]`)}]) {
+          for (const [own, ...others] of [${rounds.map(it => `[() => import("./${it}/d.cjs"), () => shared.require("./${it}/d.cjs"), () => shared.import("./${it}/a.mjs")]`)}]) {
             counts = new Int32Array(2);
             Bun.plugin({ setup: build => void build.onResolve({ filter: /nothing$/ }, () => {}) });
             await Promise.all([...others.map(load => new Thread(settle, load).asyncJoin()), settle(own)]);

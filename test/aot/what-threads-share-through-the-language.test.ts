@@ -2,6 +2,7 @@
 import { expect } from "bun:test";
 import { analyze, inBothModes, nothingAdded, passed, type Program } from "./harness/sharing";
 import { test } from "./supported";
+import { withSharedLoads } from "../js/bun/threads/shared-modules";
 
 inBothModes("it is found to be shared", flags => {
   // Each answers with `x`.
@@ -278,7 +279,7 @@ inBothModes("it is found to be shared", flags => {
         list.push(1); // shared`,
       "main.mjs": `import "./starts.mjs"; import "./writes.mjs"; console.log(true);`,
     },
-    "a file that throws and that a thread requires again": {
+    "a file that throws and that a thread requires again": withSharedLoads({
       "list.cjs": `exports.list = [];`,
       "throws.cjs": `
         const { list } = require("./list.cjs");
@@ -286,20 +287,20 @@ inBothModes("it is found to be shared", flags => {
           throw new Error("first");`,
       "run.cjs": `
         try { require("./throws.cjs"); } catch {}
-        new Thread(() => void require("./throws.cjs")).join();
+        new Thread(() => void shared.require("./throws.cjs")).join();
         console.log(require("./list.cjs").list.length === 2); // shared`,
       "main.mjs": `import "./run.cjs";`,
-    },
-    "a module that a thread loads": {
+    }),
+    "a module that a thread loads": withSharedLoads({
       "list.mjs": `export const list = [];`,
       "late.mjs": `
         import { list } from "./list.mjs";
         list.push(1); // shared`,
       "main.mjs": `
         import { list } from "./list.mjs";
-        await new Thread(() => import("./late.mjs")).asyncJoin();
+        await new Thread(() => shared.import("./late.mjs")).asyncJoin();
         console.log(list.length === 1); // shared`,
-    },
+    }),
     "the importer of a module that a thread lets go on": {
       "waits.mjs": `
         export const list = [];

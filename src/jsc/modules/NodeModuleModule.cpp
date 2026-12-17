@@ -142,6 +142,15 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeModuleModuleCall,
     return JSValue::encode(jsUndefined());
 }
 
+static Bun::JSModuleGraph* moduleGraphOfCaller(JSGlobalObject* globalObject)
+{
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        if (auto* graph = JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, Bun::moduleGraphOfCallingCopy>(globalObject->vm()))
+            return graph;
+    }
+    return Bun::currentModuleGraph(defaultGlobalObject(globalObject));
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeModuleModuleConstructor,
     (JSC::JSGlobalObject * globalObject,
         JSC::CallFrame* callFrame))
@@ -180,7 +189,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeModuleModuleConstructor,
         dirname, SourceCode());
     // A module made in a Bun.ModuleGraph's context is that graph's: what it requires and compiles
     // loads into the graph, over the graph's `globals`.
-    out->setModuleGraph(vm, Bun::currentModuleGraph(defaultGlobalObject(globalObject)));
+    out->setModuleGraph(vm, moduleGraphOfCaller(globalObject));
 
     if (!parentValue.isUndefined()) {
         out->putDirect(vm, JSC::Identifier::fromString(vm, "parent"_s), parentValue,
@@ -276,7 +285,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeModuleCreateRequire,
     }
 
     // Called in a Bun.ModuleGraph's context: that graph's require().
-    JSObject* require = Bun::JSCommonJSModule::createBoundRequireFunction(vm, globalObject, val, Bun::currentModuleGraph(defaultGlobalObject(globalObject)));
+    JSObject* require = Bun::JSCommonJSModule::createBoundRequireFunction(vm, globalObject, val, moduleGraphOfCaller(globalObject));
     if (Bun::hasCompiledModules()) [[unlikely]] {
         RETURN_IF_EXCEPTION(scope, {});
         Bun::didCreateRequire(vm, callFrame, require);

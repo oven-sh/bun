@@ -351,11 +351,22 @@ impl FileLowering<'_, '_, '_, '_> {
         };
         let embeds_function_source = self.inputs.options.embeds_function_source && !is_placeholder;
         let erased_type_ranges = embeds_function_source.then(|| self.finish_function_sources());
-        let mut positions = crate::emit::source_positions(text, compute_ecma_line_starts(text));
+        let header = self.role_in_copies().header();
+        let mut positions = match header.is_empty() || is_placeholder {
+            false => super::copies::positions_without_header(
+                text,
+                header.start,
+                header.end - header.start,
+            ),
+            true => crate::emit::source_positions(text, compute_ecma_line_starts(text)),
+        };
         if !is_placeholder {
             self.add_positions_in_known_evaluations(&mut positions);
         }
         (positions.quoted_sources, positions.quoted_source_text) = self.take_quoted_sources();
+        if !header.is_empty() {
+            (positions.quoted_sources).retain(|it| !header.contains(&it.position));
+        }
         let modules = self.inputs.modules;
         let owners = modules.owners_behind_import_calls(self.file);
         let mut files_named_without_load = self.fragment.find_files_named_without_load(owners);

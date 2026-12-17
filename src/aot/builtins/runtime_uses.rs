@@ -314,6 +314,8 @@ const HELPERS_THAT_CALL_LOADER: &[BuiltinId] = &[
     BuiltinId::CompilerHelpersImportSourceByName,
     BuiltinId::CompilerHelpersLoadModuleSource,
     BuiltinId::CompilerHelpersThrowWithoutModuleSource,
+    BuiltinId::CompilerHelpersIsOnSpawnedThread,
+    BuiltinId::CompilerHelpersWithModuleClaim,
 ];
 
 fn is_of_language(id: BuiltinId) -> bool {

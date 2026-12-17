@@ -10,6 +10,7 @@ import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join, resolve } from "path";
 import { built, slot, spawned, unsupported } from "./harness/commands";
 import { afterAll, beforeAll, test } from "./harness/default-timeout";
+import { tempDirWithSharedLoads } from "../js/bun/threads/shared-modules";
 
 const systemCC = process.env.CC || Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
 const programs = join(import.meta.dir, "napi-addon");
@@ -113,7 +114,7 @@ describe.skipIf(!systemCC || !!unsupported)("compile/aot/napi-addon", () => {
 
   test.concurrent("the main thread loads an addon that a Thread was refused", () =>
     slot(async () => {
-      using dir = tempDir("aot-napi-addon-thread", {
+      using dir = tempDirWithSharedLoads("aot-napi-addon-thread", {
         ...Object.fromEntries([..."abcd"].map(name => [name + ".node", readFileSync(addon)])),
         "package.cjs": `module.exports = require("./b.node");`,
         "importer.mjs": `export { default } from "./d.node";`,
@@ -124,9 +125,9 @@ describe.skipIf(!systemCC || !!unsupported)("compile/aot/napi-addon", () => {
           const onThread = load => new Thread(attempt, load).asyncJoin();
           for (const [first, later = first] of [
             [() => require("./a.node")],
-            [() => require("./package.cjs")],
+            [() => shared.require("./package.cjs")],
             [async () => (await import("./c.node")).default],
-            [() => import("./importer.mjs"), () => require("./d.node")],
+            [() => shared.import("./importer.mjs"), () => require("./d.node")],
           ])
             console.log(await onThread(first), await onThread(first), await attempt(later), await onThread(later));`,
       });

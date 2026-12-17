@@ -22,6 +22,7 @@ use crate::load::contents::worker_entries::{
 };
 use crate::load::module_paths::{PathStyle, with_separators_of_host};
 use crate::load::sources::parsed_source;
+use crate::load::thread_copies::without_query;
 use crate::lower::context::CreatedRequire;
 use crate::lower::member::PropertyName;
 use crate::lower::scope::{ArgumentsObject, BindingRef, ScopeSlot};
@@ -324,7 +325,7 @@ impl FileLowering<'_, '_, '_, '_> {
 
     fn find_path_text(&self, owner: FileId, builtin: BuiltinId) -> Option<Vec<u8>> {
         let is_commonjs = self.inputs.modules.kind(owner) == ModuleKind::CommonJs;
-        let path = self.inputs.sources.public_path(owner);
+        let path = without_query(self.inputs.sources.public_path(owner));
         let is_commonjs_text = is_name_of_text(path) && is_commonjs;
         find_text_in_path(path, is_commonjs_text, builtin)
     }
@@ -419,7 +420,11 @@ impl FileLowering<'_, '_, '_, '_> {
             false => {
                 let source = parsed_source(self.queries.files(), self.file);
                 let with_query = source.and_then(|source| source.file_with_query.as_ref());
-                [&path[..], with_query.map_or(&b""[..], |it| &it.query)].concat()
+                [
+                    &path[..],
+                    with_query.map_or(&b""[..], |it| without_query(&it.query)),
+                ]
+                .concat()
             }
         })
     }

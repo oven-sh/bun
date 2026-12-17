@@ -5,6 +5,7 @@ import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "path";
 import { slot, spawned, withoutCoreDump, withoutCrashReport } from "./harness/commands";
 import { describe, test } from "./supported";
+import { withSharedLoads } from "../js/bun/threads/shared-modules";
 
 // Without the flag, a debug or ASAN build writes the backtrace of a stop to stdout.
 const commandThatMayStop = (dir: string) =>
@@ -61,11 +62,11 @@ describe.concurrent("the check of sharing", () => {
 describe.concurrent("code for the main thread does not run on another", () => {
   const ran = `console.log("ran on", Thread.current.id)`;
   const pending = `const { promise, resolve, reject } = Promise.withResolvers();`;
-  const imports = (name: string) => `await new Thread(() => import("./${name}")).asyncJoin();`;
+  const imports = (name: string) => `await new Thread(() => shared.import("./${name}")).asyncJoin();`;
   const cases: Record<string, [stopsIn: string, main: string, others?: Record<string, string>]> = {
     "a module": ["late.mjs", imports("late.mjs"), { "late.mjs": ran }],
     "a module that awaits": ["late.mjs", imports("late.mjs"), { "late.mjs": `${ran}; await null;` }],
-    "a CommonJS file": ["late.cjs", `new Thread(() => require("./late.cjs")).join();`, { "late.cjs": ran }],
+    "a CommonJS file": ["late.cjs", `new Thread(() => shared.require("./late.cjs")).join();`, { "late.cjs": ran }],
     "a module behind an await": [
       "main.mjs",
       `${pending} setTimeout(() => new Thread(() => resolve())); await promise; ${ran};`,
@@ -106,7 +107,7 @@ describe.concurrent("code for the main thread does not run on another", () => {
 
   async function run(name: string, ...switches: string[]) {
     const [, main, others] = cases[name];
-    using dir = tempDir("main-thread-check", { "main.mjs": main, ...others });
+    using dir = tempDir("main-thread-check", withSharedLoads({ "main.mjs": main, ...others }));
     const spawn = (...cmd: string[]) => slot(() => spawned(cmd, String(dir), { ...bunEnv, ...withoutCrashReport }));
     const flags = [`--aot-testing=${["AssumeNoAddon", ...switches]}`];
     expect(await spawn(bunExe(), "compile", "main.mjs", ...flags, "--outfile=main.exe")).toMatchObject({ exitCode: 0 });

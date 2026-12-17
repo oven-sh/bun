@@ -37,6 +37,7 @@ class SecureContextCache;
 class GCProfilerObserver;
 
 struct ModuleGraphState;
+struct ThreadModulesState;
 } // namespace Bun
 
 namespace v8 {
@@ -648,6 +649,7 @@ public:
     std::unique_ptr<Bun::SecureContextCache> m_secureContextCache;
 
     std::unique_ptr<Bun::ModuleGraphState> m_moduleGraphs;
+    std::unique_ptr<Bun::ThreadModulesState> m_threadModules;
 
     // Backs node:v8's GCProfiler. Lazily created on first start(); its
     // destructor detaches from the heap so a worker that exits mid-profile

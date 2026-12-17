@@ -27,6 +27,7 @@ use crate::load::contents::load_names::NamedModule;
 use crate::load::module_paths::compute_display_path;
 #[cfg(test)]
 use crate::load::project::ProjectId;
+use crate::load::thread_copies;
 use crate::lower;
 use crate::module_keys::{is_code, is_name_of_text, loader_by_name};
 use crate::test_runs::FileOfRun;
@@ -91,6 +92,8 @@ pub(crate) struct ParsedSource {
     pub loader: Loader,
     pub plugin_module: Option<PluginModuleName>,
     pub file_with_query: Option<FileWithQuery>,
+    pub is_text_of_build: bool,
+    pub role_in_copies: thread_copies::Role,
     pub web_assembly: Option<Vec<u8>>,
     pub has_compiled_components: bool,
     pub depends_on_more_than_source: bool,
@@ -116,6 +119,8 @@ impl ParsedSource {
             loader,
             plugin_module: None,
             file_with_query: None,
+            is_text_of_build: false,
+            role_in_copies: thread_copies::Role::None,
             web_assembly: None,
             has_compiled_components: false,
             depends_on_more_than_source: false,

@@ -1743,6 +1743,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         bun_ast::ImportRecordFlags::WAS_ALIASED_REQUIRE,
                         state.was_aliased_require,
                     );
+                self.import_records.items_mut()[import_record_index as usize]
+                    .flags
+                    .set(
+                        bun_ast::ImportRecordFlags::IS_TOP_LEVEL_REQUIRE,
+                        self.fn_or_arrow_data_visit.is_outside_fn_or_arrow,
+                    );
                 self.import_records_for_current_part
                     .push(import_record_index);
                 if self.options.features.lists_loads && self.while_loading.functions_around == 0 {

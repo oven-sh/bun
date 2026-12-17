@@ -160,7 +160,7 @@ pub(super) fn bind_imports(
         .collect()
 }
 
-pub(super) fn may_name_value(files: &Files<'_>, alias: Sym) -> bool {
+pub(crate) fn may_name_value(files: &Files<'_>, alias: Sym) -> bool {
     files.symbol_flags(alias).intersects(SymFlags::VALUE) || files.has_symbol_to_combine(alias)
 }
 

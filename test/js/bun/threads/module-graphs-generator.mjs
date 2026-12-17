@@ -301,6 +301,8 @@ export function generate(graphs) {
   const { startup = [], later = [] } = Object.groupBy(graphs, ({ features }) =>
     features.includes("startup") ? "startup" : "later",
   );
+  // What a package loads is shared. From a file of the app, each Thread would load copies.
+  for (const { seed } of graphs) files[`graph${seed}/package.json`] = `{ "name": "graph${seed}" }`;
   files["driver.cjs"] = driver;
   files["main.mjs"] = [
     `import driver from "./driver.cjs";`,

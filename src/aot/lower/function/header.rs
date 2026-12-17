@@ -317,6 +317,15 @@ fn create_source_header(
         Some(FramesMark::Hidden) => header.flags |= FunctionFlags::IS_HIDDEN_IN_STACK_TRACES,
         None => {}
     }
+    match file.hides_frames_for_copies(function) {
+        Some(true) => header.flags |= FunctionFlags::IS_HIDDEN_IN_STACK_TRACES,
+        Some(false) => {
+            header.flags = header
+                .flags
+                .without(FunctionFlags::IS_HIDDEN_IN_STACK_TRACES)
+        }
+        None => {}
+    }
     if header.enclosing_runtime_function.is_some()
         || header
             .syntax

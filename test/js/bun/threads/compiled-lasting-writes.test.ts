@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { expectCompiledRaceToPrint, run } from "./schedules";
+import { withSharedLoads } from "./shared-modules";
 
 const subclass = "class Bytes extends Uint8Array {}";
 const defineLength = (object: string) => `Object.defineProperty(${object}, "length", { value: 2 })`;
@@ -280,14 +281,14 @@ test.concurrent(
   "a loop reads a constant of a module that two threads require as fast as a variable",
   () =>
     compileAndRun(
-      {
+      withSharedLoads({
         "factors.mjs":
           "export const constant = process.argv.length; export let variable = 1; export function bump() { variable++; }",
         "main.mjs": `
       const word = new Int32Array(new SharedArrayBuffer(64)), list = new Float64Array(4096 + word[9]), out = new Float64Array(list.length);
       function overConstant(list, out, ns) { for (let i = 0; i < list.length; i++) out[i] = list[i] * ns.constant; }
       function overVariable(list, out, ns) { for (let i = 0; i < list.length; i++) out[i] = list[i] * ns.variable; }
-      const other = new Thread(() => { const ns = require("./factors.mjs"); ns.bump(); return ns.constant; });
+      const other = new Thread(() => { const ns = shared.require("./factors.mjs"); ns.bump(); return ns.constant; });
       const ns = require("./factors.mjs");
       let ofConstant = Infinity, ofVariable = Infinity;
       for (let round = 0; round < 500; round++) {
@@ -301,7 +302,7 @@ test.concurrent(
       other.join();
       // A lookup in every turn takes more than ten times as long.
       console.log(ofConstant < 4 * ofVariable ? "ok" : ofConstant / ofVariable);`,
-      },
+      }),
       [""],
     ),
   120_000,

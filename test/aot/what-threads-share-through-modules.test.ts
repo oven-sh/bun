@@ -2,6 +2,7 @@
 import { expect } from "bun:test";
 import { analyze, inBothModes, lose, passed, withLog, type HeadsAndBodies } from "./harness/sharing";
 import { describe, test } from "./supported";
+import { withSharedLoads } from "../js/bun/threads/shared-modules";
 
 inBothModes("the library on a thread", flags => {
   const wide: HeadsAndBodies = {
@@ -93,7 +94,7 @@ describe.concurrent("start-up", () => {
     "imports the entry": [`import "./s.cjs";`, { "s.cjs": `new Thread(() => import("./main.mjs"));` }],
     "requires an importer of a file that is running": [
       `import "./s.cjs";`,
-      { "s.cjs": onThread(`require("./o.mjs")`), "o.mjs": `import "./s.cjs";` },
+      withSharedLoads({ "s.cjs": onThread(`shared.require("./o.mjs")`), "o.mjs": `import "./s.cjs";` }),
     ],
     "imports a CommonJS file by a computed name": [
       `import "./s.cjs"; import "./p.cjs";`,

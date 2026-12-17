@@ -378,6 +378,14 @@ export default b.declarations(
     reads: externalState,
     implementation: b.hostCall,
   }),
+  b.static(cpp("InternalThreads.cpp", "jsWithModuleClaim"), {
+    args: { step: b.any, module: b.any },
+      returns: b.undefined,
+      capability: "js",
+      throws: true,
+      uses: { module: b.inspected, step: [b.called({ afterwards: "TouchesOnlyWhatRowNames", times: "Once", this: b.undefined, args: [], result: "Ignored" })] },
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsIsOfAnotherThread"), {
     ...testsKindOfCell,
     args: { value: b.any.optional, owningThread: b.any.optional },

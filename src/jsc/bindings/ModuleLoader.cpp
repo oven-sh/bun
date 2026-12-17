@@ -1135,6 +1135,8 @@ extern "C" JSC::JSPromise* JSC__JSModuleLoader__resolveAndLoadAndEvaluateModule(
     auto key = globalObject->moduleLoader()->resolve(globalObject, JSC::Identifier::fromString(vm, specifier->toWTFString()), {}, nullptr, /* useImportMap */ true);
     if (scope.exception()) [[unlikely]]
         return nullptr;
+    if (JSC::threadsEnabled()) [[unlikely]]
+        JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, Bun::willLoadEntryPointWithThreads>(defaultGlobalObject(globalObject), key.string(), Bun::IsPreload::No);
 
     auto* promise = JSC::loadAndEvaluateModule(globalObject, key.string(), nullptr, nullptr);
     EXCEPTION_ASSERT(!!promise == !scope.exception());

@@ -94,7 +94,10 @@ impl Diagnostics {
         if let (Some(locator), Some(span)) = (locator.as_deref(), diagnostic.span)
             && diagnostic.severity != Severity::Error
             && let hir = locator.view().files().hir(span.file)
-            && (hir.is_in_known_evaluation(span.start) || hir.is_in_copied_factory(span.start))
+            && (hir.is_in_known_evaluation(span.start)
+                || hir.is_in_copied_factory(span.start)
+                || crate::load::thread_copies::role_of(locator.view().files(), span.file)
+                    .is_written_by_build())
         {
             return;
         }

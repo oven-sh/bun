@@ -1,12 +1,10 @@
 // Handlers load their modules lazily, on whichever thread needs them first.
+import { loadsOfPlugins } from "./lib/plugins/index.ts";
 import { counts } from "./lib/plugins/reg.ts";
 import { eq, par } from "./lib/shared.ts";
 
 const loads: (() => Promise<unknown>)[] = [
-  async () => (await import("./lib/plugins/a.ts")).default(2) == 44,
-  async () => (await import("./lib/plugins/tla.ts")).value == 42,
-  async () => require("./lib/plugins/c.cjs").f() == "a/b",
-  () => import("./lib/plugins/bad.ts").catch(e => e.message == "bad"),
+  ...loadsOfPlugins,
   async () => !!(await import("node:http2")).connect,
   async () => !!require("node:https").globalAgent,
   async () => !!(await import("node:readline/promises")).createInterface,

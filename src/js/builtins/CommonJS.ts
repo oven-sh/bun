@@ -31,6 +31,8 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
   const id = $resolveSync(originalId, parentFilename, false, false, options ? options.paths : undefined, this, options);
   // The global require cache, or the one of the Bun.ModuleGraph this module belongs to.
   const requireMap: RequireMap = this?.$requireMap || $requireMap;
+  // With threads, a shared file can load a Thread's copy, and a copy a shared module.
+  var otherMap: RequireMap | undefined;
   if (id.startsWith("node:")) {
     if (id !== originalId) {
       // A terrible special case where Node.js allows non-prefixed built-ins to
@@ -47,7 +49,9 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
 
     return $requireNativeModule(id);
   } else {
-    const existing = USES_THREADS ? $requireCommonJS(id, requireMap.$get(id)) : requireMap.$get(id);
+    const existing = USES_THREADS
+      ? $requireCommonJS(id, ((otherMap = $requireCommonJS(id, this, options)) ?? requireMap).$get(id))
+      : requireMap.$get(id);
     if (existing) {
       // Scenario where this is necessary:
       //
@@ -92,8 +96,8 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
 
   // To handle import/export cycles, we need to create a module object and put
   // it into the map before we import it.
-  const mod = $createCommonJSModule(id, {}, false, this);
   if (USES_THREADS) {
+    const mod = otherMap ? $requireCommonJS(id, this, otherMap, true) : $createCommonJSModule(id, {}, false, this);
     // Other threads wait for this call to end, so it does all of the rest: see requireCommonJSWithThreads().
     const loaded = $requireCommonJS(id, mod, parentFilename, $argumentCount(), $argument(1));
     if (loaded === -1) return mod.exports;
@@ -103,6 +107,7 @@ export function overridableRequire(this: JSCommonJSModule, originalId: string, o
     }
     return loaded.exports;
   }
+  const mod = $createCommonJSModule(id, {}, false, this);
   requireMap.$set(id, mod);
 
   var out: JSCommonJSModule | RequiredESMNamespace | -1;

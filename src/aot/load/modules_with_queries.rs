@@ -1,7 +1,10 @@
+use bun_ast::Loader;
 use bun_core::fmt::hex_byte_lower;
 use bun_core::strings;
 use bun_sema::resolve::basename;
 use bun_sema::util::ShardedMap;
+
+use crate::module_keys::{loader_by_name, loader_name};
 
 const START_OF_QUERY: &[u8] = b"%3f";
 
@@ -46,6 +49,29 @@ impl ModulesWithQueries {
             };
             self.modules.insert_ref(path, module);
         }
+    }
+
+    pub(crate) fn add_written(
+        &self,
+        file: Vec<u8>,
+        query: Vec<u8>,
+        loader: Loader,
+        text: Vec<u8>,
+    ) -> Vec<u8> {
+        let mut path = create_path(&file, &query);
+        if loader_by_name(&path) != loader {
+            path.extend_from_slice(format!(".{}", loader_name(loader)).as_bytes());
+        }
+        let wrapper = Some(text);
+        (self.modules).insert_ref(
+            path.clone(),
+            ModuleWithQuery {
+                file,
+                query,
+                wrapper,
+            },
+        );
+        path
     }
 
     pub(crate) fn add_module_of_phase(

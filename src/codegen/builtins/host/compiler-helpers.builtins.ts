@@ -372,6 +372,19 @@ export default b.declarations(
       uses: { ownGlobals: b.inspected },
       implementation: b.compiled("prelude/test-files", "askRunOfTestFile"),
     },
+    isOnSpawnedThread: {
+      returns: b.bool,
+      capability: "none",
+      implementation: b.compiled("prelude/thread-copies", "isOnSpawnedThread"),
+    },
+    withModuleClaim: {
+      args: { step: b.any, module: b.any },
+      returns: b.undefined,
+      capability: "js",
+      throws: true,
+      uses: { module: b.inspected, step: [b.called({ afterwards: "TouchesOnlyWhatRowNames", times: "Once", this: b.undefined, args: [], result: "Ignored" })] },
+      implementation: b.compiled("prelude/thread-copies", "withModuleClaim"),
+    },
     ...helpersIn("prelude/import-phases", {
       loadModuleSource: { specifier: calledOrChanged, options: calledOrChanged, referrer: calledOrChanged },
       throwWithoutModuleSource: { key: calledOrChanged },

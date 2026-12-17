@@ -657,6 +657,10 @@ impl Walker<'_, '_> {
     }
 
     fn use_jsx_import(&mut self, import: JsxImport, context: Context) {
+        if let Some(links) = self.input.links_of_jsx {
+            self.note_binding_is_looked_at(Binding::Symbol(links));
+            self.record_binding_use(context, Binding::Symbol(links), Access::Read);
+        }
         if is_instance_jsx_import(self.input, import) {
             let file_scope = self.bound.top_scope(self.hir, CodeUnit::File);
             self.record_slot_use(context.function, file_scope, ScopeSlot::ModuleInstance);

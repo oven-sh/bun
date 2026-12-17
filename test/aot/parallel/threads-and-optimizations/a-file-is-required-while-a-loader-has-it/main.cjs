@@ -1,5 +1,6 @@
 // A require() that the build has resolved waits while a loader of the program has the file's module object on another thread.
 // Env: BUN_JSC_useJSThreads=1
+const { loadId } = require("./package/index.cjs");
 const steps = new Int32Array(new SharedArrayBuffer(8));
 const inLoader = 0;
 const required = 1;
@@ -19,7 +20,7 @@ require.extensions[".cjs"] = (module, path) => {
 
 const thread = new Thread(() => {
   Atomics.wait(steps, inLoader, 0);
-  const { id } = require("./file.cjs");
+  const id = loadId();
   signal(required);
   return id;
 });

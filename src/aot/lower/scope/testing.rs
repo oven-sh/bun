@@ -66,6 +66,7 @@ fn test_scope_input<R>(
             fields_under_signed_members: &[],
             find_registries: None,
             max_captures: max_captures(),
+            links_of_jsx: None,
             names_lie_on_object_prototype: inputs.names_lie_on_object_prototype(),
         })
     }
@@ -102,6 +103,7 @@ pub(in crate::lower) fn with_runtime_dialect_input<R>(
             fields_under_signed_members: &[],
             find_registries: None,
             max_captures: max_captures(),
+            links_of_jsx: None,
             names_lie_on_object_prototype: false,
         })
     })

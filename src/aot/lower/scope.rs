@@ -60,6 +60,8 @@ pub(crate) struct ScopeInput<'x, 's> {
     pub(crate) find_registries: Option<&'x dyn Fn(&[SymbolId]) -> Vec<bool>>,
     pub(crate) max_captures: usize,
     pub(crate) names_lie_on_object_prototype: bool,
+    /// In a factory of copies, the variable through which JSX finds its functions.
+    pub(crate) links_of_jsx: Option<SymbolId>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]

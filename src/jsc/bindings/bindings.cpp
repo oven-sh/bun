@@ -3626,6 +3626,8 @@ extern "C" JSC::JSPromise* JSModuleLoader__import(JSC::JSGlobalObject* globalObj
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    if (JSC::threadsEnabled()) [[unlikely]]
+        JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, Bun::willLoadEntryPointWithThreads>(defaultGlobalObject(globalObject), moduleNameStr->toWTFString(), Bun::IsPreload::Yes);
     auto* graph = Bun::testFileModuleGraph(defaultGlobalObject(globalObject));
     auto* promise = graph ? graph->import(defaultGlobalObject(globalObject), jsString(vm, moduleNameStr->toWTFString()), false) : JSC::importModule(globalObject, JSC::Identifier::fromString(vm, moduleNameStr->toWTFString()), JSC::Identifier(), nullptr, nullptr);
 
@@ -4050,6 +4052,8 @@ JSC__JSModuleLoader__loadAndEvaluateModule(JSC::JSGlobalObject* globalObject,
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     auto name = makeAtomString(arg1->toWTFString());
+    if (JSC::threadsEnabled()) [[unlikely]]
+        JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, Bun::willLoadEntryPointWithThreads>(defaultGlobalObject(globalObject), name.string(), Bun::IsPreload::No);
 
     auto* promise = JSC::loadAndEvaluateModule(globalObject, name, nullptr, nullptr);
     EXCEPTION_ASSERT(!!promise == !scope.exception());

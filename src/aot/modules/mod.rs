@@ -93,6 +93,7 @@ use exports::{
 };
 use failures::{PendingFailure, number_failures};
 use graph::{FileRow, StarNamesLeftOut, find};
+pub(crate) use imports::may_name_value;
 use imports::{
     FileImports, bind_imports, find_mocked_modules, finish_bindings, finish_named_members,
 };

@@ -10,6 +10,7 @@ namespace Bun {
 extern "C" bool Bun__JSThreads__isExcusedError(JSC::EncodedJSValue errorOrException, uint64_t failedThreadID = 0);
 
 JSC_DECLARE_HOST_FUNCTION(jsIsOnSpawnedThread);
+JSC_DECLARE_HOST_FUNCTION(jsWithModuleClaim);
 JSC_DECLARE_HOST_FUNCTION(jsIsThreadEnding);
 JSC_DECLARE_HOST_FUNCTION(jsExcuseError);
 JSC_DECLARE_HOST_FUNCTION(jsIsOfAnotherThread);

@@ -58,7 +58,7 @@ use crate::load::contents::entry_points::{
 };
 use crate::load::contents::worker_entries::{find_file_named_as_in_executable, source_path_of};
 use crate::load::source_provider::{PathsOfProgram, SourceProvider};
-use crate::load::{PerProject, ProgramFile, ProjectId, Sources, host_platform};
+use crate::load::{PerProject, ProgramFile, ProjectId, Sources, host_platform, thread_copies};
 use crate::module_keys::is_name_of_text;
 use crate::module_list::ModuleList;
 use crate::modules::ModuleGraph;
@@ -187,6 +187,8 @@ pub(crate) struct Build<'a> {
     importers: Vec<(Vec<u8>, Vec<u8>)>,
     pub(crate) stays_in_compiled_files: bool,
     thread_use: ThreadUse,
+    /// Set by the first load of a program whose Threads load modules, which then ends without a result.
+    planned_copies: Option<thread_copies::Plan>,
     keeps_library_code_without_names: bool,
     hands_code_over_beside_program: bool,
 }
@@ -551,6 +553,7 @@ impl<'a> Build<'a> {
             importers: Vec::new(),
             stays_in_compiled_files: false,
             thread_use: ThreadUse::None,
+            planned_copies: None,
             keeps_library_code_without_names: false,
             hands_code_over_beside_program: false,
         }
@@ -562,6 +565,7 @@ impl<'a> Build<'a> {
 
     fn run_front_end(&mut self) -> Result<FrontEndOutput, Stage> {
         let mut steps_behind_link = None;
+        let mut is_first_load = true;
         let output =
             self.load_in_new_sessions(AssetReads::FinishedLater, &mut |build, mut loaded| {
                 let bound = build.bind_modules(&loaded);
@@ -579,6 +583,12 @@ impl<'a> Build<'a> {
                 }
                 build.keeps_library_code_without_names = loaded.keeps_library_code_without_names;
                 build.stop_if_errors(Stage::BindModules)?;
+                if build.uses_js_threads() && core::mem::take(&mut is_first_load) {
+                    build.planned_copies = thread_use::plan_copies(&loaded, &bound);
+                    if build.planned_copies.is_some() {
+                        return Err(Stage::BindModules);
+                    }
+                }
                 let units = build.check_and_lower(&loaded, &bound);
                 (loaded.finish_asset_reads)();
                 build.diagnostics.add_load_messages(loaded.messages);

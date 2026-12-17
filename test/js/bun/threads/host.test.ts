@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { manifest } from "./shared-modules";
 
 type Options = {
   files?: Record<string, string>;
@@ -699,9 +700,17 @@ describe.each([
 
   prints(
     "a listener requires the module that the exiting thread is in",
-    `process.on("exit", () => console.log(require("./exits.cjs").a)); new Thread(() => require("./exits.cjs"));`,
+    `const load = require("./package/load.cjs"); process.on("exit", () => console.log(load().a)); new Thread(load);`,
     ["1"],
-    { env: { ...env }, exitCode: 5, files: { "exits.cjs": "exports.a = 1; process.exit(5);" } },
+    {
+      env: { ...env },
+      exitCode: 5,
+      files: {
+        "exits.cjs": "exports.a = 1; process.exit(5);",
+        "package/package.json": manifest,
+        "package/load.cjs": `module.exports = () => require("../exits.cjs");`,
+      },
+    },
   );
 
   prints(

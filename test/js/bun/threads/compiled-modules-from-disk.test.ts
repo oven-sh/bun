@@ -2,6 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { commandsIn, envWithoutFalseLeak, helpers } from "./compiled-modules";
+import { launcherOf, tempDirWithSharedLoads } from "./shared-modules";
 
 const dir = tempDir("threads-compiled-modules-from-disk", {});
 const { run, compileWithPackagesOnDisk } = commandsIn(() => dir);
@@ -13,6 +14,7 @@ test.concurrent(
   async () => {
     const inner = `${isWindows ? "B:/~BUN" : "/$bunfs"}/root/inner.mjs`;
     using own = tempDir("threads-compiled-disk", {
+      ...launcherOf("main.mjs"),
       "main.mjs": `
         import "./inner.mjs";
         const value = load => load().then(it => it.value ?? null, error => error.message);
@@ -69,7 +71,7 @@ test.concurrent(
       "retried.mjs": `export { value } from "package/virtual";`,
     });
     const outfile = join(String(own), isWindows ? "program.exe" : "program");
-    if (!(await compileWithPackagesOnDisk(join(String(own), "main.mjs"), outfile))) return;
+    if (!(await compileWithPackagesOnDisk(join(String(own), "launcher/main.mjs"), outfile))) return;
     await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env: envWithoutFalseLeak, stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toBe("");
@@ -99,7 +101,7 @@ test.concurrent.each([
     const untaken = `if (globalThis.never) require("./root.mjs");`;
     const importer = `${requirer === "sibling" ? `import "./sibling.cjs";` : ""} import * as file from "./file.cjs"; export const seen = file.late;`;
     const print = `console.log([seen, Thread.current === main, thread.join()].join());`;
-    using own = tempDir("threads-compiled-inside", {
+    using own = tempDirWithSharedLoads("threads-compiled-inside", {
       "helpers.cjs": helpers,
       "main.cjs": `const { main, thread } = require("./start.cjs"); const { seen } = require("./root.mjs"); ${print}`,
       "main.mjs": `import { main, thread } from "./start.cjs"; import { seen } from "./root.mjs"; ${print}`,
@@ -110,7 +112,7 @@ test.concurrent.each([
           until("runs");
           // There is one carrier, so this runs when require() has blocked.
           new Thread(() => signal("waits"));
-          return require("./other.mjs").seen;
+          return shared.require("./other.mjs").seen;
         });`,
       "root.mjs": `import "package/lib.mjs"; ${importer}`,
       "other.mjs": importer,
@@ -136,6 +138,7 @@ test.concurrent(
   "threads import what throws in a cycle, is a polyfill, is missing, or is loaded by a plugin for two at once",
   async () => {
     using own = tempDir("threads-compiled-outcomes", {
+      ...launcherOf("main.mjs"),
       "helpers.cjs": helpers,
       "main.mjs": `
         import { outcome, runs, signal, until } from "./helpers.cjs";
@@ -209,7 +212,7 @@ test.concurrent(
       "node_modules/package/throws.cjs": `require("./index.mjs"); throw new RangeError();`,
     });
     const outfile = join(String(own), isWindows ? "program.exe" : "program");
-    if (!(await compileWithPackagesOnDisk(join(String(own), "main.mjs"), outfile))) return;
+    if (!(await compileWithPackagesOnDisk(join(String(own), "launcher/main.mjs"), outfile))) return;
     const env = { ...envWithoutFalseLeak, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
     async function output(how: string) {
       await using proc = Bun.spawn({ cmd: [outfile, how], cwd: String(own), env, stderr: "pipe" });
@@ -236,13 +239,13 @@ test.concurrent(
 test.concurrent(
   "a thread requires a module while another resolves its packages",
   async () => {
-    using own = tempDir("threads-compiled-resolving", {
+    using own = tempDirWithSharedLoads("threads-compiled-resolving", {
       "main.mjs": `
         let calls = 0;
-        const load = () => require("./root.mjs").value;
+        const load = () => shared.require("./root.mjs").value;
         const onResolve = () => void (calls++ || console.log(new Thread(load).join()));
         Bun.plugin({ setup: build => void build.onResolve({ filter: /^package/ }, onResolve) });
-        console.log(await new Thread(async () => (await import("./root.mjs")).value).asyncJoin());`,
+        console.log(await new Thread(async () => (await shared.import("./root.mjs")).value).asyncJoin());`,
       "root.mjs": `import "./back.cjs"; export { value } from "package/value.mjs";`,
       "back.cjs": `if (globalThis.never) require("./root.mjs");`,
       "node_modules/package/value.mjs": `export const value = 1;`,
@@ -262,7 +265,7 @@ test.concurrent.each(["while the list is made", "while the list is walked"])(
     const isWalked = when === "while the list is walked";
     const exportsOf = (first: number) =>
       Array.from({ length: 20 }, (_, i) => `export * from "package/${first + i}.mjs";`).join("\n");
-    using own = tempDir("threads-compiled-listing", {
+    using own = tempDirWithSharedLoads("threads-compiled-listing", {
       "helpers.cjs": helpers,
       "main.cjs": `
         const { signal, until } = require("./helpers.cjs");
@@ -277,7 +280,7 @@ test.concurrent.each(["while the list is made", "while the list is walked"])(
         } });
         const thread = new Thread(() => {
           until("lists");
-          try { return load(() => require("./other.mjs")); } finally { signal("walks"); }
+          try { return load(() => shared.require("./other.mjs")); } finally { signal("walks"); }
         });
         Object.defineProperty(exports, "late", { enumerable: true, get() {
           if (!listed++) { signal("lists"); until("walks"); }
@@ -311,7 +314,7 @@ test.concurrent(
   "threads import a compiled module with many packages from disk at once",
   async () => {
     const indexes = Array.from({ length: 100 }, (_, i) => i);
-    using own = tempDir("threads-compiled-requests", {
+    using own = tempDirWithSharedLoads("threads-compiled-requests", {
       ...Object.fromEntries(indexes.map(i => [`node_modules/package/${i}.mjs`, `export const v${i} = ${i};`])),
       "lib.mjs": indexes.map(i => `export * from "package/${i}.mjs";`).join("\n"),
       "main.mjs": `
@@ -319,7 +322,7 @@ test.concurrent(
         async function load() {
           Atomics.add(arrived, 0, 1);
           while (Atomics.load(arrived, 0) < together);
-          return Object.keys(await import("./lib.mjs")).length;
+          return Object.keys(await shared.import("./lib.mjs")).length;
         }
         console.log((await Promise.all(Array.from({ length: 8 }, () => new Thread(load).asyncJoin()))).join());`,
     });
@@ -344,6 +347,7 @@ test.concurrent(
   "threads wait for the rest of a cycle of compiled modules and code from disk",
   async () => {
     using own = tempDir("threads-mixed-cycle", {
+      ...launcherOf("main.mjs"),
       "helpers.cjs": helpers,
       "main.mjs": `
         import { inParallel, letOthersBlock, signal, until } from "./helpers.cjs";
@@ -356,7 +360,9 @@ test.concurrent(
       "other.mjs": `import * as member from "./member.mjs"; const copy = member.get(); export const get = () => copy;`,
       "node_modules/package/root.mjs": `import "../../member.mjs"; inRoot(); export var value = 1;`,
     });
-    const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
+    const [main, outfile] = ["launcher/main.mjs", isWindows ? "program.exe" : "program"].map(name =>
+      join(String(own), name),
+    );
     if (await compileWithPackagesOnDisk(main, outfile, "--compile-in-place"))
       expect(await run(outfile)).toEqual({ stdout: "1,1,1,1", stderr: "", exitCode: 0 });
   },
@@ -367,6 +373,7 @@ test.concurrent(
   "a thread and a compiled CommonJS file share a dependency that makes the loader catch up",
   async () => {
     using own = tempDir("threads-loader-catches-up", {
+      ...launcherOf("main.mjs"),
       "helpers.cjs": helpers,
       "main.mjs": `
         import { letOthersBlock, signal, until } from "./helpers.cjs";
@@ -391,7 +398,9 @@ test.concurrent(
       "node_modules/package/first.cjs": `inFirst(); module.exports = { value: require("./shared.cjs").value };`,
       "node_modules/package/shared.cjs": `inShared(); exports.value = 1;`,
     });
-    const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
+    const [main, outfile] = ["launcher/main.mjs", isWindows ? "program.exe" : "program"].map(name =>
+      join(String(own), name),
+    );
     if (!(await compileWithPackagesOnDisk(main, outfile))) return;
     async function output(...args: string[]) {
       await using proc = Bun.spawn({
@@ -414,6 +423,7 @@ test.concurrent(
   "code that runs during a link waits for a module whose thread is waiting to link",
   async () => {
     using own = tempDir("threads-code-in-link", {
+      ...launcherOf("main.mjs"),
       "helpers.cjs": helpers,
       "main.mjs": `
         import { letOthersBlock, signal, until } from "./helpers.cjs";
@@ -453,7 +463,9 @@ test.concurrent(
       "node_modules/package/above-reader.mjs": `import "./reader.mjs"; export var value = 1;`,
       "node_modules/package/lib.mjs": `export var value = 1;`,
     });
-    const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
+    const [main, outfile] = ["launcher/main.mjs", isWindows ? "program.exe" : "program"].map(name =>
+      join(String(own), name),
+    );
     const oneCarrier = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
     const env = { ...envWithoutFalseLeak, ...oneCarrier, BUN_JSC_jsThreadTimeSlice: "1000000000" };
     async function expectOutputs(command: string[], outputs: Record<string, string>) {

@@ -3,6 +3,7 @@ import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { commandsIn, helpers, many } from "./compiled-modules";
 import { expectCompiledRaceToPrint } from "./schedules";
+import { launcherOf, manifest, tempDirWithSharedLoads } from "./shared-modules";
 
 const four = <T>(value: T) => [value, value, value, value];
 const cycle = isDebug || isASAN ? 200 : 3000;
@@ -726,6 +727,7 @@ beforeAll(async () => {
     "main.mjs": `({ ${loads} })[process.argv[2]]().then(module => console.log(JSON.stringify(module.default)));`,
   };
   for (const [index, [, own]] of cases.entries()) {
+    files[`${index}/package.json`] = manifest;
     for (const [name, text] of Object.entries(own)) {
       files[`${index}/${name}`] = name.endsWith(".cjs")
         ? `const ${names} = require("../helpers.cjs"); ${text}`
@@ -766,6 +768,7 @@ test.concurrent(
     const sum = libraries.map(name => `require("./${name}").value`).join(" + ");
     return expectCompiledRaceToPrint(
       {
+        ...launcherOf("main.cjs"),
         "main.cjs": `
           const users = [${users.map(name => `require("./${name}")`)}];
           const threads = users.map(() => new Thread(() => {
@@ -789,6 +792,7 @@ test.concurrent(
     const user = `exports.load = () => require("./lib.cjs");`;
     return expectCompiledRaceToPrint(
       {
+        ...launcherOf("main.cjs"),
         "main.cjs": `
           const first = require("./first.cjs"), second = require("./second.cjs");
           const { until, outcome } = require("./helpers.cjs");
@@ -856,8 +860,8 @@ test.concurrent(
 test.concurrent(
   "a thread imports the entry point that awaits it",
   async () => {
-    using own = tempDir("threads-compiled-entry", {
-      "main.mjs": `export const early = 1; await new Thread(() => import("./lib.mjs")).asyncJoin();`,
+    using own = tempDirWithSharedLoads("threads-compiled-entry", {
+      "main.mjs": `export const early = 1; await new Thread(() => shared.import("./lib.mjs")).asyncJoin();`,
       "lib.mjs": `import([Bun.main].join("")).then(main => console.log(main.early));`,
     });
     const outfile = join(String(own), isWindows ? "program.exe" : "program");
@@ -988,7 +992,7 @@ describe.concurrent.each(["from source", "compiled"])("the importers of a top-le
 
 test("Threads of a node:vm context share a VM and end their loads in the order in which they began", async () => {
   const withSteps = (text: string) => `import { reach, until } from "./steps.cjs"; ${text}`;
-  using dir = tempDir("threads-compiled-modules-of-other-realm", {
+  using dir = tempDirWithSharedLoads("threads-compiled-modules-of-other-realm", {
     "steps.cjs": `
       const state = { step: 0 };
       exports.reach = step => { Atomics.store(state, "step", step); Atomics.notify(state, "step"); };
@@ -1003,12 +1007,12 @@ test("Threads of a node:vm context share a VM and end their loads in the order i
       const callBelow = vm.runInNewContext("(fn, junk) => { (() => { fn(); })(...junk); }");
       const threads = [
         new OtherThread(() => {
-          const { value } = require("./first.mjs");
+          const { value } = shared.require("./first.mjs");
           // This overwrites the frames of that load.
           callBelow(() => { reach(3); until(4); }, junk);
           return value;
         }),
-        new OtherThread(() => { until(1); return [require("./second.mjs").value, require("./third.mjs").value]; }),
+        new OtherThread(() => { until(1); return [shared.require("./second.mjs").value, shared.require("./third.mjs").value]; }),
       ];
       console.log(threads.map(thread => thread.join()).join());`),
   });
@@ -1032,7 +1036,7 @@ test.concurrent(
         "helpers.cjs": helpers,
         "constants.mjs": `
           import { until } from "./helpers.cjs";
-          new Thread(() => import("./reader.mjs"));
+          new Thread(() => shared.import("./reader.mjs"));
           until("read");
           export const count = 5, label = "text";
           const hidden = 7;
@@ -1052,6 +1056,7 @@ test.concurrent.each(["an import", "its root"])(
   "a link throws if %s is half linked by a thread that waits for it",
   async which => {
     using own = tempDir("threads-half-linked", {
+      ...launcherOf("main.cjs"),
       "helpers.cjs": helpers,
       "main.cjs": `
         const { signal, until } = require("./helpers.cjs");
@@ -1073,7 +1078,7 @@ test.concurrent.each(["an import", "its root"])(
       "first.mjs": `import { ReadStream } from "node:fs"; export var value = ReadStream;`,
       "second.mjs": `import { WriteStream } from "node:fs"; export var value = WriteStream;`,
     });
-    expect(await run(bunExe(), "--useJSThreads", join(String(own), "main.cjs"))).toEqual({
+    expect(await run(bunExe(), "--useJSThreads", join(String(own), "launcher/main.cjs"))).toEqual({
       stdout: "Cannot load a module that another thread is still linking 1",
       stderr: "",
       exitCode: 0,
@@ -1184,10 +1189,13 @@ test.concurrent.each(cyclesOfDeferredImports)(
   async (_, files, stdout) => {
     const prelude = `import { letOthersBlock, outcome, signal, until } from "./helpers.cjs";`;
     using own = tempDir("threads-deferred-cycle", {
+      ...launcherOf("main.mjs"),
       ...Object.fromEntries(Object.entries(files).map(([name, text]) => [name, prelude + text])),
       "helpers.cjs": helpers,
     });
-    const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
+    const [main, outfile] = ["launcher/main.mjs", isWindows ? "program.exe" : "program"].map(name =>
+      join(String(own), name),
+    );
     expect(await run(bunExe(), "compile", main, "--outfile", outfile)).toMatchObject({ exitCode: 0 });
     const expected = { stdout, stderr: "", exitCode: 0 };
     expect([await run(bunExe(), "--useJSThreads", main), await run(outfile)]).toEqual([expected, expected]);
@@ -1260,7 +1268,7 @@ test.concurrent(
     expectCompiledRaceToPrint(
       {
         "main.mjs": `
-          globalThis.load = () => import("./user.cjs");
+          globalThis.load = () => shared.import("./user.cjs");
           const { default: lib } = await import("./lib.cjs");
           console.log(lib.seen, lib.late());`,
         "lib.cjs": `

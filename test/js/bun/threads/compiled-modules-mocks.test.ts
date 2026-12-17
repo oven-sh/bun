@@ -2,6 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { bunExe, tempDir } from "harness";
 import { commandsIn, helpers } from "./compiled-modules";
 import { endOfCompiledTestRun } from "./compiled-test-run";
+import { tempDirWithSharedLoads } from "./shared-modules";
 
 const dir = tempDir("threads-compiled-modules-mocks", {});
 const { run } = commandsIn(() => dir);
@@ -26,7 +27,7 @@ test.concurrent.each<[name: string, files: Record<string, string>]>([
   "what another thread's import defer has evaluated is protected until its cycle ends, for %s",
   async (_, files) => {
     const awaits = `import { x } from "./mocked.mjs"; globalThis.x = x; await inAwaits();`;
-    using tests = tempDir("threads-deferred-mock", {
+    using tests = tempDirWithSharedLoads("threads-deferred-mock", {
       "helpers.cjs": helpers,
       "main.test.mjs": `
         import { heapStats } from "bun:jsc";
@@ -44,7 +45,7 @@ test.concurrent.each<[name: string, files: Record<string, string>]>([
           const first = importAll();
           await allAwait.promise;
           await nextTask();
-          const thread = new Thread(async () => (await import("./root.mjs")).value);
+          const thread = new Thread(async () => (await shared.import("./root.mjs")).value);
           await new Thread(() => until("slow")).asyncJoin();
           gate.resolve();
           await first;
@@ -93,7 +94,7 @@ test.concurrent.each([
 ])(
   "threads import %s above a module that the main thread mocks again and again",
   async (_, a, b) => {
-    using tests = tempDir("threads-compiled-mock-race", {
+    using tests = tempDirWithSharedLoads("threads-compiled-mock-race", {
       "main.test.mjs": `
         import { expect, test, vi } from "bun:test";
         const counts = new Int32Array(2);
@@ -106,7 +107,7 @@ test.concurrent.each([
           const seen = new Set();
           const load = async turn => {
             for (let steps = turn % 9; steps--; ) await 0;
-            const it = await (turn & 1 ? import("./a.mjs") : import("./b.mjs"));
+            const it = await (turn & 1 ? shared.import("./a.mjs") : shared.import("./b.mjs"));
             seen.add(it.value).add(it.get());
           };
           const work = async turn => {
@@ -211,7 +212,7 @@ test.concurrent.each([
 ])(
   "a thread's require() returns its own module if a load after resetModules() %s",
   async (_, change) => {
-    using tests = tempDir("threads-compiled-reset-in-require", {
+    using tests = tempDirWithSharedLoads("threads-compiled-reset-in-require", {
       "helpers.cjs": helpers,
       "main.test.mjs": `
         import { expect, test, vi } from "bun:test";
@@ -224,7 +225,7 @@ test.concurrent.each([
           globalThis.inBody = () => (signal("body"), until("loading"));
           const done = new Int32Array(1);
           const thread = new Thread(() => {
-            try { return require("./importer.mjs").copy; } catch (error) { return error.message; } finally { Atomics.store(done, 0, 1); }
+            try { return shared.require("./importer.mjs").copy; } catch (error) { return error.message; } finally { Atomics.store(done, 0, 1); }
           });
           until("body");
 
@@ -251,7 +252,7 @@ test.concurrent.each([
 test.concurrent(
   "the main thread's require() returns its own module if a thread is loading the file again",
   async () => {
-    using tests = tempDir("threads-compiled-reset-in-main-require", {
+    using tests = tempDirWithSharedLoads("threads-compiled-reset-in-main-require", {
       "helpers.cjs": helpers,
       "main.test.mjs": `
         import { expect, test, vi } from "bun:test";
@@ -261,7 +262,7 @@ test.concurrent(
           vi.doMock("./mocked.mjs", () => ({ x: 1 }));
           await import("./importer.mjs");
           vi.resetModules();
-          const thread = new Thread(async () => (until("reset"), (await import("./importer.mjs")).copy));
+          const thread = new Thread(async () => (until("reset"), (await shared.import("./importer.mjs")).copy));
           globalThis.inBody = () => {
             globalThis.inBody = () => {};
             vi.resetModules();
@@ -309,7 +310,7 @@ test.concurrent(
 test.concurrent(
   "after resetModules(), a thread can require() the asynchronous cycle that has started it",
   async () => {
-    using tests = tempDir("threads-compiled-reset-async-cycle", {
+    using tests = tempDirWithSharedLoads("threads-compiled-reset-async-cycle", {
       "main.test.mjs": `
         import { expect, test, vi } from "bun:test";
         test("cycle", async () => {
@@ -317,7 +318,7 @@ test.concurrent(
           globalThis.inBody = () => {};
           await import("./root.mjs");
           vi.resetModules();
-          const read = () => [require("./member.mjs").early, require("./root.mjs").hoisted()];
+          const read = () => [shared.require("./member.mjs").early, shared.require("./root.mjs").hoisted()];
           globalThis.inBody = async () => [new Thread(read).join(), await new Thread(read).asyncJoin()];
           expect((await import("./root.mjs")).seen).toEqual([[1, 2], [1, 2]]);
         }, 60_000);`,
@@ -335,7 +336,7 @@ test.concurrent(
 test.concurrent(
   "a thread can require() a compiled module that was deferred before resetModules() evicted its import",
   async () => {
-    using tests = tempDir("threads-compiled-reset-deferred", {
+    using tests = tempDirWithSharedLoads("threads-compiled-reset-deferred", {
       "main.test.mjs": `
         import { expect, test, vi } from "bun:test";
         test("require", async () => {
@@ -349,7 +350,7 @@ test.concurrent(
           };
           await import("./resets.mjs");
           expect(runs).toBe(0);
-          const read = () => require("./deferred.mjs");
+          const read = () => shared.require("./deferred.mjs");
           const [namespace, two] = await new Thread(() => [read(), read().two]).asyncJoin();
           expect([two, defers.it.two, runs]).toEqual([2, 2, 1]);
           expect(read()).toBe(namespace);

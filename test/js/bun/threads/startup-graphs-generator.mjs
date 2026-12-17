@@ -230,6 +230,22 @@ export function generate(seed) {
   return { name, files, entry: entry.file };
 }
 
+// What a package loads is shared, so the entry point goes into an app of its own. From a file of the app, a Thread would load copies.
+export function asPackage({ files, entry }) {
+  const moved = { "app/package.json": `{ "name": "app" }` };
+  if (/=>.*\b(import|require)\(/.test(files[entry])) {
+    const launcher = entry.endsWith(".cjs") ? `require("../${entry}");` : `import "../${entry}";`;
+    Object.assign(moved, files, { [`app/${entry}`]: launcher });
+  } else {
+    for (const [file, text] of Object.entries(files)) {
+      const linked = text.replaceAll(`"./${entry}"`, `"./app/${entry}"`);
+      if (file === entry) moved[`app/${entry}`] = linked.replaceAll(`"./`, `"../`);
+      else moved[file] = linked;
+    }
+  }
+  return { files: moved, entry: `app/${entry}` };
+}
+
 export const modes = { source: null, compiled: [], checked: ["--aot-testing=CheckSharingAtRunTime"] };
 export const passed = { stdout: "acted\nend", stderr: "", exitCode: 0, signalCode: null };
 
@@ -266,8 +282,10 @@ if (import.meta.main) {
   const failed = new Set();
   async function work() {
     for (const seed of queue) {
-      const { name, files, entry } = generate(seed);
+      const { name, ...program } = generate(seed);
+      const { files, entry } = asPackage(program);
       const cwd = mkdtempSync(resolve(directory, `${seed}-`));
+      mkdirSync(join(cwd, "app"));
       for (const file in files) writeFileSync(join(cwd, file), files[file]);
       for (const mode in modes) {
         const outcome = await run({ bun: process.execPath, env, cwd, entry, mode, times: 4 });

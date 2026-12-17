@@ -97,6 +97,7 @@ use crate::load::sources::{
 };
 use crate::load::test_runner_names;
 use crate::load::text_for_json_parse::is_taken_by_json_parse;
+use crate::load::thread_copies::{self, Role, ThreadCopies};
 use crate::load::top_level_constants::declare_constants;
 use crate::module_keys::{is_url_with_text, loader_name, name_of_text};
 use crate::options::{EntryText, Options};
@@ -208,6 +209,7 @@ pub(crate) struct LoadHost<'a> {
     input: LoadHostInput<'a>,
     plugins: PluginModules<'a>,
     modules_with_queries: ModulesWithQueries,
+    thread_copies: std::sync::OnceLock<ThreadCopies>,
     react_compiler: ReactCompiler<'a>,
     entry_point_paths: Vec<Vec<u8>>,
     outfile: Option<Vec<u8>>,
@@ -422,6 +424,11 @@ impl<'a> LoadHost<'a> {
             collect_entry_point_paths(self.disk, self.input.options, files);
     }
 
+    /// For the second load of the program.
+    pub(crate) fn add_thread_copies(&self, plan: thread_copies::Plan) {
+        (self.thread_copies).get_or_init(|| ThreadCopies::new(plan, &self.modules_with_queries));
+    }
+
     pub(crate) fn hold_failed_loads(&self) {
         self.plugins.hold_failures();
     }
@@ -467,6 +474,7 @@ impl<'a> LoadHost<'a> {
             disk,
             plugins: PluginModules::new(provider, disk, messages, &load.in_memory_files),
             modules_with_queries: ModulesWithQueries::default(),
+            thread_copies: std::sync::OnceLock::new(),
             react_compiler: ReactCompiler::new(load.react_compiler, provider, messages)
                 .with_filter(load.react_compiler_filter)
                 .with_names_bound_again(options.reads_back_what_it_writes()),
@@ -1299,6 +1307,11 @@ impl CodeHost for LoadHost<'_> {
         if is_import && request.specifier == BUNDLE_MODULE {
             return HostResolution::Erased;
         }
+        if let Some(copies) = self.thread_copies.get()
+            && let Some(path) = copies.resolve(request.importer, request.specifier)
+        {
+            return HostResolution::Path(path.to_vec());
+        }
         let modules = &self.modules_with_queries;
         if request.specifier == import_phases::TARGET
             && let Some(path) = modules.target_of_phase(request.importer)
@@ -2129,7 +2142,10 @@ impl CodeHost for LoadHost<'_> {
             ignores_pure_comments: self.input.options.removable.ignores_pure_annotations
                 || hir::find_transpiled_mark(text).is_some(),
         };
-        let is_bundled_commonjs = is_bundled_commonjs(text);
+        let written = self.thread_copies.get().and_then(|it| it.find(path));
+        let role_in_copies = written.map_or(Role::None, |it| it.role);
+        let is_bundled_commonjs =
+            is_bundled_commonjs(text) && !role_in_copies.is_written_by_build();
         let mut body_of_bundle = match is_bundled_commonjs {
             true => blank_commonjs_wrapper(text),
             false => None,
@@ -2173,6 +2189,13 @@ impl CodeHost for LoadHost<'_> {
             let what = b"a file that begins with \"// @bun @bun-cjs\" and does not go on with the function that bun build --format=cjs --target=bun writes";
             self.refuse_file(what, path);
         }
+        if let Some(written) = written.filter(|_| parse_failure.is_none()) {
+            if let Some(longer) = written.append_to(parsed_text) {
+                hir = parse_for_compile(arena, &compile_options, &longer, atoms);
+                hir.text = Cow::Owned(longer);
+            }
+            written.rewrite(&mut hir, arena, atoms);
+        }
         let is_only_read_as_typescript = is_language_assumed
             && !script_kind.is_javascript()
             && parse_failure.is_none()
@@ -2191,6 +2214,11 @@ impl CodeHost for LoadHost<'_> {
             payload: Some(Box::new(ParsedSource {
                 plugin_module,
                 file_with_query: self.file_with_query(path),
+                is_text_of_build: self
+                    .modules_with_queries
+                    .text_in_place_of_file(path)
+                    .is_some(),
+                role_in_copies,
                 parse_failure,
                 is_language_assumed,
                 byte_count: text.len(),

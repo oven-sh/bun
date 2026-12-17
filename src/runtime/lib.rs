@@ -70,6 +70,7 @@ pub(crate) mod read_ahead;
 pub(crate) mod removed_feature;
 #[path = "../bun.js.rs"]
 pub(crate) mod run_main;
+pub(crate) mod thread_modules;
 pub(crate) mod timer;
 pub(crate) mod typescript_front;
 

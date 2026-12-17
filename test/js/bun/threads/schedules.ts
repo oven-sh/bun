@@ -4,6 +4,7 @@ import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { constants, setPriority } from "node:os";
 import { join, resolve } from "node:path";
 import { allowCores, allowedCores, hasAffinity } from "./affinity";
+import { tempDirWithSharedLoads } from "./shared-modules";
 
 export type Schedule = { env?: NodeJS.Dict<string>; isOnOneCore?: boolean };
 
@@ -78,7 +79,7 @@ export async function run(cmd: string[], schedule: Schedule = {}, moreEnv: NodeJ
 
 /** Compiles the first file with and without the sharing analysis, and runs each executable on all cores and on one. */
 export async function expectCompiledRaceToPrint(files: Record<string, string>, stdout: string) {
-  using dir = tempDir("threads-compiled-race", files);
+  using dir = tempDirWithSharedLoads("threads-compiled-race", files);
   const main = join(String(dir), Object.keys(files)[0]);
   for (const flags of [[], ["--aot-testing=ShareEverything"]]) {
     const executable = join(String(dir), `program${flags.length}.exe`);

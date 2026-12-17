@@ -200,7 +200,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsModuleGraphRequireMainGetter, (JSC::JSGlobalObject * 
 
 static void putModuleGraphRequireMain(VM& vm, JSFunction* requireFunction, JSCommonJSModule* requirer)
 {
-    if (requirer->moduleGraph())
+    if (requirer->moduleGraph() && !requirer->moduleGraph()->isOfThread())
         requireFunction->putDirectCustomAccessor(vm, WebCore::builtinNames(vm).mainPublicName(), JSC::CustomGetterSetter::create(vm, jsModuleGraphRequireMainGetter, nullptr), JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::ReadOnly);
 }
 
@@ -246,6 +246,14 @@ static bool hasLoadedCompiledCommonJSModule(Zig::GlobalObject* globalObject)
 JSValue valueUnlessLintLazy(JSGlobalObject*, JSObject*, const Identifier&, PropertySlot&);
 void noteModuleLoadedForLint(JSGlobalObject*, JSValue file, JSObject* module);
 
+static NEVER_INLINE void callWrapperWithThreads(Zig::GlobalObject* globalObject, JSObject* wrapper, JSCommonJSModule* module, const ArgList& args)
+{
+    auto call = [&] {
+        return JSC::profiledCall(globalObject, ProfilingReason::API, wrapper, JSC::getCallData(wrapper), module, args);
+    };
+    JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, Bun::runModuleInItsTurn>(globalObject, module->moduleGraph(), module->filename(), call);
+}
+
 static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JSCommonJSModule* moduleObject, JSString* dirname, JSValue filename)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -261,7 +269,7 @@ static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObj
     FunctionExecutable* sharedWrapper = nullptr;
     if (JSModuleGraph* graph = moduleObject->moduleGraph(); graph && code.provider()) {
         sharedWrapperKey = makeString(graph->overlayShape(), ':', code.provider()->sourceURL());
-        if (CodeBlock* linked = globalObject->m_moduleGraphs->commonJSWrappers.get(sharedWrapperKey)) {
+        if (CodeBlock* linked = graph->isOfThread() ? nullptr : globalObject->m_moduleGraphs->commonJSWrappers.get(sharedWrapperKey)) {
             auto* executable = uncheckedDowncast<FunctionExecutable>(linked->ownerExecutable());
             if (static_cast<GraphCommonJSSourceProvider*>(executable->source().provider())->hasTextOf(*code.provider())) {
                 sharedWrapper = executable;
@@ -429,12 +437,15 @@ static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObj
     //
     //    fn(exports, require, module, __filename, __dirname) { /* code */ }(exports, require, module, __filename, __dirname)
     //
-    JSC::profiledCall(globalObject, ProfilingReason::API, fn, callData, moduleObject, args);
+    if (threadsEnabled()) [[unlikely]]
+        callWrapperWithThreads(globalObject, fn, moduleObject, args);
+    else
+        JSC::profiledCall(globalObject, ProfilingReason::API, fn, callData, moduleObject, args);
     RETURN_IF_EXCEPTION(scope, false);
     noteModuleLoadedForLint(globalObject, filename, moduleObject);
     RETURN_IF_EXCEPTION(scope, false);
 
-    if (auto* wrapper = graph && !sharedWrapper ? dynamicDowncast<JSFunction>(fn) : nullptr; wrapper && !wrapper->isHostFunction() && wrapper->scope() == graph->overlay()) {
+    if (auto* wrapper = graph && !graph->isOfThread() && !sharedWrapper ? dynamicDowncast<JSFunction>(fn) : nullptr; wrapper && !wrapper->isHostFunction() && wrapper->scope() == graph->overlay()) {
         if (CodeBlock* linked = wrapper->jsExecutable()->codeBlockForCall()) {
             linked = linked->baselineAlternative();
             globalObject->m_moduleGraphs->commonJSWrappers.set(sharedWrapperKey, linked);
@@ -493,6 +504,9 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionEvaluateCommonJSModule, (JSGlobalObject * lex
     JSValue returnValue = jsNull();
     // See requireCompiledModule().
     bool isListedByHost = moduleObject->compiledModule == JSCommonJSModule::noCompiledModule || moduleObject->compiledModuleLoadedInto != JSCommonJSModule::noCompiledModule;
+    // A shared module would keep a Thread's copy alive.
+    if (auto* graph = moduleObject->moduleGraph(); graph && graph->isOfThread() && referrer && referrer->moduleGraph() != graph) [[unlikely]]
+        isListedByHost = false;
     if (referrer && isListedByHost && !std::exchange(moduleObject->isListedAsChild, false) && referrer->listsAsChild(moduleObject)) [[likely]] {
         CellLocker threadLocker { referrer };
         if (referrer->m_childrenValue) [[unlikely]] {
@@ -559,9 +573,39 @@ JSC_DEFINE_HOST_FUNCTION(requireResolvePathsFunction, (JSGlobalObject * globalOb
     RELEASE_AND_RETURN(scope, JSValue::encode(Bun::resolveLookupPaths(globalObject, requestStr, parent)));
 }
 
+static String filenameOrNull(JSCommonJSModule* module)
+{
+    JSValue filename = module->filename();
+    return filename && filename.isString() ? asString(filename)->tryGetValue().data : String();
+}
+
+// A module that is in `graph` whatever its parent is in.
+static JSCommonJSModule* createModuleInGraph(Zig::GlobalObject* globalObject, JSModuleGraph* graph, JSString* id, JSCommonJSModule* parent)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* module = JSCommonJSModule::create(globalObject, id, constructEmptyObject(globalObject), false, JSValue());
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    module->setModuleGraph(vm, graph);
+    module->setParent(vm, parent);
+    return module;
+}
+
+static NEVER_INLINE JSValue requireCacheOfSharedFileWithThreads(Zig::GlobalObject* globalObject, JSCommonJSModule* requirer)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSModuleGraph* graph = JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, Bun::moduleGraphForRequireCache>(globalObject, filenameOrNull(requirer));
+    auto* owner = graph && !graph->requireCache() ? createModuleInGraph(globalObject, graph, jsEmptyString(vm), requirer) : requirer;
+    RETURN_IF_EXCEPTION(scope, {});
+    RELEASE_AND_RETURN(scope, requireCacheOf(globalObject, graph, owner));
+}
+
 JSC_DEFINE_CUSTOM_GETTER(jsRequireCacheGetter, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
 {
     auto* requirer = requirerOf(JSValue::decode(thisValue));
+    if (threadsEnabled() && requirer && !requirer->moduleGraph()) [[unlikely]]
+        return JSValue::encode(requireCacheOfSharedFileWithThreads(defaultGlobalObject(globalObject), requirer));
     // The FTL passes the inlined code's realm, which can be a node:vm context. Contexts don't have a require cache.
     return JSValue::encode(requireCacheOf(defaultGlobalObject(globalObject), requirer ? requirer->moduleGraph() : nullptr, requirer));
 }
@@ -1760,6 +1804,23 @@ static JSValue waitForRequireMapEntry(Zig::GlobalObject* globalObject, JSValue i
     return entryNow == entry ? entry : jsUndefined();
 }
 
+// Undefined unless the load leaves the graph of the requirer: a shared file loads a Thread's copy, or a copy a shared module.
+static JSValue requireMapForLoad(Zig::GlobalObject* globalObject, JSValue id, JSValue requirerValue, JSValue options)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* requirer = dynamicDowncast<JSCommonJSModule>(requirerValue);
+    if (!requirer || !id.isString() || !globalObject->m_threadModules || !(requirer->moduleGraph() ? requirer->moduleGraph()->isOfThread() : vm.isThreadVM()))
+        return jsUndefined();
+    String key = asString(id)->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    JSValue type = options.isObject() ? options.get(globalObject, vm.propertyNames->type) : jsUndefined();
+    RETURN_IF_EXCEPTION(scope, {});
+    String typeAttribute = type.isString() ? asString(type)->tryGetValue().data : String();
+    JSModuleGraph* graph = JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, Bun::moduleGraphForLoad>(globalObject, requirer->moduleGraph(), filenameOrNull(requirer), key, typeAttribute);
+    return graph == requirer->moduleGraph() ? jsUndefined() : requireMapOf(globalObject, graph);
+}
+
 // Also does the steps of overridableRequire() that have to be under the claim: it adds the new module to the require map, or
 // returns the entry that has got there first, and it loads an ES module.
 static NEVER_INLINE EncodedJSValue requireCommonJSWithThreads(Zig::GlobalObject* globalObject, CallFrame* callframe)
@@ -1769,6 +1830,13 @@ static NEVER_INLINE EncodedJSValue requireCommonJSWithThreads(Zig::GlobalObject*
     JSValue specifierValue = callframe->uncheckedArgument(0);
     if (callframe->argumentCount() == 2)
         RELEASE_AND_RETURN(throwScope, JSValue::encode(waitForRequireMapEntry(globalObject, specifierValue, callframe->uncheckedArgument(1))));
+    if (callframe->argumentCount() == 3)
+        RELEASE_AND_RETURN(throwScope, JSValue::encode(requireMapForLoad(globalObject, specifierValue, callframe->uncheckedArgument(1), callframe->uncheckedArgument(2))));
+    if (callframe->argumentCount() == 4) {
+        bool isShared = callframe->uncheckedArgument(2) == globalObject->requireMap();
+        JSModuleGraph* graph = isShared ? nullptr : JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, Bun::moduleGraphOfCurrentThread>(globalObject);
+        RELEASE_AND_RETURN(throwScope, JSValue::encode(createModuleInGraph(globalObject, graph, asString(specifierValue), uncheckedDowncast<JSCommonJSModule>(callframe->uncheckedArgument(1)))));
+    }
     auto* child = uncheckedDowncast<JSCommonJSModule>(callframe->uncheckedArgument(1));
     JSMap* requireMap = requireMapOf(globalObject, child->moduleGraph());
 

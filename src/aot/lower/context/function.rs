@@ -58,6 +58,8 @@ pub(crate) struct FunctionLowering<'f, 'a, 'c, 'p, 's> {
     pub(in crate::lower) counted_expression: Option<u32>,
     pub(in crate::lower) does_file_name_library_modules: Option<bool>,
     pub(in crate::lower) created_require_of_site: Option<CreatedRequire>,
+    /// What the load that is being lowered asks for a Thread's copy of its module.
+    pub(in crate::lower) finder_of_copies: Option<bun_sema::hir::ExprId>,
     pub(in crate::lower) destructured_position: Option<u32>,
     pub(in crate::lower) step_before_test: Option<bun_sema::hir::ExprId>,
     /// From the outermost on.
@@ -116,6 +118,7 @@ impl<'f, 'a, 'c, 'p, 's> FunctionLowering<'f, 'a, 'c, 'p, 's> {
             counted_expression: None,
             does_file_name_library_modules: None,
             created_require_of_site: None,
+            finder_of_copies: None,
             destructured_position: None,
             step_before_test: None,
             loose_loops: Vec::new(),

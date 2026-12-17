@@ -42,6 +42,24 @@ async function expectSameAsBunTest(files: Record<string, string>, args?: string[
 }
 
 describe.skipIf(!supported)("bun test --aot", () => {
+  test.concurrent("import() of HTML pages", async () => {
+    const { exitCode } = await expectSameAsBunTest({
+      "page.html": "<p>page</p>",
+      "fragment": "<p>fragment</p>",
+      "a.test.ts": `
+        import { basename } from "node:path";
+        import { expect, test } from "bun:test";
+        import page from "./page.html";
+        const load = async (loaded: Promise<any>) => basename((await loaded).default.index);
+        test("in a statement", () => { expect(basename(page.index)).toBe("page.html"); });
+        test("by a path", async () => { expect(await load(import("./page.html"))).toBe("page.html"); });
+        test("by a type", async () => { expect(await load(import("./page.html", { with: { type: "html" } }))).toBe("page.html"); });
+        test("by a type alone", async () => { expect(await load(import("./fragment" as string, { with: { type: "html" } }))).toBe("fragment"); });
+      `,
+    });
+    expect(exitCode).toBe(0);
+  });
+
   test.concurrent("passes, failures, skips, todos and hooks in several files", async () => {
     const { stderr, exitCode } = await expectSameAsBunTest({
       "a.test.ts": `

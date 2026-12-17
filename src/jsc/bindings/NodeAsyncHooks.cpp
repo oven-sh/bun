@@ -19,8 +19,8 @@ using namespace JSC;
 
 // A job puts back the async context that was in place in front of it if async contexts were tracked when it began. The constructors of
 // AsyncLocalStorage and AsyncResource turn tracking on; in an executable that was compiled ahead of time the first frame that is put in
-// place does, and the constructors only say that one of them has run. So that both come to the same, the jobs that began between the two
-// are finished here: behind each of them no async context is in place, as in front of it.
+// place does, and the constructors only say that one of them has run. The jobs that began before that, as the body of the main module
+// does, are finished here: behind each of them no async context is in place, as in front of it.
 
 // An entry into script that is in progress, and where it was made from.
 struct EntryIntoScript {
@@ -34,7 +34,7 @@ struct EntryIntoScript {
 using EntriesIntoScript = Vector<EntryIntoScript, 4>;
 
 struct EntriesWithoutTracking {
-    // In progress since the first constructor ran: a job among them puts nothing back.
+    // In progress since the first constructor ran.
     EntriesIntoScript sinceFirstConstructor;
     // Made after that, and in progress since the first frame was put in place.
     EntriesIntoScript sinceFirstFrame;
@@ -83,8 +83,9 @@ void didFinishMicrotaskThatMayHaveBegunWithoutAsyncContextTracking(VM& vm, Zig::
     auto* entries = entriesWithoutTracking.get();
     if (!entries)
         return;
-    takeEntriesThatReturned(vm, entries->sinceFirstConstructor);
-    if (takeEntriesThatReturned(vm, entries->sinceFirstFrame))
+    bool isJob = takeEntriesThatReturned(vm, entries->sinceFirstConstructor);
+    isJob |= takeEntriesThatReturned(vm, entries->sinceFirstFrame);
+    if (isJob)
         globalObject->m_asyncContextData->putInternalField(vm, 0, jsUndefined());
     if (entries->sinceFirstConstructor.isEmpty() && entries->sinceFirstFrame.isEmpty())
         entriesWithoutTracking = nullptr;
@@ -116,8 +117,7 @@ void beginTrackingAsyncContexts(JSC::JSGlobalObject* globalObject)
         return;
     globalObject->setAsyncContextTrackingEnabled(true);
     if (!trackingWaitsForFirstFrame) {
-        if (vm.hasCompiledCode())
-            waitForEntriesFromBeforeFirstConstructor(vm);
+        waitForEntriesFromBeforeFirstConstructor(vm);
         return;
     }
 

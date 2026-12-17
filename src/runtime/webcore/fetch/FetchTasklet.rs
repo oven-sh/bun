@@ -135,6 +135,19 @@ struct Progress {
     resource_timing: Option<Box<ResourceTiming>>,
 }
 
+impl Progress {
+    /// What is in `scheduled_response_buffer`, with the allocation if it is long.
+    fn take_chunk(&mut self) -> StreamResult<'_> {
+        let list = &mut self.scheduled_response_buffer.list;
+        match (list.len() >= http::MIN_MOVED_BODY_LEN, self.result.has_more) {
+            (true, true) => StreamResult::Owned(core::mem::take(list)),
+            (true, false) => StreamResult::OwnedAndDone(core::mem::take(list)),
+            (false, true) => StreamResult::Temporary(list),
+            (false, false) => StreamResult::TemporaryAndDone(list),
+        }
+    }
+}
+
 /// Runs after the reactions to the `fetch()` promise, where a program that wants the body right
 /// away asks for it.
 pub(crate) struct FetchTaskletDelivered;
@@ -579,8 +592,7 @@ impl FetchTasklet {
             if let Some(bytes) = self.response_stream.take() {
                 bun_output::scoped_log!(FetchTasklet, "onBodyReceived response_stream done");
                 bytes.size_hint.set(progress.size_hint());
-                let chunk = progress.scheduled_response_buffer.list.as_slice();
-                let delivered = bytes.try_on_data(StreamResult::TemporaryAndDone(chunk));
+                let delivered = bytes.try_on_data(progress.take_chunk());
                 if delivered.is_err() {
                     return (Keep, self.fail_body_without_memory(progress, bytes));
                 }
@@ -589,8 +601,7 @@ impl FetchTasklet {
         } else if let Some(bytes) = self.response_stream.bytes() {
             bun_output::scoped_log!(FetchTasklet, "onBodyReceived response_stream");
             bytes.size_hint.set(progress.size_hint());
-            let chunk = progress.scheduled_response_buffer.list.as_slice();
-            if bytes.try_on_data(StreamResult::Temporary(chunk)).is_err() {
+            if bytes.try_on_data(progress.take_chunk()).is_err() {
                 return (Reset, self.fail_body_without_memory(progress, bytes));
             }
             if self.response_stream.is_held() {
@@ -609,14 +620,10 @@ impl FetchTasklet {
                     "onBodyReceived CurrentResponse BodyReadableStream"
                 );
                 if let Some(bytes) = readable.source().bytes() {
-                    let chunk = progress.scheduled_response_buffer.list.as_slice();
-
-                    if progress.result.has_more {
-                        bytes.on_data(StreamResult::Temporary(chunk));
-                    } else {
+                    if !progress.result.has_more {
                         response.detach_readable_stream(&global_this);
-                        bytes.on_data(StreamResult::TemporaryAndDone(chunk));
                     }
+                    bytes.on_data(progress.take_chunk());
 
                     return (Reset, Ok(()));
                 }
@@ -2535,9 +2542,8 @@ impl http::RequestOwner for HttpThreadState {
         let prev_metadata = progress.result.metadata.take();
         let prev_cert_info = progress.result.certificate_info.take();
         let prev_can_stream = progress.result.can_stream;
-        // `result.body` borrows the HTTP thread's scratch buffer on non-terminal
-        // callbacks; the terminal callback carries the bytes in `body_owned`
-        // instead. Capture both; the stored copy keeps neither.
+        // `result.body` borrows the HTTP thread's scratch buffer, or the bytes are in
+        // `body_owned`. Capture both; the stored copy keeps neither.
         let body: &[u8] = result.body;
         progress.result = result.without_borrowed_body();
         // can_stream is a one-shot signal to start the request body stream; don't let a

@@ -6,6 +6,7 @@
 #include "BunClientData.h"
 #include "JSEventEmitter.h"
 #include "OwnPropertyCache.h"
+#include <array>
 #include <wtf/Deque.h>
 
 #if OS(WINDOWS)
@@ -123,6 +124,9 @@ class Process : public WebCore::JSEventEmitter {
     WriteBarrier<JSObject> m_reportSignalHandler;
     // A function of the library: it hands native code what it kept for a tick. No tick runs once the process exits.
     WriteBarrier<JSObject> m_runsWhenProcessExits;
+    // By number. The async context that a signal's first listener was added in, if any signal has one.
+    static constexpr size_t signalCount = 65;
+    std::unique_ptr<std::array<WriteBarrier<Unknown>, signalCount>> m_asyncContextsOfSignals;
     // Pairs: a message, and the descriptor that came with it or undefined.
     WTF::Deque<HeldChannelValue> m_heldChannelMessages;
     bool m_holdsChannelEvents = false;
@@ -216,6 +220,9 @@ public:
 
     static JSValue emitWarningErrorInstance(JSC::JSGlobalObject* lexicalGlobalObject, JSValue errorInstance);
     static JSValue emitWarning(JSC::JSGlobalObject* lexicalGlobalObject, JSValue warning, JSValue type, JSValue code, JSValue ctor);
+
+    JSValue asyncContextOfSignal(int signalNumber) const;
+    void setAsyncContextOfSignal(VM&, int signalNumber, JSValue);
 
     JSString* cachedCwd(uint32_t generation) { return generation == m_cachedCwdGeneration ? m_cachedCwd.get() : nullptr; }
     void setCachedCwd(JSC::VM& vm, JSString* cwd, uint32_t generation)

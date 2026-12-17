@@ -1,6 +1,6 @@
 // `--no-compile-runtime` writes the compiled program without Bun, and `bun --aot-program-file` runs that file.
 import { afterAll, expect } from "bun:test";
-import { bunEnv, bunExe, isArm64, isASAN, isLinux, isWindows, tempDirWithBunTypes as tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import {
   appendFileSync,
   closeSync,
@@ -494,8 +494,8 @@ describe.skipIf(!without("hardened build")).concurrent("--no-compile-runtime", (
     expect(await spawned([bunExe(), "--aot-program-file", "bun"], folder, env)).toEqual(ran("small\n"));
   });
 
-  // The unwind row is x64's, and AddressSanitizer reports a fault before Bun does.
-  test.skipIf(!isWindows || isArm64 || isASAN)("reports a fault in a DLL under compiled code", async () => {
+  // AddressSanitizer reports a fault before Bun does.
+  test.skipIf(!isWindows || isASAN)("reports a fault in a DLL under compiled code", async () => {
     using dir = tempDir("program-file-fault", {
       "app.ts": `import { dlopen } from "bun:ffi";
 const { symbols } = dlopen("ntdll.dll", { RtlFillMemory: { args: ["usize", "usize", "i32"], returns: "void" } });

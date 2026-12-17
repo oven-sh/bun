@@ -1363,3 +1363,31 @@ describe.skipIf(!isRoot || !cc || !canMakeSetgid())("an executable that another 
     },
   );
 });
+
+test.skipIf(!isLinux)(
+  "an untrusted caller's package.json is not read, and an embedded program is not started",
+  async () => {
+    using dir = tempDir("compile-untrusted-caller", {
+      "main.cjs": `
+      try {
+        require(process.argv[2]);
+      } catch (error) {
+        console.log("read:", Bun.inspect(error).includes("not" + "Json"));
+      }
+      const { error, stdout } = require("child_process").spawnSync(require("./tool.sh"), { encoding: "utf8" });
+      console.log(error?.code ?? stdout.trim());`,
+      "tool.sh": "#!/bin/sh\necho started\n",
+      "cwd/node_modules/dep/package.json": "notJson",
+    });
+    const flags = ["--compile", "--compile-autoload-package-json", "--loader=.sh:file", "--outfile=app"];
+    execFileSync(bunExe(), ["build", ...flags, "main.cjs"], { cwd: String(dir), env: bunEnv });
+    const run = (env: Record<string, string>) =>
+      execFileSync(join(String(dir), "app"), ["dep"], {
+        cwd: join(String(dir), "cwd"),
+        env: { ...bunEnv, BUN_TMPDIR: String(dir), ...env },
+        encoding: "utf8",
+      });
+    expect(run({})).toBe("read: true\nstarted\n");
+    expect(run({ BUN_UNTRUSTED_CALLER: "unknown" })).toBe("read: false\nEPERM\n");
+  },
+);

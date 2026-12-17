@@ -113,10 +113,20 @@ const methods = {
     if (handle) readStop(this, handle);
   },
 
-  _write(this: any, data: any, encoding: string, callback: Function) {
+  _writeGeneric(this: any, writev: boolean, data: any, encoding: string, callback: Function) {
     const handle = this._handle;
     if (!handle) return callback($ERR_SOCKET_CLOSED());
     this._unrefTimer();
+    if (writev) {
+      const { allBuffers } = data;
+      const chunks: unknown[] = [];
+      for (const { chunk, encoding } of data) {
+        chunks.push(chunk);
+        if (!allBuffers) chunks.push(encoding);
+      }
+      const req = createWriteWrap(handle, chunks, callback);
+      return afterWriteDispatched(this, req, handle.writev(req, chunks, allBuffers));
+    }
     const req = createWriteWrap(handle, data, callback);
     let err;
     switch (encoding) {
@@ -144,20 +154,6 @@ const methods = {
         err = handle.writeBuffer(req, (req.buffer = Buffer.from(data, encoding as BufferEncoding)));
     }
     afterWriteDispatched(this, req, err);
-  },
-
-  _writev(this: any, data: any, callback: Function) {
-    const handle = this._handle;
-    if (!handle) return callback($ERR_SOCKET_CLOSED());
-    this._unrefTimer();
-    const { allBuffers } = data;
-    const chunks: unknown[] = [];
-    for (const { chunk, encoding } of data) {
-      chunks.push(chunk);
-      if (!allBuffers) chunks.push(encoding);
-    }
-    const req = createWriteWrap(handle, chunks, callback);
-    afterWriteDispatched(this, req, handle.writev(req, chunks, allBuffers));
   },
 
   _final(this: any, callback: Function) {

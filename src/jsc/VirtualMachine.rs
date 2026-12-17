@@ -5401,8 +5401,18 @@ impl VirtualMachine {
         // returning the resolver result; `retry_on_not_found` is consumed on
         // the first miss.
         let mut retry_on_not_found = bun_paths::is_absolute(source_to_use);
-        let bust_dir_cache =
-            |dir: &[u8]| self.transpiler.with_mut(|t| t.resolver.bust_dir_cache(dir));
+        // An executable often asks for packages that nobody installs: optional ones, in a `try`.
+        // A name with `#` is looked up in package.json, whose folder stays the same when it is edited.
+        let busts_only_changed_folders =
+            bun_options_types::standalone_path::is_bun_standalone_file_path(source_to_use)
+                && !normalized_specifier.starts_with(b"#");
+        let bust_dir_cache = |dir: &[u8]| {
+            self.transpiler
+                .with_mut(|t| match busts_only_changed_folders {
+                    true => t.resolver.bust_dir_cache_if_changed(dir),
+                    false => t.resolver.bust_dir_cache(dir),
+                })
+        };
         let result: bun_resolver::Result = loop {
             let import_kind = match system {
                 ModuleSystem::Esm => bun_ast::ImportKind::Stmt,
@@ -5478,8 +5488,25 @@ impl VirtualMachine {
                             }
                             _ => None,
                         };
-                        bust_parent_from(folder_on_disk.as_deref().unwrap_or(source_to_use))
-                            || busted_working_directory
+                        let folder = folder_on_disk.as_deref().unwrap_or(source_to_use);
+                        let has_new_package_around = |folder: &[u8]| {
+                            if is_in_executable && !bun_core::env_var::is_trusted() {
+                                return false;
+                            }
+                            self.transpiler.with_mut(|t| {
+                                t.resolver.bust_dir_cache_of_new_package(
+                                    folder,
+                                    normalized_specifier,
+                                    import_kind,
+                                )
+                            })
+                        };
+                        let has_new_package = has_new_package_around(folder)
+                            || is_in_executable
+                                && !bun_paths::ancestors(folder)
+                                    .any(|it| it == bun_paths::without_trailing_sep(top_level_dir))
+                                && has_new_package_around(top_level_dir);
+                        bust_parent_from(folder) || busted_working_directory || has_new_package
                     };
 
                     // Only re-query if we previously had something cached.

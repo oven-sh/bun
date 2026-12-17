@@ -2014,6 +2014,13 @@
     "aot/a-mock-takes-effect-in-a-test-file-that-resets-modules.test.ts",
     "aot/minified-executables-drop-the-same-names.test.ts",
     "aot/compile-working-directory.test.ts",
+    "aot/a-file-is-commonjs-by-module-require.test.ts",
+    "aot/a-name-handed-to-a-wrapped-require-is-warned-of.test.ts",
+    "aot/a-package-that-is-installed-while-the-program-runs.test.ts",
+    "aot/javascript-of-a-package-may-store-into-a-constant.test.ts",
+    "aot/module-type-by-extension.test.ts",
+    "aot/import-phases-in-a-trimmed-executable.test.ts",
+    "aot/native-files-of-packages.test.ts",
     "aot/the-export-helper-that-the-bundler-writes-is-known.test.ts"
   ]
 }

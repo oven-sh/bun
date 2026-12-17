@@ -749,7 +749,10 @@ pub(crate) fn tick_queue_with_count(
                 Some(entered)
             }
         };
-        el.will_run_callback();
+        // That one may have no module to hand over, and then it is no callback.
+        if task.tag() != task_tag::RuntimeTranspilerStore {
+            el.will_run_callback();
+        }
         match run_task(task, el, vm, global) {
             Ok(RunTaskResult::Continue) => {}
             Ok(RunTaskResult::EarlyReturn) => {

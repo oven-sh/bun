@@ -518,10 +518,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             },
             ExprKind::Binary { op, left, right } => match op {
                 BinOp::And | BinOp::Or | BinOp::Nullish => {
-                    match self.find_operand_named_in_place_of(expression, evaluation) {
-                        Some(operand) => self.lower_expression_in(operand, evaluation),
-                        None => self.lower_logical(expression, ResultUsage::Value, evaluation.tail),
-                    }
+                    self.lower_logical(expression, ResultUsage::Value, evaluation.tail)
                 }
                 BinOp::Comma => {
                     if let Some(copied) = self.file.hir.copied_factory_of(expression) {
@@ -537,10 +534,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 assignment::lower_assignment(self, expression, op, target, value, usage)
             }
             ExprKind::Cond { .. } => {
-                match self.find_operand_named_in_place_of(expression, evaluation) {
-                    Some(operand) => self.lower_expression_in(operand, evaluation),
-                    None => self.lower_conditional(expression, ResultUsage::Value, evaluation.tail),
-                }
+                self.lower_conditional(expression, ResultUsage::Value, evaluation.tail)
             }
             ExprKind::Spread(operand) => self.lower_expression(operand),
             ExprKind::Await(operand) => async_function::lower_await(self, expression, operand),
@@ -565,34 +559,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 self.lower_expression_in(operand, operand_evaluation)
             }
         }
-    }
-
-    fn find_operand_named_in_place_of(
-        &self,
-        operator: ExprId,
-        evaluation: Evaluation<'_>,
-    ) -> Option<ExprId> {
-        evaluation.name?;
-        let hir = self.file.hir;
-        if self.file.counts_executions() || self.file.stands_as_written(hir[operator].pos) {
-            return None;
-        }
-        let decisions = self.file.decisions();
-        let mut operand = decisions.find_operand_alone_in_bun_run(hir, operator)?;
-        // A chain of operators nests on the left, as deep as it is long.
-        while matches!(
-            hir[operand].kind,
-            ExprKind::Binary {
-                op: BinOp::And | BinOp::Or | BinOp::Nullish,
-                ..
-            }
-        ) && !self.file.is_statically_resolved(operand)
-            && self.file.builtins.module_object_mentions().is_empty()
-            && let Some(inner) = decisions.find_operand_alone_in_bun_run(hir, operand)
-        {
-            operand = inner;
-        }
-        Some(operand)
     }
 
     #[optimize(speed)]
@@ -1009,7 +975,7 @@ pub(in crate::lower) fn find_constant_outside_dead_zone(
             };
             let decisions = file.decisions();
             let constant = decisions.constant_read(inner);
-            let constant = constant.or_else(|| decisions.constant_of_let(inner))?;
+            let constant = constant.or_else(|| decisions.constant_outside_dead_zone(inner))?;
             file.passes_every_assertion(expression, constant)
                 .then_some(constant)
         }

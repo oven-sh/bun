@@ -97,7 +97,7 @@ export const AbortSignal = b.class({
   construct: "illegal",
   thisValue: "this_value",
   memoryCost: true,
-  internalFields: { reason: b.any },
+  internalFields: { reason: b.any, asyncContext: b.any },
   proto: {
     aborted: { getter: b.bool, pure: true },
     reason: { getter: b.any, capability: "heap" },

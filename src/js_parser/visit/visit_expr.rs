@@ -355,8 +355,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let expr = *e;
         let mut e_ = expr.data.e_template().expect("infallible: variant checked");
         if let Some(tag) = e_.tag.as_mut() {
+            let was_name = matches!(tag.expr.data, Data::EIdentifier(..));
             p.visit_callee(&mut tag.expr, &mut tag.kind, UsedAs::TemplateTag);
-            if p.is_in_parameter_list() {
+            if was_name && p.is_in_parameter_list() {
                 tag.kind = E::CallKind::AsPrinted;
             }
             tag.can_be_unwrapped_if_unused =
@@ -510,7 +511,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(self.new_expr(E::Undefined {}, loc))
     }
 
-    /// No parentheses are added there: libraries end the list at the first ")" of `fn.toString()`.
+    /// No parentheses are added to a name there: libraries end the list at the first ")" of `fn.toString()`.
     fn is_in_parameter_list(&self) -> bool {
         self.current_scope.kind == js_ast::scope::Kind::FunctionArgs
     }
@@ -983,7 +984,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let item = *array.items.get(index)?;
         if array.items.len() > 1
             && ((array.items.iter()).any(|item| matches!(item.data, Data::ESpread(_)))
-                || !self.expr_can_be_removed_if_unused(&target))
+                || !(array.items.iter().enumerate())
+                    .all(|(i, item)| i == index || self.can_skip_evaluating(item)))
         {
             return None;
         }
@@ -1099,7 +1101,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                         if let Some(side_effects) = SideEffects::to_boolean(p, &e_.value.data) {
                             if !side_effects.could_have_side_effects
-                                || p.expr_can_be_removed_if_unused(&e_.value)
+                                || p.can_skip_evaluating(&e_.value)
                             {
                                 *e = p.new_expr(
                                     E::Boolean {
@@ -1137,7 +1139,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                     }
                     Op::UnVoid => {
-                        if p.expr_can_be_removed_if_unused(&e_.value) {
+                        if p.can_skip_evaluating(&e_.value) {
                             *e = p.new_expr(E::Undefined {}, e_.value.loc);
                             return;
                         }

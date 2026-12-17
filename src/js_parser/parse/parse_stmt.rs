@@ -676,6 +676,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 p.forbid_initializers(decls, "of", false);
+                if is_var {
+                    for decl in decls {
+                        p.note_value_of_var(&decl.binding);
+                    }
+                }
                 p.lexer.next()?;
                 let value = p.parse_expr(Level::Comma)?;
                 p.lexer.expect(T::TCloseParen)?;
@@ -695,6 +700,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // Detect for-in loops
             if p.lexer.token == T::TIn {
                 p.forbid_initializers(decls, "in", is_var);
+                if is_var {
+                    for decl in decls {
+                        p.note_value_of_var(&decl.binding);
+                    }
+                }
                 if let Some(js_ast::StmtData::SLocal(local)) = init_.map(|init| init.data)
                     && local.kind.is_using()
                 {

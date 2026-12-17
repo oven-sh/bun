@@ -455,9 +455,9 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_domainsOfAllocators, (JSC::JSGlobalObject * 
     MallocForMicrotasks::free(microtasks);
     // What JSON.parse notes of each value for a reviver lies among pointers and sizes, so it is no number of the text.
     JSONRanges ranges;
-    JSONRanges::Array entries;
+    WTF::Vector<JSONRanges::Entry> entries;
     auto chosen = JSValue::encode(jsNumber(0.1234));
-    entries.append({ ranges.record(JSValue::decode(chosen)), {}, {} });
+    entries.append(JSONRanges::Entry { .value = ranges.record(JSValue::decode(chosen)) });
     put("rangesForReviverHoldNumber"_s, jsBoolean(memmem(entries.span().data(), entries.span().size_bytes(), &chosen, sizeof(chosen))));
     // Numbers that scripts choose bit by bit.
     WTF::Vector<WTF::Float16> halves(100);

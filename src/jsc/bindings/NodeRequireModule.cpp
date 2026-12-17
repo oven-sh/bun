@@ -281,7 +281,7 @@ NEVER_INLINE JSValue shareImportedJSONWithRequire(Zig::GlobalObject* globalObjec
     JSValue cached = JSValue::decode(JSC__JSMap__get(globalObject->requireMap(), globalObject, JSValue::encode(keyValue)));
     RETURN_IF_EXCEPTION(scope, {});
     if (auto* module = dynamicDowncast<JSCommonJSModule>(cached))
-        RELEASE_AND_RETURN(scope, module->hasEvaluated ? module->exportsObject() : parsed);
+        RELEASE_AND_RETURN(scope, module->hasEvaluated && !module->holdsDataOfTypedRequire ? module->exportsObject() : parsed);
     auto* module = JSCommonJSModule::create(globalObject, keyValue, parsed, true, jsUndefined());
     RETURN_IF_EXCEPTION(scope, {});
     JSC__JSMap__set(globalObject->requireMap(), globalObject, JSValue::encode(keyValue), JSValue::encode(module));

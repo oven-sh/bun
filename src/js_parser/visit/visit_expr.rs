@@ -1138,7 +1138,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             Op::UnVoid => {
                 if self.can_skip_evaluating(&e.value) {
-                    return Some(self.new_expr(E::Undefined {}, e.value.loc));
+                    return Some(Expr::init(E::Undefined {}, e.value.loc));
                 }
             }
             Op::UnPos => {

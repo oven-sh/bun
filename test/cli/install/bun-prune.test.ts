@@ -2609,12 +2609,12 @@ test.concurrent.each<[string, string, Record<string, string>, string[], string[]
   await install(dir, "--lockfile-only");
   await install(dir, flag);
   const narrowed = resolved();
-  expect(await prune(dir, ...pruneFlags)).toMatchObject({ exitCode: 0 });
+  expect(await prune(dir, ...pruneFlags)).toMatchObject({ stderr: "", exitCode: 0 });
   expect(resolved()).toBe(narrowed);
 
   await install(dir);
   const full = resolved();
-  expect(await prune(dir, ...pruneFlags)).toMatchObject({ exitCode: 0 });
+  expect(await prune(dir, ...pruneFlags)).toMatchObject({ stderr: "", exitCode: 0 });
   expect([resolved(), existsSync(narrowed)]).toStrictEqual([full, false]);
 });
 
@@ -2627,7 +2627,7 @@ test.concurrent("isolated (globalStore): keeps the peer-hash variant of a transi
   const entries = storeEntries(dir);
   expect(entries).toContain("peer-deps@1.0.0");
 
-  expect(await prune(dir)).toMatchObject({ exitCode: 0 });
+  expect(await prune(dir)).toMatchObject({ stderr: "", exitCode: 0 });
   expect(storeEntries(dir)).toStrictEqual(entries);
 });
 
@@ -2645,8 +2645,24 @@ test.concurrent("isolated: a workspace that is gone from disk does not keep a pe
   );
   rmSync(join(dir, "packages", "gone", "package.json"));
 
-  expect(await prune(dir)).toMatchObject({ exitCode: 0 });
+  expect(await prune(dir)).toMatchObject({ stderr: expect.stringContaining('"gone"'), exitCode: 0 });
   expect(variants.map(variant => existsSync(variant))).toStrictEqual([false, true]);
+});
+
+test.concurrent("isolated: a link that a file: dependency dropped does not keep a peer-hash variant", async () => {
+  const { packageDir: dir, packageJson } = await registry.createTestDir({ bunfigOpts: { linker: "isolated" } });
+  const local = (dependencies: Record<string, string>) =>
+    write(join(dir, "local", "package.json"), JSON.stringify({ name: "local", version: "1.0.0", dependencies }));
+  const peerDeps = { "peer-deps-fixed": "1.0.0" };
+  await write(packageJson, JSON.stringify({ name: "foo", dependencies: { local: "file:./local", ...peerDeps } }));
+  await local(peerDeps);
+  await install(dir, "--omit=peer");
+  expect(storeEntries(dir)).toContain("peer-deps-fixed@1.0.0");
+  await local({});
+  await install(dir);
+
+  expect(await prune(dir)).toMatchObject({ stderr: "", exitCode: 0 });
+  expect(storeEntries(dir)).not.toContain("peer-deps-fixed@1.0.0");
 });
 
 test.concurrent("isolated: a link that is no dependency any more does not keep a peer-hash variant", async () => {
@@ -2658,7 +2674,7 @@ test.concurrent("isolated: a link that is no dependency any more does not keep a
   await writeWorkspaces(dir, packageJson, { packages: { a: {} } });
   await install(dir, "--lockfile-only");
 
-  expect(await prune(dir)).toMatchObject({ exitCode: 0 });
+  expect(await prune(dir)).toMatchObject({ stderr: "", exitCode: 0 });
   expect(variants.map(variant => existsSync(variant))).toStrictEqual([false, true]);
 });
 

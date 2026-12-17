@@ -154,8 +154,12 @@ impl Declarations<'_, '_> {
             _ => return None,
         };
         let is_var = |&decl: &Decl| declaration_kind(hir, bound, decl) == DeclarationKind::Var;
+        let mut copies = bound.runtime.declarations.parameter_var_copies.iter();
         declared
-            .is_none_or(|symbol| bound.symbols[symbol.idx()].decls.iter().all(is_var))
+            .is_none_or(|symbol| {
+                bound.symbols[symbol.idx()].decls.iter().all(is_var)
+                    && !copies.any(|copy| copy.variable == symbol)
+            })
             .then_some(owner)
     }
 

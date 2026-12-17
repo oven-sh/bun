@@ -525,10 +525,6 @@ impl<Masks: Deref<Target = [usize]>> DynamicBitSet<Masks> {
         self.is_set(index)
     }
 
-    pub fn bytes(&self) -> &[u8] {
-        bun_core::cast_slice::<usize, u8>(&self.masks)
-    }
-
     /// Returns the total number of set bits in this bit set.
     pub fn count(&self) -> usize {
         let mut total: usize = 0;

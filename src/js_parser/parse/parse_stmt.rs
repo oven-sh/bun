@@ -1803,6 +1803,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.pop_and_flatten_scope();
             let text = p.load_name_from_ref(name.ref_);
             name.ref_ = p.declare_symbol(js_ast::symbol::Kind::HoistedFunction, name.loc, text);
+            if p.outer_scopes.is_empty() {
+                p.labeled_functions.push(name.ref_);
+            }
             return Ok(stmt);
         }
 

@@ -43,7 +43,8 @@ pub(crate) struct CodeBeside<'a> {
     pub note_source_of_text: Option<&'a dyn Fn(&[u8])>,
 }
 
-/// The files without which the evaluator finds other texts, each with the calls that they are passed to.
+/// The files that the texts come out of, each with the calls that they are passed to. `found` says how often the evaluator
+/// comes by each text: where several files give the same one, it comes by it less often without any of them.
 fn find_sources_of_texts<'s>(
     hir: &File<'s>,
     atoms: &Interner<'s>,
@@ -51,26 +52,41 @@ fn find_sources_of_texts<'s>(
     calls: &[EvaluatingCall],
     (first_call, text_allowance): (CallId, usize),
     read: &[Rc<[u8]>],
-    found: &[FoundText],
+    found: &FxHashMap<FoundText, u32>,
 ) -> Vec<(Rc<[u8]>, Vec<CallId>)> {
-    let sources = read.iter().map(|source| {
-        let is_other = |file: &[u8]| *file != **source;
-        let read_file = |file: &[u8]| (beside.read_file)(file).filter(|_| is_other(file));
-        let read_file_at_whole_path =
-            |file: &[u8]| (beside.read_file_at_whole_path)(file).filter(|_| is_other(file));
-        let without = CodeBeside {
-            path: beside.path,
-            read_file: &read_file,
-            read_file_at_whole_path: &read_file_at_whole_path,
-            note_source_of_text: None,
-        };
-        let mut evaluator = Evaluator::new(hir, atoms, &without, calls, first_call, text_allowance);
-        let found_without: FxHashSet<FoundText> =
-            evaluator.find_texts(calls).0.into_iter().collect();
-        let lost = found.iter().filter(|text| !found_without.contains(*text));
-        (Rc::clone(source), lost.map(|text| text.0).collect())
-    });
-    sources.collect()
+    let find_without = |withheld: FxHashSet<Rc<[u8]>>| {
+        let mut evaluator = Evaluator::new(hir, atoms, beside, calls, first_call, text_allowance);
+        evaluator.withheld = withheld;
+        evaluator.find_texts(calls);
+        evaluator.times_found
+    };
+    let times = |found: &FxHashMap<FoundText, u32>, text: &FoundText| {
+        found.get(text).copied().unwrap_or_default()
+    };
+    let mut sources: Vec<(Rc<[u8]>, FxHashSet<&FoundText>)> = Vec::new();
+    for source in read {
+        let left = find_without(FxHashSet::from_iter([Rc::clone(source)]));
+        let texts = found
+            .keys()
+            .filter(|text| times(&left, text) < found[*text]);
+        sources.push((Rc::clone(source), texts.collect()));
+    }
+    // A program that keeps what it made under its text makes it out of whichever file comes first.
+    let is_explained = |text: &&FoundText| sources.iter().any(|it| it.1.contains(text));
+    let unexplained: Vec<&FoundText> = found.keys().filter(|it| !is_explained(it)).collect();
+    if !unexplained.is_empty() && read.len() > 1 {
+        let without_any = find_without(read.iter().cloned().collect());
+        for (source, texts) in &mut sources {
+            let others = read.iter().filter(|it| *it != source);
+            let with_one = find_without(others.cloned().collect());
+            let added = unexplained.iter().copied();
+            texts.extend(added.filter(|it| times(&with_one, it) > times(&without_any, it)));
+        }
+    }
+    let sources = sources.into_iter();
+    let with_calls =
+        sources.map(|(source, texts)| (source, texts.into_iter().map(|it| it.0).collect()));
+    with_calls.collect()
 }
 
 type FoundText = (CallId, Vec<Rc<[u8]>>);
@@ -480,7 +496,8 @@ pub(crate) fn write_known_evaluations<'s>(
             Some(_) if !found.is_empty() => {
                 let read = evaluator.list_files_read();
                 let limits = (first_call, text_allowance);
-                find_sources_of_texts(hir, atoms, beside, &calls, limits, &read, &found)
+                let times = &evaluator.times_found;
+                find_sources_of_texts(hir, atoms, beside, &calls, limits, &read, times)
             }
             _ => Vec::new(),
         };

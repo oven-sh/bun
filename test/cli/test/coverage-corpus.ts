@@ -688,6 +688,12 @@ export default (Object);
 «1»c: /* istanbul ignore next */ d: function ignored() { ignored; }
 «1»module;
 `,
+  "label-and-variable.cjs": `
+var first, second;
+«1»a: function first() {}
+«1»return module;
+«0»b: function second() {}
+`,
   "hints.ts": `
 const keep = «1»(...made: any[]) => «2»(...marked: any[]) => {};
 «1»class Decorated { @/* istanbul ignore next */(keep(() => 1)) a; }

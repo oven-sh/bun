@@ -246,7 +246,7 @@ The callback receives the path to the matching module, its namespace, its defaul
 
 The callback can return a new `contents` string for the module as well as a new `loader`.
 
-A module in a plugin namespace is not a file, so it has no directory for its imports to resolve from. Return `resolveDir` to name one. Imports in `contents` then resolve from that directory, and `onResolve()` callbacks get it as `args.resolveDir`. The patterns of `import.meta.glob` start there too. It does not change `import.meta.url`, `import.meta.dir`, or a path that is computed at run time, such as `import("./" + name)`.
+A module in a plugin namespace is not a file, so it has no directory for its imports to resolve from. Return `resolveDir` to name one. Imports in `contents` then resolve from that directory, and `onResolve()` callbacks get it as `args.resolveDir`. The patterns of `import.meta.glob` start there too. It does not change `import.meta.url`, `import.meta.dir`, or a path that is computed at run time, such as `import("./" + name)`. With `aot`, it does not apply to `require.resolve()`, or to any part of a conditional that has a computed path.
 
 For example:
 

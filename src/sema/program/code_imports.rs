@@ -1,11 +1,12 @@
 use super::code_barrels::ImportRequests;
 use super::code_load::{Analyzed, CodeTarget, LoadKey, LoadedCode, SharedTypeSite};
 use super::*;
+use crate::file_analysis::FileAnalysis;
 use crate::fold::Decisions;
 use crate::import_sites::{
     ImportSite, ImportSiteKind, ImportSpecifier, ResolvedFrom, find_names_folded_by_transpiler,
     find_require_call, find_written_arms, is_linked_by_bundler, is_name_read_by_transpiler,
-    is_name_written_out, is_site_of_handed_url, starts_at_resolve_dir,
+    is_name_written_out, is_site_of_handed_url,
 };
 use crate::resolve::{
     CodeFailure, CodeFile, CodeImportForm, CodeImportKind, CodeRequest, CodeResolution,
@@ -20,6 +21,30 @@ struct SiteKey<'r> {
     path: &'r [u8],
     /// Takes the place of the folder of `path`.
     resolve_dir: Option<&'r [u8]>,
+}
+
+/// Only a name that a bundler links. The rest is looked up at run time, from the module's own folder.
+fn starts_at_resolve_dir(
+    hir: &hir::File<'_>,
+    bound: &Bound<'_>,
+    analysis: &FileAnalysis<'_>,
+    site: &ImportSite,
+) -> bool {
+    let is_folded = || {
+        let node = site.specifier_node;
+        if node.is_none() || !site.kind.loads_module() || analysis.is_path_from_own_directory(node)
+        {
+            return false;
+        }
+        let folded = find_names_folded_by_transpiler(hir, &analysis.decisions, node);
+        let mut names = analysis.alternatives_of(&site.specifier).iter();
+        names.all(|it| matches!(it, ImportSpecifier::Constant(name) if folded.contains(name)))
+    };
+    matches!(
+        site.kind,
+        ImportSiteKind::JsxRuntime | ImportSiteKind::JsxPackage
+    ) || is_linked_by_bundler(hir, bound, site.kind)
+        && (is_path_written_in_load(hir, site, NamesKnown::ToTranspiler) || is_folded())
 }
 
 pub(super) fn resolve_code_imports<'s, 'r>(

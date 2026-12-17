@@ -1547,6 +1547,63 @@ test.concurrent("getStaticPaths matches a catch-all param with one segment, and 
 
 test.concurrent("an edit to the data function of a page loads the page again", async () => {
   const source = (title: string, tag: string) => `
+    export const getServerSideProps = async () => ({ props: { title: "${title}" } });
+    export default function Home({ title }) { return <${tag}>{title}</${tag}>; }
+  `;
+  using dir = tempDir("bake-command-data-edit", { "app/pages/index.tsx": source("first", "h1") });
+  linkReact(String(dir));
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+  expect(await (await fetch(url)).text()).toContain("<h1>first</h1>");
+
+  // A hot update starts with "u", then the routes to load again, up to -1. The new code of the browser is last.
+  const updates: string[] = [];
+  let received = Promise.withResolvers<void>();
+  const connected = Promise.withResolvers<void>();
+  const socket = new WebSocket(new URL("/_bun/hmr", url.replace("http", "ws")));
+  socket.binaryType = "arraybuffer";
+  const closed = new Promise<never>((_, reject) => {
+    socket.onclose = event => reject(new Error(`The HMR socket closed: ${event.code} ${event.reason}`));
+  });
+  closed.catch(() => {});
+  socket.onopen = () => {
+    socket.send("sh");
+    socket.send("n/");
+  };
+  socket.onmessage = ({ data }) => {
+    const type = String.fromCharCode(new Uint8Array(data)[0]);
+    if (type === "n") connected.resolve();
+    if (type !== "u") return;
+    const code = new TextDecoder().decode(data).includes("app/pages/index.tsx");
+    updates.push(`route ${new DataView(data).getInt32(1, true)}${code ? ", with its code" : ""}`);
+    received.resolve();
+    received = Promise.withResolvers();
+  };
+  await Promise.race([connected.promise, closed]);
+
+  const edit = async (contents: string, expected: string) => {
+    updates.length = 0;
+    const first = received.promise;
+    await save(join(String(dir), "app/pages/index.tsx"), contents);
+    await Promise.race([first, closed]);
+    expect(updates[0]).toBe(expected);
+  };
+  try {
+    await edit(source("second", "h1"), "route 0");
+    expect(await (await fetch(url)).text()).toContain("<h1>second</h1>");
+
+    // An edit that the browser sees comes as code, for Fast Refresh.
+    await edit(source("second", "h2"), "route 0, with its code");
+    // So does one that changes nothing: loading the page again would lose its state.
+    await edit(source("second", "h2") + "// A comment.", "route 0, with its code");
+  } finally {
+    socket.close();
+  }
+});
+
+test.concurrent("a new server-only import loads a page with a virtual module again", async () => {
+  const source = (title: string, tag: string) => `
     import "virtual:shared";
     import { title as data } from "../${title}.ts";
     export const getServerSideProps = async () => ({ props: { title: data } });
@@ -1610,10 +1667,7 @@ test.concurrent("an edit to the data function of a page loads the page again", a
   try {
     await edit(source("second", "h1"), "route 0");
     expect(await (await fetch(url)).text()).toContain("<h1>second</h1>");
-
-    // An edit that the browser sees comes as code, for Fast Refresh.
     await edit(source("second", "h2"), "route 0, with its code");
-    // So does one that changes nothing: loading the page again would lose its state.
     await edit(source("second", "h2") + "// A comment.", "route 0, with its code");
   } finally {
     socket.close();

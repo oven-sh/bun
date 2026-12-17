@@ -1566,6 +1566,29 @@ for (const [name, files, message] of [
     "f value",
   ],
   [
+    "export star: through a barrel that waits for a top-level await",
+    {
+      "index.ts": `import './inner'; import './user';`,
+      "user.ts": `import { y } from './outer'; console.log('' + y);`,
+      "outer.ts": `export * from './inner';`,
+      "inner.ts": `import './slow'; export * from './leaf';`,
+      "slow.ts": `await 0; export {};`,
+      "leaf.ts": `export const y = 'y';`,
+    },
+    "y",
+  ],
+  [
+    "export star: the name of a CommonJS function does not hide an ES export",
+    {
+      "index.ts": `import { name } from './outer'; import { name as inner } from './inner'; console.log(name + ' ' + inner);`,
+      "outer.ts": `export * from './inner';`,
+      "inner.ts": `export * from './a'; export * from './f.cjs';`,
+      "a.ts": `export const name = 'es';`,
+      "f.cjs": `module.exports = function fn() {};`,
+    },
+    "es es",
+  ],
+  [
     "import cycle: a CommonJS export that another module adds before the importer runs",
     {
       "index.ts": `import './before.cjs'; import './a';`,

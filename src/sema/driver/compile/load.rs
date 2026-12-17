@@ -395,35 +395,23 @@ impl<'a> FileFinder<'a> {
     }
 
     pub fn find_import(&self, importer: &[u8], specifier: &[u8]) -> Option<Vec<u8>> {
-        let directory = self.host.directory_of(importer);
-        self.find_loaded(importer, &directory, specifier, CodeImportKind::Import)
+        self.find_loaded(importer, specifier, CodeImportKind::Import)
     }
 
     pub fn find_required(&self, importer: &[u8], specifier: &[u8]) -> Option<Vec<u8>> {
-        let directory = self.host.directory_of(importer);
-        self.find_loaded(importer, &directory, specifier, CodeImportKind::Require)
-    }
-
-    pub fn find_required_from_resolve_dir(
-        &self,
-        importer: &[u8],
-        specifier: &[u8],
-    ) -> Option<Vec<u8>> {
-        let directory = self.host.resolve_dir_of(importer)?;
-        self.find_loaded(importer, &directory, specifier, CodeImportKind::Require)
+        self.find_loaded(importer, specifier, CodeImportKind::Require)
     }
 
     fn find_loaded(
         &self,
         importer: &[u8],
-        directory: &[u8],
         specifier: &[u8],
         kind: CodeImportKind,
     ) -> Option<Vec<u8>> {
         let resolution = self.resolver.resolve_code(&CodeRequest {
             specifier,
             importer,
-            directory,
+            directory: &self.host.directory_of(importer),
             kind,
             form: CodeImportForm::Macro,
             attributes: &[],

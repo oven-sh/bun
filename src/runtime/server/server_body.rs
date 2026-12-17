@@ -1382,9 +1382,17 @@ impl<const SSL: bool> NewServer<SSL> {
         // Runs before any route is swapped, so a failure leaves the server as it was.
         self.init_dev_server_for_reload(new_config, global)?;
 
-        if let Some(hosts) = new_config.allowed_hosts.take() {
+        if let Some(hosts) = new_config.allowed_hosts.take()
+            && self.config.get().allowed_hosts.as_ref() != Some(&hosts)
+        {
             self.config
                 .with_mut(|config| config.allowed_hosts = Some(hosts));
+            // The `Host` of a socket is only checked when it connects.
+            self.dev_server.with_mut(|dev_server| {
+                if let Some(dev_server) = dev_server {
+                    dev_server.close_hmr_sockets();
+                }
+            });
         }
 
         self.clear_routes();

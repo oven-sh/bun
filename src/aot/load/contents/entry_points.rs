@@ -8,9 +8,7 @@ use bun_core::{CodeGenerationFromStrings, strings};
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, CodeUnit};
 use bun_sema::hir::{ExprId, ExprKind, Flags, StmtKind};
-use bun_sema::import_sites::{
-    ImportSiteKind, ImportSpecifier, ResolvedForm, is_answer_from_resolve_dir,
-};
+use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, ResolvedForm};
 use bun_sema::json::Json;
 use bun_sema::program::{
     CodeAnswer, CodeView, EntryPointsFound, FileId, Files, Naming, NamingLoad,
@@ -116,7 +114,6 @@ enum ReadAs {
     Url,
     Import,
     Require,
-    RequireFromResolveDir,
 }
 
 type NameKnownInPart = (Vec<u8>, Option<Vec<u8>>);
@@ -483,7 +480,6 @@ fn count_as_sure(
 }
 
 fn collect_named_workers(
-    host: &LoadHost<'_>,
     files: &Files<'_>,
     is_followed: impl Fn(Named) -> bool,
 ) -> Vec<(FileId, ExprId)> {
@@ -509,7 +505,7 @@ fn collect_named_workers(
                 && names.any(|name| *name == ImportSpecifier::Unknown);
             !has_unknown_name
                 && !(is_on_trust && loses_paths)
-                && Mention::of_start(host, files, file, start)
+                && Mention::of_start(files, file, start)
                     .is_some_and(|mention| is_followed(mention.named))
         });
         workers.extend(followed.map(|start| (file, start.at)));
@@ -520,17 +516,12 @@ fn collect_named_workers(
 }
 
 /// Returns the constructions with known names, for a load that looks for no entry points.
-pub(crate) fn find_named_workers(host: &LoadHost<'_>, files: &Files<'_>) -> Vec<(FileId, ExprId)> {
-    collect_named_workers(host, files, |_| true)
+pub(crate) fn find_named_workers(files: &Files<'_>) -> Vec<(FileId, ExprId)> {
+    collect_named_workers(files, |_| true)
 }
 
 impl Mention {
-    fn of_start(
-        host: &LoadHost<'_>,
-        code: &dyn CodeView<'_>,
-        file: FileId,
-        start: &WorkerStart,
-    ) -> Option<Mention> {
+    fn of_start(code: &dyn CodeView<'_>, file: FileId, start: &WorkerStart) -> Option<Mention> {
         let ask = |read_as: ReadAs| {
             let mut names = spell_names(code, file, &start.name);
             if start.form == WorkerNameForm::WithoutExtension {
@@ -558,18 +549,6 @@ impl Mention {
                 path: code.file_name(file).to_vec(),
                 path_of_copy: None,
             }),
-            WorkerNameForm::Resolved(_)
-                if host.resolve_dir_of(code.file_name(file)).is_some()
-                    && is_answer_from_resolve_dir(
-                        code.hir(file),
-                        code.bound(file),
-                        code.analysis(file),
-                        start.name_node,
-                        &start.name,
-                    ) =>
-            {
-                ask(ReadAs::RequireFromResolveDir)
-            }
             WorkerNameForm::Resolved(ResolvedForm::Path) => ask(ReadAs::Require),
             WorkerNameForm::Resolved(ResolvedForm::Url | ResolvedForm::UrlObject) => {
                 ask(ReadAs::Url)
@@ -993,25 +972,16 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             (starts.into_iter()).partition(|it| it.1.place == PlaceOfName::ForkedProcess);
         if self.forks_run_program() {
             let forks = forks.into_iter();
-            mentions.extend(
-                forks.filter_map(|(file, start)| {
-                    Mention::of_start(self.input.host, code, file, start)
-                }),
-            );
+            mentions.extend(forks.filter_map(|(file, start)| Mention::of_start(code, file, start)));
         }
         if names_worker_constructor {
             let is_elsewhere = |it: &(FileId, &WorkerStart)| it.1.place == PlaceOfName::Elsewhere;
             let (elsewhere, sure): (Vec<_>, Vec<_>) = starts.into_iter().partition(is_elsewhere);
             let sure = sure.into_iter();
-            mentions.extend(
-                sure.filter_map(|(file, start)| {
-                    Mention::of_start(self.input.host, code, file, start)
-                }),
-            );
+            mentions.extend(sure.filter_map(|(file, start)| Mention::of_start(code, file, start)));
             if starts_out_of_sight {
                 let elsewhere = elsewhere.into_iter();
-                let written =
-                    elsewhere.filter_map(|it| Mention::of_start(self.input.host, code, it.0, it.1));
+                let written = elsewhere.filter_map(|it| Mention::of_start(code, it.0, it.1));
                 mentions.extend(written);
                 let embedded = embedded.into_iter();
                 let embedded = embedded.filter_map(|copy| describe_embedded_file(code, copy));
@@ -1472,12 +1442,6 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             (ReadAs::Import, [(text, None)]) => from_here().find_import(&question.file_name, text),
             (ReadAs::Require, [(text, None)]) => {
                 from_here().find_required(&question.file_name, text)
-            }
-            (ReadAs::RequireFromResolveDir, names) => {
-                let found = names.iter().filter_map(|(text, _)| {
-                    from_here().find_required_from_resolve_dir(&question.file_name, text)
-                });
-                return found.map(NamedFile::at).collect();
             }
             (ReadAs::Url, [(text, None)]) => {
                 let directory = self.input.host.directory_of(&question.file_name);
@@ -1993,7 +1957,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         let begun_at: FxHashSet<Vec<u8>> = begun_at
             .map(|&file| self.key_of(files.module(file).file_name()))
             .collect();
-        collect_named_workers(self.input.host, files, |named| match named {
+        collect_named_workers(files, |named| match named {
             Named::ByName(question) => (found.asked.get(&question))
                 .is_some_and(|keys| keys.iter().any(|key| begun_at.contains(key))),
             Named::File { path, .. } => begun_at.contains(&self.key_of(&path)),
@@ -2029,8 +1993,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             };
             for start in starts.filter(is_asked) {
                 let own_key;
-                let named = Mention::of_start(self.input.host, files, file, start)
-                    .map(|mention| mention.named);
+                let named = Mention::of_start(files, file, start).map(|mention| mention.named);
                 let answer: &[Vec<u8>] = match &named {
                     Some(Named::ByName(question)) => match found.asked.get(question) {
                         Some(answer) => answer,

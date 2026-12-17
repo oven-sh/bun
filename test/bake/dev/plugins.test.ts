@@ -1393,3 +1393,46 @@ devTest("missing import of a file with a resolveDir is found once it exists", {
     await c.expectMessage("found");
   },
 });
+
+devTest("an open tab is offered an unchanged client component that a new route reaches", {
+  framework: {
+    ...minimalFramework,
+    serverComponents: { ...minimalFramework.serverComponents!, separateSSRGraph: true },
+  },
+  pluginFile: `
+    import { join } from "node:path";
+    export default [{
+      name: "alias",
+      setup(build) {
+        build.onResolve({ filter: /^@/ }, args => ({ path: join(import.meta.dirname, args.path.slice(2)) }));
+      },
+    }];
+  `,
+  files: {
+    "Counter.ts": `"use client"; export const Counter = "the counter";`,
+    "routes/a.ts": `export default () => new Response("a");`,
+    "routes/b.ts": `import { Counter } from "@/Counter.ts"; export default () => new Response("b " + Counter.uid);`,
+    "routes/c.ts": `import { Counter } from "@/Counter.ts"; export default () => new Response("c " + Counter.uid);`,
+  },
+  async test(dev) {
+    await dev.fetch("/c").equals("c Counter");
+    await dev.fetch("/a").equals("a");
+    const socket = new WebSocket(`ws://localhost:${dev.port}/_bun/hmr`);
+    const message = (type: string) =>
+      new Promise<string>((resolve, reject) => {
+        socket.onmessage = ({ data }) => String(data).startsWith(type) && resolve(String(data));
+        socket.onclose = () => reject(new Error("The HMR socket closed"));
+      });
+    try {
+      socket.onopen = () => {
+        socket.send("sh");
+        socket.send("n/a");
+      };
+      await message("n");
+      const [update] = await Promise.all([message("u"), dev.fetch("/b").equals("b Counter")]);
+      expect(update).toContain("the counter");
+    } finally {
+      socket.close();
+    }
+  },
+});

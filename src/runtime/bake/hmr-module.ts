@@ -784,6 +784,12 @@ function loadStarExports(mod: HMRModule, unloaded: UnloadedESM) {
   defineStarExports(mod);
 }
 
+/** A module that waits for a top-level await of an import is not instantiated yet. */
+function definitionOf(mod: HMRModule | undefined) {
+  const definition = mod?.esm && (mod.instantiated ?? unloadedModuleRegistry[mod.id]);
+  return Array.isArray(definition) ? definition : null;
+}
+
 /** The modules that `mod` reaches through `export *`. For a name that two have, the later one wins. */
 function starSources(mod: HMRModule): Id[] {
   const sources = new Set<Id>();
@@ -792,8 +798,8 @@ function starSources(mod: HMRModule): Id[] {
     const id = stack.pop()!;
     if (id === mod.id || sources.has(id)) continue;
     sources.add(id);
-    const source = registry.get(id);
-    if (source?.esm && source.instantiated) stack.push(...source.instantiated[ESMProps.stars]);
+    const definition = definitionOf(registry.get(id));
+    if (definition) stack.push(...definition[ESMProps.stars]);
   }
   return [...sources].reverse();
 }
@@ -810,15 +816,20 @@ function defineStarExports(mod: HMRModule, only?: string[]) {
     only?.filter(name => Object.prototype.propertyIsEnumerable.call(exports, name)) ?? Object.keys(exports);
   for (const id of starSources(mod)) {
     const source = registry.get(id);
+    const definition = definitionOf(source);
     if (!source) {
       const builtin = starBuiltins.get(id);
       if (builtin) for (const name of namesOf(builtin)) add(name, () => builtin[name]);
-    } else if (source.esm && source.instantiated) {
-      for (const name of source.instantiated[ESMProps.exports]) {
+    } else if (definition) {
+      for (const name of definition[ESMProps.exports]) {
         if (!wanted || wanted.has(name)) add(name, () => source.exports?.[name]);
       }
     } else if (!source.esm || source.exports) {
-      for (const name of namesOf(peekEsmExports(source))) add(name, () => getEsmExports(source)[name]);
+      for (const name of namesOf(peekEsmExports(source))) {
+        // The `name` and `length` of a function do not hide an export.
+        const desc = getters.has(name) && Object.getOwnPropertyDescriptor(source.cjs?.exports ?? {}, name);
+        if (!desc || desc.enumerable) add(name, () => getEsmExports(source)[name]);
+      }
     }
   }
 

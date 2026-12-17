@@ -70,7 +70,7 @@ pub(crate) struct ServerConfig {
     pub(crate) development: DevelopmentOption,
     pub(crate) broadcast_console_log_from_browser_to_server_for_bake: bool,
     /// `development.allowedHosts`, else `[serve.static] allowedHosts` from bunfig.
-    /// `None` in a config that does not ask for the dev server: a reload keeps the hosts.
+    /// `None` if the config has no list and does not ask for the dev server: a reload keeps the hosts.
     pub(crate) allowed_hosts: Option<AllowedHosts>,
 
     /// Enable automatic workspace folders for Chrome DevTools
@@ -783,15 +783,6 @@ impl ServerConfig {
             }
         }
 
-        // A reload cannot turn the dev server off, so a config that asks for that must not widen its hosts.
-        if args.development.is_hmr_enabled()
-            && (development.is_some() || opts.previous_development.is_none())
-        {
-            let bunfig = &vm.transpiler.get().options.transform_options;
-            args.allowed_hosts
-                .get_or_insert_with(|| bunfig.serve_allowed_hosts.clone());
-        }
-
         if let Some(static_) = get_routes_object(global, arg)? {
             let Some(static_obj) = static_.get_object() else {
                 return Err(global.throw_invalid_arguments(format_args!(
@@ -1183,6 +1174,16 @@ impl ServerConfig {
                     args.bake = Some(crate::bake::UserOptions::from_js(bake_args_js, global)?);
                 }
             }
+        }
+
+        // An explicit list always applies. A reload cannot turn the dev server off, so one that asks
+        // for that must not fall back to bunfig's list, which can be wider.
+        if args.development.is_hmr_enabled()
+            && (development.is_some() || opts.previous_development.is_none())
+        {
+            let bunfig = &vm.transpiler.get().options.transform_options;
+            args.allowed_hosts
+                .get_or_insert_with(|| bunfig.serve_allowed_hosts.clone());
         }
 
         let switches = ServeSwitches::from_js(global, arg)?;

@@ -48,7 +48,7 @@ pub mod api {
     }
 
     /// `allowedHosts`: the dev server's `Host` check, from bunfig or `Bun.serve()`.
-    #[derive(Clone, Debug, Default)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub enum AllowedHosts {
         /// Only `localhost`, `*.localhost`, IP literals, and the bound `hostname`.
         #[default]

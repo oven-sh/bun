@@ -861,7 +861,7 @@ impl<'a> Build<'a> {
             true => {
                 let application = self.load_application(shared, project, request)?;
                 let found = FoundByLoad {
-                    followed_workers: find_named_workers(host, application.files()),
+                    followed_workers: find_named_workers(application.files()),
                     ..FoundByLoad::default()
                 };
                 (application, found)
@@ -1091,11 +1091,8 @@ impl<'a> Build<'a> {
         self.started_workers.followed_at =
             find_worker_positions(files, &sources.application, &contents.followed_workers);
         if options.aot.loads_code_from_disk {
-            self.started_workers.named_at = find_worker_positions(
-                files,
-                &sources.application,
-                &find_named_workers(host, files),
-            );
+            self.started_workers.named_at =
+                find_worker_positions(files, &sources.application, &find_named_workers(files));
         }
         if !options.aot.checks_only {
             self.started_workers.code = code_of_workers(&contents);

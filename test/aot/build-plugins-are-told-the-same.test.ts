@@ -492,6 +492,7 @@ async function runWithResolveDir(files: Record<string, string>, setup = "") {
       const resolveDir = join(import.meta.dir, "lib");
       const { logs } = await Bun.build({
         entrypoints: ["./src/main.ts"],
+        define: { LETTER: '"a"' },
         compile: { outfile: process.argv[2], aot: true },
         plugins: [{
           name: "plugin",
@@ -551,24 +552,48 @@ test.concurrent("resolveDir: a path that is not a constant embeds nothing from t
   expect(built).toContain("own.json");
 });
 
-test.concurrent("resolveDir: require.resolve() starts there", async () => {
+test.concurrent("resolveDir: only a name that is written out in a load starts there", async () => {
   const { ran } = await runWithResolveDir({
     "src/main.ts": `
-      import { createRequire } from "node:module";
-      import { fileURLToPath } from "node:url";
-      console.log(require(require.resolve("./a.cjs")), require.resolve("./a.cjs").split(/[\\\\/]/).at(-2));
-      console.log(require(fileURLToPath(import.meta.resolve("./b.cjs"))));
-      console.log(require(createRequire(import.meta.url).resolve("./c.cjs")));
-      const worker = new Worker(require.resolve("./job.js"));
-      worker.onmessage = ({ data }) => { console.log(data); worker.terminate(); };
+      console.log("written", require("./a.cjs"), require(process.argv[9] ? "./a.cjs" : "./b.cjs"));
+      for (const name of ["a.cjs", "b.cjs"]) console.log("computed", (await import("./" + name)).default);
+      require(require.resolve("./a.cjs"));
+      console.log("neighbor", require("../src/neighbor.cjs")(atob("Li9hLmNqcw==") + (process.argv[9] ?? "")));
+      require.resolve("./job.js");
+      const worker = new Worker(new URL("./job.js", import.meta.url));
+      worker.onmessage = ({ data }) => { console.log("worker", data); worker.terminate(); };
       worker.onerror = ({ message }) => { console.log(message); worker.terminate(); };
     `,
+    "src/neighbor.cjs": `require("./a.cjs"); module.exports = name => require(name);`,
     ...Object.fromEntries(
       ["src", "lib"].flatMap(folder => [
-        ...["a", "b", "c"].map(name => [`${folder}/${name}.cjs`, `module.exports = "${folder}";`]),
+        ...["a", "b"].map(name => [`${folder}/${name}.cjs`, `module.exports = "${folder}";`]),
         [`${folder}/job.js`, `postMessage("${folder}");`],
       ]),
     ),
   });
-  expect(ran).toBe("lib lib\nsrc\nsrc\nlib\n");
+  expect(ran).toBe("written lib lib\ncomputed src\ncomputed src\nneighbor src\nworker src\n");
 });
+
+test.concurrent(
+  "resolveDir: a name that the build folds starts there, and the answer of a resolver does not",
+  async () => {
+    const { ran } = await runWithResolveDir({
+      "src/main.ts": `
+      import { createRequire } from "node:module";
+      import { fileURLToPath } from "node:url";
+      declare const LETTER: string;
+      console.log("folded", require("./" + LETTER + ".cjs"), (await import(\`./\${LETTER}.cjs\`)).default);
+      console.log("require.resolve", require(require.resolve("./b.cjs")));
+      console.log("import.meta.resolve", require(fileURLToPath(import.meta.resolve("./b.cjs"))));
+      console.log("createRequire", require(createRequire(import.meta.url).resolve("./b.cjs")));
+      console.log("mixed", require(process.argv[9] ? process.argv[9] : "./b.cjs"));
+    `,
+      "src/a.cjs": `module.exports = "src";`,
+      "src/b.cjs": `module.exports = "src";`,
+      "lib/a.cjs": `module.exports = "lib";`,
+      "lib/b.cjs": `module.exports = "lib";`,
+    });
+    expect(ran).toBe("folded lib lib\nrequire.resolve src\nimport.meta.resolve src\ncreateRequire src\nmixed src\n");
+  },
+);

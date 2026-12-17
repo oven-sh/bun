@@ -881,6 +881,40 @@ test.concurrent.each([
   expect(exitCode).toBe(0);
 });
 
+test.concurrent.each([
+  ["server.reload()", [], "server.reload"],
+  ["--hot", ["--hot"], "Bun.serve"],
+])("%s closes the HMR sockets only when the hosts change", async (_, flags, reload) => {
+  using dir = tempDir("allowed-hosts-sockets", {
+    "index.html": "<h1>hello</h1>",
+    "server.ts": `
+      import html from "./index.html";
+      const options = host => ({ id: "server", port: 0, routes: { "/": html }, development: { allowedHosts: [host] } });
+      const server = Bun.serve(options("a.test"));
+      const socket = new WebSocket("ws://localhost:" + server.port + "/_bun/hmr", { headers: { Host: "a.test" } });
+      const next = () => new Promise(resolve => {
+        for (const type of ["open", "pong", "close"]) socket.addEventListener(type, () => resolve(type));
+      });
+      console.log(await next());
+      for (const host of ["a.test", "b.test"]) {
+        ${reload}(options(host));
+        socket.ping();
+        console.log(await next());
+      }
+      process.exit(0);
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), ...flags, "server.ts"],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout).toBe("open\npong\nclose\n");
+  expect(exitCode).toBe(0);
+});
+
 test("development.allowedHosts rejects values that are not hostnames", () => {
   const serve = (allowedHosts: unknown) => {
     const server = Bun.serve({

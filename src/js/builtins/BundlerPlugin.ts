@@ -755,14 +755,10 @@ export function runOnResolvePlugins(
         );
       }
       if (pluginData !== undefined) this.storePluginData(internalID, pluginData);
-      if (
-        (suffix || pluginData !== undefined) &&
-        namespace === "file" &&
-        this.bindings.isForDevServer(this, internalID)
-      ) {
-        const key = `${isServerSide}:${path}`;
+      if ((suffix || pluginData !== undefined) && this.bindings.isForDevServer(this, internalID)) {
+        const key = `${isServerSide}:${namespace}:${path}`;
         if (suffix) {
-          (this.filesWithSuffix ??= new Set()).$add(key);
+          (this.modulesWithSuffix ??= new Set()).$add(key);
         } else {
           // A file that was saved together with its importer is not loaded again for this import.
           (this.lastPluginData ??= new Map()).$set(key, pluginData);
@@ -815,15 +811,15 @@ export function runOnLoadPlugins(
     }
 
     let pluginData = this.pluginData && this.loadPluginData(internalID);
-    if (namespace === "file" && this.bindings.isForDevServer(this, internalID)) {
+    if (this.bindings.isForDevServer(this, internalID)) {
       const last = (this.lastPluginData ??= new Map());
-      const key = `${isServerSide}:${path}`;
+      const key = `${isServerSide}:${namespace}:${path}`;
       if (attributesOfImport) {
-        if (pluginData === undefined && this.filesWithSuffix?.$has(key)) pluginData = last.$get(key);
+        if (pluginData === undefined && this.modulesWithSuffix?.$has(key)) pluginData = last.$get(key);
         last.$set(key, pluginData);
       } else if (pluginData === undefined) {
         // A style sheet that the server imports is loaded again for the browser.
-        pluginData = last.$get(last.$has(key) ? key : `${!isServerSide}:${path}`);
+        pluginData = last.$get(last.$has(key) ? key : `${!isServerSide}:${namespace}:${path}`);
       }
     }
 

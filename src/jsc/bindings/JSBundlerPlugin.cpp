@@ -603,7 +603,7 @@ void JSBundlerPlugin::finishCreation(JSC::VM& vm)
     this->putDirect(vm, Identifier::fromString(vm, String("onResolve"_s)), jsUndefined(), 0);
     this->putDirect(vm, Identifier::fromString(vm, String("onEndCallbacks"_s)), jsUndefined(), 0);
     this->putDirect(vm, Identifier::fromString(vm, String("promises"_s)), jsUndefined(), 0);
-    for (auto name : { "startMessages"_s, "dispose"_s, "lastAttributes"_s, "pendingRequests"_s, "runRequest"_s, "runOnResolveCallbacks"_s, "bindings"_s, "pluginData"_s, "lastPluginData"_s, "filesWithSuffix"_s, "loadPluginData"_s, "storePluginData"_s })
+    for (auto name : { "startMessages"_s, "dispose"_s, "lastAttributes"_s, "pendingRequests"_s, "runRequest"_s, "runOnResolveCallbacks"_s, "bindings"_s, "pluginData"_s, "lastPluginData"_s, "modulesWithSuffix"_s, "loadPluginData"_s, "storePluginData"_s })
         this->putDirect(vm, Identifier::fromString(vm, name), jsUndefined(), 0);
     Bun::reifyStaticPropertyTable(vm, JSBundlerPlugin::info(), JSBundlerPluginHashTable, *this);
 }

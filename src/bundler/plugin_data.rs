@@ -1,7 +1,9 @@
 //! `pluginData` goes from an `onResolve` result to `onLoad`, and from an `onLoad` result to the `onResolve` of each import.
 
+use bun_ast::{Loader, LoaderHashTable};
 use bun_collections::StringHashMap;
 use bun_resolver::PluginData;
+use bun_resolver::fs::PathResolverExt as _;
 use bun_threading::Guarded;
 
 use crate::bundle_v2::api::JSBundler::{Load, LoadOwner, Resolve, ResolveOwner, ResolveValue};
@@ -13,6 +15,7 @@ pub struct PluginDataSlots {
     /// By what tells modules apart. A module is loaded for the first answer that names it.
     first_answers: Guarded<StringHashMap<PluginData>>,
     /// By path. `--aot` has no parse task to carry the data, and loads each path once.
+    /// The one task of a page can be that of an import with a suffix, which has none.
     resolved: Guarded<StringHashMap<PluginData>>,
     loaded: Guarded<StringHashMap<PluginData>>,
 }
@@ -30,7 +33,7 @@ impl PluginDataSlots {
     }
 
     /// Runs on the plugins' thread, which can be thousands of answers ahead of the bundle thread.
-    pub(crate) fn add_resolve(&self, resolve: &mut Resolve) {
+    pub(crate) fn add_resolve(&self, resolve: &mut Resolve, loaders: &LoaderHashTable) {
         let (Some(data), ResolveValue::Success(answer)) = (resolve.returned_data, &resolve.value)
         else {
             return;
@@ -45,6 +48,7 @@ impl PluginDataSlots {
             return;
         }
 
+        let path_len = key.len();
         let record = &resolve.import_record;
         key.extend_from_slice(&[0, record.original_target as u8, record.kind as u8]);
         key.extend_from_slice(&answer.suffix);
@@ -55,7 +59,14 @@ impl PluginDataSlots {
         let mut first_answers = self.first_answers.lock();
         match first_answers.get(&key[..]) {
             Some(&first) => *self.free.lock() = resolve.returned_data.replace(first),
-            None => first_answers.put(&key, data),
+            None => {
+                first_answers.put(&key, data);
+                if answer.suffix.is_empty()
+                    && bun_paths::fs::Path::init(&answer.path).loader(loaders) == Some(Loader::Html)
+                {
+                    self.resolved.lock().put(&key[..path_len], data);
+                }
+            }
         }
     }
 
@@ -87,15 +98,13 @@ impl Resolve<'_> {
 
 impl Load<'_> {
     pub fn plugin_data(&self, slots: &PluginDataSlots) -> Option<PluginData> {
-        match &self.owner {
-            LoadOwner::Bundle(task) => task.plugin_data,
-            LoadOwner::Waiter {
-                namespace, path, ..
-            } => slots
-                .resolved
-                .lock()
-                .get(&key(namespace, path)[..])
-                .copied(),
+        if let LoadOwner::Bundle(task) = &self.owner
+            && (task.plugin_data.is_some() || self.path_loader != Some(Loader::Html))
+        {
+            return task.plugin_data;
         }
+        let path = self.owner.path();
+        let key = key(path.namespace, path.text);
+        slots.resolved.lock().get(&key[..]).copied()
     }
 }

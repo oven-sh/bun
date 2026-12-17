@@ -2129,6 +2129,19 @@ describe("bundler", () => {
       expect(kept).toBeLessThan(count / 2);
     });
 
+    test("a page that is first imported with a suffix gets the pluginData of its plain import", async () => {
+      const seen: unknown[] = [];
+      await build({ "entry.js": `import "page?raw"; import "page"`, "a.html": `` }, (build, root) => {
+        build.onResolve({ filter: /^page/ }, ({ path }) => ({
+          path: join(root, "a.html"),
+          suffix: path.slice(4),
+          pluginData: path,
+        }));
+        build.onLoad({ filter: /\.html$/ }, args => (seen.push(args.pluginData), { contents: "", loader: "js" }));
+      });
+      expect(seen).toEqual(["page"]);
+    });
+
     test("the server and the browser each get their own pluginData for one file", async () => {
       const files = {
         "entry.js": `import page from "./index.html"; import "./shared.js"; console.log(page)`,

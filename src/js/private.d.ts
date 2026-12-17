@@ -774,10 +774,10 @@ declare namespace $Node {
     dispose: ((running?: PromiseLike<unknown>[]) => void) | undefined;
     /** By module. The dev server loads a changed file again without an import. */
     lastAttributes: Map<string, Record<string, string>> | undefined;
-    /** As `lastAttributes`, by side and path. Only in the dev server. */
+    /** As `lastAttributes`, by side and module. Only in the dev server. */
     lastPluginData: Map<string, unknown> | undefined;
     /** Keys of `lastPluginData`. An import with a suffix loads the plain module again, which keeps its data. */
-    filesWithSuffix: Set<string> | undefined;
+    modulesWithSuffix: Set<string> | undefined;
     bindings: Pick<
       $Bindgen.Exports["bundler_plugin.bind.ts"],
       "importAttributes" | "suffix" | "buildId" | "pluginDataIndex" | "placePluginData" | "isForDevServer"

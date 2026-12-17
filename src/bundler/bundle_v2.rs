@@ -1303,7 +1303,7 @@ pub mod bv2_impl {
             /// Task driving an onLoad plugin invocation for one source file.
             pub struct Load<'a> {
                 pub bv2: *mut BundleV2<'static>,
-                path_loader: Option<Loader>,
+                pub(crate) path_loader: Option<Loader>,
                 pub value: LoadValue,
                 /// As `Resolve::messages`.
                 pub messages: Vec<bun_ast::Msg>,
@@ -4515,7 +4515,8 @@ pub mod bv2_impl {
             {
                 resolve.value = jsc_api::JSBundler::ResolveValue::Err(error);
             }
-            self.plugin_data.add_resolve(&mut resolve);
+            self.plugin_data
+                .add_resolve(&mut resolve, &self.transpiler.options.loaders);
             if let jsc_api::JSBundler::ResolveOwner::Waiter(waiter) = resolve.owner {
                 // SAFETY: as in `on_load_async`.
                 unsafe { waiter.as_ref() }

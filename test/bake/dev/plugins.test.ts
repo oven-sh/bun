@@ -127,6 +127,34 @@ for (const plainData of [undefined, "plain"]) {
     },
   });
 }
+devTest("a virtual module keeps its pluginData when it is also imported with a suffix", {
+  framework: minimalFramework,
+  pluginFile: `
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          build.onResolve({ filter: /^virtual/ }, ({ path }) => ({ path: 'a', namespace: 'v', suffix: path.slice(7), pluginData: path }));
+          build.onLoad({ filter: /./, namespace: 'v' }, args => ({ contents: String(args.pluginData), loader: 'text' }));
+        },
+      }
+    ];
+  `,
+  files: {
+    "other.ts": `export {};`,
+    "routes/index.ts": `
+      import 'virtual?first';
+      import value from 'virtual';
+      import '../other';
+      export default () => new Response(value);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("virtual");
+    await dev.write("other.ts", `import 'virtual?later';`);
+    await dev.fetch("/").equals("virtual");
+  },
+});
 devTest('both loads of a "use client" module get its attributes and pluginData', {
   framework: minimalFramework,
   pluginFile: `
@@ -154,7 +182,7 @@ devTest('both loads of a "use client" module get its attributes and pluginData',
     await dev.fetch("/").equals(["server,32,data", "client,32,data"]);
   },
 });
-devTest("pluginData does not outlast its bundle", {
+devTest("the pluginData from onLoad does not outlast its bundle", {
   framework: minimalFramework,
   pluginFile: `
     globalThis.returned = [];
@@ -167,11 +195,13 @@ devTest("pluginData does not outlast its bundle", {
             return { contents: 'export { default } from "virtual-' + text + '"', pluginData: text === '0' ? 'first' : undefined };
           });
           build.onResolve({ filter: /^virtual-/ }, args => {
-            const pluginData = { text: args.path + ' ' + args.pluginData };
-            returned.push(new WeakRef(pluginData));
-            return { path: args.path, namespace: 'v', pluginData };
+            return { path: args.path, namespace: 'v', pluginData: args.path + ' ' + args.pluginData };
           });
-          build.onLoad({ filter: /./, namespace: 'v' }, args => ({ contents: args.pluginData.text, loader: 'text' }));
+          build.onLoad({ filter: /./, namespace: 'v' }, args => {
+            const pluginData = {};
+            returned.push(new WeakRef(pluginData));
+            return { contents: args.pluginData, loader: 'text', pluginData };
+          });
         },
       }
     ];

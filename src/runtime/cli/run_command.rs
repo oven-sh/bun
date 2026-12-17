@@ -1675,6 +1675,7 @@ fn unsettled_entry_point(vm: &VirtualMachine, global: &JSGlobalObject, prints: b
             if !report_rejected_entry_point(vm, global, promise) {
                 exit_with_unhandled_note(vm);
             }
+            vm.tick();
         }
     };
     // As in Node, 'beforeExit' comes again only behind work of the loop.
@@ -1686,7 +1687,8 @@ fn unsettled_entry_point(vm: &VirtualMachine, global: &JSGlobalObject, prints: b
             vm.tick();
             report_rejection();
             if vm.is_event_loop_alive() {
-                vm.auto_tick_active();
+                // `auto_tick_active` would sleep after an immediate that settles the promise.
+                vm.event_loop().auto_tick();
                 report_rejection();
                 loop_was_alive = true;
             }

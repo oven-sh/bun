@@ -296,6 +296,12 @@ describe("an option that bunfig.toml or a --jsx-* flag states is not taken from 
       [`jsxImportSource = "stated"`, [], "stated jsx", `stated ${call}`],
       [`smol = false`, ["--jsx-import-source=stated"], "stated jsx", `stated ${call}`],
       [`jsx = "react"\njsxFactory = "stated"`, [], "stated", `stated("div"`],
+      [
+        `jsxImportSource = "stated"`,
+        ["--tsconfig-override=./tsconfig.json"],
+        "from-tsconfig jsx",
+        `from-tsconfig ${call}`,
+      ],
       // The mode of the server decides between jsx and jsxDEV.
       [`jsx = "react-jsx"`, [], "from-tsconfig jsx", `from-tsconfig ${call}`],
       [`jsx = "react-jsxDEV"`, [], "from-tsconfig jsxDEV", `from-tsconfig ${call}`],
@@ -321,8 +327,8 @@ describe("an option that bunfig.toml or a --jsx-* flag states is not taken from 
         cwd: String(dir),
         stderr: "pipe",
       });
-      const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ stdout, exitCode }).toEqual({ stdout: `${onServer}\n${inPage}\n`, exitCode: 0 });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, exitCode }, stderr).toEqual({ stdout: `${onServer}\n${inPage}\n`, exitCode: 0 });
     });
   });
 

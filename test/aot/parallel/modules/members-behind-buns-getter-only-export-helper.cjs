@@ -21,5 +21,5 @@ for (let i = 0; i < 4; i++) {
   if (i === 1) changed.count = "stored";
   if (i === 2) Object.defineProperty(changed, "add", { value: (a, b) => a * b });
   if (i === 3) delete changed.count;
-  console.log(only_read.add(i, 5), only_read.count, { ...only_read }.count, changed.add(i, 5), changed.count);
+  console.log((0, only_read.add)(i, 5), only_read.count, { ...only_read }.count, changed.add(i, 5), changed.count);
 }

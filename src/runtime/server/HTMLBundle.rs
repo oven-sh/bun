@@ -415,7 +415,10 @@ impl Route {
             }
         }
 
-        if let Some(jsx) = &args.jsx {
+        // `--tsconfig-override` wins over these on the server, and a page doesn't read it.
+        if let Some(jsx) = &args.jsx
+            && args.tsconfig_override.is_none()
+        {
             config.jsx = bun_options_types::schema::api::Jsx {
                 side_effects: config.jsx.side_effects,
                 ..jsx.clone()

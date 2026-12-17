@@ -111,7 +111,9 @@ impl Framework {
         out.sync_resolver_opts();
 
         out.configure_from_tsconfig();
-        if let Some(jsx) = &cli_args.jsx {
+        if let Some(jsx) = &cli_args.jsx
+            && cli_args.tsconfig_override.is_none()
+        {
             out.inherit_stated_jsx(jsx);
         }
         out.configure_defines()?;

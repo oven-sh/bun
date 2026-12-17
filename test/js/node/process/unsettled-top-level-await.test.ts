@@ -189,21 +189,34 @@ console.log("after");
     expect({ ...result, stderr: "" }).toEqual({ stdout: "", stderr: "", exitCode: 1, signalCode: null });
   });
 
-  test.each(["", "await Bun.sleep(1);"])("a resumed module's error ends a loop that is alive: %j", async wait => {
-    const source = `await new Promise(resolve => process.once("beforeExit", resolve));
+  test.each(["", "await Bun.sleep(1);", "await new Promise(setImmediate);"])(
+    "a resumed module's error ends a loop that is alive: %j",
+    async wait => {
+      const source = `await new Promise(resolve => process.once("beforeExit", resolve));
 setInterval(() => {}, 1e6);
 ${wait}
 throw new Error("boom");`;
-    expect(await run({ "a.mjs": source }, ["a.mjs"])).toMatchObject({
-      stderr: expect.stringContaining("error: boom"),
-      exitCode: 1,
-    });
-  });
+      expect(await run({ "a.mjs": source }, ["a.mjs"], { BUN_GC_TIMER_DISABLE: "1" })).toMatchObject({
+        stderr: expect.stringContaining("error: boom"),
+        exitCode: 1,
+      });
+    },
+  );
 
   test("a resumed module's error lets an 'uncaughtException' listener finish its work", async () => {
     const source = `process.on("uncaughtException", error => setTimeout(() => console.log(error.message)));
 await new Promise((_, reject) => process.once("beforeExit", () => reject(new Error("handled"))));`;
     expect(await run({ "a.mjs": source }, ["a.mjs"])).toMatchObject({ stdout: "handled\n", stderr: "", exitCode: 0 });
+  });
+
+  test("a resumed module's error does not stall an async 'uncaughtException' listener", async () => {
+    const source = `process.on("uncaughtException", async () => { await null; process.exit(2); });
+await new Promise(resolve => process.once("beforeExit", resolve));
+setInterval(() => {}, 1e6);
+await Bun.file(import.meta.path).text();
+throw new Error("handled");`;
+    const result = await run({ "a.mjs": source }, ["a.mjs"], { BUN_GC_TIMER_DISABLE: "1" });
+    expect(result).toMatchObject({ stderr: "", exitCode: 2 });
   });
 
   test("a resumed module does not wait for an unref'd timer", async () => {

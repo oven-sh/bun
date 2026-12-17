@@ -108,6 +108,40 @@ test.concurrent("an ES module that is being loaded and that throws", async () =>
   expect({ lines, exitCode }).toEqual({ lines: ["b", "c caught from b"], exitCode: 1 });
 });
 
+test.concurrent("an ES module that is being loaded and that cannot be linked", async () => {
+  const result = await run({
+    ...insideAnotherRequire,
+    "main.mjs": `
+      import { createRequire } from "node:module";
+      process.on("unhandledRejection", error => console.log("unhandled", error.name));
+      await import("./entry.mjs").catch(error => console.log("import()", error.name));
+      await new Promise(resolve => setImmediate(resolve));
+      try {
+        createRequire(import.meta.url)("./b.mjs");
+      } catch (error) {
+        console.log("second require()", error.name);
+      }
+      await import("./b.mjs").catch(error => console.log("second import()", error.name));
+    `,
+    "entry.mjs": main,
+    "a.cjs": `try { require("./x.mjs"); } catch (error) { console.log("a caught", error.name); }`,
+    "c.cjs": `try { require("./b.mjs"); } catch (error) { console.log("c caught", error.name); }`,
+    "b.mjs": `import { missing } from "./d.mjs"; console.log("b", missing);`,
+    "d.mjs": `export const d = 1;`,
+  });
+  expect(result).toEqual({
+    lines: [
+      "c caught SyntaxError",
+      "a caught SyntaxError",
+      "import() SyntaxError",
+      "second require() SyntaxError",
+      "second import() SyntaxError",
+    ],
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 test.concurrent("an ES module that is being loaded and that awaits is refused, and its graph runs once", async () => {
   const { lines, exitCode } = await run({
     "main.mjs": `import "./c.cjs"; import "./b.mjs"; console.log("main");`,

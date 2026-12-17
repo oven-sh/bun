@@ -7088,7 +7088,8 @@ pub(crate) mod __gated_printer {
             Some(Expr::init(E::ImportIdentifier::new(binding), target.loc))
         }
 
-        /// `typeof X === "undefined" || ... ? Object : X.a.b` in decorator metadata, where the linker looked into `X`.
+        /// `typeof X === "undefined" || ... ? Object : X.a.b` in decorator metadata, where `X` is in the bundle.
+        /// As in tsc's code for a type that it cannot resolve, a value that is not a function gives `Object`.
         #[cold]
         fn try_to_print_dotted_type(
             &mut self,
@@ -7103,13 +7104,33 @@ pub(crate) mod __gated_printer {
             let ExprData::EUnary(type_of) = guard.data else {
                 return false;
             };
-            if !(type_of.flags).contains(E::UnaryFlags::GUARDS_IMPORT_PROPERTY_USE)
-                || !self.has_import_member_bindings(type_of.value)
-            {
+            if !(type_of.flags).contains(E::UnaryFlags::GUARDS_IMPORT_PROPERTY_USE) {
                 return false;
             }
 
+            use js_ast::symbol::Kind;
+            debug_assert!(level.lt(Level::Conditional));
             let key = js_ast::dotted_type::key(e.no);
+            if !self.has_import_member_bindings(type_of.value) {
+                // These are there whether or not a type names them, and give the same value as in `bun run`.
+                if let None | Some(Kind::Import | Kind::TsNamespace) =
+                    self.kind_of_export(type_of.value)
+                {
+                    return false;
+                }
+                self.print(b"typeof ");
+                self.print_expr(type_of.value, Level::Postfix, ExprFlag::none());
+                for name in js_ast::dotted_type::names(&key).into_iter().flatten() {
+                    self.print(b"?.");
+                    self.print_identifier(name);
+                }
+                self.print_whitespacer(ws!(b" == \"function\" ? "));
+                self.print_expr(e.no, Level::Yield, ExprFlag::none());
+                self.print_whitespacer(ws!(b" : "));
+                self.print_expr(e.yes, Level::Yield, ExprFlag::none());
+                return true;
+            }
+
             let names_no_value = self.import_member_binding(type_of.value, &key).is_some();
             if names_no_value {
                 self.print_expr(e.yes, level, flags);
@@ -7117,12 +7138,25 @@ pub(crate) mod __gated_printer {
             }
 
             // In an import cycle the export may not be initialized yet, and then `typeof` throws too.
-            debug_assert!(level.lt(Level::Conditional));
-            self.print_whitespacer(ws!(b"(() => { try { return "));
+            self.print_whitespacer(ws!(b"(() => { try { "));
+            let export =
+                (e.no.data.e_dot()).and_then(|it| self.import_member_binding(it.target, &it.name));
+            if export.and_then(|it| self.kind_of_export(it)) != Some(Kind::Class) {
+                self.print_whitespacer(ws!(b"if (typeof "));
+                self.print_expr(e.no, Level::Prefix, ExprFlag::none());
+                self.print_whitespacer(ws!(b" == \"function\") "));
+            }
+            self.print_whitespacer(ws!(b"return "));
             self.print_expr(e.no, Level::Lowest, ExprFlag::none());
             self.print_whitespacer(ws!(b" } catch {} })() ?? "));
             self.print_expr(e.yes, Level::NullishCoalescing, ExprFlag::none());
             true
+        }
+
+        /// `Import` if the linker did not bind `import` to a declaration.
+        fn kind_of_export(&self, import: Expr) -> Option<js_ast::symbol::Kind> {
+            let export = self.symbols().follow(self.import_ref(import)?);
+            Some(self.symbols().get_const(export)?.kind)
         }
 
         #[cold]

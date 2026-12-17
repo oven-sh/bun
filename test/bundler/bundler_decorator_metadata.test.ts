@@ -1332,7 +1332,7 @@ describe("bundler", () => {
     itBundled(`decorator_metadata/DottedTypeKeepsOnlyWhatItNames${name}`, {
       files: {
         "/entry.ts": /* ts */ `
-          import { z, Types, Services, Dynamic, Kind } from "./lib";
+          import { z, Types, Services, Dynamic } from "./lib";
           import { promises } from "node:fs";
           Reflect.metadata = (key, types) => () => {
             if (key === "design:paramtypes") console.log(types.map(type => type.id ?? type.name ?? type).join());
@@ -1340,7 +1340,7 @@ describe("bundler", () => {
           function d1() {}
           class Foo {
             @d1 types(a: z.infer<1>, b: Types.Type, c: Types.Type.Inner, d: Services.Type, e: promises.FileHandle) {}
-            @d1 values(a: Services.Users, b: Services.Users.Inner, c: Dynamic.Router, d: Kind.A) {}
+            @d1 values(a: Services.Users, b: Services.Users.Inner, c: Dynamic.Router, d: Services.User) {}
           }
           console.log(z.object());
         `,
@@ -1349,23 +1349,29 @@ describe("bundler", () => {
           export * as Types from "./types";
           export * as Services from "./services";
           export * as Dynamic from "./dynamic";
-          export enum Kind { A = "a" }
         `,
-        "/z.ts": `export type infer<T> = T; export const object = () => "object"; export const unused = "REMOVE";`,
-        "/types.ts": `export interface Type {} export const unused = "REMOVE";`,
+        "/z.ts": `export type infer<T> = { a: T }; export const object = () => "object"; export const unused = "REMOVE";`,
+        "/types.ts": /* ts */ `
+          export interface Type {}
+          export namespace Type { export interface Inner {} }
+          export const unused = "REMOVE";
+        `,
         "/services.ts": /* ts */ `
           export { Type } from "./types";
-          export class Users { static id = "users"; static Inner = { id: "inner" } }
+          export class Users { static id = "users" }
+          export namespace Users { export class Inner { static id = "inner" } }
+          export const User = { id: "schema" };
+          export type User = { name: string };
           export const unused = "REMOVE";
         `,
         "/dynamic.ts": `export * from "./router.cjs";`,
-        "/router.cjs": `module.exports = { Router: { id: "router" } };`,
+        "/router.cjs": `class Router { static id = "router" } module.exports = { Router };`,
         "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
       },
       ...options,
       target: "node",
       dce: true,
-      run: { stdout: "Object,Object,Object,Object,Object\nusers,inner,router,a\nobject" },
+      run: { stdout: "Object,Object,Object,Object,Object\nusers,inner,router,Object\nobject" },
     });
   }
 
@@ -1379,6 +1385,28 @@ describe("bundler", () => {
         export const dec = () => {};
       `,
       "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+    });
+
+    itBundled("decorator_metadata/DottedTypeIsAlwaysAConstructor", {
+      files: {
+        ...entry(`
+          import { Kind, Enums, Client } from "./lib";
+          class A { @dec method(a: Client.Options, b: Client.Failure) {} }
+          // tsc has the types to tell that these are String.
+          Reflect.metadata = (key, types) => () => {
+            if (key === "design:paramtypes") console.log(types.map(type => typeof type).join());
+          };
+          class B { @dec method(a: Kind.A, b: Enums.Role, c: Enums.Role.Admin) {} }
+        `),
+        "/lib.ts": /* ts */ `
+          export * as Enums from "./enums";
+          export enum Kind { A = "a" }
+          export class Client { static Options = { name: "value" } }
+          export namespace Client { export interface Options {} export class Failure {} }
+        `,
+        "/enums.ts": `export enum Role { Admin = "admin" }`,
+      },
+      run: { stdout: "Object,Failure\nfunction,function,function" },
     });
 
     itBundled("decorator_metadata/DottedTypeOfImportStarWithDynamicExports", {

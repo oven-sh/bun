@@ -669,6 +669,10 @@ it("Readable.fromWeb: what a _destroy() callback throws is an uncaught exception
           readable._destroy(null, () => {
             throw new Error("from the callback");
           });
+          // Here something is, and the callback runs once cancel() has settled.
+          Readable.fromWeb(new ReadableStream())._destroy(null, () => {
+            throw new Error("from the callback after cancel()");
+          });
           setImmediate(() => console.log(JSON.stringify(log)));
         });
       `,
@@ -678,7 +682,7 @@ it("Readable.fromWeb: what a _destroy() callback throws is an uncaught exception
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ log: JSON.parse(stdout.trim() || "null"), stderr }).toEqual({
-    log: ["uncaughtException: from the callback"],
+    log: ["uncaughtException: from the callback", "uncaughtException: from the callback after cancel()"],
     stderr: "",
   });
   expect(exitCode).toBe(0);

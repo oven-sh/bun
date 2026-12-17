@@ -4641,6 +4641,7 @@ describe.concurrent("uncaughtException from socket listeners", () => {
       const env = { ...tlsEnv, REPORT_ERROR: kind };
       expect(await runFixture("every-site", env, preload)).toEqual({
         stdout: JSON.stringify([
+          "uncaught:connect",
           "uncaught:connection",
           "uncaught:data",
           "uncaught:onread buffer",

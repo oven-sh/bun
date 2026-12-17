@@ -1,8 +1,8 @@
-// Each listener and callback that node:net and node:tls call from a socket event throws once: 'connection',
+// Listeners and callbacks that node:net and node:tls call from a socket event throw once each: 'connect', 'connection',
 // 'data', onread.callback with a buffer and with a buffer function that returns none, 'secureConnection',
 // 'secureConnect' and checkServerIdentity. Each must reach uncaughtException, and nothing else.
 // TLS_FIXTURE is the JSON-encoded { cert, key } pair to serve with.
-// node: ["uncaught:connection","uncaught:data","uncaught:onread buffer","uncaught:onread function",
+// node: ["uncaught:connect","uncaught:connection","uncaught:data","uncaught:onread buffer","uncaught:onread function",
 //        "uncaught:secureConnection","uncaught:secureConnect","uncaught:checkServerIdentity"]
 const net = require("node:net");
 const tls = require("node:tls");
@@ -16,6 +16,18 @@ const onError = e => ev.push("socket-error:" + e.message);
 async function listening(server) {
   await once(server.listen(0, "127.0.0.1"), "listening");
   return server.address().port;
+}
+
+async function connect() {
+  const server = net.createServer(socket => socket.on("error", onError).resume());
+  const client = net.connect(await listening(server), "127.0.0.1");
+  client.on("error", onError);
+  client.on("connect", () => {
+    setImmediate(() => client.destroy());
+    throw new Error("connect");
+  });
+  await once(client, "close");
+  server.close();
 }
 
 async function connectionAndData() {
@@ -59,7 +71,11 @@ async function handshake(message, options, listen) {
   };
   // What the teardown below does to the other side is not the subject.
   let over = false;
-  const onHandshakeError = e => over || onError(e);
+  const onHandshakeError = e => {
+    if (over) return;
+    onError(e);
+    thrown.resolve();
+  };
   const server = tls.createServer(cert, socket => socket.on("error", onHandshakeError));
   const client = tls.connect({
     port: await listening(server),
@@ -77,6 +93,7 @@ async function handshake(message, options, listen) {
 }
 
 (async () => {
+  await connect();
   await connectionAndData();
   await onread(Buffer.alloc(16), "onread buffer");
   await onread(() => null, "onread function");

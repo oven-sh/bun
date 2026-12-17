@@ -122,10 +122,16 @@ class ReadableFromWeb extends Readable {
   }
 
   _destroy(error: Error | null, callback: $Node.ErrorCallback) {
+    // As in Node, a cancel() that rejects doesn't error the Readable, and what the callback throws is an uncaught exception.
+    const done = () => {
+      try {
+        callback(error);
+      } catch (error) {
+        reportUncaughtException(error);
+      }
+    };
     if (!this.#closed) {
       this.#closed = true;
-      // As in Node, a cancel() that rejects doesn't error the Readable.
-      const done = () => callback(error);
       var reader = this.#reader;
       if (reader) {
         this.#reader = undefined;
@@ -141,11 +147,7 @@ class ReadableFromWeb extends Readable {
         }
       }
     }
-    try {
-      callback(error);
-    } catch (error) {
-      reportUncaughtException(error);
-    }
+    done();
   }
 }
 

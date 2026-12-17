@@ -4819,6 +4819,28 @@ impl NodeFS {
         })
     }
 
+    /// A device has no size, so its copy is an empty file, as in libuv.
+    #[cfg(unix)]
+    fn copy_device(
+        dest: &ZStr,
+        mode: Mode,
+        copy_mode: constants::Copyfile,
+    ) -> Maybe<ret::CopyFile> {
+        let is_file_or_missing =
+            sys::stat(dest).map_or(true, |stat| sys::S::ISREG(stat.st_mode as _));
+        if copy_mode.is_force_clone() || !is_file_or_missing {
+            return Err(sys::Error::from_code(E::ENOTSUP, sys::Tag::copyfile));
+        }
+        let exclusive = if copy_mode.shouldnt_overwrite() {
+            sys::O::EXCL
+        } else {
+            0
+        };
+        let dest = sys::open(dest, sys::O::CREAT | sys::O::WRONLY | exclusive, mode)?;
+        drop(CopyDest::new(sys::File::from_fd(dest), mode));
+        Ok(())
+    }
+
     /// https://github.com/libuv/libuv/pull/2233
     /// https://github.com/pnpm/pnpm/issues/2761
     /// https://github.com/libuv/libuv/pull/2578
@@ -4846,6 +4868,9 @@ impl NodeFS {
                     Err(err) => return Err(err.with_path(src)),
                 };
 
+                if sys::S::ISCHR(stat_.st_mode as _) {
+                    return Self::copy_device(dest, stat_.st_mode as Mode, args.mode);
+                }
                 if !sys::S::ISREG(stat_.st_mode as u32) {
                     return Err(sys::Error {
                         errno: SystemErrno::ENOTSUP as _,
@@ -4940,6 +4965,9 @@ impl NodeFS {
                 Ok(result) => result,
                 Err(err) => return Err(err),
             };
+            if sys::S::ISCHR(stat_.st_mode as _) {
+                return Self::copy_device(dest, stat_.st_mode as Mode, args.mode);
+            }
             if !sys::S::ISREG(stat_.st_mode as u32) {
                 return Err(sys::Error {
                     errno: SystemErrno::EOPNOTSUPP as _,
@@ -5033,6 +5061,9 @@ impl NodeFS {
 
             let stat_ = sys::fstat(src_fd)?;
 
+            if sys::S::ISCHR(stat_.st_mode as _) {
+                return Self::copy_device(dest, stat_.st_mode as Mode, args.mode);
+            }
             if !sys::S::ISREG(stat_.st_mode as u32) {
                 return Err(sys::Error {
                     errno: SystemErrno::ENOTSUP as _,

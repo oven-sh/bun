@@ -695,6 +695,41 @@ describe.concurrent("fs.promises.cp recursive rejects an empty destination with 
   });
 });
 
+describe.skipIf(isWindows)("a device is copied as an empty file", () => {
+  const copies = {
+    "fs.copyFileSync": fs.copyFileSync,
+    "fs.promises.copyFile": fs.promises.copyFile,
+    "fs.cpSync": fs.cpSync,
+    "fs.promises.cp": fs.promises.cp,
+  };
+
+  // /dev/zero never ends.
+  test.each(Object.keys(copies).flatMap(name => ["/dev/null", "/dev/zero"].map(device => [name, device])))(
+    "%s from %s",
+    async (name, device) => {
+      using dir = tempDir("cp-device", { "existing.txt": "keep" });
+      for (const dest of [join(String(dir), "existing.txt"), join(String(dir), "new.txt")]) {
+        await copies[name](device, dest);
+        const stat = fs.statSync(dest);
+        expect({ isFile: stat.isFile(), size: stat.size }).toEqual({ isFile: true, size: 0 });
+      }
+    },
+  );
+
+  test("COPYFILE_EXCL keeps an existing file", () => {
+    using dir = tempDir("cp-device-excl", { "existing.txt": "keep" });
+    const dest = join(String(dir), "existing.txt");
+    expect(() => fs.copyFileSync("/dev/null", dest, fs.constants.COPYFILE_EXCL)).toThrow(
+      expect.objectContaining({ code: "EEXIST" }),
+    );
+    expect(fs.readFileSync(dest, "utf8")).toBe("keep");
+  });
+
+  test("a device is not copied onto a device", () => {
+    expect(() => fs.copyFileSync("/dev/zero", "/dev/null")).toThrow(expect.objectContaining({ code: "ENOTSUP" }));
+  });
+});
+
 test.skipIf(!isLinux)("fs.cp and fs.copyFile create the destination with the source file's mode", async () => {
   using dir = tempDir("cp-dest-mode", {});
   const destNames = ["dest-copyFile.bin", "dest-cp.bin"];

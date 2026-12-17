@@ -2608,7 +2608,7 @@ describe.concurrent("bundledDependencies", () => {
       cmd: [bunExe(), "install", ...args],
       cwd: packageDir,
       env,
-      stdout: "pipe",
+      stdout: "ignore",
       stderr: "pipe",
     });
     const [err, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);

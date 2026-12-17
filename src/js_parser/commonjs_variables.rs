@@ -1,6 +1,8 @@
 //! What `exports` and `module` refer to in a file.
 
-use bun_ast::symbol::Kind;
+use bun_ast::G::Decl;
+use bun_ast::b::B as BData;
+use bun_ast::symbol::{Kind, follow_symbols};
 use bun_ast::{Expr, ExprData, OpCode, Range, Ref, Stmt, StmtData};
 use bun_core::strings;
 
@@ -23,11 +25,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 || strings::contains(self.source.contents(), b"module"));
     }
 
-    /// After "var exports = {}" or "var module = {}", "exports" is not "module.exports". `stmts` are not visited yet.
-    pub(crate) fn scan_for_rebound_exports_and_module(&mut self, stmts: &[Stmt]) {
-        if (self.is_redeclared(b"exports", self.exports_ref)
-            && !self.var_exports_keeps_value(stmts))
-            || self.is_redeclared(b"module", self.module_ref)
+    /// After "var exports = {}", "exports" is not "module.exports". Runs after `scan_for_hidden_module`, before `stmts` are visited.
+    pub(crate) fn scan_for_rebound_exports(&mut self, stmts: &[Stmt]) {
+        if self.is_redeclared(b"exports", self.exports_ref)
+            && (self.is_module_hidden || !self.var_exports_keeps_value(stmts))
         {
             self.deoptimize_common_js_named_exports();
         }
@@ -40,8 +41,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             matches!(expr.data, ExprData::EIdentifier(id)
             if (self.module_scope().members.get(self.load_name_from_ref(id.ref_))).is_some_and(|it| it.ref_ == self.module_ref))
         };
-        let keeps_value = |decl: &bun_ast::G::Decl| {
-            matches!(decl.binding.data, bun_ast::b::B::BIdentifier(id) if id.r#ref == self.exports_ref)
+        let keeps_value = |decl: &Decl| {
+            matches!(decl.binding.data, BData::BIdentifier(id) if id.r#ref == self.exports_ref)
                 && decl.value.is_none_or(|it| matches!(it.data, ExprData::EDot(e) if e.name.slice() == b"exports" && is_module(e.target)))
         };
         (self.symbols.iter().filter(|it| it.original_name == b"exports")).count() == 1
@@ -52,6 +53,33 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn is_redeclared(&self, name: &[u8], ref_: Ref) -> bool {
         let member = self.module_scope().members.get(name);
         member.is_some_and(|member| member.ref_.eql(ref_) && !member.loc.is_empty())
+    }
+
+    /// "var module" keeps the value of the CommonJS wrapper's parameter, and "var module = {}" hides it.
+    /// `stmts` are those of the file, before the visit pass.
+    pub(crate) fn scan_for_hidden_module(&mut self, stmts: &[Stmt]) {
+        if !self.is_redeclared(b"module", self.module_ref) {
+            return;
+        }
+        let is_module = |ref_| follow_symbols(&self.symbols, ref_).eql(self.module_ref);
+        // Each declaration has its own symbol, linked to that of the last one.
+        let linked = (self.symbols.iter())
+            .filter(|symbol| symbol.has_link() && is_module(symbol.link.get()))
+            .count();
+        let without_value = (stmts.iter())
+            .filter_map(|stmt| match stmt.data {
+                StmtData::SLocal(local) => Some(local),
+                _ => None,
+            })
+            .map(|local| {
+                let is_bare = |decl: &&Decl| {
+                    decl.value.is_none()
+                        && matches!(decl.binding.data, BData::BIdentifier(id) if is_module(id.r#ref))
+                };
+                local.decls.iter().filter(is_bare).count()
+            })
+            .sum::<usize>();
+        self.is_module_hidden = without_value < linked + 1;
     }
 
     /// Removing a dead clause must not turn a CommonJS file into an ES module.

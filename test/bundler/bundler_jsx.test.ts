@@ -1520,6 +1520,13 @@ describe("bundler", () => {
       },
     });
 
+    test.each([`<li {...props} {key} />`, `<li {...props} key={key} />`])("Bun.Transpiler accepts %s", code => {
+      const transpiler = new Bun.Transpiler({ loader: "jsx", tsconfig: { compilerOptions: { jsx: "react" } } });
+      expect(transpiler.transformSync(`/** @jsxRuntime automatic */ export default ${code}`)).toMatch(
+        /\("li", \{\s+\.\.\.props,\s+key\s+\}/,
+      );
+    });
+
     // key-after-spread falls back to `createElement` from the bare JSX package,
     // which is a second synthesized JsxImport part. When the only reference is
     // inside a dead function, that import must go too.

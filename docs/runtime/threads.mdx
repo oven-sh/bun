@@ -776,7 +776,7 @@ await new Thread(async () => {
 
 The thread that settles the promise must then wait with `asyncJoin()`. If it calls `join()`, neither can continue.
 
-A PostgreSQL or MySQL transaction of `Bun.SQL` doesn't keep its thread alive between queries either. If it waits for only such a promise, the thread ends, the server rolls it back, and `begin()` rejects with `Connection closed because its thread has ended`. Wait with `await new Thread(() => promise).asyncJoin()` instead. A timer isn't enough here: your code would continue on the other thread, where its next query gets a `ConcurrentAccessError`.
+A transaction of `Bun.SQL` can wait for such a promise. Your callback [continues on the other thread](#promises), where its next query gets a `ConcurrentAccessError`. While it's open, the transaction keeps its thread alive for `connectionTimeout` after each query, or for 30 seconds with SQLite or if that's `0` or not set. If the thread then has nothing else to wait for, it ends and the transaction is rolled back. With PostgreSQL and MySQL, `begin()` rejects with `Connection closed because its thread has ended`. To stay on your thread, or to wait longer, use `await new Thread(() => promise).asyncJoin()`.
 
 An idle socket that is unref'd emits `"error"` with `ECONNRESET` and then `"close"`, but no `"end"`. A `for await`, `pipeline()`, `once(socket, "end")` or HTTP request that is waiting on it fails. That thread doesn't report the error as uncaught, because the main thread would have exited in its place. If `fn` rejects with it, `asyncJoin()` does too, and on any other thread it's an ordinary error. If `fn` waits for `"end"` and not for `"error"`, it never settles, and `asyncJoin()` hangs.
 

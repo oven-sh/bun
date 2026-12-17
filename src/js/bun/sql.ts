@@ -120,6 +120,8 @@ class Scope implements Target {
   resolve: ((value: unknown) => void) | null = null;
   reject: ((reason: unknown) => void) | null = null;
   failure: { error: unknown } | null = null;
+  /// of a transaction on a Thread
+  declare keepAlive: NodeJS.Timeout | undefined;
 
   constructor(client: Client, kind: Kind, parent: Scope | null, connection: PooledConnection | null) {
     this.client = client;
@@ -128,7 +130,10 @@ class Scope implements Target {
     this.kind = kind;
     this.parent = parent;
     this.connection = connection;
-    if (USES_THREADS) require("internal/threads").markAsOfThisThread(this);
+    if (USES_THREADS) {
+      require("internal/threads").markAsOfThisThread(this);
+      this.keepAlive = undefined;
+    }
   }
 }
 
@@ -256,6 +261,7 @@ function settleIfIdle(scope: Scope) {
 
 function forget(this: Scope, query: Query) {
   this.running.delete(query);
+  if (USES_THREADS) transactionOf(this).keepAlive?.refresh();
   settleIfIdle(this);
 }
 
@@ -374,6 +380,13 @@ function startNextTransaction(reservation: Scope) {
   }
 }
 
+function letThreadEnd(scope: Scope) {
+  if (scope.keepAlive !== undefined) {
+    clearTimeout(scope.keepAlive);
+    scope.keepAlive = undefined;
+  }
+}
+
 /// Over, in order: the end was answered, or release(). The connection goes back to where it came from.
 function leave(scope: Scope, prepared = false) {
   const connection = scope.connection;
@@ -382,6 +395,7 @@ function leave(scope: Scope, prepared = false) {
   }
   scope.connection = null;
   scope.accepting = false;
+  if (USES_THREADS) letThreadEnd(scope);
   abandonChildren(scope, null);
   const parent = scope.parent;
   if (parent !== null) {
@@ -406,6 +420,7 @@ function abandon(scope: Scope, err: Error | null) {
   }
   scope.connection = null;
   scope.accepting = false;
+  if (USES_THREADS) letThreadEnd(scope);
   scope.error ??= err;
   if (err !== null) {
     for (const query of scope.running) {
@@ -440,7 +455,7 @@ function onConnectionClosed(this: Scope, err: Error) {
   }
   if (USES_THREADS && require("internal/threads").isThreadEnding() && !this.pool.closed) {
     const message =
-      "Connection closed because its thread has ended. A promise that another thread settles doesn't keep a thread alive";
+      "Connection closed because its thread has ended. A promise that another thread settles doesn't keep a thread alive, and an idle transaction only does for connectionTimeout";
     err = withCause(this.pool.error("CONNECTION_CLOSED", message), err) as Error;
   }
   abandon(this, err);
@@ -549,6 +564,13 @@ async function run(scope: Scope, callback: TransactionCallback) {
       await finish(scope, false, undefined).$then(undefined, noop);
     }
     return settle(scope, scope.reject, refusal(scope));
+  }
+
+  if (USES_THREADS && scope.kind === Kind.transaction && require("internal/threads").onSpawnedThread()) {
+    // Not for ever: the thread that is to settle what the callback awaits may be joining this one.
+    const { options } = scope.client;
+    const ms = options.adapter !== "sqlite" && $getByIdDirect(options, "connectionTimeout");
+    scope.keepAlive = setTimeout(noop, Math.min(ms || 30 * 1000, 2 ** 31 - 1));
   }
 
   let result: unknown;

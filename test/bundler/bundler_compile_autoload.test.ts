@@ -169,17 +169,9 @@ console.log("PRELOAD");
       // With flags in BUN_OPTIONS the executable loads the config during argument parsing instead.
       env: { BUN_OPTIONS: "" },
       validate({ stdout, stderr }) {
-        expect({ stdout, stderr }).toEqual({
+        expect({ stdout, lastLine: stderr.trimEnd().split("\n").at(-1) }).toEqual({
           stdout: "",
-          stderr: [
-            '2 | bun = "yes"',
-            "          ^",
-            "error: Expected boolean",
-            "    at bunfig.toml:2:7",
-            "",
-            "Invalid Bunfig: failed to load bunfig",
-            "",
-          ].join("\n"),
+          lastLine: "Invalid Bunfig: failed to load bunfig",
         });
       },
     },

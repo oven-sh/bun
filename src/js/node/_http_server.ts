@@ -2986,7 +2986,7 @@ function unconsumeForListener(this: any, event) {
 }
 // A consumed socket emits only what the program pushed. uWS can't be fed, so a connection it has read nothing of changes parsers.
 function nativeSocketOnData(this: any, chunk: Buffer) {
-  if (!this.parser?._consumed || this[kHandle] === undefined || this[kHandedOff] || this.destroyed) return;
+  if (!this?.parser?._consumed || this[kHandle] === undefined || this[kHandedOff] || this.destroyed) return;
   if (this.bytesRead !== 0 || readOption(this, "encrypted")) return;
   const { server, timeout } = this;
   leaveNativeParser(this);

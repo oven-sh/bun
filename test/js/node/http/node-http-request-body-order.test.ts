@@ -390,4 +390,16 @@ describe.concurrent("a socket 'data' listener during a request body", () => {
        }`,
       [16 << 20],
     ));
+
+  test("can call the server's own listener without a receiver", () =>
+    expectLog(
+      `server.on("connection", socket => {
+         const [listener] = socket.listeners("data");
+         socket.removeListener("data", listener).on("data", chunk => listener(chunk));
+       });
+       const { client, req } = await post("Content-Length: 2");
+       req.on("data", chunk => log.push(String(chunk))).on("end", done);
+       client.write("ab");`,
+      ["ab"],
+    ));
 });

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 cd51bde09c9cfaf3b154a3bd1a1ad6e2daca9bdfb497c24c0d5f0892073076a5.
+// Written against that file with the SHA-256 bc288df8b14950973c3d4d84f649571777415d2eddbc07d919d9a8db425c399e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -3824,7 +3824,7 @@ function unconsumeForListener(this: $Node.HttpServerSocket, event: $Node.EventNa
 (unconsumeForListener as $Node.Listener).$ignoresNonReadEvents = true;
 // A consumed socket emits only what the program pushed. uWS can't be fed, so a connection it has read nothing of changes parsers.
 function nativeSocketOnData(this: any, chunk: Buffer) {
-  if (!this.parser?._consumed || this[kHandle] === undefined || this[kHandedOff] || this.destroyed) return;
+  if (!this?.parser?._consumed || this[kHandle] === undefined || this[kHandedOff] || this.destroyed) return;
   if (this.bytesRead !== 0 || readOption(this, "encrypted")) return;
   const { server, timeout } = this;
   leaveNativeParser(this);

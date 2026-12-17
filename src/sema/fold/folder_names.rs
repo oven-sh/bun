@@ -164,6 +164,7 @@ impl<'s> Folder<'_, 's> {
         let Some((obj, MemberKey::Name(name))) = hir.member_key(e) else {
             if let Some((obj, _)) = hir.member_key(e)
                 && let Some(&state) = self.path_states.get(&obj).filter(|it| it.is_dropped)
+                && self.is_dropped_computed_member(e)
             {
                 self.path_states.insert(
                     e,
@@ -442,6 +443,19 @@ impl<'s> Folder<'_, 's> {
         }
     }
 
+    fn note_read_above_declaration(&mut self, ident: ExprId, symbol: SymbolId) {
+        let Some(init) = self.find_initializer_of_stable_binding(symbol) else {
+            return;
+        };
+        if init > ident
+            && self.has_static_lookup(ident)
+            && !self.is_assignment_target(ident)
+            && !self.is_stored_by_mocks(symbol)
+        {
+            self.reads_above_declarations.push((ident, init));
+        }
+    }
+
     fn find_constant_of_initializer(&self, init: ExprId) -> Option<Constant> {
         if let FoldedValue::Constant(constant) = self.folded_value(init) {
             return Some(constant);
@@ -489,13 +503,16 @@ impl<'s> Folder<'_, 's> {
             _ => None,
         };
         let Some(init) = init else {
+            if let BindingKind::Const | BindingKind::Let = kind {
+                self.note_read_above_declaration(ident, symbol);
+            }
             return Folded::UNKNOWN;
         };
         if kind == BindingKind::Let
             && !self.is_assignment_target(ident)
             && let FoldedValue::Constant(constant) = self.folded_value(init)
         {
-            self.constants_of_lets.push((ident, constant));
+            self.constants_outside_dead_zones.push((ident, constant));
         }
         let is_const = kind == BindingKind::Const;
         let is_inlined = self.is_inlined_by_bun_run(ident, symbol, init);
@@ -552,13 +569,15 @@ impl<'s> Folder<'_, 's> {
         }
         Some(match value {
             DefineValue::Constant(constant) => self.decide(e, Decision::Constant(constant)),
-            DefineValue::GlobalPath([_])
+            DefineValue::GlobalPath([_]) | DefineValue::Syntax(_)
                 if self.is_delete_operand(e)
                     && self.bound.runtime.binding_of_defined_path(e) != Binding::Free =>
             {
                 self.decide(e, Decision::Constant(Constant::Number(0.0)))
             }
-            DefineValue::GlobalPath(path) => self.decide(e, Decision::GlobalPath(path)),
+            DefineValue::GlobalPath(path) | DefineValue::Syntax(path) => {
+                self.decide(e, Decision::GlobalPath(path))
+            }
             DefineValue::Data(data) => {
                 if let DataValue::Array(_) | DataValue::Object(_) = data {
                     self.conditions.insert(e, true);
@@ -590,6 +609,7 @@ impl<'s> Folder<'_, 's> {
             DefineValue::RuntimeValue(kind) => Some(kind),
             DefineValue::Constant(_)
             | DefineValue::GlobalPath(_)
+            | DefineValue::Syntax(_)
             | DefineValue::Data(_)
             | DefineValue::RuntimeConstant(_) => None,
         }
@@ -622,6 +642,36 @@ impl<'s> Folder<'_, 's> {
     pub(super) fn is_assignment_target(&self, e: ExprId) -> bool {
         let target = self.find_outermost_cast(e);
         self.bound.get_assignment_target(self.hir, target).is_some()
+    }
+
+    /// `console[a]` in `console[a]()` or `console[a].call()`. `console[Symbol.asyncIterator]()` reads stdin.
+    fn is_dropped_computed_member(&self, e: ExprId) -> bool {
+        if let ExprKind::Index { index, .. } = self.hir[e].kind
+            && self.well_known_symbol(index) == Some(known::sym_async_iterator)
+        {
+            return false;
+        }
+        let mut callee = e;
+        while let Some(parent) = self.parent_expr(self.find_outermost_cast(callee))
+            && let Some((_, MemberKey::Name(known::call | known::apply | known::bind))) =
+                self.hir.member_key(parent)
+        {
+            callee = parent;
+        }
+        self.is_called(callee)
+    }
+
+    /// The key that `e` stands for, if it is a member of the global `Symbol`.
+    fn well_known_symbol(&self, e: ExprId) -> Option<Atom> {
+        let (object, MemberKey::Name(name)) =
+            self.hir.member_key(self.hir.skip_type_assertions(e))?
+        else {
+            return None;
+        };
+        let object = self.hir.skip_type_assertions(object);
+        (matches!(self.hir[object].kind, ExprKind::Ident(known::Symbol))
+            && self.bound.binding(object) == Binding::Free)
+            .then(|| self.atoms.symbol_name(self.atoms.bytes(name)))
     }
 
     fn is_called(&self, e: ExprId) -> bool {

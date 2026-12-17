@@ -1682,27 +1682,6 @@ pub use mutable_string::MutableString;
 pub use string_builder::StringBuilder;
 
 // ──────────────────────────────────────────────────────────────────────────
-// `encoding` — Node.js Buffer encoding tag. Self-contained.
-// ──────────────────────────────────────────────────────────────────────────
-pub mod encoding {
-    #[repr(u8)]
-    #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
-    pub enum Encoding {
-        #[default]
-        Utf8 = 0,
-        Ucs2,
-        Utf16le,
-        Latin1,
-        Ascii,
-        Base64,
-        Base64url,
-        Hex,
-        Buffer,
-    }
-}
-pub use encoding::Encoding as NodeEncoding;
-
-// ──────────────────────────────────────────────────────────────────────────
 // `lexer` — identifier predicates. Thin `u32`-taking wrapper over the
 // [`identifier`] two-stage Unicode tables (moved down from `bun_js_parser`).
 // ──────────────────────────────────────────────────────────────────────────
@@ -1936,7 +1915,9 @@ pub mod lexer {
         (0x1E6F5, 0x1E6F5),
     ];
 
-    fn is_in_ranges(ranges: &[(u32, u32)], c: u32) -> bool {
+    /// `ranges` are in order, and each includes both its ends.
+    #[inline]
+    pub fn is_in_ranges(ranges: &[(u32, u32)], c: u32) -> bool {
         let after = ranges.partition_point(|range| range.0 <= c);
         after > 0 && c <= ranges[after - 1].1
     }
@@ -2019,6 +2000,26 @@ pub mod lexer_tables {
     #[inline]
     pub fn strict_mode_reserved_word_remap(s: &[u8]) -> Option<&'static [u8]> {
         STRICT_MODE_RESERVED_WORD_REMAP.get(s).copied()
+    }
+
+    /// `name in Object.prototype`, which is what `name in object` comes down to if `name` isn't an own property.
+    #[inline]
+    pub fn is_in_object_prototype(name: &[u8]) -> bool {
+        matches!(
+            name,
+            b"__defineGetter__"
+                | b"__defineSetter__"
+                | b"__lookupGetter__"
+                | b"__lookupSetter__"
+                | b"__proto__"
+                | b"constructor"
+                | b"hasOwnProperty"
+                | b"isPrototypeOf"
+                | b"propertyIsEnumerable"
+                | b"toLocaleString"
+                | b"toString"
+                | b"valueOf"
+        )
     }
 }
 

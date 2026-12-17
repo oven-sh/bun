@@ -23,6 +23,7 @@ use super::{AnyRoute, AnyServer};
 use crate::generated_bindgen::server::{NodeHTTPServeOptions, ServeSwitches};
 use crate::server::jsc::{JSGlobalObject, JSPropertyIterator, JSValue, JsResult, Strong};
 use bun_core::fmt as bun_fmt;
+pub(crate) use bun_options_types::schema::api::AllowedHosts;
 
 use crate::api::bun_secure_context::SecureContext;
 use crate::socket::ssl_config::ParsedTls;
@@ -68,6 +69,9 @@ pub(crate) struct ServerConfig {
     pub(crate) max_request_body_size: usize,
     pub(crate) development: DevelopmentOption,
     pub(crate) broadcast_console_log_from_browser_to_server_for_bake: bool,
+    /// `development.allowedHosts`, else `[serve.static] allowedHosts` from bunfig.
+    /// `None` if the config has no list and does not ask for the dev server: a reload keeps the hosts.
+    pub(crate) allowed_hosts: Option<AllowedHosts>,
 
     /// Enable automatic workspace folders for Chrome DevTools
     /// https://chromium.googlesource.com/devtools/devtools-frontend/+/main/docs/ecosystem/automatic_workspace_folders.md
@@ -117,6 +121,7 @@ impl Default for ServerConfig {
             max_request_body_size: 1024 * 1024 * 128,
             development: DevelopmentOption::Production,
             broadcast_console_log_from_browser_to_server_for_bake: false,
+            allowed_hosts: None,
             enable_chrome_devtools_automatic_workspace_folders: true,
             on_error: JSValue::ZERO,
             on_request: JSValue::ZERO,
@@ -185,6 +190,35 @@ impl DevelopmentOption {
     pub(crate) fn is_development(self) -> bool {
         self == DevelopmentOption::Development || self == DevelopmentOption::DevelopmentWithoutHmr
     }
+}
+
+/// `development.allowedHosts`: `true`, or an array of hostnames.
+fn allowed_hosts_from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<AllowedHosts> {
+    const EXPECTED: &str =
+        "Bun.serve() expects 'development.allowedHosts' to be an array of hostnames or true";
+    if value == JSValue::TRUE {
+        return Ok(AllowedHosts::Any);
+    }
+    if !value.is_array() {
+        return Err(global.throw_invalid_arguments(format_args!("{EXPECTED}")));
+    }
+    let mut iter = value.array_iterator(global)?;
+    let mut hosts: Vec<Box<[u8]>> = Vec::new();
+    while let Some(item) = iter.next()? {
+        if !item.is_string() {
+            return Err(global.throw_invalid_arguments(format_args!("{EXPECTED}")));
+        }
+        let host = item.to_utf8(global)?;
+        if !AllowedHosts::is_valid_entry(&host) {
+            return Err(global.throw_invalid_arguments(format_args!(
+                "Bun.serve() expects each entry of 'development.allowedHosts' to be a hostname \
+                 without a scheme, port, or path (a leading \".\" allows subdomains, and a name that isn't ASCII needs its \"xn--\" form), got {}",
+                bun_fmt::quote(&host),
+            )));
+        }
+        hosts.push(Box::<[u8]>::from(&*host));
+    }
+    Ok(AllowedHosts::List(hosts))
 }
 
 impl ServerConfig {
@@ -712,7 +746,8 @@ impl ServerConfig {
         }
 
         // "development" impacts other settings like bake.
-        if let Some(dev) = arg.get(global, "development")? {
+        let development = arg.get(global, "development")?;
+        if let Some(dev) = development {
             if dev.is_object() {
                 if let Some(hmr) = dev.get_boolean_strict(global, "hmr")? {
                     args.development = if !hmr {
@@ -732,6 +767,12 @@ impl ServerConfig {
                     dev.get_boolean_strict(global, "chromeDevToolsAutomaticWorkspaceFolders")?
                 {
                     args.enable_chrome_devtools_automatic_workspace_folders = v;
+                }
+
+                if let Some(v) = dev.get(global, "allowedHosts")? {
+                    if !v.is_undefined_or_null() {
+                        args.allowed_hosts = Some(allowed_hosts_from_js(global, v)?);
+                    }
                 }
             } else {
                 args.development = if dev.to_boolean() {
@@ -1133,6 +1174,16 @@ impl ServerConfig {
                     args.bake = Some(crate::bake::UserOptions::from_js(bake_args_js, global)?);
                 }
             }
+        }
+
+        // An explicit list always applies. A reload cannot turn the dev server off, so one that asks
+        // for that must not fall back to bunfig's list, which can be wider.
+        if args.development.is_hmr_enabled()
+            && (development.is_some() || opts.previous_development.is_none())
+        {
+            let bunfig = &vm.transpiler.get().options.transform_options;
+            args.allowed_hosts
+                .get_or_insert_with(|| bunfig.serve_allowed_hosts.clone());
         }
 
         let switches = ServeSwitches::from_js(global, arg)?;

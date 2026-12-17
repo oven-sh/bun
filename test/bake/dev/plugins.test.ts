@@ -341,6 +341,16 @@ devTest("onLoad that fails, then makes a module of the SSR graph a css module", 
       expect(await styles()).toInclude("green");
     },
   });
+  devTest("onLoad that fails for a file that a css module no longer composes from", {
+    files: { ...files, "b.scss": `throw|` },
+    async test(dev) {
+      await using c = await dev.client("/", { errors: ["b.scss: error: from the plugin"] });
+      await c.expectReload(async () => {
+        await dev.write("a.scss", `local-css|.a { color: red }`);
+      });
+      await c.expectMessage(`{"a":"a_s0tn4w"}`);
+    },
+  });
   devTest("onResolve that delays the error of a composes", {
     files,
     async test(dev) {

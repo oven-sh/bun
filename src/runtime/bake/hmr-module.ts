@@ -1107,6 +1107,10 @@ function acceptedIdOf(id: Id): Id {
   return id.startsWith(sourceIdPrefix) ? id.slice(sourceIdPrefix.length) : id;
 }
 
+function isWaiting(mod: HMRModule) {
+  return mod.state === State.Waiting;
+}
+
 /** Also moves the source map of each updated module to `sourceMapId`, and lets modules that have `data` accept. */
 function findBoundaries(
   modules: Record<Id, UnloadedModule>,
@@ -1175,14 +1179,18 @@ function findBoundaries(
       }
 
       if (outdates && hadSelfAccept) {
-        outdated.add(mod);
-        // A load that is under way would complete with what it has read.
-        if (mod.isLoadedByCall || mod.state === State.Waiting || mod.state === State.Evaluating) {
-          toReload.add(mod);
+        // One that waits has yet to read its imports, and does not load them again.
+        if (!isWaiting(mod)) {
+          outdated.add(mod);
+          if (mod.state === State.Evaluating || [...mod.importers].some(isWaiting)) {
+            toReload.add(mod);
+          }
+          if (mod.onDispose) {
+            toDispose.add(mod);
+          }
         }
-        if (mod.onDispose) {
-          toDispose.add(mod);
-        }
+        // The importers have nothing from it yet.
+        if (mod.exports === null && (isWaiting(mod) || mod.state === State.Evaluating)) continue;
       }
 
       // All importers will be visited
@@ -1371,6 +1379,11 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
   const promises = reloadModules(toReload, outdated);
   if (promises.length > 0) {
     await Promise.all(promises);
+  }
+  // Last, as an `import()` only waits for a load that it starts.
+  const notCalledAgain = [...outdated].filter(mod => mod.isLoadedByCall && mod.state === State.Stale);
+  if (notCalledAgain.length > 0) {
+    await Promise.all(reloadModules(new Set(notCalledAgain), new Set()));
   }
   for (const mod of toReload) {
     const { selfAccept } = mod;

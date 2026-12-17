@@ -1278,7 +1278,16 @@ impl Graphs {
 
         let is_accepted = ir_flags.contains(bun_ast::ImportRecordFlags::IS_HOT_ACCEPTED);
         let loads_module = mode == EdgeAttachmentMode::Js && !record.only_links_stylesheet();
-        let imports_stylesheet = ir_flags.contains(bun_ast::ImportRecordFlags::IMPORTS_STYLESHEET);
+        let imports_stylesheet = match mode {
+            // The loader is not a css one yet if an `onLoad` plugin threw.
+            EdgeAttachmentMode::Css => {
+                let loader = ctx.loaders[ir_source_index.get() as usize];
+                record.kind != bun_ast::ImportKind::Url
+                    && !loader.is_javascript_like()
+                    && loader != Loader::Html
+            }
+            _ => ir_flags.contains(bun_ast::ImportRecordFlags::IMPORTS_STYLESHEET),
+        };
         let loader = (record.loader).filter(|it| it.is_css() || !imports_stylesheet);
         let mut loaded_module_before = false;
         let mut result = EdgeAttachmentResult::Continue;

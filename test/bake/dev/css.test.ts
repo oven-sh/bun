@@ -1130,6 +1130,28 @@ for (const load of ["import", "require"]) {
     },
   });
 }
+devTest("css module updates a script that awaits the import() of a module with top-level await", {
+  files: {
+    "index.html": pageWithScript,
+    "index.ts": `
+      await 0;
+      console.log((await import("./widget")).names);
+      import.meta.hot.accept();
+    `,
+    "widget.ts": `
+      import styles from "./a.module.css";
+      await new Promise(resolve => setTimeout(resolve));
+      export const names = Object.values(styles).join();
+    `,
+    "a.module.css": `.a { color: red }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("a_BLNoTg");
+    await dev.write("a.module.css", `.b { color: red }`);
+    await c.expectMessage("b_BLNoTg");
+  },
+});
 for (const [name, imports] of [
   ["import", `import styles from "./a.module.css";`],
   ["require()", `const styles = require("./a.module.css");`],
@@ -1244,6 +1266,7 @@ devTest("a stylesheet stays one while or after another script imports it as text
         "text.ts",
         `import text from "./${name}.css" with { type: "text" }; globalThis.text = text; import.meta.hot.accept();`,
       );
+      await c.style(`.${name}`).color.expect.toBe("red");
       await dev.write(`${name}.css`, `.${name} { color: green }`);
       await c.style(`.${name}`).color.expect.toBe("green");
       await dev.write("text.ts", `import.meta.hot.accept();`);
@@ -1314,6 +1337,26 @@ devTest("a stylesheet updates after the page has added its link again", {
     await dev.write("a.css", `.a { color: green }`);
     await c.style(".a").color.expect.toBe("green");
     expect(await addLinkAgain()).toBe(true);
+  },
+});
+devTest("a stylesheet of the server stays one when the browser imports it as text", {
+  framework: {
+    ...minimalFramework,
+    fileSystemRouterTypes: [{ ...minimalFramework.fileSystemRouterTypes![0], clientEntryPoint: "./client.ts" }],
+  },
+  files: {
+    "client.ts": ``,
+    "routes/index.ts": `
+      import "../a.css";
+      export default (req, meta) => new Response(meta.styles[0]);
+    `,
+    "a.css": `.a { color: red }`,
+  },
+  async test(dev) {
+    const href = await dev.fetch("/").text();
+    await dev.write("client.ts", `import text from "./a.css" with { type: "text" }; console.log(text);`);
+    await dev.write("a.css", `.a { color: green }`);
+    await dev.fetch(href).expect.toInclude("green");
   },
 });
 devTest("a file of the server keeps the loader of its import attribute after an edit", {
@@ -1557,6 +1600,21 @@ for (const [name, broken, error] of [
     },
   });
 }
+devTest("the error of a stylesheet goes away with the last one that imports it", {
+  files: {
+    "index.html": pageWithScript,
+    "index.ts": `import.meta.hot.accept();`,
+    "a.css": `@import "./b.css";`,
+    "b.css": `}}`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    const errors = ["b.css:1:3: error: Unexpected end of input"];
+    await dev.write("index.ts", `import "./a.css"; import "./b.css"; import.meta.hot.accept();`, { errors });
+    await dev.write("index.ts", `import "./a.css"; import.meta.hot.accept();`, { errors });
+    await dev.write("index.ts", `import.meta.hot.accept();`);
+  },
+});
 devTest("a data: stylesheet keeps its error", {
   files: {
     "index.html": pageWithScript,
@@ -1787,29 +1845,64 @@ for (const directive of ["", `"use client";`]) {
     },
   });
 }
-devTest("css module updates a server module that is in a top-level await", {
-  framework: minimalFramework,
-  files: {
-    "routes/index.ts": `
-      import { a } from "../a.module.css";
-      const name = a;
-      globalThis.started = true;
-      await (globalThis.gate ??= Promise.withResolvers()).promise;
-      export default () => new Response(name);
-    `,
-    "routes/started.ts": `export default () => Response.json(!!globalThis.started);`,
-    "routes/open.ts": `export default () => Response.json(globalThis.gate.resolve() ?? null);`,
-    "a.module.css": `.a { color: red }`,
-  },
-  async test(dev) {
-    const first = dev.fetch("/").text();
-    while (!(await dev.fetch("/started").json()));
-    await dev.write("a.module.css", `.a { composes: b } .b { color: red }`);
-    await dev.fetch("/open").equals(null);
-    expect(await first).toBe("b_BLNoTg a_BLNoTg");
-    await dev.fetch("/").equals("b_BLNoTg a_BLNoTg");
-  },
-});
+{
+  const gate = `await (globalThis.gate ??= Promise.withResolvers()).promise;`;
+  const responds = `export default () => new Response(text);`;
+  for (const [name, files] of [
+    [
+      "is in a top-level await",
+      { "routes/index.ts": `import { a } from "../a.module.css"; const text = a; ${gate} ${responds}` },
+    ],
+    [
+      "waits for the top-level await of an import",
+      {
+        "routes/index.ts": `
+          import { name } from "../name";
+          import { nothing } from "../gate";
+          const text = name + nothing.trim();
+          ${responds}
+        `,
+        "name.ts": `import { a } from "./a.module.css"; export const name = a;`,
+        "gate.ts": `${gate} export const nothing = "";`,
+      },
+    ],
+    [
+      "awaits the import() of one in a top-level await",
+      {
+        "routes/index.ts": `import.meta.hot.accept(); const { text } = await import("../slow"); ${responds}`,
+        "slow.ts": `import { a } from "./a.module.css"; export const text = a; ${gate}`,
+      },
+    ],
+    [
+      "awaits the import() of one that waits",
+      {
+        "routes/index.ts": `const { text } = await import("../slow"); ${responds}`,
+        "slow.ts": `import { a } from "./a.module.css"; import "./gate"; export const text = a;`,
+        "gate.ts": gate,
+      },
+    ],
+  ] as const) {
+    devTest(`css module updates a server module that ${name}`, {
+      framework: minimalFramework,
+      files: {
+        ...files,
+        "routes/started.ts": `export default () => Response.json(!!globalThis.gate);`,
+        "routes/open.ts": `export default () => Response.json(globalThis.gate.resolve() ?? null);`,
+        "a.module.css": `.a { color: red }`,
+      },
+      async test(dev) {
+        const first = dev.fetch("/").text();
+        while (!(await dev.fetch("/started").json()));
+        await dev.write("a.module.css", `.a { composes: b } .b { color: red }`);
+        // As from a page that reloads. It finds the route without exports, and must not run it.
+        expect((await dev.fetch("/")).status).toBe(500);
+        await dev.fetch("/open").equals(null);
+        expect(await first).toBe("b_BLNoTg a_BLNoTg");
+        await dev.fetch("/").equals("b_BLNoTg a_BLNoTg");
+      },
+    });
+  }
+}
 devTest("css module of a client component has the same names on the server and in the browser", {
   framework: {
     fileSystemRouterTypes: [{ ...minimalFramework.fileSystemRouterTypes![0], clientEntryPoint: "./client.ts" }],

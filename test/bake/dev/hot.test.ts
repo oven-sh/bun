@@ -920,20 +920,23 @@ devTest("a module runs again after the data file that it imports", {
     await c.expectMessage("2");
   },
 });
-devTest("a server module runs when the file that it started to import is fixed", {
-  framework: minimalFramework,
-  files: {
-    "routes/index.ts": `
-      import { value } from "../module";
-      export default () => new Response(value);
-    `,
-    "module.ts": `export const value = "1";`,
-    "broken.ts": `export const value = (`,
-  },
-  async test(dev) {
-    await dev.fetch("/").equals("1");
-    await dev.write("module.ts", `export { value } from "./broken";`);
-    await dev.write("broken.ts", `export const value = "2";`);
-    await dev.fetch("/").equals("2");
-  },
-});
+for (const circle of [``, `import "./circle";`]) {
+  devTest(`a server module runs when the file that it started to import is fixed (${circle})`, {
+    framework: minimalFramework,
+    files: {
+      "routes/index.ts": `
+        import { value } from "../module";
+        export default () => new Response(value);
+      `,
+      "module.ts": `export const value = "1";`,
+      "circle.ts": `import "./module";`,
+      "broken.ts": `export const value = (`,
+    },
+    async test(dev) {
+      await dev.fetch("/").equals("1");
+      await dev.write("module.ts", `${circle} export { value } from "./broken";`);
+      await dev.write("broken.ts", `export const value = "2";`);
+      await dev.fetch("/").equals("2");
+    },
+  });
+}

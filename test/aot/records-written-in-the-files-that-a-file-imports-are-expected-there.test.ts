@@ -6,6 +6,7 @@ import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
 import { run as runTestaot } from "./engine/testaot";
 import { without } from "./harness/capabilities";
+import { slot } from "./harness/commands";
 import { run } from "./harness/run";
 import { test } from "./supported";
 
@@ -49,52 +50,91 @@ export const made = { value: 1, faults: [], extra: 7 };
   "another-prototype.js": `export const made = { value: 1, faults: [] };\nObject.setPrototypeOf(made, { spoiled: true });\nglobalThis.neighbor = made;\n`,
 };
 
-async function walkChecks(cwd: string, entry: string, said = "true,false 1,4") {
+const beside = (neighbor: string) => `beside-${neighbor}.ts`;
+
+// The one record of the package, named as a walk is made to name it: by where it is written.
+const record = `L<parcels/shapes.js:${files["node_modules/parcels/shapes.js"].indexOf("{ value, faults: [] }")}>`;
+
+async function walkChecks(cwd: string, entry: string) {
   const [executable, wire] = [join(cwd, `${entry}.exe`), join(cwd, `${entry}.wire`)];
   const build = [bunExe(), "build", "--compile", "--aot", `--aot-out=${wire}`, entry, "--outfile", executable];
-  expect((await run(build, cwd, bunEnv)).exitCode).toBe(0);
-  expect((await run([executable], cwd, bunEnv)).stdout.trim()).toBe(said);
+  const built = await run(build, cwd, bunEnv);
+  expect({ entry, stderr: built.stderr, exitCode: built.exitCode }).toEqual({ entry, stderr: "", exitCode: 0 });
+  const started = await run([executable], cwd, bunEnv);
+  expect({ entry, ...started }).toEqual({ entry, stdout: "true,false 1,4\n", stderr: "", exitCode: 0 });
+  const printed = await runTestaot("print", wire);
+  expect({ entry, stderr: printed.stderr, exitCode: printed.exitCode }).toEqual({ entry, stderr: "", exitCode: 0 });
   const places = new Map<string, string>();
-  const units: string[] = [];
-  const printed = (await runTestaot("print", wire)).lines;
-  for (const line of printed) {
+  const ownFiles: string[] = [];
+  for (const line of printed.lines) {
     const module = /^module (m\d+) path="[^"]*?([^/"]+\/[^/"]+)"/.exec(line);
     if (module) places.set(module[1], module[2]);
+    // A module of Bun has a kind or is a library.
+    const own = /^module m\d+ path="[^"]*" displayPath="([^"]*)"(?! kind=| flags=\[[^\]]*\bIsLibrary\b)/.exec(line);
+    if (own) ownFiles.push(own[1]);
   }
-  for (const line of printed) {
+  const units: string[] = [];
+  const signatures = new Map<string, { name: string; parameters: string }>();
+  for (const line of printed.lines) {
     const written = /^(?:function|layout) ([fL]\d+) .*?\bmodule=(m\d+)(?: position=(\d+))?/.exec(line);
     if (!written) continue;
     places.set(written[1], `${written[1][0]}<${places.get(written[2])}:${written[3] ?? ""}>`);
-    if (written[1][0] === "f" && places.get(written[2]) === "parcels/checks.js") units.push(`${written[1]}:Body`);
+    if (written[1][0] !== "f" || places.get(written[2]) !== "parcels/checks.js") continue;
+    units.push(`${written[1]}:Body`);
+    const signature = / name="([^"]*)" .*? parameters=\[(.*?)\] results=/.exec(line);
+    if (signature) signatures.set(written[1], { name: signature[1], parameters: signature[2] });
   }
-  const walked = (await runTestaot("walk", wire, ...units, "exclude=CodeOutsideImage")).lines;
-  return walked.map(line =>
-    line
-      .replace(/ # .*| traits=\[[^\]]*\]/g, "")
-      .replace(/\b[Lfmgd]\d+\b/g, number => places.get(number) ?? "#")
-      .trimEnd(),
-  );
+  const walked = await runTestaot("walk", wire, ...units, "exclude=CodeOutsideImage");
+  expect({ entry, stderr: walked.stderr, exitCode: walked.exitCode }).toEqual({ entry, stderr: "", exitCode: 0 });
+  const placed = (text: string) => text.replace(/\b[Lfmgd]\d+\b/g, number => places.get(number) ?? "#");
+  const functions: Record<string, { expects: string[]; reads: string[] }> = {};
+  for (const unit of walked.lines.join("\n").split(/^(?=code )/m)) {
+    const signature = signatures.get(/^code (f\d+):/.exec(unit)?.[1] ?? "");
+    if (!signature) continue;
+    const reads = unit.matchAll(/ = GetSlot .* key="faults" receivers=\[([^\]]*)\]/g);
+    functions[signature.name] = {
+      expects: (signature.parameters.match(/\bL\d+\b/g) ?? []).map(placed),
+      reads: [...new Set(Array.from(reads, read => placed(read[1])))],
+    };
+  }
+  return {
+    /** The files of the program, without those of Bun. */
+    files: ownFiles.sort(),
+    /** Of each function of checks.js with a name: the records that the program states for its parameters, and the records off which its code reads `faults` as a slot. */
+    functions,
+    /** Every unit of checks.js as the compiler leaves it. */
+    code: walked.lines.map(line => placed(line.replace(/ # .*| traits=\[[^\]]*\]/g, "")).trimEnd()),
+  };
 }
 
 test.skipIf(!!without("testaot"))(
   "records written in the files that a file imports are expected there, and no neighbor has a say",
   async () => {
-    const entries = Object.keys(neighbors).map(name => [
-      `beside-${name}.ts`,
-      `import "./alone.ts";\nimport "./${name}";\n`,
-    ]);
+    const names = Object.keys(neighbors);
     using dir = tempDir("aot-records-written-in-the-files-that-a-file-imports", {
       ...files,
       ...neighbors,
-      ...Object.fromEntries(entries),
+      ...Object.fromEntries(names.map(name => [beside(name), `import "./alone.ts";\nimport "./${name}";\n`])),
     });
     const cwd = String(dir);
-    const alone = await walkChecks(cwd, "alone.ts");
-    expect(
-      alone.filter(line => /GetSlot .* key="faults" receivers=\[L<parcels\/shapes\.js:\d+>\]/.test(line)).length,
-    ).toBeGreaterThan(1);
-    for (const [entry] of entries)
-      expect({ entry, walked: await walkChecks(cwd, entry) }).toEqual({ entry, walked: alone });
+    const walks = ["alone.ts", ...names.map(beside)].map(entry => slot(() => walkChecks(cwd, entry)));
+    // The folder stays until the last build has ended.
+    await Promise.allSettled(walks);
+    const [alone, ...besides] = await Promise.all(walks);
+    expect({ files: alone.files, functions: alone.functions }).toEqual({
+      files: ["alone.ts", "node_modules/parcels/checks.js", "node_modules/parcels/shapes.js"],
+      functions: {
+        isClean: { expects: [record], reads: [record] },
+        weigh: { expects: [record], reads: [record] },
+      },
+    });
+    // A failure shows only the lines around what differs. The label says which neighbor it is.
+    for (const [index, name] of names.entries())
+      expect(besides[index], `beside ${name}`).toEqual({
+        files: [...alone.files, beside(name), name].sort(),
+        functions: alone.functions,
+        code: alone.code,
+      });
   },
   600_000,
 );

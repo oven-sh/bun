@@ -346,6 +346,8 @@ pub struct VirtualMachine {
     >,
 
     pub(crate) active_tasks: Cell<usize>,
+    /// The bundles of dev servers that other threads are working on. They don't keep the process alive.
+    pub dev_server_bundles: Cell<u32>,
 
     pub rare_data: OnceCell<Box<RareData>>,
     pub proxy_env_storage: crate::rare_data::ProxyEnvStorage,
@@ -1625,7 +1627,7 @@ impl VirtualMachine {
         if bun_spawn::process::WaiterThread::is_watching() {
             return true;
         }
-        if self.has_queued_work() {
+        if crate::js_threads::runner::has_queued_work_or_wakeable_thread(self) {
             return true;
         }
         let timers = (runtime_hooks().timers_left)();
@@ -1635,9 +1637,11 @@ impl VirtualMachine {
             || crate::cpp::Bun__hasDeferredWorkNotKeepingEventLoopAlive(self.global())
     }
 
-    /// Handles that wake the loop from their own thread: a `Worker`, `fs.watch()`, a napi threadsafe function.
+    /// Handles that wake the loop from their own thread: a `Worker`, `fs.watch()`, a napi threadsafe function, the bundle of
+    /// a dev server.
     fn has_handles_off_the_loop(&self) -> bool {
         !self.child_workers.get().is_empty()
+            || self.dev_server_bundles.get() > 0
             || !self.root_context.owns_nothing_that_runs_script()
             || (self.graph_contexts.get().values().iter())
                 .any(|context| !context.owns_nothing_that_runs_script())
@@ -1969,7 +1973,8 @@ impl VirtualMachine {
         HotKey::Server([&thread.to_ne_bytes(), id].concat().into())
     }
 
-    pub fn on_before_exit(&self) {
+    /// Emits 'beforeExit' once, without running the work that it starts. Returns `false` if an error rules it out.
+    pub fn emit_before_exit(&self) -> bool {
         // Node only emits 'beforeExit' on a natural drain; a fatal uncaught
         // exception that brought us here is an implicit process.exit(1). Arm
         // the hard-exit flag ourselves since we're skipping the dispatch that
@@ -1977,9 +1982,16 @@ impl VirtualMachine {
         // subsequent listeners.
         if self.unhandled_error_counter.get() > 0 || self.hot_run_failed.get() {
             self.exit_on_uncaught_exception.set(true);
-            return;
+            return false;
         }
         ExitHandler::dispatch_on_before_exit(self);
+        true
+    }
+
+    pub fn on_before_exit(&self) {
+        if !self.emit_before_exit() {
+            return;
+        }
         let mut dispatch = false;
         loop {
             while self.is_event_loop_alive() {
@@ -3069,6 +3081,7 @@ impl VirtualMachine {
             event_loop,
             ref_strings: JsCell::default(),
             active_tasks: Cell::new(0),
+            dev_server_bundles: Cell::new(0),
             rare_data: OnceCell::new(),
             proxy_env_storage: Default::default(),
             own_realm_state: Default::default(),
@@ -3470,7 +3483,7 @@ impl VirtualMachine {
     }
 
     /// `loadEntryPoint(entry_path)` — `reload_entry_point` + spin until the
-    /// returned promise settles.
+    /// returned promise settles, or until nothing is left that could settle it.
     pub fn load_entry_point(
         &self,
         entry_path: Option<&[u8]>,
@@ -3498,7 +3511,8 @@ impl VirtualMachine {
             if promise.status() == crate::js_promise::Status::Rejected {
                 return Ok(promise);
             }
-            let _ = self.wait_for_promise(jsc::AnyPromise(promise));
+            // With nothing left it stays pending, for `report_unsettled_entry_point` after 'beforeExit'.
+            let _ = (self.event_loop()).wait_for_entry_point(jsc::AnyPromise(promise));
         }
 
         Ok(self.pending_internal_promise().unwrap_or(promise))

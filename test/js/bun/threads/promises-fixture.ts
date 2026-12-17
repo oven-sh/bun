@@ -16,12 +16,12 @@ function handleInSameTurn() {
   direct.promise.catch(reason => seen.push(reason));
 
   const source = Promise.withResolvers<void>();
-  const derived = source.promise.then(() => Promise.reject("derived"));
+  const derived = source.promise.then();
   const call = (async () => {
-    await source.promise;
+    await source.promise.catch(() => {});
     throw "call";
   })();
-  new Thread(source.resolve).join();
+  new Thread(source.reject, "derived").join();
   derived.catch(reason => seen.push(reason));
   call.catch(reason => seen.push(reason));
   return turn().then(() => seen);

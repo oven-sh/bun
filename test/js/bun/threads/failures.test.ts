@@ -60,7 +60,7 @@ describe.concurrent.each([
         "rejected at once": [uncaught],
         "rejected later": [uncaught, "join the error"],
         "rejected by another thread": [uncaught],
-        "rejected after a join": ["unhandledRejection the error"],
+        "rejected during a join": ["unhandledRejection the error"],
         "the rejection has a handler": ["catch the error"],
         "its starter is busy while the main thread is not": ["join the error"],
         "its starter joins too late": ["join the error", uncaught],

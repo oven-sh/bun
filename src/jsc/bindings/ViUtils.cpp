@@ -355,10 +355,10 @@ static void reactAheadOfProgram(VM& vm, JSGlobalObject* globalObject, JSPromise*
     if (import->status() != JSPromise::Status::Pending)
         return;
 
-    // The latest reaction stands first in the list, and runs last.
+    // The latest reaction stands first in the list, and runs last. Behind a marker it would be another thread's.
     auto* reaction = uncheckedDowncast<JSPromiseReaction>(import->payloadCell());
     JSPromiseReaction* firstOfProgram = nullptr;
-    for (JSPromiseReaction* earlier = reaction->next(); earlier; earlier = earlier->next()) {
+    for (JSPromiseReaction* earlier = reaction->next(); earlier && earlier->internalMicrotask() != InternalMicrotask::Opaque; earlier = earlier->next()) {
         if (!isOfEarlierCall(earlier))
             firstOfProgram = earlier;
     }

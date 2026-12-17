@@ -99,7 +99,7 @@ asyncTest(async () => {
         shouldBe(ranOn.id, 0);
     }
 
-    // It settles there even if the function has moved to another thread.
+    // The function stays there even if another thread settles what it awaits.
     {
         const id = await lock.asyncHold(async () => {
             const { promise, resolve } = Promise.withResolvers();
@@ -107,7 +107,7 @@ asyncTest(async () => {
             await promise;
             return Thread.current.id;
         });
-        assert(id);
+        shouldBe(id, 0);
         shouldBe(Thread.current.id, 0);
     }
 

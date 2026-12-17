@@ -46,6 +46,9 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__currentID(vm: &VM) -> u64;
     safe fn Bun__JSThreads__sleep(vm: &VM, milliseconds: f64);
     safe fn Bun__JSThreads__waitWithLocksSetAside(vm: &VM, wait: extern "C" fn());
+    safe fn Bun__JSThreads__isStillAwaiting(vm: &VM) -> bool;
+    safe fn Bun__JSThreads__waitWhileDormant(vm: &VM, has_work_left: bool, wait: extern "C" fn());
+    safe fn Bun__JSThreads__areAllDormant(vm: &VM) -> bool;
     safe fn Bun__JSThreads__countAwaitedImports(vm: &VM) -> u32;
     safe fn Bun__JSThreads__findDeadlockOfImports(vm: &VM, count: u32) -> bool;
     safe fn Bun__JSThreads__giveUpLatestImport(vm: &VM);
@@ -83,6 +86,10 @@ pub struct Group {
     is_exit_requested: AtomicBool,
     is_root_exiting: AtomicBool,
     errors_for_test_runner: Guarded<Vec<SharedError>>,
+    /// The waits of dormant Threads that have something unref'd, which can still wake them.
+    unrefd_waits_begun: AtomicU64,
+    unrefd_waits_ended: AtomicU64,
+    wakers_of_heirs: Arc<()>,
 }
 
 struct SharedError {
@@ -149,6 +156,9 @@ impl Group {
             failed_threads: Guarded::new(Some(Vec::new())),
             is_exit_requested: AtomicBool::new(false),
             is_root_exiting: AtomicBool::new(false),
+            unrefd_waits_begun: AtomicU64::new(0),
+            unrefd_waits_ended: AtomicU64::new(0),
+            wakers_of_heirs: Arc::new(()),
             errors_for_test_runner: Guarded::default(),
         }
     }
@@ -315,6 +325,10 @@ impl VirtualMachine {
     pub(crate) fn terminate_js_threads(&self) {
         if let Some(group) = self.js_thread_group() {
             group.is_root_exiting.store(true, Ordering::Release);
+            // Those that only await end at once, and close their databases as they do.
+            if Bun__JSThreads__areAllDormant(self.jsc_vm()) && !self.jsc_vm().is_entered() {
+                Bun__JSThreads__terminateAndWait(self.jsc_vm());
+            }
             Bun__JSThreads__terminate(self.jsc_vm());
             self.send_last_messages_of_threads();
         }
@@ -522,6 +536,15 @@ unsafe extern "C" fn Bun__JSThreads__didFinishThread(group: *const c_void) {
     // SAFETY: fn contract.
     let group = unsafe { &*group.cast::<Arc<Group>>() };
     group.root_handle.add_keep_alive(-1);
+}
+
+/// # Safety
+/// `group` is what `will_start_thread` returned.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__JSThreads__didWakeDormantThreads(group: *const c_void) {
+    // SAFETY: fn contract.
+    let group = unsafe { &*group.cast::<Arc<Group>>() };
+    group.root_handle.add_keep_alive(1);
 }
 
 fn huge_pages_are_off() -> bool {
@@ -922,14 +945,76 @@ pub(crate) unsafe fn did_post_task(vm: *const VirtualMachine) {
 fn run_event_loop(vm: &VirtualMachine) {
     while vm.script_allowed() {
         vm.tick();
-        if !vm.script_allowed() || !(vm.is_event_loop_alive_despite_errors() || seats::has_news()) {
+        if !vm.script_allowed() {
             break;
+        }
+        if !vm.is_event_loop_alive_despite_errors() && !seats::has_news() {
+            if !Bun__JSThreads__isStillAwaiting(vm.jsc_vm()) {
+                break;
+            }
+            wait_while_dormant(vm);
+            continue;
         }
         match vm.imports_that_alone_keep_js_thread() {
             0 => vm.auto_tick_active(),
             count => wait_for_imports(vm, count),
         }
     }
+}
+
+fn wait_while_dormant(vm: &VirtualMachine) {
+    extern "C" fn wait() {
+        let vm = VirtualMachine::get();
+        // A loop that nothing keeps alive does not sleep.
+        vm.uws_loop().ref_();
+        vm.auto_tick_active();
+        vm.uws_loop().unref();
+    }
+    // `has_work_left` takes the idle polls of all Threads of the VM off this loop's count.
+    let has_work_left = vm.uws_loop().poll_count() > 0
+        || vm.has_work_left()
+        || crate::cpp::Bun__FFI__hasThreadsafeCallbacks();
+    let Some(group) = vm.js_thread_group().filter(|_| has_work_left) else {
+        return Bun__JSThreads__waitWhileDormant(vm.jsc_vm(), false, wait);
+    };
+    group.unrefd_waits_begun.fetch_add(1, Ordering::SeqCst);
+    Bun__JSThreads__waitWhileDormant(vm.jsc_vm(), true, wait);
+    group.unrefd_waits_ended.fetch_add(1, Ordering::SeqCst);
+}
+
+/// For the root it also counts what is unref'd on a Thread that is awaiting or has ended.
+pub(crate) fn has_queued_work_or_wakeable_thread(vm: &VirtualMachine) -> bool {
+    let Some(group) = vm.js_thread_group().filter(|_| !vm.is_js_thread()) else {
+        return vm.has_queued_work();
+    };
+    // Between two waits the Thread refs this loop, so in this order one of the two is seen.
+    let ended = group.unrefd_waits_ended.load(Ordering::SeqCst);
+    may_wake_heir(group)
+        || vm.has_queued_work()
+        || group.unrefd_waits_begun.load(Ordering::SeqCst) != ended
+}
+
+fn may_wake_heir(group: &Group) -> bool {
+    let count = Arc::strong_count(&group.wakers_of_heirs);
+    fence(Ordering::SeqCst);
+    count > 1
+}
+
+/// To be kept with a timer or I/O that a Thread leaves behind, until the heir has been requested.
+pub(super) fn count_waker_of_heir(vm: &VirtualMachine) -> Arc<()> {
+    Arc::clone(
+        &vm.js_thread_group()
+            .expect("a thread has a group")
+            .wakers_of_heirs,
+    )
+}
+
+/// # Safety
+/// `group` is what `will_start_thread` returned.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__JSThreads__mayWakeHeir(group: *const c_void) -> bool {
+    // SAFETY: fn contract.
+    may_wake_heir(unsafe { &*group.cast::<Arc<Group>>() })
 }
 
 /// See `JSC::AwaitedImports`.

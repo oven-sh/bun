@@ -24,6 +24,9 @@ function collectWarnings() {
   return codes;
 }
 
+/** The thread ends without waiting for the promise of `fn`. */
+const leftByThread = async fn => (await new Thread(() => [fn()]).asyncJoin())[0];
+
 async function uncaughtErrorOf(start) {
   const errors = [];
   const names = ["uncaughtException", "unhandledRejection"];
@@ -299,14 +302,16 @@ const cases = {
     const { promise, resolve } = Promise.withResolvers();
     const seen = [];
     const look = () => seen.push([storage.getStore(), Thread.current.id]);
-    storage.run("then", () => promise.then(look));
-    storage.run("await", async () => {
-      assert.strictEqual(storage.getStore(), "await");
-      await promise;
-      assert.strictEqual(storage.getStore(), "await");
-      look();
-      process.nextTick(look);
-    });
+    new Thread(() => {
+      storage.run("then", () => promise.then(look));
+      storage.run("await", async () => {
+        assert.strictEqual(storage.getStore(), "await");
+        await promise;
+        assert.strictEqual(storage.getStore(), "await");
+        look();
+        process.nextTick(look);
+      });
+    }).join();
     const thread = new Thread(() =>
       storage.run("settler", () => {
         resolve();
@@ -883,7 +888,7 @@ const cases = {
       () => Array.fromAsync(require("node:readline").createInterface({ input: connect() })),
     ]) {
       await new Thread(() => void wait()).asyncJoin();
-      await assert.rejects(new Thread(wait).asyncJoin(), { code: "ECONNRESET" });
+      await assert.rejects(leftByThread(wait), { code: "ECONNRESET" });
     }
   },
 
@@ -892,12 +897,12 @@ const cases = {
     const server = net.createServer(socket => socket.resume().on("error", () => {}));
     const port = await listen(server.unref());
     const read = () => text(net.connect(port, "127.0.0.1").unref());
-    const error = await new Thread(read).asyncJoin().catch(error => error);
+    const error = await leftByThread(read).catch(error => error);
     const rethrow = () => assert.fail(error);
     for (const fn of [
-      () => new Thread(read).asyncJoin(),
-      () => new Thread(read).join(),
-      () => void new Thread(read).asyncJoin(),
+      () => leftByThread(read),
+      () => new Thread(() => [read()]).join()[0],
+      () => void leftByThread(read),
       () => void Promise.reject(error),
       () => void setImmediate(rethrow),
       rethrow,
@@ -912,7 +917,7 @@ const cases = {
     const port = await listen(server.unref());
     const warnings = collectWarnings();
     const closed = resolve => net.connect(port, "127.0.0.1").pause().on("close", resolve);
-    const hadError = await new Thread(() => new Promise(closed)).asyncJoin();
+    const hadError = await leftByThread(() => new Promise(closed));
     assert.deepStrictEqual([hadError, warnings], [true, ["ECONNRESET"]]);
   },
 
@@ -1185,8 +1190,7 @@ const cases = {
       [() => servedRequest().then(abortOf), DOMException.ABORT_ERR],
     ]) {
       await new Thread(() => void wait()).asyncJoin();
-      new Thread(wait);
-      await assert.rejects(new Thread(wait).asyncJoin(), { code }, String(wait));
+      await assert.rejects(leftByThread(wait), { code }, String(wait));
     }
     const events = [];
     await new Thread(() => {
@@ -1566,18 +1570,17 @@ const cases = {
       await race(id => results[id].resolve(id));
       assert.deepStrictEqual(await mapped, [0, 1, 2, 3]);
     }
-    // With nothing more to read, the stream's thread may be blocked.
+    // Even with nothing more to read, it ends on the stream's thread.
     for (const consume of [
       fn => letters().some(fn),
       fn => letters().some(async value => (await fn()) && value === "b", { concurrency: 2 }),
       fn => Readable.from([0]).forEach(fn, { concurrency: 2 }),
     ]) {
       const { promise, resolve } = Promise.withResolvers();
-      let isDone = false;
-      consume(() => promise).then(() => (isDone = true));
+      const finisher = consume(() => promise).then(() => Thread.current.id);
       await new Promise(setImmediate);
       new Thread(resolve, true).join();
-      assert.strictEqual(isDone, true);
+      assert.strictEqual(await finisher, 0);
     }
   },
 
@@ -1691,12 +1694,12 @@ const cases = {
       return read;
     });
     Atomics.wait(state, "step", 0);
-    handle.close().then(() => (state.step = 3));
+    const closed = handle.close();
     await new Promise(setImmediate);
     Atomics.store(state, "step", 2);
     Atomics.notify(state, "step");
     reader.join();
-    assert.deepStrictEqual([state.step, handle.fd], [3, -1]);
+    assert.deepStrictEqual([Bun.peek.status(closed), handle.fd], ["fulfilled", -1]);
   },
 
   async "node:diagnostics_channel"() {
@@ -1937,12 +1940,11 @@ const cases = {
     let collected = 0;
     const registry = new FinalizationRegistry(() => collected++);
     for (let i = 0; i < 40; i++) new Thread(() => registry.register(aborted(controller.signal, {}), i)).join();
-    const kept = new Thread(() => aborted(controller.signal, controller));
-    kept.join();
+    const [kept] = new Thread(() => [aborted(controller.signal, controller)]).join();
     await pollUntil(() => (Bun.gc(true), collected === 40));
     registry.unregister(controller);
     controller.abort();
-    await kept.asyncJoin();
+    await kept;
   },
 
   async "pipe() and pipeline() refuse the stream of another thread before they connect anything"() {
@@ -2036,17 +2038,18 @@ const cases = {
     });
   },
 
-  async "a transaction whose callback ends on another thread is committed"() {
+  async "a transaction whose callback waits for another thread is committed"() {
     const sql = new Bun.SQL(":memory:");
     const { promise, resolve } = Promise.withResolvers();
     const id = await sql.begin(async transaction => {
       await transaction`CREATE TABLE made AS SELECT 1 AS one`;
       setImmediate(() => new Thread(resolve));
       await promise;
+      await transaction`UPDATE made SET one = 2`;
       return Thread.current.id;
     });
-    assert.notStrictEqual(id, 0);
-    assert.deepStrictEqual([...(await sql`SELECT one FROM made`)], [{ one: 1 }]);
+    assert.strictEqual(id, 0);
+    assert.deepStrictEqual([...(await sql`SELECT one FROM made`)], [{ one: 2 }]);
   },
 
   async "a Thread returns a shell command that has not started"() {

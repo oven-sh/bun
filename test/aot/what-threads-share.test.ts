@@ -361,8 +361,9 @@ describe.concurrent("nothing else is shared", () => {
         await null;
         own.push(1);
       }
-      wait().then(() => // shared
-        log.push(Thread.current.id)); // shared
+      new Thread(() =>
+        void wait().then(() => // shared
+          log.push(Thread.current.id))).join(); // shared
       waitAtHome();
       const thread = new Thread(() =>
         resolve()); // shared
@@ -477,6 +478,7 @@ inBothModes("the engine itself uses", flags => {
     const promise = ${promise};
     const thread = new Thread(() => promise);
     promise.then(() => {}); // shared
+    await promise;
     console.log(thread.join() === promise);`;
   const adopting = (adopt: string) => `
     const value = {}, promise = Promise.resolve(value);
@@ -496,9 +498,10 @@ inBothModes("the engine itself uses", flags => {
     alias.added = 1; // shared
     try { thread.join(); } catch (thrown) { console.log(thrown === value); }`;
   const programs: Record<string, Program> = {
-    "a promise that a thread returns": returning(`new Promise(() => {})`),
+    "a promise that a thread returns": returning(`new Promise(resolve => setTimeout(resolve, 1))`),
     "a promise of the host that a thread returns": returning(`Bun.sleep(1)`),
-    "an untracked promise that a thread returns": lose + returning(`lose(new Promise(() => {}))`),
+    "an untracked promise that a thread returns":
+      lose + returning(`lose(new Promise(resolve => setTimeout(resolve, 1)))`),
     "the value of a promise that an async function returns": adopting(`(async () => promise)()`),
     "the value of a promise that asyncHold() waits for": adopting(`new Lock().asyncHold(() => promise)`),
     "the value of a promise that asyncJoin() waits for": adopting(`new Thread(() => promise).asyncJoin()`),
@@ -701,7 +704,11 @@ inBothModes("an error that nothing handles is printed", flags => {
 // The analysis follows `visit` as code of the main thread, and a ThreadLocal publishes nothing.
 describe.concurrent.each([
   ["a callback of the library", `import { stat } from "node:fs";`, `stat(".", visit);`],
-  ["a reaction", `const gate = Promise.withResolvers(); gate.promise.then(visit);`, `gate.resolve();`],
+  [
+    "a reaction",
+    `const gate = Promise.withResolvers(), steps = (function* () { gate.promise.then(visit); })();`,
+    `steps.next(); gate.resolve();`,
+  ],
   ["a generator", `const steps = (function* () { visit(); })();`, `steps.next();`],
 ])("a join does not hand over what a thread has left in %s", (_, head, enter) => {
   const joined = (visit: string) => `

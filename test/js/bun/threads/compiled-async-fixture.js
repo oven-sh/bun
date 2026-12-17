@@ -64,7 +64,7 @@ class Settlers {
 }
 
 const cases = {
-  async "an async function goes on on the settling thread"() {
+  async "an async function whose thread has ended goes on on the settling thread"() {
     const gates = [Promise.withResolvers(), Promise.withResolvers(), Promise.withResolvers()];
     const seen = [];
     async function wander(object) {
@@ -79,7 +79,7 @@ const cases = {
       }
       return text;
     }
-    const result = wander({ a: 1, b: 2, c: 3 });
+    const [result] = new Thread(() => [wander({ a: 1, b: 2, c: 3 })]).join();
     gates.forEach((gate, i) => {
       const thread = new Thread(() => gate.resolve(i * 0.5));
       thread.join();

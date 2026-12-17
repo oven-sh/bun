@@ -122,6 +122,8 @@ extern "C" void Bun__VmHandle__postTask(const BunVmHandleRef*, WebCore::EventLoo
 extern "C" void Bun__JSThreads__releaseEmptyPools(void* bunVM);
 extern "C" void Bun__JSThreads__swapStateOfThread();
 extern "C" void uws_for_each_unused_buffer(void (*)(void* start, size_t length));
+extern "C" void Bun__JSThreads__didWakeDormantThreads(const void* group);
+extern "C" bool Bun__JSThreads__mayWakeHeir(const void* group);
 extern "C" void* Bun__getVM();
 void willCreateVM();
 void requireCellCage(VM&);
@@ -143,6 +145,16 @@ class ThreadHost final : public ThreadScheduler::Client {
     void didFinishThreads() final
     {
         Bun__JSThreads__didFinishThread(m_group);
+    }
+
+    bool mayRequestThreadByItself() final
+    {
+        return m_group && Bun__JSThreads__mayWakeHeir(m_group);
+    }
+
+    void didWakeDormantThreads() final
+    {
+        Bun__JSThreads__didWakeDormantThreads(m_group);
     }
 
     void runNativeThread(const ScopedLambda<void()>& body) final
@@ -427,6 +439,26 @@ extern "C" bool Bun__JSThreads__waitForEvents(VM* vm, intptr_t descriptor, doubl
         Bun::takeTerminationOutsideScript(*vm, scope);
     }
     return didWait;
+}
+
+extern "C" bool Bun__JSThreads__isStillAwaiting(VM* vm)
+{
+    return ThreadScheduler::isStillAwaiting(*vm);
+}
+
+extern "C" void Bun__JSThreads__waitWhileDormant(VM* vm, bool hasWorkLeft, void (*wait)())
+{
+    ThreadScheduler::waitWhileDormant(*vm, hasWorkLeft, [&] { wait(); });
+}
+
+extern "C" bool Bun__JSThreads__areAllDormant(VM* vm)
+{
+    return vm->group()->scheduler().areAllThreadsDormant();
+}
+
+extern "C" void Bun__JSThreads__willWake(ThreadMailbox* mailbox)
+{
+    ThreadScheduler::willWake(*mailbox);
 }
 
 extern "C" bool Bun__JSThreads__isBeingTerminated(VM* vm)

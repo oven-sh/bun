@@ -422,6 +422,7 @@ inBothModes("it is found to be shared", flags => {
       ${unknown("promise")}.then(() =>
         log.push(1)); // shared
       new Thread(() => resolve()).join();
+      await promise;
       console.log(log.length === 1);`,
     "a list that a helper of the compiler opens": `
       let list = [1];

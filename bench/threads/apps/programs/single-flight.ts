@@ -1,4 +1,4 @@
-// Servers on four threads share a cache of promises, so a handler can finish on another thread.
+// Servers on four threads share a cache of promises, so a handler can await one that another thread settles.
 import { Future, ok, range, rounds } from "./lib/shared.ts";
 
 using origin = Bun.serve({
@@ -101,4 +101,4 @@ for await (const r of rounds())
   );
 stop.resolve();
 await Promise.all(ts);
-ok(st.moved > 0, "no handler moved");
+ok(st.moved === 0, "a handler moved");

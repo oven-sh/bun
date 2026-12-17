@@ -203,7 +203,11 @@ async function loopKeepsItsContext(generate) {
 async function besideThread(step, startRound) {
   const box = { isDone: false };
   const other = new Thread(async () => {
-    for (let i = 0; !box.isDone; i++) await void step(i);
+    for (let i = 0; !box.isDone; i++) {
+      await void step(i);
+      // What the main thread settles arrives in a task.
+      if (!(i & 255)) await new Promise(setImmediate);
+    }
   });
   try {
     for (let round = 0, end = performance.now() + 600; performance.now() < end; round++) {

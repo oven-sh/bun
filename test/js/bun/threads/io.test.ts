@@ -74,7 +74,7 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
       "fetch": perThread(i => `${i}0,${i}1,${i}2`),
       "location of another thread's server": perThread(() => "http://127.0.0.1:PORT/ 127.0.0.1 PORT"),
       "a server on each thread, over shared state": [perThread(() => "true"), 40],
-      "handler that resumes on another thread": [false, "elsewhere", "thrown true store"],
+      "handler that another thread resumes": [true, "elsewhere", "thrown true store"],
       "handler that races with the thread that settles it": 100,
       "WebSocket": perThread(String),
       "TCP and UDP": perThread(i => `${i}${i}`),
@@ -278,6 +278,20 @@ test.concurrent.each(
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({
     stdout: expect.stringContaining(proxy.url.href),
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test("a TLS upgrade on another thread does not let pskCallback run for buffered data", async () => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--useJSThreads", join(import.meta.dir, "tls-upgrade-fixture.mjs")],
+    env,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+    stdout: JSON.stringify({ alone: "alpn", first: "alpn", second: "alpn" }),
     stderr: "",
     exitCode: 0,
   });

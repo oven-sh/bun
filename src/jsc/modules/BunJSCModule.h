@@ -2,6 +2,8 @@
 #include "_NativeModule.h"
 #include "BunCompiledModules.h"
 #include "CodeGenerationFromStrings.h"
+#include <JavaScriptCore/AOTRemovableFeature.h>
+#include <JavaScriptCore/ThreadScheduler.h>
 #include <JavaScriptCore/VMGroup.h>
 
 #include "ExceptionOr.h"
@@ -717,6 +719,8 @@ JSC_DEFINE_HOST_FUNCTION(functionDrainMicrotasks,
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
+    if (threadsEnabled()) [[unlikely]]
+        callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, ThreadScheduler::takeDeliveries>(vm, nullptr);
     vm.drainMicrotasks();
     RETURN_IF_EXCEPTION(scope, {});
     defaultGlobalObject()->drainMicrotasks();

@@ -50,7 +50,7 @@ pub struct PendingLifecycleScript {
 /// What can be in the project's `node_modules`.
 pub(crate) enum RootContents {
     /// Packages that are replaced unless they have the right version.
-    Verify,
+    Verify { has_checked_older_copies: bool },
     /// Packages that are all replaced.
     Replace,
     /// Nothing, as this install created it.
@@ -65,7 +65,6 @@ pub struct PackageInstaller<'a> {
     pub(crate) node_modules: NodeModulesFolder,
 
     pub(crate) root_contents: RootContents,
-    pub(crate) has_checked_older_copies: bool,
     pub(crate) root_node_modules_folder: Dir,
     /// Acquired when the first package is linked, so an install with nothing to link never takes
     /// the lock.
@@ -1916,7 +1915,7 @@ impl PackageInstaller<'_> {
         let tree = &self.trees[self.node_modules.tree_id];
         let (inside_replaced_folder, outlived_root) =
             (tree.inside_replaced_folder, tree.outlived_root);
-        let verifying = needs_verify && matches!(self.root_contents, RootContents::Verify);
+        let verifying = needs_verify && matches!(self.root_contents, RootContents::Verify { .. });
         let needs_install = !verifying
             || remove_patch
             || inside_replaced_folder
@@ -1929,14 +1928,17 @@ impl PackageInstaller<'_> {
         self.summary.skipped += (!needs_install) as u32;
         if verifying
             && needs_install
-            && !self.has_checked_older_copies
+            && let RootContents::Verify {
+                has_checked_older_copies,
+            } = &mut self.root_contents
+            && !*has_checked_older_copies
             && crate::older_installs::is_older_copy(
                 manager,
                 package_id,
                 &installer.destination_path(),
             )
         {
-            self.has_checked_older_copies = true;
+            *has_checked_older_copies = true;
             crate::older_installs::before_replacing_hoisted(manager);
         }
         if !needs_install && log_level.show_progress() {

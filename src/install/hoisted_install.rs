@@ -187,7 +187,9 @@ pub(crate) fn install_hoisted_packages(
     // or if you just cloned a repo
     // we want to check lazily though
     // no need to download packages you've already installed!!
-    let mut root_contents = RootContents::Verify;
+    let mut root_contents = RootContents::Verify {
+        has_checked_older_copies: false,
+    };
     let cwd = Fd::cwd();
     let node_modules_folder: Dir = 'brk: {
         // Attempt to open the existing node_modules folder
@@ -296,7 +298,6 @@ pub(crate) fn install_hoisted_packages(
                     .then(|| DeferredLinks::init(&this.lockfile)),
                 node_modules: NodeModulesFolder::default(),
                 root_contents,
-                has_checked_older_copies: false,
                 summary: &mut summary,
                 successfully_installed: IdSet::init_empty(pkg_len)?,
                 tree_ids_to_trees_the_id_depends_on,
@@ -369,7 +370,7 @@ pub(crate) fn install_hoisted_packages(
             installer.node_modules.tree_id = tree_id;
             installer.set_inside_replaced_folder(&this.lockfile, tree_id);
             installer.set_outlived_root(&this.lockfile, tree_id, relative_path);
-            if matches!(installer.root_contents, RootContents::Verify)
+            if matches!(installer.root_contents, RootContents::Verify { .. })
                 && !installer.trees[tree_id].inside_replaced_folder
                 && skipped.add_if_checkout(&mut this.lockfile, tree_id)
             {

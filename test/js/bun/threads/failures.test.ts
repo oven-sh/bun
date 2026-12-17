@@ -149,6 +149,12 @@ describe.concurrent.each([
     });
   });
 
+  describe.each(["a timer", "asyncJoin()", "a server"])("a thread that waits for %s", waitsFor => {
+    test.each(["awaits", "calls nextTick()", "throws"])("goes on after a listener for rejections %s", async job => {
+      expect(await spawn(...cmd, "a listener for rejections queues a job", job, waitsFor)).toEqual(prints("done"));
+    });
+  });
+
   describe("the rejection of a promise that join() returns", () => {
     const reported = "unhandledRejection on the joiner";
     const handledLate = [reported, "later", "rejectionHandled on the joiner"];

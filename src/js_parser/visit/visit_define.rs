@@ -136,8 +136,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     #[cold]
     pub(crate) fn count_loose_define(&mut self) {
-        let may_be_commonjs =
-            self.esm_export_keyword.len == 0 && self.top_level_await_keyword.len == 0;
+        // In a bundle, a use that is counted and not rewritten would cost the file its named exports.
+        let may_be_commonjs = self.options.features.commonjs_at_runtime
+            && self.esm_export_keyword.len == 0
+            && self.top_level_await_keyword.len == 0;
         if may_be_commonjs && (!self.is_control_flow_dead || self.is_in_dead_clause) {
             self.loose_define_count += 1;
         }

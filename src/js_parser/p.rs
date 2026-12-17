@@ -518,7 +518,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) is_control_flow_dead: bool,
     /// In a "case" or "catch" that never runs, of a statement that does. Or behind a loose define.
     pub(crate) is_in_dead_clause: bool,
-    /// Goes up with each define that is read as "a?.b" or "a['b']", so a change tells that a condition rests on one.
+    /// Under `bun run`, goes up with each define that is read as "a?.b" or "a['b-c']", so a change tells that a condition rests on one.
     pub(crate) loose_define_count: u32,
     /// The count before and after the last "a?.b && false", whose value rests on one but whose truthiness does not.
     pub(crate) overruled_loose_defines: (u32, u32),

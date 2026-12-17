@@ -419,8 +419,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                     }
 
-                    if p.is_in_dead_clause {
-                        p.ignore_rewritten_use_in_dead_clause(id.ref_, name, used_as);
+                    // "module.require()" is no use of "module" in live code either
+                    if p.may_be_behind_loose_define()
+                        && id.ref_.eql(p.module_ref)
+                        && used_as == UsedAs::CallTarget
+                        && name == b"require"
+                    {
+                        p.ignore_usage(p.module_ref);
                     }
 
                     if !p.is_control_flow_dead && id.ref_.eql(p.module_ref) {

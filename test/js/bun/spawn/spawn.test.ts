@@ -1866,8 +1866,8 @@ describe("a slice of a file as stdin", () => {
     using dir = tempDir("spawn-stdin-slice-missing", {});
     const stdin = Bun.file(path.join(String(dir), "missing.txt")).slice(1, 3);
     const enoent = expect.objectContaining({ code: "ENOENT" });
-    expect(() => spawn({ cmd: cat, stdin })).toThrow(enoent);
-    expect(() => spawnSync({ cmd: cat, stdin })).toThrow(enoent);
+    expect(() => spawn({ cmd: cat, env: bunEnv, stdin })).toThrow(enoent);
+    expect(() => spawnSync({ cmd: cat, env: bunEnv, stdin })).toThrow(enoent);
     expect(existsSync(path.join(String(dir), "missing.txt"))).toBe(false);
   });
 
@@ -1967,10 +1967,10 @@ describe("a slice of a file as stdin", () => {
     const file = path.join(String(dir), "late.txt");
     const stdin = Bun.file(file).slice(-7);
     writeFileSync(file, content);
-    await using proc = spawn({ cmd: cat, stdin, stdout: "pipe" });
+    await using proc = spawn({ cmd: cat, env: bunEnv, stdin, stdout: "pipe" });
     expect([
       await proc.stdout.text(),
-      spawnSync({ cmd: cat, stdin }).stdout.toString(),
+      spawnSync({ cmd: cat, env: bunEnv, stdin }).stdout.toString(),
       await Bun.$`cat < ${stdin}`.text(),
     ]).toEqual(["TRAILER", "TRAILER", "TRAILER"]);
   });
@@ -1987,7 +1987,7 @@ describe("a slice of a file as stdin", () => {
     using dir = tempDir("spawn-stdin-slice-property", { "src.txt": content });
     const slice = Bun.file(path.join(String(dir), "src.txt")).slice(7, 14);
     for (const stdin of [slice, new Response(slice), slice.stream()]) {
-      await using proc = spawn({ cmd: cat, stdin, stdout: "pipe" });
+      await using proc = spawn({ cmd: cat, env: bunEnv, stdin, stdout: "pipe" });
       expect(proc.stdin).toBeUndefined();
       expect(await proc.stdout.text()).toBe("payload");
     }
@@ -1996,10 +1996,10 @@ describe("a slice of a file as stdin", () => {
   // The size of a file in /proc is 0.
   it.concurrent.skipIf(!isLinux)("is sent when the file does not tell its size", async () => {
     const stdin = Bun.file("/proc/self/status").slice(0, 5);
-    await using proc = spawn({ cmd: cat, stdin, stdout: "pipe" });
+    await using proc = spawn({ cmd: cat, env: bunEnv, stdin, stdout: "pipe" });
     expect([
       await proc.stdout.text(),
-      spawnSync({ cmd: cat, stdin }).stdout.toString(),
+      spawnSync({ cmd: cat, env: bunEnv, stdin }).stdout.toString(),
       await Bun.$`cat < ${stdin}`.text(),
     ]).toEqual(["Name:", "Name:", "Name:"]);
   });
@@ -2026,8 +2026,8 @@ describe("a slice of a file as stdin", () => {
     chmodSync(file, 0);
     const stdin = Bun.file(file).slice(1, 3);
     const eacces = expect.objectContaining({ code: "EACCES" });
-    expect(() => spawn({ cmd: cat, stdin })).toThrow(eacces);
-    expect(() => spawnSync({ cmd: cat, stdin })).toThrow(eacces);
+    expect(() => spawn({ cmd: cat, env: bunEnv, stdin })).toThrow(eacces);
+    expect(() => spawnSync({ cmd: cat, env: bunEnv, stdin })).toThrow(eacces);
   });
 
   it.concurrent("is sent whole when it does not fit in a pipe", async () => {

@@ -122,7 +122,7 @@ fn list_places<'a>(folders: &[BuildPaths<'a>]) -> Vec<BuildPaths<'a>> {
     places
 }
 
-fn is_inside_node_modules(folder: &[u8]) -> bool {
+pub(crate) fn is_inside_node_modules(folder: &[u8]) -> bool {
     folder
         .split(|&byte| is_sep(byte))
         .any(|component| component == NODE_MODULES)

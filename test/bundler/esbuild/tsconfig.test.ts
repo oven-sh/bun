@@ -1519,6 +1519,39 @@ describe("bundler", () => {
       await expectOutput(files, [`${inJavaScript} local`, "mapped local"]);
     });
 
+    test.each([
+      [{ "#*": "./dist/*.js" }, "dist"],
+      [{ "#util": { import: "./src/util.ts", require: "./dist/util.js" } }, "dist"],
+      [{ "#other": "./dist/util.js" }, "mapped"],
+      [{ "#*": "./missing/*.js" }, "mapped"],
+      [undefined, "mapped"],
+    ])("a package's paths and its imports %j", async (imports, inJavaScript) => {
+      const files = {
+        "entry.js": `require("pkg/dist"); require("pkg/src");`,
+        "node_modules/pkg/package.json": { name: "pkg", imports },
+        "node_modules/pkg/tsconfig.json": { compilerOptions: { paths: { "#*": ["./src/*"] } } },
+        "node_modules/pkg/dist/index.js": `console.log(require("#util"));`,
+        "node_modules/pkg/dist/util.js": `module.exports = "dist";`,
+        "node_modules/pkg/src/index.ts": `console.log(require("#util"));`,
+        "node_modules/pkg/src/util.ts": `export = "mapped";`,
+      };
+      await expectOutput(files, [inJavaScript, "mapped"]);
+    });
+
+    test("a package's paths into its own node_modules", async () => {
+      const files = {
+        "entry.js": `require("pkg");`,
+        "node_modules/pkg/tsconfig.json": {
+          compilerOptions: { paths: { dep: ["./node_modules/dep"], local: ["./node_modules/dep"] } },
+        },
+        "node_modules/pkg/index.js": importer,
+        "node_modules/pkg/node_modules/dep/package.json": { exports: "./exported.js" },
+        "node_modules/pkg/node_modules/dep/exported.js": `module.exports = "installed";`,
+        "node_modules/pkg/node_modules/dep/index.js": `module.exports = "index";`,
+      };
+      await expectOutput(files, ["installed index"]);
+    });
+
     test("a package's paths for itself and for a sibling", async () => {
       const files = {
         "entry.js": `require("pkg/dist/sub");`,

@@ -2528,10 +2528,12 @@ impl<'a> Resolver<'a> {
         }
         // A package's own is for its sources, which Bun runs as they are.
         if matches!(tsconfig, TSConfigRef::OfDirectory(it) if it.is_inside_node_modules()) {
-            // A key for its own name, or for a file of another package, would load a second copy.
+            // A key for its own name, its "imports" or a file of another package would load a second copy.
             let is_alias_within = |dir: DirInfoRef| {
-                tsconfig.has_paths_key_for(import_path)
-                    && bun_paths::strip_prefix(found.path_pair.primary.text, dir.abs_path).is_some()
+                !import_path.starts_with(b"#")
+                    && tsconfig.has_paths_key_for(import_path)
+                    && bun_paths::strip_prefix(found.path_pair.primary.text, dir.abs_path)
+                        .is_some_and(|it| !crate::package_names::is_inside_node_modules(it))
                     && dir.enclosing_package_json.map(|pkg| &*pkg.name)
                         != Package::parse_name(import_path)
             };

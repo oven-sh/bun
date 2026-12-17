@@ -9,6 +9,7 @@
 
 // Does not return if another thread has called process.exit() and this is the main thread.
 extern "C" void Bun__JSThreads__didStopRunningScript(void* bunVM);
+extern "C" void Bun__JSThreads__countReporterOfRejections(void* bunVM, int32_t delta);
 extern "C" bool Bun__JSThreads__takeTurnToExit(void* bunVM);
 extern "C" void Bun__JSThreads__didNotExit(void* bunVM);
 // The Thread has opened something that is closed when it ends, and that its event loop does not show.
@@ -22,6 +23,9 @@ extern "C" const void* Bun__VmHandle__addressee(void* bunVM);
 extern "C" void Bun__VmHandle__refKeepAliveOf(const BunVmHandleRef*, const void* addressee, int32_t delta);
 
 namespace Bun {
+
+// The timeout or the SIGINT of such a run of node:vm ends a wait.
+inline constinit std::atomic<unsigned> numberOfInterruptibleRuns;
 
 // For ThreadScheduler::tryRunElsewhere().
 constexpr WTF::Seconds patienceWithBriefCall = WTF::Seconds::fromMilliseconds(5);

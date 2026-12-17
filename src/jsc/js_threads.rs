@@ -284,7 +284,7 @@ thread_local! {
 }
 
 /// For a new function that uses this thread's native state, and that a promise reaction can call:
-/// those run on the thread that settles the promise. When another thread calls the result, this one
+/// those can outlive their Thread. When another thread calls the result, this one
 /// calls `function` from its event loop, without a `this`, and the caller gets a promise.
 pub fn keep_to_this_thread(global: &JSGlobalObject, function: JSValue) -> JsResult<JSValue> {
     if !enabled() {

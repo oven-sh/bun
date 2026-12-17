@@ -84,6 +84,7 @@ void callOnThreadOf(JSC::JSCell* cell, JSC::JSGlobalObject* globalObject, JSC::J
     auto* arrival = JSC::JSPromise::create(vm, globalObject->promiseStructure());
     arrival->performPromiseThenWithContext(vm, globalObject, call, JSC::jsUndefined(), result, JSC::jsUndefined());
     RETURN_IF_EXCEPTION(scope, void());
+    arrival->leaveReactionsToSettler();
     postToThreadOf(cell, [arrival = JSC::Strong<JSC::JSPromise>(vm, arrival)] {
         arrival.get()->fulfill(arrival->vm(), JSC::jsUndefined());
     });

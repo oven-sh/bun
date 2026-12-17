@@ -30,6 +30,7 @@ use crate::webcore::DomContext;
 unsafe extern "C" {
     safe fn Bun__JSThreads__waitForEvents(vm: &VM, descriptor: isize, seconds: f64) -> bool;
     safe fn Bun__JSThreads__isBeingTerminated(vm: &VM) -> bool;
+    fn Bun__JSThreads__willWake(mailbox: NonNull<c_void>);
     fn Bun__JSThreads__ring(mailbox: NonNull<c_void>);
     safe fn Bun__JSThreads__switchContext(vm: &VM, from: u32, to: u32);
     safe fn Bun__JSThreads__trySetTimerOfVM(vm: &VM, seconds: f64) -> bool;
@@ -109,7 +110,11 @@ impl Inbox {
         match (state.mailbox, state.polled_loop) {
             (None, _) => return false,
             _ if had_news => {}
-            (_, Some(loop_)) => loop_.wakeup(),
+            (Some(mailbox), Some(loop_)) => {
+                // SAFETY: as below.
+                unsafe { Bun__JSThreads__willWake(mailbox) };
+                loop_.wakeup();
+            }
             // SAFETY: it is taken out, under the lock, before its Thread ends.
             (Some(mailbox), None) => unsafe { Bun__JSThreads__ring(mailbox) },
         }
@@ -165,6 +170,7 @@ struct ExtraLoop {
 struct Poller {
     loop_: &'static ThreadLoop,
     extra: Option<ExtraLoop>,
+    as_waker_of_heir: Cell<Option<std::sync::Arc<()>>>,
     /// One can be registered again at any time.
     #[cfg(not(windows))]
     had_file_poll: Cell<bool>,
@@ -353,6 +359,7 @@ impl Seats {
         vm.event_loop().as_handle().set_as_parent_of(loop_);
         (loop_.internal_loop_data.jsc_vm).set(ptr::from_ref(vm.jsc_vm()).cast());
         let poller = Box::leak(Box::new(Poller {
+            as_waker_of_heir: Cell::new(None),
             loop_,
             extra: Some(ExtraLoop {
                 groups: (SocketGroups::new(), SocketGroup::default()),
@@ -454,6 +461,7 @@ impl Seats {
 pub(super) fn create(vm: &VirtualMachine) {
     let seat = &*Box::leak(Box::<Seat>::default());
     let poller = &*Box::leak(Box::new(Poller {
+        as_waker_of_heir: Cell::new(None),
         loop_: Loop::get(),
         extra: None,
         #[cfg(not(windows))]
@@ -577,6 +585,7 @@ extern "C" fn Bun__JSThreads__becomeHeir() {
     };
     let mut all = seats.pollers_for_heirs.borrow_mut();
     if let Some(poller) = all.get_mut(&owner).and_then(VecDeque::pop_front) {
+        poller.as_waker_of_heir.set(None);
         #[cfg(windows)]
         poller.loop_.port().stop_watching();
         let unused = seats.replace_poller(vm, poller);
@@ -605,7 +614,20 @@ pub(super) fn has_delayed_requests() -> bool {
     port.has_requests_with_callbacks() && port.next_due_ns().is_some()
 }
 
-/// Its Thread has released the seat.
+/// A Thread can await for good. It claims a loop again as soon as it uses one.
+pub(super) fn give_up_poller_if_empty(_vm: &VirtualMachine) {
+    let seat = seats().current.get();
+    if seat.poller.take().is_some() {
+        seat.inbox.state.lock().polled_loop = None;
+    }
+    #[cfg(not(windows))]
+    {
+        release_poller_if_empty(_vm);
+        age_buffers_now_and_then();
+    }
+}
+
+/// Its Thread has released the seat, or given up the loop.
 #[cfg(not(windows))]
 pub(super) fn release_poller_if_empty(vm: &VirtualMachine) {
     let seats = seats();
@@ -670,6 +692,8 @@ pub(super) fn leave_file_polls_to_heir(vm: &VirtualMachine, owner: u64) {
     let mut all = seats.pollers_for_heirs.borrow_mut();
     let mut pollers = all.remove(&owner).unwrap_or_default();
     if may_have_file_polls() {
+        let counted = Some(super::runner::count_waker_of_heir(vm));
+        seats.poller.get().as_waker_of_heir.set(counted);
         pollers.push_back(seats.replace_poller(vm, seats.take_free_poller(vm)));
     }
     for poller in &pollers {

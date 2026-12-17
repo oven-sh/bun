@@ -289,3 +289,29 @@ test.serial(
   },
   120_000,
 );
+
+test.serial(
+  "vi.dynamicImportSettled() does not wait for a blocked thread that has a callback on the import",
+  async () => {
+    using tests = tempDir("threads-compiled-loader", {
+      "lib.mjs": `await globalThis.gate.promise;`,
+      "helpers.cjs": helpers,
+      "a.test.js": `
+        import { test, vi } from "bun:test";
+        import { signal, until } from "./helpers.cjs";
+        test("imports", async () => {
+          globalThis.gate = Promise.withResolvers();
+          const loading = import("./lib.mjs");
+          const thread = new Thread(() => (loading.then(() => {}), signal("added"), until("settled")));
+          until("added");
+          const settled = vi.dynamicImportSettled();
+          gate.resolve();
+          await settled;
+          signal("settled");
+          await thread.asyncJoin();
+        });`,
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot")).toMatchObject(endOfCompiledTestRun(1));
+  },
+  120_000,
+);

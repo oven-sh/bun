@@ -169,7 +169,7 @@ const examples: Record<string, () => unknown> = {
     return order;
   },
 
-  async "reactions run on the settling thread"() {
+  async "reactions run on the registering thread"() {
     const storage = new AsyncLocalStorage<string>();
     const { promise, resolve } = Promise.withResolvers<void>();
     const continued = storage.run("registered", async () => {
@@ -179,7 +179,7 @@ const examples: Record<string, () => unknown> = {
     const settler = new Thread(() => storage.run("settling", resolve));
     settler.join();
     const { thread, store } = await continued;
-    return [thread === settler, store];
+    return [thread.id === 0, store];
   },
 
   async "fetch from a thread"() {

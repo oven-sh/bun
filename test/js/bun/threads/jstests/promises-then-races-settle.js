@@ -42,6 +42,7 @@ for (const make of [
     });
     drainMicrotasks();
     inLockstep(4, items, (item, thread) => thread ? item.resolve(item.resolution) : item.reject());
+    drainMicrotasks();
     for (const item of items) {
         shouldBe(item.adoptions + item.rejections, 1);
         shouldBe(item.fulfillments, item.adoptions);
@@ -50,13 +51,13 @@ for (const make of [
 
 // An async stack trace follows reactions that other threads are adding to or running.
 {
-    const items = times(count / 2, () => {
+    const items = new Thread(times, count / 2, () => {
         const item = { trace: Promise.withResolvers(), other: Promise.withResolvers(), stack: null, calls: 0 };
         item.inner = (async function inner() { await item.trace.promise; item.stack = new Error().stack; })();
         item.race = Promise.race([item.inner, item.other.promise]);
         (async function outer() { await item.race; Atomics.add(item, "calls", 1); })();
         return item;
-    });
+    }).join();
     inLockstep(3, items, (item, thread) => {
         if (thread === 2)
             item.race.then(() => Atomics.add(item, "calls", 1));

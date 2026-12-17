@@ -52,7 +52,7 @@ function testCallbacks(api: string, later: string) {
     await expectAsListed(`${api}: a join`, program);
   });
 
-  test("the main thread goes on where the callback settles its promise", async () => {
+  test("the callback settles a promise of the main thread", async () => {
     const program = `${head}
       const list = [];
       const { promise, resolve } = Promise.withResolvers();
@@ -60,6 +60,22 @@ function testCallbacks(api: string, later: string) {
         await promise;
         list.push(1); // shared
       })();
+      new Thread(() => later(resolve));
+      console.log(list.push(0) > 0); // shared`;
+    expect(await analyze(program)).toMatchObject(missesNothing);
+  });
+
+  test("the code of an ended thread goes on where the callback settles its promise", async () => {
+    const program = `${head}
+      const { promise, resolve } = Promise.withResolvers();
+      const list = new Thread(() => {
+        const list = [];
+        (async () => {
+          await promise;
+          list.push(1); // shared
+        })();
+        return list;
+      }).join();
       new Thread(() => later(resolve));
       console.log(list.push(0) > 0); // shared`;
     expect(await analyze(program)).toMatchObject(missesNothing);

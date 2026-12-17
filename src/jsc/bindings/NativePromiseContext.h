@@ -109,8 +109,8 @@ namespace NativeReaction {
 
 using Handler = SYSV_ABI JSC::EncodedJSValue (*)(JSC::JSGlobalObject*, JSC::CallFrame*);
 
-// With threads. A reaction runs on the thread that settles the promise, but a native handler uses the sockets and other state
-// of the thread that added it. So these go back there. They do not keep that thread alive.
+// With threads. The reaction of a Thread that has ended runs on the thread that settles the promise, but a native handler uses the sockets
+// and other state of the thread that added it. So these go to its heir. They do not keep that thread alive.
 void add(Zig::GlobalObject*, JSC::JSPromise*, Handler onFulfilled, Handler onRejected, JSC::JSValue context);
 
 } // namespace NativeReaction

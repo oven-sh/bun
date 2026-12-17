@@ -330,7 +330,7 @@ const scenarios: Record<string, () => unknown> = {
     return [results, stats.requests];
   },
 
-  async "handler that resumes on another thread"() {
+  async "handler that another thread resumes"() {
     const storage = new AsyncLocalStorage<string>();
     const self = Thread.current;
     const settledElsewhere = () => {

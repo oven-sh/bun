@@ -60,7 +60,7 @@ describe.concurrent.each([
         "rejected at once": [uncaught],
         "rejected later": [uncaught, "join the error"],
         "rejected by another thread": [uncaught],
-        "rejected after a join": ["unhandledRejection the error"],
+        "rejected during a join": ["unhandledRejection the error"],
         "the rejection has a handler": ["catch the error"],
         "its starter is busy while the main thread is not": ["join the error"],
         "its starter joins too late": ["join the error", uncaught],
@@ -146,6 +146,12 @@ describe.concurrent.each([
       "the main thread is in a timed wait",
     ])("is not printed before a join while %s", async name => {
       expect(await spawn(...cmd, name)).toEqual(prints("join the error"));
+    });
+  });
+
+  describe.each(["a timer", "asyncJoin()", "a server"])("a thread that waits for %s", waitsFor => {
+    test.each(["awaits", "calls nextTick()", "throws"])("goes on after a listener for rejections %s", async job => {
+      expect(await spawn(...cmd, "a listener for rejections queues a job", job, waitsFor)).toEqual(prints("done"));
     });
   });
 

@@ -11,20 +11,6 @@ function inThreads(count, fn) {
   return Promise.all(Array.from({ length: count }, (_, i) => new Thread(fn, i).asyncJoin()));
 }
 
-// Settles on the calling thread, whichever thread settles the promise.
-async function here(promise) {
-  const box = { state: 0, value: undefined };
-  const tell = state => value => {
-    box.value = value;
-    Atomics.store(box, "state", state);
-    Atomics.notify(box, "state");
-  };
-  promise.then(tell(1), tell(2));
-  await Atomics.waitAsync(box, "state", 0).value;
-  if (box.state === 2) throw box.value;
-  return box.value;
-}
-
 // Threads that settle promises as fast as they are asked to, so that they race with the registration of reactions.
 class Settlers {
   slots = [{ job: null }, { job: null }];
@@ -55,16 +41,30 @@ class Settlers {
   static async run(fn) {
     const settlers = new Settlers();
     try {
-      await inThreads(2, id => here(fn(settlers, id)));
+      await inThreads(2, id => fn(settlers, id));
     } finally {
       Atomics.store(settlers, "isDone", true);
       for (const thread of settlers.threads) await thread.asyncJoin();
     }
+    // No Thread stays for `fn` now, so it moves from one settler to the next.
+    await Promise.all((await inThreads(2, id => [fn(new PassingSettlers(), id)])).flat());
+  }
+}
+
+// A new Thread for each promise. Some wait for the end of the calling one, and the others race with it.
+class PassingSettlers {
+  turn = 0;
+
+  later(value, rejects = false) {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    const caller = Atomics.add(this, "turn", 1) % 5 < 2 ? Thread.current : null;
+    new Thread(() => (caller?.join(), (rejects ? reject : resolve)(value)));
+    return promise;
   }
 }
 
 const cases = {
-  async "an async function goes on on the settling thread"() {
+  async "an async function whose thread has ended goes on on the settling thread"() {
     const gates = [Promise.withResolvers(), Promise.withResolvers(), Promise.withResolvers()];
     const seen = [];
     async function wander(object) {
@@ -79,7 +79,7 @@ const cases = {
       }
       return text;
     }
-    const result = wander({ a: 1, b: 2, c: 3 });
+    const [result] = new Thread(() => [wander({ a: 1, b: 2, c: 3 })]).join();
     gates.forEach((gate, i) => {
       const thread = new Thread(() => gate.resolve(i * 0.5));
       thread.join();
@@ -222,17 +222,21 @@ const cases = {
 
   async "threads take turns at one async generator"() {
     const count = 2000 * scale;
-    const source = (async function* () {
+    async function* numbers() {
       for (let i = 0; i < count; i++) yield i % 2 ? i : await i;
-    })();
-    const consume = async id => {
+    }
+    const consume = async (source, id) => {
       let sum = 0;
       if (id % 2) for await (const i of source) sum += i;
       else for (let step; !(step = await source.next()).done;) sum += step.value;
       return sum;
     };
-    const [a, b, c, d] = await inThreads(4, id => here(consume(id)));
-    same(a + b + c + d, (count * (count - 1)) / 2, "sum");
+    for (const stays of [true, false]) {
+      const source = numbers();
+      const sums = await inThreads(4, id => (stays ? consume(source, id) : [consume(source, id)]));
+      const [a, b, c, d] = await Promise.all(sums.flat());
+      same(a + b + c + d, (count * (count - 1)) / 2, "sum");
+    }
   },
 
   async "threads take turns at one generator"() {

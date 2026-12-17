@@ -29,6 +29,8 @@ NodeVMRunTermination::NodeVMRunTermination(JSGlobalObject* realm, std::optional<
     }
     if (m_timeout)
         m_deadline = m_vm.addTerminationDeadline(m_endTime = MonotonicTime::now() + *m_timeout);
+    if ((m_isCounted = (m_timeout || breakOnSigint) && threadsEnabled())) [[unlikely]]
+        ++numberOfInterruptibleRuns;
     if (auto* state = threadState(m_vm)) [[unlikely]] {
         state->setRunsOfNodeVMAside = setAside;
         // So that join() runs no other Thread above this one, which could not be unwound then.
@@ -81,6 +83,8 @@ NodeVMRunTermination::~NodeVMRunTermination()
     ASSERT(m_finished);
     ASSERT(s_innermostRunOnThisThread == this);
     s_innermostRunOnThisThread = m_enclosing;
+    if (m_isCounted) [[unlikely]]
+        --numberOfInterruptibleRuns;
 }
 
 void NodeVMRunTermination::disarm()

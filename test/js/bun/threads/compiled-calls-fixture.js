@@ -199,11 +199,14 @@ async function loopKeepsItsContext(generate) {
   for await (const _ of generator) check(!storage.getStore(), storage.getStore());
 }
 
-// A function that waits goes on wherever its promise is settled. So each round starts from the event loop of this thread.
 async function besideThread(step, startRound) {
   const box = { isDone: false };
   const other = new Thread(async () => {
-    for (let i = 0; !box.isDone; i++) await void step(i);
+    for (let i = 0; !box.isDone; i++) {
+      await void step(i);
+      // What the main thread settles arrives in a task.
+      if (!(i & 255)) await new Promise(setImmediate);
+    }
   });
   try {
     for (let round = 0, end = performance.now() + 600; performance.now() < end; round++) {
@@ -1133,7 +1136,7 @@ const cases = {
     );
   },
 
-  consumerIsResumedByOtherThread() {
+  otherThreadSettlesWhatConsumerAwaits() {
     const box = { resolve: undefined };
     const pending = round => {
       const { promise, resolve } = Promise.withResolvers();

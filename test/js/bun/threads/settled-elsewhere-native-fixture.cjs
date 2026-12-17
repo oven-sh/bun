@@ -5,16 +5,17 @@ const vm = require("node:vm");
 
 const rows = {};
 const boom = new Error("boom");
+const moves = process.argv[3] === "ended";
 const ids = { next: 0 };
 const unique = () => "settled-elsewhere-" + Atomics.add(ids, "next", 1);
 
 // Adds a row that fulfills and one that rejects. `later(value)` is the program's promise.
-// `check(promise, value)` expects the same outcome of `promise`, on the thread that started the row.
+// `check(promise, value)` expects the same outcome of `promise`, on the thread that started the row unless that has ended.
 function both(name, row) {
   for (const rejects of [false, true]) {
     rows[name + (rejects ? " rejects" : "")] = async elsewhere => {
       const { id } = Thread.current;
-      const here = () => assert.strictEqual(Thread.current.id, id, "continued on another thread");
+      const here = () => assert.strictEqual(Thread.current.id !== id, moves, "continued on the wrong thread");
       const later = value => (rejects ? elsewhere(boom, "reject") : elsewhere(value));
       async function check(promise, value) {
         if (rejects) await assert.rejects(promise, /boom/);

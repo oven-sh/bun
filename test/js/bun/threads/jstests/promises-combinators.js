@@ -75,6 +75,7 @@ for (const constructor of [Promise, Derived]) {
         item.elements[thread][thread % 2 ? "resolve" : "reject"]();
         drainMicrotasks();
     });
+    drainMicrotasks();
     for (const item of items)
         shouldBe(item.calls, 1);
 }

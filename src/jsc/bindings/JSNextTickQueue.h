@@ -37,7 +37,7 @@ public:
     JSNextTickQueue(JSC::VM&, JSC::Structure*);
     void finishCreation(JSC::VM&);
 
-    // Field 0 is the scheduled flag: 1 from process.nextTick(), 0 from processTicksAndRejections when the queue is empty. Another encoding of zero reads as not empty, which only costs a call into JS.
+    // Field 0 is the scheduled flag: 1 from process.nextTick(), 0 from processTicksAndRejections when the queue is empty. Another encoding of zero reads as not empty, which costs a call into JS and keeps a Thread from sleeping.
     bool isEmpty()
     {
         JSValue scheduled = internalField(0).get();

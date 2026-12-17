@@ -42,6 +42,15 @@ public:
         return !m_pendingTicketsOther.isEmpty();
     }
 
+    unsigned countWorkKeepingEventLoopAlive(const auto& matches)
+    {
+        Locker<Lock> holder { m_lock };
+        unsigned count = 0;
+        for (auto& ticket : m_pendingTicketsKeepingEventLoopAlive.keys())
+            count += !ticket->isCancelled() && matches(ticket.get());
+        return count;
+    }
+
     // What was current when JSC registered the work.
     struct PendingWork {
         // The identifier of the Bun.ModuleGraph context whose script asked for the work, or 0 for

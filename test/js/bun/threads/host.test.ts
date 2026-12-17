@@ -153,12 +153,13 @@ describe("the event loop of a thread", () => {
      const url = "postgres://user@127.0.0.1:" + server.port + "/db?sslmode=disable";
      const joined = Promise.withResolvers();
      for (const callback of [() => joined.promise, transaction => transaction.unsafe("hang up")]) {
-       const error = await new Thread(() => new Bun.SQL(url, { max: 1 }).begin(callback).catch(error => error)).asyncJoin();
+       const [failure] = await new Thread(() => [new Bun.SQL(url, { max: 1 }).begin(callback).catch(error => error)]).asyncJoin();
+       const error = await failure;
        joined.resolve();
        console.log(error.code, error.message);
      }`,
     [
-      "ERR_POSTGRES_CONNECTION_CLOSED Connection closed because its thread has ended. A promise that another thread settles doesn't keep a thread alive",
+      "ERR_POSTGRES_CONNECTION_CLOSED Connection closed because its thread has ended. Await the transaction in the thread's function",
       "ERR_POSTGRES_CONNECTION_CLOSED Connection closed",
     ],
   );
@@ -355,14 +356,14 @@ describe("the timer of another thread", () => {
   );
 
   prints(
-    "a deadline that is cleared after the continuation has moved",
+    "a deadline that another thread's continuation clears",
     `const { promise, resolve } = Promise.withResolvers();
-     (async () => {
-       const deadline = setTimeout(() => console.log("late"), 1e6);
+     const deadline = setTimeout(() => console.log("late"), 1e6);
+     new Thread(async () => {
        await promise;
        clearTimeout(deadline);
        console.log(Thread.current.id !== 0);
-     })();
+     });
      new Thread(resolve);`,
     ["true"],
   );

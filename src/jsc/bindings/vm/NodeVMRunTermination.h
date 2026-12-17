@@ -62,6 +62,7 @@ private:
     // The run this one is nested in, if any: runs nest on the stack, so the innermost is tracked per thread.
     NodeVMRunTermination* const m_enclosing;
     bool m_finished { false };
+    bool m_isCounted { false };
 };
 
 } // namespace Bun

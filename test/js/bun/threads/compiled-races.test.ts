@@ -1667,15 +1667,11 @@ test("no next() is lost beside a step of an untracked async generator from befor
         for (let jobs = 0; jobs < 4; jobs++) await null;
       }
     }
-    const threads = [
-      new Thread(inStep, i => gates[i]()),
-      new Thread(inStep, i => {
-        for (let delay = (i * 7) & 4095; delay--; ) Atomics.load(arrived, i);
-        generators[i].next().then(({ value }) => Atomics.add(answers, 1, +(value === 2)));
-      }),
-    ];
-    for (const thread of threads) thread.join();
-    console.log(count - answers[0], count - answers[1]);
+    const thread = new Thread(inStep, i => {
+      for (let delay = (i * 7) & 4095; delay--; ) Atomics.load(arrived, i);
+      generators[i].next().then(({ value }) => Atomics.add(answers, 1, +(value === 2)));
+    });
+    Promise.all([inStep(i => gates[i]()), thread.asyncJoin()]).then(() => setImmediate(() => console.log(count - answers[0], count - answers[1])));
   `;
   expect(await compileAndRun(text)).toEqual({ stdout: "0 0\n", stderr: "", exitCode: 0 });
 }, 120_000);

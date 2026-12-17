@@ -23,6 +23,7 @@ struct Alarm {
     group: usize,
     owner: Owner,
     timeout: WeakTimeout,
+    _as_waker: Arc<()>,
 }
 
 /// The earliest is the greatest.
@@ -90,6 +91,7 @@ pub(crate) fn try_set(vm: &VirtualMachine, deadline: Timespec, timeout: WeakTime
         group,
         owner,
         timeout,
+        _as_waker: super::runner::count_waker_of_heir(vm),
     });
     true
 }

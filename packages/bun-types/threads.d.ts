@@ -10,6 +10,8 @@
 /**
  * A function call on another core, with the same globals, modules and objects.
  *
+ * Code continues on the same thread after an `await`, whichever thread settles the promise.
+ *
  * @experimental
  */
 interface Thread<T = unknown> {
@@ -19,7 +21,10 @@ interface Thread<T = unknown> {
   /**
    * Blocks until the thread has finished, then returns what its function returned or throws what it threw.
    *
-   * A thread finishes when its function has returned and its event loop has nothing left to wait for.
+   * A thread finishes when its function has returned, the promise that it returned (if any) has settled,
+   * and its event loop has nothing left to wait for.
+   *
+   * The calling thread runs no callbacks meanwhile. Use {@link asyncJoin} for an async function, which may need one of them.
    */
   join(): T;
 

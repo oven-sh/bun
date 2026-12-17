@@ -121,7 +121,23 @@ describe.concurrent("code for the main thread does not run on another", () => {
     expect(exitCode).not.toBe(0);
   }
 
-  test.each(Object.keys(cases))("%s", async name => {
+  // Such a reaction only leaves the main thread if a Thread adds it.
+  const awaiting = Object.keys(cases).filter(name => cases[name][1].startsWith(pending));
+  for (const name of awaiting.filter(name => cases[name][0] === "late")) {
+    const [, start, settle] = /(.*) new Thread\(\(\) => (.*)\)\.join/.exec(cases[name][1].slice(pending.length))!;
+    const steps = `const steps = (function* () { ${start} })();`;
+    cases[`${name}, from a generator`] = [
+      "late",
+      `${pending} ${steps} new Thread(() => { steps.next(); ${settle}; }).join();`,
+    ];
+  }
+
+  test.each(awaiting)("%s stays there", async name => {
+    for (const switches of [["AssumeMainSideStaysOnMainThread"], []])
+      expect(await run(name, ...switches)).toMatchObject({ stdout: "ran on 0\n", stderr: "", exitCode: 0 });
+  });
+
+  test.each(Object.keys(cases).filter(name => !awaiting.includes(name)))("%s", async name => {
     await expectStop(name);
     expect(await run(name)).toMatchObject({ stdout: "ran on 1\n", stderr: "", exitCode: 0 });
   });

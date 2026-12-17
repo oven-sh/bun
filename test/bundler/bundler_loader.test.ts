@@ -1050,6 +1050,18 @@ describe("bundler", async () => {
       },
     });
 
+    itBundled("bake-dev/loader-css-module-require", {
+      format: "internal_bake_dev",
+      files: {
+        "/entry.ts": `console.log(require("./a.module.css"));`,
+        "/a.module.css": `.button { color: red }`,
+      },
+      outdir: "/out",
+      onAfterBundle(api) {
+        api.expectFile("/out/entry.js").toContain('button: "button_');
+      },
+    });
+
     itBundled("bake-dev/loader-empty-cjs-import", {
       format: "internal_bake_dev",
       files: {
@@ -1103,6 +1115,37 @@ describe("bundler", async () => {
         expect(api.readFile(join("/out", cssFile))).toContain(".foo_-MSaAA {");
       },
     });
+  });
+
+  // Command-line tools in node_modules/.bin have no extension.
+  for (const [program, hashbang] of [
+    ["node", "#!/usr/bin/env node"],
+    ["bun", "#!/usr/local/bin/bun run"],
+  ]) {
+    for (const compile of [false, true]) {
+      itBundled(`loader/entry-without-extension-run-by-${program}${compile ? "-compiled" : ""}`, {
+        target: "bun",
+        compile,
+        files: {
+          "/tool": `${hashbang}\nimport { name } from "./name";\nconsole.log("run by", name);\n`,
+          "/name.js": `export const name = "${program}";`,
+        },
+        entryPoints: ["/tool"],
+        run: { stdout: `run by ${program}` },
+      });
+    }
+  }
+
+  itBundled("loader/entry-without-extension-that-is-no-script-is-copied", {
+    target: "bun",
+    outdir: "/out",
+    files: { "/LICENSE": "#!/bin/sh\nno script of ours\n" },
+    entryPoints: ["/LICENSE"],
+    outputPaths: ["/out/LICENSE.js"],
+    onAfterBundle(api) {
+      const copied = readdirSync(api.outdir).find(it => it.startsWith("LICENSE-"))!;
+      expect(api.readFile(join("/out", copied))).toContain("no script of ours");
+    },
   });
 });
 

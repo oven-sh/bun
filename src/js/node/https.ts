@@ -12,6 +12,9 @@ const {
   kWaitForProxyTunnel,
   kPerRequestCheckServerIdentity,
   getMaxHTTPHeaderSize,
+  verboseFetchLevel,
+  traceClientRequest,
+  traceClientResponse,
   isTlsSymbol,
   httpServerParts,
   serverSymbol,
@@ -132,8 +135,22 @@ function getTunnelConfigForProxiedHttps(agent, reqOptions) {
   return result;
 }
 
+// BUN_CONFIG_VERBOSE_FETCH prints the CONNECT exchange too. fetch() prints only the reply of the proxy.
+function traceTunnelReply(head: string) {
+  const lines = head.split("\r\n");
+  const status = lines[0].split(" ");
+  const rawHeaders: string[] = [];
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    const colon = line.indexOf(":");
+    if (colon !== -1) rawHeaders.push(line.slice(0, colon), line.slice(colon + 1).trim());
+  }
+  traceClientResponse(parseInt(status[1]) >>> 0, status.slice(2).join(" "), rawHeaders);
+}
+
 function establishTunnel(agent, socket, tunnelConfig, afterSocket) {
   const { proxyTunnelPayload, maxHeaderSize } = tunnelConfig;
+  const verbose = verboseFetchLevel();
   // Once the tunnel outcome is decided the raw socket belongs to the TLS
   // wrap; stop reading from it and never re-register the readable listener.
   let tunnelDone = false;
@@ -183,6 +200,7 @@ function establishTunnel(agent, socket, tunnelConfig, afterSocket) {
       return headerLength;
     }
     if (headerEndIndex === -1) return headerEndIndex;
+    if (verbose !== 0) traceTunnelReply(buffer.latin1Slice(0, headerEndIndex));
     const statusLine = buffer.subarray(0, buffer.indexOf("\r\n")).toString();
     const statusCode = statusLine.split(" ")[1];
     if (statusCode !== "200") {
@@ -271,6 +289,7 @@ function establishTunnel(agent, socket, tunnelConfig, afterSocket) {
   socket.on("error", onProxyError);
   socket.on("end", onProxyEnd);
   socket.write(proxyTunnelPayload);
+  if (verbose !== 0) traceClientRequest(proxyTunnelPayload, "", "", false, false);
 
   read();
 }

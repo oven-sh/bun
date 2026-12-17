@@ -913,9 +913,7 @@ pub struct Task {
     pub(crate) entry_id: StoreEntryId,
     /// BACKREF: `Installer` owns `tasks[]` and outlives every `Task`. Stored as
     /// `BackRef` so worker-thread read sites use safe `Deref`/`get()` instead of
-    /// per-site raw-pointer derefs. Constructed with a `NonNull::dangling()`
-    /// placeholder (never dereferenced) and patched to the real address before
-    /// any `start_task` call — see `isolated_install.rs`.
+    /// per-site raw-pointer derefs.
     pub(crate) installer: bun_ptr::BackRef<Installer<'static>>,
 
     pub(crate) task: thread_pool::CountedTask,

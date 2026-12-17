@@ -60,7 +60,6 @@ fn queue_request<'a>(request: &CompileRequest<'a, '_>) -> Request<'a> {
         progress: request.progress,
         order: request.order,
         plan_options: PlanOptions {
-            after_file_only_for_checked_files: true,
             task_size: TaskSize::ByCostAndThreads,
             discards_first_visits: request.discards_first_visits,
             ..PlanOptions::default()

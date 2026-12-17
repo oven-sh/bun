@@ -63,9 +63,11 @@ const dependsOnThread = /\.(arguments|caller|stack)\b|WebAssembly|WeakRef/;
 const joinsCycle = /cycle guard/;
 // The stack may run out in $value(), whose RangeError is of another realm than the test's.
 const catchesStackOverflow = /\bdeep\b.*RangeError/;
+// Each thread has its own lastIndex. exec() and test() of a global or sticky RegExp use it without naming it.
+const usesLastIndex = /\blastIndex\b|\b(\w+) = (RegExp\()?\/.+\/[dimsuv]*[gy]\w*[;)][^]*\b\1\.(exec|test)\(/;
+const differsWhenMoved = [dependsOnThread, joinsCycle, catchesStackOverflow, usesLastIndex];
 const mayDiffer = (mode, { body }) =>
-  readsLastMatch.test(body) ||
-  (mode === "move" && [dependsOnThread, joinsCycle, catchesStackOverflow].some(pattern => pattern.test(body)));
+  readsLastMatch.test(body) || (mode === "move" && differsWhenMoved.some(pattern => pattern.test(body)));
 
 let seed = Number(options.seed);
 function shuffled(list) {

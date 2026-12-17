@@ -179,6 +179,13 @@ describe.concurrent("names", () => {
     );
   });
 
+  test("a method does not start in a name on the line before it, with an input map", async () => {
+    using dir = tempDir("sourcemap", { "a.js": `export default other => ({\nother,\nasync method() {} });` });
+    await build(dir, "a.js", "--sourcemap", "--outdir=first");
+    await build(dir, "first/a.js", "--sourcemap", "--input-sourcemaps", "--minify-identifiers", "--outdir=out");
+    expect(await (await load(dir, "out/a.js")).origins("async")).toEqual([expect.stringMatching(/a\.js:\d+:\d+$/)]);
+  });
+
   test("without minification, only a name that collides is there", async () => {
     using dir = tempDir("sourcemap", {
       "a.js": `import "./b.js";\nvar same = use(), other = use(same);`,

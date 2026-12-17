@@ -667,11 +667,14 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
         }
     }
 
-    /// Repeats the last mapping without its name, if it has one and is on this line.
+    /// Repeats the last mapping without its name, if it has one. Node.js also looks for it on earlier lines.
     pub fn end_name(&mut self, output: &[u8]) {
         self.update_generated_line_and_column(output);
         if self.names.names.is_some()
-            && self.names.last_name_end == self.source_map.ctx.data.list.len()
+            && let Some(after_name) =
+                (self.source_map.ctx.data.list).get(self.names.last_name_end..)
+            && (after_name.is_empty()
+                || (!self.cover_lines_without_mappings && after_name.iter().all(|&it| it == b';')))
         {
             self.append_mapping_without_remapping(SourceMapState {
                 generated_column: self.generated_column,

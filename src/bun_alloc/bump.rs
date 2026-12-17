@@ -223,7 +223,7 @@ impl<'a> AstArena<'a> {
     }
 
     /// Makes room for `new_capacity` elements without moving `block`, if it is the last list or has its own chunk.
-    /// SAFETY: `block` is the start of a live block of `old_capacity <= new_capacity` elements from an `AstArena`.
+    /// SAFETY: unless `old_capacity` is 0, `block` starts a live `AstArena` block of that capacity, `<= new_capacity`.
     pub unsafe fn try_grow_in_place<T>(
         &self,
         block: NonNull<T>,

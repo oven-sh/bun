@@ -617,7 +617,7 @@ impl<T: Copy> AstArenaVec<T> {
     fn grow(&mut self, bump: &AstArena, additional: usize) -> &mut [MaybeUninit<T>] {
         let required = self.len().saturating_add(additional);
         let capacity = required.max(self.capacity as usize * 2).max(4);
-        // SAFETY: `ptr` starts a buffer for `self.capacity <= capacity` elements, and only `with_capacity_in` makes one.
+        // SAFETY: `self.capacity <= capacity`. Unless it is 0, `ptr` starts a buffer from `with_capacity_in`.
         let ptr =
             unsafe { bump.try_grow_in_place(self.items.ptr, self.capacity as usize, capacity) };
         if let (Some(ptr), Ok(capacity)) = (ptr, u32::try_from(capacity)) {

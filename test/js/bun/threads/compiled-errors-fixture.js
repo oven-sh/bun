@@ -89,22 +89,27 @@ const cases = {
 
   async "errors are made in a function whose caller goes on on another thread"() {
     const box = { resolve: null };
-    async function frameBusy(resolve, report) {
-      await null;
+    async function frameBusy(gate, resolve, report) {
+      await gate;
       Atomics.store(box, "resolve", resolve);
       const errors = [];
       for (let i = 0; i < 10; i++) errors.push(new Error("made"));
       report(errors);
     }
-    async function frameWaiter(report) {
+    async function frameWaiter(gate, report) {
       const { promise, resolve } = Promise.withResolvers();
-      await Promise.race([frameBusy(resolve, report), promise]);
+      await Promise.race([frameBusy(gate, resolve, report), promise]);
       await null;
     }
     await race(
       async () => {
-        for (let i = 0; i < 500 * scale; i++) {
-          for (const { stack } of await new Promise(frameWaiter))
+        for (let i = 0; i < 1000 * scale; i++) {
+          const [gate, errors] = [Promise.withResolvers(), Promise.withResolvers()];
+          // Once their Thread has ended, each function goes on on the thread that settles what it awaits.
+          if (i % 2) new Thread(() => void frameWaiter(gate.promise, errors.resolve)).join();
+          else frameWaiter(gate.promise, errors.resolve);
+          gate.resolve();
+          for (const { stack } of await errors.promise)
             same(namesIn(stack).replace(" frameWaiter", ""), "frameBusy", "frames");
         }
       },

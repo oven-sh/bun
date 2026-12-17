@@ -3,7 +3,7 @@ import { deepStrictEqual as eq, rejects, throws } from "node:assert";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { EventEmitter, once } from "node:events";
 import { connect, createServer } from "node:net";
-import { Readable } from "node:stream";
+import { Readable, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { callbackify } from "node:util";
 
@@ -299,6 +299,55 @@ const cases = {
     eq(await onThread(() => (source.resolve(), id())), await seen);
   },
 
+  async "every form of a Thread that has ended goes on on the settler, with its store"() {
+    const storage = new AsyncLocalStorage();
+    const look = () => [id(), storage.getStore()];
+    for (const how of ["resolve", "reject"]) {
+      for (const [name, form] of Object.entries(forms)) {
+        const source = deferred();
+        const [seen] = await onThread(() => storage.run(name, () => [form(source.promise, look).catch(look)]));
+        const settler = await onThread(() => (source[how](), id()));
+        eq(await seen, [settler, name]);
+      }
+    }
+  },
+
+  async "the streams of a Thread that has ended call back on its heir"() {
+    function later(value) {
+      const [caller, { promise, resolve }] = [Thread.current, deferred()];
+      new Thread(() => (caller.join(), resolve(value)));
+      return promise;
+    }
+    async function* letters() {
+      for (const letter of "abc") yield await later(letter);
+    }
+    const sink = note => new Writable({ write: (chunk, _, done) => (note(chunk), done()) });
+    const consumers = [
+      note => ReadableStream.from([..."abc"]).pipeTo(new WritableStream({ write: chunk => later(note(chunk)) })),
+      note => ReadableStream.from(letters()).pipeTo(new WritableStream({ write: note })),
+      note => once(Readable.from(letters()).on("data", note), "end"),
+      note =>
+        once(
+          Readable.from([..."abc"])
+            .map(later)
+            .on("data", note),
+          "end",
+        ),
+      note => pipeline(letters(), sink(note)),
+      note => pipeline(letters(), new WritableStream({ write: note })),
+    ];
+    for (const consume of consumers) {
+      let seen = "";
+      const [done] = await onThread(() => {
+        // Any other thread gets a ConcurrentAccessError.
+        const own = new WritableStream();
+        return [consume(chunk => (own.getWriter().releaseLock(), void (seen += chunk)))];
+      });
+      await done;
+      eq(seen, "abc");
+    }
+  },
+
   async "a Thread does not stay for a promise that starts with then()"() {
     class Lazy extends Promise {
       then = onFulfilled => onFulfilled(1);
@@ -339,7 +388,11 @@ const cases = {
       return source.resolve;
     });
     steps.unshift(() => new Thread(finish, "new"));
-    process.on("beforeExit", () => steps.shift()?.());
+    process.on("beforeExit", () => {
+      eq(finished.length + steps.length, pasts.length + 1);
+      // A Thread that is done before the listener returns brings no further "beforeExit".
+      if (steps.length) (steps.shift()(), setImmediate(id));
+    });
     process.on("exit", () => eq(finished, ["new", 0, 1, 2]));
   },
 
@@ -448,6 +501,21 @@ const cases = {
     thread.join();
   },
 
+  "no deadlock while a result is on its way to such a Thread"() {
+    const end = performance.now() + 500;
+    let turns = 0;
+    const link = () => ({ ...deferred(), isLast: ++turns > 500 && performance.now() > end });
+    async function takeTurns(turn, isFirst) {
+      Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } }).stop();
+      for (let isOwn = isFirst; !turn.isLast; isOwn = !isOwn) {
+        if (isOwn) turn.resolve(link());
+        turn = await turn.promise;
+      }
+    }
+    const first = link();
+    for (const thread of [true, false].map(isFirst => new Thread(takeTurns, first, isFirst))) thread.join();
+  },
+
   "a later await does not overtake one whose result is on its way": () =>
     everywhere(async () => {
       for (const [name, form] of Object.entries(forms)) {
@@ -526,6 +594,49 @@ const cases = {
     eq((await once(process, "uncaughtException"))[0].message, "late");
   },
 
+  async "so is one that was left to the joiner before the deadlock"() {
+    const [reported, started, gate] = [once(process, "uncaughtException"), deferred(), createGate()];
+    new Thread(() => deferred().promise);
+    new Thread(() => {
+      started.resolve(
+        new Thread(() => {
+          gate.asyncWait();
+          throw new Error("early");
+        }),
+      );
+      // It checks its child's failure as it ends, which should be during the join. Nothing tells that a join has begun.
+      Bun.sleepSync(100);
+    });
+    const failed = await started.promise;
+    throws(() => failed.join(), deadlock);
+    gate.open();
+    eq((await reported)[0].message, "early");
+  },
+
+  async "a writer that one Thread has left does not hide the child process of another"() {
+    const writer = new Thread(() => {
+      const writer = Bun.stdout.writer();
+      return (writer.write("\n"), writer.flush(), [writer]);
+    }).join();
+    // It has to exit during the join, and a thread that could release it would rule out a deadlock.
+    function spawn() {
+      const child = Bun.spawn([process.env.PLAIN_BUN, "-e", "Bun.sleepSync(200)"], { stdout: "ignore" });
+      return [child.exited, child.unref()];
+    }
+    const [exited] = new Thread(spawn).join();
+    eq([await new Thread(async () => await exited).join(), writer.length], [0, 1]);
+  },
+
+  async "a child process that has exited does not hide a deadlock"() {
+    const [exited, pid] = new Thread(() => {
+      const child = Bun.spawn([process.env.PLAIN_BUN, "-e", "Bun.sleepSync(1e5)"], { stdout: "ignore" });
+      return [child.exited, child.pid, child.unref()];
+    }).join();
+    process.kill(pid, "SIGKILL");
+    await exited;
+    throws(() => new Thread(() => deferred().promise).join(), deadlock);
+  },
+
   async "what an ended Thread has left can still settle a promise"() {
     const leave = () => new Thread(() => AbortSignal.timeout(200)).join();
     const abortOf = signal => signal.aborted || once(signal, "abort");
@@ -571,6 +682,40 @@ const cases = {
     Atomics.store(word, "isOver", 1);
   },
 
+  async "a short wait does not go through a long queue"() {
+    let status;
+    // The steps of such a queue are due after 78 ms.
+    for (let duration = Infinity; duration > 70;) {
+      const [all, word] = [Promise.all([1, 2]), { isAwaited: 0 }];
+      for (let i = 0; i < 20000; i++) queueMicrotask(id);
+      const thread = new Thread(() => [all.then(id), Atomics.store(word, "isAwaited", 1)][0]);
+      while (!Atomics.load(word, "isAwaited"));
+      const start = performance.now();
+      Atomics.wait(word, "isAwaited", 1, 2);
+      [duration, status] = [performance.now() - start, Bun.peek.status(all)];
+      eq(await thread.join(), thread.id);
+    }
+    eq(status, "pending");
+  },
+
+  "asyncJoin() does not overtake what the Thread has settled": () =>
+    onThread(async () => {
+      const [order, first, last, gate] = [[], deferred(), deferred(), createGate()];
+      const child = new Thread(() => (gate.wait(), last.resolve()));
+      last.promise.then(() => order.push("settled"));
+      const joined = child.asyncJoin().then(() => order.push("joined"));
+      first.promise.then(() => (gate.open(), child.join()));
+      // The check of its failure is a task that `first` gets ahead of.
+      const failing = new Thread(() => {
+        first.resolve();
+        throw new Error("failed");
+      });
+      Bun.sleepSync(20);
+      throws(() => failing.join(), { message: "failed" });
+      await joined;
+      eq(order, ["settled", "joined"]);
+    }),
+
   "a child's failure is checked after the callbacks of what it has settled": () =>
     onThread(async () => {
       const [done, failed] = [deferred(), createGate()];
@@ -589,13 +734,16 @@ const cases = {
     new Thread(() => (ready.promise.then(id), added.open(), gate.wait()));
     added.wait();
     ready.resolve();
-    const other = deferred();
-    let isDelivered = false;
-    other.promise.then(() => (isDelivered = true));
-    new Thread(other.resolve).join();
-    await ready.promise;
+    for (const length of [1, 2000]) {
+      const others = Array.from({ length }, deferred);
+      let delivered = 0;
+      const all = Promise.all(others.map(other => other.promise.then(() => delivered++)));
+      new Thread(() => others.forEach(other => other.resolve())).join();
+      for (let i = 0; i < 20; i++) await ready.promise;
+      eq(delivered, 0);
+      await all;
+    }
     gate.open();
-    eq(isDelivered, false);
   },
 
   async "built-ins that wait for a promise of the program"() {

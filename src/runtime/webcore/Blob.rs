@@ -4389,7 +4389,7 @@ fn current_size(blob: &Blob) -> SizeType {
     blob.sliced_size()
 }
 
-/// Makes a relative path of a file start at `dir`, for a command that runs there.
+/// Prepares the stdin of a command that runs in `dir`, where a relative path starts.
 pub(crate) fn resolve_file_path(blob: &Blob, dir: &[u8]) {
     let Some(store::Data::File(file)) = blob.store().map(|store| &store.data) else {
         return;
@@ -4407,8 +4407,8 @@ pub(crate) fn resolve_file_path(blob: &Blob, dir: &[u8]) {
         let path = PathOrFileDescriptor::Path(PathLike::owned(path.as_bytes().to_vec()));
         let store = Store::init_file(path, None);
         blob.store.set(store.ok());
-        count_from_known_end(blob);
     }
+    count_from_known_end(blob);
 }
 
 /// `slice(-7)` of a missing file counts from `MAX_SIZE`. This counts from the size of the file that `blob` has now.

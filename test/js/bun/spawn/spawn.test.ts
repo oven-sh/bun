@@ -1962,6 +1962,27 @@ describe("a slice of a file as stdin", () => {
     expect(await proc.exited).toBe(0);
   });
 
+  it.concurrent("counts from the end of a file that was missing", async () => {
+    using dir = tempDir("spawn-stdin-slice-late", {});
+    const file = path.join(String(dir), "late.txt");
+    const stdin = Bun.file(file).slice(-7);
+    writeFileSync(file, content);
+    await using proc = spawn({ cmd: cat, stdin, stdout: "pipe" });
+    expect([
+      await proc.stdout.text(),
+      spawnSync({ cmd: cat, stdin }).stdout.toString(),
+      await Bun.$`cat < ${stdin}`.text(),
+    ]).toEqual(["TRAILER", "TRAILER", "TRAILER"]);
+  });
+
+  it.concurrent("works in a command substitution", async () => {
+    using dir = tempDir("spawn-stdin-slice-substitution", { "src.txt": content });
+    const slice = Bun.file(path.join(String(dir), "src.txt")).slice(7, 14);
+    expect(await Bun.$`echo $(cat < ${slice})`.text()).toBe("payload\n");
+    expect(await Bun.$`echo "$(cat < ${slice} )" x`.text()).toBe("payload x\n");
+    expect(await Bun.$`echo $(cat < ${new Response("other")} | cat; echo y)`.text()).toBe("othery\n");
+  });
+
   it.concurrent("is not returned as a stream", async () => {
     using dir = tempDir("spawn-stdin-slice-property", { "src.txt": content });
     const slice = Bun.file(path.join(String(dir), "src.txt")).slice(7, 14);

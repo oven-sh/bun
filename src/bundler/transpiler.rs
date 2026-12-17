@@ -1444,6 +1444,14 @@ fn parse_other_loader<'a>(
     // `bun_ast::Expr` via the deep-convert `From` bridge
     // (Expr.rs:1265) so the StoreRef-backed accessors below work.
     let value_expr: bun_ast::Expr = match loader {
+        options::Loader::Json | options::Loader::Jsonc if !keep_json_and_toml_as_one_statement => {
+            let parsed = match loader {
+                options::Loader::Jsonc => bun_parsers::json::ParsedJson::parse_jsonc(source, log),
+                _ => bun_parsers::json::ParsedJson::parse_json(source, log),
+            }
+            .ok()?;
+            bun_parsers::json::materialize(&parsed.root, source, log, arena).ok()?
+        }
         options::Loader::Jsonc => {
             // We allow importing tsconfig.*.json or jsconfig.*.json with comments
             // These files implicitly become JSONC files, which aligns with the behavior of text editors.

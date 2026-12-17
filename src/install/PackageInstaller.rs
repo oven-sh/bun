@@ -21,6 +21,7 @@ use crate::lifecycle_script_runner::{InstallCtx, LifecycleScriptSubprocess, Unfi
 // struct `PackageManager.lockfile` actually carries). `lockfile_real` is still
 // imported for `tree::Id` / `Tree` / `package::*`, all of
 // which are the same types re-exported through `crate::lockfile`.
+use crate::linked_trees::escaping_link;
 use crate::lockfile::Lockfile;
 use crate::lockfile_real::package::{PackageColumns, scripts::Scripts as PackageScripts};
 use crate::lockfile_real::{self as lockfile, Tree, tree};
@@ -322,9 +323,15 @@ impl NodeModulesFolder {
     }
 
     fn make_and_open_dir(&self, root: &Dir, lockfile: &Lockfile) -> crate::Result<Dir> {
+        if escaping_link(lockfile, self.tree_id, &self.path).is_some() {
+            return Err(crate::Error::SymLinkLoop);
+        }
+
         #[cfg(unix)]
         {
-            if lockfile.is_importer_tree_id(self.tree_id) {
+            if lockfile.is_importer_tree_id(self.tree_id)
+                || lockfile.tree_owner_tag(self.tree_id) == Some(resolution::Tag::Root)
+            {
                 return Ok(root.make_open_path(self.path.as_slice(), Default::default())?);
             }
             let path = Path::from(&self.path);
@@ -333,7 +340,6 @@ impl NodeModulesFolder {
 
         #[cfg(not(unix))]
         {
-            let _ = lockfile;
             Ok(Dir::from_fd(
                 bun_sys::open_dir_at_windows_a(
                     root.fd(),
@@ -461,8 +467,9 @@ pub(crate) fn remove_placed_package(
     alias: &[u8],
 ) {
     let string_buf = lockfile.buffers.string_bytes.as_slice();
-    let Some(Ok(node_modules)) =
-        abs_node_modules_path(lockfile, string_buf, tree_id).map(|path| Dir::open(&path))
+    let Some(Ok(node_modules)) = abs_node_modules_path(lockfile, string_buf, tree_id)
+        .filter(|path| escaping_link(lockfile, tree_id, path).is_none())
+        .map(|path| Dir::open(&path))
     else {
         return;
     };
@@ -610,6 +617,18 @@ impl PackageInstaller<'_> {
         };
         let tree = &mut self.trees[tree_id];
         let mut deferred: Vec<bin::QueuedBin> = Vec::new();
+
+        if let Some(link) = escaping_link(lockfile, tree_id, &node_modules_path) {
+            bun_ast::add_error_pretty!(
+                manager.log,
+                None,
+                bun_ast::Loc::EMPTY,
+                "cannot link bins: {} is a link that leads out of node_modules",
+                bun_core::fmt::quote(link),
+            );
+            while tree.binaries.remove_or_null(&ctx).is_some() {}
+            return;
+        }
 
         // If the `.bin` path is too long, the linker reports an error for each bin.
         if let Ok(bin_dir) = Path::from_parts(&[&node_modules_path, b".bin"]).check_len()
@@ -2043,8 +2062,18 @@ impl PackageInstaller<'_> {
                 alias.slice(string_buf!()),
             ) {
                 Ok(fd) => fd,
+                Err(_) if log_level == Options::LogLevel::Silent => {
+                    return self.fail(manager, is_pending_package_install, log_level);
+                }
                 Err(err) => {
-                    if log_level != Options::LogLevel::Silent {
+                    let NodeModulesFolder { tree_id, path } = &self.node_modules;
+                    if let Some(link) = escaping_link(&manager.lockfile, *tree_id, path) {
+                        bun_core::pretty_errorln!(
+                            "<r><red>error<r>: cannot install {}: {} is a link that leads out of node_modules",
+                            bun_core::fmt::quote(alias.slice(string_buf!())),
+                            bun_core::fmt::quote(link),
+                        );
+                    } else {
                         Output::err(
                             err,
                             bun_core::pretty_str!(

@@ -139,7 +139,7 @@ pub(crate) fn install_hoisted_packages(
         (buffers.hoisted_dependencies.iter()).filter_map(|&row| buffers.resolutions[row].get());
     declared_workspaces::exit_if_used(this, &undeclared, placed);
 
-    let skipped = linked_trees::Skipped::init(&mut this.lockfile);
+    let mut skipped = linked_trees::Skipped::init(&mut this.lockfile);
 
     if log_level.show_progress() {
         let trees = this.lockfile.buffers.trees.iter();
@@ -239,6 +239,8 @@ pub(crate) fn install_hoisted_packages(
     if this.options.enable.force_install() || replacing_isolated_node_modules {
         root_contents = RootContents::Replace;
     }
+
+    skipped.remove_links(this, &root_contents);
 
     let mut summary = package_install::Summary {
         old_modules,
@@ -366,6 +368,13 @@ pub(crate) fn install_hoisted_packages(
             installer.node_modules.tree_id = tree_id;
             installer.set_inside_replaced_folder(&this.lockfile, tree_id);
             installer.set_outlived_root(&this.lockfile, tree_id, relative_path);
+            if matches!(installer.root_contents, RootContents::Verify)
+                && !installer.trees[tree_id].inside_replaced_folder
+                && skipped.add_if_checkout(&mut this.lockfile, tree_id)
+            {
+                installer.completed_trees.set(tree_id);
+                continue;
+            }
 
             // cache line is 64 bytes on ARM64 and x64
             // PackageIDs are 4 bytes

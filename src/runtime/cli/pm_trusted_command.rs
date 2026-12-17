@@ -168,7 +168,11 @@ impl Blocked {
             tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
         while let Some(node_modules) = tree_iterator.next() {
             let mut path = top_level_dir.push_scoped(node_modules.relative_path);
-            if lockfile.is_tree_in_link_package(node_modules.tree_id) || !bun_sys::exists_z(&path) {
+            if lockfile.is_tree_in_link_package(node_modules.tree_id)
+                || !bun_sys::exists_z(&path)
+                || bun_install::linked_trees::escaping_link(lockfile, node_modules.tree_id, &path)
+                    .is_some()
+            {
                 continue;
             }
 

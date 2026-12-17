@@ -61,14 +61,16 @@ pub(crate) fn before_replacing_hoisted(manager: &PackageManager) {
     let lockfile = &*manager.lockfile;
     let mut trees = tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
     while let Some(tree) = trees.next() {
+        let path = Path::from_parts(&[bun_core::top_level_dir(), tree.relative_path]);
+        if crate::linked_trees::escaping_link(lockfile, tree.tree_id, &path).is_some() {
+            continue;
+        }
         for &row in tree.dependencies {
             let alias = lockfile.str(&lockfile.buffers.dependencies[row].name);
             if let Some(id) = lockfile.buffers.resolutions[row].get()
                 && crate::package_installer::alias_is_safe_install_target(alias)
             {
-                let folder =
-                    Path::from_parts(&[bun_core::top_level_dir(), tree.relative_path, alias]);
-                before_replacing(manager, id, &folder);
+                before_replacing(manager, id, &Path::from_parts(&[&path, alias]));
             }
         }
     }

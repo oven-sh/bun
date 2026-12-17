@@ -589,7 +589,7 @@ fn lay_links_below(
 
 /// Returns the part of `real` that follows the directory `root`, or `None` if `real` is not inside
 /// `root`. Both must be real paths.
-fn path_below<'a>(root: &[u8], real: &'a [u8]) -> Option<&'a [u8]> {
+pub(crate) fn path_below<'a>(root: &[u8], real: &'a [u8]) -> Option<&'a [u8]> {
     // `strip_prefix` ignores case on Windows, but real paths have to match exactly.
     path::strip_prefix(real, root).filter(|_| real.starts_with(root))
 }
@@ -600,7 +600,7 @@ pub(crate) fn is_link(path: &[u8]) -> bool {
 }
 
 /// Returns true if `link` leads to the folder that `bun link` registered as `name`.
-fn is_registered_link(manager: &PackageManager, link: &[u8], name: &[u8]) -> bool {
+pub(crate) fn is_registered_link(manager: &PackageManager, link: &[u8], name: &[u8]) -> bool {
     use crate::package_manager_real::options::open_global_dir;
     let registered = path::Path::from_parts(&[b"node_modules", name]);
     if is_link(link)
@@ -1117,7 +1117,11 @@ impl<'a> PackageInstall<'a> {
             resolution::Kind::Npm(_) if integrity.tag.is_supported() => {
                 self.verify_package_json_name_and_version(root_node_modules_dir)
                     && (self.verify_bun_tag(manager, resolution, integrity, root_node_modules_dir)
-                        || self.is_in_linked_checkout(manager))
+                        || is_registered_link(
+                            manager,
+                            &self.destination_path(),
+                            self.destination_dir_subpath,
+                        ))
             }
             resolution::Kind::Root => self.verify_directory_exists(root_node_modules_dir),
             resolution::Kind::Symlink(_) | resolution::Kind::Workspace(_) => {
@@ -1139,31 +1143,6 @@ impl<'a> PackageInstall<'a> {
 
         verified
             && (self.patch).is_none_or(|patch| self.verify_patch_hash(patch, root_node_modules_dir))
-    }
-
-    /// Returns true for a checkout that `bun link` put here and for the packages nested in it, which
-    /// this project didn't copy from its cache.
-    fn is_in_linked_checkout(&self, manager: &PackageManager) -> bool {
-        if is_registered_link(
-            manager,
-            &self.destination_path(),
-            self.destination_dir_subpath,
-        ) {
-            return true;
-        }
-        let buffers = &self.lockfile.buffers;
-        let mut folder: &[u8] = &self.node_modules.path;
-        let tree_id = Some(self.node_modules.tree_id);
-        crate::lockfile::tree::ancestors(buffers.trees.as_slice(), tree_id)
-            .take_while(|&(id, _)| !self.lockfile.is_importer_tree_id(id))
-            .filter_map(|(_, tree)| tree.owner)
-            .any(|owner| {
-                let package = path::dirname(folder).unwrap_or_default();
-                let alias = owner.folder_name(&buffers.dependencies, &buffers.string_bytes);
-                folder = strings::split(alias, b"/")
-                    .fold(package, |dir, _| path::dirname(dir).unwrap_or_default());
-                is_registered_link(manager, package, alias)
-            })
     }
 
     // Only check for destination directory in node_modules. We can't use package.json because

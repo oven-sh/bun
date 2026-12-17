@@ -1,6 +1,7 @@
 //! Trees that the hoisted linker leaves alone, because a linked package brings its own `node_modules`.
 
 use bun_core::fmt::quote;
+use bun_core::strings;
 use bun_paths::Path;
 use bun_semver::Version;
 use bun_sys::{self as sys, Dir};
@@ -8,10 +9,13 @@ use bun_sys::{self as sys, Dir};
 use crate::dependency::Behavior;
 use crate::lockfile_real::package::PackageColumns;
 use crate::lockfile_real::{Lockfile, tree};
-use crate::package_installer::{abs_node_modules_path, alias_is_safe_install_target};
+use crate::package_install::{is_link, is_registered_link, path_below};
+use crate::package_installer::{RootContents, abs_node_modules_path, alias_is_safe_install_target};
 use crate::package_manager_real::patch_package;
 use crate::resolution::Kind;
-use crate::{BuntagHashBuf, DependencyID, PackageID, ResolutionTag, buntaghashbuf_make};
+use crate::{
+    BuntagHashBuf, DependencyID, PackageID, PackageManager, ResolutionTag, buntaghashbuf_make,
+};
 
 struct Row {
     /// The package that it is nested in.
@@ -24,18 +28,86 @@ struct Row {
 pub(crate) struct Skipped {
     /// What a linked package has to provide itself.
     needed: Vec<Row>,
+    /// Trees whose package is a `bun link` checkout when the install starts.
+    checkouts: Vec<tree::Id>,
 }
 
 impl Skipped {
-    /// Empties the install trees of `link:` packages.
+    /// Empties the install trees of `link:` packages, and the ones that repeat the root tree.
     pub(crate) fn init(lockfile: &mut Lockfile) -> Self {
         let mut skipped = Self::default();
         for id in tree::Id::range(0..lockfile.buffers.trees.len()) {
             if lockfile.tree_owner_tag(id) == Some(ResolutionTag::Symlink) {
                 skipped.add(lockfile, id);
+            } else if repeats_root_tree(lockfile, id) {
+                clear(lockfile, id);
             }
         }
         skipped
+    }
+
+    /// Removes each link that is where a tree needs a directory, so its packages are installed again.
+    pub(crate) fn remove_links(&mut self, manager: &PackageManager, root: &RootContents) {
+        let lockfile = &*manager.lockfile;
+        let buffers = &lockfile.buffers;
+        // One that stays is reported when something has to be written behind it.
+        let remove = |path: &[u8]| {
+            let _ = crate::prune::remove_planted_link(&Dir::cwd(), &Path::from(path));
+        };
+        let mut folders: Vec<Option<Vec<u8>>> = vec![None; buffers.trees.len()];
+        for (id, tree) in buffers.trees.iter_enumerated() {
+            let path = if tree.dependencies.len == 0 {
+                continue;
+            } else if let Some(workspace) = workspace_dir(lockfile, id) {
+                Path::from_parts(&[&workspace, b"node_modules"])
+            } else if let Some(owner) = tree.owner {
+                let alias = owner.folder_name(&buffers.dependencies, &buffers.string_bytes);
+                let above = folders[owner.parent.index()].as_ref();
+                let Some(above) = above.filter(|_| alias_is_safe_install_target(alias)) else {
+                    continue;
+                };
+                let path = Path::from_parts(&[above, alias, b"node_modules"]);
+                let is_root = lockfile.tree_owner_tag(id) == Some(ResolutionTag::Root);
+                if let Some(link) = escaping_link(lockfile, id, &path) {
+                    if link == parent(&path) && is_registered_link(manager, link, alias) {
+                        self.checkouts.push(id);
+                    } else {
+                        remove(link);
+                    }
+                    continue;
+                }
+                if !is_root {
+                    remove(&path);
+                }
+                path
+            } else if matches!(root, RootContents::Empty { .. }) {
+                continue;
+            } else {
+                Path::from_parts(&[bun_core::top_level_dir(), b"node_modules"])
+            };
+
+            let mut last_scope: &[u8] = b"";
+            for &row in rows(lockfile, id) {
+                let alias = lockfile.str(&buffers.dependencies[row].name);
+                if let Some((scope, _)) = strings::split_once_char(alias, b'/')
+                    && scope != last_scope
+                    && alias_is_safe_install_target(alias)
+                {
+                    remove(&Path::from_parts(&[&path, scope]));
+                    last_scope = scope;
+                }
+            }
+            folders[id.index()] = Some(path.to_vec());
+        }
+    }
+
+    /// For a tree whose package this install keeps. Returns true if it emptied the tree.
+    pub(crate) fn add_if_checkout(&mut self, lockfile: &mut Lockfile, id: tree::Id) -> bool {
+        let is_checkout = self.checkouts.contains(&id);
+        if is_checkout {
+            self.add(lockfile, id);
+        }
+        is_checkout
     }
 
     /// Empties the install tree `top` and the ones below it.
@@ -129,6 +201,70 @@ impl Row {
         let mut tag = BuntagHashBuf::default();
         let tag = buntaghashbuf_make(&mut tag, patch_hash(lockfile, self.package_id)?);
         (!sys::exists_at(copy.fd(), &Path::from(&*tag))).then_some("is not patched")
+    }
+}
+
+/// The first link in `path`, the folder of tree `id`, that leaves its project's or workspace's `node_modules`.
+pub fn escaping_link<'a>(
+    lockfile: &Lockfile,
+    id: tree::Id,
+    mut path: &'a [u8],
+) -> Option<&'a [u8]> {
+    let buffers = &lockfile.buffers;
+    let mut links = Vec::new();
+    // A `file:.` dependency is a link to the folder that has the `node_modules`.
+    let mut is_below_root = false;
+    for (id, tree) in tree::ancestors(buffers.trees.as_slice(), Some(id)) {
+        let Some(owner) = tree.owner else { break };
+        if let Some(workspace) = workspace_dir(lockfile, id) {
+            let inode = |dir: &[u8]| {
+                sys::stat(&Path::from(dir))
+                    .ok()
+                    .map(|st| (st.st_dev, st.st_ino))
+            };
+            let link = parent(path);
+            if is_link(link) && inode(link).is_some_and(|dir| Some(dir) != inode(&workspace)) {
+                return Some(link);
+            }
+            break;
+        }
+        is_below_root |= lockfile.tree_owner_tag(id) == Some(ResolutionTag::Root);
+        let alias = owner.folder_name(&buffers.dependencies, &buffers.string_bytes);
+        // `node_modules`, the name and the scope.
+        for _ in 0..2 + strings::count_char(alias, b'/') {
+            if is_link(path) {
+                links.push(path);
+            }
+            path = parent(path);
+        }
+    }
+    links.into_iter().rfind(|link| {
+        let Some(target) = real_path(link) else {
+            return true;
+        };
+        let is_in = |dir| real_path(dir).is_some_and(|dir| path_below(&dir, &target).is_some());
+        !(is_in(path) || (is_below_root && is_in(parent(path))))
+    })
+}
+
+/// The tree of a top-level `file:.` dependency is the root tree's directory.
+fn repeats_root_tree(lockfile: &Lockfile, id: tree::Id) -> bool {
+    lockfile.tree_owner_tag(id) == Some(ResolutionTag::Root)
+        && lockfile.buffers.trees[id].parent() == Some(tree::Id::ROOT)
+        && (rows(lockfile, id).iter()).all(|&row| {
+            !lockfile.tree_owner_declares(id, row) || row.is_in(rows(lockfile, tree::Id::ROOT))
+        })
+}
+
+fn workspace_dir(lockfile: &Lockfile, id: tree::Id) -> Option<Path> {
+    let buffers = &lockfile.buffers;
+    let package_id = buffers.resolutions[buffers.trees[id].owner?.dependency_id].get()?;
+    match lockfile.packages.items_resolution()[package_id].kind() {
+        Kind::Workspace(folder) => Some(Path::resolve(&[
+            bun_core::top_level_dir(),
+            lockfile.str(folder),
+        ])),
+        _ => None,
     }
 }
 

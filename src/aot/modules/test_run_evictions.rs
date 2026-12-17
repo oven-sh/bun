@@ -602,6 +602,16 @@ pub(super) fn find_reloadable_files(
     }
     if input.runs_in_several_realms && !input.entry_points_run_again {
         limit_reloadable_files(input, scans, absent, &importers, &mut is_reloadable);
+    } else if spares_threads
+        && input.run.test_files.len() == 1
+        && (files.compiled_files().iter()).all(|&it| scans.of(it).left_to_loader.is_empty())
+    {
+        // The only test file has its realm to itself too.
+        let mut limited = is_reloadable.clone();
+        limit_reloadable_files(input, scans, absent, &importers, &mut limited);
+        if !limited.contains(&true) {
+            return limited;
+        }
     }
     is_reloadable
 }

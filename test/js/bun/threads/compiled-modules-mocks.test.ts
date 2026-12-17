@@ -181,6 +181,31 @@ test.concurrent.each<[name: string, flags: string[], files: Record<string, strin
   120_000,
 );
 
+test.concurrent.each<[flags: string[], files: number, started: string]>([
+  [["./a.test.mjs"], 1, "started"],
+  [["--isolate"], 2, "started"],
+  [[], 2, needsFlag],
+])(
+  "a compiled test run whose mocks only import statements reach, with %j",
+  async (flags, files, started) => {
+    const file = (x: number) => `
+      import { expect, mock, test } from "bun:test";
+      import { get } from "./importer.mjs";
+      import { start } from "./start.mjs";
+      mock.module("./mocked.mjs", () => ({ x: ${x} }));
+      test("mock", () => expect([start(), get()]).toEqual([${JSON.stringify(started)}, ${x}]), 60_000);`;
+    using tests = tempDir("threads-compiled-static-mock", {
+      "a.test.mjs": file(2),
+      "b.test.mjs": file(3),
+      "importer.mjs": `import { x } from "./mocked.mjs"; export const get = () => x;`,
+      "mocked.mjs": `export var x = Number("1");`,
+      "start.mjs": startsThread,
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", ...flags)).toMatchObject(endOfCompiledTestRun(files));
+  },
+  120_000,
+);
+
 test.concurrent(
   "a compiled test run that spies and resets modules starts threads without a flag",
   async () => {

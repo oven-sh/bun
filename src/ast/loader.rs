@@ -245,7 +245,6 @@ impl Loader {
         }
     }
 
-    /// Whether `bun run` reads such a file this way by default. All kinds of code count as one.
     pub fn is_implied_by_extension(self, extension: &[u8]) -> bool {
         let default = match extension {
             b".yml" => Loader::Yaml,
@@ -254,10 +253,15 @@ impl Loader {
             }
             _ => return false,
         };
-        use Loader::{File, Json5, Jsonc, Md, Text, Toml, Xml, Yaml};
-        match self {
-            File | Json5 | Jsonc | Md | Text | Toml | Xml | Yaml => self == default,
-            _ => self.is_javascript_like() && default.is_javascript_like(),
+        self.is_implied_by(default)
+    }
+
+    /// Whether `bun run` reads a file whose loader is `own` this way anyway. All kinds of code count as one.
+    pub fn is_implied_by(self, own: Loader) -> bool {
+        use Loader::{Bunsh, File, Wasm};
+        match (self, own) {
+            (File, Bunsh | Wasm) => true,
+            _ => self == own || (self.is_javascript_like() && own.is_javascript_like()),
         }
     }
 

@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isArm64, isASAN, isWindows, tempDir } from "harness";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
+import { isHardened } from "../../../aot/hardened";
 
 async function run(cmd: string[], env = {}) {
   await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stderr: "pipe" });
@@ -10,6 +11,11 @@ async function run(cmd: string[], env = {}) {
 }
 
 const printing = (stdout: string) => ({ stdout, stderr: "", exitCode: 0 });
+const moving = {
+  BUN_JSC_useJSThreadMigration: "1",
+  BUN_JSC_jsThreadsMoveAtEveryWait: "1",
+  BUN_JSC_jsThreadCarriers: "4",
+};
 const eagerly = { BUN_JSC_contendedWritesToStripeMap: "1", BUN_JSC_pauseFactorAfterSettlingMap: "0" };
 
 describe.each([
@@ -47,6 +53,9 @@ describe.each([
       "eachIsSynchronizationPointOfLastIndex",
       "conversionUnderLockSeesNewMethod",
       "threadLocalsAreApart",
+      "threadLocalsKeepTheirValues",
+      "threadLocalsAreFoundWhileTheyMove",
+      "threadLocalsFollowTheirThread",
       "atomicsAgreeWithRuntime",
       "atomicsLoseNoUpdate",
       "atomicsOnNeighboringBytes",
@@ -59,6 +68,14 @@ describe.each([
     test("sleeperIsHandedTheLock", async () => {
       const env = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
       expect(await run([executable(), "sleeperIsHandedTheLock"], env)).toEqual(printing("sleeperIsHandedTheLock\n"));
+    });
+
+    test.skipIf(isArm64 && isHardened)("threadLocalsFollowTheirThread, moving", async () => {
+      const name = "threadLocalsFollowTheirThread";
+      const env = { ...moving, BUN_JSC_logJSThreadScheduler: "1" };
+      const { stdout, stderr, exitCode } = await run([executable(), name], env);
+      expect({ stdout, exitCode }).toEqual({ stdout: name + "\n", exitCode: 0 });
+      expect(Number(/ (\d+) moved,/.exec(stderr)?.[1])).toBeGreaterThan(0);
     });
   });
 
@@ -149,11 +166,6 @@ describe.each([
 
   describe("tables with owners, and of Threads that move", () => {
     const executable = compiled("compiled-moving-tables-fixture.js");
-    const moving = {
-      BUN_JSC_useJSThreadMigration: "1",
-      BUN_JSC_jsThreadsMoveAtEveryWait: "1",
-      BUN_JSC_jsThreadCarriers: "4",
-    };
     test.each([
       ["ownerGrowsTableUnderSteps", "staying", {}],
       ["substringsAreFoundUnderTags", "staying", {}],

@@ -1,5 +1,15 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, libcPathForDlopen, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  compileFixture,
+  isASAN,
+  isDebug,
+  isLinux,
+  isWindows,
+  libcPathForDlopen,
+  tempDir,
+} from "harness";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { locksEnvironment } from "../../../aot/hardened";
@@ -1098,4 +1108,46 @@ describe("bun compile", () => {
   afterAll(() => dir[Symbol.dispose]());
 
   testCases(() => [executable()], !locksEnvironment);
+});
+
+const canHoldWatcher = isLinux && ["cc", "clang", "gcc"].some(name => Bun.which(name));
+test.skipIf(!canHoldWatcher || !isASAN)("a watch for an heir that never fires does not outlive its VM", async () => {
+  using dir = tempDir("threads-late-watcher", {
+    "shim.c": `
+      #include <string.h>
+      #include <sys/epoll.h>
+      #include <sys/prctl.h>
+      #include <unistd.h>
+
+      int epoll_wait(int queue, struct epoll_event* events, int count, int timeout) {
+        char name[16] = {0};
+        prctl(PR_GET_NAME, name);
+        if (strcmp(name, "JS Watcher")) return epoll_pwait(queue, events, count, timeout, NULL);
+        unlink("not-held");
+        for (;;) pause();
+      }`,
+    "not-held": "",
+    "main.mjs": `
+      import { existsSync } from "node:fs";
+      const state = { started: 0 };
+      function leaveChild() {
+        // Each on its own carrier: a stale pointer can hide one handle from LeakSanitizer.
+        for (Atomics.add(state, "started", 1); Atomics.load(state, "started") < 8; );
+        const child = Bun.spawn(["cat"], { stdin: "pipe", stderr: "ignore", env: { PATH: process.env.PATH } });
+        return child.unref(), child;
+      }
+      globalThis.children = await Promise.all(Array.from({ length: 8 }, () => new Thread(leaveChild).asyncJoin()));
+      for (const deadline = Date.now() + 30_000; existsSync("not-held"); await Bun.sleep(1))
+        if (Date.now() > deadline) throw new Error("the shim has not caught the watcher");
+      console.log("ok");`,
+  });
+  const env = {
+    ...eightCarriers,
+    LD_PRELOAD: compileFixture(join(String(dir), "shim.c"), { flags: ["-nostdlib"] }),
+    BUN_DESTRUCT_VM_ON_EXIT: "1",
+    ASAN_OPTIONS: `${bunEnv.ASAN_OPTIONS}:detect_leaks=1`,
+    LSAN_OPTIONS: `print_suppressions=0:suppressions=${join(import.meta.dir, "../../../leaksan.supp")}`,
+  };
+  const result = await run([bunExe(), "--useJSThreads", "main.mjs"], env, String(dir));
+  expect(result).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
 });

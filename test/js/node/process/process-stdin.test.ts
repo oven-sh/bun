@@ -1131,6 +1131,28 @@ describe("destroy()", () => {
       [["READY", io => (io.feed("hello"), io.gate())]],
       { events: ["error mine"] },
     ],
+    // What let the resume() after an unhandled 'error' reopen stdin is over at the next destroy().
+    [
+      "destroy() and resume() in one turn, after a destroy(err) and a resume(), reads nothing",
+      ["pipe"],
+      `stdin.pause();
+       setImmediate(() => {
+         stdin.destroy(new Error("mine"));
+         setImmediate(() => {
+           stdin.resume();
+           stdin.pause();
+           setImmediate(() => {
+             stdin.destroy();
+             stdin.on("data", onData);
+             stdin.resume();
+             console.log("READY");
+             fed(done);
+           });
+         });
+       });`,
+      [["READY", io => (io.feed("hello"), io.gate())]],
+      { events: ["uncaught mine"] },
+    ],
     // removeAllListeners() also drops the listener that releases the reader on pause(). The reopen puts it back.
     [
       "removeAllListeners() and destroy(), then a prompt in a later turn, reads the answer",

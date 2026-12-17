@@ -1802,6 +1802,49 @@ describe.concurrent("a module mocked without a factory", () => {
         );
       });
 
+      test.each(isolationFlags)("from a hook, but not what a preload loaded %j", async args => {
+        const test = `
+          import { beforeEach, expect, test, vi } from "bun:test";
+          import * as esmLib from "esm-lib";
+          beforeEach(() => void vi.mock("dep", () => ({ default: { who: () => "mock" } })));
+          test("reads", () => expect(esmLib.who()).toBe("real"));
+        `;
+        await expectFixturesToPass(
+          {
+            ...helper,
+            "preload.js": `await import("./app.js"); require("./own.js");`,
+            "a.test.js": test,
+            "b.test.js": test,
+          },
+          2,
+          ["--preload", "./preload.js", ...args],
+        );
+      });
+
+      test("without keeping each copy that vi.resetModules() evicts", async () => {
+        const files: Record<string, string> = {};
+        for (let i = 0; i < 20; i++) files[`m${i}.js`] = i ? `import "./m${i - 1}.js";` : "export {};";
+        await expectFixturesToPass(
+          {
+            ...files,
+            "a.test.js": `
+              import { heapStats } from "bun:jsc";
+              import { expect, test, vi } from "bun:test";
+              test("at most the first and the last are left", async () => {
+                for (let i = 0; i < 20; i++) {
+                  await import("./m19.js");
+                  vi.resetModules();
+                }
+                await Bun.sleep(1);
+                Bun.gc(true);
+                expect(heapStats().objectTypeCounts.ModuleRecord).toBeLessThan(100);
+              });
+            `,
+          },
+          1,
+        );
+      });
+
       test.each(isolationFlags)("after a top-level await %j", async args => {
         await expectFixturesToPass(
           {

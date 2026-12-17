@@ -4149,8 +4149,12 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
     auto keepIfTestFileUses = [&](const String& key, JSC::ModuleRegistryEntry* entry) {
         if (!isTestFileRunning || evict.isEndOfTestFile || !entry || !dynamicDowncast<JSC::CyclicModuleRecord>(entry->record()))
             return;
-        if (isUnfinished(entry->record()) || plugins.isUsedByTestFile(key))
-            plugins.modulesOutsideRegistry.append(JSC::Strong<JSC::JSCell> { vm, entry->record() });
+        if (plugins.isUsedByTestFile(key))
+            plugins.evictedModulesInUse.add(key, JSC::Strong<JSC::JSCell> { vm, entry->record() });
+        if (!isUnfinished(entry->record()))
+            return;
+        plugins.evictedUnfinishedModules.removeAllMatching([](auto& module) { return !isUnfinished(uncheckedDowncast<JSC::AbstractModuleRecord>(module.get())); });
+        plugins.evictedUnfinishedModules.append(JSC::Strong<JSC::JSCell> { vm, entry->record() });
     };
     bool clearsRegistry = evict.all && !evict.exceptPackages && loading.isEmpty();
     if (clearsRegistry) {
@@ -5093,8 +5097,10 @@ __attribute__((minsize)) static bool isLinkedToOwnCode(Zig::GlobalObject* global
     for (auto& [mapKey, entry] : Bun::testFileModuleLoader(globalObject)->moduleMap())
         add(entry->record(), plugins.isUsedByTestFile(String(mapKey.first)));
     // An earlier mock may have evicted the test file, along with what it imports.
-    for (auto& module : plugins.modulesOutsideRegistry)
+    for (auto& module : plugins.evictedModulesInUse.values())
         add(module.get(), true);
+    for (auto& module : plugins.evictedUnfinishedModules)
+        add(module.get(), false);
 
     if (isCallerLoading)
         modules.removeAllMatching([](auto* module) { return !isUnfinished(module); });
@@ -8426,6 +8432,7 @@ __attribute__((minsize)) static void giveBackPreloadModules(Zig::GlobalObject* g
 // Called after the preloads and before the load of each test file, including the first. Modules loaded before the first call belong to a preload.
 extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__didBeginTestFile(Zig::GlobalObject* globalObject)
 {
+    globalObject->onLoadPlugins.modulesImportedByTestFile.clear();
     if (globalObject->vm().hasCompiledCode()) {
         Bun::clearSavedResolutions(globalObject);
         JSC::AOT::didBeginTestFile(globalObject);
@@ -8442,7 +8449,8 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
     auto& plugins = globalObject->onLoadPlugins;
     plugins.testFile++;
     plugins.modulesImportedByTestFile.clear();
-    plugins.modulesOutsideRegistry.clear();
+    plugins.evictedModulesInUse.clear();
+    plugins.evictedUnfinishedModules.clear();
 #if ENABLE(AOT)
     if (globalObject->vm().hasCompiledCode()) {
         Bun::clearSavedResolutions(globalObject);

@@ -279,17 +279,23 @@ pub fn make_or_find(path: &[u8]) -> bool {
     let Ok(wide) = crate::long_path(path, crate::Tag::mkdir) else {
         return false;
     };
-    let handle = loop {
+    let mut opened = None;
+    // It tries twice: an empty folder that was there before makes room for a new one.
+    for _ in 0..2 {
         let is_new = user.create(&wide);
-        if let Some(handle) = open(&wide, &user) {
-            break handle;
+        opened = open(&wide, &user);
+        if opened.is_some() {
+            break;
         }
         // SAFETY: `wide` is NUL-terminated.
         let is_removed = unsafe { RemoveDirectoryW(wide.as_ptr()) } != 0;
         // Another new one would be of no more use.
         if is_new || !is_removed {
-            return false;
+            break;
         }
+    }
+    let Some(handle) = opened else {
+        return false;
     };
     // `handle` stays open on purpose: it does not share deletion, so nobody can put another folder in this one's place.
     let _ = handle.into_raw_handle();

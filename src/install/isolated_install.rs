@@ -633,7 +633,13 @@ fn build_store(
     // ctx_hash is 0 when the package has no leaking peers (or is a workspace).
     let mut early_dedupe: HashMap<EarlyDedupeKey, store::node::Id> = HashMap::default();
 
-    let mut root_declares_workspace = IdSet::<PackageID>::init_empty(lockfile.packages.len())?;
+    // A workspace has one `node_modules`, so one node expands its dependencies: the one for the
+    // root's `workspaces` row, below the root. Every other dependency on the workspace is a
+    // reference, a node without dependencies. Set once that node is queued.
+    let mut owner_queued = IdSet::<PackageID>::init_empty(lockfile.packages.len())?;
+    // The `workspaces` rows that only `--filter` or `bun install <pkgs>` leaves out, by package.
+    // The root does not queue them. The first reference to one queues its node below the root.
+    let mut unselected_rows: Vec<(PackageID, DependencyID)> = Vec::new();
     for dep_idx in pkg_dependency_slices[PackageID::ROOT].ids() {
         if !dependencies[dep_idx].behavior.is_workspace() {
             continue;
@@ -641,28 +647,37 @@ fn build_store(
         let Some(res) = resolutions[dep_idx].get() else {
             continue;
         };
-        // Only mark workspaces that root will actually queue; an entry excluded
-        // by --filter or `bun install <pkgs>` never gets a root-declared node,
-        // so a `workspace:` reference must keep its dependencies.
-        if is_filtered_dependency_or_workspace(
-            dep_idx,
-            PackageID::ROOT,
-            workspace_filters,
-            install_root_dependencies,
-            manager,
-            lockfile,
-            resolutions,
-            &mut linked,
-        ) {
+        let mut is_left_out = |filters: &[WorkspaceFilter]| {
+            is_filtered_dependency_or_workspace(
+                dep_idx,
+                PackageID::ROOT,
+                filters,
+                install_root_dependencies,
+                manager,
+                lockfile,
+                resolutions,
+                &mut linked,
+            )
+        };
+        if is_left_out(workspace_filters) {
+            if !workspace_filters.is_empty() && !is_left_out(&[]) {
+                unselected_rows.push((res, dep_idx));
+            }
             continue;
         }
         if let Some(packages) = packages_to_install {
             if !res.is_in(packages) {
+                unselected_rows.push((res, dep_idx));
                 continue;
             }
         }
-        root_declares_workspace.set(res);
+        owner_queued.set(res);
     }
+    unselected_rows.sort_unstable_by_key(|row| row.0);
+    // Each workspace of `unselected_rows` that has a node, with the first reference to it.
+    let mut unselected_members: Vec<(PackageID, DependencyID)> = Vec::new();
+    // Popped once `node_queue` is empty, so that a deduplicated node's subtree stays final.
+    let mut unselected_queue: Vec<QueuedNode> = Vec::new();
 
     // A workspace member is not linked into the root's `node_modules` when one of the root's own
     // dependencies has the same name.
@@ -682,15 +697,15 @@ fn build_store(
     let mut visited_parent_node_ids: Vec<store::node::Id> = Vec::new();
 
     // First pass: create full dependency tree with resolved peers
-    let mut root = Some((None, PackageID::ROOT));
-    'next_node: while let Some((edge, node_pkg_id)) =
-        (root.take()).or_else(|| node_queue.pop().map(|node| (Some(node.edge), node.pkg_id)))
-    {
+    let mut root = Some((None, PackageID::ROOT, false));
+    'next_node: while let Some((edge, node_pkg_id, is_unselected)) = (root.take()).or_else(|| {
+        let queued = node_queue.pop().map(|queued| (queued, false));
+        let (queued, is_unselected) = queued.or_else(|| Some((unselected_queue.pop()?, true)))?;
+        Some((Some(queued.edge), queued.pkg_id, is_unselected))
+    }) {
         let node_id = store::node::Id::new(u32::try_from(nodes.len()).expect("int cast"));
 
-        // for skipping dependnecies of workspace packages and the root package. the dependencies
-        // of these packages should only be pulled in once, but we might need to create more than
-        // one entry if there's multiple dependencies on the workspace or root package.
+        // True for a reference to the root package or to a workspace.
         let mut skip_dependencies = false;
 
         if let Some(edge) = edge {
@@ -731,19 +746,45 @@ fn build_store(
                 }
             }
 
-            // A `workspace:` protocol reference does not own the workspace's
-            // dependencies when root also declares that workspace; the
-            // root-declared entry does. (If root does not declare it, the
-            // protocol reference is the only one and must keep them.)
-            skip_dependencies = node_pkg_id == PackageID::ROOT
-                || (entry_dep.version.tag() == VersionTag::Workspace
-                    && !entry_dep.behavior.is_workspace()
-                    && root_declares_workspace.is_set(node_pkg_id));
+            // The package decides, not the dependency's version: a range that resolves to a
+            // workspace is a reference too.
+            let node_tag = pkg_resolutions[node_pkg_id].tag;
+            // A `workspace:` path outside the root's `workspaces` has no row, so no node below the
+            // root. Its references are left as they were: each expands the dependencies, and the
+            // version of the dependency says which of them can share a node.
+            let mut is_rootless = false;
+            skip_dependencies = match node_tag {
+                ResolutionTag::Root => true,
+                ResolutionTag::Workspace if !entry_dep.behavior.is_workspace() => {
+                    owner_queued.is_set(node_pkg_id) || {
+                        bun_core::hint::cold();
+                        let row = unselected_rows.binary_search_by_key(&node_pkg_id, |row| row.0);
+                        if let Ok(row) = row {
+                            owner_queued.set(node_pkg_id);
+                            unselected_members.push((node_pkg_id, edge.dep_id));
+                            unselected_queue.push(QueuedNode {
+                                edge: Edge {
+                                    parent_id: store::node::Id::ROOT,
+                                    dep_id: unselected_rows[row].1,
+                                },
+                                pkg_id: node_pkg_id,
+                            });
+                        }
+                        is_rootless = row.is_err();
+                        row.is_ok()
+                    }
+                }
+                _ => false,
+            };
+            let is_workspace_version = entry_dep.version.tag() == VersionTag::Workspace;
+            let is_project = if is_rootless {
+                is_workspace_version
+            } else {
+                matches!(node_tag, ResolutionTag::Workspace | ResolutionTag::Root)
+            };
 
             'dont_dedupe: {
-                let ctx_hash: u64 = if entry_dep.version.tag() == VersionTag::Workspace
-                    || peer_name_count == 0
-                {
+                let ctx_hash: u64 = if is_project || peer_name_count == 0 {
                     0
                 } else {
                     'ctx: {
@@ -811,18 +852,15 @@ fn build_store(
                         break 'dont_dedupe;
                     }
 
-                    if (dedupe_dep.version.tag() == VersionTag::Workspace)
-                        != (entry_dep.version.tag() == VersionTag::Workspace)
-                    {
+                    if dedupe_dep.behavior.is_workspace() != entry_dep.behavior.is_workspace() {
                         break 'dont_dedupe;
                     }
 
-                    if dedupe_dep.version.tag() == VersionTag::Workspace
-                        && entry_dep.version.tag() == VersionTag::Workspace
+                    if is_rootless
+                        && (dedupe_dep.version.tag() == VersionTag::Workspace)
+                            != is_workspace_version
                     {
-                        if dedupe_dep.behavior.is_workspace() != entry_dep.behavior.is_workspace() {
-                            break 'dont_dedupe;
-                        }
+                        break 'dont_dedupe;
                     }
 
                     // The skipped subtree would have walked up through this
@@ -863,7 +901,21 @@ fn build_store(
                 dedupe_entry.insert(node_id);
             }
 
-            node_nodes[edge.parent_id].push(node_id);
+            if is_unselected {
+                // Where the root has it when nothing is left out: the `workspaces` rows come
+                // first, in `DepSorter` order. That is before every reference, so the second pass
+                // makes its entry first, and its dependencies take their turn at the hoisted names.
+                let sorter = lockfile::DepSorter { lockfile };
+                let rank = node_nodes[edge.parent_id].partition_point(|&row| {
+                    node_dep_ids[row].get().is_some_and(|row| {
+                        dependencies[row].behavior.is_workspace()
+                            && sorter.order(row, edge.dep_id).is_lt()
+                    })
+                });
+                node_nodes[edge.parent_id].insert(rank, node_id);
+            } else {
+                node_nodes[edge.parent_id].push(node_id);
+            }
         }
 
         let pkg_deps = pkg_dependency_slices[node_pkg_id];
@@ -958,6 +1010,26 @@ fn build_store(
                         &mut linked,
                     )
                 {
+                    // Left out by `--filter` only. As when nothing is left out, the root provides
+                    // it to the peers below. It is not queued: a peer that takes it links it.
+                    if node_id == store::node::Id::ROOT
+                        && !dep.behavior.is_peer()
+                        && !is_unlinked_member(dep_id)
+                        && let Some(pkg_id) = resolutions[dep_id].get()
+                        && !is_filtered_dependency_or_workspace(
+                            dep_id,
+                            node_pkg_id,
+                            &[],
+                            true,
+                            manager,
+                            lockfile,
+                            resolutions,
+                            &mut linked,
+                        )
+                    {
+                        node_dependencies[node_id]
+                            .push(store::node::DependencyIds { dep_id, pkg_id });
+                    }
                     continue;
                 }
 
@@ -1160,6 +1232,8 @@ fn build_store(
         );
     }
 
+    unselected_members.sort_unstable_by_key(|member| member.0);
+
     let mut dedupe: HashMap<PackageID, Vec<DedupeInfo>> = HashMap::default();
 
     let mut res_fmt_buf: Vec<u8> = Vec::new();
@@ -1191,6 +1265,11 @@ fn build_store(
         let dep_id = node_dep_ids[entry.node_id].get();
         let entry_parent_id = entry.entry_parent_id.get();
 
+        // Set for the first reference to a workspace that the root did not queue. The reference
+        // gets no entry of its own: as before the workspace's node moved below the root, its
+        // dependents link to its one entry and wait for its scripts.
+        let mut joined_owner: Option<store::entry::Id> = None;
+
         let dedupe_entry = dedupe.entry(pkg_id);
         if let MapEntry::Occupied(existing) = &dedupe_entry
             && let (Some(curr_dep_id), Some(entry_parent_id)) = (dep_id, entry_parent_id)
@@ -1201,10 +1280,7 @@ fn build_store(
             for info in existing.get() {
                 let existing_dep = &dependencies[info.dep_id];
 
-                if existing_dep.version.tag() == VersionTag::Workspace
-                    && curr_dep.version.tag() == VersionTag::Workspace
-                    && existing_dep.behavior.is_workspace() != curr_dep.behavior.is_workspace()
-                {
+                if existing_dep.behavior.is_workspace() != curr_dep.behavior.is_workspace() {
                     continue;
                 }
 
@@ -1242,6 +1318,15 @@ fn build_store(
             }
 
             // nothing matched - create a new entry
+            let is_unselected = |member: &(PackageID, DependencyID)| member.0.cmp(&pkg_id);
+            if !curr_dep.behavior.is_workspace()
+                && unselected_members.binary_search_by(is_unselected).is_ok()
+            {
+                let mut owners = existing.get().iter();
+                let owner = owners.find(|info| dependencies[info.dep_id].behavior.is_workspace());
+                debug_assert!(owner.is_some());
+                joined_owner = owner.map(|owner| owner.entry_id);
+            }
         }
 
         let new_entry_peer_hash: store::entry::PeerHash = 'peer_hash: {
@@ -1277,8 +1362,7 @@ fn build_store(
             break 'peer_hash store::entry::PeerHash::from(hasher.final_());
         };
 
-        let new_entry_is_workspace =
-            dep_id.is_some_and(|id| dependencies[id].version.tag() == VersionTag::Workspace);
+        let new_entry_is_workspace = pkg_resolutions[pkg_id].tag == ResolutionTag::Workspace;
 
         let new_entry_dependencies: store::entry::Dependencies =
             if matches!(dedupe_entry, MapEntry::Occupied(_)) && new_entry_is_workspace {
@@ -1301,18 +1385,24 @@ fn build_store(
                     )
             });
 
-        let new_entry_id =
-            store::entry::Id::new(u32::try_from(store_entries.len()).expect("int cast"));
-        store_entries.append(StoreEntry {
-            node_id: entry.node_id,
-            dependencies: new_entry_dependencies,
-            parents: entry_parent_id.map_or_else(Vec::new, |parent| vec![parent]),
-            peer_hash: new_entry_peer_hash,
-            hoisted,
-            nested_folder: new_entry_nested_folder,
-            step: core::sync::atomic::AtomicU32::new(0),
-            entry_hash: 0,
-        })?;
+        let new_entry_id = if let Some(owner) = joined_owner {
+            store_entries.items_parents_mut()[owner].extend(entry_parent_id);
+            owner
+        } else {
+            let new_entry_id =
+                store::entry::Id::new(u32::try_from(store_entries.len()).expect("int cast"));
+            store_entries.append(StoreEntry {
+                node_id: entry.node_id,
+                dependencies: new_entry_dependencies,
+                parents: entry_parent_id.map_or_else(Vec::new, |parent| vec![parent]),
+                peer_hash: new_entry_peer_hash,
+                hoisted,
+                nested_folder: new_entry_nested_folder,
+                step: core::sync::atomic::AtomicU32::new(0),
+                entry_hash: 0,
+            })?;
+            new_entry_id
+        };
 
         // skip implicit workspace dependencies on the root.
         if let (Some(dep_id), Some(entry_parent_id)) = (dep_id, entry_parent_id)
@@ -1368,6 +1458,7 @@ fn build_store(
         entries: store_entries,
         nodes,
         hidden_hoist_keys,
+        unselected_members,
     })
 }
 

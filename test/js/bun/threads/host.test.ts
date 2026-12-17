@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, compileFixture, isMacOS, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
 type Options = {
@@ -1211,3 +1211,66 @@ test.concurrent.each([
     expect(exitCode).toBeOneOf(gaveUp ? [13, code] : [code]);
   }
 });
+
+// On Windows an addon needs an import library.
+describe.skipIf(isWindows || !["cc", "clang", "gcc"].some(name => Bun.which(name)))(
+  "a ShadowRealm's process that a thread used first, in the next file of --isolate",
+  () => {
+    let addon: string;
+    beforeAll(() => {
+      using dir = tempDir("threads-host-addon", {
+        "addon.c": `
+          #include <node_api.h>
+          static napi_ref kept;
+          // Keeps the argument of its first call, and returns it from the later ones.
+          static napi_value keep(napi_env env, napi_callback_info info) {
+            size_t count = 1;
+            napi_value value;
+            napi_get_cb_info(env, info, &count, &value, 0, 0);
+            if (kept) napi_get_reference_value(env, kept, &value);
+            else napi_create_reference(env, value, 1, &kept);
+            return value;
+          }
+          NAPI_MODULE_INIT() {
+            napi_create_function(env, "keep", NAPI_AUTO_LENGTH, keep, 0, &exports);
+            return exports;
+          }`,
+      });
+      const flags = [`-I${join(import.meta.dir, "../../../../src/runtime/napi")}`];
+      if (isMacOS) flags.push("-undefined", "dynamic_lookup");
+      addon = compileFixture(join(String(dir), "addon.c"), { flags });
+    });
+
+    async function resultOf(body: string) {
+      const file = `
+        const addon = { exports: {} }, realm = new ShadowRealm();
+        process.dlopen(addon, ${JSON.stringify(addon)});
+        // A wait could run the thread on this VM.
+        const state = { done: 0 };
+        const thread = new Thread(() => { try { realm.evaluate("process.pid"); } finally { Atomics.store(state, "done", 1); } });
+        while (!Atomics.load(state, "done"));
+        thread.join();
+        const first = addon.exports(realm);
+        test("realm", () => {
+          if (first !== realm) console.log(first.evaluate(${JSON.stringify(body)}));
+        });`;
+      const { stdout, stderr, exitCode } = await run("", {
+        files: { "a.test.js": file, "b.test.js": file },
+        args: ["test", "--useJSThreads", "--isolate"],
+        // The second file's thread gets the VM of the first one's.
+        env: { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" },
+      });
+      expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+      return stdout.at(-1);
+    }
+
+    test.concurrent.each(["SIGABRT", "message", "disconnect", "memoryPressure"])(
+      "takes a listener for %s",
+      async name => {
+        const count = `listenerCount("${name}")`;
+        const body = `[process.on("${name}", Object).${count}, process.off("${name}", Object).${count}].join()`;
+        expect(await resultOf(body)).toBe("1,0");
+      },
+    );
+  },
+);

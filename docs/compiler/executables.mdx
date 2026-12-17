@@ -730,7 +730,7 @@ new Worker(new URL("./my-worker.ts", import.meta.url));
 new Worker(new URL("./my-worker.ts", import.meta.url).href);
 ```
 
-When you add multiple entrypoints to a standalone executable, Bun bundles each one separately into the executable.
+When you add multiple entrypoints to a standalone executable, Bun bundles each one separately into the executable. The first entrypoint is the one the executable runs. If it imports another entrypoint, `import.meta.main` is `false` in the imported file.
 
 `bun build --compile` needs the worker file listed as an entrypoint. [`bun compile`](/compiler/compatibility#dynamic-imports) finds constant paths in `new Worker(path)` by itself.
 

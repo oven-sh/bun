@@ -221,6 +221,8 @@ An array of paths corresponding to the entrypoints of your application. Bun gene
   </Tab>
 </Tabs>
 
+`import.meta.main` and `require.main === module` are true only in an entrypoint, when its own bundle is the file that runs. An entrypoint can import another entrypoint. The imported one is then not the main module, as when you run the source files. With [`splitting`](#splitting) and `target: "bun"`, the code of the imported entrypoint moves to a chunk, which compares `Bun.main` with the path of the entrypoint's bundle next to it. If you rename that bundle, rename it in the chunk too.
+
 ### files
 
 A map of file paths to their contents for in-memory bundling: bundle virtual files that don't exist on disk, or override the contents of files that do. This option is only available in the JavaScript API.

@@ -2419,6 +2419,14 @@ export default class {
       }
     });
 
+    it.each([false, true])("imports no helper for an eliminated class (experimentalDecorators: %p)", legacy => {
+      const tsconfig = { compilerOptions: { experimentalDecorators: legacy } };
+      const elim = new Bun.Transpiler({ loader: "ts", tsconfig, exports: { eliminate: ["default", "B"] } });
+      expect(
+        elim.transformSync(`@d export default class A { @d a = 1 } @d export class B {} export const c = 1;`),
+      ).toBe("export const c = 1;\n");
+    });
+
     it("drops the import of a statement that only re-exports eliminated exports", () => {
       const drop = [
         "export { loader } from './db';",

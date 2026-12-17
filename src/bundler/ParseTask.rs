@@ -1174,6 +1174,11 @@ pub mod parse_worker {
                     parseropts.source =
                         bun_css::css_parser::WarningSource::new(source.path.text, source_code);
                     parseropts.filename = source.path.pretty;
+                    // A scan for imports writes no CSS.
+                    if topts.ignore_module_resolution_errors {
+                        parseropts.error_recovery =
+                            bun_css::css_parser::ErrorRecovery::IneffectiveRules;
+                    }
                     parseropts.css_modules =
                         bun_css::CssModuleConfig::for_file(loader, source.path.text);
                     parseropts.keep_comments_for(topts.legal_comments());

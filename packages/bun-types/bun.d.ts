@@ -3472,6 +3472,30 @@ declare module "bun" {
     target?: Target; // default: "browser"
 
     /**
+     * The oldest browsers to compile CSS for. Bun rewrites the CSS features
+     * that one of them lacks (nesting, `oklch()`, media query ranges, ...) and
+     * keeps the others as written. It has no effect on JavaScript.
+     *
+     * Each entry is `chrome`, `edge`, `firefox`, `ie`, `ios`, `opera` or
+     * `safari` followed by a version, `es2015` to `es2023`, or `esnext`. A
+     * string can hold several entries, separated by commas. `esnext` names no
+     * browser, so on its own it turns the rewriting off. Any other entry throws.
+     *
+     * CLI: `--css-target`
+     *
+     * @default ["chrome111", "edge111", "firefox114", "ios16.4", "safari16.4"] for `target: "browser"`, otherwise `"esnext"`
+     *
+     * @example
+     * ```ts
+     * await Bun.build({
+     *   entrypoints: ["./app.css"],
+     *   cssTarget: ["chrome120", "firefox121", "safari17.2"],
+     * });
+     * ```
+     */
+    cssTarget?: string | string[] | undefined;
+
+    /**
      * Output module format. Top-level await is only supported for `"esm"`.
      *
      * Can be:
@@ -3656,13 +3680,13 @@ declare module "bun" {
     /**
      * Give bundled module namespace objects (`import * as ns`, `export * as ns`)
      * a setter per export, so assigning `ns.foo = value` is silently accepted
-     * (reads still return the module's binding) instead of throwing like a
-     * real module namespace object. When `false`, namespace objects are
-     * getter-only.
+     * (reads still return the module's binding). When `false`, namespace objects
+     * are getter-only, and assigning to one throws in strict mode like a real
+     * module namespace object.
      *
-     * @deprecated This exists for backwards compatibility and will be removed
-     * (behaving as `false`) in a future release.
-     * @default true
+     * @deprecated This exists for backwards compatibility with Bun 1.4 and
+     * earlier, and will be removed (behaving as `false`) in a future release.
+     * @default false
      */
     deprecatedNamespaceObjectSetters?: boolean;
 
@@ -3945,7 +3969,8 @@ declare module "bun" {
     tsconfigRaw?: string | TSConfig;
 
     /**
-     * JSX configuration options
+     * JSX configuration options. An option set here takes precedence over the
+     * same option in the project's `tsconfig.json`.
      */
     jsx?: {
       /**
@@ -12069,7 +12094,10 @@ declare module "bun" {
     readonly name: string;
 
     /**
-     * The value of the cookie
+     * The value of the cookie.
+     *
+     * A value that you assign is text, and {@link Cookie.serialize}
+     * percent-encodes it.
      */
     value: string;
 
@@ -12119,7 +12147,15 @@ declare module "bun" {
     isExpired(): boolean;
 
     /**
-     * Serializes the cookie to a string
+     * Serializes the cookie to a string.
+     *
+     * The value is percent-encoded the way `encodeURIComponent` does, with
+     * one exception. A cookie that was made from a cookie string
+     * ({@link Cookie.parse} or `new Bun.Cookie(cookieString)`), and whose
+     * `value` was not assigned since, keeps the value text of that string.
+     * This applies when the text is a `cookie-value` of RFC 6265 section 4.1.1. A `cookie-value` is printable
+     * ASCII other than space, `"`, `,`, `;` and `\`, optionally inside one
+     * pair of double quotes.
      *
      * @example
      * ```ts
@@ -12144,7 +12180,26 @@ declare module "bun" {
     toJSON(): CookieInit;
 
     /**
-     * Parses a serialized cookie string into a `Cookie`
+     * Parses a serialized cookie string into a `Cookie`.
+     *
+     * {@link Cookie.serialize} writes the value of a parsed cookie back as it
+     * is in the string (see there for the rule). A cookie string is read as it
+     * is. A value that is passed as a value is text and is percent-encoded:
+     * `new Bun.Cookie(name, value)`, {@link Cookie.from}, a {@link CookieInit}
+     * object, `CookieMap.set(name, value)` and an assignment to `value`.
+     *
+     * To send a parsed cookie again, use
+     * `headers.append("Set-Cookie", cookie.toString())` or
+     * `cookies.set(cookie)`. A `CookieMap` keeps one cookie for each name.
+     *
+     * A parsed cookie always has a `path` (`/` by default) and a `sameSite`
+     * (`lax` by default), and attributes that Bun does not know are dropped.
+     *
+     * @example
+     * ```ts
+     * const cookie = Bun.Cookie.parse("session=s%3Aabc; Path=/");
+     * cookie.toString(); // "session=s%3Aabc; Path=/; SameSite=Lax"
+     * ```
      * @param cookieString - A serialized cookie string, like `"name=value; Path=/"`
      */
     static parse(cookieString: string): Cookie;

@@ -142,6 +142,12 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
     }
 
+    /// The targets that the file is minified for, if it is a style sheet.
+    pub(crate) fn css_targets(&self, source_index: u32) -> bun_css::Targets {
+        let target = self.graph.ast.items_target()[source_index as usize];
+        self.bundle.transpiler.options.css_targets(target)
+    }
+
     #[inline]
     pub(crate) fn worker_pool(&self) -> &'l bun_threading::ThreadPool {
         self.parse_graph().pool().worker_pool()
@@ -2087,7 +2093,8 @@ impl<'a> LinkerContext<'_, 'a> {
             *chunks_with_hash.entry(own).or_default() += 1;
         }
         for (chunk, own) in chunks.iter().zip(&mut own) {
-            if matches!(chunk.content, crate::chunk::Content::Css(_))
+            if self.framework.is_none()
+                && matches!(chunk.content, crate::chunk::Content::Css(_))
                 && chunks_with_hash.get(own) > Some(&1)
             {
                 let entry_point = self.get_source(chunk.entry_point.source_index());
@@ -3039,9 +3046,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
     pub(crate) fn export_runtime_function(&self) -> &'static [u8] {
         if self.options.deprecated_namespace_object_setters {
-            b"__export"
+            b"__exportSetters"
         } else {
-            b"__exportGetters"
+            b"__export"
         }
     }
 }

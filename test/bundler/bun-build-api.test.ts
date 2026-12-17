@@ -839,6 +839,26 @@ describe("Bun.build", () => {
     ).toThrow();
   });
 
+  test.each([
+    [1, "Expected cssTarget to be a string or an array of strings"],
+    [null, "Expected cssTarget to be a string or an array of strings"],
+    [["chrome120", 1], "Expected cssTarget to be a string or an array of strings"],
+    [[], "Expected cssTarget to have at least one target"],
+    ["", 'Invalid cssTarget ""'],
+    ["chrome", 'Invalid cssTarget "chrome"'],
+    ["chrome120,", 'Invalid cssTarget ""'],
+    ["chrome120,node20", 'Invalid cssTarget "node20"'],
+    ["safari16.", 'Invalid cssTarget "safari16."'],
+    ["safari16.4.0.1", 'Invalid cssTarget "safari16.4.0.1"'],
+    ["chrome65536", 'Invalid cssTarget "chrome65536"'],
+    ["chrome1_0", 'Invalid cssTarget "chrome1_0"'],
+    ["es2014", 'Invalid cssTarget "es2014"'],
+    ["es2024", 'Invalid cssTarget "es2024"'],
+    ["esnext1", 'Invalid cssTarget "esnext1"'],
+  ])("cssTarget: %j throws", (cssTarget, message) => {
+    expect(() => Bun.build({ entrypoints: ["hello"], cssTarget } as any)).toThrow(message);
+  });
+
   test("returns errors properly", async () => {
     Bun.gc(true);
     const build = await buildNoThrow({
@@ -2589,6 +2609,37 @@ export { greeting };`,
     // The build actually succeeds because the import is being resolved to nothing
     // What matters is that callbacks fired before promise settled
     expect(result.success).toBeDefined();
+  });
+});
+
+describe("jsx option", () => {
+  afterEach(() => {
+    process.chdir(originalCwd);
+  });
+
+  // https://github.com/oven-sh/bun/issues/15844
+  test("an option that jsx states is not taken from the tsconfig.json of the project", async () => {
+    const dir = tempDirWithFiles("jsx-option-over-tsconfig", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "react-jsxdev", jsxImportSource: "from-tsconfig" } }),
+      "m.jsx": `console.log(<div />);`,
+    });
+    const fromPackage = (source: string) =>
+      `import { jsxDEV } from "${source}/jsx-dev-runtime"; console.log(/* @__PURE__ */ jsxDEV("div", {}, undefined, false, undefined, this));`;
+    process.chdir(dir);
+    const build = async (jsx: NonNullable<Bun.BuildConfig["jsx"]>) => {
+      const built = await Bun.build({ entrypoints: ["./m.jsx"], external: ["*"], jsx });
+      return (await built.outputs[0].text()).trim().split("\n").slice(1).join(" ");
+    };
+    expect({
+      classic: await build({ runtime: "classic", factory: "stated" }),
+      importSource: await build({ importSource: "stated" }),
+      // tsconfig.json still decides what `jsx` does not state.
+      factoryAlone: await build({ factory: "stated" }),
+    }).toEqual({
+      classic: `console.log(/* @__PURE__ */ stated("div", null));`,
+      importSource: fromPackage("stated"),
+      factoryAlone: fromPackage("from-tsconfig"),
+    });
   });
 });
 

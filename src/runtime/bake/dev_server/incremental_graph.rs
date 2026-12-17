@@ -426,14 +426,14 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
 
     /// `IncrementalGraph(side).getFileIndex(abs_path)` — path → `FileIndex` lookup.
     #[inline]
-    fn has_importer(&self, key: &[u8]) -> bool {
-        (self.bundled_files.get_index(key)).is_some_and(|i| self.edge_lists[i].first_dep.is_some())
-    }
-
     pub(crate) fn get_file_index(&self, abs_path: &[u8]) -> Option<FileIndex<SIDE>> {
         self.bundled_files
             .get_index(abs_path)
             .map(|i| FileIndex::init(i as u32))
+    }
+
+    fn has_importer(&self, key: &[u8]) -> bool {
+        (self.bundled_files.get_index(key)).is_some_and(|i| self.edge_lists[i].first_dep.is_some())
     }
 
     /// `None` for an html file that is not the file of a route.
@@ -887,6 +887,55 @@ impl DevServer {
 
         if is_js {
             graph.push_chunk_part(ctx, file_index);
+        }
+    }
+
+    /// The imports of the file have moved on from the `type` that made this module.
+    pub(crate) fn is_module_of_unused_type(&self, key: &[u8]) -> bool {
+        let Graphs { client, server, .. } = &self.graphs;
+        let is_imported = |key: &[u8]| client.has_importer(key) || server.has_importer(key);
+        if is_imported(key) {
+            return false;
+        }
+        if split_module_key(key).1.is_some() {
+            return true;
+        }
+        let is_entry_point = (server.bundled_files.get(key))
+            .is_some_and(|file| file.route == RouteKind::Route)
+            || (client.bundled_files.get(key))
+                .is_some_and(|file| file.html_route_bundle_index.is_some())
+            || self.router.types.iter().any(|it| {
+                server.get_file_index(key) == Some(super::from_opaque_file_id(it.server_file))
+                    || (it.client_file).is_some_and(|id| {
+                        client.get_file_index(key) == Some(super::from_opaque_file_id(id))
+                    })
+            });
+        !is_entry_point && module_keys(key).any(|it| is_imported(&it))
+    }
+
+    /// An edit to the file may never fix those: the type was wrong.
+    pub(crate) fn drop_failures_of_unused_types(&mut self) {
+        let mut i = 0;
+        while let Some(&owner) = self.graphs.bundling_failures.keys().get(i) {
+            let index = owner.file() as usize;
+            let key = match owner.side() {
+                Side::Client => &self.graphs.client.bundled_files.keys()[index],
+                Side::Server => &self.graphs.server.bundled_files.keys()[index],
+            };
+            if !self.is_module_of_unused_type(key) {
+                i += 1;
+                continue;
+            }
+            let files = match owner.side() {
+                Side::Client => self.graphs.client.bundled_files.values_mut(),
+                Side::Server => self.graphs.server.bundled_files.values_mut(),
+            };
+            files[index].state = BuildState::Stale;
+            let (_, failure) = self.graphs.bundling_failures.swap_remove_at(i);
+            let result = &mut self.graphs.incremental_result;
+            let owner = failure.get_owner().encode();
+            (result.failures_added).retain(|added| added.get_owner().encode() != owner);
+            result.failures_removed.push(failure);
         }
     }
 
@@ -1695,39 +1744,6 @@ impl Graphs {
         let owner = serialized_failure::OwnerPacked::new(Side::Server, file_index.get());
         if let Some(kv) = self.bundling_failures.fetch_swap_remove(&owner) {
             self.incremental_result.failures_removed.push(kv.1);
-        }
-    }
-
-    /// A module that only a `type` attribute made, which no import has any more.
-    pub(crate) fn is_unused_type(&self, key: &[u8]) -> bool {
-        split_module_key(key).1.is_some()
-            && !self.client.has_importer(key)
-            && !self.server.has_importer(key)
-    }
-
-    /// An edit to the file may never fix those: the attribute was wrong.
-    pub(crate) fn drop_failures_of_unused_types(&mut self) {
-        let mut i = 0;
-        while let Some(&owner) = self.bundling_failures.keys().get(i) {
-            let index = owner.file() as usize;
-            let key = match owner.side() {
-                Side::Client => &self.client.bundled_files.keys()[index],
-                Side::Server => &self.server.bundled_files.keys()[index],
-            };
-            if !self.is_unused_type(key) {
-                i += 1;
-                continue;
-            }
-            let files = match owner.side() {
-                Side::Client => self.client.bundled_files.values_mut(),
-                Side::Server => self.server.bundled_files.values_mut(),
-            };
-            files[index].state = BuildState::Stale;
-            let (_, failure) = self.bundling_failures.swap_remove_at(i);
-            let result = &mut self.incremental_result;
-            let owner = failure.get_owner().encode();
-            (result.failures_added).retain(|added| added.get_owner().encode() != owner);
-            result.failures_removed.push(failure);
         }
     }
 

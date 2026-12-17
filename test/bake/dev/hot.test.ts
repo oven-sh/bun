@@ -434,58 +434,30 @@ for (const order of [
     },
   });
 }
-for (const specifier of ["./utils", "./new"]) {
-  devTest(`an update runs a module before the one that starts to import it (${specifier})`, {
+for (const [file, contents] of [
+  ["deep.ts", `import { helper } from "./utils"; console.log(helper());`],
+  ["deep.ts", `const { helper } = await import("./utils"); console.log(helper());`],
+  ["deep.cjs", `const { helper } = require("./utils"); console.log(helper());`],
+]) {
+  devTest(`an update keeps the order of modules that had no import between them (${contents})`, {
     files: {
       "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
       "index.ts": `import "./utils"; import "./app"; import.meta.hot.accept();`,
-      "app.ts": `import "./deep";`,
-      "deep.ts": `export {};`,
+      "app.ts": `import "./${file}";`,
       "utils.ts": `export {};`,
-      "new.ts": `import { helper as it } from "./utils"; const value = it(); export const helper = () => value;`,
+      [file]: ``,
     },
     async test(dev) {
       await using c = await dev.client("/");
       {
         await using _batch = await dev.batchChanges();
-        await dev.write("deep.ts", `import { helper } from "${specifier}"; console.log(helper());`);
         await dev.write("utils.ts", `export const helper = () => 1;`);
+        await dev.write(file, contents);
       }
       await c.expectMessage(1);
     },
   });
 }
-devTest("server: a module that threw in its first load runs again once its import is fixed", {
-  framework: minimalFramework,
-  files: {
-    "routes/index.ts": `import { value } from "../a"; export default () => new Response(value);`,
-    "a.ts": `import * as d from "./d"; export const value = d.two();`,
-    "d.ts": `export const one = () => "one";`,
-  },
-  async test(dev) {
-    expect((await dev.fetch("/")).status).toBe(500);
-    await dev.write("d.ts", `export const two = () => "two";`);
-    await dev.fetch("/").equals("two");
-  },
-});
-devTest("a module that threw in its first load waits for the next import()", {
-  files: {
-    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
-    "index.ts": `
-      import "./dep";
-      (async () => import("./lazy"))().catch(() => console.log("threw"));
-      import.meta.hot.accept("./dep", next => console.log(next.default));
-    `,
-    "lazy.ts": `import "./dep"; throw new Error("thrown");`,
-    "dep.ts": `export default 1; import.meta.hot.accept();`,
-  },
-  async test(dev) {
-    await using c = await dev.client("/");
-    await c.expectMessage("threw");
-    await dev.patch("dep.ts", { find: "1", replace: "2" });
-    await c.expectMessage(2);
-  },
-});
 devTest("an update runs the edited module of a cycle before the one that accepts it", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
@@ -499,46 +471,22 @@ devTest("an update runs the edited module of a cycle before the one that accepts
     await c.expectMessage(2);
   },
 });
-for (const [name, file, throws] of [
-  ["edited import", "d.ts", `throw new Error("thrown"); export default "";`],
-  ["edited import that accepts", "d.ts", `import.meta.hot.accept(); throw new Error("thrown"); export default "";`],
-  ["new import with a top-level await", "new.ts", `await 0; throw new Error("thrown"); export default "";`],
-]) {
-  devTest(`server: a module gets its edit once the import that threw is fixed (${name})`, {
-    framework: minimalFramework,
-    files: {
-      "routes/index.ts": `import "../d.ts"; import { value } from "../a"; export default () => new Response(value);`,
-      "a.ts": `import d from "./d.ts"; export const value = "a1" + d;`,
-      "d.ts": `export default "d1";`,
-    },
-    async test(dev) {
-      await dev.fetch("/").equals("a1d1");
-      {
-        await using _batch = await dev.batchChanges();
-        await dev.write("a.ts", `import d from "./${file}"; export const value = "a2" + d;`);
-        await dev.write(file, throws);
-      }
-      await dev.write(file, `export default "d2";`);
-      await dev.fetch("/").equals("a2d2");
-    },
-  });
-}
-devTest("server: a module gets its edit once the import has the export that it calls", {
+devTest("server: a module gets its edit although its import throws in the same update", {
   framework: minimalFramework,
   files: {
-    "routes/index.ts": `import { value } from "../a"; export default () => new Response(value);`,
-    "a.ts": `import * as d from "./d"; export const value = d.one();`,
-    "d.ts": `export const one = () => "one";`,
+    "routes/index.ts": `import { value } from "../a"; export default () => new Response(value());`,
+    "a.ts": `import d from "./d"; export const value = () => "a1" + d;`,
+    "d.ts": `export default "d1";`,
   },
   async test(dev) {
-    await dev.fetch("/").equals("one");
-    await dev.patch("a.ts", { find: "one", replace: "two" });
-    await dev.write("d.ts", `export const two = () => "two";`);
-    await dev.fetch("/").equals("two");
-
-    // It loaded, so it's like any other importer again.
-    await dev.write("d.ts", `export const two = () => "three";`);
-    await dev.fetch("/").equals("two");
+    await dev.fetch("/").equals("a1d1");
+    {
+      await using _batch = await dev.batchChanges();
+      await dev.patch("a.ts", { find: "a1", replace: "a2" });
+      await dev.write("d.ts", `throw new Error("thrown"); export default "";`);
+    }
+    await dev.write("d.ts", `export default "d2";`);
+    await dev.fetch("/").equals("a2d2");
   },
 });
 for (const [name, imports] of [
@@ -579,6 +527,23 @@ for (const [file, imports] of [
     },
   });
 }
+devTest("import.meta.hot.accept follows an import that gets a type", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import "./a.json";
+      import.meta.hot.accept("./a.json", next => console.log(next.default));
+      import.meta.hot.accept();
+    `,
+    "a.json": `[ 1 ]`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await dev.patch("index.ts", { find: `.json";`, replace: `.json" with { type: "text" };` });
+    await dev.write("a.json", `[ 2 ]`);
+    await c.expectMessage("[ 2 ]");
+  },
+});
 devTest("import.meta.hot.accept of a file that is imported with a type after the call", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),

@@ -629,7 +629,7 @@ pub(super) fn finalize_bundle(
     }
 
     dev.offer_unchanged_files();
-    dev.graphs.drop_failures_of_unused_types();
+    dev.drop_failures_of_unused_types();
 
     // Index all failed files now that the incremental graph has been updated.
     if !dev.graphs.incremental_result.failures_removed.is_empty()
@@ -742,7 +742,7 @@ pub(super) fn finalize_bundle(
                 route_bits.set(id.get() as usize);
             }
             if request.should_recurse_when_visiting() {
-                mark_all_route_children(&dev.router, &mut route_bits, request.route_index());
+                mark_all_route_children(&dev.router, &mut [&mut route_bits], request.route_index());
             }
         }
         for route_bundle_index in &result.html_routes_hard_affected {
@@ -763,6 +763,7 @@ pub(super) fn finalize_bundle(
     w_int!(i32, -1);
 
     // List 2: the pages of these routes load them again after the fix.
+    let mut failed_routes = DynamicBitSet::init_empty(dev.route_bundles.len())?;
     if will_hear_hot_update && !dev.graphs.bundling_failures.is_empty() {
         for i in 0..dev.route_bundles.len() {
             if dev.route_bundles[i].active_viewers == 0 {
@@ -771,6 +772,7 @@ pub(super) fn finalize_bundle(
             ctx.gts.clear();
             dev.trace_route_bundle_imports(i, ctx.gts, TraceImportGoal::FindErrors);
             if !ctx.gts.failures.is_empty() {
+                failed_routes.set(i);
                 w_int!(i32, i32::try_from(i).expect("int cast"));
             }
         }
@@ -814,10 +816,15 @@ pub(super) fn finalize_bundle(
         for request in &dev.graphs.incremental_result.framework_routes_affected {
             let route = dev.router.route_ptr(request.route_index());
             if let Some(id) = route.bundle {
+                route_bits.set(id.get() as usize);
                 route_bits_client.set(id.get() as usize);
             }
             if request.should_recurse_when_visiting() {
-                mark_all_route_children(&dev.router, &mut route_bits_client, request.route_index());
+                mark_all_route_children(
+                    &dev.router,
+                    &mut [&mut route_bits, &mut route_bits_client],
+                    request.route_index(),
+                );
             }
         }
 
@@ -852,7 +859,7 @@ pub(super) fn finalize_bundle(
                 stale.set(id.get() as usize);
             }
             if request.should_recurse_when_visiting() {
-                mark_all_route_children(&dev.router, &mut stale, request.route_index());
+                mark_all_route_children(&dev.router, &mut [&mut stale], request.route_index());
             }
         }
         let mut it = stale.iterator::<true, true>();
@@ -864,6 +871,7 @@ pub(super) fn finalize_bundle(
     // Softly affected HTML routes only need the bundle invalidated.
     for index in &dev.graphs.incremental_result.html_routes_soft_affected {
         dev.route_bundles[index.get() as usize].invalidate_client_bundle(&mut dev.source_maps);
+        route_bits.set(index.get() as usize);
     }
 
     // One that failed has no asset, and the page keeps its last good stylesheet.
@@ -893,10 +901,23 @@ pub(super) fn finalize_bundle(
         ctx.gts.clear();
         dev.graphs.client.current_css_files.clear();
         dev.trace_route_bundle_imports(i, ctx.gts, TraceImportGoal::FindCss);
-        let css_ids = &dev.graphs.client.current_css_files;
+        let css_ids = &mut dev.graphs.client.current_css_files;
+        let previous = &mut dev.route_bundles[i].css_ids;
+        if failed_routes.is_set(i) {
+            // A file that was deleted has lost its imports. The page keeps its styles until the fix.
+            for css_id in previous.iter().flatten() {
+                if !css_ids.contains(css_id) {
+                    css_ids.push(*css_id);
+                }
+            }
+        }
+        let css_ids = &*css_ids;
+        // A page that came from another route can differ from `previous`.
+        let imports_changed =
+            dev.graphs.incremental_result.had_adjusted_edges && route_bits.is_set(i);
 
-        match &mut dev.route_bundles[i].css_ids {
-            Some(previous) if previous != css_ids => {
+        match previous {
+            Some(previous) if imports_changed || previous != css_ids => {
                 w_int!(i32, i32::try_from(i).expect("int cast"));
                 w_int!(i32, i32::try_from(css_ids.len()).expect("int cast"));
                 for &css_id in css_ids {

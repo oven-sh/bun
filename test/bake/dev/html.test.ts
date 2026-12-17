@@ -192,13 +192,43 @@ devTest("a page that waits for a fix gets the edits to its scripts", {
   async test(dev) {
     await using c = await dev.client("/");
     await c.expectMessage("one");
-    await dev.write("index.html", emptyHtmlFile({ scripts: ["index.ts"], body: `<img src="./a.svg">` }), {
-      errors: null,
-    });
-    await dev.patch("index.ts", { find: "one", replace: "two", errors: null });
+    {
+      await using _batch = await dev.batchChanges({ errors: null });
+      await dev.write("index.html", emptyHtmlFile({ scripts: ["index.ts"], body: `<img src="./a.svg">` }));
+      await dev.patch("index.ts", { find: "one", replace: "two" });
+    }
     await c.expectMessage("two");
+    await dev.patch("index.ts", { find: "two", replace: "three", errors: null });
+    await c.expectMessage("three");
     await c.expectReload(() => dev.write("a.svg", `<svg/>`));
-    await c.expectMessage("two");
+    await c.expectMessage("three");
+  },
+});
+devTest("a page that its script imports as text is bundled again", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"], body: "before" }),
+    "index.ts": `import text from "./index.html" with { type: "text" }; console.log(text);`,
+  },
+  async test(dev) {
+    await dev.fetch("/").expect.toInclude("before");
+    await dev.patch("index.html", { find: "before", replace: "after" });
+    await dev.fetch("/").expect.toInclude("after");
+  },
+});
+devTest("a page that shows the URL of another page keeps its stylesheets", {
+  files: {
+    "a.html": emptyHtmlFile({ styles: ["a.css"], scripts: ["a.ts"] }),
+    "a.css": `.a { color: red; }`,
+    "a.ts": `import.meta.hot.accept();`,
+    "b.html": emptyHtmlFile({}),
+    "empty.ts": `export {};`,
+  },
+  async test(dev) {
+    expect((await dev.fetch("/b")).status).toBe(200);
+    await using c = await dev.client("/a");
+    await c.js`{ history.pushState(null, "", "/b"); }`;
+    await dev.write("a.ts", `import "./empty"; import.meta.hot.accept();`);
+    await c.style(".a").color.expect.toBe("red");
   },
 });
 devTest("an edit to a page is loaded while another page is broken", {

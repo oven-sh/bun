@@ -103,6 +103,9 @@ globalThis[Symbol.for("bun:hmr")] = (modules: any, unchanged: any, id: string) =
     if (!unloadedModuleRegistry[key]) modules[key] = unchanged[key];
   }
 
+  // The code of an HTML file cannot run again in place, and the page loads again after the fix.
+  if (isRouteReloadWaitingForFix && !onServerSideReload) delete modules[config.main];
+
   const { script, size, url } = entry;
   const map: SourceMapURL = {
     id,
@@ -208,8 +211,6 @@ const handlers = {
         // When the pages also run here (`config.route`), the same edit comes as JavaScript too:
         // apply it, so Fast Refresh updates the page in place.
         if (isServerSideRouteUpdate && !config.route) return;
-      } else if (isServerSideRouteUpdate && !onServerSideReload) {
-        return; // the code of an HTML file cannot run again in place
       }
     }
     // JavaScript modules

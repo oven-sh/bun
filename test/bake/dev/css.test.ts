@@ -1105,7 +1105,7 @@ for (const [name, html] of [
     globalThis.link = Object.assign(document.createElement("link"), { rel: "stylesheet", href: link.href });
     await Promise.all([
       new Promise(done => new MutationObserver(done).observe(document.head, { childList: true })),
-      new Promise(done => link.addEventListener("load", done)),
+      new Promise((done, fail) => (link.addEventListener("load", done), link.addEventListener("error", fail))),
       document.head.append(link),
     ]);
   }`;
@@ -1149,6 +1149,39 @@ for (const [name, html] of [
         link.dispatchEvent(new window.Event("load"));
       }`;
       expect(await c.js`document.querySelector("link").sheet.disabled`).toBe(true);
+    },
+  });
+  devTest("css hot update of a link that becomes a stylesheet", {
+    files,
+    async test(dev) {
+      const href = (await dev.fetch("/second").text()).match(/href="(.+?)"/)![1];
+      await using c = await dev.client("/first");
+      await mutate(c, `document.head.append(Object.assign(document.createElement("link"), { href: "${href}" }))`);
+      await mutate(c, `document.querySelector("link").rel = "stylesheet"`);
+      await dev.write("styles.css", `.a { color: green; }`);
+      await c.style(".a").color.expect.toBe("green");
+    },
+  });
+  devTest("a link that the page turns off once it has loaded stays off", {
+    files,
+    async test(dev) {
+      await using c = await dev.client("/second");
+      await c.js`{
+        const link = document.querySelector("link");
+        link.sheet.disabled = true;
+        link.dispatchEvent(new window.Event("load"));
+      }`;
+      await c.style(".a").notFound();
+    },
+  });
+  devTest("a page keeps the styles of a module that is deleted until its import is fixed", {
+    files: { ...files, "first.ts": `import "./styled"; ${files["first.ts"]}`, "styled.ts": `import "./styles.css";` },
+    async test(dev) {
+      await using c = await dev.client("/first");
+      await dev.delete("styled.ts", { errors: [`first.ts:1:8: error: Could not resolve: "./styled"`] });
+      await c.style(".a").color.expect.toBe("red");
+      await dev.write("first.ts", files["first.ts"]);
+      await c.style(".a").notFound();
     },
   });
   devTest("a link that is moved keeps its styles", {

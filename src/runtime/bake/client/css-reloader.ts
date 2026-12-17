@@ -16,6 +16,8 @@
 // client-side navigation.
 
 const cssStore = new Map<string, CSS>();
+/** The page can disable a sheet too, which then stays off. */
+const disabledByBun = new WeakSet<StyleSheet>();
 
 interface CSS {
   /** Takes the place of `links` from the first edit on. */
@@ -40,7 +42,13 @@ function setActive(css: CSS, active: boolean) {
   css.active = active;
   if (css.sheet) css.sheet.disabled = !active;
   for (const { sheet } of css.links) {
-    if (sheet) sheet.disabled = !active || css.sheet !== null;
+    if (!sheet) continue;
+    if (active && !css.sheet) {
+      if (disabledByBun.delete(sheet)) sheet.disabled = false;
+    } else if (!sheet.disabled) {
+      sheet.disabled = true;
+      disabledByBun.add(sheet);
+    }
   }
 }
 
@@ -82,7 +90,7 @@ new MutationObserver(findLinks).observe(isEveryLinkInHead ? document.head : docu
   childList: true,
   subtree: true,
   attributes: true,
-  attributeFilter: ["disabled"],
+  attributeFilter: ["disabled", "rel", "href"],
 });
 
 export function editCssArray(array: string[], others: string[]) {

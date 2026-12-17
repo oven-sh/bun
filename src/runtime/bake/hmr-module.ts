@@ -1091,7 +1091,7 @@ function findDepAccept(importer: HMRModule, mod: HMRModule): Id | undefined {
 /** The callback is for the module without a type, or else the one that it names. A stylesheet has no module. */
 function isForCallback(importer: HMRModule, named: Id, key: Id, toAccept: HotUpdate["toAccept"]) {
   const file = fileOf(key);
-  if (registry.get(file)?.importers.has(importer)) return acceptedIdOf(key) === file;
+  if ([...staticImportsOf(importer.instantiated!)].includes(file)) return acceptedIdOf(key) === file;
   if (unloadedModuleRegistry[named]) return acceptedIdOf(key) === named;
   return !toAccept.some(it => it.named === named && it.cb === importer.depAccepts![named]);
 }
@@ -1172,15 +1172,6 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
         }
       }
     }
-  }
-
-  // This update can fix the import that made a module throw.
-  const above = new Set(toReload);
-  for (const mod of above) {
-    for (const importer of mod.importers) above.add(importer);
-    if (mod.state !== State.Error && mod.state !== State.Stale) continue;
-    if (mod.lastExports !== null) toReload.add(mod);
-    else mod.state = State.Stale; // nothing holds its exports, so it waits for the next load
   }
 
   return { toReload, toAccept, toDispose, failures };
@@ -1264,25 +1255,24 @@ function disposeModules(toDispose: Set<HMRModule>): Promise<void>[] {
   return disposePromises;
 }
 
-/** Imports first: more modules are above an import than above its importer. A cycle keeps its order. */
-function inLoadOrder(toReload: Set<HMRModule>): HMRModule[] {
-  // `importers` lacks the imports that this update adds, which can lead through new modules.
-  const added = new Map<HMRModule, HMRModule[]>();
-  for (const mod of toReload) {
-    const ids = new Set(staticImportsOf(unloadedModuleRegistry[mod.id]));
-    for (const id of ids) {
-      const imported = registry.get(id);
-      if (imported) added.set(imported, [...(added.get(imported) ?? []), mod]);
-      else for (const next of staticImportsOf(unloadedModuleRegistry[id])) ids.add(next);
-    }
-  }
-  const countAbove = new Map<HMRModule, number>();
+/** Moves the imports of a module ahead of it, and nothing else. A cycle keeps its order. */
+function withImportsFirst(toReload: Set<HMRModule>): Set<HMRModule> {
+  const reloadedAbove = new Map<HMRModule, Set<HMRModule>>();
   for (const mod of toReload) {
     const above = new Set([mod]);
-    for (const it of above) for (const importer of [...it.importers, ...(added.get(it) ?? [])]) above.add(importer);
-    countAbove.set(mod, above.size);
+    for (const { importers } of above) for (const importer of importers) above.add(importer);
+    reloadedAbove.set(mod, new Set([...above].filter(it => toReload.has(it))));
   }
-  return [...toReload].sort((a, b) => countAbove.get(b)! - countAbove.get(a)!);
+  const order = new Set<HMRModule>();
+  const add = (mod: HMRModule) => {
+    if (order.has(mod)) return;
+    for (const [other, above] of reloadedAbove) {
+      if (above.has(mod) && !reloadedAbove.get(mod)!.has(other)) add(other);
+    }
+    order.add(mod);
+  };
+  toReload.forEach(add);
+  return order;
 }
 
 /** Returns a promise for each module that still loads, or that threw. */
@@ -1292,7 +1282,8 @@ function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
   for (const mod of toReload) {
     if (mod.id.startsWith(sourceIdPrefix)) mod.state = State.Stale;
   }
-  for (const mod of inLoadOrder(toReload)) {
+  // An importer cannot load once its import threw. The browser then loads the page again, the server would lose the edit.
+  for (const mod of side === "client" ? withImportsFirst(toReload) : toReload) {
     mod.state = State.Stale;
     // `link` instantiated it from the code that this update replaces.
     if (mod.execute !== null) unlink(mod);

@@ -1734,6 +1734,74 @@ describe.concurrent("a module mocked without a factory", () => {
         );
       });
 
+      test.each(isolationFlags)("from a hook, whatever earlier test files loaded %j", async args => {
+        const mocksInHook = (imports: string, body: string) => `
+          import { beforeEach, expect, test, vi } from "bun:test";
+          import * as esmLib from "esm-lib";
+          ${imports}
+          let calls = 0;
+          beforeEach(() => {
+            const name = "mock " + ++calls;
+            vi.mock("dep", () => ({ default: { who: () => name } }));
+          });
+          ${body}
+        `;
+        const readsMocks = `
+          test("first", () => expect([who()[1], esmLib.who()]).toEqual(["mock 1", "mock 1"]));
+          test("second", () => expect([who()[1], esmLib.who()]).toEqual(["mock 2", "mock 2"]));
+        `;
+        await expectFixturesToPass(
+          {
+            ...helper,
+            "a.test.js": reads("real", `import { who } from "./app.js";`),
+            // It doesn't use ./app.js, so the other package keeps the real one.
+            "b.test.js": mocksInHook(
+              "",
+              `
+                test("first", () => expect(esmLib.who()).toBe("real"));
+                test("second", () => expect(esmLib.who()).toBe("real"));
+              `,
+            ),
+            "c.test.js": reads("real", `import { who } from "./app.js";`),
+            "d.test.js": mocksInHook(`const { who } = await import("./app.js");`, readsMocks),
+            "e.test.js": reads("real", `import { who } from "./app.js";`),
+            "f.test.js": mocksInHook(`const { who } = require("./app.js");`, readsMocks),
+          },
+          9,
+          args,
+        );
+      });
+
+      test.each(isolationFlags)("from a hook, after vi.resetModules() and a garbage collection %j", async args => {
+        await expectFixturesToPass(
+          {
+            ...helper,
+            "a.test.js": `
+              import { afterEach, beforeEach, expect, test, vi } from "bun:test";
+              import { who } from "./app.js";
+              let calls = 0;
+              beforeEach(() => {
+                const name = "mock " + ++calls;
+                vi.mock("esm", () => ({ who: () => name }));
+                vi.mock("dep", () => ({ default: { who: () => name } }));
+              });
+              afterEach(() => {
+                vi.resetModules();
+                Bun.gc(true);
+              });
+              test("first", () => expect(who()).toEqual(["mock 1", "mock 1"]));
+              test("second", () => expect(who()).toEqual(["mock 2", "mock 2"]));
+              test("third", async () => {
+                expect(who()).toEqual(["mock 3", "mock 3"]);
+                expect((await import("./app.js")).who()).toEqual(["mock 3", "mock 3"]);
+              });
+            `,
+          },
+          3,
+          args,
+        );
+      });
+
       test.each(isolationFlags)("after a top-level await %j", async args => {
         await expectFixturesToPass(
           {

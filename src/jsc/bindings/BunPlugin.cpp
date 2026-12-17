@@ -49,6 +49,7 @@
 #include "CodeGenerationFromStrings.h"
 #include "JSCommonJSModule.h"
 #include "ModuleGraph.h"
+#include "IsolatedModuleCache.h"
 #include "ModuleLoader.h"
 #include "PathInlines.h"
 #include "isBuiltinModule.h"
@@ -4179,6 +4180,7 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
             continue;
         }
         bool leavesRegistry = !staysInRegistry.contains(key), leavesRequireCache = !staysInRequireCache.contains(key);
+        Bun::IsolatedModuleCache::didUnloadModule(vm, key);
 #if ENABLE(AOT)
         // A compiled test file that required a mock which isn't compiled.
         if (auto file = leavesRequireCache && vm.hasCompiledCode() && !evict.all ? Bun::compiledModuleForPath(key) : std::nullopt)

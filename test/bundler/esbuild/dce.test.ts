@@ -1940,7 +1940,6 @@ describe("bundler", () => {
         +keep;
         -keep;
         ~keep;
-        delete keep;
         ++keep;
         --keep;
         keep++;
@@ -1950,6 +1949,7 @@ describe("bundler", () => {
         let REMOVE;
         !REMOVE;
         void REMOVE;
+        delete REMOVE;
       `,
     },
     format: "iife",

@@ -1048,12 +1048,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         b"",
                     );
 
-                    // "delete a" is a SyntaxError in an ES module. It is false for a declared variable.
+                    // "delete a" is a SyntaxError in an ES module, and in a bundle that starts with the
+                    // "use strict" of another file. It is false for a declared variable.
                     if let Data::EIdentifier(id) = e_.value.data
-                        && p.is_strict_mode_output_format()
+                        && p.options.bundle
                         && !id.must_keep_due_to_with_stmt()
                         && p.symbols[id.ref_.inner_index() as usize].kind
                             != js_ast::symbol::Kind::Unbound
+                        && (p.is_strict_mode_output_format()
+                            || !p.could_be_shadowed_by_direct_eval(id.ref_))
                     {
                         p.ignore_usage(id.ref_);
                         *e = p.new_expr(E::Boolean { value: false }, expr.loc);

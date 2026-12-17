@@ -10,14 +10,18 @@ import { describe, test } from "./supported";
 const commandThatMayStop = (dir: string) =>
   withoutCoreDump([join(dir, "main.exe"), "--debug-crash-handler-use-trace-string"]);
 
-async function check(...lines: string[]) {
+const check = (...lines: string[]) => checkWith("CheckSharingAtRunTime,ReportNoAccessAsShared", ...lines);
+
+async function checkWith(switches: string, ...lines: string[]) {
   using dir = tempDir("sharing-check", { "main.mjs": lines.join("\n") });
   const spawn = (...cmd: string[]) => slot(() => spawned(cmd, String(dir), { ...bunEnv, ...withoutCrashReport }));
-  const flag = "--aot-testing=CheckSharingAtRunTime,ReportNoAccessAsShared";
-  expect(await spawn(bunExe(), "compile", "main.mjs", flag, "--outfile=main.exe")).toMatchObject({ exitCode: 0 });
+  expect(await spawn(bunExe(), "compile", "main.mjs", `--aot-testing=${switches}`, "--outfile=main.exe")).toMatchObject(
+    { exitCode: 0 },
+  );
   const { stderr, exitCode } = await spawn(...commandThatMayStop(String(dir)));
   const failure = /sharing check failed: (.*)/.exec(stderr)?.[1];
-  expect(exitCode === 0).toBe(!failure);
+  if (!failure) expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  else expect(exitCode).not.toBe(0);
   return failure?.replace(/ compiled for one thread at \S*main.mjs:(\d+):\d+/g, " in line $1");
 }
 
@@ -52,6 +56,25 @@ describe.concurrent("the check of sharing", () => {
         `  const result = new Thread(o => { const copy = [...o.list]; copy.push(2); return copy; }, o).join();`,
         `  o.count = result.push(3); new Thread(list => list.length, result).join(); }`,
         `for (let i = 0; i < 20; i++) { run(); Bun.gc(true); }`,
+      ),
+    ).toBeUndefined();
+  });
+
+  // The next Worker has its VM and its objects where the last one had them.
+  test("forgets the objects of a Worker that was terminated", async () => {
+    expect(
+      await checkWith(
+        "CheckSharingAtRunTime",
+        `if (Bun.isMainThread) for (let i = 0; i < 20; i++) {`,
+        `  const worker = new Worker(import.meta.url), closed = new Promise(resolve => worker.addEventListener("close", resolve));`,
+        `  await new Promise((resolve, reject) => ((worker.onmessage = resolve), (worker.onerror = reject)));`,
+        `  worker.terminate(); await closed;`,
+        `} else {`,
+        `  class Point { constructor(x) { this.x = x; } }`,
+        `  const lock = new Lock(), turn = new Condition(), box = { rounds: 0, last: null };`,
+        `  const run = i => { for (;;) { const points = Array.from({ length: 100 }, (_, k) => new Point(i + k)); points.push(new Point(i));`,
+        `    lock.hold(() => { box.rounds++; box.last = points; turn.notifyAll(); if (box.rounds === 100) postMessage(0); turn.wait(lock); }); } };`,
+        `  for (let i = 0; i < 4; i++) new Thread(run, i); }`,
       ),
     ).toBeUndefined();
   });

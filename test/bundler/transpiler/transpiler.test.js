@@ -3564,6 +3564,7 @@ console.log(<div {...obj} key="after" />);`),
       expect(print("a / /b/;")).toBe("a/ /b/;");
       expect(print("/a/ in b;")).toBe("/a/ in b;");
       expect(print("x = 1..toString();")).toBe("x=1 .toString();");
+      expect(print("class A { #a; b = [1..#a, 1.5.#a, 1?.#a] }")).toBe("class A{#a;b=[1 .#a,1.5.#a,1?.#a]}");
     });
 
     it("await", () => {

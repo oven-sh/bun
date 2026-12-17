@@ -1519,6 +1519,20 @@ describe("bundler", () => {
     dce: true,
     minifySyntax: true,
   });
+  itBundled("dce/RequireInDeadCodeThatStays", {
+    files: {
+      "/entry.js": /* js */ `
+        switch (MODE) {
+          case "a": switch (require("./REMOVE").b()) { case 1: } break;
+          default: console.log("default");
+        }
+        if (MODE === "a") if (require("./REMOVE").b) { async function f() {} }
+      `,
+    },
+    define: { MODE: '"b"' },
+    dce: true,
+    run: { stdout: "default" },
+  });
   itMinified("dce/FileWithOnlyDeadExportsIsCommonJS", {
     files: {
       "/entry.js": /* js */ `
@@ -1940,7 +1954,6 @@ describe("bundler", () => {
         +keep;
         -keep;
         ~keep;
-        delete keep;
         ++keep;
         --keep;
         keep++;
@@ -1950,6 +1963,7 @@ describe("bundler", () => {
         let REMOVE;
         !REMOVE;
         void REMOVE;
+        delete REMOVE;
       `,
     },
     format: "iife",

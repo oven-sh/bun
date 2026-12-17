@@ -1,12 +1,12 @@
 //! Domains: an address that held a block of one domain never holds a block of another. Only with `bun_hardened_malloc`.
 //!
 //! Each domain has a window of the address space, where nothing is mapped until it is used, and is unmapped again when it
-//! is free. In a domain of typed heaps, each group of slices is bound for good to the one heap and size that first needs it.
+//! is free. In a domain of typed heaps, each plot or group is bound for good to the one heap and size that first needs it.
 
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize};
 
-use crate::arena::{self, Arena, GROUP, Taken, Traits};
+use crate::arena::{self, Arena, GRANULE, GROUP, Taken, Traits};
 use crate::cell::{Link, Plain};
 use crate::class::{self, CLASSES, HUGE, SLAB_CLASSES};
 use crate::heap::Heap;
@@ -157,8 +157,16 @@ fn huge_size(slices: usize) -> Option<(usize, usize)> {
     (index < HUGE_SIZES).then_some((index, eighths << shift))
 }
 
-/// What pages of one size of one typed heap are made of: the groups of slices that are bound to it.
+/// A plot is an owner's first granule, in a group of its heap. The granule behind it is never mapped.
+const PLOT_STRIDE: u32 = 2 * GRANULE as u32;
+/// The `Bound::owner` of a group of plots.
+const PLOTS: u16 = u16::MAX;
+const _: () = assert!(MAX_TYPED_HEAPS * OWNERS < PLOTS as usize);
+
+/// What pages of one size of one typed heap are made of: the plot and the groups of slices that are bound to it.
 struct Owner {
+    /// As a slice of the window, or 0.
+    plot: AtomicU32,
     /// Groups before this one have no room. 0 for the first one. Above it, a version that each release changes.
     hint: AtomicU64,
     first: AtomicU32,
@@ -169,6 +177,8 @@ struct Owner {
 pub(crate) struct Binding {
     domain: AtomicU8,
     number: AtomicU32,
+    /// The next plot, as a slice of the window. At the start of a group there is none left.
+    next_plot: AtomicU32,
     owners: [Owner; OWNERS],
 }
 
@@ -225,9 +235,21 @@ impl Cells {
         &self.binding.owners[self.owner]
     }
 
+    fn take_in_plot(self, plot: u32, must_be_mapped: bool) -> Option<Taken> {
+        let (arena, group) = locate(self.domain(), plot / 64)?;
+        let first = group * 64 + plot as usize % 64;
+        let slice = arena.take_cell((first, GRANULE), self.slices, must_be_mapped)?;
+        Some((arena, (slice, self.slices)))
+    }
+
     /// `must_be_mapped` when the system has no memory for what is not.
     pub(crate) fn take(self, must_be_mapped: bool) -> Option<Taken> {
         let owner = self.owner();
+        if let plot @ 1.. = owner.plot.load(Acquire)
+            && let Some(taken) = self.take_in_plot(plot, must_be_mapped)
+        {
+            return Some(taken);
+        }
         let state = owner.hint.load(SeqCst);
         let first = match state as u32 {
             0 => owner.first.load(Acquire),
@@ -236,7 +258,7 @@ impl Cells {
         let (mut group, mut last) = (first, first);
         while group != 0 {
             let (arena, index) = locate(self.domain(), group)?;
-            if let Some(slice) = arena.take_cell(index, self.slices, must_be_mapped) {
+            if let Some(slice) = arena.take_cell((index * 64, 64), self.slices, must_be_mapped) {
                 if !must_be_mapped {
                     self.move_hint(state, group);
                 }
@@ -259,10 +281,9 @@ impl Cells {
         }
     }
 
-    /// Binds new groups. The caller has `GROW_LOCK` and `PURGE_LOCK`.
-    pub(crate) fn grow(self) -> Option<Taken> {
-        let (domain, owner) = (&DOMAINS[self.domain()], self.owner());
-        let count = self.slices.div_ceil(64);
+    /// The caller has `GROW_LOCK`.
+    fn new_groups(self, count: usize) -> Option<(&'static Arena, usize)> {
+        let domain = &DOMAINS[self.domain()];
         let has_room = |it: &&'static Arena| domain.groups_bound.get() + count <= it.group_count();
         let arena = match domain.newest.get().filter(has_room) {
             Some(arena) => arena,
@@ -270,6 +291,36 @@ impl Cells {
         };
         let index = domain.groups_bound.get();
         domain.groups_bound.set(index + count);
+        Some((arena, index))
+    }
+
+    /// The caller has `GROW_LOCK` and `PURGE_LOCK`.
+    fn bind_plot(self) -> Option<Taken> {
+        let next = &self.binding.next_plot;
+        loop {
+            if next.get().is_multiple_of(64) {
+                let (arena, index) = self.new_groups(1)?;
+                arena.binding_of(index).owner.store(PLOTS, Release);
+                next.set(number_of(arena, index) * 64);
+            }
+            let plot = next.get();
+            next.set(plot + PLOT_STRIDE);
+            // Fails in a group that the arena gave up.
+            if let Some(taken) = self.take_in_plot(plot, false) {
+                self.owner().plot.store(plot, Release);
+                return Some(taken);
+            }
+        }
+    }
+
+    /// Binds a plot or new groups. The caller has `GROW_LOCK` and `PURGE_LOCK`.
+    pub(crate) fn grow(self) -> Option<Taken> {
+        let owner = self.owner();
+        if self.slices <= GRANULE && owner.plot.get() == 0 {
+            return self.bind_plot();
+        }
+        let count = self.slices.div_ceil(64);
+        let (arena, index) = self.new_groups(count)?;
         let head = number_of(arena, index);
         let before = owner.last.get();
         let ordinal = match before {
@@ -287,7 +338,7 @@ impl Cells {
             binding.owner.store(id as u16, Release);
         }
         // Nothing but a purge takes other slices of a typed domain, and the group is not on the list yet.
-        let slice = arena.take_cell(index, self.slices, false)?;
+        let slice = arena.take_cell((index * 64, 64), self.slices, false)?;
         match before {
             0 => owner.first.store(head, Release),
             _ => {
@@ -318,13 +369,14 @@ impl Bound {
         self.owner.load(Acquire) != 0
     }
 
-    pub(crate) fn is_first_of_owner(&self) -> bool {
-        self.is_bound() && self.ordinal.get() == 0
+    pub(crate) fn has_plots(&self) -> bool {
+        self.owner.load(Acquire) == PLOTS
     }
 
     /// The group has room again.
     pub(crate) fn did_release(&self, start: usize) {
-        let (Some(id), Some(domain)) = (self.owner.load(Acquire).checked_sub(1), of(start)) else {
+        let id = Some(self.owner.load(Acquire)).filter(|&it| it != PLOTS);
+        let (Some(id), Some(domain)) = (id.and_then(|it| it.checked_sub(1)), of(start)) else {
             return;
         };
         let binding = BINDINGS[id as usize / OWNERS].get();

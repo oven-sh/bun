@@ -504,7 +504,9 @@ test("the refusal says what to write instead", async () => {
   using built = await build("nothing");
   const startedIn = join(directory, "nothing", "stranger");
   const refused = await inSlot([built.executable, "table.json"], startedIn);
-  expect({ ...refused, stderr: refused.stderr.split("\n").filter(Boolean) }).toEqual({
+  // The root of what is embedded is B:\~BUN\root on Windows.
+  const stderr = refused.stderr.replace(/B:[\\/]~BUN[\\/]root[\\/]/, "/$bunfs/root/");
+  expect({ ...refused, stderr: stderr.split("\n").filter(Boolean) }).toEqual({
     stderr: [
       "error: Cannot find module './table.json' from '/$bunfs/root/main.cjs'",
       `note: it isn't in this executable, and a relative path is only looked up there. To embed a file, import it by a constant path or pass it to bun compile as another entry point. For a data file you can also write its folder or its extension in the path, as in "./data/" + name or name + ".json". An absolute path loads a data file from disk.`,

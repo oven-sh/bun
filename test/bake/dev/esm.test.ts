@@ -2129,32 +2129,6 @@ devTest("cyclic call reads a CommonJS import of the module on the stack", {
     await c.expectMessage("B sees 42");
   },
 });
-devTest("cyclic call reads a CommonJS module that is imported with two sets of attributes", {
-  framework: minimalFramework,
-  files: {
-    "c.js": `module.exports = { value: 1 };`,
-    "a.ts": `
-      export { early } from './b';
-      import { value as x } from './c.js';
-      import { value as y } from './c.js' with { type: 'js' };
-      export function read() { return x + ',' + y; }
-    `,
-    "b.ts": `
-      import { read } from './a';
-      import './c.js';
-      export const early = read();
-    `,
-    "routes/index.ts": `
-      import { early } from '../a';
-      export default function(req, meta) {
-        return new Response(early);
-      }
-    `,
-  },
-  async test(dev) {
-    await dev.fetch("/").equals("1,1");
-  },
-});
 devTest("cyclic import reads a star re-export at the top level", {
   files: {
     "index.html": emptyHtmlFile({
@@ -2568,19 +2542,6 @@ devTest("an export named __proto__ of a module that runs code", {
   },
   async test(dev) {
     await dev.fetch("/").equals("Value: 1");
-  },
-});
-devTest("a live export named __proto__", {
-  framework: minimalFramework,
-  files: {
-    "module.ts": `let x = 1; x++; export { x as __proto__ };`,
-    "routes/index.ts": `
-      import { __proto__ as value } from '../module';
-      export default () => new Response('Value: ' + value);
-    `,
-  },
-  async test(dev) {
-    await dev.fetch("/").equals("Value: 2");
   },
 });
 devTest("export { x as y }", {

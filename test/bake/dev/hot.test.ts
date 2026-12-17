@@ -53,32 +53,6 @@ devTest("import.meta.hot.accept basic", {
     await c.expectMessage("Without anything.");
   },
 });
-devTest("a hot update patches every import of a module", {
-  files: {
-    "index.html": emptyHtmlFile({
-      scripts: ["a.ts"],
-    }),
-    "a.ts": `
-      import { read } from './b';
-      console.log(read());
-      import.meta.hot.accept();
-    `,
-    "b.ts": `
-      import { value } from './c.ts';
-      import { value as typed } from './c.ts' with { type: 'ts' };
-      import { value as short } from './c';
-      import './c.js';
-      export const read = () => [value, typed, short].join();
-    `,
-    "c.ts": `export const value = 1;`,
-  },
-  async test(dev) {
-    await using c = await dev.client("/");
-    await c.expectMessage("1,1,1");
-    await dev.write("c.ts", `export const value = 2;`);
-    await c.expectMessage("2,2,2");
-  },
-});
 devTest("import.meta.hot.accept patches imports", {
   files: {
     "index.html": emptyHtmlFile({

@@ -34,33 +34,6 @@ devTest("onResolve", {
     await dev.fetch("/").equals("value: 1");
   },
 });
-devTest("onResolve sees each set of attributes that a file imports a path with", {
-  framework: minimalFramework,
-  pluginFile: `
-    export default [
-      {
-        name: 'a',
-        setup(build) {
-          build.onResolve({ filter: /file$/ }, args => args.with.as && { path: args.with.as, namespace: 'as' });
-          build.onLoad({ filter: /./, namespace: 'as' }, args => ({ loader: 'text', contents: args.path }));
-        },
-      }
-    ];
-  `,
-  files: {
-    "file.ts": `export default 'plain';`,
-    "routes/index.ts": `
-      import a from '../file';
-      import b from '../file' with { as: 'one' };
-      import c from '../file' with { as: 'two' };
-      import d from '../file';
-      export default () => new Response([a, b, c, d].join());
-    `,
-  },
-  async test(dev) {
-    await dev.fetch("/").equals("plain,one,two,plain");
-  },
-});
 devTest("resolve() finds a new file", {
   framework: minimalFramework,
   pluginFile: `

@@ -444,7 +444,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
             if ir_probe.original_path == ir_probe.path.text {
                 continue;
             }
-            dedup_fallback.get_or_put_value(ir_probe.original_path, ir_probe.path);
+            dedup_fallback.put(ir_probe.original_path, ir_probe.path);
         }
     }
 

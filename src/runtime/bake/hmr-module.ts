@@ -152,7 +152,7 @@ export class HMRModule {
    *  should throw the same error */
   failure: unknown = null;
   /** Two purposes:
-   * 1. HMRModule[] - List of parsed imports. The index is used to go from HMRModule -> updater function
+   * 1. HMRModule[] - List of parsed imports. indexOf is used to go from HMRModule -> updater function
    * 2. any[] - List of module namespace objects. Read by the ESM module's load function. Empty if `link` calls it.
    * Unused for CJS
    */
@@ -669,9 +669,8 @@ function bindLinkedImporters(mod: HMRModule) {
   for (const importer of mod.importers) {
     const { bound, updateImport } = importer;
     if (bound === null || !updateImport) continue;
-    importer.imports!.forEach((imported, index) => {
-      if (imported === mod) updateImport[index]((bound[index] = exports));
-    });
+    const index = (importer.imports as HMRModule[]).indexOf(mod);
+    if (index !== -1) updateImport[index]((bound[index] = exports));
   }
 }
 
@@ -1327,16 +1326,14 @@ function patchImporters(mod: HMRModule) {
   const exports = getEsmExports(mod);
   for (const importer of importers) {
     if (!importer.esm || !importer.updateImport) continue;
+    const index = importer.imports!.indexOf(mod);
+    if (index === -1) continue; // require or dynamic import
     const { bound } = importer;
-    // A require or a dynamic import has no slot, and two imports can resolve to one module.
-    importer.imports!.forEach((imported, index) => {
-      if (imported !== mod) return;
-      if (bound !== null) {
-        if (bound[index] === exports) return;
-        bound[index] = exports;
-      }
-      importer.updateImport![index](exports);
-    });
+    if (bound !== null) {
+      if (bound[index] === exports) continue;
+      bound[index] = exports;
+    }
+    importer.updateImport![index](exports);
   }
 }
 

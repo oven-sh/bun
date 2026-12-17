@@ -1532,6 +1532,32 @@ describe.concurrent("bundler", () => {
       stdout: "123 object",
     },
   });
+  for (const format of ["esm", "cjs"] as const) {
+    itBundled(`default/FunctionInCaseRenamesNothing-${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import "./before.js";
+          import { User } from "./user.js";
+          import { User as make } from "./user.js";
+          import "./after.js";
+          function g(x) { switch (x) { case 1: function User() {} } return make(); }
+          function f(x) {
+            switch (x) { case 1: async function load() {} }
+            { const load = () => {}; return load.name; }
+          }
+          console.log(User.name, User(), f(), g());
+        `,
+        "/before.js": `switch (Date) { default: function User() {} console.log(User.name); } export {}`,
+        "/user.js": `export function User() { return 1; }`,
+        "/after.js": `switch (Date) { default: function User() {} } export {}`,
+      },
+      format,
+      onAfterBundle(api) {
+        api.writeFile("/sloppy.cjs", `(0, eval)(${JSON.stringify(api.readFile("/out.js"))})`);
+      },
+      run: ["/out.js", "/sloppy.cjs"].map(file => ({ file, stdout: "User\nUser 1 load 1" })),
+    });
+  }
   itBundled("default/TopLevelReturnForbiddenImport", {
     files: {
       "/entry.js": /* js */ `

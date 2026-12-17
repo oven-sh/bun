@@ -88,6 +88,7 @@ fn parse_media_query(string: &[u8]) -> Result<Vec<MediaNode<'_>>, ParseError> {
     let mut local_level = 0i32;
     // Start of the element being read, and whether it's an expression.
     let mut element: Option<(usize, bool)> = None;
+    let mut has_expression_ended_by_brace = false;
 
     // Remaining bytes of a multi-byte whitespace character to skip.
     let mut skip = 0;
@@ -123,6 +124,7 @@ fn parse_media_query(string: &[u8]) -> Result<Vec<MediaNode<'_>>, ParseError> {
                 || text::starts_with_white_space(&string[i + 1..]))
         {
             let value = &string[start..=i];
+            has_expression_ended_by_brace |= is_expression && character != b')';
             let mut kind = is_expression.then_some(MediaKind::FeatureExpression);
             if matches!(value, b"not" | b"only" | b"and") {
                 kind = Some(MediaKind::Keyword);
@@ -141,6 +143,11 @@ fn parse_media_query(string: &[u8]) -> Result<Vec<MediaNode<'_>>, ParseError> {
             ));
             element = None;
         }
+    }
+    // Prettier prints `a /* ( */ b` as `a /*`, and `(a: /* } b{ */ c)` as `((a: /* }) b{ */ c)`.
+    if element.is_some() || has_expression_ended_by_brace {
+        let query = bun_core::strings::trim_js_whitespace(string);
+        return Ok(vec![leaf(MediaKind::Unknown, query)]);
     }
 
     use MediaKind::{FeatureExpression, Keyword, Type};

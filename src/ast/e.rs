@@ -738,36 +738,8 @@ impl Number {
         }
     }
 
-    #[inline]
-    pub fn to_usize(self) -> usize {
-        self.to::<usize>()
-    }
-
-    pub(crate) fn to<T: NumberCast>(self) -> T {
-        let clamped = self.value().trunc().max(0.0).min(T::MAX_AS_F64);
-        T::from_f64(clamped)
-    }
-
     // `toJS` alias deleted — lives in `js_parser_jsc` extension trait.
 }
-
-/// Helper trait for `Number::to<T>()`.
-pub trait NumberCast: Copy {
-    const MAX_AS_F64: f64;
-    fn from_f64(v: f64) -> Self;
-}
-macro_rules! impl_number_cast {
-    ($($t:ty),*) => {$(
-        impl NumberCast for $t {
-            const MAX_AS_F64: f64 = {
-                let max = <$t>::MAX as f64;
-                if max > f64::MAX { f64::MAX } else { max }
-            };
-            #[inline] fn from_f64(v: f64) -> Self { v as $t }
-        }
-    )*};
-}
-impl_number_cast!(usize);
 
 pub struct BigInt {
     // Arena-owned slice (`StoreStr`: lifetime-erased arena ownership, bulk-freed

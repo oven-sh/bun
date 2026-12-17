@@ -519,8 +519,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             .collect()
     }
 
-    /// Rewrites the visited `class` in place. Its body must be the current scope, which tells
-    /// the renamer that what is generated here can be printed anywhere in it.
+    /// Rewrites the visited `class` in place. Its body must be the current scope.
     #[inline(never)]
     #[optimize(size)]
     pub(crate) fn lower_class(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, class: &mut G::Class) {

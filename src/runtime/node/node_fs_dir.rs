@@ -82,6 +82,7 @@ impl DirHandle {
 
 impl Drop for DirHandle {
     fn drop(&mut self) {
+        // Node warns after the end of the directory too. Here the handle holds nothing by then, and is not told of the close.
         if matches!(self.state.get_mut(), Some(DirState::Disk { .. })) {
             let task = Task::new::<DirHandleCollected>(self.opened_in);
             VirtualMachine::get().event_loop().enqueue_task(task);
@@ -103,7 +104,7 @@ impl Taskable for DirHandleCollected {
     }
 }
 
-/// As `DirHandle::GCClose` in Node's src/node_dir.cc.
+/// https://github.com/nodejs/node/blob/v26.3.0/src/node_dir.cc#L170-L173
 pub(crate) fn warn_collected_while_open(global: &JSGlobalObject) -> JsResult<()> {
     let warning =
         BunString::static_("Closing directory handle on garbage collection").into_js(global)?;

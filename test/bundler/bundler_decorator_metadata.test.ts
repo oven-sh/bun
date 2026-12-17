@@ -1340,7 +1340,7 @@ describe("bundler", () => {
           function d1() {}
           class Foo {
             @d1 types(a: z.infer<1>, b: Types.Type, c: Types.Type.Inner, d: Services.Type, e: promises.FileHandle) {}
-            @d1 values(a: Services.Users, b: Services.Users.Inner, c: Dynamic.Router, d: Services.User) {}
+            @d1 values(a: Services.Users, b: Services.Users.Inner, c: Dynamic.Router, d: Services.User, e: Dynamic.Plain) {}
           }
           console.log(z.object());
         `,
@@ -1365,13 +1365,13 @@ describe("bundler", () => {
           export const unused = "REMOVE";
         `,
         "/dynamic.ts": `export * from "./router.cjs";`,
-        "/router.cjs": `class Router { static id = "router" } module.exports = { Router };`,
+        "/router.cjs": `class Router { static id = "router" } module.exports = { Router, Plain: { id: "plain" } };`,
         "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
       },
       ...options,
       target: "node",
       dce: true,
-      run: { stdout: "Object,Object,Object,Object,Object\nusers,inner,router,Object\nobject" },
+      run: { stdout: "Object,Object,Object,Object,Object\nusers,inner,router,Object,Object\nobject" },
     });
   }
 

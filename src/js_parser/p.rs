@@ -6693,7 +6693,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn emit_decorator_metadata_for_prop(
         &mut self,
         prop: &G::Property,
-        narrowed: Option<(Expr, Expr)>,
         array: &mut BumpVec<'a, Expr>,
         loc: bun_ast::Loc,
     ) {
@@ -6702,12 +6701,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let Some(function) = prop.value.and_then(|value| value.data.e_function()) else {
             // Models that import each other use `declare`, and reading such a name would throw.
             if prop.kind != PropertyKind::Declare || !self.names_a_binding(prop.ts_metadata) {
-                array.push(match narrowed {
-                    Some((target, key)) => {
-                        self.narrowed_type_metadata(prop.ts_metadata, target, key)
-                    }
-                    None => self.type_metadata(b"design:type", prop.ts_metadata, loc),
-                });
+                array.push(self.type_metadata(b"design:type", prop.ts_metadata, loc));
             }
             return;
         };
@@ -6739,62 +6733,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// `Object` for a type that only tsc can resolve would hide the metadata of the field that `declare` narrows.
-    /// `Object` => `Reflect.getMetadata?.("design:type", target, key) ?? Object`
-    fn narrowed_type_metadata(
-        &mut self,
-        ts_metadata: bun_ast::ts::Metadata,
-        target: Expr,
-        key: Expr,
-    ) -> Expr {
-        use bun_ast::ts::Metadata as M;
-        let (label, loc) = (b"design:type", key.loc);
-        let mut value = self.serialize_metadata(ts_metadata);
-        let object = match (ts_metadata, &mut value.data) {
-            (M::MIdentifier(_) | M::MDot(_), js_ast::ExprData::EIf(e)) => &mut e.yes,
-            (M::MMixed, _) => &mut value,
-            _ => return self.call_metadata(label, value, loc),
-        };
-        let getter = E::Dot {
-            target: Expr::init_identifier(self.find_symbol(loc, b"Reflect").r#ref, loc),
-            name: b"getMetadata".into(),
-            name_loc: loc,
-            ..Default::default()
-        };
-        let args = [
-            self.new_expr(E::EString::from_static(label), loc),
-            target,
-            key,
-        ];
-        let inherited = E::Call {
-            target: self.new_expr(getter, loc),
-            args: ExprNodeList::from_slice(&args),
-            optional_chain: Some(js_ast::OptionalChain::Start),
-            ..Default::default()
-        };
-        let (op, left, right) = (
-            js_ast::OpCode::BinNullishCoalescing,
-            self.new_expr(inherited, loc),
-            *object,
-        );
-        *object = self.new_expr(E::Binary { op, left, right }, loc);
-        self.call_metadata(label, value, loc)
-    }
-
     fn names_a_binding(&self, ts_metadata: bun_ast::ts::Metadata) -> bool {
         let root = match ts_metadata {
             bun_ast::ts::Metadata::MIdentifier(ref_) => Some(ref_),
             bun_ast::ts::Metadata::MDot(refs) => refs.first().copied(),
             _ => None,
         };
-        root.is_some_and(|ref_| self.is_name_bound(self.load_name_from_ref(ref_)))
-    }
-
-    pub(crate) fn is_name_bound(&self, name: &[u8]) -> bool {
-        let mut namespaces = self.open_scopes().filter_map(|it| it.ts_namespace.as_ref());
-        (self.symbol_in_scope(name))
-            .is_some_and(|symbol| symbol.kind != js_ast::symbol::Kind::Unbound)
-            || namespaces.any(|it| it.exported_members.contains(name))
+        root.is_some_and(|ref_| {
+            let name = self.load_name_from_ref(ref_);
+            let mut namespaces = self.open_scopes().filter_map(|it| it.ts_namespace.as_ref());
+            (self.symbol_in_scope(name))
+                .is_some_and(|symbol| symbol.kind != js_ast::symbol::Kind::Unbound)
+                || namespaces.any(|it| it.exported_members.contains(name))
+        })
     }
 
     /// Unlike `find_symbol`, this has no side effects.
@@ -6839,7 +6790,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }};
         }
         match ts_metadata {
-            M::MNone | M::MAny | M::MUnknown | M::MObject | M::MMixed => ident!(b"Object"),
+            M::MNone | M::MAny | M::MUnknown | M::MObject => ident!(b"Object"),
             M::MNever | M::MUndefined | M::MNull | M::MVoid => {
                 self.new_expr(E::Undefined {}, bun_ast::Loc::EMPTY)
             }

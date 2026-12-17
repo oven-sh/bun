@@ -52,22 +52,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 {
                     continue;
                 }
-                DesignValue::Type(
-                    metadata @ (Metadata::Name(_) | Metadata::QualifiedName(_) | Metadata::Mixed),
-                ) if self.file.hir[member].flags.contains(Flags::AMBIENT)
-                    && !self.file.hir[class].extends.is_none()
-                    && !matches!(metadata, Metadata::Name(node)
-                        if self.find_type_name_root(node).is_some_and(|it| it.name == MetadataGlobal::Object.name())) =>
-                {
-                    let value = self.serialize_metadata(class, metadata);
-                    decorators.push(
-                        self.emit_builtin_call(
-                            BuiltinId::CompilerHelpersDefineNarrowedType,
-                            &[value],
-                        ),
-                    );
-                    continue;
-                }
                 DesignValue::Type(metadata) => self.serialize_metadata(class, metadata),
                 DesignValue::Types(types) => self.serialize_metadata_array(class, &types),
             };

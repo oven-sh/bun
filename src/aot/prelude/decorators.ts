@@ -56,16 +56,6 @@ export function defineMetadata(key: any, value: any): any {
     return (Reflect as any).metadata(key, value);
 }
 
-// `narrowed_type_metadata` of the parser.
-export function defineNarrowedType(type: any): any {
-  ("frames are of bun:wrap");
-  return (target: any, key: any) => {
-    ("frames are of bun:wrap");
-    const inherited = type === Object ? (Reflect as any).getMetadata?.("design:type", target, key) : undefined;
-    return defineMetadata("design:type", inherited ?? type)?.(target, key);
-  };
-}
-
 function metadataSymbol(): any {
   ("frames are of bun:wrap");
   return (Symbol as any).metadata || Symbol.for("Symbol.metadata");

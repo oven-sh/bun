@@ -1014,6 +1014,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         let loc = key.loc;
 
         let mut values = Self::merge_parameter_decorators(p, prop.ts_decorators, args_of(prop));
+        if p.options.features.emit_decorator_metadata {
+            p.emit_decorator_metadata_for_prop(prop, &mut values, loc);
+        }
 
         // `null` tells the helper to look the descriptor up.
         let descriptor = match element.analysis.kind {
@@ -1029,24 +1032,6 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
                 &mut self.out.instance_experimental_decorators,
             ),
         };
-        if p.options.features.emit_decorator_metadata {
-            // Looking up the inherited type evaluates the key again and needs the global `Reflect`.
-            let may_narrow = prop.kind == PropertyKind::Declare
-                && class.extends.is_some()
-                && (!prop.flags.contains(Flags::Property::IsComputed)
-                    || key.unwrap_inlined().is_primitive_literal()
-                    || matches!(
-                        key.data,
-                        ExprData::EIdentifier(_) | ExprData::EImportIdentifier(_)
-                    ))
-                && !p.is_name_bound(b"Reflect");
-            p.emit_decorator_metadata_for_prop(
-                prop,
-                may_narrow.then_some((target, key)),
-                &mut values,
-                loc,
-            );
-        }
         let args = [array(&values, loc), target, key, descriptor];
         list.push(Self::call_runtime(
             p,

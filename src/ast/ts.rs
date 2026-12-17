@@ -165,8 +165,6 @@ pub enum Metadata {
     MBoolean,
     MString,
     MObject,
-    /// `Object` too, but tsc may resolve the parts of this union or intersection to one type.
-    MMixed,
     MNumber,
     MBigint,
     MSymbol,
@@ -198,7 +196,6 @@ impl Metadata {
             }
 
             Metadata::MUnknown | Metadata::MAny | Metadata::MObject => Some(Metadata::MObject),
-            Metadata::MMixed => Some(Metadata::MMixed),
 
             Metadata::MNever | Metadata::MNull | Metadata::MUndefined => {
                 *current = Metadata::MNone;
@@ -216,8 +213,7 @@ impl Metadata {
                 *result = match result {
                     Metadata::MNever | Metadata::MUndefined | Metadata::MNull => left,
 
-                    Metadata::MUnknown | Metadata::MAny | Metadata::MObject => Metadata::MObject,
-                    _ => Metadata::MMixed,
+                    _ => Metadata::MObject,
                 };
             } else {
                 // Reshaped for borrowck — copy Ref out before reassigning *result
@@ -225,7 +221,7 @@ impl Metadata {
                     let r = *r;
                     if let Metadata::MIdentifier(l) = left {
                         if !r.eql(l) {
-                            *result = Metadata::MMixed;
+                            *result = Metadata::MObject;
                         }
                     }
                 }
@@ -256,7 +252,6 @@ impl Metadata {
             Metadata::MNever => Some(Metadata::MNever),
 
             Metadata::MAny | Metadata::MObject => Some(Metadata::MObject),
-            Metadata::MMixed => Some(Metadata::MMixed),
 
             Metadata::MUnknown | Metadata::MNull | Metadata::MUndefined => {
                 *current = Metadata::MNone;
@@ -277,8 +272,7 @@ impl Metadata {
                     // ensure MNever is the final type
                     Metadata::MNever => Metadata::MNever,
 
-                    Metadata::MAny | Metadata::MObject => Metadata::MObject,
-                    _ => Metadata::MMixed,
+                    _ => Metadata::MObject,
                 };
             } else {
                 // Reshaped for borrowck — copy Ref out before reassigning *result
@@ -286,7 +280,7 @@ impl Metadata {
                     let r = *r;
                     if let Metadata::MIdentifier(l) = left {
                         if !r.eql(l) {
-                            *result = Metadata::MMixed;
+                            *result = Metadata::MObject;
                         }
                     }
                 }

@@ -212,7 +212,6 @@ const DECORATOR_HELPERS: &[BuiltinId] = &[
     BuiltinId::CompilerHelpersDecorateParameter,
     BuiltinId::CompilerHelpersDecorateProperty,
     BuiltinId::CompilerHelpersDefineMetadata,
-    BuiltinId::CompilerHelpersDefineNarrowedType,
     BuiltinId::CompilerHelpersKeepInitializerLists,
     BuiltinId::CompilerHelpersRunInitializers,
     BuiltinId::CompilerHelpersRunValueInitializers,

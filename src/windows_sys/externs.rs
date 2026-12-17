@@ -20,7 +20,7 @@ pub type WORD = c_ushort;
 pub type DWORD = c_ulong;
 type DWORD_PTR = usize;
 pub type UINT = c_uint;
-pub type ULONG = c_ulong;
+pub type ULONG = u32;
 pub type LARGE_INTEGER = i64;
 pub type WCHAR = u16;
 /// A `safe fn` may take one if a bad value fails the call, and the call neither closes nor keeps it.

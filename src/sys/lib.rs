@@ -278,6 +278,7 @@ pub mod dir_iterator {
         ///
         /// SAFETY: caller asserts the kernel (or an explicit write) has
         /// initialized every byte in `[0..len]`.
+        #[cfg(not(windows))]
         #[inline(always)]
         unsafe fn filled(&self, len: usize) -> &[u8] {
             // SAFETY: caller contract — bytes `[0..len]` were initialized.
@@ -533,10 +534,51 @@ pub mod dir_iterator {
         name_filter: Option<Vec<u16>>,
         utf8_name: Utf8Name,
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     const MAX_NAME_UNITS: usize = 256;
     #[cfg(windows)]
     type Utf8Name = bun_paths::StackPath<{ 3 * MAX_NAME_UNITS + 1 }>;
+    #[cfg(any(windows, test))]
+    #[cfg_attr(test, derive(Debug, PartialEq))]
+    struct Record<'a> {
+        next_entry_offset: usize,
+        attributes: u32,
+        name: &'a [u16],
+    }
+    #[cfg(any(windows, test))]
+    impl Record<'_> {
+        /// `None` if there is no room for a record at `offset`. `buf` is aligned for `u16`.
+        #[inline]
+        fn at(buf: &mut [u8], offset: usize) -> Option<Record<'_>> {
+            use bun_windows_sys::externs::FILE_DIRECTORY_INFORMATION as Layout;
+            use core::mem::offset_of;
+            // Faulty VM and sandboxing tools misalign records, so the fields are read as bytes.
+            let (header, name) =
+                (buf.get(offset..)?).split_at_checked(offset_of!(Layout, FileName))?;
+            let field = |offset| u32::from_ne_bytes(bun_core::bytes_at(header, offset));
+            let next_entry_offset = field(offset_of!(Layout, NextEntryOffset)) as usize;
+            let attributes = field(offset_of!(Layout, FileAttributes));
+            let room = match next_entry_offset {
+                0 => name.len(),
+                next => name.len().min(next.saturating_sub(header.len())),
+            };
+            // Some drivers report a length beyond the limit of NTFS and the end of the buffer.
+            let name_len = (field(offset_of!(Layout, FileNameLength)) as usize / 2)
+                .min(MAX_NAME_UNITS)
+                .min(room / 2)
+                * 2;
+            let mut name_offset = offset + header.len();
+            if !name_offset.is_multiple_of(2) {
+                buf.copy_within(name_offset..name_offset + name_len, name_offset - 1);
+                name_offset -= 1;
+            }
+            Some(Record {
+                next_entry_offset,
+                attributes,
+                name: bun_core::cast_slice(&buf[name_offset..][..name_len]),
+            })
+        }
+    }
     #[cfg(windows)]
     impl State {
         #[inline]
@@ -552,8 +594,6 @@ pub mod dir_iterator {
         }
         fn next(&mut self, dir: Fd) -> Result<Option<IteratorResult<'_>>> {
             use bun_windows_sys::externs as w;
-            use core::mem::offset_of;
-            use w::FILE_DIRECTORY_INFORMATION as Record;
             loop {
                 if self.index >= self.end_index {
                     if self.first {
@@ -621,8 +661,7 @@ pub mod dir_iterator {
                         return Ok(None);
                     }
                     self.index = 0;
-                    // Some drivers report more bytes than the buffer holds.
-                    self.end_index = filled.min(BUF_SIZE);
+                    self.end_index = filled;
                 }
 
                 let entry_offset = self.index;
@@ -630,45 +669,96 @@ pub mod dir_iterator {
                 // before the first NtQueryDirectoryFile, and every subsequent
                 // call only overwrites a prefix — `[0..BUF_SIZE)` stays fully
                 // initialized for the iterator's lifetime once we reach here.
-                let buf = unsafe { self.buf.filled(BUF_SIZE) };
-                // Faulty VM and sandboxing tools misalign records, so the fields are read as bytes.
-                let Some((header, name)) =
-                    buf[entry_offset..].split_at_checked(offset_of!(Record, FileName))
-                else {
-                    self.index = BUF_SIZE;
-                    return Err(Error::from_code(super::E::EIO, Tag::NtQueryDirectoryFile));
+                let buf = unsafe { self.buf.0.assume_init_mut() };
+                // Some drivers report more bytes than the buffer holds.
+                let Some(record) = Record::at(buf, entry_offset) else {
+                    self.index = self.end_index;
+                    continue;
                 };
-                let field = |offset| u32::from_ne_bytes(bun_core::bytes_at(header, offset));
-                let next_off = field(offset_of!(Record, NextEntryOffset)) as usize;
-                let file_attrs = field(offset_of!(Record, FileAttributes));
-                let name_len_bytes = field(offset_of!(Record, FileNameLength)) as usize;
-                self.index = if next_off != 0 {
-                    entry_offset + next_off
+                self.index = if record.next_entry_offset != 0 {
+                    entry_offset + record.next_entry_offset
                 } else {
                     BUF_SIZE
                 };
 
-                // Some drivers report a length beyond the limit of NTFS and the end of the buffer.
-                let name_len_u16 = (name_len_bytes / 2).min(MAX_NAME_UNITS).min(name.len() / 2);
-                let Some(dir_info_name) =
-                    bun_core::try_cast_slice::<u8, u16>(&name[..name_len_u16 * 2])
-                else {
-                    return Err(Error::from_code(super::E::EIO, Tag::NtQueryDirectoryFile));
-                };
-
-                if dir_info_name == [b'.' as u16] || dir_info_name == [b'.' as u16, b'.' as u16] {
+                const DOT: u16 = b'.' as u16;
+                if matches!(record.name, [] | [DOT] | [DOT, DOT]) {
                     continue;
                 }
 
                 return Ok(Some(IteratorResult {
                     name: Name {
-                        native: dir_info_name,
+                        native: record.name,
                         scratch: core::cell::Cell::new(Some(&mut self.utf8_name)),
                         utf8: core::cell::OnceCell::new(),
                     },
-                    attributes: WindowsFileAttributes::new(file_attrs),
+                    attributes: WindowsFileAttributes::new(record.attributes),
                     ino: 0,
                 }));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod record_tests {
+        use super::*;
+
+        const HEADER_LEN: usize = 64;
+        const NAME: [u16; 2] = [0x4e16, b'a' as u16];
+
+        fn buffer_with_record(
+            buf: &mut [u16],
+            offset: usize,
+            next_entry_offset: u32,
+            name_len: u32,
+        ) -> &mut [u8] {
+            let buf = bun_core::cast_slice_mut::<u16, u8>(buf);
+            let (header, name) = buf[offset..].split_at_mut(HEADER_LEN);
+            header[..4].copy_from_slice(&next_entry_offset.to_ne_bytes());
+            header[56..60].copy_from_slice(&0x10u32.to_ne_bytes());
+            header[60..].copy_from_slice(&name_len.to_ne_bytes());
+            name[..4].copy_from_slice(bun_core::cast_slice(&NAME));
+            buf
+        }
+
+        #[test]
+        fn is_read_at_any_offset() {
+            for offset in 0..9 {
+                let mut buf = [0; 64];
+                let expected = Record {
+                    next_entry_offset: 72,
+                    attributes: 0x10,
+                    name: &NAME,
+                };
+                let buf = buffer_with_record(&mut buf, offset, 72, 4);
+                assert_eq!(Record::at(buf, offset), Some(expected));
+            }
+        }
+
+        #[test]
+        fn needs_room_for_its_header() {
+            let mut buf = [0u16; 64];
+            let buf = bun_core::cast_slice_mut::<u16, u8>(&mut buf);
+            let has_room = |offset| Record::at(buf, offset).is_some();
+            assert_eq!(
+                [63, 64, 65, 127, 128, 129, usize::MAX].map(has_room),
+                [true, true, false, false, false, false, false]
+            );
+        }
+
+        #[test]
+        fn name_ends_at_the_limit_the_buffer_or_the_next_record() {
+            for (units, offset, next, expected) in [
+                (512, 1, 0, MAX_NAME_UNITS),
+                (64, 0, 0, 32),
+                (64, 1, 0, 31),
+                (64, 1, 4096, 31),
+                (64, 1, 72, 4),
+                (64, 1, 8, 0),
+            ] {
+                let mut buf = vec![0; units];
+                let buf = buffer_with_record(&mut buf, offset, next, u32::MAX);
+                assert_eq!(Record::at(buf, offset).unwrap().name.len(), expected);
             }
         }
     }

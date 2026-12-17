@@ -1071,6 +1071,35 @@ describe.concurrent("OTLP/HTTP exporter", () => {
     });
   });
 
+  test("a top-level await that nothing settles does not wait for what a function exporter is done with", async () => {
+    using c = collector(() => new Response(null, { status: 503, headers: { "retry-after": "25" } }));
+    const result = await run(
+      `Bun.otel.start({ exporters: [{ url: process.env.COLLECTOR }, { export: spans => console.log(spans.length) }] });
+       Bun.otel.span("s", () => {});
+       await new Promise(() => {});`,
+      { COLLECTOR: c.url, OTEL_BSP_SCHEDULE_DELAY: "50" },
+    );
+    expect(result).toEqual({
+      stdout: "1\n",
+      stderr: expect.stringContaining("unsettled top-level await"),
+      exitCode: 13,
+    });
+  });
+
+  test("a top-level await that nothing settles does not wait for a function exporter that never settles", async () => {
+    const result = await run(
+      `Bun.otel.start({ exporters: [{ export: () => new Promise(() => {}) }] });
+       Bun.otel.span("s", () => {});
+       await new Promise(() => {});`,
+      { ...neverTimesOut, OTEL_BSP_SCHEDULE_DELAY: "50" },
+    );
+    expect(result).toEqual({
+      stdout: "",
+      stderr: expect.stringContaining("unsettled top-level await"),
+      exitCode: 13,
+    });
+  });
+
   test("a top-level await that nothing settles does not wait for the delay of a batch for a collector", async () => {
     using c = collector();
     const result = await run(

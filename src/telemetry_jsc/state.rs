@@ -385,8 +385,7 @@ pub fn timer_may_run_script() -> bool {
         && bun_removable_features::removable_body_behind_value!(Telemetry, {
             VmState::current().is_some_and(|state| {
                 state.timer.state.get() == TimerState::ACTIVE
-                    && !state.js_exporters.borrow().is_empty()
-                    && processor::global().has_work()
+                    && JsExporter::any_is_to_be_called(state)
             })
         })
 }

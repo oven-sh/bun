@@ -662,6 +662,15 @@ impl JsExporter {
         (self.take(|a| a.ticket == ticket)).for_each(|attempt| attempt.done(result));
     }
 
+    pub(crate) fn any_is_to_be_called(state: &VmState) -> bool {
+        let owned = state.js_exporters.borrow();
+        let is_queued =
+            |e: &OwnedJsExporter| e.shared.attempts.lock().iter().any(|a| !a.has_started);
+        // In the order that a batch goes through them, which may be on another thread.
+        !owned.is_empty()
+            && (processor::global().has_spans_to_hand_out() || owned.iter().any(is_queued))
+    }
+
     pub(crate) fn retire_all(state: &VmState) {
         for exporter in state.js_exporters.borrow().iter() {
             exporter.shared.is_retired.store(true, Ordering::Relaxed);

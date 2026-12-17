@@ -1063,6 +1063,11 @@ impl Processor {
         self.pending_count() != 0 || !self.outstanding.lock().is_empty()
     }
 
+    /// Whether spans have yet to reach their exporters. Once false, what was taken is with them.
+    pub fn has_spans_to_hand_out(&self) -> bool {
+        self.pending_count() != 0 || self.exporting.load(Ordering::SeqCst) != 0
+    }
+
     /// Frees the buffers that are only kept for the next batch.
     pub fn release_idle_memory(&self) {
         let mut p = self.pending.lock();

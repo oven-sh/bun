@@ -430,10 +430,11 @@ describe("a rejection that a Thread is holding back is not lost", () => {
 });
 
 test.concurrent("--isolate calls no listener of a Thread that awaits", async () => {
+  // A server of the file's own would hang up when the file ends.
+  using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
   const source = `test("leaves", async () => {
-    const { port } = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
     await new Promise(connected => new Thread(async () => {
-      (await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {}, close: () => console.log("closed") } })).unref();
+      (await Bun.connect({ hostname: "127.0.0.1", port: ${server.port}, socket: { data() {}, close: () => console.log("closed") } })).unref();
       await new Promise(connected);
     }));
     await Bun.sleep(10);

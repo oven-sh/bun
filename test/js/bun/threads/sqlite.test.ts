@@ -1,9 +1,14 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { tempDir } from "harness";
+import { bunExe, isASAN, isDebug, tempDir } from "harness";
 import { join } from "node:path";
 import { badSchedules, compiled, interpreted, run } from "./schedules";
 
+const exits = [
+  "no thread sees exit undo a transaction",
+  "no thread sees exit undo a new table",
+  "no thread sees exit close an iterator",
+];
 const cases = [
   "each call has its own values, result and error",
   "no statement gets into the transaction of another thread",
@@ -28,9 +33,15 @@ const cases = [
   "statements are collected during use",
   "a connection that threads have used is closed when it is collected",
   "the process exits during use",
+  ...exits,
   "what stays with one thread",
 ];
 const passed = { stdout: "ok\n", stderr: "", exitCode: 0 };
+
+async function expectToPassRepeatedly(cmd: string[]) {
+  const results = await Promise.all(Array.from({ length: isASAN || isDebug ? 2 : 16 }, () => run(cmd)));
+  expect(results).toEqual(results.map(() => passed));
+}
 
 describe.each([
   ["interpreted", interpreted],
@@ -43,6 +54,8 @@ describe.each([
     "a callback that waits for a waiter does not hang",
     "a query has no time limit once the hooks are removed",
   ])("%s", async name => expect(await run([...command(), name])).toEqual(passed), 60_000);
+
+  test.concurrent.each(exits)("%s, repeatedly", name => expectToPassRepeatedly([...command(), name]), 60_000);
 
   describe.each(["wal", "delete"])("journal_mode = %s", mode => {
     test.concurrent.each(["return", "exit", "close"])(
@@ -66,3 +79,61 @@ describe.each([
     );
   });
 });
+
+test.concurrent.each([
+  ["process.exit(7)", "7"],
+  ["throw new Error('fatal')", "fatal,1"],
+])(
+  "no thread sees exit undo a transaction in a Worker: %s",
+  async (ending, events) => {
+    using dir = tempDir("threads-sqlite-worker", {
+      "main.js": `
+        import { Worker } from "node:worker_threads";
+        const events = [];
+        new Worker(new URL("./worker.js", import.meta.url))
+          .on("error", error => events.push(error.message))
+          .on("exit", code => {
+            events.push(code);
+            console.log(events.join() === "${events}" ? "ok" : events);
+          });`,
+      "worker.js": `
+        import { Database } from "bun:sqlite";
+        import { writeSync } from "node:fs";
+        const WAITERS = 32;
+        const db = new Database(":memory:");
+        db.run("pragma busy_timeout = 600000; create table t (n)");
+        const state = { arrived: 0 };
+        function arrive() {
+          Atomics.add(state, "arrived", 1);
+          Atomics.notify(state, "arrived");
+        }
+        function waitFor(count) {
+          for (let seen; (seen = Atomics.load(state, "arrived")) < count;) Atomics.wait(state, "arrived", seen);
+        }
+        new Thread(() => void setTimeout(() => {
+          db.run("begin; insert into t values (1)");
+          arrive();
+          waitFor(WAITERS + 2);
+          ${ending};
+        }));
+        waitFor(1);
+        for (let i = 0; i < WAITERS; i++) {
+          new Thread(() => {
+            try {
+              arrive();
+              db.run("insert into t values (2)");
+              writeSync(2, "got the connection\\n");
+            } catch (error) {
+              writeSync(2, error + "\\n");
+            }
+          });
+        }
+        waitFor(WAITERS + 1);
+        arrive();
+        // The exit would interrupt a wait for a condition, and this thread would then terminate the others itself.
+        Bun.sleepSync(100);`,
+    });
+    await expectToPassRepeatedly([bunExe(), "--useJSThreads", join(String(dir), "main.js")]);
+  },
+  60_000,
+);

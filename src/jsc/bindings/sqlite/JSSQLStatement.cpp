@@ -52,6 +52,7 @@
 #include "BunJSThreads.h"
 #include <JavaScriptCore/ThreadAPI.h>
 #include <JavaScriptCore/ThreadScheduler.h>
+#include <JavaScriptCore/VMGroup.h>
 #include "ErrorCode.h"
 static constexpr int32_t kSafeIntegersFlag = 1 << 1;
 static constexpr int32_t kStrictFlag = 1 << 2;
@@ -3224,6 +3225,15 @@ static void watchForTransactions(Bun::ThreadState& state)
     };
 }
 
+// Threads are terminated one after the other. A later one must not catch the errors that the cleanup of an earlier one causes.
+static bool throwIfBeingTerminated(JSC::VM& vm)
+{
+    // The second terminateThreads() returns once the first has reached this VM.
+    if (vm.isThreadVM() && vm.group()->scheduler().isTerminatingThreads())
+        vm.group()->scheduler().terminateThreads();
+    return vm.hasPendingTermination() && vm.hasExceptionsAfterHandlingTraps();
+}
+
 NEVER_INLINE bool SharedConnection::enter(JSC::JSGlobalObject* globalObject)
 {
     auto& vm = globalObject->vm();
@@ -3251,6 +3261,10 @@ NEVER_INLINE bool SharedConnection::enter(JSC::JSGlobalObject* globalObject)
         return !scope.exception();
     }
     ++m_depth;
+    if ((m_lastCaller != thread || !m_connection.handle()) && throwIfBeingTerminated(vm)) [[unlikely]] {
+        leave();
+        return !scope.exception();
+    }
     if (m_lastCaller != thread)
         switchTo(vm, thread);
     return true;

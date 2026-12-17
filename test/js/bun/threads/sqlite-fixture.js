@@ -1,6 +1,6 @@
 import { Database, constants } from "bun:sqlite";
 import assert from "node:assert";
-import { existsSync } from "node:fs";
+import { existsSync, writeSync } from "node:fs";
 
 const THREADS = 4;
 const same = assert.deepStrictEqual;
@@ -41,6 +41,37 @@ function open(timeout = 600_000, file = ":memory:") {
   db.run(`pragma busy_timeout = ${timeout}; pragma synchronous = off`);
   db.run("create table if not exists t (id integer primary key, n)");
   return db;
+}
+
+// One thread has the connection, in `keep`, and the others wait for it in `use`.
+function exitWhileKept(keep, use, users = 32) {
+  const state = { waiting: 0, never: 0 };
+  const meet = barrier(2);
+  new Thread(keep, () => {
+    meet();
+    Atomics.wait(state, "never", 0);
+  });
+  meet();
+  function wait() {
+    try {
+      Atomics.add(state, "waiting", 1);
+      Atomics.notify(state, "waiting");
+      use();
+      writeSync(2, "got the connection\n");
+    } catch (error) {
+      writeSync(2, `${error}\n`);
+    }
+  }
+  // The more threads there are, the longer it takes to terminate the last.
+  for (let i = users; i < 32; i++) new Thread(() => Atomics.wait(state, "never", 0));
+  for (let i = 0; i < users; i++) new Thread(wait);
+  new Thread(() => {
+    for (let seen; (seen = Atomics.load(state, "waiting")) < users;) Atomics.wait(state, "waiting", seen);
+    console.log("ok");
+    process.exit(0);
+  });
+  if (users > 1) wait();
+  Atomics.wait(state, "never", 0);
 }
 
 const cases = {
@@ -451,6 +482,36 @@ const cases = {
       console.log("ok");
       process.exit(0);
     });
+  },
+
+  "no thread sees exit undo a transaction"() {
+    const db = open();
+    const insert = () => db.run("insert into t (n) values (1)");
+    const keep = db.transaction(stay => {
+      insert();
+      stay();
+    });
+    exitWhileKept(keep, insert);
+  },
+
+  "no thread sees exit undo a new table"() {
+    const db = open();
+    const keep = db.transaction(stay => {
+      db.run("create table u (n)");
+      stay();
+    });
+    exitWhileKept(keep, () => db.run("insert into u values (1)"));
+  },
+
+  "no thread sees exit close an iterator"() {
+    const db = open();
+    let rows;
+    function keep(stay) {
+      rows = db.prepare("values (1), (2), (3)").iterate();
+      rows.next();
+      stay();
+    }
+    exitWhileKept(keep, () => rows.next(), 1);
   },
 
   "what stays with one thread"() {

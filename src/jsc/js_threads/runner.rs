@@ -390,7 +390,7 @@ impl VirtualMachine {
         self.handle_ref().request_termination();
 
         if let Some(worker) = self.worker_ref() {
-            return worker.exit();
+            return exit_worker(self, worker);
         }
         group.is_exit_requested.store(true, Ordering::Release);
         group.root_handle.request_termination();
@@ -399,6 +399,14 @@ impl VirtualMachine {
         if !wait_until(PATIENCE, &|| group.is_root_exiting.load(Ordering::Acquire)) {
             bun_core::Global::exit(u32::from(self.exit_handler.exit_code.get()));
         }
+    }
+}
+
+fn exit_worker(vm: &VirtualMachine, worker: &crate::web_worker::WebWorker) {
+    worker.exit();
+    // Before this Thread closes what it has open, which the others would notice.
+    if vm.is_js_thread() {
+        Bun__JSThreads__terminate(vm.jsc_vm());
     }
 }
 
@@ -994,7 +1002,7 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
             vm.exit_handler.exit_code.set(1);
         }
         crate::web_worker::on_unhandled_rejection(vm, global, error);
-        return worker.exit();
+        return exit_worker(vm, worker);
     }
     if isBunTest.load(Ordering::Relaxed) {
         let error = SharedError {

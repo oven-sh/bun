@@ -1017,6 +1017,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         js_lexer::range_of_identifier(p.source, e_.value.loc),
                         b"",
                     );
+
+                    // "delete a" is a SyntaxError in an ES module. It is false for a declared variable.
+                    if let Data::EIdentifier(id) = e_.value.data
+                        && p.is_strict_mode_output_format()
+                        && !id.must_keep_due_to_with_stmt()
+                        && p.symbols[id.ref_.inner_index() as usize].kind
+                            != js_ast::symbol::Kind::Unbound
+                    {
+                        p.ignore_usage(id.ref_);
+                        *e = p.new_expr(E::Boolean { value: false }, expr.loc);
+                        return;
+                    }
                 }
             }
             _ => {

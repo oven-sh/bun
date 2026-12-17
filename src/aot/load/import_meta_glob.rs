@@ -439,6 +439,7 @@ fn ask_parser(
     provider: &dyn SourceProvider,
     request: &EarlyTransformRequest<'_, '_>,
     source: &ParsedSource,
+    resolve_dir: Option<&[u8]>,
 ) -> Vec<ExpandedImportMetaGlob> {
     let module = match &source.plugin_module {
         Some(module) => ModuleName {
@@ -452,6 +453,7 @@ fn ask_parser(
     };
     provider.expand_globs(&ComponentFile {
         module,
+        resolve_dir: resolve_dir.map(to_native),
         contents: &request.hir.text,
         loader: source.loader,
         mode: ReactCompilerMode::Disabled,
@@ -468,6 +470,7 @@ pub(crate) fn expand_calls<'s>(
     atoms: &Interner<'s>,
     request: &mut EarlyTransformRequest<'_, 's>,
     source: &ParsedSource,
+    resolve_dir: Option<&[u8]>,
     add_module: &dyn Fn(&[u8], Vec<u8>),
 ) -> TreeChange {
     if request.hir.rare_syntax & rare::IMPORT_META == 0 || source.kind != SourceKind::Program {
@@ -477,7 +480,7 @@ pub(crate) fn expand_calls<'s>(
     if calls.is_empty() {
         return TreeChange::Unchanged;
     }
-    let expanded = ask_parser(provider, request, source);
+    let expanded = ask_parser(provider, request, source, resolve_dir);
     let find_expanded = |call: &WrittenCall| {
         let mut expanded = expanded.iter();
         expanded.find(|it| u32::try_from(it.start) == Ok(call.start))

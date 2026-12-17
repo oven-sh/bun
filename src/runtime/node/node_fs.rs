@@ -890,26 +890,6 @@ fn with_path_like(err: sys::Error, p: &PathOrFileDescriptor) -> sys::Error {
     }
 }
 
-/// `node::Encoding` → `bun_core::NodeEncoding`. Both are `#[repr(u8)]` with the
-/// identical discriminant layout (`Utf8..Buffer`); `webcore::encoding` was ported
-/// against the upstream copy, so adapt at the boundary instead of changing
-/// either definition.
-#[inline]
-fn encoding_to_node(e: Encoding) -> bun_core::NodeEncoding {
-    use bun_core::NodeEncoding as N;
-    match e {
-        Encoding::Utf8 => N::Utf8,
-        Encoding::Ucs2 => N::Ucs2,
-        Encoding::Utf16le => N::Utf16le,
-        Encoding::Latin1 => N::Latin1,
-        Encoding::Ascii => N::Ascii,
-        Encoding::Base64 => N::Base64,
-        Encoding::Base64url => N::Base64url,
-        Encoding::Hex => N::Hex,
-        Encoding::Buffer => N::Buffer,
-    }
-}
-
 use super::stat::PosixStat;
 
 /// Node `fs.rm` mapping helper — maps an error-set *name* string back to a
@@ -5326,32 +5306,7 @@ impl NodeFS {
     }
 
     pub(crate) fn lstat(&mut self, args: &args::Lstat, _: Flavor) -> Maybe<ret::Lstat> {
-        let path = args.path.slice_z(&mut self.sync_error_buf);
-        if let Some(graph) = graph_before_disk(path.as_bytes()) {
-            if let Some(result) = graph.stat(path.as_bytes()) {
-                return Ok(StatOrNotFound::Stats(Box::new(Stats::init(
-                    &PosixStat::init(&result),
-                    args.stats_kind,
-                ))));
-            }
-        }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if sys::SUPPORTS_STATX_ON_LINUX.load(Ordering::Relaxed) {
-            return match sys::lstatx(path, sys::STATX_MASK_FOR_STATS) {
-                Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
-                    &result,
-                    args.stats_kind,
-                )))),
-                Err(err) => stat_failure(err, path.as_bytes(), args),
-            };
-        }
-        match sys::lstat(path) {
-            Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
-                &PosixStat::init(&result),
-                args.stats_kind,
-            )))),
-            Err(err) => stat_failure(err, path.as_bytes(), args),
-        }
+        self.stat_path(args, FollowSymlink::No)
     }
 
     pub(crate) fn mkdir(&mut self, args: &args::Mkdir, _: Flavor) -> Maybe<ret::Mkdir> {
@@ -5877,7 +5832,7 @@ impl NodeFS {
                         PathLike::Joined(path) => &path.written,
                         _ => basename,
                     },
-                    encoding_to_node(args.encoding),
+                    args.encoding,
                 );
             }
 
@@ -5919,10 +5874,8 @@ impl NodeFS {
             };
 
             if T::IS_DIRENT && dirent_path.is_empty() {
-                dirent_path = webcore::encoding::to_bun_string(
-                    &path_to_show(basename),
-                    encoding_to_node(args.encoding),
-                );
+                dirent_path =
+                    webcore::encoding::to_bun_string(&path_to_show(basename), args.encoding);
             }
 
             let utf16_name = current.name.slice();
@@ -6165,7 +6118,7 @@ impl NodeFS {
                     let joined = Path::join(&[root_basename.as_bytes(), name_to_copy]);
                     dirent_path = webcore::encoding::to_bun_string(
                         &path_to_show(paths::dirname_or_root(&joined)),
-                        encoding_to_node(args.encoding),
+                        args.encoding,
                     );
                 }
                 // sync path: uses `webcore::encoding::to_bun_string(.., args.encoding)`.
@@ -7027,6 +6980,11 @@ impl NodeFS {
     }
 
     pub(crate) fn stat(&mut self, args: &args::Stat, _: Flavor) -> Maybe<ret::Stat> {
+        self.stat_path(args, FollowSymlink::Yes)
+    }
+
+    #[inline(always)]
+    fn stat_path(&mut self, args: &args::Stat, follow: FollowSymlink) -> Maybe<StatOrNotFound> {
         let path = args.path.slice_z(&mut self.sync_error_buf);
         if let Some(graph) = graph_before_disk(path.as_bytes()) {
             if let Some(result) = graph.stat(path.as_bytes()) {
@@ -7038,7 +6996,11 @@ impl NodeFS {
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if sys::SUPPORTS_STATX_ON_LINUX.load(Ordering::Relaxed) {
-            return match sys::statx(path, sys::STATX_MASK_FOR_STATS) {
+            let result = match follow {
+                FollowSymlink::Yes => sys::statx(path, sys::STATX_MASK_FOR_STATS),
+                FollowSymlink::No => sys::lstatx(path, sys::STATX_MASK_FOR_STATS),
+            };
+            return match result {
                 Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &result,
                     args.stats_kind,
@@ -7046,7 +7008,11 @@ impl NodeFS {
                 Err(err) => stat_failure(err, path.as_bytes(), args),
             };
         }
-        match sys::stat(path) {
+        let result = match follow {
+            FollowSymlink::Yes => sys::stat(path),
+            FollowSymlink::No => sys::lstat(path),
+        };
+        match result {
             Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                 &PosixStat::init(&result),
                 args.stats_kind,
@@ -8091,6 +8057,12 @@ node_fs_ops! {
 pub(crate) enum RealpathVariant {
     Native,
     Emulated,
+}
+
+#[derive(Copy, Clone)]
+enum FollowSymlink {
+    Yes,
+    No,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]

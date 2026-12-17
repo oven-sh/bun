@@ -6,10 +6,10 @@ mod statements;
 use bun_sema::bind::{Bound, FnOwner, ScopeId, SymbolId};
 use bun_sema::check::aot::ClassRef;
 use bun_sema::hir::{self, ClassId, FnId, MemberId, StmtId};
+use bun_sema::util::find_by_key;
 
 use super::{ScopeWalk, WalkedFunctionId};
 use crate::ir::{ClassSlot, FunctionKey};
-use crate::lower::scope::analysis::find_by_key;
 use crate::lower::scope::testing::{walk_scopes, with_scope_input};
 use crate::lower::scope::{BindingRef, ScopeSlot};
 

@@ -1137,13 +1137,10 @@ fn number(value: impl std::fmt::Display) -> Vec<u8> {
     value.to_string().into_bytes()
 }
 
-/// True if the error `code` says that a mapper produced no text: it may not run, its package can't be used, it didn't
-/// start, or it failed to transform a file.
+/// True if the error `code` says that a mapper produced no text for a file: it may not run, it didn't start, or it
+/// failed to transform the file.
 pub fn is_failure(code: u32) -> bool {
-    matches!(
-        code,
-        18068..=18073 | 18075..=18079 | 18081..=18083 | 18099 | 18121 | 18122 | 18141
-    )
+    matches!(code, 18068..=18073 | 18081..=18083 | 18099)
 }
 
 impl InitializeError {

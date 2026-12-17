@@ -137,6 +137,8 @@ pub struct Project {
     /// `ProjectReferences() != nil`: `references` is an array, whatever it contains.
     pub has_references: bool,
     pub errors: Vec<ConfigError>,
+    /// The `errors` about `contentMappers` and their packages, if they leave a mapper unusable.
+    pub content_mapper_errors: Vec<ConfigError>,
     /// The merged `compilerOptions` of all the files that were read, which `options` is built from. `paths` is omitted,
     /// because there can be thousands and `options.paths` has them.
     pub raw_compiler_options: Vec<(Vec<u8>, Json)>,
@@ -1380,11 +1382,16 @@ fn project_from_raw(
         b"" => config_path,
         declaring => declaring,
     };
-    let about_mappers = ConfigError::from_problems(host, session, source_file, &problems);
-    errors.extend(about_mappers.into_iter().map(|error| ConfigError {
-        kind: ConfigErrorKind::Parsing,
-        ..error
-    }));
+    let mut content_mapper_errors =
+        ConfigError::from_problems(host, session, source_file, &problems);
+    for error in &mut content_mapper_errors {
+        error.kind = ConfigErrorKind::Parsing;
+    }
+    errors.extend_from_slice(&content_mapper_errors);
+    let usable = (options.content_mappers.iter()).filter(|it| !it.extensions.is_empty());
+    if usable.count() == raw.content_mappers.items.as_ref().map_or(0, Vec::len) {
+        content_mapper_errors.clear();
+    }
     if !options.content_mappers.is_empty() {
         let (mappers, case_sensitivity) = (&options.content_mappers, host.case_sensitivity());
         options.content_mapper_extension_rewrites =
@@ -1433,6 +1440,7 @@ fn project_from_raw(
         has_references: references.is_some(),
         references: references.unwrap_or_default(),
         errors,
+        content_mapper_errors,
         written: VerbatimSpecs {
             files: raw.files.verbatim_strings(),
             include: raw.include.verbatim_strings(),

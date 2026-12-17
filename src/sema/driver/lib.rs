@@ -4776,6 +4776,14 @@ fn check_with_references(
     // `BuildTask.report`: project by project, in build order. What two projects report about a file that both include
     // appears twice.
     let mut not_found = not_found.into_iter().peekable();
+    // A project that's only read, with no file in the directory that was passed, isn't reported.
+    let is_reported =
+        |index: usize| reports_references && has_named[index] || Some(index) == root_index;
+    // Projects that extend the same file have the same errors in it.
+    let mut known_mapper_errors: Vec<&ConfigError> = (0..count)
+        .filter(|&index| is_reported(index))
+        .flat_map(|index| &inputs[index].0.content_mapper_errors)
+        .collect();
     for (index, mut checked) in reports.into_iter().enumerate() {
         while let Some((_, d)) = not_found.next_if(|it| it.0 <= index) {
             // This is the build's error. A plain `tsc` only has what the project reports at its reference.
@@ -4792,17 +4800,28 @@ fn check_with_references(
         for d in &mut checked.diagnostics {
             d.project = index as u32;
         }
-        // A project that's only read, with no file in the directory that was passed, isn't reported.
-        if reports_references && has_named[index] || Some(index) == root_index {
+        if is_reported(index) {
             report.report_task(checked);
             report.projects_checked += usize::from(reports_references);
-        } else if checked.diagnostics.iter().any(is_mapper_failure) {
-            // See `lacks_mapped_files`.
-            checked.diagnostics.retain(is_mapper_failure);
-            report.report_task(Report {
-                diagnostics: checked.diagnostics,
-                ..Default::default()
-            });
+        } else if host.registers_content_mappers && !is_excluded[index] {
+            // Except for why it lacks its mapped files, which would silently be `any`.
+            let (project, mut last, mut diagnostics) = (&inputs[index].0, None, Vec::new());
+            for error in &project.content_mapper_errors {
+                if !known_mapper_errors.contains(&error) {
+                    known_mapper_errors.push(error);
+                    diagnostics.push(Diagnostic {
+                        project: index as u32,
+                        ..diagnostic_from_config_error(host, &project.config_path, error, &mut last)
+                    });
+                }
+            }
+            diagnostics.extend(checked.diagnostics.into_iter().filter(is_mapper_failure));
+            if !diagnostics.is_empty() {
+                report.report_task(Report {
+                    diagnostics,
+                    ..Default::default()
+                });
+            }
         }
     }
     report.follows_references = follows_references && named.is_none();

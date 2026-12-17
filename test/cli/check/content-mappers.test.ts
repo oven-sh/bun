@@ -613,12 +613,107 @@ describe.concurrent("the mapped files of a referenced project", () => {
     });
   });
 
+  const codesOf = (stdout: string) => stdout.match(/(?<=error )TS\d+/g)?.sort();
+
+  const compilerOptions = { lib: ["esnext"], types: [] };
+  const withProjectInBetween = {
+    "tsconfig.json": JSON.stringify({ compilerOptions, files: ["main.ts"], references: [{ path: "./mid" }] }),
+    "mid/tsconfig.json": JSON.stringify({
+      compilerOptions: { ...compilerOptions, composite: true },
+      references: [{ path: "../lib" }],
+    }),
+    "mid/index.ts": `import * as lib from "../lib/index";\nexport const inferred = lib.inferred;\n`,
+    "main.ts": usesInferred.replace("./lib", "./mid"),
+  };
+
+  // Only `tsc -b` reports these.
+  describe("whose mapper has a broken package", () => {
+    const notAMapper = { "node_modules/m/package.json": `{ "name": "m" }` };
+
+    test.each([
+      ["TS18078", {}],
+      ["TS5024", { contentMapper: { exec: ["m"], extensions: ".vue" } }],
+    ])("is reported: %s", async (code, typescript) => {
+      using dir = withReference({
+        "node_modules/m/package.json": JSON.stringify({ name: "m", typescript }),
+        "lib/shim.d.ts": `declare module "*.vue";\n`,
+        "main.ts": usesInferred,
+      });
+      const { stdout, exitCode } = await check(dir, []);
+      expect(codesOf(stdout)).toEqual([code]);
+      expect(exitCode).toBe(1);
+    });
+
+    test.each([
+      ["was never built", {}],
+      [
+        "has an outdated build",
+        { "lib/dist/index.d.ts": `export declare const inferred: number;\n`, "lib/dist/text.d.ts": "" },
+      ],
+    ])("is still read from its sources if it %s", async (_, built) => {
+      using dir = withReference({
+        ...notAMapper,
+        ...built,
+        "lib/index.ts": `export const inferred = String();\n`,
+        "main.ts": usesInferred,
+      });
+      const { stdout, exitCode } = await check(dir, []);
+      expect(codesOf(stdout)).toEqual(["TS18078", "TS2322"]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("is reported with another project in between", async () => {
+      using dir = withReference({ ...notAMapper, ...withProjectInBetween });
+      const { stdout, exitCode } = await check(dir, []);
+      expect(codesOf(stdout)).toEqual(["TS18078"]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("isn't reported if the directory that's checked doesn't read the project", async () => {
+      using dir = withReference({
+        ...notAMapper,
+        "tsconfig.json": `{ "files": [], "references": [{ "path": "./app" }, { "path": "./solution" }] }`,
+        "app/tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, composite: true } }),
+        "app/index.ts": "",
+        "solution/tsconfig.json": `{ "files": [], "references": [], "contentMappers": [{ "package": "m" }] }`,
+      });
+      const { stdout, exitCode } = await check(dir, ["-p", ".", "app"]);
+      expect(stdout).toBe("");
+      expect(exitCode).toBe(0);
+    });
+
+    test("is reported once if both projects extend the file that lists the mapper", async () => {
+      using dir = withReference({
+        ...notAMapper,
+        "base.json": JSON.stringify({
+          compilerOptions: { composite: true, lib: ["esnext"], types: [] },
+          contentMappers: [{ package: "m" }],
+        }),
+        "tsconfig.json": `{ "extends": "./base.json", "files": ["main.ts"], "references": [{ "path": "./lib" }] }`,
+        "lib/tsconfig.json": `{ "extends": "../base.json" }`,
+        "main.ts": "",
+      });
+      const { stdout, exitCode } = await check(dir, []);
+      expect(codesOf(stdout)).toEqual(["TS18078"]);
+      expect(exitCode).toBe(1);
+    });
+  });
+
+  test("an error about a mapper that still works isn't reported", async () => {
+    // TS18120, because the project lacks `rewriteRelativeImportExtensions`.
+    const contentMapper = { exec: [bunExe(), "mapper.js"], outputExtensions: { ".vue": ".js" } };
+    using dir = withReference({
+      "node_modules/m/package.json": JSON.stringify({ name: "m", typescript: { contentMapper } }),
+    });
+    const { stdout, exitCode } = await check(dir, ["--runExternalCode"]);
+    expect(stdout).toBe(isWrong);
+    expect(exitCode).toBe(1);
+  });
+
   // `tsc` builds no referenced project, so it only reports TS6305.
   describe("that was never built, and whose mapper produces nothing", () => {
-    const codesOf = (stdout: string) => stdout.match(/(?<=error )TS\d+/g)?.sort();
     const failures: [string, Record<string, string>, string[], string][] = [
       ["isn't allowed to run", {}, [], "TS18068"],
-      ["isn't a mapper", { "node_modules/m/package.json": `{ "name": "m" }` }, [], "TS18078"],
       ["doesn't start", { "node_modules/m/mapper.js": `process.exit(3);` }, ["--runExternalCode"], "TS18099"],
     ];
 
@@ -630,17 +725,7 @@ describe.concurrent("the mapped files of a referenced project", () => {
     });
 
     test.each(failures)("because it %s, with another project in between", async (_, files, args, code) => {
-      const compilerOptions = { lib: ["esnext"], types: [] };
-      using dir = withReference({
-        ...files,
-        "tsconfig.json": JSON.stringify({ compilerOptions, files: ["main.ts"], references: [{ path: "./mid" }] }),
-        "mid/tsconfig.json": JSON.stringify({
-          compilerOptions: { ...compilerOptions, composite: true },
-          references: [{ path: "../lib" }],
-        }),
-        "mid/index.ts": `import * as lib from "../lib/index";\nexport const inferred = lib.inferred;\n`,
-        "main.ts": usesInferred.replace("./lib", "./mid"),
-      });
+      using dir = withReference({ ...files, ...withProjectInBetween });
       const { stdout, exitCode } = await check(dir, args);
       expect(codesOf(stdout)).toEqual([code]);
       expect(exitCode).toBe(1);

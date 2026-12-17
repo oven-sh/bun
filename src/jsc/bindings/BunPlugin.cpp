@@ -1961,14 +1961,8 @@ static JSValue requireOriginalModule(Zig::GlobalObject* globalObject, JSModuleMo
     }
     JSObject* exports = esmExportsBeforePatches(globalObject, mock);
     RETURN_IF_EXCEPTION(scope, {});
-    if (exports) {
-        // As overridableRequire() does.
-        if (JSValue moduleExports = exports->getDirect(vm, JSC::Identifier::fromString(vm, "module.exports"_s)); moduleExports && !moduleExports.isUndefinedOrNull())
-            return moduleExports;
-        if (!exports->getDirect(vm, vm.propertyNames->__esModule))
-            exports->putDirect(vm, vm.propertyNames->__esModule, jsBoolean(true), static_cast<unsigned>(JSC::PropertyAttribute::DontEnum));
+    if (exports)
         return exports;
-    }
     String specifier = mock->specifier->value(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 #if ENABLE(AOT)
@@ -7830,22 +7824,20 @@ static JSModuleMock* moduleMockBeingRegistered(Zig::GlobalObject* globalObject, 
 {
     auto& mocks = globalObject->onLoadPlugins.moduleMocksBeingRegistered;
     size_t index = mocks.reverseFindIf([&](auto& mock) { return uncheckedDowncast<JSModuleMock>(mock.get())->specifier->tryGetValue().data == specifier; });
+    return index == notFound ? nullptr : uncheckedDowncast<JSModuleMock>(mocks[index].get());
+}
+
+static bool canImportOriginalBeforeRegistration(Zig::GlobalObject* globalObject, const String& specifier)
+{
     // Only `bun test` loads a builtin under another key.
-    if (index == notFound || (!Bun::isBunTest && isBuiltinModuleKey(specifier)))
-        return nullptr;
+    if (!Bun::isBunTest && isBuiltinModuleKey(specifier))
+        return false;
 #if ENABLE(AOT)
     // Its original would be a second run of the file.
     if (auto file = globalObject->vm().hasCompiledCode() ? Bun::compiledModuleForPath(specifier) : std::nullopt; file && JSC::AOT::isBeingEvaluated(globalObject, *file))
-        return nullptr;
+        return false;
 #endif
-    return uncheckedDowncast<JSModuleMock>(mocks[index].get());
-}
-
-// As keyOfImportWhileModuleMocksRun() does: no load waits for the factory, so what its file loads meanwhile is not the factory's.
-static void detachUnawaitedModuleMock(Zig::GlobalObject* globalObject, JSModuleMock* mock)
-{
-    if (findRunningModuleMock(globalObject, mock))
-        mock->detach(globalObject);
+    return true;
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionImportActualModule, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
@@ -7864,9 +7856,11 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionImportActualModule, (JSC::JSGlobalObject * le
             mock = restored;
     }
 #endif
-    if (auto* unregistered = mock ? nullptr : moduleMockBeingRegistered(globalObject, specifier.key)) {
+    if (auto* unregistered = mock ? nullptr : moduleMockBeingRegistered(globalObject, specifier.key); unregistered && canImportOriginalBeforeRegistration(globalObject, specifier.key)) {
         mock = unregistered;
-        detachUnawaitedModuleMock(globalObject, mock);
+        // As keyOfImportWhileModuleMocksRun() does: no load waits for the factory, so what its file loads meanwhile is not the factory's.
+        if (findRunningModuleMock(globalObject, mock))
+            mock->detach(globalObject);
     }
     if (mock) {
 #if ENABLE(AOT)
@@ -7940,6 +7934,46 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionImportActualModule, (JSC::JSGlobalObject * le
     return JSValue::encode(loading);
 }
 
+// A CommonJS module can export the namespace of another module.
+static bool isNamespaceOfModule(JSObject* object, const String& key)
+{
+    if (auto* moduleNamespace = dynamicDowncast<JSC::JSModuleNamespaceObject>(object))
+        return moduleNamespace->moduleRecord()->moduleKey().string() == key;
+#if ENABLE(AOT)
+    if (auto file = JSC::AOT::isModuleNamespace(object) ? Bun::findMockedModule(key) : std::nullopt)
+        return JSC::AOT::isESModule(*file) || JSC::AOT::isDataFile(*file) || JSC::AOT::isNativeModule(*file);
+#endif
+    return false;
+}
+
+// The namespace itself if the module has yet to initialize an export.
+__attribute__((minsize)) static JSObject* copyOfRequiredNamespace(Zig::GlobalObject* globalObject, JSObject* moduleNamespace)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    JSC::PropertyNameArrayBuilder names(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
+    moduleNamespace->methodTable()->getOwnPropertyNames(moduleNamespace, globalObject, names, DontEnumPropertiesMode::Include);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+
+    // A namespace inherits it too.
+    JSValue isESModule = moduleNamespace->get(globalObject, vm.propertyNames->__esModule);
+    if (scope.exception()) [[unlikely]]
+        return scope.tryClearException() ? moduleNamespace : nullptr;
+    JSObject* prototype = JSC::constructEmptyObject(globalObject);
+    prototype->putDirect(vm, vm.propertyNames->__esModule, isESModule, static_cast<unsigned>(JSC::PropertyAttribute::DontEnum));
+
+    JSObject* copy = JSC::constructEmptyObject(globalObject, prototype);
+    for (auto& name : names) {
+        JSValue value = moduleNamespace->get(globalObject, name);
+        if (scope.exception()) [[unlikely]]
+            return scope.tryClearException() ? moduleNamespace : nullptr;
+        copy->putDirectMayBeIndex(globalObject, name, value);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+    }
+    return copy;
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsFunctionRequireActualModule, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
@@ -7949,14 +7983,14 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionRequireActualModule, (JSC::JSGlobalObject * l
     auto specifier = moduleMockSpecifierArgument(globalObject, callframe, "requireActual(module)"_s);
     RETURN_IF_EXCEPTION(scope, {});
 
-    JSModuleMock* mock = moduleMockForTest(globalObject, specifier.key);
-    if (auto* unregistered = mock ? nullptr : moduleMockBeingRegistered(globalObject, specifier.key); unregistered && !patchesModuleBeingEvaluated(globalObject, unregistered, specifier.key)) {
-        mock = unregistered;
-        detachUnawaitedModuleMock(globalObject, mock);
-    }
-    if (mock)
+    if (JSModuleMock* mock = moduleMockForTest(globalObject, specifier.key))
         RELEASE_AND_RETURN(scope, JSValue::encode(requireOriginalModule(globalObject, mock)));
-    RELEASE_AND_RETURN(scope, JSValue::encode(requireModuleKey(globalObject, callerPath(vm, callframe), specifier.key)));
+    JSValue required = requireModuleKey(globalObject, callerPath(vm, callframe), specifier.key);
+    RETURN_IF_EXCEPTION(scope, {});
+    JSObject* object = required.getObject();
+    if (object && moduleMockBeingRegistered(globalObject, specifier.key) && isNamespaceOfModule(object, specifier.key))
+        RELEASE_AND_RETURN(scope, JSValue::encode(copyOfRequiredNamespace(globalObject, object)));
+    return JSValue::encode(required);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionImportMockDidLoad, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))

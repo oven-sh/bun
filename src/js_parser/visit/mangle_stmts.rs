@@ -19,6 +19,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// Whether a statement that follows a "throw" or another jump in its list has to stay.
+    fn should_keep_unreachable_stmt(&self, stmt: Stmt) -> bool {
+        // An "export {id}" anywhere in the file can name a declaration of the module scope
+        let is_exportable = self.is_in_module_scope()
+            && match stmt.data {
+                StmtData::SClass(_) => true,
+                StmtData::SLocal(local) => local.kind != S::Kind::KVar,
+                _ => false,
+            };
+        is_exportable || SideEffects::should_keep_stmt_in_dead_control_flow(stmt, self.arena)
+    }
+
     #[inline(never)]
     pub(crate) fn mangle_stmts(&mut self, stmts: &mut [Stmt]) -> ListManaged<'a, Stmt> {
         self.remove_inlined_constants(stmts);
@@ -38,9 +50,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut result = ListManaged::with_capacity_in(stmts.len(), self.arena);
         let mut is_control_flow_dead = false;
         for &stmt in stmts.iter() {
-            if is_control_flow_dead
-                && !SideEffects::should_keep_stmt_in_dead_control_flow(stmt, self.arena)
-            {
+            if is_control_flow_dead && !self.should_keep_unreachable_stmt(stmt) {
                 // Strip unnecessary statements if the control flow is dead here
                 continue;
             }

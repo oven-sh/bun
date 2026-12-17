@@ -1570,7 +1570,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     where_,
                     b"Top-level return cannot be used inside an ECMAScript module",
                 );
-            } else if !p.is_control_flow_dead {
+            } else if !p.is_control_flow_dead || p.may_be_behind_loose_define() {
                 // The dev server puts each file in a function already
                 p.has_top_level_return = !p.options.features.hot_module_reloading;
             }

@@ -123,6 +123,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         true
     }
 
+    pub(crate) fn may_be_behind_loose_define(&self) -> bool {
+        self.is_in_dead_clause && self.loose_define_count > 0
+    }
+
     #[cold]
     pub(crate) fn count_loose_define(&mut self) {
         let may_be_commonjs =

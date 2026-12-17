@@ -367,19 +367,21 @@ test.concurrent("a function named arguments in a switch replaces the arguments o
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "object function object object\n", stderr: "", exitCode: 0 });
 });
 
-test.concurrent.each([`require("node:path")`, "console.log(__dirname)", "module.exports = 1"])(
-  "%s behind a define that is read with ?. keeps a file CommonJS",
-  async use => {
-    using dir = tempDir("define-keeps-commonjs", {
-      "index.js": `if (process.env?.MODE !== "a") ${use};\nconsole.log(typeof (function () { return this })());`,
-    });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), `--define=process.env.MODE="a"`, "index.js"],
-      cwd: String(dir),
-      env: { ...bunEnv, MODE: "a" },
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "object\n", stderr: "", exitCode: 0 });
-  },
-);
+test.concurrent.each([
+  `if (process.env?.MODE !== "a") require("node:path")`,
+  `if (process.env?.MODE !== "a") console.log(__dirname)`,
+  `if (process.env?.MODE !== "a") module.exports = 1`,
+  `if (process.env?.MODE !== "a") return`,
+])("a define that is read with ?. keeps a file CommonJS: %s", async code => {
+  using dir = tempDir("define-keeps-commonjs", {
+    "index.js": `${code};\nconsole.log(typeof (function () { return this })());`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), `--define=process.env.MODE="a"`, "index.js"],
+    cwd: String(dir),
+    env: { ...bunEnv, MODE: "a" },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "object\n", stderr: "", exitCode: 0 });
+});

@@ -1,11 +1,10 @@
 // What the compiler reads in place of src/js/node/fs.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 391a2c740c17c25977978983b86383138f13e17050b6604e60e5d49a7aad8ea1.
+// Written against that file with the SHA-256 bd31edc9ce15439a4d67b90e1ddce60a5bebb5d9b23e3caa132672857d274469.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:fs"
 // This module has a variable named `exports`. An import, even of nothing, tells the bundler that it is not CommonJS.
 import type {} from "fs";
-type DirentType = $Node.Dirent;
 type PathLike = $Node.PathLike;
 type StatsType = $Node.Stats;
 /** A callback of the program's, or one that `guardCallback` made of it. */
@@ -13,7 +12,6 @@ type Callback<Results extends unknown[] = []> = (error: Error | null, ...results
 const types = require("node:util/types");
 const {
   validateFunction,
-  validateInteger,
   validateEncoding,
   getValidatedPath,
   throwIfNullBytesInFileName,
@@ -34,6 +32,8 @@ const nativeExistsSync =
 const constants = $processBindingConstants.fs;
 
 const { guardCallback, kCustomPromisifyArgsSymbol } = require("internal/shared");
+// Loaded with node:fs, not at the first use: `fs.Dir` is a data property, as in node.
+const { Dir, copyOptions } = require("internal/fs/dir");
 
 // Captured at load: a process.nextTick that user code replaces later (fake timers) must not hold back fs callbacks.
 const nextTick = process.nextTick;
@@ -686,18 +686,10 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
       options = undefined;
     }
     validateFunction(callback, "callback");
-    // Argument validation errors throw synchronously (node does the same);
-    // the eager path check runs on an async stat so the JS thread isn't
-    // blocked and the callback never fires synchronously.
-    const result = new Dir(1, path, options, kAlreadyValidated);
+    // Unlike node, invalid options throw here and not when the directory has been opened.
+    options = copyOptions(options);
     callback = wrapFsCallback(callback);
-    // Invoke the callback from process.nextTick so an exception thrown by it
-    // surfaces as an uncaught exception instead of rejecting this internal
-    // promise chain (same convention as glob() below).
-    fs.stat(path).then(
-      onOpendirStatFulfilled.bind(null, callback, path, result),
-      onOpendirStatRejected.bind(null, callback, path),
-    );
+    fs.opendirCb((err, handle) => (err ? callback(err) : callback(null, new Dir(handle, path, options))), path);
   };
 
 var kCustomPromisifiedSymbol = Symbol.for("nodejs.util.promisify.custom");
@@ -1089,229 +1081,16 @@ function _toUnixTimestamp(time: any, name = "time") {
   throw $ERR_INVALID_ARG_TYPE(name, "number or Date", time);
 }
 
-function onOpendirStatFulfilled(callback: Callback<[Dir]>, path: PathLike, result: Dir, stats: StatsType) {
-  if (!stats.isDirectory()) {
-    nextTick(callback, opendirNotDirError(path));
-    return;
-  }
-  nextTick(callback, null, result);
-}
-function onOpendirStatRejected(callback: Callback<[Dir]>, path: PathLike, err: SystemError | null | undefined) {
-  nextTick(callback, typeof err?.errno === "number" ? opendirStatError(err, path) : err);
-}
-
 function opendirSync(path, options?) {
   // TODO: validatePath
   // validateString(path, "path");
-  return new Dir(1, path, options);
-}
-
-// Reshape a stat error as node's eager opendir error. Stat errors arrive as
-// "ECODE: <description>, stat '<path>'"; pull out just the description before
-// re-prefixing (avoids "EACCES: EACCES: ...").
-interface SystemError extends Error {
-  errno?: number;
-  syscall?: string;
-  path?: PathLike;
-}
-
-function opendirStatError(err: SystemError, path: PathLike) {
-  err.syscall = "opendir";
-  const description = err.message.replace(/^[A-Z]+: /, "").replace(/, l?stat '.*'$/, "");
-  err.message = `${err.code}: ${description}, opendir '${path}'`;
-  return err;
-}
-
-function opendirNotDirError(path: PathLike) {
-  const err: SystemError = new Error(`ENOTDIR: not a directory, opendir '${path}'`);
-  err.code = "ENOTDIR";
-  // libuv's UV_ENOTDIR: -ENOTDIR on POSIX, -4052 on Windows
-  err.errno = process.platform === "win32" ? -4052 : -20;
-  err.syscall = "opendir";
-  err.path = path;
-  return err;
-}
-
-// Passed as the Dir constructor's 4th argument by the async opendir paths,
-// which run the eager path check with an async stat instead.
-const kAlreadyValidated = Symbol("kAlreadyValidated");
-
-class Dir {
-  /**
-   * `-1` when closed. stdio handles (0, 1, 2) don't actually get closed by
-   * {@link close} or {@link closeSync}.
-   */
-  #handle: number;
-  #path: PathLike;
-  #options;
-  #entries: DirentType[] | null = null;
-  #entriesIdx = 0;
-
-  constructor(handle, path: PathLike, options, validated?) {
-    if ($isUndefinedOrNull(handle)) throw $ERR_MISSING_ARGS("handle");
-    validateInteger(handle, "handle", 0);
-    if (options != null && typeof options !== "object" && typeof options !== "string") {
-      throw $ERR_INVALID_ARG_TYPE("options", "object", options);
-    }
-    // node's getOptions: a string is encoding shorthand
-    if (typeof options === "string") options = { encoding: options };
-    const encoding = options?.encoding;
-    if (encoding != null && encoding !== "buffer" && !Buffer.isEncoding(encoding)) {
-      throw $ERR_INVALID_ARG_VALUE("encoding", encoding, "is invalid encoding");
-    }
-    if (options?.bufferSize !== undefined) {
-      validateInteger(options.bufferSize, "options.bufferSize", 1);
-    }
-    if (handle === 1 && validated !== kAlreadyValidated) {
-      // node's opendir opens the directory eagerly and reports ENOTDIR/ENOENT
-      let stats: StatsType;
-      try {
-        stats = fs.statSync(path);
-      } catch (err: any) {
-        if (typeof err?.errno !== "number") throw err; // argument validation errors throw as-is
-        throw opendirStatError(err, path);
-      }
-      if (!stats.isDirectory()) {
-        throw opendirNotDirError(path);
-      }
-    }
-    this.#handle = $toLength(handle);
-    this.#path = path;
-    this.#options = options;
-  }
-
-  // Number of in-flight async operations; sync ops are forbidden while > 0,
-  // and async ops queue behind #pendingOp like node's operation queue.
-  #pendingCount = 0;
-  #pendingOp: Promise<any> | null = null;
-
-  #dirConcurrentError() {
-    return $ERR_DIR_CONCURRENT_OPERATION(
-      "Cannot do synchronous work on directory handle with concurrent asynchronous operations",
-    );
-  }
-
-  #enqueue<T>(run: () => T | Promise<T>): Promise<T> {
-    const prev = this.#pendingOp;
-    let p: Promise<T>;
-    if (prev) {
-      p = prev.then(run, run);
-    } else {
-      try {
-        const r = run();
-        p = $isPromise(r) ? r : Promise.$resolve(r);
-      } catch (e) {
-        p = Promise.$reject(e);
-      }
-    }
-    this.#pendingCount++;
-    this.#pendingOp = p;
-    const done = this.#opDone.bind(this);
-    p.then(done, done);
-    return p;
-  }
-
-  readSync() {
-    if (this.#handle < 0) throw $ERR_DIR_CLOSED();
-    if (this.#pendingCount > 0) throw this.#dirConcurrentError();
-
-    let entries = (this.#entries ??= fs.readdirSync(this.#path, {
-      withFileTypes: true,
-      encoding: this.#options?.encoding,
-      recursive: this.#options?.recursive,
-    }));
-    return this.#entriesIdx < entries.length ? entries[this.#entriesIdx++] : null;
-  }
-
-  read(cb?: Callback<[entry: DirentType | null]>): any {
-    if (!$isUndefinedOrNull(cb)) {
-      validateFunction(cb, "callback");
-      cb = guardCallback(cb);
-      // node's callback overload returns undefined (like close(cb) above)
-      settleCallback(this.read(), cb);
-      return;
-    }
-
-    return this.#enqueue(this.#readOp.bind(this));
-  }
-
-  #opDone() {
-    if (--this.#pendingCount === 0) this.#pendingOp = null;
-  }
-
-  #readOp() {
-    if (this.#handle < 0) throw $ERR_DIR_CLOSED();
-    const entries = this.#entries;
-    if (entries) return this.#entriesIdx < entries.length ? entries[this.#entriesIdx++] : null;
-    return fs
-      .readdir(this.#path, {
-        withFileTypes: true,
-        encoding: this.#options?.encoding,
-        recursive: this.#options?.recursive,
-      })
-      .then(this.#onReaddir.bind(this));
-  }
-
-  #onReaddir(entries: DirentType[]) {
-    this.#entries = entries;
-    this.#entriesIdx = 0;
-    return this.#entriesIdx < entries.length ? entries[this.#entriesIdx++] : null;
-  }
-
-  #closeOp() {
-    const handle = this.#handle;
-    if (handle < 0) throw $ERR_DIR_CLOSED();
-    if (handle > 2) fs.closeSync(handle);
-    this.#handle = -1;
-  }
-
-  close(cb?: Callback) {
-    if (!$isUndefinedOrNull(cb)) {
-      validateFunction(cb, "callback");
-      cb = guardCallback(cb);
-      settleCallbackWithNull(this.close()!, cb);
-      return;
-    }
-    return this.#enqueue(this.#closeOp.bind(this));
-  }
-
-  closeSync() {
-    const handle = this.#handle;
-    if (handle < 0) throw $ERR_DIR_CLOSED();
-    if (this.#pendingCount > 0) throw this.#dirConcurrentError();
-    if (handle > 2) fs.closeSync(handle);
-    this.#handle = -1;
-  }
-
-  // Like node, disposing an already-closed Dir is a no-op rather than
-  // ERR_DIR_CLOSED so `using`/`await using` compose with an explicit close().
-  [Symbol.dispose]() {
-    if (this.#handle < 0) return;
-    this.closeSync();
-  }
-
-  async [Symbol.asyncDispose]() {
-    if (this.#handle < 0) return;
-    await this.close();
-  }
-
-  get path() {
-    if (!(#path in this)) throw $ERR_INVALID_THIS("Dir");
-    return this.#path;
-  }
-
-  async *[Symbol.asyncIterator]() {
-    try {
-      let entry;
-      while ((entry = await this.read()) !== null) {
-        yield entry;
-      }
-    } finally {
-      // node closes the directory when iteration ends or exits early. Use the
-      // queued async close() so a concurrent in-flight operation doesn't make
-      // teardown throw ERR_DIR_CONCURRENT_OPERATION.
-      if (this.#handle >= 0) await this.close();
-    }
+  const handle = fs.opendirSync(path);
+  try {
+    return new Dir(handle, path, options);
+  } catch (err) {
+    // As in node, the options are checked after the open: the caller gets no Dir to close the directory with.
+    fs.dirCloseSync(handle);
+    throw err;
   }
 }
 

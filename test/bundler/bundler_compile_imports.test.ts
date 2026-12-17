@@ -355,6 +355,53 @@ describe("bundler", () => {
     },
     run: { stdout: new Array(7).fill("true").join("\n") },
   });
+  // https://github.com/oven-sh/bun/issues/51007
+  // The first entry point is the main module of the executable. The copy that its output has of
+  // another entry point is not, and neither is a chunk that it shares with one.
+  for (const splitting of [false, true]) {
+    const files = {
+      "/alpha.ts": `export const value = 42; if (import.meta.main) console.log("alpha");`,
+      "/beta.ts": `import { value } from "./alpha.ts"; if (import.meta.main) console.log("beta", value);`,
+    };
+    for (const [first, second, stdout] of [
+      ["beta", "alpha", "beta 42"],
+      ["alpha", "beta", "alpha"],
+    ]) {
+      itBundled(`compile/ImportMetaMainOfImportedEntryPoint+${first}First${splitting ? "+splitting" : ""}`, {
+        compile: true,
+        backend: "cli",
+        splitting,
+        files,
+        entryPointsRaw: [`./${first}.ts`, `./${second}.ts`],
+        outfile: "dist/out",
+        run: { file: "dist/out", stdout },
+      });
+    }
+  }
+  // The output of an entry point that a Worker starts still has `true`, as every entry point had.
+  itBundled("compile/ImportMetaMainOfImportedWorkerEntryPoint", {
+    compile: true,
+    backend: "cli",
+    files: {
+      "/entry.ts": /* js */ `
+        import { helper } from "./worker.ts";
+        console.log("entry", import.meta.main, helper());
+        const worker = new Worker("./worker.ts");
+        await new Promise(resolve => worker.addEventListener("close", resolve));
+      `,
+      "/worker.ts": /* js */ `
+        export const helper = () => "helped";
+        if (import.meta.main) console.log("worker.ts is the main module, on the main thread:", Bun.isMainThread);
+      `,
+    },
+    entryPointsRaw: ["./entry.ts", "./worker.ts"],
+    outfile: "dist/out",
+    run: {
+      file: "dist/out",
+      setCwd: true,
+      stdout: "entry true helped\nworker.ts is the main module, on the main thread: false",
+    },
+  });
   itBundled("compile/SourceMap", {
     target: "bun",
     compile: true,

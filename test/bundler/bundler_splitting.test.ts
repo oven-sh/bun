@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
-import { readdirSync, readFileSync } from "node:fs";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
+import { cpSync, readdirSync, readFileSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { SourceMapConsumer, type RawSourceMap } from "source-map";
 import { itBundled, type BundlerTestBundleAPI, type BundlerTestInput } from "./expectBundled";
@@ -908,6 +908,152 @@ describe("bundler", () => {
     },
     run: { file: "/out/entry.js", stdout: "shared\na\nb\ne" },
   });
+  // https://github.com/oven-sh/bun/issues/51007
+  // The module of an entry point that another entry point imports is in a chunk that both
+  // outputs import. It is the main module when the output of its entry point is the file
+  // that runs, which the chunk itself never is.
+  {
+    const alpha = /* js */ `
+      export const value = 42;
+      // The chunk has to reach the globals with these names.
+      const URL = "URL", Bun = "Bun";
+      const shadowing = (URL, Bun) => import.meta.main && URL + Bun;
+      const unknown = globalThis.unknown;
+      console.log("alpha", import.meta.main, !import.meta.main, require.main === module, require.main !== module);
+      console.log(
+        "in expressions",
+        unknown ?? import.meta.main,
+        import.meta.main ?? unknown,
+        import.meta.main ? "yes" : "no",
+        String(!import.meta.main),
+        shadowing("U", "B"),
+        URL + Bun,
+      );
+    `;
+    const beta = (alphaPath: string) => /* js */ `
+      import { value } from ${JSON.stringify(alphaPath)};
+      console.log("beta", value, import.meta.main);
+    `;
+    const asMain = "alpha true false true false\nin expressions true true yes false UB URLBun";
+    const asImport = "alpha false true false true\nin expressions false false no true false URLBun";
+    const splitAcrossEntryPoints: BundlerTestInput = {
+      files: {
+        "/alpha.ts": alpha,
+        "/beta.ts": beta("./alpha.ts"),
+        // These two are not in the bundle.
+        "/importer.js": `await import("./out/alpha.js"); console.log("importer", import.meta.main);`,
+        "/worker.js": /* js */ `
+          const worker = new Worker(new URL("./out/alpha.js", import.meta.url).href);
+          await new Promise(resolve => worker.addEventListener("close", resolve));
+          console.log("worker closed", import.meta.main);
+        `,
+      },
+      entryPoints: ["/alpha.ts", "/beta.ts"],
+      splitting: true,
+      outdir: "/out",
+      target: "bun",
+      onAfterBundle(api) {
+        // The chunk stays: the output of alpha only imports it.
+        expect(readdirSync(api.outdir).filter(f => f.endsWith(".js"))).toHaveLength(3);
+        api.expectFile("/out/alpha.js").not.toContain("console.log");
+      },
+      run: [
+        { file: "/out/alpha.js", stdout: asMain },
+        { file: "/out/beta.js", stdout: asImport + "\nbeta 42 true" },
+        { file: "/importer.js", stdout: asImport + "\nimporter true" },
+        { file: "/worker.js", stdout: asImport + "\nworker closed true" },
+      ],
+    };
+    itBundled("splitting/ImportMetaMainOfImportedEntryPoint", splitAcrossEntryPoints);
+    itBundled("splitting/ImportMetaMainOfImportedEntryPointMinified", {
+      ...splitAcrossEntryPoints,
+      minifySyntax: true,
+      minifyWhitespace: true,
+      minifyIdentifiers: true,
+    });
+    // The chunk finds the output by a relative URL, which has to name the file whatever its path has in it.
+    const name = "al#pha %20";
+    itBundled("splitting/ImportMetaMainOfImportedEntryPointInOtherDirectory", {
+      files: {
+        [`/src/d ir/${name}.ts`]: alpha,
+        "/src/beta.ts": beta(`./d ir/${name}.ts`),
+      },
+      entryPoints: [`/src/d ir/${name}.ts`, "/src/beta.ts"],
+      outputPaths: [`/out/d ir/${name}.js`, "/out/beta.js"],
+      splitting: true,
+      outdir: "/out",
+      chunkNaming: "chunks/deep/[name]-[hash].[ext]",
+      target: "bun",
+      run: [
+        { file: `/out/d ir/${name}.js`, stdout: asMain },
+        { file: "/out/beta.js", stdout: asImport + "\nbeta 42 true" },
+      ],
+    });
+    // The entry point is alone, and the module that it imports at run time imports it back.
+    itBundled("splitting/ImportMetaMainOfEntryPointImportedBackByDynamicImport", {
+      files: {
+        "/entry.ts": /* js */ `
+          export const value = 42;
+          if (import.meta.main) {
+            console.log("entry is the main module");
+            await import("./other.ts");
+          }
+        `,
+        "/other.ts": `import { value } from "./entry.ts"; console.log("other", value, import.meta.main);`,
+      },
+      entryPoints: ["/entry.ts"],
+      splitting: true,
+      outdir: "/out",
+      target: "bun",
+      run: { file: "/out/entry.js", stdout: "entry is the main module\nother 42 false" },
+    });
+
+    test("import.meta.main of an imported entry point follows a moved, linked or renamed output", async () => {
+      using dir = tempDir("splitting-import-meta-main-moved", {
+        "alpha.ts": `export const value = 42; console.log("alpha", import.meta.main);`,
+        "beta.ts": `import { value } from "./alpha.ts"; console.log("beta", value, import.meta.main);`,
+      });
+      const root = String(dir);
+      const build = async (outdir: string, naming?: { entry: string; chunk: string }) => {
+        const result = await Bun.build({
+          entrypoints: [join(root, "alpha.ts"), join(root, "beta.ts")],
+          outdir: join(root, outdir),
+          splitting: true,
+          target: "bun",
+          naming,
+        });
+        expect(result.success).toBe(true);
+        return result.outputs.filter(output => output.kind === "entry-point").map(output => output.path);
+      };
+      const stdoutOf = async (file: string) => {
+        await using proc = Bun.spawn({ cmd: [bunExe(), file], env: bunEnv, cwd: root, stderr: "pipe" });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+        return stdout;
+      };
+
+      await build("out");
+      cpSync(join(root, "out"), join(root, "moved"), { recursive: true });
+      expect(await stdoutOf(join("moved", "alpha.js"))).toBe("alpha true\n");
+      expect(await stdoutOf(join("moved", "beta.js"))).toBe("alpha false\nbeta 42 true\n");
+      if (!isWindows) {
+        symlinkSync(join(root, "out", "alpha.js"), join(root, "link-to-file.js"));
+        expect(await stdoutOf("link-to-file.js")).toBe("alpha true\n");
+        symlinkSync(join(root, "out"), join(root, "link-to-directory"));
+        expect(await stdoutOf(join("link-to-directory", "alpha.js"))).toBe("alpha true\n");
+      }
+
+      // The name of the output has a hash of the chunk, and the chunk has the name of the output.
+      const hashed = { entry: "[name]-[hash].[ext]", chunk: "chunks/[name]-[hash].[ext]" };
+      const [alphaOutput, betaOutput] = await build("hashed", hashed);
+      expect(await build("hashed-again", hashed)).toEqual(
+        [alphaOutput, betaOutput].map(path => path.replace("hashed", "hashed-again")),
+      );
+      expect(await stdoutOf(alphaOutput)).toBe("alpha true\n");
+      expect(await stdoutOf(betaOutput)).toBe("alpha false\nbeta 42 true\n");
+    });
+  }
+
   // An entry point with exports of its own keeps its module namespace as
   // written: shared code is not folded into it (which would add exports),
   // but the chunks that are always loaded with it still fold into one.

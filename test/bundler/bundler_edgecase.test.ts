@@ -2827,6 +2827,67 @@ describe("bundler", () => {
       api.expectFile("/out.js").toMatch(/[^\.:]module/); // `.module` and `node:module` are not ok.
     },
   });
+  // https://github.com/oven-sh/bun/issues/51007
+  // The output of an entry point has a copy of every entry point that it imports. A copy is
+  // not the main module of the file that runs.
+  {
+    const mainChecks = `[import.meta.main, !import.meta.main, require.main === module, require.main !== module]`;
+    const files = {
+      "/alpha.ts": `
+        export const value = 42;
+        console.log("alpha", ...${mainChecks});
+      `,
+      "/beta.ts": `
+        import { value } from "./alpha.ts";
+        console.log("beta", value, ...${mainChecks});
+      `,
+    };
+    const run = [
+      { file: "/out/alpha.js", stdout: "alpha true false true false" },
+      { file: "/out/beta.js", stdout: "alpha false true false true\nbeta 42 true false true false" },
+    ];
+    for (const target of ["bun", "node"] as const) {
+      for (const format of ["esm", "cjs"] as const) {
+        itBundled(`edgecase/ImportMetaMainOfImportedEntryPoint+${target}+${format}`, {
+          files,
+          entryPoints: ["/alpha.ts", "/beta.ts"],
+          outdir: "/out",
+          target,
+          format,
+          run,
+        });
+      }
+    }
+    itBundled("edgecase/ImportMetaMainOfImportedEntryPointMinified", {
+      files,
+      entryPoints: ["/alpha.ts", "/beta.ts"],
+      outdir: "/out",
+      target: "bun",
+      minifySyntax: true,
+      minifyWhitespace: true,
+      run,
+    });
+    const reached = {
+      Require: `const { value } = require("./alpha.ts");`,
+      ExportFrom: `export * from "./alpha.ts"; import { value } from "./alpha.ts";`,
+      DynamicImport: `const { value } = await import("./alpha.ts");`,
+    };
+    for (const [how, statement] of Object.entries(reached)) {
+      itBundled(`edgecase/ImportMetaMainOfEntryPointReachedBy${how}`, {
+        files: {
+          "/alpha.ts": files["/alpha.ts"],
+          "/beta.ts": `${statement}\nconsole.log("beta", value, import.meta.main);`,
+        },
+        entryPoints: ["/alpha.ts", "/beta.ts"],
+        outdir: "/out",
+        target: "bun",
+        run: [
+          { file: "/out/alpha.js", stdout: "alpha true false true false" },
+          { file: "/out/beta.js", stdout: "alpha false true false true\nbeta 42 true" },
+        ],
+      });
+    }
+  }
   itBundled("edgecase/IdentifierInEnum#13081", {
     files: {
       "/entry.ts": `

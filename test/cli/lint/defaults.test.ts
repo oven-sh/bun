@@ -2168,7 +2168,10 @@ describe.concurrent("import/no-duplicates and modules that share a declaration f
     "node_modules/kit/package.json": JSON.stringify({
       name: "kit",
       type: "module",
-      exports: { "./*": { types: "./all.d.ts", default: "./*.js" } },
+      exports: {
+        "./*": { types: "./all.d.ts", default: "./*.js" },
+        "./*.js": { types: "./all.d.ts", default: "./*.js" },
+      },
     }),
     "node_modules/kit/all.d.ts": "export declare const a: string, b: string, c: string;\n",
     "node_modules/kit/a.js": 'export const a = "a", c = "c";\n',
@@ -2178,10 +2181,12 @@ describe.concurrent("import/no-duplicates and modules that share a declaration f
     "local.d.ts": "export declare const d: number, e: number;\n",
   };
   const different = 'import { a } from "kit/a";\nimport { b } from "kit/b";\nconsole.log(a, b);\n';
+  const same =
+    'import { a } from "kit/a";\nimport { b } from "kit/b";\nimport { c } from "kit/a.js";\nconsole.log(a, b, c);\n';
+  const sameFixed = 'import { a , c } from "kit/a";\nimport { b } from "kit/b";\nconsole.log(a, b, c);\n';
   const code = {
     "different.ts": different,
-    "same.ts":
-      'import { a } from "kit/a";\nimport { b } from "kit/b";\nimport { c } from "kit/a";\nconsole.log(a, b, c);\n',
+    "same.ts": same,
     "local.ts": 'import { d } from "./local";\nimport { e } from "./local.js";\nconsole.log(d, e);\n',
   };
   const names = Object.keys(code);
@@ -2195,16 +2200,27 @@ describe.concurrent("import/no-duplicates and modules that share a declaration f
     expect(duplicates(fixed.reports)).toEqual([]);
     expect(fixed.texts).toEqual({
       ...files,
-      "same.ts": 'import { a , c } from "kit/a";\nimport { b } from "kit/b";\nconsole.log(a, b, c);\n',
+      "same.ts": sameFixed,
       "local.ts": 'import { d , e } from "./local";\nconsole.log(d, e);\n',
     });
   });
 
-  test("with an ESLint config, they're reported but not merged", async () => {
-    const files = { ...eslint, ...kit, "different.ts": different };
-    const { reports, texts } = await lint(files, ["--fix", "different.ts"]);
-    expect(duplicates(reports)).toEqual(["different.ts:1:19", "different.ts:2:19"]);
+  test("considerQueryString", async () => {
+    const files = {
+      "bunfig.toml": '[lint.rules]\n"import/no-duplicates" = ["error", { considerQueryString = true }]\n',
+      ...kit,
+      "query.ts": 'import { a } from "kit/a?raw";\nimport { b } from "kit/b?raw";\nconsole.log(a, b);\n',
+    };
+    const { reports, texts } = await lint(files, ["--fix", "query.ts"]);
+    expect(duplicates(reports)).toEqual([]);
     expect(texts).toEqual(files);
+  });
+
+  test("with an ESLint config, they're reported but not merged", async () => {
+    const files = { ...eslint, ...kit, "different.ts": different, "same.ts": same };
+    const { reports, texts } = await lint(files, ["--fix", "different.ts", "same.ts"]);
+    expect(duplicates(reports)).toEqual(["different.ts:1:19", "different.ts:2:19", "same.ts:1:23", "same.ts:2:19"]);
+    expect(texts).toEqual({ ...files, "same.ts": sameFixed });
   });
 });
 

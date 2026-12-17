@@ -4,6 +4,7 @@ use bun_lint::modules::ModuleSystem;
 use bun_lint::paths;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
+use bun_lint::utils::ts_utils;
 use bun_lint_oxlint::import::{ImportImportName, import_declarations, import_entries_of};
 use bun_lint_oxlint::module_record::{
     get_loaded_module, in_hash_order, is_waiting_for_modules, requested_modules,
@@ -287,15 +288,25 @@ impl NoDuplicates {
         let [first, _, ..] = imports else {
             return;
         };
-        let name_of = |it: &Import<'a>| module.map(|module| name_in_shared_types(it.spec().bytes(), module));
-        let is_one_module = imports.iter().all(|it| name_of(it) == name_of(first));
         let Some(first) = first.spec_span() else {
             return;
         };
         let tool = if module.is_none() { Tool::Oxlint } else { Tool::Eslint };
-        let fix = |fixer| match is_one_module {
-            true => merge_imports_fix(fixer, self.prefer_inline, tool, imports),
-            false => None,
+        let fix = |fixer| {
+            let Some(module) = module else {
+                return merge_imports_fix(fixer, self.prefer_inline, tool, imports);
+            };
+            let name_of = |it: &Import<'a>| name_in_shared_types(it.spec().bytes(), module);
+            let mut by_name: FxHashMap<&[u8], Imports<'a>> = FxHashMap::default();
+            for it in imports {
+                by_name.entry(name_of(it)).or_default().push(*it);
+            }
+            // The next pass merges the others.
+            let mergeable = imports
+                .iter()
+                .filter_map(|it| by_name.get(name_of(it)))
+                .find(|it| it.len() > 1)?;
+            merge_imports_fix(fixer, self.prefer_inline, tool, mergeable)
         };
         // The plugin reports every import. oxlint reports the first, with a label on each of the others.
         if let Some(module) = module {
@@ -339,21 +350,18 @@ fn is_bare(specifier: &[u8]) -> bool {
     !specifier.starts_with(b".") && !paths::is_absolute(specifier)
 }
 
-/// `a.d.ts`, `a.d.mts`, `a.d.cts`, `a.d.css.ts`
-fn is_declaration_file(path: &[u8]) -> bool {
-    let name = strings::last_index_of_char(path, b'/').map_or(path, |it| &path[it + 1..]);
-    [&b".d.mts"[..], b".d.cts"].iter().any(|it| name.ends_with(it))
-        || name.ends_with(b".ts") && strings::contains(name, b".d.")
-}
-
 /// Returns what tells `specifier` apart from others that resolve to the file `resolved`. A package can have one
 /// declaration file for several modules: `"./*": { "types": "./all.d.ts", "default": "./*.js" }`. Empty if only the file
-/// matters.
+/// matters. `a`, `a.js`, `a/index` and `a/index.js` are the same module.
 fn name_in_shared_types<'a>(specifier: &'a [u8], resolved: &[u8]) -> &'a [u8] {
-    match is_bare(specifier) && is_declaration_file(resolved) {
-        true => strings::split_once_char(specifier, b'?').map_or(specifier, |it| it.0),
-        false => b"",
+    // `considerQueryString` adds the query to the file.
+    let file = strings::split_once_char(resolved, b'?').map_or(resolved, |it| it.0);
+    if !is_bare(specifier) || !ts_utils::is_definition_file(paths::basename(file)) {
+        return b"";
     }
+    let name = strings::split_once_char(specifier, b'?').map_or(specifier, |it| it.0);
+    let name = name.strip_suffix(b".js").unwrap_or(name);
+    name.strip_suffix(b"/index").unwrap_or(name)
 }
 
 /// Finds the next two `\n` after an offset. Caches the last answer, since the next query is often about the same line.

@@ -147,6 +147,7 @@ fn make_client<'a>(
         idle_timeout_seconds: None,
         state: InternalState::default(),
         tls_props: None,
+        proxied_tls: None,
         custom_ssl_ctx: None,
         if_modified_since: Default::default(),
         proxy: None,
@@ -221,6 +222,7 @@ pub struct Options<'a> {
     pub max_redirects: Option<u8>,
     pub reject_unauthorized: Option<bool>,
     pub tls_props: Option<SSLConfigSharedPtr>,
+    pub proxied_tls: Option<Box<crate::ProxiedTls>>,
     pub compress: Option<crate::compress_body::CompressOption>,
     pub pool: crate::PoolOptions,
     pub bypass_pool: bool,
@@ -363,6 +365,7 @@ impl<'a> AsyncHTTP<'a> {
         if let Some(val) = options.tls_props {
             this.client.tls_props = Some(val);
         }
+        this.client.proxied_tls = options.proxied_tls;
         this.client.compress = options.compress;
         this.client.proxy = options.proxy_settings.map(crate::Proxy::new);
         this.client.resolve_proxy();

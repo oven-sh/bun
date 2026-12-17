@@ -10,6 +10,7 @@ use crate::api::AnyRequestContext;
 use crate::generated_bindgen::response::js_Request as js;
 use crate::webcore::BlobExt as _;
 use crate::webcore::body::{self, BodyHiveHandle, BodyMixin, Value as BodyValue};
+use crate::webcore::fetch::dispatcher;
 use crate::webcore::fetch::request_init::{self, HeadersInit, InitSources};
 use crate::webcore::jsc::{HTTPHeaderName, JSGlobalObject, JSValue, JsError, JsRef, JsResult};
 use crate::webcore::{AbortSignal, Blob, FetchHeaders, ReadableStream, Response};
@@ -888,11 +889,12 @@ impl Request {
         }
     }
 
+    /// With the `dispatcher`, which the wrapper holds.
     fn construct_into(
         cx: &bun_jsc::JsThread<'_>,
         input: JSValue,
         init: JSValue,
-    ) -> JsResult<Request> {
+    ) -> JsResult<(Request, Option<JSValue>)> {
         let global = cx.global();
         if !input.is_cell() {
             return Err(global.throw_type_error(format_args!(
@@ -926,7 +928,8 @@ impl Request {
         if let (Some(only), None) | (None, Some(only)) = (init, input)
             && let Pristine::Request(request) = Pristine::of(&only)
         {
-            return request.cloned(cx, (!url.is_empty()).then_some(url));
+            let cloned = request.cloned(cx, (!url.is_empty()).then_some(url))?;
+            return Ok((cloned, Self::dispatcher(only)));
         }
 
         // `new Request()` also copies a Request that is `init`, so the readers below tell the kinds of object apart.
@@ -1028,6 +1031,7 @@ impl Request {
         })? {
             flags.mode = mode;
         }
+        let dispatcher = sources.object_member(|object| dispatcher::member(global, object))?;
 
         if url.is_empty() {
             return Err(global.throw_type_error(format_args!(
@@ -1057,7 +1061,7 @@ impl Request {
             flags,
         );
         req.calculate_estimated_byte_size();
-        Ok(req)
+        Ok((req, dispatcher))
     }
 
     pub(crate) fn constructor<'a>(
@@ -1066,12 +1070,21 @@ impl Request {
         input: JsLocal<'a>,
         init: JsLocal<'a>,
     ) -> JsResult<JsWrapper<'a, Self>> {
-        let request = Self::construct_into(&cx.js_thread(), input.to_js(), init.to_js())?;
+        let (request, dispatcher) =
+            Self::construct_into(&cx.js_thread(), input.to_js(), init.to_js())?;
         let request = RefPtr::new(request);
         let this_value = structure.create(&cx.heap, request);
         this_value.set_js_ref_weak();
         Self::wrapped_by(this_value).check_body_stream_ref(cx.global());
+        if let Some(dispatcher) = dispatcher {
+            js::dispatcher_set_cached(this_value.to_js(), cx.global(), dispatcher);
+        }
         Ok(this_value)
+    }
+
+    /// The `dispatcher` that `this_value`, a Request, was made with.
+    pub(crate) fn dispatcher(this_value: JSValue) -> Option<JSValue> {
+        js::dispatcher_get_cached(this_value)
     }
 
     pub(crate) fn do_clone(
@@ -1084,6 +1097,9 @@ impl Request {
         self.throw_if_body_unusable(global_this)?;
         let js_wrapper = RefPtr::new(self.clone(&cx)?).to_js(global_this);
         self.sync_cloned_body_stream_caches(this_value.to_js(), js_wrapper, global_this);
+        if let Some(dispatcher) = Self::dispatcher(this_value.to_js()) {
+            js::dispatcher_set_cached(js_wrapper, global_this, dispatcher);
+        }
         Ok(js_wrapper)
     }
 

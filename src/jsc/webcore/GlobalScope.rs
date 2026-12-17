@@ -15,6 +15,7 @@ use crate::{JSObject, Stopped, WeakDomContext};
 #[derive(Default)]
 pub struct GlobalScope {
     has_entry_settled: Cell<bool>,
+    has_warned_about_dispatch: Cell<bool>,
 }
 
 type Object<'a> = JsWrapper<'a, GlobalScope>;
@@ -108,6 +109,37 @@ impl GlobalScope {
             js::set_request_params_prototype(this, realm, prototype.as_seen().upcast());
             prototype.as_seen().upcast()
         })
+    }
+
+    // ── fetch() ──
+
+    pub fn dispatcher_resolver<'a>(heap: &JsHeap<'a>) -> Option<JsLocal<'a, JSObject>> {
+        let realm = heap.default_realm();
+        js::dispatcher_resolver(Self::existing(realm)?, realm)
+    }
+
+    pub fn set_dispatcher_resolver<'a>(heap: &JsHeap<'a>, resolver: JsLocal<'a, JSObject>) {
+        let realm = heap.default_realm();
+        js::set_dispatcher_resolver(Self::of(realm), realm, resolver);
+    }
+
+    pub fn global_dispatcher<'a>(heap: &JsHeap<'a>) -> Option<JsLocal<'a, JSObject>> {
+        let realm = heap.default_realm();
+        js::global_dispatcher(Self::existing(realm)?, realm)
+    }
+
+    pub fn set_global_dispatcher<'a>(heap: &JsHeap<'a>, dispatcher: Option<JsLocal<'a, JSObject>>) {
+        let realm = heap.default_realm();
+        match dispatcher {
+            Some(dispatcher) => js::set_global_dispatcher(Self::of(realm), realm, dispatcher),
+            None => js::clear_global_dispatcher(Self::of(realm)),
+        }
+    }
+
+    /// Returns whether it was marked before.
+    pub fn mark_warned_about_dispatch(heap: &JsHeap<'_>) -> bool {
+        let this = Self::of(heap.default_realm());
+        this.payload_guard().has_warned_about_dispatch.replace(true)
     }
 
     // ── node:worker_threads ──

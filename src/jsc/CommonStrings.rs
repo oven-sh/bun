@@ -46,6 +46,7 @@ pub enum CommonStringsForRust {
     FetchOptionUnix = 31,
     FetchOptionVerbose = 32,
     FetchBasic = 33,
+    FetchOptionDispatcher = 34,
 }
 
 unsafe extern "C" {

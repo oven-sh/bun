@@ -77,6 +77,7 @@ const bodyOfAnyKind = [
 const requestOptionNames = [
   "body",
   "cache",
+  "dispatcher",
   "headers",
   "keepalive",
   "method",
@@ -97,7 +98,7 @@ const asksForIterator = (operand: b.OperandName, symbol: "@@iterator" | "@@async
     result: "Escapes",
   });
 
-// The signal and the body are kept. The body is used like the body of a response: it alone is asked for @@asyncIterator.
+// The signal, the dispatcher and the body are kept. The body is used like the body of a response: it alone is asked for @@asyncIterator.
 // The headers alone are iterated, and each pair in them where they are a sequence.
 const requestOptionsAt = (operand: b.OperandName) => [
   b.reachableValuesStoredIn(b.nativeMemory),

@@ -394,7 +394,8 @@ impl Loader {
         [http.or(all), https.or(all)]
     }
 
-    fn scheme_proxy(&self, scheme: HttpScheme) -> Option<&[u8]> {
+    /// Without the fallback to `all_proxy`.
+    pub fn scheme_proxy(&self, scheme: HttpScheme) -> Option<&[u8]> {
         let specific = match scheme {
             HttpScheme::Http => self.get_lower_then_upper(b"http_proxy", b"HTTP_PROXY"),
             HttpScheme::Https => self.get_lower_then_upper(b"https_proxy", b"HTTPS_PROXY"),

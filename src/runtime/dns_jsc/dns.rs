@@ -1187,6 +1187,14 @@ pub(crate) mod internal {
             Order::Ipv6first => Some(netc::AF_INET6),
             Order::Verbatim => None,
         };
+        interleave_families(addrs, first_family)
+    }
+
+    /// `None` leads with the family of the first address.
+    fn interleave_families<'a>(
+        addrs: impl Iterator<Item = &'a [u8]> + Clone,
+        first_family: Option<c_int>,
+    ) -> Box<[ResultEntry]> {
         let counts = || FamilyCounts {
             first_family,
             ..Default::default()
@@ -1689,6 +1697,23 @@ pub(crate) mod internal {
         };
         request.write(Arc::into_raw(req));
         status
+    }
+
+    /// An owned ref, as from `Bun__addrinfo_get`.
+    ///
+    /// SAFETY: `addresses` points to `count` addresses.
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn Bun__addrinfo_fromAddresses(
+        addresses: *const Address,
+        count: usize,
+    ) -> *const Request {
+        // SAFETY: caller contract.
+        let addresses = unsafe { core::slice::from_raw_parts(addresses, count) };
+        let results = interleave_families(addresses.iter().map(Address::as_bytes), None);
+        Arc::into_raw(Arc::new(Request {
+            result: Ok(results).into(),
+            ..Request::new(RequestKey::init(None, 0).to_owned(), 0)
+        }))
     }
 
     /// SAFETY: on the thread of `socket`'s loop. `socket` lives until it is notified or has cancelled, and

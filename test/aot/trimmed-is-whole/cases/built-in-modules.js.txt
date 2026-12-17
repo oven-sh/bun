@@ -131,3 +131,22 @@ console.log(typeof new WASI({ version: "preview1" }).getImportObject());
 //// repl
 import repl from "node:repl";
 console.log(typeof repl.start);
+//// undici
+//@ alone
+import { Agent, setGlobalDispatcher } from "undici";
+const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: request => new Response(new URL(request.url).hostname) });
+const lookup = (hostname, options, callback) => callback(null, [{ address: "127.0.0.9", family: 4 }, { address: "127.0.0.1", family: 4 }]);
+setGlobalDispatcher(new Agent({ connect: { lookup } }));
+console.log(await (await fetch(`http://name.test:${server.port}/`)).text());
+server.stop(true);
+//// node-fetch
+//@ alone
+import fetch from "node-fetch";
+const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("ok") });
+console.log(await (await fetch(server.url.href)).text());
+server.stop(true);
+//// dispatcher-of-the-program
+//@ alone
+process.removeAllListeners("warning");
+process.on("warning", warning => console.log(warning.code));
+console.log(await fetch("http://127.0.0.1:1/", { dispatcher: { dispatch() {} } }).catch(error => error.name));

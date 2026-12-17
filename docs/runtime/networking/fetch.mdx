@@ -561,6 +561,73 @@ const response = await fetch(`https://${family === 6 ? `[${address}]` : address}
 - Bun sends `Host` as given. Include the port when it is not the scheme's default. A plain `http://` URL needs only `Host`.
 - Each distinct `serverName` has its own TLS context and keep-alive pool. Bun caches up to 60 of them.
 
+#### undici dispatchers
+
+`fetch` accepts a dispatcher from Bun's [built-in `undici`](/runtime/module-resolution#built-in-replacements-for-npm-packages) as its `dispatcher` option. So do `new Request()` and `undici.request()`. `undici.setGlobalDispatcher()` sets the dispatcher for the requests that name none.
+
+```ts
+import { BlockList } from "node:net";
+import { Agent, fetch } from "undici";
+
+// This machine, private networks, and link-local addresses. Add the ranges that your own network uses.
+const blockList = new BlockList();
+blockList.addSubnet("0.0.0.0", 8);
+blockList.addSubnet("10.0.0.0", 8);
+blockList.addSubnet("100.64.0.0", 10);
+blockList.addSubnet("127.0.0.0", 8);
+blockList.addSubnet("169.254.0.0", 16);
+blockList.addSubnet("172.16.0.0", 12);
+blockList.addSubnet("192.168.0.0", 16);
+blockList.addSubnet("::", 127, "ipv6");
+blockList.addSubnet("fc00::", 7, "ipv6");
+blockList.addSubnet("fe80::", 10, "ipv6");
+
+const dispatcher = new Agent({ connect: { blockList } });
+
+// Rejects with a TypeError. Its `cause` has the code ERR_IP_BLOCKED.
+await fetch("http://localhost:3000/", { dispatcher });
+```
+
+| Class                                     | Options that apply                                                                                                                               |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `Agent`, `Pool`, `BalancedPool`, `Client` | `connect.lookup`, `connect.blockList`, `connect.family`, `connect.hints`, the TLS options in `connect`, `localAddress`, `socketPath`             |
+| `ProxyAgent`                              | `uri`, `token`, `auth`, `headers`, `requestTls`, `proxyTls`                                                                                      |
+| `EnvHttpProxyAgent`                       | `httpProxy`, `httpsProxy`, `noProxy`, the options of `ProxyAgent` for a request through a proxy, and the options of `Agent` for a direct request |
+| `RetryAgent`                              | The options of the dispatcher that it wraps. Bun does not retry.                                                                                 |
+
+`connect` can also be the result of `buildConnector(options)`.
+
+Bun calls `lookup` and checks `blockList` before it opens a connection, for the first request and for each redirect. Bun connects only to the addresses that pass, and shares the connection with no other dispatcher. As in Node.js, an IP address in a URL skips `lookup` and is still checked against `blockList`.
+
+A request rejects with a `NotSupportedError` as the `cause` in these cases:
+
+- `connect` is a function of your own.
+- The options include `secureContext`, `pskCallback`, `localPort`, `fd`, `handle`, `proxyTls.checkServerIdentity`, or `proxyTls.socketPath`.
+- An `EnvHttpProxyAgent` has a `socketPath`.
+- The dispatcher is a `Pool`, `BalancedPool`, or `Client`, and the URL is not on its origin or redirects to another origin. undici sends such a request to the origin of the dispatcher.
+- The request streams a body to an `s3://` URL, and the upload cannot apply the options of the dispatcher.
+
+<Warning>
+
+A dispatcher does not guard everything that it guards in Node.js:
+
+- Bun does not call the `dispatch()` method of a dispatcher, so a check that you put there does not run. This includes a dispatcher from a copy of `undici` that is bundled into your code. Bun also ignores `factory`, `clientFactory`, `interceptors`, and `compose()`. Bun emits a `BUN_UNDICI_DISPATCH_IGNORED` process warning in these cases.
+- `setGlobalDispatcher()` from a bundled copy of `undici` has no effect. Bun emits no warning.
+- `WebSocket` ignores its `dispatcher` option and the global dispatcher. Bun emits no warning.
+- A dispatcher does not apply to `file:`, `blob:`, and `data:` URLs. Check the protocol of a URL that you do not trust.
+
+</Warning>
+
+Other differences from undici:
+
+- An `Agent`, `Pool`, `BalancedPool`, or `Client` without `lookup`, `blockList`, or `socketPath` still uses `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY`.
+- An `EnvHttpProxyAgent` falls back to `ALL_PROXY` unless it has `httpProxy`, `httpsProxy`, `token`, `auth`, `headers`, `proxyTls`, `lookup`, or `blockList`.
+- `ProxyAgent` forwards an `http:` request to the proxy and does not open a `CONNECT` tunnel for it. A SOCKS proxy rejects with `UnsupportedProxyProtocol`.
+- `connectTimeout` and `connect.timeout` limit the lookup only.
+- Bun ignores the options that tune the pool or set limits, such as `connections`, `pipelining`, `keepAliveTimeout`, `headersTimeout`, `bodyTimeout`, `maxResponseSize`, and `allowH2`.
+- The `tls`, `proxy`, and `unix` options of a request win over the dispatcher. A request cannot have both a `session` and a dispatcher with options that apply.
+- A request with `lookup`, `blockList`, `family`, `hints`, or `localAddress` does not use HTTP/3.
+
 #### Simultaneous connection limit
 
 By default, Bun limits the number of simultaneous `fetch` requests to 256, for two reasons:

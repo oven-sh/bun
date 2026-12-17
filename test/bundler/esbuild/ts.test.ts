@@ -997,6 +997,7 @@ describe("bundler", () => {
   itBundled("ts/UnusedLoweredClassesAreRemoved", {
     files: {
       "/entry.ts": /* ts */ `// @ts-nocheck
+        class REMOVE1 { accessor a = 1; static accessor b = 2 }
         class REMOVE2 { static a = {}; static b: number }
         class REMOVE3 { [Symbol.toStringTag] = 'a' }
         class Keep { [(console.log('key'), 'a')] = 1 }

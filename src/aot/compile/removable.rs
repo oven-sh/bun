@@ -651,9 +651,7 @@ impl<'a, 's> Removable<'a, 's> {
         }
         let node = &hir[member];
         let converts_key = self.member_key(member)?;
-        let is_in_weak_map = node.flags.contains(Flags::ACCESSOR)
-            && !(hir.has_typescript_semantics() && hir.legacy_decorators);
-        if self.has_decorator(node.modifiers) || is_in_weak_map {
+        if self.has_decorator(node.modifiers) {
             return None;
         }
         let is_removable = match node.kind {

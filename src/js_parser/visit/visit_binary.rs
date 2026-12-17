@@ -462,20 +462,11 @@ impl BinaryExpressionVisitor {
                         loc: e_.left.loc,
                     };
 
-                    if let Some(&private) = p.lowered_privates.get(&private.ref_) {
-                        return Some(p.lower_private_brand_check(e_.right, v.loc, private));
-                    }
+                    // privateSymbolNeedsToBeLowered
                     return Some(Expr {
                         loc: v.loc,
                         data: ExprData::EBinary(e_handle),
                     });
-                }
-            }
-            ExprData::EIndex(_)
-                if e_.op == Op::Code::BinAssign && !p.lowered_privates.is_empty() =>
-            {
-                if let Some(lowered) = p.maybe_lower_private_assign(e_, v.loc) {
-                    return Some(lowered);
                 }
             }
             _ => {}

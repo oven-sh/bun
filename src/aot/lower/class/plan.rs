@@ -564,7 +564,7 @@ pub(in crate::lower) fn find_keys_that_hold_decorators(
             });
         }
         stands_behind_text_of_class = match kind {
-            _ if is_private && is_decorated && !(is_static && kind == MemberKind::Property) => {
+            MemberKind::Property if is_accessor && is_private && !is_static => {
                 stands_behind_text_of_class
             }
             MemberKind::Property if is_accessor || (is_static && is_decorated) => true,
@@ -596,12 +596,6 @@ pub(in crate::lower) fn find_what_is_printed_for_each_object(
         decoration.side == ClassSide::Instance
             && hir[decoration.member].kind != MemberKind::Property
     });
-    let is_in_weak_map = |member: MemberId| match hir.runtime_member_key(member) {
-        _ if hir.has_typescript_semantics() && hir.legacy_decorators => false,
-        PropKey::Private(_) => has_decorators(hir, hir[member].modifiers),
-        _ => is_auto_accessor(hir, member),
-    };
-    let mut adds_to_weak_map = false;
     for &element in plan.instance_elements.iter().chain(&plan.injected_elements) {
         match element {
             ClassElement::Brand | ClassElement::StaticBlock(_) => {}
@@ -613,9 +607,7 @@ pub(in crate::lower) fn find_what_is_printed_for_each_object(
             ClassElement::ParameterPropertyField(_) => waits_for_field = false,
             ClassElement::Field { member, value }
             | ClassElement::AccessorStorage { member, value } => {
-                if is_in_weak_map(member) {
-                    (waits_for_field, adds_to_weak_map) = (true, true);
-                } else if core::mem::take(&mut waits_for_field)
+                if core::mem::take(&mut waits_for_field)
                     && value == FieldValue::Undefined
                     && !is_printed_as_getter_and_setter(hir, member)
                 {
@@ -630,7 +622,6 @@ pub(in crate::lower) fn find_what_is_printed_for_each_object(
         None => PrintedConstructor::None,
     };
     let stands_at_statement = constructor == PrintedConstructor::Made
-        || adds_to_weak_map
         || !fields_given_a_value.is_empty()
         || plan
             .decorations

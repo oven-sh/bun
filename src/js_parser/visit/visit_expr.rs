@@ -820,14 +820,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
 
-                if !p.lowered_privates.is_empty()
-                    && let Some(lowered) =
-                        p.maybe_lower_private_index(&e_, expr.loc, private.ref_, used_as)
-                {
-                    *e = lowered;
-                    return ExprOut::default();
-                }
-
                 e_.index = Expr {
                     data: Data::EPrivateIdentifier(private),
                     loc: e_.index.loc,
@@ -1572,10 +1564,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if p.options.features.lists_loads {
             p.while_loading.called = function_called_in_place(&e_).map(|it| it.0);
-        }
-
-        if !p.lowered_privates.is_empty() {
-            p.maybe_lower_private_call(&mut e_);
         }
 
         let target_was_identifier_before_visit = matches!(e_.target.data, Data::EIdentifier(..));

@@ -6,6 +6,7 @@ import {
   isASAN,
   isDebug,
   isLinux,
+  isMusl,
   isWindows,
   libcPathForDlopen,
   tempDir,
@@ -1110,8 +1111,8 @@ describe("bun compile", () => {
   testCases(() => [executable()], !locksEnvironment);
 });
 
-const canHoldWatcher = isLinux && ["cc", "clang", "gcc"].some(name => Bun.which(name));
-test.skipIf(!canHoldWatcher || !isASAN)("a watch for an heir that never fires does not outlive its VM", async () => {
+const canPreload = isLinux && ["cc", "clang", "gcc"].some(name => Bun.which(name));
+test.skipIf(!canPreload || !isASAN)("a watch for an heir that never fires does not outlive its VM", async () => {
   using dir = tempDir("threads-late-watcher", {
     "shim.c": `
       #include <string.h>
@@ -1151,3 +1152,55 @@ test.skipIf(!canHoldWatcher || !isASAN)("a watch for an heir that never fires do
   const result = await run([bunExe(), "--useJSThreads", "main.mjs"], env, String(dir));
   expect(result).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
 });
+
+// LD_PRELOAD cannot intercept the calls in a static executable.
+test.concurrent.skipIf(!canPreload || isMusl)(
+  "a carrier that sleeps through a collection is not replaced",
+  async () => {
+    using dir = tempDir("threads-late-carrier", {
+      "shim.c": `
+      #include <pthread.h>
+      #include <string.h>
+      #include <sys/prctl.h>
+      #include <unistd.h>
+
+      int pthread_cond_signal(pthread_cond_t* condition) {
+        int result = pthread_cond_broadcast(condition);
+        char name[16] = {0};
+        prctl(PR_GET_NAME, name);
+        if (strcmp(name, "JS Thread")) return result;
+        unlink("not-held");
+        usleep(20000);
+        return result;
+      }`,
+      "main.mjs": `
+      import { existsSync, writeFileSync } from "node:fs";
+      const state = { rounds: 0, isOver: 0 };
+      // fill() has no poll, so the collector falls asleep and the carrier has to wake it.
+      new Thread(() => {
+        const bytes = new Uint8Array(1 << 24);
+        for (; !Atomics.load(state, "isOver"); Atomics.add(state, "rounds", 1)) bytes.fill(1);
+      });
+      function waitForRound() {
+        for (const end = Atomics.load(state, "rounds") + 2; Atomics.load(state, "rounds") < end; ) Bun.sleepSync(1);
+      }
+      waitForRound();
+      const queued = new Thread(() => (Atomics.load(state, "isOver") ? "ok" : "on another carrier"));
+      for (let timesHeld = 0, tries = 0; timesHeld < 5; timesHeld += !existsSync("not-held")) {
+        if (++tries > 500) throw new Error("the shim has not caught the carrier");
+        writeFileSync("not-held", "");
+        Bun.gc(true);
+        waitForRound();
+      }
+      Atomics.store(state, "isOver", 1);
+      console.log(queued.join());`,
+    });
+    const env = {
+      ...oneCarrier,
+      BUN_JSC_jsThreadTimeSlice: "60000000",
+      LD_PRELOAD: compileFixture(join(String(dir), "shim.c")),
+    };
+    const result = await run([bunExe(), "--useJSThreads", "main.mjs"], env, String(dir));
+    expect(result).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+  },
+);

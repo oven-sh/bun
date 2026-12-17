@@ -2404,6 +2404,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetColumnNames, (JSGlobalObject * lexical
     CHECK_THIS
     CHECK_PREPARED
 
+    JSC::EnsureStillAliveScope keepsStatement { castedThis };
     auto* stmt = castedThis->stmt.get();
     int count = sqlite3_column_count(stmt);
     JSC::JSArray* array = JSC::constructEmptyArray(lexicalGlobalObject, static_cast<ArrayAllocationProfile*>(nullptr), count);
@@ -2464,6 +2465,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetColumnTypes, (JSGlobalObject * lexical
     CHECK_PREPARED
 
     // The types are those of the first row, so the statement runs. Only one that writes nothing may.
+    JSC::EnsureStillAliveScope keepsStatement { castedThis };
     auto* stmt = castedThis->stmt.get();
     if (!sqlite3_stmt_readonly(stmt)) {
         throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "columnTypes is not available for non-read-only statements (INSERT, UPDATE, DELETE, etc.)"_s));

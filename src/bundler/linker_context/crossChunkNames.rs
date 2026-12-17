@@ -50,6 +50,7 @@ fn reserved_names(c: &LinkerContext, chunks: &[Chunk]) -> StringHashMap<u32> {
                     &mut reserved,
                 );
             }
+            c.reserve_names_of_main_read(chunk, &js.files_in_chunk_order, &mut reserved);
         }
         // An entry point's own `export {}` names share its export namespace
         // with the cross-chunk exports it may carry.

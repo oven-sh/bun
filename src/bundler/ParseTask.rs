@@ -103,6 +103,8 @@ pub struct ParseTask<'a> {
     pub(crate) package_version: ast::StoreStr,
     pub(crate) package_name: ast::StoreStr,
     pub(crate) is_entry_point: bool,
+    /// The build has no other entry point, and no pattern that can give it one.
+    pub(crate) is_only_entry_point: bool,
     /// The import of this HTML file waits for the onLoad plugins: see `BundleV2::html_import_after_on_load`.
     pub(crate) on_load_decides_html_import: bool,
 }
@@ -276,6 +278,7 @@ impl<'a> ParseTask<'a> {
             },
             stage: ParseTaskStage::NeedsSourceCode,
             is_entry_point: false,
+            is_only_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
             resolve_dir: None,
@@ -320,6 +323,7 @@ impl Default for ParseTask<'_> {
             package_version: ast::StoreStr::EMPTY,
             package_name: ast::StoreStr::EMPTY,
             is_entry_point: false,
+            is_only_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
             resolve_dir: None,
@@ -618,6 +622,7 @@ pub mod parse_worker {
             package_version: ast::StoreStr::EMPTY,
             package_name: ast::StoreStr::EMPTY,
             is_entry_point: false,
+            is_only_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
             resolve_dir: None,
@@ -2017,6 +2022,23 @@ pub mod parse_worker {
     // runWithSourceCode
     // ───────────────────────────────────────────────────────────────────────────
 
+    /// What `import.meta.main` is in a file, if that is the same in every output that gets the
+    /// file. A file that is not an entry point is never the main module. An entry point is
+    /// the main module in its own output, and it is not in the copy that the output of
+    /// another entry point has, so `None` leaves the read to `LinkerContext::main_read`.
+    /// `inlines_main`: the build starts its entry point itself, so that one is the main module.
+    pub(crate) fn parse_time_main(
+        is_entry_point: bool,
+        is_only_entry_point: bool,
+        inlines_main: bool,
+        has_dev_server: bool,
+    ) -> Option<bool> {
+        if !is_entry_point || (inlines_main && has_dev_server) {
+            return Some(false);
+        }
+        (inlines_main && is_only_entry_point).then_some(true)
+    }
+
     pub(crate) fn run_with_source_code(
         task: &mut ParseTask<'static>,
         this: &mut crate::Worker,
@@ -2296,16 +2318,15 @@ pub mod parse_worker {
         opts.ignore_dce_annotations =
             topts.ignore_dce_annotations && !task.source_index.is_runtime();
 
-        // For files that are not user-specified entrypoints, set `import.meta.main` to `false`.
-        // Entrypoints will have `import.meta.main` set as "unknown", unless we use `--compile`,
-        // in which we inline `true`.
-        if topts.inline_entrypoint_import_meta_main || !task.is_entry_point {
-            opts.import_meta_main_value = Some(task.is_entry_point && !topts.has_dev_server);
-        } else if target == options::Target::Node
-            || (output_format == options::Format::Iife && !target.is_bun())
-        {
-            opts.lower_import_meta_main_for_node_js = true;
-        }
+        opts.import_meta_main_value = parse_time_main(
+            task.is_entry_point,
+            task.is_only_entry_point,
+            topts.inline_entrypoint_import_meta_main,
+            topts.has_dev_server,
+        );
+        opts.lower_import_meta_main_for_node_js = opts.import_meta_main_value.is_none()
+            && (target == options::Target::Node
+                || (output_format == options::Format::Iife && !target.is_bun()));
 
         opts.tree_shaking = if task.source_index.is_runtime() {
             true

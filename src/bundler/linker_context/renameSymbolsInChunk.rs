@@ -72,6 +72,8 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
         }
     }
 
+    c.reserve_names_of_main_read(chunk, files_in_order, &mut reserved_names);
+
     let sorted_imports_from_other_chunks: Vec<StableRef> = {
         let imports_from_other_chunks = js.imports_from_other_chunks.values();
         let mut count: u32 = 0;

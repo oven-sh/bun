@@ -295,6 +295,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 part_range.source_index,
                 source,
                 module_info,
+                js_printer::MainRead::Literal(false),
             );
         }
     }
@@ -839,6 +840,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
         part_range.source_index,
         source_ref,
         module_info,
+        c.main_read(source_index as u32, chunk, arena),
     )
 }
 

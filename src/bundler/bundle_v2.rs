@@ -126,6 +126,9 @@ pub struct BundleV2<'a> {
     /// dense and this is probed once per import in `on_parse_task_complete`
     /// (the main-thread parse-phase throughput limiter).
     pub(crate) requested_exports: Vec<Option<RequestedExports>>,
+
+    /// The build was asked for one entry point, and not with a pattern. See `parse_time_main`.
+    pub(crate) has_one_entry_point: bool,
 }
 
 /// For the files whose target is not the one of `BundleV2::transpiler`.
@@ -2814,6 +2817,7 @@ pub mod bv2_impl {
             let mut task = Box::new(ParseTask::init(result, path, source_index, self));
             task.loader = Some(loader);
             task.is_entry_point = is_entry_point;
+            task.is_only_entry_point = is_entry_point && self.has_one_entry_point;
             task.known_target = target;
             task.jsx.development = self
                 .transpiler_for_target(target)
@@ -2909,6 +2913,7 @@ pub mod bv2_impl {
                 drain_defer_task: DeferredBatchTask::default(),
                 has_any_top_level_await_modules: false,
                 requested_exports: Vec::new(),
+                has_one_entry_point: false,
             });
             if let Some(bo) = bake_options {
                 debug_assert_eq!(
@@ -3052,6 +3057,8 @@ pub mod bv2_impl {
             self.graph
                 .input_files
                 .ensure_unused_capacity(num_entry_points)?;
+            self.has_one_entry_point =
+                matches!(data, [only] if !strings::contains_char(only.as_ref(), b'*'));
 
             for entry_point in data {
                 let entry_point: &[u8] = entry_point.as_ref();

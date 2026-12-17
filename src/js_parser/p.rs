@@ -215,6 +215,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) has_commonjs_check_in_esm: bool,
     pub(crate) latest_return_had_semicolon: bool,
     pub(crate) has_import_meta: bool,
+    pub(crate) has_import_meta_main: bool,
     pub(crate) trivia: crate::trivia::TriviaBuilder,
     pub(crate) has_es_module_syntax: bool,
     pub(crate) top_level_await_keyword: bun_ast::Range,
@@ -5456,6 +5457,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.declare_generated_symbol(js_ast::symbol::Kind::Unbound, b"module");
             }
         }
+        self.has_import_meta_main = true;
         Expr {
             loc,
             data: js_ast::ExprData::EImportMetaMain(E::ImportMetaMain { inverted }),
@@ -8293,6 +8295,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             force_cjs_to_esm,
             commonjs_lifted_to_esm: force_cjs_to_esm && !self.has_es_module_syntax,
+            has_import_meta_main: self.has_import_meta_main,
             uses_module_ref,
             uses_exports_ref,
             uses_require_ref,
@@ -8587,6 +8590,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             has_commonjs_check_in_esm: false,
             latest_return_had_semicolon: false,
             has_import_meta: false,
+            has_import_meta_main: false,
             trivia: Default::default(),
             has_es_module_syntax: false,
             top_level_await_keyword: bun_ast::Range::NONE,

@@ -523,6 +523,13 @@ impl ChunkOutput<'_, '_> {
                     (import_prefix, path)
                 };
 
+                let entry_point_url = |source_index: u32| {
+                    let entry_point =
+                        entry_point_chunks_for_scb[source_index as usize].load(Ordering::Relaxed);
+                    let output = &chunks[entry_point as usize].final_rel_path;
+                    entry_point_url(bun_paths::dirname_or_root(&chunk.final_rel_path), output)
+                };
+
                 let urls_for_css: &[&[u8]] = if standalone_chunk_contents.is_some() {
                     linker_graph.ast.items_url_for_css()
                 } else {
@@ -535,6 +542,9 @@ impl ChunkOutput<'_, '_> {
                     match piece.query.kind() {
                         QueryKind::ChunkId => {
                             count += chunks[piece.query.index() as usize].id().len()
+                        }
+                        QueryKind::EntryPointUrl => {
+                            count += entry_point_url(piece.query.index()).len()
                         }
                         QueryKind::Chunk
                         | QueryKind::Asset
@@ -594,7 +604,9 @@ impl ChunkOutput<'_, '_> {
                                     );
                                     continue;
                                 }
-                                QueryKind::None | QueryKind::ChunkId => unreachable!(),
+                                QueryKind::None | QueryKind::ChunkId | QueryKind::EntryPointUrl => {
+                                    unreachable!()
+                                }
                             };
 
                             let (prefix, reference) = reference_to(file_path, piece.query);
@@ -632,6 +644,15 @@ impl ChunkOutput<'_, '_> {
                             if enable_source_map_shifts {
                                 shift.before.advance(chunk.unique_key);
                                 shift.after.advance(&bytes[..len]);
+                                shifts.push(shift);
+                            }
+                        }
+                        QueryKind::EntryPointUrl => {
+                            let url = entry_point_url(piece.query.index());
+                            total_buf.extend_from_slice(&url);
+                            if enable_source_map_shifts {
+                                shift.before.advance(chunk.unique_key);
+                                shift.after.advance(&url);
                                 shifts.push(shift);
                             }
                         }
@@ -861,6 +882,9 @@ pub enum QueryKind {
     ChunkId = 5,
     /// Given the source index of a WebAssembly file, print what the chunk imports or fetches its copy by
     ModuleSource = 6,
+    /// Given the source index of an entry point, print the URL of its output, relative to the
+    /// URL of this chunk. See `entry_point_url`.
+    EntryPointUrl = 7,
 }
 
 impl QueryKind {
@@ -875,6 +899,7 @@ impl QueryKind {
             QueryKind::HtmlImport => b'H',
             QueryKind::ChunkId => b'I',
             QueryKind::ModuleSource => b'M',
+            QueryKind::EntryPointUrl => b'E',
             QueryKind::None => unreachable!(),
         }
     }
@@ -889,9 +914,30 @@ impl QueryKind {
             b'H' => Some(QueryKind::HtmlImport),
             b'I' => Some(QueryKind::ChunkId),
             b'M' => Some(QueryKind::ModuleSource),
+            b'E' => Some(QueryKind::EntryPointUrl),
             _ => None,
         }
     }
+}
+
+/// The relative URL of the output file `output` for a chunk in `chunk_dir`. It is for
+/// `new URL(.., import.meta.url)`, and `Bun.fileURLToPath` makes the path of the file of it
+/// again. The URL is where the file is, which `publicPath` does not tell. Every byte that a URL
+/// or a string literal gives a meaning is written as `%XX`.
+fn entry_point_url(chunk_dir: &[u8], output: &[u8]) -> Vec<u8> {
+    let chunk_dir = if chunk_dir == b"." { b"" } else { chunk_dir };
+    let path = Path::relative(chunk_dir, output).into_portable();
+    let [dot_slash, path] = cheap_prefix_normalizer(b"", &path);
+    let mut url = dot_slash.to_vec();
+    for &byte in path {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
+            url.push(byte);
+        } else {
+            let hex = bun_core::fmt::hex2_upper(byte);
+            url.extend_from_slice(&[b'%', hex[0], hex[1]]);
+        }
+    }
+    url
 }
 
 /// Length of the lowercase-hex `unique_key` prefix (16 nibbles of a `u64`).

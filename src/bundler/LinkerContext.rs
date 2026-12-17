@@ -1050,6 +1050,8 @@ pub(crate) struct LinkerOptions<'l> {
     pub(crate) input_source_maps: bool,
     pub(crate) target: Target,
     pub(crate) compile_mode: CompileMode,
+    /// See `BundleOptions::inline_entrypoint_import_meta_main`.
+    pub(crate) inline_entrypoint_import_meta_main: bool,
     pub(crate) metafile: bool,
 
     pub(crate) mode: LinkerOptionsMode,
@@ -1104,6 +1106,7 @@ impl<'l> LinkerOptions<'l> {
             abs_paths: options.output.abs_paths,
             target: options.target,
             compile_mode: options.compile_mode,
+            inline_entrypoint_import_meta_main: options.inline_entrypoint_import_meta_main,
             metafile: options.metafile,
             mode: LinkerOptionsMode::Bundle,
             public_path: &options.public_path,
@@ -1808,6 +1811,80 @@ impl<'a> LinkerContext<'_, 'a> {
         }
     }
 
+    /// What `import.meta.main` is in the code of `source_index` that `chunk` gets. A file is the
+    /// main module only as the entry point of the output that runs. Only an entry point still
+    /// has the read here: the parser made `false` of the others (`parse_time_main`).
+    pub(crate) fn main_read<'b>(
+        &self,
+        source_index: u32,
+        chunk: &Chunk,
+        arena: &'b Bump,
+    ) -> js_printer::MainRead<'b> {
+        use js_printer::MainRead;
+        if self.options.inline_entrypoint_import_meta_main {
+            // The build starts its first entry point itself, and no output runs by its path.
+            let first = self.graph.entry_points.items_source_index().first();
+            return MainRead::Literal(if chunk.is_entry_point() {
+                chunk.is_entry_point_file(source_index)
+            } else {
+                first == Some(&source_index)
+            });
+        }
+        if chunk.is_entry_point_file(source_index) {
+            return MainRead::Own;
+        }
+        // The output of another entry point has a copy of the file.
+        if chunk.is_entry_point() || !self.is_user_entry_point(source_index) {
+            return MainRead::Literal(false);
+        }
+        if self.main_read_is_entry_output(source_index, chunk) {
+            let key = crate::chunk::UniqueKey {
+                prefix: self.bundle.unique_key,
+                kind: crate::chunk::QueryKind::EntryPointUrl,
+                index: source_index,
+            };
+            let unique_key = arena.alloc_slice_copy(format!("{key}").as_bytes());
+            return MainRead::EntryOutput { unique_key };
+        }
+        // Node.js and a browser have no `Bun.main` to compare with. The chunk asks for itself,
+        // and it is never the file that runs.
+        MainRead::Own
+    }
+
+    fn is_user_entry_point(&self, source_index: u32) -> bool {
+        self.graph.files.items_entry_point_kind()[source_index as usize]
+            == EntryPoint::Kind::UserSpecified
+    }
+
+    /// Code splitting moved the entry point `source_index` out of its output into `chunk`,
+    /// which that output imports, and so does every other entry point that reaches the file.
+    /// `main_read` is a `MainRead::EntryOutput` then.
+    fn main_read_is_entry_output(&self, source_index: u32, chunk: &Chunk) -> bool {
+        !self.options.inline_entrypoint_import_meta_main
+            && !chunk.is_entry_point()
+            && self.is_user_entry_point(source_index)
+            && self.graph.ast.items_target()[source_index as usize].is_bun()
+            && self.options.output_format == Format::Esm
+    }
+
+    /// A `MainRead::EntryOutput` prints the globals `Bun` and `URL` by name, so no binding of
+    /// a chunk with one may have those names.
+    pub(crate) fn reserve_names_of_main_read(
+        &self,
+        chunk: &Chunk,
+        files_in_chunk: &[u32],
+        reserved_names: &mut bun_collections::StringHashMap<u32>,
+    ) {
+        let flags = self.graph.ast.items_flags();
+        if files_in_chunk.iter().any(|&file| {
+            flags[file as usize].contains(AstFlags::HAS_IMPORT_META_MAIN)
+                && self.main_read_is_entry_output(file, chunk)
+        }) {
+            reserved_names.put(b"Bun", 1);
+            reserved_names.put(b"URL", 1);
+        }
+    }
+
     pub(crate) fn print_code_for_file_in_chunk_js(
         &self,
         r: renamer::Renamer,
@@ -1822,6 +1899,7 @@ impl<'a> LinkerContext<'_, 'a> {
         source_index: Index,
         source: &Source,
         module_info: Option<&mut crate::analyze_transpiled_module::ModuleInfo>,
+        main_read: js_printer::MainRead<'_>,
     ) -> js_printer::PrintResult {
         let parts_to_print = &[Part {
             stmts: bun_ast::StoreSlice::new_mut(out_stmts),
@@ -1888,6 +1966,7 @@ impl<'a> LinkerContext<'_, 'a> {
                 && self.options.output_format == Format::Cjs,
             print_dce_annotations: self.options.emit_dce_annotations,
             has_run_symbol_renamer: true,
+            main_read,
             inline_script: ast.target == Target::Browser,
 
             to_esm_ref,
@@ -2071,7 +2150,7 @@ impl<'a> LinkerContext<'_, 'a> {
                         crate::chunk::QueryKind::Chunk | crate::chunk::QueryKind::ChunkId => {
                             out.push(piece.query.index())
                         }
-                        crate::chunk::QueryKind::Scb => {
+                        crate::chunk::QueryKind::Scb | crate::chunk::QueryKind::EntryPointUrl => {
                             out.push(
                                 self.graph.files.items_entry_point_chunk_index()
                                     [piece.query.index() as usize]
@@ -4614,7 +4693,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             match kind {
                 crate::chunk::QueryKind::Asset
                 | crate::chunk::QueryKind::ModuleSource
-                | crate::chunk::QueryKind::Scb => {
+                | crate::chunk::QueryKind::Scb
+                | crate::chunk::QueryKind::EntryPointUrl => {
                     if index >= self.graph.files.len() {
                         if cfg!(debug_assertions) {
                             bun_core::debug_warn!("Invalid output piece boundary");

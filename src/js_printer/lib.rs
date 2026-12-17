@@ -1380,6 +1380,21 @@ impl OnSourceMapChunk for core::cell::Cell<Option<SourceMap::Chunk>> {
 // ───────────────────────────────────────────────────────────────────────────
 use js_ast::{CommonJSNamedExports, TsEnumsMap};
 
+/// Whether the file that reads `import.meta.main` is the main module. A bundler output can hold
+/// the code of several entry points, so the linker decides this for each file it prints.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MainRead<'a> {
+    /// The printed code asks its own module at run time, as `import.meta.main` or as
+    /// `require.main == module`.
+    Own,
+    /// The build knows the answer.
+    Literal(bool),
+    /// The file is an entry point, and its code is in a chunk that other entry points load
+    /// too. It is the main module when its entry point's output is what Bun was started with.
+    /// The linker puts the path from this chunk to that output in place of the unique key.
+    EntryOutput { unique_key: &'a [u8] },
+}
+
 /// Where hmr-module.ts gets the bytes of a WebAssembly file.
 pub enum DevServerWasmFile {
     Fetched,
@@ -1440,6 +1455,9 @@ pub struct Options<'a> {
     /// `Infinity` and `undefined`, so the printer may emit those globals as
     /// bare identifiers without a user binding shadowing them.
     pub has_run_symbol_renamer: bool,
+
+    /// What an `EImportMetaMain` prints as.
+    pub main_read: MainRead<'a>,
 
     pub require_or_import_meta_source: Option<&'a dyn RequireOrImportMetaSource>,
 
@@ -1525,6 +1543,7 @@ impl<'a> Default for Options<'a> {
             code_coverage: false,
             inline_require_and_import_errors: true,
             has_run_symbol_renamer: false,
+            main_read: MainRead::Own,
             require_or_import_meta_source: None,
             input_module_type: bundle_opts::ModuleType::Unknown,
             module_type: bundle_opts::Format::Esm,
@@ -3715,6 +3734,23 @@ pub(crate) mod __gated_printer {
                     }
                 }
                 ExprData::EImportMetaMain(data) => {
+                    match self.options.main_read {
+                        MainRead::Own => {}
+                        MainRead::Literal(is_main) => {
+                            let value = is_main != data.inverted;
+                            let data = ExprData::EBoolean(E::Boolean { value });
+                            let loc = expr.loc;
+                            return self.print_expr(Expr { data, loc }, level, in_flags);
+                        }
+                        MainRead::EntryOutput { unique_key } => {
+                            return self.print_main_read_of_entry_output(
+                                unique_key,
+                                data.inverted,
+                                expr.loc,
+                                level,
+                            );
+                        }
+                    }
                     let has_import_meta_main = match self.options.module_type {
                         bundle_opts::Format::Esm => self.options.target != bun_ast::Target::Node,
                         // Bun loads an IIFE that was built for it as an ES module
@@ -4849,6 +4885,48 @@ pub(crate) mod __gated_printer {
                         ));
                     }
                 }
+            }
+        }
+
+        /// `MainRead::EntryOutput`. The linker reserves `Bun` and `URL` in a chunk that prints this.
+        #[inline(never)]
+        fn print_main_read_of_entry_output(
+            &mut self,
+            unique_key: &[u8],
+            inverted: bool,
+            loc: bun_ast::Loc,
+            level: Level,
+        ) {
+            // "a ?? b && c" is a syntax error.
+            let wrap = level.gte(if inverted {
+                Level::Prefix
+            } else {
+                Level::NullishCoalescing
+            });
+            if wrap {
+                self.print(b"(");
+            }
+            if inverted {
+                self.add_source_mapping(loc);
+                self.print(b"!(");
+            } else {
+                self.print_space_before_identifier();
+                self.add_source_mapping(loc);
+            }
+            if let Some(mi) = self.module_info() {
+                mi.flags.contains_import_meta = true;
+            }
+            // A Worker has the `Bun.main` of the process, and its own main module is not this one.
+            self.print(b"Bun.isMainThread");
+            self.print_whitespacer(ws!(b" && Bun.main === Bun.fileURLToPath("));
+            self.print(b"new URL(\"");
+            self.print(unique_key);
+            self.print_whitespacer(ws!(b"\", import.meta.url))"));
+            if inverted {
+                self.print(b")");
+            }
+            if wrap {
+                self.print(b")");
             }
         }
 

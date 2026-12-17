@@ -5,6 +5,7 @@
 #define EXPORT __declspec(dllexport)
 #define nap() Sleep(1)
 #else
+#include <pthread.h>
 #include <unistd.h>
 #define EXPORT __attribute__((visibility("default")))
 #define nap() usleep(200)
@@ -29,6 +30,27 @@ EXPORT int call_back(const char *text, int times, int (*callback)(const char *))
     sum += callback(text);
   return sum;
 }
+
+// It sleeps because nothing tells when the main thread has found its event loop empty.
+#ifdef _WIN32
+static DWORD WINAPI wait_and_call(void *callback) {
+  Sleep(200);
+  ((void (*)(void))callback)();
+  return 0;
+}
+EXPORT void call_back_later(void *callback) { CloseHandle(CreateThread(0, 0, wait_and_call, callback, 0, 0)); }
+#else
+static void *wait_and_call(void *callback) {
+  usleep(200 * 1000);
+  ((void (*)(void))callback)();
+  return 0;
+}
+EXPORT void call_back_later(void *callback) {
+  pthread_t thread;
+  if (!pthread_create(&thread, 0, wait_and_call, callback))
+    pthread_detach(thread);
+}
+#endif
 
 EXPORT int call_back_from_large_frame(int (*callback)(const char *)) {
   char frame[32 * 1024] = "";

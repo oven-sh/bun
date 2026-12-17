@@ -141,6 +141,7 @@ async function main(): Promise<void> {
       // Not after a signal.
       if (exitCode > 0 && exitCode < 128 && unusableKey(first.buildDir) !== unusable) {
         status(`[engine] Compiling it instead. Delete ${first.abs(unusableFile)} to try the archive again.`);
+        checkEngineGenerators();
         output = "";
         exitCode = await attempt(configureAgain());
       }
@@ -193,10 +194,7 @@ async function main(): Promise<void> {
       });
       if (found.status === 0) result = configure(cfg, toolchain);
     }
-    if (!asking && cfg.webkit === "local" && !result.output.engine?.fromArchive) {
-      // Not every target needs ruby: `codegen` does not.
-      checkEngineGenerators(configureOnly || args.targets.length > 0 ? ["perl"] : ["perl", "ruby"]);
-    }
+    if (!asking && cfg.webkit === "local" && !result.output.engine?.fromArchive) checkEngineGenerators();
     const written = writeFiles(result.graph);
     return {
       ...result,

@@ -304,6 +304,13 @@ test.concurrent.skipIf(isWindows)(
       exitCode: 1,
     });
     expect(read(tests)).toEqual(upstreamTests);
+
+    write(r.vendor, { "Tools/Scripts/compare-jsc-generators.ts": `console.log("they differ"); process.exit(1);\n` });
+    expect(await r.jscTest("--suite=checks")).toEqual({
+      stdout: expect.stringContaining("\nthey differ\n"),
+      stderr: expect.stringMatching(/^Failed: .*the TypeScript generators against the Ruby ones/m),
+      exitCode: 1,
+    });
   },
   timeout,
 );

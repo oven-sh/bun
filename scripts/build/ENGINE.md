@@ -6,7 +6,7 @@ archive of what that compile writes. Every other command of the build is the sam
 | Build                                           | Engine                                         |
 | ----------------------------------------------- | ---------------------------------------------- |
 | `vendor/jsc` and its flags as on `main`         | unpacked from the store                        |
-| Edited, not published yet, or store not reached | compiled, which needs `ruby` and `perl`        |
+| Edited, not published yet, or store not reached | compiled, which needs `perl`                   |
 | A release, or `--engine-store=off`              | compiled                                       |
 | `--webkit=prebuilt`                             | oven-sh/WebKit's tarball; ignores `vendor/jsc` |
 

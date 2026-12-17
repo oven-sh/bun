@@ -28,11 +28,17 @@ CI runs them for a pull request that changes the engine, its tests or how it is 
 
 | Step          | For                                     | What                                                          |
 | ------------- | --------------------------------------- | ------------------------------------------------------------- |
-| `jsc-build`   | Linux x64 and arm64, plain and hardened | Links the programs, then `--suite=checks` on the machine code |
+| `jsc-build`   | Linux x64 and arm64, plain and hardened | Links the programs, then `--suite=checks`                     |
 | `jsc-test`    | The same four                           | The other suites                                              |
 | `jsc-symbols` | Every target that ships, except Windows | `--symbols` on `bun-profile`                                  |
 
 None of these has assertions. A harmless row of "structures decoded behind calls" goes in `Tools/Scripts/aot/structures-decoded-behind-calls-expected.txt`, with its reason.
+
+## Generators
+
+The build runs TypeScript ports of upstream's Ruby generators. Under `Source/JavaScriptCore` they are `offlineasm/*.ts`, `generator/*.ts`, `b3/air/opcode_generator.ts`, `Scripts/generate-web-preference-options.ts` (for WTF's `GeneratePreferences.rb`) and, for GCC, `Scripts/postprocess-asm.ts` and `Scripts/resolve-asm-file-conflicts.ts`.
+
+The Ruby stays, so that upstream's changes merge. **A change to it does nothing until it is made in the `.ts` too**, except in `bytecode/BytecodeList.rb` and the `DSL::types` of `generator/main.rb`, which are read as data. `bun vendor/jsc/Tools/Scripts/compare-jsc-generators.ts` (needs `ruby`, no build) fails where their outputs differ, and so does `--suite=checks`. Neither compares the ARM64E, RISCV64 and C_LOOP backends or the two scripts for GCC.
 
 ## Upstream
 

@@ -799,7 +799,7 @@ function checkoutLists(wk: WebKitBuild): WebKitLists {
     hint: "Bun needs a checkout whose JavaScriptCore has the AoT compiler: update $BUN_WEBKIT_PATH or vendor/jsc",
   });
   assert(existsSync(join(wk.JSC, "offlineasm", "asm.ts")), "this WebKit checkout has no offlineasm/asm.ts", {
-    hint: "Bun needs a checkout whose JavaScriptCore has its generators in TypeScript: update $BUN_WEBKIT_PATH or vendor/WebKit",
+    hint: "Bun needs a checkout whose JavaScriptCore has its generators in TypeScript: update $BUN_WEBKIT_PATH or vendor/jsc",
   });
   return lists;
 }

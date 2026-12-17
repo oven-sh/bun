@@ -736,7 +736,7 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
   test("a checkout whose generators are only in Ruby says so", () => {
     expect(configureError(checkoutWith({ "offlineasm/asm.ts": undefined }))).toEqual({
       message: "this WebKit checkout has no offlineasm/asm.ts",
-      hint: "Bun needs a checkout whose JavaScriptCore has its generators in TypeScript: update $BUN_WEBKIT_PATH or vendor/WebKit",
+      hint: "Bun needs a checkout whose JavaScriptCore has its generators in TypeScript: update $BUN_WEBKIT_PATH or vendor/jsc",
     });
   });
 

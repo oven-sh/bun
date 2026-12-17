@@ -9,6 +9,7 @@ import { parseArgs } from "node:util";
 import { testedBuildPath, type TestedBuild } from "./build/jsc-tests.ts";
 import { jscTestsPath, jscTreePath } from "./build/jsc-tree.ts";
 import { lockBuildDir } from "./build/lock.ts";
+import { findBun } from "./build/tools.ts";
 import { escapeHtml, isBuildkite, markBuildkiteStepReported, reportAnnotationToBuildkite } from "./buildkite.ts";
 import { checkOutTests, fail, repo } from "./jsc-upstream.ts";
 
@@ -16,7 +17,7 @@ const usage = `usage: bun run jsc:test [filter] [options] [--<option of scripts/
 
   filter            Part of a test's name. For JSTests a regular expression, for names like stress/big-int-mod.js.ftl-eager.
                     One that starts with its collection (stress/, modules.yaml/) is faster, and looks only there
-  --suite=<a,b>     JSTests, testaot, testb3, testair, testmasm, testFFI, TestWTF, checks (of the machine code).
+  --suite=<a,b>     JSTests, testaot, testb3, testair, testmasm, testFFI, TestWTF, checks (generators, machine code).
                     The default is all of them, or JSTests with a filter
   --skip=<a,b>      Not these suites
   --quick           JSTests in a few of their modes, without the slow ones
@@ -197,12 +198,24 @@ async function checkSymbols(executable: string): Promise<void> {
   );
 }
 
+async function checkGenerators(): Promise<void> {
+  const bun = findBun(process.platform === "darwin" ? "darwin" : "linux");
+  await step("syntax and imports of the generators that no build runs", async () => {
+    const jsc = join(repo, jscTreePath, "Source", "JavaScriptCore");
+    // asm.ts for the ARM64E, RISCV64 and C_LOOP backends, which it imports only when asked for them.
+    const scripts = ["offlineasm/asm.ts", "Scripts/postprocess-asm.ts"].map(script => join(jsc, script));
+    await run("bundle-generators", [bun, "build", "--target=bun", "--outdir=run/generators", ...scripts]);
+    return "they bundle";
+  });
+  await step("offlineasm's signing", () => runTool(bun, "aot/test-offlineasm-signing.ts"));
+  await step("offlineasm's BTI", () => runTool(bun, "aot/test-offlineasm-bti.ts"));
+  await step("the TypeScript generators against the Ruby ones", () => runTool(bun, "compare-jsc-generators.ts"));
+}
+
 async function checkMachineCode(build: TestedBuild): Promise<void> {
   if (build.nm !== undefined) process.env.PATH = dirname(build.nm) + delimiter + process.env.PATH;
   const jsc = programOf(build, "jsc");
   await checkSymbols(jsc);
-  await step("offlineasm's signing", () => runTool("ruby", "aot/test-offlineasm-signing.rb"));
-  await step("offlineasm's BTI", () => runTool("ruby", "aot/test-offlineasm-bti.rb"));
   if (build.abi === "gnu" && !build.debug) {
     await step("assertions of libstdc++ in aot/", () =>
       refuseSymbols(
@@ -252,6 +265,7 @@ async function buildAndTest(): Promise<void> {
   await lockBuildDir(tests, console.log);
   console.log(`--- Checking the tests out in ${jscTestsPath}`);
   checkOutTests(tests);
+  if (names.includes("checks") && !values["build-only"]) await checkGenerators();
 
   if (!values["no-build"]) {
     const targets = [...new Set(names.flatMap(name => suites[name]?.programs ?? ["jsc"]))];

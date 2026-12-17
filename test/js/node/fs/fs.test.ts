@@ -4100,6 +4100,47 @@ describe("rm", () => {
   );
 });
 
+// https://github.com/oven-sh/bun/issues/47420
+it.concurrent.each([
+  [`fs.rmSync("")`, "ENOENT lstat"],
+  [`fs.rmSync("", { force: true })`, "ok"],
+  [`fs.rmSync("", { recursive: true })`, "ENOENT lstat"],
+  [`fs.rmSync("", { recursive: true, force: true })`, "ok"],
+  [`util.promisify(fs.rm)("", { recursive: true })`, "ENOENT lstat"],
+  [`util.promisify(fs.rm)("", { recursive: true, force: true })`, "ok"],
+  [`fs.promises.rm("", { recursive: true })`, "ENOENT lstat"],
+  [`fs.promises.rm("", { recursive: true, force: true })`, "ok"],
+  [`fs.rmdirSync("", { recursive: true })`, "ENOENT lstat"],
+  [`util.promisify(fs.rmdir)("", { recursive: true })`, "ENOENT lstat"],
+  [`fs.promises.rmdir("", { recursive: true })`, "ENOENT lstat"],
+  [`fs.readdirSync("")`, "ENOENT scandir"],
+  [`fs.readdirSync("", { withFileTypes: true })`, "ENOENT scandir"],
+  [`fs.readdirSync("", { recursive: true })`, "ENOENT scandir"],
+  [`util.promisify(fs.readdir)("")`, "ENOENT scandir"],
+  [`fs.promises.readdir("")`, "ENOENT scandir"],
+  [`fs.promises.readdir("", { recursive: true })`, expect.stringMatching(/^ENOENT /)],
+  [`fs.writeFileSync("", "")`, "ENOENT open"],
+])("an empty path is not the working directory: %s", async (call, result) => {
+  using dir = tempDir("fs-empty-path", { "a.txt": "", "sub/b.txt": "" });
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `Promise.try(() => ${call}).then(() => console.log("ok"), error => console.log(error.code, error.syscall))`,
+    ],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({
+    entries: readdirSync(String(dir), { recursive: true }).sort(),
+    result: stdout.trim(),
+    stderr,
+    exitCode,
+  }).toEqual({ entries: ["a.txt", "sub", join("sub", "b.txt")], result, stderr: "", exitCode: 0 });
+});
+
 describe("rmdir", () => {
   it("does not remove a file", done => {
     const path = `${tmpdir()}/${Date.now()}.rm.txt`;

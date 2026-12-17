@@ -4129,11 +4129,14 @@ fn parse_node_module_flags(args: &clap::Args<clap::Help>, cwd: &[u8]) {
         args.flag(b"--require-module") || args.flag(b"--experimental-require-module"),
         args.flag(b"--no-require-module") || args.flag(b"--no-experimental-require-module"),
     ) {
-        (false, false) => None,
-        (true, true) => {
-            Some(node_options::process_flag("--require-module") == node_options::Flag::On)
+        (false, false) => RequireModule::Default,
+        (true, false) => RequireModule::LikeNode,
+        (true, true)
+            if node_options::process_flag("--require-module") == node_options::Flag::On =>
+        {
+            RequireModule::LikeNode
         }
-        (enables, _) => Some(enables),
+        (_, true) => RequireModule::Disabled,
     };
     bun_removable_features::call_removable!(
         RuntimeTranspiler,
@@ -4149,7 +4152,7 @@ fn parse_node_module_flags(args: &clap::Args<clap::Help>, cwd: &[u8]) {
 fn parse_flags_for_uncompiled_code(
     args: &clap::Args<clap::Help>,
     cwd: &[u8],
-    require_module: Option<bool>,
+    require_module: bun_core::node_module_flags::RequireModule,
 ) {
     use bun_core::node_module_flags::*;
     use core::sync::atomic::Ordering::Relaxed;
@@ -4159,9 +4162,9 @@ fn parse_flags_for_uncompiled_code(
     }
     let prints_tla = args.flag(b"--experimental-print-required-tla");
     Bun__Node__PrintRequiredTLA.store(prints_tla, Relaxed);
-    if require_module == Some(false) {
+    if require_module == RequireModule::Disabled {
         RequireModule::Disabled.set();
-    } else if prints_tla || require_module == Some(true) {
+    } else if prints_tla || require_module == RequireModule::LikeNode {
         RequireModule::LikeNode.set();
     }
     match args.option(b"--trace-require-module") {

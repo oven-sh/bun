@@ -465,7 +465,7 @@ pub(crate) fn data_value_from_expr<'s>(
     Ok(builder.finish())
 }
 
-/// JSON that has the type of `value`. What JSON lacks, like a date in TOML, is `{}`.
+/// JSON of the same type as `value`, with one array item per shape. What JSON lacks, like a TOML date, is `{}`.
 pub(crate) fn write_json_with_type_of(
     value: &Data,
     depth: u8,

@@ -20,6 +20,7 @@ enum CandidateKind {
     HandedOn,
     NamedByArguments,
     NeededOnDisk,
+    Started,
 }
 
 #[derive(Copy, Clone)]
@@ -89,7 +90,18 @@ pub(super) fn collect_candidates(
         return;
     }
     if needs_paths_on_disk(inputs, callee) {
-        add_operands_needed_on_disk(inputs, callee, hir.ids(call.args), candidates);
+        let mut operands = hir.ids(call.args);
+        if starts_program(inputs, callee)
+            && let Some(program) = operands.next()
+            && leads_to_own_folder(inputs, program, LONGEST_CHAIN)
+        {
+            candidates.push(Candidate {
+                operand: program,
+                callee: Some(callee),
+                kind: CandidateKind::Started,
+            });
+        }
+        add_operands_needed_on_disk(inputs, callee, operands, candidates);
         return;
     }
     if matches!(hir[e].kind, ExprKind::New(_))
@@ -215,7 +227,7 @@ pub(super) fn find_named_paths(
     named: &mut Vec<NamedPath>,
 ) {
     let receiver = match candidate.kind {
-        CandidateKind::NamedByArguments => None,
+        CandidateKind::NamedByArguments | CandidateKind::Started => None,
         CandidateKind::HandedOn | CandidateKind::NeededOnDisk => find_receiver(inputs, candidate),
     };
     let is_passed_to_package =
@@ -226,6 +238,8 @@ pub(super) fn find_named_paths(
         true => DiskUse::WorkingFolder,
         false => DiskUse::Path,
     });
+    let is_started = candidate.kind == CandidateKind::Started;
+    let needed_on_disk = needed_on_disk.or_else(|| is_started.then_some(DiskUse::Program));
     let mut add = |operand: ExprId, path: Atom| {
         named.push(NamedPath {
             operand,
@@ -240,7 +254,9 @@ pub(super) fn find_named_paths(
             Some(DiskUse::WorkingFolder) => {
                 texts.find_module_relative_reads(candidate.operand).paths
             }
-            Some(DiskUse::Path) | None => texts.find_files_named(candidate.operand),
+            Some(DiskUse::Path | DiskUse::Program) | None => {
+                texts.find_files_named(candidate.operand)
+            }
         };
         for path in paths {
             add(candidate.operand, path);
@@ -429,6 +445,24 @@ fn starts_process(inputs: &ScanInputs<'_, '_>, callee: ExprId) -> bool {
     names_function_of(inputs, maker, &MODULES_OF_PROMISES)
         && (hir.ids(call.args).next())
             .is_some_and(|it| names_function_of(inputs, it, &MODULES_OF_PROCESSES))
+}
+
+/// The first argument of a call of `callee` is the file of a program, and not a command for a shell.
+fn starts_program(inputs: &ScanInputs<'_, '_>, callee: ExprId) -> bool {
+    const FUNCTIONS: [&[u8]; 4] = [b"execFile", b"execFileSync", b"spawn", b"spawnSync"];
+    let &ScanInputs {
+        hir, bound, atoms, ..
+    } = inputs;
+    let is_module = |specifier: Atom| MODULES_OF_PROCESSES.contains(&atoms.bytes(specifier));
+    let find_constant = |e| find_constant(inputs, e);
+    let passes = Passes {
+        awaited_imports: true,
+        wrappers: true,
+        variables_assigned_once: false,
+    };
+    let callee = skip_to_called(hir, hir.skip_type_assertions(callee));
+    find_members_below_module(hir, bound, callee, &find_constant, &is_module, passes)
+        .is_some_and(|names| names.iter().any(|it| FUNCTIONS.contains(&atoms.bytes(*it))))
 }
 
 fn becomes_working_folder(inputs: &ScanInputs<'_, '_>, candidate: Candidate) -> bool {

@@ -1248,6 +1248,92 @@ describe("Bun.Transpiler", () => {
       exp("namespace x { export const y = 1; } await 1;", "var x;\n((x) => {\n  x.y = 1;\n})(x ||= {});\nawait 1");
     });
 
+    describe.each([
+      ["namespace x { export const y = VALUE }", "x.y"],
+      ["namespace x.z { export const y = VALUE }", "x.z.y"],
+      ["namespace x { export namespace z { export const y = VALUE } }", "x.z.y"],
+      ["enum x { y = VALUE }", "x.y"],
+      ["namespace x { export enum z { y = VALUE } }", "x.z.y"],
+    ])("this in %s", (container, result) => {
+      it.each([
+        "new (class { n = 1; m(a = this.n) { return a } })().m()",
+        "(class { static n = 1; static m(a = this.n) { return a } }).m()",
+        "new (class { n = 1; #m(a = this.n) { return a } m() { return this.#m() } })().m()",
+        "new (class { n = 1; *m(a = this.n) { yield a } })().m().next().value",
+        "new (class { n = 1; constructor(public a = this.n) {} })().a",
+        "Object.assign(new (class { n = 1; a; set m({ a = this.n }) { this.a = a } })(), { m: {} }).a",
+        "({ n: 1, m(a = this.n) { return a } }).m()",
+        "Object.assign({ n: 1, a: 0, set m([a = this.n]) { this.a = a } }, { m: [] }).a",
+        "(function (this: any, a = this.n) { return a }).call({ n: 1 })",
+        "(function (this: any, { [this.k]: a }) { return a }).call({ k: 'n' }, { n: 1 })",
+        "(function (this: any, ...[a = this.n]) { return a }).call({ n: 1 })",
+        "(function (this: any, a = () => this.n) { return a() }).call({ n: 1 })",
+        "(function (this: any, a = (b = this.n) => b) { return a() }).call({ n: 1 })",
+        "(function (this: any, a = <T,>(b = this.n) => b) { return a() }).call({ n: 1 })",
+        "(function (this: any, a = true ? (b): any => this.n : 0) { return a() }).call({ n: 1 })",
+        "(function (this: any, a = class extends this.B {}) { return a.n }).call({ B: class { static n = 1 } })",
+        "(function (this: any, a = { [this.k]: 1 }) { return a.n }).call({ k: 'n' })",
+        "(() => { function f(this: any, a = this.n) { return a } return f.call({ n: 1 }) })()",
+        "((a = function (this: any, b = this.n) { return b }) => a.call({ n: 1 }))()",
+        "(false ? (b) : c => function (this: any, a = this.n) { return a })().call({ n: 1 })",
+      ])("is the receiver in the parameters of %s", value => {
+        expect(new Function(`${ts.parsed(container.replace("VALUE", value))}; return ${result}`)()).toBe(1);
+      });
+
+      it.each([
+        "(a = this) => a",
+        "async (a = this) => a",
+        "<T,>(a = this) => a",
+        "({ a = this }) => a",
+        "(a = function (b = 1) {}, c = this) => a",
+        "[function (a = 1) {}, this]",
+        "[{ m(a = 1) {} }, this]",
+        "[x ? (b) : c => function (a = 1) {}, this]",
+        "{ [this.k](a = 1) {} }",
+        "class { m(a = 1) {} [this.k]() {} }",
+        "class extends this.B { m(a = 1) {} }",
+        "class { @d(this) m(a = 1) {} }",
+        "function (a = () => { enum z { y = this } }) {}",
+      ])("is rejected in %s", value => {
+        ts.expectParseError(container.replace("VALUE", value), 'Cannot use "this" here');
+      });
+    });
+
+    it("allows this in the parameters of a declaration in a namespace", () => {
+      ts.expectPrinted_(
+        "namespace x { export function f(this: any, a = this.n) {} }",
+        "var x;\n((x) => {\n  function f(a = this.n) {}\n  x.f = f;\n})(x ||= {})",
+      );
+      ts.expectPrinted_(
+        "namespace x { export class C { m(a = this.n) {} } }",
+        "var x;\n((x) => {\n\n  class C {\n    m(a = this.n) {}\n  }\n  x.C = C;\n})(x ||= {})",
+      );
+      ts.expectParseError("namespace x { function f(a = 1) {} this }", 'Cannot use "this" here');
+      ts.expectParseError("namespace x { function f(a?): void; function f(a) {} this }", 'Cannot use "this" here');
+    });
+
+    it.each([true, false])("this in a namespace with experimentalDecorators: %p", experimentalDecorators => {
+      const transpiler = new Bun.Transpiler({
+        loader: "ts",
+        tsconfig: { compilerOptions: { experimentalDecorators } },
+      });
+      const errors = member => {
+        try {
+          transpiler.transformSync(`namespace x { export class C { ${member} } }`);
+          return [];
+        } catch (e) {
+          return (e.errors ?? [e]).map(it => it.message);
+        }
+      };
+      expect(errors("m(@d() a = this) {}")).toEqual([]);
+      expect(errors("m(@d() a, b = this) {}")).toEqual([]);
+      expect(errors("@d() m(a = this) {}")).toEqual([]);
+      expect(errors("m(@d(function (b = this) {}) a) {}")).toEqual([]);
+      expect(errors("m(@d(this) a) {}")).toEqual(['Cannot use "this" here']);
+      expect(errors("m(a = this, @d(() => this) b) {}")).toEqual(['Cannot use "this" here']);
+      expect(errors("constructor(@d(this) a) {}")).toEqual(['Cannot use "this" here']);
+    });
+
     it("doesn't crash with functions assigned to enum values", () => {
       const exp = ts.expectPrinted_;
 

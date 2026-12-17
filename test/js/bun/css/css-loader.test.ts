@@ -70,7 +70,7 @@ async function run(cwd: string, ...args: string[]) {
 describe.concurrent("css module names", () => {
   const files = {
     "package.json": `{ "name": "root" }`,
-    "packages/ui/package.json": `{ "name": "ui" }`,
+    "packages/ui/package.json": `{ "private": true }`,
     "packages/ui/src/package.json": `{ "type": "module" }`,
     "packages/ui/src/a.module.css": ".a { composes: b from '../b.module.css' }",
     "packages/ui/b.module.css": ".b { color: red }",

@@ -57,15 +57,10 @@ impl HashedBelow {
         dir_of_file
             .and_then(|dir| host.transpiler().resolver.read_dir_info_ignore_error(dir))
             .and_then(|dir| {
-                let mut packages = core::iter::successors(Some(dir), |dir| dir.parent)
-                    .filter_map(|dir| Some((dir, dir.package_json?)));
-                let nearest = packages.next()?;
-                // One without a name may only set the "type" of the files in a folder of a package.
-                core::iter::once(nearest)
-                    .chain(packages)
-                    .find(|(_, package_json)| !package_json.name.is_empty())
-                    .or(Some(nearest))
-                    .map(|(dir, _)| dir)
+                core::iter::successors(Some(dir), |dir| dir.parent).find(|dir| {
+                    dir.package_json
+                        .is_some_and(|package_json| !package_json.only_sets_type)
+                })
             })
             .map_or_else(|| FileSystem::get().top_level_dir(), |dir| dir.abs_path)
     }

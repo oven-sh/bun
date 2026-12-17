@@ -93,6 +93,8 @@ pub struct PackageJSON {
     pub(crate) json_tape: Option<Box<js_ast::E::JsonTape<'static>>>,
     pub(crate) main_fields: MainFieldMap,
     pub module_type: ModuleType,
+    /// "type" is the only field, as in a folder of a package whose files are of another type.
+    pub only_sets_type: bool,
     pub version: Box<[u8]>,
 
     pub scripts: Option<Box<ScriptsMap>>,
@@ -468,6 +470,7 @@ impl PackageJSON {
             source_contents: Box::default(),
             json_tape: None,
             module_type: ModuleType::Unknown,
+            only_sets_type: false,
             browser_map: BrowserMap::default(),
             main_fields: MainFieldMap::default(),
             scripts: None,
@@ -505,6 +508,7 @@ impl PackageJSON {
         }
 
         if let Some(type_json) = json.as_property(b"type") {
+            package_json.only_sets_type = json.property_count() == 1;
             if let Some(type_str) = type_json.expr.as_utf8_string_literal() {
                 match ModuleType::LIST
                     .get(type_str)

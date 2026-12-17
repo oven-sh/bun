@@ -1592,7 +1592,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         _ => start,
                     };
                     let mut var_decls: Vec<G::Decl> = Vec::new();
-                    for &(_, name) in functions {
+                    for (place, name) in functions {
+                        let name = *name;
+                        // Only the last of several with one name is left, but each of them stores it
+                        if !moves_functions && place.is_empty() {
+                            let func = G::Fn {
+                                name: Some(name),
+                                ..Default::default()
+                            };
+                            with_vars.push(p.s(S::Function { func }, name.loc));
+                        }
                         if p.will_use_renamer() || p.current_scope.contains_direct_eval {
                             var_decls.extend(p.hoisted_decl_for_block_level_fn(name));
                         } else {

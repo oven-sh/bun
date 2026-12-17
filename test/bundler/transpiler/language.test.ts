@@ -164,6 +164,14 @@ const programs: Record<
     output: "number number number number number",
     runs: ["run", "--format=cjs --minify", "--no-bundle --minify-syntax", "--no-bundle --minify"],
   },
+  "two functions of one name in a block beside eval": {
+    code: `
+      const read = () => typeof f;
+      { function f() {} console.log(read()); function g() {} f = 1; function f() {} eval(""); }
+      console.log(read());`,
+    output: "function\nnumber",
+    runs: ["--format=cjs", "--format=cjs --minify"],
+  },
   "require() in dead code beside a function in a block": {
     code: `
       if (false) { const f = require("node:fs"); { function f() {} } }

@@ -1,9 +1,10 @@
 import type { Socket } from "bun";
 import { socketFaultInjection as fault } from "bun:internal-for-testing";
 import { afterEach, describe, expect, test } from "bun:test";
-import { tls as certs, isMacOS, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, tls as certs, isMacOS, isWindows, tempDir } from "harness";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { existsSync, writeFileSync } from "node:fs";
 import https from "node:https";
 import net, { type AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -506,6 +507,73 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
     expect(received).toEqual([]);
   });
 });
+
+// The client's request is in the server's receive buffer before the server writes and closes. The server does not get back
+// to its loop before the client has read all that there is, so a close that has to wait finds the request unread too.
+test.skipIf(isWindows).each(["TLSv1.2", "TLSv1.3"] as const)(
+  "close() behind a write sends all of it and a FIN, also over an unread request (%s)",
+  async version => {
+    using dir = tempDir("tls-close-unread", {
+      "client.js": `
+        const { existsSync, writeFileSync } = require("node:fs");
+        const [port, version] = process.argv.slice(2);
+        const options = { port, host: "127.0.0.1", rejectUnauthorized: false, minVersion: version, maxVersion: version };
+        const client = require("node:tls").connect(options);
+        const when = (name, callback) => (existsSync(name) ? callback() : setTimeout(when, 1, name, callback));
+        let received = 0, quiet, error = null;
+        client.pause();
+        client.on("secureConnect", () => process.send("paused"));
+        when("server is busy", () => client.write("late", () => writeFileSync("client has written", "")));
+        when("server has closed", () => client.resume());
+        client.on("data", chunk => {
+          received += chunk.length;
+          clearTimeout(quiet);
+          quiet = setTimeout(() => writeFileSync("client has read", ""), 100);
+        });
+        client.on("error", ({ code }) => (error = code));
+        client.on("close", () => {
+          clearTimeout(quiet);
+          writeFileSync("client has read", "");
+          process.send({ received, error }, () => process.disconnect());
+        });
+      `,
+    });
+    const opened = Promise.withResolvers<Socket>();
+    const paused = Promise.withResolvers<void>();
+    const result = Promise.withResolvers<{ received: number; error: string | null }>();
+    using server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { key: certs.key, cert: certs.cert } as any,
+      socket: { handshake: opened.resolve, data() {} },
+    });
+    await using client = Bun.spawn({
+      cmd: [bunExe(), "client.js", String(server.port), version],
+      cwd: String(dir),
+      env: bunEnv,
+      stderr: "inherit",
+      ipc: message => (message === "paused" ? paused.resolve() : result.resolve(message)),
+      onExit: () => result.reject(new Error("the client exited without a result")),
+    });
+    const [socket] = await Promise.all([opened.promise, paused.promise]);
+    const tell = (name: string) => writeFileSync(join(String(dir), name), "");
+    const waitFor = (name: string) => {
+      const deadline = performance.now() + 30_000;
+      while (!existsSync(join(String(dir), name))) {
+        if (performance.now() > deadline) throw new Error(`waited 30 s for "${name}"`);
+        Bun.sleepSync(1);
+      }
+    };
+    tell("server is busy");
+    waitFor("client has written");
+    const written = socket.write(Buffer.alloc(16 * 1024 * 1024, "x"));
+    socket.close();
+    tell("server has closed");
+    waitFor("client has read");
+    expect(await result.promise).toEqual({ received: written, error: null });
+  },
+  60_000,
+);
 
 // On Windows the path is a named pipe, which has its own TLS engine.
 test.each(["close", "terminate"] as const)("%s() in the handshake callback ends reads on a pipe path", async how => {

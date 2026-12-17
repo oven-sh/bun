@@ -59,6 +59,10 @@ static void init_debug_logging() {
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <sys/ioctl.h>
+#if defined(__linux__)
+#include <linux/sockios.h>
+#endif
 #else /* _WIN32 */
 #include <mstcpip.h>
 #include <mswsock.h>
@@ -1038,6 +1042,19 @@ int bsd_queued_input(LIBUS_SOCKET_DESCRIPTOR fd) {
         return LIBUS_QUEUED_INPUT_EOF;
     }
     return bsd_would_block() ? LIBUS_QUEUED_INPUT_NONE : LIBUS_QUEUED_INPUT_ERROR;
+}
+
+int bsd_has_undelivered_output(LIBUS_SOCKET_DESCRIPTOR fd) {
+    int bytes = 0;
+#if defined(__linux__)
+    ioctl(fd, SIOCOUTQ, &bytes);
+#elif defined(__APPLE__)
+    socklen_t length = sizeof(bytes);
+    getsockopt(fd, SOL_SOCKET, SO_NWRITE, &bytes, &length);
+#elif defined(__FreeBSD__)
+    ioctl(fd, FIONWRITE, &bytes);
+#endif
+    return bytes > 0;
 }
 
 int bsd_accept_queue_length(LIBUS_SOCKET_DESCRIPTOR fd) {

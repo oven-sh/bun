@@ -5849,35 +5849,62 @@ impl NodeFS {
         }
     }
 
-    fn readdir_with_entries<T: ReaddirEntry>(
-        args: &args::Readdir,
-        fd: FD,
-        basename: &ZStr,
+    /// Appends entries of the directory of `cursor` from where it is, as far as `limit` goes. The cursor keeps what the OS gave beyond that. An error leaves what was listed before it in `entries`.
+    pub(crate) fn list_entries<T: ReaddirEntry>(
+        cursor: &mut DirIterator::WrappedIterator,
+        origin: &ListOrigin<'_>,
+        limit: ListLimit,
         entries: &mut Vec<T>,
-    ) -> Maybe<()> {
-        // On Windows, String and Dirent results are made from the UTF-16 names.
-        #[cfg(windows)]
-        if T::IS_U16 {
-            return Self::readdir_with_entries_u16::<T>(args, fd, basename, entries);
-        }
-
+    ) -> Maybe<Listed> {
+        let fd = cursor.dir();
+        let (mut room, stops_at_refill) = match limit {
+            ListLimit::None => (usize::MAX, false),
+            ListLimit::Entries(count) => (count, false),
+            ListLimit::Refill { cap } => (cap, true),
+        };
+        let mut last_name_at = 0;
         let mut dirent_path = BunString::DEAD;
 
-        let mut iterator = DirIterator::iterate(fd);
-        loop {
-            let current = match iterator.next() {
-                Err(err) => return Err(err.with_path(args.path.slice())),
-                Ok(None) => break,
+        while room > 0 {
+            let current = match cursor.next() {
+                Err(err) => return Err(err.with_path(origin.path)),
+                Ok(None) => return Ok(Listed::Ended),
                 Ok(Some(ent)) => ent,
             };
+            room -= 1;
+            if stops_at_refill {
+                // The names of one read of the OS lie in one buffer, in the order they are listed.
+                let name_at = current.name.slice().as_ptr().addr();
+                if name_at <= last_name_at {
+                    room = 0;
+                }
+                last_name_at = name_at;
+            }
+
+            // On Windows, String and Dirent results are made from the UTF-16 names.
+            #[cfg(windows)]
+            if T::IS_U16 {
+                if T::IS_DIRENT && dirent_path.is_empty() {
+                    dirent_path = webcore::encoding::to_bun_string(
+                        &path_to_show(origin.parent),
+                        encoding_to_node(origin.encoding),
+                    );
+                }
+                // No lstatat fallback: NTFS never returns DT_UNKNOWN.
+                T::append_entry_w(
+                    entries,
+                    current.name.slice(),
+                    &dirent_path,
+                    current.kind(),
+                    origin.encoding,
+                );
+                continue;
+            }
 
             if T::IS_DIRENT && dirent_path.is_empty() {
                 dirent_path = webcore::encoding::to_bun_string(
-                    match &args.path {
-                        PathLike::Joined(path) => &path.written,
-                        _ => basename,
-                    },
-                    encoding_to_node(args.encoding),
+                    origin.parent,
+                    encoding_to_node(origin.encoding),
                 );
             }
 
@@ -5892,52 +5919,10 @@ impl NodeFS {
             } else {
                 current.kind()
             };
-            T::append_entry(entries, utf8_name, &dirent_path, kind, args.encoding);
+            T::append_entry(entries, utf8_name, &dirent_path, kind, origin.encoding);
         }
 
-        Ok(())
-    }
-
-    /// Windows UTF-16 arm of `readdir_with_entries`.
-    /// Only reachable when `T::IS_U16` (String/Dirent); Buffer is `IS_U16 = false`.
-    #[cfg(windows)]
-    fn readdir_with_entries_u16<T: ReaddirEntry>(
-        args: &args::Readdir,
-        fd: FD,
-        basename: &ZStr,
-        entries: &mut Vec<T>,
-    ) -> Maybe<()> {
-        let mut dirent_path = BunString::DEAD;
-
-        let mut iterator = DirIterator::iterate(fd);
-
-        loop {
-            let current = match iterator.next() {
-                Err(err) => return Err(err.with_path(args.path.slice())),
-                Ok(None) => break,
-                Ok(Some(ent)) => ent,
-            };
-
-            if T::IS_DIRENT && dirent_path.is_empty() {
-                dirent_path = webcore::encoding::to_bun_string(
-                    &path_to_show(basename),
-                    encoding_to_node(args.encoding),
-                );
-            }
-
-            let utf16_name = current.name.slice();
-            // The u16 Dirent arm uses `current.kind()`
-            // directly — no lstatat fallback (NTFS never returns DT_UNKNOWN).
-            T::append_entry_w(
-                entries,
-                utf16_name,
-                &dirent_path,
-                current.kind(),
-                args.encoding,
-            );
-        }
-
-        Ok(())
+        Ok(Listed::More)
     }
 
     /// Gone or not enterable since the parent listed it. Reading a gone directory gives ENOENT too.
@@ -6252,8 +6237,19 @@ impl NodeFS {
             Ok(fd_) => sys::File::from_fd(fd_),
         };
 
+        let origin = ListOrigin {
+            path: args.path.slice(),
+            // The UTF-16 listing of Windows shows the path that was opened.
+            parent: if cfg!(windows) {
+                path.as_bytes()
+            } else {
+                args.path.as_written()
+            },
+            encoding: args.encoding,
+        };
+        let mut cursor = DirIterator::iterate(dir.fd());
         let mut entries: Vec<T> = Vec::new();
-        Self::readdir_with_entries::<T>(args, dir.fd(), path, &mut entries)?;
+        Self::list_entries::<T>(&mut cursor, &origin, ListLimit::None, &mut entries)?;
         Ok(T::into_readdir(entries))
     }
 
@@ -8103,6 +8099,35 @@ pub(crate) trait MkdirCtx {
     fn on_create_dir(&mut self, _path: &OSPathSliceZ) {}
 }
 impl MkdirCtx for () {}
+
+/// What a listing reports besides the names of the entries.
+pub(crate) struct ListOrigin<'a> {
+    /// The path of an error.
+    pub(crate) path: &'a [u8],
+    /// `Dirent.parentPath`. Windows shows it without the prefix of a long path.
+    pub(crate) parent: &'a [u8],
+    pub(crate) encoding: Encoding,
+}
+
+/// How far one listing goes.
+#[derive(Clone, Copy)]
+pub(crate) enum ListLimit {
+    /// To the end of the directory.
+    None,
+    /// At most this many entries.
+    #[expect(dead_code, reason = "`fs.readdir` lists to the end")]
+    Entries(usize),
+    /// At most `cap` entries, and none after the first one that it can tell a further read of the OS gave.
+    #[expect(dead_code, reason = "`fs.readdir` lists to the end")]
+    Refill { cap: usize },
+}
+
+/// Where one listing stopped.
+pub(crate) enum Listed {
+    /// At its limit. The directory may have no entry left all the same.
+    More,
+    Ended,
+}
 
 /// Trait abstracting over the three readdir entry types.
 ///

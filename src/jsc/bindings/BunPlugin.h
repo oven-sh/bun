@@ -160,6 +160,8 @@ public:
         // The modules that have called mock.module(), vi.mock() and the like since the running test file started.
         WTF::HashSet<String> mockingModules = {};
         WTF::HashMap<String, unsigned> testFileOfModule = {};
+        // For each loaded module that the running test file has patched with a mock: its importers, direct or not, that had run by then.
+        WTF::HashMap<String, WTF::HashSet<String>> importersThatRanBeforeMock = {};
         // A compiled file is in no require map. This is the file that required it first, if that runs from source.
         WTF::HashMap<String, String> requirersOfCompiledFiles = {};
         // Data files that a reset has evicted under a mock whose end restores their original, with the test file in which their next load does not show it yet.
@@ -216,6 +218,7 @@ public:
             loadRootFetches.clear();
             moduleMocksBeingLoaded.clear();
             loadedByImportActual.clear();
+            importersThatRanBeforeMock.clear();
             filesWithEarlierOriginal.clear();
             filesWithRestoredOriginal.clear();
             filesMockedOverHook.clear();

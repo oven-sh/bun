@@ -516,7 +516,9 @@ As in Vitest, `vi.resetModules()` leaves packages in `node_modules` loaded, so a
 
 ### Module Mocks Are Removed After Each Test File
 
-Module mocks are removed when the test file ends. The next file gets the real module, and modules that imported the mock are re-evaluated. So is a module that made a mock, so a helper that calls `vi.mock()` mocks for every test file that imports it. Other modules stay cached between files.
+Module mocks are removed when the test file ends. The next file gets the real module, and Bun re-evaluates the modules that ran while it was mocked. Bun also re-evaluates a module that made a mock, so a helper that calls `vi.mock()` mocks for every test file that imports it.
+
+Other modules stay cached between files. This includes a module that ran before the mock was made: its imports read from the real module again. If it stored a value from the mock in a variable, it keeps that value.
 
 Mocks made in a `--preload` script apply to every test file.
 

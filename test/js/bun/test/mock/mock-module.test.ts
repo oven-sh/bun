@@ -4285,6 +4285,159 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
     expect(exitCode).toBe(1);
   });
 
+  describe("a module that ran before the mock stays loaded", () => {
+    const shared = {
+      "dep.ts": `export const dep = () => "real";`,
+      "registry.ts": `
+        const names = new Set();
+        export const register = (name: string) => {
+          if (names.has(name)) throw new Error("already registered: " + name);
+          names.add(name);
+          return { name };
+        };
+      `,
+    };
+    const esImporters = {
+      "model.ts": `
+        import { dep } from "./dep";
+        import { register } from "./registry";
+        export const model = register("model");
+        export const callDep = () => dep();
+      `,
+      "app.ts": `export { callDep, model } from "./model"; import { register } from "./registry"; register("app");`,
+    };
+    const api = `import { expect, jest, mock, test, vi } from "bun:test";`;
+    const uses = (value: string) => `
+      expect(callDep()).toBe(${JSON.stringify(value)});
+      expect(model).toBe((globalThis.model ??= model));
+    `;
+    const plain = `
+      ${api}
+      import { callDep, model } from "./app";
+      test("plain", () => { ${uses("real")} });
+    `;
+
+    test.each<[string, Record<string, string>]>([
+      ["import statements", esImporters],
+      [
+        "require() in CommonJS modules",
+        {
+          "dep.ts": `exports.dep = () => "real";`,
+          "model.ts": `
+            const dep = require("./dep");
+            exports.model = require("./registry").register("model");
+            exports.callDep = () => require("./dep").dep();
+          `,
+          "app.ts": `module.exports = require("./model"); require("./registry").register("app");`,
+        },
+      ],
+      [
+        "require() in an ES module",
+        {
+          ...esImporters,
+          "model.ts": `
+            import { register } from "./registry";
+            const ns = require("./dep");
+            export const model = register("model");
+            export const callDep = () => ns.dep();
+          `,
+        },
+      ],
+      ["an import cycle", { ...esImporters, "dep.ts": `import "./app"; export function dep() { return "real"; }` }],
+    ])("with %s", async (_, files) => {
+      const mocks = `
+        ${api}
+        import { callDep, model } from "./app";
+        mock.module("./dep", () => ({ dep: () => "mock" }));
+        test("mocks", () => { ${uses("mock")} });
+      `;
+      await expectFixturesToPass(
+        { ...shared, ...files, "1.test.ts": mocks, "2.test.ts": plain, "3.test.ts": plain },
+        3,
+      );
+    });
+
+    test.each([
+      `jest.doMock("./dep", () => ({ dep: () => "mock" }));`,
+      `vi.mock("./dep", () => ({ dep: () => "mock" }));`,
+      `await mock.module("./dep", async () => ({ dep: () => "mock" }));`,
+      `mock.module("./dep", () => ({ dep: () => "first" })); mock.module("./dep", () => ({ dep: () => "mock" }));`,
+    ])("%s", async mockDep => {
+      const mocks = `
+        ${api}
+        import { callDep, model } from "./app";
+        test("mocks", async () => {
+          ${mockDep}
+          ${uses("mock")}
+          expect((await import("./app")).model).toBe(model);
+        });
+      `;
+      await expectFixturesToPass(
+        { ...shared, ...esImporters, "1.test.ts": mocks, "2.test.ts": plain, "3.test.ts": plain },
+        3,
+      );
+    });
+
+    test("what a hook of a preload set up", async () => {
+      await expectFixturesToPass(
+        {
+          "config.ts": `export const config = { name: "real" };`,
+          "db.ts": `import { config } from "./config"; export const rows = []; export const name = () => config.name;`,
+          "preload.ts": `
+            import { beforeAll } from "bun:test";
+            beforeAll(async () => void (await import("./db")).rows.push("row"));
+          `,
+          "1.test.ts": `
+            import { expect, mock, test } from "bun:test";
+            import { name, rows } from "./db";
+            mock.module("./config", () => ({ config: { name: "mock" } }));
+            test("mocks", () => expect([name(), rows]).toEqual(["mock", ["row"]]));
+          `,
+          "2.test.ts": `
+            import { expect, test } from "bun:test";
+            import { name, rows } from "./db";
+            test("plain", () => expect([name(), rows]).toEqual(["real", ["row"]]));
+          `,
+        },
+        2,
+        ["--preload", "./preload.ts"],
+      );
+    });
+
+    test("but not what ran under the mock, or got it from a later require()", async () => {
+      await expectFixturesToPass(
+        {
+          ...shared,
+          ...esImporters,
+          "late.ts": `import { callDep } from "./app"; export const atLoad = callDep();`,
+          "above-late.ts": `import { atLoad } from "./late"; export const copy = atLoad;`,
+          "lazy.cjs": `let dep; exports.lazy = () => (dep ??= require("./dep")).dep();`,
+          "1.test.ts": `
+            ${api}
+            import { callDep, model } from "./app";
+            import { lazy } from "./lazy.cjs";
+            mock.module("./dep", () => ({ dep: () => "mock" }));
+            test("mocks", async () => {
+              ${uses("mock")}
+              expect([(await import("./above-late")).copy, lazy()]).toEqual(["mock", "mock"]);
+            });
+          `,
+          "2.test.ts": `
+            ${api}
+            import { callDep, model } from "./app";
+            import { copy } from "./above-late";
+            import { lazy } from "./lazy.cjs";
+            test("plain", () => {
+              ${uses("real")}
+              expect([copy, lazy()]).toEqual(["real", "real"]);
+            });
+          `,
+        },
+        2,
+      );
+    });
+  });
+
   test("a preload's mocks are kept", async () => {
     await expectFixturesToPass(
       {

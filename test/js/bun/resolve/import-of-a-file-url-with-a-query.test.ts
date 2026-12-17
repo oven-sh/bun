@@ -86,12 +86,7 @@ describe.concurrent("import of a file URL with a query", () => {
         inFragment.url, emptyQuery === (await import("./module.mjs")),
       ]));
     `;
-    expect(await run(main)).toEqual([
-      "<root>/a%20b/%C3%A4%E6%97%A5.mjs?name=x+y%26z",
-      true,
-      "<root>/module.mjs",
-      true,
-    ]);
+    expect(await run(main)).toEqual(["<root>/a%20b/%C3%A4%E6%97%A5.mjs?name=x+y%26z", true, "<root>/module.mjs", true]);
   });
 
   test("JSON", async () => {

@@ -51,8 +51,8 @@ pub(crate) fn path_without_query(name: &[u8]) -> &[u8] {
         return name;
     };
     let query = &name[first..];
-    let has_separator =
-        strings::contains_char(query, b'/') || cfg!(windows) && strings::contains_char(query, b'\\');
+    let has_separator = strings::contains_char(query, b'/')
+        || cfg!(windows) && strings::contains_char(query, b'\\');
     if !has_separator {
         return &name[..first];
     }

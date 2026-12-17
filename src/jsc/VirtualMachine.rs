@@ -4468,7 +4468,8 @@ impl VirtualMachine {
         let top_level_dir = self.top_level_dir();
         let source_to_use: &[u8] = if !is_special_source {
             if is_a_file_path {
-                bun_resolver::fs::PathName::init(path_without_query(source)).dir_with_trailing_slash()
+                bun_resolver::fs::PathName::init(path_without_query(source))
+                    .dir_with_trailing_slash()
             } else {
                 source
             }

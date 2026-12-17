@@ -204,6 +204,86 @@ describe.concurrent("bun build --library", () => {
     });
   });
 
+  const eight = (line: (name: string) => string) => Array.from({ length: 8 }, (_, i) => line(`more${i}`));
+  const nine = ["src/index.ts", ...eight(name => `src/${name}.ts`)];
+  const ofNine = [". ./index.js src/index.ts", ...eight(name => `./${name} ./${name}.js src/${name}.ts`)];
+  const ofTwo = [". ./index.js src/index.ts", "./a ./a.js src/a.ts"];
+
+  // [name, files, entry points as typed, name, file and source of each export, folder to run in, fields of package.json]
+  test.each<[string, string[], string[], string[], string?, object?]>([
+    ["eight in one folder", nine.slice(0, 8), nine.slice(0, 8), ofNine.slice(0, 8)],
+    ["nine in one folder", nine, nine, ofNine],
+    ["a pattern that finds nine", nine, ["src/*.ts"], ofNine],
+    ["nine absolute paths", nine, nine.map(file => `<dir>/project/${file}`), ofNine],
+    ["nine through a link", nine, nine.map(file => `<dir>/link/project/${file}`), ofNine],
+    ["nine, of which main names a bundle", nine, nine, ofNine, "", { main: "dist/index.js" }],
+    ["nine from another folder", nine, nine.map(file => `../${file}`), ofNine, "scripts"],
+    [
+      "nine that exports names",
+      nine,
+      [],
+      ofNine,
+      "",
+      { exports: Object.fromEntries(ofNine.map(line => line.split(" ")).map(([name, , file]) => [name, `./${file}`])) },
+    ],
+    ["two spellings of one folder", ["src/index.ts", "src/a.ts"], ["./src/index.ts", "src/a.ts"], ofTwo],
+    [
+      "two spellings and --root",
+      ["src/index.ts", "src/a.ts"],
+      ["./src/index.ts", "src/a.ts", "--root=."],
+      ["./src ./src/index.js src/index.ts", "./src/a ./src/a.js src/a.ts"],
+    ],
+    [
+      "one in the working directory and one outside",
+      ["src/index.ts", "bin/cli.ts"],
+      ["index.ts", "../bin/cli.ts"],
+      [". ./index.js src/index.ts", "./_.._/bin/cli ./_.._/bin/cli.js bin/cli.ts"],
+      "src",
+    ],
+    [
+      "one outside the project, through a link",
+      [...nine.slice(1), "../b.ts"],
+      [...nine.slice(1).map(file => `<dir>/link/project/${file}`), "<dir>/link/b.ts"],
+      ["./_.._/b ./_.._/b.js ../b.ts", ...eight(name => `./src/${name} ./src/${name}.js src/${name}.ts`)],
+    ],
+    [
+      "folders whose names begin alike",
+      ["src/index.ts", "src-cli/main.ts"],
+      ["./src/index.ts", "./src-cli/main.ts"],
+      [". ./index.js src/index.ts", "./_.._/src-cli/main ./_.._/src-cli/main.js src-cli/main.ts"],
+    ],
+    [
+      "one in a link whose name begins like the other",
+      ["src/index.ts", "scripts/src.ts"],
+      ["scripts/src/index.ts", "scripts/src.ts"],
+      [". ./index.js src/index.ts", "./_.._/scripts/src ./_.._/scripts/src.js scripts/src.ts"],
+    ],
+    [
+      "nine files of a package",
+      [...eight(name => `node_modules/a/${name}.ts`), "node_modules/a/z.ts"],
+      [...eight(name => `a/${name}.ts`), "a/z.ts"],
+      [...eight(name => `node_modules/a/${name}`), "node_modules/a/z"].map(it => `./${it} ./${it}.js ${it}.ts`),
+    ],
+  ])("the names in exports: %s", async (_, files, typed, expected, from = "", fields = {}) => {
+    using dir = tempDir("library-names", {
+      "project/tsconfig.json": tsconfig,
+      "project/package.json": JSON.stringify({ name: "shapes", version: "1.0.0", ...fields }),
+      "project/scripts/empty": "",
+      "project/src/empty": "",
+      ...Object.fromEntries(files.map(file => [`project/${file}`, `export const from: string = "${file}";\n`])),
+    });
+    symlinkSync(String(dir), join(String(dir), "link"), "junction");
+    symlinkSync(join(String(dir), "project/src"), join(String(dir), "project/scripts/src"), "junction");
+    const dist = join(String(dir), "project/dist");
+    const entryPoints = typed.map(it => it.replace("<dir>", String(dir)));
+    const built = await bun(join(dist, "..", from), "build", "--library", ...entryPoints, "--outdir", dist);
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const { "./package.json": __, ...exports } = json(join(dist, "package.json")).exports;
+    const source = (to: { default: string }) => text(join(dist, to.default)).match(/from = "(.*)"/)![1];
+    expect(Object.entries<any>(exports).map(([name, to]) => `${name} ${to.default} ${source(to)}`)).toEqual(expected);
+    for (const to of Object.values<any>(exports)) expect(to).toEqual(conditions(to.default.slice(2, -3)));
+  });
+
   const where = {
     "src/where/browser.ts": `export const where: string = "browser";\n`,
     "src/where/server.ts": `export const where: string = "server";\n`,

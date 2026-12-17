@@ -6,9 +6,12 @@ mod typed_files;
 use bstr::BStr;
 use bun_alloc::Arena;
 use bun_ast::Expr;
+use bun_bundler::options::default_root_dir;
 use bun_core::{Global, Output, strings};
 use bun_options_types::context::ContextData;
-use bun_paths::{Path, without_trailing_sep};
+use bun_paths::{ParentEqual, Path, without_trailing_sep};
+
+use super::entry_points::find_file;
 
 pub(crate) use self::declarations::add_declaration_files;
 pub(crate) use self::package_files::add_package_files;
@@ -217,6 +220,19 @@ fn find_external_packages(
     Ok(packages)
 }
 
+/// `default_root_dir` misses it from nine entry points on, and for two spellings of one folder.
+fn find_shared_folder(working_directory: &[u8], entry_points: &[Box<[u8]>]) -> Option<Vec<u8>> {
+    // Only the resolver knows where a folder, a package or a name without an extension leads.
+    let files = (entry_points.iter()).map(|it| find_file(working_directory, it));
+    let files: Vec<Box<[u8]>> = files.collect::<Option<_>>()?;
+    let shared = bun_paths::common_ancestor(files.iter().map(|it| bun_paths::dirname_or_root(it)))?;
+    let default = absolute_path(working_directory, default_root_dir(entry_points));
+    // From further up, an index file in `default` would lose ".", and names could have the folder of the checkout.
+    let holds = |a: &[u8], b: &[u8]| bun_paths::is_parent_or_equal(a, b) != ParentEqual::Unrelated;
+    let holds_default = holds(shared, &default) || holds(&real_path(shared), &real_path(&default));
+    (!holds_default).then(|| shared.to_vec())
+}
+
 #[cold]
 pub(crate) fn configure_library(ctx: &mut ContextData) {
     let working_directory = ctx.args.absolute_working_dir.as_deref().unwrap_or_default();
@@ -231,6 +247,11 @@ pub(crate) fn configure_library(ctx: &mut ContextData) {
     if ctx.args.entry_points.is_empty() {
         let found = find_default_entry_points(working_directory, &ctx.bundler_options.outdir);
         ctx.args.entry_points = found.unwrap_or_else(|error| error.exit());
+    }
+    if ctx.bundler_options.root_dir.is_empty()
+        && let Some(folder) = find_shared_folder(working_directory, &ctx.args.entry_points)
+    {
+        ctx.bundler_options.root_dir = folder.into();
     }
     let packages = find_external_packages(
         working_directory,

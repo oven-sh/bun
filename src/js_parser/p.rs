@@ -2144,7 +2144,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// A sloppy `eval("var x")` in a function between here and the declaration of `x` shadows it.
     #[inline(never)]
-    pub(crate) fn could_be_shadowed_by_direct_eval(&self, ref_: Ref) -> bool {
+    fn could_be_shadowed_by_direct_eval(&self, ref_: Ref) -> bool {
         if !self.module_scope().contains_direct_eval {
             return false;
         }

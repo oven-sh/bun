@@ -4445,12 +4445,17 @@ describe("bundler", () => {
           eval("var a = 2");
           return [delete a, a];
         }
-        console.log(delete a, b().join());
+        function c() {
+          const d = () => delete a;
+          eval("var a = 2");
+          return [d(), a];
+        }
+        console.log(delete a, b().join(), c().join());
       `,
     },
     format: "cjs",
     outfile: "/out.cjs",
-    run: { stdout: "false true,1" },
+    run: { stdout: "false true,1 true,1" },
   });
   // The bundler rewrites bare `require`/`require.main`/`require.resolve` to an
   // ERequireCallTarget / ERequireMain / ERequireResolveCallTarget that prints

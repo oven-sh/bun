@@ -1055,8 +1055,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         && !id.must_keep_due_to_with_stmt()
                         && p.symbols[id.ref_.inner_index() as usize].kind
                             != js_ast::symbol::Kind::Unbound
-                        && (p.is_strict_mode_output_format()
-                            || !p.could_be_shadowed_by_direct_eval(id.ref_))
+                        // A later sloppy "eval" can declare a variable that shadows it
+                        && (p.is_strict_mode_output_format() || !p.reassignments.calls_eval)
                     {
                         p.ignore_usage(id.ref_);
                         *e = p.new_expr(E::Boolean { value: false }, expr.loc);

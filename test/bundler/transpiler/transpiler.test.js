@@ -1,5 +1,15 @@
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, bunRun, hideFromStackTrace, integersThatNeedRounding, isDebug, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRun,
+  hideFromStackTrace,
+  integersThatNeedRounding,
+  isASAN,
+  isDebug,
+  tempDir,
+  withoutAsanQuarantine,
+} from "harness";
 import { join } from "path";
 
 describe("Bun.Transpiler", () => {
@@ -7187,4 +7197,33 @@ describe("same-target destructuring with an unstable target", () => {
     });
     expect(exitCode).toBe(0);
   });
+});
+
+it.concurrent.each([
+  ["define", `{ A: JSON.stringify(Array.from({ length: 600 }, (_, i) => ({ i }))) }`],
+  ["macro", `Object.fromEntries(Array.from({ length: 600 }, (_, i) => ["p" + i, { a: "/x.ts" }]))`],
+])("new Bun.Transpiler() does not leak the %s option", async (name, value) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const options = { ${name}: ${value} };
+      function round() {
+        for (let i = 0; i < 25; i++) new Bun.Transpiler(options);
+        Bun.gc(true);
+        return process.memoryUsage.rss();
+      }
+      round();
+      const before = round();
+      for (let i = 0; i < 4; i++) round();
+      console.log((round() - before) / 1024 / 1024);`,
+    ],
+    env: withoutAsanQuarantine(bunEnv),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(parseFloat(stdout)).toBeLessThan(isASAN || isDebug ? 14 : 10);
+  expect(exitCode).toBe(0);
 });

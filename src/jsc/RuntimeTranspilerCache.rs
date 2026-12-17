@@ -99,8 +99,7 @@ bun_core::declare_scope!(cache, visible);
 /// Version 61: The parser and the printer follow esbuild 0.28.
 /// Version 62: A variable named `undefined` does not change how `NaN` is printed.
 /// Version 63: `module.require()` stays next to another variable named `require`.
-/// Version 64: An unreachable `let` stays if it keeps a function in a block from being hoisted.
-const EXPECTED_VERSION: u32 = 64;
+const EXPECTED_VERSION: u32 = 63;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

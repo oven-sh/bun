@@ -676,6 +676,20 @@ describe("lex shell", () => {
     expect(JSON.parse(result)).toEqual(expected);
   });
 
+  describe("text in front of a backtick stays in its word", () => {
+    for (const [script, stdout] of [
+      ["echo dist/`echo v1`/lib", "dist/v1/lib\n"],
+      ["V=`echo 1`; echo $V", "1\n"],
+      ['echo "version `echo 2` ok"', "version 2 ok\n"],
+      ["echo `echo a`-`echo b`", "a-b\n"],
+      ["echo $(echo a`echo b`)", "ab\n"],
+      ["echo é`echo a`", "éa\n"],
+    ]) {
+      TestBuilder.command`${{ raw: script }}`.quiet().stdout(stdout).runAsTest(script);
+    }
+    TestBuilder.command`echo ${"a b"}${{ raw: "`echo c`" }}`.quiet().stdout("a bc\n").runAsTest("interpolated");
+  });
+
   test("cmd_sub_backtick", () => {
     const expected = [
       {

@@ -2515,6 +2515,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                                 self.tokens.push(Token::CmdSubstEnd);
                                 return Ok(());
                             } else {
+                                self.break_word(AddDelimiter::No);
                                 self.eat_subshell(SubShellKind::Backtick)?;
                             }
                             fell_through = true;

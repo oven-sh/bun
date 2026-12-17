@@ -42,6 +42,138 @@ test.concurrent("a test fails if it drops the rejected promise that join() retur
   expectOnlyItsTestToFail(`() => void new Thread(async () => fail(await turn())).join()`),
 );
 
+describe.concurrent("a thread that has failed and is not joined when its file ends", () => {
+  // Only with this import does an "uncaughtException" listener get the error.
+  const head = (body: string) => `
+    import { test } from "${body.includes("uncaughtException") ? "vitest" : "bun:test"}";
+    const state = (globalThis.state ??= { failed: 0, ready: 0, open: 0 });
+    const signal = name => (Atomics.add(state, name, 1), Atomics.notify(state, name));
+    const until = (name, count = 1) => {
+      for (let seen; (seen = Atomics.load(state, name)) < count; ) Atomics.wait(state, name, seen);
+    };
+    // A thread that has failed still runs its callbacks.
+    const fail = () => { setImmediate(signal, "failed"); throw new Error("lost"); };
+    const start = (fn, count = 1, afterwards = () => {}) => {
+      state.starter = new Thread(() => {
+        const children = Array.from({ length: count }, () => new Thread(fn));
+        until("open");
+        return afterwards(children);
+      });
+      until("failed", count);
+    };
+    const release = () => (signal("open"), state.starter.asyncJoin());
+    const catches = ([child]) => { try { child.join(); } catch (error) { console.error("caught", error.message); } };`;
+
+  async function run(bodies: string[], flags: string[] = [], env = bunEnv) {
+    const files = Object.fromEntries(
+      bodies.map((body, index) => [`./${index}.test.js`, `${head(body)}\ntest("", () => { ${body} });`]),
+    );
+    using dir = tempDir("threads-test-runner", files);
+    const cmd = [bunExe(), "test", "--useJSThreads", ...flags, ...Object.keys(files)];
+    await using proc = Bun.spawn({ cmd, env, cwd: String(dir), stdout: "ignore", stderr: "pipe" });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    return { events: stderr.match(/^(error: lost|RangeError: .*|caught \w+|next file| \d+ errors?)$/gm), exitCode };
+  }
+  // The event loop does not turn again after this.
+  const last = (code: string) => `setImmediate(() => { ${code} until("failed"); });`;
+  const nextFile = `console.error("next file");`;
+
+  test.each([
+    ["its starter is blocked", `start(fail);`],
+    ["it rejects and its starter is blocked", `start(async () => fail(await 0));`],
+    ["its starter has ended", last(`new Thread(() => void new Thread(fail)).join();`)],
+    ["the test has started it", last(`new Thread(fail);`)],
+    ["the error is in its callback", last(`new Thread(() => void setImmediate(fail));`)],
+  ])("fails the run if %s", async (_, body) => {
+    expect(await run([body])).toEqual({ events: ["error: lost", " 1 error"], exitCode: 1 });
+  });
+
+  test("fails the run if it could not be started", async () => {
+    const limits = {
+      BUN_JSC_jsThreadCarriers: "1",
+      BUN_JSC_jsThreadSpareCarriers: "0",
+      BUN_JSC_jsThreadStacksBeforeFailure: "6",
+    };
+    const body = `
+      new Thread(() => {
+        state.children = Array.from({ length: 24 }, () => new Thread(until, "open"));
+        signal("ready");
+        until("open");
+      });
+      until("ready");
+      return Promise.race(state.children.slice(10, 14).map(child => child.asyncJoin())).catch(() => {});`;
+    const { events, exitCode } = await run([body], [], { ...bunEnv, ...limits });
+    expect([...new Set(events)]).toEqual([
+      "RangeError: Thread could not be started",
+      expect.stringMatching(/^ \d+ error/),
+    ]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("fails the run however many there are", async () => {
+    const events = [...Array(20).fill("error: lost"), " 20 errors"];
+    expect(await run([`start(fail, 20); Bun.gc(true);`])).toEqual({ events, exitCode: 1 });
+  });
+
+  test.each(["--isolate", "--parallel=2"])("fails the run with %s", async flag => {
+    expect(await run([`start(fail);`, ""], [flag])).toEqual({ events: ["error: lost", " 1 error"], exitCode: 1 });
+  });
+
+  test.each(["fail", "async () => fail()"])("is not reported again when its starter goes on: %s", async fn => {
+    const events = ["error: lost", "next file", " 1 error"];
+    expect(await run([`start(${fn});`, `${nextFile} return release();`])).toEqual({ events, exitCode: 1 });
+  });
+
+  test("fails the run if a listener rejects", async () => {
+    const body = `process.once("uncaughtException", async error => { await 0; throw error; }); start(fail);`;
+    expect(await run([body])).toEqual({ events: ["error: lost", " 1 error"], exitCode: 1 });
+  });
+
+  test("is not lost if its starter goes on during the report of another", async () => {
+    const body = `
+      process.once("uncaughtException", () => (signal("open"), state.starter.join()));
+      start(async () => fail(), 2);`;
+    expect(await run([body])).toEqual({ events: ["error: lost", " 1 error"], exitCode: 1 });
+  });
+
+  // Nothing shows that the file has ended, and the starter has a time limit from then on.
+  const soon = (joins: string) => `start(fail, 1, children => (Bun.sleepSync(20), ${joins})); signal("open");`;
+
+  test.serial("does not count if its starter is about to catch the error", async () => {
+    const bodies = [last(soon("catches(children)")), `return release();`];
+    expect(await run(bodies)).toEqual({ events: ["caught lost"], exitCode: 0 });
+  });
+
+  test.serial("fails the run if its starter is about to fail with the error", async () => {
+    const body = last(`new Thread(() => { ${soon("catches(children), children[0].join()")} until("ready"); });`);
+    expect(await run([body])).toEqual({ events: ["caught lost", "error: lost", " 1 error"], exitCode: 1 });
+  });
+
+  test.serial("does not make another error count that comes after the file", async () => {
+    const joins = `catches(children), Bun.sleepSync(150), children = [new Thread(fail)], until("open", 2), catches(children)`;
+    expect(await run([last(soon(joins)), `return release();`])).toEqual({
+      events: ["caught lost", "caught lost"],
+      exitCode: 0,
+    });
+  });
+
+  test("still throws to a later join()", async () => {
+    const events = ["error: lost", "caught lost", " 1 error"];
+    expect(await run([`start(fail, 1, catches);`, `return release();`])).toEqual({ events, exitCode: 1 });
+  });
+
+  test("does not count if a later test of the file has it joined", async () => {
+    const body = `start(fail, 1, catches); }); test("", () => { return release();`;
+    expect(await run([body])).toEqual({ events: ["caught lost"], exitCode: 0 });
+  });
+
+  test("does not count if its starter has joined it and is blocked again", async () => {
+    const afterwards = `children => (catches(children), signal("ready"), until("open", 2))`;
+    const body = `start(fail, 1, ${afterwards}); signal("open"); until("ready");`;
+    expect(await run([body])).toEqual({ events: ["caught lost"], exitCode: 0 });
+  });
+});
+
 // Not concurrent: beside the compilations below, its eight busy threads take seconds to start.
 test("the coverage report is made while threads call functions for the first time", async () => {
   const branches = Array.from(

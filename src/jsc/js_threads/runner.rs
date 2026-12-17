@@ -34,6 +34,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__terminate(vm: &VM);
     safe fn Bun__JSThreads__areTerminating(vm: &VM) -> bool;
     safe fn Bun__JSThreads__terminateAndWait(vm: &VM);
+    safe fn Bun__JSThreads__checkAllFailedThreads(vm: &VM);
     fn Bun__JSThreads__abandonLocks();
     safe fn Bun__JSThreads__shutDown(vm: &VM);
     safe fn Bun__JSThreads__resume(vm: &VM);
@@ -1090,6 +1091,15 @@ pub fn report_errors_to_test_runner(global: &JSGlobalObject) {
     for error in errors {
         let value = JSValue::from_encoded(error.encoded);
         let _ = vm.uncaught_exception(global, value, ErrorOrigin::UncaughtException);
+    }
+}
+
+/// The event loop may not turn again, and the starter of a failed Thread may never get to its own.
+pub fn report_errors_at_end_of_test_file(vm: &VirtualMachine) {
+    if vm.js_thread_group().is_some() {
+        Bun__JSThreads__checkAllFailedThreads(vm.jsc_vm());
+        report_errors_to_test_runner(vm.global());
+        let _ = vm.event_loop().drain_microtasks();
     }
 }
 

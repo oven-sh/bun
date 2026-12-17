@@ -106,6 +106,7 @@ extern "C" void Bun__JSThreads__performCheckpoint(void* bunVM);
 extern "C" void Bun__JSThreads__runEventLoop(void* bunVM);
 extern "C" void* Bun__JSThreads__claimEventLoop(ThreadMailbox*, JSThread*, uint64_t threadID);
 extern "C" void Bun__JSThreads__becomeHeir();
+extern "C" bool isBunTest;
 extern "C" uint64_t Bun__JSThreads__ownerOfSeat();
 extern "C" void Bun__JSThreads__switchToEventLoop(void* seat);
 #if OS(WINDOWS)
@@ -380,6 +381,8 @@ class ThreadHost final : public ThreadScheduler::Client {
         Bun__JSThreads__reportUnjoined(defaultGlobalObject(realm->vm()), JSValue::encode(exception));
     }
 
+    bool checksAllFailedThreads() final { return isBunTest; }
+
     void willDestroyVM(VM& vm) final
     {
         auto* clientData = WebCore::clientData(vm);
@@ -495,6 +498,11 @@ extern "C" bool Bun__JSThreads__areTerminating(VM* vm)
 extern "C" void Bun__JSThreads__terminateAndWait(VM* vm)
 {
     vm->group()->scheduler().terminateThreadsAndWait();
+}
+
+extern "C" void Bun__JSThreads__checkAllFailedThreads(VM* vm)
+{
+    vm->group()->scheduler().checkAllFailedThreads(*vm);
 }
 
 extern "C" uint32_t Bun__JSThreads__countAwaitedImports(VM* vm)

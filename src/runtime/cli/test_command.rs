@@ -4075,6 +4075,7 @@ impl TestCommand {
                 next_load_shares_global,
                 !failed_to_load && repeat_index + 1 < repeat_count,
             );
+            jsc::js_threads::runner::report_errors_at_end_of_test_file(vm);
             // Must run after the cleanup above, so rejections from JS it runs are reported in this file.
             let _ = vm.global().handle_rejected_promises();
 

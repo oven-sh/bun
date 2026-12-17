@@ -142,7 +142,7 @@ impl DevServer {
             DevServer,
             "DirectoryWatchStore.insert({}, {}, {})",
             bun_core::fmt::quote(dir_name_to_watch),
-            bun_core::fmt::quote(self.graphs.abs_path(source_file)),
+            bun_core::fmt::quote(self.graphs.key_of(source_file)),
             bun_core::fmt::quote(specifier),
         );
 
@@ -236,7 +236,7 @@ impl DevServer {
         bun_core::scoped_log!(
             DevServer,
             "DirectoryWatchStore.removeDependenciesForFile({:?})",
-            bstr::BStr::new(self.graphs.abs_path(file)),
+            bstr::BStr::new(self.graphs.key_of(file)),
         );
 
         // Iterate in reverse since `free_directory_watch` uses `swap_remove_at`.

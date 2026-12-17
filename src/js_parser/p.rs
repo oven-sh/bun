@@ -7394,12 +7394,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         str_.to_utf8(self.arena);
         let specifier = str_.data;
 
-        let import_record_index = 'found: {
-            for (i, import_record) in self.import_records.items().iter().enumerate() {
-                if strings::eql(&specifier, import_record.path.text) {
-                    break 'found i;
-                }
-            }
+        let Some((import_record_index, _)) = (self.import_records.items().iter().enumerate())
+            .filter(|(_, record)| strings::eql(&specifier, record.path.text))
+            .min_by_key(|(_, record)| record.loader.is_some())
+        else {
             let _ = self
                 .log()
                 .add_error(Some(self.source), loc, Self::IMPORT_META_HOT_ACCEPT_ERR);
@@ -7407,12 +7405,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
 
         if !self.is_control_flow_dead {
-            // Imports with another `type` are other modules of the same file.
-            for record in &mut self.import_records.items_mut()[import_record_index..] {
-                if strings::eql(&specifier, record.path.text) {
-                    record.flags |= bun_ast::ImportRecordFlags::IS_HOT_ACCEPTED;
-                }
-            }
+            self.import_records.items_mut()[import_record_index].flags |=
+                bun_ast::ImportRecordFlags::IS_HOT_ACCEPTED;
         }
 
         Some(js_ast::ExprData::ESpecial(

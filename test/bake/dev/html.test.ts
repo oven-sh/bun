@@ -184,6 +184,23 @@ devTest("an edit to a page is loaded once the build is fixed", {
     await c.style(".a").color.expect.toBe("red");
   },
 });
+devTest("a page that waits for a fix gets the edits to its scripts", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `console.log("one"); import.meta.hot.accept();`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("one");
+    await dev.write("index.html", emptyHtmlFile({ scripts: ["index.ts"], body: `<img src="./a.svg">` }), {
+      errors: null,
+    });
+    await dev.patch("index.ts", { find: "one", replace: "two", errors: null });
+    await c.expectMessage("two");
+    await c.expectReload(() => dev.write("a.svg", `<svg/>`));
+    await c.expectMessage("two");
+  },
+});
 devTest("an edit to a page is loaded while another page is broken", {
   files: {
     "a.html": emptyHtmlFile({ scripts: ["a.ts"], body: "<p>before</p>" }),

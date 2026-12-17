@@ -332,7 +332,7 @@ pub(super) fn finalize_bundle(
             }
             let graph = targets[index.get() as usize].bake_graph();
             let key = ctx.key_of(index);
-            let key = incremental_graph::InsertFailureKey::AbsPath(&key, graph);
+            let key = incremental_graph::InsertFailureKey::Module(&key, graph);
             match graph {
                 bake::Graph::Client => dev.graphs.insert_failure::<{ Side::Client }>(key, &log),
                 bake::Graph::Server | bake::Graph::Ssr => {
@@ -415,7 +415,7 @@ pub(super) fn finalize_bundle(
         if log.has_errors() {
             let entry_key = &*ctx.key_of(index);
             dev.graphs.insert_failure::<{ Side::Client }>(
-                incremental_graph::InsertFailureKey::AbsPath(entry_key, bake::Graph::Client),
+                incremental_graph::InsertFailureKey::Module(entry_key, bake::Graph::Client),
                 &log,
             );
             let file_index = dev
@@ -719,6 +719,14 @@ pub(super) fn finalize_bundle(
         };
     }
 
+    macro_rules! w_css_id {
+        ($id:expr) => {{
+            let mut hex = [0u8; 16];
+            let n = bun_core::fmt::bytes_to_hex_lower(&$id.to_ne_bytes(), &mut hex);
+            w_all!(&hex[..n]);
+        }};
+    }
+
     // It was discovered that if a tree falls with nobody around it, it does not
     // make any sound. Let's avoid writing into `w` if no sockets are open.
     let hot_update_subscribers = dev.num_subscribers(HmrTopic::HotUpdate);
@@ -888,17 +896,22 @@ pub(super) fn finalize_bundle(
         dev.trace_route_bundle_imports(i, ctx.gts, TraceImportGoal::FindCss);
         let css_ids = &dev.graphs.client.current_css_files;
 
-        match &mut dev.route_bundles[i].css_ids {
-            Some(previous) if previous != css_ids => {
+        let route_bundle = &mut dev.route_bundles[i];
+        let resend = core::mem::take(&mut route_bundle.has_viewer_from_other_route);
+        match &mut route_bundle.css_ids {
+            Some(previous) if resend || previous != css_ids => {
                 w_int!(i32, i32::try_from(i).expect("int cast"));
                 w_int!(i32, i32::try_from(css_ids.len()).expect("int cast"));
                 for &css_id in css_ids {
-                    let mut hex = [0u8; 16];
-                    let n = bun_core::fmt::bytes_to_hex_lower(&css_id.to_ne_bytes(), &mut hex);
-                    w_all!(&hex[..n]);
-                    if !previous.contains(&css_id) && !css_bundled.contains(&css_id) {
+                    w_css_id!(css_id);
+                    if (resend || !previous.contains(&css_id)) && !css_bundled.contains(&css_id) {
                         css_offered.put(css_id, ());
                     }
+                }
+                previous.retain(|css_id| !css_ids.contains(css_id));
+                w_int!(i32, i32::try_from(previous.len()).expect("int cast"));
+                for removed in previous.iter() {
+                    w_css_id!(removed);
                 }
                 previous.clone_from(css_ids);
             }
@@ -916,9 +929,7 @@ pub(super) fn finalize_bundle(
         for css_ids in [&css_bundled, &css_offered] {
             w_int!(u32, u32::try_from(css_ids.count()).expect("int cast"));
             for &css_id in css_ids.keys() {
-                let mut hex = [0u8; 16];
-                let n = bun_core::fmt::bytes_to_hex_lower(&css_id.to_ne_bytes(), &mut hex);
-                w_all!(&hex[..n]);
+                w_css_id!(css_id);
                 let css_data: &[u8] = match dev.graphs.assets.get(css_id) {
                     Some(route) => &route.blob.internal_blob().bytes,
                     None => b"",

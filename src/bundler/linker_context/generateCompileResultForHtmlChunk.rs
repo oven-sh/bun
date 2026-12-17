@@ -12,7 +12,7 @@ use lol_html::html_content::{ContentType, Element, EndTag};
 use crate::HTMLScanner::{HTMLProcessor, HTMLProcessorHandler, UrlAttribute};
 use crate::linker_context_mod::{LinkerContext, debug};
 use crate::options::Loader;
-use crate::{BundleV2, Chunk, CompileResult};
+use crate::{Chunk, CompileResult};
 
 struct HTMLLoader<'r, 'a> {
     linker: &'r LinkerContext<'r, 'a>,
@@ -113,10 +113,8 @@ impl HTMLProcessorHandler for HTMLLoader<'_, '_> {
             {
                 element.remove();
             } else {
-                let pretty = import_record.path.pretty;
-                let without_type = (import_record.key_loader())
-                    .and_then(|it| pretty.strip_suffix(&*BundleV2::pretty_path_ending(it, b"")));
-                set_attribute(element, url_attribute, without_type.unwrap_or(pretty));
+                let url = Loader::pretty_path_without_type(import_record.path.pretty);
+                set_attribute(element, url_attribute, url);
             }
             return;
         }

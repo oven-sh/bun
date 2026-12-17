@@ -255,7 +255,7 @@ pub(crate) enum RouteKind {
 #[derive(Copy, Clone)]
 pub(crate) enum InsertFailureKey<'a> {
     /// A file that may not be in the graph yet, plus the graph the failed task was queued for.
-    AbsPath(&'a [u8], bake::Graph),
+    Module(&'a [u8], bake::Graph),
     /// Raw file index into the `bundled_files` of `SIDE`. The record keeps its graph flags.
     Index(u32),
 }
@@ -356,7 +356,7 @@ pub(crate) struct Graphs {
 }
 
 impl Graphs {
-    pub(crate) fn abs_path(&self, file: AnyFileIndex) -> &[u8] {
+    pub(crate) fn key_of(&self, file: AnyFileIndex) -> &[u8] {
         match file {
             AnyFileIndex::Client(index) => &self.client.bundled_files.keys()[index.get() as usize],
             AnyFileIndex::Server(index) => &self.server.bundled_files.keys()[index.get() as usize],
@@ -1055,29 +1055,32 @@ impl Graphs {
         debug_assert!(index.is_valid());
         debug_assert!(!ctx.loaders[index.get() as usize].is_css());
 
-        let records_len = ctx.import_records[index.get() as usize].len();
-        for i in 0..records_len {
-            // Note: snapshot the three fields we need so the shared borrow
-            // on `ctx.import_records` ends before `process_edge_attachment`
-            // takes `&mut ctx`.
-            let (flags, src, key) = {
-                let ir = &ctx.import_records[index.get() as usize].as_slice()[i];
+        let records = ctx.import_records[index.get() as usize].as_slice();
+        let keys: Vec<_> = (records.iter())
+            .map(|ir| match ir.source_index.is_valid() {
                 // If an `onResolve` plugin resolved the import, `ir.path` is still the specifier.
-                let key = if ir.source_index.is_valid() {
-                    ctx.key_of(ir.source_index)
-                } else {
-                    module_key(ir.path.key_for_incremental_graph(), ir.key_loader())
-                };
-                (ir.flags, ir.source_index, key)
-            };
+                true => ctx.key_of(ir.source_index),
+                false => module_key(ir.path.key_for_incremental_graph(), ir.key_loader()),
+            })
+            .collect();
+        // `import.meta.hot.accept` is for each module of the file.
+        let accepted: Vec<&[u8]> = (records.iter().zip(&keys))
+            .filter(|(ir, _)| (ir.flags).contains(bun_ast::ImportRecordFlags::IS_HOT_ACCEPTED))
+            .map(|(_, key)| split_module_key(key).0)
+            .collect();
+        for (ir, key) in records.iter().zip(&keys) {
+            let mut flags = ir.flags;
+            if accepted.contains(&split_module_key(key).0) {
+                flags |= bun_ast::ImportRecordFlags::IS_HOT_ACCEPTED;
+            }
             let _ = self.process_edge_attachment(
                 ctx,
                 quick_lookup,
                 new_imports,
                 file_index,
                 flags,
-                src,
-                &key,
+                ir.source_index,
+                key,
                 EdgeAttachmentMode::JsOrHtml,
             )?;
         }
@@ -1251,7 +1254,23 @@ impl Graphs {
     where
         Self: AsMut<IncrementalGraph<SIDE>>,
     {
-        let file = &mut self.as_mut().bundled_files.values_mut()[index.get() as usize];
+        let graph = self.as_mut();
+        let file = &graph.bundled_files.values()[index.get() as usize];
+        if file.failed() && matches!(file.content, Content::Unknown) {
+            // Without the failure, it would have a chunk for the script or page that imports it too.
+            let mut it = graph.edge_lists[index.get() as usize].first_dep;
+            while let Some(edge_index) = it {
+                let edge = graph.edges[edge_index.get() as usize];
+                it = edge.next_dependency;
+                let importer = &graph.bundled_files.values()[edge.dependency.get() as usize];
+                if importer.kind != FileKind::Css {
+                    let id = super::hash(&graph.bundled_files.keys()[index.get() as usize]);
+                    return graph.restore_failed_css_root(index, id);
+                }
+            }
+        }
+
+        let file = &mut graph.bundled_files.values_mut()[index.get() as usize];
         match file.content {
             Content::Unknown => {
                 file.kind = FileKind::Css;
@@ -1696,7 +1715,7 @@ impl Graphs {
     {
         let graph = self.as_mut();
         let (idx, parsed_for) = match key {
-            InsertFailureKey::AbsPath(abs_path, bake_graph) => {
+            InsertFailureKey::Module(abs_path, bake_graph) => {
                 let entry = graph.bundled_files.entry_ref(abs_path);
                 let i = entry.index();
                 if let MapEntry::Vacant(entry) = entry {

@@ -66,7 +66,7 @@ impl HotReloadEvent {
 
                     while let Some(index) = it {
                         let dep = &dev.directory_watchers.dependencies[index as usize];
-                        let source_file_path = dev.graphs.abs_path(dep.source_file);
+                        let source_file_path = dev.graphs.key_of(dep.source_file);
                         it = dep.next;
 
                         let resolved = dev

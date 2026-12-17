@@ -37,8 +37,8 @@ if (typeof IS_BUN_DEVELOPMENT !== "boolean") {
 let isPerformingRouteReload = false;
 let shouldPerformAnotherRouteReload = false;
 let currentRouteIndex: number = -1;
-/** The server answers with an error page until then. */
-let isRouteReloadWaitingForFix = false;
+/** Has to load again, but the server answers with an error page until the build is fixed. */
+let routeWaitingForFix: number | null = null;
 
 /** False when an update since the last `onServerSideReload` call had no code for the browser. */
 let everyUpdateHadClientCode = true;
@@ -119,6 +119,11 @@ globalThis[Symbol.for("bun:hmr")] = (modules: any, unchanged: any, id: string) =
   });
 };
 
+function readCssIds(reader: DataViewReader) {
+  const count = reader.i32();
+  return count === -1 ? null : Array.from({ length: count }, () => reader.stringWithLength(16));
+}
+
 let isFirstRun = true;
 const handlers = {
   [MessageId.version](view) {
@@ -173,29 +178,11 @@ const handlers = {
     do {
       const routeId = reader.i32();
       if (routeId === -1 || routeId == undefined) break;
+      const cssArray = readCssIds(reader);
+      const removed = cssArray && readCssIds(reader);
       if (routeId === currentRouteIndex) {
         isServerSideRouteUpdate = serverSideRoutesUpdated.has(routeId);
-        const cssCount = reader.i32();
-        if (cssCount !== -1) {
-          const cssArray = new Array<string>(cssCount);
-          for (let i = 0; i < cssCount; i++) {
-            cssArray[i] = reader.stringWithLength(16);
-          }
-          editCssArray(cssArray);
-        }
-
-        // Skip to the last route
-        let nextRouteId = reader.i32();
-        while (nextRouteId != null && nextRouteId !== -1) {
-          const i = reader.i32();
-          reader.cursor += 16 * Math.max(0, i);
-          nextRouteId = reader.i32();
-        }
-        break;
-      } else {
-        // Skip to the next route
-        const i = reader.i32();
-        reader.cursor += 16 * Math.max(0, i);
+        if (cssArray) editCssArray(cssArray, removed!);
       }
     } while (true);
     // List 4 and List 5
@@ -214,15 +201,16 @@ const handlers = {
     if (isServerSideRouteUpdate) {
       everyUpdateHadClientCode &&= config.route !== undefined && reader.hasMoreData();
     }
-    if (isServerSideRouteUpdate || isRouteReloadWaitingForFix) {
-      isRouteReloadWaitingForFix = routeHasBuildErrors;
-      if (!isRouteReloadWaitingForFix) {
+    if (isServerSideRouteUpdate || routeWaitingForFix === currentRouteIndex) {
+      routeWaitingForFix = routeHasBuildErrors ? currentRouteIndex : null;
+      if (!routeHasBuildErrors) {
         performRouteReload();
         // When the pages also run here (`config.route`), the same edit comes as JavaScript too:
         // apply it, so Fast Refresh updates the page in place.
         if (isServerSideRouteUpdate && !config.route) return;
+      } else if (isServerSideRouteUpdate && !onServerSideReload) {
+        return; // the code of an HTML file cannot run again in place
       }
-      if (!onServerSideReload) return; // the whole page loads again
     }
     // JavaScript modules
     if (reader.hasMoreData()) {

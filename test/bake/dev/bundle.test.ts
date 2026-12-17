@@ -1494,6 +1494,47 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
       await c.expectMessage(false);
     },
   });
+  devTest("a page that has left a route doesn't load again after its fix", {
+    framework,
+    files: { ...files, "routes/other.ts": `export default () => new Response("other");`, "a.css": broken },
+    async test(dev) {
+      await dev.fetch("/other").equals("other");
+      await using c = await dev.client("/");
+      await dev.write("routes/index.ts", importing("routes/index.ts", "a.css"), { errors });
+      await c.js`{ history.pushState(null, "", "/other"); }`;
+      await dev.write("a.css", files["a.css"]);
+      await dev.write("client.ts", `console.log("last"); ${files["client.ts"]}`);
+      await c.expectMessage("last");
+    },
+  });
+  devTest("a page that comes back to a route gets the stylesheet that was added meanwhile", {
+    framework,
+    files,
+    async test(dev) {
+      await dev.fetch("/other").equals("other");
+      await using c = await dev.client("/");
+      await c.js`{ history.pushState(null, "", "/other"); }`;
+      await dev.write("shared.ts", importing("shared.ts", "b.css"));
+      expect(await served(dev)).toEqual(["b.css"]);
+      await c.js`{ history.pushState(null, "", "/"); }`;
+      await dev.writeNoChanges("client.ts");
+      await c.style(".b").color.expect.toBe("red");
+    },
+  });
+  devTest("a page leaves the stylesheet that an update added to its route", {
+    framework,
+    files,
+    async test(dev) {
+      await dev.fetch("/other").equals("other");
+      await using c = await dev.client("/");
+      await dev.write("shared.ts", importing("shared.ts", "b.css"));
+      await c.expectMessage("server side reload");
+      await c.style(".b").color.expect.toBe("red");
+      await c.js`{ history.pushState(null, "", "/other"); }`;
+      await dev.writeNoChanges("client.ts");
+      await c.style(".b").notFound();
+    },
+  });
   devTest("a route drops the broken stylesheet that it added", {
     framework,
     files: { ...files, "a.css": broken },

@@ -1032,25 +1032,49 @@ for (const [name, html] of [
     async test(dev) {
       await using c = await dev.client("/first");
       await dev.write("first.ts", files["first.ts"]);
+      await c.style(".a").notFound();
       await dev.write("styles.css", `.a { color: green; }`);
       await c.style(".a").notFound();
       await dev.write("first.ts", importing);
       await c.style(".a").color.expect.toBe("green");
     },
   });
+  for (const [name, broken] of [
+    ["syntax error", `.a {\n color\n}`],
+    ["import of a script", `@import "./first.ts";`],
+  ]) {
+    devTest(`a script adds a broken stylesheet that another one @imports (${name})`, {
+      files: {
+        ...files,
+        "first.html": emptyHtmlFile({ styles: ["root.css"], scripts: ["first.ts"] }),
+        "root.css": `@import "./styles.css";`,
+      },
+      async test(dev) {
+        await using c = await dev.client("/first");
+        {
+          await using _batch = await dev.batchChanges({ errors: null });
+          await dev.write("styles.css", broken);
+          await dev.write("first.ts", importing);
+        }
+        await dev.write("styles.css", `.a { color: green; }`);
+        await dev.write("root.css", ``);
+        await c.style(".a").color.expect.toBe("green");
+      },
+    });
+  }
+
   // As a framework does when it navigates.
-  const removeLink = (c: Client) => c.js`new Promise(done => {
-    new MutationObserver(done).observe(document.head, { childList: true });
-    (globalThis.link = document.head.querySelector("link")).remove();
+  const mutate = (c: Client, code: string) => c.js`new Promise(done => {
+    new MutationObserver(done).observe(document.documentElement, { childList: true, subtree: true, attributes: true });
+    new Function(${code})();
   }).then(() => {})`;
-  const addLink = (c: Client) => c.js`{
+  const removeLink = (c: Client) => mutate(c, `(globalThis.link = document.querySelector("link")).remove()`);
+  const addLink = (c: Client, parent = "head") => c.js`{
     globalThis.link = Object.assign(document.createElement("link"), { rel: "stylesheet", href: link.href });
-    await Promise.all([
-      new Promise(done => new MutationObserver(done).observe(document.head, { childList: true })),
-      new Promise(done => link.addEventListener("load", done)),
-      document.head.append(link),
-    ]);
-    link.sheet.disabled = false; // a browser loads it after the observers have run
+    const loaded = new Promise(done => link.addEventListener("load", done));
+    document.querySelector(${parent}).append(link);
+    await loaded;
+    await new Promise(done => queueMicrotask(done));
   }`;
   devTest("css hot update of a link that was removed and added again", {
     files,
@@ -1064,6 +1088,7 @@ for (const [name, html] of [
       await removeLink(c);
       await c.style(".a").notFound();
       await addLink(c);
+      await c.style(".a").color.expect.toBe("green");
       await dev.write("styles.css", `.b { color: green; }`);
       await c.style(".a").notFound();
       await c.style(".b").color.expect.toBe("green");
@@ -1073,25 +1098,65 @@ for (const [name, html] of [
     files,
     async test(dev) {
       await using c = await dev.client("/second");
-      await c.js`{ globalThis.link = document.head.querySelector("link"); }`;
+      await c.js`{ globalThis.link = document.querySelector("link"); }`;
       await addLink(c);
       await removeLink(c);
       await dev.write("styles.css", `.a { color: green; }`);
       await c.style(".a").color.expect.toBe("green");
     },
   });
+  devTest("a link that loads after an edit gives way to the edit", {
+    files,
+    async test(dev) {
+      await using c = await dev.client("/second");
+      await dev.write("styles.css", `.a { color: green; }`);
+      await c.js`{
+        const link = document.querySelector("link");
+        link.sheet.disabled = false;
+        link.dispatchEvent(new window.Event("load"));
+      }`;
+      expect(await c.js`document.querySelector("link").sheet.disabled`).toBe(true);
+    },
+  });
   devTest("a link that is moved keeps its styles", {
     files,
     async test(dev) {
       await using c = await dev.client("/second");
-      await c.js`new Promise(done => {
-        const link = document.head.querySelector("link");
-        const { sheet } = link;
-        Object.defineProperty(link, "sheet", { value: sheet }); // as after moveBefore()
-        new MutationObserver(done).observe(document.head, { childList: true });
-        document.head.append(link);
-      }).then(() => {})`;
-      expect(await c.js`document.head.querySelector("link").sheet.disabled`).toBe(false);
+      await mutate(c, `document.head.append(document.querySelector("link"))`);
+      await dev.write("styles.css", `.a { color: green; }`);
+      await mutate(c, `document.head.prepend(document.querySelector("link"))`);
+      await c.style(".a").color.expect.toBe("green");
+    },
+  });
+  for (const [name, takeAway] of [
+    ["is disabled", `document.querySelector("link").setAttribute("disabled", "")`],
+    ["only prefetches", `document.querySelector("link").replaceWith(Object.assign(copy, { rel: "prefetch" }))`],
+    ["leaves with its parent", `document.querySelector("link").parentNode.remove()`],
+  ]) {
+    devTest(`the edited styles go away with a link that ${name}`, {
+      files: { ...files, "second.html": `<!DOCTYPE html><div><link rel="stylesheet" href="styles.css"></div>` },
+      async test(dev) {
+        await using c = await dev.client("/second");
+        await mutate(c, `document.querySelector("div").append(document.querySelector("link"))`);
+        await dev.write("styles.css", `.a { color: green; }`);
+        await c.style(".a").color.expect.toBe("green");
+        await mutate(c, `const copy = document.querySelector("link").cloneNode(); ${takeAway}`);
+        await c.style(".a").notFound();
+      },
+    });
+  }
+  devTest("a script adds the stylesheet of a link that the page has removed", {
+    files,
+    async test(dev) {
+      const href = (await dev.fetch("/second").text()).match(/href="(.+?)"/)![1];
+      await using c = await dev.client("/first");
+      await c.js`{ globalThis.link = { href: ${href} }; }`;
+      await addLink(c);
+      await removeLink(c);
+      await dev.write("first.ts", importing);
+      await c.style(".a").color.expect.toBe("red");
+      await mutate(c, `document.head.append(document.createElement("meta"))`);
+      await c.style(".a").color.expect.toBe("red");
     },
   });
   devTest("a link without a URL is left alone", {
@@ -1105,7 +1170,7 @@ for (const [name, html] of [
       await c.style(".a").color.expect.toBe("green");
     },
   });
-  devTest("an update that keeps the stylesheets of a page keeps a link that a script added", {
+  devTest("an update to the stylesheets of a page keeps a link that a script added", {
     files: {
       ...files,
       "first.ts": `
@@ -1116,12 +1181,13 @@ for (const [name, html] of [
         import "./accepts";
       `,
       "accepts.ts": `import.meta.hot.accept();`,
-      "empty.ts": `export {};`,
+      "other.css": `.b { color: red; }`,
     },
     async test(dev) {
       await using c = await dev.client("/first");
       await c.expectMessage("loaded");
-      await dev.write("accepts.ts", `import "./empty"; import.meta.hot.accept();`);
+      await dev.write("accepts.ts", `import "./other.css"; import.meta.hot.accept();`);
+      await c.style(".b").color.expect.toBe("red");
       await c.style(".a").color.expect.toBe("red");
     },
   });

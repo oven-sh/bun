@@ -1942,8 +1942,9 @@ pub mod bv2_impl {
 
         fn key_of_file(&self, source_index: usize) -> Cow<'a, [u8]> {
             let files = &self.graph.input_files;
-            let path = files.items_source()[source_index].path.text;
-            module_key(path, files.items_key_loader()[source_index])
+            let path = &files.items_source()[source_index].path;
+            let key_loader = files.items_key_loader()[source_index];
+            module_key(path.key_for_incremental_graph(), key_loader)
         }
     }
 
@@ -2659,7 +2660,7 @@ pub mod bv2_impl {
 
         pub fn pretty_path_ending(key_loader: Loader, ignored_suffix: &[u8]) -> Vec<u8> {
             let name = key_loader.type_attribute().as_bytes();
-            [b" with { type: '", name, b"' }", ignored_suffix].concat()
+            [Loader::TYPE_IN_PRETTY_PATH, name, b"' }", ignored_suffix].concat()
         }
 
         /// Like esbuild: when one pretty path is in the build under two key loaders, the modules with a key loader become `d.json with { type: 'text' }`.
@@ -4768,15 +4769,10 @@ pub mod bv2_impl {
                 jsc_api::JSBundler::LoadValue::Err(msg) => {
                     errors.add_and_count(msg);
                     if let Some(dev) = this.dev_server {
-                        let source =
-                            &this.graph.input_files.items_source()[source_index.get() as usize];
                         dev.handle_parse_task_failure(
                             crate::Error::Plugin,
                             parse_task.known_target.bake_graph(),
-                            &module_key(
-                                source.path.key_for_incremental_graph(),
-                                this.key_loader_of(source_index.get()),
-                            ),
+                            &this.key_of_file(source_index.get() as usize),
                             &raw const errors,
                             this,
                         )
@@ -4851,11 +4847,13 @@ pub mod bv2_impl {
                 msg.data.location = bun_ast::Location::init_or_null(importer, record.range);
             }
             if msg.kind == bun_ast::Kind::Err {
-                self.log_for_resolution_failures(
-                    &module_key(record.source_file, record.importer_key_loader),
-                    record.original_target.bake_graph(),
-                )
-                .add_and_count(msg);
+                let importer = record.importer_source_index as usize;
+                let key = match importer < self.graph.input_files.len() {
+                    true => self.key_of_file(importer),
+                    false => Cow::default(), // an entry point has no importer
+                };
+                self.log_for_resolution_failures(&key, record.original_target.bake_graph())
+                    .add_and_count(msg);
             } else {
                 self.transpiler.log().add_and_count(msg);
             }
@@ -5326,7 +5324,6 @@ pub mod bv2_impl {
                 start.css_entry_points.reserve(css_file_count);
                 let mut js_files: Vec<Index> =
                     Vec::with_capacity(self.graph.ast.len() - css_file_count - 1);
-                let mut data_files: Vec<Index> = Vec::new();
                 let mut invalid_css_files: Vec<Index> = Vec::new();
 
                 for index in 1..self.graph.ast.len() {
@@ -5377,13 +5374,11 @@ pub mod bv2_impl {
                             if loaders[index] == Loader::Html {
                                 html_files
                                     .put(Index::init(u32::try_from(index).expect("int cast")), ());
-                            } else if loaders[index].is_javascript_like() {
+                            } else {
                                 js_files.push(Index::init(u32::try_from(index).expect("int cast")));
 
                                 // Part liveness for HMR is seeded after `LinkerContext::load`
                                 // (every part of every JS file is marked live).
-                            } else {
-                                data_files.push(Index::init(index));
                             }
 
                             // Discover all CSS roots.
@@ -5451,9 +5446,7 @@ pub mod bv2_impl {
                     let _ = start.css_entry_points.swap_remove(index);
                 }
 
-                // A hot update runs its modules in this order, and has the importers of a data file too.
-                data_files.append(&mut js_files);
-                break 'reachable_files self.arena().alloc_slice_copy(&data_files);
+                break 'reachable_files self.arena().alloc_slice_copy(&js_files);
             };
 
             /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
@@ -6098,7 +6091,10 @@ pub mod bv2_impl {
 
             let mut last_error: Option<Error> = None;
             let for_dev_server = self.dev_server.is_some();
-            let importer_key = &*module_key(source.path.text, self.key_loader_of(source.index.0));
+            let importer_key = &*module_key(
+                source.path.key_for_incremental_graph(),
+                self.key_loader_of(source.index.0),
+            );
 
             'outer: for (i, import_record) in ctx.import_records.iter_mut().enumerate() {
                 if !only_selected_record(only_records, i) {

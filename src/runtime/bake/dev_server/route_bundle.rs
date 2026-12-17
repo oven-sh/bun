@@ -117,6 +117,8 @@ pub(crate) struct RouteBundle {
     pub(crate) active_viewers: u32,
     /// The stylesheets that browsers were last given. `None` until the route is rendered.
     pub(crate) css_ids: Option<Vec<u64>>,
+    /// A framework can show such a viewer a page that it kept from before `css_ids`.
+    pub(crate) has_viewer_from_other_route: bool,
 }
 
 impl RouteBundle {

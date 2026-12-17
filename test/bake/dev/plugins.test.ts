@@ -1,5 +1,6 @@
 // Plugin tests concern plugins in development mode.
 import { expect } from "bun:test";
+import fs from "node:fs";
 import { Dev, devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
 
 // Note: more in depth testing of plugins is done in test/bundler/bundler_plugin.test.ts
@@ -238,6 +239,46 @@ devTest("onResolve gets the pluginData of the module of a file that has the impo
     await dev.fetch("/").equals(["who:plain=plain", "who:js=js"]);
   },
 });
+for (const [name, loader, broken] of [
+  ["syntax error", "js", `(`],
+  ["failed import", "js", `import "./missing";`],
+  ["import that onResolve refuses", "js", `import "refused";`],
+  ["stylesheet that imports a script", "css", `@import "virtual:script";`],
+]) {
+  devTest(`the error of a module in a namespace lasts until it is fixed (${name})`, {
+    files: {
+      "bunfig.toml": `
+        [serve.static]
+        plugins = ["./plugin.ts"]
+      `,
+      "plugin.ts": `
+        export default {
+          name: "virtual",
+          setup(build) {
+            build.onResolve({ filter: /^refused$/ }, () => { throw "refused" });
+            build.onResolve({ filter: /^virtual:/ }, args => ({ path: args.path.slice(8), namespace: "virtual" }));
+            build.onLoad({ filter: /^script$/, namespace: "virtual" }, () => ({ contents: "", loader: "js" }));
+            build.onLoad({ filter: /^mod$/, namespace: "virtual" }, async () => ({
+              contents: await Bun.file(import.meta.dir + "/contents").text(),
+              loader: "${loader}",
+            }));
+          },
+        };
+      `,
+      "a.html": emptyHtmlFile({ scripts: ["a.ts"] }),
+      "a.ts": `import "virtual:mod";`,
+      "b.html": emptyHtmlFile({}),
+      "contents": broken,
+    },
+    async test(dev) {
+      await using _c = await dev.client("/b");
+      for (let i = 0; i < 2; i++) expect((await dev.fetch("/a")).status).toBe(500);
+      fs.writeFileSync(dev.join("contents"), "");
+      await dev.writeNoChanges("a.ts", { errors: [] });
+      expect((await dev.fetch("/a")).status).toBe(200);
+    },
+  });
+}
 devTest("the overlay closes once an error without a line is fixed", {
   files: {
     "bunfig.toml": `

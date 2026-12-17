@@ -1,5 +1,6 @@
 #include "NodeVMScript.h"
 #include "BunDebugger.h"
+#include <JavaScriptCore/DeferTermination.h>
 #include "NodeCommandLine.h"
 #include "CodeGenerationFromStrings.h"
 #include "BunClientData.h"
@@ -11,6 +12,7 @@
 #include "JavaScriptCore/Completion.h"
 #include "JavaScriptCore/JSWeakMap.h"
 #include "JavaScriptCore/JSWeakMapInlines.h"
+#include "JavaScriptCore/MicrotaskQueue.h"
 #include "JavaScriptCore/ProgramCodeBlock.h"
 #include "JavaScriptCore/SourceCodeKey.h"
 
@@ -219,12 +221,60 @@ JSC::UnlinkedProgramCodeBlock* NodeVMScript::unlinkedCodeBlockFor(JSGlobalObject
     return block;
 }
 
+// JSC links a name in the global's symbol table straight to its slot, past the contextified object.
+// It makes no such entry for a `var` or function whose name is a property already.
+static void declareVariablesAsProperties(NodeVMGlobalObject* globalObject, UnlinkedProgramCodeBlock* block)
+{
+    if (!block->variableDeclarations().size() || !globalObject->isStructureExtensible())
+        return;
+
+    VM& vm = globalObject->vm();
+    DeferTerminationForAWhile deferTermination(vm);
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    SymbolTable* lexicals = globalObject->globalLexicalEnvironment()->symbolTable();
+    auto attributesOf = [&](PropertyName name) {
+        PropertySlot slot(globalObject, PropertySlot::InternalMethodType::GetOwnProperty);
+        bool found = JSGlobalObject::getOwnPropertySlot(globalObject, globalObject, name, slot);
+        scope.assertNoExceptionExceptTermination();
+        return found ? std::optional { slot.attributes() } : std::nullopt;
+    };
+
+    // A script that redeclares a name throws, and declares nothing.
+    for (auto& [name, entry] : block->lexicalDeclarations()) {
+        unsigned attributes = 0;
+        if (!isValidOffset(globalObject->contextifiedObject()->getDirectOffset(vm, name.get(), attributes)))
+            attributes = attributesOf(name.get()).value_or(0);
+        if (lexicals->contains(name.get()) || (attributes & PropertyAttribute::DontDelete))
+            return;
+    }
+    Vector<UniquedStringImpl*, 16> names;
+    for (auto& [name, entry] : block->variableDeclarations()) {
+        if (lexicals->contains(name.get())) {
+            if (!entry.isSloppyModeHoistedFunction())
+                return;
+        } else if (!attributesOf(name.get()))
+            names.append(name.get());
+        else if (entry.isFunction()) {
+            bool canDeclare = globalObject->canDeclareGlobalFunction(Identifier::fromUid(vm, name.get()));
+            scope.assertNoExceptionExceptTermination();
+            if (!canDeclare)
+                return;
+        }
+    }
+
+    for (auto* name : names)
+        globalObject->putDirect(vm, name, jsUndefined(), PropertyAttribute::DontDelete | 0);
+}
+
 JSValue NodeVMScript::evaluate(JSGlobalObject* globalObject, NakedPtr<JSC::Exception>& exception)
 {
     // If the compile fails now (stack overflow, OOM), the block is null and
     // JSC::evaluate reports the failure the way it always has, by compiling itself.
     JSC::ParserError ignoredError;
-    return JSC::evaluate(globalObject, m_source, unlinkedCodeBlockFor(globalObject, ignoredError), globalObject, exception);
+    auto* block = unlinkedCodeBlockFor(globalObject, ignoredError);
+    if (auto* context = dynamicDowncast<NodeVMGlobalObject>(globalObject); block && context && context->contextifiedObject())
+        declareVariablesAsProperties(context, block);
+    return JSC::evaluate(globalObject, m_source, block, globalObject, exception);
 }
 
 void NodeVMScript::cacheBytecode()
@@ -538,8 +588,14 @@ JSC_DEFINE_HOST_FUNCTION(scriptRunInNewContext, (JSGlobalObject * globalObject, 
     NodeVMGlobalObject* targetContext = context ? getGlobalObjectFromContext(globalObject, context, false) : nullptr;
     RETURN_IF_EXCEPTION(scope, {});
     if (!targetContext || targetContext->contextifiedObject()) {
+        NodeVMGlobalObject* existing = targetContext;
+        if (existing)
+            contextOptions.addRestrictionsOf(existing->contextOptions());
         targetContext = NodeVMGlobalObject::create(vm, contextOptions, importer, context);
         RETURN_IF_EXCEPTION(scope, {});
+        // Nothing evaluates in this realm again, so nothing would drain a queue of its own later.
+        if (existing && existing->hasOwnMicrotaskQueue())
+            targetContext->setMicrotaskQueue(Ref { existing->microtaskQueue() });
     }
 
     RELEASE_AND_RETURN(scope, runInContext(targetContext, script, contextOptionsArg));

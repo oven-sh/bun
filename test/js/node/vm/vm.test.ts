@@ -4349,6 +4349,64 @@ describe("runInNewContext() with an object that has a context", () => {
     expect(runInNewContext("typeof a", object)).toBe("undefined");
   });
 
+  describe.each([
+    ["vm", (source: string, ...args: any[]) => runInNewContext(source, ...args)],
+    ["Script", (source: string, ...args: any[]) => new Script(source).runInNewContext(...args)],
+  ])("%s", (_, run) => {
+    const generate = `[
+      () => eval("1"),
+      () => Function("1"),
+      () => new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
+    ].map(f => { try { f(); return "ok"; } catch (e) { return e.name; } }).join()`;
+    const outcome = (strings: boolean, wasm: boolean) =>
+      `${strings ? "ok,ok" : "EvalError,EvalError"},${wasm ? "ok" : "CompileError"}`;
+    const settings = [true, false].flatMap(strings => [true, false].map(wasm => ({ strings, wasm })));
+
+    test("sees what the host changes between calls", () => {
+      const object: any = {};
+      expect([1, 2, 3].map(i => ((object.input = i), run("var out = input * 2", object), object.out))).toEqual([
+        2, 4, 6,
+      ]);
+      run("var a = 1; function f() {} b = 1", object);
+      Object.assign(object, { a: 5, f: () => "stub" });
+      delete object.b;
+      expect(run("[a, f(), typeof b].join()", object)).toBe("5,stub,undefined");
+    });
+
+    test("does not keep the importModuleDynamically of an earlier call", async () => {
+      const object = {};
+      run("1", object, { importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER });
+      const source = `Promise.resolve('import("node:fs")').then(eval).catch(e => e.code)`;
+      expect(await run(source, object)).toBe("ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING");
+    });
+
+    test.each(settings)("forbids what the call or a context with %j forbids", own => {
+      const object = createContext({}, { codeGeneration: own });
+      for (const call of settings) {
+        expect(run(generate, object, { contextCodeGeneration: call })).toBe(
+          outcome(own.strings && call.strings, own.wasm && call.wasm),
+        );
+      }
+      expect(run(generate, object, { microtaskMode: "afterEvaluate" })).toBe(outcome(own.strings, own.wasm));
+      expect(run(generate, object)).toBe(outcome(own.strings, own.wasm));
+    });
+
+    test("leaves a later microtask for the next evaluation", () => {
+      const object = createContext({}, { microtaskMode: "afterEvaluate" });
+      run("new Promise(r => { resolve = r }).then(() => { ran = true })", object);
+      object.resolve();
+      expect(object.ran).toBeUndefined();
+      runInContext("", object);
+      expect(object.ran).toBe(true);
+    });
+
+    test.each([{}, { contextCodeGeneration: { strings: false } }])("keeps its microtaskMode with %j", options => {
+      const object = createContext({}, { microtaskMode: "afterEvaluate" });
+      run("Promise.resolve().then(() => { ran = true })", object, options);
+      expect(object).toEqual({ ran: true });
+    });
+  });
+
   test.each([
     ["vm", (source: string, ...args: any[]) => runInNewContext(source, ...args)],
     ["Script", (source: string, ...args: any[]) => new Script(source).runInNewContext(...args)],
@@ -4361,6 +4419,94 @@ describe("runInNewContext() with an object that has a context", () => {
       options,
     );
     expect(object).toEqual({ error: "EvalError", ran: true });
+  });
+});
+
+test("createContext() can restrict an object that Script#runInNewContext() has used", () => {
+  const object = {};
+  new Script("1").runInNewContext(object);
+  createContext(object, { codeGeneration: { strings: false } });
+  expect(runInContext("try { eval('1') } catch (e) { e.name }", object)).toBe("EvalError");
+});
+
+test.each([
+  ["/*", "*/ ){ return 1"],
+  ["a){ return 1; if(0", "return 2 }"],
+  ["a){ return 1 //", ""],
+  ["a){}, function(", ""],
+  ["a){}) //", "(function () {"],
+  ["a //", ", b = 42) { return b"],
+  ["a b", ""],
+])("compileFunction() refuses the parameter %j", (param, body) => {
+  expect(() => compileFunction(body, [param])).toThrow(SyntaxError);
+  expect(() => compileFunction(body, ["first", param])).toThrow(SyntaxError);
+});
+
+describe.each([[[]], [["a", "b"]]])("compileFunction() with the parameters %j", (params: string[]) => {
+  test.each([
+    ["let x = ;", "Unexpected token ';'", ["f.js:1", "let x = ;", "        ^"]],
+    ["return;\nlet x = ;", "Unexpected token ';'", ["f.js:2", "let x = ;", "        ^"]],
+    ["f();\n}\ng();", "Unexpected token '}'", ["f.js:2", "}", "^"]],
+    ["}); (function () {", "Unexpected token '}'", ["f.js:1", "}); (function () {", "^"]],
+    ["return }, function () {", "Unexpected token '}'", ["f.js:1", "return }, function () {", "       ^"]],
+    ["if (1) {\nreturn", "Unexpected end of script", ["f.js:2", "return"]],
+    ["f(", "Unexpected end of script", ["f.js:1", "f("]],
+    ["export default 1", "Unexpected token 'export'", ["f.js:1", "export default 1"]],
+    ["break", "'break' is only valid inside a switch or loop statement.", ["f.js:1", "break"]],
+  ])("reports the SyntaxError of %j", (code, message, header) => {
+    let error: any;
+    try {
+      compileFunction(code, params, { filename: "f.js" });
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeInstanceOf(SyntaxError);
+    expect([error.message, error.stack.split("\n", header.length)]).toEqual([message, header]);
+  });
+
+  test("accepts a hashbang and new.target", () => {
+    expect(compileFunction("#!/usr/bin/env node\nreturn 1", params)()).toBe(1);
+    expect(String(compileFunction("#!/bin/x", params))).toContain("#!/bin/x");
+    expect(compileFunction("const target = new.target; return typeof target", params)()).toBe("undefined");
+  });
+});
+
+describe("the scope of compileFunction()", () => {
+  test("has the global lexical declarations, also later ones", () => {
+    runInThisContext("const lexicalForCompileFunction = 1");
+    expect(compileFunction("return lexicalForCompileFunction")()).toBe(1);
+
+    const parsingContext = createContext({});
+    runInContext("let a = 1; class B {}", parsingContext);
+    const f = compileFunction("return [a++, B.name, typeof c].join()", [], { parsingContext });
+    expect(f()).toBe("1,B,undefined");
+    runInContext("const c = 1", parsingContext);
+    expect(f()).toBe("2,B,number");
+  });
+
+  test("keeps contextExtensions from other code", () => {
+    const extension = {
+      onlyInExtension() {
+        return this;
+      },
+    };
+    const f = compileFunction("return onlyInExtension()", [], { contextExtensions: [extension] });
+    expect(runInThisContext("typeof onlyInExtension")).toBe("undefined");
+    expect(f()).toBe(extension);
+  });
+
+  test("takes its own cachedData with contextExtensions", () => {
+    const contextExtensions = [{ a: 1 }];
+    const { cachedData } = compileFunction("return a", [], { contextExtensions, produceCachedData: true });
+    const f = compileFunction("return a", [], { contextExtensions, cachedData });
+    expect([f.cachedDataRejected, f()]).toEqual([false, 1]);
+  });
+
+  test("is in the realm of parsingContext", () => {
+    const parsingContext = createContext({}, { codeGeneration: { strings: false } });
+    const f = compileFunction("return arguments.callee.constructor('1')", [], { parsingContext });
+    expect(f).toThrow(runInContext("EvalError", parsingContext));
+    expect(() => compileFunction("%", [], { parsingContext })).toThrow(runInContext("SyntaxError", parsingContext));
   });
 });
 

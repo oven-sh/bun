@@ -224,6 +224,66 @@ private:
     using StringSourceProvider::StringSourceProvider;
 };
 
+static constexpr auto compiledFunctionSuffix = "\n})"_s;
+
+static ParserError syntaxErrorAt(JSTokenType type, unsigned start, unsigned end, const String& message, int line = 0)
+{
+    JSToken token;
+    token.m_type = type;
+    token.m_startPosition = JSTextPosition(start);
+    token.m_endPosition = JSTextPosition(end);
+    return ParserError(ParserError::SyntaxError, ParserError::SyntaxErrorIrrecoverable, token, message, line);
+}
+
+// Restates an error in the wrapped text as one in `body`, which starts at `bodyOffset` there.
+static ParserError errorInFunctionBody(VM& vm, const ParserError& error, const SourceCode& body, int bodyOffset)
+{
+    if (error.type() != ParserError::SyntaxError)
+        return error;
+
+    int length = body.length();
+    JSTokenType type = error.token().m_type;
+    String message = error.message();
+    int start = std::clamp(error.token().m_startPosition.offset - bodyOffset, 0, length);
+    int end = std::clamp(error.token().m_endPosition.offset - bodyOffset, start, length);
+
+    // A brace too many or too few pairs up with the wrapper's, so only the body by itself shows where it is.
+    ParserError alone;
+    checkSyntax(vm, body, alone);
+    const JSToken& token = alone.token();
+    if (token.m_type == CLOSEBRACE && token.m_startPosition.offset < start) {
+        message = "Unexpected token '}'"_s;
+        start = token.m_startPosition.offset;
+        end = start + 1;
+    } else if (start == length && message.startsWith("Unexpected "_s) && (token.m_type == EOFTOK || type != CLOSEBRACE))
+        message = "Unexpected end of script"_s;
+    else if (message.startsWith("Unexpected keyword '"_s) && !message.contains('.'))
+        message = makeString("Unexpected token"_s, StringView(message).substring("Unexpected keyword"_s.length()));
+
+    return syntaxErrorAt(type, start, end, message, body.provider()->documentZeroBasedLineColumnForOffset(start).line + 1);
+}
+
+static void throwFunctionSyntaxError(JSGlobalObject* globalObject, ThrowScope& scope, const ParserError& errorInWrapper, const SourceCode& wrapper, int bodyOffset, const CompileFunctionOptions& options)
+{
+    VM& vm = globalObject->vm();
+    auto* provider = wrapper.provider();
+    String text = wrapper.view().substring(bodyOffset, wrapper.length() - bodyOffset - compiledFunctionSuffix.length()).toString();
+    SourceCode body = makeSource(text, provider->sourceOrigin(), JSC::SourceTaintedOrigin::Untainted, options.filename, provider->startPosition());
+    ParserError error = errorInFunctionBody(vm, errorInWrapper, body, bodyOffset);
+
+    auto* exception = error.toErrorObject(options.parsingContext, body, -1);
+    // Building the error materializes its stack, running a user
+    // Error.prepareStackTrace that may throw; Node throws the
+    // SyntaxError anyway. Terminations survive tryClearException.
+    (void)scope.tryClearException();
+    RETURN_IF_EXCEPTION(scope, );
+    // Node always attaches the arrow header to compile-time SyntaxErrors
+    // (node_contextify.cc DecorateErrorStack), independent of displayErrors.
+    decorateParseErrorStack(globalObject, vm, exception, text, options.filename, error, options.lineOffset);
+    RETURN_IF_EXCEPTION(scope, );
+    throwException(globalObject, scope, exception);
+}
+
 JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, const ArgList& args, const SourceOrigin& sourceOrigin, CompileFunctionOptions&& options, JSC::SourceTaintedOrigin sourceTaintOrigin, JSC::JSScope* scope)
 {
     ASSERT(scope);
@@ -237,64 +297,36 @@ JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, c
     EXCEPTION_ASSERT(!!throwScope.exception() == program.isNull());
     RETURN_IF_EXCEPTION(throwScope, nullptr);
 
-    // The wrapper is the longest text parsed below (the body alone is parsed first).
+    // The wrapper is the longest text parsed below.
     options.lineOffset = clampOffsetForSource(options.lineOffset, program.length());
     options.columnOffset = clampOffsetForSource(options.columnOffset, program.length());
 
     TextPosition position = providerStartPosition(options.lineOffset, options.columnOffset);
-    LexicallyScopedFeatures lexicallyScopedFeatures = globalObject->globalScopeExtension() ? TaintedByWithScopeLexicallyScopedFeature : NoLexicallyScopedFeatures;
+    JSGlobalObject* realm = options.parsingContext;
 
-    // First try parsing the code as is without wrapping it in an anonymous function expression.
-    // This is to reject cases where the user passes in a string like "});(function() {".
-    if (!args.isEmpty() && args.at(0).isString()) {
-        ParserError error;
-        String code = args.at(0).toWTFString(globalObject);
-        RETURN_IF_EXCEPTION(throwScope, nullptr);
-
-        SourceCode sourceCode(JSC::StringSourceProvider::create(code, sourceOrigin, options.filename, sourceTaintOrigin, position, SourceProviderSourceType::Program));
-
-        if (!checkSyntax(vm, sourceCode, error)) {
-            ASSERT(error.isValid());
-
-            bool actuallyValid = true;
-
-            if (error.type() == ParserError::ErrorType::SyntaxError && error.syntaxErrorType() == ParserError::SyntaxErrorIrrecoverable) {
-                String message = error.message();
-                if (message == "Return statements are only valid inside functions.") {
-                    actuallyValid = false;
-                } else {
-                    const JSToken& token = error.token();
-                    int start = token.m_startPosition.offset;
-                    int end = token.m_endPosition.offset;
-                    if (start >= 0 && start < end) {
-                        StringView tokenView = sourceCode.view().substring(start, end - start);
-                        error = ParserError(ParserError::SyntaxError, ParserError::SyntaxErrorIrrecoverable, token, makeString("Unexpected token '"_s, tokenView, '\''), error.line());
-                    }
-                }
-            }
-
-            if (actuallyValid) {
-                auto exception = error.toErrorObject(globalObject, sourceCode, -1);
-                // Building the error materializes its stack, running a user
-                // Error.prepareStackTrace that may throw; Node throws the
-                // SyntaxError anyway. Terminations survive tryClearException.
-                if (exception)
-                    (void)throwScope.tryClearException();
-                RETURN_IF_EXCEPTION(throwScope, nullptr);
-                // Node always attaches the arrow header to compile-time SyntaxErrors
-                // (node_contextify.cc DecorateErrorStack), independent of displayErrors.
-                decorateParseErrorStack(globalObject, vm, exception, code, options.filename, error, options.lineOffset);
-                RETURN_IF_EXCEPTION(throwScope, nullptr);
-                throwException(globalObject, throwScope, exception);
-                return nullptr;
-            }
+    // The parameters must parse without the body, or one like "/*" could reach into it.
+    if (args.size() > 1) {
+        String head = makeString(StringView(program).left(startOffset - "\n"_s.length()), "})"_s);
+        SourceCode parameters = makeSource(head, sourceOrigin, sourceTaintOrigin, options.filename, position);
+        if (ParserError error; !checkSyntax(vm, parameters, error)) {
+            auto* exception = error.toErrorObject(realm, parameters, -1);
+            RETURN_IF_EXCEPTION(throwScope, nullptr);
+            decorateParseErrorStack(globalObject, vm, exception, head, options.filename, error, options.lineOffset);
+            RETURN_IF_EXCEPTION(throwScope, nullptr);
+            throwException(globalObject, throwScope, exception);
+            return nullptr;
         }
     }
 
-    SourceCode sourceCode(CompiledFunctionSourceProvider::create(program, sourceOrigin, WTF::move(options.filename), sourceTaintOrigin, position));
+    bool isInWithScope = scope->isWithScope() || realm->globalScopeExtension();
+    LexicallyScopedFeatures lexicallyScopedFeatures = isInWithScope ? TaintedByWithScopeLexicallyScopedFeature : NoLexicallyScopedFeatures;
+
+    SourceCode sourceCode(CompiledFunctionSourceProvider::create(program, sourceOrigin, String(options.filename), sourceTaintOrigin, position));
 
     CodeCache* cache = vm.codeCache();
-    ProgramExecutable* programExecutable = ProgramExecutable::create(globalObject, sourceCode);
+    ProgramExecutable* programExecutable = ProgramExecutable::create(realm, sourceCode);
+    if (isInWithScope)
+        programExecutable->setTaintedByWithScope();
 
     UnlinkedProgramCodeBlock* unlinkedProgramCodeBlock = nullptr;
     RefPtr<CachedBytecode> cachedBytecode;
@@ -321,7 +353,12 @@ JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, c
         unlinkedProgramCodeBlock = cache->getUnlinkedProgramCodeBlock(vm, programExecutable, sourceCode, {}, error);
     }
 
-    if (!unlinkedProgramCodeBlock || error.isValid()) {
+    if (error.isValid()) {
+        throwFunctionSyntaxError(globalObject, throwScope, error, sourceCode, startOffset, options);
+        return nullptr;
+    }
+
+    if (!unlinkedProgramCodeBlock) {
         return nullptr;
     }
 
@@ -341,12 +378,18 @@ JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, c
         return nullptr;
     }
 
-    Structure* structure = JSFunction::selectStructureForNewFuncExp(globalObject, functionExecutable);
-    JSFunction* function = JSFunction::create(vm, globalObject, functionExecutable, scope, structure);
+    // A body like "}); (function () {" parses, by closing the wrapper early.
+    if (unsigned end = functionExecutable->source().endOffset(); functionExecutable->functionStart() != "("_s.length() || end != program.length() - ")"_s.length()) {
+        throwFunctionSyntaxError(globalObject, throwScope, syntaxErrorAt(CLOSEBRACE, end - 1, end, "Unexpected token '}'"_s), sourceCode, startOffset, options);
+        return nullptr;
+    }
+
+    Structure* structure = JSFunction::selectStructureForNewFuncExp(realm, functionExecutable);
+    JSFunction* function = JSFunction::create(vm, realm, functionExecutable, scope, structure);
 
     if (bytecodeAccepted == TriState::Indeterminate) {
         if (options.produceCachedData) {
-            RefPtr<JSC::CachedBytecode> producedBytecode = getBytecode(globalObject, JSC::SourceCodeType::ProgramType, sourceCode);
+            RefPtr<JSC::CachedBytecode> producedBytecode = getBytecode(realm, JSC::SourceCodeType::ProgramType, sourceCode, isInWithScope);
             if (producedBytecode) {
                 JSC::JSUint8Array* buffer = createCachedDataBuffer(globalObject, producedBytecode->span());
                 RETURN_IF_EXCEPTION(throwScope, nullptr);
@@ -600,7 +643,7 @@ String stringifyAnonymousFunction(JSGlobalObject* globalObject, const ArgList& a
         auto body = args.at(0).toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
 
-        program = tryMakeString("(function () {\n"_s, body, "\n})"_s);
+        program = tryMakeString("(function () {\n"_s, body, compiledFunctionSuffix);
         *outOffset = "(function () {\n"_s.length();
 
         if (!program) [[unlikely]] {
@@ -632,7 +675,7 @@ String stringifyAnonymousFunction(JSGlobalObject* globalObject, const ArgList& a
         auto body = args.at(parameterCount).toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
 
-        program = tryMakeString("(function ("_s, paramString.toString(), ") {\n"_s, body, "\n})"_s);
+        program = tryMakeString("(function ("_s, paramString.toString(), ") {\n"_s, body, compiledFunctionSuffix);
         *outOffset = "(function ("_s.length() + paramString.length() + ") {\n"_s.length();
 
         if (!program) [[unlikely]] {
@@ -647,7 +690,7 @@ String stringifyAnonymousFunction(JSGlobalObject* globalObject, const ArgList& a
 // cachedData is a function of the source alone: every nested function is generated now (not whichever ones this
 // process happens to have run), with the default code-generation mode (no debugger/profiler opcodes), independently of
 // what the VM's CodeCache holds.
-RefPtr<JSC::CachedBytecode> getBytecode(JSGlobalObject* globalObject, JSC::SourceCodeType type, const JSC::SourceCode& source)
+RefPtr<JSC::CachedBytecode> getBytecode(JSGlobalObject* globalObject, JSC::SourceCodeType type, const JSC::SourceCode& source, bool isInWithScope)
 {
     VM& vm = JSC::getVM(globalObject);
     JSC::ParserError parserError;
@@ -662,7 +705,7 @@ RefPtr<JSC::CachedBytecode> getBytecode(JSGlobalObject* globalObject, JSC::Sourc
         return JSC::serializeBytecode(vm, unlinked, source, JSC::SourceCodeType::ModuleType, lexicallyScopedFeatures, JSParserScriptMode::Module, fileHandle, bytecodeCacheError, {});
     }
     ASSERT(type == JSC::SourceCodeType::ProgramType);
-    JSC::LexicallyScopedFeatures lexicallyScopedFeatures = globalObject->globalScopeExtension() ? TaintedByWithScopeLexicallyScopedFeature : NoLexicallyScopedFeatures;
+    JSC::LexicallyScopedFeatures lexicallyScopedFeatures = isInWithScope || globalObject->globalScopeExtension() ? TaintedByWithScopeLexicallyScopedFeature : NoLexicallyScopedFeatures;
     JSC::UnlinkedProgramCodeBlock* unlinked = JSC::recursivelyGenerateUnlinkedCodeBlockForProgram(vm, source, lexicallyScopedFeatures, JSParserScriptMode::Classic, {}, parserError, EvalContextType::None);
     if (!unlinked || parserError.isValid() || hasStringTooLongForBytecodeCache(vm, source))
         return nullptr;
@@ -1475,6 +1518,23 @@ static String describeProperty(PropertyName propertyName)
     return propertyName.uid();
 }
 
+// Whether the global itself or one of its prototypes can have the property.
+static bool mayHaveBesidesContextifiedObject(NodeVMGlobalObject* globalObject, PropertyName propertyName)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    PropertySlot slot(globalObject, PropertySlot::InternalMethodType::GetOwnProperty);
+    bool found = JSGlobalObject::getOwnPropertySlot(globalObject, globalObject, propertyName, slot);
+    RETURN_IF_EXCEPTION(scope, false);
+    // Not a VMInquiry: it forbids script, which the lazy properties of `process` and `Bun` run.
+    for (JSValue next = globalObject->getPrototypeDirect(); !found && next.isObject(); next = asObject(next)->getPrototypeDirect()) {
+        JSObject* prototype = asObject(next);
+        found = prototype->type() == ProxyObjectType || prototype->hasOwnProperty(globalObject, propertyName);
+        RETURN_IF_EXCEPTION(scope, false);
+    }
+    return found;
+}
+
 bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, JSValue value, PutPropertySlot& slot)
 {
     auto* thisObject = uncheckedDowncast<NodeVMGlobalObject>(cell);
@@ -1537,6 +1597,17 @@ bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, Propert
     }
 
     slot.setThisValue(thisValue);
+
+    // A copy on the global would outlive the host's `delete sandbox.name`.
+    if (thisValue == thisObject->globalThis() && !thisObject->getDirect(vm, propertyName) && sandbox->getDirect(vm, propertyName)) {
+        bool isOnGlobal = mayHaveBesidesContextifiedObject(thisObject, propertyName);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (!isOnGlobal) {
+            slot.disableCaching();
+            return true;
+        }
+    }
+
     RELEASE_AND_RETURN(scope, Base::put(cell, globalObject, propertyName, value, slot));
 }
 
@@ -1776,6 +1847,13 @@ JSC_DEFINE_HOST_FUNCTION(vmModuleCompileFunction, (JSGlobalObject * globalObject
     String sourceString = codeArg.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
+    // JSC takes a hashbang only at the start of the text, where the wrapper is.
+    if (sourceString.startsWith("#!"_s)) {
+        sourceString = tryMakeString("//"_s, sourceString);
+        if (!sourceString) [[unlikely]]
+            return JSValue::encode(throwOutOfMemoryError(globalObject, scope));
+    }
+
     // Create an ArgList with the parameters and function body for constructFunction
     MarkedArgumentBuffer constructFunctionArgs;
 
@@ -1794,7 +1872,7 @@ JSC_DEFINE_HOST_FUNCTION(vmModuleCompileFunction, (JSGlobalObject * globalObject
     SourceOrigin sourceOrigin { sourceOriginURL(vm, options.filename), *fetcher };
 
     // Process contextExtensions if they exist
-    JSScope* functionScope = options.parsingContext ? options.parsingContext : globalObject;
+    JSScope* functionScope = options.parsingContext->globalScope();
 
     bool hasContextExtensions = !options.contextExtensions.isUndefinedOrNull() && !options.contextExtensions.isEmpty() && options.contextExtensions.isObject() && isArray(globalObject, options.contextExtensions);
     RETURN_IF_EXCEPTION(scope, {});
@@ -1821,8 +1899,6 @@ JSC_DEFINE_HOST_FUNCTION(vmModuleCompileFunction, (JSGlobalObject * globalObject
         }
     }
 
-    options.parsingContext->setGlobalScopeExtension(functionScope);
-
     // Create the function using constructAnonymousFunction with the appropriate scope chain
     JSFunction* function = constructAnonymousFunction(globalObject, ArgList(constructFunctionArgs), sourceOrigin, WTF::move(options), JSC::SourceTaintedOrigin::Untainted, functionScope);
     RETURN_IF_EXCEPTION(scope, {});
@@ -1833,10 +1909,6 @@ JSC_DEFINE_HOST_FUNCTION(vmModuleCompileFunction, (JSGlobalObject * globalObject
 
     fetcher->owner(vm, function);
     ensureStillAliveHere(importer);
-
-    if (!function) {
-        return throwVMError(globalObject, scope, "Failed to compile function"_s);
-    }
 
     return JSValue::encode(function);
 }

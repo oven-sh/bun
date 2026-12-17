@@ -19,6 +19,7 @@ import {
   withoutAggressiveGC,
 } from "harness";
 import {
+  chmodSync,
   closeSync,
   existsSync,
   fstatSync,
@@ -1829,7 +1830,7 @@ describe("a slice of a file as stdin", () => {
   ];
 
   describe.each(slices)("%s", (_, slice, expected) => {
-    it.each(["path", "descriptor"])("of a %s", async kind => {
+    it.concurrent.each(["path", "descriptor"])("of a %s", async kind => {
       using dir = tempDir("spawn-stdin-slice", { "src.txt": content });
       const src = path.join(String(dir), "src.txt");
       const fd = openSync(src, "r");
@@ -1846,14 +1847,12 @@ describe("a slice of a file as stdin", () => {
         }
         results.spawnSync = spawnSync({ cmd: cat, env: bunEnv, stdin: part(), stderr: "inherit" }).stdout.toString();
         results.shell = await Bun.$`${cat} < ${part()}`.env(bunEnv).text();
-        results["shell builtin"] = await Bun.$`cat < ${part()}`.text();
         expect(results).toEqual({
           Blob: expected,
           Response: expected,
           ReadableStream: expected,
           spawnSync: expected,
           shell: expected,
-          "shell builtin": expected,
         });
       } finally {
         closeSync(fd);
@@ -1861,7 +1860,7 @@ describe("a slice of a file as stdin", () => {
     });
   });
 
-  it("throws if the file is missing", async () => {
+  it.concurrent("throws if the file is missing", async () => {
     using dir = tempDir("spawn-stdin-slice-missing", {});
     const stdin = Bun.file(path.join(String(dir), "missing.txt")).slice(1, 3);
     const enoent = expect.objectContaining({ code: "ENOENT" });
@@ -1870,7 +1869,57 @@ describe("a slice of a file as stdin", () => {
     expect(existsSync(path.join(String(dir), "missing.txt"))).toBe(false);
   });
 
-  it("is sent whole when it does not fit in a pipe", async () => {
+  it.concurrent.each(["0", "1"])("in the shell is read from its directory (builtins: %s)", async builtins => {
+    using dir = tempDir("spawn-stdin-slice-shell", { "src.txt": "the wrong file", sub: { "src.txt": content } });
+    const script = `
+      const slice = Bun.file("src.txt").slice(7, 14);
+      const missing = Bun.file("missing.txt").slice(7, 14);
+      const inDir = await Bun.$\`cat < \${slice}\`.cwd("sub").text();
+      const afterCd = await Bun.$\`cd sub && cat < \${slice}\`.text();
+      const { exitCode, stderr } = await Bun.$\`cat < \${missing}\`.nothrow().quiet();
+      console.log(JSON.stringify({ inDir, afterCd, exitCode, stderr: stderr.toString().trim() }));
+    `;
+    await using proc = spawn({
+      cmd: [bunExe(), "-e", script],
+      cwd: String(dir),
+      env: { ...bunEnv, BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS: builtins },
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    expect(JSON.parse(await proc.stdout.text())).toEqual({
+      inDir: "payload",
+      afterCd: "payload",
+      exitCode: 1,
+      stderr: expect.stringMatching(/^bun: .*missing\.txt$/),
+    });
+    expect(await proc.exited).toBe(0);
+  });
+
+  it.concurrent("does not depend on the position of the descriptor", async () => {
+    using dir = tempDir("spawn-stdin-slice-position", { "src.txt": content });
+    const fd = openSync(path.join(String(dir), "src.txt"), "r");
+    try {
+      readSync(fd, Buffer.alloc(3));
+      const stdin = Bun.file(fd).slice(0, 6);
+      await using proc = spawn({ cmd: cat, env: bunEnv, stdin, stdout: "pipe", stderr: "inherit" });
+      expect(await proc.stdout.text()).toBe("HEADER");
+      expect(spawnSync({ cmd: cat, env: bunEnv, stdin, stderr: "inherit" }).stdout.toString()).toBe("HEADER");
+    } finally {
+      closeSync(fd);
+    }
+  });
+
+  it.skipIf(isWindows || isRoot)("throws if the file can't be read", () => {
+    using dir = tempDir("spawn-stdin-slice-unreadable", { "src.txt": content });
+    const file = path.join(String(dir), "src.txt");
+    chmodSync(file, 0);
+    const stdin = Bun.file(file).slice(1, 3);
+    const eacces = expect.objectContaining({ code: "EACCES" });
+    expect(() => spawn({ cmd: cat, stdin })).toThrow(eacces);
+    expect(() => spawnSync({ cmd: cat, stdin })).toThrow(eacces);
+  });
+
+  it.concurrent("is sent whole when it does not fit in a pipe", async () => {
     const bytes = Buffer.alloc(1_000_000, "0123456789abcdef");
     using dir = tempDir("spawn-stdin-slice-large", { "src.bin": bytes });
     const part = () => Bun.file(path.join(String(dir), "src.bin")).slice(10, 900_005);

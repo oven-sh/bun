@@ -472,30 +472,21 @@ impl Stdio {
         if i != 0 || !webcore::blob::is_file_slice(slice) {
             return self.extract_blob(cx.global(), blob, i);
         }
-        let throw = |err: sys::Error| cx.global().throw_value(err.to_js(cx.global()));
+        // The child can't tell a file that can't be opened from an empty one.
+        let opened = webcore::file_reader::Lazy::open_file_blob(file)
+            .map_err(|err| cx.global().throw_value(err.to_js(cx.global())))?;
         if flavor == Flavor::Async {
-            // The child would only see the end of its input.
-            webcore::blob::stat_file(file).map_err(throw)?;
             let stream = webcore::ReadableStream::from_blob_copy_ref(cx, slice, 0)?;
             if let Some(stream) = webcore::ReadableStream::from_js(stream, cx.global())? {
                 *self = Stdio::ReadableStream(stream);
             }
             return Ok(());
         }
-        let args = crate::node::fs::args::ReadFile {
-            encoding: crate::node::types::Encoding::Buffer,
-            path: file.pathlike.clone(),
-            offset: slice.offset.get(),
-            max_size: Some(slice.sliced_size()),
-            ..Default::default()
-        };
-        let mut node_fs = crate::node::fs::NodeFS::default();
-        let bytes = node_fs
-            .read_file(&args, crate::node::fs::Flavor::Sync)
-            .map_err(throw)?;
-        *self = match bytes.slice() {
-            [] => Stdio::Ignore,
-            bytes => Stdio::Blob(webcore::blob::Any::from_owned_slice(bytes.to_vec())),
+        let bytes = read_slice(&opened.file, slice)
+            .map_err(|err| cx.global().throw_value(err.to_js(cx.global())))?;
+        *self = match bytes.is_empty() {
+            true => Stdio::Ignore,
+            false => Stdio::Blob(webcore::blob::Any::from_owned_slice(bytes)),
         };
         Ok(())
     }
@@ -577,4 +568,14 @@ impl Stdio {
         *self = Stdio::Blob(blob);
         Ok(())
     }
+}
+
+/// Does not move the position of a descriptor that is shared with the script.
+fn read_slice(file: &sys::File, slice: &webcore::Blob) -> sys::Result<Vec<u8>> {
+    let size = sys::fstat(file.fd())?.st_size as u64;
+    let len = (size.saturating_sub(slice.offset.get() as u64)).min(slice.sliced_size() as u64);
+    let mut bytes = vec![0; len as usize];
+    let read = file.pread_all(&mut bytes, slice.offset.get() as u64)?;
+    bytes.truncate(read);
+    Ok(bytes)
 }

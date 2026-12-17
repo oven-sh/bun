@@ -4398,7 +4398,7 @@ pub(crate) fn is_file_slice(blob: &Blob) -> bool {
         && stat_file(file).map_or(true, |stat| bun_sys::S::ISREG(stat.st_mode as _))
 }
 
-pub(crate) fn stat_file(file: &store::File) -> bun_sys::Result<bun_sys::Stat> {
+fn stat_file(file: &store::File) -> bun_sys::Result<bun_sys::Stat> {
     match &file.pathlike {
         PathOrFileDescriptor::Path(path) => {
             bun_sys::stat(path.slice_z(&mut bun_paths::Path::new()))

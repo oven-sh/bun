@@ -5,8 +5,13 @@ use bun_jsc::{JSGlobalObject, JSValue, JsResult, Strong, SysErrorJsc as _};
 use bun_ptr::RefPtr;
 use bun_sys::File;
 
-use crate::shell::interpreter::ShellInterpreter;
-use crate::webcore::blob::is_file_slice;
+use crate::node::{PathLike, PathOrFileDescriptor};
+use crate::shell::builtin::Builtin;
+use crate::shell::interpreter::{NodeId, ShellInterpreter};
+use crate::shell::states::cmd::JsRedirect;
+use crate::webcore::blob::store::{self, Data, Store, StoreExt as _};
+use crate::webcore::blob::{Blob, is_file_slice};
+use crate::webcore::file_reader::Lazy;
 use crate::webcore::file_sink::FileSink;
 use crate::webcore::{ReadableStream, body};
 
@@ -17,6 +22,53 @@ pub(crate) struct StdinPipe {
 }
 
 impl StdinPipe {
+    /// Makes a slice of a file behave like `< path`: its path is relative to the shell's directory, and the result is
+    /// the message for the failed command if the file can't be opened.
+    pub(crate) fn locate_slice(
+        interp: &ShellInterpreter,
+        cmd: NodeId,
+        (redirect, object): JsRedirect,
+    ) -> JsResult<Option<String>> {
+        let (_, object) = interp.global_and_jsobj(object.idx)?;
+        let Some(body) = body::Value::from_request_or_response(object) else {
+            return Ok(None);
+        };
+        // SAFETY: the script's object keeps its body alive, and no script runs while it is borrowed.
+        let body = unsafe { &mut *body };
+        if !redirect.stdin() {
+            return Ok(None);
+        }
+        body.to_blob_if_possible();
+        let body::Value::Blob(blob) = body else {
+            return Ok(None);
+        };
+        let Some(PathOrFileDescriptor::Path(path)) = file_of(blob).map(|file| &file.pathlike)
+        else {
+            return Ok(None);
+        };
+        if !is_file_slice(blob) {
+            return Ok(None);
+        }
+        let written = path.slice().to_vec();
+        if !bun_paths::is_absolute(&written) {
+            let resolved = interp.with_mut(|interp| {
+                bun_paths::Path::resolve_as_os(Builtin::shell(interp, cmd).cwd(), &written)
+            });
+            let path = PathLike::owned(resolved.as_bytes().to_vec());
+            let store = Store::init_file(PathOrFileDescriptor::Path(path), None);
+            blob.store.set(store.ok());
+        }
+        let Some(Err(err)) = file_of(blob).map(Lazy::open_file_blob) else {
+            return Ok(None);
+        };
+        let message = err.to_shell_system_error().message;
+        let (message, written) = (
+            bstr::BStr::new(message.byte_slice()),
+            bstr::BStr::new(&written),
+        );
+        Ok(Some(format!("bun: {message}: {written}")))
+    }
+
     /// Also returns the command's end. `None` if `body` has its bytes at hand. A file counts unless `streams_files`, and a slice of one never does.
     pub(crate) fn open(
         interp: &ShellInterpreter,
@@ -89,6 +141,13 @@ impl StdinPipe {
         let promise = done.as_any_promise()?;
         (promise.status() == Status::Rejected && !self.sink.reader_closed())
             .then(|| promise.result(global.vm()))
+    }
+}
+
+fn file_of(blob: &Blob) -> Option<&store::File> {
+    match &blob.store()?.data {
+        Data::File(file) => Some(file),
+        _ => None,
     }
 }
 

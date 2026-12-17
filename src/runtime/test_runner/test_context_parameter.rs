@@ -142,12 +142,11 @@ impl ContextParameter {
         let mut start = None;
         let mut depth = 0usize;
         let mut at = 0;
-        while at < text.len() {
-            let rest = &text[at..];
-            match rest[0] {
-                b'/' if rest.starts_with(b"//") => at += strings::index_of_char_usize(rest, b'\n').unwrap_or(rest.len()),
-                b'/' if rest.starts_with(b"/*") => at += strings::index_of(&rest[2..], b"*/").map_or(rest.len(), |end| end + 3),
-                quote @ (b'"' | b'\'' | b'`') if start.is_some() => {
+        while let Some(rest @ [_, ..]) = text.get(at..) {
+            match *rest {
+                [b'/', b'/', ..] => at += strings::index_of_char_usize(rest, b'\n').unwrap_or(rest.len()),
+                [b'/', b'*', ref comment @ ..] => at += strings::index_of(comment, b"*/").map_or(rest.len(), |end| end + 3),
+                [quote @ (b'"' | b'\'' | b'`'), ..] if start.is_some() => {
                     at += 1;
                     loop {
                         let rest = text.get(at..).unwrap_or_default();
@@ -158,11 +157,11 @@ impl ContextParameter {
                         at += 2;
                     }
                 }
-                b'(' => {
+                [b'(', ..] => {
                     start.get_or_insert(at);
                     depth += 1;
                 }
-                b')' if depth > 0 => {
+                [b')', ..] if depth > 0 => {
                     depth -= 1;
                     if depth == 0 {
                         return Some(&text[start?..=at]);

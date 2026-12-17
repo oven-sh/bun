@@ -5189,7 +5189,6 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_context_checked(file, e, func) {
             return;
         }
-        let interruptions = self.interruptions();
         let contextual_signature = self.contextual_signature(file, func);
         // Computing the contextual type can re-enter this function during overload resolution of
         // the enclosing call.
@@ -5330,7 +5329,6 @@ impl<'p, 's> Checker<'p, 's> {
         let lacks_first_look = self.expected == Requested::Types
             && self.task.file == Some(file)
             && !self.context_checked_here.contains(&(file, func));
-        let mut first_look_return = None;
         if contextual_signature.is_some()
             && f.ret.is_none()
             && (lacks_first_look
@@ -5347,8 +5345,12 @@ impl<'p, 's> Checker<'p, 's> {
             // assigned again.
             let is_checked_under_mode =
                 !(check_mode - CheckMode::SKIP_GENERIC_FUNCTIONS).is_empty();
-            let is_stored_in_flow_loop =
-                (is_check_final || !is_context_sensitive) && is_checked_under_mode;
+            // An argument's mode counts too, but not inside the check of a function with contextual parameter types.
+            let is_checked_as_argument = self.context_checking.checks[checking].has_check_mode
+                && !(self.context_checking.checks[..checking].iter())
+                    .any(|outer| outer.assigned.0.is_some());
+            let is_stored_in_flow_loop = (is_check_final || !is_context_sensitive)
+                && (is_checked_under_mode || is_checked_as_argument);
             let q = Query::ReturnAtFirstLook(file, func);
             if self.is_innermost_tainted() {
                 self.log_widening_errors();
@@ -5357,7 +5359,10 @@ impl<'p, 's> Checker<'p, 's> {
                 Ok(stored) => Some(stored),
                 Err(open) => {
                     let left_frame = self.left_frame;
-                    let stored = if is_stored_in_flow_loop {
+                    // What this look reported, the next look reports too, and only that one caches an awaited type.
+                    let is_reported_again = !is_checked_under_mode
+                        && left_frame.is_some_and(|first_look| first_look.has_reported);
+                    let stored = if is_stored_in_flow_loop && !is_reported_again {
                         self.incomplete_flow_result(q)
                     } else {
                         None
@@ -5374,18 +5379,6 @@ impl<'p, 's> Checker<'p, 's> {
                         } else {
                             let returned = Query::Return(file, func);
                             self.cache_provisionally(returned, u64::from(ty.0), open);
-                            if let Some(first_look) = left_frame {
-                                // Only the next computation reports again what the first look reported.
-                                let is_reported_again = first_look.has_reported;
-                                // Without a check mode, `checkExpressionCached` computes the type apart from the loop.
-                                let is_computed_apart_from_loop = !is_checked_under_mode
-                                    && self.lowest_taint_since(first_look.serial)
-                                        <= self.frames.len();
-                                let is_kept = !is_reported_again
-                                    && !is_computed_apart_from_loop
-                                    && !self.may_return_type_variable(contextual_signature);
-                                first_look_return = is_kept.then_some(ty);
-                            }
                             None
                         }
                     } else {
@@ -5425,16 +5418,6 @@ impl<'p, 's> Checker<'p, 's> {
                 let name = (file, self.hir(file)[f.this_param].pat);
                 (self.p.pat_types).insert(&self.task, name, (this, false), Stored::new());
             }
-            // `signature.resolvedReturnType = returnType` where the flag is set, unless the first look was cut short.
-            if let Some(ty) = first_look_return.filter(|_| self.interruptions() == interruptions) {
-                (self.p.fn_return_types).insert(
-                    &self.task,
-                    (file, func),
-                    (ty, false),
-                    Stored::new(),
-                );
-                self.note_result(Query::Return(file, func));
-            }
         } else if let Some(at) = self.fully_marked.outermost_tainted(&self.frames) {
             let barrier = self
                 .innermost_barrier()
@@ -5444,19 +5427,6 @@ impl<'p, 's> Checker<'p, 's> {
             let under = (at, serial, (file, func), assigned, assigned_this);
             self.context_checked_under.push(under);
         }
-    }
-
-    /// True unless `contextual` is declared with a return type that no inference of the call around it changes.
-    fn may_return_type_variable(&mut self, contextual: Option<SigId>) -> bool {
-        let Some(contextual) = contextual else {
-            return true;
-        };
-        let SigData::Decl { file, func, .. } = *self.types().sig(contextual) else {
-            return true;
-        };
-        let declared = self.sig_of_fn(file, func);
-        let returned = self.sig_return(declared);
-        self.could_contain_type_variables(returned)
     }
 
     /// `assignBindingElementTypes`

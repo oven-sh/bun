@@ -364,6 +364,49 @@ console.log(new Held().own, new Held().declared, show(Level.Own), show(3));
     errors: [],
     stdout: "string object\n",
   },
+  // `bun check` had a false TS2322 and a false TS7022 for these two, and with them a build wrote no executable.
+  "a callback that returns a literal, in a loop that assigns the first argument of its call": {
+    files: {
+      "main.ts": `function placeOne(xs: number[], step: (x: number) => "place" | "skip"): number[] | null {
+  return step(xs.length) === "place" ? xs.concat(1) : null;
+}
+function f(xs: number[], ids: string[]): number[] | null {
+  let out: number[] | null = xs;
+  for (const id of ids) {
+    out = out && placeOne(out, x => "place");
+  }
+  return out;
+}
+console.log(f([1], ["a", "b"]));
+export {};
+`,
+      "tsconfig.json": withoutTypes("ESNext"),
+    },
+    errors: [],
+    stdout: "[ 1, 1, 1 ]\n",
+  },
+  "a function that is called where it is written, in a loop around a name that is made from itself": {
+    files: {
+      "main.ts": `function gen<T>(x: T): T {
+  return x;
+}
+function f() {
+  let d = null;
+  for (const x of [1, 2]) {
+    const t = gen(d);
+    d = t;
+    d = gen(((p) => p)(d));
+  }
+  return d;
+}
+console.log(f());
+export {};
+`,
+      "tsconfig.json": withoutTypes("ESNext"),
+    },
+    errors: [],
+    stdout: "null\n",
+  },
   "a script of a project that has Bun's types installed: its class and its enum go on in a declaration file": {
     files: scriptWithTypesOfBunInstalled(""),
     errors: [],

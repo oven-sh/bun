@@ -752,6 +752,31 @@ export const shown: never = v.first;`,
   });
 });
 
+// `F` is inferred from the callback in a loop of `lib.ts`, and `user.ts` reads the return type of the callback through it.
+// An incremental check of `user.ts` alone computes that type as a full check does.
+describe.concurrent("the return type of a callback in a loop of an imported function", () => {
+  const declarations = `interface Step { kind: "place" | "skip" }
+type Cb = (x: number) => Step;
+declare function reg<F>(xs: unknown, step: F | Cb): F | null;
+declare function gen<T>(x: T): T;`;
+  // TypeScript 7.1 accepts the first program, and reports `t` in the second.
+  const assignments: [string, string, string[]][] = [
+    ["behind a function that is called where it is written", `d = reg(((p) => p)(d), v => ({ kind: "place" }));`, []],
+    ["from a name that is made from itself", `d = reg(d, v => ({ kind: "place" }));`, ["TS7022"]],
+  ];
+  test.each(assignments)("%s", async (_, assignment, codes) => {
+    using it = project({
+      "lib.ts": `${declarations}\nexport function f() { let d = null; for (const x of [1, 2]) { const t = gen(d); d = t; ${assignment} } return d; }\n`,
+      "user.ts": `import { f } from "./lib";\nexport const k: "place" | undefined = f()?.(1).kind;\n`,
+    });
+    await it.check("--threads=1");
+    it.edit({ "user.ts": ["kind;", "kind; // edited"] });
+    const [after, full] = [await it.check("--threads=1"), await it.check("--threads=1", "--force")];
+    expect(full.codes).toEqual(codes);
+    expect(after).toMatchObject({ output: full.output, checked: 1 });
+  });
+});
+
 test.concurrent("a project is checked again only if the declarations of its reference change", async () => {
   using it = project({
     "tsconfig.json": `{ "files": [], "references": [{ "path": "app" }] }`,

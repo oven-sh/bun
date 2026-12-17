@@ -18971,6 +18971,11 @@
       "e.ts": "declare class Placer { constructor(xs: number[], step: (x: number) => \"place\" | \"skip\"); out: number[] | null }\nexport function f(xs: number[], ids: string[]): number[] | null { let out: number[] | null = xs; for (const id of ids) { out = out && new Placer(out, x => \"place\").out; } return out; }\n",
       "f.ts": "declare function tag(s: TemplateStringsArray, xs: number[], step: (x: number) => \"place\" | \"skip\"): number[] | null;\nexport function f(xs: number[], ids: string[]): number[] | null { let out: number[] | null = xs; for (const id of ids) { out = out && tag`${out}${x => \"place\"}`; } return out; }\n",
       "g.ts": "declare const o: { placeOne(xs: number[], step: (x: number) => \"place\" | \"skip\"): number[] | null } | undefined;\nexport function f(xs: number[], ids: string[]): number[] | null | undefined { let out: number[] | null | undefined = xs; for (const id of ids) { out = out && o?.placeOne(out, x => \"place\"); } return out; }\n",
+      "h.ts": "declare const c: boolean;\ndeclare function placeOne(xs: number[], step: (x: number) => \"place\" | \"skip\"): number[] | null;\nexport function f(xs: number[]): number[] | null { let out: number[] | null = xs; while (c) { out = out && placeOne(out, x => (c && \"place\") || \"skip\"); } return out; }\n",
+      "i.ts": "declare const c: boolean;\ndeclare function placeOne(xs: number[], step: (x: number) => [number, string]): number[] | null;\nexport function f(xs: number[]): number[] | null { let out: number[] | null = xs; while (c) { out = out && placeOne(out, x => (c ? [1, \"a\"] : [2, \"b\"])); } return out; }\n",
+      "j.ts": "declare const c: boolean;\ndeclare function placeOne(xs: number[], step: (x: number) => Promise<\"place\" | \"skip\">): number[] | null;\nexport function f(xs: number[]): number[] | null { let out: number[] | null = xs; while (c) { out = out && placeOne(out, async x => \"place\"); } return out; }\n",
+      "k.ts": "declare const c: boolean;\ndeclare function placeOne(xs: number[], step: () => Generator<number, \"place\" | \"skip\", boolean>): number[] | null;\nexport function f(xs: number[]): number[] | null { let out: number[] | null = xs; while (c) { out = out && placeOne(out, function* () { const keep = yield 1; return keep ? \"place\" : \"skip\"; }); } return out; }\n",
+      "l.ts": "declare const c: boolean;\ndeclare const thenable: { then(x: number): void };\ndeclare function placeOne(xs: number[], step: (x: number) => Promise<unknown>): number[] | null;\nexport function f(xs: number[]): number[] | null { let out: number[] | null = xs; while (c) { out = out && placeOne(out, async x => thenable); } return out; }\n",
       "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
     }
   },
@@ -18978,6 +18983,8 @@
     "files": {
       "a.ts": "declare function gen<T>(x: T): T;\ndeclare function over(x: string): number;\ndeclare function over(x: number): string;\ndeclare function over(x: unknown): boolean;\nexport function f() { let d = null; for (const x of [1, 2]) { const t = over(d); d = ((p) => p)(t); d = gen(((p) => p)(d)); } return d; }\n",
       "b.ts": "declare function gen<T>(x: T): T;\nexport function f() { let d = null; for (const x of [1, 2]) { const t = gen(d); d = t; d = gen(((p) => p)(d)); } return d; }\n",
+      "c.ts": "declare const c: boolean;\nexport function f() { let d = null; while (c) { d = (c || ((p = null) => p)(d)) && 1; } return d; }\n",
+      "d.ts": "declare const c: boolean;\nexport function f() { let d = null; while (c) { d = (c || (({ a }) => a)({ a: d })) && 1; } return d; }\n",
       "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
     }
   },
@@ -18985,6 +18992,26 @@
     "files": {
       "a.ts": "interface A { k: 1 } interface B { k: 2 } interface C { k: 3 }\ndeclare const first: A;\ndeclare const anyf: any;\ndeclare function gen<T>(x: T): T;\ndeclare class Box<T> { constructor(v: T); v: T; map<U>(f: (v: T) => U): Box<U> }\nexport function f0() { let d; let b: A | B | C = first; for (const x of [1, 2]) { d = gen(d); const t0 = gen(gen(d)); d = b.toString(); b = anyf(d); [b] = [new Box(t0).map(() => true)]; } return [d, b] as const; }\n",
       "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
+    }
+  },
+  "literal-that-a-callback-returns-in-a-loop-in-javascript": {
+    "files": {
+      "a.js": "/**\n * @callback Step\n * @param {number} x\n * @returns {\"place\" | \"skip\"}\n */\n/**\n * @param {number[]} xs\n * @param {Step} step\n * @returns {number[] | null}\n */\nfunction placeOne(xs, step) { return step(xs.length) === \"place\" ? xs : null; }\n/**\n * @param {number[]} xs\n * @param {string[]} ids\n * @returns {number[] | null}\n */\nexport function f(xs, ids) {\n  /** @type {number[] | null} */\n  let out = xs;\n  for (const id of ids) { out = out && placeOne(out, x => \"place\"); }\n  return out;\n}\n",
+      "b.js": "/**\n * @template T\n * @param {T} x\n * @returns {T}\n */\nfunction gen(x) { return x; }\nexport function f() {\n  let d = null;\n  for (const x of [1, 2]) { const t = gen(d); d = t; d = gen(((p) => p)(d)); }\n  return d;\n}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"allowJs\":true,\"checkJs\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
+    }
+  },
+  "function-called-where-it-is-written-in-a-loop-without-noImplicitAny": {
+    "files": {
+      "a.ts": "declare function gen<T>(x: T): T;\nexport function f() { let d: string | number = 1; for (const x of [1, 2]) { const t = gen(d); d = t; d = gen(((p) => p)(d)); const bad: boolean = t; } return d; }\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noImplicitAny\":false,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
+    }
+  },
+  "callback-that-returns-null-or-an-empty-array-in-a-loop-without-strictNullChecks": {
+    "files": {
+      "a.ts": "declare function placeOne(xs: number[], step: (x: number) => \"place\" | null): number[] | string;\nexport function f(xs: number[], ids: string[]): number[] | string { let out: number[] | string = xs; for (const id of ids) { out = typeof out === \"string\" ? out : placeOne(out, x => null); } return out; }\n",
+      "b.ts": "declare function placeOne(xs: number[], step: (x: number) => string[]): number[] | string;\nexport function f(xs: number[], ids: string[]): number[] | string { let out: number[] | string = xs; for (const id of ids) { out = typeof out === \"string\" ? out : placeOne(out, x => []); } return out; }\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"strictNullChecks\":false,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
     }
   }
 }

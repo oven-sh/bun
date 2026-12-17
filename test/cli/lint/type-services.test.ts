@@ -212,3 +212,24 @@ test.concurrent(
 
 // It prints `Map<unknown, unknown>`.
 test.todo("a type that is inferred from a file with an error later in an import cycle, with --type-check");
+
+// While `((p) => p)(t)` is resolved, the check of the loop comes to the call again and checks nothing of it. `t` and the
+// first `p` are `boolean`. typescript-eslint 8 reports only the `p` that the second function returns for the loop's `d`.
+test.concurrent.each([[[]], [["--type-check"]]])(
+  "a function that is called where it is written in a loop has its types, with %p",
+  async more => {
+    const files = {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { ...options, strict: true, noEmit: true } }),
+      "a.ts": `declare function gen<T>(x: T): T;
+declare function over(x: string): number;
+declare function over(x: number): string;
+declare function over(x: unknown): boolean;
+export function f() { let d = null; for (const x of [1, 2]) { const t = over(d); d = ((p) => p)(t); d = gen(((p) => p)(d)); } return d; }
+`,
+    };
+    const flags = [...more, ...rule("no-unsafe-assignment", "no-unsafe-return"), "--tsconfig", "tsconfig.json", "a.ts"];
+    const { errors, exitCode } = await lint(files, flags);
+    expect(errors).toEqual(["5:127 Unsafe return of a value of type `any`."]);
+    expect(exitCode).toBe(1);
+  },
+);

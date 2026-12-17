@@ -278,6 +278,12 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// True while `links.resolvedSignature` of `call` is the `anySignature` of an immediately invoked function.
+    #[inline]
+    pub(super) fn has_any_signature_of_iife(&self, file: FileId, call: ExprId) -> bool {
+        !self.iife_resolving.is_empty() && self.iife_resolving.contains(&(file, call))
+    }
+
     /// `anySignature`, which `getContextuallyTypedParameterType` assigns to
     /// `links.resolvedSignature` of an immediately invoked function expression while it checks the
     /// arguments. A type resolution stores what it computes from it:
@@ -533,7 +539,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     pub fn resolved_signature(&mut self, file: FileId, call: ExprId) -> ResolvedCall {
-        if !self.iife_resolving.is_empty() && self.iife_resolving.contains(&(file, call)) {
+        if self.has_any_signature_of_iife(file, call) {
             cold_path();
             return self.any_signature_while_arguments_are_checked();
         }
@@ -4019,7 +4025,7 @@ impl<'p, 's> Checker<'p, 's> {
         call: ExprId,
         arg: ExprId,
     ) -> Option<TypeId> {
-        if !self.iife_resolving.is_empty() && self.iife_resolving.contains(&(file, call)) {
+        if self.has_any_signature_of_iife(file, call) {
             // `anySignature`: the contextual type is `any`.
             self.note_state_was_read();
             return Some(TypeId::ANY);

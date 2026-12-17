@@ -2198,6 +2198,12 @@ impl<'s> Checker<'_, 's> {
                     check_template_spans(self, file, exprs);
                 }
             }
+            // `getResolvedSignature` returns the cached `anySignature`: the resolution in progress checks the call.
+            ExprKind::Call(_) if self.has_any_signature_of_iife(file, e) => {
+                if self.is_checking_in_flow_loop {
+                    self.check_call_like(file, e);
+                }
+            }
             // `resolveCall`: the type arguments of `super<T>()` are those of the `extends` clause.
             ExprKind::Call(c) | ExprKind::New(c) | ExprKind::TaggedTemplate(c) => {
                 let serialization_level = self.serialization_level;
@@ -2227,9 +2233,7 @@ impl<'s> Checker<'_, 's> {
                     self.resolved_signature(file, e);
                 }
                 // `getCandidateForOverloadFailure` begins with `checkNodeDeferred(node)`.
-                if !self.iife_resolving.is_empty() && self.iife_resolving.contains(&(file, e)) {
-                    // `getResolvedSignature` returns `anySignature` here: nothing checks the arguments.
-                } else if (self.p.call_diagnostics)
+                if (self.p.call_diagnostics)
                     .get_ref(&self.task, &(file, e))
                     .is_some()
                     || self.is_checking_in_flow_loop

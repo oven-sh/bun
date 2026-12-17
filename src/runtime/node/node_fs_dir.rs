@@ -38,6 +38,8 @@ pub(crate) struct DirHandle {
     path: Box<[u8]>,
     /// The context of the script that opened the directory, for [`DirHandleCollected`].
     opened_in: ContextId,
+    /// `VirtualMachine::test_isolation_generation` when it was opened, for the same.
+    generation: u32,
 }
 
 // An iterator inline would be 8 KiB in the JS object of every handle.
@@ -45,10 +47,12 @@ const _: () = assert!(size_of::<DirHandle>() <= 48);
 
 impl DirHandle {
     pub(crate) fn new(state: DirState, path: Box<[u8]>) -> Self {
+        let vm = VirtualMachine::get();
         Self {
             state: Cell::new(Some(state)),
             path,
-            opened_in: VirtualMachine::get().context_of_caller().id(),
+            opened_in: vm.context_of_caller().id(),
+            generation: vm.test_isolation_generation.get(),
         }
     }
 
@@ -84,7 +88,7 @@ impl Drop for DirHandle {
     fn drop(&mut self) {
         // Node warns after the end of the directory too. Here the handle holds nothing by then, and is not told of the close.
         if matches!(self.state.get_mut(), Some(DirState::Disk { .. })) {
-            let task = Task::new::<DirHandleCollected>(self.opened_in);
+            let task = Task::new::<DirHandleCollected>((self.opened_in, self.generation));
             VirtualMachine::get().event_loop().enqueue_task(task);
         }
     }
@@ -95,12 +99,12 @@ pub(crate) struct DirHandleCollected;
 
 impl Taskable for DirHandleCollected {
     const TAG: TaskTag = task_tag::DirHandleCollected;
-    /// The context of the script that opened the directory.
-    type Payload = ContextId;
+    /// The context of the script that opened the directory, and `VirtualMachine::test_isolation_generation` when it did.
+    type Payload = (ContextId, u32);
     /// The handle closed its descriptor when it was dropped.
-    fn release_unrun(_: ContextId) {}
-    fn context(opened_in: &ContextId) -> ContextId {
-        *opened_in
+    fn release_unrun(_: Self::Payload) {}
+    fn context(&(opened_in, _): &Self::Payload) -> ContextId {
+        opened_in
     }
 }
 

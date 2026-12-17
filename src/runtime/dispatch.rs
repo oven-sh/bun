@@ -322,7 +322,17 @@ pub(crate) fn run_task(
         )?,
         task_tag::DirHandleCollected => in_features!(
             [NodeFs],
-            (global: &JSGlobalObject = global) -> JsResult<()> {
+            (
+                opened: (bun_event_loop::ContextId, u32) =
+                    payload!(task, crate::node::node_fs_dir::DirHandleCollected),
+                vm: &VirtualMachine = vm,
+                global: &JSGlobalObject = global,
+            ) -> JsResult<()> {
+                // Opened by a file that `bun test --isolate` has since retired: `global` is a later file's, and its `process` is not the one to warn.
+                let (_, generation) = opened;
+                if generation != vm.test_isolation_generation.get() {
+                    return Ok(());
+                }
                 crate::node::node_fs_dir::warn_collected_while_open(global)
             }
         )?,

@@ -565,6 +565,30 @@ describe.concurrent("in a file that a test imports", () => {
     ).toEqual([["other", "mocked"]]);
   });
 
+  test("what it imports can require() it back", async () => {
+    expect(
+      await events({
+        ...dep,
+        "app.ts": `
+          const setup = require("./setup");
+          export const read = () => setup.copy + " " + require("./dep").dep();
+        `,
+        "setup.ts": `
+          import { jest } from "bun:test";
+          import { read } from "./app";
+          ${mocksDep}
+          export const copy = "copy";
+          export const result = () => read();
+        `,
+        "hoist.test.ts": `
+          import { test } from "bun:test";
+          import { result } from "./setup";
+          test("print", () => console.log(JSON.stringify([result()])));
+        `,
+      }),
+    ).toEqual([["copy mocked"]]);
+  });
+
   test("a bare import runs before what the file re-exports", async () => {
     expect(
       await events(
@@ -652,7 +676,7 @@ describe.concurrent("in a file that a test imports", () => {
     ).toEqual([["load service mocked", "automocked", "real", true, "kept"]]);
   });
 
-  test("a plugin whose callback is async is called once", async () => {
+  test.each(["setup", "outer"])("a plugin whose callback is async is called once: %s", async file => {
     expect(
       await events(
         {
@@ -664,9 +688,9 @@ describe.concurrent("in a file that a test imports", () => {
             plugin({
               name: "async",
               setup(build) {
-                build.onResolve({ filter: /^generated$/ }, ({ path }) => {
+                build.onResolve({ filter: /^generated$/ }, ({ path, kind }) => {
                   calls.push("onResolve " + path);
-                  return { path: "file", namespace: "virtual" };
+                  return { path: "file " + kind, namespace: "virtual" };
                 });
                 build.onLoad({ filter: /.*/, namespace: "virtual" }, ({ path }) => {
                   calls.push("onLoad " + path);
@@ -693,9 +717,15 @@ describe.concurrent("in a file that a test imports", () => {
             jest.mock("./dep", () => ({ dep: () => "mocked" }));
             export const loaded = [icon, generated, made, dep()];
           `,
+          "outer.ts": `
+            import { jest } from "bun:test";
+            import { loaded as inner } from "./setup";
+            jest.mock("./unused", () => ({}));
+            export const loaded = inner;
+          `,
           "hoist.test.ts": `
             import { test } from "bun:test";
-            import { loaded } from "./setup";
+            import { loaded } from "./${file}";
             test("print", () => console.log(JSON.stringify([loaded, globalThis.calls])));
           `,
         },
@@ -704,7 +734,7 @@ describe.concurrent("in a file that a test imports", () => {
     ).toEqual([
       [
         ["icon", "generated", "made", "mocked"],
-        ["onLoad svg", "onResolve generated", "onLoad file", "module"],
+        ["onLoad svg", "onResolve generated", "onLoad file dynamic-import", "module"],
       ],
     ]);
   });

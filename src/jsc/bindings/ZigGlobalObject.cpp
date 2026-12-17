@@ -1380,10 +1380,11 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         if (compiled)
             return JSValue::encode(compiled);
     }
-    SetForScope throwsForAsyncModule(defaultGlobalObject(globalObject)->onLoadPlugins.isImportingWithoutWaiting, false);
+    auto& plugins = defaultGlobalObject(globalObject)->onLoadPlugins;
+    SetForScope throwsForAsyncModule(plugins.isImportingWithoutWaiting, false);
     auto* entryBefore = loader->registryEntry(key);
     if (auto* entry = entryBefore) {
-        if (isModuleEvaluated(entry->record()) || isModuleEvaluatingSync(entry->record())) {
+        if (isModuleEvaluated(entry->record()) || isModuleEvaluatingSync(entry->record()) || (plugins.modulesImportingWithoutWaiting.contains(key.string()) && isModuleEvaluatingWithoutWaiting(entry->record()))) {
             // A mock answers for a module of native code that compiled code has imported: the entry is the image's, and so is its namespace object.
             if (Bun::isRecordOfCompiledModule(entry->record())) [[unlikely]]
                 RELEASE_AND_RETURN(scope, JSValue::encode(entry->record()->moduleNamespaceObject(globalObject)));
@@ -1496,7 +1497,11 @@ JSC_DEFINE_HOST_FUNCTION(Zig::functionImportMeta__importWithoutWaiting, (JSC::JS
     RETURN_IF_EXCEPTION(scope, {});
 
     String referrer = makeString(url.fileSystemPath(), url.queryWithLeadingQuestionMark());
+    // A plugin sees the import() that it stands for.
+    auto& onResolvePlugins = defaultGlobalObject(globalObject)->onResolvePlugins;
+    onResolvePlugins.isResolvingImportCall = true;
     auto key = loader->resolve(globalObject, JSC::Identifier::fromString(vm, specifier), JSC::Identifier::fromString(vm, referrer), nullptr, /* useImportMap */ true);
+    onResolvePlugins.isResolvingImportCall = false;
     RETURN_IF_EXCEPTION(scope, {});
     // Once it has waited, its importers wait for it.
     if (auto* entry = loader->registryEntry(JSC::Identifier::fromString(vm, referrer)); entry && isModuleEvaluating(entry->record()))
@@ -4580,13 +4585,20 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         return promise->status() == JSC::JSPromise::Status::Pending ? promise : JSC::JSPromise::create(vm, globalObject->promiseStructure());
     };
 
+    JSC::JSObject* fetchLeftPending = nullptr;
+    if (plugins.fetchLeftPending && !entry && plugins.keyOfFetchLeftPending == moduleKey) [[unlikely]] {
+        fetchLeftPending = plugins.fetchLeftPending.get();
+        plugins.keyOfFetchLeftPending = {};
+        plugins.fetchLeftPending.clear();
+    }
+
     // require(esm) needs the entire dependency graph to load without yielding
     // to microtasks. The async fetch path goes through the transpiler thread
     // pool; route to the synchronous fetch instead so the returned promise is
     // already fulfilled and the loader keeps draining its private queue (see
     // JSModuleLoader::loadModuleSync / VM::m_synchronousModuleQueue).
     Bun::JSModuleGraph* graph = Bun::moduleGraphOfLoader(globalObject, loader);
-    if (vm.synchronousModuleQueue()) {
+    if (vm.synchronousModuleQueue() && !fetchLeftPending) {
         JSValue result = Bun::fetchESMSourceCodeSync(
             static_cast<Zig::GlobalObject*>(globalObject),
             graph,
@@ -4610,12 +4622,8 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         return unlessFetchedMeanwhile(rejectedInternalPromise(globalObject, result ? result : JSC::jsUndefined()));
     }
 
-    JSValue result;
-    if (plugins.fetchLeftPending && !entry && plugins.keyOfFetchLeftPending == moduleKey) [[unlikely]] {
-        result = plugins.fetchLeftPending.get();
-        plugins.keyOfFetchLeftPending = {};
-        plugins.fetchLeftPending.clear();
-    } else {
+    JSValue result = fetchLeftPending;
+    if (!result) {
         result = Bun::fetchESMSourceCodeAsync(
             static_cast<Zig::GlobalObject*>(globalObject),
             graph,

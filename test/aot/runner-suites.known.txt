@@ -102,6 +102,7 @@ test/js/bun/test/mock/mock-hoist.test.ts: in a file that a test imports > an exp
 test/js/bun/test/mock/mock-hoist.test.ts: in a file that a test imports > it imports the index that re-exports it
 test/js/bun/test/mock/mock-hoist.test.ts: in a file that a test imports > require() loads it
 test/js/bun/test/mock/mock-hoist.test.ts: in a file that a test imports > two that import each other
+test/js/bun/test/mock/mock-hoist.test.ts: in a file that a test imports > what it imports can require() it back
 test/js/bun/test/mock/mock-hoist.test.ts: in a file that a test imports > what the test imports next runs after that file
 test/js/bun/test/mock/mock-hoist.test.ts: modes > a file restored from the transpiler cache: ["--isolate"]
 test/js/bun/test/mock/mock-hoist.test.ts: modes > a file restored from the transpiler cache: ["--isolate=modules"]

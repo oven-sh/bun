@@ -263,6 +263,7 @@ public:
     // Null but in the VM of a thread that `new Thread` started.
     Bun::ThreadState* threadState { nullptr };
     std::unique_ptr<Bun::BindingsOfThread> bindingsOfThread;
+    std::atomic<unsigned> openThreadsafeFFICallbacks { 0 };
     // A count on the Rust VmHandle for this VM: what any *other* thread uses to post work / ref the loop (never bunVM).
     RefPtr<const ::BunVmHandleRef> vmHandle;
     // vmHandle's state byte (Bun__VmHandle__stateAddress): the per-callback "may run script" test is one load.

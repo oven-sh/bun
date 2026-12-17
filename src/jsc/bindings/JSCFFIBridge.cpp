@@ -16,6 +16,7 @@
 #include <JavaScriptCore/JSObject.h>
 #include <wtf/text/MakeString.h>
 
+#include "BunClientData.h"
 #include "SharedNative.h"
 #include "ZigGlobalObject.h"
 #include "headers-handwritten.h"
@@ -98,8 +99,11 @@ extern "C" JSC::EncodedJSValue Bun__CreateJSCFFIFunction(
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(function));
 }
 
-// Of this thread's VM. One that is collected without `close()` stays counted: what it is for may still call it.
-static thread_local unsigned openThreadsafeCallbacks = 0;
+// Of a root VM and its Threads. One that is collected without `close()` stays counted: what it is for may still call it.
+static std::atomic<unsigned>& openThreadsafeCallbacks(JSC::VM& vm)
+{
+    return WebCore::clientData(vm.rootVM())->openThreadsafeFFICallbacks;
+}
 
 static void Bun__jscFFIThreadsafeDispatch(JSC::FFI::ThreadsafeInvocation& invocation)
 {
@@ -164,7 +168,7 @@ extern "C" JSC::EncodedJSValue Bun__CreateJSCFFICallback(
     if (!callback)
         RELEASE_AND_RETURN(scope, {});
     if (threadsafe)
-        ++openThreadsafeCallbacks;
+        ++openThreadsafeCallbacks(vm);
 
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(callback));
 }
@@ -172,8 +176,9 @@ extern "C" JSC::EncodedJSValue Bun__CreateJSCFFICallback(
 extern "C" void Bun__JSCFFICallbackClose(JSC::EncodedJSValue callbackValue)
 {
     if (auto* callback = dynamicDowncast<JSC::JSFFICallback>(JSC::JSValue::decode(callbackValue))) {
+        JSC::CellLocker locker { callback };
         if (callback->isThreadsafe() && !callback->isClosed())
-            --openThreadsafeCallbacks;
+            --openThreadsafeCallbacks(callback->vm());
         callback->close();
     }
 }
@@ -223,7 +228,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] bool Bun__FFI__hasThreadsafeCallbacks()
 #if defined(BUN_DISABLE_FFI)
     return false;
 #else
-    return openThreadsafeCallbacks;
+    return openThreadsafeCallbacks(defaultGlobalObject()->vm());
 #endif
 }
 

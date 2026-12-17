@@ -1473,10 +1473,13 @@ impl Run<'_> {
             }
         };
         let loaded = (!has_type_errors).then(|| vm.load_entry_point(entry));
+        let mut entry_was_pending = false;
         match loaded {
             None => {}
             Some(Ok(promise)) => {
-                if promise.status() == PromiseStatus::Rejected {
+                let status = promise.status();
+                entry_was_pending = status == PromiseStatus::Pending;
+                if status == PromiseStatus::Rejected {
                     let handled = report_rejected_entry_point(vm, global, promise);
                     vm.pending_internal_promise_reported_at
                         .set(vm.hot_reload_counter.get());
@@ -1542,23 +1545,18 @@ impl Run<'_> {
                 // Watcher arm keeps the process alive across reloads.
                 vm.event_loop().tick_possibly_forever();
             }
+        } else if entry_was_pending && !entry_point_settles_late(vm, global) {
+            unsettled_entry_point(vm, global, ctx.runtime_options.eval.eval_and_print);
         } else {
             while vm.is_event_loop_alive() {
                 vm.tick();
                 vm.auto_tick_active();
             }
 
-            let prints = ctx.runtime_options.eval.eval_and_print;
-            let entry_is_pending = (vm.pending_internal_promise())
-                .is_some_and(|it| it.status() == PromiseStatus::Pending);
-            if entry_is_pending {
-                unsettled_entry_point(vm, global, prints);
-            } else {
-                if prints {
-                    print_entry_point_result(vm, global);
-                }
-                vm.on_before_exit();
+            if ctx.runtime_options.eval.eval_and_print {
+                print_entry_point_result(vm, global);
             }
+            vm.on_before_exit();
         }
 
         if !vm.log.msgs.is_empty() {
@@ -1654,6 +1652,39 @@ fn print_entry_point_result(vm: &VirtualMachine, global: &JSGlobalObject) {
     );
 }
 
+/// What an ended Thread left behind can resume the entry point at any time, also after the wait for it has given up.
+#[cold]
+#[inline(never)]
+fn entry_point_settles_late(vm: &VirtualMachine, global: &JSGlobalObject) -> bool {
+    let Some(promise) = vm.pending_internal_promise() else {
+        return true;
+    };
+    let can_settle = || promise.status() == PromiseStatus::Pending && vm.is_event_loop_alive();
+    while can_settle() {
+        vm.tick();
+        if can_settle() {
+            vm.event_loop().auto_tick();
+        }
+    }
+    let status = promise.status();
+    if status == PromiseStatus::Rejected {
+        report_late_rejection(vm, global, promise);
+    }
+    status != PromiseStatus::Pending
+}
+
+#[cold]
+fn report_late_rejection(
+    vm: &VirtualMachine,
+    global: &JSGlobalObject,
+    promise: &bun_jsc::JSInternalPromise,
+) {
+    if !report_rejected_entry_point(vm, global, promise) {
+        exit_with_unhandled_note(vm);
+    }
+    vm.tick();
+}
+
 /// `on_before_exit` for an entry point that only a 'beforeExit' listener can still settle.
 #[cold]
 #[inline(never)]
@@ -1672,10 +1703,7 @@ fn unsettled_entry_point(vm: &VirtualMachine, global: &JSGlobalObject, prints: b
     let mut report_rejection = || {
         if !is_reported && promise.status() == PromiseStatus::Rejected {
             is_reported = true;
-            if !report_rejected_entry_point(vm, global, promise) {
-                exit_with_unhandled_note(vm);
-            }
-            vm.tick();
+            report_late_rejection(vm, global, promise);
         }
     };
     // As in Node, 'beforeExit' comes again only behind work of the loop.
@@ -1694,10 +1722,11 @@ fn unsettled_entry_point(vm: &VirtualMachine, global: &JSGlobalObject, prints: b
             }
         }
     }
-    match promise.status() {
-        PromiseStatus::Pending => vm.report_unsettled_entry_point(),
-        PromiseStatus::Fulfilled if prints => print_entry_point_result(vm, global),
-        PromiseStatus::Fulfilled | PromiseStatus::Rejected => {}
+    // In this order, a rejection by another thread cannot slip between the two.
+    vm.report_unsettled_entry_point();
+    report_rejection();
+    if prints && promise.status() == PromiseStatus::Fulfilled {
+        print_entry_point_result(vm, global);
     }
 }
 

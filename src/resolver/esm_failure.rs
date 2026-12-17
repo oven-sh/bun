@@ -126,6 +126,7 @@ impl Resolver<'_> {
         let mut esm = ESModule {
             conditions: self.opts.conditions.of_exports(kind),
             debug_logs: None,
+            has_seen_threads_condition: None,
             stack_check: StackCheck::init(),
         };
         core::iter::once(Vec::new())

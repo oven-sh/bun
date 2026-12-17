@@ -72,6 +72,49 @@ function testCases(command: () => string[]) {
 
 describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads", fixture]));
 
+describe.concurrent("a top-level await waits as long as a threadsafe callback is open", () => {
+  const runModule = (body: string) =>
+    run([
+      bunExe(),
+      "--useJSThreads",
+      "-e",
+      `import { dlopen, JSCallback } from "bun:ffi";
+      const { promise, resolve } = Promise.withResolvers();
+      const make = (f = resolve) => new JSCallback(f, { threadsafe: true });
+      const onThread = f => new Thread(f).join();
+      const callLater = ({ ptr }) =>
+        dlopen(process.env.LIBRARY, { call_back_later: { args: ["ptr"] } }).symbols.call_back_later(ptr);
+      ${body};
+      await promise;
+      console.log("settled");`,
+    ]);
+  const unsettled = { stdout: "", stderr: expect.stringContaining("unsettled top-level await"), exitCode: 13 };
+
+  test.skipIf(!hasCompiler).each([
+    ["one of a Thread that has ended", `callLater(onThread(make))`],
+    ["one of the main thread, which has closed one of a Thread", `onThread(make).close(); callLater(make())`],
+  ])("%s", async (_, body) => {
+    expect(await runModule(body)).toEqual({ stdout: "settled\n", stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    ["a Thread has closed one of the main thread", `const it = make(); onThread(() => it.close())`],
+    ["the main thread has closed one of a Thread", `onThread(make).close()`],
+    [
+      "several Threads have closed the same ones",
+      `const all = Array.from({ length: 500 }, () => make());
+      for (let i = 0; i < 4; i++) new Thread(() => all.forEach(it => it.close()))`,
+    ],
+  ])("not after %s", async (_, body) => {
+    expect(await runModule(body)).toEqual(unsettled);
+  });
+
+  test.skipIf(!hasCompiler)("not after one of a Thread that has ended has closed itself", async () => {
+    const body = `const it = onThread(() => make(() => (console.log("called"), it.close()))); callLater(it)`;
+    expect(await runModule(body)).toEqual({ ...unsettled, stdout: "called\n" });
+  });
+});
+
 // A compiled program cannot use cc().
 test.concurrent.skipIf(!hasCompiler).each(["1", "8"])("cc() calls as dlopen() does, on %s carriers", async count => {
   const result = await run([bunExe(), "--useJSThreads", join(import.meta.dir, "native-waits-cc-fixture.js")], {

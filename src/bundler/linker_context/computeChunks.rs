@@ -315,6 +315,7 @@ pub(crate) fn compute_chunks<'a>(
     let file_entry_bits: &mut [AutoBitSet] = this.graph.files.items_entry_bits_mut();
 
     // Figure out which JS files are in which chunk
+    let mut files_without_code = Vec::new();
     if js_chunks.count() > 0 {
         for source_index in this.graph.reachable_files.slice() {
             if this.graph.files_live.is_set(source_index.get() as usize) {
@@ -323,6 +324,7 @@ pub(crate) fn compute_chunks<'a>(
 
                     if this.graph.code_splitting {
                         if !contributes_code.is_set(source_index.get() as usize) {
+                            files_without_code.push(source_index.get());
                             continue;
                         }
                         let js_chunk_key =
@@ -395,6 +397,18 @@ pub(crate) fn compute_chunks<'a>(
                     }
                 }
             }
+        }
+    }
+
+    // These get no chunk of their own, but they give their place to one that other files make.
+    for source_index in files_without_code {
+        let i = source_index as usize;
+        if !this.file_has_no_side_effects(source_index)
+            && (this.graph.ast.items_parts()[i].as_slice().iter()).any(|it| it.keeps_chunk_order)
+            && let key = this.graph.files.items_entry_bits()[i].bytes(this.graph.entry_points.len())
+            && let Some(chunk) = js_chunks.get_ptr_mut(&&*temp.alloc_slice_copy(key))
+        {
+            chunk.files_with_parts_in_chunk.put(source_index, ());
         }
     }
 

@@ -4869,7 +4869,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // shared), then decay it to a raw `*mut` for storage in `Part` so no
             // outstanding `&mut` aliases the stored pointer afterwards.
             let final_stmts = bun_ast::StoreSlice::from_bump(part_stmts);
-            let can_be_removed_if_unused = self.stmts_can_be_removed_if_unused(final_stmts.slice());
+            let mut can_be_removed_if_unused =
+                self.stmts_can_be_removed_if_unused(final_stmts.slice());
+
+            // What only `affects_chunk_order` kept is tree-shaken as it is without splitting.
+            let mut keeps_chunk_order = false;
+            if !can_be_removed_if_unused && self.options.code_splitting {
+                self.options.code_splitting = false;
+                can_be_removed_if_unused = self.stmts_can_be_removed_if_unused(final_stmts.slice());
+                self.options.code_splitting = true;
+                keeps_chunk_order = can_be_removed_if_unused;
+            }
 
             let symbol_uses = self.take_symbol_uses();
             parts.push(js_ast::Part {
@@ -4897,6 +4907,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 },
                 scopes: [first_scope, self.current_scope.next_child],
                 can_be_removed_if_unused,
+                keeps_chunk_order,
                 tag: if self.had_commonjs_named_exports_this_visit {
                     bun_ast::PartTag::CommonjsNamedExport
                 } else {
@@ -5493,7 +5504,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             .then_some(symbol.original_name)
     }
 
-    /// The linker runs a chunk whose parts are all removable in any order.
+    /// The linker runs a chunk whose parts are all removable in any order. See `Part::keeps_chunk_order`.
     #[inline]
     fn affects_chunk_order(&self) -> bool {
         self.options.code_splitting && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow

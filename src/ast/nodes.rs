@@ -1028,6 +1028,9 @@ pub struct Part {
     /// don't have this flag enabled must be included.
     pub can_be_removed_if_unused: bool,
 
+    /// With code splitting, its file runs in import order whether or not this part is removed.
+    pub keeps_chunk_order: bool,
+
     /// This is used for generated parts that we don't want to be present if they
     /// aren't needed. This enables tree shaking for these parts even if global
     /// tree shaking isn't enabled.
@@ -1120,6 +1123,7 @@ impl Default for Part {
             import_symbol_property_uses: None,
             dependencies: Vec::new_in(bun_alloc::AstAlloc),
             can_be_removed_if_unused: false,
+            keeps_chunk_order: false,
             force_tree_shaking: false,
             tag: PartTag::None,
         }

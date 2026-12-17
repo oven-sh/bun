@@ -17,7 +17,7 @@ bun_core::define_scoped_log!(debug_merge, MergeChunks, hidden);
 /// the linker's empty entry-point part, and a text loader's `export default "…"`.
 pub(crate) fn part_has_no_side_effects(part: &bun_ast::Part) -> bool {
     use bun_ast::StmtData;
-    part.can_be_removed_if_unused
+    (part.can_be_removed_if_unused && !part.keeps_chunk_order)
         || part.stmts.slice().iter().all(|stmt| match &stmt.data {
             StmtData::SImport(_)
             | StmtData::SExportStar(_)
@@ -108,12 +108,14 @@ impl LinkerContext<'_, '_> {
             .iter()
             .enumerate()
             .all(|(part_index, part)| {
-                !parts_live.is_set(part_index)
-                    || ((wrapped || declared_pure || part_has_no_side_effects(part))
-                        && part
-                            .import_record_indices
-                            .iter()
-                            .all(|&i| import_has_no_side_effects(&records[i as usize])))
+                if !parts_live.is_set(part_index) {
+                    return wrapped || declared_pure || !part.keeps_chunk_order;
+                }
+                (wrapped || declared_pure || part_has_no_side_effects(part))
+                    && part
+                        .import_record_indices
+                        .iter()
+                        .all(|&i| import_has_no_side_effects(&records[i as usize]))
             })
     }
 

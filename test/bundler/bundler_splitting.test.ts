@@ -1891,25 +1891,38 @@ describe("bundler", () => {
     });
   }
 
+  const runsBeforePatch = (code: string, files = {}) => ({
+    files: {
+      "/both.js": `import { native } from "./natives.js"; import "./patch.js"; console.log(native.name)`,
+      "/first.js": `export { value } from "./natives.js"`,
+      "/second.js": `import "./patch.js"`,
+      "/natives.js": `${code}; export const native = setTimeout`,
+      "/patch.js": `globalThis.setTimeout = function patched() {}`,
+      ...files,
+    },
+    entryPoints: ["/both.js", "/first.js", "/second.js"],
+    splitting: true,
+    run: { file: "/out/both.js", stdout: "setTimeout" },
+  });
   for (const [name, value] of Object.entries({
     SymbolKey: `{ [Symbol.toStringTag]: "x" }`,
     SymbolKeyOfClass: `class { [Symbol["iterator"]]() {} }`,
     NegativeBigInt: `-1n`,
     SpreadArray: `[...[1]]`,
   })) {
-    itBundled(`splitting/EvaluationOrderOfFileWith${name}`, {
-      files: {
-        "/both.js": `import { native } from "./natives.js"; import "./patch.js"; console.log(native.name)`,
-        "/first.js": `export { value } from "./natives.js"`,
-        "/second.js": `import "./patch.js"`,
-        "/natives.js": `export const value = ${value}, native = setTimeout`,
-        "/patch.js": `globalThis.setTimeout = function patched() {}`,
+    itBundled(`splitting/EvaluationOrderOfFileWith${name}`, runsBeforePatch(`export const value = ${value}`));
+    itBundled(`splitting/EvaluationOrderOfFileWithUnused${name}`, {
+      ...runsBeforePatch(`export const REMOVE = ${value}, value = 1`),
+      onAfterBundle(api) {
+        for (const file of readdirSync(api.outdir)) api.expectFile(`/out/${file}`).not.toContain("REMOVE");
       },
-      entryPoints: ["/both.js", "/first.js", "/second.js"],
-      splitting: true,
-      run: { file: "/out/both.js", stdout: "setTimeout" },
     });
   }
+
+  itBundled(
+    "splitting/EvaluationOrderOfFileWithRemovedNeighbor",
+    runsBeforePatch(`import "./removed.js"; export const value = 1`, { "/removed.js": `export const unused = -1n` }),
+  );
 
   itBundled("splitting/LastCallIsKeptRestructured", {
     files: { "/entry.js": `function identity(x) { return x } identity("result")` },

@@ -2167,6 +2167,13 @@ JSC_DEFINE_HOST_FUNCTION(functionCreateUninitializedArrayBuffer,
     RELEASE_AND_RETURN(scope, JSValue::encode(JSC::JSArrayBuffer::create(globalObject->vm(), globalObject->arrayBufferStructure(JSC::ArrayBufferSharingMode::Default), WTF::move(arrayBuffer))));
 }
 
+static JSValue CryptoConstructorCallback(VM& vm, JSObject* globalObject)
+{
+    // Making the instance puts `subtle` on the prototype.
+    uncheckedDowncast<Zig::GlobalObject>(globalObject)->cryptoObject();
+    return Bun::Bindgen::Generated::Crypto::getCryptoConstructor(vm, globalObject);
+}
+
 JSC_DEFINE_CUSTOM_GETTER(getterSubtleCrypto, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue thisValue, PropertyName attributeName))
 {
     // Node brand-checks the receiver: Crypto.prototype.subtle on anything but
@@ -2183,8 +2190,7 @@ JSC_DEFINE_CUSTOM_GETTER(getterSubtleCrypto, (JSGlobalObject * lexicalGlobalObje
 
 extern "C" JSC::EncodedJSValue ExpectMatcherUtils_createSigleton(JSC::JSGlobalObject* lexicalGlobalObject);
 
-// Do nothing.
-// This is consistent with Node.js
+// Do nothing. Node.js has no setter.
 // This makes libraries polyfilling `globalThis.crypto.subtle` not throw.
 JSC_DEFINE_CUSTOM_SETTER(setterSubtleCrypto,
     (JSC::JSGlobalObject*, JSC::EncodedJSValue,
@@ -2954,8 +2960,8 @@ void GlobalObject::finishCreation(VM& vm)
              prototype->putDirectCustomAccessor(
                  init.vm,
                  Identifier::fromString(init.vm, "subtle"_s),
-                 JSC::CustomGetterSetter::create(init.vm, getterSubtleCrypto, setterSubtleCrypto),
-                 PropertyAttribute::DontDelete | PropertyAttribute::CustomAccessor);
+                 JSC::CustomGetterSetter::create(init.vm, getterSubtleCrypto, Bun__pretendsToBeNode ? nullptr : setterSubtleCrypto),
+                 PropertyAttribute::CustomAccessor | (Bun__pretendsToBeNode ? PropertyAttribute::ReadOnly : PropertyAttribute::None));
 
              init.set(crypto);
          } },
@@ -5367,7 +5373,7 @@ static NEVER_INLINE void handleResponseOnStreamingAction(JSGlobalObject* lexical
 
     // We were able to get the slice synchronously.
     if (readableStreamMaybe.isNull()) {
-        compiler->finalize(globalObject);
+        WebCore::finalizeWasmStreaming(globalObject, compiler, promise);
         if (scope.exception()) [[unlikely]]
             promise->rejectWithCaughtException(vm, scope);
         return;
@@ -5379,6 +5385,7 @@ static NEVER_INLINE void handleResponseOnStreamingAction(JSGlobalObject* lexical
     MarkedArgumentBuffer arguments;
 
     arguments.append(readableStreamMaybe);
+    arguments.append(promise);
     JSC::call(globalObject, builtin, callData, wrapper, arguments);
     if (scope.exception()) [[unlikely]]
         promise->rejectWithCaughtException(vm, scope);

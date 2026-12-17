@@ -156,6 +156,22 @@ JSC_DEFINE_CUSTOM_SETTER(replaceEnumerableGlobal, (JSGlobalObject * lexicalGloba
     return true;
 }
 
+static JSC_DECLARE_CUSTOM_GETTER(getNodeCrypto);
+JSC_DEFINE_CUSTOM_GETTER(getNodeCrypto, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue encodedThis, PropertyName name))
+{
+    JSValue thisValue = JSValue::decode(encodedThis).toThis(lexicalGlobalObject, ECMAMode::strict());
+    if (thisValue != lexicalGlobalObject->globalThis() && !thisValue.isUndefinedOrNull()) [[unlikely]] {
+        auto scope = DECLARE_THROW_SCOPE(lexicalGlobalObject->vm());
+        // Unlike in Node.js, an object that inherits or copies the property can read it. Otherwise `typeof crypto`
+        // would throw in a node:vm sandbox that is such an object, where Node.js answers "undefined".
+        bool hasProperty = thisValue.isObject() && asObject(thisValue)->hasProperty(lexicalGlobalObject, name);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!hasProperty)
+            return ERR::INVALID_THIS(scope, lexicalGlobalObject, "nullish or must be the global object"_s);
+    }
+    return JSValue::encode(defaultGlobalObject(lexicalGlobalObject)->cryptoObject());
+}
+
 // Started as `node`: what for-in and Object.keys() list of the global object, and its tag.
 extern "C" [[ZIG_EXPORT(nothrow)]] NEVER_INLINE void Bun__applyNodeGlobalEnumerability(Zig::GlobalObject* globalObject)
 {
@@ -193,6 +209,9 @@ extern "C" [[ZIG_EXPORT(nothrow)]] NEVER_INLINE void Bun__applyNodeGlobalEnumera
     }
     for (auto name : { "self"_s, "onmessage"_s, "onerror"_s })
         makeNonEnumerable(Identifier::fromString(vm, name));
+
+    if (auto name = Identifier::fromString(vm, "crypto"_s); !globalObject->getDirect(vm, name) && !globalObject->staticPropertiesReified())
+        globalObject->putDirectCustomAccessor(vm, name, CustomGetterSetter::create(vm, getNodeCrypto, nullptr), PropertyAttribute::CustomAccessor | PropertyAttribute::ReadOnly);
 
     if (auto name = Identifier::fromString(vm, "navigator"_s); !globalObject->getDirect(vm, name) && !Bindgen::Generated::JSGlobalScope::isExperimentalWebWorker(globalObject)) {
         globalObject->putDirectCustomAccessor(vm, name, CustomGetterSetter::create(vm, reifyNodeNavigator, replaceEnumerableGlobal), PropertyAttribute::CustomValue | 0);

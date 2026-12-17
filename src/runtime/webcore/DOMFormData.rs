@@ -5,6 +5,7 @@ use core::cell::{Cell, Ref, RefCell};
 
 use bun_alloc::{AllocError, BabyVec};
 use bun_collections::smallvec::SmallVec;
+use bun_core::node_module_flags::pretends_to_be_node;
 use bun_core::{String, WTFString, WTFStringImplExt as _};
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result, WeakObject};
 use bun_jsc::webcore::webidl::{self, IterationKind, StringType};
@@ -90,10 +91,13 @@ impl Value {
         let (name, object) = match filename.filter(|it| !it.is_undefined()) {
             Some(filename) => (StringType::Usv.convert(cx, filename)?, None),
             None => {
-                let name = blob.get_name_string().map_or(String::EMPTY, Clone::clone);
-                let object = value
-                    .downcast::<JSObject>()
-                    .filter(|_| blob.interface.get() == BlobInterface::File);
+                let is_file = blob.interface.get() == BlobInterface::File;
+                let mut name = blob.get_name_string().map_or(String::EMPTY, Clone::clone);
+                // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#create-an-entry
+                if name.is_empty() && !is_file && pretends_to_be_node() {
+                    name = String::static_("blob");
+                }
+                let object = value.downcast::<JSObject>().filter(|_| is_file);
                 let object = object.map(JsLocal::downgrade);
                 (WTFString::try_from_string(name)?.into_well_formed(), object)
             }

@@ -1038,7 +1038,7 @@ declare namespace $Node {
   // src/jsc/bindings/webcore/JSWasmStreamingCompiler.cpp
   interface WasmStreamingCompiler {
     addBytes(bytes: ArrayBufferView | ArrayBuffer): void;
-    finalize(): void;
+    finalize(promise: Promise<unknown>): void;
     fail(reason: unknown): void;
     cancel(): void;
   }

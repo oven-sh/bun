@@ -17,6 +17,14 @@ it("crypto.subtle setter should not throw", () => {
   expect(globalThis.crypto.subtle).toBe(subtle);
 });
 
+it("Crypto.prototype has its members, all configurable, before `crypto` is read", async () => {
+  const script = `console.log(["subtle", "getRandomValues", "randomUUID"].map(
+    name => Object.getOwnPropertyDescriptor(Crypto.prototype, name)?.configurable).join())`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true,true,true\n", stderr: "", exitCode: 0 });
+});
+
 it("getRandomValues and randomUUID have the lengths of the IDL", () => {
   expect(crypto.getRandomValues.length).toBe(1);
   expect(crypto.randomUUID.length).toBe(0);

@@ -3593,9 +3593,9 @@ function isJavaScriptTest(path: string): boolean {
   return isJavaScript(path) && /\.test|spec\./.test(basename(path));
 }
 
-// wpt/test-compression.js and wpt/test-encoding.js do not pass, and only a part of their fixtures is here.
+// wpt/test-compression.js needs the .webm of fixtures/wpt/media, which is not here.
 const nodeSuites =
-  /js\/node\/test\/(?:abort|async-hooks|client-proxy|es-module|ffi|module-hooks|pummel|report|test-runner|test426|trace_events|wasi|wpt(?!\/test-(?:compression|encoding)\.js))\/test-[^/]+$/;
+  /js\/node\/test\/(?:abort|async-hooks|client-proxy|es-module|ffi|module-hooks|pummel|report|test-runner|test426|trace_events|wasi|wpt(?!\/test-compression\.js))\/test-[^/]+$/;
 
 function isNodeTest(path: string): boolean {
   // Do not run node tests on macOS x64 in CI, those machines are slow and expensive.

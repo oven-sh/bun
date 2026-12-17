@@ -17,6 +17,9 @@ public:
     static JSC::JSObject* createPrototype(JSC::VM&, JSDOMGlobalObject&);
 };
 
+// All the bytes are there: the event loop stays alive until the compiler is done with `promise`.
+void finalizeWasmStreaming(JSC::JSGlobalObject*, JSC::Wasm::StreamingCompiler&, JSC::JSValue promise);
+
 template<> struct JSDOMWrapperConverterTraits<JSC::Wasm::StreamingCompiler> {
     using WrapperClass = JSWasmStreamingCompiler;
 };

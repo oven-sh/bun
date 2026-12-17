@@ -50,9 +50,7 @@ impl FormData {
         encoding: &Encoding,
     ) -> JsResult<JSValue> {
         match encoding {
-            Encoding::URLEncoded => {
-                to_js_from_url_encoded_data(global, strings::without_utf8_bom(input))
-            }
+            Encoding::URLEncoded => to_js_from_url_encoded_data(global, url_encoded_text(input)),
             Encoding::Multipart(boundary) => to_js_from_multipart_data(global, input, boundary)
                 .map_err(|err| match err {
                     crate::Error::JSError => JsError::Thrown,
@@ -67,6 +65,14 @@ impl FormData {
     }
 }
 
+/// In the standard and in Node, a BOM is a part of the first name.
+fn url_encoded_text(body: &[u8]) -> &[u8] {
+    match bun_core::node_module_flags::pretends_to_be_node() {
+        true => body,
+        false => strings::without_utf8_bom(body),
+    }
+}
+
 /// `FormData.from(input, boundary)`. The parsers read bytes twice, and another thread can write to a buffer.
 pub(crate) fn from_bytes<'a>(
     heap: &JsHeap<'a>,
@@ -77,7 +83,7 @@ pub(crate) fn from_bytes<'a>(
     if input.to_js().is_string() {
         return Ok(parse(heap, bytes, boundary)?);
     }
-    if boundary.is_none_or(<[u8]>::is_empty) && is_too_long(strings::without_utf8_bom(bytes)) {
+    if boundary.is_none_or(<[u8]>::is_empty) && is_too_long(url_encoded_text(bytes)) {
         return Err(heap.string_too_long());
     }
     Ok(parse(heap, &try_copy(bytes)?, boundary)?)

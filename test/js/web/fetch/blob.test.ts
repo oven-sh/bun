@@ -1218,3 +1218,69 @@ test("Blob takes its parts from any iterable", async () => {
   }
   expect(() => new Blob(failing() as any)).toThrow("from the iterator");
 });
+
+test.each(["Blob", "openAsBlob"])("%s: slice() rounds to the nearest offset, and a tie to the even one", async kind => {
+  using dir = tempDir("blob-slice", { file: "abcd" });
+  const blob = kind === "Blob" ? new Blob(["abcd"]) : await openAsBlob(path.join(String(dir), "file"));
+  const offsets = [0.5, 0.6, 1.5, 2.5, 3.5, -0.5, -1.5];
+  expect(await Promise.all(offsets.map(it => blob.slice(it).text()))).toEqual([
+    "abcd",
+    "bcd",
+    "cd",
+    "cd",
+    "",
+    "abcd",
+    "cd",
+  ]);
+  expect(offsets.map(it => blob.slice(0, it).size)).toEqual([0, 1, 2, 2, 4, 0, 2]);
+});
+
+test("a slice of an empty Blob has the type that is given", () => {
+  expect(new Blob().slice(0, 0, "A/B").type).toBe("a/b");
+  expect(new Blob([], { type: "a/b" }).slice().type).toBe("");
+});
+
+test("an offset that is a string is not the type of a slice of an empty Blob", () => {
+  const calls: any[][] = [["1"], [0, "1"], ["0", "1", "a/b"]];
+  expect(calls.map(args => new Blob().slice(...args).type)).toEqual(["", "", "a/b"]);
+});
+
+describe.each([
+  ["Blob", (parts: any) => new Blob(parts)],
+  ["File", (parts: any) => new File(parts, "name")],
+])("the parts of a %s", (_, create) => {
+  test("toString() can add and remove parts", async () => {
+    const growing: unknown[] = [{ toString: () => (growing.push("b"), "a") }];
+    expect(await create(growing).text()).toBe("ab");
+    const shrinking: unknown[] = [{ toString: () => (shrinking.pop(), "a") }, "b"];
+    expect(await create(shrinking).text()).toBe("a");
+  });
+
+  test("an iterable is read once, and each part is converted before the next is read", async () => {
+    const steps: string[] = [];
+    function* parts() {
+      yield { toString: () => (steps.push("toString"), "a") };
+      steps.push("next");
+      yield* [new Uint8Array([98]), new Blob(["c"])];
+    }
+    const blob = create({
+      get [Symbol.iterator]() {
+        steps.push("iterator");
+        return parts;
+      },
+    });
+    expect(steps).toEqual(["iterator", "toString", "next"]);
+    expect(await blob.text()).toBe("abc");
+  });
+
+  test.each([undefined, null, 1])("a Set whose iterator is %p is refused", value => {
+    const set = Object.defineProperty(new Set(["a"]), Symbol.iterator, { value });
+    expect(() => create(set)).toThrow(expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_ARG_TYPE" }));
+  });
+
+  test("a Set and a String object are sequences, and a Uint8Array is the only part", async () => {
+    expect(await create(new Set(["a", 1, ["b"]])).text()).toBe("a1b");
+    expect(await create(new String("xyz")).text()).toBe("xyz");
+    expect(await create(new Uint8Array([97, 98])).text()).toBe("ab");
+  });
+});

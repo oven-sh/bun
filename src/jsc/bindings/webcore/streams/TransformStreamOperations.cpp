@@ -15,6 +15,7 @@
 #include "JSTransformStreamDefaultController.h"
 #include "JSWritableStream.h"
 #include "JSWritableStreamDefaultController.h"
+#include "NodeCommandLine.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/ArgList.h>
 #include <JavaScriptCore/InternalFieldTuple.h>
@@ -90,8 +91,9 @@ void setUpNativeTransformStream(JSGlobalObject* globalObject, JSTransformStream*
 
     auto* startPromise = JSPromise::create(vm, globalObject->promiseStructure());
     // readableHighWaterMark = 1 (not the spec's 0) so the first write completes without a
-    // reader attached, matching Node.js and Chromium.
-    initializeTransformStream(globalObject, stream, startPromise, 1, nullptr, 1, nullptr);
+    // reader attached. Node.js does that for the compression streams only.
+    bool waitsForReader = Bun__pretendsToBeNode && (kind == TransformerKind::TextEncoder || kind == TransformerKind::TextDecoder);
+    initializeTransformStream(globalObject, stream, startPromise, 1, nullptr, waitsForReader ? 0 : 1, nullptr);
     RETURN_IF_EXCEPTION(scope, void());
 
     auto* controller = JSTransformStreamDefaultController::create(vm, WebCore::getDOMStructure<JSTransformStreamDefaultController>(vm, *domGlobalObject));

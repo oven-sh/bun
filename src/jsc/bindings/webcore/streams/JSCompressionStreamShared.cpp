@@ -237,7 +237,7 @@ static CodecOutcome stepChunkHere(JSGlobalObject* globalObject, JSTransformStrea
         bool full = consumerFull(stream, step);
         if (!step.more)
             return full && stream->m_nativeSinkController ? CodecOutcome::DoneSinkFull : CodecOutcome::Done;
-        if (full)
+        if (full && !CompressionStreamCoder__hasTrailingJunk(coder))
             return CodecOutcome::Pending;
         input = nullptr;
         inputLen = 0;
@@ -473,7 +473,7 @@ extern "C" void Bun__CompressionStream__deliverAsync(JSC::JSGlobalObject* global
         settleCodecChunk(globalObject, stream, thrown);
     else if (!step.more)
         settlePendingChunk(globalObject, stream, consumerFull(stream, step) && stream->m_nativeSinkController ? CodecOutcome::DoneSinkFull : CodecOutcome::Done);
-    else if (!consumerFull(stream, step))
+    else if (!consumerFull(stream, step) || CompressionStreamCoder__hasTrailingJunk(coder.get()))
         dispatchStepOffThread(globalObject, stream, coder, jsUndefined(), nullptr, 0, false);
     // Otherwise the consumer continues the chunk once it has room.
     scope.assertNoException();

@@ -5,6 +5,7 @@
 #include "JSDOMOperation.h"
 #include "JSDOMPrototype.h"
 
+#include "BunClientData.h"
 #include "ErrorCode.h"
 
 #if ENABLE(WEBASSEMBLY)
@@ -87,9 +88,15 @@ JSC_DEFINE_HOST_FUNCTION(jsWasmStreamingCompilerPrototypeFunction_addBytes, (JSG
     return IDLOperation<JSWasmStreamingCompiler>::call<jsWasmStreamingCompilerPrototypeFunction_addBytesBody>(*lexicalGlobalObject, *callFrame, "addBytes"_s);
 }
 
-static inline EncodedJSValue jsWasmStreamingCompilerPrototypeFunction_finalizeBody(JSGlobalObject* lexicalGlobalObject, CallFrame*, typename IDLOperation<JSWasmStreamingCompiler>::ClassParameter castedThis)
+void finalizeWasmStreaming(JSGlobalObject* globalObject, Wasm::StreamingCompiler& compiler, JSValue promise)
 {
-    castedThis->wrapped().finalize(lexicalGlobalObject);
+    Bun::JSCTaskScheduler::keepEventLoopAliveFor(clientData(globalObject->vm()), promise);
+    compiler.finalize(globalObject);
+}
+
+static inline EncodedJSValue jsWasmStreamingCompilerPrototypeFunction_finalizeBody(JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame, typename IDLOperation<JSWasmStreamingCompiler>::ClassParameter castedThis)
+{
+    finalizeWasmStreaming(lexicalGlobalObject, castedThis->wrapped(), callFrame->argument(0));
     return encodedJSUndefined();
 }
 

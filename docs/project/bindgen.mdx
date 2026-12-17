@@ -1171,6 +1171,8 @@ When the size grows, the member that grew it calls `heap.report_extra_memory(thi
 `ownClocks: ["now"]` gives each instance a function of its own, which optimized code calls directly. In Rust it is
 `fn now() -> f64`. It keeps the promises of a [`pure`](#what-the-compiler-reads) getter, except that two calls give two
 results, and it does not return NaN. The class has `extends`, a `rustPath` and `construct: "illegal"`.
+When Bun runs as `node`, the function is on the prototype instead, and throws unless `this` is an instance, or a
+proxy or a copy of one.
 
 ### `forBind`
 

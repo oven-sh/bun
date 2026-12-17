@@ -2745,3 +2745,67 @@ test.skipIf(!isLinux)("cpSync() passes over nested devices", () => {
   });
   expect(fakeNodeRun(String(dir), "main.cjs").stdout).toBe("true 0");
 });
+
+describe.concurrent("Web APIs", () => {
+  async function evaluate(args: string[], expression: string, expected: string) {
+    using temp = tempDir("fake-node-web", {
+      "index.cjs": `(async () => ${expression})().catch(it => it.code ?? it.name).then(it => console.log(String(it)));`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args, "index.cjs"],
+      cwd: String(temp),
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
+  }
+  const asNode = (expression: string, expected: string) => evaluate(["--bun", "node"], expression, expected);
+  const asBun = (expression: string, expected: string) => evaluate([], expression, expected);
+  const form = `new Response("\\uFEFFa=1", { headers: { "content-type": "application/x-www-form-urlencoded" } })`;
+  const withEntry = (method: string, args: string) =>
+    `((it, ...args) => (it.${method}("a", ...args), it))(new FormData(), ${args})`;
+
+  test.each([
+    [`${withEntry("append", "new Blob()")}.get("a").name`, "undefined", "blob"],
+    [`/filename="(.*)"/.exec(await new Response(${withEntry("set", "new Blob()")}).text())[1]`, "", "blob"],
+    [`${withEntry("append", `new File([], "")`)}.get("a").name`, "", ""],
+    [`new Blob(["a", null, undefined, , "b"]).text()`, "ab", "anullundefinedundefinedb"],
+    [`new File(new Set(["a", null]), "name").text()`, "a", "anull"],
+    [`(await ${form}.formData()).has("a")`, "true", "false"],
+    [`new TextEncoder().encodeInto("a", new Int8Array(1)).written`, "1", "ERR_INVALID_ARG_TYPE"],
+    [`typeof (0, performance.now)()`, "number", "ERR_INVALID_THIS"],
+    [`typeof performance.now.call({})`, "number", "ERR_INVALID_THIS"],
+    [`typeof new Proxy(performance, {}).now()`, "number", "number"],
+    [`typeof { ...performance, now: performance.now }.now()`, "number", "number"],
+    [`typeof performance.now.call({ ...performance })`, "number", "number"],
+    [`((globalThis.crypto = 1), typeof crypto)`, "number", "object"],
+    [`(class { static { globalThis.crypto = 1 } }, typeof crypto)`, "number", "TypeError"],
+    [`(Object.defineProperty(globalThis, "crypto", { value: 1 }), typeof crypto)`, "number", "number"],
+    [`((crypto.subtle = 1), typeof crypto.subtle)`, "object", "object"],
+    [`(class { static { crypto.subtle = 1 } }, typeof crypto.subtle)`, "object", "TypeError"],
+  ])("%s is %j as bun, and %j as in Node", async (expression, inBun, inNode) => {
+    await Promise.all([asBun(expression, inBun), asNode(expression, inNode)]);
+  });
+
+  test("the getter of crypto needs no receiver", () =>
+    asNode(`(({ get }) => () => get() === crypto)(Object.getOwnPropertyDescriptor(globalThis, "crypto"))()`, "true"));
+
+  test.each([
+    [`[b, b.slice(1), new Blob([b])].map(it => typeof it.name)`, "undefined,undefined,undefined"],
+    [`${withEntry("append", "b")}.get("a").name`, "blob"],
+    [`${withEntry("append", "b.slice(1)")}.get("a").name`, "blob"],
+    [`${withEntry("append", "b, b.name")}.get("a").name`, "blob"],
+    [`${withEntry("append", `b, b.name ?? "upload.txt"`)}.get("a").name`, "upload.txt"],
+  ])("a Blob has no name: %s", (expression, expected) =>
+    asNode(`require("fs").openAsBlob("index.cjs").then(b => ${expression})`, expected),
+  );
+
+  test.each([
+    [`${withEntry("append", `Bun.file("index.cjs")`)}.get("a").name`, "index.cjs"],
+    [`new Blob(new Uint8Array([97])).text()`, "a"],
+    [`require("vm").runInNewContext("typeof crypto", Object.create(globalThis))`, "object"],
+  ])("unlike in Node, %s is %j under both names", async (expression, expected) => {
+    await Promise.all([asBun(expression, expected), asNode(expression, expected)]);
+  });
+});

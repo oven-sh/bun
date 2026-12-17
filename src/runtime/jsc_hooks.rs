@@ -4601,6 +4601,7 @@ fn write_beside_others(
     }
 }
 
+#[cfg(unix)]
 fn write_embedded_file(
     file_contents: &[u8],
     extname: &[u8],
@@ -4633,10 +4634,7 @@ fn write_embedded_file(
             return false;
         };
         let size_ok = st.st_size as usize == file_contents.len();
-        #[cfg(unix)]
         let ours = st.st_uid == uid && bun_sys::S::ISREG(st.st_mode as u32);
-        #[cfg(windows)]
-        let ours = true;
         size_ok && ours
     };
     // Reuse the canonical file from a previous run if it is still there.
@@ -4673,6 +4671,67 @@ fn write_embedded_file(
         return Ok(in_tmpdir(written.keep().as_bytes()));
     }
     Ok(in_tmpdir(name_of_process.as_bytes()))
+}
+
+/// The files lie in a folder of the user's own, and so do the libraries that a program looks for beside itself.
+#[cfg(windows)]
+fn write_embedded_file(
+    file_contents: &[u8],
+    extname: &[u8],
+    mode: bun_sys::Mode,
+) -> bun_sys::Result<bun_paths::Path> {
+    let folder = make_or_find_folder_for_embedded_files()?;
+    let extname = bstr::BStr::new(extname);
+    let in_folder = |name: String| bun_paths::Path::resolve(&[folder.as_bytes(), name.as_bytes()]);
+    let path = in_folder(format!("{:x}.{extname}", bun_wyhash::hash(file_contents)));
+    let is_whole = || {
+        bun_sys::lstat(&path).is_ok_and(|it| {
+            bun_sys::S::ISREG(it.st_mode as u32) && it.st_size as usize == file_contents.len()
+        })
+    };
+    if is_whole() {
+        return Ok(path);
+    }
+    let elsewhere = write_beside_others(
+        bun_sys::Fd::cwd(),
+        file_contents,
+        mode,
+        &|own| bun_core::ZBox::from_bytes(in_folder(format!("{own}.{extname}")).as_bytes()),
+        &|written| bun_sys::rename(written, &path),
+        &is_whole,
+    );
+    match elsewhere {
+        Ok(None) => Ok(path),
+        Ok(Some(written)) => Ok(bun_paths::Path::from(written.keep().as_bytes())),
+        Err(_) if is_whole() => Ok(path),
+        Err(err) => Err(err.with_path(path.as_bytes())),
+    }
+}
+
+/// In the folder for temporary files, one that only this user can access. Where the usual name is taken, the process has its own.
+#[cfg(windows)]
+fn make_or_find_folder_for_embedded_files() -> bun_sys::Result<bun_paths::Path> {
+    let tmpdir = Fs::RealFS::tmpdir_path();
+    Fs::FileSystem::get()
+        .tmpdir()
+        .map_err(|err| err.with_path(tmpdir))?;
+    let uid = extract_owner_uid();
+    let in_tmpdir = |name: String| {
+        bun_paths::Path::resolve(&[bun_core::top_level_dir(), tmpdir, name.as_bytes()])
+    };
+    let folder = in_tmpdir(format!(".bun-{uid}"));
+    // A relative one is in the working directory, where a folder of ours can have any author.
+    if bun_paths::is_absolute(tmpdir) && make_or_find_private_folder(folder.as_bytes(), uid) {
+        return Ok(folder);
+    }
+    let folder_of_process = in_tmpdir(format!(".bun-{uid}-{:x}", number_of_process()));
+    if make_or_find_private_folder(folder_of_process.as_bytes(), uid) {
+        return Ok(folder_of_process);
+    }
+    Err(
+        bun_sys::Error::from_code(bun_sys::E::EACCES, bun_sys::Tag::mkdir)
+            .with_path(folder_of_process.as_bytes()),
+    )
 }
 
 /// euid, not uid: `open(2)` sets the new file's owner to euid, so a

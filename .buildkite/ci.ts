@@ -328,7 +328,7 @@ const testPlatforms: Platform[] = [
     release: "25.04",
     tier: "latest",
     shardsForPartOfAot: 26,
-    shardsOnPullRequest: 16,
+    shardsOnPullRequest: 18,
     onlyAotOnPullRequest: true,
   },
   {

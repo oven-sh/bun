@@ -12,7 +12,7 @@ import { bunEnv, bunExe, isCI, isWindows, tempDir } from "harness";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { declare } from "../harness/capabilities";
-import { slot, slots } from "../harness/commands";
+import { slot, slots, withEverySlot } from "../harness/commands";
 import { unsupported } from "../harness/compiler";
 import { afterAll, test } from "../harness/default-timeout";
 import { sharedSlot } from "../harness/shared-slots";
@@ -207,33 +207,47 @@ function inCommandLines(paths: string[]) {
   return lists.filter(list => list.length);
 }
 
-// Each takes as long as two hundred others, and `testaot run` ends a process of sixteen that has printed nothing for 300 seconds. The n-th has ir-alone-n.test.ts.
+// `testaot run` gives sixteen files to a process, which runs them one after another, and ends a process that has printed nothing for 300 seconds.
+// Each of these takes 3 to 8 minutes in a debug build, and 15 to 35 seconds with a sanitizer, where sixteen others take 10. So each has a
+// `testaot run` to itself, beside the others of its part: the fifteen do not wait for it, and a run of one file has no such limit.
 const alone = [
+  "answers/anchored-pattern-of-run-time-begins-with-its-attempt-in-a-text-of-middling-length.ir",
+  "answers/structure-of-a-learned-name-lives-through-an-allocation.ir",
   "link/regexp-texts/a-chain-of-prototypes-is-paid-for-by-its-length.ir",
   "link/regexp-texts/a-name-that-a-long-chain-lacks-is-paid-for.ir",
+  "link/regexp-texts/a-written-list-pays-for-its-places.ir",
+  "link/regexp-texts/built-in-that-works-long-uses-up-the-allowance.ir",
 ];
-
-export function irTestAlone(nth: number) {
-  if (whyNoEngineTests) return void skipOrFail(whyNoEngineTests);
-  test(alone[nth - 1]!, async () => void (await expectEveryTestPasses(["run", alone[nth - 1]!], engineTests)), 600_000);
-}
 
 /** Every `parts`-th IR test of each folder, from the `part`-th on. A new test needs no list: it is in one of the parts. */
 export function irTests(part: number, parts: number) {
   if (whyNoEngineTests) return void skipOrFail(whyNoEngineTests);
-  expect(alone.filter((_, at) => !existsSync(join(import.meta.dir, `ir-alone-${at + 1}.test.ts`)))).toEqual([]);
-  for (const [folder, whose] of [
+  const isOfPart = (_: string, index: number) => index % parts === part - 1;
+  const folders = [
     [engineTests!, "the engine"],
     [engineTestsOfBun, "Bun"],
-  ] as const) {
+  ] as const;
+  for (const [before, [folder, whose]] of folders.entries()) {
+    const isAlone = (path: string) => folder === engineTests && alone.includes(path.replaceAll("\\", "/"));
     const mine = readdirSync(folder, { recursive: true, encoding: "utf8" })
-      .filter(path => path.endsWith(".ir") && !alone.includes(path.replaceAll("\\", "/")))
+      .filter(path => path.endsWith(".ir") && !isAlone(path))
       .sort()
-      .filter((_, index) => index % parts === part - 1);
-    test(`${mine.length} IR tests of ${whose}`, async () => {
-      for (const paths of inCommandLines(mine)) await expectEveryTestPasses(["run", ...paths], folder);
-    }, 600_000);
+      .filter(isOfPart);
+    // A run of many files keeps every processor busy. So the two of a part take turns, and the limit of the second holds the first too.
+    test.concurrent(
+      `${mine.length} IR tests of ${whose}`,
+      () =>
+        withEverySlot(0, async () => {
+          let ran = 0;
+          for (const paths of inCommandLines(mine)) ran += await expectEveryTestPasses(["run", ...paths], folder);
+          // A file that `testaot run` did not count was not run.
+          expect(ran).toBe(mine.length);
+        }),
+      600_000 * (before + 1),
+    );
   }
+  for (const path of alone.filter(isOfPart))
+    test.concurrent(path, async () => expect(await expectEveryTestPasses(["run", path], engineTests)).toBe(1), 600_000);
 }
 
 // `testaot native` runs one test at a time, and one test takes a hundred times as long as another. So a file has many small shares, and

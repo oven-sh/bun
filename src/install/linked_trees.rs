@@ -54,6 +54,20 @@ impl Skipped {
         let remove = |path: &[u8]| {
             let _ = crate::prune::remove_planted_link(&Dir::cwd(), &Path::from(path));
         };
+        let remove_scope = |path: &[u8]| {
+            if is_link(path)
+                && crate::prune::remove_planted_link(&Dir::cwd(), &Path::from(path)).is_ok()
+            {
+                manager.log.add_warning_fmt(
+                    None,
+                    bun_ast::Loc::EMPTY,
+                    format_args!("replaced the link {} with a directory that only has the packages of this install", quote(path)),
+                );
+            }
+        };
+        // Otherwise a script only runs after its package is written, which replaces a linked scope.
+        let trusts_more = manager.summary.added_trusted_dependencies.count() > 0
+            || manager.options.do_.trust_dependencies_from_args();
         let mut folders: Vec<Option<Vec<u8>>> = vec![None; buffers.trees.len()];
         for (id, tree) in buffers.trees.iter_enumerated() {
             let path = if tree.dependencies.len == 0 {
@@ -71,8 +85,10 @@ impl Skipped {
                 if let Some(link) = escaping_link(lockfile, id, &path) {
                     if link == parent(&path) && is_registered_link(manager, link, alias) {
                         self.checkouts.push(id);
-                    } else {
+                    } else if link.len() >= parent(&path).len() {
                         remove(link);
+                    } else if link.len() > above.len() {
+                        remove_scope(link);
                     }
                     continue;
                 }
@@ -86,6 +102,10 @@ impl Skipped {
                 Path::from_parts(&[bun_core::top_level_dir(), b"node_modules"])
             };
 
+            folders[id.index()] = Some(path.to_vec());
+            if lockfile.is_importer_tree_id(id) && !trusts_more {
+                continue;
+            }
             let mut last_scope: &[u8] = b"";
             for &row in rows(lockfile, id) {
                 let alias = lockfile.str(&buffers.dependencies[row].name);
@@ -93,11 +113,10 @@ impl Skipped {
                     && scope != last_scope
                     && alias_is_safe_install_target(alias)
                 {
-                    remove(&Path::from_parts(&[&path, scope]));
+                    remove_scope(&Path::from_parts(&[&path, scope]));
                     last_scope = scope;
                 }
             }
-            folders[id.index()] = Some(path.to_vec());
         }
     }
 
@@ -222,11 +241,20 @@ pub fn escaping_link<'a>(
                     .ok()
                     .map(|st| (st.st_dev, st.st_ino))
             };
-            let link = parent(path);
-            if is_link(link) && inode(link).is_some_and(|dir| Some(dir) != inode(&workspace)) {
-                return Some(link);
+            let dir = parent(path);
+            if dir == &workspace[..]
+                || inode(dir).is_some_and(|dir| Some(dir) == inode(&workspace))
+                || tree.is_unlinked_member(
+                    &buffers.trees,
+                    &buffers.hoisted_dependencies,
+                    &buffers.dependencies,
+                )
+            {
+                break;
             }
-            break;
+            if is_link(dir) {
+                return Some(dir);
+            }
         }
         is_below_root |= lockfile.tree_owner_tag(id) == Some(ResolutionTag::Root);
         let alias = owner.folder_name(&buffers.dependencies, &buffers.string_bytes);

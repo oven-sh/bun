@@ -59,6 +59,10 @@ describe("minified syntax", () => {
     "return 1 / (a ? 0 : -0)",
     "with ({ get a() { return log(1) } }) return [a ? a : b, a === null || a === undefined]",
     "with ({ Boolean: () => 1 }) return Boolean(a)",
+    "with ({ get c() { log(1) } }) { var c; switch (c) {} }",
+    "with ({ get c() { log(1) } }) { { var c; if (c) {} } }",
+    "with ({ get c() { log(1) } }) { var c; (() => { c })() }",
+    "with ({ get c() { return log(1) } }) { var c; return [c ? c : b, c === null || c === undefined] }",
     "(() => eval('var a = 1'))(); return a",
     "try { (() => document)() } catch { return 1 }",
     "a = (() => class {})(); return a.name",
@@ -1433,6 +1437,38 @@ describe("bundler", () => {
       api.expectFile("/out.js").toContain("using db = mk(), a = db.r, b = db.w");
     },
     run: { stdout: "[null,null] [1,null,null]" },
+  });
+  // These are only recognized when they are the callee itself. Other functions get the array as `this`.
+  itBundled("minify/CallOfArrayItemResolvedAtBuildTime", {
+    files: {
+      "/entry.js": /* js */ `
+        import { macro } from "./macro.ts" with { type: "macro" };
+        import * as macros from "./macro.ts" with { type: "macro" };
+        import { feature } from "bun:bundle";
+        import { getThis } from "./this.js";
+        console.log([require][0]("./a.cjs"));
+        console.log([require]?.[0]("./b.cjs"));
+        console.log([[require]][0][0]?.("./c.cjs"));
+        console.log(typeof [require.resolve][0]("./a.cjs"));
+        console.log([macro][0]("argument"));
+        console.log([macros.macro][0]("namespace"));
+        console.log([feature][0]("ON") ? "on" : "off");
+        console.log(Array.isArray([getThis][0]()));
+      `,
+      "/a.cjs": `module.exports = "a";`,
+      "/b.cjs": `module.exports = "b";`,
+      "/c.cjs": `module.exports = "c";`,
+      "/this.js": `export function getThis() { return this; }`,
+      "/macro.ts": `export function macro(value) { return "macro " + value; }`,
+    },
+    features: ["ON"],
+    minifySyntax: true,
+    target: "bun",
+    onAfterBundle(api) {
+      // The required files are also next to the output, so a call that is not bundled works too.
+      expect(api.readFile("/out.js").match(/\[[^\[\]]+\](\?\.)?\[0\]/g)).toEqual(["[getThis][0]"]);
+    },
+    run: { stdout: "a\nb\nc\nstring\nmacro argument\nmacro namespace\non\ntrue" },
   });
   itBundled("minify/InlineArraySpread", {
     files: {
@@ -3155,6 +3191,17 @@ describe("bundler", () => {
     run: { stdout: "TypeError" },
   });
 
+  itMinified("minify/UndefinedDefineEndsOptionalChain", {
+    files: {
+      "/entry.js": /* js */ `
+        for (const f of [() => a?.b.c(), () => a?.b[0], () => a?.b(), () => a?.b?.c.d])
+          try { console.log(f()); } catch (e) { console.log(e.name); }
+      `,
+    },
+    define: { "a.b": "undefined" },
+    run: { stdout: "TypeError\nTypeError\nTypeError\nundefined" },
+  });
+
   itMinified("minify/FoldingUncoversNothing", {
     files: {
       "/entry.js": /* js */ `
@@ -3244,6 +3291,82 @@ describe("bundler", () => {
     },
     run: { stdout: "81,false,c,2,3,4" },
   });
+
+  itMinified("minify/ConstOfEarlierCaseIsMacroArgumentAndPath", {
+    files: {
+      "/entry.js": /* js */ `
+        import { echo } from "./macro.js" with { type: "macro" };
+        switch (Date) { case Date: const path = "./dep.cjs"; default: console.log(echo(path), require(path)); }
+      `,
+      "/macro.js": `export const echo = a => a;`,
+      "/dep.cjs": `module.exports = 1`,
+    },
+    outfile: "/out/entry.js",
+    run: { stdout: "./dep.cjs 1" },
+  });
+
+  itBundled("minify/ConstOfEarlierCaseIsNoPathNoBundle", {
+    files: {
+      "/entry.js": /* js */ `
+        try { switch (Date) { case 0: const path = "node:os"; default: require(path); } } catch (e) { console.log(e.name); }
+      `,
+    },
+    bundling: false,
+    target: "bun",
+    minifySyntax: true,
+    run: ["/entry.js", "/out.js"].map(file => ({ file, stdout: "ReferenceError" })),
+  });
+
+  itMinified("minify/AssignedMacroResultIsNoPath", {
+    files: {
+      "/entry.js": /* js */ `
+        import { echo } from "./macro.js" with { type: "macro" };
+        function set(value) { path = value; }
+        let path = echo("./missing");
+        set("node:path");
+        console.log(require(path).posix.sep);
+      `,
+      "/macro.js": `export const echo = a => a;`,
+    },
+    target: "bun",
+    run: { stdout: "/" },
+  });
+
+  itMinified("minify/DefaultValueOfDestructuredMacroResult", {
+    files: {
+      "/entry.js": `import { a, b } from "./lib.js"; console.log(a, b);`,
+      "/lib.js": /* js */ `
+        import { echo } from "./macro.js" with { type: "macro" };
+        export const { a = 1 } = echo({ a: undefined }), [b = 2] = echo([undefined]);
+        const { c = Date.unset, off = false } = echo({ c: undefined, off: undefined });
+        if (c || off) require("missing");
+        console.log(echo(a), echo(b), echo(c));
+      `,
+      "/macro.js": `export const echo = a => a;`,
+    },
+    run: { stdout: "1 2 undefined\n1 2" },
+  });
+
+  for (const [name, code] of Object.entries({
+    DeadAssignment: `if (!x) x = "b";`,
+    AssignmentToLaterVar: `function f() { x = "b"; var x; }`,
+  })) {
+    itBundled(`minify/MacroResultIsAnArgumentBeside${name}NoBundle`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { echo } from "./macro.js" with { type: "macro" };
+          let x = echo("a");
+          ${code}
+          console.log(echo(x));
+        `,
+        "/macro.js": `export const echo = a => a;`,
+      },
+      bundling: false,
+      target: "bun",
+      minifySyntax: true,
+      run: ["/entry.js", "/out.js"].map(file => ({ file, stdout: /^a$/m })),
+    });
+  }
 
   itMinified("minify/UnusedAssignmentToMacroResult", {
     files: {

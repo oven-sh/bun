@@ -4593,25 +4593,13 @@ impl JestPrettyFormat {
         if is_same_file || !utils.serializers_of_file.get().contains(&true) {
             return Ok(Some(serializers));
         }
-
-        let of_file = utils.serializers_of_file.replace(Vec::new());
-        let kept = JSValue::create_empty_array(global, 0)?;
-        let mut count = 0;
-        let mut iter = serializers.array_iterator(global)?;
-        for is_of_file in of_file {
-            let Some(serializer) = iter.next()? else { break };
-            if !is_of_file {
-                kept.put_index(global, count, serializer)?;
-                count += 1;
-            }
-        }
-        utils.serializers_of_file.set(vec![false; count as usize]);
-        if count == 0 {
-            js_ExpectMatcherUtils::snapshot_serializers_set_cached(utils_value, global, JSValue::ZERO);
-            return Ok(None);
-        }
-        js_ExpectMatcherUtils::snapshot_serializers_set_cached(utils_value, global, kept);
-        Ok(Some(kept))
+        expect::Expect::drop_registered_by_file(
+            global,
+            utils_value,
+            serializers,
+            &utils.serializers_of_file,
+            js_ExpectMatcherUtils::snapshot_serializers_set_cached,
+        )
     }
 
     pub(crate) fn printer(

@@ -1558,6 +1558,7 @@ fn compare_all(
 }
 
 /// Decides what changed between the two sides of a file, and renders it.
+#[optimize(size)]
 fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads: Threads) {
     let FileChange { path, old, new, .. } = *change;
     let [old_binary, new_binary] = [old, new].map(|side| side.map(|side| is_binary(path, side)));
@@ -2327,6 +2328,7 @@ fn print_summary(left: &Tree, right: &Tree, changes: &[FileChange<'_>], style: S
 }
 
 /// The changes worth a second look, as colour-tagged strings (user text already escaped).
+#[optimize(size)]
 fn collect_notes(
     left: &Tree,
     right: &Tree,

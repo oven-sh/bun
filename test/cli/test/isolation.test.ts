@@ -1305,6 +1305,13 @@ describe.concurrent("bun test --isolate", () => {
     const context = `globalThis.context = vm.createContext({ kept }); vm.runInContext("1", context);`;
     const bareContext = `globalThis.bareContext = vm.createContext(vm.constants.DONT_CONTEXTIFY); bareContext.kept = kept;`;
     const channel = `new ShadowRealm().evaluate('globalThis.channel = new BroadcastChannel("kept"); channel.onmessage = () => {}; 0');`;
+    const read = `
+      const path = import.meta.path + ".never-written";
+      Bun.spawnSync(["mkfifo", path]);
+      const pipe = fs.openSync(path, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+      Bun.file(pipe).stream().getReader().read();
+      await Bun.sleep(5);
+    `;
 
     describe.each([
       ["nothing", ""],
@@ -1313,15 +1320,17 @@ describe.concurrent("bun test --isolate", () => {
       ["a node:vm context without a sandbox", bareContext],
       ["a BroadcastChannel in a ShadowRealm", channel],
       ["all of them", shadowRealm + context + bareContext + channel],
+      ...(isWindows ? [] : [["a read of a pipe that nobody writes", read]]),
     ])("that makes %s", (_, make) => {
       test.each([3, 12, 48])("%d files", async count => {
         const files: Record<string, string> = {};
         for (let file = 0; file < count; file++) {
           files[`${String(file).padStart(2, "0")}.test.ts`] = `
             import { test } from "bun:test";
+            import fs from "node:fs";
             import vm from "node:vm";
             globalThis.kept = Array.from({ length: 100 }, () => new URLSearchParams());
-            test("makes it", () => {
+            test("makes it", async () => {
               ${make}
             });
           `;
@@ -3768,7 +3777,11 @@ describe.concurrent.each([[[]], ...isolateFlags.map(flag => [[flag]])])("bun tes
   });
 });
 
-test.concurrent("--isolate goes on after a file that had an inspector frontend", async () => {
+test.concurrent.each([
+  ["that had an inspector frontend", ""],
+  // The engine's record of calls for the debugger ends with a tail call to a native function.
+  ["whose last call under a debugger was a tail call", "(value => structuredClone(value))(1);"],
+])("--isolate collects a global %s", async (_, lastCall) => {
   const passes = `import { test } from "bun:test"; test("passes", () => {});`;
   const files = {
     // A debug build keeps the first file alive.
@@ -3776,6 +3789,7 @@ test.concurrent("--isolate goes on after a file that had an inspector frontend",
     "b.test.ts": `
       import { test } from "bun:test";
       import inspector from "node:inspector";
+      globalThis.kept = Array.from({ length: 16 }, () => new URLSearchParams());
       test("connects", async () => {
         inspector.open(0);
         const { promise, resolve, reject } = Promise.withResolvers();
@@ -3788,17 +3802,19 @@ test.concurrent("--isolate goes on after a file that had an inspector frontend",
         };
         await promise;
         inspector.close();
+        ${lastCall}
       });
     `,
     "c.test.ts": passes,
     "d.test.ts": passes,
     "e.test.ts": `
+      import { heapStats } from "bun:jsc";
       import { test } from "bun:test";
       test("collects", async () => {
-        for (let round = 0; round < 10; round++) {
+        do {
           Bun.gc(true);
           await new Promise(setImmediate);
-        }
+        } while (heapStats().objectTypeCounts.URLSearchParams >= 16);
       });
     `,
   };

@@ -917,6 +917,7 @@ fn auto_tick_active(vm: &VirtualMachine) {
             || uv_idle_started
             || el.immediate_task_count() > 0
             || el.has_pending_tasks()
+            || vm.is_js_thread_with_jobs()
             || (vm.is_js_thread() && vm.imports_that_alone_keep_js_thread() > 0);
         let mut timespec = bun_core::Timespec { sec: 0, nsec: 0 };
         if loop_.is_active() {
@@ -4068,7 +4069,13 @@ fn transpile_file<const DATA_ONLY: bool>(
             break 'loader l;
         }
         let (has_loaded, is_in_preload) = (jsc_vm.has_loaded.get(), jsc_vm.is_in_preload.get());
-        if has_loaded || is_in_preload {
+        // The main module of an executable does not set `has_loaded`.
+        let is_copied_into_executable = || {
+            bun_standalone_graph::Graph::get_ref()
+                .and_then(|graph| graph.find_asset_under_root(lr.path.text))
+                .is_some_and(|file| file.loader == Loader::Copy)
+        };
+        if has_loaded || is_in_preload || is_copied_into_executable() {
             // Extensionless files in this context are treated as the JS loader.
             if lr.path.name().ext.is_empty() || lr.path.text.starts_with(b"data:") {
                 break 'loader Loader::Tsx;

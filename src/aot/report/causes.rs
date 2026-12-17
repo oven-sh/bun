@@ -1555,6 +1555,7 @@ fn advice_for(cause: &Cause, names: Names<'_>) -> Advice {
 }
 
 /// `group` isn't empty.
+#[optimize(size)]
 fn cause_of(
     group: &[&SlowRecord<'_>],
     known: &KnownPlaces<'_>,
@@ -1685,6 +1686,7 @@ fn cut_into_tasks<'a, 'g, 'r>(groups: &'a [Group<'g, 'r>]) -> Vec<&'a [Group<'g,
 }
 
 /// In no particular order.
+#[optimize(size)]
 fn collect_causes(
     records: &[AccessRecord],
     origins: &[TypeOriginRecord],
@@ -2302,6 +2304,7 @@ fn write_next_step(
     }
 }
 
+#[optimize(size)]
 fn write_text(input: &ReportInput<'_>, causes: &[Vec<Cause>], out: &mut Vec<ReportEntry>) {
     let names = Names::new(input);
     let mut positions = Positions::new(input, PathStyle::Posix);

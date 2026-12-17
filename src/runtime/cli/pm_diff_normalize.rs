@@ -189,6 +189,7 @@ pub(crate) fn normalize_key_pair(
 }
 
 /// The two `options` may differ only in `source_map`. On one thread, `new` is parsed first.
+#[optimize(size)]
 fn print_pair(
     path: &[u8],
     old: &[u8],
@@ -935,6 +936,7 @@ impl<'r: 'o + 'n, 'o, 'n> Namer<'r, 'o, 'n> {
     }
 
     /// `depth` is the naming digit (only scopes that named something bump it).
+    #[optimize(size)]
     fn plan(&mut self, old: Option<u32>, new: Option<u32>, depth: usize) {
         let co = old.map_or(Vec::new(), |s| self.candidates(Side::Old, s));
         let cn = new.map_or(Vec::new(), |s| self.candidates(Side::New, s));

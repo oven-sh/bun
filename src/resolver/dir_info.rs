@@ -294,14 +294,14 @@ mod tests {
         assert!(!map.remove(b"/never/looked/up"));
         assert!(!map.remove(b"/never/looked/up"));
 
-        let mut cached = map.get_or_put(b"/cached").unwrap();
+        let mut cached = map.get_or_put(b"/cached");
         map.put(&mut cached, 7).unwrap();
         assert_eq!(map.get(b"/cached").copied(), Some(7));
         assert!(map.remove(b"/cached"));
         assert!(map.remove(b"/cached"));
         // The key reads as one that was never put.
         assert!(map.get(b"/cached").is_none());
-        let mut again = map.get_or_put(b"/cached").unwrap();
+        let mut again = map.get_or_put(b"/cached");
         assert!(matches!(again.status, ItemStatus::Unknown));
         assert!(!again.has_checked_if_exists());
         // The next value goes in under the kept key.
@@ -310,16 +310,16 @@ mod tests {
         assert!(map.remove(b"/cached"));
         assert!(map.get(b"/cached").is_none());
 
-        let missing = map.get_or_put(b"/missing").unwrap();
+        let missing = map.get_or_put(b"/missing");
         map.mark_not_found(missing);
         assert!(matches!(
-            map.get_or_put(b"/missing").unwrap().status,
+            map.get_or_put(b"/missing").status,
             ItemStatus::NotFound
         ));
         assert!(map.remove(b"/missing"));
         assert!(map.remove(b"/missing"));
         assert!(matches!(
-            map.get_or_put(b"/missing").unwrap().status,
+            map.get_or_put(b"/missing").status,
             ItemStatus::Unknown
         ));
     }

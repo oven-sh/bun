@@ -20,4 +20,5 @@ mod relation_budget;
 mod roles;
 mod symbol_names;
 mod type_imports;
+mod visits;
 mod what_tsc_accepts;

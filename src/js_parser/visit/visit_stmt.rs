@@ -1105,6 +1105,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         data.decls.truncate(new_len);
 
+        if data.kind.is_using()
+            && p.options.features.hot_module_reloading
+            && !p.options.features.lower_using
+            && p.is_in_module_scope()
+        {
+            p.alias_top_level_using(stmts, data, stmt.loc);
+            return;
+        }
+
         // Handle being exported inside a namespace
         if data.is_export
             && let Some(enclosing_namespace_arg_ref) = p.enclosing_namespace_arg_ref
@@ -1168,6 +1177,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 return;
+            }
+        }
+
+        // `if (x) var y = z;` has no scope of its own, so nothing relocated it.
+        if kind == S::Kind::KVar && p.is_inside_single_stmt_body {
+            for decl in data.decls.slice() {
+                if decl.value.is_some() {
+                    p.note_nested_var_assignment(&decl.binding);
+                }
             }
         }
 
@@ -1770,7 +1788,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 StmtData::SBlock(yes) => yes.stmts.is_empty(),
                 _ => false,
             };
-            if is_empty && data.no.is_none() && p.expr_can_be_removed_if_unused(&data.test) {
+            if is_empty && data.no.is_none() && p.can_skip_evaluating(&data.test) {
                 return;
             }
         }

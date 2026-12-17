@@ -232,7 +232,7 @@ pub(crate) use serialized_failure::SerializedFailure;
 /// `DevServer.HmrSocket` — per-WebSocket state. Method bodies (open/close/
 /// message handlers) live in [`hmr_socket`].
 pub(crate) struct HmrSocket {
-    /// Null once `Drop for DevServer` has released this socket, which it then closes.
+    /// Null once `DevServer::close_hmr_sockets` has released this socket, which it then closes.
     pub(crate) dev: *mut DevServer,
     pub(crate) underlying: Option<*mut bun_uws::us_socket_t>,
     pub(crate) subscriptions: crate::bake::dev_server::HmrTopicBits,

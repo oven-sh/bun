@@ -777,7 +777,10 @@ fn parse_compound_selector<'bump, Impl: BunSelectorImpl<'bump>>(
 /// In a CSS module, consumes a bare `:global` or `:local` and switches to that scope.
 #[inline]
 pub(crate) fn eat_scope_switch(input: &mut CssParser) -> bool {
-    input.flags.css_modules() && eat_global_or_local(input)
+    // `/` starts a comment.
+    input.flags.css_modules()
+        && matches!(input.input.tokenizer.next_byte(), Some(b':' | b'/'))
+        && eat_global_or_local(input)
 }
 
 #[inline(never)]
@@ -791,6 +794,7 @@ fn eat_global_or_local(input: &mut CssParser) -> bool {
             crate::css_parser::ParserOpts::GLOBAL_SCOPE,
             name.eq_ignore_ascii_case(b"global"),
         );
+        input.input.has_scope_switch = true;
         return true;
     }
     input.reset(&start);
@@ -4103,7 +4107,13 @@ impl<'bump> ViewTransitionPartName<'bump> {
         }
 
         let name = CustomIdent::parse(input)?;
-        Ok(if input.flags.local_scope() {
+        // It has to match a `view-transition-name`, which a bare `:global` does not reach.
+        // esbuild scopes neither of them. The browser declares `root`.
+        let is_declared_local = !input
+            .flags
+            .contains(crate::css_parser::ParserOpts::GLOBAL_BLOCK)
+            && name.v != b"root";
+        Ok(if input.flags.local_scope() || is_declared_local {
             Self::Name(name)
         } else {
             Self::GlobalName(name)

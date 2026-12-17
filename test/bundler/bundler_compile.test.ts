@@ -405,6 +405,31 @@ describe("bundler", () => {
       stdout: "value: 99",
     },
     {
+      // The only `await` outside of a function is the `await init_config()` that the linker writes.
+      name: "AwaitOfWrappedImport",
+      files: {
+        "/entry.ts": `
+          import { value } from "./config.ts";
+          if (false) await 0;
+          import("./config.ts").then(config => console.log(value, config.value));
+        `,
+        "/config.ts": `export const value = await Promise.resolve(99);`,
+      },
+      stdout: "99 99",
+    },
+    {
+      // Bun looks for a server in the default export once the entry point has been evaluated.
+      name: "AwaitOfWrappedEntryPoint",
+      files: {
+        "/entry.ts": `
+          globalThis.load = () => import("./entry.ts");
+          await new Promise(setImmediate);
+          export default { get fetch() { console.log("evaluated"); process.exit(0); } };
+        `,
+      },
+      stdout: "evaluated",
+    },
+    {
       // Multiple dynamic imports: several separate modules in the graph,
       // each with its own bytecode + ModuleInfo.
       name: "MultipleDynamicImports",

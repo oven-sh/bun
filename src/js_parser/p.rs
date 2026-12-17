@@ -247,8 +247,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) filename_ref: Ref,
     pub(crate) dirname_ref: Ref,
     pub(crate) import_meta_ref: Ref,
-    /// Those that the output format doesn't have, and the property that is read from each, which can be empty.
-    pub(crate) import_metas: Vec<(bun_ast::Loc, &'a [u8])>,
+    /// Each `import.meta` of a CommonJS library to warn about, and the property that is read from it.
+    pub(crate) import_metas: Vec<(bun_ast::Loc, Option<&'a [u8]>)>,
     pub(crate) hmr_api_ref: Ref,
 
     /// Used to track the `feature` function from `import { feature } from "bun:bundle"`.

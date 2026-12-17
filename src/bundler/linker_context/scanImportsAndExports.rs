@@ -488,6 +488,8 @@ pub(crate) fn scan_imports_and_exports(
             }
         }
 
+        mark_wrapped_cycles(meta.flags, ast.import_records);
+
         // Step 3: Resolve "export * from" statements. This must be done after we
         // discover all modules that can have dynamic exports because export stars
         // are ignored for those modules.
@@ -1458,6 +1460,29 @@ pub(crate) fn scan_imports_and_exports(
     }
 
     Ok(())
+}
+
+/// Not in esbuild, which moves no initializer out of a wrapper, so a cycle cannot see one too early.
+fn mark_wrapped_cycles(flags: &mut [js_meta::Flags], import_records: &[ImportRecordList<'_>]) {
+    if !flags.iter().any(|it| it.wrap == WrapKind::Esm) {
+        return;
+    }
+    // A wrapped file only imports wrapped files.
+    let imports: Vec<Vec<IndexInt>> = (flags.iter().zip(import_records))
+        .map(|(flags, records)| match flags.wrap {
+            WrapKind::None => Vec::new(),
+            _ => (records.iter())
+                .filter(|it| it.source_index.is_valid() && it.kind != ImportKind::Dynamic)
+                .map(|it| it.source_index.get())
+                .collect(),
+        })
+        .collect();
+    let (component_of, _) = bun_sema::components::strongly_connected_components(&imports);
+    for ((flags, imports), component) in flags.iter_mut().zip(&imports).zip(&component_of) {
+        flags.is_on_cycle = imports
+            .iter()
+            .any(|&it| component_of[it as usize] == *component);
+    }
 }
 
 /// "using a = b;" => "using resource = a = b; var a;"

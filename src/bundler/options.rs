@@ -1122,7 +1122,7 @@ pub struct TypeChecked<'a, 'i> {
     /// The path, the text and the loader of each JavaScript, TypeScript and JSON file of the
     /// bundle, which the type checker takes instead of reading the file again.
     pub sources: &'i mut dyn Iterator<Item = (&'a [u8], &'a [u8], Loader)>,
-    /// With `is_library`: the path of each entry point that is data, and JSON that has the type of its value.
+    /// With `is_library`: the path of each JSON, TOML, YAML or XML entry point, and JSON of the same type.
     pub values: &'i [(&'a [u8], Vec<u8>)],
     /// The `Bun.build` that this is for, which its VM may cancel during the check.
     pub completion: Option<crate::bundle_v2::dispatch::CompletionHandle<'a>>,

@@ -755,7 +755,7 @@ impl LoadTimeReads {
 
 /// What happens where a part prints.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum LoadEffect {
+pub(crate) enum LoadEffect {
     /// Nothing: function declarations, imports, re-exports.
     Hoisted,
     /// A binding gets a value that evaluates nothing (`Expr::can_be_moved`): a function, a literal.
@@ -764,7 +764,7 @@ enum LoadEffect {
 }
 
 impl LoadEffect {
-    fn of(part: &bun_ast::Part) -> LoadEffect {
+    pub(crate) fn of(part: &bun_ast::Part) -> LoadEffect {
         let of_moved = |can_be_moved: bool| {
             if can_be_moved {
                 LoadEffect::Assigns

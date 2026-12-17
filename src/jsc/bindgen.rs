@@ -4,7 +4,7 @@ use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::marker::{PhantomData, PhantomPinned};
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use bun_core::Environment;
 
@@ -1375,31 +1375,95 @@ impl core::ops::Deref for PinnedBytes {
 // ───────────────────────────── classes ─────────────────────────────
 
 /// Bytes that more than one object can hold, for a class with `sharedPayload`. Every object that holds them publishes
-/// the same key, and a collection counts the bytes for the first of these that it marks. Marking threads read it.
+/// the key of their owner, and a collection counts the bytes for the first of these that it marks. Marking threads
+/// read it.
 #[repr(C)]
 #[derive(Default)]
 pub struct SharedPayload {
-    key: AtomicUsize,
+    key: AtomicPtr<AtomicU64>,
     bytes: AtomicUsize,
 }
 
 impl SharedPayload {
-    /// The key for what `payload` points to. It is odd, so it is not an address that the collector looks up among
-    /// its opaque roots.
+    /// The object holds `bytes` that `key` identifies. Returns `bytes` if no object has published the key before:
+    /// the caller reports them to the GC as allocated. Only the JavaScript thread calls it.
     #[inline]
-    pub fn key_of<T>(payload: *const T) -> usize {
-        const { assert!(align_of::<T>() > 1) };
-        payload.addr() | 1
+    pub fn publish(&self, key: &SharedPayloadKey, bytes: usize) -> usize {
+        let (stamp, first) = key.stamp();
+        if self.key.load(Ordering::Relaxed) != stamp || self.bytes.load(Ordering::Relaxed) != bytes
+        {
+            // A marking thread reads `key`, `bytes`, then `key` again.
+            self.key.store(core::ptr::null_mut(), Ordering::Release);
+            self.bytes.store(bytes, Ordering::Release);
+            self.key.store(stamp, Ordering::Release);
+        }
+        if first { bytes } else { 0 }
     }
 
-    /// `None` if the object holds no such bytes now. Only the JavaScript thread calls it.
     #[inline]
-    pub fn publish(&self, payload: Option<(usize, usize)>) {
-        // A marking thread reads `key`, `bytes`, then `key` again.
-        self.key.store(0, Ordering::Release);
-        if let Some((key, bytes)) = payload {
-            self.bytes.store(bytes, Ordering::Release);
-            self.key.store(key, Ordering::Release);
+    pub fn is_published(&self) -> bool {
+        !self.key.load(Ordering::Relaxed).is_null()
+    }
+
+    /// The object holds no such bytes now. Only the JavaScript thread calls it.
+    #[inline]
+    pub fn clear(&self) {
+        if !self.key.load(Ordering::Relaxed).is_null() {
+            self.key.store(core::ptr::null_mut(), Ordering::Release);
+        }
+    }
+}
+
+/// What identifies the bytes of a [`SharedPayload`], in whatever owns them. It points to a word that the first
+/// marking thread to see the bytes in a collection stamps. The word is in memory that is never unmapped, because an
+/// object can publish the key for longer than it holds the bytes, and a marking thread reads what an object published
+/// while the JavaScript thread runs.
+#[derive(Default)]
+pub struct SharedPayloadKey(AtomicPtr<AtomicU64>);
+
+/// Stamps that no key has, and the key of the next owner takes.
+static FREE_STAMPS: bun_core::Mutex<Vec<&'static AtomicU64>> = bun_core::Mutex::new(Vec::new());
+
+impl SharedPayloadKey {
+    /// The stamp, and whether this call gave the key one: the key has none until an object publishes it.
+    fn stamp(&self) -> (*mut AtomicU64, bool) {
+        let stamp = self.0.load(Ordering::Acquire);
+        if !stamp.is_null() {
+            return (stamp, false);
+        }
+        let new = {
+            let mut free = FREE_STAMPS.lock();
+            if free.is_empty() {
+                let stamps: &'static [AtomicU64; 510] =
+                    Box::leak(Box::new([const { AtomicU64::new(0) }; 510]));
+                free.extend(stamps);
+            }
+            free.pop().unwrap()
+        };
+        // What stamped it for its last owner did not see these bytes.
+        new.store(0, Ordering::Relaxed);
+        let new = core::ptr::from_ref(new).cast_mut();
+        match self.0.compare_exchange(
+            core::ptr::null_mut(),
+            new,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => (new, true),
+            Err(stamp) => {
+                // SAFETY: from `FREE_STAMPS` above, and no key has it.
+                FREE_STAMPS.lock().push(unsafe { &*new });
+                (stamp, false)
+            }
+        }
+    }
+}
+
+impl Drop for SharedPayloadKey {
+    fn drop(&mut self) {
+        // SAFETY: `stamp()` stored it, from a `&'static`.
+        if let Some(stamp) = unsafe { self.0.get_mut().as_ref() } {
+            FREE_STAMPS.lock().push(stamp);
         }
     }
 }

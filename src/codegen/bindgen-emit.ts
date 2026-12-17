@@ -1095,7 +1095,7 @@ extern "C" void ${classSymbolName(type, "finalize")}(void*);
     .join("")}${
     type.sharedPayload && type.hasOwnStruct
       ? `extern "C" const Bun::Bindgen::SharedPayload* ${symbolName(type, "sharedPayload")}(void*);
-extern "C" size_t ${symbolName(type, "claimSharedPayload")}(void*);
+extern "C" size_t ${symbolName(type, "sizeWhenCreated")}(void*);
 `
       : ""
   }${[
@@ -1248,9 +1248,7 @@ void ${cpp}::finishCreation(JSC::VM& vm)
     Base::finishCreation(vm);
 ${
   type.sharedPayload
-    ? `    // Before \`estimated_size\`: the struct can work out both here.
-    size_t unclaimed = ${symbolName(type, "claimSharedPayload")}(m_wrapped);
-    vm.heap.reportExtraMemoryAllocated(this, extraMemorySize(m_wrapped) + unclaimed);`
+    ? `    vm.heap.reportExtraMemoryAllocated(this, ${symbolName(type, "structSize")} + ${symbolName(type, "sizeWhenCreated")}(m_wrapped));`
     : "    vm.heap.reportExtraMemoryAllocated(this, extraMemorySize(m_wrapped));"
 }
 }
@@ -1299,7 +1297,7 @@ ${
     ? `    // Hidden: \`analyzeHeap\` reports them by name.
 ${type.internalFields.map(field => `    visitor.appendHidden(thisObject->m_${field});\n`).join("")}`
     : ""
-}${type.estimatedSize ? `    visitor.reportExtraMemoryVisited(${cppExtraMemorySize(type, "gc")});\n` : ""}${type.sharedPayload ? `    ${cppSharedPayload(type, "thisObject->wrapped()")}->visit(visitor);\n` : ""}}
+}${type.estimatedSize ? `    visitor.reportExtraMemoryVisited(${cppExtraMemorySize(type, "gc")});\n` : ""}${type.sharedPayload ? `    ${cppSharedPayload(type, "thisObject->wrapped()")}->visit(visitor, thisObject);\n` : ""}}
 
 DEFINE_VISIT_CHILDREN(${cpp});
 `
@@ -2740,8 +2738,10 @@ pub extern "C" fn ${symbolName(type, "sharedPayload")}(this: &${rustPath}) -> &b
     <${rustTarget}>::shared_payload(this)
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn ${symbolName(type, "claimSharedPayload")}(this: &${rustPath}) -> usize {
-    <${rustTarget}>::claim_shared_payload(this)
+pub extern "C" fn ${symbolName(type, "sizeWhenCreated")}(this: &${rustPath}) -> usize {
+    // In this order: the struct can work out both sizes in the first.
+    let unclaimed = <${rustTarget}>::claim_shared_payload(this);
+    unclaimed + <${rustTarget}>::estimated_size(this)
 }
 `
       : ""

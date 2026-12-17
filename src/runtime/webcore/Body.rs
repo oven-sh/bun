@@ -528,6 +528,9 @@ impl ReportedSize {
     }
 }
 
+/// `minExtraMemory` in JSC's `Heap`, which ignores a report of as many bytes.
+const MIN_REPORTED_CHANGE: usize = 256;
+
 const POOL_SIZE: usize = if bun_alloc::heap_breakdown::ENABLED {
     0
 } else {
@@ -1346,11 +1349,13 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         let body = self.get_body_value();
         let own = self.estimated_size_without_body() + body.estimated_size();
         reported.own.store(own, Ordering::Relaxed);
-        let store = body.store();
-        reported
-            .store
-            .publish(store.and_then(|store| store.shared_payload()));
-        store.map_or(0, |store| store.claim_shared_payload())
+        match body.store() {
+            Some(store) => store.publish_to(&reported.store),
+            None => {
+                reported.store.clear();
+                0
+            }
+        }
     }
 
     /// [`Self::claim_shared_payload`] for a body that changed under a JS object: after `clone()`, which makes the
@@ -1361,6 +1366,13 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         };
         let reported = self.reported_size();
         let own_before = reported.own();
+        // Too little for the GC to act on.
+        if own_before <= MIN_REPORTED_CHANGE
+            && !reported.store.is_published()
+            && self.get_body_value().store().is_none()
+        {
+            return;
+        }
         let unclaimed = self.claim_shared_payload();
         // The bytes of a store that was made of what this object reported as its own are not new to the GC.
         let grown = unclaimed.saturating_sub(own_before.saturating_sub(reported.own()));

@@ -2235,11 +2235,8 @@ impl BlobExt for Blob {
         let mut size: usize = 0;
         let mut unclaimed: usize = 0;
 
-        let store = self.store.get().as_ref();
-        self.shared_payload
-            .publish(store.and_then(|store| store.shared_payload()));
-        if let Some(store) = store {
-            unclaimed = store.claim_shared_payload();
+        if let Some(store) = self.store.get() {
+            unclaimed = store.publish_to(&self.shared_payload);
             match &store.data {
                 store::Data::Bytes(_) => {}
                 store::Data::File(file) => {
@@ -2247,6 +2244,8 @@ impl BlobExt for Blob {
                 }
                 store::Data::S3(s3) => size += core::mem::size_of::<Store>() + s3.estimated_size(),
             }
+        } else {
+            self.shared_payload.clear();
         }
 
         let ct = self.content_type.get();

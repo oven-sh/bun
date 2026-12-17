@@ -315,7 +315,7 @@ impl Blob {
     /// the caller adopts the existing +1. `None` if already detached.
     #[inline]
     pub fn take_store(&self) -> Option<RefPtr<Store>> {
-        self.shared_payload.publish(None);
+        self.shared_payload.clear();
         self.store.replace(None)
     }
 
@@ -359,15 +359,16 @@ impl Blob {
 
     /// What the store owns, for a heap snapshot: each Blob that holds it shows the bytes.
     pub fn store_memory_cost(&self) -> usize {
-        let payload = self.store().and_then(|store| store.shared_payload());
-        payload.map_or(0, |(_, size)| size)
+        self.store()
+            .and_then(|store| store.shared_size())
+            .unwrap_or(0)
     }
 
     /// Release the store ref without
     /// dropping `self`.
     #[inline]
     pub fn detach(&self) {
-        self.shared_payload.publish(None);
+        self.shared_payload.clear();
         self.store.set(None);
     }
 
@@ -514,8 +515,7 @@ pub mod store {
         pub mime_type: MimeType,
         ref_count: bun_ptr::ThreadSafeRefCount<Store>,
         pub is_all_ascii: IsAllAscii,
-        /// An object has reported the bytes to a GC as allocated.
-        claimed: AtomicBool,
+        gc_key: crate::bindgen::SharedPayloadKey,
     }
 
     /// Tri-state "are the bytes all ASCII", learned lazily by whichever
@@ -847,7 +847,7 @@ pub mod store {
                 mime_type,
                 ref_count: bun_ptr::ThreadSafeRefCount::init(),
                 is_all_ascii: IsAllAscii::default(),
-                claimed: AtomicBool::new(false),
+                gc_key: Default::default(),
             }
         }
 
@@ -877,33 +877,28 @@ pub mod store {
             }
         }
 
-        /// The key and the size of the bytes that the store owns, for [`crate::bindgen::SharedPayload`]. A Blob, a
-        /// Request and a Response that hold the store all report them, so they are counted while any of these lives.
-        /// `None` for what is not on the heap: a file, an S3 object, static bytes.
-        pub fn shared_payload(&self) -> Option<(usize, usize)> {
+        /// The size of the bytes that the store owns. `None` for what is not on the heap: a file, an S3 object,
+        /// static bytes.
+        pub fn shared_size(&self) -> Option<usize> {
             let Data::Bytes(bytes) = &self.data else {
                 return None;
             };
             if matches!(bytes.storage, Storage::Static(_)) {
                 return None;
             }
-            let size =
-                core::mem::size_of::<Self>() + bytes.stored_name.len() + bytes.len() as usize;
-            Some((crate::bindgen::SharedPayload::key_of(self), size))
+            Some(core::mem::size_of::<Self>() + bytes.stored_name.len() + bytes.len() as usize)
         }
 
-        /// The size of [`Self::shared_payload`] for the first object that holds the store, which reports the bytes to
-        /// the GC as allocated. Zero for the others.
-        pub fn claim_shared_payload(&self) -> usize {
-            match self.shared_payload() {
-                Some((_, size))
-                    if !self
-                        .claimed
-                        .swap(true, core::sync::atomic::Ordering::Relaxed) =>
-                {
-                    size
+        /// For the JS object that `payload` is in, which holds the store. A Blob, a Request and a Response that hold
+        /// the store all publish its bytes, so the GC counts them while any of these lives, once. Returns their size
+        /// for the first object to hold the store, which reports them to the GC as allocated.
+        pub fn publish_to(&self, payload: &crate::bindgen::SharedPayload) -> usize {
+            match self.shared_size() {
+                Some(size) => payload.publish(&self.gc_key, size),
+                None => {
+                    payload.clear();
+                    0
                 }
-                _ => 0,
             }
         }
 

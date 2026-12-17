@@ -6398,14 +6398,20 @@ pub mod bv2_impl {
                     match resolved {
                         Ok(r) => break r,
                         Err(err) => {
-                            // SAFETY: `self` does not own the log, which is the dev server's log for this
-                            // file or the transpiler's log. The code below neither moves nor frees it.
-                            let log = unsafe {
-                                bun_ptr::detach_lifetime_ref(self.log_for_resolution_failures(
+                            let report = !import_record
+                                .flags
+                                .contains(bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS)
+                                && !self.transpiler.options.ignore_module_resolution_errors;
+                            let log = match report || err != _resolver::Error::ModuleNotFound {
+                                true => self.log_for_resolution_failures(
                                     importer_key,
                                     ctx.target.bake_graph(),
-                                ))
+                                ),
+                                false => self.transpiler.log(),
                             };
+                            // SAFETY: `self` does not own the log, which is the dev server's log for this
+                            // file or the transpiler's log. The code below neither moves nor frees it.
+                            let log = unsafe { bun_ptr::detach_lifetime_ref(log) };
 
                             // Only perform directory busting when hot-reloading is enabled
                             if err == _resolver::Error::ModuleNotFound {
@@ -6470,11 +6476,7 @@ pub mod bv2_impl {
                             if err == _resolver::Error::ModuleNotFound {
                                 let add_error = bun_ast::Log::add_resolve_error_with_text_dupe;
 
-                                if !import_record
-                                    .flags
-                                    .contains(bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS)
-                                    && !self.transpiler.options.ignore_module_resolution_errors
-                                {
+                                if report {
                                     last_error = Some(err.into());
                                     let notes = (self.transpiler_for_target(target).resolver)
                                         .explain_esm_failure(
@@ -6575,10 +6577,6 @@ pub mod bv2_impl {
                                     }
                                 }
                             } else {
-                                let report = !import_record
-                                    .flags
-                                    .contains(bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS)
-                                    && !self.transpiler.options.ignore_module_resolution_errors;
                                 let ours = log_unhandled_resolve_error(
                                     log,
                                     Some(source),

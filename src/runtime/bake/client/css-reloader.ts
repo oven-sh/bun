@@ -66,11 +66,9 @@ function onLinkLoad(this: HTMLLinkElement) {
 // kept around in case the framework re-adds the link tag.
 export function findLinks() {
   const found = new Map<CSS, HTMLLinkElement[]>();
-  for (const link of document.querySelectorAll<HTMLLinkElement>(
-    "link[rel~=stylesheet]:not([rel~=alternate], [disabled])",
-  )) {
+  for (const link of document.querySelectorAll<HTMLLinkElement>("link[rel~=stylesheet]:not([disabled])")) {
     const id = idOfLink(link);
-    if (!id) continue;
+    if (!id || link.matches("[rel~=alternate]")) continue;
     // The page has no </head>, the parser ended <head> early, or a script put it there.
     if (!document.head.contains(link)) observe(document.documentElement);
     const css = getOrPutCss(id);

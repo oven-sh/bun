@@ -280,6 +280,46 @@ devTest("a page keeps its stylesheets at the URL of a page that changed while no
     await c.style(".a").color.expect.toBe("red");
   },
 });
+for (const script of [`export {};`, `import text from "./a.css" with { type: "text" }; console.log(text);`]) {
+  devTest(`a page is saved with a stylesheet that has never parsed (${script})`, {
+    files: {
+      "index.html": emptyHtmlFile({ styles: ["./a.css"], scripts: ["index.ts"] }),
+      "index.ts": script,
+      "a.css": `.a {\n color\n}`,
+    },
+    async test(dev) {
+      expect((await dev.fetch("/")).status).toBe(500);
+      {
+        await using _batch = await dev.batchChanges({ errors: null });
+        await dev.writeNoChanges("index.html");
+        await dev.writeNoChanges("a.css");
+      }
+      expect((await dev.fetch("/")).status).toBe(500);
+      await dev.write("a.css", `.a { color: red; }`);
+      await dev.fetch("/").expect.toInclude("<link");
+    },
+  });
+}
+devTest("a page links a broken stylesheet that another one @imports", {
+  files: {
+    "index.html": emptyHtmlFile({ styles: ["./root.css"] }),
+    "root.css": `@import "./a.css";`,
+    "a.css": `.a { color: red; }`,
+  },
+  async test(dev) {
+    expect((await dev.fetch("/")).status).toBe(200);
+    {
+      await using _batch = await dev.batchChanges({ errors: null });
+      await dev.write("a.css", `.a {\n color\n}`);
+      await dev.write("index.html", emptyHtmlFile({ styles: ["./root.css", "./a.css"] }));
+    }
+    expect((await dev.fetch("/")).status).toBe(500);
+    await dev.write("a.css", `.a { color: green; }`);
+    const links = [...(await dev.fetch("/").text()).matchAll(/href="(.+?)"/g)];
+    expect(links).toHaveLength(2);
+    for (const [, href] of links) await dev.fetch(href).expect.toInclude("green");
+  },
+});
 devTest("an edit to a page is loaded while another page is broken", {
   files: {
     "a.html": emptyHtmlFile({ scripts: ["a.ts"], body: "<p>before</p>" }),

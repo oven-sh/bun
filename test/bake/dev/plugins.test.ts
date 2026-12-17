@@ -351,6 +351,38 @@ for (const [graph, route] of [
     },
   });
 }
+for (const optional of [`try { require("./missing"); } catch {}`, `import("missing").catch(() => {});`]) {
+  devTest(`a module in a namespace isn't sent again for an import that it handles (${optional})`, {
+    files: {
+      "bunfig.toml": `
+        [serve.static]
+        plugins = ["./plugin.ts"]
+      `,
+      "plugin.ts": `
+        export default {
+          name: "optional",
+          setup(build) {
+            build.onResolve({ filter: /^virtual:/ }, args => ({ path: args.path, namespace: "virtual" }));
+            build.onLoad({ filter: /./, namespace: "virtual" }, () => ({
+              contents: ${JSON.stringify(optional + " export {};")},
+              loader: "js",
+              resolveDir: import.meta.dir,
+            }));
+          },
+        };
+      `,
+      "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+      "index.ts": `import "virtual:mod"; import "./a";`,
+      "a.ts": `import "virtual:mod"; console.log(1); import.meta.hot.accept();`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage(1);
+      await dev.patch("a.ts", { find: "1", replace: "2" });
+      await c.expectMessage(2);
+    },
+  });
+}
 devTest("a page drops a stylesheet that onLoad turns into a script", {
   files: {
     "bunfig.toml": `

@@ -1279,12 +1279,10 @@ impl Graphs {
         let graph = self.as_mut();
         debug_assert!((imported_file_index.get() as usize) < graph.bundled_files.count());
 
-        // Only a root is bundled again with the files that `@import` it, and can be linked then.
-        if ir_flags.contains(bun_ast::ImportRecordFlags::HAS_PATH_OF_FAILED_STYLESHEET) {
-            let file = &graph.bundled_files.values()[imported_file_index.get() as usize];
-            if !(file.failed() && matches!(file.content, Content::CssRoot(_))) {
-                return Ok(EdgeAttachmentResult::Continue);
-            }
+        if ir_flags.contains(bun_ast::ImportRecordFlags::HAS_PATH_OF_FAILED_STYLESHEET)
+            && !graph.get_file_by_index(imported_file_index).failed()
+        {
+            return Ok(EdgeAttachmentResult::Continue);
         }
 
         let is_accepted = ir_flags.contains(bun_ast::ImportRecordFlags::IS_HOT_ACCEPTED);

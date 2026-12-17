@@ -163,13 +163,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Result<&'a mut [Expr], Error> {
         let method_data = core::mem::replace(&mut self.fn_or_arrow_data_parse, class_data.clone());
         self.fn_or_arrow_data_parse.allow_yield = AwaitOrYield::ForbidAll;
+        let decorators = self.parse_outside_parameters(Self::parse_type_script_decorators);
+        self.fn_or_arrow_data_parse = method_data;
+        decorators
+    }
+
+    /// What decorators and their metadata name is looked up where the class is, not among the parameters.
+    #[cold]
+    fn parse_outside_parameters<T>(&mut self, parse: impl FnOnce(&mut Self) -> T) -> T {
         let args_scope = self.leave_scope();
-        let decorators = self.parse_type_script_decorators();
+        let result = parse(self);
         if let Some(scope) = args_scope {
             self.enter_scope(scope);
         }
-        self.fn_or_arrow_data_parse = method_data;
-        decorators
+        result
     }
 
     pub(crate) fn parse_fn(
@@ -303,7 +310,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 || opts.has_decorators
                                 || arg_has_decorators)
                         {
-                            ts_metadata = p.skip_type_script_type_with_metadata(Level::Lowest)?;
+                            ts_metadata = p.parse_outside_parameters(|p| {
+                                p.skip_type_script_type_with_metadata(Level::Lowest)
+                            })?;
                         } else {
                             p.skip_type_script_type(Level::Lowest)?;
                         }
@@ -385,7 +394,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && opts.allow_ts_decorators
                     && (opts.has_argument_decorators || opts.has_decorators)
                 {
-                    func.return_ts_metadata = p.skip_typescript_return_type_with_metadata()?;
+                    func.return_ts_metadata = p.parse_outside_parameters(
+                        Self::skip_typescript_return_type_with_metadata,
+                    )?;
                 } else {
                     p.skip_typescript_return_type()?;
                 }

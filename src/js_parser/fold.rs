@@ -255,6 +255,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let p = self;
         let name_static = E::Str::new(name);
 
+        let property_of_empty_object = || {
+            let dot = E::Dot {
+                target: Expr::init(E::Object::default(), target.loc),
+                name: name_static,
+                name_loc,
+                ..Default::default()
+            };
+            Expr::init(dot, loc)
+        };
+
         let can_track_dynamic_import_member = !used_as.is_assigned_or_deleted();
 
         // Loop + match with mutable scrutinee (a restartable switch).
@@ -412,6 +422,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // See https://github.com/webpack/webpack/pull/7750 for more info.
                         // This also makes correctness a little easier.
                         if used_as == UsedAs::CallTarget && name == b"require" {
+                            // Only a bundle renames a local "require" that would shadow this one
+                            if !p.options.bundle {
+                                let found =
+                                    p.find_symbol_with_record_usage::<false>(name_loc, name);
+                                if found.is_inside_with_scope || !found.r#ref.eql(p.require_ref) {
+                                    return None;
+                                }
+                                // Keeps the file CommonJS
+                                p.record_usage(p.require_ref);
+                            }
                             p.ignore_usage(p.module_ref);
                             return Some(p.value_for_require(name_loc));
                         } else if !p.commonjs_named_exports_deoptimized && name == b"exports" {
@@ -653,7 +673,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
 
                     if is_assigned {
-                        return None;
+                        // "import.meta" does not parse in CommonJS. A library replaces all of it, with a warning.
+                        let is_replaced = name == b"hot"
+                            && p.options.bundle
+                            && p.options.output_format == js_parser::options::Format::Cjs
+                            && !p.options.features.is_library;
+                        return is_replaced.then(property_of_empty_object);
                     }
 
                     // Inline import.meta properties for Bake
@@ -791,16 +816,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                     }
                     E::Special::HotDisabled if used_as.is_assigned() => {
-                        let target = Expr::init(E::Object::default(), target.loc);
-                        return Some(Expr::init(
-                            E::Dot {
-                                target,
-                                name: name_static,
-                                name_loc,
-                                ..Default::default()
-                            },
-                            loc,
-                        ));
+                        return Some(property_of_empty_object());
                     }
                     E::Special::HotEnabled | E::Special::HotDisabled => {
                         let enabled = p.options.features.hot_module_reloading;

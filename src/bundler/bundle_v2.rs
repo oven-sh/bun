@@ -6479,10 +6479,7 @@ pub mod bv2_impl {
                                 if report {
                                     last_error = Some(err.into());
                                     let notes = (self.transpiler_for_target(target).resolver)
-                                        .explain_esm_failure(
-                                            import_record.path.text,
-                                            import_record.kind,
-                                        );
+                                        .explain_esm_failure(import_record.kind);
                                     if !notes.is_empty() {
                                         log.add_resolve_error_with_notes(
                                             Some(source),

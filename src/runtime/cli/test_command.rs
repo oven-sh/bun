@@ -2318,6 +2318,8 @@ extern "C" fn BunTest__countInternalModule(
 pub(crate) struct TestCommand;
 
 impl TestCommand {
+    // Its frame has to fit in the 64 KB that `exec_test` zeroed.
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn exec(ctx: Command::Context) -> crate::Result<()> {
         Output::IS_GITHUB_ACTION.store(

@@ -293,12 +293,7 @@ impl<'a> IdlValue<'a, '_> {
         cx: &mut JsScope<'a>,
         f: &mut dyn FnMut(&mut JsScope<'a>, IdlValue<'a, '_>) -> Result<'a, ()>,
     ) -> Result<'a, ()> {
-        /// A sparse array can have any length, and an iterator may never end.
-        const MAX_ELEMENTS: usize = 1 << 16;
         let mut visit = |cx: &mut JsScope<'a>, value, index| {
-            if index == MAX_ELEMENTS {
-                return Err(self.invalid_arg_type(&cx.heap, "has too many elements."));
-            }
             let (source, context) = (self.source, Context::Element(&self.context, index));
             let element = IdlValue {
                 value,

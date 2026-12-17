@@ -2232,37 +2232,38 @@ describe("the order in which arguments are read", () => {
   });
 });
 
-// An iterator need not end, so a sequence has a limit.
-it.each([
-  [
-    "key_ops",
-    (key_ops: unknown) => subtle.importKey("jwk", { key_ops }, "AES-GCM", true, ["encrypt"]),
-    "encrypt",
-    "key_ops in 2nd argument",
-  ],
-  ["oth", (oth: unknown) => subtle.importKey("jwk", { oth }, "AES-GCM", true, ["encrypt"]), {}, "oth in 2nd argument"],
-  [
-    "keyUsages",
-    (usages: unknown) => subtle.importKey("raw", filled(16), "AES-GCM", true, usages),
-    "encrypt",
-    "5th argument",
-  ],
-])("%s is refused after 65536 elements, and its iterator is closed", async (_, convert, element, argument) => {
-  let read = 0;
-  const closed = jest.fn();
-  function* elements() {
-    try {
-      for (; read < 1e6; read++) yield element;
-    } finally {
-      closed();
-    }
-  }
-  await expect(convert(elements())).rejects.toMatchObject({
-    name: "TypeError",
-    message: `Failed to execute 'importKey' on 'SubtleCrypto': ${argument} has too many elements.`,
+describe.each([
+  ["key_ops", (key_ops: unknown) => [{ key_ops }, ["encrypt"]], (i: number) => (i ? `op${i}` : "encrypt")],
+  ["oth", (oth: unknown) => [{ oth }, ["encrypt"]], () => ({})],
+  ["keyUsages", (usages: unknown) => [{}, usages], () => "encrypt"],
+])("%s", (_, place, element) => {
+  const importKey = (sequence: unknown) => {
+    const [members, usages] = place(sequence);
+    return subtle.importKey(
+      "jwk",
+      { kty: "oct", k: Buffer.alloc(16).toString("base64url"), ...members },
+      "AES-GCM",
+      true,
+      usages,
+    );
+  };
+
+  it("can be long", async () => {
+    expect((await importKey(Array.from({ length: 70_000 }, (_, i) => element(i)))).usages).toEqual(["encrypt"]);
   });
-  expect(read).toBe(65536);
-  expect(closed).toHaveBeenCalledTimes(1);
+
+  it("closes its iterator at an element that cannot be converted", async () => {
+    const closed = jest.fn();
+    function* elements() {
+      try {
+        yield* [element(0), Symbol(), element(2)];
+      } finally {
+        closed();
+      }
+    }
+    await expect(importKey(elements())).rejects.toBeInstanceOf(TypeError);
+    expect(closed).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("SubtleCrypto errors", () => {

@@ -6213,12 +6213,6 @@ describe("syntax", () => {
     ["a ? (b) => (c) : d => e", "a ? (b) => c : (d) => e;"],
     ["a ? b => async c => (d) : e => f", "a ? (b) => async (c) => d : (e) => f;"],
     ["a ? (b): T => (c) : d => e", "a ? (b) => c : (d) => e;"],
-    ["a ? (b as T) : c => (d): T => e", "a ? b : (c) => (d) => e;"],
-    ["a ? (b!) : c => d => (e): void => f", "a ? b : (c) => (d) => (e) => f;"],
-    ["a ? (<T>b) : c => (d): T => e", "a ? b : (c) => (d) => e;"],
-    ["a ? (b) : c => async (): Promise<T> => d", "a ? b : (c) => async () => d;"],
-    ["a ? (b) : c => async (...d): T => e", "a ? b : (c) => async (...d) => e;"],
-    ["a ? (b) : c => (d?): T => e", "a ? b : (c) => (d) => e;"],
     ["a ? b => (c): T => d : e", "a ? (b) => (c) => d : e;"],
   ])("finds the colon of the conditional in %s", (code, expected) => {
     expect(print(code, { loader: "ts" })).toBe(expected);

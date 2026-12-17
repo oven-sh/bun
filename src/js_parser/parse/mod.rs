@@ -592,17 +592,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.fn_or_arrow_data_parse.arrow_arg_errors = DeferredArrowArgErrors::default();
         p.fn_or_arrow_data_parse.track_arrow_arg_errors = true;
 
-        // Like tsc, tell "(a as T)", "(a!)" and "(<T>a)" from parameters by their first tokens.
-        // esbuild has less need to, since it does not look for the ":" of a conditional in the body of an arrow.
-        let starts_with_cast = Self::IS_TYPESCRIPT_ENABLED
-            && opts.is_after_question_and_before_colon
-            && match p.lexer.token {
-                T::TIdentifier => p.next_token_matches(|p| {
-                    matches!(p.lexer.token, T::TIdentifier | T::TExclamation)
-                }),
-                token => token == T::TLessThan,
-            };
-
         // Scan over the comma-separated arguments or expressions
         while p.lexer.token != T::TCloseParen {
             let is_spread = p.lexer.token == T::TDotDotDot;
@@ -734,17 +723,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // attempt to convert the expressions to bindings first before deciding
             // whether this is an arrow function, and only pick an arrow function if
             // there were no conversion errors.
-            if Self::IS_TYPESCRIPT_ENABLED
-                && p.lexer.token == T::TColon
-                && invalid_log.is_empty()
-                && !starts_with_cast
-            {
-                // For tsc, "()", "(a: T)", "(a?)" and "(...a)" are always parameters.
-                let may_be_expr = !items.is_empty()
-                    && type_colon_range.len == 0
-                    && errors.invalid_expr_after_question.is_none()
-                    && spread_range.len == 0;
-                if opts.is_after_question_and_before_colon && may_be_expr {
+            if Self::IS_TYPESCRIPT_ENABLED && p.lexer.token == T::TColon && invalid_log.is_empty() {
+                if opts.is_after_question_and_before_colon {
                     // Only do this very expensive check if we must
                     is_arrow_fn = p
                         .is_type_script_arrow_return_type_after_question_and_before_colon(

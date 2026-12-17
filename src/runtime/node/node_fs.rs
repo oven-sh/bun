@@ -2266,13 +2266,17 @@ mod _async_tasks {
         /// This is used when joining the file paths for error messages.
         pub(crate) root_path: ZBox,
 
+        /// The scan is the one read of the `fs.Dir` that gave its root: `null` follows the last
+        /// entry, and a root that is gone since it was opened has no entries.
+        pub(crate) for_dir: bool,
+
         state: bun_threading::Guarded<ReaddirState>,
     }
 
     struct ReaddirState {
         /// Finished by whichever subtask ends the scan.
         done: Option<bun_jsc::Completion<AsyncReaddirRecursiveTask>>,
-        /// Opened before the first subtask and closed by the last.
+        /// What the scan was given, or else `root_path` opened before the first subtask. Closed by the last.
         root_dir: Option<sys::File>,
         pending_err: Option<sys::Error>,
         result_list: ResultListEntryValue,
@@ -2286,17 +2290,20 @@ mod _async_tasks {
             this: &mut Self,
             done: bun_jsc::Completion<Self>,
         ) -> Option<bun_jsc::Completion<Self>> {
-            match NodeFS::readdir_open(FD::cwd(), &this.root_path) {
-                Ok(fd) => this.root_fd = fd,
-                Err(err) => {
-                    this.state.get_mut().pending_err =
-                        Some(err.with_path(this.root_path.as_bytes()));
-                    return Some(done);
-                }
-            }
             let state = this.state.get_mut();
+            let root = match state.root_dir.take() {
+                Some(root) => root,
+                None => match NodeFS::readdir_open(FD::cwd(), &this.root_path) {
+                    Ok(fd) => sys::File::from_fd(fd),
+                    Err(err) => {
+                        state.pending_err = Some(err.with_path(this.root_path.as_bytes()));
+                        return Some(done);
+                    }
+                },
+            };
+            this.root_fd = root.fd();
+            state.root_dir = Some(root);
             state.done = Some(done);
-            state.root_dir = Some(sys::File::from_fd(this.root_fd));
             this.perform_work(None);
             (this.subtask_count.fetch_sub(1, Ordering::AcqRel) == 1).then(|| this.finish_scan())
         }
@@ -2323,7 +2330,12 @@ mod _async_tasks {
                     ResultListEntryValue::Buffers(v) => ret::Readdir::Buffers(v.into_boxed_slice()),
                     ResultListEntryValue::Files(v) => ret::Readdir::Files(v.into_boxed_slice()),
                 };
-                res.to_js(global_object)
+                match res.to_js(global_object) {
+                    Ok(list) if this.for_dir => {
+                        list.push(global_object, JSValue::NULL).map(|()| list)
+                    }
+                    list => list,
+                }
             };
             completion.ensure_still_alive();
             let _dispatch = js.tracker.dispatch(global_object);
@@ -2388,14 +2400,35 @@ mod _async_tasks {
             vm: &VirtualMachine,
             callback: Option<JSValue>,
         ) -> JSValue {
-            let tag = args.tag();
-            let encoding = args.encoding;
+            Self::create_with_root(
+                cx,
+                None,
+                args.path.slice(),
+                args.tag(),
+                args.encoding,
+                vm,
+                callback,
+            )
+        }
+
+        /// `root`: the directory that `root_path` was opened as, from the `fs.Dir` whose one read
+        /// the scan is. The scan closes it and ends the list with `null`. Without one the scan
+        /// opens `root_path`.
+        pub(crate) fn create_with_root(
+            cx: &bun_jsc::JsThread<'_>,
+            root: Option<sys::File>,
+            root_path: &[u8],
+            tag: ret::ReaddirTag,
+            encoding: Encoding,
+            vm: &VirtualMachine,
+            callback: Option<JSValue>,
+        ) -> JSValue {
             let result_list = match tag {
                 ret::ReaddirTag::Files => ResultListEntryValue::Files(Vec::new()),
                 ret::ReaddirTag::WithFileTypes => ResultListEntryValue::WithFileTypes(Vec::new()),
                 ret::ReaddirTag::Buffers => ResultListEntryValue::Buffers(Vec::new()),
             };
-            let root_path = ZBox::from_bytes(args.path.slice());
+            let root_path = ZBox::from_bytes(root_path);
             let tracker = AsyncTaskTracker::init(vm);
             tracker.did_schedule(cx.global());
             let completion = FsCompletion::new(cx.global(), callback);
@@ -2411,9 +2444,10 @@ mod _async_tasks {
                     result_list_count: AtomicUsize::new(0),
                     result_list_queue: UnboundedQueue::default(),
                     root_fd: FD::INVALID,
+                    for_dir: root.is_some(),
                     state: bun_threading::Guarded::new(ReaddirState {
                         done: None,
-                        root_dir: None,
+                        root_dir: root,
                         pending_err: None,
                         result_list,
                     }),
@@ -5985,6 +6019,7 @@ impl NodeFS {
                 Err(err) if subdir.is_some() && Self::readdir_skips_subdir(err.get_errno()) => {
                     break;
                 }
+                Err(err) if async_task.for_dir && err.get_errno() == E::ENOENT => break,
                 Err(err) => return Err(Self::readdir_error(root_basename, subdir, &err)),
             };
             let utf8_name = current.name.slice_u8();
@@ -6050,9 +6085,14 @@ impl NodeFS {
         Ok(())
     }
 
+    /// `root` is the open directory that `root_path` names. All other paths are relative to it, so it stays open until the end.
+    /// `for_dir`: an `fs.Dir` opened `root`, which has no entries if it is gone since then.
+    #[allow(clippy::needless_pass_by_value)] // closed when the walk ends
     fn readdir_with_entries_recursive_sync<T: ReaddirEntry>(
-        args: &args::Readdir,
-        root_basename: &ZStr,
+        root: sys::File,
+        root_path: &[u8],
+        for_dir: bool,
+        encoding: Encoding,
         entries: &mut Vec<T>,
     ) -> Maybe<()> {
         use std::collections::VecDeque;
@@ -6064,10 +6104,6 @@ impl NodeFS {
         let mut first_is_root = true;
 
         let flags = sys::O::DIRECTORY | sys::O::RDONLY;
-        // all other paths are relative to the root directory, so it stays open until the end
-        let root = sys::openat(FD::cwd(), root_basename, flags, 0)
-            .map(sys::File::from_fd)
-            .map_err(|err| err.with_path(args.path.slice()))?;
 
         let mut entry_path = Path::new();
 
@@ -6098,8 +6134,9 @@ impl NodeFS {
                     Ok(Some(ent)) => ent,
                     Ok(None) => break,
                     Err(err) if !is_root && Self::readdir_skips_subdir(err.get_errno()) => break,
+                    Err(err) if for_dir && err.get_errno() == E::ENOENT => break,
                     Err(err) => {
-                        return Err(err.with_path(args.path.slice()));
+                        return Err(err.with_path(root_path));
                     }
                 };
                 let utf8_name = current.name.slice_u8();
@@ -6147,20 +6184,20 @@ impl NodeFS {
                 }
 
                 if T::IS_DIRENT && dirent_path.is_empty() {
-                    let joined = Path::join(&[root_basename.as_bytes(), name_to_copy]);
+                    let joined = Path::join(&[root_path, name_to_copy]);
                     dirent_path = webcore::encoding::to_bun_string(
                         &path_to_show(paths::dirname_or_root(&joined)),
-                        encoding_to_node(args.encoding),
+                        encoding_to_node(encoding),
                     );
                 }
-                // sync path: uses `webcore::encoding::to_bun_string(.., args.encoding)`.
+                // sync path: uses `webcore::encoding::to_bun_string(.., encoding)`.
                 T::append_entry_recursive(
                     entries,
                     utf8_name,
                     name_to_copy,
                     &dirent_path,
                     effective_kind,
-                    args.encoding,
+                    encoding,
                     true,
                 );
             }
@@ -6214,8 +6251,17 @@ impl NodeFS {
 
         // The program may have made the folder on the disk since the executable was asked for it.
         if recursive {
+            let root = sys::openat(FD::cwd(), path, sys::O::DIRECTORY | sys::O::RDONLY, 0)
+                .map(sys::File::from_fd)
+                .map_err(|err| err.with_path(args.path.slice()))?;
             let mut entries: Vec<T> = Vec::new();
-            Self::readdir_with_entries_recursive_sync::<T>(args, path, &mut entries)?;
+            Self::readdir_with_entries_recursive_sync::<T>(
+                root,
+                path.as_bytes(),
+                false,
+                args.encoding,
+                &mut entries,
+            )?;
             return Ok(T::into_readdir(entries));
         }
 

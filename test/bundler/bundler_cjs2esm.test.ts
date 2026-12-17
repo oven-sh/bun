@@ -790,10 +790,10 @@ describe("bundler", () => {
         "/entry.js": `var exports ${value}; exports.a = 1; exports.b = exports.a + 1`,
       },
       runtimeFiles: {
-        "/test.js": `import * as out from "./out.js"; console.log(JSON.stringify(out))`,
+        "/test.js": `import { a, b } from "./out.js"; console.log(a, b)`,
       },
       cjs2esm: true,
-      run: { file: "/test.js", stdout: `{"a":1,"b":2}` },
+      run: { file: "/test.js", stdout: "1 2" },
     });
   }
   itBundled("cjs2esm/RedeclaredExportsIsAnotherObject", {

@@ -283,7 +283,7 @@ console.log("app with css");`,
     expect(html).toContain("</style>");
     // shared.css content
     expect(html).toContain("font-family:");
-    expect(html).toContain("sans-serif");
+    expect(html.match(/sans-serif/g)).toHaveLength(1);
     // components.css content
     expect(html).toContain(".card");
     expect(html).toContain("padding:");
@@ -598,6 +598,9 @@ console.log(message);`,
     expect(html).toContain("</style>");
     expect(html).toContain('<script type="module">');
     expect(html).toContain("</script>");
+    expect(html).toContain("body{color:red;background:#00f}");
+    expect(html).toContain('"hello world"');
+    expect(html).not.toContain("message");
   });
 
   // https://github.com/oven-sh/bun/issues/32114

@@ -2614,13 +2614,15 @@ pub(crate) struct TestCommand;
 unsafe extern "C" {
     /// To call before entering a frame that is live while every test file runs: what startup left in slots that the frame never
     /// writes would keep the first file's global object alive.
-    safe fn Bun__zeroStackOfStartup();
+    safe fn Bun__zeroStackForTestCommand();
 }
 
 impl TestCommand {
     // pub use bun_options_types::code_coverage_options::{CodeCoverageOptions, Reporter, Reporters};
     // Re-exports moved to top-level `use` per crate map.
 
+    // Its frame has to fit in the 64 KB that `exec_test` zeroed.
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn exec(ctx: Command::Context) -> crate::Result<()> {
         Output::IS_GITHUB_ACTION.store(
@@ -2875,7 +2877,7 @@ impl TestCommand {
             // Worker mode: skip discovery; files arrive over stdin and
             // results go out over fd 3. Never returns.
             crate::run_command::start_profilers(vm, ctx);
-            Bun__zeroStackOfStartup();
+            Bun__zeroStackForTestCommand();
             ParallelRunner::run_as_worker(reporter, vm, ctx);
         }
 
@@ -3214,7 +3216,7 @@ impl TestCommand {
             }
             if !ran_parallel {
                 crate::run_command::start_profilers(vm, ctx);
-                Bun__zeroStackOfStartup();
+                Bun__zeroStackForTestCommand();
                 Self::run_all_tests(reporter, vm, test_files);
             }
         }

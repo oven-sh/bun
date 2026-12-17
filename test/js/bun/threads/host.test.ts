@@ -142,6 +142,73 @@ describe("the event loop of a thread", () => {
     ["closed 0"],
   );
 
+  const settledByMainThread = `
+     const waiting = [];
+     using settling = setInterval(() => waiting.pop()?.(), 5);
+     const elsewhere = () => ({ then: resolve => waiting.push(resolve) });`;
+
+  prints(
+    "a transaction goes on after a promise that another thread settles",
+    `const message = (type, body) => type + "\\0\\0\\0" + String.fromCharCode(body.length + 4) + body;
+     const received = [];
+     using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data(socket, data) {
+       if (data[0] === 0) return void socket.write(message("R", "\\0\\0\\0\\0") + message("Z", "I"));
+       for (const [, text] of data.latin1Slice().matchAll(/Q\\0\\0\\0.(.*?)\\0/gs)) {
+         received.push(text);
+         socket.write(message("C", text + "\\0") + message("Z", /^(COMMIT|ROLLBACK)$/.test(text) ? "I" : "T"));
+       }
+     } } });
+     const url = "postgres://user@127.0.0.1:" + server.port + "/db?sslmode=disable";
+     ${settledByMainThread}
+     for (const callback of [
+       async () => (await elsewhere(), "result"),
+       async tx => { const { id } = Thread.current; await elsewhere(); await tx.unsafe("a"); return Thread.current.id === id; },
+       async tx => { await elsewhere(); return tx.savepoint(async inner => (await elsewhere(), await inner.unsafe("b"), "inner")); },
+       async tx => { await elsewhere(); await tx.unsafe("c"); await elsewhere(); throw "thrown"; },
+     ]) {
+       const result = await new Thread(() => new Bun.SQL(url, { max: 1 }).begin(callback).catch(String)).asyncJoin();
+       console.log(result, received.splice(0).join());
+     }`,
+    [
+      "result BEGIN,COMMIT",
+      "true BEGIN,a,COMMIT",
+      "inner BEGIN,SAVEPOINT s0,b,RELEASE SAVEPOINT s0,COMMIT",
+      "thrown BEGIN,c,ROLLBACK",
+    ],
+  );
+
+  prints(
+    "the queries that a transaction starts on another thread keep their order and their values",
+    `${settledByMainThread}
+     await new Thread(async () => {
+       await using sql = new Bun.SQL(":memory:");
+       await sql\`CREATE TABLE t (n)\`;
+       await Bun.write("insert.sql", "INSERT INTO t VALUES (8)");
+       const ended = await sql.begin(async tx => {
+         const row = { n: 0 }, insert = () => (row.n++, tx\`INSERT INTO t \${tx(row)}\`.execute());
+         await elsewhere();
+         insert(), insert();
+         await insert();
+         insert();
+         await elsewhere();
+         console.log(await tx\`INSERT INTO t \${tx({})}\`.catch(error => error.name));
+         await elsewhere();
+         insert();
+         const named = { $n: 6 }, bytes = Buffer.from([7]);
+         tx.unsafe("INSERT INTO t VALUES ($n)", named).execute();
+         tx\`INSERT INTO t VALUES (\${bytes})\`.execute();
+         named.$n = bytes[0] = 0;
+         await tx.file("insert.sql");
+         await elsewhere();
+         tx\`INSERT INTO t VALUES (9)\`.execute();
+         return { tx };
+       });
+       console.log((await sql\`SELECT n FROM t\`.values()).join());
+       return ended;
+     }).asyncJoin().then(({ tx }) => tx\`SELECT 1\`).catch(error => console.log(error.message));`,
+    ["SyntaxError", "1,2,3,4,5,6,7,8,9", "cannot run a query after its transaction or savepoint ended"],
+  );
+
   prints(
     "a transaction that it leaves open says why it fails",
     `const message = (type, body) => type + "\\0\\0\\0" + String.fromCharCode(body.length + 4) + body;
@@ -153,12 +220,16 @@ describe("the event loop of a thread", () => {
      const url = "postgres://user@127.0.0.1:" + server.port + "/db?sslmode=disable";
      const joined = Promise.withResolvers();
      for (const callback of [() => joined.promise, transaction => transaction.unsafe("hang up")]) {
-       const error = await new Thread(() => new Bun.SQL(url, { max: 1 }).begin(callback).catch(error => error)).asyncJoin();
+       const error = await new Thread(async () => {
+         const sql = await new Bun.SQL(url, { max: 1 }).connect();
+         sql.options.connectionTimeout = 1;
+         return sql.begin(callback).catch(error => error);
+       }).asyncJoin();
        joined.resolve();
        console.log(error.code, error.message);
      }`,
     [
-      "ERR_POSTGRES_CONNECTION_CLOSED Connection closed because its thread has ended. A promise that another thread settles doesn't keep a thread alive",
+      "ERR_POSTGRES_CONNECTION_CLOSED Connection closed because its thread has ended. A promise that another thread settles doesn't keep a thread alive, and an idle transaction only does for connectionTimeout",
       "ERR_POSTGRES_CONNECTION_CLOSED Connection closed",
     ],
   );

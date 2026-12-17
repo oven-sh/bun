@@ -255,6 +255,36 @@ function returnToThreadOf(marked: object) {
   return { then: (resolve: () => void) => callOnThreadOf(marked, resolve) };
 }
 
+/** Calls for the thread that marked `owner`. That makes them in a task, or sooner with `drain`, so as not to overtake them. */
+class CallQueue {
+  owner: object;
+  calls: (() => void)[] | undefined = undefined;
+
+  constructor(owner: object) {
+    this.owner = owner;
+  }
+
+  add(call: () => void): void {
+    exclusively(() => pushAtomically((this.calls ??= []), call));
+    // Once the caller has added its handlers, so that they run on that thread too.
+    Promise.$resolve().$then(() => callOnThreadOf(this.owner, () => this.drain()));
+  }
+
+  drain(): void {
+    if (this.calls === undefined) return;
+    const calls = exclusively(() => {
+      const found = this.calls!;
+      this.calls = undefined;
+      return found;
+    });
+    for (let i = 0; i < calls.length; i++) calls[i]();
+  }
+}
+
+function createCallQueue(owner: object): CallQueue {
+  return new CallQueue(owner);
+}
+
 /** Whether it has an `$owningThread` for which `checkOwner` would throw. */
 function refusesThisThread(stream: any): boolean {
   const owner = stream.$owningThread;
@@ -451,7 +481,7 @@ function checkNotSpawned(what: string): void {
   if (onSpawnedThread()) throwConcurrentAccessError(`${what} can only be used on the main thread`);
 }
 
-export type { ThreadState };
+export type { CallQueue, ThreadState };
 
 export default {
   onSpawnedThread,
@@ -470,6 +500,7 @@ export default {
   iterateHere,
   thenHere,
   returnToThreadOf,
+  createCallQueue,
   refusesThisThread,
   cannotIterate,
   isEventOfOwnStream,

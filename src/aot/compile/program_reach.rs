@@ -117,7 +117,7 @@ enum Interest {
     Export(ModuleRef, Atom),
     CalledExport(ModuleRef, Atom),
     BoundExport(ModuleRef, Atom),
-    CalledBoundExport(ModuleRef, Atom),
+    CalledBoundExport(ModuleRef, Atom, Sym),
     /// The names that are read off the namespace are interests of their own.
     NamespaceExport(ModuleRef, Atom),
     EveryExport(ModuleRef),
@@ -237,6 +237,7 @@ struct FileUnits {
     keeps_module_object: AtomicBool,
     has_object_made_by_require: AtomicBool,
     this_positions: OnceLock<ThisPositions>,
+    fills_of_namespaces: FxHashMap<SymbolId, u32>,
 }
 
 impl FileUnits {
@@ -394,7 +395,6 @@ struct FileScan<'a, 's> {
     module: u32,
     known_members: KnownMemberValues,
     units_reached_together: Vec<(u32, u32)>,
-    fills_of_namespaces: FxHashMap<SymbolId, u32>,
     units_placed_by_text: Vec<(u32, u32)>,
     units_of_private_names: FxHashMap<PrivateNameId, u32>,
     units_of_references: RefCell<Vec<u32>>,
@@ -424,7 +424,6 @@ impl<'a, 's> FileScan<'a, 's> {
             module: 0,
             known_members: KnownMemberValues::default(),
             units_reached_together: Vec::new(),
-            fills_of_namespaces: FxHashMap::default(),
             units_placed_by_text: Vec::new(),
             units_of_private_names: FxHashMap::default(),
             units_of_references: RefCell::new(Vec::new()),
@@ -697,7 +696,7 @@ impl<'a, 's> FileScan<'a, 's> {
         let is_exported = self.bound.is_named_by_export(namespace)
             || !self.bound.symbol(namespace).export_symbol.is_none();
         let unit = self.units.unit_of_symbol[&namespace];
-        let others = self.fills_of_namespaces.insert(namespace, fill);
+        let others = self.units.fills_of_namespaces.insert(namespace, fill);
         if is_exported || others.is_some() {
             let fills = [Some(fill), others].into_iter().flatten();
             self.units_reached_together
@@ -1233,13 +1232,17 @@ impl<'a, 's> FileScan<'a, 's> {
         name: Atom,
     ) -> Interest {
         let binding = self.input.graph.member_binding(self.file, member);
-        let is_variable =
-            self.input.makes_executable && matches!(binding, Some(ImportBinding::Variable(_)));
-        match (self.is_called(member), is_variable) {
-            (false, false) => Interest::Export(module, name),
-            (true, false) => Interest::CalledExport(module, name),
-            (false, true) => Interest::BoundExport(module, name),
-            (true, true) => Interest::CalledBoundExport(module, name),
+        let variable = match binding {
+            Some(ImportBinding::Variable(variable)) if self.input.makes_executable => {
+                Some(variable)
+            }
+            _ => None,
+        };
+        match (self.is_called(member), variable) {
+            (false, None) => Interest::Export(module, name),
+            (true, None) => Interest::CalledExport(module, name),
+            (false, Some(_)) => Interest::BoundExport(module, name),
+            (true, Some(variable)) => Interest::CalledBoundExport(module, name, variable),
         }
     }
 
@@ -1543,7 +1546,7 @@ impl<'a, 's> FileScan<'a, 's> {
                     self.add_interest(reference, interest);
                 }
             }
-            if let Some(&fill) = self.fills_of_namespaces.get(&symbol)
+            if let Some(&fill) = self.units.fills_of_namespaces.get(&symbol)
                 && names_spread.is_none()
                 && !self.stands_in_front_of_variable(reference)
             {
@@ -1605,7 +1608,7 @@ impl<'a, 's> FileScan<'a, 's> {
                 if let Interest::Export(module, _)
                 | Interest::CalledExport(module, _)
                 | Interest::BoundExport(module, _)
-                | Interest::CalledBoundExport(module, _)
+                | Interest::CalledBoundExport(module, _, _)
                 | Interest::EveryExport(module) = interest
                     && let Some(imported_from) = self.find_module_imported_from(symbol)
                     && module_with_code(imported_from) != module_with_code(module)
@@ -1644,7 +1647,7 @@ impl<'a, 's> FileScan<'a, 's> {
         let read_without_expression = analysis.bindings_read_without_expression(hir, bound);
         for binding in read_without_expression {
             if let Binding::Symbol(symbol) = binding {
-                if let Some(&fill) = self.fills_of_namespaces.get(&symbol) {
+                if let Some(&fill) = self.units.fills_of_namespaces.get(&symbol) {
                     self.units.interests[TOP_LEVEL as usize].push(Interest::Piece(fill));
                 }
                 self.add_name_that_is_no_expression(symbol);
@@ -3624,6 +3627,11 @@ impl Reacher<'_, '_, '_> {
             .and_then(|units| units.find_unit(files.hir(file), files.bound(file), id));
         walk.bound_variables.insert(defined);
         self.reach_region(file, unit.map_or(TOP_LEVEL, |unit| unit + 1));
+        let fill = (walk.files[file.idx()].as_ref())
+            .and_then(|units| units.fills_of_namespaces.get(&id).copied());
+        if let Some(fill) = fill {
+            self.run_region(file, fill + 1);
+        }
         walk.can_read_this(defined)
     }
 
@@ -4145,16 +4153,10 @@ impl Reacher<'_, '_, '_> {
             Interest::BoundExport(module, name) => {
                 self.reach_bound_export(module, name);
             }
-            Interest::CalledBoundExport(module, name) => {
-                let can_read_this = self.reach_bound_export(module, name);
-                let (graph, atoms) = (walk.input.graph, &walk.input.files.atoms);
-                match graph.find_export(module_with_code(module), name, atoms) {
-                    ExportLookup::Found(ExportBinding::Variable(defined)) => {
-                        self.call_off_namespace(defined, module, can_read_this);
-                    }
-                    _ if can_read_this => self.reach_every_export(module),
-                    _ => {}
-                }
+            Interest::CalledBoundExport(module, name, defined) => {
+                self.reach_bound_export(module, name);
+                let can_read_this = self.reach_binding(defined);
+                self.call_off_namespace(defined, module, can_read_this);
             }
             Interest::NamespaceExport(module, name) => {
                 let module = module_with_code(module);

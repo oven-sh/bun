@@ -20,6 +20,8 @@ pub enum RuntimeValueKind {
 pub enum DefineValue<'s> {
     Constant(Constant),
     GlobalPath(&'s [Atom]),
+    /// `this` or `import.meta`, which nothing can be assigned to.
+    Syntax(&'s [Atom]),
     Data(&'s DataValue<'s>),
     RuntimeValue(RuntimeValueKind),
     RuntimeConstant(Constant),

@@ -355,9 +355,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let expr = *e;
         let mut e_ = expr.data.e_template().expect("infallible: variant checked");
         if let Some(tag) = e_.tag.as_mut() {
+            let was_name = matches!(tag.expr.data, Data::EIdentifier(..));
             p.visit_callee(&mut tag.expr, &mut tag.kind, UsedAs::TemplateTag);
             // Only what the linker can turn into "import_ns.tag", as in `visit_callee`
-            if p.options.bundle
+            if was_name
+                && p.options.bundle
                 && p.is_in_parameter_list()
                 && !tag.expr.has_value_for_this_in_call()
             {
@@ -514,7 +516,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(self.new_expr(E::Undefined {}, loc))
     }
 
-    /// No parentheses are added there: libraries end the list at the first ")" of `fn.toString()`.
+    /// No parentheses are added to a name there: libraries end the list at the first ")" of `fn.toString()`.
     fn is_in_parameter_list(&self) -> bool {
         self.current_scope.kind == js_ast::scope::Kind::FunctionArgs
     }

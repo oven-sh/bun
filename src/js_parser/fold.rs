@@ -451,10 +451,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 if found.is_inside_with_scope || !found.r#ref.eql(p.require_ref) {
                                     return None;
                                 }
-                                // Keeps the file CommonJS
-                                p.record_usage(p.require_ref);
                             }
                             p.ignore_usage(p.module_ref);
+                            // Keeps the file CommonJS
+                            p.record_usage(p.require_ref);
                             return Some(p.value_for_require(name_loc));
                         } else if !p.commonjs_named_exports_deoptimized && name == b"exports" {
                             if p.is_module_hidden {

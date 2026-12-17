@@ -98,11 +98,13 @@ bun_core::declare_scope!(cache, visible);
 /// Version 60: Reading a method of `import.meta.hot` does not remove the next call.
 /// Version 61: The parser and the printer follow esbuild 0.28.
 /// Version 62: A variable named `undefined` does not change how `NaN` is printed.
-/// Version 63: `module.require()` stays next to another variable named `require`.
-/// Version 64: A `require()` in dead code is printed as `null`.
-/// Version 65: Fixes to the parser of version 61.
-/// Version 66: More fixes to the parser of version 61, among them decorators and defines read with `?.`.
-const EXPECTED_VERSION: u32 = 66;
+/// Version 63: The source map has the position of the call of an immediately called function.
+/// A call of `module.require` makes a file CommonJS, and "type": "commonjs" in package.json is not for `.mjs` and `.mts` files.
+/// Version 64: `module.require()` stays next to another variable named `require`.
+/// Version 65: A `require()` in dead code is printed as `null`.
+/// Version 66: Fixes to the parser of version 61.
+/// Version 67: More fixes to the parser of version 61, among them decorators and defines read with `?.`.
+const EXPECTED_VERSION: u32 = 67;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

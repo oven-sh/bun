@@ -42,7 +42,8 @@ impl<'s> FoldInputs<'s> {
         });
         let names_in_place: Vec<PathInPlace<'s>> = (options.defines.iter())
             .filter_map(|define| match define.value {
-                DefineValue::GlobalPath(&[first_name, ref rest @ ..]) => Some(PathInPlace {
+                DefineValue::GlobalPath(&[first_name, ref rest @ ..])
+                | DefineValue::Syntax(&[first_name, ref rest @ ..]) => Some(PathInPlace {
                     path: define.path,
                     first_name,
                     is_one_name: rest.is_empty(),
@@ -129,7 +130,7 @@ impl<'s> FoldInputs<'s> {
                     continue;
                 }
                 match self.value_of(state) {
-                    Some(DefineValue::GlobalPath(_)) => return Some(true),
+                    Some(DefineValue::GlobalPath(_) | DefineValue::Syntax(_)) => return Some(true),
                     Some(_) => return Some(bound.get_assignment_target(hir, e).is_none()),
                     None => {}
                 }
@@ -266,9 +267,10 @@ impl<'s> FoldInputs<'s> {
             DefineValue::Constant(constant) | DefineValue::RuntimeConstant(constant) => {
                 Some(constant)
             }
-            DefineValue::GlobalPath(_) | DefineValue::Data(_) | DefineValue::RuntimeValue(_) => {
-                None
-            }
+            DefineValue::GlobalPath(_)
+            | DefineValue::Syntax(_)
+            | DefineValue::Data(_)
+            | DefineValue::RuntimeValue(_) => None,
         }
     }
 }

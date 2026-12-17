@@ -621,7 +621,7 @@ describe.concurrent("in a file that a test imports", () => {
           test("print", () => console.log(JSON.stringify([from])));
         `,
         },
-        ["hoist.test.ts", "from.test.ts"],
+        ["--isolate", "hoist.test.ts", "from.test.ts"],
       ),
     ).toEqual([[true], [true]]);
   });

@@ -1733,7 +1733,10 @@ impl SectionParser<'_> {
         }
 
         if let Some(offline) = install_obj.get(b"offline") {
-            install.offline = Some(self.expect_bool(&offline)?);
+            let Some(value) = offline.as_bool() else {
+                return self.expected(&offline, ExprTag::EBoolean);
+            };
+            install.offline = Some(value);
         }
 
         Ok(())

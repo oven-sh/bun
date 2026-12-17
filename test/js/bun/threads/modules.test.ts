@@ -1377,3 +1377,160 @@ prints(
   },
   ["ERR_VM_MODULE_NOT_MODULE"],
 );
+
+describe("a file that is required as a path and imported", () => {
+  const importedTwice = (result: string) => `
+    const path = require("./file.cjs", { type: "file" });
+    // Its names are listed after it has run and before it has a record.
+    const main = Thread.current;
+    const letMainImport = () => Thread.current === main || (signal("has run"), until("imported"));
+    globalThis.slow = exports => new Proxy(exports, { ownKeys: it => (letMainImport(), Reflect.ownKeys(it)) });
+    const other = new Thread(() => import("./file.cjs"));
+    until("has run");
+    import("./file.cjs").then(async ours => {
+      signal("imported");
+      const theirs = await other.join();
+      print(${result});
+    });`;
+
+  prints(
+    "runs once for two threads",
+    {
+      "main.cjs": importedTwice(`[runs, ours.value, theirs.value, require("./file.cjs") === path]`),
+      "file.cjs": `ran("file"); module.exports = slow({ value: 1 });`,
+    },
+    [{ file: 1 }, 1, 1, true],
+  );
+
+  prints(
+    "keeps its source map",
+    {
+      "main.cjs": importedTwice(`[ours.wasMapped, ours.isMapped()]`),
+      // The map that has been read stays in use, unless the second import replaces it.
+      "file.cjs": `// @bun @bun-cjs
+(function(exports, require, module, __filename) { const isMapped = () => new Error().stack.includes("original.js");
+  module.exports = slow({ wasMapped: isMapped(), isMapped });
+  require("node:fs").rmSync(__filename + ".map", { force: true });
+})
+//# sourceMappingURL=file.cjs.map`,
+      "file.cjs.map": JSON.stringify({ version: 3, sources: ["original.js"], sourcesContent: [""], mappings: ";AAAA" }),
+    },
+    [true, true],
+  );
+
+  prints(
+    "rejects every import if it throws",
+    {
+      "main.cjs": `
+        const path = require("./file.cjs", { type: "file" });
+        const load = options => import(path, options).then(() => "loaded", error => error.message);
+        Promise.all(inParallel(() => load())).then(async all => print([all, await load({ with: { type: "js" } })]));`,
+      "file.cjs": `exports.value = 1; until("all", 4); throw new Error("thrown");`,
+    },
+    [four("thrown"), "thrown"],
+  );
+
+  prints(
+    "has its exports if another thread evicts and requires it after the fetch",
+    {
+      "main.cjs": `require("./both.mjs");`,
+      "both.mjs": `import "./evict.cjs"; import * as file from "./file.cjs"; print(Object.keys(file));`,
+      "evict.cjs": `
+        const path = require.resolve("./file.cjs");
+        onThread(() => (delete require.cache[path], require(path, { type: "file" })));`,
+      "file.cjs": `exports.value = 1;`,
+    },
+    ["default", "value"],
+  );
+
+  prints(
+    "does not run inside itself",
+    {
+      "main.cjs": `onThread(() => {}); import("./file.cjs").then(() => print(runs));`,
+      "file.cjs": `
+        ran("file");
+        delete require.cache[__filename];
+        exports.path = require(__filename, { type: "file" });
+        require("./back.mjs");`,
+      "back.mjs": `import "./file.cjs";`,
+    },
+    { file: 1 },
+  );
+
+  prints(
+    "is not mistaken for another with the same entry in require.cache",
+    {
+      "main.cjs": `
+        onThread(() => {});
+        const a = require("./a.cjs", { type: "file" }), b = require.resolve("./b.cjs");
+        require.cache[b] = require.cache[a];
+        import(b).then(async ({ name }) => print([name, (await import(a)).name]));`,
+      "a.cjs": `exports.name = "a";`,
+      "b.cjs": `exports.name = "b";`,
+    },
+    ["b", "a"],
+  );
+
+  prints(
+    "is not shared with a graph that has the same entry in its require.cache",
+    {
+      "main.cjs": `
+        onThread(() => {});
+        const path = require("./file.cjs", { type: "file" }), graph = new Bun.ModuleGraph();
+        graph.import(require.resolve("./cache.cjs")).then(async ({ cache }) => {
+          cache[path] = require.cache[path];
+          const theirs = await graph.import(path), ours = await import(path);
+          print([theirs.value, ours.value, theirs.default === ours.default]);
+        });`,
+      "cache.cjs": `exports.cache = require.cache;`,
+      "file.cjs": `exports.value = 1;`,
+    },
+    [1, 1, false],
+  );
+
+  prints(
+    "runs again for its import of itself if it throws",
+    {
+      "main.cjs": `
+        onThread(() => {});
+        require("./file.cjs", { type: "file" });
+        caught(() => require("./outer.mjs"));
+        inner.then(Object.keys, error => error.message).then(result => print([runs, result]));`,
+      "outer.mjs": `import "./file.cjs";`,
+      "file.cjs": `ran("file"); globalThis.inner ??= import(__filename, { with: { type: "js" } }); throw new Error("thrown");`,
+    },
+    [{ file: 2 }, "thrown"],
+  );
+
+  prints(
+    "does not run again on a thread that starts later",
+    {
+      "main.cjs": `
+        const path = require("./file.cjs", { type: "file" });
+        Promise.all([import(path), import(path)]).then(async ([ours]) => {
+          const theirs = await onThread(() => import(path, { with: { type: "js" } }));
+          print([runs, theirs.value, theirs.default === ours.default]);
+        });`,
+      "file.cjs": `ran("file"); exports.value = 1;`,
+    },
+    [{ file: 1 }, 1, true],
+  );
+
+  prints(
+    "keeps its source map if it is fetched twice before the first thread starts",
+    {
+      "main.cjs": `require("./file.cjs", { type: "file" }); require("./all.mjs");`,
+      "all.mjs": `
+        import "./start.cjs";
+        import a from "./file.cjs";
+        import b from "./file.cjs" with { type: "js" };
+        print([a, b].map(error => error().stack.includes("original.js")));`,
+      "start.cjs": `module.exports = onThread(() => {});`,
+      "file.cjs": `// @bun @bun-cjs
+(function(exports, require, module) { module.exports = () => new Error(); })
+//# sourceMappingURL=file.cjs.map`,
+      "file.cjs.map": JSON.stringify({ version: 3, sources: ["original.js"], sourcesContent: [""], mappings: ";AAAA" }),
+    },
+    [true, true],
+  );
+});

@@ -497,9 +497,7 @@ impl<'bump> ParsedComponent<'bump> {
             ParsedComponent::Length(v) => ParsedComponent::Length(v.deep_clone()),
             ParsedComponent::Number(v) => ParsedComponent::Number(*v),
             ParsedComponent::Percentage(v) => ParsedComponent::Percentage(*v),
-            ParsedComponent::LengthPercentage(v) => {
-                ParsedComponent::LengthPercentage(v.deep_clone())
-            }
+            ParsedComponent::LengthPercentage(v) => ParsedComponent::LengthPercentage(v.clone()),
             ParsedComponent::Color(v) => ParsedComponent::Color(v.deep_clone(bump)),
             ParsedComponent::Image(v) => ParsedComponent::Image(v.deep_clone(bump)),
             ParsedComponent::Url(v) => ParsedComponent::Url(v.deep_clone(bump)),

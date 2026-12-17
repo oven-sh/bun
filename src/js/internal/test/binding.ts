@@ -16,22 +16,19 @@ const newRawSocketFd: (ipv6: boolean, stream: boolean) => number = $bindgen("udp
 const listenRawFd: (fd: number) => void = $bindgen("udp_socket.bind.ts", "dgramListenFd");
 const closeRawFd: (fd: number) => void = $bindgen("udp_socket.bind.ts", "dgramCloseFd");
 
-// Just enough of internalBinding('tcp_wrap').TCP for vendored dgram tests to
-// produce a listening stream descriptor and assert it gets rejected.
-class TestTCPWrap {
-  #fd = -1;
+const boundHandle = require("internal/net/bound_handle");
 
-  constructor(_type: number) {
-    this.#fd = newRawSocketFd(false, true);
-  }
-
-  get fd() {
-    return this.#fd;
-  }
+// listen() is for vendored dgram tests, which assert that a listening stream descriptor gets rejected.
+class TestTCPWrap extends boundHandle.TCP {
+  #hasRawFd = false;
 
   listen() {
     try {
-      listenRawFd(this.#fd);
+      if (this.fd === -1) {
+        this.fd = newRawSocketFd(false, true);
+        this.#hasRawFd = true;
+      }
+      listenRawFd(this.fd);
       return 0;
     } catch (err) {
       return typeof (err as ErrnoError | null | undefined)?.errno === "number" && (err as ErrnoError).errno < 0
@@ -40,17 +37,19 @@ class TestTCPWrap {
     }
   }
 
-  close() {
-    if (this.#fd >= 0) {
-      closeRawFd(this.#fd);
-      this.#fd = -1;
+  close(callback?: () => void) {
+    if (this.#hasRawFd) {
+      closeRawFd(this.fd);
+      this.fd = -1;
+      this.#hasRawFd = false;
     }
+    super.close(callback);
   }
 }
 
 // The prototype is that of the `_handle` of a net.Socket, whose methods vendored tests replace.
-function TCP(type: number) {
-  return new TestTCPWrap(type);
+function TCP() {
+  return new TestTCPWrap();
 }
 TCP.prototype = Object.getPrototypeOf($bindgen("node_net_binding.bind.ts", "newDetachedSocket")(false));
 
@@ -77,14 +76,13 @@ function internalBinding(name: string) {
       return {
         trace: agent.trace,
         isTraceCategoryEnabled: agent.isTraceCategoryEnabled,
-        getCategoryEnabledBuffer: agent.getCategoryEnabledBuffer,
       };
     case "inspector":
       return {
         isEnabled: () => require("node:inspector").url() !== undefined,
       };
     case "timers":
-      return { getLibuvNow: $bindgen("Timer.bind.ts", "timerClockMs") };
+      return require("internal/timer_clock");
     case "async_wrap":
       return {
         Providers: require("node:async_hooks").asyncWrapProviders,
@@ -159,6 +157,8 @@ function internalBinding(name: string) {
       return { UDP: require("internal/dgram").UDP };
     case "tcp_wrap":
       return { TCP, constants: { SOCKET: 0, SERVER: 1 } };
+    case "pipe_wrap":
+      return { Pipe: boundHandle.Pipe, constants: { SOCKET: 0, SERVER: 1, IPC: 2 } };
     case "stream_wrap":
     case "tty_wrap":
       return process.binding(name);

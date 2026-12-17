@@ -19,6 +19,13 @@ export const startedAsNode = b.fn({ returns: b.bool });
 /** The flags that `NODE_OPTIONS` and the config file hold, each in one string. */
 export const presetArgs = b.fn({ returns: b.array(b.string) });
 
+export const splitNodeOptionsForTesting = b.fn({
+  args: { text: b.string.utf8 },
+  returns: b.array(b.string),
+  capability: "js",
+  throws: true,
+});
+
 export const isConfiguredByEnvironment = b.fn({ returns: b.bool });
 
 export const trustsWorkingDirectory = b.fn({ returns: b.bool });

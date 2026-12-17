@@ -4,6 +4,7 @@ const { validateString } = require("internal/validators");
 const NodeEventTarget = $bindgen("EventTarget.bind.ts", "NodeEventTarget");
 const eventNames = $bindgen("EventTarget.bind.ts", "eventNames") as (target: EventTarget) => string[];
 const kWeakHandler = $bindgen("EventTarget.bind.ts", "weakHandlerSymbol")() as symbol;
+const { addEventListener, removeEventListener } = EventTarget.prototype;
 
 type Listener = ((...args: any[]) => unknown) | { handleEvent(arg: any): unknown };
 
@@ -83,12 +84,28 @@ function defineNodeEventTargetMethods(standIn: EventTarget, target: EventTarget)
   }
 }
 
+/** The getter and the setter of an `on<type>` attribute: https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-idl-attributes */
+function eventHandlerAccessors(target: EventTarget, type: string) {
+  let handler: any = null;
+  function listener(event: unknown) {
+    if ($isCallable(handler)) handler.$call(target, event);
+  }
+  return {
+    get: () => handler,
+    set(value: unknown) {
+      handler = $isObject(value) ? value : null;
+      (handler === null ? removeEventListener : addEventListener).$call(target, type, listener);
+    },
+  };
+}
+
 export default {
   Event,
   CustomEvent,
   EventTarget,
   NodeEventTarget,
   defineNodeEventTargetMethods,
+  eventHandlerAccessors,
   eventNames,
   kWeakHandler,
 };

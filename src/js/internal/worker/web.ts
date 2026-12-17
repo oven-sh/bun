@@ -5,7 +5,7 @@ const { converters, createDictionaryConverter, createEnumConverter } = require("
 const resolveWorkerURL = $bindgen("node_util_binding.bind.ts", "resolveWorkerURL");
 const scriptFromURL = $bindgen("node_util_binding.bind.ts", "scriptFromURL");
 const workerWithoutScript = $bindgen("Worker.bind.ts", "workerWithoutScript");
-const { addEventListener, removeEventListener, dispatchEvent } = EventTarget.prototype;
+const { addEventListener, dispatchEvent } = EventTarget.prototype;
 
 interface Script {
   kind: "web";
@@ -134,20 +134,8 @@ function installGlobalScope({ url, type, name, source }: Script) {
   }
 
   function defineEventHandler(constructor: Function, eventType: string) {
-    let handler: any = null;
-    function listener(event: unknown) {
-      if ($isCallable(handler)) handler.$call(scope, event);
-    }
-    defineAttribute(
-      constructor,
-      scope,
-      `on${eventType}`,
-      () => handler,
-      value => {
-        handler = $isObject(value) ? value : null;
-        (handler === null ? removeEventListener : addEventListener).$call(scope, eventType, listener);
-      },
-    );
+    const { get, set } = require("internal/event_target").eventHandlerAccessors(scope, eventType);
+    defineAttribute(constructor, scope, `on${eventType}`, get, set);
   }
 
   function defineOperations(constructor: Function, operations: object) {

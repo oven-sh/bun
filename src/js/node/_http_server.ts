@@ -3136,7 +3136,7 @@ function onConnectionClosed(this: any, tracked, left, head) {
       flushPendingFinish.$call(message);
       socket[kFinishedAtClose] = message;
     } else if (!socket.destroyed) {
-      failHeldCallbacks(message, message[kErrored] ?? socket.errored);
+      failHeldCallbacks(message, message[kErrored] || socket.errored);
     } else {
       setImmediate(failRemainingHeldCallbacks, message, socket);
     }
@@ -3861,7 +3861,19 @@ ServerResponse.prototype.uncork = function uncork() {
   socket?.uncork();
   // What follows the last uncork() is a chunk of its own.
   if (this[kAccountingFlushScheduled] && !socket?.writableCorked) this[kAccountingFlushScheduled] = false;
+  flushWrittenOutput(this);
 };
+
+function flushWrittenOutput(res) {
+  const handle = res[kHandle];
+  if (handle?.keepWrites() && !res[kSocket]?.writableCorked) handle.flushWritten();
+}
+
+// From such a write on, Node keeps a chunked response, head and all, from the socket until uncork() or the next tick.
+// https://github.com/nodejs/node/blob/v26.12.1/lib/_http_outgoing.js (write_)
+function startsChunkBuffer(res, chunk) {
+  return !res._headerSent && !!chunk?.length && !res[kSocket]?.writableCorked;
+}
 
 // The native handle bypasses socket.write(). If the user replaced that method, drop the handle and write through the socket, as Node does.
 function resolveWriteHandle(res) {
@@ -3926,13 +3938,17 @@ function failHeldCallbacks(res, error) {
 }
 // The response normally fails its held callbacks before 'close', unless the user removed the socket's listeners.
 function failRemainingHeldCallbacks(res, socket) {
-  if (res[kPendingFinish] !== undefined) failHeldCallbacks(res, res[kErrored] ?? socket.errored);
+  if (res[kPendingFinish] !== undefined) failHeldCallbacks(res, res[kErrored] || socket.errored);
 }
 
 // What the callback writes is a chunk of its own.
 function afterWriteNT(res, callback) {
   if (res[kAccountingFlushScheduled]) res[kAccountingFlushScheduled] = false;
-  callback();
+  if (res[kHandle]?.keepWrites() === false) {
+    callback(res[kErrored] || res[kSocket]?.errored || $ERR_STREAM_DESTROYED("write"));
+  } else {
+    callback();
+  }
 }
 
 ServerResponse.prototype._ended = false;
@@ -4280,6 +4296,7 @@ ServerResponse.prototype.write = function (chunk, encoding, callback) {
     return true;
   }
 
+  const startsBuffer = !!callback && startsChunkBuffer(this, chunk);
   if (this[kAccountingFlushScheduled]) handle.joinNextChunk();
   const result = writeToHandle(this, handle, chunk, encoding, strictContentLength(this, hadHeader, false));
 
@@ -4303,7 +4320,7 @@ ServerResponse.prototype.write = function (chunk, encoding, callback) {
   this._callPendingCallbacks();
   if (callback) {
     // A write callback reports that its bytes reached the socket: uncork them before the callback can destroy the response.
-    handle.flushHeaders();
+    handle.flushForCallback(startsBuffer);
     if (handle.bufferedAmount > 0) {
       this[kPendingCallbacks].push(callback);
       handle.onwritable = allowWritesToContinue.bind(this);
@@ -4440,6 +4457,7 @@ ServerResponse.prototype._send = function (data, encoding, callback, _byteLength
   const hadHeader = !!this._header;
   if (!hadHeader) validateImplicitHead(this);
   const result = writeToHandle(this, handle, data, encoding, strictContentLength(this, hadHeader, false));
+  handle.keepWrites();
   if (result >= 0) return;
   if (holdsOutput(handle)) afterHeldWrite(this, handle, callback);
   else if (callback) handle.onwritable = callback;
@@ -4544,7 +4562,9 @@ ServerResponse.prototype.destroy = function (err?: Error) {
   // is undefined) so `res.errored` reports it, and forward it to the socket.
   this[kErrored] = err;
   if (handle) {
-    handle.abort();
+    // A tick has passed since the last write, so Node has sent it.
+    if (this[kAccountingFlushScheduled] === false) flushWrittenOutput(this);
+    handle.abort(!!this[kSocket]?.writableCorked);
   }
   const socket = this[kSocket];
   if (socket) {
@@ -4559,7 +4579,7 @@ ServerResponse.prototype.emit = function (event) {
   if (event === "close") {
     const callback = this[kPendingFinish];
     if (callback !== undefined) {
-      failHeldCallbacks(this, this[kErrored] ?? this[kSocket]?.errored);
+      failHeldCallbacks(this, this[kErrored] || this[kSocket]?.errored);
       process.nextTick(emitClose, this);
       return false;
     }
@@ -4590,7 +4610,7 @@ ServerResponse.prototype.flushHeaders = function () {
   }
   if (!handle) return OutgoingMessagePrototype.flushHeaders.$call(this);
   // Should be idempotent.
-  if (this._headerSent) return;
+  if (this._headerSent) return flushWrittenOutput(this);
 
   // Called from a replaced writeHead() that end() is driving. end() sends the head with the body, like Node's corked end().
   if (this[kImplicitHeaderFromEnd]) return;

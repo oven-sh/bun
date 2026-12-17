@@ -146,6 +146,10 @@ export default b.declarations(
       "stringToFlagsForTesting",
     ),
   ),
+  extendAll(
+    ["InternalForTesting", "NodeOptions"],
+    ...nativeBindings("Bindgen", "node_options_binding.bind.ts", "splitNodeOptionsForTesting"),
+  ),
   extendAll(["InternalForTesting", "Archive"], ...nativeBindings("Bindgen", "pack_command.bind.ts", "readTarball")),
   extendAll(
     ["InternalForTesting"],

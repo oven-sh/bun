@@ -11,9 +11,6 @@ const {
   emitEvent,
   emitEventWithArgs,
 } = require("internal/trace_event_recorder");
-// Live one-byte views handed out by getCategoryEnabledBuffer(); byte 0 is 1
-// while the category is enabled.
-const categoryBuffers = new Map<string, Uint8Array>();
 // Categories that were enabled at least once (for one-shot synthetic events).
 const everEnabled = new Set<string>();
 
@@ -74,8 +71,6 @@ function enableCategoriesImpl(categories: string[]) {
     if (refs === undefined) {
       categoryRefs.$set(category, 1);
       everEnabled.$add(category);
-      const buffer = categoryBuffers.$get(category);
-      if (buffer) buffer[0] = 1;
     } else {
       categoryRefs.$set(category, refs + 1);
     }
@@ -103,8 +98,6 @@ function disableCategories(categories: string[]) {
     if (refs === undefined) continue;
     if (refs <= 1) {
       categoryRefs.$delete(category);
-      const buffer = categoryBuffers.$get(category);
-      if (buffer) buffer[0] = 0;
     } else {
       categoryRefs.$set(category, refs - 1);
     }
@@ -115,16 +108,6 @@ function disableCategories(categories: string[]) {
 function getEnabledCategories(): string | undefined {
   if (categoryRefs.size === 0) return undefined;
   return $Array.from(categoryRefs.$keys()).join(",");
-}
-
-function getCategoryEnabledBuffer(category: string): Uint8Array {
-  let buffer = categoryBuffers.$get(category);
-  if (!buffer) {
-    buffer = new Uint8Array(1);
-    buffer[0] = categoryRefs.$has(category) ? 1 : 0;
-    categoryBuffers.$set(category, buffer);
-  }
-  return buffer;
 }
 
 // internalBinding('trace_events').trace(phase, cat, name, id, data) — phase is
@@ -868,7 +851,6 @@ export default {
   enableCategories,
   disableCategories,
   getEnabledCategories,
-  getCategoryEnabledBuffer,
   isTraceCategoryEnabled,
   isCategoryGroupEnabled,
   emitEvent,

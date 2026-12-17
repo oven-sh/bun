@@ -632,6 +632,13 @@ function nodeGetValidStdio(stdio, sync?: boolean) {
   return { stdio, ipc, ipcFd };
 }
 
+// Node's `target[kEvents]`, read from the native listeners.
+const kEvents = Symbol("kEvents");
+function getListenerCounts(this: EventTarget) {
+  const types: string[] = require("internal/event_target").eventNames(this);
+  return new Map(types.map(type => [type, { size: require("node:events").listenerCount(this, type) }]));
+}
+
 let cachedInternalChildProcess;
 
 // Userland access to node-internal modules for vendored node tests that
@@ -673,7 +680,10 @@ export const exposedInternals = {
   // Bun's real implementations, under the names node's tests import them by.
   "internal/validators": require("internal/validators"),
   "internal/util/inspect": require("internal/util/inspect"),
-  "internal/options": require("internal/options"),
+  "internal/options": {
+    ...require("internal/options"),
+    parseNodeOptionsEnvVar: $bindgen("node_options_binding.bind.ts", "splitNodeOptionsForTesting"),
+  },
   "internal/freelist": require("internal/freelist"),
   // Node's internal/fixed_queue module IS the FixedQueue class.
   "internal/fixed_queue": require("internal/fixed_queue").FixedQueue,
@@ -732,7 +742,31 @@ export const exposedInternals = {
   },
   "internal/perf/observe": { hasObserver: require("internal/shared").hasObserver },
   get "internal/event_target"() {
-    return require("internal/event_target");
+    const eventTarget = require("internal/event_target");
+    Object.defineProperty(EventTarget.prototype, kEvents, { __proto__: null, get: getListenerCounts });
+    return {
+      ...eventTarget,
+      kEvents,
+      defineEventHandler(target: EventTarget, name: string, type = name) {
+        const { get, set } = eventTarget.eventHandlerAccessors(target, type);
+        Object.defineProperty(target, `on${name}`, { __proto__: null, configurable: true, enumerable: true, get, set });
+      },
+    };
+  },
+  get "internal/trace_events"() {
+    const agent = require("internal/trace_events");
+    return { ...agent, categoryEnabledChecker: (category: string) => () => agent.isCategoryGroupEnabled(category) };
+  },
+  // The parser of fetch(), import() and new Worker().
+  "internal/data_url": {
+    dataURLProcessor({ href }: URL) {
+      const mimeType = $bindgen("node_util_binding.bind.ts", "mimeTypeFromDataURL")(href);
+      if (mimeType === undefined) return "failure";
+      return {
+        mimeType,
+        body: new Uint8Array($bindgen("node_util_binding.bind.ts", "bodyFromDataURL")(href) as Buffer),
+      };
+    },
   },
   get "internal/worker/js_transferable"() {
     require("internal/worker/transfer_streams");

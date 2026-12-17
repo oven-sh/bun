@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 bc288df8b14950973c3d4d84f649571777415d2eddbc07d919d9a8db425c399e.
+// Written against that file with the SHA-256 c61e21a7cef41779be7c0f7b8ba8f35a34d04adffa4f3972f96607029da64c24.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -3984,7 +3984,7 @@ function onConnectionClosed(
       flushPendingFinish.$call(message);
       socket[kFinishedAtClose] = message;
     } else if (!socket.destroyed) {
-      failHeldCallbacks(message, message[kErrored] ?? socket.errored);
+      failHeldCallbacks(message, message[kErrored] || socket.errored);
     } else {
       setImmediate(failRemainingHeldCallbacks, message, socket);
     }
@@ -5207,7 +5207,19 @@ ServerResponse.prototype.uncork = function uncork(this: $Node.ServerResponse) {
   socket?.uncork();
   // What follows the last uncork() is a chunk of its own.
   if (this[kAccountingFlushScheduled] && !socket?.writableCorked) this[kAccountingFlushScheduled] = false;
+  flushWrittenOutput(this);
 };
+
+function flushWrittenOutput(res: $Node.ServerResponse) {
+  const handle = res[kHandle];
+  if (handle?.keepWrites() && !res[kSocket]?.writableCorked) handle.flushWritten();
+}
+
+// From such a write on, Node keeps a chunked response, head and all, from the socket until uncork() or the next tick.
+// https://github.com/nodejs/node/blob/v26.12.1/lib/_http_outgoing.js (write_)
+function startsChunkBuffer(res: $Node.ServerResponse, chunk: $Node.HttpChunk | null | undefined) {
+  return !res._headerSent && !!chunk?.length && !res[kSocket]?.writableCorked;
+}
 
 // The native handle bypasses socket.write(). If the user replaced that method, drop the handle and write through the socket, as Node does.
 function resolveWriteHandle(res: $Node.ServerResponse) {
@@ -5283,13 +5295,17 @@ function failHeldCallbacks(res: $Node.ServerResponse, error: Error | null | unde
 }
 // The response normally fails its held callbacks before 'close', unless the user removed the socket's listeners.
 function failRemainingHeldCallbacks(res: $Node.ServerResponse, socket: $Node.HttpServerSocket) {
-  if (res[kPendingFinish] !== undefined) failHeldCallbacks(res, res[kErrored] ?? socket.errored);
+  if (res[kPendingFinish] !== undefined) failHeldCallbacks(res, res[kErrored] || socket.errored);
 }
 
 // What the callback writes is a chunk of its own.
 function afterWriteNT(res: $Node.ServerResponse, callback: $Node.HttpWriteCallback) {
   if (res[kAccountingFlushScheduled]) res[kAccountingFlushScheduled] = false;
-  callback();
+  if (res[kHandle]?.keepWrites() === false) {
+    callback(res[kErrored] || res[kSocket]?.errored || $ERR_STREAM_DESTROYED("write"));
+  } else {
+    callback();
+  }
 }
 
 ServerResponse.prototype._ended = false;
@@ -6276,6 +6292,7 @@ ServerResponse.prototype.write = function (
     return true;
   }
 
+  const startsBuffer = !!callback && startsChunkBuffer(this, chunk);
   if (this[kAccountingFlushScheduled]) handle.joinNextChunk();
   const result = writeToHandle(this, exchange, handle, chunk, encoding, strictContentLength(this, hadHeader, false));
 
@@ -6291,7 +6308,7 @@ ServerResponse.prototype.write = function (
 
   noteResponseWrite(this);
   this._callPendingCallbacks();
-  if (callback && !hasSentForCallback(this, handle, callback)) return false;
+  if (callback && !hasSentForCallback(this, handle, callback, startsBuffer)) return false;
 
   // Like in Node, bytes handed off in this turn count against the high water mark even if the transport took them: at the mark write() returns false and 'drain' follows.
   let written = 0;
@@ -6341,8 +6358,9 @@ function hasSentForCallback(
   res: $Node.ServerResponse,
   handle: $Node.NodeHTTPResponse,
   callback: $Node.HttpWriteCallback,
+  startsBuffer: boolean,
 ): boolean {
-  handle.flushHeaders();
+  handle.flushForCallback(startsBuffer);
   if (handle.bufferedAmount > 0) {
     addPendingCallback(res, callback);
     handle.onwritable = allowWritesToContinue.bind(res);
@@ -6502,6 +6520,7 @@ ServerResponse.prototype._send = function (
   const hadHeader = !!this._header;
   if (!hadHeader) validateImplicitHead(this);
   const result = writeToHandle(this, exchange, handle, data, encoding, strictContentLength(this, hadHeader, false));
+  handle.keepWrites();
   if (result >= 0) return;
   if (holdsOutput(handle)) afterHeldWrite(this, handle, callback);
   else if (callback) handle.onwritable = callback;
@@ -6668,7 +6687,9 @@ ServerResponse.prototype.destroy = function (this: $Node.ServerResponse, err?: E
   // is undefined) so `res.errored` reports it, and forward it to the socket.
   this[kErrored] = err;
   if (handle) {
-    handle.abort();
+    // A tick has passed since the last write, so Node has sent it.
+    if (this[kAccountingFlushScheduled] === false) flushWrittenOutput(this);
+    handle.abort(!!this[kSocket]?.writableCorked);
   }
   const socket = this[kSocket];
   if (socket) {
@@ -6684,7 +6705,7 @@ const responseEmit = (ServerResponse.prototype.emit = function (this: $Node.Serv
     const callback = this[kPendingFinish];
     if (callback !== undefined) {
       ("unlikely");
-      failHeldCallbacks(this, this[kErrored] ?? this[kSocket]?.errored);
+      failHeldCallbacks(this, this[kErrored] || this[kSocket]?.errored);
       process.nextTick(emitClose, this);
       return false;
     }
@@ -6718,7 +6739,7 @@ ServerResponse.prototype.flushHeaders = function (this: $Node.ServerResponse) {
   }
   if (!handle) return OutgoingMessagePrototype.flushHeaders.$call(this);
   // Should be idempotent.
-  if (this._headerSent) return;
+  if (this._headerSent) return flushWrittenOutput(this);
 
   // Called from a replaced writeHead() that end() is driving. end() sends the head with the body, like Node's corked end().
   if (this[kImplicitHeaderFromEnd]) return;
@@ -7138,6 +7159,7 @@ function writeInFullBehindHead(
     return true;
   }
 
+  const startsBuffer = !!callback && startsChunkBuffer(res, chunk);
   if (res[kAccountingFlushScheduled]) handle.joinNextChunk();
   const result = writeToHandle(res, exchange, handle, chunk, encoding, strictContentLength(res, hadHeader, false));
 
@@ -7151,7 +7173,7 @@ function writeInFullBehindHead(
 
   noteResponseWrite(res);
   res._callPendingCallbacks();
-  if (callback && !hasSentForCallback(res, handle, callback)) return false;
+  if (callback && !hasSentForCallback(res, handle, callback, startsBuffer)) return false;
 
   let written = 0;
   if (chunk) {

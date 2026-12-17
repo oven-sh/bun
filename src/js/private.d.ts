@@ -1587,6 +1587,7 @@ interface $BunModules {
   "internal/errors/error_source": $ModuleValue<typeof import("./internal/errors/error_source")>;
   "internal/test_runner/mock/mock": any;
   "internal/test_runner/mock_timers": $ModuleValue<typeof import("./internal/test_runner/mock_timers")>;
+  "internal/timer_clock": $ModuleValue<typeof import("./internal/timer_clock")>;
   "internal/timers": $ModuleValue<typeof import("./internal/timers")>;
   "internal/tls": $ModuleValue<typeof import("./internal/tls")>;
   "internal/tls_callbacks": $ModuleValue<typeof import("./internal/tls_callbacks")>;
@@ -2480,7 +2481,10 @@ declare namespace $Node {
     ): number;
     end(chunk?: HttpChunk | null, encoding?: string | null, callback?: undefined, strictContentLength?: number): number;
     flushHeaders(): void;
-    abort(): void;
+    flushForCallback(startsChunkBuffer: boolean): void;
+    flushWritten(): void;
+    keepWrites(): boolean;
+    abort(isSocketCorked: boolean): void;
   }
 
   /** The native class `NodeHTTPResponse` (src/runtime/server/NodeHTTPResponse.rs): one request and its response. */

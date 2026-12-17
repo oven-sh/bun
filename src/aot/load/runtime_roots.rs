@@ -28,6 +28,7 @@ pub(crate) struct RuntimeRoots {
     pub imports_cluster: bool,
     pub loads_events: bool,
     pub loads_path: bool,
+    pub loads_tls: bool,
     pub imports_uncompiled_code: bool,
     pub asks: RuntimeUses,
     pub holds_what_unseen_code_finds: bool,
@@ -301,6 +302,12 @@ pub(crate) fn collect_runtime_roots(
     let imports_cluster = modules.contains(&RuntimeModule::NodeCluster);
     modules.extend(&host_loaded_modules);
     let loads_events = modules.contains(&RuntimeModule::NodeEvents);
+    let loads_tls = modules.iter().any(|module| {
+        matches!(
+            module,
+            RuntimeModule::NodeTls | RuntimeModule::Node_tls_wrap
+        )
+    });
     let loads_path = modules.iter().any(|module| {
         matches!(
             module,
@@ -315,6 +322,7 @@ pub(crate) fn collect_runtime_roots(
         imports_cluster,
         loads_events,
         loads_path,
+        loads_tls,
         imports_uncompiled_code,
         holds_what_unseen_code_finds,
         holds_it_for_uses_of_files_alone: holds_what_unseen_code_finds

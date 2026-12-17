@@ -162,6 +162,11 @@ bitflags! {
         const PARKED                              = 1 << 7;
         /// The dispatch of a queued response threw. It's sent if it has ended by its turn.
         const DISPATCH_THREW                      = 1 << 8;
+        const WROTE_WITH_CALLBACK                 = 1 << 9;
+        /// Only as `node`, and only while Node would still have all of the output in the response's chunk buffer.
+        const CAN_FAIL_WRITES                     = 1 << 10;
+        /// `abort()` discarded writes whose callbacks are still to come.
+        const WRITES_FAILED                       = 1 << 11;
     }
 }
 
@@ -1878,18 +1883,38 @@ impl Chunk {
 }
 
 impl NodeHTTPResponse {
-    pub(crate) fn abort(&self, cx: &mut JsScope<'_>) {
+    pub(crate) fn abort(&self, cx: &mut JsScope<'_>, is_socket_corked: bool) {
         let global_object = cx.global();
         // A queued response has nothing on the connection. The connection closes at its turn.
         if self.is_done() || !self.flags.get().contains(Flags::CURRENT) {
             return;
         }
 
+        let flags = self.flags.get();
+        let fails_writes = flags
+            .contains(Flags::IN_LISTENER | Flags::WROTE_WITH_CALLBACK | Flags::CAN_FAIL_WRITES);
+        let discards = fails_writes || self.wrote_only_in_this_tick();
         // uws is parsing this socket: it delivers the rest of the read, then closes (on_abort runs then).
         if let Some(raw_response) = self.reader()
-            && raw_response.close_after_message_if_parsing(self.wrote_only_in_this_tick())
+            && raw_response.close_after_message_if_parsing(discards)
         {
+            if fails_writes {
+                self.update_flags(|f| f.insert(Flags::WRITES_FAILED));
+            }
             return;
+        }
+
+        // The close empties the cork buffer ahead of the flush that is owed.
+        let callback_reports_sent = flags.contains(Flags::WROTE_WITH_CALLBACK) && !is_socket_corked;
+        if self.auto_flush_ref.is_some()
+            && !self.is_socket_closed_or_closing()
+            && let Some(raw_response) = self.writer()
+            && (callback_reports_sent || !raw_response.state().is_body_ended_by_close())
+        {
+            raw_response.send_corked();
+            if self.is_done() {
+                return;
+            }
         }
 
         // Nothing has been sent yet, so send nothing, like Node. Ending the response here would write "200 OK".
@@ -2688,6 +2713,40 @@ impl NodeHTTPResponse {
         debug_assert!(removed);
     }
 
+    pub(crate) fn keep_writes(&self) -> bool {
+        self.update_flags(|f| f.remove(Flags::CAN_FAIL_WRITES));
+        !self.flags.get().contains(Flags::WRITES_FAILED)
+    }
+
+    pub(crate) fn flush_written(&self) {
+        if !self.is_done()
+            && !self.is_socket_closed_or_closing()
+            && let Some(raw_response) = self.writer()
+            && raw_response.is_corked()
+            && raw_response.state().is_http_write_called()
+            && !raw_response.state().is_body_ended_by_close()
+        {
+            self.register_auto_flush();
+        }
+    }
+
+    pub(crate) fn flush_for_callback(&self, starts_chunk_buffer: bool) {
+        self.flush_headers();
+        if self.flags.get().contains(Flags::WROTE_WITH_CALLBACK) {
+            return;
+        }
+        self.update_flags(|f| f.insert(Flags::WROTE_WITH_CALLBACK));
+        // No flush is owed for a write that has left already.
+        let can_fail = starts_chunk_buffer
+            && self.auto_flush_ref.is_some()
+            && self
+                .writer()
+                .is_some_and(|raw| raw.state().is_body_chunked());
+        if !can_fail {
+            self.keep_writes();
+        }
+    }
+
     pub(crate) fn flush_headers(&self) {
         if !self.is_socket_closed_or_closing() {
             if let Some(raw_response) = self.writer() {
@@ -2938,10 +2997,12 @@ pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
         } else {
             BodyReadState::None
         }),
-        flags: Cell::new(if is_current {
-            Flags::IN_LISTENER | Flags::CURRENT
-        } else {
+        flags: Cell::new(if !is_current {
             Flags::IN_LISTENER | Flags::HOLDS
+        } else if bun_core::node_module_flags::pretends_to_be_node() {
+            Flags::IN_LISTENER | Flags::CURRENT | Flags::CAN_FAIL_WRITES
+        } else {
+            Flags::IN_LISTENER | Flags::CURRENT
         }),
         poll_ref: jsc::Ref::default(),
         body_read_ref: jsc::Ref::default(),

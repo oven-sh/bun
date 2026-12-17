@@ -1,5 +1,5 @@
 use bun_core::String as BunString;
-use bun_jsc::bindgen::{self, JsHeap, JsLocal};
+use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope};
 use bun_jsc::virtual_machine::{VirtualMachine, WorkerLimits};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, bun_string_jsc};
 use bun_resolve_builtins::Gate;
@@ -266,6 +266,15 @@ pub(crate) fn preset_args() -> Vec<BunString> {
     (node_options::preset_args().iter())
         .map(|arg| BunString::clone_utf8(arg))
         .collect()
+}
+
+pub(crate) fn split_node_options_for_testing(
+    cx: &mut JsScope<'_>,
+    text: &[u8],
+) -> JsResult<Vec<BunString>> {
+    let args = node_options::split_environment_variable(text)
+        .map_err(|message| cx.global().throw(format_args!("{message}")))?;
+    Ok(args.iter().map(|arg| BunString::clone_utf8(arg)).collect())
 }
 
 pub(crate) fn is_configured_by_environment() -> bool {

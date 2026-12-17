@@ -1670,6 +1670,13 @@ extern "C" void Bun__installWatchModeSignalHandler(int signalNumber)
 extern "C" void Bun__MemoryPressure__install(JSC::JSGlobalObject* global);
 extern "C" void Bun__MemoryPressure__uninstall(JSC::JSGlobalObject* global);
 
+// Null for a `process` that a Thread made in an earlier file of `bun test --isolate`.
+static JSC::JSGlobalObject* globalObjectOfEmitter(EventEmitter& eventEmitter)
+{
+    auto* context = eventEmitter.scriptExecutionContext();
+    return context ? context->globalObject() : nullptr;
+}
+
 // The OS handler is per signal number, so count the listeners under every name for that number.
 static int listenerCountForSignal(EventEmitter& eventEmitter, const Identifier& eventName, int signalNumber)
 {
@@ -1680,7 +1687,7 @@ static int listenerCountForSignal(EventEmitter& eventEmitter, const Identifier& 
         return listenerCount;
     for (const String& signalName : names->value) {
         if (signalName != eventName.string())
-            listenerCount += eventEmitter.listenerCount(Identifier::fromString(eventEmitter.scriptExecutionContext()->globalObject()->vm(), signalName));
+            listenerCount += eventEmitter.listenerCount(Identifier::fromString(defaultGlobalObject()->vm(), signalName));
     }
     return listenerCount;
 }
@@ -1750,7 +1757,9 @@ static void updateSourcesOfEvents(EventEmitter& eventEmitter, const Identifier& 
 {
     if (Bun__isMainThreadVM()) {
         if (eventName == "memoryPressure") {
-            auto* global = eventEmitter.scriptExecutionContext()->globalObject();
+            auto* global = globalObjectOfEmitter(eventEmitter);
+            if (!global)
+                return;
             if (isAdded) {
                 if (isLate || eventEmitter.listenerCount(eventName) == 1) {
                     Bun__MemoryPressure__install(global);
@@ -1763,7 +1772,9 @@ static void updateSourcesOfEvents(EventEmitter& eventEmitter, const Identifier& 
 
         // IPC handlers
         if (eventName == "message" || eventName == "disconnect") {
-            auto* global = uncheckedDowncast<GlobalObject>(eventEmitter.scriptExecutionContext()->globalObject());
+            auto* global = uncheckedDowncast<GlobalObject>(globalObjectOfEmitter(eventEmitter));
+            if (!global)
+                return;
             auto& vm = JSC::getVM(global);
             auto messageListenerCount = eventEmitter.listenerCount(vm.propertyNames->message);
             auto disconnectListenerCount = eventEmitter.listenerCount(Identifier::fromString(vm, "disconnect"_s));

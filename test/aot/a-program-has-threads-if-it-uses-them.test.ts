@@ -441,7 +441,71 @@ describe("a dependency that may define Thread", () => {
   ])("is not if %s", async (_, main, flags) => expect(await warningsOf(main, flags)).toEqual([]));
 });
 
+describe("a Lock without a Thread", () => {
+  // Spelling "Thread" would count as a test for threads.
+  const probe = `\nconsole.log(typeof ConcurrentAccessError === "function");`;
+
+  test.concurrent.each([
+    [`new Lock().hold(() => {});`, true],
+    [`new globalThis.Condition().notify();`, true],
+    [`import { existsSync } from "node:fs"; new (class extends ThreadLocal {})().value = existsSync(".");`, true],
+    [`export {}; function unused() { new Lock(); } Atomics.load(new Int32Array(1), 0);`, false],
+    [`if (typeof Lock === "function") new Lock();`, false],
+    [`${keepThreadsOff} if (process.argv[9]) new Lock();`, false],
+    [`globalThis.Condition = Map; if (process.argv[9]) new Lock();`, false],
+  ])("%s has threads: %p", async (main, expected) => {
+    expect(await outputOf({ "main.js": main + probe })).toBe(String(expected));
+  });
+
+  test.concurrent.each(["esnext", "dom"])("has its type beside the library %s", async library => {
+    const main = `const n: number = new Lock().hold(() => 1); console.log(n);`;
+    const tsconfig = JSON.stringify({ compilerOptions: { strict: true, lib: ["esnext", library] } });
+    expect(await outputOf({ "main.ts": main, "tsconfig.json": tsconfig })).toBe("1");
+  });
+
+  test.concurrent.each([
+    `globalThis.Lock ??= Own;`,
+    `Lock = Own;`,
+    `globalThis[name] = Own;`,
+    `global[name] ??= Own;`,
+    `self[name] ??= Own;`,
+    `Object.assign(globalThis, { [name]: Own });`,
+    `Object.defineProperty(globalThis, name, { value: Own });`,
+    `Reflect.set(globalThis, name, Own);`,
+    `(root => { root[name] = Own; })(globalThis);`,
+    `(function () { this[name] = Own; })();`,
+    `Function("return this")()[name] = Own;`,
+    `(() => {}).constructor("return this")()[name] = Own;`,
+    `require("node:vm").runInThisContext("value => " + name + " = value")(Own);`,
+  ])("stays the program's own after %s", async store => {
+    const files = {
+      "main.js": `import "./own.cjs"; console.log(new Lock().isOwn);` + probe,
+      "own.cjs": `module.exports = {}; class Own { isOwn = true; } const name = "kcoL".split("").reverse().join(""); ${store}`,
+    };
+    expect(await outputOf(files)).toBe("true\nfalse");
+  });
+
+  test.concurrent("leaves threads on where it has lent types to other code", async () => {
+    const main = `export {}; function unused() { new Lock(); } console.log(Atomics.add({ n: 1 }, "n", 1));`;
+    expect(await outputOf({ "main.ts": main })).toBe("1");
+  });
+
+  test.concurrent("may come from a preload", async () => {
+    const files = { "main.js": `if (process.argv[9]) new Lock();` + probe };
+    expect(await outputOf(files, { flags: ["--compile-inspector"] })).toBe("false");
+  });
+
+  test.concurrent("stays that of an external package", async () => {
+    const files = {
+      "main.js": `import "own"; console.log(new Lock().isOwn);`,
+      "node_modules/own/index.js": `globalThis.Lock ??= class { isOwn = true; };`,
+    };
+    expect(await outputOf(files, { flags: ["--external", "own"] })).toBe("true");
+  });
+});
+
 describe("a class that needs threads", () => {
+  const mayDefineAnything = `globalThis[process.argv[9]] = Map;`;
   const warningsOf = (main: string, other = "", flags: string[] = []) =>
     slot(async () => {
       const files = { "main.js": `import "other";\n${main}`, "node_modules/other/index.js": other };
@@ -452,8 +516,8 @@ describe("a class that needs threads", () => {
     });
 
   test.concurrent.each([
-    [`new Lock();\nnew Lock();`, `new Lock();`, "Lock", "main.js:2"],
-    [`new globalThis.Condition();`, `exports.Condition = Map;`, "Condition", "main.js:2"],
+    [`new Lock();\nnew Lock();`, `new Lock(); ${mayDefineAnything}`, "Lock", "main.js:2"],
+    [`new globalThis.Condition(); ${mayDefineAnything}`, `exports.Condition = Map;`, "Condition", "main.js:2"],
     [``, `new (class extends ThreadLocal {})();`, "ThreadLocal", "index.js:1"],
   ])("is named in a warning: %j and %j", async (main, other, name, place) => {
     expect(await warningsOf(main, other)).toEqual([
@@ -469,7 +533,7 @@ describe("a class that needs threads", () => {
     `if ("Thread" in globalThis) new Lock();`,
     `function unused() { new Lock(); }`,
     `new Lock(); // bun-ignore TS100701`,
-  ])("is not in %s", async main => expect(await warningsOf(main)).toEqual([]));
+  ])("is not in %s", async main => expect(await warningsOf(main, mayDefineAnything)).toEqual([]));
 
   test.concurrent.each([
     `module.exports = {}; Lock = Map;`,
@@ -479,7 +543,7 @@ describe("a class that needs threads", () => {
   ])("is not beside %s", async other => expect(await warningsOf(`new Lock();`, other)).toEqual([]));
 
   test.concurrent.each(["--compile-exec-argv=--useJSThreads", "--define=Lock=Map"])("is not with %s", async flag => {
-    expect(await warningsOf(`new Lock();`, "", [flag])).toEqual([]);
+    expect(await warningsOf(`new Lock();`, mayDefineAnything, [flag])).toEqual([]);
   });
 });
 
@@ -591,7 +655,8 @@ describe("types", () => {
   test.concurrent.each([
     ["need no reference", uses, []],
     ["are added to the Lock of the DOM", `/// <reference lib="dom" />` + uses, []],
-    ["are not there without Thread", `export const local = new ThreadLocal();`, ["TS2304"]],
+    ["are not there without threads", `export const Local = ThreadLocal;`, ["TS2304"]],
+    ["come with another class", `export const local = new ThreadLocal();`, []],
     ["come with globalThis.Thread", `const c = new Condition(); new globalThis.Thread(() => c.notify()).join();`, []],
     ["come with a pattern", `const { Thread: T } = globalThis; new T(() => new ThreadLocal<number>());`, []],
     ["come with a pattern alone", `const { Thread } = globalThis; export const n = new Thread(() => 1).join();`, []],
@@ -648,7 +713,7 @@ describe("types", () => {
   });
 
   test.concurrent.each(["main.ts", "main.js"])("come with the flag in %s", async name => {
-    const files = { [name]: `// @ts-check\nexport const local = new ThreadLocal();` };
+    const files = { [name]: `// @ts-check\nexport const local = new ThreadLocal(); ${keepThreadsOff}` };
     expect(await typeErrorsOf(files, ["--compile-exec-argv=--useJSThreads"])).toEqual([]);
   });
 
@@ -658,7 +723,9 @@ describe("types", () => {
     [`Atomics.add({ n: 0 }, "n", 1);`, []],
     [`${dom}Atomics.add({ n: 0 }, "n", 1); ${webLock}`, []],
   ])("are added to those of a library with the flag: %j", async (main, expected) => {
-    expect(await typeErrorsOf({ "main.ts": main }, ["--compile-exec-argv=--useJSThreads"])).toEqual(expected);
+    expect(await typeErrorsOf({ "main.ts": main + keepThreadsOff }, ["--compile-exec-argv=--useJSThreads"])).toEqual(
+      expected,
+    );
   });
 });
 

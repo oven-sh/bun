@@ -6,11 +6,12 @@ use crate::builtins::table::{self, BuiltinFlags, BuiltinId};
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{Diagnostic, Diagnostics, ProgramView, Span};
 use crate::load::sources::{ParsedSource, parsed_source};
+use bun_ast::Loader;
 use bun_sema::bind::{Binding, CommonJsVariable, FnOwner, MemberOwner, Parent, PatParent};
 use bun_sema::check::aot::FunctionRef;
 use bun_sema::hir::{ExprId, ExprKind, MemberKey, PropKey};
 use bun_sema::node::NodeData;
-use bun_sema::program::{CodeView, FileId, Files};
+use bun_sema::program::{CodeAnswer, CodeView, FileId, Files};
 
 const CLASSES: [BuiltinId; 4] = [
     BuiltinId::Thread,
@@ -24,6 +25,8 @@ pub(super) enum ThreadUse {
     None,
     /// By some file. Once the modules are bound: by code that is kept.
     Found,
+    /// See [`own_code_needs_thread_class`].
+    FoundWithoutThread,
     AskedFor,
 }
 
@@ -77,6 +80,50 @@ pub(super) fn warn_if_class_needs_threads(
     }
 }
 
+/// The program's own code creates or extends a `Lock`, a `Condition` or a `ThreadLocal`, which could only throw without threads.
+#[inline(never)]
+#[optimize(size)]
+pub(crate) fn own_code_needs_thread_class(files: &Files<'_>) -> bool {
+    kept_code_needs_thread_class(files, &LeftOutCode::default())
+}
+
+#[inline(never)]
+#[optimize(size)]
+pub(super) fn kept_code_needs_thread_class(files: &Files<'_>, left_out: &LeftOutCode) -> bool {
+    let counts =
+        |it| package_of(files.file_name(it)).is_empty() && !may_test_for_threads(files, it);
+    let is_used =
+        |&class: &BuiltinId| find_first_kept_use(files, left_out, class, &counts).is_some();
+    let may_have_own_class = |&file: &FileId| {
+        may_define_unnamed_global(files, file)
+            || (CLASSES.iter()).any(|&it| may_define_class(files, file, name_of(it)))
+    };
+    CLASSES[1..].iter().any(is_used) && !files.compiled_files().iter().any(may_have_own_class)
+}
+
+/// By a computed name, or by code that the build does not see.
+#[optimize(size)]
+fn may_define_unnamed_global(files: &Files<'_>, file: FileId) -> bool {
+    let (Some(source), Some(compiled)) = (parsed_source(files, file), files.compiled(file)) else {
+        return false;
+    };
+    let builtins = &source.builtins;
+    let is_seen = |it: &CodeAnswer<'_>| {
+        matches!(
+            it,
+            CodeAnswer::File(_) | CodeAnswer::HostModule(_) | CodeAnswer::Erased
+        )
+    };
+    !builtins.thread_globals().stored_names().is_empty()
+        || builtins.exposes_global_object()
+        || builtins.global_object_may_be_looked_through()
+        || builtins.mentions_evaluator()
+        || builtins.may_call_unnamed_evaluator(files.hir(file))
+        || builtins.loads_unknown_modules()
+        || source.loader == Loader::Napi
+        || !compiled.code_answers.iter().all(is_seen)
+}
+
 fn name_of(class: BuiltinId) -> &'static [u8] {
     table::text_of_name(table::entry(class).name)
 }
@@ -104,7 +151,7 @@ fn may_test_for_threads(files: &Files<'_>, file: FileId) -> bool {
             .any(|it| matches!(hir[it].kind, ExprKind::String(_)) && spells_class(it))
 }
 
-/// A guess that errs towards yes, since that only costs a warning.
+/// A guess that errs towards yes, which leaves threads to the flag, without a warning.
 #[optimize(size)]
 fn may_define_class(files: &Files<'_>, file: FileId, class: &[u8]) -> bool {
     let Some(ParsedSource { builtins, .. }) = parsed_source(files, file) else {

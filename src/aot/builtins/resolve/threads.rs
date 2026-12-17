@@ -22,7 +22,7 @@ const GLOBALS: [BuiltinId; 6] = [
     BuiltinId::Atomics,
 ];
 
-/// What is done with the global `Thread`. The others turn nothing on: programs without threads have those names too.
+/// What is done with the global `Thread`. For the others, see `own_code_needs_thread_class`.
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
 pub struct ThreadGlobals {
     used: bool,

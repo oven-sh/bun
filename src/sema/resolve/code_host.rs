@@ -23,6 +23,7 @@ pub struct ThreadFacts {
     pub stored_names: Vec<&'static [u8]>,
     /// The files with a pattern such as `const { Thread } = globalThis`.
     pub files_with_pattern: Vec<FileId>,
+    /// Also if a `Lock` or the like turns threads on without `Thread`.
     pub has_flag: bool,
 }
 

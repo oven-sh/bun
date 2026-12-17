@@ -1780,7 +1780,10 @@ impl CodeHost for LoadHost<'_> {
                 files_with_pattern.push(file);
             }
         }
-        let has_flag = self.input.options.aot.asks_for_js_threads;
+        let has_flag = self.input.options.aot.asks_for_js_threads
+            || (!all.need_threads()
+                && !self.input.options.can_load_code_at_run_time()
+                && crate::compile::own_code_needs_thread_class(files));
         (has_flag || all.need_threads()).then(|| ThreadFacts {
             stored_names: all.stored_names(),
             files_with_pattern,

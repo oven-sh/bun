@@ -8,8 +8,8 @@ use super::program_reach::{
 };
 use super::summary::{collect_names_followed, collect_program_file_paths, encode_forms};
 use super::thread_use::{
-    ThreadUse, kept_code_can_observe_threads, warn_if_class_needs_threads,
-    warn_if_dependency_turns_threads_off,
+    ThreadUse, kept_code_can_observe_threads, kept_code_needs_thread_class,
+    warn_if_class_needs_threads, warn_if_dependency_turns_threads_off,
 };
 use super::{BoundBuild, BoundProject, Build, LoadedBuild};
 use crate::builtins::{BuiltinValuePaths, RuntimeModule, builtin_type_paths, table};
@@ -1968,6 +1968,15 @@ impl Build<'_> {
                     );
                 }
                 steps.end_with(|| format!("{project_name}: root folders that paths spell"));
+                if self.thread_use == ThreadUse::FoundWithoutThread
+                    && !kept_code_needs_thread_class(view.files(), &left_out)
+                    // Otherwise it has been checked as code that has threads.
+                    && !(view.files().has_thread_declarations()
+                        && kept_code_can_observe_threads(view.files(), &left_out))
+                {
+                    self.thread_use = ThreadUse::None;
+                    graph.forget_threads();
+                }
                 if self.thread_use == ThreadUse::None {
                     warn_if_dependency_turns_threads_off(&mut self.diagnostics, view, &left_out);
                     warn_if_class_needs_threads(&mut self.diagnostics, view, &left_out);

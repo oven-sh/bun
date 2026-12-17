@@ -41,6 +41,7 @@ use self::module_list::ListedModules;
 use self::program_reach::LeftOutCode;
 use self::runtime_reach::KnownRegions;
 use self::thread_use::ThreadUse;
+pub(crate) use self::thread_use::own_code_needs_thread_class;
 use crate::builtins::{BuiltinNames, Platforms, RuntimeFunction, table};
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{Diagnostic, Diagnostics, InternalError, LoadMessages, ProgramView};

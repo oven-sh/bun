@@ -341,6 +341,7 @@ pub struct ResolvedBuiltins {
     process_reaches_code_on_its_prototypes: bool,
     inspects_prototype_chain_of_process: bool,
     thread_globals: ThreadGlobals,
+    global_object_may_be_looked_through: bool,
     uses_of_thread_classes: Box<[(bun_sema::node::NodeData, BuiltinId)]>,
     mentions_that_observe_threads: Box<[Option<ExprId>]>,
     method_that_hands_out_global_object_may_come_out: bool,
@@ -602,6 +603,11 @@ impl ResolvedBuiltins {
 
     pub fn exposes_global_object(&self) -> bool {
         self.exposes_global_object
+    }
+
+    /// Also as the `this` of a sloppy function.
+    pub fn global_object_may_be_looked_through(&self) -> bool {
+        self.global_object_may_be_looked_through
     }
 
     pub fn mentions_evaluator(&self) -> bool {

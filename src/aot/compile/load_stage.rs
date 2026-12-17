@@ -1,6 +1,6 @@
 use super::guessed_workers::{describe_excluded_names, find_guessed_files};
 use super::runtime_reach::ReachWhileLoading;
-use super::thread_use::ThreadUse;
+use super::thread_use::{ThreadUse, own_code_needs_thread_class};
 use super::{
     Build, CodeLoadedAtRunTime, CodeOfWorkers, EntryPointPaths, LoadedBuild, LoadedProject, Options,
 };
@@ -964,6 +964,12 @@ impl<'a> Build<'a> {
         steps.end("contents of the program");
         if contents.uses_threads && self.thread_use == ThreadUse::None {
             self.thread_use = ThreadUse::Found;
+        }
+        if self.thread_use == ThreadUse::None
+            && !options.can_load_code_at_run_time()
+            && own_code_needs_thread_class(files)
+        {
+            self.thread_use = ThreadUse::FoundWithoutThread;
         }
         (self.importers).extend_from_slice(&contents.run.importers);
         self.files_of_guesses = match options.aot.checks_only || options.load.runs_tests() {

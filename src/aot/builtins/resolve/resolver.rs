@@ -1269,6 +1269,7 @@ impl<'a, 's> Resolver<'a, 's> {
                 || may_make_proxy,
             inspects_prototype_chain_of_process: output.inspects_prototype_chain_of_process,
             thread_globals: output.thread_globals,
+            global_object_may_be_looked_through: output.global_object_may_be_looked_through,
             uses_of_thread_classes: output.uses_of_thread_classes.into_boxed_slice(),
             mentions_that_observe_threads: output.mentions_that_observe_threads.into_boxed_slice(),
             method_that_hands_out_global_object_may_come_out: output

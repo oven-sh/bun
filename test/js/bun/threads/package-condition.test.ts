@@ -166,6 +166,13 @@ describe.concurrent("bun test", () => {
     import { ways } from "./ways.mjs";
     test("ways", async () => console.log(JSON.stringify(await ${value})));`;
 
+  async function expectVariant(it: Pick<ReturnType<typeof project>, "bun" | "spawn">, flags: string, variant: string) {
+    const args = ["test", ...flags.split(" "), "a.test.js"];
+    if (isHardened && args.includes("--aot"))
+      expect(await it.spawn([bunExe(), ...args])).toMatchObject(endOfCompiledTestRun(1));
+    else expect(await it.bun(args)).toEqual(all(variant));
+  }
+
   test.each([
     ["--useJSThreads", "ways()", "threads"],
     ["--aot", "ways()", "plain"],
@@ -175,7 +182,7 @@ describe.concurrent("bun test", () => {
     "%s with %s",
     async (flags, value, variant) => {
       using it = await compiledProject({ "a.test.js": testFile(value) });
-      expect(await it.bun(["test", ...flags.split(" "), "a.test.js"])).toEqual(all(variant));
+      await expectVariant(it, flags, variant);
     },
     compiles,
   );
@@ -187,22 +194,22 @@ describe.concurrent("bun test", () => {
         "a.test.js": testFile("new Thread(ways).asyncJoin()"),
         "node_modules/imported/plain.mjs": "export {};",
       });
-      expect(await it.bun(["test", "--aot", "a.test.js"])).toEqual(threads);
+      await expectVariant(it, "--aot", "threads");
     },
     compiles,
   );
 
   test.each([
-    ["--useJSThreads", {}, "threads", "1 pass"],
-    ["--useJSThreads", {}, "plain", "no test files are affected"],
-    ["--bail", { BUN_JSC_useJSThreads: "1" }, "threads", "1 pass"],
-    ["--aot --useJSThreads", {}, "threads", "1 pass"],
-    ["--aot --useJSThreads", { BUN_JSC_useJSThreads: "0" }, "threads", "1 pass"],
-    ["--aot", {}, "plain", "1 pass"],
-    ["--aot", { BUN_JSC_useJSThreads: "1" }, "plain", "1 pass"],
+    ["--useJSThreads", {}, "threads", { stderr: expect.stringContaining("1 pass"), exitCode: 0 }],
+    ["--useJSThreads", {}, "plain", { stderr: expect.stringContaining("no test files are affected"), exitCode: 0 }],
+    ["--bail", { BUN_JSC_useJSThreads: "1" }, "threads", { stderr: expect.stringContaining("1 pass"), exitCode: 0 }],
+    ["--aot --useJSThreads", {}, "threads", endOfCompiledTestRun(1)],
+    ["--aot --useJSThreads", { BUN_JSC_useJSThreads: "0" }, "threads", endOfCompiledTestRun(1)],
+    ["--aot", {}, "plain", endOfCompiledTestRun(1)],
+    ["--aot", { BUN_JSC_useJSThreads: "1" }, "plain", endOfCompiledTestRun(1)],
   ])(
     "--changed with %s and %j, after a change to the %s file",
-    async (flags, variables, folder, said) => {
+    async (flags, variables, folder, end) => {
       using it = await compiledProject({
         "package.json": JSON.stringify({ imports: { "#parts/*": either("./threads/*", "./plain/*") } }),
         "threads/a.mjs": `export default "threads";`,
@@ -216,7 +223,7 @@ describe.concurrent("bun test", () => {
       for (const args of ["init", "add .", "-c user.name=test -c user.email=test@example.com commit -m first"])
         await it.succeed(["git", ...args.split(" ")], env);
       await Bun.write(join(it.cwd, folder, "a.mjs"), `export default "changed";`);
-      expect((await it.succeed([bunExe(), "test", ...flags.split(" "), "--changed"], env)).stderr).toContain(said);
+      expect(await it.spawn([bunExe(), "test", ...flags.split(" "), "--changed"], env)).toMatchObject(end);
     },
     compiles,
   );

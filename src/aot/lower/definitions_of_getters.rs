@@ -20,7 +20,14 @@ use crate::known_helpers::{Helper, KnownReference, Shape};
 struct DefinitionOfGetters {
     object: ExprId,
     getters: Vec<(Atom, ExprId)>,
-    has_setters: bool,
+    descriptor: Descriptor,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Descriptor {
+    Fixed,
+    Configurable,
+    ConfigurableWithSetter,
 }
 
 impl FileLowering<'_, '_, '_, '_> {
@@ -320,10 +327,13 @@ impl FileLowering<'_, '_, '_, '_> {
             let known = helpers.known_callee_in_any_file(files, self.file, site.callee)?;
             Some(known.shape)
         })?;
-        let (lists_lacking, has_setters) = match shape {
-            Shape::ExportDefinesGetters => (false, false),
-            Shape::ExportDefinesGettersAndBoundSetters => (false, true),
-            Shape::ExportGettersIfMissing => (true, false),
+        let (lists_lacking, descriptor) = match shape {
+            Shape::ExportDefinesGetters => (false, Descriptor::Fixed),
+            Shape::ExportDefinesConfigurableGetters => (false, Descriptor::Configurable),
+            Shape::ExportDefinesGettersAndBoundSetters => {
+                (false, Descriptor::ConfigurableWithSetter)
+            }
+            Shape::ExportGettersIfMissing => (true, Descriptor::Fixed),
             _ => return None,
         };
         let target = self.named_symbol(object);
@@ -344,7 +354,7 @@ impl FileLowering<'_, '_, '_, '_> {
         (!names_mark).then_some(DefinitionOfGetters {
             object,
             getters,
-            has_setters,
+            descriptor,
         })
     }
 
@@ -579,7 +589,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let DefinitionOfGetters {
             object,
             getters,
-            has_setters,
+            descriptor,
         } = self.file.find_getters_to_define(call)?;
         let target = self.lower_expression(object);
         let [enumerable, get, configurable, set] =
@@ -587,7 +597,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let text = self.file.intern_bytes(name);
                 self.file.text_key(text)
             });
-        let setter = has_setters.then(|| self.file.declare_export_setter(call));
+        let setter = (descriptor == Descriptor::ConfigurableWithSetter)
+            .then(|| self.file.declare_export_setter(call));
         for (name, getter) in getters {
             let key = PropertyName::Constant(self.file.name_key(name));
             let function = self.lower_named_evaluation(getter, key);
@@ -595,9 +606,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let yes = self.builder.boolean(true);
             let mut members: SmallVec<[(PropertyKeyId, ValueId); 4]> =
                 SmallVec::from_slice(&[(enumerable, yes), (get, function)]);
+            if descriptor != Descriptor::Fixed {
+                members.push((configurable, yes));
+            }
             if let Some(setter) = setter {
                 let setter = self.builder.new_closure(setter, &[]);
-                members.extend([(configurable, yes), (set, setter)]);
+                members.push((set, setter));
             }
             self.emit_definition(target, name, &members);
         }

@@ -124,7 +124,7 @@ enum BuildState {
 struct OtherCopy {
     /// Indices in `bundled_files`.
     imports: Box<[u32]>,
-    is_rsc: bool,
+    edges_are_of_ssr: bool,
 }
 
 /// Per-file metadata, folded across both sides; per-side fields are simply
@@ -1046,7 +1046,7 @@ impl Graphs {
             ctx.targets[bundle_graph_index.get() as usize].bake_graph() == bake::Graph::Ssr;
         let other_copy =
             &mut graph.bundled_files.values_mut()[file_index.get() as usize].other_copy;
-        if core::mem::replace(&mut other_copy.is_rsc, is_ssr) != is_ssr {
+        if core::mem::replace(&mut other_copy.edges_are_of_ssr, is_ssr) != is_ssr {
             other_copy.imports = quick_lookup.keys().iter().map(|it| it.get()).collect();
         }
 

@@ -175,9 +175,13 @@ console.log(Bun.spawnSync([tool, "1"]).stdout.toString().trim());
 try {
   Bun.spawnSync([tool]);
 } catch (error) {
-  console.log(error.code, error.path);
+  console.log(error.code, error.dest, error.path === tool);
 }
-require("node:child_process").execFile(tool, error => console.log(error.code));
+const { execFile, spawn } = require("node:child_process");
+execFile(tool, error => {
+  console.log(error.code, error.dest);
+  spawn(tool).on("error", error => console.log(error.code, error.dest));
+});
 `,
       "tool.sh": "#!/bin/sh\n",
     });
@@ -187,9 +191,15 @@ require("node:child_process").execFile(tool, error => console.log(error.code));
       stderr: "",
       exitCode: 0,
     });
-    const missing = join(String(dir), "none");
-    const ran = await run(String(dir), [outfile], { ...bunEnv, BUN_TMPDIR: missing });
-    expect(ran).toEqual({ stdout: `ENOENT ${missing}\nENOENT\n`, stderr: "", exitCode: 0 });
+    for (const [name, code] of [
+      ["none", "ENOENT"],
+      ["main.ts", "ENOTDIR"],
+    ]) {
+      const folder = join(String(dir), name);
+      const ran = await run(String(dir), [outfile], { ...bunEnv, BUN_TMPDIR: folder });
+      const said = `${code} ${folder}`;
+      expect(ran).toEqual({ stdout: `${said} true\n${said}\n${said}\n`, stderr: "", exitCode: 0 });
+    }
   }, 120_000);
 
   // Their clock stands still: names made of the time are the same in all of them.

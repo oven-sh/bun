@@ -4477,6 +4477,7 @@ pub(crate) fn describe_unwritten_library(err: &bun_sys::Error) -> String {
 }
 
 /// A process can't be started from a file in the executable: this one is written to the folder for temporary files.
+/// An error says where in `dest`. No other error of a spawn has that, and node:child_process knows it by this.
 pub(crate) fn write_embedded_program(path: &[u8]) -> bun_sys::Result<Option<bun_paths::Path>> {
     let graph = bun_standalone_graph::Graph::get_ref().filter(|_| bun_paths::is_absolute(path));
     let Some(file) = graph.and_then(|graph| graph.find_library(path)) else {
@@ -4487,7 +4488,9 @@ pub(crate) fn write_embedded_program(path: &[u8]) -> bun_sys::Result<Option<bun_
         true => extension.strip_prefix(b".").unwrap_or(extension),
         false => b"exe",
     };
-    write_embedded_file(file.contents(), extname, 0o700).map(Some)
+    write_embedded_file(file.contents(), extname, 0o700)
+        .map(Some)
+        .map_err(|err| err.with_path_dest(path, &err.path))
 }
 
 /// Where the folder for temporary files is missing or can't be written. A folder that is mounted noexec says that no file

@@ -1594,10 +1594,8 @@ class ChildProcess extends EventEmitter {
         exCode === "EMFILE" ||
         exCode === "ENFILE" ||
         exCode === "ENOENT" ||
-        // Bun alone has these: a program in an executable can't be written to the folder for temporary files.
-        exCode === "EROFS" ||
-        exCode === "ENOSPC" ||
-        exCode === "EDQUOT"
+        // Bun alone has these, of any code: a program in an executable can't be written to `dest`, where it would start from.
+        (exCode !== undefined && Object.hasOwn(ex as object, "dest"))
       ) {
         this.#handle = null;
         (ex as SystemError).syscall = "spawn " + this.spawnfile;

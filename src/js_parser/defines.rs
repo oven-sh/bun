@@ -86,6 +86,7 @@ pub struct Define {
     /// about every property access; nearly all miss, and this says so
     /// without hashing the name.
     dots_filter: DotFilter,
+    pub(crate) has_non_ascii_dot: bool,
     pub drop_debugger: bool,
     pub(crate) has_specifier_defines: bool,
     /// Only a build has any, so `user_hash` leaves them out.
@@ -203,6 +204,7 @@ impl Define {
             [.., tail] => tail,
         };
         self.dots_filter.insert(tail);
+        self.has_non_ascii_dot |= !tail.is_ascii();
         let parts = key.iter().map(|&part| Box::from(part)).collect();
         let Some(defines) = self.dots.get_mut(tail) else {
             return (self.dots).put_assume_capacity(tail, vec![DotDefine { parts, data }]);

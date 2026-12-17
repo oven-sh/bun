@@ -57,6 +57,16 @@ describe("bundler metafile", () => {
     expect(typeof metafile.outputs).toBe("object");
   });
 
+  test("a module that the browser field disables is an input", async () => {
+    using dir = tempDir("metafile-disabled", {
+      "package.json": `{ "browser": { "ws": false } }`,
+      "index.js": `import { a } from "ws"; console.log(a);`,
+    });
+    const { inputs } = (await Bun.build({ entrypoints: [`${dir}/index.js`], metafile: true })).metafile as Metafile;
+    expect(Object.values(inputs).flatMap(input => input.imports.map(it => it.path))).toEqual(["(disabled):ws"]);
+    expect(inputs["(disabled):ws"]).toMatchObject({ bytes: 0, imports: [] });
+  });
+
   test("metafile inputs contain file metadata", async () => {
     using dir = tempDir("metafile-inputs-test", {
       "entry.js": `import { helper } from "./helper.js"; helper();`,

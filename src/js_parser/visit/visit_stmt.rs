@@ -440,7 +440,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         match &mut data.value {
             js_ast::StmtOrExpr::Expr(expr) => {
-                p.propagate_name(expr, |_| Some(js_ast::ClauseItem::DEFAULT_ALIAS));
+                p.propagate_name(expr, |_| {
+                    Some(E::EString::init(js_ast::ClauseItem::DEFAULT_ALIAS))
+                });
                 // `--minify-syntax` drops an unused name. The value would then be named after the generated binding.
                 let expr_name = match expr.data {
                     js_ast::ExprData::EFunction(func) => func.func.name,
@@ -1989,7 +1991,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(super) fn enter_dead_branch(&mut self) -> (bool, bool) {
         let was_dead = (self.is_control_flow_dead, self.is_in_dead_clause);
         // A value that `Define::insert_in_specifiers` inlines can change, so no branch on it is dead
-        self.is_control_flow_dead |= !self.is_in_specifier;
+        self.is_control_flow_dead |= !self.uses_specifier_defines;
         self.is_in_dead_clause = false;
         was_dead
     }
@@ -2076,8 +2078,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if let B::B::BIdentifier(id) = decl.binding.data
                         && self.symbols[id.r#ref.inner_index() as usize].kind
                             == js_ast::symbol::Kind::Constant
+                        && let Some((ref_, value)) = self.const_values.fetch_swap_remove(&id.r#ref)
                     {
-                        taken.extend(self.const_values.fetch_swap_remove(&id.r#ref));
+                        self.build_time_values.put(ref_, value);
+                        taken.push((ref_, value));
                     }
                 }
             }

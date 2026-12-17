@@ -71,7 +71,12 @@ impl LinkerContext<'_, '_> {
             record.flags.contains(ImportRecordFlags::IS_UNUSED)
                 || match record.kind {
                     ImportKind::Stmt => {
-                        if record.source_index.is_valid() {
+                        // Outside of a wrapper, a disabled module counts as an external one.
+                        if record.source_index.is_valid()
+                            && (wrapped
+                                || self.get_source(record.source_index.get()).path.namespace
+                                    != crate::resolve_import::DISABLED_NAMESPACE)
+                        {
                             wrapped
                                 || flags[record.source_index.get() as usize].wrap == WrapKind::None
                                 || match inits.as_deref_mut() {

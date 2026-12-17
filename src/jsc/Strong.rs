@@ -8,6 +8,7 @@ use core::ptr::NonNull;
 
 use bun_ptr::CellExt as _;
 
+use crate::virtual_machine::VirtualMachine;
 use crate::{JSGlobalObject, JSValue};
 
 // Note: field renamed from `impl` (Rust keyword) to `handle`.
@@ -45,6 +46,30 @@ impl Drop for Strong {
     fn drop(&mut self) {
         // SAFETY: the last use of `self.handle`. No copy outlives a method call.
         unsafe { self.handle.destroy() };
+    }
+}
+
+/// A [`Strong`] that also clears its value when dropped during shutdown, so the final collection can free it.
+pub(crate) struct StrongClearedDuringShutdown(Strong);
+
+impl StrongClearedDuringShutdown {
+    pub(crate) fn create(value: JSValue, global: &JSGlobalObject) -> Self {
+        Self(Strong::create(value, global))
+    }
+
+    pub(crate) fn get(&self) -> JSValue {
+        self.0.get()
+    }
+}
+
+impl Drop for StrongClearedDuringShutdown {
+    fn drop(&mut self) {
+        // Once `global_is_going()`, the final collection can have freed the slot.
+        if VirtualMachine::get_or_null()
+            .is_some_and(|vm| vm.is_shutting_down() && !vm.event_loop.global_is_going())
+        {
+            self.0.handle.clear();
+        }
     }
 }
 
@@ -236,7 +261,7 @@ impl Impl {
         // `is_shutting_down` is set before either path reaches the final
         // collection, and the handle carries no allocation, so skipping the
         // slot release is the whole of teardown. The Rust VM TLS outlives ~VM.
-        match crate::virtual_machine::VirtualMachine::get_or_null() {
+        match VirtualMachine::get_or_null() {
             Some(vm) => {
                 if vm.is_shutting_down() {
                     return;

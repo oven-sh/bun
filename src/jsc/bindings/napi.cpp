@@ -1563,7 +1563,7 @@ extern "C" JS_EXPORT napi_status node_api_create_buffer_from_arraybuffer(napi_en
     NAPI_LOG_CURRENT_FUNCTION;
     NAPI_PREAMBLE_NO_THROW_SCOPE_GATED(env);
     auto* globalObject = toJS(env);
-    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(JSC::getVM(globalObject));
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     NAPI_CHECK_ARG(env, arraybuffer);
     NAPI_CHECK_ARG(env, result);
 
@@ -2364,19 +2364,17 @@ public:
     {
     }
 
-    // The contents died (GC, the heap going away, a detach, or the last unpin).
+    // The contents died (GC, or the heap going away).
     void run(void* data) override
     {
         if (!m_armed || m_finalized)
             return;
-        NAPI_LOG("external buffer finalizer");
-        // Queued while JS can run, as in Node: the code that released the contents is not re-entrant.
-        if (m_cb && m_env->vm().currentThreadIsHoldingAPILock() && m_env->canCallIntoJS()) {
-            ref();
-            Bun__napi_enqueue_finalizer(m_env.ptr(), finalizeFromTask, data, this);
-            return;
+        m_finalized = true;
+        if (m_bound) {
+            m_bound->deactivate(m_env.get());
+            m_bound = nullptr;
         }
-        markFinalized();
+        NAPI_LOG("external buffer finalizer");
         m_env->doFinalizer(m_cb, data, m_hint);
     }
 
@@ -2388,27 +2386,8 @@ public:
     }
 
 private:
-    void markFinalized()
-    {
-        m_finalized = true;
-        if (m_bound) {
-            m_bound->deactivate(m_env.get());
-            m_bound = nullptr;
-        }
-    }
-
-    // `hint` is this destructor with the reference that run() took. NapiEnv::cleanup() may have come first.
-    static void finalizeFromTask(napi_env env, void* data, void* hint)
-    {
-        Ref self = adoptRef(*static_cast<NapiExternalBufferDestructor*>(hint));
-        if (self->m_finalized)
-            return;
-        self->markFinalized();
-        self->m_cb(env, data, self->m_hint);
-    }
-
     // NapiEnv::cleanup(): the env goes before the buffer did. `hint` is this destructor, alive
-    // because the contents it belongs to still are, or the task that run() queued is.
+    // because the contents it belongs to still are (run() unbinds it before they go).
     static void finalizeAtEnvCleanup(napi_env env, void* data, void* hint)
     {
         auto* self = static_cast<NapiExternalBufferDestructor*>(hint);

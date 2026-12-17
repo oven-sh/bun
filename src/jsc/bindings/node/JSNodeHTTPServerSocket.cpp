@@ -313,7 +313,7 @@ bool JSNodeHTTPServerSocket::isRequestTimedOut(uint64_t headersTimeoutMs, uint64
 
 JSNodeHTTPServerSocket::~JSNodeHTTPServerSocket()
 {
-    // A VM that ends drops the task that onClose() posted without running it.
+    // The task that onClose() posted returns before detach() when an exception is pending.
     closeSocketHandle(false);
     if (socket && is_ssl) {
         reinterpret_cast<uWS::HttpResponseData<true>*>(us_socket_ext(socket))->socketData = nullptr;
@@ -547,9 +547,14 @@ void JSNodeHTTPServerSocket::onClose(int readError, bool peerEnded)
         return;
     }
 
-    scriptExecutionContext->postTask([self = this](ScriptExecutionContext& context) {
+    // VM teardown destroys a queued task without running it.
+    auto closeSilently = [](JSNodeHTTPServerSocket* socket) {
+        notifyResponsesOnClose(socket);
+        socket->detach();
+    };
+    scriptExecutionContext->postTask([ifUnrun = std::unique_ptr<JSNodeHTTPServerSocket, decltype(closeSilently)>(this)](ScriptExecutionContext& context) mutable {
         auto* globalObject = defaultGlobalObject(context.globalObject());
-        auto* thisObject = self;
+        auto* thisObject = ifUnrun.release();
         auto* callbackObject = thisObject->functionToCallOnClose.get();
         if (!callbackObject) {
             notifyResponsesOnClose(thisObject);
@@ -557,7 +562,7 @@ void JSNodeHTTPServerSocket::onClose(int readError, bool peerEnded)
             return;
         }
         MarkedArgumentBuffer args;
-        EnsureStillAliveScope ensureStillAlive(self);
+        EnsureStillAliveScope ensureStillAlive(thisObject);
 
         if (globalObject->scriptExecutionStatus(globalObject, thisObject) == ScriptExecutionStatus::Running) {
             // Notifying the responses runs script; it may leave an exception (a
@@ -575,6 +580,8 @@ void JSNodeHTTPServerSocket::onClose(int readError, bool peerEnded)
                 globalObject->reportUncaughtExceptionAtEventLoop(globalObject, ptr);
                 RETURN_IF_EXCEPTION(scope, );
             }
+        } else {
+            notifyResponsesOnClose(thisObject);
         }
         thisObject->detach();
     });

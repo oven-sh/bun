@@ -213,6 +213,121 @@ it.skipIf(isWindows || !["cc", "clang", "gcc"].some(name => Bun.which(name)))(
   },
 );
 
+// The addon resolves the napi_* symbols from the executable, which Windows cannot do without an import library.
+describe.concurrent.skipIf(isWindows || !systemCC)("finalizers of a buffer that native code uses", () => {
+  let setup: string;
+  beforeAll(() => {
+    using dir = tempDir("napi-buffer-finalizers", {
+      "addon.c": /* c */ `
+        #include <node_api.h>
+        #include <stdio.h>
+        #include <stdlib.h>
+
+        static void finalize(napi_env env, void *data, void *line) {
+          bool is_pending = false;
+          napi_is_exception_pending(env, &is_pending);
+          free(data);
+          puts(is_pending ? "finalized with a pending exception" : line);
+          fflush(stdout);
+        }
+
+        static napi_value create_external(napi_env env, napi_callback_info info) {
+          napi_value result;
+          napi_create_external_arraybuffer(env, calloc(1, 8), 8, finalize, "buffer finalized", &result);
+          return result;
+        }
+
+        static napi_value add_finalizer(napi_env env, napi_callback_info info) {
+          size_t argc = 1;
+          napi_value view;
+          napi_get_cb_info(env, info, &argc, &view, NULL, NULL);
+          napi_add_finalizer(env, view, NULL, finalize, "view finalized", NULL);
+          return view;
+        }
+
+        NAPI_MODULE_INIT() {
+          napi_property_descriptor properties[] = {
+            { "createExternal", NULL, create_external },
+            { "addFinalizer", NULL, add_finalizer },
+          };
+          napi_define_properties(env, exports, 2, properties);
+          napi_set_instance_data(env, malloc(1), finalize, "instance data finalized");
+          return exports;
+        }
+      `,
+    });
+    const addon = compileFixture(join(String(dir), "addon.c"), {
+      flags: [
+        `-I${resolve(__dirname, "../../src/runtime/napi")}`,
+        ...(isMacOS ? ["-undefined", "dynamic_lookup"] : []),
+      ],
+    });
+    setup = `
+      const addon = { exports: {} };
+      process.dlopen(addon, ${JSON.stringify(addon)});
+      const { createExternal, addFinalizer } = addon.exports;
+      const fs = require("fs");
+    `;
+  });
+
+  async function run(script: string, env = bunEnv) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: stdout.trim().split("\n"), stderr, exitCode };
+  }
+
+  it("an external ArrayBuffer is finalized after the callback of the fs.write that was its last user", async () => {
+    expect(
+      await run(`${setup}
+        fs.write(fs.openSync("/dev/null", "w"), new Uint8Array(createExternal()), () => fs.writeSync(1, "written\\n"));
+        Bun.gc(true);`),
+    ).toEqual({ stdout: ["written", "buffer finalized", "instance data finalized"], stderr: "", exitCode: 0 });
+  });
+
+  it("transferring an external ArrayBuffer in a beforeExit listener does not keep the process alive", async () => {
+    expect(
+      await run(`${setup}
+        let count = 0;
+        process.on("beforeExit", () => {
+          if (++count > 1) process.exit(1);
+          createExternal().transfer(0);
+        });`),
+    ).toEqual({ stdout: ["buffer finalized", "instance data finalized"], stderr: "", exitCode: 0 });
+  });
+
+  it("an external ArrayBuffer is finalized after the fs.writev that rejects its arguments has thrown", async () => {
+    const { stdout, ...rest } = await run(
+      `${setup}
+        const fd = fs.openSync("/dev/null", "w");
+        for (let i = 0; i < 20; i++) {
+          const element = { get: () => new Uint8Array(createExternal()) };
+          const views = Object.defineProperties([], { 0: element, 1: element });
+          views.push("not a view");
+          try { fs.writev(fd, views, () => {}); } catch {}
+        }`,
+      { ...bunEnv, BUN_JSC_slowPathAllocsBetweenGCs: "7" },
+    );
+    expect({ lines: [...new Set(stdout)], ...rest }).toEqual({
+      lines: ["buffer finalized", "instance data finalized"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it.each([
+    ["fs.writeFile", `fs.writeFile("/dev/null", view, () => {})`],
+    ["Bun.zstdCompress", `Bun.zstdCompress(view)`],
+  ])("the instance data is finalized last when a worker exits during %s", async (_, call) => {
+    const inWorker = `${setup}
+      (view => void ${call})(addFinalizer(Buffer.alloc(64)));
+      process.exit(0);`;
+    const { stdout, ...rest } = await run(
+      `new (require("worker_threads").Worker)(${JSON.stringify(inWorker)}, { eval: true });`,
+    );
+    expect({ last: stdout.at(-1), ...rest }).toEqual({ last: "instance data finalized", stderr: "", exitCode: 0 });
+  });
+});
+
 describe.skipIf(isFFIUnavailable)("cc napi integration", () => {
   // fails on windows as TCC can't link the napi_ functions
   // TinyCC's setjmp/longjmp error handling conflicts with ASan.

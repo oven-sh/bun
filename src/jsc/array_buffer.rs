@@ -3,9 +3,8 @@ use core::ptr::{self, NonNull};
 
 use bun_core::ExternalShared;
 
-use crate::{
-    ComptimeStringMapExt as _, JSGlobalObject, JSType, JSValue, JsError, JsResult, Strong,
-};
+use crate::strong::StrongClearedDuringShutdown;
+use crate::{ComptimeStringMapExt as _, JSGlobalObject, JSType, JSValue, JsError, JsResult};
 
 /// `void (*)(void* bytes, void* deallocatorContext)` called on any thread
 /// when a zero-copy ArrayBuffer/typed array backing store is collected.
@@ -433,7 +432,7 @@ pub struct PinnedArrayBuffer<const WRITABLE: bool = false> {
     /// Constructed and dropped on the JS thread.
     _guard: ArrayBufferPinGuard,
     /// Delays finalizers registered on the view (`FinalizationRegistry`, Node-API) until this drops.
-    _root: Option<Strong>,
+    _root: Option<StrongClearedDuringShutdown>,
     storage: Storage,
 }
 
@@ -455,7 +454,7 @@ struct NativeCopy {
     bytes: Vec<u8>,
     /// The `WebAssembly.Memory` and the offset in it where [`write_back`](PinnedArrayBuffer::write_back) copies `bytes`.
     /// `grow()` detaches the view but keeps the offset valid. `None` for a read-only snapshot.
-    write_back_to: Option<(Strong, usize)>,
+    write_back_to: Option<(StrongClearedDuringShutdown, usize)>,
 }
 
 impl NativeCopy {
@@ -491,7 +490,7 @@ impl PinnedArrayBuffer {
         len: usize,
     ) -> Option<Self> {
         let (mut this, can_be_freed_while_pinned) = Self::new(global, value, offset, len)?;
-        this._root = Some(Strong::create(value, global));
+        this._root = Some(StrongClearedDuringShutdown::create(value, global));
         (!can_be_freed_while_pinned || this.snapshot(global)).then_some(this)
     }
 
@@ -541,7 +540,7 @@ impl<const WRITABLE: bool> PinnedArrayBuffer<WRITABLE> {
         len: usize,
     ) -> Option<Self> {
         let (mut this, can_be_freed_while_pinned) = Self::new(global, value, offset, len)?;
-        this._root = Some(Strong::create(value, global));
+        this._root = Some(StrongClearedDuringShutdown::create(value, global));
         if !can_be_freed_while_pinned
             || this.slice().is_empty()
             || !JSC__JSValue__isNonSharedWasmMemory(value)
@@ -556,7 +555,10 @@ impl<const WRITABLE: bool> PinnedArrayBuffer<WRITABLE> {
         let (target, view_offset) = ArrayBuffer::find_wasm_memory(value).unwrap_or((value, 0));
         this.storage = Storage::NativeCopy(Box::new(NativeCopy {
             bytes: vec![0u8; this.slice().len()],
-            write_back_to: Some((Strong::create(target, global), view_offset + offset)),
+            write_back_to: Some((
+                StrongClearedDuringShutdown::create(target, global),
+                view_offset + offset,
+            )),
         }));
         Some(this)
     }
@@ -651,7 +653,7 @@ impl Drop for ArrayBufferPinGuard {
 /// A pinned and GC-rooted JS ArrayBuffer/view whose range is read at each use. For the JS thread only.
 pub struct ArrayBufferStrong {
     _guard: ArrayBufferPinGuard,
-    value: Strong,
+    value: StrongClearedDuringShutdown,
 }
 
 impl ArrayBufferStrong {
@@ -660,7 +662,7 @@ impl ArrayBufferStrong {
         let (guard, ..) = ArrayBufferPinGuard::pin(global, value)?;
         Some(Self {
             _guard: guard,
-            value: Strong::create(value, global),
+            value: StrongClearedDuringShutdown::create(value, global),
         })
     }
 
@@ -683,7 +685,7 @@ impl ArrayBufferStrong {
 /// Owns the pins and the GC root of the views that [`collect_buffer_spans`] visited.
 pub struct BufferSpansGuard {
     _guards: Vec<ArrayBufferPinGuard>,
-    _root: Strong,
+    _root: StrongClearedDuringShutdown,
 }
 
 /// Calls `append(view, bytes, is_wasm_memory, remaining_count)` per view; `false` means out of memory.
@@ -730,15 +732,19 @@ pub fn collect_buffer_spans<F: FnMut(JSValue, *mut [u8], bool, usize) -> bool>(
         )
     };
     scope.assert_exception_presence_matches(status == -1);
-    match status {
-        0 => Ok((!cell_to_root.is_empty()).then(|| BufferSpansGuard {
+    if status == 0 {
+        return Ok((!cell_to_root.is_empty()).then(|| BufferSpansGuard {
             _guards: ctx.0,
-            _root: Strong::create(cell_to_root, global),
-        })),
-        -1 => Err(JsError::Thrown),
-        2 => Err(global.throw_out_of_memory()),
-        _ => Err(global.throw_invalid_arguments(format_args!("Expected ArrayBufferView[]"))),
+            _root: StrongClearedDuringShutdown::create(cell_to_root, global),
+        }));
     }
+    // Unpin while the views are alive: nothing roots them, and creating the error can collect them.
+    drop(ctx);
+    Err(match status {
+        -1 => JsError::Thrown,
+        2 => global.throw_out_of_memory(),
+        _ => global.throw_invalid_arguments(format_args!("Expected ArrayBufferView[]")),
+    })
 }
 
 // ──────────────────────────────────────────────────────────────────────────

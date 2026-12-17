@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, runCommandMaxRSS, tempDir, withoutAsanQuarantine } from "harness";
 import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/commands";
@@ -94,6 +94,144 @@ describe("bundler", () => {
       `,
     },
     run: { stdout: "1\n3\n4" },
+  });
+  for (const count of [2, 30]) {
+    const times = (line: (i: number) => string) => Array.from({ length: count }, (_, i) => line(i)).join("\n");
+    const last = `KEEP${count - 1}`;
+    const exporter = /* js */ `
+      ${times(i => `var used = "KEEP${i}";`)}
+      ${times(() => `var unused = "REMOVE";`)}
+      export { used, unused };
+    `;
+    itBundled(`edgecase/VarDeclaredManyTimes/TreeShaking/${count}`, {
+      files: {
+        "/entry.js": /* js */ `
+          const seen = [];
+          ${times(i => `var read = "KEEP${i}"; seen.push(read);`)}
+          ${times(i => `var readInBlock = "KEEP${i}"; { seen.push(readInBlock); var readInBlock; }`)}
+          ${times(i => `var readByFunction = "KEEP${i}";`)}
+          function live() { return readByFunction; }
+          ${times(i => `var exported = "KEEP${i}";`)}
+          export { exported };
+          ${times(() => `var unused = "REMOVE";`)}
+          ${times(() => `var readByDeadFunction = "REMOVE";`)}
+          function dead() { return readByDeadFunction; }
+          ${times(() => `var besideSideEffect = "REMOVE";`)}
+          var besideSideEffect = seen.push("KEEP");
+          ${times(() => `var besideUsed = "REMOVE";`)}
+          var [besideUsed, used] = ["KEEP", "KEEP"];
+          console.log(seen.join(), live(), used);
+        `,
+      },
+      dce: true,
+      run: { stdout: `${times(i => `KEEP${i}`)}\n${times(i => `KEEP${i}`)}\nKEEP ${last} KEEP`.replaceAll("\n", ",") },
+    });
+    for (const splitting of [false, true]) {
+      itBundled(`edgecase/VarDeclaredManyTimes/Imported${splitting ? "Splitting" : ""}/${count}`, {
+        files: {
+          "/a.js": /* js */ `
+            import { used as named } from "./named.js";
+            import * as star from "./star.js";
+            import { member, used as reExported } from "./barrel.js";
+            import { used as neverRead } from "./never-read.js";
+            console.log(named, star.used, member.used, reExported);
+            import("./dynamic.js").then(({ used }) => console.log(used));
+          `,
+          "/b.js": `import "./a.js";`,
+          "/barrel.js": `export * as member from "./member.js"; export * from "./re-exported.js";`,
+          "/named.js": exporter,
+          "/star.js": exporter,
+          "/member.js": exporter,
+          "/re-exported.js": exporter,
+          "/dynamic.js": exporter,
+          "/never-read.js": exporter.replaceAll("KEEP", "REMOVE"),
+        },
+        entryPoints: splitting ? ["/a.js", "/b.js"] : ["/b.js"],
+        outdir: "/out",
+        splitting,
+        dce: true,
+        dceKeepMarkerCount: false,
+        onAfterBundle(api) {
+          const code = readdirSync(api.outdir).map(name => api.readFile(`/out/${name}`));
+          expect(code.join().match(/KEEP/g)).toHaveLength(5 * count);
+        },
+        run: { file: "/out/b.js", stdout: `${last} ${last} ${last} ${last}\n${last}` },
+      });
+    }
+    itBundled(`edgecase/VarDeclaredManyTimes/Wrapped/${count}`, {
+      files: {
+        "/entry.js": `console.log(require("./esm.js").value, require("./cjs.cjs").value);`,
+        // The last value cannot move out of the wrapper, ahead of the calls.
+        "/esm.js": `${times(i => (i < count - 1 ? `var value = String(${i});` : `var value = "last";`))} export { value };`,
+        "/cjs.cjs": times(i => `var exports = module.exports; exports.value = ${i};`),
+      },
+      run: { stdout: `last ${count - 1}` },
+    });
+  }
+  // Such a file declares and uses no symbol in the place of the wrapper's, which is not a use of the runtime.
+  itBundled("edgecase/WrappedFileWithoutWrapperKeepsNoHelper", {
+    files: {
+      "/entry.js": `console.log(require("./esm.js").a);`,
+      "/esm.js": `export const a = 1;`,
+    },
+    onAfterBundle(api) {
+      const code = api.readFile("/out.js");
+      const declared = [...code.matchAll(/^(?:var|function) (__\w+)/gm)].map(match => match[1]);
+      expect(declared.filter(name => code.split(name).length < 3)).toEqual([]);
+    },
+    run: { stdout: "1" },
+  });
+  // A dependency of each use on each declaration takes over 100 MiB. The same code with a name per statement has none.
+  test.concurrent.each<{ name: string; statements: (a: string) => string[]; type: string; isImported?: true }>([
+    {
+      name: "nested",
+      statements: a => [
+        `for (var ${a} = 0; ${a} < 1; ${a}++) f(${a});`,
+        `{ var ${a} = 1; f(${a}) }`,
+        `if (f()) { var ${a} }`,
+        `try { var ${a} = f() } catch (e) {}`,
+        `{ function ${a}() {} f() }`,
+      ],
+      type: "function",
+    },
+    { name: "top level", statements: a => [`var ${a} = 1; f(${a});`], type: "number" },
+    { name: "named import", statements: a => [`f(${a});`], type: "number", isImported: true },
+    { name: "namespace member", statements: a => [`f(ns.${a});`], type: "number", isImported: true },
+  ])("edgecase/VarDeclaredManyTimes/Memory/$name", async ({ statements, type, isImported }) => {
+    const count = 4000;
+    const files = (names: string[]) => {
+      const unique = [...new Set(names)].join();
+      return {
+        "entry.js": [
+          isImported ? `import { ${unique} } from "./lib.js"; import { ns } from "./barrel.js";` : "",
+          `var calls = 0; function f() { return ++calls; }`,
+          ...names.map((a, i) => statements(a)[i % statements(a).length]),
+          `console.log(calls, typeof ${names[0]});`,
+        ].join("\n"),
+        "barrel.js": `export * as ns from "./lib.js";`,
+        "lib.js": `${names.map(a => `var ${a} = 1;`).join("\n")} export { ${unique} };`,
+      };
+    };
+    using dir = tempDir("var-declared-many-times", {
+      same: files(Array.from({ length: count }, () => "a")),
+      distinct: files(Array.from({ length: count }, (_, i) => `a${i}`)),
+    });
+    const [same, distinct] = await Promise.all(
+      ["same", "distinct"].map(async folder => {
+        const { stderr, exitCode, maxRSS } = await runCommandMaxRSS({
+          cmd: [bunExe(), "build", "entry.js", "--outfile=out.cjs", "--format=cjs"],
+          cwd: join(String(dir), folder),
+          env: withoutAsanQuarantine(bunEnv),
+        });
+        expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+        return maxRSS;
+      }),
+    );
+
+    await using run = Bun.spawn({ cmd: [bunExe(), "same/out.cjs"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([run.stdout.text(), run.stderr.text(), run.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: `${count} ${type}\n`, stderr: "", exitCode: 0 });
+    expect(same - distinct).toBeLessThan(64 * 1024 * 1024);
   });
   for (const format of ["esm", "cjs", "iife"] as const) {
     itBundled(`edgecase/FunctionInSwitch/${format}`, {

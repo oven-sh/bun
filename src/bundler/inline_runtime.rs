@@ -9,7 +9,7 @@
 //! function because an import cycle can run a hoisted function before the file's first statement.
 
 use bun_alloc::Arena;
-use bun_ast::symbol::Kind;
+use bun_ast::symbol::{Kind, follow_symbols};
 use bun_ast::{Ast, PartTag, Ref, StmtData};
 use bun_collections::{AutoBitSet, StringHashMap};
 use bun_js_printer as js_printer;
@@ -106,6 +106,7 @@ fn print_helpers(
     let exports = names.iter().filter_map(|it| runtime.named_exports.get(it));
     let mut pending: Vec<Ref> = exports.map(|export| export.ref_).collect();
     while let Some(ref_) = pending.pop() {
+        let ref_ = follow_symbols(&runtime.symbols, ref_);
         let symbol = &runtime.symbols[ref_.inner_index() as usize];
         if symbol.kind == Kind::Unbound && !globals.iter().any(|it| **it == *symbol.original_name) {
             globals.push(symbol.original_name.into());

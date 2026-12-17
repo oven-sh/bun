@@ -1707,6 +1707,49 @@ describe("bundler", () => {
     run: { file: "/out/b.js", stdout: "x reads 0\ny\ne string\n1\nx\ng\nb" },
   });
 
+  itBundled("splitting/SharedChunkOwnerLoadTimeReadOfVarDeclaredTwice", {
+    files: {
+      ...cycleWithLoadTimeRead,
+      "/m6.js": `import { v2 } from "./m2.js"; export const w6 = typeof v2; var v6 = "6"; export var v6 = "six";`,
+    },
+    entryPoints: ["/index.js", "/worker.js"],
+    splitting: true,
+    target: "bun",
+    outdir: "/out",
+    format: "esm",
+    run: [
+      { file: "/out/index.js", stdout: "ok SIX" },
+      { file: "/out/worker.js", stdout: "worker" },
+    ],
+  });
+
+  // In the order of a.js, the require() in x.js puts y.js behind the call of s, which reads w, and ahead of the second s.
+  itBundled("splitting/SharedChunkOwnerWithRequireBetweenDeclarations", {
+    files: {
+      "/a.js": `import "./g.js"; console.log("a");`,
+      "/b.js": `globalThis.k = 1; import("./x.js").then(() => console.log("b"));`,
+      "/e.js": `import { w } from "./y.js"; export const e = typeof w;`,
+      "/y.js": `import "./x.js"; export let w = String("w");`,
+      "/g.js": /* js */ `
+        import "./x.js"; import { w } from "./y.js";
+        export function f(k) { return k ? w.toUpperCase() : 0 }
+      `,
+      "/x.js": /* js */ `
+        import { f } from "./g.js";
+        var s = () => f(globalThis.k);
+        console.log("x reads", s());
+        console.log(require("./e.js").e);
+        var s = () => 0;
+      `,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    splitting: true,
+    target: "bun",
+    outdir: "/out",
+    format: "esm",
+    run: { file: "/out/b.js", stdout: "x reads W\nstring\nb" },
+  });
+
   // import("bun:wrap") makes the runtime an entry point. x.js and y.js fold into the chunk of the runtime.
   itBundled("splitting/SharedChunkOwnerWithRuntimeAsEntryPoint", {
     files: {

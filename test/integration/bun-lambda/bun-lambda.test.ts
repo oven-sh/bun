@@ -134,7 +134,7 @@ test("lambda HTTP events cannot override the request authority", async () => {
 });
 
 // Serves `events` to runtime.ts through a mock Runtime API. Returns every post-back
-// the runtime made, in order, and the lines it logged at the ERROR level.
+// the runtime made, in order, and the lines it logged at the ERROR level for an invocation.
 async function invoke(handler: string, events: unknown[], deadlineMs = Date.now() + 60_000) {
   using dir = tempDir("bun-lambda", {
     "runtime.ts": await Bun.file(runtimePath).text(),
@@ -179,12 +179,15 @@ async function invoke(handler: string, events: unknown[], deadlineMs = Date.now(
       LAMBDA_TASK_ROOT: String(dir),
     },
     stdout: "pipe",
-    stderr: "ignore",
+    stderr: "pipe",
     stdin: "ignore",
   });
-  const [stdout] = await Promise.all([proc.stdout.text(), proc.exited]);
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   // The runtime logs each value on one line. Only the lines of an invocation carry a request ID.
   const errors = stdout.split("\n").filter(line => line.startsWith("ERROR RequestId: "));
+  // The runtime logs to stdout only, so stderr shows an error that escaped it. The
+  // runtime exits with 1 when the mock has no more events.
+  expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 1 });
   return { posts, errors };
 }
 
@@ -238,20 +241,26 @@ const http = (statusCode: number, body = "") =>
     : { statusCode, headers: { "content-type": "text/plain" }, isBase64Encoded: false, body };
 
 test.concurrent.each([
-  ["SQS: a throw fails the invocation", `export default { ${boom} };`, [sqs], [failed("r1", "Error", "boom")], 1],
+  [
+    "SQS: a throw fails the invocation",
+    `export default { ${boom} };`,
+    [sqs],
+    [failed("r1", "Error", "boom")],
+    ["error: boom"],
+  ],
   [
     "EventBridge: a throw fails the invocation",
     `export default { ${boom} };`,
     [eventBridge],
     [failed("r1", "Error", "boom")],
-    1,
+    ["error: boom"],
   ],
   [
     "Cognito: a thrown string fails the invocation",
     `export default function () { throw "boom"; }`,
     [cognito],
     [{ path: "invocation/r1/error", type: "Bun.RequestError", body: { errorType: "Error", errorMessage: `"boom"` } }],
-    1,
+    ['"boom"'],
   ],
   [
     "SQS: the runtime serves the next event after a throw",
@@ -259,28 +268,49 @@ test.concurrent.each([
      export default { fetch() { if (n++ === 0) throw new TypeError("first"); return new Response('{"batchItemFailures":[]}'); } };`,
     [sqs, sqs],
     [failed("r1", "TypeError", "first"), succeeded("r2", '{"batchItemFailures":[]}')],
-    1,
+    ["TypeError: first"],
   ],
   [
     "SQS: a handler that returns nothing does not fail the invocation",
     `export default { async fetch() {} };`,
     [sqs],
     [succeeded("r1", "")],
-    1,
+    ["error: fetch() did not return a Response"],
   ],
   [
     "SQS: an error hook that throws fails the invocation with the error of the handler",
     `export default { ${boom}, async error() { throw new Error("hook"); } };`,
     [sqs],
     [failed("r1", "Error", "boom")],
-    2,
+    ["error: boom", "error: hook"],
   ],
   [
-    "SQS: an error hook that returns a Response does not hide the error",
+    "SQS: the Response of the error hook is the result",
     `export default { ${boom}, error(cause) { return new Response("handled " + cause.message); } };`,
     [sqs],
+    [succeeded("r1", "handled boom")],
+    ["error: boom"],
+  ],
+  [
+    "SQS: an error hook that returns an error status fails the invocation",
+    `export default { ${boom}, error() { return new Response("Internal Server Error", { status: 500 }); } };`,
+    [sqs],
     [failed("r1", "Error", "boom")],
-    1,
+    ["error: boom"],
+  ],
+  [
+    "SQS: an error hook that returns a redirect fails the invocation",
+    `export default { ${boom}, error() { return new Response(null, { status: 302 }); } };`,
+    [sqs],
+    [failed("r1", "Error", "boom")],
+    ["error: boom"],
+  ],
+  [
+    "SQS: an error hook that does not return a Response fails the invocation",
+    `export default { ${boom}, error() {} };`,
+    [sqs],
+    [failed("r1", "Error", "boom")],
+    ["error: boom"],
   ],
   [
     "SQS: a throw behind server.fetch() fails the invocation",
@@ -292,23 +322,35 @@ test.concurrent.each([
      };`,
     [sqs],
     [failed("r1", "Error", "boom")],
-    1,
+    ["error: boom"],
   ],
   [
     "SQS: a returned Response with an error status does not fail the invocation",
     `export default { fetch() { return new Response("bad", { status: 500 }); } };`,
     [sqs],
     [succeeded("r1", "bad")],
-    0,
+    [],
   ],
-  ["HTTP v2: a throw is a 500 response", `export default { ${boom} };`, [httpV2], [succeeded("r1", http(500))], 1],
-  ["HTTP v1: a throw is a 500 response", `export default { ${boom} };`, [httpV1], [succeeded("r1", http(500))], 1],
+  [
+    "HTTP v2: a throw is a 500 response",
+    `export default { ${boom} };`,
+    [httpV2],
+    [succeeded("r1", http(500))],
+    ["error: boom"],
+  ],
+  [
+    "HTTP v1: a throw is a 500 response",
+    `export default { ${boom} };`,
+    [httpV1],
+    [succeeded("r1", http(500))],
+    ["error: boom"],
+  ],
   [
     "HTTP v2: the Response of the error hook is the result",
     `export default { ${boom}, async error() { return new Response("handled", { status: 418, ...${text} }); } };`,
     [httpV2],
     [succeeded("r1", http(418, "handled"))],
-    1,
+    ["error: boom"],
   ],
   [
     "HTTP v2: the error hook is called on the exported object",
@@ -319,28 +361,28 @@ test.concurrent.each([
      })();`,
     [httpV2],
     [succeeded("r1", http(200, "app handled boom"))],
-    1,
+    ["error: boom"],
   ],
   [
     "HTTP v2: an error hook that does not return a Response is a 500 response",
     `export default { ${boom}, error() {} };`,
     [httpV2],
     [succeeded("r1", http(500))],
-    1,
+    ["error: boom"],
   ],
   [
     "HTTP v2: a handler that returns nothing is a 500 response",
     `export default { async fetch() {} };`,
     [httpV2],
     [succeeded("r1", http(500))],
-    1,
+    ["error: fetch() did not return a Response"],
   ],
   [
     "HTTP v2: an error hook that throws is a 500 response",
     `export default { ${boom}, async error() { throw new Error("hook"); } };`,
     [httpV2],
     [succeeded("r1", http(500))],
-    2,
+    ["error: boom", "error: hook"],
   ],
   [
     "HTTP v2: server.fetch() rejects when the handler throws",
@@ -357,14 +399,14 @@ test.concurrent.each([
      };`,
     [httpV2],
     [succeeded("r1", http(200, "rejected boom"))],
-    0,
+    [],
   ],
   [
     "WebSocket: a throw in fetch() is a 500 response",
     `export default { fetch(request, server) { server.upgrade(request); throw new Error("boom"); }, websocket: { open() { throw new Error("open"); } } };`,
     [webSocketConnect],
     [succeeded("r1", http(500))],
-    1,
+    ["error: boom"],
   ],
   [
     "WebSocket: a throw in open() fails the invocation",
@@ -374,12 +416,12 @@ test.concurrent.each([
      };`,
     [webSocketConnect],
     [failed("r1", "Error", "open")],
-    1,
+    ["error: open"],
   ],
-])("lambda %s", async (_, handler, events, posts, errorLines) => {
+])("lambda %s", async (_, handler, events, posts, errors) => {
   const result = await invoke(handler, events);
   expect(result.posts).toEqual(posts);
-  expect(result.errors).toHaveLength(errorLines);
+  expect(result.errors).toEqual(errors.map(message => expect.stringContaining(message)));
 });
 
 test.concurrent("lambda SQS: an error hook that is still pending at the deadline does not hide the error", async () => {

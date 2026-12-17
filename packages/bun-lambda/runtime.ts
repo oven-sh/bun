@@ -559,13 +559,14 @@ class LambdaServer implements Server {
   }
 
   // The client of an HTTP event gets a Response for an error. Any other event source
-  // only learns of the error when the invocation fails, so the error goes to accept().
+  // only learns of the error when the invocation fails, so the error goes to accept(),
+  // unless the error hook handles it: the hook returns a Response with an ok status.
   async #recover(cause: unknown, http: boolean): Promise<Response> {
     console.error(cause);
     if (this.#lambda.error !== undefined) {
       try {
         const response = await this.#lambda.error(cause);
-        if (http && response instanceof Response) {
+        if (response instanceof Response && (http || response.ok)) {
           return response;
         }
       } catch (cause) {

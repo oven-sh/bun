@@ -5,6 +5,9 @@ const { basename } = require("node:path");
 // The native `node:fs` binding, shared via `internal/fs/binding`.
 const fs = require("internal/fs/binding");
 
+const { isUint8Array } = require("node:util/types");
+const BufferPrototypeUtf8Slice = Buffer.prototype.utf8Slice;
+
 // Creates an ignore matcher function from the `ignore` watch option,
 // mirroring node lib/internal/fs/watchers.js createIgnoreMatcher.
 // string -> glob (patterns without a slash also match the basename),
@@ -79,20 +82,46 @@ let unrefNativeWatcher: (watcher: FSWatcher) => void;
 
 let uvErrorMap: Map<number, [code: string, description: string]> | undefined;
 
-// Mirrors node's UVException for the watch syscall:
-// "ENOENT: no such file or directory, watch '/path'".
+// Node's UVException for the watch syscall, with the `filename` its caller adds:
+// https://github.com/nodejs/node/blob/v26.3.0/lib/internal/errors.js#L645-L676
+// "ENOENT: no such file or directory, watch '/path'", or no path at all when there is no filename.
 function makeWatchUVException(status: number, filename: unknown) {
   uvErrorMap ??= process.binding("uv").getErrorMap() as Map<number, [code: string, description: string]>;
   const entry = uvErrorMap.$get(status);
   const code = entry ? entry[0] : "UNKNOWN";
   const description = entry ? entry[1] : "unknown error";
-  const err: any = new Error(`${code}: ${description}, watch '${filename}'`);
+  let message = `${code}: ${description}, watch`;
+  let path: string | undefined;
+  if (filename) {
+    path = (filename as { toString(): string }).toString();
+    message += ` '${path}'`;
+  }
+  const err: any = new Error(message);
   err.errno = status;
-  err.code = code;
   err.syscall = "watch";
-  err.path = filename;
+  err.code = code;
+  if (path) err.path = path;
   err.filename = filename;
   return err;
+}
+
+// Throws what the native watcher threw, as node does after a handle fails to start. Returns only when
+// `throwIfNoEntry: false` hides the error.
+// https://github.com/nodejs/node/blob/v26.3.0/lib/internal/fs/watchers.js#L316-L330
+function throwStartError(e: any, filename: unknown, options: { throwIfNoEntry?: unknown } | undefined) {
+  // Node checks the arguments before it starts the handle, so only the error of the start has `path` and `filename`.
+  // Here an errno marks that error. An argument error has none, and neither has a thrown value that is no error.
+  if (e != null && typeof e.errno === "number") {
+    // Only ENOENT is suppressed, and the watcher is left unstarted rather than
+    // reporting the failure. The option defaults to true, so an absent value
+    // still throws; any other falsy value suppresses.
+    if (options?.throwIfNoEntry !== undefined && !options.throwIfNoEntry && e.code === "ENOENT") return;
+    // Node has the text of the caller's filename here. The binding made `e.path` from the bytes that it opened.
+    if (typeof filename === "string") e.path = filename;
+    else if (isUint8Array(filename)) e.path = BufferPrototypeUtf8Slice.$call(filename);
+    e.filename = filename;
+  }
+  throw e;
 }
 
 class FSEvent {
@@ -163,18 +192,8 @@ class FSWatcher extends EventEmitter {
     this.#listener = listener;
     try {
       this.#watcher = fs.watch(path, options || {}, this.#onEvent.bind(this));
-    } catch (e: any) {
-      e.path = path;
-      e.filename = path;
-      // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/fs/watchers.js#L317
-      // Only ENOENT is suppressed, and the watcher is left unstarted rather than
-      // reporting the failure. The option defaults to true, so an absent value
-      // still throws; any other falsy value suppresses.
-      if (options?.throwIfNoEntry !== undefined && !options.throwIfNoEntry && e.code === "ENOENT") {
-        this._handle = new FSEvent(this);
-        return;
-      }
-      throw e;
+    } catch (e) {
+      throwStartError(e, path, options);
     }
     this._handle = new FSEvent(this);
   }

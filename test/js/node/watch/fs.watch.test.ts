@@ -11,6 +11,7 @@ import {
   isMacOS,
   isRoot,
   isWindows,
+  MAX_PATH_BYTES,
   substDrive,
   tempDir,
   tempDirWithFiles,
@@ -425,6 +426,115 @@ describe("fs.watch", () => {
       expect(err.code).toBe("ENOENT");
       expect(err.path).toBe(missing);
       expect(err.filename).toBe(missing);
+    }
+  });
+
+  const didNotThrow = "fs.watch did not throw";
+  function watchError(filename: unknown, options?: object): any {
+    try {
+      fs.watch(filename as string, options as fs.WatchOptions).close();
+    } catch (err) {
+      return err;
+    }
+    return didNotThrow;
+  }
+
+  // Node makes this error with UVException: `path` is the text of the filename, and `filename` is the caller's value.
+  // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/fs/watchers.js#L321-L329
+  test.each([
+    ["a Buffer", (missing: string) => Buffer.from(missing)],
+    // Node has "47,116,..." (Uint8Array.prototype.toString) in the path and in the message. Bun names the path in both.
+    ["a Uint8Array", (missing: string) => new Uint8Array(Buffer.from(missing))],
+  ])("the error for a missing path that is %s has the path as a string", (_, make) => {
+    const missing = path.join(testDir, "missing-subdir", "404.txt");
+    const filename = make(missing);
+    const err = watchError(filename);
+    expect({ code: err.code, path: err.path, message: err.message }).toEqual({
+      code: "ENOENT",
+      path: missing,
+      message: `ENOENT: no such file or directory, watch '${missing}'`,
+    });
+    expect(err.filename).toBe(filename);
+    expect(watchError(filename, { throwIfNoEntry: false })).toBe(didNotThrow);
+  });
+
+  test("the error for a missing path that is a string has that string, lone surrogate and all", () => {
+    // Not path.join(): it would replace the lone surrogate.
+    const missing = testDir + path.sep + "missing-\ud800-404.txt";
+    const err = watchError(missing);
+    expect({ path: err.path, filename: err.filename }).toEqual({ path: missing, filename: missing });
+  });
+
+  test("the error for a path that is too long has the path as a string", () => {
+    const filename = Buffer.alloc(MAX_PATH_BYTES, "a");
+    const err = watchError(filename);
+    expect({ code: err.code, path: err.path }).toEqual({ code: "ENAMETOOLONG", path: filename.toString() });
+    expect(err.filename).toBe(filename);
+  });
+
+  // Node checks the arguments before it starts the watcher, so these errors have no path and no filename.
+  test.each([
+    ["ERR_INVALID_ARG_TYPE", 123],
+    ["ERR_INVALID_ARG_TYPE", null],
+    ["ERR_INVALID_ARG_TYPE", {}],
+    ["ERR_INVALID_ARG_VALUE", "a\0b"],
+  ])("%s for the filename %p has no path and no filename", (code, filename) => {
+    const err = watchError(filename);
+    expect({ code: err.code, path: "path" in err, filename: "filename" in err }).toEqual({
+      code,
+      path: false,
+      filename: false,
+    });
+  });
+
+  // Node reads the options before it starts the watcher too.
+  test.each([[null], [undefined], [5], ["s"], [Object.freeze(new Error("frozen"))]])(
+    "fs.watch throws what a getter of the options throws (%p) as it is",
+    value => {
+      for (const throwIfNoEntry of [undefined, false]) {
+        const options = {
+          throwIfNoEntry,
+          get persistent() {
+            throw value;
+          },
+        };
+        expect(watchError(testDir, options)).toBe(value);
+      }
+    },
+  );
+
+  // Node's test-fs-watch-enoent.js reports an error to a watcher this way. The error is a UVException:
+  // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/errors.js#L645-L676
+  test.each([
+    ["a string", "missing.txt", "missing.txt"],
+    ["a Buffer", Buffer.from("missing.txt"), "missing.txt"],
+    ["undefined", undefined, undefined],
+    ["an empty string", "", undefined],
+  ])("_handle.onchange with an error status and %s as the filename", (_, filename, expectedPath) => {
+    const UV_ENOENT: number = process.binding("uv").UV_ENOENT;
+    const watcher = fs.watch(testDir);
+    try {
+      const errors: any[] = [];
+      watcher.on("error", err => errors.push(err));
+      (watcher as any)._handle.onchange(UV_ENOENT, "change", filename);
+      expect(errors).toHaveLength(1);
+      const [err] = errors;
+      expect(Object.keys(err)).toEqual(
+        expectedPath === undefined
+          ? ["errno", "syscall", "code", "filename"]
+          : ["errno", "syscall", "code", "path", "filename"],
+      );
+      expect({ ...err, message: err.message }).toStrictEqual({
+        errno: UV_ENOENT,
+        syscall: "watch",
+        code: "ENOENT",
+        ...(expectedPath === undefined ? {} : { path: expectedPath }),
+        filename,
+        message: `ENOENT: no such file or directory, watch${expectedPath === undefined ? "" : ` '${expectedPath}'`}`,
+      });
+      expect(err.filename).toBe(filename);
+    } finally {
+      watcher.close();
     }
   });
 

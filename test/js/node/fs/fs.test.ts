@@ -4097,6 +4097,56 @@ describe("rm", () => {
       expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({ stdout: "PASS", stderr: "", exitCode: 0 });
     },
   );
+
+  // Node's SystemError has the text of the path in `path` and in the message, and the caller's value in `info.path`:
+  // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/errors.js#L348-L383
+  describe.each([
+    [
+      "rmSync",
+      (path: any) => {
+        try {
+          rmSync(path);
+        } catch (error) {
+          return error;
+        }
+      },
+    ],
+    ["rm", (path: any) => new Promise(resolve => fs.rm(path, resolve))],
+    ["promises.rm", (path: any) => promises.rm(path).catch(error => error)],
+  ])("%s refuses a directory without `recursive` with a string in err.path", (form, remove) => {
+    const bytes = (sub: string) => new Uint8Array(Buffer.from(sub));
+    // [what the path is, the argument, the text that node v26.3.0 has in `path` and at the end of the message]
+    const paths: [string, (sub: string) => any, (sub: string, path: any) => string][] = [
+      ["a string", sub => sub, sub => sub],
+      // Node's rmSync checks the directory before it converts the URL, so only rmSync has the href:
+      // https://github.com/nodejs/node/blob/v26.3.0/lib/fs.js#L1204-L1207
+      ["a URL", sub => Bun.pathToFileURL(sub), (_, url) => (form === "rmSync" ? url.href : Bun.fileURLToPath(url))],
+      ["a Buffer", sub => Buffer.from(sub), sub => sub],
+      // Uint8Array.prototype.toString, in node too.
+      ["a Uint8Array", bytes, sub => bytes(sub).join(",")],
+      // Node rejects the next three. Bun takes them as a path, and `path` has the text that the message has.
+      ["a String object", sub => new String(sub), sub => sub],
+      ["an ArrayBuffer", sub => bytes(sub).buffer, () => "[object ArrayBuffer]"],
+      ["a DataView", sub => new DataView(bytes(sub).buffer), () => "[object DataView]"],
+    ];
+
+    it.each(paths)("for %s", async (_, make, text) => {
+      using dir = tempDir("rm-eisdir-path", { "sub/a.txt": "" });
+      const sub = join(String(dir), "sub");
+      const path = make(sub);
+      const expected = text(sub, path);
+
+      const error: any = await remove(path);
+      expect({ code: error?.code, path: error?.path, message: error?.message }).toEqual({
+        code: "ERR_FS_EISDIR",
+        path: expected,
+        message: `Path is a directory: rm returned EISDIR (is a directory) ${expected}`,
+      });
+      // The two asynchronous forms convert a URL before the check, so `info.path` is the file path there.
+      expect(error.info.path).toBe(form !== "rmSync" && path instanceof URL ? expected : path);
+      expect(existsSync(join(sub, "a.txt"))).toBe(true);
+    });
+  });
 });
 
 // https://github.com/oven-sh/bun/issues/47420

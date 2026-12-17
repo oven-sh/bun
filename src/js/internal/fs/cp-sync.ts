@@ -40,8 +40,8 @@ const defaultCpOptions = {
 
 interface SystemErrorContext {
   message: string;
-  path?: string;
-  dest?: string;
+  path?: string | Uint8Array | URL;
+  dest?: string | Uint8Array | URL;
   syscall: string;
   errno: number;
   code: string;
@@ -58,15 +58,23 @@ interface SystemError extends Error {
 function decorateSystemError(err: SystemError, prefix: string, context: SystemErrorContext) {
   const { syscall, code, message: ctxMessage, path, dest, errno } = context;
   let message = `${prefix}: ${syscall} returned ${code} (${ctxMessage})`;
-  if (path !== undefined) message += ` ${path}`;
-  if (dest !== undefined) message += ` => ${dest}`;
-  err.message = message;
   err.name = "SystemError";
   err.info = context;
   err.errno = errno;
   err.syscall = syscall;
-  if (path !== undefined) err.path = path;
-  if (dest !== undefined) err.dest = dest;
+  // `path` and `dest` get the text of a Buffer or URL, and `info` keeps the object itself:
+  // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/errors.js#L348-L383
+  if (path !== undefined) {
+    const text = `${path}`;
+    err.path = text;
+    message += ` ${text}`;
+  }
+  if (dest !== undefined) {
+    const text = `${dest}`;
+    err.dest = text;
+    message += ` => ${text}`;
+  }
+  err.message = message;
   return err;
 }
 

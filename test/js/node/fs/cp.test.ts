@@ -49,6 +49,25 @@ for (const [name, copy] of impls) {
       expect(e.path).toBe(basename + "/from");
     });
 
+    // Node's SystemError has the text of a Buffer in `path`, and the Buffer itself in `info.path`:
+    // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/errors.js#L348-L383
+    test.each([
+      ["ERR_FS_CP_EINVAL", "from", "from"],
+      ["ERR_FS_CP_DIR_TO_NON_DIR", "from", "file.txt"],
+      ["ERR_FS_CP_NON_DIR_TO_DIR", "file.txt", "from"],
+    ])("%s names a Buffer path as a string", async (code, from, to) => {
+      await using basename = tempDir("cp", {
+        "from/a.txt": "a",
+        "file.txt": "b",
+      });
+      const src = Buffer.from(join(String(basename), from));
+      const dest = Buffer.from(join(String(basename), to));
+
+      const e = await copyShouldThrow(src as any, dest as any, { recursive: true });
+      expect({ code: e.code, path: e.path }).toEqual({ code, path: join(String(basename), to) });
+      expect(e.info.path).toBe(dest);
+    });
+
     test("recursive directory structure - no destination", async () => {
       await using basename = tempDir("cp", {
         "from/a.txt": "a",
@@ -428,6 +447,24 @@ test("cp with missing callback throws", () => {
     // @ts-expect-error
     fs.cp("a", "b" as any);
   }).toThrow(/"cb"/);
+});
+
+test("cp gives its callback an error that names a Buffer path as a string", async () => {
+  await using basename = tempDir("cp", {
+    "from/a.txt": "a",
+    "file.txt": "b",
+  });
+  const src = Buffer.from(join(String(basename), "from"));
+  const dest = Buffer.from(join(String(basename), "file.txt"));
+
+  const { promise, resolve } = Promise.withResolvers<any>();
+  fs.cp(src as any, dest as any, { recursive: true }, resolve);
+  const e = await promise;
+  expect({ code: e?.code, path: e?.path }).toEqual({
+    code: "ERR_FS_CP_DIR_TO_NON_DIR",
+    path: join(String(basename), "file.txt"),
+  });
+  expect(e.info.path).toBe(dest);
 });
 
 // On Windows, _copySingleFileSync's reparse-point branch opens a handle to the

@@ -73,6 +73,9 @@ pub(crate) struct Buffered {
 }
 
 impl Buffered {
+    /// An empty buffer keeps an allocation of this size or less for the next chunk.
+    const RETAINED_CAPACITY: usize = 64 * 1024;
+
     /// Bytes delivered that no consumer has taken yet.
     #[inline]
     pub(crate) fn len(&self) -> usize {
@@ -113,14 +116,18 @@ impl Buffered {
         bytes
     }
 
+    #[cfg(socket_fault_injection)]
+    fn inject_fault(chunk: &[u8]) -> Result<(), AllocError> {
+        use bun_uws_sys::fault_inject::{BYTE_STREAM_BUFFER, fails};
+        match !chunk.is_empty() && fails(BYTE_STREAM_BUFFER) {
+            true => Err(AllocError),
+            false => Ok(()),
+        }
+    }
+
     fn try_extend(&self, chunk: &[u8]) -> Result<(), AllocError> {
         #[cfg(socket_fault_injection)]
-        {
-            use bun_uws_sys::fault_inject::{BYTE_STREAM_BUFFER, fails};
-            if !chunk.is_empty() && fails(BYTE_STREAM_BUFFER) {
-                return Err(AllocError);
-            }
-        }
+        Self::inject_fault(chunk)?;
         self.bytes.with_mut(|b| {
             b.try_reserve(chunk.len()).map_err(|_| AllocError)?;
             b.extend_from_slice(chunk);
@@ -147,7 +154,11 @@ impl Buffered {
             dest[..to_write].copy_from_slice(&b[consumed..][..to_write]);
             if consumed + to_write == b.len() {
                 self.consumed.set(0);
-                b.clear();
+                if b.capacity() > Self::RETAINED_CAPACITY {
+                    *b = Vec::new();
+                } else {
+                    b.clear();
+                }
             } else {
                 self.consumed.set(consumed + to_write);
             }
@@ -703,6 +714,10 @@ impl ByteStream {
         }
 
         let chunk = stream.slice();
+        let is_owned = matches!(
+            stream,
+            streams::Result::Owned(_) | streams::Result::OwnedAndDone(_)
+        );
 
         if self.pending.is_pending() {
             debug_assert!(self.buffered.is_empty());
@@ -715,21 +730,26 @@ impl ByteStream {
             let pending_buf = pending_view.slice_mut();
             let wanted = chunk.len().min(self.pending_limit.replace(0));
             let mut own = Vec::new();
+            let is_moved = is_owned && wanted == chunk.len();
             let outgrows_view = !pending_buf.is_empty()
                 && wanted > pending_buf.len()
-                && own.try_reserve_exact(wanted).is_ok();
+                && (is_moved || own.try_reserve_exact(wanted).is_ok());
             let to_copy_len = if outgrows_view {
                 wanted
             } else {
                 chunk.len().min(pending_buf.len())
             };
             debug_assert!(pending_buf.as_ptr() != chunk.as_ptr());
-            if outgrows_view {
-                own.extend_from_slice(&chunk[..to_copy_len]);
-            } else {
-                pending_buf[..to_copy_len].copy_from_slice(&chunk[..to_copy_len]);
-            }
             let has_remaining = chunk.len() > to_copy_len;
+            if !outgrows_view {
+                pending_buf[..to_copy_len].copy_from_slice(&chunk[..to_copy_len]);
+            } else if !is_moved {
+                own.extend_from_slice(&chunk[..to_copy_len]);
+            } else if let streams::Result::Owned(chunk) | streams::Result::OwnedAndDone(chunk) =
+                &mut stream
+            {
+                own = core::mem::take(chunk);
+            }
             if has_remaining {
                 let stream = core::mem::replace(&mut stream, streams::Result::Done);
                 self.append(stream, to_copy_len)?;
@@ -792,9 +812,11 @@ impl ByteStream {
 
     /// Buffer `stream`, whose first `offset` bytes a pending pull already took.
     fn append(&self, stream: streams::Result<'_>, offset: usize) -> Result<(), AllocError> {
-        if self.buffered.capacity() == 0 {
+        if self.buffered.is_empty() {
             match stream {
                 streams::Result::Owned(owned) | streams::Result::OwnedAndDone(owned) => {
+                    #[cfg(socket_fault_injection)]
+                    Buffered::inject_fault(&owned[offset..])?;
                     self.buffered.adopt(owned, offset);
                 }
                 streams::Result::TemporaryAndDone(temp) | streams::Result::Temporary(temp) => {

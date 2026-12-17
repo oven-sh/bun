@@ -351,8 +351,19 @@ pub(crate) fn should_rewrite_extension(
 
 impl crate::resolve::Options {
     /// `GetContentMapperForFileName(..) != nil`: true if a content mapper reads the file at `path`.
-    pub(crate) fn is_content_mapped(&self, path: &[u8]) -> bool {
+    pub fn is_content_mapped(&self, path: &[u8]) -> bool {
         (self.content_mapper_file_matcher.mapper_for_file_name(path)).is_some()
+    }
+
+    /// `Program.ContentMapperExtensionForFileName`. The mappers of a referenced project decide for its sources.
+    pub(crate) fn content_mapper_extension_for_file_name<'p>(&self, path: &'p [u8]) -> &'p [u8] {
+        (self.config_for_source(path).content_mapper_file_matcher).extension_for_file_name(path)
+    }
+
+    /// `allContentMapperExtensions`: the extensions that this project and the ones it references register.
+    pub fn all_content_mapper_extensions(&self) -> impl Iterator<Item = &[u8]> {
+        let projects = std::iter::once(self).chain(&self.referenced_options);
+        projects.flat_map(|project| extensions_of(&project.content_mappers))
     }
 
     /// `RewritesForImport`: returns the rewrites that apply to `specifier` in the file at `importing_file`. A relative
@@ -368,7 +379,7 @@ impl crate::resolve::Options {
             return rewrites;
         }
         let path = join(parent_directory(importing_file), specifier);
-        let extension = (self.content_mapper_file_matcher).extension_for_file_name(&path);
+        let extension = self.content_mapper_extension_for_file_name(&path);
         filter_extension_rewrites(rewrites, extension, self.case_sensitivity)
     }
 
@@ -1126,6 +1137,15 @@ fn number(value: impl std::fmt::Display) -> Vec<u8> {
     value.to_string().into_bytes()
 }
 
+/// True if the error `code` says that a mapper produced no text: it may not run, its package can't be used, it didn't
+/// start, or it failed to transform a file.
+pub fn is_failure(code: u32) -> bool {
+    matches!(
+        code,
+        18068..=18073 | 18075..=18079 | 18081..=18083 | 18099 | 18121 | 18122 | 18141
+    )
+}
+
 impl InitializeError {
     /// `ContentMapperInitializationDiagnostic`. `label` is the mapper's name.
     fn problem(&self, label: &[u8]) -> Problem {
@@ -1428,15 +1448,14 @@ enum ProjectState {
 struct Failures {
     /// `contentMapperFailures`
     count: u32,
-    /// `contentMapperInitFailed`
-    has_failed_to_initialize: bool,
+    /// `contentMapperUnavailableSet`
+    is_unavailable: bool,
 }
 
 /// The errors of a [`Project`] that aren't about a source file.
 #[derive(Default)]
 pub struct Closed {
-    /// `contentMapperDiagnostics`: the mappers that couldn't be started, or that were given up on. They have no
-    /// location.
+    /// `contentMapperDiagnostics`: the mappers that may not run, that couldn't be started, or that were given up on.
     pub diagnostics: Vec<Problem>,
     /// `Project.Diagnostics`
     pub option_diagnostics: Vec<OptionDiagnostic>,
@@ -1453,7 +1472,8 @@ pub enum Outcome {
 
 /// `contentmapper.Project` for one program, with the failure accounting of `fileLoader`.
 pub struct Project<'a> {
-    processes: &'a Processes,
+    /// `None`: the mappers may not run (`ErrProjectUnavailable`).
+    processes: Option<&'a Processes>,
     mappers: &'a [Mapper],
     /// `ProjectSpec.ConfigFileName`. Empty if there's no configuration file.
     config_file_name: &'a [u8],
@@ -1468,7 +1488,7 @@ pub struct Project<'a> {
 
 impl<'a> Project<'a> {
     pub fn new(
-        processes: &'a Processes,
+        processes: Option<&'a Processes>,
         mappers: &'a [Mapper],
         config_file_name: &'a [u8],
         compiler_options: &'a Json,
@@ -1496,11 +1516,15 @@ impl<'a> Project<'a> {
         let label = &self.mappers[mapper].name[..];
         {
             let failures = &self.failures.lock()[mapper];
-            if failures.has_failed_to_initialize || failures.count >= MAX_CONTENT_MAPPER_FAILURES {
+            if failures.is_unavailable || failures.count >= MAX_CONTENT_MAPPER_FAILURES {
                 return Outcome::Failed { error: None };
             }
         }
-        let transformed = self.request_transform(mapper, file_name, content);
+        let Some(processes) = self.processes else {
+            let not_allowed = Problem::new(18068, &[], ConfigLocation::ContentMappersKey);
+            return self.record_unavailable(mapper, not_allowed);
+        };
+        let transformed = self.request_transform(processes, mapper, file_name, content);
         let transformed = transformed.and_then(|transformed| {
             // `CheckSupplementalFileNameCollisions`
             let outputs = transformed.supplemental.iter().enumerate();
@@ -1516,15 +1540,11 @@ impl<'a> Project<'a> {
             Ok(transformed) => return Outcome::Transformed(Box::new(transformed)),
             Err(error) => error,
         };
-        let failures = &mut self.failures.lock()[mapper];
         if let TransformError::Initialize(error) = &error {
-            // `recordContentMapperInitializationFailure`
-            if !std::mem::replace(&mut failures.has_failed_to_initialize, true) {
-                self.diagnostics.lock().push(error.problem(label));
-            }
-            return Outcome::Failed { error: None };
+            return self.record_unavailable(mapper, error.problem(label));
         }
         // `recordContentMapperFailure`
+        let failures = &mut self.failures.lock()[mapper];
         if failures.count >= MAX_CONTENT_MAPPER_FAILURES {
             return Outcome::Failed { error: None };
         }
@@ -1539,15 +1559,24 @@ impl<'a> Project<'a> {
         }
     }
 
+    /// `recordContentMapperUnavailable`
+    fn record_unavailable(&self, mapper: usize, problem: Problem) -> Outcome {
+        if !std::mem::replace(&mut self.failures.lock()[mapper].is_unavailable, true) {
+            self.diagnostics.lock().push(problem);
+        }
+        Outcome::Failed { error: None }
+    }
+
     /// `TransformAndParse`, up to the parsing.
     fn request_transform(
         &self,
+        processes: &Processes,
         mapper_index: usize,
         file_name: &[u8],
         content: &[u8],
     ) -> Result<Transformed, TransformError> {
         let mapper = &self.mappers[mapper_index];
-        let opened = self.open(mapper_index);
+        let opened = self.open(processes, mapper_index);
         // `project.Identity` opens the project of a mapper with `dynamicConfig`, and whatever fails there counts as a
         // project error.
         let OpenProject {
@@ -1559,7 +1588,7 @@ impl<'a> Project<'a> {
             }
             error => error,
         })?;
-        let response = self.processes.transport.call(&Call {
+        let response = processes.transport.call(&Call {
             mapper,
             method: Method::Transform,
             params: Json::Object(vec![
@@ -1574,10 +1603,14 @@ impl<'a> Project<'a> {
     }
 
     /// `openProjectLocked`: sends `openProject` unless the project is open.
-    fn open(&self, mapper_index: usize) -> Result<OpenProject, TransformError> {
+    fn open(
+        &self,
+        processes: &Processes,
+        mapper_index: usize,
+    ) -> Result<OpenProject, TransformError> {
         let mapper = &self.mappers[mapper_index];
         let mut entry = self.entries[mapper_index].lock();
-        let initialized = self.processes.connection_for(mapper);
+        let initialized = processes.connection_for(mapper);
         let initialized = initialized.map_err(TransformError::Initialize)?;
         if let ProjectState::Open { .. } = entry.state {
             return Ok(OpenProject {
@@ -1586,7 +1619,7 @@ impl<'a> Project<'a> {
             });
         }
         if entry.handle.is_empty() {
-            let id = self.processes.next_project.fetch_add(1, Ordering::Relaxed);
+            let id = processes.next_project.fetch_add(1, Ordering::Relaxed);
             entry.handle = [&mapper.identity()[..], b":", &number(id)].concat();
         }
         let mut params = vec![
@@ -1601,7 +1634,7 @@ impl<'a> Project<'a> {
         ];
         params.extend(mapper.options.clone().map(|it| (b"options".to_vec(), it)));
         params.push((b"compilerOptions".to_vec(), self.compiler_options.clone()));
-        let response = self.processes.transport.call(&Call {
+        let response = processes.transport.call(&Call {
             mapper,
             method: Method::OpenProject,
             params: Json::Object(params),
@@ -1623,6 +1656,9 @@ impl<'a> Project<'a> {
     pub fn close(self) -> Closed {
         let mut option_diagnostics = Vec::new();
         for (mapper, entry) in self.mappers.iter().zip(&self.entries) {
+            let Some(processes) = self.processes else {
+                break;
+            };
             let mut entry = entry.lock();
             match &mut entry.state {
                 ProjectState::Closed => continue,
@@ -1631,7 +1667,7 @@ impl<'a> Project<'a> {
                 } => option_diagnostics.append(of_project),
             }
             let handle = Json::String(std::mem::take(&mut entry.handle));
-            let _ = self.processes.transport.call(&Call {
+            let _ = processes.transport.call(&Call {
                 mapper,
                 method: Method::CloseProject,
                 params: Json::Object(vec![(b"projectHandle".to_vec(), handle)]),

@@ -5512,6 +5512,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && !(self.open_scopes()).any(|it| it.kind == js_ast::scope::Kind::FunctionArgs)
     }
 
+    /// Of a known global. The others have always run in any order, which programs can depend on too.
+    fn may_be_polyfilled(&self, dot: &E::Dot) -> bool {
+        dot.optional_chain.is_some()
+            || matches!(
+                (self.unbound_name(&dot.target), dot.name.slice()),
+                (Some(b"Array"), b"fromAsync")
+                    | (Some(b"JSON"), b"isRawJSON" | b"rawJSON")
+                    | (Some(b"Map"), b"groupBy")
+                    | (Some(b"Math"), b"sumPrecise")
+                    | (Some(b"RegExp"), b"escape")
+            )
+    }
+
     /// `Symbol.iterator` or `Symbol["iterator"]`
     fn is_symbol_instance(&self, expr: &Expr) -> bool {
         let is_symbol = |target| self.unbound_name(target) == Some(b"Symbol");
@@ -5765,7 +5778,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 return self.expr_can_be_removed_if_unused_without_dce_check(&e.value);
             }
 
-            js_ast::ExprData::EDot(ex) => return ex.can_be_removed_if_unused,
+            js_ast::ExprData::EDot(ex) => {
+                return ex.can_be_removed_if_unused
+                    && !(self.affects_chunk_order() && self.may_be_polyfilled(ex));
+            }
             js_ast::ExprData::EClass(ex) => return self.class_can_be_removed_if_unused(&**ex),
             js_ast::ExprData::EIdentifier(ex) => {
                 debug_assert!(!ex.ref_.is_source_contents_slice()); // was not visited

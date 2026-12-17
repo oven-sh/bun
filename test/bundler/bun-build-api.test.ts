@@ -267,6 +267,18 @@ describe("Bun.build", () => {
     expect(await bunRun(join(String(dir), "build.js"))).toSpawn("../chunks/");
   });
 
+  test("an empty root is the working directory", async () => {
+    using dir = tempDir("bun-build-api-empty-root", {
+      "src/entry.js": "",
+      "build.js": `
+        process.chdir(import.meta.dir);
+        for (const root of ["", ".", undefined])
+          console.log((await Bun.build({ entrypoints: ["./src/entry.js"], root })).outputs[0].path);
+      `,
+    });
+    expect(await bunRun(join(String(dir), "build.js"))).toSpawn("src/entry.js\nsrc/entry.js\n./entry.js");
+  });
+
   test("a file imported by its default type and with { type: 'file' } is one output", async () => {
     using dir = tempDir("bun-build-api-file-twice", {
       "entry.ts": `
@@ -839,6 +851,26 @@ describe("Bun.build", () => {
     ).toThrow();
   });
 
+  test.each([
+    [1, "Expected cssTarget to be a string or an array of strings"],
+    [null, "Expected cssTarget to be a string or an array of strings"],
+    [["chrome120", 1], "Expected cssTarget to be a string or an array of strings"],
+    [[], "Expected cssTarget to have at least one target"],
+    ["", 'Invalid cssTarget ""'],
+    ["chrome", 'Invalid cssTarget "chrome"'],
+    ["chrome120,", 'Invalid cssTarget ""'],
+    ["chrome120,node20", 'Invalid cssTarget "node20"'],
+    ["safari16.", 'Invalid cssTarget "safari16."'],
+    ["safari16.4.0.1", 'Invalid cssTarget "safari16.4.0.1"'],
+    ["chrome65536", 'Invalid cssTarget "chrome65536"'],
+    ["chrome1_0", 'Invalid cssTarget "chrome1_0"'],
+    ["es2014", 'Invalid cssTarget "es2014"'],
+    ["es2024", 'Invalid cssTarget "es2024"'],
+    ["esnext1", 'Invalid cssTarget "esnext1"'],
+  ])("cssTarget: %j throws", (cssTarget, message) => {
+    expect(() => Bun.build({ entrypoints: ["hello"], cssTarget } as any)).toThrow(message);
+  });
+
   test("returns errors properly", async () => {
     Bun.gc(true);
     const build = await buildNoThrow({
@@ -1409,7 +1441,7 @@ describe("Bun.build", () => {
     expect(x.logs[0].message).toContain("Maximum call stack size exceeded while generating code for this file");
   });
 
-  // The linker walks the graph on the bundler thread, which has a 2 MiB stack.
+  // The linker walks the graph on the bundler thread.
   // Run Bun.build() in a child process so a stack overflow shows up as a signal exit.
   const deepGraphTimeout = 60_000;
   async function buildDeepGraphInChild(files: Record<string, string>, entrypoint: string) {
@@ -1444,25 +1476,43 @@ describe("Bun.build", () => {
   }
 
   test.concurrent(
-    "bundles a chain of 3000 CSS @imports or fails with a build error",
+    "bundles a chain of 3000 CSS @imports",
     async () => {
-      // The depth limit depends on the build, so accept either result.
       const length = 3000;
       const files: Record<string, string> = {};
       for (let i = 0; i < length; i++) {
         files[`c${i}.css`] = (i + 1 < length ? `@import "./c${i + 1}.css";\n` : "") + `.c${i} { color: red; }\n`;
       }
       const result = await buildDeepGraphInChild(files, "c0.css");
-      if (result.success) {
-        expect(result.logs).toEqual([]);
-        const order = Array.from(result.entryText!.matchAll(/\.c(\d+) \{/g), match => Number(match[1]));
-        expect(order).toEqual(Array.from({ length }, (_, i) => length - 1 - i));
-      } else {
-        expect(result.logs).toEqual(['Maximum call stack size exceeded while following this "@import" chain']);
-      }
+      expect(result.logs).toEqual([]);
+      const order = Array.from(result.entryText!.matchAll(/\.c(\d+) \{/g), match => Number(match[1]));
+      expect(order).toEqual(Array.from({ length }, (_, i) => length - 1 - i));
     },
     deepGraphTimeout,
   );
+
+  test.concurrent("a `define` that is nested deeper than the stack of the bundler thread is an error", async () => {
+    using dir = tempDir("build-api-deep-define", { "index.js": `console.log(1);` });
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const define = { DEEP: Buffer.alloc(4_000_000, "[").toString() };
+         const { success, logs } = await Bun.build({ entrypoints: ["./index.js"], define, throw: false });
+         console.log(JSON.stringify({ success, logs: logs.map(log => log.message) }));`,
+      ],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: JSON.stringify({ success: false, logs: ["JSON document is too deeply nested"] }) + "\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 
   test.concurrent("bundles a `composes` cycle that doesn't include the exported class", async () => {
     const result = await buildDeepGraphInChild(
@@ -2589,6 +2639,37 @@ export { greeting };`,
     // The build actually succeeds because the import is being resolved to nothing
     // What matters is that callbacks fired before promise settled
     expect(result.success).toBeDefined();
+  });
+});
+
+describe("jsx option", () => {
+  afterEach(() => {
+    process.chdir(originalCwd);
+  });
+
+  // https://github.com/oven-sh/bun/issues/15844
+  test("an option that jsx states is not taken from the tsconfig.json of the project", async () => {
+    const dir = tempDirWithFiles("jsx-option-over-tsconfig", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "react-jsxdev", jsxImportSource: "from-tsconfig" } }),
+      "m.jsx": `console.log(<div />);`,
+    });
+    const fromPackage = (source: string) =>
+      `import { jsxDEV } from "${source}/jsx-dev-runtime"; console.log(/* @__PURE__ */ jsxDEV("div", {}, undefined, false, undefined, this));`;
+    process.chdir(dir);
+    const build = async (jsx: NonNullable<Bun.BuildConfig["jsx"]>) => {
+      const built = await Bun.build({ entrypoints: ["./m.jsx"], external: ["*"], jsx });
+      return (await built.outputs[0].text()).trim().split("\n").slice(1).join(" ");
+    };
+    expect({
+      classic: await build({ runtime: "classic", factory: "stated" }),
+      importSource: await build({ importSource: "stated" }),
+      // tsconfig.json still decides what `jsx` does not state.
+      factoryAlone: await build({ factory: "stated" }),
+    }).toEqual({
+      classic: `console.log(/* @__PURE__ */ stated("div", null));`,
+      importSource: fromPackage("stated"),
+      factoryAlone: fromPackage("from-tsconfig"),
+    });
   });
 });
 

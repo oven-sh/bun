@@ -535,6 +535,20 @@ impl Declarations<'_, '_> {
                     });
                 }
             }
+            let appended = self
+                .scopes
+                .appended_bindings
+                .get(&(scope, known::arguments));
+            if let Some(&(variable, _)) = appended
+                && self.begins_as_arguments_object(FnId(index as u32), variable)
+            {
+                let copies = &mut self.bound.runtime.declarations.parameter_var_copies;
+                copies.push(ParameterVarCopy {
+                    function: FnId(index as u32),
+                    parameter: SymbolId::NONE,
+                    variable,
+                });
+            }
         }
     }
 

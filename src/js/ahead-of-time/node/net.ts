@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a7df96ecccf766c321aac945f4fdef841c02c93aed8c10f6f8efce57cc6f1268.
+// Written against that file with the SHA-256 aa2ed6c492f793d4f45f84c7b2cf1718a9af5887e799e9f93707e37ede385a77.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -314,7 +314,6 @@ declare global {
       [kclosed]: boolean;
       [kended]: boolean;
       [ksocket]: Socket | undefined;
-      [kEngine]?: SocketHandle<Socket>;
       [kUserUnrefed]?: boolean;
       [kPausedUnref]?: boolean;
       [kOnreadTail]?: Uint8Array;
@@ -697,8 +696,6 @@ const kAdoptedTLSRaw = Symbol("kAdoptedTLSRaw");
 const kOwesRawClose = Symbol("kOwesRawClose");
 // Emitted on a socket under the stream-level TLS engine in place of reporting a read error itself.
 const kReadError = Symbol("kReadError");
-// On such a socket: the handle of the engine, until the socket connects again.
-const kEngine = Symbol("kEngine");
 // The verdict on the peer let the session through, so the application can have written over it.
 const kSessionAccepted = Symbol("kSessionAccepted");
 const ksocket = Symbol("ksocket");
@@ -886,7 +883,6 @@ function attachTLSEngine(self: $Node.Socket, connection: $Node.Socket, options: 
   connection.once(kReadError, onUpgradedReadError.bind(null, self));
   // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/js_stream_socket.js#L117-L120
   connection.resume();
-  if (connection instanceof Socket) connection[kEngine] = handle;
   self._handle = handle;
 }
 function adoptTLSPair(
@@ -961,11 +957,6 @@ function adoptServerTLS(self: $Node.Socket, connection: $Node.Socket, options: $
 function unadoptedTransport(self: $Node.Socket): $Node.Socket | undefined {
   const upgraded = self[kupgraded];
   if (upgraded && !upgraded.destroyed && upgraded._handle?.[kAdoptedTLSRaw] !== self) return upgraded;
-}
-// The engine has no fd. Node's TLSWrap passes ref() and unref() on to the handle that it wraps, and never to a stream.
-function socketUnderEngine(self: $Node.Socket): $Node.Socket | undefined {
-  const transport = self[kupgraded];
-  if (transport?.[kEngine] === self._handle && transport._handle) return transport;
 }
 // Node destroys the transport at every close: all writes have completed by then. Here a write completes once the transport has
 // taken the ciphertext, so one that can hold some of the application's is released instead (releaseTransport).
@@ -2457,11 +2448,6 @@ Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
   $debug("Socket.prototype.connect");
   // The closed handle cancels its queued write from the event loop. By then that would fail this connection.
   if (this.destroyed && this[kWriteReq]) onWriteComplete(this, this[kWriteReq].writeHandle, uv().UV_ECANCELED);
-  if (this.destroyed) {
-    // In Node both are in the handle, which is gone.
-    this[kEngine] &&= undefined;
-    this[kUserUnrefed] &&= false;
-  }
   const [options, cb] = $isArray(args[0]) && args[0][normalizedArgsSymbol] ? args[0] : normalizeArgs(args);
   const isTLS = typeof this[bunTlsSymbol] === "function";
   {
@@ -2931,9 +2917,7 @@ Socket.prototype.ref = function ref(this: $Node.Socket) {
   const tlsSocket = socket[kAdoptedTLSRaw] as $Node.Socket | undefined;
   if (tlsSocket) tlsSocket.ref();
   // Once the reads are over, only a pending write holds the loop.
-  else if (!this[kended] || this[kWriteReq]) socket.ref?.();
-  const under = socketUnderEngine(this);
-  if (under) ref.$call(under);
+  else if (!this[kended] || this[kWriteReq]) socket.ref();
   return this;
 };
 
@@ -3107,9 +3091,7 @@ Socket.prototype.unref = function unref(this: $Node.Socket) {
   }
   const tlsSocket = socket[kAdoptedTLSRaw] as $Node.Socket | undefined;
   if (tlsSocket) tlsSocket.unref();
-  else if (!waitsForKernel(this)) socket.unref?.();
-  const under = socketUnderEngine(this);
-  if (under) unref.$call(under);
+  else if (!waitsForKernel(this)) socket.unref();
   return this;
 };
 

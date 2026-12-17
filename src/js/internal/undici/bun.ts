@@ -11,6 +11,7 @@ const whenUnfollowed = $bindgen("fetch.bind.ts", "whenUnfollowed");
 const envProxyFor = $bindgen("node_http_binding.bind.ts", "envProxyFor");
 const isNoProxy = $bindgen("node_http_binding.bind.ts", "isNoProxy");
 const testIsolationGeneration = $bindgen("node_http_binding.bind.ts", "testIsolationGeneration");
+const kBunTls = Symbol.for("::buntls::");
 const kController = Symbol("controller");
 const kInnerAgent = Symbol("inner agent");
 /** On the clients of an Agent that a MockAgent has had. */
@@ -46,6 +47,20 @@ function shadowInherited(options: any) {
     if (!$Object.$getOwnPropertyDescriptor(options, name)) options[name] = undefined;
   }
   return options;
+}
+
+function connectTls(tls: any, options: any) {
+  const { socket: outer, servername } = shadowInherited(options);
+  // Socks5ProxyAgent passes the address of an origin as its server name.
+  if (outer && require("internal/net/isIP").isIP(servername))
+    options = { ...options, host: servername, servername: null };
+  const socket = tls.connect(options);
+  // ref() and unref() of TLS in TLS do not reach the outer socket, so the inner one decides alone.
+  if ($isCallable(outer?.[kBunTls])) {
+    outer.unref();
+    socket.ref();
+  }
+  return socket;
 }
 
 const controllerOf = (handler: any) => (handler[kController] ??= new (upstream.core_request().Controller)(() => {}));
@@ -592,6 +607,7 @@ export default {
   addLegacyCallbacks,
   adopt,
   basicAuthorization,
+  connectTls,
   decodeLocation,
   defaultAgent,
   envProxyFor,

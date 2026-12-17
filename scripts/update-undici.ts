@@ -33,7 +33,13 @@ const rewrites: [files: RegExp, from: RegExp, to: string][] = [
     "$& handler = require('../bun').wrapHandler(handler)",
   ],
   [/^(?!core)/, /^  onRequestStart \(/m, "  static { require('../bun').addLegacyCallbacks(this) }\n$&"],
-  [/^/, /(?<= tls = )require\('node:tls'\)/, "{ connect: o => $&.connect(require('../bun').shadowInherited(o)) }"],
+  [/^/, /(?<= tls = )require\('node:tls'\)/, "{ connect: o => require('../bun').connectTls($&, o) }"],
+  // Here a socket has no handle to keep it alive until its lookup answers, so the connect timeout does.
+  [
+    /^core\/connect$/,
+    /new WeakRef\(socket\)(.*)/,
+    "{ deref: () => socket }$1; socket.once('close', clearConnectTimeout)",
+  ],
   [/^core\/request$/, /(?<= |\()channels\./g, "this.channels?."],
   // As in Node.js, fake timers drive these delays. src/codegen/replacements.ts takes the bare names out of their reach.
   [/^(mock\/mock-utils|handler\/retry-handler)$/, /(?<![.\w])(set|clear)Timeout\(/g, "globalThis.$&"],

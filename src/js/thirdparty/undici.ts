@@ -279,9 +279,10 @@ async function send(url: string | URL, options?: RequestOptions) {
 function request(url: string | URL, options?: any, callback?: any) {
   if ($isCallable(options)) [options, callback] = [undefined, options];
   if (!$isCallable(callback)) return send(url, options);
+  const opaque = (options ?? url)?.opaque;
   send(url, options).then(
     data => callback(null, data),
-    error => callback(error, { opaque: options?.opaque }),
+    error => callback(error, { opaque }),
   );
 }
 

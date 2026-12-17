@@ -12,6 +12,7 @@ import net from "node:net";
 import { join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import { text } from "node:stream/consumers";
+import tls from "node:tls";
 import vm from "node:vm";
 // @ts-ignore undici 5's types don't declare ping()
 import { ping, request, errors as undiciErrors, fetch as undiciFetch, WebSocket as UndiciWebSocket } from "undici";
@@ -323,6 +324,17 @@ describe("undici", () => {
         [`${hostUrl}/get`].map(request as any) as ReturnType<typeof request>[],
       );
       expect(statusCode).toBe(200);
+    });
+
+    it.each([
+      ["options", (options: object) => [hostUrl, options]],
+      ["a URL object", (options: object) => [Object.assign(options, { origin: hostUrl, path: "/" })]],
+    ])("gives the callback of a failed request the opaque of %s", async (_, argumentsOf) => {
+      const { promise, resolve } = Promise.withResolvers();
+      const options = { method: "a b", opaque: 1 };
+      (request as any)(...argumentsOf(options), (error: any, data: any) => resolve([error?.code, data.opaque]));
+      options.opaque = 2;
+      expect(await promise).toEqual(["UND_ERR_INVALID_ARG", 1]);
     });
 
     it("should accept a URL class object", async () => {
@@ -909,18 +921,20 @@ describe("undici dispatchers", () => {
 
   type Server = Awaited<ReturnType<typeof listen>>;
   let tunnels: unknown[] = [];
-  let plain: Server, secure: Server, proxy: Server, secureProxy: Server, socks: Server, h2c: Server;
+  let servers: Server[];
+  let plain: Server, secure: Server, proxy: Server, secureProxy: Server, socks: Server, secureSocks: Server, h2c: Server; // prettier-ignore
   beforeAll(async () => {
-    [plain, secure, proxy, secureProxy, socks, h2c] = await Promise.all([
+    [plain, secure, proxy, secureProxy, socks, secureSocks, h2c] = servers = await Promise.all([
       listen(withTunnel(http.createServer(echo)).on("upgrade", (_, socket) => socket.end(upgraded))),
       listen(https.createServer(tlsCert, echo), "https"),
       listen(withTunnel(http.createServer(echo))),
       listen(withTunnel(https.createServer(tlsCert, echo)), "https"),
       listen(net.createServer(socks5), "socks5"),
+      listen(tls.createServer(tlsCert, socks5), "socks5"),
       listen(http2.createServer(echo as any)),
     ]);
   });
-  afterAll(() => Promise.all([plain, secure, proxy, secureProxy, socks, h2c].map(s => s[Symbol.asyncDispose]())));
+  afterAll(() => Promise.all(servers.map(server => server[Symbol.asyncDispose]())));
   afterEach(() => void jest.useRealTimers());
   function clearProxies() {
     for (const name of Object.keys(process.env)) if (/_proxy$/i.test(name)) delete process.env[name];
@@ -1185,6 +1199,61 @@ describe("undici dispatchers", () => {
           authorization: "s",
         },
       });
+    });
+
+    it.concurrent.each([
+      ["https:", () => secureProxy],
+      ["socks5: over TLS", () => secureSocks],
+    ])("a tunnel holds the process while it is used, and no longer: %s", async (_, server) => {
+      const script = `
+        const ca = ${JSON.stringify(ca)}, options = { proxyTls: { ca }, requestTls: { ca }, connections: 1 };
+        const agent = new (require("undici").ProxyAgent)({ uri: "${server().origin}", ...options });
+        require("tls").TLSSocket = class extends require("tls").TLSSocket {};
+        require("diagnostics_channel").subscribe("undici:client:connected", ({ connectParams, socket }) => {
+          if (connectParams.port == ${secure.port}) process.on("exit", () => console.log(socket.readyState));
+        });
+        (async () => {
+          // The last poll of a process that nothing holds can still deliver one response.
+          for (let i = 0; i < 4; i++) {
+            await (await agent.request({ origin: "${secure.origin}", path: "/", method: "GET" })).body.dump();
+            await new Promise(setImmediate);
+          }
+          console.log("done");
+        })();`;
+      expect(await run(script, { NODE_NO_WARNINGS: "1" })).toEqual({ lines: ["done", "open"], exitCode: 0 });
+    });
+
+    it.concurrent("a tunnel checks the certificate against an address in place of a server name", async () => {
+      // The SOCKS proxy goes by the port. 127.0.0.1 and localhost are in the certificate.
+      const script = `
+        const { ProxyAgent } = require("undici"), ca = ${JSON.stringify(ca)};
+        const get = (uri, address, servername) => new ProxyAgent({ uri, requestTls: { ca, servername } })
+          .request({ origin: "https://" + address + ":${secure.port}", path: "/", method: "GET" })
+          .then(res => console.log(res.statusCode) ?? res.body.dump(), error => console.log(error.code));
+        (async () => {
+          await get("${socks.origin}", "127.0.0.1");
+          await get("${socks.origin}", "192.0.2.1");
+          await get("${proxy.origin}", "localhost", "192.0.2.1");
+          Object.defineProperty(Object.prototype, "host", { get: () => "localhost", set() {} });
+          await get("${socks.origin}", "192.0.2.1");
+        })();`;
+      const lines = ["200", ...Array(3).fill("ERR_TLS_CERT_ALTNAME_INVALID")];
+      expect(await run(script, { NODE_NO_WARNINGS: "1" })).toEqual({ lines, exitCode: 0 });
+    });
+
+    it.concurrent("the connect timeout keeps a socket until it closes", async () => {
+      const script = `
+        const target = { protocol: "http:", hostname: "a.test", host: "a.test" };
+        const connect = timeout => require("undici").buildConnector({ timeout, lookup() {} })(target, error => console.log(error.code));
+        const closed = Array.from({ length: 20 }, () => new WeakRef(connect(1e9).destroy()));
+        // Nothing else has it: the lookup drops its callback.
+        const waiting = new WeakRef(connect(1).on("close", () => {
+          Bun.gc(true);
+          console.log(closed.filter(socket => socket.deref()).length < 10);
+          process.exit();
+        }));
+        setInterval(() => (Bun.gc(true), waiting.deref() ?? process.exit(1)), 10);`;
+      expect(await run(script)).toEqual({ lines: ["UND_ERR_CONNECT_TIMEOUT", "true"], exitCode: 0 });
     });
 
     it("does not pass maxRedirections and throwOnError on to the dispatcher of another copy", async () => {

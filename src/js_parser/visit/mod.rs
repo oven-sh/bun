@@ -1434,10 +1434,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 // Only a renamer can give the "let" and the "var" different names.
                                 // Without one the function stays as it is, and the engine hoists it.
                                 if p.will_use_renamer()
-                                    || p.is_strict_mode()
-                                    || p.has_typescript_commonjs_syntax
-                                    // The "let" that keeps it from being hoisted is removed
-                                    || (hoisted_ref.is_none() && p.is_control_flow_dead)
+                                    // What keeps it from being hoisted can be removed, or printed as a "var"
+                                    || hoisted_ref.is_none()
                                     || p.is_in_block_of_repl()
                                 {
                                     if kind == StmtsKind::SwitchStmt && !p.is_control_flow_dead {

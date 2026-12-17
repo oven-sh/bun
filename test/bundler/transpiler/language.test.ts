@@ -33,11 +33,19 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       test();`,
     output: "1\n2",
   },
-  "the text of a function in a block that is not hoisted": {
+  "a function in a block beside an unreachable let": {
     code: `
-      function test(f) { { function f() {} console.log(String(f)); } console.log(f); }
-      test(1);`,
-    output: "function f() {}\n1",
+      var f = "outer";
+      function a(x) { if (x) { return; let f; { function f() {} } } return f; }
+      function b() { done: { { function f() {} } break done; let f; } return f; }
+      console.log(a(), b());`,
+    output: "outer outer",
+    runs: ["run"],
+  },
+  "a function in a block beside an enum": {
+    file: "entry.cts",
+    code: `enum E { A } { function E() {} } console.log(typeof E); module.exports = E;`,
+    output: "object",
     runs: ["run"],
   },
   "module.require beside another require": {

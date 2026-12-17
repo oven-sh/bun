@@ -1588,6 +1588,8 @@ interface $BunModules {
   "internal/streams/utils": $ModuleValue<typeof import("./internal/streams/utils")>;
   "internal/streams/writable": $ModuleValue<typeof import("./internal/streams/writable")>;
   "internal/test/binding": $ModuleValue<typeof import("./internal/test/binding")>;
+  "internal/test/exposed/errors": $ModuleValue<typeof import("./internal/test/exposed/errors")>;
+  "internal/test/exposed/util": $ModuleValue<typeof import("./internal/test/exposed/util")>;
   "internal/errors/error_source": $ModuleValue<typeof import("./internal/errors/error_source")>;
   "internal/test_runner/mock/mock": any;
   "internal/test_runner/mock_timers": $ModuleValue<typeof import("./internal/test_runner/mock_timers")>;

@@ -77,6 +77,14 @@ function getModuleScopeErrorMessage(error: unknown) {
   return `${message} in ES module scope${message.startsWith("require ") ? ", you can use import instead" : ""}`;
 }
 
+function explainMissingCommonJSGlobal(error: any) {
+  const scopedMessage = getModuleScopeErrorMessage(error);
+  if (scopedMessage === undefined) return;
+  const { message, stack } = error;
+  Reflect.set(error, "message", scopedMessage);
+  if (typeof stack === "string") Reflect.set(error, "stack", stack.replace(message, scopedMessage));
+}
+
 function compiles(source: string, compile: (source: string) => unknown) {
   try {
     compile(source);
@@ -133,4 +141,9 @@ function compileShadowingBunGlobals<Script>(source: string, name: string, compil
   );
 }
 
-export default { compileShadowingBunGlobals, getModuleScopeErrorMessage, rewordSyntaxError };
+export default {
+  compileShadowingBunGlobals,
+  explainMissingCommonJSGlobal,
+  getModuleScopeErrorMessage,
+  rewordSyntaxError,
+};

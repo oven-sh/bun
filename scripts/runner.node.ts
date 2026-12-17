@@ -587,6 +587,8 @@ const runsAsNode = new Set([
   "es-module/test-esm-import-meta-main.mjs",
   "es-module/test-esm-import-meta-resolve-hooks.mjs",
   "es-module/test-esm-import-meta-resolve.mjs",
+  "es-module/test-esm-imports-deprecations.mjs",
+  "es-module/test-esm-imports.mjs",
   "es-module/test-esm-in-require-cache-2.mjs",
   "es-module/test-esm-in-require-cache.js",
   "es-module/test-esm-invalid-data-urls.js",
@@ -598,6 +600,7 @@ const runsAsNode = new Set([
   "es-module/test-esm-loader-mock.mjs",
   "es-module/test-esm-loader-programmatically.mjs",
   "es-module/test-esm-loader-resolve-type.mjs",
+  "es-module/test-esm-loader-search.js",
   "es-module/test-esm-loader-spawn-promisified.mjs",
   "es-module/test-esm-loader-text-format.mjs",
   "es-module/test-esm-loader-thenable.mjs",
@@ -634,6 +637,7 @@ const runsAsNode = new Set([
   "es-module/test-require-module-dont-detect-cjs.js",
   "es-module/test-require-module-dynamic-import-1.js",
   "es-module/test-require-module-dynamic-import-2.js",
+  "es-module/test-require-module-error-catching.js",
   "es-module/test-require-module-errors.js",
   "es-module/test-require-module-preload.js",
   "es-module/test-require-module-tla-execution.js",
@@ -779,6 +783,7 @@ const runsAsNode = new Set([
   "parallel/test-fs-write-sigxfsz.js",
   "parallel/test-global.js",
   "parallel/test-http-outgoing-destroyed.js",
+  "parallel/test-icu-env.js",
   "parallel/test-inspect-async-hook-setup-at-inspect.js",
   "parallel/test-inspector-async-hook-setup-at-inspect-brk.js",
   "parallel/test-inspector-async-stack-traces-set-interval.js",
@@ -823,6 +828,7 @@ const runsAsNode = new Set([
   "parallel/test-sqlite-session.js",
   "parallel/test-sqlite.js",
   "parallel/test-stack-size-limit.js",
+  "parallel/test-startup-empty-regexp-statics.js",
   "parallel/test-stdin-script-child.js",
   "parallel/test-throw-error-with-getter-throw-traced.mjs",
   "parallel/test-throw-undefined-or-null-traced.mjs",
@@ -922,11 +928,12 @@ const resolutionGatingFlags = new Set([
 
 /** Files of test/js/node/test that start a hundred processes or more. */
 const startsManyProcesses =
-  /\/test-(?:runner-(?:cli|cli-randomize|coverage|coverage-thresholds|flag-propagation|global-setup-teardown|reporters|run)|watch-mode|benchmark-node-bench-tools)\.m?js$/;
+  /\/test-(?:runner-(?:cli|cli-randomize|coverage|coverage-thresholds|flag-propagation|global-setup-teardown|reporters|run)|watch-mode|benchmark-node-bench-tools|icu-env)\.m?js$/;
 
 function getNodeParallelTestTimeout(testPath: string): number {
   if (options.step?.includes("-asan-") && startsManyProcesses.test(testPath)) return 180_000;
   if (testPath.endsWith("test-watch-mode.mjs")) return 60_000; // waits for some thirty restarts, one at a time
+  if (testPath.endsWith("test-icu-env.js")) return isCI ? 60_000 : 180_000; // starts some 130 processes, one at a time
   if (testPath.endsWith("test-runner-cli.js")) return 60_000; // runs the test runner dozens of times, one at a time
   if (isWindows && testPath.includes("test-inspector-exit-worker-in-wait-for-connection")) return 60_000; // the text itself sleeps 30 seconds on Windows
   if (testPath.endsWith("test-common-wpt-allowed-rejections.js")) return 180_000; // starts dozens of processes, one at a time

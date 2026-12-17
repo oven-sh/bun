@@ -12,6 +12,7 @@ const {
   streamBaseState,
 } = require("internal/stream_wrap");
 const uv = process.binding("uv");
+const markAsHostObject = $newCppFunction("ObjectBindings.cpp", "jsFunctionMarkAsHostObject", 1);
 
 /** A WriteWrap or a ShutdownWrap, and the async context that it was made in. */
 type Request = { req: any; frame: any };
@@ -33,6 +34,7 @@ class JSStream {
   onread: any = undefined;
 
   constructor(stream: any, isReadByTLS: boolean) {
+    markAsHostObject(this);
     this.#stream = stream;
     this.#isReadByTLS = isReadByTLS;
     if (!isReadByTLS) asyncWrap.hooks?.initHandle(this, "JSSTREAM");

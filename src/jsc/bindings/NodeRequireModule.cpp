@@ -343,6 +343,25 @@ extern "C" [[ZIG_EXPORT(check_slow)]] void Bun__warnAboutGuessedMain(JSC::JSGlob
     callHelper(defaultGlobalObject(lexicalGlobalObject), "warnAboutGuessedMain"_s, args);
 }
 
+extern "C" [[ZIG_EXPORT(check_slow)]] void Bun__warnAboutDoubleSlash(JSC::JSGlobalObject* lexicalGlobalObject, const BunString* message)
+{
+    auto& vm = lexicalGlobalObject->vm();
+    if (vm.hasCompiledCode())
+        return;
+    MarkedArgumentBuffer args;
+    args.append(jsString(vm, message->toWTFString()));
+    callHelper(defaultGlobalObject(lexicalGlobalObject), "warnAboutDoubleSlash"_s, args);
+}
+
+void explainMissingCommonJSGlobal(Zig::GlobalObject* globalObject, ErrorInstance* error)
+{
+    if (error->errorType() != ErrorType::ReferenceError || globalObject->vm().hasCompiledCode())
+        return;
+    MarkedArgumentBuffer args;
+    args.append(error);
+    callHelper(globalObject, "explainMissingCommonJSGlobal"_s, args);
+}
+
 void throwIfUnknownDataURLFormat(Zig::GlobalObject* globalObject, const String& url)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());

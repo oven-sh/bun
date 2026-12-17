@@ -2722,7 +2722,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             || self.options.is_always_esm(self.source.path.text)
             || self.esm_import_keyword.len > 0
             || self.esm_export_keyword.len > 0
-            || self.top_level_await_keyword.len > 0;
+            || self.top_level_await_keyword.len > 0
+            || self.conflicts_with_commonjs_wrapper();
 
         if let Some(factory) = self.lexer.jsx_pragma.jsx() {
             // `Span.text` is a `StoreStr` into lexer-owned source; valid for 'a.

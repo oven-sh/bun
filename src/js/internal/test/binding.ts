@@ -162,6 +162,16 @@ function internalBinding(name: string) {
     case "stream_wrap":
     case "tty_wrap":
       return process.binding(name);
+    case "js_stream":
+      return { JSStream: require("internal/js_stream_socket").underTLS(undefined)._handle.constructor };
+    case "block_list":
+      return {
+        // net.SocketAddress is native, and so its own handle.
+        SocketAddress: function (address: string, port: number, family: string, flowlabel: number) {
+          return new (require("node:net").SocketAddress)({ address, port, family, flowlabel });
+        },
+        AF_INET: "ipv4",
+      };
     case "contextify":
       return {
         startSigintWatchdog: $newCppFunction("vm/SigintWatcher.cpp", "jsFunctionStartSigintWatchdog", 0),

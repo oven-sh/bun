@@ -249,6 +249,14 @@ export default b.declarations(
     uses: { object: b.inspected, mode: b.inspected },
     implementation: b.hostCall,
   }),
+  // It does nothing once there is compiled code.
+  b.static(cpp("ObjectBindings.cpp", "jsFunctionMarkAsHostObject"), {
+    args: { object: b.any.optional },
+    returns: b.undefined,
+    capability: "none",
+    uses: { object: b.inspected },
+    implementation: b.hostCall,
+  }),
   // What a collection or an iterator of one holds, in a new array, or that array and a boolean in another.
   b.static(cpp("UtilInspect.cpp", "jsFunctionPreviewEntries"), {
     args: { value: b.any.optional, isIterator: b.any.optional },

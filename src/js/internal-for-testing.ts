@@ -686,33 +686,8 @@ export const exposedInternals = {
   // Node's internal/fixed_queue module IS the FixedQueue class.
   "internal/fixed_queue": require("internal/fixed_queue").FixedQueue,
   "internal/assert/myers_diff": { myersDiff: require("internal/util/diff").myersDiff },
-  // The ERR_* hierarchy is native: `codes` has the ones that vendored tests make.
   get "internal/errors"() {
-    const { SystemError, kIsNodeError } = require("internal/system_error");
-    const codes: Record<string, Function> = {
-      ERR_INVALID_ARG_TYPE: function (name, expected, actual) {
-        return $ERR_INVALID_ARG_TYPE(name, expected, actual);
-      },
-      ERR_IPC_CHANNEL_CLOSED: function () {
-        return $ERR_IPC_CHANNEL_CLOSED();
-      },
-      ERR_OUT_OF_RANGE: function (name, range, value) {
-        return $ERR_OUT_OF_RANGE(name, range, value);
-      },
-    };
-    return {
-      ...require("internal/errors"),
-      DNSException: require("internal/dns").DNSException,
-      AbortError: function (message, options) {
-        return $makeAbortError(message, options);
-      },
-      SystemError,
-      kIsNodeError,
-      codes,
-      E(code: string, prefix: string) {
-        codes[code] = SystemError.bind(undefined, code, prefix);
-      },
-    };
+    return require("internal/test/exposed/errors");
   },
   "internal/encoding": { getEncodingFromLabel: $bindgen("TextDecoder.bind.ts", "getEncodingFromLabel") },
   "internal/socket_list": require("internal/socket_list"),
@@ -721,6 +696,7 @@ export const exposedInternals = {
   // webstream adapters call; the rest are node's own JS helpers, ported
   // verbatim from lib/internal/util.js where Bun has no native equivalent.
   "internal/util": {
+    ...require("internal/test/exposed/util"),
     normalizeEncoding: nodeNormalizeEncoding,
     // Bun always has crypto support compiled in.
     assertCrypto() {},
@@ -764,6 +740,12 @@ export const exposedInternals = {
         mimeType,
         body: new Uint8Array($bindgen("node_util_binding.bind.ts", "bodyFromDataURL")(href) as Buffer),
       };
+    },
+  },
+  "internal/socketaddress": {
+    // Node makes one of these for a clone.
+    InternalSocketAddress: function (handle: object) {
+      return structuredClone(handle);
     },
   },
   get "internal/worker/js_transferable"() {

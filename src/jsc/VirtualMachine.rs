@@ -4402,6 +4402,15 @@ fn normalize_specifier_for_resolution<'a>(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn warn_about_double_slash(global: &JSGlobalObject, start: &str, importer: &[u8]) -> JsResult<()> {
+    let message = [start.as_bytes(), b" imported from ", importer, b"."].concat();
+    let message = bun_core::String::clone_utf8(&message);
+    // SAFETY: the string outlives the call.
+    unsafe { crate::cpp::Bun__warnAboutDoubleSlash(global, &raw const message) }
+}
+
 /// `./a b.js?#c` for `./a%20b.js#c`: a module key has its fragment in its query.
 #[cold]
 fn decode_relative_url(specifier: &[u8]) -> Option<Vec<u8>> {
@@ -5936,6 +5945,7 @@ impl VirtualMachine {
         let findings = &jsc_vm.transpiler.get().resolver.findings;
         let package_with_invalid_main = findings.package_with_invalid_main;
         let package_with_legacy_main = findings.package_with_legacy_main;
+        let double_slash_warning = findings.double_slash_warning.clone();
         if let Some(folder) = findings.folder_with_unreadable_package_json {
             resolve_result = Err(crate::CrateError::ModuleNotFound);
             // The next attempt reads the file again.
@@ -6064,6 +6074,9 @@ impl VirtualMachine {
                     &bun_core::String::clone_utf8(specifier),
                 )?;
             }
+            if let Some(warning) = &double_slash_warning {
+                warn_about_double_slash(global, warning, importer)?;
+            }
             return Ok(Err(error));
         }
 
@@ -6072,7 +6085,10 @@ impl VirtualMachine {
         }
 
         let path = bun_core::String::clone_utf8(result.path);
-        if let Some(package) = package_with_invalid_main {
+        if let Some(warning) = &double_slash_warning {
+            drop(log);
+            warn_about_double_slash(global, warning, normalize_source(source))?;
+        } else if let Some(package) = package_with_invalid_main {
             drop(log);
             let package_json_path = bun_core::String::clone_utf8(package.source.path.text);
             let main = bun_core::String::clone_utf8(package.main());

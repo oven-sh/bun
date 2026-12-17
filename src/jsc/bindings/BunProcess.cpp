@@ -3974,6 +3974,7 @@ __attribute__((minsize)) static JSValue constructProcessConfigObject(VM& vm, JSO
     putDirectNamed(vm, variables, "icu_gyp_path"_s, JSC::jsString(vm, String("tools/icu/icu-system.gyp"_s)));
 #else
     putDirectNamed(vm, variables, "icu_gyp_path"_s, JSC::jsString(vm, String("tools/icu/icu-generic.gyp"_s)));
+    putDirectNamed(vm, variables, "icu_ver_major"_s, JSC::jsString(vm, String(U_ICU_VERSION_SHORT ""_s)));
 #endif
     putDirectNamed(vm, variables, "enable_lto"_s, JSC::jsBoolean(false));
     // Node 26's common.gypi evaluates enable_thin_lto/lto_jobs conditions; gyp

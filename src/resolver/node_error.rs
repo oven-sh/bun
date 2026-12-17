@@ -41,6 +41,24 @@ pub struct Findings {
     pub package_with_invalid_main: Option<&'static PackageJSON>,
     /// The entry point of this package came from its "main" or its index file.
     pub package_with_legacy_main: Option<&'static PackageJSON>,
+    /// The text of DEP0166, up to the importer.
+    pub double_slash_warning: Option<String>,
+}
+
+#[cold]
+#[optimize(size)]
+pub(crate) fn double_slash_warning(package: &PackageJSON, request: &[u8], target: &[u8]) -> String {
+    let (field, map) = match request.starts_with(b"#") {
+        true => ("imports", &package.imports),
+        false => ("exports", &package.exports),
+    };
+    format!(
+        "Use of deprecated double slash resolving \".{}\" for module request \"{}\" matched to \"{}\" in the \"{field}\" field module resolution of the package at {}",
+        BStr::new(Path::from(target).into_portable().as_bytes()),
+        BStr::new(request),
+        BStr::new((map.as_ref().and_then(|map| map.key_for(request))).unwrap_or(request)),
+        BStr::new(package.source.path.text),
+    )
 }
 
 /// "exports" or "imports" led to no file.

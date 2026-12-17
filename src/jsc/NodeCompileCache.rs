@@ -333,6 +333,13 @@ pub fn init_from_env_once() {
     });
 }
 
+/// `node -e` runs before the first fetch. In a standalone executable, the variable alone enables nothing.
+fn init_from_env_unless_standalone() {
+    if crate::virtual_machine::standalone_module_graph().is_none() {
+        init_from_env_once();
+    }
+}
+
 fn init_logging() {
     if let Some(v) = env_var::NODE_DEBUG_NATIVE::get() {
         let enabled = bun_core::strings::split(v, b",").any(|item| {
@@ -359,6 +366,7 @@ pub fn enable(
     read_only: Option<bool>,
 ) -> EnableResult {
     init_logging_once();
+    init_from_env_unless_standalone();
     if env_var::NODE_DISABLE_COMPILE_CACHE::get().is_some() {
         cclog!("[compile cache] Disabled by NODE_DISABLE_COMPILE_CACHE.\n");
         // A previously-uninitialized state stays off.
@@ -574,6 +582,7 @@ fn try_enable_with_dir(dir: &[u8], portable: bool, read_only: bool) -> EnableRes
 /// The version-tagged cache directory (`module.getCompileCacheDir()`), or
 /// `None` when the cache is not enabled.
 pub fn get_dir() -> Option<Vec<u8>> {
+    init_from_env_unless_standalone();
     if !is_enabled() {
         return None;
     }

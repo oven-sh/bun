@@ -249,11 +249,14 @@ pub fn exposed_internal_tag(spec: &[u8]) -> Option<(Vec<u8>, crate::ResolvedSour
     {
         return None;
     }
-    let mut name = Vec::with_capacity(b"internal:".len() + rest.len());
-    name.extend_from_slice(b"internal:");
-    name.extend_from_slice(rest);
-    let tag = crate::ResolvedSourceTag::try_from_name(&name)?;
-    Some((name, tag))
+    // `test/exposed` has the modules of Node whose parts are in other places here.
+    [&b"internal:test/exposed/"[..], b"internal:"]
+        .into_iter()
+        .find_map(|prefix| {
+            let name = [prefix, rest].concat();
+            let tag = crate::ResolvedSourceTag::try_from_name(&name)?;
+            Some((name, tag))
+        })
 }
 
 /// C++ entry point: whether `str` names a builtin module.

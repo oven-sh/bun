@@ -126,6 +126,14 @@ function warnAboutModuleParent() {
   );
 }
 
+function warnAboutDoubleSlash(message: string) {
+  process.emitWarning(message, "DeprecationWarning", "DEP0166");
+}
+
+function explainMissingCommonJSGlobal(error: ReferenceError) {
+  require("internal/util/syntax_error").explainMissingCommonJSGlobal(error);
+}
+
 function prepareVMDefaultLoaderImport(referrer: string) {
   require("internal/shared").emitExperimentalWarning("vm.USE_MAIN_CONTEXT_DEFAULT_LOADER");
   return referrer || pathToFileURL(join(require("internal/options").importBaseDirectory(), "[import]")).href;
@@ -271,5 +279,7 @@ export default {
   warnAboutGuessedMain,
   resolveImportMeta,
   warnAboutModuleParent,
+  warnAboutDoubleSlash,
+  explainMissingCommonJSGlobal,
   prepareVMDefaultLoaderImport,
 };

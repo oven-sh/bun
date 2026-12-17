@@ -593,6 +593,7 @@ With [`--bun`](/runtime#bun), or through a link named `node`, Bun follows Node.j
 - `--inspect` listens on port `9229`, and `SIGUSR1` starts the inspector.
 - `node:quic` needs `--experimental-quic`.
 - Except on Windows, the default locale of `Intl` and `toLocaleString()` comes from `LC_ALL`, `LC_MESSAGES` or `LANG`. Under `bun`, and for Turkish and Azerbaijani, it is `en-US`.
+- Except on macOS, `Intl` replaces a language code that is an alias, such as `cmn` for `zh` or `tl` for `fil`. Unlike in Node.js, this also applies to the default locale from the environment.
 - `console` is Node's: it formats with `util.inspect()` and writes through `process.stdout` and `process.stderr`.
 - Errors of the engine have V8's messages, and stack frames are named like V8's. The parts of Bun that are native code have no `node:internal` frames.
 - There are no proper tail calls.

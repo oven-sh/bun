@@ -100,7 +100,8 @@ bun_core::declare_scope!(cache, visible);
 /// Version 62: A variable named `undefined` does not change how `NaN` is printed.
 /// Version 63: `module.require()` stays next to another variable named `require`.
 /// Version 64: An entry has the place of the URL of the source's `sourceMappingURL` comment. As `node`, "ffi" is printed as it is written.
-const EXPECTED_VERSION: u32 = 64;
+/// Version 65: As `node`, a file with `const require` or the like is an ES module.
+const EXPECTED_VERSION: u32 = 65;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

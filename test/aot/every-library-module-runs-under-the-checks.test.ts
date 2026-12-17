@@ -36,6 +36,8 @@ const heldByNoExecutable = new Set<string>([
   "internal:process/pre_execution",
   "internal:test/binding",
   "internal:test/environment",
+  "internal:test/exposed/timers",
+  "internal:test/exposed/worker",
   "internal:test/globals",
   "internal:async_local_storage/async_hooks",
   // The loader of source text asks for them.

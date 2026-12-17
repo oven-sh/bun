@@ -300,6 +300,7 @@ impl Options<'_, '_> {
 
         if pretends_to_be_node() {
             hasher.update(b"node");
+            hasher.update(&[u8::from(bun_core::node_module_flags::detects_module())]);
         }
         hasher.update(&[self.module_type as u8]);
 
@@ -2111,6 +2112,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         } else if p.esm_export_keyword.len > 0
             || p.top_level_await_keyword.len > 0
             || p.options.is_always_esm(p.source.path.text)
+            || p.conflicts_with_commonjs_wrapper()
         {
             exports_kind = js_ast::ExportsKind::Esm;
         } else if (uses_exports_ref || uses_module_ref)

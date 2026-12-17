@@ -4149,6 +4149,8 @@ fn parse_node_module_flags(args: &clap::Args<clap::Help>, cwd: &[u8]) {
         use crate::cli::node_options::{Flag, process_flag};
         let is_on = process_flag("--global-search-paths") == Flag::On;
         bun_core::node_module_flags::GLOBAL_SEARCH_PATHS.store(is_on, Relaxed);
+        let is_on = process_flag("--experimental-detect-module") == Flag::On;
+        bun_core::node_module_flags::DETECT_MODULE.store(is_on, Relaxed);
     }
     let require_module = match (
         args.flag(b"--require-module") || args.flag(b"--experimental-require-module"),

@@ -3482,6 +3482,18 @@ impl<'a> Resolver<'a> {
         key: &[u8],
         out: &mut MatchResult,
     ) -> MatchStatus {
+        use crate::package_json::Status;
+        if self.is_for_runtime
+            && bun_core::node_module_flags::pretends_to_be_node()
+            && esm_resolution.status == Status::ExactEndsWithStar
+            && strings::contains(key, b"//")
+        {
+            self.findings.double_slash_warning.get_or_insert_with(|| {
+                crate::node_error::double_slash_warning(package_json, key, &esm_resolution.path)
+            });
+            // No extension is guessed for it.
+            esm_resolution.status = Status::Exact;
+        }
         let status = self.load_esm_resolution(
             &mut esm_resolution,
             abs_package_path,

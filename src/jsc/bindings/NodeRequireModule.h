@@ -56,6 +56,9 @@ void willRequireWithESMDisabled(Zig::GlobalObject*, const String& key, const Str
 void willRequireESModule(Zig::GlobalObject*, JSC::JSModuleLoader*, const JSC::Identifier& key, JSCommonJSModule* requirer, ParsedModules&);
 void didFindESModuleInRequireCache(Zig::GlobalObject*, JSCommonJSModule*);
 
+// Adds "in ES module scope" to what a required ES module threw.
+void explainMissingCommonJSGlobal(Zig::GlobalObject*, JSC::ErrorInstance*);
+
 // The value that both import and require() give.
 JSC::JSValue shareImportedJSONWithRequire(Zig::GlobalObject*, JSModuleGraph*, const String& key, JSC::JSValue parsed);
 

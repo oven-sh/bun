@@ -120,6 +120,14 @@ void markAsUncloneable(VM& vm, JSObject& object)
     markObjectWithPrivateName(vm, object, WebCore::builtinNames(vm).isUncloneablePrivateName());
 }
 
+JSC_DEFINE_HOST_FUNCTION(jsFunctionMarkAsHostObject, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto& vm = globalObject->vm();
+    if (auto* object = dynamicDowncast<JSFinalObject>(callFrame->argument(0)); object && !vm.hasCompiledCode())
+        object->putDirect(vm, WebCore::builtinNames(vm).isUncloneablePrivateName(), hostObjectMark(), PropertyAttribute::DontEnum | 0);
+    return encodedJSUndefined();
+}
+
 void markAsUntransferable(VM& vm, JSObject& object)
 {
     markObjectWithPrivateName(vm, object, WebCore::builtinNames(vm).isUntransferablePrivateName());

@@ -4,7 +4,7 @@ import { chmodSync, copyFileSync, linkSync, readFileSync, symlinkSync } from "fs
 import { connect, type AddressInfo } from "net";
 import { join, sep } from "path";
 import { createServer } from "tls";
-import { bunEnv, bunExe, fakeNodeRun, isLinux, isWindows, tempDir, tls } from "../../harness";
+import { bunEnv, bunExe, fakeNodeRun, isLinux, isMacOS, isWindows, tempDir, tls } from "../../harness";
 
 describe("fake node cli", () => {
   test("the node cli actually works", () => {
@@ -1081,6 +1081,23 @@ throw error;`,
       "
     `);
   });
+
+  test("-e keeps the compile cache that it enables", async () => {
+    const source = `const m = require("module"); m.enableCompileCache("cache"); require("./a.js"); console.log(typeof m.getCompileCacheDir());`;
+    expect(await node({ "a.js": "" }, ["-e", source])).toEqual({ stdout: "string\n", stderr: "", exitCode: 0 });
+  });
+
+  test.each([`getCompileCacheDir()`, `enableCompileCache("other").directory`])(
+    "-e finds NODE_COMPILE_CACHE in %s before it loads a file",
+    async call => {
+      const source = `console.log(require("module").${call}.split(require("path").sep).at(-2))`;
+      expect(await node({}, ["-e", source], undefined, { NODE_COMPILE_CACHE: "cache" })).toEqual({
+        stdout: "cache\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
 
   test("console shows the members of native classes", async () => {
     const source = `
@@ -2734,6 +2751,66 @@ describe("URL specifiers", () => {
     });
     expect(fakeNodeRun(String(dir), "main.mjs").stdout).toBe("DEP0151");
   });
+
+  test("a double slash in an exports pattern warns, and gets no extension", () => {
+    using dir = tempDir("as-node-dep0166", {
+      "node_modules/p/package.json": `{ "exports": { "./*": "./lib/*" } }`,
+      "node_modules/p/lib/a.js": "module.exports = 1;",
+      "main.cjs": `process.on("warning", w => console.log(w.code, w.message.split(" module resolution")[0]));
+        console.log(require("p/a"), require("p//a.js"));
+        try { require("p//a"); } catch (e) { console.log(e.code); }`,
+    });
+    expect(fakeNodeRun(String(dir), "main.cjs").stdout.split("\n")).toEqual([
+      "1 1",
+      "MODULE_NOT_FOUND",
+      ...["a.js", "a"].map(
+        name =>
+          `DEP0166 Use of deprecated double slash resolving "./lib//${name}" for module request ".//${name}" matched to "./*" in the "exports" field`,
+      ),
+    ]);
+  });
+
+  test("an escaped question mark in an exports target is part of the name", () => {
+    using dir = tempDir("as-node-target-escape", {
+      "node_modules/p/package.json": `{ "exports": "./a.mjs%3Fx" }`,
+      "node_modules/p/a.mjs": "",
+      "main.mjs": `console.log(await import("p").catch(e => e.code));`,
+    });
+    expect(fakeNodeRun(String(dir), "main.mjs").stdout).toBe("ERR_MODULE_NOT_FOUND");
+  });
+
+  test("a file of no type that redeclares a CommonJS variable is an ES module", () => {
+    const files = {
+      "const.js": "const require = 1;",
+      "let.js": "let exports;",
+      "class.js": "class module {}",
+      "pattern.js": "const { __dirname } = {};",
+      "var.js": "var __filename;",
+      "function.js": "async function require() {}",
+      "nested.js": "{ const module = 1; }",
+      "typed.cjs": "const require = 1;",
+    };
+    using dir = tempDir("as-node-redeclared", {
+      ...Object.fromEntries(Object.entries(files).map(([name, text]) => [name, `${text} console.log(typeof this);`])),
+      "main.cjs": `for (const name of process.argv.slice(2)) try { require("./" + name); } catch (e) { console.log(e.name); }`,
+    });
+    expect(fakeNodeRun(String(dir), ["main.cjs", ...Object.keys(files)]).stdout.replaceAll("\n", " ")).toBe(
+      "undefined undefined undefined undefined object object object SyntaxError",
+    );
+  });
+
+  test("--no-experimental-detect-module keeps such a file CommonJS, whatever is cached", () => {
+    using dir = tempDir("as-node-no-detect", {
+      "const.js": `const require = 1; console.log(typeof this); // ${Buffer.alloc(60_000, "x")}`,
+      "main.cjs": `try { require("./const.js"); } catch (e) { console.log(e.name); }`,
+    });
+    const env = {
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: join(String(dir), "cache"),
+      BUN_DEBUG_ENABLE_RESTORE_FROM_TRANSPILER_CACHE: "1",
+    };
+    const run = (...flags: string[]) => fakeNodeRun(String(dir), [...flags, "main.cjs"], env).stdout;
+    expect([run(), run("--no-experimental-detect-module"), run()]).toEqual(["undefined", "SyntaxError", "undefined"]);
+  });
 });
 
 // /dev/pts has only character devices, and making one takes privileges.
@@ -2808,4 +2885,41 @@ describe.concurrent("Web APIs", () => {
   ])("unlike in Node, %s is %j under both names", async (expression, expected) => {
     await Promise.all([asBun(expression, expected), asNode(expression, expected)]);
   });
+});
+
+// macOS has the system's ICU.
+test.concurrent.skipIf(isMacOS)("node replaces a language that is an alias", async () => {
+  const canonical = {
+    "cmn": "zh",
+    "cmn-Hant-TW-u-nu-hanidec": "zh-Hant-TW-u-nu-hanidec",
+    "ger-1996": "de-1996",
+    "tl-PH-x-a": "fil-PH-x-a",
+    "sh": "sr-Latn",
+    "sh-Cyrl-BA": "sr-Cyrl-BA",
+    "prs": "fa-AF",
+    "tw-GH": "ak-GH",
+    "twi": "ak",
+    "bh-IN": "bho-IN",
+    "bih": "bho",
+    "tw": "tw",
+    "bh": "bh",
+    "pcm": "pcm",
+    "und-Latn": "und-Latn",
+  };
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-p",
+      `JSON.stringify({
+         canonical: Intl.getCanonicalLocales(${JSON.stringify(Object.keys(canonical))}),
+         supported: Intl.DateTimeFormat.supportedLocalesOf(["tw", "bh", "tl"]),
+       })`,
+    ],
+    argv0: "node",
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(JSON.parse(stdout)).toEqual({ canonical: Object.values(canonical), supported: ["fil"] });
+  expect(exitCode).toBe(0);
 });

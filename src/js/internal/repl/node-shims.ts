@@ -10,8 +10,6 @@ const {
   ArrayPrototypeJoin,
   ArrayPrototypeMap,
   ArrayPrototypeSlice,
-  RegExpPrototypeExec,
-  RegExpPrototypeSymbolReplace,
   StringPrototypeIncludes,
   StringPrototypeReplaceAll,
   StringPrototypeSplit,
@@ -20,6 +18,7 @@ const {
 // ---- internal/util ----------------------------------------------------
 
 const {
+  SideEffectFreeRegExpPrototypeExec,
   SideEffectFreeRegExpPrototypeSymbolReplace,
   SideEffectFreeRegExpPrototypeSymbolSplit,
 } = require("internal/util/side_effect_free_regexp");
@@ -30,10 +29,13 @@ function decorateErrorStack<E extends { stack?: unknown } | null | undefined>(er
   // last REPLn:l:c frame (drops the REPL top-level + vm runner frames).
   if (typeof err?.stack !== "string") return err;
   let lines: string[] = StringPrototypeSplit(isError(err) ? addCodeToStack(err, err.stack) : err.stack, "\n");
-  lines = ArrayPrototypeMap(lines, l => RegExpPrototypeSymbolReplace(/^(\s+at )<anonymous> \((.+)\)$/, l, "$1$2"));
+  lines = ArrayPrototypeMap(lines, l =>
+    SideEffectFreeRegExpPrototypeSymbolReplace(/^(\s+at )<anonymous> \((.+)\)$/, l, "$1$2"),
+  );
   let anonIdx = -1;
   for (let i = 0; i < lines.length; i++) {
-    if (RegExpPrototypeExec(/^\s+at (?:\S+\.<anonymous> \()?REPL\d*:\d+:\d+\)?$/, lines[i]) !== null) anonIdx = i;
+    if (SideEffectFreeRegExpPrototypeExec(/^\s+at (?:\S+\.<anonymous> \()?REPL\d*:\d+:\d+\)?$/, lines[i]) !== null)
+      anonIdx = i;
   }
   if (anonIdx !== -1) lines = ArrayPrototypeSlice(lines, 0, anonIdx);
   const newStack = ArrayPrototypeJoin(lines, "\n");
@@ -61,20 +63,30 @@ function addCodeToStack(err: object, stack: string) {
 }
 
 /** Node's `overrideStackTrace`: a custom formatter does not get the frames of the REPL itself. */
-function prepareStackWithoutReplFrames(err: { stack?: unknown }) {
+function prepareStackWithoutReplFrames(err: { stack?: unknown }, context?: object) {
   const { prepareStackTrace } = Error;
   if (typeof prepareStackTrace !== "function" || isNativeFunction(prepareStackTrace)) return;
+  const prepare = (error: Error, frames: NodeJS.CallSite[]) => {
+    let end = frames.length;
+    while (end-- > 0) {
+      const frame = frames[end];
+      if (!frame.getFunctionName() && SideEffectFreeRegExpPrototypeExec(/^REPL\d+$/, frame.getFileName()!)) break;
+    }
+    return prepareStackTrace(error, end < 0 ? frames : ArrayPrototypeSlice(frames, 0, end));
+  };
+  // The engine asks the Error of the realm that made `err`.
+  const ContextError = context && Object.getOwnPropertyDescriptor(context, "Error")?.value;
+  const isLentToContext =
+    typeof ContextError === "function" &&
+    !isProxy(ContextError) &&
+    !Object.hasOwn(ContextError, "prepareStackTrace") &&
+    Reflect.defineProperty(ContextError, "prepareStackTrace", { __proto__: null, value: prepare, configurable: true });
   try {
-    Error.prepareStackTrace = (error, frames: NodeJS.CallSite[]) => {
-      let end = frames.length;
-      while (end-- > 0) {
-        if (!frames[end].getFunctionName() && RegExpPrototypeExec(/^REPL\d+$/, frames[end].getFileName()!)) break;
-      }
-      return prepareStackTrace(error, end < 0 ? frames : ArrayPrototypeSlice(frames, 0, end));
-    };
+    Error.prepareStackTrace = prepare;
     void err.stack;
   } catch {
   } finally {
+    if (isLentToContext) Reflect.deleteProperty(ContextError, "prepareStackTrace");
     Error.prepareStackTrace = prepareStackTrace;
   }
 }
@@ -363,7 +375,6 @@ export default {
   SideEffectFreeRegExpPrototypeSymbolSplit,
   decorateErrorStack,
   prepareStackWithoutReplFrames,
-  deprecate: util.deprecate,
   isError,
   // internal/util/colors
   shouldColorize,

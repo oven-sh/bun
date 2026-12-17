@@ -1,8 +1,8 @@
-import { unlinkSync, writeFileSync } from "node:fs";
+import { rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { config } from "../lib/config";
 import { guest } from "../lib/guest";
-import { fail, runInherit, shellQuote } from "../lib/shell";
+import { fail, shellQuote } from "../lib/shell";
 import { tart } from "../lib/tart";
 
 const env = process.env;
@@ -10,6 +10,7 @@ const command = env.BUILDKITE_COMMAND ?? "";
 const jobId = env.BUILDKITE_JOB_ID ?? String(process.pid);
 const checkout = env.BUILDKITE_BUILD_CHECKOUT_PATH ?? fail("no BUILDKITE_BUILD_CHECKOUT_PATH");
 const vm = `bk-${jobId}`;
+const redactionsSocket = `/tmp/${vm}.sock`;
 
 const hostOnlyEnv = new Set([
   "BUILDKITE_AGENT_JOB_API_SOCKET",
@@ -23,16 +24,11 @@ const hostOnlyEnv = new Set([
   "BUILDKITE_SOCKETS_PATH",
 ]);
 
-if (!command.includes("runner.node.")) {
-  console.log("--- running on host (not a test step)");
-  // same flags buildkite-agent's own command runner uses, so a failing middle line still fails the step
-  process.exit(await runInherit(["bash", "-e", "-o", "pipefail", "-c", command], { cwd: checkout }));
-}
-
 let cleaned = false;
 async function cleanup(): Promise<void> {
   if (cleaned) return;
   cleaned = true;
+  rmSync(redactionsSocket, { force: true });
   // pre-exit destroys it again and reaps whatever this misses, so a failure here must not override the test status
   await tart.destroy(vm).catch((error: unknown) => console.error(`failed to destroy ${vm}: ${error}`));
 }
@@ -60,14 +56,31 @@ async function runInGuest(): Promise<number> {
   await pushEnv(g);
 
   console.log(`+++ :test_tube: ${command}`);
+  serveRedactions();
   const socket = "/tmp/bk-job-api.sock";
-  const forward = ["-o", "StreamLocalBindUnlink=yes", "-R", `${socket}:${env.BUILDKITE_AGENT_JOB_API_SOCKET}`];
+  const forward = ["-o", "StreamLocalBindUnlink=yes", "-R", `${socket}:${redactionsSocket}`];
   const jobEnv = [
     `BUILDKITE_AGENT_JOB_API_SOCKET=${socket}`,
     `BUILDKITE_AGENT_JOB_API_TOKEN=${shellQuote(env.BUILDKITE_AGENT_JOB_API_TOKEN ?? "")}`,
   ];
   const status = await g.run(`${jobEnv.join(" ")} /bin/bash ~/job.sh`, forward);
   return status;
+}
+
+// `buildkite-agent secret get` needs this much of the Job API.
+function serveRedactions(): void {
+  const path = "/api/current-job/v0/redactions";
+  const unix = env.BUILDKITE_AGENT_JOB_API_SOCKET;
+  Bun.serve({
+    unix: redactionsSocket,
+    async fetch(request) {
+      if (!unix || request.method !== "POST" || new URL(request.url).pathname !== path) {
+        return Response.json({ error: "not available in a tart guest" }, { status: 403 });
+      }
+      const headers = { authorization: request.headers.get("authorization") ?? "" };
+      return fetch(`http://job${path}`, { unix, method: "POST", headers, body: await request.text() });
+    },
+  });
 }
 
 async function boot(): Promise<string | undefined> {
@@ -85,7 +98,7 @@ async function retryBoot(): Promise<string | undefined> {
 
 async function pushEnv(g: ReturnType<typeof guest>): Promise<void> {
   const lines = Object.entries(env)
-    .filter(([key]) => /^(BUILDKITE|BUN_|EXPECTED_PLATFORM_)|^(CI|ASAN_OPTIONS)$/.test(key) && !hostOnlyEnv.has(key))
+    .filter(([key]) => (/^BUILDKITE|^CI$/.test(key) || config.jobVariables.test(key)) && !hostOnlyEnv.has(key))
     .map(([key, value]) => `${key}=${shellQuote(value ?? "")}`);
   const file = `/tmp/${vm}.env`;
   writeFileSync(file, lines.join("\n") + "\n", { mode: 0o600 });

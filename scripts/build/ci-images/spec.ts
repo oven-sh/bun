@@ -1210,8 +1210,8 @@ function rust(image: Image): Tool {
     setEnvironment("CARGO_HOME", home),
     ...install,
     addToPath(`${home}/bin`),
-    // Builds run as the agent's user, and cargo writes its registry here.
-    image.os === "linux" ? ownedBy(`${agentUser}:${agentUser}`, home) : mode("a+rwX", home, { recursive: true }),
+    // On Linux, builds run as the agent's user, and cargo writes its registry here.
+    image.os === "linux" ? ownedBy(`${agentUser}:${agentUser}`, home) : mode("a+rX", home, { recursive: true }),
   ];
   return {
     name: "rust",

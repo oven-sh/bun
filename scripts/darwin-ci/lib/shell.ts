@@ -20,6 +20,7 @@ export type SpawnOptions = {
   cwd?: string;
   stdin?: string | Uint8Array<ArrayBuffer>;
   env?: Record<string, string | undefined>;
+  timeout?: number;
 };
 
 // Bun.spawn throws ENOENT for a missing executable; report it the way a shell does, as exit 127, so a probe of a
@@ -93,6 +94,18 @@ export async function poll<T>(
     await sleep(intervalMs);
   }
   return undefined;
+}
+
+export async function withRetries(attempt: () => Promise<void>): Promise<void> {
+  for (const seconds of [2, 4, 8, 16, 32]) {
+    try {
+      return await attempt();
+    } catch (error) {
+      console.error(`${error}; retrying in ${seconds}s`);
+      await sleep(seconds * 1000);
+    }
+  }
+  return attempt();
 }
 
 export const portOpen = (host: string, port: number) => succeeds(["nc", "-z", "-w2", host, String(port)]);

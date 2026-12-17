@@ -58,6 +58,17 @@ test("scripts/agent.ts, which runs on the machines alone, puts the spec's Rust d
   expect(readFileSync(join(root, "scripts/agent.ts"), "utf8")).toContain(`<string>${locations.rust.darwin}/bin:`);
 });
 
+test("scripts/darwin-ci puts the spec's Rust directory on a bare Mac's PATH", () => {
+  const agent = readFileSync(join(root, "scripts/darwin-ci/lib/agent.ts"), "utf8");
+  expect(agent).toContain(`const rust = "${locations.rust.darwin}";`);
+  expect(agent).toContain("PATH: `${rust}/bin:");
+});
+
+test("scripts/darwin-ci, which is copied to the hosts alone, names a release branch as scripts/buildkite.ts does", () => {
+  const [, pattern] = /releaseBranch: (.+),/.exec(readFileSync(join(root, "scripts/darwin-ci/lib/config.ts"), "utf8"))!;
+  expect(readFileSync(join(root, "scripts/buildkite.ts"), "utf8")).toContain(`${pattern}.exec(`);
+});
+
 // Not a pin. The nightly wipes the machine it runs on and reboots it, so no test runs it: its text is read.
 test("scripts/agent.ts: a Mac's nightly empties the symbol cache of coresymbolicationd before it reboots", () => {
   // `|| true` is a part of it: a removal that fails must not stop the reboot.

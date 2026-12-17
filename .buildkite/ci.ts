@@ -38,6 +38,7 @@ import {
 } from "../scripts/buildkite.ts";
 import { checkRelease } from "../scripts/check-release.ts";
 import { type ImageState, branchImagePrefix, getImageState } from "../scripts/ci-image.ts";
+import { config as darwinHosts } from "../scripts/darwin-ci/lib/config.ts";
 
 function isBuildManual(): boolean | undefined {
   if (isBuildkite) {
@@ -509,17 +510,28 @@ function getBuildAgent(platform: Platform): Ec2Agent {
   });
 }
 
+/** Turn on once its queue has a host for each darwin entry of `testPlatforms` ("Fleets" in scripts/darwin-ci/README.md). */
+const hasProtectedDarwinFleet: boolean = false;
+
+function getDarwinQueue(): string {
+  const isProtected =
+    hasProtectedDarwinFleet &&
+    (isMainBranch() || getReleaseVersion() !== undefined) &&
+    darwinHosts.protectedSources.test(process.env.BUILDKITE_SOURCE ?? "");
+  return darwinHosts.queues[isProtected ? "protected" : "open"];
+}
+
 function getTestAgent(platform: Platform): Agent {
   const { os, arch, profile, tier } = platform;
 
   if (os === "darwin") {
-    // `release-tier` is emitted by scripts/agent.ts based on the box's macOS
+    // `release-tier` is emitted by scripts/darwin-ci based on the box's macOS
     // major version. arm64 splits into `latest` (current macOS) + `previous`
     // (anything older). x64 is NOT tier-targeted — single entry, any Intel
     // box — because the tier split bottlenecked the smaller pool and Intel
     // can't run latest anyway.
     return {
-      queue: tier === "beta" ? darwinBetaQueue : `test-${os}`,
+      queue: tier === "beta" ? darwinBetaQueue : getDarwinQueue(),
       os,
       arch,
       ...(arch === "aarch64" && tier ? { "release-tier": tier } : {}),
@@ -1685,7 +1697,7 @@ async function darwinBetaQueueIdle(): Promise<boolean> {
   }
 }
 
-const darwinBetaQueue = "test-darwin-beta";
+const darwinBetaQueue = darwinHosts.betaQueue;
 
 /**
  * Every pull request runs a few test files with --hardened-malloc=on, on x64. One that changes the allocator or the

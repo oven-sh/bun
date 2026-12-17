@@ -178,6 +178,13 @@ const alignUp = (value: number, alignment: number) => Math.ceil(value / alignmen
 const virtualExtentOf = (section: PeSection) => Math.max(section.virtualSize || section.rawSize, 1);
 const contains = (section: PeSection, address: number) => section.address <= address && address < section.address + virtualExtentOf(section);
 const isCut = (section: PeSection) => section.name === cutSectionName;
+const canBeWritten = 0x8000_0000;
+// Read-only data goes on in memory over what is cut behind it.
+const cutEndOf = (section: PeSection): PeSection[] => {
+  const size = virtualExtentOf(section) - section.rawSize;
+  if (isCut(section) || size <= 0 || section.characteristics & canBeWritten) return [];
+  return [{ ...section, address: section.address + section.rawSize, virtualSize: size, rawSize: 0 }];
+};
 
 function expectContiguousSections(pe: PeFile) {
   let nextAddress = pe.sections[0]!.address;
@@ -259,7 +266,7 @@ export function expectSoundPe({ folder, table, removed, retainedAddresses, trimm
   expect(trimmed.sections.length).toBeLessThanOrEqual(maxSectionCount);
   expectContiguousSections(trimmed);
   expectSectionCharacteristics(trimmed, original);
-  const cutSections = trimmed.sections.filter(isCut);
+  const cutSections = [...trimmed.sections.filter(isCut), ...trimmed.sections.flatMap(cutEndOf)];
   expectNoRelocationIn(cutSections, trimmed);
   const codeViewEntries = expectCodeViewEntries(trimmed);
 

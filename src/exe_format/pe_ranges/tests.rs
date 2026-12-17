@@ -201,7 +201,7 @@ fn edited_toy(edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
 }
 
 fn toy_with_sections(count: usize, size_of_headers: u32) -> Vec<u8> {
-    let sections = vec![toy_section(b".s", 3 * PAGE, 3 * PAGE, READ_ONLY); count];
+    let sections = vec![toy_section(b".s", 3 * PAGE, 3 * PAGE, CODE); count];
     assemble_pe(IMAGE_FILE_MACHINE_AMD64, &sections, size_of_headers)
 }
 
@@ -275,15 +275,14 @@ fn assert_section_table(original: &[u8], trimmed: &[u8], cuts: &[AddressRange]) 
     assert_eq!(last.virtual_address + last_size, size_of_image);
     assert_eq!({ new.optional.address_of_entry_point }, ENTRY_POINT);
 
-    // Cuts that touch are one hole.
-    let holes = merge_ranges(cuts.to_vec());
-    let mut remaining_cuts = holes.iter();
+    assert_eq!(
+        merge_ranges(hole_addresses(trimmed)),
+        merge_ranges(cuts.to_vec())
+    );
     let mut raw_data_end = new.optional.size_of_headers;
     for section in &new.sections {
         let pointer = section.pointer_to_raw_data;
         if section.name == REMOVED_SECTION_NAME {
-            let addresses = widen_address_range(section.virtual_address, section.virtual_size);
-            assert_eq!(Some(&addresses), remaining_cuts.next());
             assert_eq!((pointer, { section.size_of_raw_data }), (0, 0));
             assert_eq!(
                 section.characteristics & IMAGE_SCN_MEM_MASK,
@@ -295,7 +294,6 @@ fn assert_section_table(original: &[u8], trimmed: &[u8], cuts: &[AddressRange]) 
             raw_data_end = pointer + section.size_of_raw_data;
         }
     }
-    assert_eq!(remaining_cuts.next(), None);
     assert_eq!(raw_data_end as usize, trimmed.len());
 }
 
@@ -458,6 +456,47 @@ fn two_cuts_in_rdata() {
     let cuts = [cut(0xa000, 0xb000), cut(0xd000, 0xf000)];
     let trimmed = remove_and_verify(&toy(), &cuts);
     assert_eq!(relocation_pages(&trimmed).len(), 8);
+}
+
+#[test]
+fn hole_in_read_only_data_takes_no_section_of_its_own() {
+    let original = toy();
+    let end = cut(0xf000, DATA_ADDRESS);
+    let cuts = [cut(0xa000, 0xb000), cut(0xd000, 0xe000), end];
+    let trimmed = remove_and_verify(&original, &cuts);
+    let sections = headers(&trimmed).sections;
+    assert_eq!(sections.len(), 7 + 2);
+    let pieces = [(0x9000, 2, 1), (0xb000, 3, 2), (0xe000, 3, 1)];
+    for (piece, (address, pages, pages_in_file)) in sections[1..4].iter().zip(pieces) {
+        assert_eq!(piece.name, *b".rdata\0\0");
+        assert_eq!({ piece.characteristics }, READ_ONLY);
+        assert_eq!({ piece.virtual_address }, address);
+        assert_eq!({ piece.virtual_size }, pages * PAGE);
+        assert_eq!({ piece.size_of_raw_data }, pages_in_file * PAGE);
+    }
+    let model = cut_model(&original);
+    let slots = |cuts: &[AddressRange]| cuts.iter().map(|cut| model.slots_for(*cut)).sum::<isize>();
+    assert_eq!(slots(&cuts), 2);
+    assert_eq!(slots(&[end]), 0);
+
+    // Where a piece goes whole, the one in front goes on over it too.
+    let mut without_piece = trimmed.clone();
+    remove_ranges(&mut without_piece, &[cut(0xb000, 0xd000)], &[]).unwrap();
+    let all = [cut(0xa000, 0xe000), end];
+    assert_section_table(&original, &without_piece, &all);
+    assert_eq!(headers(&without_piece).sections.len(), 7 + 1);
+
+    // All of it goes back.
+    let mut filled = trimmed.clone();
+    fill_holes(&mut filled, &[]).unwrap();
+    assert!(section_table(&filled) == section_table(&original));
+    // The relocations of what was cut stay away.
+    let [first, second, third] = cuts;
+    let changed = [first, second, third, page_cut(RELOC_ADDRESS)];
+    assert_same_bytes_outside(&original, &filled, &changed);
+    let mut partly_filled = trimmed;
+    fill_holes(&mut partly_filled, &[cut(0xd800, 0xd810)]).unwrap();
+    assert_eq!(hole_addresses(&partly_filled), [cuts[1]]);
 }
 
 #[test]
@@ -785,8 +824,7 @@ fn trimmed_executable_has_no_more_sections_than_detours_handles() {
         (11, Some(pages_of_payload(2, 3))),
         (12, Some(pages_of_payload(2, 3))),
     ] {
-        let sections =
-            vec![toy_section(b".s", 9 * PAGE, 9 * PAGE, READ_ONLY); section_count as usize];
+        let sections = vec![toy_section(b".s", 9 * PAGE, 9 * PAGE, CODE); section_count as usize];
         let original = assemble_pe(IMAGE_FILE_MACHINE_AMD64, &sections, PAGE);
         let wanted: Vec<RemovableBytes> = (0..section_count)
             .map(|index| {
@@ -894,7 +932,7 @@ fn executable_with_code_is_a_template() {
 fn file_that_was_cut_is_cut_again_beside_its_holes() {
     let original = toy();
     let once = remove_and_verify(&original, &[cut(0x3000, 0x5000), cut(0xb000, 0xc000)]);
-    assert_eq!(headers(&once).sections.len(), 7 + 4);
+    assert_eq!(headers(&once).sections.len(), 7 + 3);
 
     let model = cut_model(&once);
     // In front of a hole, behind one, a whole piece between a hole and the next section, and a cut that stands alone.
@@ -903,6 +941,13 @@ fn file_that_was_cut_is_cut_again_beside_its_holes() {
     assert_eq!(model.slots_for(cut(0x5000, RDATA_ADDRESS)), -1);
     assert_eq!(model.slots_for(cut(0x6000, 0x7000)), 2);
     assert_eq!(model.slots_for(cut(0x7000, RDATA_ADDRESS)), 1);
+    // The same in read-only data, and the start of a section.
+    assert_eq!(model.slots_for(cut(0xa000, 0xb000)), 0);
+    assert_eq!(model.slots_for(cut(0xc000, 0xd000)), 0);
+    assert_eq!(model.slots_for(cut(0xc000, DATA_ADDRESS)), -1);
+    assert_eq!(model.slots_for(cut(0xd000, 0xe000)), 1);
+    assert_eq!(model.slots_for(cut(0xe000, DATA_ADDRESS)), 0);
+    assert_eq!(model.slots_for(page_cut(BUILTINS_ADDRESS)), 1);
 
     let again = [
         cut(0x2000, 0x3000),
@@ -915,7 +960,7 @@ fn file_that_was_cut_is_cut_again_beside_its_holes() {
     assert_retained_bytes(&original, &twice, &all);
     assert_section_table(&original, &twice, &all);
     assert_relocations(&original, &twice, &all);
-    assert_eq!(headers(&twice).sections.len(), 7 + 3);
+    assert_eq!(headers(&twice).sections.len(), 7 + 2);
 
     // A table without a free slot still takes what costs none.
     let mut full = toy_with_sections(29, PAGE);
@@ -954,7 +999,7 @@ fn executable_whose_table_is_full_is_cut_and_given_a_program_again() {
     };
 
     // As a template is made: as many cuts as the table takes, and then the section of its own program.
-    let sections = vec![toy_section(b".s", 5 * PAGE, 5 * PAGE, READ_ONLY); 11];
+    let sections = vec![toy_section(b".s", 5 * PAGE, 5 * PAGE, CODE); 11];
     let mut template = assemble_pe(IMAGE_FILE_MACHINE_AMD64, &sections, PAGE);
     let wanted: Vec<RemovableBytes> = second_pages(11).map(removable).collect();
     let plan = cut_model(&template).choose(&wanted);
@@ -982,11 +1027,9 @@ fn section_table(bytes: &[u8]) -> &[u8] {
 }
 
 fn hole_addresses(bytes: &[u8]) -> Vec<AddressRange> {
-    let sections = headers(bytes).sections;
-    let holes = sections.iter().filter(|section| is_hole(section));
-    holes
-        .map(|hole| widen_address_range(hole.virtual_address, hole.virtual_size))
-        .collect()
+    let headers = headers(bytes);
+    let holes = (headers.sections.iter()).filter_map(|section| find_hole(section, &headers));
+    holes.collect()
 }
 
 fn assert_same_bytes_outside(first: &[u8], second: &[u8], ranges: &[AddressRange]) {
@@ -1378,11 +1421,18 @@ fn removed_sections_can_only_be_read() {
                 (section.virtual_address, size_in_file, access)
             })
             .collect();
-        let addresses = [0x2000, 0xb000, 0xe000, FUNCTION_TABLE_ADDRESS];
+        let addresses = [0x2000, FUNCTION_TABLE_ADDRESS];
         assert_eq!(
             removed,
             addresses.map(|address| (address, 0, IMAGE_SCN_MEM_READ))
         );
+        assert_eq!(hole_addresses(&trimmed).len(), 4);
+        for section in sections
+            .iter()
+            .filter(|section| section.name == *b".rdata\0\0")
+        {
+            assert_eq!({ section.characteristics }, READ_ONLY);
+        }
     }
 }
 

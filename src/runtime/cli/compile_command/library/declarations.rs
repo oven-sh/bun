@@ -126,9 +126,6 @@ pub(crate) fn add_declaration_files(
         .map(|placed| (&placed.file.source[..], &placed.path[..]))
         .chain((in_outdir.iter()).map(|(source, (path, _))| (&source[..], &path[..])))
         .collect();
-    let files: BTreeMap<&[u8], &Declarations> = (placed.iter())
-        .map(|placed| (&placed.file.source[..], &placed.file.declarations))
-        .collect();
     warn_about_missing_types(&placed, log);
     let added = placed.iter().map(|Placed { path, file, reason }| {
         let Declarations { text, imports, .. } = &file.declarations;
@@ -141,9 +138,7 @@ pub(crate) fn add_declaration_files(
         };
         let write = |it: &Import| written_import(it, path, &paths);
         let mut text = write_imports(text, imports, module_format, &write);
-        if file.declarations.has_export_assignment
-            && assigns_untyped_import(&file.declarations, &|it| files.get(it).copied())
-        {
+        if file.declarations.has_export_assignment && assigns_untyped_import(&file.declarations) {
             export_only_the_value(&mut text);
         }
         let is_beside_bundle = bundles_a_script && *reason == Reason::EntryPoint;
@@ -434,7 +429,6 @@ fn forward(
         text.add(&[b"export ", keyword, b" ", default, b";\n"].concat());
     }
     if is_assigned {
-        text.has_export_assignment = true;
         return text;
     }
     let has_star = !bundle.exports.is_commonjs

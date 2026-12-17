@@ -11,7 +11,7 @@ use bun_sema::check::spans::skip_trivia;
 use bun_sema::check::{Checker, DeclaredImport, Linkage, NamedGlobal, Untyped, names_declared_by};
 use bun_sema::hir::{
     ExprId, ExprKind, File, Flags, ImportEqualsTarget, ModuleName, ResolutionMode, SpecifierKind,
-    Stmt, StmtId, StmtKind, TypeNodeKind, is_entity_name_expression, start_inside_parentheses,
+    Stmt, StmtId, StmtKind, TypeNodeKind, is_entity_name_expression,
 };
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::{FileId, Sym};
@@ -19,7 +19,7 @@ use bun_sema::resolve::{
     SummaryOptions, is_relative, join, parent_directory, remove_file_extension,
 };
 use bun_sema::session::Session;
-use bun_sema::util::{FxHashMap, FxHashSet};
+use bun_sema::util::FxHashMap;
 use bun_sort::SortByNumber;
 
 use crate::host::to_native;
@@ -332,8 +332,9 @@ fn resolve_imports_in(
     let statements: Vec<StmtId> = top_level().collect();
     let heirs = find_heirs(&parsed);
     let source = checker.p.files.hir(file);
-    let stars = source.ids(source.body).map(|it| source[it]);
-    let stars: Vec<Stmt> = stars.filter(|it| exports_all(it.kind)).collect();
+    let in_blocks = source.modules.iter().flat_map(|it| source.ids(it.body));
+    let mut of_source: Vec<StmtId> = source.ids(source.body).chain(in_blocks).collect();
+    of_source.sort_by_number(|&it| source[it].start);
     let mut add = |start: u32, specifier: &[u8], kind: SpecifierKind, mode: ResolutionMode| {
         let Some(end) = end_of_string_literal(text, start as usize) else {
             return;
@@ -420,14 +421,10 @@ fn resolve_imports_in(
             false => (start..end, Replacement::Nothing),
         });
         let binding = at_top.filter(|_| kind != SpecifierKind::ImportType);
-        let lost = match binding.map(|it| (it, parsed[it].kind)) {
-            Some((_, kind)) if exports_all(kind) => Lost::Exports,
-            Some((it, StmtKind::Import(_) | StmtKind::ImportEquals(_))) => {
-                let names = names_declared_by(&parsed, it);
-                let heir = names.iter().find_map(|it| heirs.get(&it.0));
-                heir.map_or(Lost::Types, |&it| Lost::Inherited(atoms.bytes(it).to_vec()))
-            }
-            _ => Lost::Types,
+        let lost = match binding.and_then(|it| heirs.get(&it)) {
+            Some(&heir) => Lost::Inherited(atoms.bytes(heir).to_vec()),
+            None if binding.is_some_and(|it| exports_all(parsed[it].kind)) => Lost::Exports,
+            None => Lost::Types,
         };
         let target = match target_of(checker, (file, specifier, &attributes), declared) {
             _ if keeps_its_name => Target::Package(None),
@@ -439,8 +436,11 @@ fn resolve_imports_in(
             ),
             Target::Unresolved(why, _) if holder.is_none() => {
                 let location = locations.entry((specifier.to_vec(), discriminant(&lost)));
-                let location =
-                    location.or_insert_with(|| locate(checker, (file, &stars), specifier, &lost));
+                let location = location.or_insert_with(|| {
+                    let names = binding.map(|it| names_declared_by(&parsed, it));
+                    let name = names.and_then(|it| Some(atoms.bytes(it.first()?.0)));
+                    locate(checker, (file, &of_source), specifier, (&lost, name))
+                });
                 Target::Unresolved(why, location.clone())
             }
             target => target,
@@ -579,30 +579,32 @@ fn attributes_after<'a>(
     (values, last.unwrap_or(end))
 }
 
-/// By `a` of `extends a.b`: the name of a class or an interface at the top of the file that has it.
-fn find_heirs(parsed: &File<'_>) -> FxHashMap<Atom, Atom> {
+/// By import statement: the first class or interface at the top of the file that extends one of its names.
+fn find_heirs(parsed: &File<'_>) -> FxHashMap<StmtId, Atom> {
+    let imported = find_imported_names(parsed);
     let mut heirs = FxHashMap::default();
     for statement in parsed.ids(parsed.body).rev() {
-        match parsed[statement].kind {
+        let (name, bases): (Atom, Vec<Atom>) = match parsed[statement].kind {
             StmtKind::Class(it) if parsed[it].extends.is_some() => {
                 let base = names_of_entity(parsed, parsed[it].extends).and_then(|mut it| it.pop());
-                let name = Some(parsed[it].name).filter(|it| it.is_some());
-                heirs.extend(base.map(|base| (base, name.unwrap_or(known::default))));
+                (parsed[it].name, base.into_iter().collect())
             }
             StmtKind::Interface(it) => {
-                for base in parsed.ids(parsed[it].extends) {
-                    if let TypeNodeKind::Ref { name, .. } = parsed[base].kind {
-                        heirs.extend(
-                            parsed
-                                .texts(name)
-                                .next()
-                                .map(|base| (base, parsed[it].name)),
-                        );
-                    }
-                }
+                let bases = parsed.ids(parsed[it].extends);
+                let bases = bases.filter_map(|base| match parsed[base].kind {
+                    TypeNodeKind::Ref { name, .. } => parsed.texts(name).next(),
+                    _ => None,
+                });
+                (parsed[it].name, bases.collect())
             }
-            _ => {}
-        }
+            _ => continue,
+        };
+        let name = if name.is_some() { name } else { known::default };
+        heirs.extend(
+            bases
+                .iter()
+                .filter_map(|it| Some((*imported.get(it)?, name))),
+        );
     }
     heirs
 }
@@ -679,19 +681,23 @@ fn target_of(
     }
 }
 
-/// `stars`: the `export * from` of `file`.
+/// `statements`: those of `file`, in order. `name`: one that the statement with `specifier` declares.
 fn locate(
     checker: &Checker<'_, '_>,
-    (file, stars): (FileId, &[Stmt]),
+    (file, statements): (FileId, &[StmtId]),
     specifier: &[u8],
-    lost: &Lost,
+    (lost, name): (&Lost, Option<&[u8]>),
 ) -> Option<Location> {
     let (text, starts) = checker.find_specifier(file, specifier);
-    let is_after_star = |start: u32| {
-        let started = &stars[..stars.partition_point(|it| it.start <= start)];
-        started.last().is_some_and(|it| start < it.loc.end)
+    let (source, atoms) = (checker.p.files.hir(file), &checker.p.files.atoms);
+    let is_meant = |&&start: &&u32| {
+        let started = &statements[..statements.partition_point(|&it| source[it].start <= start)];
+        let holder = started.last().filter(|&&it| start < source[it].loc.end);
+        let names = holder.map_or(Vec::new(), |&it| names_declared_by(source, it));
+        holder.is_some_and(|&it| exports_all(source[it].kind)) == matches!(lost, Lost::Exports)
+            && name.is_none_or(|name| names.iter().any(|it| atoms.bytes(it.0) == name))
     };
-    let start = (starts.iter()).find(|&&it| is_after_star(it) == matches!(lost, Lost::Exports));
+    let start = starts.iter().find(is_meant);
     let range = start.or_else(|| starts.first()).and_then(|&start| {
         let len = end_of_string_literal(text, start as usize)? as i32 - start as i32;
         let loc = Loc {
@@ -821,118 +827,62 @@ pub fn write_imports(
     out
 }
 
-/// True if the `export =` of `file` ends at an import without types. `file_of`: the declaration file for a source.
-pub fn assigns_untyped_import<'a>(
-    file: &'a Declarations,
-    file_of: &dyn Fn(&[u8]) -> Option<&'a Declarations>,
-) -> bool {
+/// True if the `export =` of `file` names an import of its own that has no types.
+pub fn assigns_untyped_import(file: &Declarations) -> bool {
     let session = Session::new();
     let atoms = Interner::new_in(&session);
-    let required = atoms.intern(b"module.exports");
-    let (mut pending, mut seen) = (vec![(file, Vec::new())], FxHashSet::default());
-    while let Some((file, names)) = pending.pop() {
-        let parsed = parse(&session, &atoms, &file.text);
-        for (statement, names) in follow_export(&parsed, names, required).unwrap_or_default() {
-            let Stmt { kind, start, loc } = parsed[statement];
-            let is_meant =
-                |it: &&Import| (start..loc.end).contains(&it.start) && it.invalid_star.is_none();
-            match file.imports.iter().find(is_meant).map(|it| &it.target) {
-                Some(Target::Unresolved(..) | Target::Optional) if !exports_all(kind) => {
-                    return true;
-                }
-                Some(Target::Source(source) | Target::Described(source, _))
-                    if seen.insert((source, names.last().copied())) =>
-                {
-                    pending.extend(file_of(source).map(|it| (it, names)));
-                }
-                _ => {}
-            }
+    let parsed = parse(&session, &atoms, &file.text);
+    let imported = find_imported_names(&parsed);
+    let mut name = find_export_assignment(&parsed).and_then(|it| it.1.last().copied());
+    // `import a = b.c` can be circular.
+    for _ in 0..imported.len() {
+        let Some(&statement) = name.and_then(|it| imported.get(&it)) else {
+            break;
+        };
+        let Stmt { kind, start, loc } = parsed[statement];
+        if let StmtKind::ImportEquals(it) = kind
+            && let ImportEqualsTarget::Entity(names) = parsed[it].target
+        {
+            name = parsed.texts(names).next();
+            continue;
         }
+        let import = (file.imports.iter()).find(|it| (start..loc.end).contains(&it.start));
+        return import
+            .is_some_and(|it| matches!(it.target, Target::Unresolved(..) | Target::Optional));
     }
     false
 }
 
-fn exports_all(kind: StmtKind) -> bool {
-    matches!(kind, StmtKind::ExportStar { alias, .. } if alias.is_none())
+/// `import * as` of such a file is an error (TS2497), and TypeScript 7 hangs.
+pub fn export_only_the_value(text: &mut Vec<u8>) {
+    let session = Session::new();
+    let atoms = Interner::new_in(&session);
+    let parsed = parse(&session, &atoms, text);
+    let Some((statement, names)) = find_export_assignment(&parsed) else {
+        return;
+    };
+    let mut name = b"_exports".to_vec();
+    while strings::contains(text, &name) {
+        name.push(b'_');
+    }
+    let value: Vec<&[u8]> = names.iter().rev().map(|&it| atoms.bytes(it)).collect();
+    let declaration = [
+        b"declare const ",
+        &name[..],
+        b": typeof ",
+        &value.join(&b'.'),
+    ]
+    .concat();
+    let statement = parsed[statement].start as usize..parsed[statement].loc.end as usize;
+    text.splice(
+        statement,
+        [&declaration[..], b";\nexport = ", &name, b";"].concat(),
+    );
 }
 
-/// The statements that import what the export `names` is an alias of, and its names there. `a.b` is `[b, a]`, and `[]`
-/// is the whole module. `required`: the export that `require()` returns, if there is one.
-fn follow_export(
-    parsed: &File<'_>,
-    mut names: Vec<Atom>,
-    required: Atom,
-) -> Option<Vec<(StmtId, Vec<Atom>)>> {
-    let body = || parsed.ids(parsed.body).map(|it| (it, parsed[it].kind));
-    let has = |it: StmtId, name| names_declared_by(parsed, it).iter().any(|it| it.0 == name);
-    let is_declared = |name| body().any(|it| declares_a_name(parsed, it.0) && has(it.0, name));
-    let name = names.last().copied();
-    if name.is_some_and(is_declared) {
-        return None;
-    }
-    let exported = body().find_map(|(statement, kind)| match kind {
-        StmtKind::ExportNamed(it) => {
-            let item = (parsed[it].items.iter()).find(|&it| Some(parsed[it].exported) == name)?;
-            let from = parsed[it].has_module_specifier.then_some(statement);
-            Some((from, vec![parsed[item].local]))
-        }
-        StmtKind::ExportStar { alias, .. } if Some(alias) == name => {
-            Some((Some(statement), vec![]))
-        }
-        StmtKind::ExportDefault(it) if name == Some(known::default) => {
-            Some((None, names_of_entity(parsed, it)?))
-        }
-        StmtKind::ImportEquals(it) if parsed[it].flags.contains(Flags::EXPORT) => {
-            Some((None, vec![name.filter(|&name| name == parsed[it].name)?]))
-        }
-        _ => None,
-    });
-    if let Some((from, local)) = exported {
-        names.pop();
-        names.extend(local);
-        if let Some(statement) = from {
-            return Some(vec![(statement, names)]);
-        }
-    } else if let Some((_, value)) = find_export_assignment(parsed) {
-        names.extend(names_of_entity(parsed, value)?);
-    } else if name? == known::default {
-        // A CommonJS file is its own default.
-        names.pop();
-        return follow_export(parsed, names, required);
-    } else {
-        let all = body().filter(|it| exports_all(it.1));
-        return Some(all.map(|it| (it.0, names.clone())).collect());
-    }
-    // `import a = b.c` can be circular.
-    for _ in body() {
-        let name = names.pop().filter(|&it| !is_declared(it))?;
-        let is_import = |it| matches!(it, StmtKind::Import(_) | StmtKind::ImportEquals(_));
-        let (statement, kind) = body().find(|it| is_import(it.1) && has(it.0, name))?;
-        match kind {
-            StmtKind::Import(it) if parsed[it].default == name => names.push(known::default),
-            StmtKind::Import(it) => {
-                let named = parsed[it].named.iter().find(|&it| parsed[it].local == name);
-                names.extend(named.map(|it| parsed[it].imported));
-            }
-            StmtKind::ImportEquals(it) => match parsed[it].target {
-                ImportEqualsTarget::Entity(entity) => {
-                    names.extend(parsed.texts(entity).rev());
-                    continue;
-                }
-                ImportEqualsTarget::Require(_) => {
-                    names.extend(names.is_empty().then_some(required))
-                }
-            },
-            _ => {}
-        }
-        return Some(vec![(statement, names)]);
-    }
-    None
-}
-
-fn find_export_assignment(parsed: &File<'_>) -> Option<(StmtId, ExprId)> {
+fn find_export_assignment(parsed: &File<'_>) -> Option<(StmtId, Vec<Atom>)> {
     (parsed.ids(parsed.body)).find_map(|it| match parsed[it].kind {
-        StmtKind::ExportAssign(value) => Some((it, value)),
+        StmtKind::ExportAssign(value) => Some((it, names_of_entity(parsed, value)?)),
         _ => None,
     })
 }
@@ -952,25 +902,33 @@ fn names_of_entity(parsed: &File<'_>, value: ExprId) -> Option<Vec<Atom>> {
     Some(names)
 }
 
-/// For an `export = a` that leads nowhere: `import * as` of the file is an error (TS2497), and TypeScript 7 hangs.
-pub fn export_only_the_value(text: &mut Vec<u8>) {
-    let session = Session::new();
-    let atoms = Interner::new_in(&session);
-    let parsed = parse(&session, &atoms, text);
-    let Some((statement, value)) = find_export_assignment(&parsed) else {
-        return;
+/// The names at the top of the file that only an import declares, and that statement.
+fn find_imported_names(parsed: &File<'_>) -> FxHashMap<Atom, StmtId> {
+    let names = |it: StmtId| {
+        names_declared_by(parsed, it)
+            .into_iter()
+            .map(move |name| (name.0, it))
     };
-    let mut name = b"_exports".to_vec();
-    while strings::contains(text, &name) {
-        name.push(b'_');
+    let is_import = |&it: &StmtId| {
+        matches!(
+            parsed[it].kind,
+            StmtKind::Import(_) | StmtKind::ImportEquals(_)
+        )
+    };
+    let mut imported: FxHashMap<_, _> = parsed
+        .ids(parsed.body)
+        .filter(is_import)
+        .flat_map(names)
+        .collect();
+    let declarations = (parsed.ids(parsed.body)).filter(|&it| declares_a_name(parsed, it));
+    for (name, _) in declarations.flat_map(names) {
+        imported.remove(&name);
     }
-    let value = start_inside_parentheses(&parsed, value) as usize..parsed[value].end as usize;
-    let declaration = [b"declare const ", &name[..], b": typeof ", &text[value]].concat();
-    let statement = parsed[statement].start as usize..parsed[statement].loc.end as usize;
-    text.splice(
-        statement,
-        [&declaration[..], b";\nexport = ", &name, b";"].concat(),
-    );
+    imported
+}
+
+fn exports_all(kind: StmtKind) -> bool {
+    matches!(kind, StmtKind::ExportStar { alias, .. } if alias.is_none())
 }
 
 fn write_quoted(specifier: &[u8], quote: u8, kind: ImportKind, out: &mut Vec<u8>) {

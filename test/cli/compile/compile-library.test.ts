@@ -1215,48 +1215,27 @@ export type Missing = import("../../node_modules/c").A;
       { "index.d.ts": `export declare const b: number;\n`, "inner.d.ts": `export { a } from "./legacy";\n` },
     ],
     [
-      "an export = that ends at an import without types only exports the value",
-      ["--format=cjs", ...["whole", "alias", "indirect", "ambient", "taken", "loaded"].map(it => `src/${it}.cts`)],
+      "an export = of an import without types only exports the value",
+      ["--format=cjs", ...["whole", "alias", "ambient", "taken"].map(it => `src/${it}.cts`)],
       {
         "node_modules/old/package.json": JSON.stringify({ name: "old", version: "1.0.0" }),
         "node_modules/old/index.js": `exports.a = 1;\n`,
         "node_modules/v/index.js": `exports.a = 1;\n`,
         "src/whole.cts": `/** @ts-ignore */\nimport old = require("old");\nexport = old;\n`,
         "src/alias.cts": `// @ts-ignore\nimport * as old from "old";\nimport a = old.a;\nexport = a;\n`,
-        "src/indirect.cts": `import { a } from "./inner.cjs";\nexport = a;\n`,
-        "src/inner.cts": `// @ts-ignore\nexport { a } from "old";\n`,
-        "src/ambient.cts": `import { a } from "v";\nexport = a;\n`,
-        "src/env.d.ts": `declare module "older";\ndeclare module "v" {\n  export { a } from "older";\n}\n`,
+        "src/ambient.cts": `// @ts-ignore\nimport v = require("v");\nexport = v;\n`,
+        "src/env.d.ts": `declare module "older";\ndeclare module "v" {\n  import a from "older";\n  export = a;\n}\n`,
         "src/taken.cts": `// @ts-ignore\nimport _exports = require("old");\nexport = _exports;\n`,
-        "src/loaded.cts": `import { a } from "./text.mjs";\nexport = a;\n`,
-        "src/text.mts": `// @ts-ignore\nexport { default as a } from "./a.json" with { type: "text" };\n`,
-        "src/a.json": "1",
       },
       {
         "whole.d.ts": `/** @ts-ignore */\nimport old = require("old");\n${exportsValue("old")}`,
         "alias.d.ts": `import * as old from "old";\nimport a = old.a;\n${exportsValue("a")}`,
-        "indirect.d.ts": `import { a } from "./inner.js";\n${exportsValue("a")}`,
-        "inner.d.ts": `export { a } from "old";\n`,
-        "ambient.d.ts": `import { a } from "./v.js";\n${exportsValue("a")}`,
-        "v.d.ts": `export { a } from "older";\n`,
+        "ambient.d.ts": `import v = require("./v.js");\nexport = v;\n`,
+        "v.d.ts": `import a from "older";\n${exportsValue("a")}`,
         "taken.d.ts": `import _exports = require("old");\n${exportsValue("_exports", "_exports_")}`,
-        "loaded.d.ts": `import { a } from "./text.js";\n${exportsValue("a")}`,
-        "text.d.ts": `export { default as a } from "./a.json";\n`,
       },
       "",
-      ["old", "./a.json", "older"],
-    ],
-    [
-      "so does the export = that stands for an export default",
-      ["--format", "cjs", "src/index.js"],
-      {
-        "src/index.js": `module.exports = function () {};\n`,
-        "src/index.d.ts": `// @ts-ignore\nexport { default } from "./gone";\n`,
-      },
-      {
-        "index.d.ts": `import value = require("./index-2.js");\n${exportsValue("value.default")}`,
-        "index-2.d.ts": `// @ts-ignore\nexport { default } from "./gone";\n`,
-      },
+      ["old", "older"],
     ],
     [
       "an export = stays if it ends at a dependency, or at a value of its own",
@@ -1504,74 +1483,57 @@ note: ${fillIn("old")}
   });
 
   test("the warning points at the statement that it is about", async () => {
+    const lines = [
+      `export * from "#a";`,
+      `export { a } from "#a";`,
+      `import type { A } from "#b";`,
+      `import { B } from "#b";`,
+      `export * from "#b";`,
+    ];
+    const rest = `export * from "c";\nexport declare class C extends B {\n  a: A;\n}\n`;
     using dir = tempDir("library-no-types-statement", {
-      "tsconfig.json": tsconfig,
-      "src/env.d.ts": `declare module "#a";\ndeclare module "#b";\n`,
-      "src/index.d.ts": `export * from "#a";\nexport { a } from "#a";\nexport { b } from "#b";\nexport * from "#b";\n`,
+      "tsconfig.json": JSON.stringify({ compilerOptions: { module: "preserve", types: [], skipLibCheck: true } }),
+      "src/env.d.ts": `declare module "c" {\n  export { c } from "#c";\n  export * from "#c";\n}\n`,
+      "src/index.d.ts": `${lines.join("\n")}\n${rest}`,
       "src/index.js": `export {};`,
     });
     const built = await bun(String(dir), "build", "--dts", "--outdir=dist", "src/index.js");
-    expect(built.stderr.match(/^\d+ \| .*/gm)).toEqual([
-      `1 | export * from "#a";`,
-      `2 | export { a } from "#a";`,
-      `3 | export { b } from "#b";`,
-      `4 | export * from "#b";`,
-    ]);
+    expect(built.stderr.match(/^\d+ \| .*/gm)?.sort()).toEqual(
+      [
+        ...lines.map((it, i) => `${i + 1} | ${it}`),
+        `2 |   export { c } from "#c";`,
+        `3 |   export * from "#c";`,
+      ].sort(),
+    );
     expect(built.exitCode).toBe(0);
   });
 
-  test("an export = is followed through the files that are published", async () => {
-    const through = (file: string, statement = `import { a } from "*"`) => [`${statement};\nexport = a;\n`, file];
-    const leadsNowhere = {
-      renamed: through(`export { c as b } from "./gone";`, `import { b as a } from "*"`),
-      imported: through(`import { b } from "./gone";\nexport { b as a };`),
-      namespace: through(`export * as a from "./gone";`),
-      default: through(`import b from "./gone";\nexport default b;`, `import a from "*"`),
-      ownDefault: through(`export { b } from "./gone";`, `import c from "*";\nimport a = c.b`),
-      exportImport: through(`export import a = require("./gone");`),
-      star: through(`export * from "./untyped.cjs";`),
-      member: through(`export * as b from "./untyped.cjs";`, `import * as c from "*";\nimport a = c.b.a`),
-      assigned: through(`import b = require("./untyped.cjs");\nexport = b;`),
-      required: through(`export { a as "module.exports" } from "./gone";`, `import a = require("*")`),
-    };
-    const stays = {
-      dependency: through(`export { a } from "new";`),
-      starOfDependency: through(`export * from "new";`),
-      memberOfDependency: through(`export * as b from "new";`, `import { b } from "*";\nimport a = b.a`),
-      otherStar: through(`export * from "./gone";\nexport * from "./typed.cjs";`),
-      invalidStar: through(`export * from "./whole.cjs";\nexport * from "./typed.cjs";`),
-      hidesStar: through(`export * from "./untyped.cjs";\nexport declare class a {}`),
-      merged: through(`export { a } from "./gone";\nexport interface a {}`),
-      privateImport: through(`import a = require("./gone");\nexport * from "./typed.cjs";`),
-      besideAssigned: through(`import b = require("./gone");\nexport { a } from "./typed.cjs";\nexport = b;`),
-      defaultOfStar: through(`export * from "./untyped.cjs";`, `import a from "*"`),
-      wholeModule: through(`export { a as "module.exports" } from "./gone";`, `import * as a from "*"`),
-      cycle: through(`export { a } from "./cycle-2.cjs";`),
-      circular: through(`export {};`, `import a = b.a;\nimport b = a.b`),
-      parenthesized: [`import a = require("./gone");\nexport = (a);\n`, `export {};`],
-    };
-    const all = Object.entries({ ...leadsNowhere, ...stays });
+  test("a class that extends a value with the name of an import loses nothing", async () => {
+    using dir = tempDir("library-no-types-same-name", {
+      "tsconfig.json": tsconfig,
+      "src/index.ts": `// @ts-ignore\nimport type { A } from "./gone";\nconst A: new () => { a: A } = null!;
+export class B extends A {}\n`,
+    });
+    const built = await bun(String(dir), "build", "--dts", "--outdir=dist", "src/index.ts");
+    expect(built.stderr.match(/^warn: ".*/gm)).toEqual([`warn: "./gone" has no types, so your users get "any" for it`]);
+    expect(built.exitCode).toBe(0);
+  });
+
+  test.each([
+    [`import { b as a } from "./gone";`, `export = a.c?.d;\n`, exportsValue("a.c.d")],
+    [`import a = require("./gone");\ninterface a {}`, `export = a;\n`, `export = a;\n`],
+    [`import a = require("./gone");`, `export = (a);\n`, `export = (a);\n`],
+    [`import a = b.a;\nimport b = a.b;`, `export = a;\n`, `export = a;\n`],
+    [`import { a } from "./other.js";`, `export = a;\n`, `export = a;\n`],
+  ])("the export = of a declaration file: %j %j", async (before, statement, expected) => {
     using dir = tempDir("library-export-assignment", {
       "tsconfig.json": JSON.stringify({ compilerOptions: { module: "preserve", types: [], skipLibCheck: true } }),
-      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", dependencies: { new: "1" } }),
-      "node_modules/new/index.d.ts": `export { a } from "./generated";\n`,
-      "src/typed.d.cts": `export declare class a {}\n`,
-      "src/untyped.d.cts": `export { a, default } from "./gone";\n`,
-      "src/whole.d.cts": `import a = require("./gone");\nexport = a;\n`,
-      ...Object.fromEntries(
-        all.flatMap(([name, [index, other]]) => [
-          [`src/${name}.cjs`, `module.exports = 1;`],
-          [`src/${name}.d.cts`, index.replace('*"', `./${name}-2.cjs"`)],
-          [`src/${name}-2.d.cts`, other],
-        ]),
-      ),
+      "src/index.js": `module.exports = 1;`,
+      "src/index.d.ts": `${before}\n${statement}`,
+      "src/other.d.ts": `export { a } from "./gone";\n`,
     });
-    const names = all.map(it => it[0]);
-    const args = ["--library", "--format=cjs", "--root=src", "--outdir=dist", ...names.map(it => `src/${it}.cjs`)];
-    const built = await bun(String(dir), "build", ...args);
-    expect(built.stderr.match(/^error.*/gm)).toBeNull();
-    const isValue = (name: string) => text(join(String(dir), "dist", `${name}.d.ts`)).includes("typeof");
-    expect(names.filter(isValue)).toEqual(Object.keys(leadsNowhere));
+    const built = await bun(String(dir), "build", "--library", "--format=cjs", "src/index.js");
+    expect(text(join(String(dir), "dist/index.d.ts"))).toBe(`${before}\n${expected}`);
     expect(built.exitCode).toBe(0);
   });
 

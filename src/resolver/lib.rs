@@ -1670,3 +1670,104 @@ pub mod package_names;
 pub mod resolver;
 pub mod result;
 pub mod standalone_module_graph;
+
+#[cfg(all(test, unix))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the fixtures are made without the code under test"
+)]
+mod tests {
+    use crate::fs::{EntriesOption, Entry, FileSystem};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    struct Directory(PathBuf);
+
+    impl Directory {
+        fn with_file(name: &str) -> Self {
+            static INIT: std::sync::Once = std::sync::Once::new();
+            INIT.call_once(|| FileSystem::init(None).unwrap());
+            let path = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("file"), "").unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &[u8] {
+            self.0.as_os_str().as_bytes()
+        }
+
+        fn read(&self, handle: Option<bun_sys::Fd>) -> &'static EntriesOption {
+            let fs = &FileSystem::get().fs;
+            fs.read_directory(self.path(), handle, 0, false).unwrap()
+        }
+
+        fn bust(&self) -> bool {
+            FileSystem::get().fs.bust_entries_cache(self.path())
+        }
+
+        fn open_file(&self) -> bun_sys::File {
+            let directory = bun_sys::Dir::open(self.path()).unwrap();
+            bun_sys::File::openat(&directory, b"file", bun_sys::O::RDONLY, 0).unwrap()
+        }
+    }
+
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn file_in(listing: &EntriesOption) -> Option<&'static Entry> {
+        listing.lookup(b"file").0.map(|it| it.entry())
+    }
+
+    #[test]
+    fn a_busted_listing_is_read_again_in_its_slot() {
+        let directory = Directory::with_file("bun_resolver-slot");
+        let first = directory.read(None);
+        let entry = file_in(first).unwrap();
+        assert!(directory.bust());
+        assert!(!directory.bust());
+        let second = directory.read(None);
+        assert!(core::ptr::eq(first, second));
+        assert!(core::ptr::eq(entry, file_in(second).unwrap()));
+    }
+
+    #[test]
+    fn a_bust_forgets_an_entry_with_a_file_descriptor() {
+        let directory = Directory::with_file("bun_resolver-fd");
+        let file = directory.open_file();
+        let entry = file_in(directory.read(None)).unwrap();
+        {
+            let _guard = entry.lock();
+            entry.set_fd_locked(file.handle());
+        }
+        directory.bust();
+        assert!(!file_in(directory.read(None)).unwrap().fd().is_valid());
+    }
+
+    #[test]
+    fn a_failed_read_leaves_a_busted_listing_to_its_holders() {
+        let directory = Directory::with_file("bun_resolver-failed-read");
+        let not_a_directory = directory.open_file();
+        let held = directory.read(None);
+        directory.bust();
+        let failed = directory.read(Some(not_a_directory.handle()));
+        assert!(failed.try_entries().is_err());
+        assert!(file_in(held).is_some());
+    }
+
+    #[test]
+    fn a_failed_open_leaves_a_busted_listing_to_its_holders() {
+        let directory = Directory::with_file("bun_resolver-failed-open");
+        let held = directory.read(None);
+        directory.bust();
+        std::fs::remove_dir_all(&directory.0).unwrap();
+        std::fs::write(&directory.0, "").unwrap();
+        let failed = directory.read(None);
+        std::fs::remove_file(&directory.0).unwrap();
+        assert!(failed.try_entries().is_err());
+        assert!(file_in(held).is_some());
+    }
+}

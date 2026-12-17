@@ -3,7 +3,7 @@
 use core::ops::Range;
 use core::ptr::with_exposed_provenance_mut as at;
 use core::sync::atomic::Ordering::{Relaxed, SeqCst};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize};
 
 use crate::cell::{Link, Plain};
 use crate::class::SLICE;
@@ -20,13 +20,11 @@ pub(crate) const GROUP: usize = 64 * SLICE;
 /// In slices: what a sparse arena maps and unmaps, so that the system has fewer mappings to keep.
 const GRANULE: usize = 4;
 const TRANSPARENT_HUGE_PAGE: usize = 2 << 20;
-/// How much of an arena gVisor maps on its host at a time. A smaller discard splits that mapping, and once the host's
+/// How much gVisor maps on its host at a time. A smaller discard splits that mapping, and once the host's
 /// `vm.max_map_count` is used up no page fault completes. <https://github.com/oven-sh/bun/issues/50211>
-#[cfg(all(target_os = "linux", not(miri)))]
-pub(crate) const MAPPED_BY_GVISOR: usize = match domain::ENABLED {
-    true => GRANULE * SLICE,
-    false => TRANSPARENT_HUGE_PAGE,
-};
+const MAPPED_BY_GVISOR: usize = 2 << 20;
+/// In what was reached. Earlier splits can stay, so each doubling adds half as many: 49,152 of the 65,530 at 16 GiB.
+const MOST_GROWING_GRANULES: usize = 16384;
 /// JavaScriptCore counts on this size when `arena_reserve` is refused: `askForAddressSpaceToStart`.
 const FALLBACK_SIZE: usize = 128 << 20;
 /// Leaves room to set `LAST_RESORT` aside.
@@ -118,8 +116,11 @@ pub struct Arena {
     is_exclusive: bool,
     /// The domain that it is in, if its free slices are not mapped.
     sparse_in: Option<u8>,
+    /// No group from here on was ever used, unless this is the maximum.
+    reach: AtomicU16,
     next: Link<Arena>,
 }
+const _: () = assert!(size_of::<Arena>() == 64);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Traits {
@@ -296,6 +297,8 @@ pub(crate) static MAP_LOCK: Lock = Lock::new();
 static STRETCHES: AtomicUsize = AtomicUsize::new(0);
 /// Something could not be unmapped. No purge comes by it again.
 static LEFT_MAPPED: AtomicBool = AtomicBool::new(false);
+/// The sum of each `Arena::reach`.
+static REACHED: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn all() -> impl Iterator<Item = &'static Arena> {
     core::iter::successors(FIRST.get(), |arena| arena.next.get())
@@ -394,7 +397,12 @@ impl Arena {
         traits: Traits,
     ) -> Option<&'static Arena> {
         let _guard = GROW_LOCK.lock();
-        Arena::add(start, size, traits)
+        // Granules of free slices count from the start, and those in pages from address zero.
+        let skipped = match size >= 8 * GROUP {
+            true => start.wrapping_neg() % granule_after(|| usize::MAX),
+            false => 0,
+        };
+        Arena::add(start.checked_add(skipped)?, size - skipped, traits)
     }
 
     /// The caller has `GROW_LOCK`.
@@ -419,6 +427,7 @@ impl Arena {
             is_pinned: traits.is_pinned,
             is_exclusive: traits.is_exclusive,
             sparse_in: traits.sparse_in,
+            reach: AtomicU16::new(0),
             next: Link::none(),
         })?;
         all().last().map_or(&FIRST, |it| &it.next).set(Some(arena));
@@ -909,7 +918,17 @@ impl Arena {
             claim.contents.nonzero |= nonzero.unbounded_shl(part.offset as u32);
         }
         stats::COMMITTED.add(clean * SLICE);
+        let reach = u16::try_from((index + slices).div_ceil(64)).unwrap_or(u16::MAX);
+        if reach > self.reach.get() {
+            self.did_reach(reach);
+        }
         Ok(claim)
+    }
+
+    #[cold]
+    fn did_reach(&self, reach: u16) {
+        let before = self.reach.fetch_max(reach, SeqCst);
+        REACHED.fetch_add(reach.saturating_sub(before).into(), SeqCst);
     }
 
     /// The first slice and the number of slices taken.
@@ -1156,11 +1175,21 @@ fn leaves_room_to_collect(size: usize, may_wait: bool) -> bool {
 
 /// Memory goes back to the system in multiples of this. A power of two, and at least a system page.
 pub(crate) fn purge_granule() -> usize {
+    granule_after(|| REACHED.get())
+}
+
+/// It depends on the groups that were reached if the option is negative.
+fn granule_after(reached: impl FnOnce() -> usize) -> usize {
     let size = match Opt::MinimalPurgeSize.amount() {
         0 if Opt::AllowThp.get() == 2 => TRANSPARENT_HUGE_PAGE,
-        size => size.min(GROUP).next_power_of_two(),
+        0 if Opt::MinimalPurgeSize.get() < 0 => match domain::ENABLED {
+            true => GRANULE * SLICE,
+            false => (reached().saturating_mul(GROUP / MOST_GROWING_GRANULES))
+                .clamp(SLICE, MAPPED_BY_GVISOR),
+        },
+        size => size.min(GROUP),
     };
-    size.max(os::page_size())
+    size.next_power_of_two().max(os::page_size())
 }
 
 /// For free slices, granules count from the start of their arena.

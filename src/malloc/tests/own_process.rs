@@ -605,12 +605,80 @@ mod under_a_kernel_of_version {
     }
 
     #[test]
+    #[cfg(bun_hardened_malloc)]
     fn gvisor() {
-        let mapped_at_once = match cfg!(bun_hardened_malloc) {
-            true => 256 * KIB,
-            false => 2 * MIB,
-        };
-        in_own_process(|| assert_eq!(minimal_purge_size(GVISOR, None), mapped_at_once));
+        in_own_process(|| assert_eq!(minimal_purge_size(GVISOR, None), 256 * KIB));
+    }
+
+    #[test]
+    #[cfg(not(bun_hardened_malloc))]
+    fn gvisor() {
+        in_own_process(|| {
+            assert_eq!(minimal_purge_size(GVISOR, None), SLICE);
+            let mut reached = (4 * MIB..).step_by(4 * MIB).peekable();
+            for (gibibytes, kibibytes) in [
+                (1, 64),
+                (2, 128),
+                (4, 256),
+                (8, 512),
+                (16, 1024),
+                (33, 2048),
+            ] {
+                while let Some(size) = reached.next_if(|&it| it <= gibibytes * 1024 * MIB) {
+                    assert!(!mi_malloc(4 * MIB - TRAILER).is_null());
+                    assert_eq!(mi_os_minimal_purge_size(), kibibytes * KIB, "{size}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[cfg(not(bun_hardened_malloc))]
+    fn gvisor_after_the_heap_shrank() {
+        in_own_process(|| {
+            assert_eq!(minimal_purge_size(GVISOR, None), SLICE);
+            free(&[(); 2].map(|()| mi_malloc(600 * MIB).expose_provenance()));
+            mi_collect(true);
+            assert_eq!(mi_os_minimal_purge_size(), 2 * SLICE);
+        });
+    }
+
+    #[test]
+    #[cfg(not(bun_hardened_malloc))]
+    fn gvisor_with_an_arena_that_starts_inside_a_mapping_of_the_host() {
+        in_own_process(|| {
+            assert_eq!(minimal_purge_size(GVISOR, None), SLICE);
+            let (size, mut arena) = (64 * MIB, None);
+            // SAFETY: the mapping is new and is never unmapped.
+            unsafe {
+                let access = libc::PROT_READ | libc::PROT_WRITE;
+                let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+                let mapped = libc::mmap(at(0), size + 4 * MIB, access, flags, -1, 0);
+                let start = mapped.map_addr(|it| it.next_multiple_of(2 * MIB) + SLICE);
+                mi_manage_os_memory_ex(start, size, true, false, true, -1, true, &mut arena);
+            }
+            let first = mi_heap_malloc(mi_heap_new_in_arena(arena).unwrap(), 4 * MIB - TRAILER);
+            assert_eq!((first.is_null(), first.addr() % (2 * MIB)), (false, 0));
+        });
+    }
+
+    /// WebAssembly reserves that much for each memory.
+    #[test]
+    #[cfg(not(bun_hardened_malloc))]
+    fn gvisor_with_a_block_that_is_in_no_arena() {
+        in_own_process(|| {
+            assert_eq!(minimal_purge_size(GVISOR, None), SLICE);
+            assert!(!mi_malloc(4100 * MIB).is_null());
+            assert_eq!(mi_os_minimal_purge_size(), SLICE);
+        });
+    }
+
+    #[test]
+    fn gvisor_with_huge_pages() {
+        in_own_process(|| {
+            Opt::AllowThp.set(2);
+            assert_eq!(minimal_purge_size(GVISOR, None), 2 * MIB);
+        });
     }
 
     #[test]
@@ -621,6 +689,15 @@ mod under_a_kernel_of_version {
     #[test]
     fn gvisor_with_no_size_in_the_environment() {
         in_own_process(|| assert_eq!(minimal_purge_size(GVISOR, Some(c"0")), page_size()));
+    }
+
+    #[test]
+    fn linux_with_the_size_for_gvisor_in_the_environment() {
+        let at_first = match cfg!(bun_hardened_malloc) {
+            true => 256 * KIB,
+            false => SLICE,
+        };
+        in_own_process(|| assert_eq!(minimal_purge_size(c"#1 SMP", Some(c"-1")), at_first));
     }
 
     #[test]

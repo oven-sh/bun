@@ -780,7 +780,7 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
 // gVisor maps memory on its host 2 MiB at a time, and a smaller MADV_DONTNEED splits that mapping. Once the host's
 // vm.max_map_count was used up, no page fault completed. https://github.com/oven-sh/bun/issues/50211
 // With malloc domains, memory is mapped and retired in smaller pieces.
-describe.concurrent.skipIf(!isLinux || hasHardenedMalloc)("discards of less than 2 MiB", () => {
+describe.concurrent.skipIf(!isLinux || hasHardenedMalloc)("small discards", () => {
   const gVisor = "#1 SMP Sun Jan 10 15:06:54 PST 2016";
   const linux = "#1 SMP PREEMPT_DYNAMIC";
   const KiB = 1024;
@@ -795,7 +795,7 @@ describe.concurrent.skipIf(!isLinux || hasHardenedMalloc)("discards of less than
       if (/linux\/(seccomp|filter|audit)\.h/.test(String(stderr))) return;
       throw new Error(String(stderr));
     }
-    if (spawnSync(tracer, ["/dev/null", linux, "true"]).status !== 77) return tracer;
+    if (spawnSync(tracer, ["/dev/null", linux, "1", "true"]).status !== 77) return tracer;
   }
   // The garbage collector only discards pages that are smaller than its blocks.
   const hasSmallPages = isLinux && /^KernelPageSize:\s+4 kB/m.test(readFileSync("/proc/self/smaps", "utf8"));
@@ -803,12 +803,12 @@ describe.concurrent.skipIf(!isLinux || hasHardenedMalloc)("discards of less than
 
   type Program = { args: string[]; files?: Record<string, string>; env?: Record<string, string> };
 
-  /** Their lengths. */
-  async function smallDiscards(version: string, { args, files = {}, env }: Program) {
+  /** The lengths of those that are not of aligned multiples of `size`. */
+  async function smallDiscards(version: string, { args, files = {}, env }: Program, size = 64 * KiB) {
     using dir = tempDir("small-discards", files);
     const log = join(String(dir), "discards.log");
     await using proc = Bun.spawn({
-      cmd: [tracer!, log, version, bunExe(), ...args],
+      cmd: [tracer!, log, version, String(size), bunExe(), ...args],
       cwd: String(dir),
       env: {
         ...bunEnv,
@@ -896,12 +896,23 @@ describe.concurrent.skipIf(!isLinux || hasHardenedMalloc)("discards of less than
     ["the receive buffer of the event loop", scratch, it => it > 456 * KiB && it <= 480 * KiB, 1],
   ];
   // An ArrayBuffer is not from this allocator there.
-  if (!isASAN) cases.push(["the gaps between buffers", buffers, it => it >= 16 * KiB, 80]);
+  if (!isASAN) cases.push(["the gaps between buffers", buffers, it => it >= 16 * KiB, 50]);
 
   test.skipIf(!tracer).each(cases)("%s: some on Linux, none on gVisor", async (_, program, isItsOwn, least) => {
     const [onLinux, onGVisor] = await Promise.all([smallDiscards(linux, program), smallDiscards(gVisor, program)]);
     expect(onLinux.filter(isItsOwn).length).toBeGreaterThanOrEqual(least);
     expect(onGVisor).toEqual([]);
+  });
+
+  test.skipIf(!tracer || isASAN)("the least size grows with the heap on gVisor", async () => {
+    // Nothing writes to them, so they take no memory.
+    const untouched = `globalThis.untouched = [1, 2, 3].map(() => new ArrayBuffer(2 ** 30));`;
+    const [small, large] = await Promise.all([
+      smallDiscards(gVisor, buffers, 256 * KiB),
+      smallDiscards(gVisor, { args: ["-e", untouched + buffers.args[1]] }, 256 * KiB),
+    ]);
+    expect(small.length).toBeGreaterThanOrEqual(20);
+    expect(large).toEqual([]);
   });
 
   test.skipIf(!tracer).each([
@@ -916,7 +927,8 @@ describe.concurrent.skipIf(!isLinux || hasHardenedMalloc)("discards of less than
     ["MIMALLOC_MINIMAL_PURGE_SIZE", "2MiB"],
     ["MIMALLOC_ALLOW_THP", "2"],
   ])("%s=%s ends them on Linux", async (name, value) => {
-    expect(await smallDiscards(linux, { ...cells, env: { [name]: value } })).toEqual([]);
-    if (!isASAN) expect(await smallDiscards(linux, { ...buffers, env: { [name]: value } })).toEqual([]);
+    const programs = isASAN ? [cells, scratch] : [cells, scratch, buffers];
+    const run = (it: Program) => smallDiscards(linux, { ...it, env: { ...it.env, [name]: value } }, 2048 * KiB);
+    expect(await Promise.all(programs.map(run))).toEqual(programs.map(() => []));
   });
 });

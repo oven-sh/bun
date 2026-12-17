@@ -122,7 +122,10 @@ fn late_free_keeps_page_in_use() {
 #[test]
 #[cfg(target_os = "linux")]
 fn small_frees_give_back_the_granule_that_they_empty() {
-    use bun_alloc::mimalloc::{Opt, mi_os_minimal_purge_size};
+    use bun_alloc::mimalloc::Opt;
+    unsafe extern "C" {
+        safe fn mi_option_get(option: u32) -> core::ffi::c_long;
+    }
     const GRANULE: usize = 512 << 10;
     const SIZE: usize = 100 << 10;
     let _alone = ONE_TEST_AT_A_TIME.lock();
@@ -132,7 +135,7 @@ fn small_frees_give_back_the_granule_that_they_empty() {
     let chunk = laid.peek().expect("it shares a chunk").1;
     let blocks: Vec<_> = laid.take_while(|it| it.1 == chunk).map(|it| it.0).collect();
     let kept = blocks[blocks.len() / 2];
-    let before = mi_os_minimal_purge_size();
+    let before = mi_option_get(Opt::MinimalPurgeSize as u32);
     Opt::MinimalPurgeSize.set((GRANULE >> 10) as isize);
     for &block in &blocks {
         // SAFETY: it is that long, nothing else uses it, and it is freed once.
@@ -143,7 +146,7 @@ fn small_frees_give_back_the_granule_that_they_empty() {
             }
         }
     }
-    Opt::MinimalPurgeSize.set((before >> 10) as isize);
+    Opt::MinimalPurgeSize.set(before as isize);
     let granules_of =
         |it: NonNull<u8>| it.addr().get() / GRANULE..=(it.addr().get() + SIZE - 1) / GRANULE;
     let (first, last) = (

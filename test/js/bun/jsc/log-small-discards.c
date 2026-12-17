@@ -1,7 +1,7 @@
-// Usage: log-small-discards <log> <version> <cmd> [args...]
+// Usage: log-small-discards <log> <version> <size> <cmd> [args...]
 //
-// uname() reports <version>. The length of each MADV_DONTNEED that is not of whole, aligned 2 MiB goes to <log>: gVisor
-// splits a mapping on its host for such a call.
+// uname() reports <version>. The length of each MADV_DONTNEED that is not of aligned multiples of <size>, a power of
+// two, goes to <log>.
 //
 // Exits with 77 if it may not trace or filter.
 #define _GNU_SOURCE
@@ -44,7 +44,7 @@
 
 #define LOAD(field) BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, field))
 
-static int install_filter(void) {
+static int install_filter(unsigned size) {
   struct sock_filter filter[] = {
       LOAD(arch),
       BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ARCH, 0, 10),
@@ -54,9 +54,9 @@ static int install_filter(void) {
       LOAD(args[2]),
       BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, MADV_DONTNEED, 0, 5),
       LOAD(args[0]),
-      BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, (2 << 20) - 1, 2, 0),
+      BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, size - 1, 2, 0),
       LOAD(args[1]),
-      BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, (2 << 20) - 1, 0, 1),
+      BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, size - 1, 0, 1),
       BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE),
       BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
   };
@@ -95,7 +95,7 @@ static void answer(pid_t thread, const struct utsname *name, FILE *log) {
 }
 
 int main(int argc, char **argv) {
-  if (argc < 4) return 2;
+  if (argc < 5) return 2;
   char self[16] = {0};
   // The /proc of another pid namespace has other processes under these numbers.
   if (readlink("/proc/self", self, sizeof self - 1) < 0 || atoi(self) != getpid()) return 77;
@@ -110,8 +110,8 @@ int main(int argc, char **argv) {
   if (child == 0) {
     if (ptrace(PTRACE_TRACEME, 0, 0, 0) != 0) _exit(77);
     raise(SIGSTOP);
-    if (install_filter() != 0) _exit(77);
-    execvp(argv[3], &argv[3]);
+    if (install_filter(atoi(argv[3])) != 0) _exit(77);
+    execvp(argv[4], &argv[4]);
     perror("execvp");
     _exit(127);
   }

@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/compiler";
 import { run } from "../aot/harness/run";
-import { inFolderOfItsOwn, inTurn, sizeWithoutFillOf } from "../aot/harness/shared-builds";
+import { inFolderOfItsOwn, inTurn } from "../aot/harness/shared-builds";
 import { copyWithoutDebugInformation } from "../aot/harness/without-debug-information";
 import { readRemovedFeatures } from "../aot/trimmed-against-whole/removed-features";
 import {
@@ -13,6 +13,7 @@ import {
   canTrim,
   describeBytesRemovedWith,
   model,
+  sizeLeftIn,
   tempDirForAotBuilds,
   trimFeatureNamed,
 } from "./compile-trim-features";
@@ -364,7 +365,7 @@ try { ${call.replace("imported", "imported" + index) || "throw { code: 'ERR_FEAT
   const withBuild = (entry: string, trim: object, how: How, work: (built: Built) => Promise<void>) =>
     inFolderOfItsOwn("compile-trim-remove", async own => work(await buildTo(join(own, "built"), entry, trim, how)));
   const env = { ...bunEnv, LIBC: libc, BUN: bunExe(), KEY: tls.key, CERT: tls.cert };
-  const sizeOf = ({ executable }: { executable: string }) => sizeWithoutFillOf({ file: fileOf(executable) });
+  const sizeOf = ({ executable }: { executable: string }) => sizeLeftIn(fileOf(executable));
   const isRemovedFrom = ({ executable }: { executable: string }, feature: string) =>
     readRemovedFeatures(fileOf(executable))!.includes(model.features.find(({ name }) => name === feature)!.index);
 

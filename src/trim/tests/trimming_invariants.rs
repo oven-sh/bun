@@ -328,7 +328,8 @@ impl TrimmedCheck<'_> {
         for address in addresses {
             let byte = self.new.byte_at(address);
             assert!(
-                !matches!(byte, MemoryByte::Mapped(value) if value != fill),
+                matches!(byte, MemoryByte::Unmapped | MemoryByte::NoAccess)
+                    || byte == MemoryByte::Mapped(fill),
                 "{}: removed address {address:#x} is {byte:?}",
                 self.label
             );
@@ -344,7 +345,7 @@ impl TrimmedCheck<'_> {
             let byte = self.new.byte_at(address);
             let old_byte = self.old.byte_at(address);
             assert!(
-                !matches!(byte, MemoryByte::Mapped(_)) || byte == old_byte,
+                matches!(byte, MemoryByte::Unmapped | MemoryByte::NoAccess) || byte == old_byte,
                 "{}: {address:#x} cannot be filled, but is {byte:?}, was {old_byte:?}",
                 self.label
             );
@@ -437,7 +438,10 @@ impl TrimmedCheck<'_> {
         for address in table.start + records_end as u64..table.end {
             let byte = self.new.byte_at(address);
             assert!(
-                !matches!(byte, MemoryByte::Mapped(value) if value != 0),
+                matches!(
+                    byte,
+                    MemoryByte::Unmapped | MemoryByte::NoAccess | MemoryByte::Mapped(0)
+                ),
                 "{label}: {address:#x} behind the removed ranges is {byte:?}"
             );
         }

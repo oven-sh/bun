@@ -163,10 +163,7 @@ const OPTIONAL_HEADER_MAGIC_64: u16 = 0x020B;
 const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
 const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
-pub(crate) const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
-
-/// Microsoft Detours does not start a program that has more: `DETOUR_MAX_SUPPORTED_IMAGE_SECTION_HEADERS` in its detours.h.
-pub(crate) const MAX_SECTIONS_FOR_DETOURS: usize = 32;
+const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
 
 // Directory indices and DLL characteristics
 const IMAGE_DIRECTORY_ENTRY_SECURITY: usize = 4;
@@ -602,18 +599,14 @@ impl PEFile {
             // A payload begins with data: its length.
             if pages.start > 0 && !pages.is_empty() {
                 let split = PayloadSection::split_at_code(payload_len, pages);
-                let are_too_many =
-                    |count| usize::from(self.num_sections) + count > MAX_SECTIONS_FOR_DETOURS;
-                // Where one section is too many already, nothing is gained by having only one.
-                if !are_too_many(split.len()) || are_too_many(payload_sections.len()) {
+                let section_count = self.num_sections as usize + split.len();
+                if section_count <= crate::pe_ranges::MAX_SECTIONS_FOR_DETOURS {
                     payload_sections = split;
                 }
             }
         }
         let new_size_of_headers = match self.make_room_for_section_headers(payload_sections.len()) {
-            Err(Error::InsufficientHeaderSpace | Error::TooManySections)
-                if payload_sections.len() > 1 =>
-            {
+            Err(Error::InsufficientHeaderSpace) if payload_sections.len() > 1 => {
                 payload_sections = vec![PayloadSection::whole(payload_len, true)];
                 self.make_room_for_section_headers(1)?
             }

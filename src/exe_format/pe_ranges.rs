@@ -9,23 +9,23 @@ use crate::image::{
     subtract_cuts,
 };
 use crate::pe::{
-    self, DataDirectory, IMAGE_SCN_MEM_READ, MAX_SECTIONS_FOR_DETOURS, OptionalHeader64, PEFile,
-    PEHeader, PELayout, SectionHeader, align_up_u32,
+    self, DataDirectory, OptionalHeader64, PEFile, PEHeader, PELayout, SectionHeader, align_up_u32,
 };
 use crate::{Error, read_struct, write_struct};
 
 const MAX_SECTIONS: usize = 96;
-// The hole, and the piece behind it.
+/// Tools that start a program through Detours handle no more.
+pub(crate) const MAX_SECTIONS_FOR_DETOURS: usize = 32;
+// The hole, and the piece behind it. In read-only data only the piece: the one in front goes on over the hole.
 const SLOTS_FOR_A_CUT: usize = 2;
-// Data, the code, and the data behind it.
-const SLOTS_FOR_A_PROGRAM_WITH_CODE: usize = 3;
+const SLOTS_FOR_A_CUT_IN_DATA: usize = 1;
 const MIN_CUT_ALIGNMENT: u64 = 4096;
 const CERTIFICATE_TABLE_ALIGNMENT: u64 = 8;
 const REMOVED_SECTION_NAME: [u8; 8] = *b".trimmed";
 const IMAGE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x0000_0080;
+const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
-/// Readable, because a DLL that is injected into the program may read through all of its sections.
-const HOLE_CHARACTERISTICS: u32 = IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
 pub(crate) const IMAGE_DIRECTORY_ENTRY_EXCEPTION: usize = 3;
@@ -106,13 +106,18 @@ pub(crate) fn cut_model(pe: &[u8]) -> CutModel {
     let Ok(spans) = find_cuttable_spans(pe, &headers) else {
         return CutModel::without_cuts(format, alignment, NoCutReason::HeadersUnreadable);
     };
-    let (cuttable_spans, saved_at_ends): (Vec<AddressRange>, Vec<[usize; 2]>) =
+    let (cuttable_spans, savings): (Vec<AddressRange>, Vec<(usize, [usize; 2])>) =
         spans.into_iter().unzip();
+    let (saved_in_span, saved_at_ends): (Vec<usize>, Vec<[usize; 2]>) = savings.into_iter().unzip();
     let free_slots = count_free_slots(&headers, headers.sections.len())
         .saturating_sub(slots_kept_for_the_end_of_the_function_table(&headers));
     // A cut that touches a hole takes no slot.
-    let has_holes = headers.sections.iter().any(is_hole);
-    if free_slots < SLOTS_FOR_A_CUT && !has_holes {
+    let has_holes = (headers.sections.iter()).any(|section| find_hole(section, &headers).is_some());
+    let fewest_slots = match saved_in_span.iter().any(|saved| *saved > 0) {
+        true => SLOTS_FOR_A_CUT_IN_DATA,
+        false => SLOTS_FOR_A_CUT,
+    };
+    if free_slots < fewest_slots && !has_holes {
         return CutModel::without_cuts(format, alignment, NoCutReason::HeaderRoomExhausted);
     }
     CutModel {
@@ -124,6 +129,7 @@ pub(crate) fn cut_model(pe: &[u8]) -> CutModel {
         slot_costs: Some(SlotCosts {
             free_slots,
             slots_for_a_cut: SLOTS_FOR_A_CUT,
+            saved_in_span,
             saved_at_ends,
         }),
     }
@@ -187,11 +193,11 @@ pub(crate) fn fill_holes(pe: &mut Vec<u8>, stay_cut: &[AddressRange]) -> Result<
 
 fn fill_holes_in(file: &mut PEFile, stay_cut: &[AddressRange]) -> Result<(), Error> {
     let headers = read_checked_headers(file)?;
-    if !headers.sections.iter().any(is_hole) {
+    if !(headers.sections.iter()).any(|section| find_hole(section, &headers).is_some()) {
         return Ok(());
     }
     let pieces = create_new_sections(&headers, &[])?;
-    let new_sections = join_pieces_over_holes(pieces, &headers, stay_cut);
+    let new_sections = join_pieces_over_holes(pieces, &headers, stay_cut)?;
     write_sections(file, &headers, new_sections)
 }
 
@@ -421,12 +427,35 @@ fn is_hole(section: &SectionHeader) -> bool {
     section.name == REMOVED_SECTION_NAME && section.size_of_raw_data == 0
 }
 
-/// Each span with the slots that a cut saves which begins where the span begins, and one which ends where it ends: at an end of
-/// its section no piece is left on that side, and a hole that lies there takes the cut in.
+/// Whether a cut in the section needs no section of its own: what is left in front of it goes on in memory, where Windows gives
+/// zeros. In code they would be instructions.
+fn goes_on_over_holes(section: &SectionHeader, headers: &Headers) -> bool {
+    can_be_cut(section)
+        && section.characteristics & IMAGE_SCN_MEM_EXECUTE == 0
+        && !is_function_table(section, headers)
+}
+
+/// The hole that the section is, or that it ends with.
+fn find_hole(section: &SectionHeader, headers: &Headers) -> Option<AddressRange> {
+    let whole = widen_address_range(section.virtual_address, effective_virtual_size(section));
+    if is_hole(section) {
+        return Some(whole);
+    }
+    let end = AddressRange {
+        start: mapped_addresses(section).end,
+        end: whole.end,
+    };
+    let alignment = u64::from(headers.optional.section_alignment);
+    let is_cut = !end.is_empty() && end.start.is_multiple_of(alignment);
+    (is_cut && goes_on_over_holes(section, headers)).then_some(end)
+}
+
+/// Each span with the slots that every cut in it saves, and those that one saves which begins where the span begins, and one which
+/// ends where it ends: at an end of its section no piece is left on that side, and a hole that lies there takes the cut in.
 fn find_cuttable_spans(
     pe: &[u8],
     headers: &Headers,
-) -> Result<Vec<(AddressRange, [usize; 2])>, Error> {
+) -> Result<Vec<(AddressRange, (usize, [usize; 2]))>, Error> {
     let required = merge_ranges(find_required_ranges(pe, headers)?);
     let sections = &headers.sections;
     let alignment = headers.optional.section_alignment;
@@ -442,21 +471,36 @@ fn find_cuttable_spans(
                 .and_then(|index| sections.get(index))
                 .is_some_and(is_hole)
         };
-        let saved_at_start = 1 + usize::from(is_hole_at(index.checked_sub(1)));
-        let saved_at_end = 1 + usize::from(is_hole_at(Some(index + 1)));
+        let is_behind_hole = is_hole_at(index.checked_sub(1));
+        let goes_on = goes_on_over_holes(section, headers);
+        let (saved_in_span, saved_at_start, saved_at_end, end) = if goes_on {
+            let previous = index.checked_sub(1).map(|index| &sections[index]);
+            let is_behind_hole = is_behind_hole
+                || previous.is_some_and(|previous| goes_on_over_start(previous, section, headers));
+            let saved_in_span = SLOTS_FOR_A_CUT - SLOTS_FOR_A_CUT_IN_DATA;
+            (saved_in_span, usize::from(is_behind_hole), 1, mapped.end)
+        } else {
+            let saved_at_start = 1 + usize::from(is_behind_hole);
+            let saved_at_end = 1 + usize::from(is_hole_at(Some(index + 1)));
+            (0, saved_at_start, saved_at_end, mapped.start + pages)
+        };
         for span in subtract_cuts(mapped, &required) {
-            let begins_section = span.start == mapped.start;
-            let ends_section = span.end == mapped.start + pages;
-            spans.push((
-                span,
-                [
-                    usize::from(begins_section) * saved_at_start,
-                    usize::from(ends_section) * saved_at_end,
-                ],
-            ));
+            let saved_at_ends = [
+                usize::from(span.start == mapped.start) * saved_at_start,
+                usize::from(span.end == end) * saved_at_end,
+            ];
+            spans.push((span, (saved_in_span, saved_at_ends)));
         }
     }
     Ok(spans)
+}
+
+/// Whether both are pieces of one section, and the hole between them belongs to the first. It takes in what is cut at the start
+/// of the second.
+fn goes_on_over_start(first: &SectionHeader, second: &SectionHeader, headers: &Headers) -> bool {
+    !is_hole(first)
+        && are_pieces_of_one_section(first, second)
+        && find_hole(first, headers).is_some()
 }
 
 fn join_holes_that_touch(sections: &mut Vec<NewSection>) {
@@ -501,19 +545,35 @@ fn take_in(section: &mut NewSection, next: NewSection) {
     (section.parts).extend(parts.map(|(start, source)| (offset + start, source)));
 }
 
+/// A hole that a section goes on over is filled in it, and the next piece of that section follows.
 /// A hole between two pieces of one section goes back to that section. One in front of a piece, behind a section that ends where no
 /// cut begins, goes to the section of that piece as its beginning. Of any other hole the table does not say whose it is, and it stays.
 fn join_pieces_over_holes(
     pieces: Vec<NewSection>,
     headers: &Headers,
     stay_cut: &[AddressRange],
-) -> Vec<NewSection> {
+) -> Result<Vec<NewSection>, Error> {
     let can_be_filled = |hole: &SectionHeader| {
         let addresses = widen_address_range(hole.virtual_address, hole.virtual_size);
         is_hole(hole) && !overlaps_cut(addresses, stay_cut)
     };
     let mut joined: Vec<NewSection> = Vec::with_capacity(pieces.len());
-    for piece in pieces {
+    let mut last_ended_with_hole = false;
+    for mut piece in pieces {
+        let follows = last_ended_with_hole;
+        last_ended_with_hole = !is_hole(&piece.header)
+            && find_hole(&piece.header, headers).is_some_and(|hole| !overlaps_cut(hole, stay_cut));
+        if last_ended_with_hole {
+            let size = effective_virtual_size(&piece.header);
+            piece.header.size_of_raw_data = align_up_u32(size, headers.optional.file_alignment)?;
+        }
+        if follows
+            && let Some(last) = joined.last_mut()
+            && are_pieces_of_one_section(&last.header, &piece.header)
+        {
+            take_in(last, piece);
+            continue;
+        }
         let is_behind_hole = (joined.last()).is_some_and(|last| can_be_filled(&last.header));
         if !is_behind_hole || !can_be_cut(&piece.header) {
             joined.push(piece);
@@ -548,7 +608,7 @@ fn join_pieces_over_holes(
             take_in(section, piece);
         }
     }
-    joined
+    Ok(joined)
 }
 
 fn check_cuts(pe: &[u8], headers: &Headers, cuts: &[AddressRange]) -> Result<(), Error> {
@@ -561,40 +621,61 @@ fn check_cuts(pe: &[u8], headers: &Headers, cuts: &[AddressRange]) -> Result<(),
 
 fn create_new_sections(headers: &Headers, cuts: &[AddressRange]) -> Result<Vec<NewSection>, Error> {
     let file_alignment = headers.optional.file_alignment;
-    let mut new_sections = Vec::with_capacity(headers.sections.len() + 2 * cuts.len());
-    for section in &headers.sections {
+    let mut new_sections: Vec<NewSection> =
+        Vec::with_capacity(headers.sections.len() + 2 * cuts.len());
+    for (index, section) in headers.sections.iter().enumerate() {
         let range = widen_address_range(section.virtual_address, effective_virtual_size(section));
         let first_cut = cuts.partition_point(|cut| cut.end <= range.start);
         let cut_count = cuts[first_cut..].partition_point(|cut| cut.start < range.end);
         let section_cuts = &cuts[first_cut..first_cut + cut_count];
         if section_cuts.is_empty() {
             let start = section.pointer_to_raw_data as usize;
-            let mut header = *section;
-            // An earlier version left its holes without access.
-            if is_hole(section) {
-                header.characteristics = HOLE_CHARACTERISTICS;
-            }
             new_sections.push(NewSection {
-                header,
+                header: *section,
                 parts: vec![(0, start..start + section.size_of_raw_data as usize)],
             });
             continue;
         }
-        let first_new_section = new_sections.len();
-        for piece in subtract_cuts(range, section_cuts) {
-            new_sections.push(create_retained_piece(section, piece, file_alignment)?);
+        let cut_before = find_hole(section, headers).filter(|_| !is_hole(section));
+        let holes = merge_ranges(section_cuts.iter().copied().chain(cut_before).collect());
+        let mut pieces = Vec::with_capacity(2 * holes.len() + 1);
+        for piece in subtract_cuts(range, &holes) {
+            pieces.push(create_retained_piece(section, piece, file_alignment)?);
         }
-        for cut in section_cuts {
-            new_sections.push(create_removed_section(*cut)?);
+        for hole in holes {
+            pieces.push(create_removed_section(hole)?);
         }
-        new_sections[first_new_section..]
-            .sort_by_number(|new_section| new_section.header.virtual_address);
+        pieces.sort_by_number(|piece| piece.header.virtual_address);
+        if goes_on_over_holes(section, headers) {
+            let previous = index.checked_sub(1).map(|index| &headers.sections[index]);
+            let is_taken_in = is_hole(&pieces[0].header)
+                && previous.is_some_and(|previous| goes_on_over_start(previous, section, headers));
+            if is_taken_in && let Some(last) = new_sections.last_mut() {
+                go_on_over(last, &pieces.remove(0));
+            }
+            pieces.dedup_by(|next, previous| {
+                let is_taken_in = is_hole(&next.header);
+                if is_taken_in {
+                    go_on_over(previous, next);
+                }
+                is_taken_in
+            });
+        }
+        new_sections.append(&mut pieces);
     }
     join_holes_that_touch(&mut new_sections);
-    if new_sections.len() + slots_kept_for_a_program(&headers.sections) > MAX_SECTIONS {
+    let kept_slots = slots_kept_for_a_program(&headers.sections);
+    let max_sections =
+        (headers.sections.len() + kept_slots).clamp(MAX_SECTIONS_FOR_DETOURS, MAX_SECTIONS);
+    if new_sections.len() + kept_slots > max_sections {
         return Err(ImageError::TooManyCuts.into());
     }
     Ok(new_sections)
+}
+
+fn go_on_over(section: &mut NewSection, hole: &NewSection) {
+    let end = hole.header.virtual_address + hole.header.virtual_size;
+    section.header.virtual_size = end - section.header.virtual_address;
 }
 
 fn create_retained_piece(
@@ -619,13 +700,15 @@ fn create_retained_piece(
     })
 }
 
+/// Windows maps a section without any access flag as pages that cannot be read. Other code in the process may read all sections
+/// of a module.
 fn create_removed_section(cut: AddressRange) -> Result<NewSection, Error> {
     Ok(NewSection {
         header: SectionHeader {
             name: REMOVED_SECTION_NAME,
             virtual_size: to_u32(cut.len())?,
             virtual_address: to_u32(cut.start)?,
-            characteristics: HOLE_CHARACTERISTICS,
+            characteristics: IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ,
             ..read_struct(&[0; size_of::<SectionHeader>()])
         },
         parts: Vec::new(),
@@ -776,9 +859,7 @@ fn remove_function_entries(
     let Some(table) = find_function_table(headers)? else {
         return Ok(());
     };
-    let holes = (new_sections.iter().map(|section| &section.header))
-        .filter(|header| is_hole(header))
-        .map(|hole| widen_address_range(hole.virtual_address, hole.virtual_size));
+    let holes = (new_sections.iter()).filter_map(|section| find_hole(&section.header, headers));
     let removed = merge_ranges(holes.chain(fills.iter().map(|fill| fill.range)).collect());
     let entries = &mut pe[table.file_range];
     let retained_size = compact_function_entries(entries, table.architecture, &removed) as u32;
@@ -864,15 +945,11 @@ fn slots_kept_for_the_end_of_the_function_table(headers: &Headers) -> usize {
     usize::from(has_pages_to_give_up && !sections.get(index + 1).is_some_and(is_hole))
 }
 
-/// An executable without compiled code may be the template of one that has some.
 fn count_free_slots(headers: &Headers, section_count: usize) -> usize {
     let room_end = (headers.sections.first()).map_or(0, |first| first.virtual_address as usize);
     let room = room_end.saturating_sub(headers.layout.section_headers_offset);
     let slots = MAX_SECTIONS_FOR_DETOURS.min(room / size_of::<SectionHeader>());
-    let sections = headers.sections.iter();
-    let of_program = sections.filter(|section| pe::is_payload_section(section));
-    let kept = SLOTS_FOR_A_PROGRAM_WITH_CODE.saturating_sub(of_program.count());
-    slots.saturating_sub(section_count + kept)
+    slots.saturating_sub(section_count + slots_kept_for_a_program(&headers.sections))
 }
 
 // The section of a program takes the place of the one that is there.

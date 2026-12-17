@@ -4,7 +4,6 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/commands";
 import { run } from "../aot/harness/run";
-import { sizeWithoutFillOf } from "../aot/harness/shared-builds";
 import { withoutDebugInformation } from "../aot/harness/without-debug-information";
 import { readRemovedFeatures } from "../aot/trimmed-against-whole/removed-features";
 import {
@@ -12,6 +11,7 @@ import {
   canTrim,
   featureNamed,
   saysFeatureWasRemoved,
+  sizeLeftIn,
   textOf,
   withoutFeatures,
 } from "./compile-trim-features";
@@ -50,7 +50,7 @@ describe.skipIf(!canTrim || !!unsupported)("--compile --aot --trim and Unicode p
     const file = join(folder, outfile, "program") + (isWindows ? ".exe" : "");
     const bytes = readFileSync(file);
     return {
-      size: sizeWithoutFillOf({ file }),
+      size: sizeLeftIn(file),
       contents: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
       featuresLeftOut: readRemovedFeatures(file)?.length,
     };

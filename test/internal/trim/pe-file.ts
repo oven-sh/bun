@@ -126,20 +126,6 @@ export function expectFunctionTableWithout(
   return { before: entries.length, after: kept.length };
 }
 
-/** Only the largest of the places that are removed leave a PE file. The pages of the others hold nothing but fill. */
-export function sizeOfFill({ file, sections, isArm64 }: PeFile) {
-  const pageBytes = 4096;
-  const fills = [Buffer.alloc(pageBytes), Buffer.alloc(pageBytes, Buffer.from(isArm64 ? arm64Trap : [x64Trap]))];
-  let size = 0;
-  for (const { rawPointer, rawSize } of sections) {
-    for (let at = rawPointer; at + pageBytes <= rawPointer + rawSize; at += pageBytes) {
-      const page = file.subarray(at, at + pageBytes);
-      if (fills.some(fill => fill.equals(page))) size += pageBytes;
-    }
-  }
-  return size;
-}
-
 /** A build copies the table of functions behind the program if the last page of .pdata has no room for the entries of its code. */
 export const sizeOfCopiedTable = (pe: PeFile) =>
   pe.directoryAddress(exceptionDirectory) >= startOfPayload(pe) ? pe.directoryBytes(exceptionDirectory).length : 0;

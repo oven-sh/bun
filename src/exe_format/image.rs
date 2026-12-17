@@ -379,9 +379,7 @@ impl<'a> ImageEditor<'a> {
             // The slots are the program headers that a template is linked with.
             ExecutableFormat::Elf => 0,
             // The code, and the data behind it.
-            ExecutableFormat::MachO => 2,
-            // Every cut leaves them free.
-            ExecutableFormat::Pe => 0,
+            ExecutableFormat::MachO | ExecutableFormat::Pe => 2,
         };
     }
 

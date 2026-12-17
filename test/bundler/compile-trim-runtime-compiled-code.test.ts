@@ -5,7 +5,7 @@ import { bunEnv, isWindows } from "harness";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/compiler";
 import { run } from "../aot/harness/run";
-import { sharedBuilds, sizeWithoutFillOf, type Build } from "../aot/harness/shared-builds";
+import { sharedBuilds, type Build } from "../aot/harness/shared-builds";
 import { readRemovedFeatures } from "../aot/trimmed-against-whole/removed-features";
 import {
   canTrim,
@@ -13,6 +13,7 @@ import {
   featureOf,
   model,
   saysFeatureWasRemoved,
+  sizeLeftIn,
   withoutFeatures,
 } from "./compile-trim-features";
 
@@ -264,7 +265,7 @@ function removedFeaturesOf(executable: Build) {
         "--trim",
         ...withoutFeatures([featureOf("HTMLRewriter")]),
       );
-      const saved = sizeWithoutFillOf(trimmed) - sizeWithoutFillOf(takenAway);
+      const saved = sizeLeftIn(trimmed.file) - sizeLeftIn(takenAway.file);
       // No machine that runs one of these lanes can be asked afterwards.
       if (saved < 65536) {
         const removed = readRemovedFeatures(takenAway.file) ?? [];

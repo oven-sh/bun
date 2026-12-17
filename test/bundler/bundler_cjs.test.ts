@@ -1955,7 +1955,8 @@ describe("a var named like a parameter of a CommonJS module", () => {
 });
 
 describe("a var named __dirname or __filename", () => {
-  const ownFolder = `require("path").basename(__dirname)`;
+  // node:path of a browser bundle splits at "/" alone.
+  const ownFolder = String.raw`__dirname.split(/[\\/]/).pop()`;
   const withoutPath = [
     [
       "a-value",

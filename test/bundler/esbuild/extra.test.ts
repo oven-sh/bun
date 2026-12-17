@@ -635,7 +635,7 @@ describe("bundler", () => {
       `,
     },
     format: "cjs",
-    run: true,
+    run: { file: "node.js" },
   });
   itBundled("extra/DynamicSelfImportWithTopLevelAwait", {
     files: {
@@ -1185,6 +1185,7 @@ describe("bundler", () => {
       "foo.js": `import * as a from './entry'; import * as b from './bar'; export default {a, b}`,
       "bar.js": `const entry = require('./entry'); export function foo() { return entry }`,
     },
+    run: true,
   });
 
   // Test certain minification transformations
@@ -1204,12 +1205,14 @@ describe("bundler", () => {
         "in.js": `let fn = (x) => { if (x && y) return; function y() {} throw 'fail' }; fn(fn)`,
       },
       ...minify.value,
+      run: true,
     });
     itBundled(`extra/${minify.label || "NoMinify"}2`, {
       files: {
         "in.js": `let fn = (a, b) => { if (a && (x = () => y) && b) return; var x; let y = 123; if (x() !== 123) throw 'fail' }; fn(fn)`,
       },
       ...minify.value,
+      run: true,
     });
 
     for (const { access, label } of [
@@ -1227,6 +1230,7 @@ describe("bundler", () => {
           files,
           run: true,
           target: "bun",
+          ...minify.value,
         });
       }
       add(1, {
@@ -1330,6 +1334,7 @@ describe("bundler", () => {
         `,
       },
       run: true,
+      ...minify.value,
     });
     itBundled(`extra/${minify.label || "NoMinify"}CatchScope2`, {
       files: {
@@ -1344,6 +1349,7 @@ describe("bundler", () => {
         `,
       },
       run: true,
+      ...minify.value,
     });
     itBundled(`extra/${minify.label || "NoMinify"}CatchScope3`, {
       files: {
@@ -1357,6 +1363,7 @@ describe("bundler", () => {
         `,
       },
       run: true,
+      ...minify.value,
     });
     itBundled(`extra/${minify.label || "NoMinify"}CatchScope4`, {
       files: {
@@ -1369,6 +1376,7 @@ describe("bundler", () => {
         `,
       },
       run: true,
+      ...minify.value,
     });
     itBundled(`extra/${minify.label || "NoMinify"}CatchScope5`, {
       files: {
@@ -1382,6 +1390,7 @@ describe("bundler", () => {
         `,
       },
       run: true,
+      ...minify.value,
     });
 
     // Check variable initializer inlining
@@ -1399,6 +1408,10 @@ describe("bundler", () => {
           main()
         `,
       },
+      format: "cjs",
+      outfile: "/out.cjs",
+      run: true,
+      ...minify.value,
     });
     // Check global constructor behavior
     itBundled(`extra/${minify.label || "NoMinify"}GlobalConstructorBehavior1`, {
@@ -1424,6 +1437,7 @@ describe("bundler", () => {
         `,
       },
       run: true,
+      ...minify.value,
     });
     itBundled(`extra/${minify.label || "NoMinify"}GlobalConstructorBehavior2`, {
       files: {
@@ -1455,6 +1469,7 @@ describe("bundler", () => {
         `,
       },
       run: true,
+      ...minify.value,
     });
     itBundled(`extra/${minify.label || "NoMinify"}GlobalConstructorBehavior3`, {
       files: {
@@ -1497,6 +1512,7 @@ describe("bundler", () => {
         `,
       },
       run: true,
+      ...minify.value,
     });
   }
   // Test minification of hoisted top-level symbols declared in nested scopes.
@@ -1531,6 +1547,9 @@ describe("bundler", () => {
         if (!worked) throw 'fail'
       `,
     },
+    minifyIdentifiers: true,
+    minifySyntax: true,
+    minifyWhitespace: true,
     run: { file: "node.js" },
   });
   // Test hoisting variables inside for loop initializers outside of lazy ESM
@@ -1792,6 +1811,7 @@ describe("bundler", () => {
       "in.js": `const ns = require('./foo'); if (ns.foo !== 123 || ns.bar !== 123) throw 'fail'`,
       "foo.js": `var exports, module; module.exports.foo = 123; exports.bar = exports.foo`,
     },
+    run: true,
   });
   itBundled(`extra/CommonJSSymbol2`, {
     files: {
@@ -1799,42 +1819,49 @@ describe("bundler", () => {
       "foo.js": `let exports; if (exports !== void 0) throw 'fail'`,
       "bar.js": `let module; if (module !== void 0) throw 'fail'`,
     },
+    run: true,
   });
   itBundled(`extra/CommonJSSymbol3`, {
     files: {
       "in.js": `const ns = require('./foo'); if (ns.foo !== void 0 || ns.default.foo !== 123) throw 'fail'`,
       "foo.js": `var exports = {foo: 123}; export default exports`,
     },
+    run: true,
   });
   itBundled(`extra/CommonJSSymbol4`, {
     files: {
       "in.js": `const ns = require('./foo'); if (ns !== 123) throw 'fail'`,
       "foo.ts": `let module = 123; export = module`,
     },
+    run: true,
   });
   itBundled(`extra/CommonJSSymbol5`, {
     files: {
       "in.js": `require('./foo')`,
       "foo.js": `var require; if (require !== void 0) throw 'fail'`,
     },
+    run: true,
   });
   itBundled(`extra/CommonJSSymbol6`, {
     files: {
       "in.js": `require('./foo')`,
       "foo.js": `var require = x => x; if (require('does not exist') !== 'does not exist') throw 'fail'`,
     },
+    run: true,
   });
   itBundled(`extra/CommonJSSymbol7`, {
     files: {
       "in.js": `const ns = require('./foo'); if (ns.a !== 123 || ns.b.a !== 123) throw 'fail'`,
       "foo.js": `exports.a = 123; exports.b = this`,
     },
+    run: true,
   });
   itBundled(`extra/CommonJSSymbol8`, {
     files: {
       "in.js": `const ns = require('./foo'); if (ns.a !== 123 || ns.b !== void 0) throw 'fail'`,
       "foo.js": `export let a = 123, b = this`,
     },
+    run: true,
   });
 
   // Function hoisting tests

@@ -2503,6 +2503,7 @@ Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
     let connection = this[ksocket];
     let upgradeDuplex = false;
     const { port, host, path, socket, rejectUnauthorized, checkServerIdentity, session, fd, pauseOnConnect } = options;
+    if (USES_THREADS) require("internal/threads").checkWrappedStream(socket);
     // Node takes over a descriptor or another socket without connect().
     if (clientSocketChannel.hasSubscribers && fd == null && !socket && !connection) {
       clientSocketChannel.publish({ socket: this });

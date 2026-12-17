@@ -1306,6 +1306,42 @@ const cases = {
     assert.deepStrictEqual([await get(agent), await get(agentWithOptions)], ["ok", "ok"]);
   },
 
+  async "a refused TLS wrap leaves the stream of another thread as it was"() {
+    const [net, tls] = [require("node:net"), require("node:tls")];
+    const { EventEmitter, getEventListeners, once } = require("node:events");
+    const { signal } = new AbortController();
+    await using server = net.createServer(socket => socket.pipe(socket));
+    const port = await listen(server);
+    const connected = net.connect(port, "127.0.0.1");
+    await once(connected, "connect");
+    const streams = [connected, net.connect(port, "127.0.0.1"), new (require("node:stream").PassThrough)()];
+    const listeners = () => streams.map(stream => stream.eventNames().map(name => stream.listeners(name)));
+    const before = listeners();
+    const wraps = [
+      socket => tls.connect({ socket }),
+      socket => new tls.TLSSocket(socket, { signal }),
+      socket => new tls.TLSSocket(socket, { isServer: true, signal }),
+      socket => new tls.TLSSocket({ socket, signal }),
+      socket => new tls.TLSSocket().connect({ socket }),
+      socket => tls.createServer().emit("connection", socket),
+    ];
+    try {
+      new Thread(() => {
+        for (const stream of streams)
+          for (const wrap of wraps) assert.throws(() => wrap(stream), ConcurrentAccessError);
+        assert.deepStrictEqual(getEventListeners(signal, "abort"), []);
+      }).join();
+      assert.deepStrictEqual(listeners(), before);
+      for (const stream of streams) assert.strictEqual((await stream.end("plain").toArray()).join(""), "plain");
+    } finally {
+      for (const stream of streams) stream.destroy();
+    }
+
+    const withoutOwner = new EventEmitter();
+    for (const name of ["read", "write", "pipe", "pause", "resume", "end", "destroy"]) withoutOwner[name] = () => {};
+    await new Thread(() => void new tls.TLSSocket(withoutOwner).destroy()).asyncJoin();
+  },
+
   async "an SNICallback cannot select the SecureContext of another thread"() {
     const tls = require("node:tls");
     const { once } = require("node:events");

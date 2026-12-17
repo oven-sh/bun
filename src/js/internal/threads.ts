@@ -310,6 +310,11 @@ function checkOtherOwner(object: unknown, owner: number | undefined, what: strin
     throwConcurrentAccessError(`${what} can only be used by the thread that created it`);
 }
 
+/** A stream of another implementation has no owner. */
+function checkWrappedStream(stream: any): void {
+  if (stream?.$owningThread !== undefined) checkOwner(stream, "A stream");
+}
+
 /** Throws what native code would throw for this native SecureContext when it is too late. */
 function checkSecureContext(context: unknown): void {
   if (isOfAnotherThread(context)) throwConcurrentAccessError("This SecureContext belongs to another thread");
@@ -488,6 +493,7 @@ export default {
   hasWarned,
   checkOwner,
   checkSecureContext,
+  checkWrappedStream,
   refusalOfSecureContext,
   failsForSecureContext,
   checkContextsOfServerNames,

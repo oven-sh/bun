@@ -14639,8 +14639,8 @@
     "default": 100,
     "asan": 100,
     "musl": 100,
-    "windows": 700,
-    "windows-aarch64": 900
+    "windows": 5000,
+    "windows-aarch64": 6000
   },
   "js/bun/xml/xml-test-suite.test.ts": {
     "default": 900,

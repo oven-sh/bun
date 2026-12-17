@@ -55,6 +55,12 @@ console.log(exitCode, stdout.toString().trim());
     expect(await Promise.all(Array.from({ length: 6 }, together.start))).toEqual(Array(6).fill(answer));
     writtenIn(together.folder);
 
+    // Where no folder can be made in it, the files lie in the folder that Windows has for temporary files, and nothing is left behind.
+    const closed = temporary("closed");
+    expect((await run(String(dir), ["icacls", closed.folder, "/deny", "*S-1-1-0:(AD)"])).exitCode).toBe(0);
+    expect(await closed.start()).toEqual(answer);
+    expect(readdirSync(closed.folder)).toEqual([]);
+
     // A folder that others can access is left alone.
     expect((await run(String(dir), ["icacls", written.own, "/grant", "*S-1-1-0:(OI)(CI)F"])).exitCode).toBe(0);
     expect(await once.start()).toEqual(answer);

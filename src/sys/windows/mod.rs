@@ -2103,6 +2103,7 @@ pub use sync_io::{StatusBlock, write_after_crash};
 pub mod console_title;
 pub mod cpu;
 mod crash_dump;
+pub use crash_dump::query_local_app_data;
 mod network_interfaces;
 pub use network_interfaces::network_interfaces;
 pub mod process_info;

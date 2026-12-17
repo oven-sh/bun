@@ -975,6 +975,30 @@ Any thread can call `expect()`, but only the main thread knows which test is run
 
 While the main thread has fake timers, other threads see the fake `Date`. Their timers, `performance.now()` and `process.hrtime()` stay real.
 
+### Socket.IO and `ws`
+
+A `WebSocket` of the `ws` package is kept to its thread. On another, `send()` throws a `ConcurrentAccessError`, and Bun prints one warning.
+
+Call Socket.IO's `emit()` only on the thread of the server. On another thread it can throw that error, and the connection then sends nothing more, so the client times out. A `Lock` doesn't help, because Socket.IO also changes its queue of packets from the event loop. Collect the updates, and emit them from the server's thread:
+
+```ts
+io.on("connection", socket => {
+  socket.on("solve", async (input, reply) => {
+    const lock = new Lock();
+    const updates: number[] = [];
+    const onProgress = (update: number) => lock.hold(() => updates.push(update));
+    function flush() {
+      for (const update of lock.hold(() => updates.splice(0))) socket.emit("progress", update);
+    }
+
+    using timer = setInterval(flush, 50);
+    const result = await new Thread(solve, input, onProgress).asyncJoin();
+    flush();
+    reply(result);
+  });
+});
+```
+
 ## Limits
 
 - **Compiler bugs.** If the compiler wrongly decides that threads don't share an object, the executable can lose writes to it or crash. If a compiled program fails and `bun --useJSThreads` runs it correctly, [report it](https://github.com/oven-sh/bun/issues). `--aot-harden=proof-checks` can also abort a correct program, when nested loops read an array while another thread stores a new type of value in it.

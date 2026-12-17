@@ -1,6 +1,8 @@
 //! All that a function can run, and more. What proves that something does not happen needs this,
 //! and what looks for a way that it does needs [`crate::calls`].
 
+use std::collections::hash_map::Entry;
+
 use crate::calls::Edge;
 use crate::ir::*;
 use crate::{FastMap, FastSet, World};
@@ -109,7 +111,7 @@ impl MayCall {
                 let own = (of_adt.entry(*def)).or_insert_with(|| declared_drops(world, *def));
                 held.flatten().chain(own.iter()).copied().collect()
             }
-            TyKind::Tuple(items) | TyKind::Closure(_, items) => {
+            TyKind::Tuple(items) | TyKind::Closure(_, items, _) => {
                 let held = items.iter().flat_map(|&it| self.drops(it));
                 held.copied().collect()
             }
@@ -183,8 +185,10 @@ impl MayCall {
         let mut next: FastMap<Def, Def> = queue.iter().map(|&it| (it, it)).collect();
         while let Some(to) = queue.pop_front() {
             for &(from, edge) in self.callers(to) {
-                if !next.contains_key(&from) && follows(from, to, edge) {
-                    next.insert(from, to);
+                if let Entry::Vacant(slot) = next.entry(from)
+                    && follows(from, to, edge)
+                {
+                    slot.insert(to);
                     queue.push_back(from);
                 }
             }

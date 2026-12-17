@@ -458,7 +458,7 @@ pub fn expand(
     if !contains_nested {
         let expansions_table = build_expansion_table_alloc(tokens)?;
 
-        return expand_flat(
+        expand_flat(
             tokens,
             &expansions_table[..],
             out,
@@ -468,11 +468,13 @@ pub fn expand(
             0,
             tokens.len(),
         );
+        return Ok(());
     }
 
     let mut parser = Parser::init(tokens, bump);
     let root_node = parser.parse()?;
-    expand_nested(&root_node, out, 0, &mut out_key_counter, 0)
+    expand_nested(&root_node, out, 0, &mut out_key_counter, 0);
+    Ok(())
 }
 
 fn expand_nested<'a>(
@@ -481,57 +483,43 @@ fn expand_nested<'a>(
     out_key: usize,
     out_key_counter: &mut usize,
     start: u32,
-) -> Result<(), ExpandError> {
-    if let ast::GroupAtoms::Single(_) = root.atoms {
-        if start > 0 {
+) {
+    let many: &[ast::Atom<'a>] = match &root.atoms {
+        ast::GroupAtoms::Single(_) if start > 0 => {
             if let Some((bubble_up, next)) = root.bubble_up.get() {
                 return expand_nested(bubble_up, out, out_key, out_key_counter, u32::from(next));
             }
-            return Ok(());
+            return;
         }
-
-        match &root.atoms {
-            ast::GroupAtoms::Single(ast::Atom::Text(txt)) => {
-                out[out_key].extend_from_slice(txt);
-                if let Some((bubble_up, next)) = root.bubble_up.get() {
-                    return expand_nested(
-                        bubble_up,
-                        out,
-                        out_key,
-                        out_key_counter,
-                        u32::from(next),
-                    );
-                }
-                return Ok(());
+        ast::GroupAtoms::Single(ast::Atom::Text(txt)) => {
+            out[out_key].extend_from_slice(txt);
+            if let Some((bubble_up, next)) = root.bubble_up.get() {
+                return expand_nested(bubble_up, out, out_key, out_key_counter, u32::from(next));
             }
-            ast::GroupAtoms::Single(ast::Atom::Expansion(expansion)) => {
-                let length = out[out_key].len();
-                for (j, group) in expansion.variants.iter().enumerate() {
-                    group.bubble_up.set(Some((root, 1)));
-                    let new_key = if j == 0 {
-                        out_key
-                    } else {
-                        let new_key = *out_key_counter;
-                        // new_key > out_key always (counter is bumped past out_key before
-                        // any recursion into it), and the j==0 recursion only appends to
-                        // out[out_key], so its [..length] prefix is stable.
-                        let (lo, hi) = out.split_at_mut(new_key);
-                        hi[0].extend_from_slice(&lo[out_key][..length]);
-                        *out_key_counter += 1;
-                        new_key
-                    };
-
-                    expand_nested(group, out, new_key, out_key_counter, 0)?;
-                }
-                return Ok(());
-            }
-            ast::GroupAtoms::Many(_) => unreachable!(),
+            return;
         }
-    }
+        ast::GroupAtoms::Single(ast::Atom::Expansion(expansion)) => {
+            let length = out[out_key].len();
+            for (j, group) in expansion.variants.iter().enumerate() {
+                group.bubble_up.set(Some((root, 1)));
+                let new_key = if j == 0 {
+                    out_key
+                } else {
+                    let new_key = *out_key_counter;
+                    // new_key > out_key always (counter is bumped past out_key before
+                    // any recursion into it), and the j==0 recursion only appends to
+                    // out[out_key], so its [..length] prefix is stable.
+                    let (lo, hi) = out.split_at_mut(new_key);
+                    hi[0].extend_from_slice(&lo[out_key][..length]);
+                    *out_key_counter += 1;
+                    new_key
+                };
 
-    let many: &[ast::Atom<'a>] = match &root.atoms {
-        ast::GroupAtoms::Many(m) => m,
-        _ => unreachable!(),
+                expand_nested(group, out, new_key, out_key_counter, 0);
+            }
+            return;
+        }
+        ast::GroupAtoms::Many(many) => many,
     };
     let many_len = many.len();
 
@@ -539,7 +527,7 @@ fn expand_nested<'a>(
         if let Some((bubble_up, next)) = root.bubble_up.get() {
             return expand_nested(bubble_up, out, out_key, out_key_counter, u32::from(next));
         }
-        return Ok(());
+        return;
     }
 
     for i_ in (start as usize)..many_len {
@@ -563,9 +551,9 @@ fn expand_nested<'a>(
                         new_key
                     };
 
-                    expand_nested(group, out, new_key, out_key_counter, 0)?;
+                    expand_nested(group, out, new_key, out_key_counter, 0);
                 }
-                return Ok(());
+                return;
             }
         }
     }
@@ -574,7 +562,6 @@ fn expand_nested<'a>(
     if let Some((bubble_up, next)) = root.bubble_up.get() {
         return expand_nested(bubble_up, out, out_key, out_key_counter, u32::from(next));
     }
-    Ok(())
 }
 
 /// This function is fast but does not work for nested brace expansions
@@ -588,10 +575,10 @@ fn expand_flat(
     depth_: u8,
     start: usize,
     end: usize,
-) -> Result<(), ExpandError> {
+) {
     bun_core::scoped_log!(BRACES, "expandFlat [{}, {}]", start, end);
     if start >= tokens.len() || end > tokens.len() {
-        return Ok(());
+        return;
     }
 
     let mut depth = depth_;
@@ -633,7 +620,7 @@ fn expand_flat(
                         depth,
                         variant.start() as usize,
                         variant.end() as usize,
-                    )?;
+                    );
                     expand_flat(
                         tokens,
                         expansion_table,
@@ -643,14 +630,13 @@ fn expand_flat(
                         depth,
                         skip_over_idx as usize,
                         end,
-                    )?;
+                    );
                 }
-                return Ok(());
+                return;
             }
             _ => {}
         }
     }
-    Ok(())
 }
 
 // FIXME error location
@@ -680,8 +666,9 @@ impl<'a> Parser<'a> {
             }
         }
 
-        if nodes.len() == 1 {
-            let single = nodes.into_iter().next().unwrap();
+        if nodes.len() == 1
+            && let Some(single) = nodes.pop()
+        {
             Ok(ast::Group {
                 bubble_up: Cell::new(None),
                 atoms: ast::GroupAtoms::Single(single),
@@ -725,8 +712,9 @@ impl<'a> Parser<'a> {
                     None => break true,
                 }
             };
-            if group.len() == 1 {
-                let single = group.into_iter().next().unwrap();
+            if group.len() == 1
+                && let Some(single) = group.pop()
+            {
                 variants.push(ast::Group {
                     bubble_up: Cell::new(None),
                     atoms: ast::GroupAtoms::Single(single),
@@ -820,8 +808,7 @@ pub fn calculate_expanded_amount(tokens: &[Token]) -> u32 {
             Token::Close => {
                 let entry = nested_brace_stack.pop().unwrap();
                 let total = entry.accumulator.saturating_add(entry.segment_product);
-                if nested_brace_stack.len() > 0 {
-                    let parent = nested_brace_stack.last_mut().unwrap();
+                if let Some(parent) = nested_brace_stack.last_mut() {
                     parent.segment_product = parent.segment_product.saturating_mul(total);
                 } else if variant_count == 0 {
                     variant_count = total;

@@ -89,6 +89,13 @@ pub fn setup(file_name: &Option<String>) {
     let _ = STATE.set(file_name.as_ref().and_then(|f| init(f)));
 }
 
+static DISABLED: OnceLock<&[String]> = OnceLock::new();
+
+/// A pass runs as long as one of its lints is not disabled.
+pub fn disable(lints: &'static [String]) {
+    let _ = DISABLED.set(lints);
+}
+
 /// The baseline named `file_name`, as this compilation finds it: `(the
 /// directory it is in, its path)`.
 pub fn locate(file_name: &str) -> Option<(PathBuf, PathBuf)> {
@@ -168,6 +175,9 @@ impl Held {
 /// an expectation there is fulfilled whatever the count says, as the lint did
 /// fire under it.
 fn weigh(cx: &LateContext<'_>, lint: &'static Lint, span: Span, hir_id: HirId) -> Verdict {
+    if (DISABLED.get()).is_some_and(|it| it.contains(&lint.name_lower())) {
+        return Verdict::Silent;
+    }
     let Some(b) = state() else {
         return Verdict::Lint;
     };
@@ -285,6 +295,7 @@ pub fn emit_hir_then(
     msg: impl Into<String>,
     decorate: impl FnOnce(&mut Diag<'_>),
 ) {
+    let decorate: Box<dyn FnOnce(&mut Diag<'_>) + '_> = Box::new(decorate);
     match weigh(cx, lint, span, hir_id) {
         Verdict::Silent => {}
         Verdict::Lint => span_lint_hir_and_then(cx, lint, hir_id, span, msg.into(), decorate),

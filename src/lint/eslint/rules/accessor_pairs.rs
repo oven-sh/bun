@@ -1,7 +1,9 @@
 use bun_lint::prelude::*;
 use bun_lint_oxlint::ast_util::get_inner_expression;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use smallvec::SmallVec;
 use std::borrow::Cow;
+use std::hash::BuildHasher;
 
 /// Enforce getter and setter pairs in objects and classes.
 pub struct AccessorPairs {
@@ -40,7 +42,7 @@ pub(super) enum AccessorKind {
 
 /// A `get` or `set` accessor in an object literal, class, interface or type literal.
 #[derive(Copy, Clone)]
-pub(super) struct Accessor<'a> {
+pub struct Accessor<'a> {
     pub(super) key: Key<'a>,
     pub(super) func: Func<'a>,
     pub(super) kind: AccessorKind,
@@ -74,21 +76,88 @@ impl<'a> Accessor<'a> {
     }
 }
 
+/// The accessors of each long list of members, by the hash of their names.
+pub struct ByName<T>(FxHashMap<Members, FxHashMap<u64, SmallVec<[T; 2]>>>);
+
+impl<T> Default for ByName<T> {
+    fn default() -> Self {
+        ByName(FxHashMap::default())
+    }
+}
+
+/// The members whose accessors can pair up, by the span of their owner.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Members {
+    OfObject(Span),
+    OfType(Span),
+    Instance(Span),
+    Static(Span),
+}
+
+impl Members {
+    pub(super) fn beside(member: Member<'_>, class: Class<'_>) -> Members {
+        if member.is_static() { Members::Static(class.span()) } else { Members::Instance(class.span()) }
+    }
+}
+
+impl<T: Copy> ByName<T> {
+    /// Those of `accessors` that can have the key `of`, in order. Equal keys have the same `name`.
+    /// `len` is how many members the owner has.
+    pub(super) fn candidates<'a>(
+        &mut self,
+        (members, len): (Members, usize),
+        of: Option<Key<'a>>,
+        accessors: &mut dyn Iterator<Item = T>,
+        key: impl Fn(&T) -> Key<'a>,
+        name: impl Fn(Key<'a>) -> Option<Cow<'a, [u8]>>,
+    ) -> SmallVec<[T; 8]> {
+        if len <= utils::LINEAR_SEARCH_MAX {
+            return accessors.collect();
+        }
+        let hash = |key: Key<'a>| match key.kind() {
+            KeyKind::Private(name) => FxBuildHasher.hash_one(name),
+            KeyKind::Computed(e) if let Some(name) = e.as_private_identifier() => FxBuildHasher.hash_one(name),
+            _ => FxBuildHasher.hash_one(name(key)),
+        };
+        let by_name = self.0.entry(members).or_insert_with(|| {
+            let mut by_name: FxHashMap<u64, SmallVec<[T; 2]>> = FxHashMap::default();
+            accessors.for_each(|it| by_name.entry(hash(key(&it))).or_default().push(it));
+            by_name
+        });
+        of.and_then(|it| by_name.get(&hash(it))).into_iter().flatten().copied().collect()
+    }
+}
+
+/// The key of the property or the member that `func` is the accessor of.
+pub(super) fn key_of(func: Func<'_>) -> Option<Key<'_>> {
+    match func.owner() {
+        Node::Expr(e) => match e.parent() {
+            Node::Prop(prop) => prop.key(),
+            _ => None,
+        },
+        Node::Member(member) => member.key(),
+        _ => None,
+    }
+}
+
+fn static_name(key: Key<'_>, tool: Tool) -> Option<Cow<'_, [u8]>> {
+    match tool {
+        Tool::Oxlint => oxlint_static_name(key).map(Cow::Borrowed),
+        Tool::Eslint => ast_utils::get_static_key_name(key),
+    }
+}
+
 /// True if both keys have the same static name or, if neither name is static, the same tokens.
 fn are_equal_keys<'a>(file: &'a File<'a>, left: Key<'a>, right: Key<'a>) -> bool {
     if let (KeyKind::Private(left), KeyKind::Private(right)) = (left.kind(), right.kind()) {
         return left == right;
     }
     let tool = file.language().tool();
-    let name = |key: Key<'a>| match tool {
-        Tool::Oxlint => oxlint_static_name(key).map(Cow::Borrowed),
-        Tool::Eslint => ast_utils::get_static_key_name(key),
-    };
     let span = |key: Key<'a>| match key.kind() {
         KeyKind::Computed(e) if tool == Tool::Oxlint => get_inner_expression(e).span(),
         _ => key.inner_span(file),
     };
-    match (name(left), name(right)) {
+    match (static_name(left, tool), static_name(right, tool)) {
         (Some(left), Some(right)) => left == right,
         (None, None) => ast_utils::equal_tokens(file, span(left), span(right)),
         _ => false,
@@ -120,12 +189,14 @@ impl AccessorPairs {
     fn check<'a>(
         &self,
         func: Func<'a>,
+        list: (Members, usize),
         accessors: &mut dyn Iterator<Item = Accessor<'a>>,
         missing_getter: &'static Message,
         missing_setter: &'static Message,
-        cx: &Cx<'a, Self>,
+        cx: &mut Cx<'a, Self>,
     ) {
-        let accessors: SmallVec<[Accessor<'a>; 8]> = accessors.collect();
+        let tool = cx.language().tool();
+        let accessors = cx.state.candidates(list, key_of(func), accessors, |it| it.key, |it| static_name(it, tool));
         let Some((i, &accessor)) = accessors.iter().enumerate().find(|(_, it)| it.func == func) else {
             return;
         };
@@ -136,7 +207,6 @@ impl AccessorPairs {
             other.kind == accessor.kind && are_equal_keys(cx.file(), other.key, accessor.key)
         };
         // If a static name has several getters or setters, oxlint only looks at the last one.
-        let tool = cx.language().tool();
         let uses_last_only = tool == Tool::Oxlint && accessor.key.name().is_some();
         if accessors.iter().any(is_paired) || uses_last_only && accessors.iter().skip(i + 1).any(is_same) {
             return;
@@ -154,9 +224,10 @@ impl AccessorPairs {
             .data("name", ast_utils::get_function_name_with_kind(accessor.func));
     }
 
-    fn check_type<'a>(&self, func: Func<'a>, members: List<'a, Member<'a>>, cx: &Cx<'a, Self>) {
+    fn check_type<'a>(&self, func: Func<'a>, owner: Span, members: List<'a, Member<'a>>, cx: &mut Cx<'a, Self>) {
         self.check(
             func,
+            (Members::OfType(owner), members.len()),
             &mut members.iter().filter_map(Accessor::from_member),
             MISSING_GETTER_IN_TYPE,
             MISSING_SETTER_IN_TYPE,
@@ -176,7 +247,7 @@ impl AccessorPairs {
 impl Rule for AccessorPairs {
     const META: Meta = Meta::eslint("accessor-pairs", Kind::Suggestion);
     const ON: On = On::new().exprs(&[ExprTag::Object]).funcs();
-    type State<'a> = ();
+    type State<'a> = ByName<Accessor<'a>>;
 
     fn new(options: &Options) -> Self {
         let options = options.object(0);
@@ -195,11 +266,11 @@ impl Rule for AccessorPairs {
         }
     }
 
-    fn start<'a>(&self, _: &'a File<'a>) -> Option<()> {
+    fn start<'a>(&self, _: &'a File<'a>) -> Option<Self::State<'a>> {
         if !self.get_without_set && !self.set_without_get {
             return None;
         }
-        Some(())
+        Some(ByName::default())
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
@@ -251,7 +322,7 @@ impl Rule for AccessorPairs {
 
 impl AccessorPairs {
     #[inline(never)]
-    fn check_accessor<'a>(&self, func: Func<'a>, cx: &Cx<'a, Self>) {
+    fn check_accessor<'a>(&self, func: Func<'a>, cx: &mut Cx<'a, Self>) {
         match func.owner() {
             Node::Expr(e) => {
                 if let Node::Prop(prop) = e.parent()
@@ -260,6 +331,7 @@ impl AccessorPairs {
                 {
                     self.check(
                         func,
+                        (Members::OfObject(object.span()), props.len()),
                         &mut props.iter().filter_map(Accessor::from_prop),
                         MISSING_GETTER_IN_OBJECT_LITERAL,
                         MISSING_SETTER_IN_OBJECT_LITERAL,
@@ -277,6 +349,7 @@ impl AccessorPairs {
                     });
                     self.check(
                         func,
+                        (Members::beside(member, class), class.members().len()),
                         &mut methods.filter_map(Accessor::from_member),
                         MISSING_GETTER_IN_CLASS,
                         MISSING_SETTER_IN_CLASS,
@@ -285,12 +358,12 @@ impl AccessorPairs {
                 }
                 Node::Type(ty) if self.enforce_for_ts_types => {
                     if let TypeKind::Object(members) = ty.kind() {
-                        self.check_type(func, members, cx);
+                        self.check_type(func, ty.span(), members, cx);
                     }
                 }
                 Node::Stmt(statement) if self.enforce_for_ts_types => {
                     if let Some(interface) = statement.as_interface() {
-                        self.check_type(func, interface.members(), cx);
+                        self.check_type(func, statement.span(), interface.members(), cx);
                     }
                 }
                 _ => {}

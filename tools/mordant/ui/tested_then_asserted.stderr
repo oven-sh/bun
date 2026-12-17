@@ -1,0 +1,309 @@
+warning: the check in `as_flag` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:138:23
+   |
+LL |     word.is_flag() && word.as_flag()
+   |                       ^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:138:5
+   |
+LL |     word.is_flag() && word.as_flag()
+   |     ^^^^^^^^^^^^^^
+note: checked again here
+  --> $DIR/tested_then_asserted.rs:25:23
+   |
+LL |         debug_assert!(self.is_flag());
+   |                       ^^^^^^^^^^^^^^
+   = help: call a function that returns an `Option` or an enum, and match on it
+   = note: `#[warn(tested_then_asserted)]` on by default
+
+warning: `as_count` gets what it expects, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:145:5
+   |
+LL |     word.as_count()
+   |     ^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:141:9
+   |
+LL |     if !word.is_count() {
+   |         ^^^^^^^^^^^^^^^
+note: this does both
+  --> $DIR/tested_then_asserted.rs:31:8
+   |
+LL |     fn count(self) -> Option<u64> {
+   |        ^^^^^
+   = help: call the function that tests first, and match on its result
+
+warning: the check in `item` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:148:25
+   |
+LL |     if word.is_list() { word.item(1) } else { 0 }
+   |                         ^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:148:8
+   |
+LL |     if word.is_list() { word.item(1) } else { 0 }
+   |        ^^^^^^^^^^^^^^
+note: checked again here
+  --> $DIR/tested_then_asserted.rs:41:23
+   |
+LL |         debug_assert!(self.is_list());
+   |                       ^^^^^^^^^^^^^^
+   = help: call a function that returns an `Option` or an enum, and match on it
+
+warning: the check in `file` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:152:17
+   |
+LL |         return *entry.file();
+   |                 ^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:151:8
+   |
+LL |     if entry.tag == Tag::FILE {
+   |        ^^^^^^^^^^^^^^^^^^^^^^
+note: checked again here
+  --> $DIR/tested_then_asserted.rs:99:23
+   |
+LL |         debug_assert!(self.tag == Tag::FILE);
+   |                       ^^^^^^^^^^^^^^^^^^^^^
+   = help: call a function that returns an `Option` or an enum, and match on it
+
+warning: the check in `link` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:156:27
+   |
+LL |             Tag::LINK => *entry.link(),
+   |                           ^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:155:16
+   |
+LL |         return match entry.tag {
+   |                ^^^^^^^^^^^^^^^
+note: checked again here
+  --> $DIR/tested_then_asserted.rs:103:9
+   |
+LL |         debug_assert_eq!(self.tag, Tag::LINK);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: call a function that returns an `Option` or an enum, and match on it
+
+warning: the check in `number` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:160:5
+   |
+LL |     entry.number()
+   |     ^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:154:8
+   |
+LL |     if entry.kind != Kind::Number {
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: checked again here
+  --> $DIR/tested_then_asserted.rs:107:9
+   |
+LL |         assert_eq!(self.kind, Kind::Number);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: call a function that returns an `Option` or an enum, and match on it
+
+warning: the check in `text` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:164:16
+   |
+LL |         return value.text().len();
+   |                ^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:163:8
+   |
+LL |     if value.kind() == Kind::Text {
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: checked again here
+  --> $DIR/tested_then_asserted.rs:84:9
+   |
+LL |         match self {
+   |         ^^^^^^^^^^
+   = help: call a function that returns an `Option` or an enum, and match on it
+
+warning: the check in `print` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:167:25
+   |
+LL |         Kind::Number => print(value, 1),
+   |                         ^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:166:5
+   |
+LL |     match value.kind() {
+   |     ^^^^^^^^^^^^^^^^^^
+note: checked again here
+  --> $DIR/tested_then_asserted.rs:125:9
+   |
+LL |     let Value::Number(it) = value else {
+   |         ^^^^^^^^^^^^^^^^^
+   = help: call a function that returns an `Option` or an enum, and match on it
+
+warning: the check in `file` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:172:34
+   |
+LL |     if entry.tag == Tag::FILE { *entry.file() } else { 0 }
+   |                                  ^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:172:8
+   |
+LL |     if entry.tag == Tag::FILE { *entry.file() } else { 0 }
+   |        ^^^^^^^^^^^^^^^^^^^^^^
+note: checked again here
+  --> $DIR/tested_then_asserted.rs:99:23
+   |
+LL |         debug_assert!(self.tag == Tag::FILE);
+   |                       ^^^^^^^^^^^^^^^^^^^^^
+   = help: call a function that returns an `Option` or an enum, and match on it
+
+warning: the check in `as_flag` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:176:46
+   |
+LL |         (Some(word), _) if word.is_flag() => word.as_flag(),
+   |                                              ^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:176:28
+   |
+LL |         (Some(word), _) if word.is_flag() => word.as_flag(),
+   |                            ^^^^^^^^^^^^^^
+note: checked again here
+  --> $DIR/tested_then_asserted.rs:25:23
+   |
+LL |         debug_assert!(self.is_flag());
+   |                       ^^^^^^^^^^^^^^
+   = help: call a function that returns an `Option` or an enum, and match on it
+
+warning: the check in `file` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:177:56
+   |
+LL |         (_, Some(entry)) if entry.tag == Tag::FILE => *entry.file() > 0,
+   |                                                        ^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:177:29
+   |
+LL |         (_, Some(entry)) if entry.tag == Tag::FILE => *entry.file() > 0,
+   |                             ^^^^^^^^^^^^^^^^^^^^^^
+note: checked again here
+  --> $DIR/tested_then_asserted.rs:99:23
+   |
+LL |         debug_assert!(self.tag == Tag::FILE);
+   |                       ^^^^^^^^^^^^^^^^^^^^^
+   = help: call a function that returns an `Option` or an enum, and match on it
+
+warning: `as_count` gets what it expects, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:231:31
+   |
+LL |     if word.is_count() { Some(word.as_count()) } else { None }
+   |                               ^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:231:8
+   |
+LL |     if word.is_count() { Some(word.as_count()) } else { None }
+   |        ^^^^^^^^^^^^^^^
+note: this does both
+  --> $DIR/tested_then_asserted.rs:31:8
+   |
+LL |     fn count(self) -> Option<u64> {
+   |        ^^^^^
+   = help: call the function that tests first, and match on its result
+
+warning: `as_list` gets what it expects, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:234:25
+   |
+LL |     if word.is_list() { word.as_list() } else { 0 }
+   |                         ^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:234:8
+   |
+LL |     if word.is_list() { word.as_list() } else { 0 }
+   |        ^^^^^^^^^^^^^^
+note: this does both
+  --> $DIR/tested_then_asserted.rs:225:4
+   |
+LL | fn free_list(word: Word) -> Option<u64> {
+   |    ^^^^^^^^^
+   = help: call the function that tests first, and match on its result
+
+warning: the check in `held` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:338:20
+   |
+LL |     slot.0.get() + slot.held()
+   |                    ^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:334:9
+   |
+LL |     if !slot.is_full() {
+   |         ^^^^^^^^^^^^^^
+note: checked again here
+  --> $DIR/tested_then_asserted.rs:279:23
+   |
+LL |         debug_assert!(self.is_full());
+   |                       ^^^^^^^^^^^^^^
+   = help: call a function that returns an `Option` or an enum, and match on it
+
+warning: the check in `file` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:345:6
+   |
+LL |     *entry.file()
+   |      ^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:341:8
+   |
+LL |     if entry.tag != Tag::FILE {
+   |        ^^^^^^^^^^^^^^^^^^^^^^
+note: checked again here
+  --> $DIR/tested_then_asserted.rs:99:23
+   |
+LL |         debug_assert!(self.tag == Tag::FILE);
+   |                       ^^^^^^^^^^^^^^^^^^^^^
+   = help: call a function that returns an `Option` or an enum, and match on it
+
+warning: the check in `exit` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:370:9
+   |
+LL |         exit(value, 1)
+   |         ^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:369:8
+   |
+LL |     if value.kind() == Kind::Number {
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: checked again here
+  --> $DIR/tested_then_asserted.rs:365:9
+   |
+LL |     let Value::Number(it) = value else { unreachable!() };
+   |         ^^^^^^^^^^^^^^^^^
+   = help: call a function that returns an `Option` or an enum, and match on it
+
+warning: the check in `len` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:399:23
+   |
+LL |         Kind::Text => value.len(),
+   |                       ^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:398:5
+   |
+LL |     match value.kind() {
+   |     ^^^^^^^^^^^^^^^^^^
+note: checked again here
+  --> $DIR/tested_then_asserted.rs:377:9
+   |
+LL |         match self {
+   |         ^^^^^^^^^^
+   = help: call a function that returns an `Option` or an enum, and match on it
+
+warning: 17 warnings emitted
+

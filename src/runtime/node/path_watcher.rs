@@ -36,11 +36,11 @@ use bun_collections::HashMap;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 use bun_collections::StringArrayHashMap;
 use bun_core::ZBox;
+use bun_core::ZStr;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 use bun_core::strings;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 use bun_core::{Output, zstr};
-use bun_core::{ZStr, handle_oom};
 use bun_paths as path;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 use bun_sys::Fd;
@@ -232,7 +232,7 @@ impl PathWatcher {
         let h = hash(rel_path);
         for (&ctx, ev) in self.handlers.iter() {
             if ev.should_emit(h, timestamp, event_type) {
-                FSWatcher::on_path_update(Some(ctx), event_type.to_event(rel_path.into()), kind);
+                FSWatcher::on_path_update(ctx, event_type.to_event(rel_path.into()), kind);
             }
         }
     }
@@ -244,7 +244,7 @@ impl PathWatcher {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn emit_unsuppressed(&self, event_type: WatchEventKind, rel_path: &[u8], kind: WatchItemKind) {
         for &ctx in self.handlers.keys() {
-            FSWatcher::on_path_update(Some(ctx), event_type.to_event(rel_path.into()), kind);
+            FSWatcher::on_path_update(ctx, event_type.to_event(rel_path.into()), kind);
         }
     }
 
@@ -254,7 +254,7 @@ impl PathWatcher {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn emit_overflow(&self) {
         for &ctx in self.handlers.keys() {
-            FSWatcher::on_pathless_event(Some(ctx), Event::NoFilename(WatchEventKind::Change));
+            FSWatcher::on_pathless_event(ctx, Event::NoFilename(WatchEventKind::Change));
         }
     }
 
@@ -262,7 +262,7 @@ impl PathWatcher {
     fn emit_error(&self, err: &sys::Error, close: bool) {
         for &ctx in self.handlers.keys() {
             FSWatcher::on_pathless_event(
-                Some(ctx),
+                ctx,
                 Event::Error {
                     err: err.clone(),
                     close,
@@ -274,7 +274,7 @@ impl PathWatcher {
     /// Signals end-of-batch so `FSWatcher` can flush its queued events to the JS thread.
     pub(super) fn flush(&self) {
         for &ctx in self.handlers.keys() {
-            FSWatcher::on_update_end(Some(ctx));
+            FSWatcher::on_update_end(ctx);
         }
     }
 
@@ -383,14 +383,14 @@ pub(crate) fn watch(
 
     if let Some(existing) = existing {
         let handlers = &mut manager.watchers[existing].handlers;
-        handle_oom(handlers.put(ctx, ChangeEvent::default()));
+        handlers.put(ctx, ChangeEvent::default());
         return Ok(Handle(existing));
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
     let _ = kind;
     let mut handlers = ArrayHashMap::default();
-    handle_oom(handlers.put(ctx, ChangeEvent::default()));
+    handlers.put(ctx, ChangeEvent::default());
     let id = manager.watchers.insert(PathWatcher {
         path: resolved.to_zbox(),
         recursive,
@@ -415,7 +415,7 @@ pub(crate) fn watch(
         return Err(err.without_path());
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    handle_oom(manager.by_path.put(key, id));
+    manager.by_path.put(key, id);
 
     #[cfg(target_os = "macos")]
     {
@@ -842,7 +842,7 @@ impl Linux {
                     for (i, slot) in watchers.slots.iter().enumerate() {
                         let Some(w) = slot else { continue };
                         w.emit_overflow();
-                        let _ = handle_oom(touched.get_or_put(WatcherId(i as u32)));
+                        let _ = touched.get_or_put(WatcherId(i as u32));
                     }
                     continue;
                 }
@@ -866,7 +866,7 @@ impl Linux {
                                     path::basename(w.path.as_bytes()),
                                     w.kind,
                                 );
-                                let _ = handle_oom(touched.get_or_put(o.watcher));
+                                let _ = touched.get_or_put(o.watcher);
                             }
                             if let Some(idx) = w.descriptors.iter().position(|&x| x == wd) {
                                 w.descriptors.swap_remove(idx);
@@ -948,7 +948,7 @@ impl Linux {
                         WatchItemKind::File
                     };
                     watcher.emit(event_type, rel, kind);
-                    let _ = handle_oom(touched.get_or_put(id));
+                    let _ = touched.get_or_put(id);
 
                     // Recursive: a new directory appeared under this owner's tree —
                     // start watching it so future events inside it are delivered.
@@ -1125,13 +1125,8 @@ impl Kqueue {
         kind: WatchItemKind,
     ) -> sys::Result<()> {
         use bun_sys::freebsd::{EV, EVFILT, Kevent, NOTE};
-        // O_EVTONLY: we only need the fd for kevent registration, never for I/O.
-        // (No-op on FreeBSD where EVTONLY is 0; semantic here for kqueue-on-macOS.)
-        let file = match sys::File::open(
-            abs_path,
-            sys::O::EVTONLY | sys::O::RDONLY | sys::O::CLOEXEC,
-            0,
-        ) {
+        // Only for kevent registration, never for I/O.
+        let file = match sys::File::open(abs_path, sys::O::RDONLY | sys::O::CLOEXEC, 0) {
             Err(e) => {
                 if !subpath.is_empty() && matches!(e.get_errno(), E::ENOENT | E::ENOTDIR) {
                     return Ok(());
@@ -1170,7 +1165,7 @@ impl Kqueue {
             .with_path(abs_path.as_bytes()));
         }
 
-        handle_oom(self.entries.put(
+        self.entries.put(
             fd.native() as i32,
             KqEntry {
                 watcher: id,
@@ -1179,7 +1174,7 @@ impl Kqueue {
                 generation,
                 kind,
             },
-        ));
+        );
         fds.push(fd.native() as i32);
         Ok(())
     }
@@ -1241,7 +1236,7 @@ impl Kqueue {
                 };
 
                 watcher.emit(event_type, rel, entry.kind);
-                let _ = handle_oom(touched.get_or_put(entry.watcher));
+                let _ = touched.get_or_put(entry.watcher);
             }
 
             for &w in touched.keys() {

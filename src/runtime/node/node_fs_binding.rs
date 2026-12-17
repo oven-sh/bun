@@ -1,7 +1,7 @@
 use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::call_frame::ArgumentsSlice;
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSGlobalObject, JSPromise, JSValue, JsCell, JsResult, SysErrorJsc as _};
+use bun_jsc::{JSGlobalObject, JSPromise, JSValue, JsCell, JsError, JsResult, SysErrorJsc as _};
 use bun_sys::Maybe;
 use bun_sys_jsc::SystemErrorJsc as _;
 
@@ -17,6 +17,11 @@ use crate::node::fs::{
 // `async_::*` aliases) and reused here via the `node_fs_bindings!` macro at
 // the bottom of this file.
 
+unsafe extern "C" {
+    /// Only ever true in a compiled program.
+    safe fn Bun__AOT__tryThrowWithoutError(global: &JSGlobalObject) -> bool;
+}
+
 /// Returns bindings to call jsc.Node.fs.NodeFS.<function>.
 /// Async calls use a thread pool.
 
@@ -31,6 +36,7 @@ fn run_sync_with<R: FsReturn, A: FsArgument>(
     let args = <A as FsArgument>::from_js(global, &mut slice)?;
     move_waiting_descriptors();
     match dispatch(&args) {
+        Err(_) if Bun__AOT__tryThrowWithoutError(global) => Err(JsError::Thrown),
         Err(err) => Err(global.throw_value(err.to_js(global))),
         Ok(res) => res.fs_to_js(global),
     }
@@ -89,7 +95,7 @@ sync_functions! {
     fstat_sync       => Fstat,      args::Fstat,               ret::Fstat;
     lstat_sync       => Lstat,      args::Lstat<'static>,      ret::Lstat;
     readdir_sync     => Readdir,    args::Readdir<'static>,    ret::Readdir;
-    read_file_sync   => ReadFile,   args::ReadFile<'static>,   ret::ReadFile;
+    read_file_sync   => ReadFile,   args::ReadFile<'static>,   ret::ReadFileSync;
     stat_sync        => Stat,       args::Stat<'static>,       ret::Stat;
 }
 
@@ -102,7 +108,10 @@ enum AsyncArm {
     Callback,
 }
 
+// `run_async` is compiled once for each operation, so what doesn't depend on the operation is not inlined into it.
+
 /// The arguments of the operation, and the callback for [`AsyncArm::Callback`].
+#[inline(never)]
 fn split_callback<'a>(
     global: &JSGlobalObject,
     args: &'a [JsLocal<'_>],
@@ -139,8 +148,13 @@ fn run_async<A: FsArgument>(
         ParsedAsyncArgs::Rejected(error) => return reject_before_schedule(global, callback, error),
     };
     let vm: &VirtualMachine = global.bun_vm();
-    move_waiting_descriptors();
+    move_waiting_descriptors_of_process();
     Ok(schedule(&cx, args, vm, callback))
+}
+
+#[inline(never)]
+fn move_waiting_descriptors_of_process() {
+    move_waiting_descriptors();
 }
 
 enum ParsedAsyncArgs<A> {
@@ -156,7 +170,14 @@ fn parse_async_args<A: FsArgument>(
 ) -> JsResult<ParsedAsyncArgs<A>> {
     let vm: &VirtualMachine = global.bun_vm();
     let mut slice = ArgumentsSlice::init(vm, arguments);
-    let args = A::from_js_async(global, &mut slice)?;
+    let args = match A::from_js_async(global, &mut slice) {
+        Ok(args) => args,
+        Err(error) => {
+            drop_arguments(slice);
+            return Err(error);
+        }
+    };
+    let error = take_deferred_error(global, slice);
 
     if A::HAVE_ABORT_SIGNAL {
         if let Some(abort_error) = args
@@ -166,16 +187,29 @@ fn parse_async_args<A: FsArgument>(
             return Ok(ParsedAsyncArgs::Rejected(abort_error));
         }
     }
-    if let bun_jsc::CallKind::Async {
-        deferred_error: Some(err),
-    } = slice.call
-    {
-        return Ok(ParsedAsyncArgs::Rejected((*err).to_error_instance(global)));
+    if let Some(error) = error {
+        return Ok(ParsedAsyncArgs::Rejected(error));
     }
     Ok(ParsedAsyncArgs::Args(args))
 }
 
+#[inline(never)]
+fn take_deferred_error(global: &JSGlobalObject, slice: ArgumentsSlice<'_>) -> Option<JSValue> {
+    match slice.call {
+        bun_jsc::CallKind::Async {
+            deferred_error: Some(err),
+        } => Some((*err).to_error_instance(global)),
+        _ => None,
+    }
+}
+
+#[inline(never)]
+fn drop_arguments(slice: ArgumentsSlice<'_>) {
+    drop(slice);
+}
+
 /// An error found before scheduling.
+#[inline(never)]
 fn reject_before_schedule(
     global: &JSGlobalObject,
     callback: Option<JSValue>,
@@ -313,18 +347,9 @@ impl Binding {
         args: &[JsLocal<'_>],
     ) -> JsResult<JSValue> {
         let cx = cx.js_thread();
-        let global = cx.global();
         let mut slice = ArgumentsSlice::init(cx.vm(), JsLocal::to_js_slice(args));
 
-        let wf_args = fs::StatWatcher::Arguments::from_js(&cx, &mut slice)?;
-
-        match self
-            .node_fs
-            .with_mut(|nfs| nfs.watch_file(wf_args, Flavor::Sync))
-        {
-            Err(ref err) => Err(global.throw_value(err.to_js(global))),
-            Ok(res) => Ok(res),
-        }
+        Ok(fs::StatWatcher::Arguments::from_js(&cx, &mut slice)?.create_stat_watcher())
     }
 }
 
@@ -384,7 +409,7 @@ node_fs_bindings! {
     open_sync            / open            / open_cb            => Open,              args::Open<'static>,       ret::Open;
     read_sync            / read            / read_cb            => Read,              args::Read,                ret::Read;
     write_sync           / write           / write_cb           => Write,             args::Write<'static>,      ret::Write;
-    read_file_sync       / read_file       / read_file_cb       => ReadFile,          args::ReadFile<'static>,   ret::ReadFile;
+    read_file_sync       / read_file       / read_file_cb       => ReadFile,          args::ReadFile<'static>,   ret::ReadFileSync;
     write_file_sync      / write_file      / write_file_cb      => WriteFile,         args::WriteFile<'static>,  ret::WriteFile;
     readlink_sync        / readlink        / readlink_cb        => Readlink,          args::Readlink<'static>,   ret::Readlink;
     rm_sync              / rm              / rm_cb              => Rm,                args::Rm<'static>,         ret::Rm;

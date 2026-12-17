@@ -291,9 +291,8 @@ fn on_request(dev: &mut DevServer, req: &Request, resp: AnyResponse) -> JsResult
     let pathname = extract_pathname_from_url(req.url());
     let matched = dev.router.match_slow(pathname, &mut Default::default());
     if let Some(route_index) = matched {
-        let route_bundle_index = dev
-            .get_or_put_route_bundle(route_bundle::UnresolvedIndex::Framework(route_index))
-            .expect("oom");
+        let route_bundle_index =
+            dev.get_or_put_route_bundle(route_bundle::UnresolvedIndex::Framework(route_index));
         let mut ctx = RequestEnsureRouteBundledCtx {
             req,
             resp,

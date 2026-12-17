@@ -13,6 +13,7 @@ extern crate rustc_lint;
 extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_mir_dataflow;
+extern crate rustc_parse;
 extern crate rustc_session;
 extern crate rustc_span;
 extern crate rustc_structures;
@@ -38,7 +39,6 @@ mod facts;
 mod forbidden_reach;
 mod freed_while_borrowed;
 mod frees;
-mod generic_body_not_generic;
 mod guard_blind_to_action;
 mod hir_clone;
 mod hir_shapes;
@@ -47,6 +47,7 @@ mod insert_then_unwrap;
 mod int_facts;
 mod interchangeable_aliases;
 mod key_not_identity;
+mod large_data;
 mod lock_order;
 mod mir_flow;
 mod names;
@@ -56,7 +57,6 @@ mod parallel_vecs;
 mod param_wider_than_callers;
 mod pointer_origin;
 pub mod protocol;
-mod reimplemented_helper;
 mod return_wider_than_body;
 mod runtime_typestate;
 mod safe_fn_returns_shared_mut;
@@ -68,7 +68,6 @@ mod stale_panic_message;
 mod stale_safety_comment;
 mod stringified_error;
 mod stringly_error;
-mod stringly_state;
 mod tuple_wants_struct;
 mod unchecked_construction;
 mod unchecked_input_len;
@@ -115,9 +114,6 @@ pub struct MordantConfig {
     pub validator_resource_errors: Vec<String>,
     /// `wildcard_over_own_enum` stays silent above this many variants.
     pub wildcard_over_own_enum_max_variants: usize = 12,
-    /// Expression nodes below which `reimplemented_helper` does not compare
-    /// a body, so one-line accessors and constructors never pair up.
-    pub reimplemented_helper_min_nodes: usize = 12,
     /// Ratchet file name, resolved upward from each crate's manifest dir. Runs
     /// suppress up to the recorded count per (lint, file) and surface only new
     /// findings. Regenerate with `MORDANT_BASELINE_WRITE=1`.
@@ -179,32 +175,6 @@ pub struct MordantConfig {
     /// Functions a parameter group must pass between, unchanged, before
     /// `parallel_params` names it.
     pub parallel_params_min_fns: usize = 3,
-    /// Opt-in: run `generic_body_not_generic`. Off by default because its
-    /// counts are exact but the bytes a fix saves are not. They depend on
-    /// whether the compiler inlines the new function back and on whether the
-    /// linker already folds identical copies. For small parts the saving
-    /// measured near zero. It is a survey to run once over a size-sensitive
-    /// crate, largest findings first.
-    pub generic_body_not_generic_enabled: bool,
-    /// The smallest number of statements the shared part of a generic fn's
-    /// body needs before `generic_body_not_generic` names the fn. The shared
-    /// part is one set of the body's blocks with a single entry and a single
-    /// exit that mentions no type or const parameter, and whose values in and
-    /// out have types free of those parameters. The count is of MIR statements
-    /// and terminators; storage markers and plain jumps are not counted, so
-    /// a fn that only forwards its arguments stays under it.
-    ///
-    /// There is no second threshold on how much of the body the shared part
-    /// covers. A part that passes moves into a separate non-generic fn the
-    /// same way however large the rest of the body is, and saves the same
-    /// bytes: its own, and only if the compiler keeps that fn out of line.
-    /// A threshold on its share of the body would only stop the lint from
-    /// reporting fns whose fix is the same.
-    pub generic_body_not_generic_min_statements: usize = 24,
-    /// Distinct concrete generic-argument sets this crate must instantiate
-    /// the fn at before its body counts as duplicated. One instantiation
-    /// duplicates nothing.
-    pub generic_body_not_generic_min_instantiations: usize = 2,
     /// Types that must stay on the thread that made them, for
     /// `unsafe_send_covers_more_than_pointers`: a handle a runtime ties to
     /// one thread although its fields are only pointers. Spelled like
@@ -218,6 +188,12 @@ pub struct MordantConfig {
     /// Like `freed-while-borrowed-frees`, for fns that free only on some
     /// paths, such as a reference count release that frees on the last one.
     pub freed_while_borrowed_releases: Vec<String>,
+    /// The bytes that a fix has to save before `compressible_embed` and
+    /// `wide_table` ask for it.
+    pub large_data_min_savings: usize = 8192,
+    /// Macros, by name, that embed a compressed file in the build that
+    /// ships, for `compressible_embed`.
+    pub compressing_macros: Vec<String>,
     /// The keys that the lints of `mordant_world` read.
     #[serde(skip)]
     pub world: mordant_world::Config,
@@ -259,6 +235,8 @@ pub fn register_lints(sess: &rustc_session::Session, s: &mut rustc_lint::LintSto
     }
 }
 
+use unused_pub::records;
+
 /// The variable that selects baseline write mode.
 pub use baseline_file::WRITE_ENV as BASELINE_WRITE_ENV;
 
@@ -272,7 +250,7 @@ pub fn baseline_path() -> Option<std::path::PathBuf> {
     let (_, path) = baseline::locate(&name)?;
     // A file that is not there would make cargo rebuild the crate on every
     // run. Its first write sets the variable, which reruns the lints anyway.
-    path.is_file().then_some(path)
+    path.exists().then_some(path)
 }
 
 /// Every lint this pack registers, whatever the configuration: a disabled
@@ -291,7 +269,11 @@ const RETIRED_KEYS: &[&str] = &[
     "bool-cluster-enabled",
     "bool-cluster-min-bools",
     "derived-field-min-sites",
+    "generic-body-not-generic-enabled",
+    "generic-body-not-generic-min-instantiations",
+    "generic-body-not-generic-min-statements",
     "options-as-enum-min-fields",
+    "reimplemented-helper-min-nodes",
 ];
 
 /// The `[mordant]` table of `mordant.toml`. Any other table is not read.
@@ -331,22 +313,21 @@ fn register(
         arg_named_like_other_param::ArgNamedLikeOtherParam, baseline::BaselineWriter,
         cast_bypasses_from::CastBypassesFrom, defaulted_failure::DefaultedFailure,
         discarded_error::DiscardedError, error_collapsed_to_bool::ErrorCollapsedToBool,
-        forbidden_reach::ForbiddenReach, generic_body_not_generic::GenericBodyNotGeneric,
-        guard_blind_to_action::GuardBlindToAction, index_of_other_kind::IndexOfOtherKind,
-        insert_then_unwrap::InsertThenUnwrap, interchangeable_aliases::InterchangeableAliases,
-        key_not_identity::KeyNotIdentity, lock_order::LockOrder,
-        narrowed_two_ways::NarrowedTwoWays, parallel_params::ParallelParams,
+        forbidden_reach::ForbiddenReach, guard_blind_to_action::GuardBlindToAction,
+        index_of_other_kind::IndexOfOtherKind, insert_then_unwrap::InsertThenUnwrap,
+        interchangeable_aliases::InterchangeableAliases, key_not_identity::KeyNotIdentity,
+        lock_order::LockOrder, narrowed_two_ways::NarrowedTwoWays, parallel_params::ParallelParams,
         parallel_vecs::ParallelVecs, param_wider_than_callers::ParamWiderThanCallers,
         return_wider_than_body::ReturnWiderThanBody, runtime_typestate::RuntimeTypestate,
         sentinel_integer::SentinelInteger, stale_across_reentry::StaleAcrossReentry,
         stale_panic_message::StalePanicMessage, stale_safety_comment::StaleSafetyComment,
         stringified_error::StringifiedError, stringly_error::StringlyError,
-        stringly_state::StringlyState, tuple_wants_struct::TupleWantsStruct,
-        unchecked_construction::UncheckedConstruction, unchecked_input_len::UncheckedInputLen,
-        unit_mismatch::UnitMismatch, unread_error_variant::UnreadErrorVariant,
-        wildcard_over_own_enum::WildcardOverOwnEnum,
+        tuple_wants_struct::TupleWantsStruct, unchecked_construction::UncheckedConstruction,
+        unchecked_input_len::UncheckedInputLen, unit_mismatch::UnitMismatch,
+        unread_error_variant::UnreadErrorVariant, wildcard_over_own_enum::WildcardOverOwnEnum,
     };
     let disabled: &'static [String] = resolve_disabled(&config.disabled).leak();
+    baseline::disable(disabled);
     let mut r = Registrar {
         store: s,
         disabled,
@@ -380,9 +361,6 @@ fn register(
     r.add(true, || ArgNamedLikeOtherParam);
     r.add(true, move || CastBypassesFrom::new(config));
     r.add(true, same_match_twice::SameMatchTwice::default);
-    r.add(true, move || {
-        reimplemented_helper::ReimplementedHelper::new(config)
-    });
     r.add(true, ErrorCollapsedToBool::default);
     r.add(true, NarrowedTwoWays::default);
     r.add(true, || IndexOfOtherKind);
@@ -392,7 +370,6 @@ fn register(
         true,
         bound_checked_only_in_debug::BoundCheckedOnlyInDebug::default,
     );
-    r.add(true, StringlyState::default);
     r.add(config.parallel_params_enabled, move || {
         ParallelParams::new(config)
     });
@@ -407,13 +384,11 @@ fn register(
     r.add(config.some_still_unchecked_enabled, || {
         some_still_unchecked::SomeStillUnchecked
     });
-    r.add(config.generic_body_not_generic_enabled, move || {
-        GenericBodyNotGeneric::new(config)
-    });
     r.add(
         true,
         safe_fn_returns_shared_mut::SafeFnReturnsSharedMut::default,
     );
+    r.add(true, move || large_data::LargeData::new(config));
     r.add_recorder(
         true,
         vec![unused_pub::UNUSED_PUB],
@@ -537,15 +512,12 @@ fn unknown_names(disabled: &[String], known: &[String]) -> Vec<String> {
 fn config_default_thresholds_match_docs() {
     let c = MordantConfig::default();
     assert_eq!(c.wildcard_over_own_enum_max_variants, 12);
-    assert_eq!(c.reimplemented_helper_min_nodes, 12);
     assert!(!c.stale_safety_comment_enabled);
     assert!(!c.unchecked_input_len_enabled);
     assert!(!c.parallel_params_enabled);
     assert!(!c.some_still_unchecked_enabled);
-    assert!(!c.generic_body_not_generic_enabled);
     assert_eq!(c.parallel_params_min_fns, 3);
-    assert_eq!(c.generic_body_not_generic_min_statements, 24);
-    assert_eq!(c.generic_body_not_generic_min_instantiations, 2);
+    assert_eq!(c.large_data_min_savings, 8192);
 }
 
 /// An empty table (file present, keys omitted) must not drift from
@@ -697,8 +669,13 @@ fn disabled_expands_a_group_to_its_members() {
             disabled,
             [
                 "same_match_twice",
-                "reimplemented_helper",
+                "const_param_copies_code",
+                "duplicate_body",
+                "forgotten_field",
                 "generic_body_not_generic",
+                "one_sided_call",
+                "reimplemented_helper",
+                "repeated_condition",
                 "group:nope"
             ]
         );

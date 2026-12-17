@@ -1,6 +1,7 @@
+use core::sync::atomic::Ordering;
 use std::io::Write as _;
 
-use bun_core::ZBox;
+use bun_core::{LosslessFrom, ZBox};
 
 use bun_collections::StringHashMap;
 use bun_core::strings;
@@ -11,6 +12,7 @@ use bun_uws_sys::router::Routes;
 use bun_wyhash::Wyhash;
 
 use bun_http_types::Method as http_method;
+use bun_jsc::virtual_machine::{HotReload, isBunTest};
 use bun_removable_features::{Feature, is_removed};
 use bun_url::{HttpScheme, URL};
 pub(crate) use http_method::{Method, Optional as MethodOptional};
@@ -113,7 +115,7 @@ impl Default for ServerConfig {
             base_uri: Box::default(),
             tls: ServerTls::Off,
             max_request_body_size: 1024 * 1024 * 128,
-            development: DevelopmentOption::Development,
+            development: DevelopmentOption::Production,
             broadcast_console_log_from_browser_to_server_for_bake: false,
             enable_chrome_devtools_automatic_workspace_folders: true,
             on_error: JSValue::ZERO,
@@ -493,15 +495,14 @@ fn validate_route_name(global: &JSGlobalObject, path: &[u8]) -> JsResult<()> {
         let Some(route_name) = segment.strip_prefix(b":") else {
             continue;
         };
-        if !route_name.is_empty() && route_name[0].is_ascii_digit() {
+        if route_name.first().is_some_and(u8::is_ascii_digit) {
             return Err(global.throw_todo(
                 b"Route parameter names cannot start with a number.\n\n\
                   If you run into this, please file an issue and we will add support for it.",
             ));
         }
 
-        let entry = bun_core::handle_oom(duped_route_names.get_or_put(route_name));
-        if entry.found_existing {
+        if duped_route_names.fetch_put(route_name, ()).is_some() {
             return Err(global.throw_todo(
                 b"Support for duplicate route parameter names is not yet implemented.\n\n\
                   If you run into this, please file an issue and we will add support for it.",
@@ -525,6 +526,24 @@ fn process_env_is_production(global: &JSGlobalObject) -> JsResult<bool> {
         }
     }
     Ok(false)
+}
+
+/// The mode of a server that has no `development` option.
+fn default_development(global: &JSGlobalObject) -> JsResult<DevelopmentOption> {
+    let vm = global.bun_vm();
+    // A test gets the same server with `--watch` and without.
+    if vm.hot_reload.get() == HotReload::None
+        || isBunTest.load(Ordering::Relaxed)
+        || vm.env_loader().get(b"NODE_ENV") == Some(b"production")
+        || vm.transpiler.is_production()
+        || process_env_is_production(global)?
+    {
+        return Ok(DevelopmentOption::Production);
+    }
+    Ok(match vm.transpiler.transform_options().serve_hmr {
+        Some(false) => DevelopmentOption::DevelopmentWithoutHmr,
+        _ => DevelopmentOption::Development,
+    })
 }
 
 fn get_routes_object(global: &JSGlobalObject, arg: JSValue) -> JsResult<Option<JSValue>> {
@@ -577,7 +596,7 @@ impl ServerConfig {
             bundler_options,
         };
 
-        let o = &vm.transpiler.get().options.transform_options;
+        let o = vm.transpiler.transform_options();
 
         match o.serve_env_behavior {
             DotEnvBehavior::prefix => {
@@ -650,15 +669,9 @@ impl ServerConfig {
         let bake_pages = vm.bake_pages.take();
 
         let mut args = ServerConfig {
-            development: if let Some(hmr) = vm.transpiler.get().options.transform_options.serve_hmr
-            {
-                if !hmr {
-                    DevelopmentOption::DevelopmentWithoutHmr
-                } else {
-                    DevelopmentOption::Development
-                }
-            } else {
-                DevelopmentOption::Development
+            development: match opts.previous_development {
+                Some(development) => development,
+                None => default_development(global)?,
             },
 
             // If this is a node:cluster child, let's default to SO_REUSEPORT.
@@ -668,14 +681,6 @@ impl ServerConfig {
         };
         let mut hostname: Option<ZBox> = None;
         let mut unix: Option<ZBox> = None;
-
-        if env.get(b"NODE_ENV").unwrap_or(b"") == b"production" {
-            args.development = DevelopmentOption::Production;
-        }
-
-        if vm.transpiler.get().options.production || process_env_is_production(global)? {
-            args.development = DevelopmentOption::Production;
-        }
 
         // Set tcp port from env / options
         let mut port: u16 = 'brk: {
@@ -689,14 +694,14 @@ impl ServerConfig {
                 }
             }
 
-            if let Some(port) = vm.transpiler.get().options.transform_options.port {
+            if let Some(port) = vm.transpiler.transform_options().port {
                 break 'brk port;
             }
 
             3000
         };
 
-        if let Some(origin) = &vm.transpiler.get().options.transform_options.origin {
+        if let Some(origin) = &vm.transpiler.transform_options().origin {
             args.base_uri = Box::<[u8]>::from(origin.as_ref());
         }
 
@@ -735,7 +740,6 @@ impl ServerConfig {
                     DevelopmentOption::Production
                 };
             }
-            args.reuse_port = args.development == DevelopmentOption::Production;
         }
 
         if let Some(static_) = get_routes_object(global, arg)? {
@@ -771,7 +775,7 @@ impl ServerConfig {
                 framework_router_list: Vec::new(),
                 user_routes: &mut args.static_routes,
                 global,
-                may_start_development_server: opts.may_start_development_server,
+                may_start_development_server: opts.previous_development.is_none(),
             };
             let init_ctx = &mut init_ctx_;
 
@@ -790,7 +794,7 @@ impl ServerConfig {
                     continue;
                 }
 
-                if path.is_empty() || path[0] != b'/' {
+                if path.first() != Some(&b'/') {
                     return Err(global.throw_invalid_arguments(format_args!(
                         "Invalid route {}. Path must start with '/'",
                         bun_fmt::quote(&path),
@@ -956,7 +960,7 @@ impl ServerConfig {
             {
                 if args.development.is_hmr_enabled() {
                     let mut bundler_options = crate::bake::SplitBundlerOptions::default();
-                    let bake_framework = vm.bake_framework.get().get();
+                    let bake_framework = vm.bake_framework.get();
                     let transpiler = &vm.transpiler;
                     let framework = match bake_framework {
                         Some(object) if bake_pages => {
@@ -992,14 +996,13 @@ impl ServerConfig {
                 }
                 args.has_idle_timeout = true;
 
-                let idle_timeout: u64 = u64::try_from(value.to_int64().max(0)).expect("int cast");
-                if idle_timeout > 255 {
+                let Ok(idle_timeout) = u8::try_from(value.to_int64().max(0)) else {
                     return Err(global.throw_invalid_arguments(format_args!(
                         "Bun.serve expects idleTimeout to be 255 or less",
                     )));
-                }
+                };
 
-                args.idle_timeout = idle_timeout as u8;
+                args.idle_timeout = idle_timeout;
             }
         }
 
@@ -1123,7 +1126,7 @@ impl ServerConfig {
 
                     if args.development == DevelopmentOption::Production {
                         return Err(global.throw_invalid_arguments(format_args!(
-                            "TODO: 'development: false' in serve options with 'app'. For now, use `bun build --app` or set 'development: true'",
+                            "`app` is currently only supported when `development: true`. For production, use `bun build --app`",
                         )));
                     }
 
@@ -1141,8 +1144,8 @@ impl ServerConfig {
 
         if let Some(max_request_body_size) = arg.get_truthy(global, "maxRequestBodySize")? {
             if max_request_body_size.is_number() {
-                args.max_request_body_size = u64::try_from(max_request_body_size.to_int64().max(0))
-                    .expect("int cast") as usize;
+                args.max_request_body_size =
+                    usize::lossless_from(max_request_body_size.to_int64().max(0).unsigned_abs());
             }
         }
 
@@ -1339,7 +1342,6 @@ impl ServerConfig {
 #[derive(Clone, Copy)]
 pub(crate) struct FromJSOptions {
     pub(crate) allow_bake_config: bool,
-    pub(crate) may_start_development_server: bool,
     /// What the running server keeps answering with when a `reload()` config
     /// names no handler, as `apply_reload` applies it: `fetch` stays
     /// unless the new config replaces it, and callback routes stay as long as
@@ -1348,6 +1350,8 @@ pub(crate) struct FromJSOptions {
     /// reload, so they count for nothing here. Both are false for `Bun.serve()`.
     pub(crate) previous_fetch: bool,
     pub(crate) previous_routes: bool,
+    /// The mode of the running server, for a `reload()` config without `development`. `None` for `Bun.serve()`.
+    pub(crate) previous_development: Option<DevelopmentOption>,
 }
 
 pub(crate) struct UserRouteBuilder {

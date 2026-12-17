@@ -12,12 +12,13 @@ use bun_collections::VecExt as _;
 use bun_core::MutableString;
 use bun_core::fmt as bun_fmt;
 use bun_core::strings;
-use bun_core::{Global, Output, StackCheck, pretty, prettyln};
+use bun_core::{Global, LosslessFrom, Output, StackCheck, pretty, prettyln};
 use bun_http as http;
 use bun_install::dependency::{self, TagExt as _};
 use bun_install::lockfile::LoadResult;
 use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::lockfile::tree;
+use bun_install::migration::ManifestSource;
 use bun_install::npm::{self, ManifestFormat, PackageManifest};
 use bun_install::package_manager::options::Do;
 use bun_install::package_manager::workspace_manifests::WorkspaceManifests;
@@ -322,29 +323,25 @@ fn resolve_sides(pm: &mut PackageManager, args: &[Vec<u8>], original_cwd: &[u8])
             }
             // Matches `2`, `^2`, `>=2 <4` and `latest`: what package.json would read as a version
             // or range. Other dist-tags do not match, because a word like `next` is also a package.
-            let is_bare_version = |s: &Spec| matches!(s, Spec::Registry { name, version } if version.is_empty() && (dependency::Tag::infer(name) == dependency::Tag::Npm || name == b"latest"));
-            let right = match (classify(b), &left) {
-                // `name@1 2` — a bare second version reuses the first name.
-                (r, Spec::Registry { name, .. }) if is_bare_version(&r) => {
-                    let Spec::Registry { name: bare, .. } = r else {
-                        unreachable!()
-                    };
+            let is_version = |word: &[u8]| {
+                dependency::Tag::infer(word) == dependency::Tag::Npm || word == b"latest"
+            };
+            let right = match classify(b) {
+                Spec::Registry {
+                    name: bare,
+                    version,
+                } if version.is_empty() && is_version(&bare) => {
                     Spec::Registry {
-                        name: name.clone(),
+                        name: match &left {
+                            // `name@1 2` — a bare second version reuses the first name.
+                            Spec::Registry { name, .. } => name.clone(),
+                            // `./pkg 2` — after a folder/tarball, that package's own name (filled in once unpacked).
+                            Spec::Dir(_) | Spec::Tarball(_) => Vec::new(),
+                        },
                         version: bare,
                     }
                 }
-                // `./pkg 2` — after a folder/tarball, that package's own name (filled in once unpacked).
-                (r, Spec::Dir(_) | Spec::Tarball(_)) if is_bare_version(&r) => {
-                    let Spec::Registry { name: bare, .. } = r else {
-                        unreachable!()
-                    };
-                    Spec::Registry {
-                        name: Vec::new(),
-                        version: bare,
-                    }
-                }
-                (other, _) => other,
+                other => other,
             };
             (left, right)
         }
@@ -375,7 +372,7 @@ fn package_json_name(bytes: &[u8]) -> Option<Vec<u8>> {
         &bump,
     )
     .ok()?;
-    let name = json.get_string_cloned(&bump, b"name").ok().flatten()?;
+    let name = json.get_string_cloned(&bump, b"name")?;
     is_npm_name(name).then(|| name.to_vec())
 }
 
@@ -428,25 +425,21 @@ fn root_package_name(pm: &PackageManager, original_cwd: &[u8]) -> Vec<u8> {
 /// Returns the npm package that `name` refers to in the folder the command was run in, and the
 /// version the lockfile resolved for it. `name` may be an alias of that package.
 fn installed_version(pm: &mut PackageManager, name: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    // Detach the lockfile while it loads so it and the manager are not borrowed through each other.
-    let mut lockfile = core::mem::take(&mut pm.lockfile);
     let log = bun_ast::Log::init();
     let log_level = pm.options.log_level;
-    let loaded = match lockfile.load_from_cwd::<true>(Some(pm), &log) {
-        LoadResult::Ok(_) => true,
-        LoadResult::NotFound => false,
+    let cwd = bun_core::top_level_dir();
+    let migrate = Some(ManifestSource::Cache);
+    match pm.load_lockfile_from_dir(Fd::cwd(), cwd, &log, migrate) {
+        LoadResult::Ok(_) => {}
+        LoadResult::NotFound => return None,
         // A lockfile that exists but will not load is reported as that, not as "package not installed".
         broken @ LoadResult::Err(_) => {
             let _ = log.print(Output::error_writer());
             crate::cli::package_manager_command::PackageManagerCommand::handle_load_lockfile_errors_for(
                 &broken, log_level, "",
             );
-            false
+            return None;
         }
-    };
-    pm.lockfile = lockfile;
-    if !loaded {
-        return None;
     }
     let member = pm.root_package_id.get(&pm.lockfile, pm.workspace_name_hash);
     let lockfile = &*pm.lockfile;
@@ -455,30 +448,26 @@ fn installed_version(pm: &mut PackageManager, name: &[u8]) -> Option<(Vec<u8>, V
     let resolutions = lockfile.packages.items_resolution();
     // Several copies may be installed, so search in the order `require(name)` would: first the
     // dependencies of the package the command was run in, then the root node_modules.
-    let own = lockfile.packages.items_dependencies().get(member as usize);
+    let own = lockfile.packages.items_dependencies().get(member);
     let mut folders = tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
     let hoisted = folders
-        .next(None)
+        .next()
         .map(|root| root.dependencies)
         .unwrap_or_default();
-    let by_installed_name = own
-        .map_or(0..0, |own| own.begin()..own.end())
+    let by_installed_name = (own.copied().unwrap_or_default().ids())
         .chain(hoisted.iter().copied())
-        .filter(|&dep| {
-            lockfile.buffers.dependencies[dep as usize]
-                .name
-                .slice(string_buf)
-                == name
-        })
-        .map(|dep| lockfile.buffers.resolutions[dep as usize] as usize);
+        .filter(|&dep| lockfile.buffers.dependencies[dep].name.slice(string_buf) == name)
+        .filter_map(|dep| lockfile.buffers.resolutions[dep].within(resolutions));
     // Fall back to a copy that is nested deeper, or that is only installed under an alias.
-    let by_own_name = (0..names.len()).filter(|&id| names[id].slice(string_buf) == name);
-    let found = by_installed_name.chain(by_own_name).find(|&id| {
-        resolutions
-            .get(id)
-            .is_some_and(|resolved| resolved.tag == resolution::Tag::Npm)
+    let by_own_name = names
+        .ids()
+        .filter(|&id| names[id].slice(string_buf) == name);
+    let (found, version) = by_installed_name.chain(by_own_name).find_map(|id| {
+        let resolution::Kind::Npm(npm) = resolutions.get(id)?.kind() else {
+            return None;
+        };
+        Some((id, npm.version))
     })?;
-    let version = resolutions[found].npm().version;
     Some((
         names[found].slice(string_buf).to_vec(),
         version.fmt(string_buf).to_string().into_bytes(),
@@ -546,7 +535,7 @@ fn materialize(
                 packed: Some(bytes),
             })
         }
-        Spec::Dir(path) => read_dir_tree(path, as_published.then_some(pm)),
+        Spec::Dir(path) => Ok(read_dir_tree(path, as_published.then_some(pm))),
     }
 }
 
@@ -593,7 +582,7 @@ fn read_tarball_into(bytes: &[u8], tree: &mut Tree) -> Result<(), Unreadable> {
             continue;
         }
         let perm = (entry.perm() & 0o777) as bun_sys::Mode;
-        let size = usize::try_from(entry.size().max(0)).expect("int cast");
+        let size = usize::lossless_from(entry.size().max(0).unsigned_abs());
         let rel = bun_paths::Path::from(&bun_archive::normalize_npm_entry_path(entry));
         if rel.is_empty() {
             continue;
@@ -614,10 +603,7 @@ fn read_tarball_into(bytes: &[u8], tree: &mut Tree) -> Result<(), Unreadable> {
 }
 
 /// With `as_published_by`, `workspace:` and `catalog:` versions read as `bun pm pack` publishes them.
-fn read_dir_tree(
-    root: &[u8],
-    as_published_by: Option<&mut PackageManager>,
-) -> Result<Tree, crate::Error> {
+fn read_dir_tree(root: &[u8], as_published_by: Option<&mut PackageManager>) -> Tree {
     let mut tree = Tree {
         label: root.to_vec(),
         files: BTreeMap::new(),
@@ -678,7 +664,7 @@ fn read_dir_tree(
                     &json,
                     &bump,
                     bun_install::package_manager::LogLevel::Silent,
-                )?;
+                );
                 for path in queue.into_paths() {
                     let rel = path.as_bytes();
                     match bun_sys::File::read_from(&root_dir, rel) {
@@ -697,7 +683,7 @@ fn read_dir_tree(
                     None => pkg,
                 };
                 tree.files.insert(b"package.json".to_vec(), pkg);
-                return Ok(tree);
+                return tree;
             }
         }
     }
@@ -773,7 +759,7 @@ fn read_dir_tree(
             }
         }
     }
-    Ok(tree)
+    tree
 }
 
 /// Returns the manifests that `bun pm pack` in `dir` would use to resolve the `workspace:` and
@@ -879,19 +865,10 @@ fn fetch_registry_tree(
         0,
         ManifestFormat::Extended,
     ) {
-        Ok(Some(m)) => m,
-        Ok(None) => {
+        Some(m) => m,
+        None => {
             Status::clear();
             Output::err_generic(
-                "failed to parse the registry manifest for {}",
-                (BStr::new(name),),
-            );
-            Global::exit(1);
-        }
-        Err(err) => {
-            Status::clear();
-            Output::err(
-                err,
                 "failed to parse the registry manifest for {}",
                 (BStr::new(name),),
             );
@@ -1043,7 +1020,7 @@ fn registry_get(
         headers.append(b"npm-auth-type", b"legacy");
     }
 
-    let mut response_buf = MutableString::init(64 * 1024)?;
+    let mut response_buf = MutableString::init(64 * 1024);
     let display_url = url.href;
     let req = pm.registry_request(
         http::Method::GET,
@@ -2829,8 +2806,8 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
     let old_scripts = old.file.get_object(b"scripts");
     let new_scripts = new.file.get_object(b"scripts");
     for key in SCRIPT_KEYS {
-        let o = old_scripts.and_then(|s| s.get_string_cloned(&bump, key).ok().flatten());
-        let n = new_scripts.and_then(|s| s.get_string_cloned(&bump, key).ok().flatten());
+        let o = old_scripts.and_then(|s| s.get_string_cloned(&bump, key));
+        let n = new_scripts.and_then(|s| s.get_string_cloned(&bump, key));
         match (o, n) {
             (None, Some(n)) => notes.push(note!(
                 colors,
@@ -3793,7 +3770,7 @@ fn render_ops(
                 quiet = 0;
             } else {
                 quiet += 1;
-                if quiet > 2 * context {
+                if quiet > context.saturating_mul(2) {
                     break;
                 }
             }

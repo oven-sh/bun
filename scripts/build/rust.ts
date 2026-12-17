@@ -36,12 +36,12 @@ import { existsSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { Abi, Arch, Config, OS } from "./config.ts";
 import { assert } from "./error.ts";
-import { computeCpuTargetFlags, rustLtoInLink, usesIcuOfLinuxSystem } from "./flags.ts";
+import { computeCpuTargetFlags, rustLtoInLink, usesBranchProtection, usesIcuOfLinuxSystem } from "./flags.ts";
 import type { Graph } from "./graph.ts";
 import { envify } from "./rust/cargo-env.ts";
 import { emitGeneratedInputsCheck, emitRustPlan, emitRustUnits, registerRustUnitRules } from "./rust/emit.ts";
 import { type PlanInput, planEnv, readPlan } from "./rust/plan.ts";
-import { buildRustGraph, linkedRlibs } from "./rust/units.ts";
+import { asanRustflag, buildRustGraph, linkedRlibs } from "./rust/units.ts";
 
 // ───────────────────────────────────────────────────────────────────────────
 // Target / profile mapping
@@ -281,7 +281,7 @@ export interface CargoInvocation {
   env: Record<string, string>;
   /** The environment every rustc and build script runs under — what cargo's children inherit from it: toolchain forwarding (CARGO_HOME, RUSTUP_*), CC/CXX/AR for cc-rs, BUN_CODEGEN_DIR, cross-compile SDK variables. */
   unitEnv: Record<string, string>;
-  /** The target rustflags (what `CARGO_ENCODED_RUSTFLAGS` joins): appended to every target unit's rustc command. */
+  /** The target rustflags (what `CARGO_ENCODED_RUSTFLAGS` joins): appended to a target unit's rustc command (rust/units.ts `unitRustflags`). */
   rustflags: string[];
   /** `-C linker=` for target units (cargo: `CARGO_TARGET_<TRIPLE>_LINKER`). */
   linker: string;
@@ -363,7 +363,7 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
   // The one of `hardeningFlags` (flags.ts) rustc has and does not already do:
   // its stack probes are inline on this target with or without this.
   if (cfg.hardened) rustflags.push("-Zstack-protector=strong");
-  if (cfg.hardened && cfg.hardenedMalloc && cfg.arm64) rustflags.push("-Zbranch-protection=pac-ret");
+  if (usesBranchProtection(cfg)) rustflags.push("-Zbranch-protection=pac-ret,bti");
   if (cfg.hardened) rustflags.push("-Coverflow-checks=on");
   if (cfg.hardened) rustflags.push("-Zub-checks=yes");
   // Parallel frontend: rustc's default is single-threaded for parse / macro
@@ -415,7 +415,7 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
     // Match the C/C++ side's instrumentation so cross-language stack traces
     // and shadow-memory bookkeeping agree. Nightly-only flag; the pinned
     // toolchain in `rust-toolchain.toml` is nightly.
-    rustflags.push("-Zsanitizer=address");
+    rustflags.push(asanRustflag);
     // The C/C++ side's `-fsanitize-address-use-after-return=never` (flags.ts).
     // rustc builds the ASAN pass in `runtime` mode and has no flag to change
     // that; the pass's own LLVM option overrides the mode.
@@ -436,6 +436,8 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
   rustflags.push("--check-cfg=cfg(bun_hardened_malloc)");
   if (cfg.hardenedMalloc) rustflags.push("--cfg=bun_hardened_malloc");
   rustflags.push("--check-cfg=cfg(bun_hardened)");
+  rustflags.push("--check-cfg=cfg(bun_bti)");
+  if (usesBranchProtection(cfg)) rustflags.push("--cfg=bun_bti");
   rustflags.push("--check-cfg=cfg(bun_starts_without_mdwe)");
   rustflags.push("--check-cfg=cfg(bun_locked_environment)");
   rustflags.push("--check-cfg=cfg(bun_refuses_execute_only_start)");

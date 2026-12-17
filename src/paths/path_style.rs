@@ -187,7 +187,7 @@ pub trait PathStyle: Sized {
     fn climbs_out<C: PathUnit>(path: &[C]) -> bool {
         let step = |depth: usize, component: &[C]| match component {
             [dot] if dot.eq_ascii(b'.') => Some(depth),
-            _ if component == C::lit(b"..") => depth.checked_sub(1),
+            _ if component == C::DOT_DOT => depth.checked_sub(1),
             _ => Some(depth + 1),
         };
         !Self::root(path).is_empty() || Self::components(path).try_fold(0, step).is_none()
@@ -290,7 +290,7 @@ impl Root {
         let first = take_component();
         if kind == VolumeKind::Unc {
             take_component();
-        } else if first.is_some_and(|first| eq_ignore_case_and_sep(first, C::lit(b"UNC"))) {
+        } else if first.is_some_and(|first| eq_ignore_case_and_sep(first, C::UNC)) {
             take_component();
             take_component();
         }
@@ -351,7 +351,7 @@ pub(crate) fn last_component<S: PathStyle>(path: &[impl PathUnit]) -> (Root, Ran
 #[inline]
 pub(crate) fn stem_len<C: PathUnit>(basename: &[C]) -> usize {
     match strings::last_index_of_char_t(basename, C::from_u8(b'.')) {
-        Some(dot) if dot > 0 && basename != C::lit(b"..") => dot,
+        Some(dot) if dot > 0 && basename != C::DOT_DOT => dot,
         _ => basename.len(),
     }
 }

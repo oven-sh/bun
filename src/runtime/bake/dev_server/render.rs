@@ -1,6 +1,7 @@
 //! Rendering responses: framework pages, HTML pages, and their client scripts and CSS.
 
 use super::*;
+use bun_core::UnwrapOrOom as _;
 
 struct FrameworkRequestArgs {
     router_type_main: JSValue,
@@ -218,7 +219,7 @@ impl DevServer {
                     route_bundle_index,
                     route_bundle,
                 )
-                .expect("oom");
+                .unwrap_or_oom();
 
                 let response = StaticRoute::init_from_any_blob(
                     crate::webcore::AnyBlob::from_owned_slice(payload),
@@ -263,21 +264,14 @@ impl DevServer {
         debug_assert!(route_bundle.server_state == route_bundle::State::Loaded);
         debug_assert!(html.html_bundle.dev_server_id.get() == Some(route_bundle_index));
         debug_assert!(html.cached_response.is_none());
-        // `report_html_routes_without_html` keeps a route without these out of the loaded state.
-        let script_injection_offset = html
-            .script_injection_offset
-            .expect("loaded html route has no script injection offset")
-            .get_usize();
-        let bundled_html = html
-            .bundled_html_text
-            .as_ref()
-            .expect("loaded html route has no bundled html");
+        // `report_html_routes_without_html` keeps a route without this out of the loaded state.
+        let bundled = (html.bundled_html.as_ref()).expect("loaded html route has no bundled html");
 
         // The bundler records an offsets in development mode, splitting the HTML
         // file into two chunks. DevServer is able to insert style/script tags
         // using the information available in IncrementalGraph.
-        let before_head_end = &bundled_html[..script_injection_offset];
-        let after_head_end = &bundled_html[script_injection_offset..];
+        let (before_head_end, after_head_end) =
+            (bundled.text).split_at(bundled.script_injection_offset.get_usize());
 
         let mut display_name = strings::without_suffix_comptime(
             paths::basename(&html.html_bundle.bundle.path),
@@ -294,11 +288,11 @@ impl DevServer {
         let mut gts = graphs.init_graph_trace_state(0)?;
         // Run tracing
         graphs.client.reset();
-        graphs.trace_imports(html.bundled_file, &mut gts, TraceImportGoal::FindCss)?;
+        graphs.trace_imports(html.bundled_file, &mut gts, TraceImportGoal::FindCss);
 
         let css_ids: &[u64] = &graphs.client.current_css_files;
 
-        let payload_size = bundled_html.len()
+        let payload_size = bundled.text.len()
             + ("<link rel=\"stylesheet\" href=\"".len()
                 + ASSET_PREFIX.len()
                 + "/0000000000000000.css\">".len())
@@ -471,7 +465,7 @@ impl DevServer {
                 };
                 let payload = self
                     .generate_client_bundle(root, source_map_id)
-                    .expect("oom");
+                    .unwrap_or_oom();
                 let bundle = StaticRoute::init_from_any_blob(
                     crate::webcore::AnyBlob::from_owned_slice(payload),
                     crate::server::static_route::InitFromBytesOptions {
@@ -514,12 +508,12 @@ impl DevServer {
                 route_index,
                 &mut gts,
                 TraceImportGoal::FindClientModules,
-            )?,
+            ),
             route_bundle::TraceRoot::Html(bundled_file) => this.graphs.trace_imports(
                 bundled_file,
                 &mut gts,
                 TraceImportGoal::FindClientModules,
-            )?,
+            ),
         }
 
         let mut react_fast_refresh_id: &[u8] = b"";
@@ -528,17 +522,12 @@ impl DevServer {
                 let Some(rfr_index) = this.graphs.client.get_file_index(&rfr.import_source) else {
                     break 'brk;
                 };
-                if !this
-                    .graphs
-                    .client
-                    .stale_files
-                    .is_set(rfr_index.get() as usize)
-                {
+                if !this.graphs.client.get_file_by_index(rfr_index).is_stale() {
                     this.graphs.trace_imports(
                         rfr_index,
                         &mut gts,
                         TraceImportGoal::FindClientModules,
-                    )?;
+                    );
                     react_fast_refresh_id = &rfr.import_source;
                 }
             }
@@ -565,14 +554,11 @@ impl DevServer {
 
         // Insert the source map
         map_log!("inc {:x}, 1 for generateClientBundle", script_id.get());
-        match this.source_maps.put_or_increment_ref_count(script_id, 1)? {
+        match this.source_maps.put_or_increment_ref_count(script_id, 1) {
             source_map_store::PutOrIncrementRefCount::Uninitialized(entry) => {
                 gts.clear_and_free();
                 // allocates internally with the global allocator in the port.
-                if let Err(err) = this.graphs.client.take_source_map(entry) {
-                    this.source_maps.unref(script_id);
-                    return Err(err);
-                }
+                this.graphs.client.take_source_map(entry);
             }
             source_map_store::PutOrIncrementRefCount::Shared(_) => {}
         }
@@ -609,7 +595,7 @@ impl DevServer {
 
         // Run tracing
         self.graphs.client.reset();
-        self.trace_all_route_imports(route_index, &mut gts, TraceImportGoal::FindCss)?;
+        self.trace_all_route_imports(route_index, &mut gts, TraceImportGoal::FindCss);
 
         let names: &[u64] = &self.graphs.client.current_css_files;
         let global = self.vm().global();

@@ -196,6 +196,9 @@ pub mod Runtime {
         pub allow_runtime: bool,
         pub inlining: bool,
 
+        /// `bun build --no-bundle --tree-shaking=true`
+        pub remove_unused_parts: bool,
+
         pub test_role: TestRunRole,
         /// Inject the globals from "vitest" instead of "bun:test".
         pub vitest_globals: bool,
@@ -206,7 +209,10 @@ pub mod Runtime {
 
         pub commonjs_named_exports: bool,
 
+        /// Also on for `bun run`, so by itself it must leave code recognizable.
         pub minify_syntax: bool,
+        /// Rewrites branches, loops and calls. Opt-in, because some libraries read `fn.toString()`. Needs `minify_syntax`.
+        pub minify_restructure: bool,
         /// `--library` and `--dts`: the output has to type check once the types of its sources are put back.
         pub is_library: bool,
         pub minify_identifiers: bool,
@@ -221,8 +227,6 @@ pub mod Runtime {
 
         /// Allow runtime usage of require(), converting `require` into `__require`
         pub auto_polyfill_require: bool,
-
-        pub replace_exports: ReplaceableExportMap,
 
         /// Scan for '// @bun' at the top of this file, halting a parse if it is
         /// seen. This is used in `bun run` after a `bun build --target=bun`,
@@ -259,8 +263,15 @@ pub mod Runtime {
         // TODO: make this a bitset of all unsupported features
         pub lower_using: bool,
 
+        /// Only the bundler sets this: `__importSource` is in its runtime alone.
+        pub lower_import_source: bool,
+
         /// The printer escapes everything that is not ASCII.
         pub ascii_only: bool,
+
+        /// The output goes into a `<script>`, and the printer cannot escape `</script` in a tagged
+        /// template. Not for every browser build: `fn.toString()` would depend on a helper.
+        pub inline_script: bool,
 
         /// Feature flags for dead-code elimination via `import { feature } from "bun:bundle"`
         /// When `feature("FLAG_NAME")` is called, it returns true if FLAG_NAME is in this set.
@@ -280,10 +291,6 @@ pub mod Runtime {
         /// - Wraps last expression in { value: expr } for result capture
         /// - Assigns functions to context for persistence
         pub repl_mode: bool,
-
-        // Vestigial bool stub retained until its last reader (parseJSXElement.rs)
-        // is ported to the real predicate; defaults false and is otherwise inert.
-        pub jsx_optimization_inline: bool,
     }
 
     impl Default for Features {
@@ -299,12 +306,14 @@ pub mod Runtime {
                 auto_import_jsx: false,
                 allow_runtime: true,
                 inlining: false,
+                remove_unused_parts: false,
                 test_role: TestRunRole::None,
                 vitest_globals: false,
                 own_test_globals: 0,
                 no_macros: false,
                 commonjs_named_exports: true,
                 minify_syntax: false,
+                minify_restructure: false,
                 is_library: false,
                 minify_identifiers: false,
                 minify_keep_names: false,
@@ -313,7 +322,6 @@ pub mod Runtime {
                 set_breakpoint_on_first_line: false,
                 trim_unused_imports: false,
                 auto_polyfill_require: false,
-                replace_exports: ReplaceableExportMap::default(),
                 dont_bundle_twice: false,
                 code_coverage: false,
                 unwrap_commonjs_packages: &[],
@@ -325,11 +333,12 @@ pub mod Runtime {
                 standard_decorators: false,
                 remove_cjs_module_wrapper: false,
                 lower_using: true,
+                lower_import_source: false,
                 ascii_only: false,
+                inline_script: false,
                 bundler_feature_flags: None,
                 define_hash: None,
                 repl_mode: false,
-                jsx_optimization_inline: false,
             }
         }
     }
@@ -351,7 +360,7 @@ pub mod Runtime {
             bun_collections::index_sort::sort_slice_unstable_by(&mut sorted, |a, b| a.cmp(b));
             let mut set = StringSet::new();
             for flag in sorted {
-                let _ = set.insert(flag);
+                set.insert(flag);
             }
             Some(Box::new(set))
         }
@@ -435,8 +444,7 @@ pub mod Runtime {
     // here so `parser::Runtime::{Imports, ReplaceableExport, ...}` and
     // `bun_ast::runtime::{...}` are the same nominal types.
     pub(crate) use bun_ast::runtime::{
-        Imports, ReactCompilerMode, ReplaceableExport, ReplaceableExportMap, ServerComponentsMode,
-        TestRunRole,
+        Imports, ReactCompilerMode, ReplaceableExport, ServerComponentsMode, TestRunRole,
     };
 }
 pub type RuntimeFeatures = Runtime::Features;
@@ -448,7 +456,6 @@ pub use crate::p::P;
 // (js_printer depends on js_parser). Downstream callers import bun_js_printer directly.
 
 pub use bun_ast as js_ast;
-use js_ast::G;
 pub use js_ast::{
     B, Binding, BindingNodeIndex, E, Expr, ExprNodeIndex, ExprNodeList, LocRef, S, Stmt,
     StmtNodeIndex, StmtNodeList, Symbol,
@@ -663,12 +670,6 @@ pub struct MacroRefData<'a> {
 
 type MacroRefs<'a> = ArrayHashMap<Ref, MacroRefData<'a>>;
 
-pub(crate) enum Substitution {
-    Success(Expr),
-    Failure(Expr),
-    Continue,
-}
-
 /// If we are currently in a hoisted child of the module scope, relocate these
 /// declarations to the top level and return an equivalent assignment statement.
 /// Make sure to check that the declaration kind is "var" before calling this.
@@ -701,7 +702,6 @@ pub struct VisitArgsOpts<'a> {
 
 #[derive(Clone, Copy)]
 pub struct VisitDeclOpts {
-    pub(crate) was_anonymous_named_expr: bool,
     pub(crate) could_be_const_value: bool,
     pub(crate) could_be_macro: bool,
 }
@@ -720,154 +720,20 @@ pub(crate) enum Consumer {
 #[derive(Clone, Copy)]
 pub struct TransposeState {
     pub(crate) consumer: Consumer,
+    pub(crate) was_aliased_require: bool,
     pub(crate) loc: bun_ast::Loc,
-    pub(crate) import_loader: Option<bun_ast::Loader>,
     pub(crate) import_options: Expr,
+    pub(crate) import_phase: bun_ast::ImportPhase,
 }
 
 impl Default for TransposeState {
     fn default() -> Self {
         Self {
             consumer: Consumer::Other,
+            was_aliased_require: false,
             loc: bun_ast::Loc::EMPTY,
-            import_loader: None,
             import_options: Expr::EMPTY,
-        }
-    }
-}
-
-pub(crate) enum JSXTagData {
-    Fragment,
-    Tag(Expr),
-}
-
-impl JSXTagData {
-    pub(crate) fn as_expr(&self) -> Option<ExprNodeIndex> {
-        match self {
-            JSXTagData::Tag(tag) => Some(*tag),
-            _ => None,
-        }
-    }
-}
-
-pub(crate) struct JSXTag<'a> {
-    pub data: JSXTagData,
-    pub range: bun_ast::Range,
-    /// Empty string for fragments.
-    pub name: &'a [u8],
-}
-
-impl<'a> JSXTag<'a> {
-    pub(crate) fn parse<'log, P>(p: &mut P) -> crate::CrateResult<JSXTag<'a>>
-    where
-        P: crate::p::ParserLike<'a, 'log>,
-    {
-        use bun_core::strings;
-
-        let loc = p.lexer().loc();
-
-        // A missing tag is a fragment
-        if p.lexer().token == T::TGreaterThan {
-            return Ok(JSXTag {
-                range: bun_ast::Range { loc, len: 0 },
-                data: JSXTagData::Fragment,
-                name: b"",
-            });
-        }
-
-        // The tag is an identifier
-        let mut name: &'a [u8] = p.lexer().identifier;
-        let mut tag_range = p.lexer().range();
-        p.lexer()
-            .expect_inside_jsx_element_with_name(T::TIdentifier, b"JSX element name")?;
-
-        // Certain identifiers are strings
-        // <div
-        // <button
-        // <Hello-Button, <ns:button (any name containing '-' or ':')
-        if strings::contains_any(name, b"-:")
-            || (p.lexer().token != T::TDot && name[0] >= b'a' && name[0] <= b'z')
-        {
-            return Ok(JSXTag {
-                data: JSXTagData::Tag(p.new_expr(E::String::init(name), loc)),
-                range: tag_range,
-                name,
-            });
-        }
-
-        // Otherwise, this is an identifier
-        // <Button>
-        let ref_ = p.store_name_in_ref(name);
-        let mut tag = p.new_expr(
-            E::Identifier {
-                ref_,
-                ..Default::default()
-            },
-            loc,
-        );
-
-        // Parse a member expression chain
-        // <Button.Red>
-        while p.lexer().token == T::TDot {
-            p.lexer().next_inside_jsx_element()?;
-            let member_range = p.lexer().range();
-            let member: &'a [u8] = p.lexer().identifier;
-            p.lexer().expect_inside_jsx_element(T::TIdentifier)?;
-
-            if let Some(index) = strings::index_of_char(member, b'-') {
-                let source = p.source();
-                p.lexer().log.add_error(
-                    Some(source),
-                    bun_ast::Loc {
-                        start: member_range.loc.start + i32::try_from(index).expect("int cast"),
-                    },
-                    b"Unexpected \"-\"",
-                );
-                return Err(crate::Error::SyntaxError);
-            }
-
-            let new_name: &'a mut [u8] = p
-                .bump()
-                .alloc_slice_fill_default::<u8>(name.len() + 1 + member.len());
-            new_name[..name.len()].copy_from_slice(name);
-            new_name[name.len()] = b'.';
-            new_name[name.len() + 1..].copy_from_slice(member);
-            name = new_name;
-            tag_range.len = member_range.loc.start + member_range.len - tag_range.loc.start;
-            tag = p.new_expr(
-                E::Dot {
-                    target: tag,
-                    name: member.into(),
-                    name_loc: member_range.loc,
-                    ..Default::default()
-                },
-                loc,
-            );
-        }
-
-        Ok(JSXTag {
-            data: JSXTagData::Tag(tag),
-            range: tag_range,
-            name,
-        })
-    }
-}
-
-pub struct ExprOrLetStmt {
-    pub(crate) stmt_or_expr: js_ast::StmtOrExpr,
-    // `decls` borrows the heap buffer that was just moved into `S::Local`.
-    // The buffer pointer is stable across
-    // the move, but borrowck can't see that — store as `RawSlice` to record the
-    // outlives-holder invariant without a per-site unsafe cast. Read by the
-    // for-loop parser so for-in/for-of heads can validate "let"/"using" decls.
-    pub(crate) decls: bun_collections::RawSlice<G::Decl>,
-}
-
-impl Default for ExprOrLetStmt {
-    fn default() -> Self {
-        Self {
-            stmt_or_expr: js_ast::StmtOrExpr::default(),
-            decls: bun_collections::RawSlice::EMPTY,
+            import_phase: bun_ast::ImportPhase::Evaluation,
         }
     }
 }
@@ -893,11 +759,9 @@ impl AsyncPrefixExpression {
     /// branch with no hashing.
     #[inline]
     pub(crate) fn find(ident: &[u8]) -> AsyncPrefixExpression {
-        if ident.len() != 5 {
+        let Ok(arr) = <&[u8; 5]>::try_from(ident) else {
             return AsyncPrefixExpression::None;
-        }
-        // `try_into().unwrap()` folds away — len just checked.
-        let arr: &[u8; 5] = ident.try_into().unwrap();
+        };
         match arr {
             b"async" => AsyncPrefixExpression::IsAsync,
             b"await" => AsyncPrefixExpression::IsAwait,
@@ -938,8 +802,6 @@ pub(crate) enum UsedAs {
     UpdateTarget,
     /// "x.a", "x[a]", but not "delete x.a"
     Object,
-    /// "x.a()", "x.a.b()"
-    ObjectOfCallTarget,
     /// "const a = x"
     Initializer,
     /// "const { a } = x"
@@ -968,21 +830,12 @@ impl UsedAs {
     /// The parent only reads, calls or assigns a property of this.
     #[inline]
     pub(crate) const fn is_object(self) -> bool {
-        matches!(
-            self,
-            Self::Object | Self::ObjectOfCallTarget | Self::DestructuredInitializer
-        )
+        matches!(self, Self::Object | Self::DestructuredInitializer)
     }
 
     #[inline]
     pub(crate) const fn is_initializer(self) -> bool {
         matches!(self, Self::Initializer | Self::DestructuredInitializer)
-    }
-
-    /// The call that `--drop` removes if this is one of its names.
-    #[inline]
-    pub(crate) const fn leads_to_call(self) -> bool {
-        matches!(self, Self::CallTarget | Self::ObjectOfCallTarget)
     }
 
     /// The use of "x" when this is the use of "[x]" or "{ a: x }".
@@ -1005,6 +858,16 @@ impl From<js_ast::AssignTarget> for UsedAs {
             js_ast::AssignTarget::Update => Self::UpdateTarget,
         }
     }
+}
+
+/// What a visited expression tells its parent.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ExprOut {
+    /// "x()", "x.a()" and "x.a.b()" are removed. Set by `--drop`, and by the methods of
+    /// `import.meta.hot` when HMR is off.
+    pub(crate) call_must_be_replaced_with_undefined: bool,
+    /// With `--define q=document.querySelector`, "q()" is called on "document". Not so in esbuild.
+    pub(crate) is_defined_as_property_access: bool,
 }
 
 /// This function exists to tie all of these checks together in one place
@@ -1034,11 +897,6 @@ pub struct ExprBindingTuple {
     pub(crate) binding: Option<Binding>,
 }
 
-#[derive(Default)]
-pub struct TempRef {
-    pub(crate) r#ref: Ref,
-}
-
 pub struct ThenCatchChain {
     pub(crate) next_target: js_ast::ExprData,
     pub(crate) has_multiple_args: bool,
@@ -1051,13 +909,14 @@ pub struct ParsedPath<'a> {
     pub(crate) text: &'a [u8],
     pub(crate) is_macro: bool,
     pub(crate) import_tag: bun_ast::ImportRecordTag,
-    pub(crate) loader: Option<bun_ast::Loader>,
+    pub(crate) attributes: bun_ast::ImportAttributes<'a>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StrictModeFeature {
     DeleteBareName,
     EvalOrArguments,
+    LegacyOctalEscape,
     ReservedWord,
     WithStatement,
 }
@@ -1108,7 +967,7 @@ impl StringVoidMap {
     pub(crate) fn get_or_put_contains(&mut self, key: &[u8]) -> bool {
         // StringHashMap copies keys into owned heap allocations on insert,
         // so the pooled map outliving any one source is fine.
-        let entry = self.map.get_or_put(key).expect("unreachable");
+        let entry = self.map.get_or_put(key);
         entry.found_existing
     }
 
@@ -1143,6 +1002,26 @@ pub(crate) type StringBoolMap = StringHashMap<bool>;
 pub(crate) type RefMap = HashMap<Ref, ()>;
 pub(crate) type RefRefMap = HashMap<Ref, Ref>;
 
+/// Symbols of this file, for a set that every identifier is looked up in.
+#[derive(Default)]
+pub(crate) struct SymbolSet(Vec<bool>);
+
+impl SymbolSet {
+    #[inline(never)]
+    pub(crate) fn insert(&mut self, ref_: Ref) {
+        let index = ref_.inner_index() as usize;
+        if index >= self.0.len() {
+            self.0.resize(index + 1, false);
+        }
+        self.0[index] = true;
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, ref_: Ref) -> bool {
+        self.0.get(ref_.inner_index() as usize) == Some(&true) && ref_.is_symbol()
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct ParenExprOpts {
     pub(crate) is_async: bool,
@@ -1170,6 +1049,9 @@ pub struct FnOrArrowDataParse {
     pub(crate) allow_super_call: bool,
     pub(crate) allow_super_property: bool,
     pub(crate) is_top_level: bool,
+    /// The top level of a `cjs` or `iife` bundle's input, where a script can name a variable `await`.
+    pub(crate) await_is_undecided: bool,
+    pub(crate) is_field_initializer: bool,
     pub(crate) is_constructor: bool,
     pub(crate) is_typescript_declare: bool,
 
@@ -1198,6 +1080,8 @@ impl Default for FnOrArrowDataParse {
             allow_super_call: false,
             allow_super_property: false,
             is_top_level: false,
+            await_is_undecided: false,
+            is_field_initializer: false,
             is_constructor: false,
             is_typescript_declare: false,
             has_argument_decorators: false,
@@ -1217,8 +1101,15 @@ impl Default for FnOrArrowDataParse {
 /// arrow expressions.
 #[derive(Clone, Copy, Default)]
 pub struct FnOrArrowDataVisit {
+    pub(crate) is_generator_or_async_fn: bool,
     pub(crate) is_inside_loop: bool,
+    pub(crate) is_in_loop_head: bool,
+    /// Since the start of the last loop head.
+    pub(crate) has_await_or_yield: bool,
     pub(crate) is_inside_switch: bool,
+    pub(crate) is_async_generator: bool,
+    /// Since the start of the innermost "try" statement.
+    pub(crate) has_return: bool,
     pub(crate) is_outside_fn_or_arrow: bool,
 
     /// This is used to silence unresolvable imports due to "require" calls inside
@@ -1244,6 +1135,7 @@ pub struct FnOnlyDataVisit {
     /// or a class declaration). That means the top-level module scope "this" value
     /// has been shadowed and is now inaccessible.
     pub(crate) is_this_nested: bool,
+    pub(crate) is_this_possibly_uninitialized: bool,
 }
 
 /// Due to ES6 destructuring patterns, there are many cases where it's
@@ -1256,6 +1148,9 @@ pub struct DeferredErrors {
     /// These are errors for expressions
     pub(crate) invalid_expr_default_value: Option<bun_ast::Range>,
     pub(crate) invalid_expr_after_question: Option<bun_ast::Range>,
+
+    /// This is an error for arrow functions
+    pub(crate) invalid_parens: Option<bun_ast::Loc>,
 }
 
 impl DeferredErrors {
@@ -1266,6 +1161,7 @@ impl DeferredErrors {
         to.invalid_expr_after_question = self
             .invalid_expr_after_question
             .or(to.invalid_expr_after_question);
+        to.invalid_parens = self.invalid_parens.or(to.invalid_parens);
     }
 }
 
@@ -1685,13 +1581,13 @@ impl Default for DeferredArrowArgErrors {
 
 pub fn new_lazy_export_ast<'bump>(
     bump: &'bump bun_alloc::Arena,
-    define: &'bump mut Define,
-    opts: ParserOptions<'bump>,
+    define: &'bump Define,
+    opts: ParserOptions<'bump, '_>,
     log_to_copy_into: &bun_ast::Log,
     expr: Expr,
     source: &'bump bun_ast::Source<'bump>,
-    runtime_api_call: &'static [u8],
-) -> crate::CrateResult<Option<js_ast::Ast<'bump>>> {
+    helper_call: &'static [u8],
+) -> Option<js_ast::Ast<'bump>> {
     new_lazy_export_ast_impl(
         bump,
         define,
@@ -1699,49 +1595,43 @@ pub fn new_lazy_export_ast<'bump>(
         log_to_copy_into,
         expr,
         source,
-        runtime_api_call,
+        helper_call,
         js_ast::symbol::List::new_in(bump),
     )
 }
 
 pub fn new_lazy_export_ast_impl<'bump>(
     bump: &'bump bun_alloc::Arena,
-    define: &'bump mut Define,
-    opts: ParserOptions<'bump>,
+    define: &'bump Define,
+    opts: ParserOptions<'bump, '_>,
     log_to_copy_into: &bun_ast::Log,
     expr: Expr,
     source: &'bump bun_ast::Source<'bump>,
-    runtime_api_call: &'static [u8],
+    helper_call: &'static [u8],
     symbols: js_ast::symbol::List<'bump>,
-) -> crate::CrateResult<Option<js_ast::Ast<'bump>>> {
+) -> Option<js_ast::Ast<'bump>> {
     let temp_log = bun_ast::Log::init();
     let lexer = js_lexer::Lexer::init_without_reading(&temp_log, source, bump);
     let range = lexer.range();
     let result = JavaScriptParser::init(bump, source, define, lexer, opts).lazy_export_ast(
         expr,
-        runtime_api_call,
+        helper_call,
         symbols,
     );
-    let result = match result {
-        Ok(r) => r,
+    let mut ast = match result {
+        Ok(ast) => ast,
         Err(err) => {
             if temp_log.errors.get() == 0 {
                 log_to_copy_into.add_range_error(Some(source), range, err.name().as_bytes());
             }
             temp_log.append_to(log_to_copy_into);
-            return Ok(None);
+            return None;
         }
     };
 
     temp_log.append_to(log_to_copy_into);
-    match result {
-        crate::Result::Ast(mut ast) => {
-            ast.has_lazy_export = true;
-            Ok(Some(*ast))
-        }
-        // `lazy_export_ast` always returns `Result::Ast` (no parse pass runs).
-        _ => unreachable!("lazy_export_ast returns Result::Ast"),
-    }
+    ast.has_lazy_export = true;
+    Some(*ast)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -1797,7 +1687,7 @@ pub enum WrapMode {
 /// from including the link to the refresh runtime, our notation of $RefreshReg$ is just
 /// pointing at `Refresh.register`, which means when we call it, the second argument has
 /// to be a string containing the filepath, not just the component name.
-pub struct ReactRefresh<'a> {
+pub struct ReactRefresh {
     /// Set if this JSX/TSX file uses the refresh runtime. If so,
     /// we must insert an import statement to it.
     pub(crate) register_used: bool,
@@ -1821,36 +1711,27 @@ pub struct ReactRefresh<'a> {
     /// `.s_local`, as we must hash the variable destructure if the
     /// hook's result is assigned directly to a local.
     // ARENA: identity-compared against Store-allocated AST node.
-    pub(crate) last_hook_seen: Option<*const E::Call>,
+    pub(crate) last_hook_seen: Option<js_ast::StoreRef<E::Call>>,
 
-    /// Every function sets up stack memory to hold data related to it's
-    /// hook tracking. This is a pointer to that ?HookContext, where an
-    /// inner null means there are no hook calls.
+    /// The hook calls of the function being visited.
     ///
-    /// The inner value is initialized when the first hook .e_call is
+    /// The context is initialized when the first hook .e_call is
     /// visited, where the '_s' symbol is reserved. Additional hook calls
     /// append to the `hasher` and `user_hooks` as needed.
     ///
-    /// When a function is done visiting, the stack location is checked,
+    /// When a function is done visiting, the context is checked,
     /// and then it will insert `var _s = ...`, add the `_s()` call at
     /// the start of the function, and then add the call to `_s(func, ...)`.
-    ///
-    /// A raw nullable pointer to stack storage on the visiting fn frame,
-    /// modeled as `Option<NonNull<_>>`
-    /// (Copy) so the save/set/restore dance in visitStmt/visitExpr can take a
-    /// stack-local address without the `'a` borrow the visitor cannot satisfy.
-    pub(crate) hook_ctx_storage: Option<core::ptr::NonNull<Option<HookContext>>>,
+    pub(crate) hook_calls: HookCalls,
 
     /// This is the most recently generated `_s` call. This is used to compare
     /// against seen calls to plain identifiers when in "export default" and in
     /// "const Component =" to know if an expression had been wrapped in a hook
     /// signature function.
     pub(crate) latest_signature_ref: Ref,
-
-    _phantom: core::marker::PhantomData<&'a ()>,
 }
 
-impl<'a> Default for ReactRefresh<'a> {
+impl Default for ReactRefresh {
     fn default() -> Self {
         Self {
             register_used: false,
@@ -1859,11 +1740,17 @@ impl<'a> Default for ReactRefresh<'a> {
             create_signature_ref: Ref::NONE,
             force_reset: false,
             last_hook_seen: None,
-            hook_ctx_storage: None,
+            hook_calls: HookCalls::Ignored,
             latest_signature_ref: Ref::NONE,
-            _phantom: core::marker::PhantomData,
         }
     }
+}
+
+pub(crate) enum HookCalls {
+    /// Outside a function, or in a method, which takes no signature.
+    Ignored,
+    NoneSeen,
+    Seen(Box<HookContext>),
 }
 
 pub struct HookContext {
@@ -1872,31 +1759,14 @@ pub struct HookContext {
     pub(crate) user_hooks: ArrayHashMap<Ref, Expr>,
 }
 
-impl ReactRefresh<'_> {
-    /// Reborrow the stack-allocated `Option<HookContext>` that
-    /// `hook_ctx_storage` points at. The returned
-    /// borrow is detached from `self` because the storage lives on a *caller*
-    /// stack frame (set/restored around each visit), disjoint from the parser
-    /// struct. Centralises the one `unsafe` so call sites in `p.rs` /
-    /// `visit/mod.rs` stay safe; callers must not hold two results live at
-    /// once.
-    #[inline]
-    pub(crate) fn hook_ctx_mut<'s>(&self) -> Option<&'s mut Option<HookContext>> {
-        // SAFETY: `hook_ctx_storage` is `Some` only while a `visit_*` frame
-        // higher on the stack has installed `&mut react_hook_data` (a stack
-        // local) and will restore the previous value before returning, so the
-        // pointee is live and at a stable address for any `'s` not outlasting
-        // that frame. The storage is disjoint from `*self`, so `&mut self`
-        // calls between accessor uses do not invalidate the returned borrow.
-        self.hook_ctx_storage.map(|p| unsafe { &mut *p.as_ptr() })
+impl ReactRefresh {
+    pub(crate) fn replace_hook_calls(&mut self, hook_calls: HookCalls) -> HookCalls {
+        core::mem::replace(&mut self.hook_calls, hook_calls)
     }
 
     /// https://github.com/facebook/react/blob/d1afcb43fd506297109c32ff462f6f659f9110ae/packages/react-refresh/src/ReactFreshBabelPlugin.js#L42
     pub(crate) fn is_componentish_name(id: &[u8]) -> bool {
-        if id.is_empty() {
-            return false;
-        }
-        id[0].is_ascii_uppercase()
+        id.first().is_some_and(u8::is_ascii_uppercase)
     }
 
     /// https://github.com/facebook/react/blob/d1afcb43fd506297109c32ff462f6f659f9110ae/packages/react-refresh/src/ReactFreshBabelPlugin.js#L408
@@ -1963,20 +1833,6 @@ impl BuiltInHook {
     pub(crate) fn from_bytes(id: &[u8]) -> Option<Self> {
         BUILT_IN_HOOK_MAP.get(id).copied()
     }
-}
-
-/// Equivalent of esbuild's js_ast_helpers.ToInt32
-pub(crate) fn float_to_int32(f: f64) -> i32 {
-    // Special-case non-finite numbers
-    if !f.is_finite() {
-        return 0;
-    }
-
-    // The `%` keeps the value in [0, u32::MAX], so the `as u32` cast is exact
-    // (and would saturate rather than be UB if it weren't).
-    let uint: u32 = (f.abs() % (u32::MAX as f64 + 1.0)) as u32;
-    let int: i32 = uint as i32; // bitcast (same-width int cast reinterprets bits)
-    if f < 0.0 { 0i32.wrapping_sub(int) } else { int }
 }
 
 #[derive(Clone, Copy, Default)]

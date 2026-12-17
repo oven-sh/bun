@@ -572,6 +572,14 @@ diffme@1.0.0 → diffme@2.0.0
     expect(exitCode).toBe(1);
   });
 
+  test("a -U past the end of the file shows the whole file", async () => {
+    const [whole, huge] = await Promise.all(
+      ["1000", "9223372036854775808"].map(lines => diff(["diffme@1.0.0", "2.0.0", "-U", lines])),
+    );
+    expect(whole.stdout).toContain(" line h\n");
+    expect(huge).toEqual(whole);
+  });
+
   test("on a terminal: per-file headers, a line-number gutter, no patch syntax", async () => {
     await using p = Bun.spawn({
       cmd: [bunExe(), "pm", "diff", "diffme@1.0.0", "2.0.0"],
@@ -1010,6 +1018,24 @@ describe.concurrent("bun pm diff (canonical re-print)", () => {
     expect(text).toContain("3 formatting only");
     expect(changedLines(text)).toEqual([]);
     expect(exitCode).toBe(0);
+  });
+
+  test("optional quotes and parentheses are 'formatting only'", async () => {
+    const { text, exitCode } = await pretty({
+      "a/package.json": `{"name":"x","version":"1.0.0"}`,
+      "b/package.json": `{"name":"x","version":"1.0.0"}`,
+      "a/index.js": `module.exports = { "a": (function () {}), "b": (() => 1) };\n`,
+      "b/index.js": `module.exports = { a: function () {}, b: () => 1 };\n`,
+    });
+    expect(text).toMatch(/\nindex\.js ─+ formatting only\n/);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each(["undefined", "NaN"])("a file with `var %s` is unminified", async name => {
+    const filler = Array.from({ length: 80 }, (_, i) => `g(${i});`).join("");
+    const code = `function m(){var ${name}}function n(t){return t===undefined?NaN:1}${filler}`;
+    const { text } = await pretty({ "a/x.min.js": `${code}h(1);\n`, "b/x.min.js": `${code}h(2);\n` });
+    expect(text).toMatch(/\nx\.min\.js ─+ unminified \+1 -1\n/);
   });
 
   test("a directive after a banner comment stays where it is written", async () => {
@@ -1918,11 +1944,12 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
     ["alone", "", ""],
     ["beside a shallow one", `,"b":1`, ",changed"],
   ])("a change deep in package.json is noted at every depth, %s", async (_, more, shallow) => {
-    // Where the printer and then the parser run out of stack depends on the build.
+    // Where the printer and then the parser run out of stack depends on the build. In arrays the two are too close.
     const unread = ["a", "b"].map(side => notCompared(side, "nests too deep to be read")).join();
     const seen = new Set<string>();
-    for (let depth = isDebug || isASAN ? 200 : 1000; !seen.has(unread) && depth < 1e6; depth = Math.ceil(depth * 1.5)) {
-      const file = (value: string, rest = "") => `{"exports":{"a":${nested(depth, value)}${rest}}}`;
+    for (let depth = isDebug || isASAN ? 200 : 1000; !seen.has(unread) && depth < 1e6; depth = Math.ceil(depth * 1.3)) {
+      const [open, close] = [Buffer.alloc(5 * depth, `{"a":`), Buffer.alloc(depth, "}")];
+      const file = (value: string, rest = "") => `{"exports":{"a":${open}${value}${close}${rest}}}`;
       const files = { "a/package.json": file("1"), "b/package.json": file("2", more) };
       const { raw, exitCode } = await pretty(files, ["--json", "--raw"]);
       const notes: string[] = JSON.parse(raw).notes;

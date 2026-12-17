@@ -162,7 +162,7 @@ pub fn is_token_on_same_line(file: &File<'_>, left: impl Spanned, right: impl Sp
 /// True if `span` has no line break. It scans the start of the span, where most spans with a line break have their
 /// first one. For the rest of a long span, such as many comments between two tokens, it uses the file's line table,
 /// which doesn't take time proportional to the length.
-#[inline]
+#[inline(never)]
 pub fn is_on_one_line(file: &File<'_>, span: Span) -> bool {
     const SCANNED_PREFIX_LEN: u32 = 512;
     if span.len() <= SCANNED_PREFIX_LEN {
@@ -1131,6 +1131,9 @@ pub fn get_binary_operator_precedence(op: BinOp) -> i32 {
     }
 }
 
+/// [`get_precedence`] of `-a` and `await a`
+pub const UNARY_PRECEDENCE: i32 = 16;
+
 /// ESLint's `getPrecedence`. The root of an optional chain is a `ChainExpression`, 18. TypeScript's expressions, which
 /// ESLint doesn't know, are -1.
 pub fn get_precedence(e: Expr<'_>) -> i32 {
@@ -1144,7 +1147,7 @@ pub fn get_precedence(e: Expr<'_>) -> i32 {
             op: UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec,
             ..
         } => 17,
-        ExprKind::Unary { .. } | ExprKind::Await(_) => 16,
+        ExprKind::Unary { .. } | ExprKind::Await(_) => UNARY_PRECEDENCE,
         ExprKind::Call(_) | ExprKind::ImportCall { .. } => 18,
         ExprKind::Dot { .. } | ExprKind::Index { .. } | ExprKind::NonNull(_)
             if is_chain_root(e) =>
@@ -2195,6 +2198,16 @@ pub fn needs_preceding_semicolon<'a>(node: impl Into<Node<'a>>) -> bool {
     let file = node.file();
     let previous = file.tokens_before(node).next();
     previous.is_some_and(|it| needs_semicolon_after(file, it, false))
+}
+
+/// What to write after `node`, an `a as T`, when a fix removes the type at its end: a `;` if the next line would then
+/// continue the statement, like `(b)` after `a as T`.
+pub fn semicolon_in_place_of_type(node: Expr) -> &'static str {
+    let next = node.file().token_after(node);
+    match next.and_then(|it| it.text().first()) {
+        Some(b'(' | b'[' | b'`') if !node.is_angle_bracket_assertion() => ";",
+        _ => "",
+    }
 }
 
 /// True if `next` would continue the statement that ends at `previous` once only whitespace and comments separate them,

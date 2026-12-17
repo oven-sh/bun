@@ -355,18 +355,27 @@ impl WebWorker {
             let dot_slash = OnceCell::new();
             let path = resolve_entry_point_specifier_quietly(parent, specifier, &dot_slash);
             // A text that the build knew is compiled, and so is a file of the executable.
-            path.is_none_or(|path| {
+            let is_uncompiled = path.is_none_or(|path| {
                 crate::compiled_program::find_entry_point_by_source_path(path).is_none()
                     && !bun_options_types::standalone_path::is_bun_standalone_file_path(path)
                     && !crate::compiled_program::is_compiled_module(path)
-            })
+            });
+            if is_uncompiled
+                && !is_text
+                && let Some(path) = path
+            {
+                crate::compiled_program::record_worker_run_from_source(parent.global(), path);
+            }
+            is_uncompiled
         };
 
         // Everything the worker thread needs from this VM is copied here, on
         // its own thread; the worker never dereferences `parent`.
-        let mut transform_options = (*parent.transpiler.get().options.transform_options).clone();
+        let mut transform_options = parent.transpiler.transform_options().clone();
+        // A compiled program that found no `.env` file at start doesn't load one later.
+        transform_options.disable_default_env_files = parent.transpiler.skips_env_files();
         if let Some(exec_argv) = &plan.options.exec_argv {
-            let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+            let hooks = runtime_hooks();
             if let Some(flags) = (hooks.parse_worker_exec_argv_flags)(exec_argv) {
                 if let Some(arg) = flags.invalid {
                     return Err(StartError::InvalidExecArgv(arg));
@@ -385,15 +394,12 @@ impl WebWorker {
         let mut env_loader = {
             let parent_slots = parent.proxy_env_storage.lock();
             proxy_env_slots.clone_from(&parent_slots);
-            match parent.env_loader().clone_for_worker() {
-                Ok(loader) => loader,
-                Err(_) => return Err(StartError::Other(BunString::static_("Out of memory"))),
-            }
+            parent.env_loader().clone_for_worker()
         };
         proxy_env_slots.sync_into(&mut env_loader.map);
         let init = WorkerVmInit {
             transform_options,
-            cli_args: Arc::clone(parent.transpiler.get().options.cli_args()),
+            cli_args: Arc::clone(parent.transpiler.cli_args()),
             env_loader,
             proxy_env_slots,
             process_env: plan.env,
@@ -719,7 +725,6 @@ impl WebWorker {
         let options = virtual_machine::Options {
             args: init.transform_options,
             cli_args: Some(init.cli_args),
-            graph: crate::virtual_machine::standalone_module_graph(),
             ..Default::default()
         };
         let dot_slash = OnceCell::new();
@@ -761,18 +766,6 @@ impl WebWorker {
         // can wake us once JS starts running.
         *self.vm_handle.lock() = Some(vm.handle());
 
-        vm.transpiler.with_mut(|b| {
-            b.resolver.env_loader = NonNull::new(b.env);
-            b.options.env.behavior =
-                bun_options_types::schema::api::DotEnvBehavior::LoadAllWithoutInlining;
-
-            if let Some(graph) = crate::virtual_machine::standalone_module_graph() {
-                bun_standalone_graph::StandaloneModuleGraph::apply_standalone_runtime_flags(
-                    b, graph,
-                );
-            }
-        });
-
         // Making the VM took the bulk of startup time;
         // if terminate arrived during it, skip configureDefines() (which
         // walks the resolver's global dir_cache) and entry-point loading.
@@ -781,7 +774,22 @@ impl WebWorker {
             return;
         }
 
-        if vm.transpiler.with_mut(|t| t.configure_defines()).is_err() {
+        let graph = crate::virtual_machine::standalone_module_graph();
+        let skips_env_files = (vm.transpiler.transform_options()).disable_default_env_files;
+        let defines_ok = (vm.transpiler).configure_with_defines(skips_env_files, move |b| {
+            b.resolver.env_loader = NonNull::new(b.env);
+            b.options.env.behavior =
+                bun_options_types::schema::api::DotEnvBehavior::LoadAllWithoutInlining;
+
+            if let Some(graph) = graph {
+                let skips_env_files = b.options.env.disable_default_env_files;
+                bun_standalone_graph::StandaloneModuleGraph::apply_standalone_runtime_flags(
+                    b, graph,
+                );
+                b.options.env.disable_default_env_files |= skips_env_files;
+            }
+        });
+        if !defines_ok {
             // `spin()` sees this at once; `vm.log` has the error.
             vm.exit_handler.exit_code.set(1);
             let _ = self.set_requested_terminate();
@@ -1153,8 +1161,15 @@ enum Unresolved {
 pub fn find_module_in_executable(vm: &VirtualMachine, specifier: &[u8]) -> Option<&'static [u8]> {
     // A program compiled ahead of time whose build ran below the embedded root: a relative specifier names what lay in
     // that folder, as under `bun run`, before it names what the root holds.
-    let resolver = &vm.transpiler.get().resolver;
-    if let Some(module) = resolver.resolve_embedded_entry_point_from_working_directory(specifier)
+    let module = match vm.transpiler.get_if_made() {
+        Some(transpiler) => {
+            (transpiler.resolver).resolve_embedded_entry_point_from_working_directory(specifier)
+        }
+        None => (vm.standalone_module_graph).and_then(|graph| {
+            bun_resolver::resolver::entry_point_from_working_directory(graph, specifier)
+        }),
+    };
+    if let Some(module) = module
         && let Some(entry) = crate::compiled_program::find_entry_point_by_module_path(module)
     {
         return Some(crate::compiled_program::module_key(entry));
@@ -1168,7 +1183,7 @@ pub fn find_module_in_executable(vm: &VirtualMachine, specifier: &[u8]) -> Optio
         return Some(name);
     }
     // The file of the first entry point has the name of the executable, and its module the name of its source.
-    let module = resolver.resolve_embedded_entry_point(specifier)?;
+    let module = (vm.transpiler.get().resolver).resolve_embedded_entry_point(specifier)?;
     let entry = crate::compiled_program::find_entry_point_by_module_path(module)?;
     Some(crate::compiled_program::module_key(entry))
 }
@@ -1225,7 +1240,7 @@ fn resolve_entry_point_specifier<'s>(
     // this arm and report "Blob URL is missing".
     const BLOB_SPECIFIER_LEN: usize = b"blob:".len() + crate::uuid::UUID::STRING_LENGTH;
     if str.len() >= BLOB_SPECIFIER_LEN && str.starts_with(b"blob:") {
-        let hooks = runtime_hooks().expect("RuntimeHooks not installed");
+        let hooks = runtime_hooks();
         if (hooks.has_blob_url)(&str[b"blob:".len()..]) {
             // A text that the program writes out is an entry point of a program compiled ahead of time.
             let entry = crate::compiled_program::program_of_executable().and_then(|program| {

@@ -54,8 +54,8 @@ pub use stmt::*;
 pub use ty::*;
 
 pub use bun_sema::hir::{
-    BinOp, Chain, ClassSide, ExprTag, FileKind, Flags, FnKind, Keyword, MappedModifier, MemberKind,
-    PropKind, UnOp, VarKind,
+    BinOp, Chain, ClassSide, ExprTag, FileKind, Flags, FnKind, ImportPhase, Keyword,
+    MappedModifier, MemberKind, PropKind, UnOp, VarKind,
 };
 
 use crate::language::LanguageOptions;
@@ -222,6 +222,8 @@ pub(crate) struct Lazy {
     has_error_types: OnceCell<bool>,
     /// [`crate::utils::oxlint::source_type`]
     pub(crate) oxc_source_type: OnceCell<crate::language::SourceType>,
+    /// [`crate::utils::oxlint::has_module_syntax`]
+    pub(crate) has_module_syntax: OnceCell<bool>,
     /// [`File::backslashes`]
     backslashes: OnceCell<Box<[u32]>>,
     /// The offset of every `\u` in the text, in order.
@@ -780,7 +782,7 @@ impl<'a> File<'a> {
 
     /// `flags` without the modifiers that come from JSDoc tags such as `@private`. Of those flags, it keeps only the
     /// ones in `source_modifiers`, the modifiers in the source.
-    #[inline]
+    #[inline(never)]
     pub(crate) fn source_flags(
         &'a self,
         flags: Flags,

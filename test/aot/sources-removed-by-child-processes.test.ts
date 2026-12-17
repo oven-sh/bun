@@ -97,7 +97,7 @@ describe.skipIf(unsupported || isWindows)("a source that a child process removes
         String(dir),
       );
       expect(built.exitCode, built.stderr).toBe(0);
-      const there = (name: string) => `${name} true true true false  true true ENOENT`;
+      const there = (name: string) => `${name} true true true false  true true ENOTDIR`;
       const lines = async () => {
         const { stdout, stderr, exitCode } = await run([executable, "none"], String(dir));
         expect(exitCode, stderr).toBe(0);

@@ -264,8 +264,13 @@ impl RuntimeTranspilerStore {
         package_json: Option<&PackageJSON>,
         // `Transpiler::find_aot_package_config` of `path`.
         aot_package_config: Option<std::sync::Arc<bun_resolver::tsconfig_json::TSConfigJSON>>,
+        // A copy of the resolver's `extra_cjs_extensions`.
+        extra_cjs_extensions: Box<[Box<[u8]>]>,
         module_loader: JSValue,
     ) -> *mut c_void {
+        // The job reads it on another thread, which must not be the one to make it.
+        let _ = vm.transpiler.get();
+
         let path_text = Box::<[u8]>::from(path.text);
         let promise = JSInternalPromise::create(global_object);
 
@@ -301,6 +306,7 @@ impl RuntimeTranspilerStore {
                 log: bun_ast::Log::init(),
                 loader,
                 aot_package_config,
+                extra_cjs_extensions,
                 promise: StrongOptional::create(promise.to_js(), global_object),
                 module_loader: if module_loader.is_empty() {
                     StrongOptional::empty()
@@ -349,6 +355,8 @@ pub struct TranspilerJob {
     /// `Transpiler::find_aot_package_config`, asked on the JS thread.
     pub(crate) aot_package_config:
         Option<std::sync::Arc<bun_resolver::tsconfig_json::TSConfigJSON>>,
+    /// The resolver's list, copied on the JS thread: that thread frees its own when `Module._extensions` changes.
+    pub(crate) extra_cjs_extensions: Box<[Box<[u8]>]>,
     pub(crate) promise: StrongOptional,
     /// The `JSModuleLoader` that is fetching, when it is not the global object's (a
     /// `Bun.ModuleGraph`'s): handed back with the result. Empty otherwise.
@@ -574,12 +582,21 @@ impl TranspilerJob {
         // The by-value copy must not be deinitialized; `ManuallyDrop` suppresses Drop so owned
         // fields aren't double-freed against `vm.transpiler`.
         // The copy borrows the JS thread's log in two fields, which are replaced before the copy is used.
-        let mut transpiler_storage =
-            core::mem::ManuallyDrop::new(unsafe { ptr::read((*vm).transpiler.as_ptr()) });
+        let mut transpiler_storage = core::mem::ManuallyDrop::new(unsafe {
+            let transpiler = &(*vm).transpiler;
+            ptr::read(transpiler.as_ptr())
+        });
         let transpiler: &mut Transpiler<'_> = &mut transpiler_storage;
         transpiler.set_arena(&arena);
         transpiler.resolver.log = &log;
         transpiler.resolver.package_manager_log = None;
+        // SAFETY: `resolver.opts` is a value field of this copy, which is never dropped, so an alias of the job's list, which outlives the copy, can overwrite its list.
+        unsafe {
+            ptr::write(
+                &raw mut transpiler.resolver.opts.extra_cjs_extensions,
+                ptr::read(&raw const this.extra_cjs_extensions),
+            );
+        }
 
         let hash = Watcher::get_hash(path.text);
 
@@ -618,12 +635,10 @@ impl TranspilerJob {
             macro_remappings: Default::default(),
             macro_last_argument: None,
             jsx: transpiler.options.jsx.clone(),
-            emit_decorator_metadata: transpiler.options.emit_decorator_metadata,
-            experimental_decorators: transpiler.options.experimental_decorators,
-            use_define_for_class_fields: transpiler.options.use_define_for_class_fields,
+            ts_config: transpiler.options.ts_config,
             virtual_source: None,
             data_url_body: Some(&mut data_url_body),
-            replace_exports: Default::default(),
+            replace_exports: None,
             dont_bundle_twice: true,
             allow_commonjs: true,
             test_role: match transpiler.options.rewrite_jest_for_tests {
@@ -687,7 +702,7 @@ impl TranspilerJob {
                 .unwrap_or(false);
 
         if let Some(mut entry) = cache.entry.take() {
-            let _ = source_mappings.put_mappings(
+            source_mappings.put_mappings(
                 &parse_result.source,
                 MutableString {
                     list: core::mem::take(&mut entry.sourcemap).into_vec(),

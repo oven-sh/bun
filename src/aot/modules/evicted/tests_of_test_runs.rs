@@ -175,6 +175,29 @@ fn instances_of_es_modules() {
 }
 
 #[test]
+fn an_importer_of_a_mocked_file_is_reloadable_where_every_module_may_load_again() {
+    let files = [
+        ("a.test.ts", "import './user.ts';"),
+        (
+            "b.test.ts",
+            "import { vi } from 'bun:test';\nimport './user.ts';\nvi.mock('./dep.ts', () => ({}));",
+        ),
+        ("user.ts", "import './dep.ts';\nexport const who = 1;"),
+        ("dep.ts", "export const dep = 1;"),
+    ];
+    with_bind_input_of_test_files(&files, 2, 0, |input| {
+        let input = BindInput {
+            any_module_loads_again: true,
+            ..*input
+        };
+        let graph = bind_whole_program(&input);
+        for name in ["user.ts", "dep.ts"] {
+            assert!(graph.has_instances(file_named(&input, name)), "{name}");
+        }
+    });
+}
+
+#[test]
 fn nothing_is_reloadable_where_no_module_is_mocked() {
     let files = [
         ("a.test.ts", "import './user.ts';"),

@@ -26,9 +26,10 @@
 use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVec;
 use bun_alloc::ArenaVecExt as _;
-use bun_ast::{self, E, Expr, Loc, Log, Source, StoreRef};
+use bun_ast::expr::Store;
+use bun_ast::{self, E, Expr, ExprData, Loc, Log, Source, StoreRef};
 use bun_collections::HashMap;
-use bun_core::{self, StackCheck, handle_oom};
+use bun_core::{self, StackCheck};
 
 /// Tracks how a table or array came to exist, which decides whether later
 /// syntax may extend it. See "Table" and "Array of Tables" in the spec.
@@ -1125,13 +1126,11 @@ impl<'a, 'log> Scanner<'a, 'log> {
         };
         self.pos += 2;
 
-        let is_digit = |c: u8| -> bool {
-            match radix {
-                16 => c.is_ascii_hexdigit(),
-                8 => (b'0'..=b'7').contains(&c),
-                _ => c == b'0' || c == b'1',
-            }
+        let digit_value = |c: u8| {
+            let digit = bun_core::fmt::hex_digit_value(c).map(u64::from);
+            digit.filter(|&digit| digit < radix)
         };
+        let is_digit = |c: u8| digit_value(c).is_some();
 
         if !is_digit(self.peek()) {
             return Err(self.err(
@@ -1144,10 +1143,7 @@ impl<'a, 'log> Scanner<'a, 'log> {
         let mut overflow = false;
         loop {
             let c = self.peek();
-            if is_digit(c) {
-                let digit = u64::from(
-                    bun_core::fmt::hex_digit_value_u32(u32::from(c)).expect("checked by is_digit"),
-                );
+            if let Some(digit) = digit_value(c) {
                 value = match value.checked_mul(radix).and_then(|v| v.checked_add(digit)) {
                     Some(v) => v,
                     None => {
@@ -1220,12 +1216,11 @@ impl<'a, 'log> Scanner<'a, 'log> {
         end: usize,
         buf: &'b mut Option<ArenaVec<'a, u8>>,
     ) -> &'b mut ArenaVec<'a, u8> {
-        if buf.is_none() {
+        buf.get_or_insert_with(|| {
             let mut b: ArenaVec<'a, u8> = ArenaVec::with_capacity_in(end - start + 16, bump);
             b.extend_from_slice(&src[start..end]);
-            *buf = Some(b);
-        }
-        buf.as_mut().expect("just set")
+            b
+        })
     }
 
     /// Returns (decoded bytes, is_ascii). The content borrows the source
@@ -1734,8 +1729,11 @@ impl<'a, 'log> Parser<'a, 'log> {
     fn parse_root(&mut self) -> PResult<Expr> {
         let start = self.scanner.init_document()?;
 
-        let root = Expr::init(E::Object::default(), loc_of(start));
-        let root_ptr = root.data.e_object().expect("infallible: just constructed");
+        let root_ptr = Store::append(E::Object::default());
+        let root = Expr {
+            loc: loc_of(start),
+            data: ExprData::EObject(root_ptr),
+        };
 
         let mut current: StoreRef<E::Object> = root_ptr;
         loop {
@@ -1788,7 +1786,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                 None => {
                     if last && header == HeaderKind::ArrayOfTables {
                         let array = self.new_array(seg.pos, Kind::AotArray);
-                        let elem = self.append_aot_elem(array.1, seg.pos)?;
+                        let elem = self.append_aot_elem(array.1, seg.pos);
                         self.insert_key(cur, *seg, array.0)?;
                         cur = elem;
                     } else {
@@ -1872,7 +1870,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                                     " as a table",
                                 ));
                             }
-                            cur = self.append_aot_elem(arr, seg.pos)?;
+                            cur = self.append_aot_elem(arr, seg.pos);
                         } else {
                             // Descend into the most recent element.
                             let items = arr.items.as_slice();
@@ -1996,7 +1994,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                 }
                 ArrayItem::Value(token) => {
                     let value = self.parse_value(token)?;
-                    ptr.push(self.bump, value)?;
+                    ptr.push(self.bump, value);
                 }
             }
             match self
@@ -2057,8 +2055,11 @@ impl<'a, 'log> Parser<'a, 'log> {
     // ── table bookkeeping ──────────────────────────────────────────────────
 
     fn new_table(&mut self, pos: usize, kind: Kind) -> (Expr, StoreRef<E::Object>) {
-        let expr = Expr::init(E::Object::default(), loc_of(pos));
-        let ptr = expr.data.e_object().expect("infallible: just constructed");
+        let ptr = Store::append(E::Object::default());
+        let expr = Expr {
+            loc: loc_of(pos),
+            data: ExprData::EObject(ptr),
+        };
         self.meta.insert(
             ptr.as_ptr() as usize,
             Meta {
@@ -2070,8 +2071,11 @@ impl<'a, 'log> Parser<'a, 'log> {
     }
 
     fn new_array(&mut self, pos: usize, kind: Kind) -> (Expr, StoreRef<E::Array>) {
-        let expr = Expr::init(E::Array::default(), loc_of(pos));
-        let ptr = expr.data.e_array().expect("infallible: just constructed");
+        let ptr = Store::append(E::Array::default());
+        let expr = Expr {
+            loc: loc_of(pos),
+            data: ExprData::EArray(ptr),
+        };
         self.meta.insert(
             ptr.as_ptr() as usize,
             Meta {
@@ -2086,10 +2090,10 @@ impl<'a, 'log> Parser<'a, 'log> {
         &mut self,
         mut array: StoreRef<E::Array>,
         pos: usize,
-    ) -> PResult<StoreRef<E::Object>> {
+    ) -> StoreRef<E::Object> {
         let (elem, ptr) = self.new_table(pos, Kind::ArrayElem);
-        array.push(self.bump, elem)?;
-        Ok(ptr)
+        array.push(self.bump, elem);
+        ptr
     }
 
     fn insert_key(
@@ -2141,7 +2145,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                 continue;
             };
             let text = key.data.e_string().expect("a TOML key is a string");
-            keys.insert(handle_oom(text.string(self.bump)), value);
+            keys.insert(text.string(self.bump), value);
         }
         self.key_index.insert(address, keys);
     }

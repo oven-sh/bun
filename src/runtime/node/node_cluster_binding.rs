@@ -22,24 +22,15 @@ pub(crate) use crate::ipc::InternalMsgHolder;
 bun_output::declare_scope!(IPC, visible);
 
 // ArrayHashMap::new() is not const, so the global is lazily seeded on first
-// access via `child_singleton()`.
+// access via `with_child_singleton()`.
 // One for each JS thread: a `Strong` belongs to the VM that made it.
 #[thread_local]
-pub(crate) static CHILD_SINGLETON: bun_core::RacyCell<Option<InternalMsgHolder>> =
-    bun_core::RacyCell::new(None);
+pub(crate) static CHILD_SINGLETON: bun_ptr::JsCell<Option<InternalMsgHolder>> =
+    bun_ptr::JsCell::new(None);
 
-/// `&mut` to the (lazily-initialized) JS-thread singleton.
-///
-/// Centralises the `RacyCell<Option<_>> → &mut InternalMsgHolder` deref so the
-/// three host-fn callers stay safe at the call site (PORTING.md §Global mutable
-/// state). Callers must be on the JS thread and
-/// must not hold the borrow across a re-entrant `child_singleton()` call.
 #[inline]
-fn child_singleton<'a>() -> &'a mut InternalMsgHolder {
-    // SAFETY: `RacyCell::get` returns `*mut Option<_>` into this thread's
-    // storage, which outlives every caller on this thread. Aliasing: no caller uses its borrow after a call that
-    // can get here again.
-    unsafe { (*CHILD_SINGLETON.get()).get_or_insert_with(Default::default) }
+fn with_child_singleton<R>(f: impl FnOnce(&mut InternalMsgHolder) -> R) -> R {
+    CHILD_SINGLETON.with_mut(|singleton| f(singleton.get_or_insert_default()))
 }
 
 pub(crate) fn on_internal_message_child<'a>(
@@ -49,11 +40,13 @@ pub(crate) fn on_internal_message_child<'a>(
 ) -> JsResult<()> {
     bun_output::scoped_log!(IPC, "onInternalMessageChild");
     let global = cx.global();
-    let singleton = child_singleton();
-    // TODO: we should not create two jsc.Strong.Optional here. If absolutely necessary, a single Array. should be all we use.
-    singleton.worker = StrongOptional::create(worker.to_js(), global);
-    singleton.cb = StrongOptional::create(callback.to_js(), global);
-    for message in core::mem::take(&mut singleton.messages) {
+    let messages = with_child_singleton(|singleton| {
+        // TODO: we should not create two jsc.Strong.Optional here. If absolutely necessary, a single Array. should be all we use.
+        singleton.worker = StrongOptional::create(worker.to_js(), global);
+        singleton.cb = StrongOptional::create(callback.to_js(), global);
+        core::mem::take(&mut singleton.messages)
+    });
+    for message in messages {
         if let Some(message) = message.get() {
             handle_internal_message_child(global, message, JSValue::NULL)?;
         }
@@ -62,7 +55,7 @@ pub(crate) fn on_internal_message_child<'a>(
 }
 
 pub(crate) fn is_child_listening() -> bool {
-    child_singleton().is_ready()
+    with_child_singleton(|singleton| singleton.is_ready())
 }
 
 pub(crate) fn handle_internal_message_child(
@@ -82,11 +75,11 @@ pub(crate) fn handle_internal_message_child(
         crate::hw_exports::close_child_ipc(global);
     }
 
-    let singleton = child_singleton();
-    let Some((cb, worker)) = singleton.cb.get().zip(singleton.worker.get()) else {
+    let listener = with_child_singleton(|it| it.cb.get().zip(it.worker.get()));
+    let Some((cb, worker)) = listener else {
         // Queued messages drop their handle; the cluster listener is
         // installed before any handle-bearing reply can arrive.
-        singleton.enqueue(message, global);
+        with_child_singleton(|singleton| singleton.enqueue(message, global));
         return Ok(());
     };
     global.bun_vm().event_loop().run_callback(
@@ -171,8 +164,7 @@ pub(crate) fn send_helper_primary<'a>(
         if let Some(callback) = callback
             && !ipc_data.close_event_sent.get()
         {
-            let _ = q
-                .callbacks
+            q.callbacks
                 .put(seq, StrongOptional::create(callback.to_js(), global));
         }
         q.seq = seq.wrapping_add(1);
@@ -236,7 +228,7 @@ pub(crate) fn on_internal_message_primary<'a>(
 
 pub(crate) fn handle_internal_message_primary(
     global: &JSGlobalObject,
-    subprocess: &Subprocess<'_>,
+    subprocess: &Subprocess,
     message: JSValue,
 ) -> JsResult<()> {
     let Some(ipc_data) = subprocess.ipc() else {
@@ -251,13 +243,10 @@ pub(crate) fn handle_internal_message_primary(
 
     // TODO: investigate if "ack" and "seq" are observable and if they're not, remove them entirely.
     if let Some(p) = message.get(global, "ack")? {
-        if p.is_int32() {
-            let ack = p.as_int32();
+        if let Some(ack) = p.get_int32() {
             let entry = ipc_data.internal_msg_queue.with_mut(|q| {
                 let cb = q.callbacks.get(&ack).and_then(|s| s.get());
-                if q.callbacks.contains_key(&ack) {
-                    q.callbacks.swap_remove(&ack);
-                }
+                q.callbacks.swap_remove(&ack);
                 cb.zip(q.worker.get())
             });
             if let Some((cb, worker)) = entry {
@@ -410,13 +399,6 @@ pub(crate) fn cluster_raw_bind<'a>(
         use core::ffi::c_int;
         use core::net::{Ipv4Addr, Ipv6Addr};
 
-        let (is_udp, atype): (bool, i32) = match address_type {
-            BindAddressType::Udp(name) => (true, if name == b"udp6" { 6 } else { 4 }),
-            BindAddressType::Family(6.0) => (false, 6),
-            BindAddressType::Family(-1.0) => (false, -1),
-            BindAddressType::Family(_) | BindAddressType::Ignored(_) => (false, 4),
-        };
-
         use bun_uws::udp::raw::{bsd_close_socket, bsd_create_socket};
 
         fn create_and_bind(
@@ -451,9 +433,9 @@ pub(crate) fn cluster_raw_bind<'a>(
             Ok(fd)
         }
 
-        if atype == -1 {
+        fn bind_pipe(address: BindAddress<'_>) -> BindResult {
             let BindAddress::Text(path_bytes) = address else {
-                return Ok(BindResult::Errno(-(libc::EINVAL)));
+                return BindResult::Errno(-(libc::EINVAL));
             };
             let mut err: c_int = 0;
             // SAFETY: `path_bytes` is readable for its length, and `err` is a live local.
@@ -465,23 +447,22 @@ pub(crate) fn cluster_raw_bind<'a>(
                 )
             };
             if fd < 0 {
-                return Ok(BindResult::Errno(-err));
+                return BindResult::Errno(-err);
             }
-            return Ok(BindResult::Handle(BoundHandle {
+            BindResult::Handle(BoundHandle {
                 fd: fd as u64,
                 port: -1,
-            }));
+            })
         }
 
-        let family: c_int = if atype == 6 {
-            libc::AF_INET6
-        } else {
-            libc::AF_INET
-        };
-        let socktype: c_int = if is_udp {
-            libc::SOCK_DGRAM
-        } else {
-            libc::SOCK_STREAM
+        let (family, socktype) = match address_type {
+            BindAddressType::Udp(b"udp6") => (libc::AF_INET6, libc::SOCK_DGRAM),
+            BindAddressType::Udp(_) => (libc::AF_INET, libc::SOCK_DGRAM),
+            BindAddressType::Family(6.0) => (libc::AF_INET6, libc::SOCK_STREAM),
+            BindAddressType::Family(-1.0) => return Ok(bind_pipe(address)),
+            BindAddressType::Family(_) | BindAddressType::Ignored(_) => {
+                (libc::AF_INET, libc::SOCK_STREAM)
+            }
         };
 
         let bound = if let BindAddress::Text(addr_bytes) = address {

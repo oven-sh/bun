@@ -20,6 +20,7 @@ pub(super) fn find_text_replaced_by_bundling<'s>(
     atoms: &Interner<'s>,
     values_first_in_text: Vec<(ExprId, u8)>,
     counts_executions: bool,
+    may_hide_undefined: bool,
 ) -> Vec<ReplacedText> {
     let mut finder = Finder {
         hir,
@@ -31,6 +32,7 @@ pub(super) fn find_text_replaced_by_bundling<'s>(
         opened: FxHashSet::default(),
         defined_at_heads: FxHashSet::default(),
         values_first_in_text,
+        may_hide_undefined,
     };
     finder.add_branches_of_statements();
     let folded = match counts_executions {
@@ -62,6 +64,7 @@ struct Finder<'a, 's> {
     opened: FxHashSet<ExprId>,
     defined_at_heads: FxHashSet<ExprId>,
     values_first_in_text: Vec<(ExprId, u8)>,
+    may_hide_undefined: bool,
 }
 
 impl Finder<'_, '_> {
@@ -310,6 +313,7 @@ impl Finder<'_, '_> {
         let defined = decided.filter(|entry| match entry.1 {
             Decision::Data(_) | Decision::Constant(Constant::String(_)) => true,
             Decision::Constant(Constant::Number(number)) => number < 0.0,
+            Decision::Constant(Constant::Undefined) => self.may_hide_undefined,
             _ => false,
         });
         let values: Vec<ExprId> = self.values_first_in_text.iter().map(|it| it.0).collect();
@@ -386,7 +390,9 @@ impl Finder<'_, '_> {
                 first = kept;
             } else if let Ok(index) = values.binary_search_by_key(&first, |it| it.0) {
                 return Some(values[index].1);
-            } else if matches!(hir[first].kind, ExprKind::Ident(_) | ExprKind::Dot { .. })
+            } else if (matches!(hir[first].kind, ExprKind::Ident(_) | ExprKind::Dot { .. })
+                || (matches!(hir[first].kind, ExprKind::Call(_))
+                    && self.decisions.is_constant_in_bun_run(hir, first)))
                 && let Some(printed) = self.print(self.decisions.decision(first))
             {
                 return printed
@@ -648,15 +654,18 @@ impl Finder<'_, '_> {
             && written.is_some_and(|written| written != &printed[..])
         {
             let in_front = self.byte_at(start.wrapping_sub(1));
+            let behind = self.byte_at(self.hir[self.skip_type_assertions_around(expression)].end);
             if self.needs_parentheses(expression, &printed) {
                 printed = [b"(", &printed[..], b")"].concat();
             } else if printed.starts_with(b"-") && in_front == Some(b'-') {
                 printed.insert(0, b' ');
-            } else if printed.iter().all(u8::is_ascii_digit) {
-                let asserted = self.skip_type_assertions_around(expression);
-                if self.byte_at(self.hir[asserted].end) == Some(b'.') {
-                    printed.push(b' ');
-                }
+            } else if printed.iter().all(u8::is_ascii_digit) && behind == Some(b'.') {
+                printed.push(b' ');
+            }
+            if behind.is_some_and(|it| it.is_ascii_lowercase())
+                && !matches!(printed.last(), Some(b'"' | b')' | b']' | b'}'))
+            {
+                printed.push(b' ');
             }
             self.keep_apart_from_keyword(start);
             self.replace(start, end, printed.into_boxed_slice());
@@ -724,6 +733,9 @@ impl Finder<'_, '_> {
 
     fn print_data(&self, data: DataValue<'_>, printed: &mut Vec<u8>) -> Option<()> {
         match data {
+            DataValue::Undefined if self.may_hide_undefined => {
+                printed.extend_from_slice(b"(void 0)");
+            }
             DataValue::Undefined => printed.extend_from_slice(b"undefined"),
             DataValue::Null => printed.extend_from_slice(b"null"),
             DataValue::Boolean(value) => printed.extend_from_slice(value.to_string().as_bytes()),

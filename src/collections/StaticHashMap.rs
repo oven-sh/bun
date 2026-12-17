@@ -3,6 +3,8 @@
 
 use core::marker::PhantomData;
 
+use bun_core::LosslessFrom;
+
 // ──────────────────────────────────────────────────────────────────────────
 // Context trait — `.hash(k)` / `.eql(a, b)`
 // ──────────────────────────────────────────────────────────────────────────
@@ -68,12 +70,6 @@ const fn compute_shift(capacity: u64) -> u8 {
 #[inline]
 const fn compute_overflow(capacity: u64, shift: u8) -> u64 {
     (capacity / 10 + (63 - shift as u64 + 1)) << 1
-}
-
-/// Checked u64→usize narrowing for table indices.
-#[inline]
-fn to_idx(x: u64) -> usize {
-    usize::try_from(x).expect("int cast")
 }
 
 /// Total backing-array length for a `StaticHashMap` of the given capacity.
@@ -160,6 +156,7 @@ pub trait HashMapMixin<K: 'static, V: 'static, Ctx> {
     fn shift(&self) -> u8;
 
     /// Full backing slice (capacity + overflow).
+    #[cfg(test)]
     fn slice(&mut self) -> &mut [Entry<K, V>] {
         // The storage carries its exact length; the assert checks it stays
         // consistent with the `shift`-derived `capacity + overflow` size.
@@ -172,6 +169,7 @@ pub trait HashMapMixin<K: 'static, V: 'static, Ctx> {
         self.storage_mut()
     }
 
+    #[cfg(test)]
     fn put_assume_capacity(&mut self, key: K, value: V)
     where
         K: Copy,
@@ -198,7 +196,7 @@ pub trait HashMapMixin<K: 'static, V: 'static, Ctx> {
             value: V::default(),
         };
         let shift = self.shift();
-        let mut i = to_idx(it.hash >> shift);
+        let mut i = usize::lossless_from(it.hash >> shift);
 
         debug_assert!(it.hash != EMPTY_HASH);
 
@@ -232,6 +230,7 @@ pub trait HashMapMixin<K: 'static, V: 'static, Ctx> {
         }
     }
 
+    #[cfg(test)]
     fn get(&self, key: K) -> Option<V>
     where
         K: Copy,
@@ -241,7 +240,7 @@ pub trait HashMapMixin<K: 'static, V: 'static, Ctx> {
         let hash = Ctx::ctx_hash(&key);
         debug_assert!(hash != EMPTY_HASH);
 
-        for entry in &self.storage()[to_idx(hash >> self.shift())..] {
+        for entry in &self.storage()[usize::lossless_from(hash >> self.shift())..] {
             if entry.hash >= hash {
                 if !Ctx::ctx_eql(&entry.key, &key) {
                     return None;
@@ -255,7 +254,7 @@ pub trait HashMapMixin<K: 'static, V: 'static, Ctx> {
     fn has_with_hash(&self, key_hash: u64) -> bool {
         debug_assert!(key_hash != EMPTY_HASH);
 
-        for entry in &self.storage()[to_idx(key_hash >> self.shift())..] {
+        for entry in &self.storage()[usize::lossless_from(key_hash >> self.shift())..] {
             if entry.hash >= key_hash {
                 return entry.hash == key_hash;
             }
@@ -264,6 +263,7 @@ pub trait HashMapMixin<K: 'static, V: 'static, Ctx> {
         false
     }
 
+    #[cfg(test)]
     fn delete(&mut self, key: K) -> Option<V>
     where
         K: Copy + Default,
@@ -274,7 +274,7 @@ pub trait HashMapMixin<K: 'static, V: 'static, Ctx> {
         debug_assert!(hash != EMPTY_HASH);
 
         let shift = self.shift();
-        let mut i = to_idx(hash >> shift);
+        let mut i = usize::lossless_from(hash >> shift);
         loop {
             let entry = self.storage()[i];
             if entry.hash >= hash {
@@ -290,7 +290,7 @@ pub trait HashMapMixin<K: 'static, V: 'static, Ctx> {
 
         loop {
             let next = self.storage()[i + 1];
-            let j = to_idx(next.hash >> shift);
+            let j = usize::lossless_from(next.hash >> shift);
             if i < j || next.is_empty() {
                 break;
             }

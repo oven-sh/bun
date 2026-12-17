@@ -1,6 +1,5 @@
 use core::fmt;
 
-use bun_alloc::AllocError;
 use bun_collections::IntegerBitSet;
 use bun_core::strings;
 
@@ -441,16 +440,14 @@ impl Group {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct Token {
     pub(crate) tag: TokenTag,
     pub(crate) wildcard: Wildcard,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TokenTag {
-    #[default]
-    None,
     Gt,
     Gte,
     Lt,
@@ -476,7 +473,7 @@ impl Token {
         let version = &parsed.version;
         // Only read for `Wildcard::Major`, which is valid only when it is a written `x`, `X` or `*`.
         let wildcard_is_written = parsed.is_valid();
-        match self.tag {
+        let op = match self.tag {
             // Allows changes that do not modify the left-most non-zero element in the [major, minor, patch] tuple
             TokenTag::Caret => {
                 // https://github.com/npm/node-semver/blob/3a8a4309ae986c1967b3073ba88c9e69433d44cb/classes/range.js#L302-L353
@@ -551,7 +548,6 @@ impl Token {
                 }
                 return range;
             }
-            TokenTag::None => unreachable!(),
             TokenTag::Version => {
                 if self.wildcard != Wildcard::None {
                     return Range::init_wildcard(version.min(), self.wildcard, floor);
@@ -565,17 +561,13 @@ impl Token {
                     ..Default::default()
                 };
             }
-            _ => {}
-        }
-
-        // node-semver's `replaceXRange`
-        let op = match self.tag {
             TokenTag::Gt => RangeOp::Gt,
             TokenTag::Gte => RangeOp::Gte,
             TokenTag::Lt => RangeOp::Lt,
             TokenTag::Lte => RangeOp::Lte,
-            _ => unreachable!(),
         };
+
+        // node-semver's `replaceXRange`
         let (major, minor) = (version.major.unwrap_or(0), version.minor.unwrap_or(0));
         let first_of_partial = |tag: Tag| Comparator {
             op,
@@ -634,13 +626,13 @@ impl Range {
     }
 }
 
-pub fn parse(input: &[u8], sliced: SlicedString) -> Result<Group, AllocError> {
+pub fn parse(input: &[u8], sliced: SlicedString) -> Group {
     parse_with(input, sliced, Tag::default())
 }
 
 /// Like `parse`, but with node-semver's `includePrerelease`, for `satisfies_including_prerelease`.
 /// `1.x` starts at `1.0.0-0`, and `>1` at `2.0.0-0`.
-pub fn parse_including_prerelease(input: &[u8], sliced: SlicedString) -> Result<Group, AllocError> {
+pub fn parse_including_prerelease(input: &[u8], sliced: SlicedString) -> Group {
     parse_with(input, sliced, Tag::ZERO_PRE)
 }
 
@@ -651,14 +643,14 @@ enum Connective {
     Or,
 }
 
-fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, AllocError> {
+fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Group {
     let mut i: usize = 0;
     let mut list = Group::default();
     let mut tail = &mut list.head;
     let mut next_query = &mut tail.head.next;
     let mut appended = false;
 
-    let mut token = Token::default();
+    let mut tag: Option<TokenTag> = None;
 
     let mut skip_round;
     let mut connective = Connective::And;
@@ -678,19 +670,19 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
                 }
                 let or_equal = i < input.len() && input[i] == b'=';
                 i += or_equal as usize;
-                token.tag = match (c, or_equal) {
+                tag = Some(match (c, or_equal) {
                     (b'>', false) => TokenTag::Gt,
                     (b'>', true) => TokenTag::Gte,
                     (_, false) => TokenTag::Lt,
                     (_, true) => TokenTag::Lte,
-                };
+                });
 
                 while i < input.len() && input[i] == b' ' {
                     i += 1;
                 }
             }
             b'=' | b'v' => {
-                token.tag = TokenTag::Version;
+                tag = Some(TokenTag::Version);
                 no_operator = true;
                 i += 1;
                 while i < input.len() && input[i] == b' ' {
@@ -698,7 +690,7 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
                 }
             }
             b'~' => {
-                token.tag = TokenTag::Tilda;
+                tag = Some(TokenTag::Tilda);
                 i += 1;
 
                 if i < input.len() && input[i] == b'>' {
@@ -710,14 +702,14 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
                 }
             }
             b'^' => {
-                token.tag = TokenTag::Caret;
+                tag = Some(TokenTag::Caret);
                 i += 1;
                 while i < input.len() && input[i] == b' ' {
                     i += 1;
                 }
             }
             b'0'..=b'9' | b'X' | b'x' | b'*' => {
-                token.tag = TokenTag::Version;
+                tag = Some(TokenTag::Version);
                 no_operator = true;
             }
             b'|' => {
@@ -730,7 +722,7 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
                     i += 1;
                 }
                 connective = Connective::Or;
-                token.tag = TokenTag::None;
+                tag = None;
                 skip_round = true;
             }
             b'-' => {
@@ -748,7 +740,7 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
             }
             _ => {
                 i += 1;
-                token.tag = TokenTag::None;
+                tag = None;
                 after_comparator = false;
 
                 // skip tagged versions
@@ -766,7 +758,7 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
             let parse_result = Version::parse(sliced.sub(&input[i..]));
             // node-semver rejects the whole range for a number it cannot hold.
             if parse_result.validity == version::Validity::Overflow {
-                return Ok(Group::null_set());
+                return Group::null_set();
             }
             if !parse_result.is_valid() {
                 list.flags.set(Flags::SKIPPED);
@@ -778,8 +770,6 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
             if version.tag.has_pre() {
                 list.flags.set(Flags::PRE);
             }
-
-            token.wildcard = parse_result.wildcard;
 
             i += parse_result.len as usize;
             let rollback = i;
@@ -830,7 +820,7 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
             let range: Range = if hyphenate {
                 let second_parsed = Version::parse(sliced.sub(&input[i..]));
                 if second_parsed.validity == version::Validity::Overflow {
-                    return Ok(Group::null_set());
+                    return Group::null_set();
                 }
                 if !second_parsed.is_valid() {
                     list.flags.set(Flags::SKIPPED);
@@ -875,18 +865,18 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
                         },
                     },
                 }
-            } else if token.tag == TokenTag::None {
+            } else if let Some(tag) = tag {
+                let wildcard = parse_result.wildcard;
+                Token { tag, wildcard }.to_range(&parse_result, floor)
+            } else {
                 // No pending comparator token for this chunk, so skip it instead of
                 // emitting a comparator, the same way skipped tags like "boop" in
                 // "1.0.0 || boop" are ignored (any pending "||" is preserved). This
                 // covers a leading "--foo" (treat "--foo" the same as "-foo", example:
                 // foo/bar@1.2.3@--canary.24) as well as a dangling "-" after a skipped
                 // tag, like "1 || - foo".
-                token.wildcard = Wildcard::None;
                 list.flags.set(Flags::SKIPPED);
                 continue;
-            } else {
-                token.to_range(&parse_result, floor)
             };
 
             let first = &mut tail.head.range;
@@ -903,12 +893,11 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
             }
 
             connective = Connective::And;
-            token.wildcard = Wildcard::None;
             after_comparator = valid && input.get(rollback) == Some(&b' ');
         }
     }
 
-    Ok(list)
+    list
 }
 
 #[cfg(test)]
@@ -950,7 +939,7 @@ mod tests {
         ];
         for (text, expected) in cases {
             let bytes = text.as_bytes();
-            let group = parse(bytes, SlicedString::init(bytes, bytes)).unwrap();
+            let group = parse(bytes, SlicedString::init(bytes, bytes));
             assert_eq!(group.has_skipped(), expected, "{text:?}");
         }
     }

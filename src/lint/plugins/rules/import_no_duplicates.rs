@@ -423,7 +423,9 @@ fn merge_imports_fix<'a>(
     let mut newlines = [NextNewlines::default(), NextNewlines::default()];
     // oxlint only merges imports with the same written specifier and without attributes.
     let is_unmergeable = |it: &Import<'a>| {
-        it.spec() != first.spec() || it.attributes().is_some() || it.phase().is_some()
+        it.spec() != first.spec()
+            || it.attributes().is_some()
+            || it.phase() != ImportPhase::Evaluation
     };
     if tool == Tool::Oxlint && decls.iter().any(is_unmergeable)
         || first.namespace().is_some()

@@ -177,6 +177,7 @@ pub(crate) struct KeptCodeInput<'a, 's> {
     pub platform: Platforms,
     pub replaced: &'a [u32],
     pub runs_tests: bool,
+    pub may_let_in_nothing: bool,
 }
 
 fn text_of_function(application: &Files<'_>, file: FileId, function: FnId) -> Option<Range<u32>> {
@@ -323,7 +324,10 @@ pub(crate) fn find_uses_of_kept_code(input: &KeptCodeInput<'_, '_>) -> Option<Us
     let (letting_in, others): (Vec<_>, Vec<_>) =
         asking.partition(|(_, source)| source.builtins.uses().lets_in_what_nobody_names);
     let mut left_out = find_texts_left_out(input);
-    if letting_in.is_empty() || !(letting_in.iter()).all(|(file, _)| left_out.contains_key(file)) {
+    if letting_in.is_empty() && !input.may_let_in_nothing {
+        return None;
+    }
+    if !(letting_in.iter()).all(|(file, _)| left_out.contains_key(file)) {
         return None;
     }
     let mut found = UsesOfKeptCode::default();
@@ -1339,13 +1343,11 @@ impl<'a, 's> Walk<'a, 's> {
     }
 
     fn units_of(&mut self, file: FileId) -> &mut FileUnits {
-        if self.files[file.idx()].is_none() {
-            let units = self.scan(file);
-            self.files[file.idx()] = Some(Box::new(units));
+        if let Some(units) = &mut self.files[file.idx()] {
+            return units;
         }
-        self.files[file.idx()]
-            .as_mut()
-            .expect("the file was scanned")
+        let units = self.scan(file);
+        self.files[file.idx()].insert(Box::new(units))
     }
 
     fn note_import(&mut self, imported: Option<FileId>) {

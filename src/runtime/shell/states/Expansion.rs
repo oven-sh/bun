@@ -156,7 +156,7 @@ impl<'a> Expansion<'a> {
                     ast::Atom::Simple(s) => s,
                     ast::Atom::Compound(c) => &c.atoms[me.word_idx as usize],
                 };
-                let is_cmd_subst = Self::expand_simple_no_io(
+                let Some(sub) = Self::expand_simple_no_io(
                     &interp.envs[me.base.shell],
                     simple,
                     &mut me.current_out,
@@ -164,16 +164,12 @@ impl<'a> Expansion<'a> {
                     &mut me.has_quoted_empty,
                     true,
                     &mut interp.var_argv,
-                );
-                if !is_cmd_subst {
+                ) else {
                     me.word_idx += 1;
                     continue;
-                }
+                };
                 // ── Command substitution: spawn a Script with stdout piped
                 //    into a fresh owned buffer.
-                let ast::SimpleAtom::CmdSubst(sub) = simple else {
-                    unreachable!()
-                };
                 me.state = ExpansionState::CmdSubst { quoted: sub.quoted };
 
                 let shell = match interp.envs[me.base.shell].dupe_for_subshell() {
@@ -403,41 +399,28 @@ impl<'a> Expansion<'a> {
             pattern = Self::neutralize_glob_metachars(&me.current_out, &me.meta_offsets);
             cwd = interp.envs[me.base.shell].cwd().to_vec();
         }
-        let walker = match bun_glob::BunGlobWalkerZ::init_with_cwd(
+        let walker = bun_glob::BunGlobWalkerZ::init_with_cwd(
             &pattern,
             &cwd,
             bun_glob::walk::Options::default(),
             None,
-        ) {
-            Ok(Ok(w)) => w,
-            Ok(Err(e)) => {
-                interp.as_expansion_mut(this).state =
-                    ExpansionState::Err(Box::new(ShellErr::new_sys(&e)));
-                return Yield::Next(this);
-            }
-            Err(e) => {
-                interp.as_expansion_mut(this).state = ExpansionState::Err(Box::new(
-                    ShellErr::Custom(e.to_string().into_bytes().into()),
-                ));
-                return Yield::Next(this);
-            }
-        };
+        );
         ShellGlobTask::create_and_schedule(interp, this, walker);
         Yield::suspended()
     }
 
     /// Appends the no-IO expansion of
-    /// one [`ast::SimpleAtom`] to `out`. Returns `true` for `CmdSubst` so the
+    /// one [`ast::SimpleAtom`] to `out`. Returns a `CmdSubst` so the
     /// caller spawns a `Script` for it.
-    fn expand_simple_no_io(
+    fn expand_simple_no_io<'s, 'ast>(
         shell: &ShellExecEnv,
-        atom: &ast::SimpleAtom,
+        atom: &'s ast::SimpleAtom<'ast>,
         out: &mut Vec<u8>,
         meta_offsets: &mut Vec<u32>,
         has_quoted_empty: &mut bool,
         expand_tilde: bool,
         var_argv: &mut VarArgv,
-    ) -> bool {
+    ) -> Option<&'s ast::CmdSubst<'ast>> {
         match atom {
             ast::SimpleAtom::Text(txt) => out.extend_from_slice(txt),
             ast::SimpleAtom::QuotedEmpty => {
@@ -488,9 +471,9 @@ impl<'a> Expansion<'a> {
                     out.push(b'~');
                 }
             }
-            ast::SimpleAtom::CmdSubst(_) => return true,
+            ast::SimpleAtom::CmdSubst(sub) => return Some(sub),
         }
-        false
+        None
     }
 
     /// Flush `current_out` into `out`

@@ -6,7 +6,7 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "e565ef9f42b3b687fec9a9d90b7b2a758714e6f4";
+export const WEBKIT_VERSION = "d258c17536157edc9f46a8268f32ba209314f40f";
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.
@@ -33,10 +33,17 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { findAotSourceListProblems, handwrittenAotFiles } from "../aot-source-lists.ts";
 import type { EngineSources } from "../aot.ts";
-import { evaluateCMake, type CMakeEvaluation } from "../cmake.ts";
+import { evaluateCMake, evaluateGeneratorExpressions, type CMakeEvaluation } from "../cmake.ts";
 import type { Config } from "../config.ts";
 import { assert, BuildError } from "../error.ts";
-import { computeCpuTargetFlags, computeHardeningFlags, fuzzilliCoverageFlags, linuxIcuRoot } from "../flags.ts";
+import {
+  branchProtectionFlag,
+  computeCpuTargetFlags,
+  computeHardeningFlags,
+  fuzzilliCoverageFlags,
+  linuxIcuRoot,
+  usesBranchProtection,
+} from "../flags.ts";
 import { quote } from "../shell.ts";
 import {
   depBuildDir,
@@ -748,10 +755,16 @@ function webkitLists(wk: WebKitBuild): WebKitLists {
       variables: { ...variables, CMAKE_CURRENT_SOURCE_DIR: dir },
       includeMacros: { webkit_include_config_files_if_exists: "PlatformJSCOnly.cmake" },
     });
+    // What a C or C++ compile gets of the list: WebKit's lists have generator expressions where Swift gets another value.
+    const list = (variable: string): string[] =>
+      evaluated
+        .list(variable)
+        .map(item => evaluateGeneratorExpressions(item, ["C", "CXX"]))
+        .filter(item => item !== "");
     // A set: cmake takes a file a list names twice (bmalloc's TZoneLog.cpp on macOS) once.
     return {
-      paths: variable => [...new Set(evaluated.list(variable).map(p => resolve(dir, p)))],
-      values: variable => evaluated.list(variable),
+      paths: variable => [...new Set(list(variable).map(p => resolve(dir, p)))],
+      values: variable => list(variable),
     };
   };
   return { bmalloc: library(wk.BM), wtf: library(join(wk.WTF, "wtf")), jsc: library(wk.JSC) };
@@ -910,6 +923,7 @@ function icuBuild(wk: WebKitBuild): string[] {
         ...(cfg.sysroot !== undefined ? [`--sysroot=${cfg.sysroot}`] : []),
         ...computeCpuTargetFlags(cfg),
         ...computeHardeningFlags(cfg),
+        ...(usesBranchProtection(cfg) ? [branchProtectionFlag] : []),
       ],
       desc: "ICU (hardened-icu.sh)",
     });
@@ -2241,6 +2255,7 @@ export const webkit: Dependency = {
       const symbols = [
         ...(cfg.guardedPages ? ["JSC__AOT__mapsGuardedPages"] : []),
         ...(!cfg.executeOnlyStart ? ["JSC__AOT__startsOnlyWhereItsFileCanBeRead"] : []),
+        ...(usesBranchProtection(cfg) ? ["JSC__AOT__usesBranchTargetIdentification"] : []),
       ];
       const requireDefined = symbols.length > 0 ? { lib: wkLib(cfg, "JavaScriptCore"), symbols } : undefined;
       return { libs, includes, files, ...(requireDefined && { requireDefined }) };

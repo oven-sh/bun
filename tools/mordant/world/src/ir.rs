@@ -35,6 +35,23 @@ pub struct Span {
     pub expn: Expn,
 }
 
+impl Span {
+    pub fn contains(self, at: u32) -> bool {
+        (self.lo..self.hi).contains(&at)
+    }
+
+    pub fn is_within(self, lo: u32, hi: u32) -> bool {
+        lo <= self.lo && self.hi <= hi
+    }
+}
+
+impl Syntax {
+    /// The code around `at` that a feature, a profile or a flag can leave out.
+    pub fn set_around(&self, at: u32) -> impl Iterator<Item = &Gated> {
+        (self.gated.iter()).filter(move |it| it.by == Gate::Setting && it.at.contains(at))
+    }
+}
+
 macro_rules! flags {
     ($name:ident { $($(#[$m:meta])* $flag:ident = $bit:literal,)* }) => {
         #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -81,8 +98,13 @@ flags!(DefFlags {
     MUTABLE_STATIC = 6,
     THREAD_LOCAL = 7,
     COLD = 8,
-    /// Another crate can call the function, or build the type or change a field of it.
+    /// Another crate can call the function, name the static, or build the type or change a field of it.
     PUBLIC = 9,
+    INLINE_ALWAYS = 10,
+    TRACK_CALLER = 11,
+    TARGET_FEATURE = 12,
+    /// A trait without `dyn` values, or a method that they lack.
+    NO_DYN = 13,
 });
 
 flags!(TyFlags {
@@ -107,6 +129,7 @@ facts! {
     pub struct Header {
         pub krate: String,
         pub target: String,
+        pub pointer_bits: u8,
         /// The section of the baseline file that the unit's findings count in.
         pub section: String,
         pub is_test: bool,
@@ -123,6 +146,73 @@ facts! {
         pub span: Span,
         pub lint: Sym,
         pub level: Level,
+    }
+
+    /// What a file says before `#[cfg]` and macros are applied.
+    #[derive(Clone, Debug)]
+    pub struct Syntax {
+        pub file: Sym,
+        /// Whether a [`Gate::Setting`] can leave the whole file out.
+        pub is_optional: bool,
+        pub gated: Box<[Gated]>,
+        /// Where the enums are named that have a gated variant.
+        pub open_enums: Box<[u32]>,
+        pub macro_calls: Box<[MacroCall]>,
+        pub macros: Box<[MacroDef]>,
+        pub branches: Box<[Branch]>,
+        /// For each name that several functions have, where it is declared.
+        pub namesakes: Box<[Box<[u32]>]>,
+        /// Where a name is written whose meaning a [`Gate::Setting`] chooses among imports.
+        pub chosen_names: Box<[u32]>,
+        /// The path of what an import with such a name brings in, and whether it is exported again.
+        pub chosen_items: Box<[(Sym, bool)]>,
+    }
+
+    /// Code that not every build has.
+    #[derive(Clone, Debug)]
+    pub struct Gated {
+        pub at: Span,
+        pub by: Gate,
+        pub what: GatedCode,
+        /// The functions, constants, statics and imports in it. For tokens, every name.
+        pub declares: Box<[Sym]>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    pub enum Gate {
+        /// The other targets show what the code does.
+        Platform,
+        /// A feature, a profile or a flag.
+        Setting,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum GatedCode {
+        Import,
+        Module,
+        /// Some part of a group of tokens for a macro.
+        Tokens,
+        Other,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct MacroCall {
+        pub name: Sym,
+        pub at: Span,
+        pub given: Box<[Sym]>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct MacroDef {
+        pub name: Sym,
+        pub body: Span,
+    }
+
+    /// An `if`, `while`, `match`, `let else`, guard, `&&` or `||`.
+    #[derive(Clone, Debug)]
+    pub struct Branch {
+        pub condition: Span,
+        pub decides: Span,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -168,7 +258,8 @@ facts! {
         Slice(item: Ty),
         FnDef(def: Def, args: Box<[Arg]>),
         FnPtr(inputs: Box<[Ty]>, output: Ty),
-        Closure(def: Def, captures: Box<[Ty]>),
+        /// With the arguments of the function that it is written in.
+        Closure(def: Def, captures: Box<[Ty]>, args: Box<[Arg]>),
         Dyn(principal: Option<Def>),
         Param(name: Sym),
         /// An associated type that depends on a parameter.
@@ -225,8 +316,16 @@ facts! {
         pub trait_args: Box<[Arg]>,
         pub self_ty: Ty,
         pub is_negative: bool,
-        /// The trait's associated types, and what they are here.
-        pub assoc_tys: Box<[(Def, Ty)]>,
+        pub assoc_tys: Box<[AssocTy]>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct AssocTy {
+        /// The trait's item.
+        pub item: Def,
+        /// The item of the impl, or of the trait for a default, whose parameters `ty` names.
+        pub owner: Def,
+        pub ty: Ty,
     }
 
     /// The parameters of an item of any crate that has some, or that is in an impl or a trait.
@@ -238,7 +337,7 @@ facts! {
         /// In the order of the arguments, so those of what is around the item come first.
         pub params: Box<[Sym]>,
         /// A trait and its arguments, of which the first is the type that implements it.
-        /// Supertraits are listed too, `Sized` is not.
+        /// Supertraits are listed too, `Sized` is not. A trait lists those of its associated types.
         pub bounds: Box<[(Def, Box<[Arg]>)]>,
     }
 
@@ -307,7 +406,7 @@ facts! {
 
     #[derive(Clone, Debug)]
     pub enum Term {
-        Goto(to: Block),
+        Goto(to: Block, decided_by: Option<Decided>),
         Switch { on: Operand, arms: Box<[(u128, Block)]>, otherwise: Block, },
         Return,
         Unreachable,
@@ -316,6 +415,13 @@ facts! {
         Assert { cond: Operand, expected: bool, kind: AssertKind, to: Block, },
         /// A `yield` or inline assembly.
         Opaque(to: Box<[Block]>),
+    }
+
+    /// A switch on a constant, of which the facts keep the arm that is taken.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Decided {
+        pub condition: Span,
+        pub value: u128,
     }
 
     #[derive(Clone, Debug)]
@@ -377,8 +483,8 @@ facts! {
         Unknown,
         /// The bits of an integer, `bool`, `char`, float or address.
         Int(bits: u128),
-        /// The first bytes of a string or a byte string, and its length.
-        Bytes(start: Box<[u8]>, len: u64),
+        /// The first bytes of a string or a byte string, its length and a hash of all of it.
+        Bytes(start: Box<[u8]>, len: u64, hash: u64),
         Adt(def: Def, variant: u32, fields: Box<[Value]>),
         /// A tuple or an array.
         List(items: Box<[Value]>),

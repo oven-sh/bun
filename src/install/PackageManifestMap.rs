@@ -20,8 +20,6 @@ pub enum Value {
 }
 
 impl Value {
-    bun_core::enum_unwrap!(pub Value, Manifest => fn manifest / manifest_mut -> npm::PackageManifest);
-
     fn with_freshness(&mut self) -> Option<(&mut npm::PackageManifest, Freshness)> {
         match self {
             Value::Manifest(m) => Some((m, Freshness::Fresh)),
@@ -83,13 +81,8 @@ impl PackageManifestMap {
         )
     }
 
-    pub(crate) fn insert(
-        &mut self,
-        name_hash: PackageNameHash,
-        manifest: npm::PackageManifest,
-    ) -> Result<(), bun_alloc::AllocError> {
+    pub(crate) fn insert(&mut self, name_hash: PackageNameHash, manifest: npm::PackageManifest) {
         self.hash_map.insert(name_hash, Value::Manifest(manifest));
-        Ok(())
     }
 
     pub(crate) fn by_name_hash(
@@ -112,14 +105,13 @@ impl PackageManifestMap {
         }
     }
 
-    /// `by_name_hash` without the disk fallback, so callers holding
-    /// `&mut PackageManager` can borrow only `pm.manifests`.
+    /// `by_name_hash` without the disk fallback.
     pub(crate) fn by_name_hash_in_memory(
-        &mut self,
+        &self,
         name: &[u8],
         name_hash: PackageNameHash,
-    ) -> Option<&mut npm::PackageManifest> {
-        match self.hash_map.get_mut(&name_hash)? {
+    ) -> Option<&npm::PackageManifest> {
+        match self.hash_map.get(&name_hash)? {
             Value::Manifest(m) if m.name() == name => Some(m),
             _ => None,
         }
@@ -162,18 +154,11 @@ impl PackageManifestMap {
                         return None;
                     }
                 }
-                // Compute the demote decision first without holding a borrow
-                // that escapes the fn.
-                let demote = matches!(
-                    value_ptr,
-                    Value::Manifest(m)
-                        if needs_extended_manifest && !m.pkg.has_extended_manifest()
-                );
-                if demote {
-                    let Value::Manifest(m) = core::mem::replace(value_ptr, Value::NotFound) else {
-                        unreachable!()
-                    };
-                    *value_ptr = Value::Expired(m);
+                if let Value::Manifest(m) = value_ptr
+                    && needs_extended_manifest
+                    && !m.pkg.has_extended_manifest()
+                {
+                    *value_ptr = Value::Expired(core::mem::take(m));
                 }
                 value_ptr.with_freshness()
             }

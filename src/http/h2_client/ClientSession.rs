@@ -141,14 +141,11 @@ pub(super) fn stream_mut<'a>(ptr: *mut Stream) -> &'a mut Stream {
     unsafe { &mut *ptr }
 }
 
-/// Shared variant of [`stream_mut`]. Returns a [`bun_ptr::ParentRef`] so the
-/// shared deref goes through the safe `Deref` impl instead of an open-coded
-/// raw-ptr reborrow; same INVARIANT as [`stream_mut`] (heap-boxed, owned by
-/// `streams`, HTTP-thread-only) ⇒ the stream outlives the handle. Mirrors
-/// [`crate::http_context::HTTPContext::h2_session_ref`].
+/// Shared variant of [`stream_mut`].
 #[inline(always)]
-fn stream_ref(ptr: *const Stream) -> bun_ptr::ParentRef<Stream> {
-    bun_ptr::ParentRef::from(NonNull::new(ptr.cast_mut()).expect("streams entry is non-null"))
+fn stream_ref<'a>(ptr: *const Stream) -> &'a Stream {
+    // SAFETY: see the INVARIANT of `stream_mut`.
+    unsafe { &*ptr }
 }
 
 impl ClientSession {
@@ -449,7 +446,7 @@ impl ClientSession {
 
     #[inline]
     pub(crate) fn queue(&mut self, bytes: &[u8]) {
-        let _ = self.write_buffer.write(bytes);
+        self.write_buffer.write(bytes);
     }
 
     pub(crate) fn write_frame(
@@ -477,7 +474,7 @@ impl ClientSession {
         super::live_streams.fetch_add(1, Ordering::Relaxed);
         self.next_stream_id = self.next_stream_id.saturating_add(2);
         let stream_ref = stream_mut(stream);
-        let _ = self.streams.put(stream_ref.id, owned);
+        self.streams.put(stream_ref.id, owned);
         client.carrier = Carrier::H2(NonNull::from(&mut *stream_ref));
         client.flags.protocol = Protocol::Http2;
         client.allow_retry = false;

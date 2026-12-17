@@ -176,7 +176,7 @@ impl Transport for Programs {
         if !self.send(write) {
             program.connection.end(closed());
         }
-        let timeout = call.timeout_seconds.map(|seconds| {
+        let timeout = call.method.timeout_seconds().map(|seconds| {
             let for_tests = bun_core::env_var::BUN_DEBUG_TEST_CONTENT_MAPPER_TIMEOUT_MS.get();
             match for_tests.filter(|_| seconds > 0) {
                 Some(milliseconds) => Duration::from_millis(milliseconds),
@@ -229,7 +229,7 @@ fn run_io_thread(inbox: &Guarded<Inbox>) {
     // `Output`'s writers are per-thread state, and this thread isn't from Bun's pool. So are the bounds of the stack,
     // which the JSON parser asks for.
     Output::Source::configure_thread();
-    let mini = mini_event_loop::init_global(None);
+    let mini = mini_event_loop::init_global();
     let event_loop = EventLoopHandle::init_mini(mini);
     inbox.lock().event_loop = Some(LoopToWake(core::ptr::from_ref(event_loop.loop_())));
     let mut children: Vec<AliasableBox<Child>> = Vec::new();

@@ -90,7 +90,7 @@ impl Small {
                 .chain(call)
                 .chain(bind)
                 .collect();
-            blocks[at].term = Term::Goto(first_block);
+            blocks[at].term = Term::Goto(first_block, None);
             locals.extend(small.locals.iter().map(|it| {
                 LocalDecl {
                     ty: actual
@@ -109,7 +109,7 @@ impl Small {
                 if let Term::Return = data.term {
                     let result = assign(dest.clone(), Operand::Move(Place::local(first_local)));
                     data.stmts = data.stmts.iter().cloned().chain([result]).collect();
-                    data.term = Term::Goto(to);
+                    data.term = Term::Goto(to, None);
                 }
                 blocks.push(data);
                 stacks.push(stack.clone());

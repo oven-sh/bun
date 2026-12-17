@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir, testsAtOnce } from "harness";
+import { rm } from "node:fs/promises";
 import { availableParallelism } from "os";
 import { join } from "path";
+import { isHardened, locksEnvironment } from "../aot/hardened";
 import { unsupported } from "../aot/harness/compiler";
+import { canTrim } from "./compile-trim-features";
 
 const TIMEOUT = 120_000;
 
@@ -261,4 +264,143 @@ ${text}.on("exit", code => console.log("exit", code));
       TIMEOUT,
     );
   },
+);
+
+// `__dirname` is the folder of the sources at the build. Without --aot the executable doesn't know that folder.
+test.concurrent.each(unsupported ? [[]] : [[], ["--aot"]])(
+  "fork() in an executable with { cwd: __dirname } and a file that the executable holds %p",
+  async (...flags: string[]) => {
+    using source = tempDir("compile-fork-dirname", {
+      "main.cjs": `const child = require("node:child_process").fork("./kid.cjs", [], { cwd: __dirname });
+child.on("exit", code => console.log("exit", code));
+`,
+      "kid.cjs": `console.log("kid");\nprocess.disconnect();\n`,
+    });
+    using elsewhere = tempDir("compile-fork-elsewhere", {});
+    const executable = join(String(elsewhere), isWindows ? "app.exe" : "app");
+    await using build = Bun.spawn({
+      cmd: [bunExe(), "build", "--compile", ...flags, "./main.cjs", "./kid.cjs", "--outfile", executable],
+      cwd: String(source),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [built, warned, code] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
+    if (code !== 0) throw new Error(built + warned);
+    const run = async () => {
+      await using proc = Bun.spawn({
+        cmd: [executable],
+        cwd: String(elsewhere),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    };
+    expect(await run()).toEqual({ stdout: "kid\nexit 0\n", stderr: "", exitCode: 0 });
+    await rm(join(String(source), "kid.cjs"));
+    const { stdout, stderr, exitCode } = await run();
+    if (flags.includes("--aot")) {
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "kid\nexit 0\n", stderr: "", exitCode: 0 });
+    } else {
+      // The file is missing from a folder that may have nothing to do with the build.
+      expect(stdout).not.toContain("kid\n");
+      expect(stdout).toContain("exit 1\n");
+    }
+  },
+  TIMEOUT,
+);
+
+test.concurrent.each(unsupported ? [[]] : [[], ["--aot"]])(
+  "fork() in an executable with a folder below __dirname as cwd starts the file of that folder %p",
+  async (...flags: string[]) => {
+    const kid = (name: string) => `console.log(${JSON.stringify(name)});\nprocess.disconnect();\n`;
+    using source = tempDir("compile-fork-below-dirname", {
+      "src/main.cjs": `const cwd = require("node:path").join(__dirname, "workers");
+const child = require("node:child_process").fork("./kid.cjs", [], { cwd });
+child.on("exit", code => console.log("exit", code));
+`,
+      "src/kid.cjs": kid("kid"),
+      "src/workers/kid.cjs": kid("kid of workers"),
+    });
+    using elsewhere = tempDir("compile-fork-elsewhere", {});
+    const executable = join(String(elsewhere), isWindows ? "app.exe" : "app");
+    const entries = ["./src/main.cjs", "./src/kid.cjs", "./src/workers/kid.cjs"];
+    await using build = Bun.spawn({
+      cmd: [bunExe(), "build", "--compile", ...flags, ...entries, "--outfile", executable],
+      cwd: String(source),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [built, warned, code] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
+    if (code !== 0) throw new Error(built + warned);
+    await Promise.all(entries.map(entry => rm(join(String(source), entry))));
+    await using proc = Bun.spawn({
+      cmd: [executable],
+      cwd: String(elsewhere),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "kid of workers\nexit 0\n", stderr: "", exitCode: 0 });
+  },
+  TIMEOUT,
+);
+
+test.concurrent.each([
+  [],
+  ...(unsupported ? [] : [["--aot"]]),
+  // A hardened Bun refuses --no-compile-runtime and --aot-program-file.
+  ...(unsupported || isHardened ? [] : [["--no-compile-runtime", "--aot"]]),
+  ...(canTrim ? [["--trim"]] : []),
+])(
+  "fork() in an executable prefers a script that it can run to an embedded file whose path ends the same %p",
+  async (...flags: string[]) => {
+    const kid = (name: string) => `console.log(${JSON.stringify(name)});\nprocess.disconnect();\n`;
+    using dir = tempDir("compile-fork-same-ending", {
+      "src/main.js": `import { fork } from "node:child_process";
+import { once } from "node:events";
+for (const [script, cwd] of [
+  ["scripts/build", "js"],
+  ["scripts/build.js", "js"],
+  ["scripts/build/", "js"],
+  ["./build", "js/scripts"],
+  ["build", "js/scripts"],
+  ["scripts/build", "ts"],
+  ["scripts/build.js", "ts"],
+  ["scripts/build", "other"],
+]) console.log("exit", (await once(fork(script, [], { cwd }), "exit"))[0]);
+`,
+      "src/scripts/build.js": kid("embedded"),
+      "js/scripts/build.js": kid("js"),
+      "ts/scripts/build.ts": kid("ts"),
+      "other/scripts/build.json": "{}",
+      "other/scripts/build.js/README": "",
+    });
+    const isProgramFile = flags.includes("--no-compile-runtime");
+    const executable = join(String(dir), isProgramFile ? "app.aot" : isWindows ? "app.exe" : "app");
+    await using build = Bun.spawn({
+      cmd: [bunExe(), "build", "--compile", ...flags, "./main.js", "./scripts/build.js", "--outfile", executable],
+      cwd: join(String(dir), "src"),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [built, warned, code] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
+    if (code !== 0) throw new Error(built + warned);
+    const cmd = isProgramFile ? [bunExe(), "--aot-program-file", executable] : [executable];
+    await using proc = Bun.spawn({ cmd, cwd: String(dir), env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const canRunScript = isProgramFile || (flags.length === 0 && !locksEnvironment);
+    const started = canRunScript ? ["js", "js", "js", "js", "js", "ts", "ts", "embedded"] : Array(8).fill("embedded");
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: started.map(name => `${name}\nexit 0\n`).join(""),
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+  TIMEOUT,
 );

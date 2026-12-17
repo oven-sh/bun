@@ -19,7 +19,7 @@ use bun_alloc::{ArenaBox, vec_from_iter_in};
 use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use smallvec::SmallVec;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::hint::cold_path;
 use std::marker::PhantomData;
@@ -642,6 +642,8 @@ pub enum TypeData<'s> {
         source: TypeId,
         mapped: TypeId,
         of: TypeId,
+        /// See `Checker::reverse_mapped_type_of_second_pass`.
+        is_of_second_pass: bool,
     },
     /// A deferred `check extends E ? X : Y`.
     Cond {
@@ -743,8 +745,11 @@ bitflags::bitflags! {
         /// Set on a member that a class or an interface inherited, if the member's mapper maps to type references with so
         /// many levels that instantiating them might reach the limit of depth. See `compose_for_member`.
         const HAS_DEEP_MAPPER = 1 << 19;
-        /// What `THISLESS` and `HAS_DEEP_MAPPER` say doesn't distinguish two copies of a member.
-        const OF_INHERITANCE = Self::THISLESS.bits() | Self::HAS_DEEP_MAPPER.bits();
+        /// Set on a mapped type's property that the static side of a class inherited. `resolveAnonymousTypeMembers`
+        /// instantiates that symbol, not the base type. See `type_of_inherited_mapped_prop`.
+        const MAPPED_STATIC = 1 << 20;
+        /// What these say doesn't distinguish two copies of a member.
+        const OF_INHERITANCE = Self::THISLESS.bits() | Self::HAS_DEEP_MAPPER.bits() | Self::MAPPED_STATIC.bits();
         /// A property without any of these is accessible everywhere except through `super`
         /// (`checkPropertyAccessibilityAtLocation`). For accessors it depends on which accessor is
         /// used, so they're always inspected.
@@ -922,7 +927,8 @@ pub struct Shape<'s> {
     /// For a type created by `getInstantiationExpressionType`.
     pub instantiation_expression: Option<InstantiationExpression>,
     /// `t.target` of an instantiation of such a type. `getObjectTypeInstantiation` instantiates the
-    /// members of the type as created.
+    /// members of the type as created. Also of an instantiation of a type whose signature has
+    /// `inferredTypeParameters`, which has no `mapper`.
     pub instantiation_target: Option<TypeId>,
     /// For a type created by `createDefaultPropertyWrapperForModule`: `originalSymbol`, the module,
     /// which is the `Parent` of its `default`.
@@ -1151,6 +1157,18 @@ impl<'s> StoredShape<'s> {
 }
 
 impl<'s> TypeData<'s> {
+    #[inline]
+    pub fn is_reference_or_type_literal(&self) -> bool {
+        matches!(
+            self,
+            TypeData::Ref { .. }
+                | TypeData::Anon {
+                    origin: Origin::TypeLiteral(..),
+                    ..
+                }
+        )
+    }
+
     /// `arena` must belong to the calling thread.
     #[inline]
     pub fn synth_in(shape: Shape<'s>, arena: &'s Arena) -> TypeData<'s> {
@@ -1171,8 +1189,6 @@ pub struct Listed<'s> {
     /// `TypeId::UNRESOLVED` means none.
     properties_of: TypeId,
     pub literal: Literalness,
-    /// True if `Shape::symbol_declared_at` was `Some`.
-    pub has_symbol_declared_at: bool,
     /// True if the `Shape` was plain (`Shape::is_plain`).
     is_plain: bool,
     /// True if the lists belong to a `Shape` that's stored elsewhere (`Listed::lent_by`).
@@ -1256,7 +1272,6 @@ impl<'s> From<Shape<'s>> for Listed<'s> {
             index: ListedItems::own(shape.index.into()),
             properties_of: shape.properties_of.unwrap_or(TypeId::UNRESOLVED),
             literal: shape.literal,
-            has_symbol_declared_at: shape.symbol_declared_at.is_some(),
             is_lent: false,
         }
     }
@@ -1278,7 +1293,6 @@ impl<'s> Listed<'s> {
             index: ListedItems::lent(shape.index()),
             properties_of: shape.properties_of().unwrap_or(TypeId::UNRESOLVED),
             literal: shape.literal,
-            has_symbol_declared_at: shape.symbol_declared_at.is_some(),
             is_lent: true,
         }
     }
@@ -1340,10 +1354,13 @@ pub enum Literalness {
     /// The attributes of a JSX element. Names that contain a hyphen are ignored.
     JsxAttributes,
     /// An object literal checked without its context-sensitive functions
-    /// (`ObjectFlagsNonInferrableType`). With no members and no symbol, it's such a function
-    /// (`anyFunctionType`). With one call signature and nothing else, it's such a function without
-    /// context-sensitive parameters, retained for its return type (`returnOnlyType`).
+    /// (`ObjectFlagsNonInferrableType`), with or without a spread.
     Partial,
+    /// What `getWidenedTypeOfObjectLiteral` makes of such a literal: still non-inferrable, but no object literal type.
+    WidenedPartial,
+    /// Such a function (`anyFunctionType`). With a call signature, it's one without context-sensitive
+    /// parameters, retained for its return type (`returnOnlyType`).
+    SkippedFunction,
     /// The type implied by a binding pattern, used as the contextual type of its initializer
     /// (`patternForType`). No expression has it.
     Pattern,
@@ -1389,15 +1406,14 @@ impl Literalness {
         )
     }
 
-    /// `Shape::literal` and `Shape::is_regular` of what `getWidenedTypeOfObjectLiteral` makes of it.
+    /// `Shape::literal` of what `getWidenedTypeOfObjectLiteral` makes of it.
     #[inline]
-    pub fn widened(self) -> (Literalness, bool) {
+    pub fn widened(self) -> Literalness {
         match self {
-            // `ObjectFlagsNonInferrableType` stays.
-            Literalness::Partial => (Literalness::Partial, true),
+            Literalness::Partial => Literalness::WidenedPartial,
             // `t.symbol` stays.
-            Literalness::SyntheticDefaultLiteral => (Literalness::SyntheticDefault, false),
-            _ => (Literalness::No, false),
+            Literalness::SyntheticDefaultLiteral => Literalness::SyntheticDefault,
+            _ => Literalness::No,
         }
     }
 
@@ -1761,7 +1777,9 @@ bitflags::bitflags! {
         /// has another type. The same goes for a conditional type that stores an alias, because
         /// `getConditionalTypeInstantiation` looks it up under the key without one, for a conditional
         /// type with `TypeData::Cond::tail_of`, and for a union with
-        /// `Provenance::has_other_instantiation`.
+        /// `Provenance::has_other_instantiation`. Instantiation doesn't change a type literal, a
+        /// function type or a mapped type with `Provenance::has_other_instantiation`, but the first
+        /// one resolves names in it (`Checker::instantiate_below_import_type_arguments`).
         const HAS_OTHER_INSTANTIATION = 256;
         /// An intersection of object types that are each their own apparent type. That covers every object type except
         /// a mapped type with type variables, which `getResolvedApparentTypeOfMappedType` may replace. They don't all
@@ -1769,6 +1787,8 @@ bitflags::bitflags! {
         const HAS_ONLY_OWN_APPARENT_TYPES = 1024;
         /// The type of an enum used as a value.
         const IS_ENUM_OBJECT = 2048;
+        /// It's the type of a function or of an object literal, widened or not, or it's built from one.
+        const HAS_FUNCTION_OR_LITERAL = 4096;
     }
 }
 
@@ -1796,7 +1816,8 @@ pub struct Provenance<'s> {
     /// return it unchanged, because it doesn't compare any alias with `alias`, and `getUnionTypeEx`
     /// of the one type is that type. Also for a union or an intersection with a constituent that has
     /// `ObjectFlags::HAS_OTHER_INSTANTIATION`, if `alias` has no type arguments and isn't declared at
-    /// the top level of a file (`isNonGenericTopLevelType`).
+    /// the top level of a file (`isNonGenericTopLevelType`). Also for a type below the type arguments
+    /// of an import type that references none of the type parameters in scope.
     pub has_other_instantiation: bool,
 }
 
@@ -2170,8 +2191,8 @@ impl FirstRequest {
 pub struct TypeRecord<'s> {
     created: OwnedTypeKey<'s>,
     /// A union or an intersection without type variables whose alias type arguments could contain
-    /// some: `type Brand<T> = number & {}`. `instantiateTypeWithAlias` instantiates it, and
-    /// `couldContainTypeVariables` is false for it.
+    /// some, or have `ObjectFlags::HAS_OTHER_INSTANTIATION`: `type Brand<T> = number & {}`.
+    /// `instantiateTypeWithAlias` instantiates it, and `couldContainTypeVariables` is false for it.
     has_type_variables_in_alias_only: bool,
     /// See `Types::mark_from_type_node`.
     is_from_type_node: AtomicBool,
@@ -2967,6 +2988,12 @@ pub struct OwnStore<'s> {
     ranks: LocalVec<Rank, &'s Arena>,
     /// `Types::serial` of each of `types`. Empty without `TypeStore::number_types`.
     serials: LocalVec<u32, &'s Arena>,
+    /// `TypeStore::creations` for `types`, sorted by id.
+    creations: RefCell<Vec<(TypeId, CallSpan)>>,
+    /// See `Types::enter_call`.
+    call_in_progress: Cell<CallSpan>,
+    /// Every type that the task creates gets a `Types::creation`.
+    pub(crate) notes_every_creation: bool,
     /// Ids the task has reserved but not used yet, by pool (`ID_POOLS`). Only used with
     /// `Sharing::Publishes`.
     ids: [Cell<Placeholders<'s>>; ID_POOLS],
@@ -3002,6 +3029,9 @@ impl<'s> OwnStore<'s> {
             summaries,
             ranks: LocalVec::new_in(arena),
             serials: LocalVec::new_in(arena),
+            creations: RefCell::default(),
+            call_in_progress: Cell::new(CallSpan::NONE),
+            notes_every_creation: false,
             unimported_files: Bits(Vec::new()),
             may_bind: false,
             private_bodies: FxHashMap::default(),
@@ -3059,6 +3089,9 @@ impl<'s> OwnStore<'s> {
             summaries,
             ranks,
             serials,
+            creations,
+            call_in_progress,
+            notes_every_creation,
         } = self;
         atoms.clear();
         components.clear();
@@ -3068,6 +3101,9 @@ impl<'s> OwnStore<'s> {
         summaries.clear();
         ranks.clear();
         serials.clear();
+        creations.take();
+        call_in_progress.set(CallSpan::NONE);
+        *notes_every_creation = false;
         unimported_files.0.clear();
         *may_bind = false;
         private_bodies.clear();
@@ -3109,6 +3145,9 @@ impl<'s> OwnStore<'s> {
             summaries,
             ranks,
             serials,
+            creations,
+            call_in_progress,
+            notes_every_creation,
         } = self;
         let has_no_ids = |ids: &Cell<Placeholders<'s>>| {
             let taken = ids.take();
@@ -3128,6 +3167,9 @@ impl<'s> OwnStore<'s> {
             && summaries.len() == 0
             && ranks.len() == 0
             && serials.len() == 0
+            && creations.borrow().is_empty()
+            && call_in_progress.get() == CallSpan::NONE
+            && !*notes_every_creation
             && unimported_files.0.is_empty()
             && !may_bind
             && private_bodies.is_empty()
@@ -3393,9 +3435,9 @@ impl TypeData<'_> {
             TypeData::Substitution { base, constraint } => {
                 Window::of_type(base.0.max(constraint.0))
             }
-            TypeData::ReverseMapped { source, mapped, of } => {
-                Window::of_type(source.0.max(mapped.0).max(of.0))
-            }
+            TypeData::ReverseMapped {
+                source, mapped, of, ..
+            } => Window::of_type(source.0.max(mapped.0).max(of.0)),
             TypeData::Keyof(operand)
             | TypeData::StringMapping { ty: operand, .. }
             | TypeData::EvolvingArray(operand) => Window::of_type(operand.0),
@@ -3508,6 +3550,31 @@ pub struct TypeStore<'s> {
     spare_ids: Guarded<[Vec<Placeholders<'s>>; ID_POOLS]>,
     /// See `number_types`.
     serials: Option<&'s Serials<'s>>,
+    /// The call that was in progress when each published type with a `Types::creation` was created, in that order.
+    creations: &'s AppendVec<CallSpan, &'s Session>,
+    /// One more than a type's index in `creations`.
+    creation_numbers: ById<TypeId, RawWord, Frozen, &'s Session>,
+}
+
+/// The text of a call, with its callee.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct CallSpan {
+    pub file: FileId,
+    pub start: u32,
+    pub end: u32,
+}
+
+impl CallSpan {
+    const NONE: CallSpan = CallSpan {
+        file: FileId(u32::MAX),
+        start: 0,
+        end: 0,
+    };
+
+    #[inline]
+    pub fn contains(self, file: FileId, position: u32) -> bool {
+        self.file == file && (self.start..self.end).contains(&position)
+    }
 }
 
 /// See `Types::serial`.
@@ -3687,6 +3754,8 @@ impl<'s> TypeStore<'s> {
             texts,
             spare_ids: Guarded::default(),
             serials: None,
+            creations: session.arena().alloc(AppendVec::new_in(session)),
+            creation_numbers: ById::new_in(session),
         };
         // The identity mapper comes first, because a type's flags include its mapper's.
         let no_pairs = MapperRecord::new(Mapping::empty(), ObjectFlags::empty());
@@ -4163,7 +4232,52 @@ impl<'p, 's> Types<'p, 's> {
         if let Some(serials) = self.published.serials {
             self.assign_serial(serials, record.id, is_bound);
         }
+        if object_flags.contains(ObjectFlags::HAS_FUNCTION_OR_LITERAL)
+            && record.created.0.is_reference_or_type_literal()
+            || self.own.notes_every_creation
+        {
+            self.note_creation(record.id);
+        }
         (record, home)
+    }
+
+    #[inline(never)]
+    fn note_creation(&self, id: TypeId) {
+        let call = self.own.call_in_progress.get();
+        if id.is_local() {
+            self.own.creations.borrow_mut().push((id, call));
+        } else {
+            let index = self.published.creations.push(call);
+            (self.published.creation_numbers).insert(id, RawWord(index + 1));
+        }
+    }
+
+    /// When and in which call `id` was created, if it `is_reference_or_type_literal` and has `HAS_FUNCTION_OR_LITERAL`, or
+    /// with `OwnStore::notes_every_creation`. Both depend on timing, except as `check::creation_order` uses them.
+    pub fn creation(&self, id: TypeId) -> Option<(u32, CallSpan)> {
+        if id.is_local() {
+            let creations = self.own.creations.borrow();
+            let index = creations.binary_search_by_key(&id.0, |it| it.0.0).ok()?;
+            return Some((id.0, creations[index].1));
+        }
+        let number = self.published.creation_numbers.get(&id)?.0;
+        Some((number, *self.published.creations.get(number - 1)))
+    }
+
+    /// Makes `call` the call of every `creation` until `leave_call`, which takes the result. A call inside the one in
+    /// progress counts as a part of that one.
+    #[inline]
+    pub fn enter_call(&self, call: CallSpan) -> CallSpan {
+        let outer = self.own.call_in_progress.get();
+        if !outer.contains(call.file, call.start) {
+            self.own.call_in_progress.set(call);
+        }
+        outer
+    }
+
+    #[inline]
+    pub fn leave_call(&self, outer: CallSpan) {
+        self.own.call_in_progress.set(outer);
     }
 
     #[cold]
@@ -4371,6 +4485,8 @@ impl<'p, 's> Types<'p, 's> {
                 let is_plain = matches!(
                     shape.literal,
                     Literalness::No
+                        | Literalness::WidenedPartial
+                        | Literalness::SkippedFunction
                         | Literalness::EmptyObject
                         | Literalness::OfUnknown
                         | Literalness::AutoArray
@@ -4414,7 +4530,9 @@ impl<'p, 's> Types<'p, 's> {
                     ObjectFlags::NON_INFERRABLE_TYPE | ObjectFlags::NON_INFERRABLE_BY_ALIAS;
                 flags.remove(non_inferrable);
                 match shape.literal {
-                    Literalness::Partial => flags |= ObjectFlags::NON_INFERRABLE_TYPE,
+                    Literalness::Partial
+                    | Literalness::WidenedPartial
+                    | Literalness::SkippedFunction => flags |= ObjectFlags::NON_INFERRABLE_TYPE,
                     // `createJsxAttributesTypeFromAttributesProperty`
                     Literalness::JsxAttributes => flags |= property_flags & non_inferrable,
                     _ => {}
@@ -4442,7 +4560,9 @@ impl<'p, 's> Types<'p, 's> {
             // same type, or a copy with the same members (`instantiateReverseMappedType`). An
             // unresolved type in them makes its members unresolved, and a marker in them is still
             // encountered.
-            TypeData::ReverseMapped { source, mapped, of } => {
+            TypeData::ReverseMapped {
+                source, mapped, of, ..
+            } => {
                 let created_with = self.object_flags(*mapped) | self.object_flags(*of);
                 self.object_flags(*source)
                     .difference(ObjectFlags::PROPAGATING_FLAGS)
@@ -4576,6 +4696,17 @@ impl<'p, 's> Types<'p, 's> {
         };
         let has_only_own_apparent_types = matches!(data, TypeData::Intersection(members) if members.iter().all(is_own_apparent_type) && !self.can_become_one_reference(members));
         let mut flags = self.object_flags_of(data);
+        if matches!(
+            data,
+            TypeData::Fns { .. }
+                | TypeData::Synth(_)
+                | TypeData::Anon {
+                    origin: Origin::ObjectLiteral(..) | Origin::WidenedLiteral(..),
+                    ..
+                }
+        ) {
+            flags |= ObjectFlags::HAS_FUNCTION_OR_LITERAL;
+        }
         let has_type_variables_in_alias = (created.1.as_ref())
             .and_then(|provenance| provenance.alias.as_ref())
             .is_some_and(|(_, type_arguments)| {
@@ -4591,7 +4722,15 @@ impl<'p, 's> Types<'p, 's> {
         if has_type_variables_in_alias && !is_union_or_intersection {
             flags |= ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES;
         }
+        let mut has_other_instantiation_in_alias = false;
         if let Some(provenance) = created.1.as_deref() {
+            // `couldContainTypeVariables` holds for a type argument with the flag, as `instantiateTypeWithAlias` asks.
+            if let Some((_, type_arguments)) = &provenance.alias {
+                has_other_instantiation_in_alias = type_arguments.iter().any(|&t| {
+                    self.object_flags(t)
+                        .contains(ObjectFlags::HAS_OTHER_INSTANTIATION)
+                });
+            }
             // `instantiateTypeWorker` instantiates a union through its origin.
             if let UnionOrigin::Union(types) | UnionOrigin::Intersection(types) = &provenance.origin
             {
@@ -4612,7 +4751,10 @@ impl<'p, 's> Types<'p, 's> {
             {
                 flags.remove(ObjectFlags::HAS_OTHER_INSTANTIATION);
             }
-            if provenance.has_other_instantiation {
+            // `getObjectTypeInstantiation` instantiates the alias type arguments of any other target.
+            if provenance.has_other_instantiation
+                || has_other_instantiation_in_alias && !is_union_or_intersection
+            {
                 flags |= ObjectFlags::HAS_OTHER_INSTANTIATION;
             }
             if provenance.alias.is_some() && matches!(data, TypeData::Cond { .. }) {
@@ -4645,7 +4787,8 @@ impl<'p, 's> Types<'p, 's> {
                 u8::from(first_request.has(FirstRequest::NO_CONSTRAINED_TYPE_VARIABLE))
             };
         let record = TypeRecord {
-            has_type_variables_in_alias_only: has_type_variables_in_alias
+            has_type_variables_in_alias_only: (has_type_variables_in_alias
+                || has_other_instantiation_in_alias)
                 && is_union_or_intersection
                 && !flags.contains(ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES),
             is_from_type_node: AtomicBool::new(first_request.has(FirstRequest::FROM_TYPE_NODE)),
@@ -4682,6 +4825,16 @@ impl<'p, 's> Types<'p, 's> {
     /// others aren't entered.
     pub fn is_built_from(&self, whole: TypeId, part: TypeId) -> bool {
         let floor = self.rank(part).height;
+        self.has_part(whole, |id| self.rank(id).height > floor, |id| id == part)
+    }
+
+    /// True if the key of `whole` mentions a type that `is_wanted`, directly or through types that `is_entered`.
+    pub fn has_part(
+        &self,
+        whole: TypeId,
+        is_entered: impl Fn(TypeId) -> bool,
+        is_wanted: impl Fn(TypeId) -> bool,
+    ) -> bool {
         let mut entered: FxHashSet<TypeId> = FxHashSet::default();
         let mut waiting: SmallVec<[TypeId; 16]> = SmallVec::new();
         waiting.push(whole);
@@ -4693,10 +4846,10 @@ impl<'p, 's> Types<'p, 's> {
             };
             visit_type_as_content(&self.record(next).created, &mut mentioned);
             for id in mentioned.found {
-                if id == part {
+                if is_wanted(id) {
                     return true;
                 }
-                if self.rank(id).height > floor && entered.insert(id) {
+                if is_entered(id) && entered.insert(id) {
                     waiting.push(id);
                 }
             }
@@ -5661,7 +5814,7 @@ follow_enum!(TypeData<'_> {
     TypeData::Anon { origin, mapper } => (origin, mapper),
     TypeData::Fns { decls, mapper } => (decls, mapper),
     TypeData::Synth(a) => (a),
-    TypeData::ReverseMapped { source, mapped, of } => (source, mapped, of),
+    TypeData::ReverseMapped { source, mapped, of, is_of_second_pass } => (source, mapped, of, is_of_second_pass),
     TypeData::Cond { file, node, mapper, distributed_over, for_constraint, tail_of } => (file, node, mapper, distributed_over, for_constraint, tail_of),
     TypeData::IndexedAccess { obj, index, undefined } => (obj, index, undefined),
     TypeData::Keyof(a) => (a),
@@ -5790,7 +5943,6 @@ follow_struct!(Listed<'_> {
     index,
     properties_of,
     literal,
-    has_symbol_declared_at,
     is_plain,
     is_lent
 });
@@ -6014,7 +6166,7 @@ clone_in_enum!(TypeData {
     Anon { origin, mapper },
     Fns { decls, mapper },
     Synth(a),
-    ReverseMapped { source, mapped, of },
+    ReverseMapped { source, mapped, of, is_of_second_pass },
     Cond { file, node, mapper, distributed_over, for_constraint, tail_of },
     IndexedAccess { obj, index, undefined },
     Keyof(a),
@@ -6075,7 +6227,6 @@ impl CloneIn for Listed<'_> {
             index: ListedItems::own(self.index.clone_in(arena)),
             properties_of: self.properties_of,
             literal: self.literal,
-            has_symbol_declared_at: self.has_symbol_declared_at,
             is_plain: self.is_plain,
             is_lent: false,
         }

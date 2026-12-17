@@ -333,6 +333,8 @@ async function handler(req: Request, server: Bun.Server<undefined>): Promise<Res
     case "/release":
       gate(url.searchParams.get("gate")!).resolve();
       return new Response("released");
+    case "/rss":
+      return new Response(String(process.memoryUsage.rss()));
     case "/sweep":
       await sweep();
       return new Response(String(server.pendingRequests - 1));

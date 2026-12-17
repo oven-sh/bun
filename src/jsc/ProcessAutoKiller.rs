@@ -69,7 +69,7 @@ impl ProcessAutoKiller {
     /// Registers a freshly spawned subprocess for auto-kill tracking.
     pub(crate) fn on_subprocess_spawn(&self, process: &RefPtr<Process>) {
         if self.enabled.get() {
-            let _ = self.processes.with_mut(|p| p.put(process.clone(), ()));
+            self.processes.with_mut(|p| p.put(process.clone(), ()));
         }
     }
 

@@ -121,11 +121,10 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             p.s(block, loc)
         };
         let mut inner = BumpVec::with_capacity_in(functions.len() + stmts.len(), arena);
-        let mut declared: Vec<&[u8]> = Vec::new();
+        let mut declared = bun_collections::HashMap::<&[u8], ()>::default();
         for function in functions {
             let name = self.load_name_from_ref(function.ref_);
-            if !declared.contains(&name) {
-                declared.push(name);
+            if declared.insert(name, ()).is_none() {
                 inner.push(declare(self, S::Kind::KLet, function.ref_, None));
             }
         }

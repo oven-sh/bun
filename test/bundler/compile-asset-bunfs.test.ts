@@ -190,6 +190,13 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
             }
           }
         }
+        process.chdir(path.join(opened, "a"));
+        opendir["closed without a read"] = [
+          errcode(() => fs.opendirSync("sub").closeSync()),
+          await fs.promises.opendir("sub").then(dir => dir.close()).then(() => "", (e: any) => e.code),
+        ];
+        process.chdir(path.join(opened, "b"));
+        opendir["readdirSync after the chdir"] = fs.readdirSync("sub");
         process.chdir(startedIn);
 
         console.log(JSON.stringify({ fileLoader, client, enoent, missing, singleFile, glob, realDirPosix, opendir }));
@@ -221,7 +228,7 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
         "favicon.svg",
         "index.html",
       ].sort();
-      // What opened/a/sub holds. opened/b/sub holds in-b.txt alone.
+      // What opened/a/sub holds, where each Dir is opened.
       const openedDir = ["sub/deep", "sub/in-a.txt"];
       const openedTree = ["sub/deep", "sub/deep/deep-a.txt", "sub/in-a.txt"];
 
@@ -304,6 +311,10 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
           "promises.opendir, readSync, recursive": openedTree,
           "promises.opendir, for await": openedDir,
           "promises.opendir, for await, recursive": openedTree,
+          // closeSync() and close(): neither fails.
+          "closed without a read": ["", ""],
+          // Where each Dir is read, the name alone means opened/b/sub.
+          "readdirSync after the chdir": ["in-b.txt"],
         },
       });
       // recursive uses the platform path separator (same as Node's real-fs recursive readdir)

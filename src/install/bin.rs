@@ -735,6 +735,9 @@ pub struct Linker<'a> {
     /// Used to support native bin linking.
     pub target_package_name: &'a [u8],
 
+    /// The target's files may be hard links to those of a local folder.
+    pub target_is_local: bool,
+
     // Hash map of seen destination paths for this `node_modules/.bin` folder. PackageInstaller will reset it before
     // linking each tree.
     pub seen: Option<&'a mut StringHashMap<()>>,
@@ -919,13 +922,13 @@ impl<'a> Linker<'a> {
         self.try_normalize_shebang(abs_target, target_stat.st_size as u64);
     }
 
-    /// In a linked folder, true only for the bins of that folder's package.json.
+    /// In a linked or local folder, true only for the bins of that folder's package.json.
     #[cfg(not(windows))]
     fn may_change(&self, abs_target: &ZStr) -> bool {
         let Ok(dir) = self.target_package_dir() else {
             return false;
         };
-        if !crate::package_install::is_link(&dir) {
+        if !self.target_is_local && !crate::package_install::is_link(&dir) {
             return true;
         }
         let json_path = Path::from_parts(&[&dir, b"package.json"]);
@@ -1601,6 +1604,7 @@ pub(crate) fn link_free_bins(
             bin,
             target_node_modules_path: None,
             target_package_name: folder,
+            target_is_local: lockfile.is_local_folder(package_id),
             seen: Some(&mut seen),
             node_modules_path: &node_modules_path,
             package_name: folder,
@@ -1870,6 +1874,7 @@ pub(crate) fn link_conflicting_bins(
             bin: lockfile.packages.items_bin()[conflict.package_id],
             target_node_modules_path: Some(&conflict.node_modules),
             target_package_name: package_name,
+            target_is_local: lockfile.is_local_folder(conflict.package_id),
             seen: Some(&mut seen),
             node_modules_path: &node_modules_path,
             package_name,

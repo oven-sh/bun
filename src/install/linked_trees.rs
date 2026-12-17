@@ -64,11 +64,7 @@ impl Skipped {
             if is_link(path)
                 && crate::prune::remove_planted_link(&Dir::cwd(), &Path::from(path)).is_ok()
             {
-                manager.log.add_warning_fmt(
-                    None,
-                    bun_ast::Loc::EMPTY,
-                    format_args!("replaced the link {} with a directory that only has the packages of this install", quote(path)),
-                );
+                warn_scope_replaced(manager, path);
             }
         };
         // Otherwise a script only runs after its package is written, which replaces a linked scope.
@@ -336,4 +332,15 @@ pub(crate) fn parent(path: &[u8]) -> &[u8] {
 fn real_path(dir: &[u8]) -> Option<Vec<u8>> {
     let real = sys::get_fd_path_owned(Dir::open(dir).ok()?.fd()).ok()?;
     Some(real.to_vec())
+}
+
+pub(crate) fn warn_scope_replaced(manager: &PackageManager, path: &[u8]) {
+    manager.log.add_warning_fmt(
+        None,
+        bun_ast::Loc::EMPTY,
+        format_args!(
+            "replaced the link {} with a directory that only has the packages of this install",
+            quote(path)
+        ),
+    );
 }

@@ -1165,6 +1165,13 @@ impl Lockfile {
         self.buffers.trees.get(id)?.owner
     }
 
+    pub(crate) fn is_local_folder(&self, id: PackageID) -> bool {
+        matches!(
+            self.packages.items_resolution()[id].tag,
+            ResolutionTag::Folder | ResolutionTag::Root
+        )
+    }
+
     pub(crate) fn tree_owner_tag(&self, id: tree::Id) -> Option<ResolutionTag> {
         let dependency_id = self.tree_owner(id)?.dependency_id;
         let package_id = self.buffers.resolutions[dependency_id].get()?;

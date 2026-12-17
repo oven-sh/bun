@@ -1129,6 +1129,7 @@ fn make_bins_executable(
         bin: pkg.bin,
         target_node_modules_path: Some(cache_path),
         target_package_name: cache_dir_subpath,
+        target_is_local: false,
         seen: None,
         node_modules_path: &links,
         package_name: cache_dir_subpath,

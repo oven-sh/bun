@@ -2245,7 +2245,7 @@ impl<'a> Installer<'a> {
                 if let Some(linked) = &self.linked {
                     linked.resolve(&mut path);
                 }
-                Ok((path, self.pkg_name(entry_id)))
+                Ok((path, entry_id))
             })
             .transpose()?;
         // A bin link to a replacement package points outside the workspace's `node_modules`. If
@@ -2257,15 +2257,20 @@ impl<'a> Installer<'a> {
             }
             links.is_behind_link.get_or_insert(false);
         }
-        let (target_node_modules_path, target_package_name) = match &replacement {
-            Some((path, name)) => (Some(path.as_bytes()), *name),
-            None => (None, package_name),
+        let (target_node_modules_path, target_package_name, target_pkg_id) = match &replacement {
+            Some((path, entry_id)) => (
+                Some(path.as_bytes()),
+                self.pkg_name(*entry_id),
+                self.store.pkg_id(*entry_id),
+            ),
+            None => (None, package_name, pkg_id),
         };
         let mut bin_linker = bin_real::Linker {
             bin: lockfile.packages.items_bin()[pkg_id],
             global_bin_path: self.manager().options.bin_path,
             package_name,
             target_package_name,
+            target_is_local: lockfile.is_local_folder(target_pkg_id),
             string_buf: lockfile.buffers.string_bytes.as_slice(),
             extern_string_buf: lockfile.buffers.extern_strings.as_slice(),
             seen: Some(&mut links.seen),
@@ -2283,6 +2288,7 @@ impl<'a> Installer<'a> {
         {
             bin_linker.target_node_modules_path = None;
             bin_linker.target_package_name = package_name;
+            bin_linker.target_is_local = lockfile.is_local_folder(pkg_id);
             bin_linker.err = None;
             bin_linker.skipped_due_to_missing_bin = false;
 

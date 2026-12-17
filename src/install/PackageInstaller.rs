@@ -663,6 +663,7 @@ impl PackageInstaller<'_> {
             let mut target_node_modules_path_opt: Option<Path> = None;
             let mut defer_this_bin = false;
 
+            let mut target_package_id = package_id;
             'native_binlink_optimization: {
                 if !manager.postinstall_optimizer.is_native_binlink_enabled() {
                     break 'native_binlink_optimization;
@@ -723,6 +724,7 @@ impl PackageInstaller<'_> {
 
                                 target_package_name =
                                     pkg_names[replacement_pkg_id].slice(string_buf);
+                                target_package_id = replacement_pkg_id;
                                 can_retry_without_native_binlink_optimization = true;
                             }
                         }
@@ -757,6 +759,7 @@ impl PackageInstaller<'_> {
                     global_bin_path: manager.options.bin_path,
                     package_name: alias,
                     target_package_name,
+                    target_is_local: lockfile.is_local_folder(target_package_id),
                     string_buf,
                     extern_string_buf: lockfile.buffers.extern_strings.as_slice(),
                     seen: Some(&mut self.seen_bin_links),
@@ -784,6 +787,7 @@ impl PackageInstaller<'_> {
                         );
                     }
                     target_package_name = alias;
+                    target_package_id = package_id;
                     target_node_modules_path_opt = None;
                     continue;
                 }
@@ -1102,7 +1106,7 @@ impl PackageInstaller<'_> {
     /// Opens the tree's `node_modules`, creating it if needed, and keeps it open for the next
     /// package. `alias` is about to be replaced in it.
     fn open_tree_dir(
-        lockfile: &Lockfile,
+        manager: &PackageManager,
         deferred: &mut Option<DeferredLinks>,
         tree_dir: &mut Option<TreeDir>,
         node_modules: &NodeModulesFolder,
@@ -1122,7 +1126,8 @@ impl PackageInstaller<'_> {
                     *tree_dir = None;
                     tree_dir.insert(TreeDir {
                         tree_id,
-                        dir: node_modules.make_and_open_dir(root_node_modules_folder, lockfile)?,
+                        dir: node_modules
+                            .make_and_open_dir(root_node_modules_folder, &manager.lockfile)?,
                         scope: Vec::new(),
                     })
                 }
@@ -1138,7 +1143,12 @@ impl PackageInstaller<'_> {
             let scope_path = Path::from(scope);
             #[cfg(windows)]
             let scope_path = Path::join(&[&node_modules.path, scope]);
+            let full_path = Path::join(&[&node_modules.path, scope]);
+            let was_link = package_install::is_link(&full_path);
             crate::prune::remove_planted_link(&open.dir, &scope_path)?;
+            if was_link {
+                crate::linked_trees::warn_scope_replaced(manager, &full_path);
+            }
             open.scope.clear();
             open.scope.extend_from_slice(scope);
         }
@@ -2054,7 +2064,7 @@ impl PackageInstaller<'_> {
 
             // creating this directory now, right before installing package
             let destination_fd = match Self::open_tree_dir(
-                &manager.lockfile,
+                manager,
                 &mut self.deferred,
                 &mut self.tree_dir,
                 &self.node_modules,

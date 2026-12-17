@@ -1040,17 +1040,6 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         member(object(&[(key, value)], value.loc), key)
     }
 
-    /// As before Bun 1.5, a computed key names no function of an instance: that costs more than the rest of `new`.
-    fn lowered_initializer(p: &P<'a, '_, TYPESCRIPT>, prop: &Property, key: Expr) -> Option<Expr> {
-        let value = prop.initializer?;
-        if let ExprData::EIdentifier(_) | ExprData::EInlinedEnum(_) = key.data
-            && !prop.flags.contains(Flags::Property::IsStatic)
-        {
-            return Some(value);
-        }
-        Some(Self::keep_function_name(p, value, key))
-    }
-
     /// Before Bun 1.5, `bun run` folds `{ key: value }.key`, unless the object has a second property.
     fn keep_name_in_output(p: &P<'a, '_, TYPESCRIPT>, value: Expr, key: Expr) -> Expr {
         if p.options.features.commonjs_at_runtime || !value.is_anonymous_named() {
@@ -1103,7 +1092,8 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         self.push_setter(p, &like, loc, |p, value| {
             Self::call_runtime(p, loc, b"__privateSet", &[this(loc), storage, value])
         });
-        let value = Self::lowered_initializer(p, prop, key).unwrap_or_else(|| undefined(loc));
+        let value =
+            Self::keep_function_name(p, prop.initializer.unwrap_or_else(|| undefined(loc)), key);
         let add = Self::call_runtime(p, loc, b"__privateAdd", &[this(loc), storage, value]);
         self.append_member(p.arena, analysis, add);
     }
@@ -1341,7 +1331,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         args.push(Self::use_ref(p, context_ref, loc));
         args.push(number(index << 1, loc));
         args.push(this(loc));
-        args.extend(Self::lowered_initializer(p, &prop, key));
+        args.extend((prop.initializer).map(|value| Self::keep_function_name(p, value, key)));
         let value = Self::call_runtime(p, loc, b"__runInitializers", &args);
 
         let (element, storage) = match (access, analysis.kind) {

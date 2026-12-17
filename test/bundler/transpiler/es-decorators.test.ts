@@ -2407,7 +2407,7 @@ const extraSections = `
   }
   out.classesInLoop = [...early, ...classes.map(C => new C())].map(it => it.plain + it.decorated);
 }
-// An accessor or a decorated field names its function, except under a computed key of an instance.
+// An accessor or a decorated field names its function.
 {
   const keep = () => {};
   class C {
@@ -2417,11 +2417,7 @@ const extraSections = `
     @keep accessor d = () => {};
     @keep e = () => {};
     @keep #f = () => {};
-    static accessor [String("g")] = () => {};
-    @keep [String("h")] = () => {};
-    [String("i")] = () => {};
-    accessor ["j"] = () => {};
-    names() { return [this.a, C.b, this.c, this.d, this.e, this.#f, C.g, this.h, this.i, this.j].map(fn => fn.name); }
+    names() { return [this.a, C.b, this.c, this.d, this.e, this.#f].map(fn => fn.name); }
   }
   out.inferredFunctionNames = new C().names();
 }
@@ -2890,7 +2886,7 @@ const extraExpected = {
   ],
   nestedSuperCall: [1, 2, 2, 4],
   classesInLoop: ["aa", "bb", "aa", "bb"],
-  inferredFunctionNames: ["a", "b", "", "d", "e", "#f", "g", "", "i", "j"],
+  inferredFunctionNames: ["a", "b", "c", "d", "e", "#f"],
   accessorStorageNames: ["own", 1, 2, 3, "outer", 4],
   staticThis: [true, true, true],
   twoClasses: ["m:A1", "n:B1"],

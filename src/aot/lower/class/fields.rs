@@ -400,19 +400,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
-    // As `lowered_initializer` of the parser.
-    fn leaves_function_unnamed(&self, member: MemberId, value: FieldValue) -> bool {
-        let hir = self.file.hir;
-        let PropKey::Computed(key) = hir.runtime_member_key(member) else {
-            return false;
-        };
-        let (decisions, key) = (self.file.decisions(), hir.skip_type_assertions(key));
-        (is_auto_accessor(hir, member) || matches!(value, FieldValue::Decorated { .. }))
-            && !(hir.has_typescript_semantics() && hir.legacy_decorators)
-            && !hir[member].flags.contains(Flags::STATIC)
-            && !decisions.is_string_or_number_under_minify_syntax(hir, key)
-    }
-
     fn lower_field_value(
         &mut self,
         class: ClassId,
@@ -422,7 +409,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         this: ValueId,
     ) -> ValueId {
         let source = self.file.hir[member].init.some();
-        let function_name = function_name.filter(|_| !self.leaves_function_unnamed(member, value));
         let initial = match value {
             FieldValue::Undefined => return self.builder.undefined(),
             FieldValue::Initializer => {

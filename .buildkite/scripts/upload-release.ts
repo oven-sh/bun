@@ -316,7 +316,7 @@ curl -fsSL https://bun.com/install | bash
 
 Windows:
 \`\`\`bash
-powershell -c "irm bun.com/install.ps1|iex"
+powershell -c "irm https://bun.com/install.ps1|iex"
 \`\`\`
 
 To upgrade to Bun v${version}:

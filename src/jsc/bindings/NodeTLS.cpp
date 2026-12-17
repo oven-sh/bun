@@ -365,7 +365,7 @@ JSC_DEFINE_HOST_FUNCTION(selectServerName, (JSC::JSGlobalObject * globalObject, 
     return JSValue::encode(selected ? values.at(*selected - 1) : jsUndefined());
 }
 
-// (hash: ArrayBufferView) => void, where hash is the SHA-256 of a DER SubjectPublicKeyInfo.
+// (hash: ArrayBufferView, lastNotBefore?: number, lastNotAfter?: number) => void, where hash is the SHA-256 of a DER SubjectPublicKeyInfo.
 JSC_DEFINE_HOST_FUNCTION(addBlockedSPKIForTesting, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(globalObject);
@@ -373,7 +373,15 @@ JSC_DEFINE_HOST_FUNCTION(addBlockedSPKIForTesting, (JSC::JSGlobalObject * global
     auto* hash = dynamicDowncast<JSC::JSArrayBufferView>(callFrame->argument(0));
     if (!hash) return ERR::INVALID_ARG_TYPE(scope, globalObject, "SPKI hash must be a buffer"_s);
     if (hash->byteLength() != SHA256_DIGEST_LENGTH) return ERR::OUT_OF_RANGE(scope, globalObject, "SPKI hash must be 32 bytes"_s);
-    us_add_blocked_spki_for_testing(static_cast<const uint8_t*>(hash->vector()));
+    JSValue lastNotBefore = callFrame->argument(1);
+    if (lastNotBefore.isUndefined()) {
+        us_add_blocked_spki_for_testing(static_cast<const uint8_t*>(hash->vector()));
+    } else {
+        if (!lastNotBefore.isAnyInt()) return ERR::INVALID_ARG_TYPE(scope, globalObject, "lastNotBefore must be an integer"_s);
+        JSValue lastNotAfter = callFrame->argument(2);
+        if (!lastNotAfter.isAnyInt()) return ERR::INVALID_ARG_TYPE(scope, globalObject, "lastNotAfter must be an integer"_s);
+        us_add_distrusted_after_spki_for_testing(static_cast<const uint8_t*>(hash->vector()), lastNotBefore.asAnyInt(), lastNotAfter.asAnyInt());
+    }
     return JSValue::encode(jsUndefined());
 }
 

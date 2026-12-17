@@ -322,13 +322,13 @@ fn check_route_failures(
             {
                 let mut it = gts.client_bits.iterator::<true, true>();
                 while let Some(file_index) = it.next() {
-                    dev.graphs.client.stale_files.set(file_index);
+                    dev.graphs.client.mark_stale(file_index);
                 }
             }
             {
                 let mut it = gts.server_bits.iterator::<true, true>();
                 while let Some(file_index) = it.next() {
-                    dev.graphs.server.stale_files.set(file_index);
+                    dev.graphs.server.mark_stale(file_index);
                 }
             }
             return Ok(CheckResult::Rebuild);
@@ -353,9 +353,8 @@ impl DevServer {
             host_forbidden(resp);
             return Ok(());
         }
-        let route_bundle_index = self
-            .get_or_put_route_bundle(route_bundle::UnresolvedIndex::Html(html))
-            .map_err(|_| AllocError)?;
+        let route_bundle_index =
+            self.get_or_put_route_bundle(route_bundle::UnresolvedIndex::Html(html));
         let mut ctx = RequestEnsureRouteBundledCtx {
             req,
             resp,
@@ -379,7 +378,7 @@ impl DevServer {
     pub(super) fn get_or_put_route_bundle(
         &mut self,
         route: route_bundle::UnresolvedIndex<'_>,
-    ) -> crate::Result<route_bundle::Index> {
+    ) -> route_bundle::Index {
         let index_location: &::core::cell::Cell<route_bundle::IndexOptional> = match &route {
             route_bundle::UnresolvedIndex::Framework(route_index) => {
                 ::core::cell::Cell::from_mut(&mut self.router.route_ptr_mut(*route_index).bundle)
@@ -387,7 +386,7 @@ impl DevServer {
             route_bundle::UnresolvedIndex::Html(html) => &html.dev_server_id,
         };
         if let Some(bundle_index) = index_location.get() {
-            return Ok(bundle_index);
+            return bundle_index;
         }
 
         let _g = self.graph_safety_lock.guard();
@@ -402,7 +401,7 @@ impl DevServer {
                 .and_then(|file| file.html_route_bundle_index)
             {
                 html.dev_server_id.set(Some(existing));
-                return Ok(existing);
+                return existing;
             }
         }
 
@@ -426,7 +425,7 @@ impl DevServer {
                             &html.bundle.path,
                             bake::Graph::Client,
                             incremental_graph::RouteKind::Route,
-                        )?;
+                        );
                     let file = &mut self.graphs.client.bundled_files.values_mut()
                         [incremental_graph_index.get() as usize];
                     file.html_route_bundle_index = Some(bundle_index);
@@ -448,7 +447,7 @@ impl DevServer {
             active_viewers: 0,
         });
         index_location.set(Some(bundle_index));
-        Ok(bundle_index)
+        bundle_index
     }
 }
 
@@ -460,15 +459,11 @@ impl DevServer {
         let matched = self.router.match_slow(pattern, &mut Default::default());
         if let Some(route_index) = matched {
             return Some(
-                self.get_or_put_route_bundle(route_bundle::UnresolvedIndex::Framework(route_index))
-                    .unwrap_or_oom(),
+                self.get_or_put_route_bundle(route_bundle::UnresolvedIndex::Framework(route_index)),
             );
         }
         if let Some(html) = self.html_router.get(pattern) {
-            return Some(
-                self.get_or_put_route_bundle(route_bundle::UnresolvedIndex::Html(&html))
-                    .unwrap_or_oom(),
-            );
+            return Some(self.get_or_put_route_bundle(route_bundle::UnresolvedIndex::Html(&html)));
         }
         None
     }

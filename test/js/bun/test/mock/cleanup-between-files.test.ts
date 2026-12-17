@@ -373,6 +373,16 @@ describe("a spy that is restored while fake timers are on", () => {
     expect(setTimeout).toBe(real);
   });
 
+  test.each(["Date", "performance"] as const)("useRealTimers() leaves a later spy on %s.now", name => {
+    const spy = spyOn(globalThis[name], "now");
+    jest.useFakeTimers();
+    spy.mockRestore();
+    const later = spyOn(globalThis[name], "now").mockReturnValue(5);
+    jest.useRealTimers();
+    expect(globalThis[name].now).toBe(later);
+    expect(globalThis[name].now()).toBe(5);
+  });
+
   test("a spy that isn't restored comes back", () => {
     const spy = spyOn(globalThis, "setTimeout");
     jest.useFakeTimers();
@@ -391,6 +401,32 @@ describe.each(["fetch", "crypto"] as const)("unstubAllGlobals() puts back what a
     expect(vi.unstubAllGlobals()).toBe(vi);
     expect(globalThis[name]).toBe(real);
   });
+});
+
+test.each([1, 2])(
+  "unstubAllGlobals() removes a global that a restored spy added, after %d stubGlobal() call(s)",
+  calls => {
+    const spy = spyOn(globalThis as any, "missingGlobal");
+    vi.stubGlobal("missingGlobal", {});
+    spy.mockRestore();
+    if (calls === 2) vi.stubGlobal("missingGlobal", {});
+    vi.unstubAllGlobals();
+    expect("missingGlobal" in globalThis).toBe(false);
+  },
+);
+
+test("unstubAllGlobals() keeps a global non-enumerable after a spy on it was restored", () => {
+  const descriptor = { value: {}, writable: true, enumerable: false, configurable: true };
+  Object.defineProperty(globalThis, "hiddenGlobal", descriptor);
+  try {
+    const spy = spyOn(globalThis as any, "hiddenGlobal");
+    vi.stubGlobal("hiddenGlobal", {});
+    spy.mockRestore();
+    vi.unstubAllGlobals();
+    expect(Object.getOwnPropertyDescriptor(globalThis, "hiddenGlobal")).toEqual(descriptor);
+  } finally {
+    delete (globalThis as any).hiddenGlobal;
+  }
 });
 
 describe("a spy on a Proxy that refuses to delete it", () => {

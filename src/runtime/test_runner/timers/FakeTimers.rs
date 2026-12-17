@@ -22,7 +22,10 @@ use bun_ptr::CellExt as _;
 unsafe extern "C" {
     safe fn JSMock__setOverridenDateNow(global: &JSGlobalObject, value: f64);
     safe fn JSMock__getCurrentUnixTimeMs() -> f64;
-    safe fn JSMock__originalOfRestoredSpy(value: JSValue) -> JSValue;
+    safe fn JSMock__originalOfRestoredSpy(
+        value: JSValue,
+        was_missing: Option<&mut bool>,
+    ) -> JSValue;
     safe fn JSMock__isInPreloadForAllTestFiles(global: &JSGlobalObject) -> bool;
 }
 
@@ -816,10 +819,23 @@ impl FakeTimers {
                 }
             });
         }
-        for Replaced { api, original, .. } in uninstalled {
-            if let Some(original) = without_restored_spies(original.get()) {
-                api.put(global, original);
+        for Replaced {
+            api,
+            original,
+            fake,
+        } in uninstalled
+        {
+            let Some(real) = without_restored_spies(original.get()) else {
+                continue;
+            };
+            // The spy put the real clock back when it was restored, and the test may have replaced that since.
+            if matches!(api, Api::Date | Api::Performance) && real != original.get() {
+                let name = bun_core::String::static_(api.property());
+                if Bun__FakeTimers__getDirect(global, api.owner(global), &name) != fake.get() {
+                    continue;
+                }
             }
+            api.put(global, real);
         }
         drives
     }
@@ -1390,7 +1406,7 @@ fn original_of(originals: JSValue, value: JSValue) -> Option<JSValue> {
 
 /// A spy that was restored while it was off its property may return `undefined`, so put back what it had replaced.
 fn without_restored_spies(value: JSValue) -> Option<JSValue> {
-    let original = JSMock__originalOfRestoredSpy(value);
+    let original = JSMock__originalOfRestoredSpy(value, None);
     (!original.is_empty()).then_some(original)
 }
 

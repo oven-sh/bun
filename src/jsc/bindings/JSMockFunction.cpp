@@ -879,14 +879,16 @@ public:
     bool isRestoredSpy() const { return isSpy && !m_spyTarget; }
 
     // What to put on a property in place of `value`, which may be a spy that has been restored since it was read from there.
-    // Empty if that isn't known.
-    static JSValue originalOfRestoredSpy(JSValue value)
+    // Empty if that isn't known, or if the target had no such property, which sets `wasMissing`.
+    static JSValue originalOfRestoredSpy(JSValue value, bool* wasMissing)
     {
-        while (auto* spy = dynamicDowncast<JSMockFunction>(value)) {
+        while (auto* spy = value ? dynamicDowncast<JSMockFunction>(value) : nullptr) {
             if (!spy->isRestoredSpy())
                 return value;
             value = spy->m_spyOriginal.get();
         }
+        if (wasMissing)
+            *wasMissing = !value;
         // Not a value that script can see.
         bool isAccessor = value && value.isCell() && (value.asCell()->type() == GetterSetterType || value.asCell()->type() == CustomGetterSetterType);
         return isAccessor ? JSValue() : value;
@@ -2981,9 +2983,9 @@ BUN_DEFINE_HOST_FUNCTION(JSMock__jsNow, (JSC::JSGlobalObject * globalObject, JSC
 
 extern "C" void Bun__FakeTimers__setSystemTime(JSC::JSGlobalObject* globalObject, double ms);
 
-extern "C" JSC::EncodedJSValue JSMock__originalOfRestoredSpy(JSC::EncodedJSValue value)
+extern "C" JSC::EncodedJSValue JSMock__originalOfRestoredSpy(JSC::EncodedJSValue value, bool* wasMissing)
 {
-    return JSValue::encode(JSMockFunction::originalOfRestoredSpy(JSValue::decode(value)));
+    return JSValue::encode(JSMockFunction::originalOfRestoredSpy(JSValue::decode(value), wasMissing));
 }
 
 BUN_DEFINE_HOST_FUNCTION(JSMock__jsSetSystemTime, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))

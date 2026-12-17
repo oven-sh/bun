@@ -1861,6 +1861,17 @@ describe("bundler", () => {
       ]);
     });
 
+    test("a backslash in a suffix is not a separator", async () => {
+      const suffix = "?from=a\\b";
+      const { code } = await build({ "entry.js": `import "to"`, "dep.js": `` }, (build, root) => {
+        build.onResolve({ filter: /^to$/ }, () => ({ path: join(root, "dep.js"), suffix, pluginData: 1 }));
+        build.onLoad({ filter: /dep\.js$/ }, args => ({
+          contents: `dep(${JSON.stringify(args.suffix)},${args.pluginData})`,
+        }));
+      });
+      expect(code).toBe(`dep(${JSON.stringify(suffix)},1);`);
+    });
+
     test("a suffix does not pick a loader", async () => {
       const setup = (build: Bun.PluginBuilder, root: string) => {
         build.onResolve({ filter: /^to$/ }, () => ({ path: join(root, "dep.js"), suffix: "?raw" }));

@@ -636,25 +636,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if symbol.kind == SymbolKind::Constant || !symbol.has_been_assigned_to() {
             self.const_values.put(ref_, value);
         } else {
-            self.assigned_macro_results.push((ref_, value));
+            self.build_time_values.put(ref_, value);
         }
         self.may_have_const_value.insert(ref_);
     }
 
-    /// A macro runs before any assignment does.
-    #[cold]
-    pub(crate) fn visit_macro_args(&mut self, args: &mut [Expr]) {
-        let results = core::mem::take(&mut self.assigned_macro_results);
-        for &(ref_, value) in &results {
-            self.const_values.put(ref_, value);
+    pub(crate) fn const_value(&self, ref_: Ref) -> Option<Expr> {
+        if let Some(&value) = self.const_values.get(&ref_) {
+            return Some(value);
         }
-        for arg in args {
-            self.visit_expr(arg);
-        }
-        for (ref_, _) in &results {
-            self.const_values.fetch_swap_remove(ref_);
-        }
-        self.assigned_macro_results = results;
+        let is_bundled_path = self.is_in_specifier
+            && self.options.bundle
+            && self.symbols[ref_.inner_index() as usize].kind == SymbolKind::Constant;
+        (self.build_time_values.get(&ref_).copied())
+            .filter(|_| self.is_in_macro_args || is_bundled_path)
     }
 
     /// For the target of an assignment whose reads are inlined.
@@ -673,6 +668,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         crate::log_assignment_to_macro_result(self.log(), self.source, loc);
         None
+    }
+
+    /// A default that is not a literal is ignored, because a macro could no longer be given the variable.
+    fn value_or_default(value: Expr, default: Option<Expr>) -> Expr {
+        match (value.data, default) {
+            (ExprData::EUndefined(_), Some(default))
+                if default.unwrap_inlined().is_primitive_literal()
+                    && default.can_be_const_value() =>
+            {
+                default
+            }
+            _ => value,
+        }
     }
 
     pub(crate) fn visit_binding_and_expr_for_macro(&mut self, binding: Binding, expr: Expr) {
@@ -701,7 +709,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                             if self.options.features.inlining {
                                                 if let BData::BIdentifier(id) = property.value.data
                                                 {
-                                                    self.put_const_value(id.r#ref, query.expr);
+                                                    let value = Self::value_or_default(
+                                                        query.expr,
+                                                        property.default_value,
+                                                    );
+                                                    self.put_const_value(id.r#ref, value);
                                                 }
                                             }
                                         }
@@ -734,7 +746,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 *child_expr = self.new_expr(E::Missing {}, expr.loc);
                                 continue;
                             }
-                            self.visit_binding_and_expr_for_macro(item.binding, *child_expr);
+                            let value = Self::value_or_default(*child_expr, item.default_value);
+                            self.visit_binding_and_expr_for_macro(item.binding, value);
                         }
                     }
                 }
@@ -1000,13 +1013,33 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if let StmtData::SFunction(function) = stmt.data
                     && let Some(name) = function.func.name
                 {
-                    // It needs a name that is free in the whole function, in case the output is sloppy
-                    self.declare_temp_var(name.ref_);
+                    if self.is_in_block_of_repl() && self.current_scope.contains_direct_eval {
+                        self.functions_kept_in_switch.push(name);
+                        body.extend(self.store_block_function_of_repl(name));
+                    }
+                    self.guard_against_hoisting(name);
                     let decl = self.hoisted_decl_for_block_level_fn(name);
                     body.extend(self.hoisted_decls_to_stmt(decl.as_slice()));
                 }
             }
             case.body = bun_ast::StoreSlice::from_bump(body);
+        }
+    }
+
+    /// Sloppy output also makes a function in a `switch` a variable of the function around it.
+    /// That includes "esm" output without imports or exports, which Node.js runs as CommonJS.
+    fn guard_against_hoisting(&mut self, name: js_ast::LocRef) {
+        if self.symbols[name.ref_.inner_index() as usize].kind != SymbolKind::HoistedFunction {
+            return;
+        }
+        // A top-level name that is free would be taken from another file
+        if !self.options.features.minify_identifiers
+            && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
+            && self.is_strict_mode()
+        {
+            self.functions_kept_in_switch.push(name);
+        } else {
+            self.declare_temp_var(name.ref_);
         }
     }
 
@@ -1047,7 +1080,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         class: &mut G::Class,
         default_name_ref: Ref,
         form: Form,
-        name_from_context: Option<&'a [u8]>,
+        name_from_context: Option<E::EString>,
     ) -> Option<Box<LowerClassContext<'a, TYPESCRIPT>>> {
         debug_assert!(
             !self.scan_only,
@@ -1158,7 +1191,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 {
                     self.record_declared_symbol(pi.ref_);
                 } else if let Some(key) = property.key.as_mut() {
+                    // The key of a field can move into the constructor with it
+                    let depth = self.field_init_class_bodies.len();
+                    if !property.flags.contains(flags::Property::IsMethod) {
+                        self.field_init_class_bodies
+                            .push(self.current_scope.visit_span[0]);
+                    }
                     self.visit_expr(key);
+                    self.field_init_class_bodies.truncate(depth);
                     if property.flags.contains(flags::Property::IsComputed)
                         && let Some(name) = class.class_name
                         && !is_key_behind_class
@@ -1219,6 +1259,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.mangle_class(class);
             }
 
+            // It would import helpers that nothing calls
+            if self.in_deleted_export {
+                lowering = None;
+            }
             if let Some(lowering) = &mut lowering {
                 lowering.lower_class(self, class);
             }
@@ -1382,12 +1426,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     .copied();
                                 if let Some(hoisted_ref) = hoisted_ref {
                                     Self::record_assignment(&mut p.symbols, hoisted_ref);
+                                    if !p.will_use_renamer() {
+                                        p.record_declared_symbol(hoisted_ref);
+                                    }
                                 }
 
                                 // Only a renamer can give the "let" and the "var" different names.
                                 // Without one the function stays as it is, and the engine hoists it.
                                 if p.will_use_renamer()
-                                    || hoisted_ref.is_none()
+                                    || p.is_strict_mode()
+                                    || p.has_typescript_commonjs_syntax
+                                    // The "let" that keeps it from being hoisted is removed
+                                    || (hoisted_ref.is_none() && p.is_control_flow_dead)
                                     || p.is_in_block_of_repl()
                                 {
                                     if kind == StmtsKind::SwitchStmt && !p.is_control_flow_dead {

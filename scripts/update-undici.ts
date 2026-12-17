@@ -54,12 +54,14 @@ const nameOf = (file: string) => file.replace(/\W/g, "_");
 const lines = new Map<string, string>();
 
 function add(file: string) {
-  if (/^(bun$|web\/)/.test(file)) return `require("internal/undici/bun")`;
-  // One build of the parser is 72 KB.
+  if (/^(bun$|web\/)/.test(file)) return "bun()";
+  // One build of the parser is 72 KB. It stays base64, which is how `--aot` finds a module to compile.
   file = file.replace(/\.js$/, "").replace("llhttp_simd-wasm", "llhttp-wasm");
   const name = nameOf(file);
   if (lines.has(file)) return name + "()";
   lines.set(file, "");
+  // Short, and the same in the next version. Two equal ones are a syntax error.
+  const cache = "_" + Bun.hash.crc32(file).toString(36).slice(-4);
 
   let source = readFileSync(join(from, "lib", file + ".js"), "utf8");
   if (file === "llhttp/constants") {
@@ -72,23 +74,28 @@ function add(file: string) {
     source = source.replace(rewrite[1], rewrite[2]);
     unmatched.delete(rewrite);
   }
-  const body = minify_sync(source, {
-    toplevel: true,
+  source = `"use strict";function ${name}(){if(${cache})return ${cache};var module={exports:{}};${source}
+return ${cache}=module.exports}`;
+  const line = minify_sync(source, {
     keep_classnames: true,
     keep_fnames: true,
-    // As in Node.js, this leaves out the experimental parser.
-    compress: { global_defs: { "@esbuildDetection": "1" } },
+    compress: {
+      // As in Node.js, this leaves out the experimental parser.
+      global_defs: { "@esbuildDetection": "1" },
+      // This and `let` are as the build prints them: src/codegen/builtins-manifest.ts stores each difference.
+      lhs_constants: false,
+    },
     mangle: { reserved: ["$"] },
     format: { ascii_only: true, comments: false },
   })
     .code.replace('"use strict";', "")
+    .replace(/(?<=[;{}(])const(?=[ {[])/g, "let")
     // What is left of line ends is in template literals.
     .replaceAll("\n", "\\n")
     // src/codegen/builtin-parser.ts wants a space after such a division.
     .replace(/(?<=\w\))\/(?=\d)/g, "/ ")
     .replace(/\brequire\("(\.[^"]*)"\)/g, (_, path) => add(posix.join(posix.dirname(file), path)));
-  const start = `var _${name};function ${name}(){if(_${name})return _${name};var module={exports:{}};`;
-  lines.set(file, `${start}${body}return _${name}=module.exports}`);
+  lines.set(file, `let ${cache};${line}`);
   return name + "()";
 }
 
@@ -102,6 +109,7 @@ writeFileSync(
   [
     `// undici ${version} ${integrity} by scripts/update-undici.ts, one line for each file of lib/. Do not edit.`,
     `function assert(ok,message){if(!ok)throw Object.assign($ERR_ASSERTION(message??"false == true"),{name:"AssertionError"})}`,
+    `function bun(){return require("internal/undici/bun")}`,
     `// MIT License. undici: Copyright (c) Matteo Collina and Undici contributors. llhttp: Copyright Fedor Indutny, 2018.`,
     ...files.map(file => lines.get(file)),
     `export default {${files.map(nameOf)}};\n`,

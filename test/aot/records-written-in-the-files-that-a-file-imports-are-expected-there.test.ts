@@ -65,13 +65,17 @@ async function walkChecks(cwd: string, entry: string) {
   const printed = await runTestaot("print", wire);
   expect({ entry, stderr: printed.stderr, exitCode: printed.exitCode }).toEqual({ entry, stderr: "", exitCode: 0 });
   const places = new Map<string, string>();
-  const ownFiles: string[] = [];
+  // A set: a CommonJS file that an import reaches has two records.
+  const ownFiles = new Set<string>();
   for (const line of printed.lines) {
     const module = /^module (m\d+) path="[^"]*?([^/"]+\/[^/"]+)"/.exec(line);
     if (module) places.set(module[1], module[2]);
-    // A module of Bun has a kind or is a library.
-    const own = /^module m\d+ path="[^"]*" displayPath="([^"]*)"(?! kind=| flags=\[[^\]]*\bIsLibrary\b)/.exec(line);
-    if (own) ownFiles.push(own[1]);
+    // The kind and the flags stand behind the two paths. A file of the program is a module of source text, which has no kind written, of CommonJS
+    // or of data. Bun's library and the helpers of the bundler are such modules too, and their flags say so.
+    const stated = /^module m\d+ path="[^"]*" displayPath="([^"]*)"(?: kind=(\w+))?(?: flags=\[([^\]]*)\])?/.exec(line);
+    if (!stated) continue;
+    const [, displayPath, kind = "", flags = ""] = stated;
+    if (/^(?:CommonJs|Data)?$/.test(kind) && !/\bIs(?:Library|BundlerHelper)\b/.test(flags)) ownFiles.add(displayPath);
   }
   const units: string[] = [];
   const signatures = new Map<string, { name: string; parameters: string }>();
@@ -99,7 +103,7 @@ async function walkChecks(cwd: string, entry: string) {
   }
   return {
     /** The files of the program, without those of Bun. */
-    files: ownFiles.sort(),
+    files: [...ownFiles].sort(),
     /** Of each function of checks.js with a name: the records that the program states for its parameters, and the records off which its code reads `faults` as a slot. */
     functions,
     /** Every unit of checks.js as the compiler leaves it. */

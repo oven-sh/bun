@@ -3769,47 +3769,105 @@ describe.concurrent.each([[[]], ...isolateFlags.map(flag => [[flag]])])("bun tes
 });
 
 test.concurrent("--isolate collects a global that had an inspector frontend", async () => {
-  const passes = `import { test } from "bun:test"; test("passes", () => {});`;
+  const say = `
+    import { writeSync } from "node:fs";
+    const say = (...what) => writeSync(2, "[" + Math.round(performance.now()) + " ms, " + process.uptime().toFixed(2) + " s] " + what.join(" ") + "\\n");
+  `;
+  const passes = `${say} import { test } from "bun:test"; test("passes", () => say("a file that only passes"));`;
   const files = {
     // A debug build keeps the first file alive.
     "a.test.ts": passes,
-    "b.test.ts": `
+    "b.test.ts": `${say}
       import { test } from "bun:test";
       import inspector from "node:inspector";
       globalThis.kept = Array.from({ length: 16 }, () => new URLSearchParams());
       test("connects", async () => {
+        say("b: opens the inspector");
         inspector.open(0);
+        say("b: the inspector listens at", inspector.url());
         const { promise, resolve, reject } = Promise.withResolvers();
         const socket = new WebSocket(inspector.url());
+        socket.addEventListener("error", event => say("b: WebSocket error:", event.message));
+        socket.addEventListener("close", event => say("b: WebSocket close:", event.code, event.reason));
         socket.onerror = socket.onclose = reject;
-        socket.onopen = () => socket.send(JSON.stringify({ id: 1, method: "Debugger.enable" }));
+        socket.onopen = () => {
+          say("b: WebSocket open");
+          socket.send(JSON.stringify({ id: 1, method: "Debugger.enable" }));
+        };
         socket.onmessage = ({ data }) => {
+          say("b: WebSocket message:", String(data).slice(0, 120));
           const { id, error } = JSON.parse(data);
           if (id === 1) error ? reject(error) : resolve();
         };
         await promise;
+        say("b: the frontend has its answer");
         inspector.close();
+        say("b: the inspector is closed");
       });
     `,
     "c.test.ts": passes,
     "d.test.ts": passes,
-    "e.test.ts": `
-      import { heapStats } from "bun:jsc";
+    "e.test.ts": `${say}
+      import { generateHeapSnapshotForDebugging, heapStats } from "bun:jsc";
       import { test } from "bun:test";
+
+      // The ways from the roots of the heap to what is left, with the reason for each root.
+      function explain(className) {
+        const { nodes, nodeClassNames, edges, edgeTypes, edgeNames, roots, labels } = generateHeapSnapshotForDebugging();
+        const classes = new Map(), next = new Map(), from = new Map();
+        for (let at = 0; at < nodes.length; at += 7) classes.set(nodes[at], nodeClassNames[nodes[at + 2]] + " " + (labels[nodes[at + 4]] || ""));
+        for (let at = 0; at < edges.length; at += 4) {
+          const list = next.get(edges[at]);
+          const edge = [edges[at + 1], edgeTypes[edges[at + 2]] + " " + (edgeTypes[edges[at + 2]] === "Index" ? edges[at + 3] : (edgeNames[edges[at + 3]] ?? ""))];
+          list ? list.push(edge) : next.set(edges[at], [edge]);
+        }
+        const queue = [];
+        for (let at = 0; at < roots.length; at += 3) {
+          if (roots[at] === 0 || from.has(roots[at])) continue;
+          from.set(roots[at], [undefined, "root: " + labels[roots[at + 1]] + " / " + labels[roots[at + 2]]]);
+          queue.push(roots[at]);
+        }
+        let shown = 0;
+        for (let at = 0; at < queue.length && shown < 8; at++) {
+          const id = queue[at];
+          if (classes.get(id)?.startsWith(className + " ")) {
+            const way = [];
+            for (let on = id; on !== undefined && way.length < 40; on = from.get(on)[0]) way.push(classes.get(on) + " <- " + from.get(on)[1]);
+            say("e: kept:", way.join(" | "));
+            shown++;
+          }
+          for (const [to, edge] of next.get(id) ?? []) if (!from.has(to)) from.set(to, [id, edge]), queue.push(to);
+        }
+        if (!shown) say("e: no way from a root leads to a", className);
+      }
+
       test("collects", async () => {
+        let rounds = 0;
+        let counts;
         do {
           Bun.gc(true);
           await new Promise(setImmediate);
-        } while (heapStats().objectTypeCounts.URLSearchParams >= 16);
+          counts = heapStats().objectTypeCounts;
+          if (++rounds <= 5 || rounds % 500 === 0) say("e: round", rounds, "leaves", counts.URLSearchParams ?? 0, "URLSearchParams,", counts.GlobalObject ?? 0, "GlobalObject");
+          if (rounds === 3 || rounds === 500) explain("URLSearchParams"), explain("GlobalObject");
+        } while (counts.URLSearchParams >= 16);
+        say("e: done");
       });
     `,
   };
   using dir = tempDir("isolate-inspector", files);
-  const { stderr, exitCode } = await runTests(
-    String(dir),
-    ["--isolate"],
-    Object.keys(files).map(file => "./" + file),
-  );
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--timeout=30000", "--isolate", ...Object.keys(files).map(file => "./" + file)],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+    stdout: "pipe",
+    // Less than this test has, so that a child that hangs is heard.
+    timeout: isASAN ? 90_000 : 20_000,
+    killSignal: "SIGKILL",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  if (exitCode !== 0) console.error(`signal ${proc.signalCode}, exit code ${exitCode}\n${stdout}\n${stderr}`);
   expect(stderr).toContain(" 5 pass");
   expect(exitCode).toBe(0);
 });

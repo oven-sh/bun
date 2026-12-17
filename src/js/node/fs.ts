@@ -23,7 +23,7 @@ function lazyGlob() {
 
 const { guardCallback, kCustomPromisifyArgsSymbol } = require("internal/shared");
 // Loaded with node:fs, not at the first use: `fs.Dir` is a data property, as in node.
-const { Dir, copyOptions } = require("internal/fs/dir");
+const { Dir, checkOptions, copyOptions } = require("internal/fs/dir");
 
 // Captured at load: a process.nextTick that user code replaces later (fake timers) must not hold back fs callbacks.
 const nextTick = process.nextTick;
@@ -626,7 +626,7 @@ var access = function access(path, mode, callback?) {
       options = undefined;
     }
     validateFunction(callback, "callback");
-    // Unlike node, invalid options throw here and not when the directory has been opened.
+    // Unlike node, an invalid `bufferSize` throws here and not when the directory has been opened.
     options = copyOptions(options);
     callback = wrapFsCallback(callback);
     fs.opendirCb((err, handle) => (err ? callback(err) : callback(null, new Dir(handle, path, options))), path);
@@ -1016,11 +1016,12 @@ function _toUnixTimestamp(time: any, name = "time") {
 function opendirSync(path, options) {
   // TODO: validatePath
   // validateString(path, "path");
+  options = checkOptions(options);
   const handle = fs.opendirSync(path);
   try {
     return new Dir(handle, path, options);
   } catch (err) {
-    // As in node, the options are checked after the open: the caller gets no Dir to close the directory with.
+    // As in node, `bufferSize` is checked after the open: the caller gets no Dir to close the directory with.
     fs.dirCloseSync(handle);
     throw err;
   }

@@ -36,6 +36,18 @@ describe("fs.opendir", () => {
       fs.rmSync(file, { force: true });
     }
   });
+
+  // As in node, the type of the options and the encoding are checked before the directory is opened, and `bufferSize`
+  // after it: that one alone loses to what the open reports.
+  it("opendirSync checks `bufferSize` after the open, and the other options before it", () => {
+    using root = tempDir("opendir-options-order", {});
+    const missing = path.join(String(root), "missing");
+    const open = (options: unknown) => () => fs.opendirSync(missing, options as fs.OpenDirOptions);
+    expect(open(42)).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }));
+    expect(open("bogus")).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" }));
+    expect(open({ encoding: "bogus" })).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" }));
+    expect(open({ bufferSize: -1 })).toThrow(expect.objectContaining({ code: "ENOENT", syscall: "opendir" }));
+  });
 });
 
 describe("fs.Dir", () => {

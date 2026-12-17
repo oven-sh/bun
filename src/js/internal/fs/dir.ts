@@ -32,8 +32,8 @@ function settleCallbackWithNull(promise: Promise<unknown>, callback: Callback) {
   );
 }
 
-/** The options of a Dir, checked and copied: what the caller does to its object afterwards does not reach the Dir. */
-function copyOptions(options): Options {
+/** As node's getOptions, which runs before the directory is opened: `copyOptions` without the check of `bufferSize`. */
+function checkOptions(options) {
   if (options != null && typeof options !== "object" && typeof options !== "string") {
     throw $ERR_INVALID_ARG_TYPE("options", "object", options);
   }
@@ -43,9 +43,14 @@ function copyOptions(options): Options {
   if (encoding != null && encoding !== "buffer" && !Buffer.isEncoding(encoding)) {
     throw $ERR_INVALID_ARG_VALUE("encoding", encoding, "is invalid encoding");
   }
-  const bufferSize = options?.bufferSize;
-  if (bufferSize !== undefined) validateInteger(bufferSize, "options.bufferSize", 1);
-  return { encoding, bufferSize, recursive: !!options?.recursive };
+  return { encoding, bufferSize: options?.bufferSize, recursive: !!options?.recursive };
+}
+
+/** The options of a Dir, checked and copied: what the caller does to its object afterwards does not reach the Dir. */
+function copyOptions(options): Options {
+  const copy = checkOptions(options);
+  if (copy.bufferSize !== undefined) validateInteger(copy.bufferSize, "options.bufferSize", 1);
+  return copy;
 }
 
 const noEntries: (Entry | null)[] = [];
@@ -213,4 +218,4 @@ class Dir {
   }
 }
 
-export default { Dir, copyOptions };
+export default { Dir, checkOptions, copyOptions };

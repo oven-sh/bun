@@ -47,7 +47,8 @@ pub mod whatwg {
     use core::marker::PhantomData;
     use core::mem::MaybeUninit;
 
-    use bun_core::{EncodedSlice, WTFStringImplStruct};
+    use bun_alloc::AllocError;
+    use bun_core::{EncodedSlice, WTFString, WTFStringImplExt as _, WTFStringImplStruct};
 
     use super::BunString as String;
     use super::strings;
@@ -71,7 +72,6 @@ pub mod whatwg {
         safe fn URL__isDefaultPort(url: &URL, port: u16) -> bool;
         safe fn URL__fragmentIdentifierWithLeadingNumberSign(url: &URL) -> EncodedSlice<'_>;
         safe fn URL__fileSystemPath(url: &URL) -> String;
-        safe fn URL__setHostAndPort(url: &mut URL, value: &EncodedSlice<'_>);
         safe fn URL__setPort(url: &mut URL, port: u16);
         safe fn URL__removePort(url: &mut URL);
         safe fn URL__removeQuery(url: &mut URL);
@@ -246,6 +246,87 @@ pub mod whatwg {
         }
     }
 
+    /// <https://infra.spec.whatwg.org/#ascii-tab-or-newline>
+    #[inline]
+    pub fn is_tab_or_newline(unit: u16) -> bool {
+        matches!(unit, 0x09 | 0x0a | 0x0d)
+    }
+
+    /// `None` if `text` has none.
+    pub fn without_tabs_and_newlines(
+        text: EncodedSlice<'_>,
+    ) -> Result<Option<WTFString>, AllocError> {
+        if text.all(|it| !is_tab_or_newline(it)) {
+            return Ok(None);
+        }
+        let parts = (text.split_ascii(b'\t'))
+            .flat_map(|it| it.split_ascii(b'\n'))
+            .flat_map(|it| it.split_ascii(b'\r'));
+        WTFString::try_concat(parts).map(Some)
+    }
+
+    /// The host and what follows its colon, as <https://url.spec.whatwg.org/#host-state> finds them.
+    pub fn split_host(
+        value: EncodedSlice<'_>,
+        is_special: bool,
+    ) -> (EncodedSlice<'_>, Option<EncodedSlice<'_>>) {
+        let mut is_in_brackets = false;
+        for index in 0..value.len {
+            match u8::try_from(value.char_at(index)) {
+                Ok(b'[') => is_in_brackets = true,
+                Ok(b']') => is_in_brackets = false,
+                Ok(b':') if !is_in_brackets => {
+                    return (value.trunc(index), Some(value.substring(index + 1)));
+                }
+                Ok(b'/' | b'?' | b'#') => return (value.trunc(index), None),
+                Ok(b'\\') if is_special => return (value.trunc(index), None),
+                _ => {}
+            }
+        }
+        (value, None)
+    }
+
+    /// <https://url.spec.whatwg.org/#forbidden-host-code-point>. `<` and `>` are left to the parser,
+    /// because NFC composes them with U+0338.
+    fn is_forbidden_in_host(unit: u16) -> bool {
+        is_tab_or_newline(unit)
+            || matches!(
+                u8::try_from(unit),
+                Ok(0 | b' ' | b'#' | b'/' | b':' | b'?' | b'@' | b'['..=b'^' | b'|')
+            )
+    }
+
+    fn between_brackets(host: EncodedSlice<'_>) -> Option<EncodedSlice<'_>> {
+        (host.starts_with_ascii(b"[") && host.char_at(host.len - 1) == u16::from(b']'))
+            .then(|| host.trunc(host.len - 1).substring(1))
+    }
+
+    fn is_simple_host(host: EncodedSlice<'_>) -> bool {
+        let (text, separator) = between_brackets(host).map_or((host, b'-'), |it| (it, b':'));
+        let is_simple = |it: u8| it.is_ascii_alphanumeric() || it == b'.' || it == separator;
+        text.len > 0 && text.all(|it| u8::try_from(it).is_ok_and(is_simple))
+    }
+
+    /// <https://url.spec.whatwg.org/#concept-host-parser>. The result is the host of the URL.
+    pub fn parse_host(
+        host: EncodedSlice<'_>,
+        is_special: bool,
+    ) -> Result<Option<Parsed>, AllocError> {
+        let stripped = without_tabs_and_newlines(host)?;
+        let host = stripped.as_ref().map_or(host, |it| it.to_encoded_slice());
+        let is_well_formed = match between_brackets(host) {
+            Some(address) => address.all(|it| it == u16::from(b':') || !is_forbidden_in_host(it)),
+            None => host.all(|it| !is_forbidden_in_host(it)),
+        };
+        if !is_well_formed {
+            return Ok(None);
+        }
+        let scheme = EncodedSlice::latin1(if is_special { b"ws://" } else { b"a://" });
+        let url = WTFString::try_concat([scheme, host, EncodedSlice::latin1(b"/")])?;
+        let url = Parsed::from_wtf(&url, None);
+        Ok(url.is_valid().then_some(url))
+    }
+
     /// An owned `URL`.
     pub struct Parsed(URL);
 
@@ -298,12 +379,25 @@ pub mod whatwg {
         pub fn set_password(&mut self, value: EncodedSlice<'_>) {
             URL__setPassword(&mut self.0, &value)
         }
-        /// False if `value` is no host.
+        /// <https://url.spec.whatwg.org/#hostname-state>. False if `value` is no host.
         pub fn set_host(&mut self, value: EncodedSlice<'_>) -> bool {
-            URL__setHost(&mut self.0, &value)
-        }
-        pub fn set_host_and_port(&mut self, value: EncodedSlice<'_>) {
-            URL__setHostAndPort(&mut self.0, &value)
+            let is_special = self.has_special_scheme();
+            let (host, port) = split_host(value, is_special);
+            if port.is_some() || self.has_opaque_path() {
+                return false;
+            }
+            let parsed;
+            let host = if is_simple_host(host) {
+                host
+            } else if host.all(is_tab_or_newline) && self.protocol().eq_ascii(b"file") {
+                EncodedSlice::EMPTY
+            } else if let Ok(Some(url)) = parse_host(host, is_special) {
+                parsed = url;
+                parsed.host()
+            } else {
+                return false;
+            };
+            URL__setHost(&mut self.0, &host)
         }
         pub fn set_port(&mut self, port: Option<u16>) {
             match port {

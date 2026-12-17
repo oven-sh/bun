@@ -2,34 +2,21 @@
 
 use bun_alloc::AllocError;
 use bun_core::idna::{self, Mode};
-use bun_core::{EncodedSlice, WTFString, WTFStringImplExt as _};
+use bun_core::{WTFString, WTFStringImplExt as _};
 use bun_jsc::bindgen::{JsHeap, JsLocal, Result};
 use bun_jsc::{ErrorCode, JSString};
-use bun_url::whatwg::Parsed;
+use bun_url::whatwg::{Parsed, parse_host, split_host};
 
 type Text<'a> = JsLocal<'a, JSString>;
 
 /// As the `hostname` setter of a `ws:` URL, which is what Node runs.
 fn parse_as_host<'a>(heap: &JsHeap<'a>, domain: Text<'a>) -> Result<'a, Option<Parsed>> {
     let domain = domain.resolve(heap)?;
-    let domain = domain.to_encoded_slice();
-    let is_in_host = |it| !matches!(u8::try_from(it), Ok(b'/' | b'?' | b'#' | b'\\'));
-    let host = domain.trunc(domain.count_while(is_in_host));
-    let is_refused = if host.starts_with_ascii(b"[") {
-        host.char_at(host.len - 1) != u16::from(b']')
-    } else {
-        host.len == 0 || host.contains_ascii(b':') || host.contains_ascii(b'@')
-    };
-    if is_refused {
-        return Ok(None);
+    let is_special = true;
+    match split_host(domain.to_encoded_slice(), is_special) {
+        (host, None) => Ok(parse_host(host, is_special)?),
+        (_, Some(_)) => Ok(None),
     }
-    let url = [
-        EncodedSlice::latin1(b"ws://"),
-        host,
-        EncodedSlice::latin1(b"/"),
-    ];
-    let url = Parsed::from_wtf(&*WTFString::try_concat(url)?, None);
-    Ok((url.is_valid() && idna::has_valid_punycode(url.host())).then_some(url))
 }
 
 pub(crate) fn domain_to_ascii<'a>(heap: &JsHeap<'a>, domain: Text<'a>) -> Result<'a, Text<'a>> {
@@ -40,7 +27,7 @@ pub(crate) fn domain_to_ascii<'a>(heap: &JsHeap<'a>, domain: Text<'a>) -> Result
 }
 
 pub(crate) fn domain_to_unicode<'a>(heap: &JsHeap<'a>, domain: Text<'a>) -> Result<'a, Text<'a>> {
-    match parse_as_host(heap, domain)?.map(|url| idna::to_unicode(url.host())) {
+    match parse_as_host(heap, domain)?.map(|url| idna::host_to_unicode(url.host())) {
         Some(Ok(unicode)) => Ok(heap.adopt_string(unicode)),
         Some(Err(idna::Error::OutOfMemory)) => Err(AllocError.into()),
         Some(Err(idna::Error::Invalid)) | None => Ok(heap.empty_string()),
@@ -48,7 +35,11 @@ pub(crate) fn domain_to_unicode<'a>(heap: &JsHeap<'a>, domain: Text<'a>) -> Resu
 }
 
 pub(crate) fn idna_to_ascii<'a>(heap: &JsHeap<'a>, domain: WTFString) -> Text<'a> {
-    let ascii = idna::to_ascii(domain, Mode::Default);
+    // https://url.spec.whatwg.org/#idna: the `xn--` labels of an ASCII domain are not validated.
+    let ascii = match domain.to_encoded_slice().is_ascii() {
+        true => domain.try_into_ascii_lowercase().map_err(idna::Error::from),
+        false => idna::to_ascii(domain, Mode::Default),
+    };
     heap.adopt_string(ascii.unwrap_or_else(|_| WTFString::empty()))
 }
 

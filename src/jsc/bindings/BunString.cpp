@@ -738,11 +738,6 @@ extern "C" BunString URL__fileSystemPath(const WTF::URL* url)
     return Bun::toStringRef(url->fileSystemPath()).leak();
 }
 
-extern "C" void URL__setHostAndPort(WTF::URL* url, const EncodedSlice* value)
-{
-    url->setHostAndPort(Zig::toStringView(*value));
-}
-
 extern "C" void URL__setPort(WTF::URL* url, uint16_t port)
 {
     url->setPort(port);

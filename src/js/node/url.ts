@@ -1174,13 +1174,11 @@ function createFileURL(filepath: string, windows: boolean, hostname?: string) {
   }
   if (hostname !== undefined) {
     // The WHATWG hostname setter is silent on failure; node throws when ada's
-    // set_hostname() fails. Probe with the parser, which does throw.
-    try {
-      new URL("file://" + hostname + "/");
-    } catch {
-      throw $ERR_INVALID_URL(filepath, hostname);
-    }
+    // set_hostname() fails. Two URLs end up with the same host only if it succeeds.
+    const probe = new URL("file://a/");
+    probe.hostname = hostname;
     outURL.hostname = hostname;
+    if (probe.hostname !== outURL.hostname) throw $ERR_INVALID_URL(filepath, hostname);
   }
   return outURL;
 }

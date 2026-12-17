@@ -683,6 +683,14 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
         }
     }
 
+    /// Adds nothing to a line that an input map leaves unmapped.
+    pub fn end_name_on_this_line(&mut self, output: &[u8]) {
+        self.update_generated_line_and_column(output);
+        if self.names.last_name_end == self.source_map.ctx.data.list.len() {
+            self.end_name(output);
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn generate_line_offsets(&mut self) {

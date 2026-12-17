@@ -186,6 +186,13 @@ describe.concurrent("names", () => {
     expect(await (await load(dir, "out/a.js")).origins("async")).toEqual([expect.stringMatching(/a\.js:\d+:\d+$/)]);
   });
 
+  test.each(["node", "bun"])("the call in a[b]() is not in the name b for %s", async target => {
+    using dir = tempDir("sourcemap", { "a.js": `export default action =>\nhandlers[action](123);` });
+    await build(dir, "a.js", "--sourcemap", "--minify", `--target=${target}`, "--outdir=out");
+    const { origins } = await load(dir, "out/a.js");
+    expect(await origins(/\w+\]/, "(123")).toEqual(["../a.js:2:9 action", expect.stringMatching(/:2:\d+$/)]);
+  });
+
   test("without minification, only a name that collides is there", async () => {
     using dir = tempDir("sourcemap", {
       "a.js": `import "./b.js";\nvar same = use(), other = use(same);`,
@@ -613,6 +620,14 @@ describe.concurrent("input source maps", () => {
     });
     const { logs, map } = await bundle(dir, "node_modules/pkg/lib.js");
     expect([logs, map.sources]).toEqual([[], ["node_modules/pkg/lib.js"]]);
+  });
+
+  test("a[b]() stays unmapped on the line after a name", async () => {
+    using dir = tempDir("sourcemap", {
+      "lib.js": `named();\na[b](123);\n//# sourceMappingURL=m`,
+      "m": json({ names: ["name"], mappings: "AAAAA" }),
+    });
+    expect(await (await bundle(dir, "lib.js")).origins("named", "(123")).toEqual(["orig.ts:1:0 name", null]);
   });
 
   test("a file whose map is missing keeps its own contents", async () => {

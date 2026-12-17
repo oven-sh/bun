@@ -4312,6 +4312,11 @@ pub(crate) mod __gated_printer {
                             self.print(b"[");
                             self.add_source_mapping(e.index.loc);
                             self.print_expr(e.index, Level::Lowest, ExprFlag::none());
+                            // Node.js would name the frame of "a[b]()" after "b". esbuild maps the "]".
+                            if self.generate_source_map && self.options.full_source_map {
+                                self.source_map_builder
+                                    .end_name_on_this_line(self.writer.slice());
+                            }
                             self.print(b"]");
                         }
                     }

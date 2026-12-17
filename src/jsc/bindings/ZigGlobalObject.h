@@ -314,6 +314,7 @@ public:
     uint8_t drainMicrotasksImpl();
 
     void handleRejectedPromises();
+    bool hasRejectedPromisesToReport();
     size_t holdRejectedPromises();
     void releaseRejectedPromises(size_t mark);
     ALWAYS_INLINE void* bunVM() const

@@ -132,6 +132,63 @@ const ways = {
     120_000,
   );
 
+  test("a Dir reads the folder that its path named where it was opened", async () => {
+    using dir = tempDir("aot-dir-reads-the-folder-it-opened", {
+      "app/main.cjs": `const fs = require("node:fs");
+const path = require("node:path");
+// "views" beside the sources, and "app/views" from the folder above them once they are moved away.
+const folder = path.relative(process.cwd(), path.join(__dirname, "views"));
+const elsewhere = path.join(__dirname, "..", "elsewhere");
+const started = process.cwd();
+const shown = entry => path.relative(folder, path.join(entry.parentPath, entry.name)).replaceAll("\\\\", "/");
+const opens = {
+  "opendirSync": async options => fs.opendirSync(folder, options),
+  "promises.opendir": options => fs.promises.opendir(folder, options),
+};
+const reads = {
+  "readSync": async dir => {
+    const found = [];
+    for (let entry; (entry = dir.readSync()); ) found.push(shown(entry));
+    dir.closeSync();
+    return found;
+  },
+  "for await": async dir => {
+    const found = [];
+    for await (const entry of dir) found.push(shown(entry));
+    return found;
+  },
+};
+(async () => {
+  for (const [opened, open] of Object.entries(opens)) {
+    for (const [way, read] of Object.entries(reads)) {
+      for (const recursive of [false, true]) {
+        process.chdir(started);
+        const dir = await open({ recursive });
+        process.chdir(elsewhere);
+        console.log(opened, way, recursive ? "below" : "listed", (await read(dir)).sort().join());
+      }
+    }
+  }
+})();
+`,
+      "app/views/page.html": "<p>",
+      "app/views/deep/in.txt": "in",
+      // What the same path names from the folder that the program goes to.
+      "elsewhere/views/other.txt": "",
+      "elsewhere/app/views/other.txt": "",
+    });
+    const { plain, compiled } = await bothWays(String(dir), "./main.cjs", "--asset", "views");
+    const ways = [
+      "opendirSync readSync",
+      "opendirSync for await",
+      "promises.opendir readSync",
+      "promises.opendir for await",
+    ];
+    const stdout = ways.map(way => `${way} listed deep,page.html\n${way} below deep,deep/in.txt,page.html\n`).join("");
+    expect(plain).toEqual({ stdout, stderr: "", exitCode: 0 });
+    expect(compiled).toEqual(plain);
+  }, 120_000);
+
   test("an asset in a folder of a folder keeps its path", async () => {
     using dir = tempDir("aot-asset-in-a-folder-of-a-folder", {
       "app/main.cjs": `const fs = require("node:fs");

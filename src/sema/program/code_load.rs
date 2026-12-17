@@ -404,6 +404,8 @@ pub(super) struct LoadedCode<'s, 'r> {
     pub(super) implied: Vec<CodeResolution<'r>>,
     pub(super) targets: Vec<CodeTarget<'r>>,
     pub(super) targets_by_specifier: FxHashMap<(Atom, CodeImportKind), u32>,
+    /// In order. Empty for a file without a `CodeHost::resolve_dir_of`.
+    pub(super) sites_outside_resolve_dir: Vec<usize>,
     pub(super) types_answers: Vec<(Atom, ResolutionMode, u32)>,
     pub(super) is_in_types_program: bool,
     pub(super) requests: ImportRequests,

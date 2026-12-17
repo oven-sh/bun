@@ -1834,7 +1834,9 @@ pub(crate) fn shell_resolve_operand(
     cwd: &[u8],
     operand: &[u8],
 ) -> bun_sys::Result<bun_core::ZBox> {
-    if bun_paths::is_absolute(operand) {
+    if operand.is_empty() {
+        Err(bun_sys::Error::from_code(bun_sys::E::ENOENT, syscall))
+    } else if bun_paths::is_absolute(operand) {
         shell_join_path(syscall, &[operand])
     } else {
         shell_join_path(syscall, &[cwd, operand])
@@ -1843,9 +1845,9 @@ pub(crate) fn shell_resolve_operand(
 
 /// Windows-only: rewrite shell paths so POSIX-absolute `/foo` resolves onto
 /// `dirfd`'s drive root, `/dev/null` maps to `NUL`, and relative paths are
-/// joined against `dirfd`'s real path. Returns a NUL-terminated slice that
-/// either borrows `buf` or is `to` itself. Fails with `ENAMETOOLONG` (tagged
-/// with `syscall` and `to`) if the rewritten path is too long.
+/// joined against `dirfd`'s real path. An empty path stays empty. Returns a
+/// NUL-terminated slice that either borrows `buf` or is `to` itself. Fails with
+/// `ENAMETOOLONG` (tagged with `syscall` and `to`) if the rewritten path is too long.
 #[cfg(windows)]
 fn shell_get_path<'a>(
     dirfd: Fd,
@@ -1856,7 +1858,7 @@ fn shell_get_path<'a>(
     if to.as_bytes() == b"/dev/null" {
         return Ok(NULL_DEVICE);
     }
-    if bun_paths::is_fully_qualified(to) && !to.starts_with(b"/") {
+    if to.is_empty() || (bun_paths::is_fully_qualified(to) && !to.starts_with(b"/")) {
         return Ok(to);
     }
     let mut dir_buf = bun_paths::path_buffer_pool::get();

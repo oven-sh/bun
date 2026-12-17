@@ -1097,7 +1097,7 @@ pub(crate) mod strings_impl {
 
     // ── UTF-16 surrogate primitives (ICU `utf16.h` macros) ────────────────────
     // Canonical home is bun_core (not bun_string) because bun_core::strings itself
-    // needs these for the simdutf scalar-fallback paths (append_wtf8_from_utf16,
+    // needs these for the simdutf scalar-fallback paths (append_utf16_as_utf8,
     // copy_utf16_into_utf8, util::getcwd on Windows) and bun_string already
     // depends on bun_core. bun_string re-exports the full set via
     // `pub use bun_core::strings::{u16_is_lead, ...}`.
@@ -1175,13 +1175,6 @@ pub(crate) mod strings_impl {
         (c0 as u32, 1)
     }
 
-    #[inline]
-    pub fn latin1_to_codepoint_bytes_assume_not_ascii(c: u8) -> [u8; 2] {
-        debug_assert!(c >= 0x80);
-        let cp = c as u32;
-        [0xC0 | (cp >> 6) as u8, 0x80 | (cp & 0x3F) as u8]
-    }
-
     pub(crate) fn append_latin1_as_utf8(list: &mut Vec<u8>, latin1: WithUtf8Len<'_, u8>) {
         list.reserve(latin1.utf8_len());
         crate::vec::append_with(list, usize::MAX, |out| {
@@ -1210,26 +1203,15 @@ pub(crate) mod strings_impl {
         Some(utf8)
     }
 
-    /// Slow-path fallback for unpaired surrogates (port of `toUTF8ListWithTypeBun` core loop).
-    /// Unpaired surrogates are replaced with U+FFFD, matching `utf16CodepointWithFFFDAndFirstInputChar`.
-    fn append_wtf8_from_utf16(list: &mut Vec<u8>, utf16: &[u16]) {
-        let mut i = 0usize;
-        let mut buf = [0u8; 4];
-        while i < utf16.len() {
-            let (cp, adv) = decode_utf16_with_fffd(&utf16[i..]);
-            i += adv as usize;
-            let n = encode_wtf8_rune(&mut buf, cp);
-            list.extend_from_slice(&buf[..n]);
-        }
-    }
-
     pub(crate) fn append_utf16_as_utf8(list: &mut Vec<u8>, utf16: WithUtf8Len<'_, u16>) {
         list.reserve(utf16.utf8_len());
         let result = crate::vec::append_with(list, usize::MAX, |out| {
             simdutf::convert::utf16::to::utf8::with_errors::le(utf16, out)
         });
         if !result.is_successful() {
-            append_wtf8_from_utf16(list, utf16.slice());
+            for_each_well_formed_chunk(utf16.slice(), &mut |chunk| {
+                convert_utf16_to_utf8_append(list, chunk)
+            });
         }
     }
 
@@ -1333,73 +1315,51 @@ pub(crate) mod strings_impl {
     /// Port of `copyUTF16IntoUTF8` — encode UTF-16 into a fixed-size UTF-8 buffer.
     /// Unpaired surrogates are replaced with U+FFFD (matches `utf16CodepointWithFFFD`).
     /// Returns units read / bytes written. Caller is responsible for sizing `buf`.
+    #[inline]
     pub fn copy_utf16_into_utf8(buf: &mut [u8], utf16: &[u16]) -> EncodeIntoResult {
         if utf16.is_empty() || buf.is_empty() {
             return EncodeIntoResult::default();
         }
-        let utf16 = utf16_within_reach(utf16, buf);
-        let input = WithUtf8Len::utf16_worst_case(utf16, buf.len())
-            .unwrap_or_else(|| WithUtf8Len::utf16_with_replacement(utf16));
-        copy_utf16_into_utf8_with_utf8_len(buf, input)
-    }
-
-    /// A unit takes at least a byte, so no more can be written to `buf`. One more can complete a surrogate pair.
-    #[inline]
-    pub(crate) fn utf16_within_reach<'a>(utf16: &'a [u16], buf: &[u8]) -> &'a [u16] {
-        &utf16[..utf16.len().min(buf.len() + 1)]
-    }
-
-    /// All of `utf16`. Unpaired surrogates become U+FFFD. Aborts if `to` has no room.
-    pub fn write_utf16_as_utf8(mut to: BorrowedCursor<'_, u8>, utf16: WithUtf8Len<'_, u16>) {
-        if simdutf::convert::utf16::to::utf8::with_errors::le(utf16, to.reborrow()).is_successful()
-        {
-            return;
-        }
-        let (mut rest, mut bytes) = (utf16.slice(), [0; 4]);
-        while let [first, ..] = *rest {
-            let units = if first < 0x80 {
-                let ascii_len = crate::strings::first_non_ascii16(rest);
-                let ascii_len = ascii_len.map_or(rest.len(), |len| len as usize);
-                bun_highway::copy_u16_to_u8(&rest[..ascii_len], to.reborrow());
-                ascii_len
-            } else {
-                let (code_point, units) = decode_utf16_with_fffd(rest);
-                // A constant length avoids one `memcpy` call per code point.
-                match encode_wtf8_rune(&mut bytes, code_point) {
-                    2 => to.append(&bytes[..2]),
-                    3 => to.append(&bytes[..3]),
-                    _ => to.append(&bytes),
-                }
-                units as usize
-            };
-            rest = &rest[units..];
-        }
-    }
-
-    fn copy_utf16_into_utf8_with_utf8_len(
-        buf: &mut [u8],
-        input: WithUtf8Len<'_, u16>,
-    ) -> EncodeIntoResult {
-        let utf16 = input.slice();
-        if utf16.is_empty() || buf.is_empty() {
-            return EncodeIntoResult::default();
-        }
-        // Fast path: if buf can definitely hold the whole conversion, try simdutf.
-        if input.utf8_len() <= buf.len() {
-            let r = simdutf::convert::utf16::to::utf8::with_errors::le(
-                input,
-                BorrowedBuf::from(&mut *buf).unfilled(),
-            );
-            if r.is_successful() {
+        if utf16.len() <= buf.len() {
+            let input = WithUtf8Len::utf16_worst_case(utf16, buf.len())
+                .unwrap_or_else(|| WithUtf8Len::utf16_with_replacement(utf16));
+            if input.utf8_len() <= buf.len() {
+                let mut out = BorrowedBuf::from(buf);
+                write_utf16_as_utf8(out.unfilled(), input);
                 return EncodeIntoResult {
                     read: utf16.len(),
-                    written: r.count,
+                    written: out.len(),
                 };
             }
         }
-        // Scalar path (handles unpaired surrogates + partial-buffer fill).
-        let mut read = 0usize;
-        let mut written = 0usize;
+        copy_utf16_prefix_into_utf8(buf, utf16)
+    }
+
+    /// Fewer code units are encoded faster one by one than by a call to simdutf.
+    const MIN_UNITS_FOR_SIMDUTF: usize = 8;
+
+    /// The first `max_len` units, or one fewer if that would split a surrogate pair.
+    fn utf16_prefix(utf16: &[u16], max_len: usize) -> &[u16] {
+        match utf16.split_at_checked(max_len) {
+            Some(([prefix @ .., last], [_, ..])) if u16_is_lead(*last) => prefix,
+            Some((prefix, _)) => prefix,
+            None => utf16,
+        }
+    }
+
+    /// As many code points as `buf` has room for.
+    fn copy_utf16_prefix_into_utf8(buf: &mut [u8], utf16: &[u16]) -> EncodeIntoResult {
+        let (mut read, mut written) = (0, 0);
+        while let room = buf.len() - written
+            && let chunk = utf16_prefix(&utf16[read..], room / 3)
+            && chunk.len() >= MIN_UNITS_FOR_SIMDUTF
+            && let Some(input) = WithUtf8Len::utf16_worst_case(chunk, room)
+        {
+            let mut out = BorrowedBuf::from(&mut buf[written..]);
+            write_utf16_as_utf8(out.unfilled(), input);
+            read += chunk.len();
+            written += out.len();
+        }
         let mut tmp = [0u8; 4];
         while read < utf16.len() {
             let (cp, adv) = decode_utf16_with_fffd(&utf16[read..]);
@@ -1418,6 +1378,50 @@ pub(crate) mod strings_impl {
         EncodeIntoResult { read, written }
     }
 
+    /// All of `utf16`. Unpaired surrogates become U+FFFD. Aborts if `to` has no room.
+    #[inline]
+    pub fn write_utf16_as_utf8(mut to: BorrowedCursor<'_, u8>, utf16: WithUtf8Len<'_, u16>) {
+        if !simdutf::convert::utf16::to::utf8::with_errors::le(utf16, to.reborrow()).is_successful()
+        {
+            for_each_well_formed_chunk(utf16.slice(), &mut |chunk| {
+                let input = WithUtf8Len::utf16_worst_case(chunk, to.capacity())
+                    .unwrap_or_else(|| WithUtf8Len::utf16_with_replacement(chunk));
+                let result =
+                    simdutf::convert::utf16::to::utf8::with_errors::le(input, to.reborrow());
+                debug_assert!(result.is_successful());
+            });
+        }
+    }
+
+    /// The chunks are copies that have U+FFFD in place of each unpaired surrogate.
+    #[inline(never)]
+    fn for_each_well_formed_chunk(mut utf16: &[u16], each: &mut dyn FnMut(&[u16])) {
+        let mut scratch = [0u16; 256];
+        while let chunk @ [_, ..] = utf16_prefix(utf16, scratch.len()) {
+            let well_formed = &mut scratch[..chunk.len()];
+            copy_replacing_unpaired_surrogates(well_formed, chunk);
+            each(well_formed);
+            utf16 = &utf16[chunk.len()..];
+        }
+    }
+
+    /// Both have the same length, which is not 0.
+    fn copy_replacing_unpaired_surrogates(to: &mut [u16], from: &[u16]) {
+        // Without branches, so that the loop compiles to vector instructions.
+        let replace = |before: u16, unit: u16, after: u16| {
+            let is_unpaired = (u16_is_lead(unit) & !u16_is_trail(after))
+                | (u16_is_trail(unit) & !u16_is_lead(before));
+            if is_unpaired { 0xFFFD } else { unit }
+        };
+        for (to, &[before, unit, after]) in to[1..].iter_mut().zip(from.array_windows()) {
+            *to = replace(before, unit, after);
+        }
+        let unit_at = |i: usize| from.get(i).copied().unwrap_or(0);
+        for i in [0, from.len() - 1] {
+            to[i] = replace(unit_at(i.wrapping_sub(1)), from[i], unit_at(i + 1));
+        }
+    }
+
     /// Port of `copyLatin1IntoUTF8` — encode Latin-1 into a fixed-size UTF-8 buffer.
     #[inline]
     pub fn copy_latin1_into_utf8(buf: &mut [u8], latin1: &[u8]) -> EncodeIntoResult {
@@ -1427,19 +1431,7 @@ pub(crate) mod strings_impl {
                 written: latin1.len(),
             };
         }
-        const MIN_LEN_FOR_SIMDUTF: usize = 64;
-        if (MIN_LEN_FOR_SIMDUTF..=buf.len()).contains(&latin1.len()) {
-            let input = WithUtf8Len::latin1(latin1);
-            if buf.len() >= input.utf8_len() {
-                let mut out = BorrowedBuf::from(buf);
-                simdutf::convert::latin1::to::utf8(input, out.unfilled());
-                return EncodeIntoResult {
-                    read: latin1.len(),
-                    written: out.len(),
-                };
-            }
-        }
-        copy_latin1_into_utf8_in_runs(buf, latin1)
+        copy_any_latin1_into_utf8(buf, latin1)
     }
 
     /// Copies at most 16 bytes with two loads and two stores that overlap. Writes nothing and
@@ -1514,31 +1506,34 @@ pub(crate) mod strings_impl {
         copied
     }
 
-    fn copy_latin1_into_utf8_in_runs(buf_: &mut [u8], latin1_: &[u8]) -> EncodeIntoResult {
-        let mut written = 0usize;
-        let mut read = 0usize;
+    fn copy_any_latin1_into_utf8(buf: &mut [u8], latin1: &[u8]) -> EncodeIntoResult {
+        let within_reach = &latin1[..latin1.len().min(buf.len())];
+        let mut read = copy_ascii_prefix(BorrowedBuf::from(&mut *buf).unfilled(), within_reach);
+        let mut written = read;
 
-        while written < buf_.len() && read < latin1_.len() {
-            let n = (buf_.len() - written).min(latin1_.len() - read);
-            let mut to = BorrowedBuf::from(&mut buf_[written..written + n]);
-            let copied = copy_ascii_prefix(to.unfilled(), &latin1_[read..read + n]);
-            written += copied;
-            read += copied;
-            if copied == n {
-                break;
-            }
-
-            debug_assert!(latin1_[read] >= 0x80);
-            if buf_.len() - written < 2 {
-                break;
-            }
-            buf_[written..written + 2]
-                .copy_from_slice(&latin1_to_codepoint_bytes_assume_not_ascii(latin1_[read]));
-            written += 2;
-            read += 1;
+        while (latin1.len() - read).min((buf.len() - written) / 2) >= MIN_UNITS_FOR_SIMDUTF {
+            let input = WithUtf8Len::latin1_prefix(&latin1[read..], buf.len() - written);
+            let mut out = BorrowedBuf::from(&mut buf[written..]);
+            simdutf::convert::latin1::to::utf8(input, out.unfilled());
+            read += input.slice().len();
+            written += out.len();
         }
 
-        EncodeIntoResult { written, read }
+        for &unit in &latin1[read..] {
+            match &mut buf[written..] {
+                [to, ..] if unit < 0x80 => {
+                    *to = unit;
+                    written += 1;
+                }
+                [first, second, ..] => {
+                    [*first, *second] = [0xC0 | (unit >> 6), 0x80 | (unit & 0x3F)];
+                    written += 2;
+                }
+                _ => break,
+            }
+            read += 1;
+        }
+        EncodeIntoResult { read, written }
     }
 
     /// Null-terminated variant of `to_utf8_from_latin1`. Returns `ZBox` so

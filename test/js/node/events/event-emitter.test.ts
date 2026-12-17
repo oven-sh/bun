@@ -1321,3 +1321,27 @@ test("emit() itself calls each of several listeners", () => {
     .map(line => line.trim().split(" ")[1]);
   expect(functions).toEqual(["second", "emit"]);
 });
+
+describe.each([15, 16, 17, 40])("a list of %d listeners", count => {
+  test.each([
+    ["data", false],
+    ["data", true],
+    ["error", false],
+  ])("that changes during an emit of %s (captureRejections: %p)", (type, captureRejections) => {
+    const emitter = new EventEmitter({ captureRejections }).setMaxListeners(0);
+    const calls: unknown[] = [];
+    const ids = Array.from({ length: count - 1 }, (_, id) => id);
+    const listeners = ids.map(id => () => void calls.push(id));
+    emitter.on(type, function change() {
+      emitter.on(type, () => void calls.push("last"));
+      emitter.off(type, listeners[3]).off(type, change);
+      emitter.prependListener(type, () => void calls.push("first"));
+    });
+    for (const listener of listeners) emitter.on(type, listener);
+
+    emitter.emit(type);
+    expect(calls.splice(0)).toEqual(ids);
+    emitter.emit(type);
+    expect(calls).toEqual(["first", ...ids.toSpliced(3, 1), "last"]);
+  });
+});

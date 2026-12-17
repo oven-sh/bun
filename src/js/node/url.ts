@@ -440,11 +440,7 @@ Url.prototype.parse = function parse(
       if (rest.indexOf(ae) === -1) {
         continue;
       }
-      var esc = encodeURIComponent(ae);
-      if (esc === ae) {
-        esc = escape(ae);
-      }
-      rest = rest.split(ae).join(esc);
+      rest = rest.replaceAll(ae, getHexTable()[ae.$charCodeAt(0)]);
     }
   }
 

@@ -12,7 +12,7 @@ use bun_url::form_urlencoded;
 use super::inspect;
 use super::webidl::{self, IterationKind, Pair, StringType, try_push};
 use crate::bindgen::{JsHeap, JsLocal, JsNewTarget, JsPayload, JsScope, JsWrapper, Result};
-use crate::generated_bindgen::domurl::js_URLSearchParamsIterator;
+use crate::generated_bindgen::domurl::{js_URLSearchParams, js_URLSearchParamsIterator};
 use crate::js_object::Identifier;
 use crate::{ErrorCode, JSArray, JSObject, JSString, JsResult};
 
@@ -84,6 +84,17 @@ impl Init {
         let Some(object) = init.downcast::<JSObject>() else {
             return Ok(Self::Search(StringType::Usv.convert(cx, init)?));
         };
+        if let Some(other) = init.as_wrapper::<URLSearchParams>()
+            && js_URLSearchParams::has_original_iterator(other)
+        {
+            let (other, mut pairs) = (other.payload_guard(), Converted::new());
+            let theirs = other.pairs.borrow();
+            if pairs.try_reserve_exact(theirs.len()).is_err() {
+                return Ok(Self::Pairs(Err(AllocError)));
+            }
+            pairs.extend(theirs.iter().cloned());
+            return Ok(Self::Pairs(Ok(take(&mut pairs))));
+        }
         let Some(method) = object.iterator_property(cx)? else {
             return Ok(Self::Pairs(Ok(Self::convert_record(cx, object)?)));
         };

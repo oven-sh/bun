@@ -167,7 +167,7 @@ function prependListener(emitter: $Node.EventEmitter, event: $Node.EventName, fn
   let events: $Node.Events | undefined, existing: $Node.Listener | $Node.Listener[] | undefined;
   if (!(events = emitter._events) || !(existing = events[event])) emitter.on(event, fn);
   // A fresh array, not unshift(): node:events iterates stored arrays without
-  // cloning, so a stored `_events` array must never be mutated in place.
+  // cloning, so the entries of a stored `_events` array must never move.
   else if (ArrayIsArray(existing)) events[event] = [fn, ...existing];
   else events[event] = [fn, existing];
 }

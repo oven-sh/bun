@@ -129,6 +129,20 @@ impl<'a> WithUtf8Len<'a, u8> {
         let utf8_len = length::utf8::from::latin1(slice);
         Self { slice, utf8_len }
     }
+
+    /// All of `slice` if that fits in `capacity` bytes, else a prefix that does. A longer one may fit too.
+    #[inline]
+    pub fn latin1_prefix(mut slice: &'a [u8], capacity: usize) -> Self {
+        let always_fits = capacity / 2;
+        if slice.len() > always_fits {
+            slice = &slice[..slice.len().min(capacity)];
+            // Each unit that is left out saves at least one byte.
+            let excess = length::utf8::from::latin1(slice).saturating_sub(capacity);
+            slice = &slice[..(slice.len() - excess).max(always_fits)];
+        }
+        let utf8_len = capacity.min(slice.len() * 2);
+        Self { slice, utf8_len }
+    }
 }
 
 /// UTF-8 text with an upper bound of the UTF-16 units that simdutf writes for it.
@@ -255,7 +269,7 @@ pub mod convert {
 
             pub fn utf8(input: WithUtf8Len<'_, u8>, mut output: BorrowedCursor<'_, u8>) {
                 assert!(input.utf8_len <= output.capacity());
-                // SAFETY: simdutf writes `utf8_len` bytes and returns that count.
+                // SAFETY: simdutf writes at most `utf8_len` bytes and returns the number it wrote.
                 unsafe {
                     let written = simdutf__convert_latin1_to_utf8(
                         input.slice.as_ptr(),

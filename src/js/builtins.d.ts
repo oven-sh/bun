@@ -484,6 +484,7 @@ declare function $overridableRequire(this: JSCommonJSModule, id: string): any;
 // The following I cannot find any definitions of, but they are functional.
 declare function $toLength(length: number): number;
 declare function $isTypedArrayView(obj: unknown): obj is ArrayBufferView | DataView | Uint8Array;
+declare function $typedArrayLength(view: ArrayBufferView): number;
 declare function $setStateToMax(target: any, state: number): void;
 /** @deprecated, use new TypeError instead */
 declare function $makeTypeError(message: string): TypeError;

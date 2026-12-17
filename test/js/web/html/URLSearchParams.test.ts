@@ -570,3 +570,24 @@ it("encodes at any distance between escapes", () => {
   }
   expect(actual).toEqual(expected);
 });
+
+describe("new URLSearchParams(searchParams)", () => {
+  it("makes a copy that is linked to neither the original nor its URL", () => {
+    const url = new URL("http://example.com/?old=1");
+    const original = url.searchParams;
+    url.search = "a=1&a=2";
+    const copy = new URLSearchParams(original);
+    copy.append("b", "3");
+    original.set("a", "4");
+    expect([String(copy), url.search]).toEqual(["a=1&a=2&b=3", "?a=4"]);
+  });
+
+  it("uses the iterator of a subclass", () => {
+    class Custom extends URLSearchParams {
+      [Symbol.iterator]() {
+        return new URLSearchParams("custom=1").entries();
+      }
+    }
+    expect(String(new URLSearchParams(new Custom("a=1")))).toBe("custom=1");
+  });
+});

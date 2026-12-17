@@ -6,7 +6,7 @@ use bun_alloc::AllocError;
 use core::mem::MaybeUninit;
 
 use crate::string::immutable::CodePoint; // i32
-use bun_simdutf_sys::simdutf::{self, WithUtf8Len, WithUtf16Len};
+use bun_simdutf_sys::simdutf::{self, WithUtf16Len};
 
 crate::declare_scope!(strings, hidden);
 
@@ -386,31 +386,35 @@ pub fn utf8_codepoint_with_fffd(bytes: &[u8]) -> UTF16Replacement {
     }
 }
 
-pub fn copy_cp1252_into_utf16(buf_: &mut [MaybeUninit<u16>], latin1_: &[u8]) -> EncodeIntoResult {
-    let buf_total = buf_.len();
-    let latin1_total = latin1_.len();
-    let mut buf = buf_;
-    let mut latin1: &[u8] = latin1_;
-    while !buf.is_empty() && !latin1.is_empty() {
-        let to_write = first_non_ascii(latin1)
-            .map(|v| v as usize)
-            .unwrap_or_else(|| latin1.len().min(buf.len()));
-        write_u8_as_u16(buf, &latin1[..to_write]);
+/// Whether a byte is in 0x80..=0x9F. No early exit, so that it compiles to vector instructions.
+#[inline(always)]
+fn has_c1_control(block: &[u8]) -> bool {
+    (block.iter()).fold(false, |has, byte| has | (byte & 0xE0 == 0x80))
+}
 
-        latin1 = &latin1[to_write..];
-        buf = &mut buf[to_write..];
-        if !latin1.is_empty() && buf.len() >= 1 {
-            buf[0].write(cp1252_to_codepoint_bytes_assume_not_ascii16(u32::from(
-                latin1[0],
-            )));
-            latin1 = &latin1[1..];
-            buf = &mut buf[1..];
+pub fn is_cp1252_same_as_latin1(cp1252: &[u8]) -> bool {
+    !cp1252.chunks(1024).any(has_c1_control)
+}
+
+pub fn copy_cp1252_into_utf16(buf: &mut [MaybeUninit<u16>], cp1252: &[u8]) -> EncodeIntoResult {
+    let look_up = |to: &mut [MaybeUninit<u16>], from: &[u8]| {
+        for (to, &byte) in to.iter_mut().zip(from) {
+            to.write(CP1252_TO_UTF16_CONVERSION_TABLE[usize::from(byte)]);
+        }
+    };
+    let len = buf.len().min(cp1252.len());
+    let (to_blocks, to_rest) = buf[..len].as_chunks_mut::<16>();
+    let (from_blocks, from_rest) = cp1252[..len].as_chunks::<16>();
+    for (to, from) in to_blocks.iter_mut().zip(from_blocks) {
+        write_u8_as_u16(to, from);
+        if has_c1_control(from) {
+            look_up(to, from);
         }
     }
-
+    look_up(to_rest, from_rest);
     EncodeIntoResult {
-        read: buf_total - buf.len(),
-        written: latin1_total - latin1.len(),
+        read: len,
+        written: len,
     }
 }
 
@@ -924,10 +928,6 @@ static CP1252_TO_UTF16_CONVERSION_TABLE: [u16; 256] = [
     0x00F8, 0x00F9, 0x00FA, 0x00FB, 0x00FC, 0x00FD, 0x00FE, 0x00FF, // F8-FF
 ];
 
-fn cp1252_to_codepoint_bytes_assume_not_ascii16(char: u32) -> u16 {
-    CP1252_TO_UTF16_CONVERSION_TABLE[(char as u8) as usize]
-}
-
 /// Q: What does the `allow_truncated_utf8_sequence` parameter do?
 /// A: If the output buffer can't fit everything, this function will write
 ///    incomplete utf-8 byte sequences if `allow_truncated_utf8_sequence` is
@@ -947,139 +947,16 @@ pub fn copy_utf16_into_utf8_impl<const ALLOW_TRUNCATED_UTF8_SEQUENCE: bool>(
     buf: &mut [u8],
     utf16: &[u16],
 ) -> EncodeIntoResult {
-    if utf16.is_empty() {
-        return EncodeIntoResult {
-            read: 0,
-            written: 0,
-        };
+    let mut result = crate::strings_impl::copy_utf16_into_utf8(buf, utf16);
+    if ALLOW_TRUNCATED_UTF8_SEQUENCE && result.read < utf16.len() {
+        let code_point = utf16_codepoint_with_fffd(&utf16[result.read..]).code_point;
+        let mut sequence = [0u8; 4];
+        let _ = crate::strings_impl::encode_wtf8_rune(&mut sequence, code_point);
+        let rest = &mut buf[result.written..];
+        rest.copy_from_slice(&sequence[..rest.len()]);
+        result.written = buf.len();
     }
-
-    let utf16 = crate::strings_impl::utf16_within_reach(utf16, buf);
-    let buf_total = buf.len();
-    let mut remaining: &mut [u8] = buf;
-    let mut utf16_remaining = utf16;
-    let mut ended_on_non_ascii = false;
-
-    if crate::FeatureFlags::USE_SIMDUTF {
-        let input = WithUtf8Len::utf16_worst_case(utf16, buf_total)
-            .unwrap_or_else(|| WithUtf8Len::utf16(utf16));
-        crate::scoped_log!(
-            strings,
-            "UTF16 {} -> UTF8 {}",
-            utf16.len(),
-            input.utf8_len()
-        );
-        if input.utf8_len() <= buf_total {
-            let result = simdutf::convert::utf16::to::utf8::with_errors::le(
-                input,
-                BorrowedBuf::from(&mut *remaining).unfilled(),
-            );
-            if result.is_successful() {
-                return EncodeIntoResult {
-                    read: utf16.len(),
-                    written: result.count,
-                };
-            }
-        }
-    }
-
-    while let Some(i) = first_non_ascii16(utf16_remaining) {
-        let i = i as usize;
-        let end = i.min(remaining.len());
-        if end > 0 {
-            copy_u16_into_u8(remaining, &utf16_remaining[..end]);
-        }
-        remaining = &mut remaining[end..];
-        utf16_remaining = &utf16_remaining[end..];
-
-        if utf16_remaining.len().min(remaining.len()) == 0 {
-            break;
-        }
-
-        let replacement = utf16_codepoint_with_fffd(utf16_remaining);
-
-        let width: usize = replacement.utf8_width() as usize;
-        debug_assert!(width > 1);
-        if width > remaining.len() {
-            ended_on_non_ascii = width > 1;
-            if ALLOW_TRUNCATED_UTF8_SEQUENCE {
-                match width {
-                    2 => {
-                        if !remaining.is_empty() {
-                            //only first will be written
-                            remaining[0] = (0xC0 | (replacement.code_point >> 6)) as u8;
-                            let rl = remaining.len();
-                            remaining = &mut remaining[rl..];
-                        }
-                    }
-                    3 => {
-                        //only first to second written
-                        match remaining.len() {
-                            1 => {
-                                remaining[0] = (0xE0 | (replacement.code_point >> 12)) as u8;
-                                let rl = remaining.len();
-                                remaining = &mut remaining[rl..];
-                            }
-                            2 => {
-                                remaining[0] = (0xE0 | (replacement.code_point >> 12)) as u8;
-                                remaining[1] = (0x80 | (replacement.code_point >> 6) & 0x3F) as u8;
-                                let rl = remaining.len();
-                                remaining = &mut remaining[rl..];
-                            }
-                            _ => {}
-                        }
-                    }
-                    4 => {
-                        //only 1 to 3 written
-                        match remaining.len() {
-                            1 => {
-                                remaining[0] = (0xF0 | (replacement.code_point >> 18)) as u8;
-                                let rl = remaining.len();
-                                remaining = &mut remaining[rl..];
-                            }
-                            2 => {
-                                remaining[0] = (0xF0 | (replacement.code_point >> 18)) as u8;
-                                remaining[1] = (0x80 | (replacement.code_point >> 12) & 0x3F) as u8;
-                                let rl = remaining.len();
-                                remaining = &mut remaining[rl..];
-                            }
-                            3 => {
-                                remaining[0] = (0xF0 | (replacement.code_point >> 18)) as u8;
-                                remaining[1] = (0x80 | (replacement.code_point >> 12) & 0x3F) as u8;
-                                remaining[2] = (0x80 | (replacement.code_point >> 6) & 0x3F) as u8;
-                                let rl = remaining.len();
-                                remaining = &mut remaining[rl..];
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            break;
-        }
-
-        utf16_remaining = &utf16_remaining[replacement.len as usize..];
-        // `encode_wtf8_rune` only writes `width` bytes, but materializing
-        // `&mut [u8; 4]` would assert 4 valid bytes even when remaining.len() < 4,
-        // so encode into a stack buffer and copy the `width` bytes that were written.
-        let mut four = [0u8; 4];
-        let _ = crate::strings_impl::encode_wtf8_rune(&mut four, replacement.code_point);
-        remaining[..width].copy_from_slice(&four[..width]);
-        remaining = &mut remaining[width..];
-    }
-
-    if !remaining.is_empty() && !ended_on_non_ascii && !utf16_remaining.is_empty() {
-        let len = remaining.len().min(utf16_remaining.len());
-        copy_u16_into_u8(&mut remaining[..len], &utf16_remaining[..len]);
-        utf16_remaining = &utf16_remaining[len..];
-        remaining = &mut remaining[len..];
-    }
-
-    EncodeIntoResult {
-        read: utf16.len() - utf16_remaining.len(),
-        written: buf_total - remaining.len(),
-    }
+    result
 }
 
 pub fn element_length_utf8_into_utf16(utf8: &[u8]) -> usize {

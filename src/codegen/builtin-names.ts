@@ -45,6 +45,7 @@ export const jscNames = {
     "resolvePromise",
     "resolvePromiseWithFirstResolvingFunctionCallCheck",
     "toLength",
+    "typedArrayLength",
   ],
   // JSC_COMMON_PRIVATE_IDENTIFIERS_EACH_PROPERTY_NAME in builtins/BuiltinNames.h, and the functions of builtins/*.js
   private: [

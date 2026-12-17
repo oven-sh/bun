@@ -954,6 +954,22 @@ describe("inspect of an error", () => {
   });
 });
 
+it("stripVTControlCharacters() removes what the pattern of Node.js matches", () => {
+  const ansi =
+    /\x1b\][\s\S]*?(?:\x07|\x1b\\|\x9c)|[\x1b\x9b][[\]()#;?]*(?:\d{1,4}(?:[;:]\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]/g;
+  const texts = [];
+  for (let code = 0; code < 0xa0; code++) {
+    const [narrow, wide] = String.fromCharCode(code, code + 0x100);
+    texts.push(`\x1b${narrow}1m`, `\x9b1${narrow}2m`, `\x1b]x${narrow}y`, `${wide}m\x1b${wide}m\x1b]x${wide}`);
+  }
+  for (const start of ["\x1b", "\x9b", "\x1b[?", "\x1b]", "\x9b]", "\ud800\x1b["]) {
+    for (const middle of ["", ":", "1234", "12345", "1;;", "1:2;", "1;123456", "\x1b]"]) {
+      for (const end of ["", "m!", "!", "\x07!", "\x1b\\!", "\x1b"]) texts.push(start + middle + end);
+    }
+  }
+  expect(texts.filter(text => util.stripVTControlCharacters(text) !== text.replace(ansi, ""))).toEqual([]);
+});
+
 it("stripVTControlCharacters() takes linear time", () => {
   const text = Buffer.alloc(160_000, "\x1b]").toString();
   expect(util.stripVTControlCharacters("\x1b]0;title\x07" + text + "\x1b[0m")).toBe(text);

@@ -760,3 +760,36 @@ describe("no more of a long string is read than fits", () => {
     expect([...Buffer.alloc(4).fill("abc\u{1f600}\u4e2d")]).toEqual([0x61, 0x62, 0x63, 0xf0]);
   });
 });
+
+describe("UTF-8 that is encoded in several chunks", () => {
+  const hex = text => Buffer.from(unescape(encodeURIComponent(text.toWellFormed())), "latin1").toString("hex");
+
+  it.each([
+    ["Latin-1", Buffer.alloc(90, "caf\xe9 \xff\x80", "latin1").toString("latin1")],
+    ["surrogate pairs", "a" + "😀".repeat(30)],
+    ["unpaired surrogates", "я\ud800😀\udc00中a".repeat(8)],
+  ])("fills a buffer of each size with %s and changes nothing past the count", (_, text) => {
+    const all = hex(text);
+    const rest = [...text];
+    let fits = "";
+    for (let size = 0; size <= all.length / 2; size++) {
+      if (hex(fits + rest[0]).length / 2 === size) fits += rest.shift();
+      const written = hex(fits).length / 2;
+      const bytes = hex(fits).padEnd((size + 32) * 2, "a");
+      const [a, b] = [Buffer.alloc(size + 32, 0xaa), Buffer.alloc(size + 32, 0xaa)];
+      expect([
+        new TextEncoder().encodeInto(text, a.subarray(0, size)),
+        a.toString("hex"),
+        b.write(text, 0, size),
+        b.toString("hex"),
+        Buffer.alloc(size, text).toString("hex"),
+      ]).toEqual([{ read: fits.length, written }, bytes, written, bytes, all.slice(0, size * 2)]);
+    }
+  });
+
+  it.each([1, 2, 3, 4, 5])("keeps the pairs of long text that starts with %d unpaired surrogates", count => {
+    const text = "\udc00".repeat(count) + "\ud800😀\udc00a".repeat(120) + "\ud800";
+    expect(new TextEncoder().encode(text).toHex()).toBe(hex(text));
+    expect(Buffer.from(text).toString("hex")).toBe(hex(text));
+  });
+});

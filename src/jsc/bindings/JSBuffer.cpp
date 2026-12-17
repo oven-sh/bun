@@ -1545,19 +1545,11 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_equalsBody(JSC::JSGlobalObj
     // Either side may be detached: it then has byteLength() 0 and a null vector,
     // and only equals another empty view, like in Node. The memcmp below is
     // skipped for a zero length, so the null vector is never read.
-    size_t a_length = castedThis->byteLength();
-    size_t b_length = view->byteLength();
-    auto sourceStartPtr = castedThis->typedVector();
-    auto targetStartPtr = reinterpret_cast<unsigned char*>(view->vector());
+    size_t length = castedThis->byteLength();
+    if (length != view->byteLength())
+        return JSValue::encode(jsBoolean(false));
 
-    // same pointer, same length, same contents
-    if (sourceStartPtr == targetStartPtr && a_length == b_length)
-        RELEASE_AND_RETURN(throwScope, JSValue::encode(jsBoolean(true)));
-
-    size_t compare_length = std::min(a_length, b_length);
-    auto result = compare_length > 0 ? memcmp(sourceStartPtr, targetStartPtr, compare_length) : 0;
-
-    RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(JSC::jsBoolean(normalizeCompareVal(result, a_length, b_length) == 0)));
+    return JSValue::encode(jsBoolean(!length || castedThis->vector() == view->vector() || !memcmp(castedThis->vector(), view->vector(), length)));
 }
 
 static JSC::EncodedJSValue jsBufferPrototypeFunction_fillBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSArrayBufferView>::ClassParameter castedThis)
@@ -3519,8 +3511,45 @@ static bool bufferWriteVarWidthCheckValue(JSC::JSGlobalObject* lexicalGlobalObje
     return false;
 }
 
+// Empty unless the receiver is a Uint8Array and both arguments are valid int32s.
+static ALWAYS_INLINE std::span<uint8_t> bufferVarWidthBytes(JSValue thisValue, JSValue offsetValue, JSValue byteLengthValue)
+{
+    auto* view = dynamicDowncast<JSC::JSUint8Array>(thisValue);
+    if (!view || view->isResizableOrGrowableShared() || !offsetValue.isUInt32() || !byteLengthValue.isUInt32()) [[unlikely]]
+        return {};
+    size_t offset = offsetValue.asUInt32();
+    size_t byteLength = byteLengthValue.asUInt32();
+    if (byteLength > 6 || offset + byteLength > view->lengthRaw()) [[unlikely]]
+        return {};
+    return { view->typedVector() + offset, byteLength };
+}
+
+// The integer that the low `byteLength` bytes of `bits` stand for.
+template<bool isSigned>
+static ALWAYS_INLINE int64_t bufferVarWidthInteger(uint64_t bits, size_t byteLength)
+{
+    unsigned shift = 64 - 8 * byteLength;
+    return static_cast<std::conditional_t<isSigned, int64_t, uint64_t>>(bits << shift) >> shift;
+}
+
 template<bool isSigned, bool isLittleEndian>
-static JSC::EncodedJSValue bufferReadVarWidth(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
+static ALWAYS_INLINE JSValue bufferVarWidthLoad(const uint8_t* address, size_t byteLength)
+{
+    uint64_t bits = 0;
+    for (size_t i = 0; i < byteLength; ++i)
+        bits = (bits << 8) | address[isLittleEndian ? byteLength - 1 - i : i];
+    return jsNumber(bufferVarWidthInteger<isSigned>(bits, byteLength));
+}
+
+template<bool isLittleEndian>
+static ALWAYS_INLINE void bufferVarWidthStore(uint8_t* address, size_t byteLength, uint64_t bits)
+{
+    for (size_t i = 0; i < byteLength; ++i, bits >>= 8)
+        address[isLittleEndian ? i : byteLength - 1 - i] = static_cast<uint8_t>(bits);
+}
+
+template<bool isSigned, bool isLittleEndian>
+static NEVER_INLINE JSC::EncodedJSValue bufferReadVarWidthSlow(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -3548,21 +3577,20 @@ static JSC::EncodedJSValue bufferReadVarWidth(JSC::JSGlobalObject* lexicalGlobal
         return {};
 
     const uint8_t* address = static_cast<const uint8_t*>(view->vector()) + *checkedOffset;
-    // Assemble the little-endian byte sequence, then reinterpret (matches the DataView arithmetic
-    // in lib/internal/buffer.js for every width, including the 3/5/6-byte sign extension).
-    uint64_t bits = 0;
-    for (size_t i = 0; i < byteLength; ++i)
-        bits |= static_cast<uint64_t>(address[i]) << (8 * (isLittleEndian ? i : byteLength - 1 - i));
-    if constexpr (isSigned) {
-        unsigned shift = 64 - 8 * byteLength;
-        int64_t value = static_cast<int64_t>(bits << shift) >> shift;
-        return JSValue::encode(jsNumber(static_cast<double>(value)));
-    } else
-        return JSValue::encode(jsNumber(static_cast<double>(bits)));
+    return JSValue::encode(bufferVarWidthLoad<isSigned, isLittleEndian>(address, byteLength));
 }
 
 template<bool isSigned, bool isLittleEndian>
-static JSC::EncodedJSValue bufferWriteVarWidth(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
+static ALWAYS_INLINE JSC::EncodedJSValue bufferReadVarWidth(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
+{
+    auto bytes = bufferVarWidthBytes(callFrame->thisValue(), callFrame->argument(0), callFrame->argument(1));
+    if (bytes.empty()) [[unlikely]]
+        return bufferReadVarWidthSlow<isSigned, isLittleEndian>(lexicalGlobalObject, callFrame);
+    return JSValue::encode(bufferVarWidthLoad<isSigned, isLittleEndian>(bytes.data(), bytes.size()));
+}
+
+template<bool isSigned, bool isLittleEndian>
+static NEVER_INLINE JSC::EncodedJSValue bufferWriteVarWidthSlow(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -3612,33 +3640,22 @@ static JSC::EncodedJSValue bufferWriteVarWidth(JSC::JSGlobalObject* lexicalGloba
         return {};
 
     // The stored bytes are the JS arithmetic of lib/internal/buffer.js: the low 32 bits are
-    // ToInt32(value); the high bytes (5/6-byte widths) are ToInt32(Math.floor(value * 2 ** -32));
-    // for 3 bytes the high byte is Math.floor(value * 2 ** -16).
-    uint8_t bytes[8] = {};
-    auto putLittleEndian = [&](size_t at, uint64_t chunk, size_t width) {
-        for (size_t i = 0; i < width; ++i)
-            bytes[at + i] = static_cast<uint8_t>(chunk >> (8 * i));
-    };
-    switch (byteLength) {
-    case 1:
-    case 2:
-    case 4:
-        putLittleEndian(0, static_cast<uint32_t>(JSC::toInt32(number)), byteLength);
-        break;
-    case 3:
-        putLittleEndian(0, static_cast<uint32_t>(JSC::toInt32(number)), 2);
-        putLittleEndian(2, static_cast<uint32_t>(JSC::toInt32(std::floor(number / 65536.0))), 1);
-        break;
-    case 5:
-    case 6:
-        putLittleEndian(0, static_cast<uint32_t>(JSC::toInt32(number)), 4);
-        putLittleEndian(4, static_cast<uint32_t>(JSC::toInt32(std::floor(number / 4294967296.0))), byteLength - 4);
-        break;
-    }
-    uint8_t* address = static_cast<uint8_t*>(view->vector()) + *checkedOffset;
-    for (size_t i = 0; i < byteLength; ++i)
-        address[i] = bytes[isLittleEndian ? i : byteLength - 1 - i];
+    // ToInt32(value); the high bytes (5/6-byte widths) are ToInt32(Math.floor(value * 2 ** -32)).
+    uint64_t bits = JSC::toUInt32(number) | static_cast<uint64_t>(JSC::toUInt32(std::floor(number / 4294967296.0))) << 32;
+    bufferVarWidthStore<isLittleEndian>(static_cast<uint8_t*>(view->vector()) + *checkedOffset, byteLength, bits);
     return JSValue::encode(jsNumber(*checkedOffset + byteLength));
+}
+
+template<bool isSigned, bool isLittleEndian>
+static ALWAYS_INLINE JSC::EncodedJSValue bufferWriteVarWidth(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
+{
+    JSValue value = callFrame->argument(0);
+    JSValue offset = callFrame->argument(1);
+    auto bytes = bufferVarWidthBytes(callFrame->thisValue(), offset, callFrame->argument(2));
+    if (bytes.empty() || !value.isAnyInt() || bufferVarWidthInteger<isSigned>(value.asAnyInt(), bytes.size()) != value.asAnyInt()) [[unlikely]]
+        return bufferWriteVarWidthSlow<isSigned, isLittleEndian>(lexicalGlobalObject, callFrame);
+    bufferVarWidthStore<isLittleEndian>(bytes.data(), bytes.size(), value.asAnyInt());
+    return JSValue::encode(jsNumber(offset.asUInt32() + bytes.size()));
 }
 
 } // namespace

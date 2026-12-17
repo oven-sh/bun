@@ -18,6 +18,7 @@
 #include "JavaScriptCore/TopExceptionScope.h"
 #include "JavaScriptCore/Exception.h"
 #include "ErrorCode+List.h"
+#include "DenseArrayElements.h"
 #include "ErrorCode.h"
 #include "StringSizeLimit.h"
 #include "JavaScriptCore/ThrowScope.h"
@@ -871,12 +872,8 @@ static NEVER_INLINE std::optional<bool> domNodesDequal(JSGlobalObject* globalObj
     return result.toBoolean(globalObject);
 }
 
-JSValue getIndexWithoutAccessors(JSGlobalObject* globalObject, JSObject* obj, uint64_t i)
+static NEVER_INLINE JSValue getIndexWithoutAccessorsSlow(JSGlobalObject* globalObject, JSObject* obj, uint64_t i)
 {
-    if (obj->canGetIndexQuickly(i)) {
-        return obj->tryGetIndexQuickly(i);
-    }
-
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     PropertySlot slot(obj, PropertySlot::InternalMethodType::Get);
@@ -889,6 +886,13 @@ JSValue getIndexWithoutAccessors(JSGlobalObject* globalObject, JSObject* obj, ui
     }
 
     return JSValue();
+}
+
+static ALWAYS_INLINE JSValue getIndexWithoutAccessors(JSGlobalObject* globalObject, JSObject* obj, uint64_t i)
+{
+    if (JSValue element = Bun::tryGetElementQuickly(obj, i)) [[likely]]
+        return element;
+    return getIndexWithoutAccessorsSlow(globalObject, obj, i);
 }
 
 template<bool isStrict, bool enableAsymmetricMatchers, bool checkPrototypes, bool skipPrototypeIdentity = false>
@@ -1723,7 +1727,8 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
             }
         }
 
-        uint64_t i = 0;
+        // A matcher or an equality tester can find that a value differs from itself.
+        uint64_t i = enableAsymmetricMatchers ? 0 : Bun::identicalPrefixLength(o1, o2);
         for (; i < array1Length; i++) {
             JSValue left = getIndexWithoutAccessors(globalObject, o1, i);
             RETURN_IF_EXCEPTION(scope, false);

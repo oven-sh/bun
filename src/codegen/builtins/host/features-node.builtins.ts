@@ -304,6 +304,7 @@ export default b.declarations(
       "normalizeEncoding",
       "parseEnv",
       "getBlobDisplaySize",
+      "stripEscapeSequences",
       "uvTranslateSysError",
     ),
     ...nativeBindings(

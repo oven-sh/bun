@@ -102,8 +102,6 @@ const FunctionPrototypeSymbolHasInstance = Function.prototype[Symbol.hasInstance
 const StringPrototypeLastIndexOf = String.prototype.lastIndexOf;
 const StringPrototypeMatch = String.prototype.match;
 const StringPrototypeNormalize = String.prototype.normalize;
-const StringPrototypePadEnd = String.prototype.padEnd;
-const StringPrototypePadStart = String.prototype.padStart;
 const StringPrototypeRepeat = String.prototype.repeat;
 const StringPrototypeReplace: (this: string, searchValue: string | RegExp, replacer: () => string) => string =
   String.prototype.replace;
@@ -2246,6 +2244,9 @@ function formatError(err, constructor: string | null, tag: string, ctx: Context,
   return stack;
 }
 
+// padStart() and padEnd() would copy each entry.
+const shortPaddings = ["", " ", "  ", "   ", "    ", "     ", "      ", "       "];
+
 function groupArrayElements(ctx: Context, output: string[], value) {
   let totalLength = 0;
   let maxLength = 0;
@@ -2306,14 +2307,13 @@ function groupArrayElements(ctx: Context, output: string[], value) {
       for (let j = i; j < output.length; j += columns) {
         if (dataLen[j] > lineMaxLength) lineMaxLength = dataLen[j];
       }
-      lineMaxLength += separatorSpace;
       maxLineLength[i] = lineMaxLength;
     }
-    let order = StringPrototypePadStart;
+    let alignsRight = true;
     if (value !== undefined) {
       for (let i = 0; i < output.length; i++) {
         if (typeof value[i] !== "number" && typeof value[i] !== "bigint") {
-          order = StringPrototypePadEnd;
+          alignsRight = false;
           break;
         }
       }
@@ -2323,19 +2323,12 @@ function groupArrayElements(ctx: Context, output: string[], value) {
       // The last lines may contain less entries than columns.
       const max = $min(i + columns, outputLength);
       let str = "";
-      let j = i;
-      for (; j < max - 1; j++) {
-        // Calculate extra color padding in case it's active. This has to be
-        // done line by line as some lines might contain more colors than
-        // others.
-        const padding = maxLineLength[j - i] + output[j].length - dataLen[j];
-        str += order.$call(`${output[j]}, `, padding, " ");
-      }
-      if (order === StringPrototypePadStart) {
-        const padding = maxLineLength[j - i] + output[j].length - dataLen[j] - separatorSpace;
-        str += StringPrototypePadStart.$call(output[j], padding, " ");
-      } else {
-        str += output[j];
+      for (let j = i; j < max; j++) {
+        const spaces = maxLineLength[j - i] - dataLen[j];
+        const padding =
+          spaces < shortPaddings.length ? shortPaddings[spaces] : StringPrototypeRepeat.$call(" ", spaces);
+        if (j < max - 1) str += alignsRight ? `${padding}${output[j]}, ` : `${output[j]}, ${padding}`;
+        else str += alignsRight ? padding + output[j] : output[j];
       }
       ArrayPrototypePush.$call(tmp, str);
     }
@@ -2536,10 +2529,11 @@ function formatArray(ctx: Context, value, recurseTimes: number) {
   const output: string[] = [];
   for (let i = 0; i < len; i++) {
     // Special handle sparse arrays.
-    if (!ObjectPrototypeHasOwnProperty.$call(value, i)) {
+    const desc = ObjectGetOwnPropertyDescriptor(value, i);
+    if (desc === undefined) {
       return formatSpecialArray(ctx, value, recurseTimes, len, output, i);
     }
-    ArrayPrototypePush.$call(output, formatProperty(ctx, value, recurseTimes, i, kArrayType));
+    ArrayPrototypePush.$call(output, formatProperty(ctx, value, recurseTimes, i, kArrayType, desc));
   }
   if (remaining > 0) {
     ArrayPrototypePush.$call(output, remainingText(remaining));
@@ -3126,18 +3120,21 @@ const kPerCodePointWidthOptions = { __proto__: null, perCodePoint: true, countAn
 
 function getStringWidth(str: string, removeControlChars = true) {
   if (removeControlChars) str = stripVTControlCharacters(str);
-  str = StringPrototypeNormalize.$call(str, "NFC");
-  // node measures per code point, not grapheme clusters; ANSI was already stripped above.
-  // https://github.com/nodejs/node/blob/main/src/node_i18n.cc (GetColumnWidth)
-  return internalGetStringWidth(str, kPerCodePointWidthOptions);
+  let width = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = StringPrototypeCharCodeAt.$call(str, i);
+    if (code >= 127) {
+      const rest = StringPrototypeNormalize.$call(StringPrototypeSlice.$call(str, i), "NFC");
+      // node measures per code point, not grapheme clusters; ANSI was already stripped above.
+      // https://github.com/nodejs/node/blob/main/src/node_i18n.cc (GetColumnWidth)
+      return width + internalGetStringWidth(rest, kPerCodePointWidthOptions);
+    }
+    if (code >= 32) width++;
+  }
+  return width;
 }
 
-// node's ansi matcher (from chalk/ansi-regex): only complete sequences are stripped —
-// Bun.stripANSI also eats bare/invalid ESC/CSI prefixes, which node keeps.
-// https://github.com/nodejs/node/blob/main/lib/internal/util/inspect.js
-const csiSource = "[\\u001B\\u009B][[\\]()#;?]*" + "(?:\\d{1,4}(?:[;:]\\d{0,4})*)?" + "[\\dA-PR-TZcf-nq-uy=><~]";
-let ansi: RegExp | undefined;
-let csi: RegExp | undefined;
+const stripEscapeSequences = $bindgen("node_util_binding.bind.ts", "stripEscapeSequences");
 
 function stripVTControlCharacters(str: string) {
   if (typeof str !== "string") throw $ERR_INVALID_ARG_TYPE("str", "string", str);
@@ -3145,20 +3142,7 @@ function stripVTControlCharacters(str: string) {
   if (StringPrototypeIndexOf.$call(str, "\u001B") === -1 && StringPrototypeIndexOf.$call(str, "\u009B") === -1) {
     return str;
   }
-  ansi ??= new RegExp("(?:\\u001B\\][\\s\\S]*?(?:\\u0007|\\u001B\\u005C|\\u009C))|" + csiSource, "g");
-  // After the last terminator no OSC is complete, and each would be searched to the end of the text.
-  const lastST = StringPrototypeLastIndexOf.$call(str, "\u001B\u005C");
-  const end = MathMax(
-    StringPrototypeLastIndexOf.$call(str, "\u0007") + 1,
-    StringPrototypeLastIndexOf.$call(str, "\u009C") + 1,
-    lastST === -1 ? 0 : lastST + 2,
-  );
-  if (end === str.length) return RegExpPrototypeSymbolReplace.$call(ansi, str, "");
-  csi ??= new RegExp(csiSource, "g");
-  return (
-    RegExpPrototypeSymbolReplace.$call(ansi, StringPrototypeSlice.$call(str, 0, end), "") +
-    RegExpPrototypeSymbolReplace.$call(csi, StringPrototypeSlice.$call(str, end), "")
-  );
+  return stripEscapeSequences(str);
 }
 
 // utils

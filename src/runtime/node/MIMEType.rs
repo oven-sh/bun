@@ -434,38 +434,37 @@ fn set_part<'a>(part: &Part, heap: &JsHeap<'a>, name: &str, value: Text<'a>) -> 
     Ok(heap.release(part.replace(Some(value.try_into_ascii_lowercase()?)))?)
 }
 
-/// The type, the subtype and the parameters, or the name and the text of the part that is invalid.
+/// The type and the subtype, or the name and the text of the part that is invalid.
 fn split(
     input: EncodedSlice<'_>,
-) -> core::result::Result<[EncodedSlice<'_>; 3], (&'static str, EncodedSlice<'_>)> {
+) -> core::result::Result<[EncodedSlice<'_>; 2], (&'static str, EncodedSlice<'_>)> {
     let rest = input.trim_start_matches(is_whitespace);
     let (type_, rest) = rest.split_once_ascii(b'/').ok_or(("type", rest))?;
     if !is_token(type_) {
         return Err(("type", type_));
     }
-    let (subtype, rest) = (rest.split_once_ascii(b';')).unwrap_or((rest, EncodedSlice::EMPTY));
+    let subtype = rest.trunc(rest.index_of_ascii(b';').unwrap_or(rest.len));
     let subtype = subtype.trim_end_matches(is_whitespace);
     if !is_token(subtype) {
         return Err(("subtype", subtype));
     }
-    Ok([type_, subtype, rest])
+    Ok([type_, subtype])
 }
 
 impl MIMEType {
     fn create<'a>(
         heap: &JsHeap<'a>,
         structure: Option<JsStructure<'a, Self>>,
-        [type_, subtype, rest]: [EncodedSlice<'_>; 3],
+        input: Text<'a>,
+        [type_, subtype]: [EncodedSlice<'_>; 2],
     ) -> Result<'a, JsWrapper<'a, Self>> {
-        let params = give_map(MIMEParams.into_js(heap), heap);
-        parse_params(heap, map_of(params, heap), rest)?;
         let type_ = Cell::new(Some(WTFString::try_copy_ascii_lowercase(type_)?));
         let subtype = Cell::new(Some(WTFString::try_copy_ascii_lowercase(subtype)?));
         let this = match structure {
             Some(structure) => structure.create(heap, Self { type_, subtype }),
             None => Self { type_, subtype }.into_js(heap),
         };
-        js_MIMEType::set_params(this, heap, params);
+        js_MIMEType::set_input(this, heap, input);
         Ok(this)
     }
 
@@ -475,7 +474,8 @@ impl MIMEType {
         input: JsLocal<'a>,
         parsed: JsLocal<'a>,
     ) -> Result<'a, JsWrapper<'a, Self>> {
-        let input = input.to_string(cx)?.view(&cx.heap)?;
+        let text = input.to_string(cx)?;
+        let input = text.view(&cx.heap)?;
         let (heap, input) = (&cx.heap, input.to_encoded_slice());
         if !parsed.is_undefined_or_null() {
             let message = format_args!("Illegal constructor");
@@ -484,16 +484,18 @@ impl MIMEType {
         let parts = split(input).map_err(|(part, text)| {
             invalid_syntax(heap, part, input, first_outside(&TOKEN, text))
         })?;
-        Self::create(heap, Some(structure), parts)
+        Self::create(heap, Some(structure), text, parts)
     }
 
     pub(crate) fn parse<'a>(
         heap: &JsHeap<'a>,
         input: Text<'a>,
     ) -> Result<'a, Option<JsWrapper<'a, Self>>> {
-        let input = input.view(heap)?;
-        let parts = split(input.to_encoded_slice()).ok();
-        parts.map(|it| Self::create(heap, None, it)).transpose()
+        let view = input.view(heap)?;
+        let parts = split(view.to_encoded_slice()).ok();
+        parts
+            .map(|it| Self::create(heap, None, input, it))
+            .transpose()
     }
 
     pub(crate) fn call<'a>(heap: &JsHeap<'a>) -> Result<'a, ()> {
@@ -537,8 +539,19 @@ impl MIMEType {
         &self,
         this: JsWrapper<'a, Self>,
         heap: &JsHeap<'a>,
-    ) -> JsResult<Params<'a>> {
-        Ok(js_MIMEType::params(this, heap).expect("set on creation"))
+    ) -> Result<'a, Params<'a>> {
+        if let Some(params) = js_MIMEType::params(this, heap) {
+            return Ok(params);
+        }
+        let realm = this.realm(heap);
+        let params = give_map(MIMEParams.into_js(realm), realm);
+        let input = js_MIMEType::input(this, heap).expect("set on creation");
+        if let Some((_, rest)) = input.view(heap)?.to_encoded_slice().split_once_ascii(b';') {
+            parse_params(heap, map_of(params, heap), rest)?;
+        }
+        js_MIMEType::set_params(this, heap, params);
+        js_MIMEType::clear_input(this);
+        Ok(params)
     }
 
     pub(crate) fn to_js_string<'a>(

@@ -1155,6 +1155,34 @@ function describeMatrix(
 describeMatrix("assert.deepStrictEqual", "strict", assert.deepStrictEqual, assert.notDeepStrictEqual);
 describeMatrix("assert.deepEqual", "loose", assert.deepEqual, assert.notDeepEqual);
 
+describe("arrays that start with identical elements", () => {
+  test.each<[string, unknown[], unknown[], boolean]>([
+    ["integers", [1, 2, 3], [1, 2, 4], false],
+    ["zeros", [0.5, 0], [0.5, -0], false],
+    ["a hole and undefined", ["a", , 1], ["a", undefined, 1], false],
+    ["a hole and NaN", [0.5, , 1], [0.5, NaN, 1], false],
+    ["a hole and a zero with its bits", [, ,].fill(1, 1), [0, 0.5].fill(1, 1), false],
+    ["equal objects after a hole", [1, , {}], [1, , {}], true],
+    ["different objects after a hole", [1, , { a: 1 }], [1, , { a: 2 }], false],
+    ["a property", [1, , 2], Object.assign([1, , 2], { a: 1 }), false],
+    ["a property behind a proxy", [1], new Proxy(Object.assign([1], { a: 1 }), {}), false],
+    ["integers stored as doubles", [1, 1], [0.5, 0.5].fill(1), true],
+  ])("%s", (_, actual, expected, isEqual) => {
+    expect([util.isDeepStrictEqual(actual, expected), util.isDeepStrictEqual(expected, actual)]).toEqual([
+      isEqual,
+      isEqual,
+    ]);
+    const comparePartially = () => assert.partialDeepStrictEqual(actual, expected);
+    if (isEqual) comparePartially();
+    else expect(comparePartially).toThrow(assert.AssertionError);
+  });
+
+  test("holes that inherit different values", () => {
+    const [actual, expected] = [7, 8].map(inherited => Object.setPrototypeOf([1, , 2], [0, inherited]));
+    expect(() => assert.partialDeepStrictEqual(actual, expected)).toThrow(assert.AssertionError);
+  });
+});
+
 describe("util.isDeepStrictEqual", () => {
   for (const testCase of cases) {
     const label = `${testCase.name} is ${testCase.strict ? "" : "not "}deep-strict-equal`;

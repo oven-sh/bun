@@ -508,3 +508,13 @@ test("MIMEType and MIMEParams throw when the serialized string is too long", () 
     setSyntheticAllocationLimitForTesting(originalLimit);
   }
 });
+
+test("params that are first read after a change and a collection", () => {
+  const mime = new MIMEType(["text/html", " Charset=utf-8", 'a="b;c"'].join(";"));
+  mime.type = "application";
+  Object.freeze(mime);
+  Bun.gc(true);
+  mime.params.delete("charset");
+  expect(mime.params).toBe(mime.params);
+  expect(String(mime)).toBe('application/html;a="b;c"');
+});

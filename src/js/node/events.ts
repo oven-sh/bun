@@ -38,8 +38,12 @@ const types = require("node:util/types");
 let inspect: ((value: unknown, opts?: object) => string) | undefined;
 
 const SymbolFor = Symbol.for;
+const ArrayPrototypeToSpliced = Array.prototype.toSpliced;
 const ArrayPrototypeUnshift = Array.prototype.unshift;
 const ReflectOwnKeys = Reflect.ownKeys;
+
+// A shorter listener list is copied by a loop in less time than the engine takes to grow or to splice it.
+const kLongListLength = 16;
 
 const kCapture = Symbol("kCapture");
 // Set when `_events` was preallocated (streams do this): removeListener then
@@ -183,8 +187,8 @@ function emitError(emitter, args) {
 }
 
 // A listener list is a bare function for a single listener, else an array
-// (like node). Arrays are never mutated in place - mutators install a copy -
-// so a stored list can be iterated with no defensive clone.
+// (like node). Arrays are only appended to in place - other mutators install a
+// copy - so a loop that reads the length first needs no defensive clone.
 function applyHandlers(handlers, emitter, args) {
   if (typeof handlers === "function") {
     handlers.$apply(emitter, args);
@@ -260,9 +264,8 @@ const emitWithoutRejectionCapture = function emit(type, ...args) {
     }
     return true;
   }
-  // No defensive clone: stored arrays are never mutated in place (mutators
-  // install a copy), so this list stays stable for the whole loop even if a
-  // listener adds/removes listeners.
+  // No defensive clone: stored arrays are only appended to in place, so the
+  // first `length` entries stay stable even if a listener adds/removes listeners.
   for (let i = 0, { length } = handler; i < length; i++) {
     const listener = handler[i];
     switch (args.length) {
@@ -321,9 +324,8 @@ const emitAndCaptureRejections = function emit(type, ...args) {
     }
     return true;
   }
-  // No defensive clone: stored arrays are never mutated in place (mutators
-  // install a copy), so this list stays stable for the whole loop even if a
-  // listener adds/removes listeners.
+  // No defensive clone: stored arrays are only appended to in place, so the
+  // first `length` entries stay stable even if a listener adds/removes listeners.
   for (let i = 0, { length } = handler; i < length; i++) {
     const listener = handler[i];
     let result;
@@ -384,8 +386,11 @@ function _addListener(target, type, fn, prepend) {
   var handlers;
   if (typeof existing === "function") {
     handlers = events[type] = prepend ? [fn, existing] : [existing, fn];
-  } else {
+  } else if (prepend || existing.length < kLongListLength) {
     handlers = events[type] = copyWithInserted(existing, fn, prepend);
+  } else {
+    handlers = existing;
+    $arrayPush(handlers, fn);
   }
   var m = _getMaxListeners(target);
   if (m > 0 && handlers.length > m && !handlers.warned) {
@@ -509,12 +514,17 @@ EventEmitterPrototype.removeListener = function removeListener(type, listener) {
   }
   if (position < 0) return this;
 
-  // Copy-remove (arrays are never mutated in place), and store a lone
+  // Copy-remove (emit may be iterating the array), and store a lone
   // survivor bare like node does, so `_events[type]` shape matches theirs.
   const n = list.length;
-  const copy: ListenerList = $newArrayWithSize(n - 1);
-  for (let i = 0, j = 0; i < n; i++) {
-    if (i !== position) copy[j++] = list[i];
+  let copy: ListenerList;
+  if (n > kLongListLength) {
+    copy = ArrayPrototypeToSpliced.$call(list, position, 1);
+  } else {
+    copy = $newArrayWithSize(n - 1);
+    for (let i = 0, j = 0; i < n; i++) {
+      if (i !== position) copy[j++] = list[i];
+    }
   }
   if (list.warned) copy.warned = true;
   events[type] = copy.length === 1 ? copy[0] : copy;

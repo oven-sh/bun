@@ -369,6 +369,19 @@ describe.concurrent("native APIs called across ShadowRealms", () => {
     ).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
   });
 
+  it("Bun.Archive rejects with an error from the realm of its promise when reading an S3 file fails", async () => {
+    const inRealm = `(endpoint, log) => {
+      const s3 = new Bun.S3Client({ endpoint, bucket: "bucket", accessKeyId: "id", secretAccessKey: "key" });
+      new Bun.Archive(s3.file("file")).files().catch(error => log(error instanceof Error));
+    }`;
+    expect(
+      await runWithPrelude(`
+        using server = Bun.serve({ port: 0, fetch: () => new Response("", { status: 403 }) });
+        const read = new ShadowRealm().evaluate(${JSON.stringify(inRealm)});
+        console.log(await new Promise(resolve => read(server.url.href, resolve)));`),
+    ).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+  });
+
   it("RedisClient creates replies in the realm of its class", async () => {
     expect(
       await runInThirdRealm(

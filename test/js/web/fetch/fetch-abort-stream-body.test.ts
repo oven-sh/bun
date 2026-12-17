@@ -3,7 +3,7 @@ import { socketFaultInjection } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isLinux, isMacOS, libcPathForDlopen, tempDir, tls as tlsCert } from "harness";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { readFileSync, truncateSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import net from "node:net";
 import { join } from "node:path";
@@ -248,6 +248,31 @@ test.concurrent.each([
   await fetch(url);
   const errors = await Promise.all([res.clone(), res].map(response => response.text().catch(e => e)));
   expect(errors).toMatchObject([{ code: "ECONNRESET" }, { code: "ECONNRESET" }]);
+  expect(errors[0]).not.toBe(errors[1]);
+});
+
+// It relies on Linux's limits for loopback socket buffers, which are below the size of the file.
+test.skipIf(!isLinux)("a response and its clone reject with separate errors if the uploaded file shrinks", async () => {
+  using dir = tempDir("fetch-shrinking-upload", { body: Buffer.alloc(32 * 1024 * 1024, "a") });
+  let peer!: net.Socket;
+  await using server = net.createServer(socket =>
+    socket
+      .on("error", () => {})
+      .once("data", data => {
+        if (data.includes("GET")) return socket.end("HTTP/1.1 204 No Content\r\n\r\n");
+        (peer = socket.pause()).write("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n");
+      }),
+  );
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+  const res = await fetch(url, { method: "POST", body: Bun.file(join(String(dir), "body")) });
+  truncateSync(join(String(dir), "body"), 1);
+  await new Promise(resolve => peer.once("close", resolve).resume());
+  // This response arrives after the first request's failure is reported.
+  await fetch(url);
+  const errors = await Promise.all([res.clone(), res].map(response => response.text().catch(e => e)));
+  const code = "ERR_HTTP_CONTENT_LENGTH_MISMATCH";
+  expect(errors).toMatchObject([{ code }, { code }]);
   expect(errors[0]).not.toBe(errors[1]);
 });
 

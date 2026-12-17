@@ -3,7 +3,7 @@ use bun_glob::{BunGlobWalker, detect_glob_syntax, walk};
 use bun_paths::Path;
 use bun_sema::util::SharedSort;
 
-use crate::bundle_v2::api::JSBundler::PluginHook;
+use crate::bundle_v2::api::JSBundler::ENTRY_POINT_IMPORTER_NAMESPACE;
 use crate::bundle_v2::{FileMap, JSBundlerPlugin};
 
 /// The entry points of a bundle, with the files that a `*` matches in its place. One that matches none is left for a plugin or an error.
@@ -16,7 +16,7 @@ pub fn expand(entry_points: &[Box<[u8]>], file_map: Option<&FileMap>) -> Vec<Box
 /// The `onResolve` callbacks get such a pattern as it is written. The bundle expands it if they decline.
 pub fn is_for_plugins(entry: &[u8], plugins: &JSBundlerPlugin) -> bool {
     strings::contains_char(entry, b'*')
-        && plugins.has_any_matches(&bun_paths::fs::Path::init(entry), PluginHook::OnResolve)
+        && plugins.has_resolve_matches(ENTRY_POINT_IMPORTER_NAMESPACE, entry)
 }
 
 pub(crate) fn expand_one(entry: &[u8], file_map: Option<&FileMap>) -> Option<Vec<Box<[u8]>>> {
@@ -54,7 +54,7 @@ pub(crate) fn is_entry_pattern(
 }
 
 pub(crate) fn glob_matches(pattern: &[u8], working_directory: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let Ok(mut walker) = BunGlobWalker::init_with_cwd(
+    let mut walker = BunGlobWalker::init_with_cwd(
         pattern,
         working_directory,
         walk::Options {
@@ -63,9 +63,7 @@ pub(crate) fn glob_matches(pattern: &[u8], working_directory: &[u8]) -> Option<V
             ..Default::default()
         },
         None,
-    ) else {
-        return None;
-    };
+    );
     let mut iterator = walk::Iterator::new(&mut walker);
     if !matches!(iterator.init(), Ok(Ok(()))) {
         return None;

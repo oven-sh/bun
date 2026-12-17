@@ -1596,6 +1596,75 @@ test("a parent message reaches parentPort only, not self.onmessage, in a node wo
   expect(count).toBe(1);
 });
 
+// workerpool takes a worker that has `self`, `postMessage` and `addEventListener` for a web worker.
+test.each(["self.onmessage = ", "self.addEventListener('message', "])(
+  "a parent message reaches the global scope of a node worker whose parentPort has no listener: %s",
+  async listen => {
+    const handler = "event => postMessage(event.data)";
+    const w = new Worker(`${listen}${handler}${listen.endsWith(", ") ? ")" : ""};`, { eval: true });
+    const messages: unknown[] = [];
+    w.on("message", message => messages.push(message));
+    w.postMessage("early");
+    await once(w, "message");
+    w.postMessage("late");
+    await once(w, "message");
+    await w.terminate();
+    expect(messages).toEqual(["early", "late"]);
+  },
+);
+
+test("a listener on parentPort takes over from the global scope of a node worker", async () => {
+  const w = new Worker(
+    `const { parentPort } = require("node:worker_threads");
+     self.onmessage = event => {
+       postMessage("self " + event.data);
+       parentPort.once("message", data => postMessage("parentPort " + data));
+     };`,
+    { eval: true },
+  );
+  const messages: unknown[] = [];
+  for (let i = 0; i < 4; i++) {
+    w.postMessage(i);
+    const [message] = await once(w, "message");
+    messages.push(message);
+  }
+  await w.terminate();
+  expect(messages).toEqual(["self 0", "parentPort 1", "self 2", "parentPort 3"]);
+});
+
+test.concurrent.each([
+  // No signal tells that a message arrived that nobody listens to yet.
+  ["after a top-level await", `await Bun.sleep(50); parentPort.on("message", data => parentPort.postMessage(data));`],
+  ["in a timer", `setTimeout(() => parentPort.on("message", data => parentPort.postMessage(data)), 50);`],
+])("messages wait for a listener that a node worker adds to parentPort %s", async (_, code) => {
+  using dir = tempDir("worker-late-listener", {
+    "worker.mjs": `import { parentPort } from "node:worker_threads"; ${code}`,
+  });
+  const w = new Worker(join(String(dir), "worker.mjs"));
+  w.postMessage("first");
+  w.postMessage("second");
+  const messages: unknown[] = [];
+  await new Promise<void>((resolve, reject) => {
+    w.on("error", reject);
+    w.on("message", message => {
+      messages.push(message);
+      if (messages.length === 2) resolve();
+    });
+  });
+  await w.terminate();
+  expect(messages).toEqual(["first", "second"]);
+});
+
+test.concurrent("a node worker that never listens exits, whatever its parent has posted", async () => {
+  const w = new Worker(`setTimeout(() => postMessage("done"), 10);`, { eval: true });
+  const exited = once(w, "exit");
+  const message = once(w, "message");
+  w.postMessage("first");
+  w.postMessage("second");
+  expect(await message).toEqual(["done"]);
+  expect(await exited).toEqual([0]);
+});
+
 // node's setupPortReferencing tracks 'message' listeners only: a 'messageerror'
 // handler alone neither starts the port nor keeps the loop alive.
 test("onmessageerror alone does not ref the port", () => {

@@ -37,6 +37,32 @@ use crate::scan::scan_side_effects::SideEffects;
 type ListManaged<'bump, T> = BumpVec<'bump, T>;
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+    /// Outside of the current block, `arguments` is not a `let`, for example.
+    fn is_arguments_variable_of_function(&self) -> bool {
+        let hash = js_ast::Scope::get_member_hash(b"arguments");
+        for scope in self.outer_scopes.iter().rev() {
+            let member = scope.get_member_with_hash(b"arguments", hash);
+            let kind = member.map(|it| self.symbols[it.ref_.inner_index() as usize].kind);
+            if scope.kind_stops_hoisting() {
+                return matches!(
+                    kind,
+                    Some(
+                        SymbolKind::Arguments
+                            | SymbolKind::Hoisted
+                            | SymbolKind::HoistedFunction
+                            | SymbolKind::GeneratorOrAsyncFunction
+                    )
+                );
+            }
+            // A `var` in a block is a variable of the function.
+            let is_of_block = kind.is_some_and(|kind| kind != SymbolKind::Hoisted);
+            if is_of_block || scope.kind == ScopeKind::With {
+                return false;
+            }
+        }
+        false
+    }
+
     /// `{ function arguments$1() {} arguments = arguments$1; }`. Under its own name, the function
     /// in the block of a generator or an async function would replace the arguments object before
     /// the block runs.
@@ -911,6 +937,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let symbol = &mut self.symbols[name.ref_.inner_index() as usize];
         if symbol.original_name == ARGUMENTS_STR {
             symbol.original_name = b"_arguments";
+            self.rename_catch_parameters_named_arguments();
         }
         self.record_declared_symbol(hoisted_ref);
         self.record_scope_use(hoisted_ref);
@@ -919,6 +946,26 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             binding: self.b(B::Identifier { r#ref: hoisted_ref }, name.loc),
             value: Some(Expr::init_identifier(name.ref_, name.loc)),
         })
+    }
+
+    fn rename_catch_parameters_named_arguments(&mut self) {
+        let hash = js_ast::Scope::get_member_hash(ARGUMENTS_STR);
+        for scope in self.outer_scopes.iter().rev() {
+            if scope.kind_stops_hoisting() {
+                break;
+            }
+            if scope.kind == ScopeKind::CatchBinding
+                && let Some(parameter) = scope.get_member_with_hash(ARGUMENTS_STR, hash)
+            {
+                self.symbols[parameter.ref_.inner_index() as usize].original_name = b"_arguments";
+            }
+        }
+    }
+
+    fn is_function_of_block_assigned(&self, name: Ref) -> bool {
+        self.will_use_renamer()
+            && !self.current_scope.contains_direct_eval
+            && self.symbols[name.inner_index() as usize].has_been_assigned_to()
     }
 
     fn hoisted_decls_to_stmt(&mut self, decls: &[G::Decl]) -> Option<Stmt> {
@@ -1100,23 +1147,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if let Some(lowering) = &mut lowering {
                     lowering.visit_decorators(self, property.ts_decorators);
                 }
-                let is_private = if let Some(key) = property.key {
-                    matches!(key.data, ExprData::EPrivateIdentifier(_))
-                } else {
-                    false
-                };
 
                 let is_key_behind_class =
                     (lowering.as_ref()).is_some_and(|it| it.evaluates_key_behind_class(property));
 
                 // Special-case EPrivateIdentifier to allow it here
 
-                if is_private {
-                    let priv_ref = match property.key.expect("infallible: prop has key").data {
-                        ExprData::EPrivateIdentifier(pi) => pi.ref_,
-                        _ => unreachable!(),
-                    };
-                    self.record_declared_symbol(priv_ref);
+                if let Some(key) = &property.key
+                    && let ExprData::EPrivateIdentifier(pi) = &key.data
+                {
+                    self.record_declared_symbol(pi.ref_);
                 } else if let Some(key) = property.key.as_mut() {
                     self.visit_expr(key);
                     if property.flags.contains(flags::Property::IsComputed)
@@ -1295,6 +1335,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 ListManaged::with_capacity_in(stmts.len(), p.arena);
 
             let prev_nearest_stmt_list = p.nearest_stmt_list.replace(ListManaged::new_in(p.arena));
+            let mut places_of_functions: Vec<(usize, js_ast::LocRef)> = Vec::new();
 
             let mut preprocessed_enum_i: usize = 0;
 
@@ -1309,6 +1350,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // must happen at the end after everything is parsed because TypeScript
                             // moves this statement to the end when it generates code.
                             break 'list_getter &mut after;
+                        }
+                        StmtData::SFunction(data)
+                            if data.func.name.is_some_and(|name| {
+                                p.is_labeled_function_beside_variable(name.ref_)
+                            }) =>
+                        {
+                            hoisted_start = Some(visited.len());
                         }
                         StmtData::SFunction(data) => {
                             // Manually hoist block-level function declarations to preserve semantics.
@@ -1346,11 +1394,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         function_in_switch = Some(name);
                                     } else {
                                         hoisted_start = Some(visited.len());
+                                        places_of_functions.push((visited.len(), name));
                                     }
                                 } else if p.fn_or_arrow_data_visit.is_generator_or_async_fn
                                     && !p.current_scope.contains_direct_eval
                                     && hoisted_ref
                                         .is_some_and(|it| p.load_name_from_ref(it) == ARGUMENTS_STR)
+                                    && p.is_arguments_variable_of_function()
                                 {
                                     function_named_arguments = Some(name);
                                 }
@@ -1399,6 +1449,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             // Transform block-level function declarations into variable declarations
             if before.len() > 0 {
+                for &(place, name) in places_of_functions.iter().rev() {
+                    if p.is_function_of_block_assigned(name.ref_) {
+                        let decl = p.hoisted_decl_for_block_level_fn(name);
+                        if let Some(stored) = p.hoisted_decls_to_stmt(decl.as_slice()) {
+                            visited.insert(place, stored);
+                        }
+                    }
+                }
                 let mut let_decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
                 let mut var_decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
                 let mut non_fn_stmts: ListManaged<'a, Stmt> = ListManaged::new_in(p.arena);
@@ -1417,8 +1475,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // case we give up and do not preserve the semantics of the original code.
                             let name = data.func.name.unwrap();
                             let written_name = p.load_name_from_ref(name.ref_);
+                            if p.is_labeled_function_beside_variable(name.ref_) {
+                                Self::record_assignment(&mut p.symbols, name.ref_);
+                                data.func.name = None;
+                                let value = p.new_expr(E::Function { func: data.func }, stmt.loc);
+                                var_decls.push(G::Decl {
+                                    binding: p.b(B::Identifier { r#ref: name.ref_ }, name.loc),
+                                    value: Some(value),
+                                });
+                                continue;
+                            }
                             if p.will_use_renamer() || p.current_scope.contains_direct_eval {
-                                var_decls.extend(p.hoisted_decl_for_block_level_fn(name));
+                                if !p.is_function_of_block_assigned(name.ref_) {
+                                    var_decls.extend(p.hoisted_decl_for_block_level_fn(name));
+                                }
                             } else {
                                 non_fn_stmts.extend(p.store_block_function_of_repl(name));
                             }

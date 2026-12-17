@@ -586,6 +586,16 @@ pub fn is_file_in_executable(path: &bun_core::String) -> bool {
             .is_some_and(|graph| graph.find_assume_standalone_path(path).is_some())
 }
 
+/// The WebAssembly file at `path` is part of the program: embedded, or compiled where it lies, with or without `type: "wasm"`.
+pub fn has_web_assembly_file(path: &bun_core::String) -> bool {
+    if !runs_in_place() {
+        return is_file_in_executable(path);
+    }
+    let path = path.to_utf8();
+    let with_type = bun_aot::module_keys::path_of_form(path.slice(), bun_ast::Loader::Wasm);
+    is_compiled_module(&with_type) || path.ends_with(b".wasm") && is_compiled_module(path.slice())
+}
+
 /// BunCompiledModules.cpp. `is_file_in_executable`.
 #[unsafe(no_mangle)]
 pub extern "C" fn Bun__AOT__isFileInExecutable(path: &bun_core::String) -> bool {
@@ -854,10 +864,18 @@ mod write_execute {
         Ok(())
     }
 
+    /// Rosetta, FEX and QEMU write the machine code they run to memory of this process. The kernel names its own architecture.
+    #[cfg(not(bun_hardened))]
+    fn is_emulated() -> bool {
+        cfg!(target_arch = "x86_64")
+            && bun_sys::File::read_from(bun_sys::Fd::cwd(), b"/proc/sys/kernel/arch")
+                .is_ok_and(|arch| !arch.is_empty() && !arch.starts_with(b"x86_64"))
+    }
+
     /// Kernels before 6.7 reject `PR_MDWE_NO_INHERIT`, and child processes may need a JIT.
     #[cfg(not(bun_hardened))]
     pub(super) fn deny() {
-        if is_denied_by_the_kernel() {
+        if is_denied_by_the_kernel() || is_emulated() {
             return;
         }
         let bits = PR_MDWE_REFUSE_EXEC_GAIN | PR_MDWE_NO_INHERIT;

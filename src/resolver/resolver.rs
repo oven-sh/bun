@@ -137,7 +137,7 @@ use crate::fs as Fs;
 use crate::fs::FilenameStoreAppender;
 use crate::node_fallbacks as NodeFallbackModules;
 use crate::package_json::{ESModule, Package, PackageJSON};
-use crate::tsconfig_json::TSConfigJSON;
+use crate::tsconfig_json::{StatedJsx, TSConfigJSON};
 
 pub use crate::data_url::DataURL;
 pub use crate::dir_info as DirInfo;
@@ -472,6 +472,9 @@ pub struct Resolver<'a> {
     /// Folders of packages that such importers requested by name: second instances of compiled packages.
     packages_of_code_from_disk: Vec<Box<[u8]>>,
 
+    /// See `note_stated_jsx`.
+    pub stated_jsx: StatedJsx,
+
     /// Why "exports" or "imports" led to no file: the first time since this was last `None`.
     pub esm_failure: Option<EsmFailure>,
 }
@@ -541,6 +544,7 @@ impl<'a> Resolver<'a> {
             custom_dir_paths: None,
             resolves_for_code_from_disk: false,
             packages_of_code_from_disk: Vec::new(),
+            stated_jsx: from.stated_jsx,
             esm_failure: None,
         }
     }
@@ -737,6 +741,7 @@ impl<'a> Resolver<'a> {
             custom_dir_paths: None,
             resolves_for_code_from_disk: false,
             packages_of_code_from_disk: Vec::new(),
+            stated_jsx: StatedJsx::default(),
             esm_failure: None,
         }
     }
@@ -1809,7 +1814,8 @@ impl<'a> Resolver<'a> {
                 .filter(|it| !found_at.starts_with(Fs::Path::init(&it.abs_path).source_dir()))
                 .or_else(|| self.enclosing_tsconfig_json(found_in))
             {
-                result.jsx = tsconfig.merge_jsx(core::mem::take(&mut result.jsx));
+                result.jsx =
+                    tsconfig.merge_jsx_under(&self.stated_jsx, core::mem::take(&mut result.jsx));
                 result.ts_config = tsconfig.settings();
             }
         }
@@ -1879,7 +1885,9 @@ impl<'a> Resolver<'a> {
             }
 
             // First, check path overrides from the nearest enclosing TypeScript "tsconfig.json" file
-            if let Ok(Some(dir_info)) = self.dir_info_cached(source_dir) {
+            if self.opts.load_tsconfig_json
+                && let Ok(Some(dir_info)) = self.dir_info_cached(source_dir)
+            {
                 let mut res = MatchResult::default();
                 if let Some(tsconfig) =
                     self.match_paths_of_dir(dir_info, import_path, kind, &mut res)
@@ -1890,7 +1898,7 @@ impl<'a> Resolver<'a> {
                         package_json: res.package_json,
                         dirname_fd: res.dirname_fd,
                         file_fd: res.file_fd,
-                        jsx: tsconfig.merge_jsx(self.opts.jsx.clone()),
+                        jsx: tsconfig.merge_jsx_under(&self.stated_jsx, self.opts.jsx.clone()),
                         ..Default::default()
                     });
                 }
@@ -2872,7 +2880,7 @@ impl<'a> Resolver<'a> {
                     };
 
                     // The path is empty for a resolution that has no folder in the cache, such as a
-                    // git checkout. On Windows, opening "" would open the cwd.
+                    // git checkout.
                     if dir_path_for_resolution.is_empty() {
                         return MatchStatus::NotFound;
                     }
@@ -3603,14 +3611,14 @@ impl<'a> Resolver<'a> {
         // Since tsconfig.json is cached permanently, in our DirEntries cache
         // we must use the global allocator
         let contents = crate::cache::Fs::read_file_and_close(file, dirname_fd)?;
-        self.parse_tsconfig_contents(file, contents)
+        Ok(self.parse_tsconfig_contents(file, contents))
     }
 
     fn parse_tsconfig_contents(
         &mut self,
         file: &[u8],
         contents: Vec<u8>,
-    ) -> crate::CrateResult<Option<Box<TSConfigJSON>>> {
+    ) -> Option<Box<TSConfigJSON>> {
         // The file name needs to be persistent because it can have errors
         // and if those errors need to print the filename
         // then it will be undefined memory if we parse another tsconfig.json later
@@ -3624,10 +3632,7 @@ impl<'a> Resolver<'a> {
         let source = bun_ast::Source::init_path_string_owned(key_path, contents);
         let file_dir = source.path.source_dir();
 
-        let mut result = match TSConfigJSON::parse(self.log, &source, &mut self.caches.json)? {
-            Some(r) => r,
-            None => return Ok(None),
-        };
+        let mut result = TSConfigJSON::parse(self.log, &source, &mut self.caches.json)?;
 
         // `baseUrl` can be longer than a path buffer. Joins against it are checked, so a long one never matches.
         let in_file_dir = |path: &[u8]| -> Box<[u8]> {
@@ -3652,7 +3657,7 @@ impl<'a> Resolver<'a> {
         // NOTE: return the `Box` so the caller (`dir_info_uncached`) takes
         // ownership — intermediate configs in an extends-chain are dropped,
         // the final one is interned into the DirInfo cache.
-        Ok(Some(result))
+        Some(result)
     }
 
     /// One of them may not exist.
@@ -5439,7 +5444,12 @@ impl<'a> Resolver<'a> {
                 // one that reads another in its place.
                 let is_ignored = is_of_dependency || self.opts.overrides_tsconfig();
                 let _ignored = is_ignored.then(|| self.log.set_for_scope(bun_ast::Log::init()));
-                loaded = self.load_tsconfig(tsconfigpath, fd).map(|tsconfig| {
+                loaded = self.load_tsconfig(tsconfigpath, fd).map(|mut tsconfig| {
+                    if let Some(tsconfig) = tsconfig.as_deref_mut()
+                        && !info.abs_real_path.is_empty()
+                    {
+                        tsconfig.name_jsx_files_by_real_path();
+                    }
                     // A leaked Box, interned into DirInfo: it outlives the resolver.
                     info.tsconfig_json = tsconfig.map(|it| &*Box::leak(it));
                     info.enclosing_tsconfig_json = info.tsconfig_json;
@@ -5533,6 +5543,8 @@ impl<'a> Resolver<'a> {
             }
 
             let mut merged_config = current;
+            merged_config.jsx_files =
+                vec![(merged_config.abs_path.clone(), merged_config.jsx_flags)];
             // starting from the base config (end of the list)
             // successively apply the inheritable attributes to the next config
             while let Some(mut parent_config) = parent_configs.pop() {
@@ -5551,6 +5563,11 @@ impl<'a> Resolver<'a> {
                 }
                 mc.jsx = parent_config.merge_jsx(mc.jsx.clone());
                 mc.jsx_flags.insert_all(parent_config.jsx_flags);
+                for (_, of_file) in &mut mc.jsx_files {
+                    of_file.remove_all(parent_config.jsx_flags);
+                }
+                let path = parent_config.abs_path.clone();
+                mc.jsx_files.push((path, parent_config.jsx_flags));
 
                 if let Some(value) = parent_config.preserve_imports_not_used_as_values {
                     mc.preserve_imports_not_used_as_values = Some(value);
@@ -5601,7 +5618,7 @@ impl<'a> Resolver<'a> {
         if let Some(raw) = &self.opts.tsconfig_raw {
             let path =
                 bun_paths::Path::from_parts(&[bun_core::top_level_dir(), b"<tsconfig.json>"]);
-            let parsed = self.parse_tsconfig_contents(&path, raw.to_vec()).ok()?;
+            let parsed = self.parse_tsconfig_contents(&path, raw.to_vec());
             return self.follow_tsconfig_extends(parsed).ok().flatten();
         }
         let mut path = bun_paths::Path::from(self.opts.tsconfig_override.as_deref()?);
@@ -5680,6 +5697,22 @@ impl<'a> Resolver<'a> {
                 .enclosing_tsconfig_json
                 .map(TSConfigRef::OfDirectory),
         }
+    }
+
+    /// The tsconfig.json of the project, which is the nearest to `working_directory`, and the files that it extends do
+    /// not decide the JSX options that `user` states.
+    pub fn note_stated_jsx(
+        &mut self,
+        user: &::bun_options_types::schema::api::Jsx,
+        working_directory: &DirInfo::DirInfo,
+    ) {
+        self.stated_jsx = StatedJsx {
+            fields: StatedJsx::fields_of(user),
+            project: match self.tsconfig_override() {
+                Some(_) => None,
+                None => working_directory.enclosing_tsconfig_json,
+            },
+        };
     }
 
     /// `DirInfo::tsconfig_json`, for this resolver.
@@ -5798,7 +5831,7 @@ fn installed_package_folder(path: &[u8]) -> Option<&[u8]> {
 /// is esbuild's `rewrittenFileExtensions` table plus Bun's `.js` → `.mts`
 /// (oven-sh/bun#12580). `inside_node_modules` gates only `.mjs` and `.cjs`:
 /// `DISABLE_AUTO_JS_TO_TS_IN_NODE_MODULES` never applied to `.js`/`.jsx`.
-pub(crate) fn rewritten_file_extensions(
+pub fn rewritten_file_extensions(
     ext: &[u8],
     inside_node_modules: impl Fn() -> bool,
 ) -> &'static [&'static [u8]] {

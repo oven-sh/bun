@@ -394,10 +394,7 @@ impl<'a> Transpiler<'a> {
     fn text_of_defined_node_env(&self) -> Option<&[u8]> {
         let define = self.options.transform_options.define.as_ref()?;
         (define.keys.iter().zip(&define.values))
-            .filter(|(key, _)| {
-                defines::parse_global_name(key)
-                    .is_some_and(|it| defines::are_parts_equal(&it, defines::NODE_ENV))
-            })
+            .filter(|(key, _)| defines::is_node_env_key(key))
             .max_by_key(|&(key, _)| key)
             .map(|(_, text)| &**text)
     }
@@ -564,6 +561,7 @@ impl<'a> Transpiler<'a> {
         // Most of the time, this will already be cached
         let top_level_dir = Fs::FileSystem::get().top_level_dir();
         if let Ok(Some(root_dir)) = self.resolver.read_dir_info(top_level_dir) {
+            self.note_stated_jsx(root_dir);
             if let Some(tsconfig) = self.resolver.tsconfig_json(root_dir) {
                 // If we don't explicitly pass JSX, try to get it from the root tsconfig
                 if self.options.transform_options.jsx.is_none() {
@@ -574,6 +572,21 @@ impl<'a> Transpiler<'a> {
                 }
                 self.options.ts_config = tsconfig.settings();
             }
+        }
+    }
+
+    /// After [`Self::configure_from_tsconfig`], for a transpiler that was not made from the options of the process.
+    pub fn inherit_stated_jsx(&mut self, stated: &bun_options_types::schema::api::Jsx) {
+        self.options.jsx.set_stated(stated.clone());
+        let top_level_dir = Fs::FileSystem::get().top_level_dir();
+        if let Ok(Some(root_dir)) = self.resolver.read_dir_info(top_level_dir) {
+            self.resolver.note_stated_jsx(stated, root_dir);
+        }
+    }
+
+    fn note_stated_jsx(&mut self, working_directory: &bun_resolver::DirInfo) {
+        if let Some(stated) = &self.options.transform_options.jsx {
+            self.resolver.note_stated_jsx(stated, working_directory);
         }
     }
 
@@ -630,26 +643,34 @@ impl<'a> Transpiler<'a> {
                     self.resolver.opts.set_production(true);
                 }
 
+                // `new Bun.Transpiler()` in an executable gets here, in any directory of the user.
+                let loads_default_files = !skip_default_env && self.options.env.files.is_empty();
+                let dir_is_needed = loads_default_files || self.resolver.opts.load_tsconfig_json;
+
                 // Load the project root for .env file discovery. If the cwd
                 // (or a parent) is unreadable, readDirInfo may return null;
                 // bail out of .env file loading in that case, but process
                 // env vars were already loaded above.
-                let top_level_dir = Fs::FileSystem::get().top_level_dir();
-                let dir_info = match self.resolver.read_dir_info(top_level_dir) {
-                    Ok(Some(d)) => d,
-                    _ => return Ok(()),
-                };
+                let dir = if dir_is_needed {
+                    let top_level_dir = Fs::FileSystem::get().top_level_dir();
+                    let dir_info = match self.resolver.read_dir_info(top_level_dir) {
+                        Ok(Some(d)) => d,
+                        _ => return Ok(()),
+                    };
 
-                if let Some(tsconfig) = self.resolver.tsconfig_json(dir_info) {
-                    merge_tsconfig_jsx_into(&tsconfig, &mut self.options.jsx);
-                }
+                    self.note_stated_jsx(dir_info);
+                    if let Some(tsconfig) = self.resolver.tsconfig_json(dir_info) {
+                        self.options.jsx = tsconfig.merge_jsx_under(
+                            &self.resolver.stated_jsx,
+                            core::mem::take(&mut self.options.jsx),
+                        );
+                    }
 
-                // Copy the listing's basenames out under the `entries` lock,
-                // refreshing it at our generation in the same critical
-                // section: concurrent resolvers rewrite the `DirEntry` map in
-                // place under that lock, and `dot_env::Loader::load` does
-                // file I/O between probes.
-                let dir = {
+                    // Copy the listing's basenames out under the `entries` lock,
+                    // refreshing it at our generation in the same critical
+                    // section: concurrent resolvers rewrite the `DirEntry` map in
+                    // place under that lock, and `dot_env::Loader::load` does
+                    // file I/O between probes.
                     let mut entries_map = Fs::FileSystem::get().fs.entries.lock();
                     match dir_info.get_entries(&mut entries_map, self.resolver.generation) {
                         Some(entries) => dot_env::DirEntryKeys(
@@ -657,6 +678,8 @@ impl<'a> Transpiler<'a> {
                         ),
                         None => return Ok(()),
                     }
+                } else {
+                    dot_env::DirEntryKeys(Vec::new())
                 };
 
                 // `Env.files: Box<[Box<[u8]>]>` but `Loader::load`
@@ -899,9 +922,9 @@ pub(crate) fn resolver_bundle_options_subset(
             css: ropts::owned_string_list(ropts::bundle_options::defaults::CSS_EXTENSION_ORDER),
         },
         conditions: ropts::Conditions {
-            import: src.conditions.import.clone().expect("oom"),
-            require: src.conditions.require.clone().expect("oom"),
-            style: src.conditions.style.clone().expect("oom"),
+            import: src.conditions.import.clone(),
+            require: src.conditions.require.clone(),
+            style: src.conditions.style.clone(),
         },
         external: src.external.clone(),
         extra_cjs_extensions: src.extra_cjs_extensions.clone(),
@@ -1263,6 +1286,7 @@ impl<'a> Transpiler<'a> {
                     } else {
                         js_ast::ImportMetaGlobMode::LeaveAsWritten
                     },
+                    resolve_dir: None,
                     import_meta_main_value: None,
                     lower_import_meta_main_for_node_js: false,
                     framework: None,
@@ -1332,7 +1356,7 @@ impl<'a> Transpiler<'a> {
                     .options
                     .bundler_feature_flags
                     .as_deref()
-                    .and_then(|s| s.clone().ok().map(Box::new));
+                    .map(|s| Box::new(s.clone()));
                 opts.features.define_hash = self.options.define.user_hash;
                 opts.features.repl_mode = self.options.repl_mode;
 
@@ -2482,16 +2506,12 @@ impl<'a> Transpiler<'a> {
                 let dirname_fd = resolve_result.dirname_fd;
                 let ts_config = resolve_result.ts_config;
                 // `MacroRemap` (StringArrayHashMap of StringArrayHashMap) has
-                // no nested `Clone` impl (the inner clone is fallible).
-                // Rebuild the outer map, deep-cloning
-                // each inner map (fallible), matching the build-command
-                // conversion.
+                // no nested `Clone` impl. Rebuild the outer map, deep-cloning
+                // each inner map, matching the build-command conversion.
                 let macro_remappings = {
                     let mut m = MacroRemap::default();
                     for (k, v) in self.options.macro_remap.iter() {
-                        let inner = v
-                            .clone()
-                            .map_err(|_| crate::Error::Alloc(bun_alloc::AllocError))?;
+                        let inner = v.clone();
                         m.insert(k, inner);
                     }
                     m
@@ -2780,7 +2800,12 @@ impl<'a> Transpiler<'a> {
         if self.options.minify_syntax {
             sheet.mangle_rules(&extra);
         }
-        if let Err(e) = sheet.minify(alloc, &bun_css::MinifyOptions::default(), &extra) {
+        let targets = self.options.css_targets(self.options.target);
+        let minify_options = bun_css::MinifyOptions {
+            targets,
+            ..Default::default()
+        };
+        if let Err(e) = sheet.minify(alloc, &minify_options, &extra) {
             self.log().add_error_fmt(
                 None,
                 bun_ast::Loc::EMPTY,
@@ -2796,7 +2821,7 @@ impl<'a> Transpiler<'a> {
         let result = match sheet.to_css(
             alloc,
             &bun_css::PrinterOptions {
-                targets: bun_css::Targets::for_bundler_target(self.options.target),
+                targets,
                 minify: self.options.minify_whitespace,
                 legal_comments: self.options.legal_comments(),
                 line_limit: self.options.output.line_limit,

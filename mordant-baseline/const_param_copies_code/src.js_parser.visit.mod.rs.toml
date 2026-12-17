@@ -1,0 +1,2 @@
+[bun_js_parser]
+"const_param_copies_code:src/js_parser/visit/mod.rs" = 1

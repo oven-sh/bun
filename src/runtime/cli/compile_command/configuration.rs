@@ -421,6 +421,8 @@ fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>
             options::AllowUnresolved::All
         };
     this_transpiler.options.css_chunking = ctx.bundler_options.css_chunking;
+    this_transpiler.options.css_target =
+        crate::cli::arguments::css_target(&ctx.bundler_options.css_target);
     this_transpiler.options.min_chunk_size = ctx.bundler_options.min_chunk_size;
     this_transpiler.options.module_preload = ctx.bundler_options.module_preload;
     this_transpiler.options.metafile =
@@ -464,7 +466,7 @@ fn name_executable(
         this_transpiler.options.source_map = options::SourceMapOption::External;
     }
 
-    let base_public_path = target_base_public_path(compile_target.os, b"root/");
+    let base_public_path = target_base_public_path(compile_target.os);
 
     this_transpiler.options.public_path = base_public_path.into();
 

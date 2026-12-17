@@ -2071,12 +2071,22 @@ impl<'a, 'log> Lexer<'a, 'log> {
         chunk: &[u8],
         pure: PureAnnotation,
     ) -> usize {
+        // Most are JSDoc tags.
+        if !matches!(chunk, [b'_' | b'j' | b' ', ..]) {
+            return 0;
+        }
+
         if pure == PureAnnotation::Allow {
             if strings::has_prefix_with_word_boundary(chunk, b"__PURE__") {
                 self.has_pure_comment_before = true;
                 return "__PURE__".len();
             }
-            if strings::has_prefix_with_word_boundary(chunk, b"__NO_SIDE_EFFECTS__") {
+            // Unlike in esbuild, not in a legal comment: a bundler that removes the function leaves that in front of the next one.
+            if strings::has_prefix_with_word_boundary(chunk, b"__NO_SIDE_EFFECTS__")
+                && !is_legal_comment(self.raw())
+                // `raw` of a line comment ends here.
+                && !is_legal_comment(&chunk[..strings::index_of_any(chunk, b"\r\n").unwrap_or(chunk.len())])
+            {
                 self.has_no_side_effects_comment_before = true;
                 return "__NO_SIDE_EFFECTS__".len();
             }

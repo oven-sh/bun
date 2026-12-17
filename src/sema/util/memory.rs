@@ -36,11 +36,11 @@ const CHUNKS: usize = 33;
 /// Memory for elements 0, 1, 2 and so on. The first chunk has `1 << FIRST` elements, and each later
 /// chunk is twice as long as the previous one. So there are few chunks, and an index's chunk is
 /// found by counting leading zeros (see `locate`).
-struct Chunks<E, const FIRST: u32, A: Allocator + Clone> {
-    /// Null, or the address where the chunk would start if it also held the elements of all earlier
-    /// chunks plus `1 << FIRST` more. Indexed by `Located::chunk`.
+/// `BIASED` saves a subtraction in each lookup, but makes a base point into whatever precedes its chunk.
+struct Chunks<E, const FIRST: u32, A: Allocator + Clone, const BIASED: bool = true> {
+    /// Null, or the chunk's start minus `bias_of(chunk)` elements. Indexed by `Located::chunk`.
     bases: [AtomicPtr<E>; CHUNKS],
-    /// Null, or the chunk's actual start. Nothing reads it. No address in `bases` points into a chunk, so if the process
+    /// Null, or the chunk's actual start. Nothing reads it. No biased base points into its chunk, so if the process
     /// exits without dropping this, a leak checker would find no reference to the chunks and report them as leaked. It's
     /// compiled only for builds that have a leak checker, because it's as large as `bases`, a map has 64 of these, and
     /// each referenced project has a resolver with five maps.
@@ -58,7 +58,7 @@ struct Located {
     offset: usize,
 }
 
-impl<E, const FIRST: u32, A: Allocator + Clone> Chunks<E, FIRST, A> {
+impl<E, const FIRST: u32, A: Allocator + Clone, const BIASED: bool> Chunks<E, FIRST, A, BIASED> {
     fn new_in(alloc: A) -> Self {
         Chunks {
             bases: [const { AtomicPtr::new(null_mut()) }; CHUNKS],
@@ -74,16 +74,27 @@ impl<E, const FIRST: u32, A: Allocator + Clone> Chunks<E, FIRST, A> {
     #[inline]
     fn locate(index: u32) -> Located {
         let n = index.wrapping_add(1 << FIRST);
+        let offset = if BIASED {
+            n
+        } else {
+            n - n.isolate_highest_one()
+        };
         Located {
             chunk: n.leading_zeros() as usize,
-            offset: n as usize,
+            offset: offset as usize,
         }
     }
 
-    /// Returns a chunk's element count, which is also the offset of its first element from its base.
+    /// Returns a chunk's element count.
     #[inline]
     fn len_of(chunk: usize) -> usize {
         1 << (31 - chunk)
+    }
+
+    /// Returns the offset of a chunk's first element from its base.
+    #[inline]
+    fn bias_of(chunk: usize) -> usize {
+        if BIASED { Self::len_of(chunk) } else { 0 }
     }
 
     /// Returns the address of element `index`. The address is meaningless if the chunk isn't allocated.
@@ -126,7 +137,7 @@ impl<E, const FIRST: u32, A: Allocator + Clone> Chunks<E, FIRST, A> {
         let fresh = Box::into_raw_with_allocator(make(len, self.alloc.clone()))
             .0
             .cast::<E>();
-        let base = fresh.wrapping_sub(len);
+        let base = fresh.wrapping_sub(Self::bias_of(chunk));
         // Null marks an unallocated chunk.
         assert!(!base.is_null());
         match self.bases[chunk].compare_exchange(
@@ -164,14 +175,14 @@ impl<E, const FIRST: u32, A: Allocator + Clone> Chunks<E, FIRST, A> {
             }
             let len = Self::len_of(chunk);
             if len > longest {
-                let first = std::mem::replace(base, null_mut()).wrapping_add(len);
+                let first = std::mem::replace(base, null_mut()).wrapping_add(Self::bias_of(chunk));
                 #[cfg(bun_asan)]
                 {
                     *self.starts[chunk].get_mut() = null_mut();
                 }
                 let chunk = slice_from_raw_parts_mut(first, len);
                 // SAFETY: `install` stored the address of a box with this length and this allocator,
-                // minus `len`. It's no longer in `bases`, and `&mut self` proves that no reference
+                // minus the bias. It's no longer in `bases`, and `&mut self` proves that no reference
                 // to an element is in use.
                 drop(unsafe { Box::from_raw_in(chunk, self.alloc.clone()) });
             }
@@ -179,7 +190,9 @@ impl<E, const FIRST: u32, A: Allocator + Clone> Chunks<E, FIRST, A> {
     }
 }
 
-impl<E, const FIRST: u32, A: Allocator + Clone> Drop for Chunks<E, FIRST, A> {
+impl<E, const FIRST: u32, A: Allocator + Clone, const BIASED: bool> Drop
+    for Chunks<E, FIRST, A, BIASED>
+{
     fn drop(&mut self) {
         self.release(0);
     }
@@ -237,9 +250,14 @@ unsafe impl Length for Cell<u32> {
 const FIRST_CHUNK_BITS: u32 = 10;
 
 /// A vector that's appended to through a shared reference. Its elements never move.
-pub struct Stable<T, L: Length, A: Allocator + Clone = Global, const FIRST: u32 = FIRST_CHUNK_BITS>
-{
-    chunks: Chunks<MaybeUninit<T>, FIRST, A>,
+pub struct Stable<
+    T,
+    L: Length,
+    A: Allocator + Clone = Global,
+    const FIRST: u32 = FIRST_CHUNK_BITS,
+    const BIASED: bool = true,
+> {
+    chunks: Chunks<MaybeUninit<T>, FIRST, A, BIASED>,
     /// Elements below `len` are initialized, except those that an in-progress `push` hasn't written yet.
     len: L,
 }
@@ -253,17 +271,20 @@ pub type AppendVec<T, A = Global> = Stable<T, AtomicU32, A>;
 pub type LocalVec<T, A = Global> = Stable<T, Cell<u32>, A>;
 
 /// A `LocalVec` whose first chunk has 16 elements.
-pub type SmallLocalVec<T> = Stable<T, Cell<u32>, Global, 4>;
+/// Not biased: on a JS thread's stack, a biased base keeps the JS cell in front of its chunk alive.
+pub type SmallLocalVec<T> = Stable<T, Cell<u32>, Global, 4, false>;
 
-impl<T, L: Length, A: Allocator + Clone + Default, const FIRST: u32> Default
-    for Stable<T, L, A, FIRST>
+impl<T, L: Length, A: Allocator + Clone + Default, const FIRST: u32, const BIASED: bool> Default
+    for Stable<T, L, A, FIRST, BIASED>
 {
     fn default() -> Self {
         Self::new_in(A::default())
     }
 }
 
-impl<T, L: Length, A: Allocator + Clone, const FIRST: u32> Stable<T, L, A, FIRST> {
+impl<T, L: Length, A: Allocator + Clone, const FIRST: u32, const BIASED: bool>
+    Stable<T, L, A, FIRST, BIASED>
+{
     pub fn new() -> Self
     where
         A: Default,
@@ -335,7 +356,9 @@ impl<T, L: Length, A: Allocator + Clone, const FIRST: u32> Stable<T, L, A, FIRST
     }
 }
 
-impl<T, L: Length, A: Allocator + Clone, const FIRST: u32> Drop for Stable<T, L, A, FIRST> {
+impl<T, L: Length, A: Allocator + Clone, const FIRST: u32, const BIASED: bool> Drop
+    for Stable<T, L, A, FIRST, BIASED>
+{
     fn drop(&mut self) {
         self.clear();
     }
@@ -1161,8 +1184,9 @@ unsafe impl<C, A: Allocator + Clone> Series<C, A> for Growing<C, A> {
             let base = base.load(Ordering::Acquire);
             if !base.is_null() {
                 let len = Heads::<C, A>::len_of(chunk);
-                // SAFETY: the chunk starts `len` after its base and has `len` heads. See `head`.
-                let heads = unsafe { std::slice::from_raw_parts(base.wrapping_add(len), len) };
+                let first = base.wrapping_add(Heads::<C, A>::bias_of(chunk));
+                // SAFETY: the chunk starts at `first` and has `len` heads. See `head`.
+                let heads = unsafe { std::slice::from_raw_parts(first, len) };
                 heads.iter().for_each(|head| visit(&head.newest));
             }
         }
@@ -1409,6 +1433,23 @@ mod tests {
         for value in 0..MANY {
             assert_eq!(**vec.get(value), value);
         }
+    }
+
+    #[test]
+    fn a_small_local_vector_points_only_at_its_own_memory() {
+        let vec = SmallLocalVec::<Box<u32>>::new();
+        for value in 0..64 {
+            assert_eq!(vec.push(Box::new(value)), value);
+        }
+        for value in 0..64 {
+            assert_eq!(**vec.get(value), value);
+        }
+        let bases: Vec<usize> = (vec.chunks.bases.iter().rev())
+            .map(|base| base.load(Ordering::Relaxed).addr())
+            .filter(|&base| base != 0)
+            .collect();
+        let starts = [0, 16, 48].map(|index| std::ptr::from_ref(vec.get(index)).addr());
+        assert_eq!(bases, starts);
     }
 
     #[test]

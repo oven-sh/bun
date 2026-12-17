@@ -60,6 +60,7 @@ pub mod task_tag {
         BundleV2PluginLoadDeferred, // bun.bundle_v2.Load (`.defer()` notice to the bundle's loop)
         BundleV2ParseTaskResult,  // bun.bundle_v2.ParseTask.Result
         ChromePipeEvent,
+        DirHandleCollected,       // node::node_fs_dir::DirHandle (collected while it was open)
         DnsAnswers,
         ShellYesTask,             // shell.Interpreter.Builtin.Yes.YesTask
         CppTask,

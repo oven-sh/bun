@@ -2148,6 +2148,29 @@ impl H2FrameParser {
         })
     }
 
+    fn dispatch_settings(
+        &self,
+        event: GetCached,
+        settings: &Settings,
+        custom_settings: &JsCell<Vec<(u16, u32)>>,
+    ) {
+        let g = self.global();
+        let js = settings_to_js(settings, &g);
+        if !custom_settings.get().is_empty() {
+            let custom = JSValue::create_empty_object(&g, custom_settings.get().len());
+            for (id, value) in custom_settings.get().iter() {
+                // Left pending: the engine stops before the next frame
+                // (`Sink::should_stop`) and `read()`/`on_native_read` return it.
+                let put = custom.put_index(&g, u32::from(*id), JSValue::js_number(*value as f64));
+                let Some(()) = self.or_stop(put) else {
+                    return;
+                };
+            }
+            js.put(&g, b"customSettings".as_slice(), custom);
+        }
+        self.dispatch(event, js);
+    }
+
     /// https://github.com/nodejs/node/blob/v26.3.0/src/node_http2.cc#L1665-L1689
     fn latin1_to_js(&self, payload: &[u8]) -> JsResult<JSValue> {
         let global = self.global();
@@ -2366,22 +2389,12 @@ impl Sink for H2FrameParser {
     }
 
     fn on_local_settings(&self, settings: &Settings) {
-        let g = self.global();
-        let js = settings_to_js(settings, &g);
         // node exposes the custom settings this side submitted on localSettings.customSettings.
-        if !self.custom_settings.get().is_empty() {
-            let custom = JSValue::create_empty_object(&g, self.custom_settings.get().len());
-            for (id, value) in self.custom_settings.get().iter() {
-                // Left pending: the engine stops before the next frame
-                // (`Sink::should_stop`) and `read()`/`on_native_read` return it.
-                let put = custom.put_index(&g, u32::from(*id), JSValue::js_number(*value as f64));
-                let Some(()) = self.or_stop(put) else {
-                    return;
-                };
-            }
-            js.put(&g, b"customSettings".as_slice(), custom);
-        }
-        self.dispatch(js::on_local_settings_get_cached, js);
+        self.dispatch_settings(
+            js::on_local_settings_get_cached,
+            settings,
+            &self.custom_settings,
+        );
     }
 
     fn on_remote_custom_setting(&self, id: u16, value: u32) {
@@ -2399,23 +2412,13 @@ impl Sink for H2FrameParser {
     }
 
     fn on_remote_settings(&self, settings: &Settings) {
-        let g = self.global();
-        let js = settings_to_js(settings, &g);
         // Custom setting ids the user asked to track (remoteCustomSettings) and that the peer has
         // sent are surfaced on remoteSettings.customSettings (node semantics).
-        if !self.remote_custom_settings.get().is_empty() {
-            let custom = JSValue::create_empty_object(&g, self.remote_custom_settings.get().len());
-            for (id, value) in self.remote_custom_settings.get().iter() {
-                // Left pending: the engine stops before the next frame
-                // (`Sink::should_stop`) and `read()`/`on_native_read` return it.
-                let put = custom.put_index(&g, u32::from(*id), JSValue::js_number(*value as f64));
-                let Some(()) = self.or_stop(put) else {
-                    return;
-                };
-            }
-            js.put(&g, b"customSettings".as_slice(), custom);
-        }
-        self.dispatch(js::on_remote_settings_get_cached, js);
+        self.dispatch_settings(
+            js::on_remote_settings_get_cached,
+            settings,
+            &self.remote_custom_settings,
+        );
     }
 
     fn on_ping(&self, payload: &[u8], is_ack: bool) {

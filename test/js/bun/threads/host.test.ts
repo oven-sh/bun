@@ -1272,5 +1272,42 @@ describe.skipIf(isWindows || !["cc", "clang", "gcc"].some(name => Bun.which(name
         expect(await resultOf(body)).toBe("1,0");
       },
     );
+
+    test.concurrent.each([`emit("exit")`, "exit(0)"])("calls its listener from %s", async call => {
+      const body = `process.on("exit", () => console.log("called")).${call}; process.reallyExit(0)`;
+      expect(await resultOf(body)).toBe("called");
+    });
+  },
+);
+
+test.concurrent(
+  "a test environment's process that a thread used first works in the next file of --isolate",
+  async () => {
+    const file = `// @vitest-${"environment"} happy-dom
+    const { evaluate } = document, state = { done: 0 };
+    const thread = new Thread(() => { try { evaluate("process.pid"); } finally { Atomics.store(state, "done", 1); } });
+    while (!Atomics.load(state, "done"));
+    thread.join();
+    test("emits", () => {
+      expect(evaluate("process") === process).toBe(false);
+      expect(evaluate("process").once("message", Object).emit("message")).toBe(true);
+    });`;
+    const result = await run("", {
+      files: {
+        "a.test.js": file,
+        "b.test.js": file,
+        "node_modules/happy-dom/package.json": `{ "name": "happy-dom", "version": "20.0.0" }`,
+        "node_modules/happy-dom/index.js": `exports.Window = class {
+        document = { evaluate: text => (0, eval)(text) };
+        happyDOM = { abort() {} };
+        addEventListener() {}
+        removeEventListener() {}
+        close() {}
+      };`,
+      },
+      args: ["test", "--useJSThreads", "--isolate"],
+      env: { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" },
+    });
+    expect(result).toMatchObject({ stderr: expect.stringContaining(" 2 pass\n 0 fail"), exitCode: 0 });
   },
 );

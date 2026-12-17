@@ -42,6 +42,9 @@ static Zig::GlobalObject* lastingRealm(JSC::VM& vm)
 #endif
         JSC::gcProtect(realm);
         clientData->testEnvironmentRealm = realm;
+        // If a Thread made it, it would have the Thread's context, which ends with the file.
+        if (JSC::threadsEnabled()) [[unlikely]]
+            realm->processObject();
     }
     return static_cast<Zig::GlobalObject*>(clientData->testEnvironmentRealm);
 }

@@ -1670,7 +1670,7 @@ extern "C" void Bun__installWatchModeSignalHandler(int signalNumber)
 extern "C" void Bun__MemoryPressure__install(JSC::JSGlobalObject* global);
 extern "C" void Bun__MemoryPressure__uninstall(JSC::JSGlobalObject* global);
 
-// Null for a `process` that a Thread made in an earlier file of `bun test --isolate`.
+// Null once the context that the `process` was made in is gone.
 static JSC::JSGlobalObject* globalObjectOfEmitter(EventEmitter& eventEmitter)
 {
     auto* context = eventEmitter.scriptExecutionContext();

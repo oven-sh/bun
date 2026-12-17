@@ -1576,6 +1576,9 @@ JSGlobalObject* GlobalObject::deriveShadowRealmGlobalObject(JSGlobalObject* glob
         ScriptExecutionContext::generateIdentifier(),
         methodTable);
     defaultGlobalObject(vm)->addDerivedRealm(shadow);
+    // If another thread made it, it would have that thread's context, which the realm can outlive.
+    if (JSC::threadsEnabled()) [[unlikely]]
+        shadow->processObject();
 
     return shadow;
 }

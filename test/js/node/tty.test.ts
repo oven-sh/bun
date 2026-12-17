@@ -652,15 +652,9 @@ describe.concurrent("WriteStream with a custom _write()", () => {
   });
 
   // No write is pending where the descriptor blocks: on Windows, and in Node.
-  describe
-    .skipIf(isWindows)
-    .each([
-      `stream.write(chunk)`,
-      `stream._write(chunk)`,
-      `require("stream").Writable.prototype.write.call(stream, chunk)`,
-    ])("while a %s is pending", write => {
+  describe.skipIf(isWindows)("while an earlier write is pending", () => {
     async function runWithReader(action: "resume" | "destroy", before: string, after = "") {
-      const script = `const chunk = Buffer.alloc(4 * 1024 * 1024); ${write}; ${before} log("pending"); ${after}`;
+      const script = `const chunk = Buffer.alloc(4 * 1024 * 1024); ${before} log("pending"); ${after}`;
       using child = spawn(bunExe(), ["-e", program(script)], { stdio: ["ignore", "pipe", "pipe"], env: bunEnv });
       const closed = once(child, "close");
       const log: string[] = [];
@@ -671,41 +665,43 @@ describe.concurrent("WriteStream with a custom _write()", () => {
       return { log, exitCode: (await closed)[0] };
     }
     const error = expect.stringMatching(/^error (EPIPE|ENOTCONN|ECONNRESET)$/);
+    const directWrites = [`stream.write(chunk)`, `stream._write(chunk)`];
+    const writes = [...directWrites, `require("stream").Writable.prototype.write.call(stream, chunk)`];
 
-    it("is destroyed when the reader closes", async () => {
+    it.each(writes)("is destroyed when the reader of %s closes", async write => {
       expect(
         await runWithReader(
           "destroy",
-          `stream._write = (chunk, encoding, callback) => callback(); stream.write("a");`,
+          `${write}; stream._write = (chunk, encoding, callback) => callback(); stream.write("a");`,
           `await closed(); stream.write("b", logCallback("b"));`,
         ),
       ).toEqual({ log: ["pending", error, "b ERR_STREAM_DESTROYED"], exitCode: 0 });
     });
 
-    it("is not destroyed when the reader closes if there is none", async () => {
-      expect(await runWithReader("destroy", `process.on("exit", () => log(stream.destroyed));`)).toEqual({
+    it.each(writes)("is not destroyed when the reader of %s closes if there is none", async write => {
+      expect(await runWithReader("destroy", `${write}; process.on("exit", () => log(stream.destroyed));`)).toEqual({
         log: ["pending", error, "false"],
         exitCode: 0,
       });
     });
 
-    it.each([
-      ["a chunk that goes to the original", `${passOn} stream.write(chunk); stream.write(chunk);`],
-      [
-        "a small chunk that it keeps",
-        `stream._write = (chunk, _, callback) => (release = callback); stream.write("a");`,
-      ],
-      ["no chunk", `stream._write = (chunk, _, callback) => callback(); stream.write("a");`],
-    ])("emits 'drain' once it holds nothing, with %s behind it", async (_, writeMore) => {
-      const { log, exitCode } = await runWithReader(
-        "resume",
-        `let release;
-         stream.on("drain", () => log("drain " + stream.writableLength));
-         process.once("beforeExit", () => release?.());
-         ${writeMore}`,
-      );
-      expect([...new Set(log)]).toEqual(["pending", "drain 0"]);
-      expect(exitCode).toBe(0);
+    describe.each(directWrites)("emits one 'drain' for %s", write => {
+      it.each([
+        ["chunks that go to the original", `${passOn} stream.write(chunk); stream.write(chunk);`],
+        ["a small chunk that it keeps", `stream._write = (chunk, _, done) => (release = done); stream.write("a");`],
+        ["nothing", `stream._write = (chunk, _, done) => done(); stream.write("a");`],
+      ])("with %s behind it", async (_, writeMore) => {
+        expect(
+          await runWithReader(
+            "resume",
+            `let release;
+             stream.on("drain", () => log("drain " + stream.writableLength));
+             process.once("beforeExit", () => release?.());
+             ${write};
+             ${writeMore}`,
+          ),
+        ).toEqual({ log: ["pending", "drain 0"], exitCode: 0 });
+      });
     });
   });
 

@@ -31,6 +31,17 @@ describe.concurrent("Thread", () => {
     ]);
   });
 
+  test("the value of a ThreadLocal cannot be replaced by another property", async () => {
+    expect(
+      await run(`
+        const { prototype } = ThreadLocal, { configurable, get, set } = Object.getOwnPropertyDescriptor(prototype, "value");
+        const local = new ThreadLocal();
+        set.call(local, 1);
+        console.log(configurable, get.call(local), Reflect.defineProperty(prototype, "value", { value: 2 }), Reflect.deleteProperty(prototype, "value"), local.value);
+      `),
+    ).toEqual(prints("false 1 false false 1"));
+  });
+
   test("the rejection of its function is the joiner's to handle", async () => {
     expect(
       await run(`

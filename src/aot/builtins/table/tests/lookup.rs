@@ -378,7 +378,7 @@ fn members_of_locked_object_are_locked() {
     assert_mutability(&[BuiltinId::ErrorCaptureStackTrace], ConstantUnlessWritten);
 }
 
-const MEMBERS_LEFT_WRITABLE: [BuiltinId; 77] = [
+const MEMBERS_LEFT_WRITABLE: [BuiltinId; 76] = [
     BuiltinId::BufferPoolSize,
     BuiltinId::DateNow,
     BuiltinId::DateParse,
@@ -455,7 +455,6 @@ const MEMBERS_LEFT_WRITABLE: [BuiltinId; 77] = [
     BuiltinId::ConditionPrototypeNotify,
     BuiltinId::ConditionPrototypeNotifyAll,
     BuiltinId::ThreadLocalPrototypeConstructor,
-    BuiltinId::ThreadLocalPrototypeValue,
 ];
 
 #[test]

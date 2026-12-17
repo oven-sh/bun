@@ -2807,7 +2807,6 @@ __attribute__((minsize)) static JSValue constructReportObjectComplete(VM& vm, Zi
 #ifdef __GNU_LIBRARY__
         putDirectNamed(vm, header, "glibcVersionCompiler"_s, JSC::jsString(vm, makeString(__GLIBC__, '.', __GLIBC_MINOR__)));
         putDirectNamed(vm, header, "glibcVersionRuntime"_s, JSC::jsString(vm, String::fromUTF8(gnu_get_libc_version())));
-#else
 #endif
 #endif
 

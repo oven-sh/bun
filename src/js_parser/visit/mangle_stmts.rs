@@ -54,7 +54,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 StmtData::SLocal(local) => local.kind != S::Kind::KVar,
                 _ => false,
             };
-        is_exportable || SideEffects::should_keep_stmt_in_dead_control_flow(stmt, self.arena)
+        is_exportable
+            || self.stmt_stops_block_level_fn(stmt)
+            || SideEffects::should_keep_stmt_in_dead_control_flow(stmt, self.arena)
     }
 
     #[inline(never)]

@@ -2967,8 +2967,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     Kind::Unbound | Kind::Hoisted | Kind::CatchIdentifier | Kind::Arguments => {}
                     kind if kind.is_function() && scope.stops_hoisting() => {}
                     _ => {
-                        // If this were inlined, the engine would hoist a function in a `switch`
+                        // If this were inlined or removed, the engine would hoist the function
                         existing.use_count_estimate += u32::from(keeps_names);
+                        if keeps_names && !existing.kind.is_function() {
+                            existing.set_stops_block_level_fn(true);
+                        }
                         return false;
                     }
                 }
@@ -2983,6 +2986,44 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             _ => true,
         }
+    }
+
+    /// Whether `stmt` declares a name that `can_hoist_block_level_fn` relies on, even if it never runs.
+    pub(crate) fn stmt_stops_block_level_fn(&self, stmt: Stmt) -> bool {
+        let mut found = false;
+        let mut check = |name: LocRef| {
+            found |= self.symbols[name.ref_.inner_index() as usize].stops_block_level_fn();
+        };
+        match stmt.data {
+            js_ast::StmtData::SLocal(local) if local.kind != S::Kind::KVar => {
+                for decl in local.decls.iter() {
+                    decl.binding.for_each_identifier(&mut check);
+                }
+            }
+            js_ast::StmtData::SClass(class) => class.class.class_name.into_iter().for_each(check),
+            _ => {}
+        }
+        found
+    }
+
+    /// A top-level enum or namespace is printed as a `var`, which the engine would assign this function to.
+    pub(crate) fn would_block_level_fn_replace_enum(&self, name: Ref) -> bool {
+        use js_ast::symbol::Kind;
+        TYPESCRIPT
+            && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
+            && self
+                .hoisted_ref_for_sloppy_mode_block_fn
+                .get(&name)
+                .is_none()
+            && (self
+                .module_scope()
+                .members
+                .get(self.load_name_from_ref(name)))
+            .is_some_and(|it| {
+                let symbol = &self.symbols[it.ref_.inner_index() as usize];
+                matches!(symbol.kind, Kind::TsEnum | Kind::TsNamespace)
+                    && symbol.stops_block_level_fn()
+            })
     }
 
     /// `outer`: the scopes around `scope`, the module's first.

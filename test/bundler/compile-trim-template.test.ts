@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { spawned, unsupported } from "../aot/harness/commands";
 import { inTurn } from "../aot/harness/shared-builds";
 import { copyWithoutDebugInformation, withoutDebugInformation } from "../aot/harness/without-debug-information";
-import { canTrim, readHeaders, sizeOfCopiedTable, tempDirForAotBuilds } from "./compile-trim-features";
+import { functionEntriesOfPayload, mostSectionsForDetours, readPe } from "../internal/trim/pe-file";
+import { canTrim, tempDirForAotBuilds } from "./compile-trim-features";
 
 const files = {
   "empty.ts": "",
@@ -20,6 +21,29 @@ if (process.argv.length > 5) await Bun.build({ entrypoints: [process.argv[5]] })
 if (process.argv.length > 5) await Bun.build({ entrypoints: [process.argv[5]], check: true });`,
 };
 const sizeOf = (executable: string) => statSync(isWindows ? executable + ".exe" : executable).size;
+
+function readHeaders(bytes: Buffer) {
+  const optionalHeader = bytes.readUInt32LE(0x3c) + 24;
+  const first = optionalHeader + bytes.readUInt16LE(optionalHeader - 4);
+  const sections = Array.from({ length: bytes.readUInt16LE(optionalHeader - 18) }, (_, index) => {
+    const [size, address, , offset] = [8, 12, 16, 20].map(at => bytes.readUInt32LE(first + index * 40 + at));
+    return { name: bytes.toString("latin1", first + index * 40, first + index * 40 + 8), size, address, offset };
+  });
+  const [address, size] = [0, 4].map(at => bytes.readUInt32LE(optionalHeader + 112 + 3 * 8 + at));
+  return { sections, tableOfFunctions: { address, size } };
+}
+
+const isTooMuchForDetours = (executable: string) =>
+  isWindows && readHeaders(readFileSync(executable + ".exe")).sections.length > mostSectionsForDetours;
+
+// On Windows a build copies the table of functions behind the program if the last page of .pdata has no room for one more: at 3 of
+// 1,024 sizes of the table, and on arm64 at 1 of 512.
+function sizeOfCopiedTable(executable: string) {
+  if (!isWindows) return 0;
+  const { sections, tableOfFunctions } = readHeaders(readFileSync(executable + ".exe"));
+  const isInProgram = sections.some(it => it.name.startsWith(".bun") && tableOfFunctions.address >= it.address);
+  return isInProgram ? tableOfFunctions.size : 0;
+}
 
 describe.skipIf(!canTrim || !!unsupported)("a template made with --trim-template", () => {
   const dir = tempDirForAotBuilds("compile-trim-template", files);
@@ -62,7 +86,7 @@ describe.skipIf(!canTrim || !!unsupported)("a template made with --trim-template
           build(entry, `on-bun-${index}`, ...flags),
           build(entry, `on-template-${index}`, ...flags, "--compile-executable-path", template),
         ]);
-        expected[title] = { builds: [0, 0], stdout, exitCode: 0 };
+        expected[title] = { builds: [0, 0], stdout, exitCode: 0, isTooMuchForDetours: false };
         if (onBun.exitCode !== 0 || onTemplate.exitCode !== 0) {
           refusals[title] = /^error: .*$/m.exec(onTemplate.stderr)?.[0];
           found[title] = { builds: [onBun.exitCode, onTemplate.exitCode], stderr: [onBun.stderr, onTemplate.stderr] };
@@ -73,6 +97,7 @@ describe.skipIf(!canTrim || !!unsupported)("a template made with --trim-template
           builds: [onBun.exitCode, onTemplate.exitCode],
           stdout: ran.stdout,
           exitCode: ran.exitCode,
+          isTooMuchForDetours: isTooMuchForDetours(join(folder, `on-template-${index}`)),
         };
         const [templateProgram, bunProgram] = [`on-template-${index}`, `on-bun-${index}`].map(it => join(folder, it));
         // The table that the template had is in the file as well.
@@ -88,6 +113,7 @@ describe.skipIf(!canTrim || !!unsupported)("a template made with --trim-template
     const whole = statSync(copyWithoutDebugInformation ?? bunExe()).size;
     const left = whole - sizeOf(join(folder, "template"));
     expect(Math.max(left / whole, left / 150_000_000)).toBeGreaterThan(0.3);
+    expect(isTooMuchForDetours(join(folder, "template"))).toBe(false);
     await buildOnBothAndRun([["hello.ts", "hello\n"]], "hello");
   }, 900_000);
 
@@ -118,41 +144,38 @@ describe.skipIf(!canTrim || !!unsupported)("a template made with --trim-template
     if (isLinux && !isArm64) expect(Object.entries(larger).filter(([, bytes]) => bytes >= 256 * 1024)).toEqual([]);
   });
 
-  test.skipIf(!isWindows || isArm64)(
-    "what is built on it starts where the table of functions ends with a page",
-    async () => {
-      const rowSize = 12;
-      const rowsOf = (bytes: Buffer) => {
-        const { sections } = readHeaders(bytes);
-        const index = sections.findIndex(it => it.name.startsWith(".pdata"));
-        const { offset, size } = sections[index];
-        return { rows: bytes.subarray(offset, offset + size), behind: sections[index + 1] };
-      };
-      expect(await buildTemplate()).toMatchObject({ exitCode: 0 });
-      expect(await build("hello.ts", "rows", "--compile-executable-path", template)).toMatchObject({ exitCode: 0 });
-      const withAllRows = readFileSync(join(folder, "rows.exe"));
-      // The last row is that of the program.
-      const count = readHeaders(withAllRows).tableOfFunctions.size / rowSize - 1;
-      const tooMany = Math.min(...[0, 341, 682].map(endsPage => (count - endsPage) % 1024));
-      const startOf = (row: number) => rowsOf(withAllRows).rows.readUInt32LE(row * rowSize);
-      const [lastKept, last] = [startOf(count - tooMany - 1), startOf(count - 1)];
+  test.skipIf(!isWindows)("what is built on it starts where the table of functions ends with a page", async () => {
+    const rowSize = isArm64 ? 8 : 12;
+    const rowsOf = (bytes: Buffer) => {
+      const { sections } = readHeaders(bytes);
+      const index = sections.findIndex(it => it.name.startsWith(".pdata"));
+      const { offset, size } = sections[index];
+      return { rows: bytes.subarray(offset, offset + size), behind: sections[index + 1] };
+    };
+    expect(await buildTemplate()).toMatchObject({ exitCode: 0 });
+    expect(await build("hello.ts", "rows", "--compile-executable-path", template)).toMatchObject({ exitCode: 0 });
+    const withAllRows = readFileSync(join(folder, "rows.exe"));
+    const ofProgram = functionEntriesOfPayload(readPe(join(folder, "rows.exe"))).length;
+    const count = readHeaders(withAllRows).tableOfFunctions.size / rowSize - ofProgram;
+    const tooMany = isArm64 ? count % 512 : Math.min(...[0, 341, 682].map(endsPage => (count - endsPage) % 1024));
+    const startOf = (row: number) => rowsOf(withAllRows).rows.readUInt32LE(row * rowSize);
+    const [lastKept, last] = [startOf(count - tooMany - 1), startOf(count - 1)];
 
-      // A cut takes out the rows of what lies in a hole.
-      const bytes = readFileSync(template);
-      const { rows, behind } = rowsOf(bytes);
-      expect(behind.name).toBe(".trimmed");
-      for (let at = 0; at < rows.length; at += rowSize) {
-        const start = rows.readUInt32LE(at);
-        if (start > lastKept && start <= last) rows.writeUInt32LE(behind.address, at);
-      }
-      writeFileSync(join(folder, "fewer-rows.exe"), bytes);
+    // A cut takes out the rows of what lies in a hole.
+    const bytes = readFileSync(template);
+    const { rows, behind } = rowsOf(bytes);
+    expect(behind.name).toBe(".trimmed");
+    for (let at = 0; at < rows.length; at += rowSize) {
+      const start = rows.readUInt32LE(at);
+      if (start > lastKept && start <= last) rows.writeUInt32LE(behind.address, at);
+    }
+    writeFileSync(join(folder, "fewer-rows.exe"), bytes);
 
-      const built = await build("hello.ts", "page", "--compile-executable-path", join(folder, "fewer-rows.exe"));
-      expect(built).toMatchObject({ exitCode: 0 });
-      expect(sizeOfCopiedTable(join(folder, "page"))).toBe((count - tooMany + 1) * rowSize);
-      expect(await spawned([join(folder, "page")], folder, bunEnv)).toMatchObject({ stdout: "hello\n", exitCode: 0 });
-    },
-  );
+    const built = await build("hello.ts", "page", "--compile-executable-path", join(folder, "fewer-rows.exe"));
+    expect(built).toMatchObject({ exitCode: 0 });
+    expect(sizeOfCopiedTable(join(folder, "page"))).toBe((count - tooMany + ofProgram) * rowSize);
+    expect(await spawned([join(folder, "page")], folder, bunEnv)).toMatchObject({ stdout: "hello\n", exitCode: 0 });
+  });
 
   test("refuses a program that needs what it no longer has, by name", async () => {
     expect(await buildTemplate()).toMatchObject({ exitCode: 0 });

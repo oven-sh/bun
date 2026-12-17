@@ -14,7 +14,6 @@ import {
   describeBytesRemovedWith,
   model,
   sizeLeftIn,
-  sizeOfCopiedTable,
   tempDirForAotBuilds,
   trimFeatureNamed,
 } from "./compile-trim-features";
@@ -366,8 +365,7 @@ try { ${call.replace("imported", "imported" + index) || "throw { code: 'ERR_FEAT
   const withBuild = (entry: string, trim: object, how: How, work: (built: Built) => Promise<void>) =>
     inFolderOfItsOwn("compile-trim-remove", async own => work(await buildTo(join(own, "built"), entry, trim, how)));
   const env = { ...bunEnv, LIBC: libc, BUN: bunExe(), KEY: tls.key, CERT: tls.cert };
-  const sizeOf = ({ executable }: { executable: string }) =>
-    sizeLeftIn(fileOf(executable)) - sizeOfCopiedTable(executable);
+  const sizeOf = ({ executable }: { executable: string }) => sizeLeftIn(fileOf(executable));
   const isRemovedFrom = ({ executable }: { executable: string }, feature: string) =>
     readRemovedFeatures(fileOf(executable))!.includes(model.features.find(({ name }) => name === feature)!.index);
 

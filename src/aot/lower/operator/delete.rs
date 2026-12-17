@@ -14,15 +14,15 @@ pub(super) fn lower_delete(
 ) -> ValueId {
     let hir = lowering.file.hir;
     let target = lowering.file.skip_type_syntax(operand);
+    if matches!(hir[target].kind, ExprKind::Ident(_)) {
+        return lowering.delete_identifier(target);
+    }
     match lowering.file.decisions().decision(target) {
         Decision::Constant(_) | Decision::Data(_) | Decision::DeferredData => {
             return lowering.builder.boolean(true);
         }
         Decision::GlobalPath(path) => return lowering.delete_global_path(path),
         Decision::Unknown => {}
-    }
-    if matches!(hir[target].kind, ExprKind::Ident(_)) {
-        return lowering.delete_identifier(target);
     }
     let Some((object, key)) = hir.member_key(target) else {
         lowering.lower_taken_value_for_effect(target);

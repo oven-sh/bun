@@ -75,6 +75,7 @@ fn with_expanded<R>(
         &atoms,
         &mut request,
         &source,
+        None,
         &|_, _| {},
     );
     assert_eq!(change, TreeChange::Changed);

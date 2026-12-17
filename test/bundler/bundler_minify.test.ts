@@ -23,6 +23,7 @@ describe("minified syntax", () => {
         ["x = [2 ** 64, 1.7976931348623157e308]", "x=[18446744073709552e3,17976931348623157e292];"],
         ["x = [0..a, 1001..a, 1000..a, 0.5.a, 1000000000001..a]", "x=[0 .a,1001 .a,1e3.a,.5.a,0xe8d4a51001.a];"],
         ["x = a ? 0.5 : 1000 in b", "x=a?.5:1e3 in b;"],
+        ["x = (a) => class { #b; c = (a ? 2 : 2).#b }", "x=(a)=>class{#b;c=2 .#b};"],
       ],
       // Libraries find the parameters and the body in `fn.toString()` by the parentheses
       ArrowParameters: [["x = [a => b(a), async (a) => b(a)]", "x=[(a)=>b(a),async(a)=>b(a)];"]],
@@ -89,6 +90,11 @@ describe("minified syntax", () => {
     "try { const C = [class extends a {}]; return C ? 'yes' : 'no' } catch { return 'no' }",
     "try { const C = class { static D = class extends a {} }; return C ? 'yes' : 'no' } catch { return 'no' }",
     "try { return { C: class extends a {}, is: true }.is } catch { return false }",
+    "switch (0) { case class extends a {}: } return 1",
+    "switch (0) { case class extends a {}: break; case 1: } return 1",
+    "switch (class extends a {}) { case 1: } return 1",
+    "a = { toString() { log(1) } }; switch (0) { case class { [a] = 1 }: } return 1",
+    "if (0 === class extends a {}) {} return 1",
     "try { [0].map(() => { (() => { class C extends a {} })() }) } catch { return false }",
     "if (a) x: for (;;) { if (b) break x } else log(1)",
     "return [null?.a[(0, 'b')], undefined?.()[true && 'b'].c()]",
@@ -110,6 +116,14 @@ describe("minified syntax", () => {
     const expected = await run(code);
     expect(expected).not.toContain("SyntaxError");
     expect(await run(minify(code))).toEqual(expected);
+  });
+
+  test("an empty `if` still tests whether a class extends a constructor", () => {
+    const transpiler = new Bun.Transpiler({ minify: { syntax: true } });
+    expect(transpiler.transformSync("export default b => { if (0 === class extends b {}) {} }")).toContain(
+      "class extends b",
+    );
+    expect(transpiler.transformSync("export default b => { if (0 === class {}) {} }")).not.toContain("class");
   });
 
   test.each([
@@ -134,6 +148,68 @@ describe("minified syntax", () => {
     const body = Array.from({ length: 200 }, (_, i) => link.replaceAll("#", String(i))).join("");
     const code = minify(`function f(a, b) { ${body} b = 2; b() }`);
     expect(Math.max(...code.split(/[;:]/).map(run => run.split(/\?|\|\|/).length))).toBeLessThan(140);
+  });
+
+  test.each([
+    ["if (a === #) {} else ", "log(a)"],
+    ["if (a === #) {} else ", "return 1"],
+    ["if (a === #) {} else if (a === -#) return #; else ", "return 1"],
+    ["if (!(a !== #)) {} else ", "return 1"],
+    ["if (!a[#]) return #; else ", "return 1"],
+    ["if (!a[#]) throw #; else ", "throw 1"],
+    ["if (!a[#]) for (;;) return #; else ", "return 1"],
+  ])("a long chain of `%s` before `%s` does not nest deeply", (link, last) => {
+    // An unoptimized build runs out of stack in the parser at about 800
+    const length = 600 / link.match(/\bif\b/g)!.length;
+    const chain = Array.from({ length }, (_, i) => link.replaceAll("#", String(i + 1))).join("");
+    const before = `function f(log, a) { ${chain} ${last} }`;
+    const after = minify(before);
+    // "else if" and "a ? 1 : b ? 2 : 3" do not add a level, but "a ? b ? 3 : 2 : 1" does
+    expect(after.replaceAll("else if", "").match(/\bif\b|\?a/g)!.length).toBeLessThan(300);
+
+    const ones = (length: number) => Array.from({ length }, () => 1);
+    for (const a of [1, 200, length, -200, -length, 2000, ones(0), ones(200), ones(length), ones(length + 1)]) {
+      const run = (code: string) => {
+        const logged: unknown[] = [];
+        try {
+          return [new Function(`${code}; return f`)()((value: unknown) => logged.push(value), a), logged];
+        } catch (thrown) {
+          return [String(thrown)];
+        }
+      };
+      expect(run(after)).toEqual(run(before));
+    }
+  });
+
+  test.each([
+    ["a[#] ? ", "1", " : 0"],
+    ["a[#] ? ", "log(a.length)", " : 0"],
+    ["a[#] ? ", "a[#]", " : b"],
+    ["a[#] && (", "a.length", ")"],
+    ["a[#] || (", "a.length", ")"],
+    ["a[#] ?? (", "a.length", ")"],
+  ])("a long nest of `%s%s%s` gets few parentheses", (open, inner, close) => {
+    const length = 400;
+    const opens = Array.from({ length }, (_, i) => open.replace("#", String(i))).join("");
+    const nest = opens + inner.replace("#", "0") + Buffer.alloc(close.length * length, close);
+    const before = `function f(log, a, b) { return ${nest} }`;
+    const after = minify(before);
+    let depth = 0;
+    let deepest = 0;
+    for (const [token] of after.matchAll(/[()]/g)) {
+      depth += token === "(" ? 1 : -1;
+      deepest = Math.max(deepest, depth);
+    }
+    expect(deepest).toBeLessThan(10);
+
+    const filled = (count: number, value: unknown) => Array.from({ length: count }, () => value);
+    for (const a of [filled(0, 1), filled(200, 1), filled(length, 1), filled(length, 0), filled(length, null)]) {
+      const run = (code: string) => {
+        const logged: unknown[] = [];
+        return [new Function(`${code}; return f`)()((value: unknown) => logged.push(value), a, 2), logged];
+      };
+      expect(run(after)).toEqual(run(before));
+    }
   });
 
   test("branches with long tests do not become one expression", () => {
@@ -1725,6 +1801,24 @@ describe("bundler", () => {
     onAfterBundle(api) {
       api.expectFile("/out.js").not.toContain("FAIL");
       api.expectFile("/out.js").not.toContain("import.meta.hot");
+    },
+  });
+  itMinified("minify/AssignmentToInheritedPropertyOfNewObject", {
+    files: {
+      "/entry.js": /* js */ `
+        const inherited = {
+          ${Object.getOwnPropertyNames(Object.prototype)
+            .map(name => `["${name}"]: [{}.${name} ||= "FAIL", {}.${name} ??= "FAIL", { ...0 }.${name} ||= "FAIL"],`)
+            .join("\n")}
+        };
+        for (const [name, values] of Object.entries(inherited))
+          for (const value of values) if (value !== {}[name]) console.log(name, value);
+        console.log({}.other ||= 1, {}.other ??= 2, { ...0 }.other ||= 3);
+      `,
+    },
+    run: { stdout: "1 2 3" },
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain("console.log(1, 2, ");
     },
   });
   itBundled("minify/ProductionMode", {

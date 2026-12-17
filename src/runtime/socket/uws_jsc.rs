@@ -13,12 +13,17 @@ pub(crate) enum ListenTarget<'a> {
     },
     Unix(&'a [u8]),
     Fd,
+    /// The UDP socket of an HTTP/3 listener.
+    Udp {
+        hostname: Option<&'a [u8]>,
+        port: u16,
+    },
 }
 
 impl<'a> ListenTarget<'a> {
     fn address(&self) -> Option<&'a [u8]> {
         match *self {
-            ListenTarget::Tcp { hostname, .. } => hostname,
+            ListenTarget::Tcp { hostname, .. } | ListenTarget::Udp { hostname, .. } => hostname,
             ListenTarget::Unix(path) => Some(path),
             ListenTarget::Fd => None,
         }
@@ -67,9 +72,11 @@ pub(crate) fn throw_listen_errno(
     // Winsock has no privileged ports: WSAEACCES means the port is held or in an excluded range.
     #[cfg(windows)]
     let errno = match (api, target, errno) {
-        (ListenApi::BunServe, ListenTarget::Tcp { .. }, SystemErrno::EACCES) => {
-            SystemErrno::EADDRINUSE
-        }
+        (
+            ListenApi::BunServe,
+            ListenTarget::Tcp { .. } | ListenTarget::Udp { .. },
+            SystemErrno::EACCES,
+        ) => SystemErrno::EADDRINUSE,
         _ => errno,
     };
 
@@ -78,6 +85,10 @@ pub(crate) fn throw_listen_errno(
         sys_error = sys_error.with_path(path);
     }
     let mut err = bun_jsc::SystemError::from(sys_error.to_system_error());
+    if let ListenTarget::Udp { .. } = *target {
+        // A UDP socket has no listen(2): the call that fails is bind(2).
+        err.syscall = bun_core::String::static_("bind");
+    }
     match (api, target, errno) {
         (ListenApi::BunListen, ..) => {
             err.message = bun_core::String::create_format(format_args!(
@@ -96,6 +107,11 @@ pub(crate) fn throw_listen_errno(
                 bstr::BStr::new(address.unwrap_or(b"0.0.0.0"))
             ));
         }
+        (ListenApi::BunServe, ListenTarget::Udp { port, .. }, _) => {
+            err.message = bun_core::String::create_format(format_args!(
+                "Failed to listen on UDP port {port} for HTTP/3"
+            ));
+        }
         (ListenApi::BunServe, ..) => {}
     }
 
@@ -106,7 +122,7 @@ pub(crate) fn throw_listen_errno(
             Err(thrown) => return thrown,
         }
     }
-    if let ListenTarget::Tcp { port, .. } = *target {
+    if let ListenTarget::Tcp { port, .. } | ListenTarget::Udp { port, .. } = *target {
         error.put(global, b"port", JSValue::js_number(f64::from(port)));
     }
     global.throw_value(error)

@@ -216,6 +216,17 @@ impl LinkerContext<'_, '_> {
         }
         let graph = &self.graph;
         for &file in chunk.files_with_parts_in_chunk.keys() {
+            let scope = &graph.ast.items_module_scope()[file as usize];
+            // `eval` can read an import that no part depends on.
+            if scope.contains_direct_eval {
+                let imports = &graph.meta.items_imports_to_bind()[file as usize];
+                for import in (scope.members.values()).filter_map(|it| imports.get(&it.ref_)) {
+                    let stub = import.data.source_index.get();
+                    if self.is_copied_css_stub(stub) {
+                        copies.put(stub, handle_oom(graph.parts_live[stub as usize].clone()));
+                    }
+                }
+            }
             for (stub, index) in self.parts_read_by(file) {
                 if !self.is_copied_css_stub(stub) {
                     continue;
@@ -225,7 +236,7 @@ impl LinkerContext<'_, '_> {
                     .or_insert_with(|| handle_oom(AutoBitSet::init_empty(parts.len())));
                 // The default export is printed with the variable of every live name. No other part reads one.
                 let is_default = |stmt: &Stmt| matches!(stmt.data, StmtData::SExportDefault(_));
-                if graph.ast.items_module_scope()[file as usize].contains_direct_eval
+                if scope.contains_direct_eval
                     || (!copy.is_set(index as usize)
                         && parts[index as usize].stmts.iter().any(is_default))
                 {

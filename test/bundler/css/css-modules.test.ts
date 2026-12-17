@@ -279,17 +279,24 @@ describe("css", () => {
     ]);
   });
 
-  itBundled("css-module/SharedModuleReadByEval", {
-    files: {
-      "/a.js": `import { one, two } from "./common.module.css"; console.log(one, eval("two")); export {};`,
-      "/b.js": `import { two } from "./common.module.css"; console.log(two);`,
-      "/common.module.css": `.one { top: 0 } .two { left: 0 }`,
-    },
-    entryPoints: ["/a.js", "/b.js"],
-    splitting: true,
-    outdir: "/out",
-    run: { file: "/out/a.js", stdout: "one_I7o34g two_I7o34g" },
-  });
+  for (const [name, imports] of Object.entries({
+    "": `import { one, two } from "./common.module.css";`,
+    OnlyInFile: `import { two } from "./common.module.css"; import { first as one } from "./other.js";`,
+    OnlyInChunk: `import { two } from "./common.module.css"; const one = "one_I7o34g";`,
+  })) {
+    itBundled(`css-module/SharedModuleReadByEval${name}`, {
+      files: {
+        "/a.js": `${imports} console.log(one, eval("two")); export {};`,
+        "/b.js": `import { two } from "./common.module.css"; console.log(two);`,
+        "/other.js": `import { one } from "./common.module.css"; export const first = one;`,
+        "/common.module.css": `.one { top: 0 } .two { left: 0 }`,
+      },
+      entryPoints: ["/a.js", "/b.js"],
+      splitting: true,
+      outdir: "/out",
+      run: { file: "/out/a.js", stdout: "one_I7o34g two_I7o34g" },
+    });
+  }
 
   itBundled("css-module/SharedBareImportNeedsNoChunk", {
     files: {

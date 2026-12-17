@@ -8,19 +8,81 @@ use crate::builtins::u32_at;
 use crate::image::Architecture;
 use crate::pe::{DataDirectory, Error, PEFile, SectionHeader, align_up_u32, is_payload_section};
 use crate::pe_ranges::{
-    AMD64_FUNCTION_ENTRY_SIZE, Headers, IMAGE_DIRECTORY_ENTRY_EXCEPTION, directory_addresses,
+    FunctionTable, Headers, IMAGE_DIRECTORY_ENTRY_EXCEPTION, directory_addresses,
     effective_virtual_size, find_directory, find_file_range, find_function_table,
-    is_function_table, is_hole, read_headers, resize_data_of_section, widen_address_range,
+    function_entry_size, is_function_table, is_hole, read_headers, resize_data_of_section,
+    size_of_pages, widen_address_range,
 };
 use crate::write_struct;
 
 /// push rbp; mov rbp, rsp. Version 1, without a handler.
-pub const RECORD: [u8; 8] = [0x01, 0x04, 0x02, 0x05, 0x04, 0x03, 0x01, 0x50];
+const AMD64_RECORD: [u8; 8] = [0x01, 0x04, 0x02, 0x05, 0x04, 0x03, 0x01, 0x50];
 
-/// The file gets room for a row that has room in memory. Without a row, a table in front of a hole gives that room up.
+/// end_c, set_fp, save_fplr_x 16, end: https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling#function-fragments
+const ARM64_CODES: [u8; 4] = [0xe5, 0xe1, 0x81, 0xe4];
+/// One word of codes, no epilog and no handler. The lowest 18 bits are for the number of instructions.
+const ARM64_HEADER: u32 = 1 << 27;
+const ARM64_INSTRUCTION_SIZE: u32 = 4;
+const ARM64_MAX_SIZE_OF_ROW: u32 = ((1 << 18) - 1) * ARM64_INSTRUCTION_SIZE;
+const ARM64_RECORD_SIZE: u32 = (size_of::<u32>() + ARM64_CODES.len()) as u32;
+
+/// How compiled code is unwound: by the frame pointer, wherever in it.
+#[derive(Copy, Clone)]
+pub struct CodeUnwinding {
+    pub architecture: Architecture,
+    pub code_size: u32,
+}
+
+impl CodeUnwinding {
+    pub fn row_count(self) -> u32 {
+        match self.architecture {
+            Architecture::X86_64 => 1,
+            Architecture::Aarch64 => self.code_size.div_ceil(ARM64_MAX_SIZE_OF_ROW).max(1),
+        }
+    }
+
+    pub fn size_of_rows(self) -> usize {
+        self.row_count() as usize * function_entry_size(self.architecture)
+    }
+
+    /// On arm64 the record says how much code a row covers: one for all rows but the last, and one for the last.
+    pub fn records(self) -> Vec<u8> {
+        match self.architecture {
+            Architecture::X86_64 => AMD64_RECORD.to_vec(),
+            Architecture::Aarch64 => {
+                let last = self.code_size - (self.row_count() - 1) * ARM64_MAX_SIZE_OF_ROW;
+                let record = |size: u32| {
+                    let header = ARM64_HEADER | size.div_ceil(ARM64_INSTRUCTION_SIZE);
+                    [header.to_le_bytes(), ARM64_CODES]
+                };
+                [record(ARM64_MAX_SIZE_OF_ROW), record(last)]
+                    .as_flattened()
+                    .concat()
+            }
+        }
+    }
+
+    /// `code`, `records`: their addresses.
+    pub fn rows(self, code: u32, records: u32) -> Vec<u8> {
+        let words: Vec<u32> = match self.architecture {
+            Architecture::X86_64 => vec![code, code + self.code_size, records],
+            Architecture::Aarch64 => {
+                let last = self.row_count() - 1;
+                let row = |index: u32| {
+                    let record = u32::from(index == last) * ARM64_RECORD_SIZE;
+                    [code + index * ARM64_MAX_SIZE_OF_ROW, records + record]
+                };
+                (0..=last).flat_map(row).collect()
+            }
+        };
+        words.into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+}
+
+/// The file gets room for rows that have room in memory. A table in front of a hole gives up the room that it does not need.
 pub(crate) fn fit_section_of_rows(
     file: &mut PEFile,
-    adds_row: bool,
+    code_size: Option<u32>,
     free_slots: usize,
 ) -> Result<(), Error> {
     let headers = read_headers(&file.data)?;
@@ -30,72 +92,80 @@ pub(crate) fn fit_section_of_rows(
     let Some(section) = find_section_that_ends_with(&headers, directory) else {
         return Ok(());
     };
+    let size_of_rows = code_size.map_or(0, |code_size| {
+        let unwinding = CodeUnwinding {
+            architecture: table.architecture,
+            code_size,
+        };
+        unwinding.size_of_rows() as u32
+    });
     let header = &headers.sections[section];
     let (used, raw_size) = (effective_virtual_size(header), header.size_of_raw_data);
-    let file_alignment = headers.optional.file_alignment;
-    let Some(end) = used.checked_add(AMD64_FUNCTION_ENTRY_SIZE as u32) else {
+    let Some(end_of_rows) = used.checked_add(size_of_rows) else {
         return Ok(());
     };
-    let fitting_size = if !adds_row {
-        match find_hole_behind(&headers, section)? {
-            Some(_) => raw_size.min(align_up_u32(used, file_alignment)?),
-            None => raw_size,
-        }
-    } else if header.virtual_size > 0
-        && end > raw_size
-        && end <= largest_virtual_size(&headers, section)?
-        && is_free(
-            &file.data,
-            table.end,
-            raw_size.saturating_sub(used) as usize,
-        )
-    {
-        align_up_u32(end, file_alignment)?
+    let table_end = table.file_range.end;
+    let padding = table_end..table_end + raw_size.saturating_sub(used) as usize;
+    if header.virtual_size == 0 || !is_free(&file.data, padding) {
+        return Ok(());
+    }
+    let end = if end_of_rows <= largest_virtual_size(&headers, section)? {
+        end_of_rows
     } else {
-        raw_size
+        used
     };
-    if fitting_size != raw_size {
-        // A file that can't be laid anew is as it was, and rows without room are copied.
+    let fitting_size = align_up_u32(end, headers.optional.file_alignment)?;
+    if end > raw_size || (fitting_size < raw_size && find_hole_behind(&headers, section)?.is_some())
+    {
+        // A file that can't be laid anew is as it was: rows without room are copied, and room without rows stays.
         let _ = resize_data_of_section(file, header.virtual_address, fitting_size, free_slots);
     }
     Ok(())
 }
 
-/// A row behind all others in the exception directory. Where there is no room behind them, the whole directory is copied
-/// behind the payload: `RECORD`, the address and the size of the directory that was there, all rows.
-pub(crate) struct NewRow {
+/// Rows behind all others in the exception directory, which is copied behind the payload where it has no room for them.
+pub(crate) struct NewRows {
+    unwinding: CodeUnwinding,
     directory: DataDirectory,
     table: Range<usize>,
     section_with_room: Option<usize>,
 }
 
-impl NewRow {
-    pub(crate) fn plan(image: &[u8]) -> Result<Option<NewRow>, Error> {
+impl NewRows {
+    pub(crate) fn plan(image: &[u8], code_size: u32) -> Result<Option<NewRows>, Error> {
         let headers = read_headers(image)?;
         let Some((directory, table)) = find_table(&headers) else {
             return Ok(None);
         };
+        let unwinding = CodeUnwinding {
+            architecture: table.architecture,
+            code_size,
+        };
+        let table = table.file_range;
         if image.get(table.clone()).is_none() {
             return Ok(None);
         }
+        let place = table.end..table.end + unwinding.size_of_rows();
         let section_with_room = match find_section_that_ends_with(&headers, directory) {
-            Some(section) if has_room(image, &headers, section, table.end)? => Some(section),
+            Some(section) if has_room(image, &headers, section, place)? => Some(section),
             _ => None,
         };
-        Ok(Some(NewRow {
+        Ok(Some(NewRows {
+            unwinding,
             directory,
             table,
             section_with_room,
         }))
     }
 
-    /// Of what `write` puts behind the payload.
+    /// Of what `write` puts behind the payload: the records, and with a copy the directory that was there and all rows.
     pub(crate) fn size(&self) -> usize {
+        let records = self.unwinding.records().len();
         match self.section_with_room {
-            Some(_) => RECORD.len(),
+            Some(_) => records,
             None => {
-                let rows = self.table.len() + AMD64_FUNCTION_ENTRY_SIZE;
-                RECORD.len() + size_of::<DataDirectory>() + rows
+                let rows = self.table.len() + self.unwinding.size_of_rows();
+                records + size_of::<DataDirectory>() + rows
             }
         }
     }
@@ -104,24 +174,25 @@ impl NewRow {
     pub(crate) fn write(
         &self,
         image: &mut [u8],
-        code: Range<u32>,
+        code: u32,
         end: u32,
         end_in_file: usize,
     ) -> Result<(), Error> {
         let mut headers = read_headers(image)?;
-        image[end_in_file..][..RECORD.len()].copy_from_slice(&RECORD);
-        let row = [code.start, code.end, end];
-        let size = self.directory.size + AMD64_FUNCTION_ENTRY_SIZE as u32;
+        let records = self.unwinding.records();
+        image[end_in_file..][..records.len()].copy_from_slice(&records);
+        let new_rows = self.unwinding.rows(code, end);
+        let size = self.directory.size + new_rows.len() as u32;
         if let Some(section) = self.section_with_room {
-            write_words(image, self.table.end, &row);
-            return resize_table(image, &mut headers, section, size);
+            resize_table(image, &mut headers, section, size)?;
+            image[self.table.end..][..new_rows.len()].copy_from_slice(&new_rows);
+            return Ok(());
         }
-        let original = end_in_file + RECORD.len();
+        let original = end_in_file + records.len();
         let rows = original + size_of::<DataDirectory>();
-        let words = [self.directory.virtual_address, self.directory.size];
-        write_words(image, original, &words);
+        write_struct(&mut image[original..], &self.directory);
         image.copy_within(self.table.clone(), rows);
-        write_words(image, rows + self.table.len(), &row);
+        image[rows + self.table.len()..][..new_rows.len()].copy_from_slice(&new_rows);
         let virtual_address = end + (rows - end_in_file) as u32;
         set_directory(
             image,
@@ -135,33 +206,31 @@ impl NewRow {
     }
 }
 
-/// The row of a payload, with addresses from the payload's start. Whoever moves the payload's section in memory, as a change
+/// The rows of a payload, with addresses from the payload's start. Whoever moves the payload's section in memory, as a change
 /// of the file's resources may, has to move these.
 #[derive(Debug, PartialEq, Eq)]
-pub struct PayloadRow {
-    row: [u32; 3],
+pub struct PayloadRows {
+    words: Vec<u32>,
     /// Where the exception directory is, if it lies behind the payload.
     table: Option<u32>,
 }
 
-impl PayloadRow {
-    pub fn find(image: &[u8]) -> Option<PayloadRow> {
+impl PayloadRows {
+    pub fn find(image: &[u8]) -> Option<PayloadRows> {
         let headers = read_headers(image).ok()?;
         let payload = find_payload_address(&headers)?;
         let (directory, table) = find_table(&headers)?;
-        let bytes = image.get(table)?;
-        let bytes = bytes.get(bytes.len().checked_sub(AMD64_FUNCTION_ENTRY_SIZE)?..)?;
-        let mut row = [0; 3];
-        for (index, word) in row.iter_mut().enumerate() {
-            *word = u32_at(bytes, index * size_of::<u32>()).checked_sub(payload)?;
-        }
+        let rows = image.get(find_rows_from(payload, image, &table)?)?;
+        let words = (rows.as_chunks().0.iter())
+            .map(|word| u32::from_le_bytes(*word).checked_sub(payload))
+            .collect::<Option<Vec<u32>>>()?;
         let table = directory.virtual_address.checked_sub(payload);
-        Some(PayloadRow { row, table })
+        Some(PayloadRows { words, table })
     }
 
     /// Whether anything had to change. Does not recompute the checksum.
     pub fn write(&self, image: &mut [u8]) -> Result<bool, Error> {
-        if PayloadRow::find(image).as_ref() == Some(self) {
+        if PayloadRows::find(image).as_ref() == Some(self) {
             return Ok(false);
         }
         let mut headers = read_headers(image)?;
@@ -175,24 +244,25 @@ impl PayloadRow {
             set_directory(image, &mut headers, directory);
         }
         let (_, table) = find_table(&headers).ok_or(Error::InvalidPEFile)?;
-        let end = table.end;
-        if table.len() < AMD64_FUNCTION_ENTRY_SIZE || end > image.len() {
-            return Err(Error::InvalidPEFile);
+        let words = (image.get_mut(table.file_range))
+            .map(|rows| rows.as_chunks_mut().0)
+            .filter(|words| words.len() >= self.words.len())
+            .ok_or(Error::InvalidPEFile)?;
+        for (word, offset) in words.iter_mut().rev().zip(self.words.iter().rev()) {
+            *word = payload.wrapping_add(*offset).to_le_bytes();
         }
-        let row = self.row.map(|offset| payload.wrapping_add(offset));
-        write_words(image, end - AMD64_FUNCTION_ENTRY_SIZE, &row);
         Ok(true)
     }
 }
 
-/// Takes out the row of a `.bun` section at `bun_address`.
-pub(crate) fn remove_row(image: &mut [u8], bun_address: u32) -> Result<(), Error> {
+/// Takes out the rows of a `.bun` section at `bun_address`.
+pub(crate) fn remove_rows(image: &mut [u8], bun_address: u32) -> Result<(), Error> {
     let mut headers = read_headers(image)?;
     let Some((directory, table)) = find_table(&headers) else {
         return Ok(());
     };
     if directory.virtual_address >= bun_address {
-        let original = read_original_directory(image, table.start)
+        let original = read_original_directory(image, table.file_range.start)
             .filter(|original| {
                 let addresses = directory_addresses(*original);
                 addresses.end <= u64::from(bun_address)
@@ -202,17 +272,23 @@ pub(crate) fn remove_row(image: &mut [u8], bun_address: u32) -> Result<(), Error
         set_directory(image, &mut headers, original);
         return Ok(());
     }
-    let Some(row) = table.end.checked_sub(AMD64_FUNCTION_ENTRY_SIZE) else {
+    let Some(rows) = find_rows_from(bun_address, image, &table) else {
         return Ok(());
     };
-    if u32_at(&image[row..], 0) < bun_address {
-        return Ok(());
-    }
     let section = find_section_that_ends_with(&headers, directory).ok_or(Error::SectionExists)?;
-    let size = directory.size - AMD64_FUNCTION_ENTRY_SIZE as u32;
+    let size = directory.size - rows.len() as u32;
     resize_table(image, &mut headers, section, size)?;
-    image[row..table.end].fill(0);
+    image[rows].fill(0);
     Ok(())
+}
+
+/// Where the last rows lie in the file, those of the code at `address` and behind it.
+fn find_rows_from(address: u32, image: &[u8], table: &FunctionTable) -> Option<Range<usize>> {
+    let row_size = function_entry_size(table.architecture);
+    let rows = image.get(table.file_range.clone())?.rchunks_exact(row_size);
+    let count = rows.take_while(|row| u32_at(row, 0) >= address).count();
+    let end = table.file_range.end;
+    (count > 0).then_some(end - count * row_size..end)
 }
 
 fn read_original_directory(image: &[u8], rows: usize) -> Option<DataDirectory> {
@@ -230,33 +306,25 @@ fn find_payload_address(headers: &Headers) -> Option<u32> {
     Some(payload.virtual_address)
 }
 
-fn find_table(headers: &Headers) -> Option<(DataDirectory, Range<usize>)> {
+fn find_table(headers: &Headers) -> Option<(DataDirectory, FunctionTable)> {
     let directory = find_directory(headers, IMAGE_DIRECTORY_ENTRY_EXCEPTION)?;
-    let table = find_function_table(headers).ok()??;
-    (table.architecture == Architecture::X86_64).then_some((directory, table.file_range))
+    Some((directory, find_function_table(headers).ok()??))
 }
 
 fn has_room(
     image: &[u8],
     headers: &Headers,
     section: usize,
-    table_end: usize,
+    behind_table: Range<usize>,
 ) -> Result<bool, Error> {
     let header = &headers.sections[section];
-    let used = effective_virtual_size(header);
     let end = largest_virtual_size(headers, section)?.min(header.size_of_raw_data);
-    let room = end.saturating_sub(used);
-    Ok(is_free(image, table_end, AMD64_FUNCTION_ENTRY_SIZE)
-        && room >= AMD64_FUNCTION_ENTRY_SIZE as u32)
+    let room = end.saturating_sub(effective_virtual_size(header));
+    Ok(room as usize >= behind_table.len() && is_free(image, behind_table))
 }
 
-fn is_free(image: &[u8], start: usize, size: usize) -> bool {
-    (image.get(start..start + size)).is_some_and(|bytes| bytes.iter().all(|byte| *byte == 0))
-}
-
-fn size_of_pages(headers: &Headers, section: &SectionHeader) -> Result<u32, Error> {
-    let size = effective_virtual_size(section).max(1);
-    align_up_u32(size, headers.optional.section_alignment)
+fn is_free(image: &[u8], range: Range<usize>) -> bool {
+    (image.get(range)).is_some_and(|bytes| bytes.iter().all(|byte| *byte == 0))
 }
 
 /// Only a section that is the table and nothing else gives pages up when it is cut.
@@ -271,8 +339,10 @@ fn find_hole_behind(headers: &Headers, section: usize) -> Result<Option<SectionH
 /// The hole keeps a page, so that it is there to take back what it gives.
 fn largest_virtual_size(headers: &Headers, section: usize) -> Result<u32, Error> {
     let pages = size_of_pages(headers, &headers.sections[section])?;
-    let hole = find_hole_behind(headers, section)?.map_or(0, |hole| hole.virtual_size);
-    let spare = hole.saturating_sub(headers.optional.section_alignment);
+    let spare = match find_hole_behind(headers, section)? {
+        Some(hole) => size_of_pages(headers, &hole)? - headers.optional.section_alignment,
+        None => 0,
+    };
     pages.checked_add(spare).ok_or(Error::Overflow)
 }
 
@@ -285,20 +355,14 @@ fn find_section_that_ends_with(headers: &Headers, directory: DataDirectory) -> O
     })
 }
 
-fn write_words(image: &mut [u8], offset: usize, words: &[u32]) {
-    for (index, word) in words.iter().enumerate() {
-        let start = offset + index * size_of::<u32>();
-        image[start..start + size_of::<u32>()].copy_from_slice(&word.to_le_bytes());
-    }
-}
-
 fn set_directory(image: &mut [u8], headers: &mut Headers, directory: DataDirectory) {
     headers.optional.data_directories[IMAGE_DIRECTORY_ENTRY_EXCEPTION] = directory;
     let optional_offset = headers.layout.optional_header_offset;
     write_struct(&mut image[optional_offset..], &headers.optional);
 }
 
-fn set_section(image: &mut [u8], headers: &Headers, index: usize, section: &SectionHeader) {
+fn set_section(image: &mut [u8], headers: &mut Headers, index: usize, section: &SectionHeader) {
+    headers.sections[index] = *section;
     let offset = headers.layout.section_headers_offset + index * size_of::<SectionHeader>();
     write_struct(&mut image[offset..], section);
 }
@@ -322,7 +386,7 @@ fn resize_table(
         set_section(image, headers, section, &new);
     } else if let Some(hole) = find_hole_behind(headers, section)? {
         let start = old.virtual_address.checked_add(new_pages);
-        let all_pages = hole.virtual_size.checked_add(old_pages);
+        let all_pages = size_of_pages(headers, &hole)?.checked_add(old_pages);
         let left = all_pages.and_then(|all_pages| all_pages.checked_sub(new_pages));
         let hole = SectionHeader {
             virtual_address: start.ok_or(Error::Overflow)?,

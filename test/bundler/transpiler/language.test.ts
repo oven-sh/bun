@@ -56,10 +56,30 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     code: `var require = () => "local"; console.log(module.require("node:path").posix.sep, require("node:path"));`,
     output: "/ local",
   },
+  "a require() in dead code that stays": {
+    code: `
+      if (false) {
+        function load(fs = require("fs"), { [require("fs")]: a = require("fs") } = {}) {}
+        function* generator(fs = require("fs")) {}
+        async function wait(fs = require(load ? "fs" : "path")) {}
+        switch (require("fs")) { case require("path"): var b; }
+      }
+      console.log(typeof load, b);`,
+    output: "undefined undefined",
+  },
+  "a require() in a with statement in dead code": {
+    code: `if (false) with (require("fs")) { var a; } console.log(a);`,
+    output: "undefined",
+    runs: ["run"],
+  },
   "module.require in a with statement": {
     code: `with ({ require: () => ({}) }) console.log(module.require("node:path").posix?.sep);`,
     output: "/",
     runs: ["run"],
+  },
+  "module.require of the file's own module": {
+    code: `var module = { require: it => "own " + it }; console.log(module.require("node:path"));`,
+    output: "own node:path",
   },
   "module.require as the only sign of CommonJS": {
     file: "entry.js",
@@ -181,6 +201,17 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       const o = { f() { return this === o; } };
       console.log((0, o.f)\`\`, (true ? o.f : 0)\`\`, (null ?? o.f)\`\`, (false || o.f)\`\`, (true && o.f)\`\`, o.f\`\`);`,
     output: "false false false false false true",
+  },
+  "a template tag that is the last of a list, in the default of a parameter": {
+    code: `
+      "use strict";
+      const o = { f() { return this === o; } };
+      const tag = value => (a = (0, value.f)\`\`, { b = (0, value.f)\`\` } = {}, c = value.f\`\`) => [a, b, c].join();
+      class Class {
+        static property = (0, o.f)\`\`;
+      }
+      console.log(tag(o)(), Class.property);`,
+    output: "false,false,true false",
   },
   "the length of a constant string": {
     code: `

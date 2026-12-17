@@ -526,7 +526,7 @@ impl PEFile {
             return Err(Error::SectionExists);
         }
         let (first_header, count) = (payload.start, payload.len());
-        crate::pe_unwind::remove_row(&mut self.data, address)?;
+        crate::pe_unwind::remove_rows(&mut self.data, address)?;
         self.data.truncate(raw_start as usize);
         let header_start = self.section_headers_offset + size_of::<SectionHeader>() * first_header;
         self.data[header_start..][..size_of::<SectionHeader>() * count].fill(0);
@@ -572,7 +572,7 @@ impl PEFile {
 
     /// Adds the payload, behind its length, as the last section. `code`: where it holds compiled code. The pages that do
     /// are a section of their own then, and executable; in a file whose table of sections has no room for that, the one
-    /// section is. On x64 the code gets unwind information too.
+    /// section is. The code gets unwind information too.
     pub fn add_bun_section(
         &mut self,
         data_to_embed: &[u8],
@@ -598,29 +598,38 @@ impl PEFile {
             let pages = pages.start as u32..pages.end as u32;
             // A payload begins with data: its length.
             if pages.start > 0 && !pages.is_empty() {
-                payload_sections = PayloadSection::split_at_code(payload_len, pages);
+                let split = PayloadSection::split_at_code(payload_len, pages);
+                let section_count = self.num_sections as usize + split.len();
+                if section_count <= crate::pe_ranges::MAX_SECTIONS_FOR_DETOURS {
+                    payload_sections = split;
+                }
             }
         }
         let new_size_of_headers = match self.make_room_for_section_headers(payload_sections.len()) {
-            Err(Error::InsufficientHeaderSpace | Error::TooManySections)
-                if payload_sections.len() > 1 =>
-            {
+            Err(Error::InsufficientHeaderSpace) if payload_sections.len() > 1 => {
                 payload_sections = vec![PayloadSection::whole(payload_len, true)];
                 self.make_room_for_section_headers(1)?
             }
             result => result?,
         };
-        let code = code.filter(|code| !code.is_empty() && code.end <= data_to_embed.len() as u64);
-        crate::pe_unwind::fit_section_of_rows(self, code.is_some(), payload_sections.len())?;
-        let row = match code {
-            Some(code) => crate::pe_unwind::NewRow::plan(&self.data)?.zip(Some(code)),
+        let code = code
+            .filter(|code| !code.is_empty() && code.end <= data_to_embed.len() as u64)
+            .map(|code| (code.start as u32, (code.end - code.start) as u32));
+        let code_size = code.map(|(_, size)| size);
+        crate::pe_unwind::fit_section_of_rows(self, code_size, payload_sections.len())?;
+        let rows = match code {
+            Some((start, size)) => {
+                crate::pe_unwind::NewRows::plan(&self.data, size)?.zip(Some(start))
+            }
             None => None,
         };
         let record_offset = align_up_u32(payload_len, 4)?;
         let mut size = payload_len;
-        if let Some((row, _)) = &row {
-            let row_size = u32::try_from(row.size()).map_err(|_| Error::Overflow)?;
-            size = record_offset.checked_add(row_size).ok_or(Error::Overflow)?;
+        if let Some((rows, _)) = &rows {
+            let rows_size = u32::try_from(rows.size()).map_err(|_| Error::Overflow)?;
+            size = record_offset
+                .checked_add(rows_size)
+                .ok_or(Error::Overflow)?;
             if let Some(last) = payload_sections.last_mut() {
                 last.range.end = size;
             }
@@ -686,12 +695,10 @@ impl PEFile {
         // 9. Update headers
         self.get_pe_header_mut()?.number_of_sections = self.num_sections;
 
-        if let Some((row, code)) = row {
-            let address_of = |offset: u64| new_va + 8 + offset as u32;
-            let code = address_of(code.start)..address_of(code.end);
+        if let Some((rows, code_offset)) = rows {
             let end = new_va + record_offset;
             let end_in_file = new_raw_usize + record_offset as usize;
-            row.write(&mut self.data, code, end, end_in_file)?;
+            rows.write(&mut self.data, new_va + 8 + code_offset, end, end_in_file)?;
         }
 
         let opt_after = self.get_optional_header_mut()?;
@@ -710,8 +717,11 @@ impl PEFile {
     }
 
     /// Returns whether the file has changed.
-    pub fn write_payload_row(&mut self, row: &crate::pe_unwind::PayloadRow) -> Result<bool, Error> {
-        let has_changed = row.write(&mut self.data)?;
+    pub fn write_payload_rows(
+        &mut self,
+        rows: &crate::pe_unwind::PayloadRows,
+    ) -> Result<bool, Error> {
+        let has_changed = rows.write(&mut self.data)?;
         if has_changed {
             self.recompute_pe_checksum()?;
         }

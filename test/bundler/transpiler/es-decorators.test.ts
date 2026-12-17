@@ -116,6 +116,18 @@ describe("ES Decorators", () => {
       expect(exitCode).toBe(0);
     });
 
+    test("an anonymous default export is not named after its file", async () => {
+      const { stdout, stderr, exitCode } = await runDecorator(`
+        import Self from "./test.js";
+        const test_default = 1;
+        export default @((cls, ctx) => console.log(ctx.name)) class { id = test_default }
+        console.log(Self.name, Bun.inspect(new Self()).includes("test_default"), new Self().id);
+      `);
+      expect(stderr).toBe("");
+      expect(stdout).toBe("default\ndefault false 1\n");
+      expect(exitCode).toBe(0);
+    });
+
     test("class decorator can replace class", async () => {
       const { stdout, stderr, exitCode } = await runDecorator(`
         function dec(cls, ctx) {
@@ -1011,6 +1023,58 @@ describe("ES Decorators", () => {
     });
   });
 
+  // A name that is converted to UTF-8 on the way has U+FFFD for each lone surrogate.
+  test.concurrent.each([
+    ["bun run", "test.js", undefined],
+    ["bun build", "test.js", ["--target=bun"]],
+    ["bun build --no-bundle", "test.js", ["--no-bundle"]],
+    ["bun build --minify", "test.ts", ["--target=bun", "--minify"]],
+  ])("the inferred name of an anonymous class keeps its lone surrogates: %s %s", async (_, file, buildArgs) => {
+    using dir = tempDir("es-dec-surrogates", {
+      [file]: `
+        const context = [];
+        const dec = (value, ctx) => { if (ctx.kind === "class") context.push(ctx.name); };
+        class A {
+          static "\\udc00" = class { @dec m() {} };
+          "x\\ud800y" = class { @dec m() {} };
+          static "\\u{20BB7}\\udc01" = @dec class {};
+        }
+        const object = { "\\ud801": @dec class {} };
+        console.log(JSON.stringify({
+          context,
+          staticField: A["\\udc00"].name,
+          field: new A()["x\\ud800y"].name,
+          decorated: A["\\u{20BB7}\\udc01"].name,
+          property: object["\\ud801"].name,
+        }));
+      `,
+    });
+    let entry = file;
+    if (buildArgs) {
+      entry = "out.js";
+      const build = await runIn(String(dir), ["build", file, ...buildArgs, "--outfile=" + entry]);
+      expect(filterStderr(build.stderr)).toBe("");
+      expect(build.exitCode).toBe(0);
+    }
+    const { stdout, stderr, exitCode } = await runIn(String(dir), [entry]);
+    expect(filterStderr(stderr)).toBe("");
+    expect(JSON.parse(stdout)).toEqual({
+      context: ["\u{20BB7}\udc01", "\ud801"],
+      staticField: "\udc00",
+      field: "x\ud800y",
+      decorated: "\u{20BB7}\udc01",
+      property: "\ud801",
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  // The name is printed as a string, not as the template of its key.
+  test("a template literal as the key of a decorated class", () => {
+    const transpiler = new Bun.Transpiler({ loader: "js", target: "bun" });
+    const output = transpiler.transformSync("const o = { [`a-b`]: @dec class {} }; use(o);");
+    expect(output).toContain('0, "a-b", _dec');
+  });
+
   describe("anonymous class expressions with reserved-word inferred names", () => {
     test("decorated anonymous class as value of a reserved-word object key", async () => {
       const { stdout, stderr, exitCode } = await runDecorator(`
@@ -1410,6 +1474,90 @@ describe("ES Decorators", () => {
       `);
       expect(stderr).toBe("");
       expect(stdout).toBe("1 2 3\n");
+      expect(exitCode).toBe(0);
+    });
+  });
+
+  describe("a computed key is converted to a property key once", () => {
+    // Each conversion gives another key, so a second one names another property.
+    const prelude = `
+      let count = 0, name;
+      const key = { toString: () => "k" + count++ };
+      const dec = (_, context) => { name = context.name; };
+      const keys = target => Reflect.ownKeys(target).filter(it => /^k\\d/.test(String(it)));
+      const report = (...values) => console.log(JSON.stringify([count, name, ...values]));
+    `;
+
+    test.concurrent.each([
+      ["static field", "class A { @dec static [key] = () => 0 } report(keys(A), A.k0?.name);", [1, "k0", ["k0"], "k0"]],
+      [
+        "instance field",
+        "class A { @dec [key] = () => 0 } new A(); const a = new A(); report(keys(a), a.k0?.name);",
+        [1, "k0", ["k0"], "k0"],
+      ],
+      ["method", "class A { @dec static [key]() { return 1 } } report(keys(A), A.k0());", [1, "k0", ["k0"], 1]],
+      ["getter", "class A { @dec static get [key]() { return 1 } } report(keys(A), A.k0);", [1, "k0", ["k0"], 1]],
+      ["accessor", "class A { @dec static accessor [key] = 1 } A.k0++; report(keys(A), A.k0);", [1, "k0", ["k0"], 2]],
+      [
+        "accessor in a class without decorators",
+        "class A { static accessor [key] = () => 0 } name = A.k0.name; A.k0 = 1; report(keys(A), A.k0);",
+        [1, "k0", ["k0"], 1],
+      ],
+      [
+        "undecorated accessor next to a decorated field",
+        "class A { @dec x = 1; static accessor [key] = 1 } A.k0++; report(keys(A), A.k0);",
+        [1, "x", ["k0"], 2],
+      ],
+      [
+        "method in front of a decorated private field",
+        "let before; class A { static [key]() {} @(before = count, dec) #x } report(keys(A), before);",
+        [1, "#x", ["k0"], 1],
+      ],
+      [
+        "undecorated field next to a decorated one",
+        "class A { @dec x = 1; [key] = () => 0 } new A(); const a = new A(); report(keys(a), a.k0?.name);",
+        [1, "x", ["k0"], "k0"],
+      ],
+      [
+        "key that is converted to a symbol",
+        `const symbol = Symbol("s"); const key2 = { [Symbol.toPrimitive]: () => (count++, symbol) };
+         class A { @dec static [key2] = () => 0 } report(name === symbol, A[symbol]?.name);`,
+        [1, null, true, "[s]"],
+      ],
+      [
+        "class named Reflect",
+        "{ class Reflect { @dec static ['a' + count] = 1; static accessor ['b' + count] = 2 } report(Reflect.a0, Reflect.b0); }",
+        [0, "a0", 1, 2],
+      ],
+      ["number", "class A { @dec static [count + 1] = () => 0 } report(A[1]?.name);", [0, "1", "1"]],
+    ])("%s", async (_, code, expected) => {
+      const { stdout, stderr, exitCode } = await runDecorator(prelude + code);
+      expect(stderr).toBe("");
+      expect(JSON.parse(stdout)).toEqual(expected);
+      expect(exitCode).toBe(0);
+    });
+
+    test("an accessor in a class without decorators needs no helper", () => {
+      const out = new Bun.Transpiler({ loader: "ts" }).transformSync("class A { accessor [Symbol.iterator] = 1 }");
+      expect(out).toContain("Symbol.iterator");
+      expect(out).not.toContain("bun:wrap");
+    });
+
+    test.concurrent("the getter and the setter of an accessor with a legacy decorator share a key", async () => {
+      using dir = tempDir("legacy-accessor-computed-key", {
+        "tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
+        "main.ts": `
+          let count = 0;
+          const key: any = { toString: () => "k" + count++ };
+          const dec: any = () => {};
+          class A { @dec static accessor [key] = 1 }
+          (A as any).k0++;
+          console.log((A as any).k0);
+        `,
+      });
+      const { stdout, stderr, exitCode } = await runIn(String(dir), ["main.ts"]);
+      expect(filterStderr(stderr)).toBe("");
+      expect(stdout).toBe("2\n");
       expect(exitCode).toBe(0);
     });
   });

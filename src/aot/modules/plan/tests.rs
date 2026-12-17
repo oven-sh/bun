@@ -753,9 +753,9 @@ fn the_commonjs_files_of_a_graph_run_first() {
     ];
     with_plan(&files, |plan| {
         let expected = [
-            "request k1.cjs hoisted",
-            "request k2.cjs hoisted",
             "request k3.cjs hoisted",
+            "request k2.cjs hoisted",
+            "request k1.cjs hoisted",
             "request a.mjs",
             "request k1.cjs",
         ];
@@ -765,6 +765,73 @@ fn the_commonjs_files_of_a_graph_run_first() {
         let written: Vec<ModuleRef> = written.map(|request| request.target).collect();
         assert_eq!(written, [plan.module("a.mjs"), plan.module("k1.cjs")]);
     });
+}
+
+#[test]
+fn commonjs_files_run_in_the_order_of_the_imports() {
+    let import = |names: &str| -> String {
+        let names = names.split(' ');
+        names.map(|name| format!("import './{name}'; ")).collect()
+    };
+    let graphs: [(&[(&str, &str)], &[&str]); 5] = [
+        (
+            &[("main.mjs", "a.mjs k1.cjs"), ("a.mjs", "k2.cjs")],
+            &["k2.cjs", "k1.cjs"],
+        ),
+        (
+            &[
+                ("main.mjs", "k1.cjs a.mjs k2.cjs k3.cjs"),
+                ("a.mjs", "k4.cjs b.mjs k3.cjs"),
+                ("b.mjs", "c.mjs d.mjs"),
+                ("c.mjs", "k5.cjs k1.cjs"),
+                ("d.mjs", "k6.cjs"),
+            ],
+            &["k1.cjs", "k4.cjs", "k5.cjs", "k6.cjs", "k3.cjs", "k2.cjs"],
+        ),
+        (
+            &[
+                ("main.mjs", "a.mjs k1.cjs"),
+                ("a.mjs", "k1.cjs b.mjs"),
+                ("b.mjs", "k2.cjs k3.cjs"),
+            ],
+            &["k1.cjs", "k2.cjs", "k3.cjs"],
+        ),
+        (
+            &[
+                ("main.mjs", "a.mjs b.mjs k1.cjs"),
+                ("a.mjs", "b.mjs k2.cjs"),
+                ("b.mjs", "k3.cjs a.mjs k1.cjs"),
+            ],
+            &["k3.cjs", "k1.cjs", "k2.cjs"],
+        ),
+        (
+            &[
+                ("main.mjs", "a.mjs k1.cjs k2.cjs"),
+                ("a.mjs", "b.mjs"),
+                ("b.mjs", "c.mjs"),
+                ("c.mjs", "k2.cjs"),
+            ],
+            &["k2.cjs", "k1.cjs"],
+        ),
+    ];
+    for (imports, expected) in graphs {
+        let mut files: Vec<(&str, String)> = Vec::new();
+        for &(importer, imported) in imports {
+            files.push((importer, import(imported)));
+        }
+        for name in ["k1.cjs", "k2.cjs", "k3.cjs", "k4.cjs", "k5.cjs", "k6.cjs"] {
+            files.push((name, "exports.one = 1;".to_owned()));
+        }
+        let files: Vec<(&str, &str)> = files.iter().map(|it| (it.0, &it.1[..])).collect();
+        with_plan(&files, |plan| {
+            let requests = plan.requests("main.mjs");
+            let hoisted = requests.iter().filter_map(|it| {
+                let name = it.strip_prefix("request ")?;
+                name.strip_suffix(" hoisted")
+            });
+            assert_eq!(hoisted.collect::<Vec<_>>(), expected);
+        });
+    }
 }
 
 #[test]

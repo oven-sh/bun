@@ -11,7 +11,7 @@ use crate::p::P;
 #[derive(Default)]
 pub(crate) struct Reassignments<'a> {
     pub(crate) has_annotated_function: bool,
-    calls_eval: bool,
+    pub(crate) calls_eval: bool,
     names: Vec<&'a [u8]>,
     /// `may_assign` moves `names` here. Most files never call it.
     unique_names: HashMap<&'a [u8], ()>,

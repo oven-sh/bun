@@ -363,7 +363,16 @@ export var $$typeof = /* @__PURE__ */ Symbol.for("react.element");
 
 export var __jsonParse = /* @__PURE__ */ a => JSON.parse(a);
 
-export var __promiseAll = args => Promise.all(args);
+// Calls the functions in `args`. The first one that throws ends that, as in a module whose import throws.
+export var __promiseAll = args => {
+  var started = [];
+  try {
+    for (var it of args) started.push(typeof it === "function" ? it() : it);
+  } catch (e) {
+    started.push(Promise.reject(e));
+  }
+  return Promise.all(started);
+};
 
 export var __toBinary = base64 => {
   if (Uint8Array.fromBase64) return Uint8Array.fromBase64(base64);

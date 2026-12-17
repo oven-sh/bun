@@ -318,6 +318,13 @@ describe("undici", () => {
       expect(statusCode).toBe(200);
     });
 
+    it("ignores a third argument that is no callback", async () => {
+      const [{ statusCode }] = await Promise.all(
+        [`${hostUrl}/get`].map(request as any) as ReturnType<typeof request>[],
+      );
+      expect(statusCode).toBe(200);
+    });
+
     it("should accept a URL class object", async () => {
       const { body } = await request(new URL(`${hostUrl}/get`));
       expect(body).toBeDefined();
@@ -1153,6 +1160,31 @@ describe("undici dispatchers", () => {
       expect(error).toBeInstanceOf(undici.errors.ResponseStatusCodeError);
       expect(error).toMatchObject({ statusCode: 404, body: { url: "/404" } });
       await agent.destroy();
+    });
+
+    it.each([
+      ["of the request", {}, { maxRedirections: 2 }],
+      ["of the agent", { maxRedirections: 2 }, {}],
+      [
+        "of `interceptors`",
+        { interceptors: { Agent: [undici.createRedirectInterceptor({ maxRedirections: 2 })] } },
+        {},
+      ],
+    ])("ProxyAgent keeps the headers over the redirects %s", async (_, options, more) => {
+      const agent = new undici.ProxyAgent({ uri: proxy.origin, token: "Basic eA==", ...options });
+      const path = "/to?url=" + encodeURIComponent("/to?url=/end");
+      const opts = { path, headers: { a: ["1", "2"], authorization: "s" }, ...more };
+      const { url, headers } = await json(agent, opts).finally(() => agent.destroy());
+      expect({ url, headers }).toEqual({
+        url: plain.origin + "/end",
+        headers: {
+          host: new URL(plain.origin).host,
+          connection: "keep-alive",
+          "proxy-authorization": "Basic eA==",
+          a: "1, 2",
+          authorization: "s",
+        },
+      });
     });
 
     it("does not pass maxRedirections and throwOnError on to the dispatcher of another copy", async () => {

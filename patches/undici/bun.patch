@@ -238,7 +238,7 @@ Reads the environment as fetch() does: ALL_PROXY, empty values, the rules of NO_
 +    if (this.#opts.noProxy == null ? require('../bun').isNoProxy(hostname, port) : !this.#shouldProxy(hostname, port)) {
        return this[kNoProxyAgent]
 
-Late. Takes the credentials that fetch() takes. Keeps its limits for http: origins and passes allowH2 on. Tells its Agent which proxy it is.
+Late. Takes the credentials that fetch() takes. Keeps its limits for http: origins and passes allowH2 on. Tells its Agent which proxy it is. 5 to 7: that Agent follows redirects.
 --- a/lib/dispatcher/proxy-agent.js
 +++ b/lib/dispatcher/proxy-agent.js
 @@ -4,3 +4,3 @@
@@ -273,6 +273,17 @@ Late. Takes the credentials that fetch() takes. Keeps its limits for http: origi
 -      this.#client = factory(proxyUrl, { connect })
 +      this.#client = factory(proxyUrl, { ...options, connect })
      } else {
+@@ -80,7 +81,7 @@
+       origin,
+-      path = '/',
+-      headers = {}
++      path = '/'
+     } = opts
++    const headers = buildHeaders(opts.headers) ?? {}
+ 
+-    opts.path = origin + path
++    opts = { ...opts, path: origin + path }
+ 
 @@ -140,6 +141,4 @@
        this[kProxyHeaders]['proxy-authorization'] = opts.token
 -    } else if (username && password) {

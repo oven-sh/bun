@@ -6851,9 +6851,14 @@ maybe(() => { return f; });
         files[`arrays-${depth}.js`] = `/* eslint no-restricted-syntax: [error, ${arrays}] */\n`;
         files[`objects-${depth}.js`] = `/* eslint "no-restricted-syntax": ["error", ${objects}] */\n`;
       }
-      const { raw, exitCode } = await lint(files, ["-f", "json"]);
+      // Each message has its whole value in it, so the report is 43 MB. `bun lint` prints a long report in parts, and
+      // each part waits until this process reads it. This process also starts the runs of the other tests, and on a
+      // slow Windows machine it took more than the 30 s that a run has. A report in a file waits for nobody.
+      const { files: written, exitCode } = await lint(files, ["-f", "json", "-o", "report.json"], {
+        reads: ["report.json"],
+      });
       expect(exitCode).toBe(1);
-      const results: { errorCount: number }[] = JSON.parse(raw);
+      const results: { errorCount: number }[] = JSON.parse(written["report.json"]!);
       expect(results.map(it => it.errorCount)).toEqual(Array(Object.keys(files).length - 1).fill(1));
     });
   });
@@ -6868,9 +6873,12 @@ maybe(() => { return f; });
       files[`objects-${depth}.js`] = `let ${"{a:".repeat(depth)}b${"}".repeat(depth)} = x;\n`;
       files[`rest-${depth}.js`] = `let ${"[...".repeat(depth)}a${"]".repeat(depth)} = x;\n`;
     }
-    const { raw, exitCode } = await lint(files, ["-f", "json"]);
+    // The report is 12 MB, so it goes to a file too.
+    const { files: written, exitCode } = await lint(files, ["-f", "json", "-o", "report.json"], {
+      reads: ["report.json"],
+    });
     expect(exitCode).toBe(1);
-    const results: { messages: { ruleId: string | null }[] }[] = JSON.parse(raw);
+    const results: { messages: { ruleId: string | null }[] }[] = JSON.parse(written["report.json"]!);
     const rules = results.map(it => it.messages.map(it => it.ruleId ?? "refused").join());
     expect(rules).toContain("no-unused-vars");
     expect(rules.filter(it => it !== "refused")).toEqual(

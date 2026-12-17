@@ -5503,6 +5503,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn infers_pure_calls(&self) -> bool {
         (self.options.bundle || self.options.features.remove_unused_parts)
             && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
+            && !self.options.features.hot_module_reloading
+            // The linker runs a chunk whose parts are all removable in any order
+            && !self.options.code_splitting
     }
 
     /// In "try { RegExp.escape('') } catch {}" the error is the point. `bun run` has to agree with `--aot`.

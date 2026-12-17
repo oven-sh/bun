@@ -33,11 +33,27 @@ pub use bun_collections::StringSet;
 
 /// The root of a build that names none. Outputs are named from it, so another answer moves them.
 pub fn default_root_dir(entry_points: &[Box<[u8]>]) -> &[u8] {
+    find_root_dir(entry_points, NineOrMore::Differ)
+}
+
+/// A ninth entry point must not rename what a package exports.
+pub fn default_root_dir_of_library(entry_points: &[Box<[u8]>]) -> &[u8] {
+    find_root_dir(entry_points, NineOrMore::AreLikeFewer)
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum NineOrMore {
+    /// They nearly always get the working directory, and builds depend on that.
+    Differ,
+    AreLikeFewer,
+}
+
+fn find_root_dir(entry_points: &[Box<[u8]>], nine_or_more: NineOrMore) -> &[u8] {
     let root = match entry_points {
         [] if cfg!(windows) => None,
         [] => return b"",
         [only] => bun_paths::dirname(only),
-        [first, rest @ ..] => shared_root_dir(first, rest),
+        [first, rest @ ..] => shared_root_dir(first, rest, nine_or_more),
     };
     match root {
         None => b".",
@@ -48,7 +64,11 @@ pub fn default_root_dir(entry_points: &[Box<[u8]>]) -> &[u8] {
 }
 
 /// Compares the entry points as they are written, so it is not always a directory that holds them all.
-fn shared_root_dir<'a>(first: &'a [u8], rest: &'a [Box<[u8]>]) -> Option<&'a [u8]> {
+fn shared_root_dir<'a>(
+    first: &'a [u8],
+    rest: &'a [Box<[u8]>],
+    nine_or_more: NineOrMore,
+) -> Option<&'a [u8]> {
     let all = || core::iter::once(first).chain(rest.iter().map(|it| &it[..]));
     let shortest = all().map(<[u8]>::len).min()?;
     let shared_len = |other: &[u8]| {
@@ -57,12 +77,11 @@ fn shared_root_dir<'a>(first: &'a [u8], rest: &'a [Box<[u8]>]) -> Option<&'a [u8
             .count()
     };
     let shared = all().map(shared_len).min()?;
-    let is_many = rest.len() >= 8;
-    if shortest == 0 || (is_many && shortest == 1 && shared == 1) {
+    let differs = rest.len() >= 8 && nine_or_more == NineOrMore::Differ;
+    if shortest == 0 || (differs && shortest == 1 && shared == 1) {
         return Some(bun_paths::SEP_STR.as_bytes());
     }
-    // Nine or more nearly always get the working directory, and builds depend on that.
-    if is_many {
+    if differs {
         let start = &first[..shortest];
         let is_dir = shared_len(&rest[0]) == shortest && bun_paths::has_trailing_sep(start);
         return is_dir.then_some(start);

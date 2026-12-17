@@ -549,7 +549,11 @@ impl BuildCommand {
                     break 'brk2 &ctx.bundler_options.root_dir;
                 }
 
-                options::default_root_dir(&this_transpiler.options.entry_points)
+                let entry_points = &this_transpiler.options.entry_points;
+                match ctx.bundler_options.library {
+                    true => options::default_root_dir_of_library(entry_points),
+                    false => options::default_root_dir(entry_points),
+                }
             };
 
             // `bun_sys::Dir` is the owning RAII

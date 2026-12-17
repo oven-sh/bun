@@ -4614,23 +4614,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// JSC has one module for all types of a file but "json", so at run time a re-export keeps
     /// only a `type` that it needs: the file may also be imported as text.
     pub(crate) fn add_re_export_import_record(&mut self, path: &ParsedPath<'a>) -> u32 {
-        use js_ast::Loader;
         let index = self.add_statement_import_record(path);
         let record = &mut self.import_records.items_mut()[index as usize];
-        // A specifier without an extension can name a file that has one.
-        let configured = (self.define.loaders.iter())
-            .filter(|(ext, _)| !ext.is_empty() && path.text.ends_with(ext));
         record.loader.take_if(|it| {
             it.is_ignored_by_re_export_of(path.text)
-                || (*it == Loader::Json
-                    && (configured.clone())
-                        .any(|(_, own)| own.is_data() || own.is_javascript_like()))
+                || (*it == js_ast::Loader::Json
+                    && (self.define.parsed_extensions.iter()).any(|ext| path.text.ends_with(ext)))
         });
-        let own = configured
-            .max_by_key(|(ext, _)| ext.len())
-            .map_or_else(|| Loader::of_specifier(path.text), |&(_, own)| Some(own));
-        let is_needed = |it: Loader| !it.is_implied_by(own.unwrap_or(Loader::Js));
-        if self.options.features.commonjs_at_runtime && !record.loader.is_some_and(is_needed) {
+        if self.options.features.commonjs_at_runtime
+            && record.loader.is_none_or(|it| {
+                let own = js_ast::Loader::of_specifier(path.text).unwrap_or(js_ast::Loader::Js);
+                it.is_implied_by(own) || it.is_implied_by_extension(bun_paths::extension(path.text))
+            })
+        {
             record.set_attributes(Default::default());
         }
         index

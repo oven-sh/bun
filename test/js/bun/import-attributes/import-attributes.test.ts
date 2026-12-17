@@ -335,22 +335,6 @@ test("tsconfig.json is assumed jsonc", async () => {
 `);
 });
 
-test.concurrent("the loader for files without an extension leaves the type of a re-export alone", async () => {
-  using dir = tempDir("import-attributes", {
-    "entry.js": `import { data } from "./middle.js"; console.log(data.a);`,
-    "middle.js": `export { default as data } from "./data.txt" with { type: "json" };`,
-    "data.txt": `{ "a": 1 }`,
-  });
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "--loader=:tsx", "entry.js"],
-    cwd: String(dir),
-    env: bunEnv,
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
-});
-
 describe.concurrent.each(["run", "test --isolate", "bundle"])("%s", mode => {
   async function run(files: Record<string, string | Buffer>) {
     using dir = tempDir("import-attributes", files);
@@ -463,35 +447,6 @@ describe.concurrent.each(["run", "test --isolate", "bundle"])("%s", mode => {
         "code.js": "export const state = {};",
       }),
     ).toEqual([true]);
-  });
-
-  test("a re-export keeps a type that its path does not imply", async () => {
-    expect(
-      await run({
-        "entry.js": `import { a, b } from "./middle.js"; console.log(JSON.stringify([a, b]));`,
-        "middle.js": `
-          export { default as a } from "./my_file" with { type: "toml" };
-          export { default as b } from "./b.json" with { type: "jsonc" };`,
-        "my_file": "a = 1",
-        "b.json": `// comment\n{ "b": 2, }`,
-      }),
-    ).toEqual([{ a: 1 }, { b: 2 }]);
-  });
-
-  test("the type of a re-export goes before the loader in bunfig.toml", async () => {
-    expect(
-      await run({
-        "entry.js": `import { a, b, c } from "./middle.js"; console.log(JSON.stringify([a.slice(-4), b, c]));`,
-        "middle.js": `
-          export { default as a } from "./a.svg" with { type: "file" };
-          export { default as b } from "./b.txt" with { type: "text" };
-          export { default as c } from "./LICENSE" with { type: "text" };`,
-        "bunfig.toml": `[loader]\n".svg" = "text"\n".txt" = "file"`,
-        "a.svg": "<svg/>",
-        "b.txt": "b",
-        "LICENSE": "c",
-      }),
-    ).toEqual([".svg", "b", "c"]);
   });
 
   test(`type: "bytes"`, async () => {

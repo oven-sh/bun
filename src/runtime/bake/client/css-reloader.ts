@@ -120,7 +120,14 @@ function maybeAddCssLink(link: HTMLLinkElement) {
         // The HMR runtime has a managed sheet already.
         sheet.disabled = false;
         const linkSheet = link.sheet;
-        if (linkSheet) linkSheet.disabled = true;
+        if (linkSheet) {
+          linkSheet.disabled = true;
+        } else {
+          // The link has not loaded yet, so it has no sheet to disable now.
+          link.addEventListener("load", () => {
+            if (cssStore.get(id)?.sheet && link.sheet) link.sheet.disabled = true;
+          });
+        }
       }
       existing.link = link;
     } else {

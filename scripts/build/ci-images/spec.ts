@@ -304,7 +304,50 @@ export const pins = {
       },
     },
   },
-  muslSysroot: { alpineRelease },
+  muslSysroot: {
+    alpineRelease,
+    // What Alpine signs each architecture with, from /etc/apk/keys. The name of the .SIGN file in APKINDEX.tar.gz says which.
+    keys: {
+      x64: {
+        "name": "alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub",
+        "pem": [
+          "-----BEGIN PUBLIC KEY-----",
+          "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAutQkua2CAig4VFSJ7v54",
+          "ALyu/J1WB3oni7qwCZD3veURw7HxpNAj9hR+S5N/pNeZgubQvJWyaPuQDm7PTs1+",
+          "tFGiYNfAsiibX6Rv0wci3M+z2XEVAeR9Vzg6v4qoofDyoTbovn2LztaNEjTkB+oK",
+          "tlvpNhg1zhou0jDVYFniEXvzjckxswHVb8cT0OMTKHALyLPrPOJzVtM9C1ew2Nnc",
+          "3848xLiApMu3NBk0JqfcS3Bo5Y2b1FRVBvdt+2gFoKZix1MnZdAEZ8xQzL/a0YS5",
+          "Hd0wj5+EEKHfOd3A75uPa/WQmA+o0cBFfrzm69QDcSJSwGpzWrD1ScH3AK8nWvoj",
+          "v7e9gukK/9yl1b4fQQ00vttwJPSgm9EnfPHLAtgXkRloI27H6/PuLoNvSAMQwuCD",
+          "hQRlyGLPBETKkHeodfLoULjhDi1K2gKJTMhtbnUcAA7nEphkMhPWkBpgFdrH+5z4",
+          "Lxy+3ek0cqcI7K68EtrffU8jtUj9LFTUC8dERaIBs7NgQ/LfDbDfGh9g6qVj1hZl",
+          "k9aaIPTm/xsi8v3u+0qaq7KzIBc9s59JOoA8TlpOaYdVgSQhHHLBaahOuAigH+VI",
+          "isbC9vmqsThF2QdDtQt37keuqoda2E6sL7PUvIyVXDRfwX7uMDjlzTxHTymvq2Ck",
+          "htBqojBnThmjJQFgZXocHG8CAwEAAQ==",
+          "-----END PUBLIC KEY-----",
+        ],
+      },
+      aarch64: {
+        "name": "alpine-devel@lists.alpinelinux.org-616ae350.rsa.pub",
+        "pem": [
+          "-----BEGIN PUBLIC KEY-----",
+          "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAyduVzi1mWm+lYo2Tqt/0",
+          "XkCIWrDNP1QBMVPrE0/ZlU2bCGSoo2Z9FHQKz/mTyMRlhNqTfhJ5qU3U9XlyGOPJ",
+          "piM+b91g26pnpXJ2Q2kOypSgOMOPA4cQ42PkHBEqhuzssfj9t7x47ppS94bboh46",
+          "xLSDRff/NAbtwTpvhStV3URYkxFG++cKGGa5MPXBrxIp+iZf9GnuxVdST5PGiVGP",
+          "ODL/b69sPJQNbJHVquqUTOh5Ry8uuD2WZuXfKf7/C0jC/ie9m2+0CttNu9tMciGM",
+          "EyKG1/Xhk5iIWO43m4SrrT2WkFlcZ1z2JSf9Pjm4C2+HovYpihwwdM/OdP8Xmsnr",
+          "DzVB4YvQiW+IHBjStHVuyiZWc+JsgEPJzisNY0Wyc/kNyNtqVKpX6dRhMLanLmy+",
+          "f53cCSI05KPQAcGj6tdL+D60uKDkt+FsDa0BTAobZ31OsFVid0vCXtsbplNhW1IF",
+          "HwsGXBTVcfXg44RLyL8Lk/2dQxDHNHzAUslJXzPxaHBLmt++2COa2EI1iWlvtznk",
+          "Ok9WP8SOAIj+xdqoiHcC4j72BOVVgiITIJNHrbppZCq6qPR+fgXmXa+sDcGh30m6",
+          "9Wpbr28kLMSHiENCWTdsFij+NQTd5S47H7XTROHnalYDuF1RpS+DpQidT5tUimaT",
+          "JZDr++FjKrnnijbyNF8b98UCAwEAAQ==",
+          "-----END PUBLIC KEY-----",
+        ],
+      },
+    },
+  },
   windowsSysroot: {
     xwin: "0.10.0",
     // The .sha256 beside each file of the release.
@@ -1326,10 +1369,15 @@ function glibcSysroot(): Tool {
 /**
  * Alpine's musl, headers and libstdc++ for both architectures. apk.static
  * installs packages of any architecture into any root. A release's repository
- * has only the newest build of each package, so there is no version to ask for.
+ * has only the newest build of each package, so there is no version to ask for:
+ * what is pinned is the keys that apk.static and the packages are signed with.
  */
 function muslSysroot(image: LinuxImage): Tool {
-  const newest = unchecked("Alpine's repository has only the newest build of a package.");
+  const { keys } = pins.muslSysroot;
+  const hostKey = keys[image.arch].name;
+  const signed = unchecked("it only leads to apk.static, whose signature is verified before it runs.");
+  const archive = scratch("apk-tools-static.apk");
+  const apk = scratch("apk.static");
   const repository = `${mirrors.alpine}/v${pins.muslSysroot.alpineRelease}/main`;
   const host = cpuName[image.arch];
   const versionOf = `/^P:apk-tools-static$/{f=1} f&&/^V:/{print substr($0,3); exit}`;
@@ -1337,33 +1385,24 @@ function muslSysroot(image: LinuxImage): Tool {
     name: "musl-sysroot",
     identity: observed(treeDigest(locations.muslSysroot.x64, locations.muslSysroot.aarch64)),
     steps: [
-      download(`${repository}/${host}/APKINDEX.tar.gz`, scratch("APKINDEX.tar.gz"), newest),
+      directory(scratch("keys")),
+      ...Object.values(keys).map(({ name, pem }) => writeFile(scratch(`keys/${name}`), [...pem])),
+      download(`${repository}/${host}/APKINDEX.tar.gz`, scratch("APKINDEX.tar.gz"), signed),
       set("version", output(pipe(run("tar", "-xzOf", scratch("APKINDEX.tar.gz"), "APKINDEX"), run("awk", versionOf)))),
       failUnlessNotEmpty(variable("version"), "the Alpine index has no apk-tools-static"),
-      comment("An .apk is a gzipped tar."),
-      ...unpackedArchive({
-        url: text`${repository}/${host}/apk-tools-static-${variable("version")}.apk`,
-        sha256: newest,
-        file: "apk-tools-static.tar.gz",
-        into: scratch(),
-        only: ["sbin/apk.static"],
-      }),
+      download(text`${repository}/${host}/apk-tools-static-${variable("version")}.apk`, archive, signed),
+      comment("An .apk is a gzipped tar. This one is not verified, so it does not get to create files."),
+      toFile(run("tar", "-xzOf", archive, "sbin/apk.static"), apk),
+      toFile(run("tar", "-xzOf", archive, `sbin/apk.static.SIGN.RSA.sha256.${hostKey}`), scratch("signature")),
+      run("openssl", "dgst", "-sha256", "-verify", scratch(`keys/${hostKey}`), "-signature", scratch("signature"), apk),
+      mode("+x", apk),
       ...(["x64", "aarch64"] as const).flatMap(arch => [
         directory(locations.muslSysroot[arch]),
         run(
-          scratch("sbin/apk.static"),
+          apk,
           ...["--arch", cpuName[arch], "--root", locations.muslSysroot[arch], "--repository", repository],
-          ...[
-            "--allow-untrusted",
-            "--no-cache",
-            "--initdb",
-            "add",
-            "musl-dev",
-            "libc-dev",
-            "linux-headers",
-            "g++",
-            "libstdc++-dev",
-          ],
+          ...["--keys-dir", scratch("keys"), "--no-cache", "--initdb"],
+          ...["add", "musl-dev", "libc-dev", "linux-headers", "g++", "libstdc++-dev"],
         ),
         comment("apk's log has the time of the install in it: with it, no two bakes observe the same sysroot."),
         remove(`${locations.muslSysroot[arch]}/var/log/apk.log`),

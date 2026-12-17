@@ -200,6 +200,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn meaning_of_await_before_token(&mut self) -> AwaitOrYield {
         if self.fn_or_arrow_data_parse.await_is_undecided
             && self.fn_or_arrow_data_parse.allow_await == AwaitOrYield::AllowIdent
+            && !self.is_postfix_update()
             && !self.is_binary_operator()
             && self.is_start_of_expression()
             && !self.is_call_of_await()
@@ -217,6 +218,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && (self.source.path.text.ends_with(b".cjs")
                 || has_text(b"function await(")
                 || has_text(b"function await ("))
+    }
+
+    /// Whether the "++" or "--" belongs to the name before it: "await++" and not "await ++x".
+    fn is_postfix_update(&mut self) -> bool {
+        matches!(self.lexer.token, T::TPlusPlus | T::TMinusMinus)
+            && !self.lexer.has_newline_before
+            && !self.next_token_matches(|p| {
+                !p.lexer.has_newline_before
+                    && !p.is_binary_operator()
+                    && crate::parse::parse_prefix::can_start_operand(p.lexer.token)
+            })
     }
 
     fn meaning_of_await_at_statement_start(&mut self) -> AwaitOrYield {
@@ -281,7 +293,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Result<G::Class, Error> {
         let p = self;
         let mut extends: Option<Expr> = None;
-        let mut has_auto_accessor = false;
         let mut decorators = match class_opts.ts_decorators {
             [] => G::ClassDecorators::None,
             _ => p.written_class_decorators(),
@@ -363,6 +374,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(property) =
                 p.parse_property(js_ast::g::PropertyKind::Normal, &mut opts, None)?
             {
+                let property = properties.push_mut(property);
                 if let Some(starts) = &mut p.starts_for_parse_only {
                     let named_at = match property.class_static_block_ref() {
                         Some(block) => Some(block.loc),
@@ -390,10 +402,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         key.loc,
                         b"Classes cannot contain more than one constructor",
                     );
-                }
-                properties.push(property);
-                if property.kind == G::PropertyKind::AutoAccessor {
-                    has_auto_accessor = true;
                 }
 
                 if opts.ts_decorators.len() > 0 {
@@ -438,6 +446,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let close_brace_loc = p.lexer.loc();
         p.lexer.expect(T::TCloseBrace)?;
 
+        let has_auto_accessor =
+            (properties.iter()).any(|prop| prop.kind == G::PropertyKind::AutoAccessor);
         Ok(G::Class {
             class_name: name,
             extends,

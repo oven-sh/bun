@@ -30,6 +30,9 @@ type Test = Option<RefDataValue>;
 /// Returns `None` outside a test, and in concurrent tests unless `test` names one.
 fn with_sequence<R>(test: Test, f: impl FnOnce(&BunTest, &ExecutionSequence) -> R) -> Option<R> {
     let buntest = bun_test::clone_active_strong()?;
+    if bun_jsc::js_threads::enabled() {
+        buntest.take_expect_calls_of_threads(&buntest.get_current_state_data());
+    }
     test.unwrap_or_else(|| buntest.get_current_state_data()).sequence(&buntest).map(|sequence| f(&buntest, sequence))
 }
 

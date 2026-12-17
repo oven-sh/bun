@@ -564,14 +564,19 @@ pub(crate) fn set_default_timeout(milliseconds: f64) {
 /// Only the type checker looks at `assertType()`. `inject()` returns what Vitest's global setup or config provides, and `bun test` has neither.
 pub(crate) fn return_undefined() {}
 
+/// On a `Thread` of the main thread's realm.
+pub(crate) fn is_on_thread_of_runner() -> bool {
+    jsc::js_threads::enabled() && {
+        let vm = VirtualMachine::get();
+        vm.is_js_thread() && vm.js_thread_group().is_some_and(|group| group.root_is_main_thread())
+    }
+}
+
 /// Reached only from `node:test`, through `$bindgen` rather than the
 /// public `bun:test` module object, whenever a node:test API registers something. Returns 0 outside `bun test`.
 pub(crate) fn file_generation() -> u32 {
-    if jsc::js_threads::enabled() {
-        let vm = VirtualMachine::get();
-        if vm.is_js_thread() && vm.js_thread_group().is_some_and(|group| group.root_is_main_thread()) {
-            return bun_test::FILE_GENERATION_FOR_THREADS.load(Ordering::Acquire);
-        }
+    if is_on_thread_of_runner() {
+        return bun_test::FILE_GENERATION_FOR_THREADS.load(Ordering::Acquire);
     }
     Jest::runner().map_or(0, |runner| {
         runner.node_test_used.set(true);

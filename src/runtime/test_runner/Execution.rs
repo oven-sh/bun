@@ -609,6 +609,9 @@ impl Execution {
         let _g = group_begin!();
 
         debug_assert!(sequence.executing.get());
+        if bun_jsc::js_threads::enabled() {
+            buntest.take_expect_calls_of_threads(&buntest.get_current_state_data());
+        }
         if sequence.pending_matchers.take() > 0 {
             buntest.unclaimed.some_ended.set(true);
         }
@@ -695,6 +698,12 @@ impl Execution {
     }
 
     fn on_sequence_started(buntest: &BunTest, global_this: &JSGlobalObject, sequence: &ExecutionSequence) {
+        if bun_jsc::js_threads::enabled() {
+            let mut calls = super::bun_test::EXPECT_CALLS_OF_THREADS.lock();
+            calls.generation = calls.generation.wrapping_add(1);
+            drop(calls);
+            buntest.take_expect_calls_of_threads(&RefDataValue::Done);
+        }
         let test = sequence.test(buntest);
         if test.is_some_and(|entry| !entry.callback.is_some()) {
             return;

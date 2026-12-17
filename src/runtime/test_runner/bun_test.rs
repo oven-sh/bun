@@ -423,6 +423,16 @@ pub(crate) struct BunTestRoot {
 /// A copy of `BunTestRoot::file_generation` for the main thread's `Thread`s, which cannot reach its runner.
 pub(crate) static FILE_GENERATION_FOR_THREADS: AtomicU32 = AtomicU32::new(0);
 
+/// The `expect()` calls on the main thread's `Thread`s that the runner has not taken yet.
+pub(crate) struct ExpectCallsOfThreads {
+    /// Changes when a test starts, so that a deferred matcher does not count for a later one.
+    pub(crate) generation: u16,
+    pub(crate) count: i32,
+}
+
+pub(crate) static EXPECT_CALLS_OF_THREADS: bun_threading::Guarded<ExpectCallsOfThreads> =
+    bun_threading::Guarded::new(ExpectCallsOfThreads { generation: 0, count: 0 });
+
 impl BunTestRoot {
     pub(crate) fn init() -> BunTestRoot {
         BunTestRoot {
@@ -844,6 +854,16 @@ impl BunTest {
     pub(crate) fn create_vitest_entry(&self, callback: JSValue, timeout: u32) -> SequenceEntryId {
         let cfg = ExecutionEntryCfg { timeout, calling: Calling::Vitest { context: false }, ..Default::default() };
         self.create_sequence_entry(Some(callback), cfg, AddedInPhase::Execution)
+    }
+
+    /// They count for `running`, as those of a callback on this thread do. Otherwise only for the summary.
+    #[inline(never)]
+    pub(crate) fn take_expect_calls_of_threads(&self, running: &RefDataValue) {
+        let count = core::mem::take(&mut EXPECT_CALLS_OF_THREADS.lock().count);
+        match running.sequence(self) {
+            Some(sequence) => sequence.expect_call_count.update(|calls| calls.saturating_add_signed(count)),
+            None => self.reporter.update_summary(|s| s.expectations = s.expectations.saturating_add_signed(count)),
+        }
     }
 
     pub(crate) fn get_current_state_data(&self) -> RefDataValue {

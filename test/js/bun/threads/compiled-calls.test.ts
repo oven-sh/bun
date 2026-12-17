@@ -50,6 +50,7 @@ describe.each([
     "callTakesListAtOneMoment",
     "callWithWordsTakesListAtOneMoment",
     "constructionTakesListAtOneMoment",
+    "nativeConstructionTakesListAtOneMoment",
     "spreadTakesListAtOneMoment",
     "destructuringSeesNoHalfConvertedList",
     "spreadTakesSetAtOneMoment",

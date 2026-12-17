@@ -462,6 +462,10 @@ const cases = {
   callTakesListAtOneMoment: () => useListInRace([4, 60], list => opaque(all(...list))),
   callWithWordsTakesListAtOneMoment: () => useListInRace([3, 60], list => all(0, ...list).slice(1)),
   constructionTakesListAtOneMoment: () => useListInRace([3], list => Reflect.construct(All, list).values),
+  nativeConstructionTakesListAtOneMoment() {
+    const construct = opaque(Reflect.construct);
+    useListInRace([3, 60], list => construct(All, list).values);
+  },
   spreadTakesListAtOneMoment: () =>
     useListInRace(
       [4, 24],

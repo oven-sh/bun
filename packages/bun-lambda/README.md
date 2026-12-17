@@ -55,6 +55,18 @@ export default {
 };
 ```
 
+The body of the `Response` is the result of the invocation.
+
+To fail the invocation, throw an error from `fetch`. Lambda receives the error, so retries, dead-letter queues, and SQS redelivery apply. The function continues to serve later events.
+
+A `Response` with an error status does not fail the invocation. Some frameworks catch an error and return a `Response` with status 500, for example the default error handler of Hono. To fail the invocation, throw the error again from the error handler of the framework. For an HTTP event, the client then receives an empty response with status 500.
+
+```ts
+app.onError(error => {
+  throw error;
+});
+```
+
 ### Step 2: Build the Bun handler
 
 The final step is to upload your Bun handler. You can technically write the handler directly in the console if you wish, but if you want a full development environment, use the Bun toolkit. There are several ways you can choose to build and manage your artifacts, but follow these steps for a simple approach:

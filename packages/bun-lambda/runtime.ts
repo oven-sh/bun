@@ -3,7 +3,7 @@ import type { Server, ServerWebSocket } from "bun";
 
 type Lambda = {
   fetch: (request: Request, server: Server) => Promise<Response | undefined>;
-  error?: (error: unknown) => Promise<Response>;
+  error?: (error: unknown) => Response | void | Promise<Response | void>;
   websocket?: {
     open?: (ws: ServerWebSocket) => Promise<void>;
     message?: (ws: ServerWebSocket, message: string) => Promise<void>;
@@ -115,8 +115,17 @@ function formatError(error: unknown): LambdaError {
   };
 }
 
+// A handler error that is already in the log. sendError() sends the cause and does not log it again.
+class LoggedError {
+  constructor(readonly cause: unknown) {}
+}
+
 async function sendError(type: string, cause: unknown): Promise<void> {
-  console.error(cause);
+  if (cause instanceof LoggedError) {
+    cause = cause.cause;
+  } else {
+    console.error(cause);
+  }
   await fetch(requestId === undefined ? "runtime/init/error" : `runtime/invocation/${requestId}/error`, {
     method: "POST",
     headers: {
@@ -478,6 +487,10 @@ function formatRequest(input: LambdaRequest): Request | undefined {
   return request;
 }
 
+// The handler completed without a Response. Only an HTTP event needs one, so for
+// any other event this does not fail the invocation.
+class NoResponseError extends Error {}
+
 class LambdaServer implements Server {
   #lambda: Lambda;
   #webSockets: Map<string, LambdaWebSocket>;
@@ -525,7 +538,11 @@ class LambdaServer implements Server {
     if (request === undefined) {
       await this.#acceptWebSocket(event.event);
     } else {
-      response = await this.fetch(request);
+      try {
+        response = await this.fetch(request);
+      } catch (cause) {
+        response = await this.#recover(cause, isHttpEvent(event.event));
+      }
       if (response.status === 101) {
         await this.#acceptWebSocket(event.event);
       }
@@ -539,6 +556,29 @@ class LambdaServer implements Server {
       return response.text();
     }
     return formatResponse(response);
+  }
+
+  // The client of an HTTP event gets a Response for an error. Any other event source
+  // only learns of the error when the invocation fails, so the error goes to accept().
+  async #recover(cause: unknown, http: boolean): Promise<Response> {
+    console.error(cause);
+    if (this.#lambda.error !== undefined) {
+      try {
+        const response = await this.#lambda.error(cause);
+        if (http && response instanceof Response) {
+          return response;
+        }
+      } catch (cause) {
+        console.error(cause);
+      }
+    }
+    if (http) {
+      return new Response(null, { status: 500 });
+    }
+    if (cause instanceof NoResponseError) {
+      return new Response();
+    }
+    throw new LoggedError(cause);
   }
 
   async #acceptWebSocket(event: WebSocketEvent): Promise<void> {
@@ -610,17 +650,7 @@ class LambdaServer implements Server {
       if (response === undefined && this.#upgrade !== null) {
         return this.#upgrade;
       }
-      throw new Error("fetch() did not return a Response");
-    } catch (cause) {
-      console.error(cause);
-      if (this.#lambda.error !== undefined) {
-        try {
-          return await this.#lambda.error(cause);
-        } catch (cause) {
-          console.error(cause);
-        }
-      }
-      return new Response(null, { status: 500 });
+      throw new NoResponseError("fetch() did not return a Response");
     } finally {
       this.pendingRequests--;
       this.#upgrade = null;

@@ -609,6 +609,12 @@ function emitDrain(stream: FSStream) {
   }
 }
 
+function failPendingWrite(stream: FSStream, err) {
+  // Writable can have taken over meanwhile, and holds every later chunk of an errored stream that is not destroyed.
+  if (stream[kWriteMonkeyPatchDefense]) stream.destroy(err);
+  else require("internal/streams/destroy").errorOrDestroy(stream, err);
+}
+
 function toBuffer(chunk, encoding) {
   return typeof chunk === "string" ? Buffer.from(chunk, !encoding || encoding === "buffer" ? "utf8" : encoding) : chunk;
 }
@@ -684,7 +690,7 @@ function underscoreWriteFast(this: FSStream, data: any, encoding: any, cb: any) 
         },
         err => {
           if (cb) cb(err);
-          require("internal/streams/destroy").errorOrDestroy(this, err);
+          failPendingWrite(this, err);
         },
       );
       return false;
@@ -758,7 +764,7 @@ function writeFast(this: FSStream, data: any, encoding: any, cb: any) {
           cb(err);
           // Node.js onwriteError: callback AND destroy are both invoked; the
           // callback is additive, not a replacement for the 'error' event.
-          require("internal/streams/destroy").errorOrDestroy(this, err);
+          failPendingWrite(this, err);
         },
       );
       return false; // Indicate backpressure

@@ -441,20 +441,18 @@ describe("WriteStream end()", () => {
 // https://github.com/oven-sh/bun/issues/46172
 describe.concurrent("WriteStream with a custom _write()", () => {
   // The script reports on stderr with `log(value)`, so stdout holds only what reached fd 1.
-  async function run(script: string, fd = "1") {
+  const program = (script: string, fd = "1") =>
+    `const fs = require("fs"), tty = require("tty");
+     const log = value => fs.writeSync(2, value + "\\n");
+     const logCallback = name => e => log(name + " " + (e?.code ?? e?.message ?? "ok"));
+     const closed = () => new Promise(resolve => stream.on("close", resolve));
+     const stream = new tty.WriteStream(${fd});
+     const original = stream._write;
+     stream.on("error", logCallback("error"));
+     (async () => { ${script} })();`;
+  async function run(script: string, fd?: string) {
     await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `const fs = require("fs"), tty = require("tty");
-         const log = value => fs.writeSync(2, value + "\\n");
-         const logCallback = name => e => log(name + " " + (e?.code ?? e?.message ?? "ok"));
-         const closed = () => new Promise(resolve => stream.on("close", resolve));
-         const stream = new tty.WriteStream(${fd});
-         const original = stream._write;
-         stream.on("error", logCallback("error"));
-         (async () => { ${script} })();`,
-      ],
+      cmd: [bunExe(), "-e", program(script, fd)],
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -643,6 +641,44 @@ describe.concurrent("WriteStream with a custom _write()", () => {
   ])("is destroyed when it %s", async (_, fail, log) => {
     const script = `${fail} log(stream.write("c", logCallback("c")));`;
     expect(await run(script)).toEqual({ stdout: "", log: [...log, "c ERR_STREAM_DESTROYED"], exitCode: 0 });
+  });
+
+  // No write is pending where the descriptor blocks: on Windows, and in Node.
+  describe
+    .skipIf(isWindows)
+    .each([
+      `stream.write(chunk)`,
+      `stream._write(chunk)`,
+      `require("stream").Writable.prototype.write.call(stream, chunk)`,
+    ])("when the reader closes while a %s is pending", write => {
+    async function runAndCloseReader(beforeClose: string, afterClose: string) {
+      const script = `const chunk = Buffer.alloc(8 * 1024 * 1024); ${write}; ${beforeClose} log("pending"); ${afterClose}`;
+      const child = spawn(bunExe(), ["-e", program(script)], { stdio: ["ignore", "pipe", "pipe"], env: bunEnv });
+      const closed = once(child, "close");
+      const log: string[] = [];
+      for await (const line of createInterface({ input: child.stderr })) {
+        log.push(line);
+        if (line === "pending") child.stdout.destroy();
+      }
+      return { log, exitCode: (await closed)[0] };
+    }
+    const error = expect.stringMatching(/^error (EPIPE|ENOTCONN|ECONNRESET)$/);
+
+    it("is destroyed if it was stored since", async () => {
+      expect(
+        await runAndCloseReader(
+          `stream._write = (chunk, encoding, callback) => callback(); stream.write("a");`,
+          `await closed(); stream.write("b", logCallback("b"));`,
+        ),
+      ).toEqual({ log: ["pending", error, "b ERR_STREAM_DESTROYED"], exitCode: 0 });
+    });
+
+    it("is not destroyed if there is none", async () => {
+      expect(await runAndCloseReader(``, `process.on("exit", () => log(stream.destroyed));`)).toEqual({
+        log: ["pending", error, "false"],
+        exitCode: 0,
+      });
+    });
   });
 
   it("is not destroyed by 'finish'", async () => {

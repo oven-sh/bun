@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e891b0f421917c35a7616c8dcea3ba0041a7a6f259ab46338fa56967a664680f.
+// Written against that file with the SHA-256 9f1306e11ba34c189ede8ff52ca6378b627ab59b9c3752f598d7d883739cfc90.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -770,6 +770,12 @@ function emitDrain(stream: $Node.WriteStream) {
   }
 }
 
+function failPendingWrite(stream: $Node.WriteStream, err: Error) {
+  // Writable can have taken over meanwhile, and holds every later chunk of an errored stream that is not destroyed.
+  if (stream[kWriteMonkeyPatchDefense]) stream.destroy(err);
+  else require("internal/streams/destroy").errorOrDestroy(stream, err);
+}
+
 function toBuffer(chunk: unknown, encoding: string) {
   return typeof chunk === "string"
     ? Buffer.from(chunk, (!encoding || encoding === "buffer" ? "utf8" : encoding) as BufferEncoding)
@@ -846,7 +852,7 @@ function underscoreWriteFast(this: $Node.WriteStream, data: Buffer, encoding: st
         },
         err => {
           if (cb) cb(err);
-          require("internal/streams/destroy").errorOrDestroy(this, err);
+          failPendingWrite(this, err);
         },
       );
       return false;
@@ -930,7 +936,7 @@ function writeFast(
           cb(err);
           // Node.js onwriteError: callback AND destroy are both invoked; the
           // callback is additive, not a replacement for the 'error' event.
-          require("internal/streams/destroy").errorOrDestroy(this, err);
+          failPendingWrite(this, err);
         },
       );
       return false; // Indicate backpressure

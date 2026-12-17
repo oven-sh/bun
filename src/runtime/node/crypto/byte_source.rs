@@ -9,9 +9,9 @@ use bun_alloc::AllocError;
 use bun_base64::Alphabet;
 use bun_core::strings::{self, CodeUnits};
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
-use bun_core::{EncodedSlice, RacyBytes, SensitiveBytes, secure_zero_uninit};
+use bun_core::{EncodedSlice, RacyBytes, SensitiveBytes, StringView, secure_zero_uninit};
 use bun_crypto::decode_base64;
-use bun_jsc::bindgen::{BufferSource, JsHeap, JsLocal, JsScope, Result, StringOrJsBytes};
+use bun_jsc::bindgen::{BufferSource, JsHeap, JsLocal, JsScope, Result};
 use bun_jsc::js_array_buffer::BorrowedBytes;
 use bun_jsc::{JSArrayBufferView, JSString, JSStringView};
 use bun_simdutf_sys::simdutf::{self, WithUtf8Len};
@@ -424,22 +424,16 @@ fn ill_formed_utf16_to_utf8(mut text: &[u16], mut utf8: BorrowedCursor<'_, u8>) 
 pub(super) enum Bytes<'h, 'a> {
     Buffer(BorrowedBytes<'h, 'a>),
     Text(JSStringView<'a>),
+    Ascii(StringView<'a>),
     Borrowed(&'h [u8]),
     Owned(SensitiveBytes),
 }
 
-impl<'h, 'a> Bytes<'h, 'a> {
-    pub(super) fn from_argument(
-        heap: &'h JsHeap<'a>,
-        input: &'h StringOrJsBytes<'a>,
-    ) -> core::result::Result<Self, AllocError> {
-        let text = match input {
-            StringOrJsBytes::String(text) => text,
-            StringOrJsBytes::Bytes(bytes) => return Ok(Self::Borrowed(bytes.get(heap))),
-        };
+impl<'a> Bytes<'_, 'a> {
+    pub(super) fn from_view(text: StringView<'a>) -> core::result::Result<Self, AllocError> {
         let units = text.to_encoded_slice();
         if is_encoded_as(units, Encoding::Utf8) {
-            return Ok(Self::Borrowed(text.latin1()));
+            return Ok(Self::Ascii(text));
         }
         to_utf8(units).map(Self::Owned)
     }
@@ -482,6 +476,7 @@ impl<'h, 'a> Bytes<'h, 'a> {
         match self {
             Self::Buffer(buffer) => buffer.as_slice(),
             Self::Text(text) => text.byte_slice(),
+            Self::Ascii(text) => text.latin1(),
             Self::Borrowed(bytes) => bytes,
             Self::Owned(bytes) => bytes,
         }

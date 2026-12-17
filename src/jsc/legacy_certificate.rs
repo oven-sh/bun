@@ -8,6 +8,7 @@ use bun_boringssl_sys::{
     ValidityBound, X509, X509_NAME,
 };
 use bun_collections::StringArrayHashMap;
+use bun_collections::smallvec::SmallVec;
 use bun_core::EncodedSlice;
 use bun_core::fmt::hex_byte_upper;
 use bun_core::vec::try_concat;
@@ -21,9 +22,11 @@ use crate::{JSGlobalObject, JSObject, JSString, JSValue, JsResult};
 /// A DNS name that matches no host, so `tls.checkServerIdentity()` does not fall back to the common name.
 const MALFORMED_SUBJECT_ALT_NAME: &[u8] = b"DNS:";
 
+type Entries<T> = StringArrayHashMap<SmallVec<[T; 1]>>;
+
 fn create_record<'a, T>(
     heap: &JsHeap<'a>,
-    entries: &StringArrayHashMap<Vec<T>>,
+    entries: &Entries<T>,
     create: impl Fn(&[T]) -> Result<'a, JsLocal<'a>>,
 ) -> Result<'a, JsLocal<'a, JSObject>> {
     let record = heap.create_object_without_prototype();
@@ -44,7 +47,7 @@ fn create_text<'a>(heap: &JsHeap<'a>, text: &[u8], charset: Charset) -> Result<'
 }
 
 fn create_x509_name<'a>(heap: &JsHeap<'a>, name: &X509_NAME) -> Result<'a, JsLocal<'a, JSObject>> {
-    let mut attributes = StringArrayHashMap::<Vec<_>>::default();
+    let mut attributes = Entries::default();
     for entry in name.entries() {
         if let (Some(key), Some(value)) = (x509::attribute_type(entry), entry.value_to_utf8()) {
             attributes.entry_ref(&key).or_default().push(value);
@@ -58,7 +61,7 @@ fn create_x509_name<'a>(heap: &JsHeap<'a>, name: &X509_NAME) -> Result<'a, JsLoc
 }
 
 fn create_info_access<'a>(heap: &JsHeap<'a>, cert: &X509) -> Result<'a, JsLocal<'a>> {
-    let mut methods = StringArrayHashMap::<Vec<_>>::default();
+    let mut methods = Entries::default();
     let ok = x509::for_each_info_access(cert, |method, location| {
         let key = try_concat(&[method, b" - ", location.prefix.as_bytes()])?;
         let locations = methods.entry_ref(&key).or_default();

@@ -12,9 +12,7 @@ use bun_core::vec::BorrowedCursor;
 use bun_crypto::digest::{MAX_HKDF_INFO_LENGTH, max_hkdf_length};
 use bun_crypto::key::SecretKey;
 use bun_crypto::{ErrorQueue, OpensslError};
-use bun_jsc::bindgen::{
-    Callable, JsBytes, JsHeap, JsLocal, JsScope, Result, StringOrJsBytes, to_js,
-};
+use bun_jsc::bindgen::{Callable, JsBytes, JsHeap, JsLocal, JsScope, Result, to_js};
 use bun_jsc::virtual_machine::synthetic_allocation_limit;
 use bun_jsc::{ArrayBuffer, ErrorCode, JSValue};
 use bun_ptr::RefPtr;
@@ -26,7 +24,7 @@ use super::util::{
     Buffer, Text, check_size_int32, digest_by_name, error_with_code, incompatible_option_pair,
     invalid_key_length,
 };
-use crate::generated_bindgen::node_crypto_binding::ScryptOptions;
+use crate::generated_bindgen::node_crypto_binding::{ScryptOptions, TextOrBuffer};
 
 type KdfResult = core::result::Result<SensitiveBytes, OpensslError>;
 
@@ -181,16 +179,17 @@ enum PasswordKdf {
     Scrypt(ScryptParams),
 }
 
-fn copy_input<'a>(
-    heap: &JsHeap<'a>,
-    input: StringOrJsBytes<'a>,
+fn read_input<'h, 'a>(
+    heap: &'h JsHeap<'a>,
+    input: TextOrBuffer<'a>,
     size_error: &str,
-) -> Result<'a, SensitiveBytes> {
-    let bytes = Bytes::from_argument(heap, &input)?;
+) -> Result<'a, Bytes<'h, 'a>> {
+    let bytes = match input {
+        TextOrBuffer::Text(text) => Bytes::from_view(text)?,
+        TextOrBuffer::Buffer(buffer) => Bytes::Buffer(buffer.borrow_bytes(heap)),
+    };
     check_size_int32(heap, bytes.len(), size_error)?;
-    let copy = bytes.into_owned()?;
-    heap.release(input)?;
-    Ok(copy)
+    Ok(bytes)
 }
 
 impl PasswordKdf {
@@ -215,33 +214,33 @@ impl PasswordKdf {
     fn run_sync<'a>(
         self,
         cx: &mut JsScope<'a>,
-        password: JsBytes<'a>,
-        salt: JsBytes<'a>,
+        password: TextOrBuffer<'a>,
+        salt: TextOrBuffer<'a>,
         keylen: u32,
     ) -> Result<'a, Buffer<'a>> {
         let heap = &cx.heap;
-        let (password, salt) = (password.get(heap), salt.get(heap));
-        check_size_int32(heap, password.len(), "pass is too large")?;
-        check_size_int32(heap, salt.len(), "salt is too large")?;
+        let password = read_input(heap, password, "pass is too large")?;
+        let salt = read_input(heap, salt, "salt is too large")?;
         let _clear = ClearErrorOnReturn::new();
         let key = heap.create_sensitive_buffer_with(keylen as usize, |out| {
-            self.derive(password, salt, out)
+            self.derive(password.as_slice(), salt.as_slice(), out)
         })?;
+        drop((password, salt));
         key.ok_or_else(|| cx.crypto_error(&ErrorQueue::take_stack_only(), self.failure_message()))
     }
 
     fn schedule<'a>(
         self,
         cx: &mut JsScope<'a>,
-        password: StringOrJsBytes<'a>,
-        salt: StringOrJsBytes<'a>,
+        password: TextOrBuffer<'a>,
+        salt: TextOrBuffer<'a>,
         keylen: u32,
         callback: JsLocal<'a, Callable>,
     ) -> Result<'a, ()> {
         let job = PasswordKdfJob {
             kdf: self,
-            password: copy_input(&cx.heap, password, "pass is too large")?,
-            salt: copy_input(&cx.heap, salt, "salt is too large")?,
+            password: read_input(&cx.heap, password, "pass is too large")?.into_owned()?,
+            salt: read_input(&cx.heap, salt, "salt is too large")?.into_owned()?,
             length: keylen as usize,
         };
         job.schedule(cx, callback);
@@ -272,8 +271,8 @@ impl CryptoJob for PasswordKdfJob {
 
 pub(crate) fn pbkdf2<'a>(
     cx: &mut JsScope<'a>,
-    password: StringOrJsBytes<'a>,
-    salt: StringOrJsBytes<'a>,
+    password: TextOrBuffer<'a>,
+    salt: TextOrBuffer<'a>,
     iterations: u32,
     keylen: u32,
     digest: Text<'a>,
@@ -290,8 +289,8 @@ pub(crate) fn pbkdf2<'a>(
 /// `pbkdf2(password, salt, iterations, keylen, callback)`: Node reports the digest as missing.
 pub(crate) fn pbkdf2_without_digest<'a>(
     cx: &mut JsScope<'a>,
-    _: StringOrJsBytes<'a>,
-    _: StringOrJsBytes<'a>,
+    _: TextOrBuffer<'a>,
+    _: TextOrBuffer<'a>,
     _: u32,
     _: u32,
     _: JsLocal<'a, Callable>,
@@ -301,8 +300,8 @@ pub(crate) fn pbkdf2_without_digest<'a>(
 
 pub(crate) fn pbkdf2_sync<'a>(
     cx: &mut JsScope<'a>,
-    password: JsBytes<'a>,
-    salt: JsBytes<'a>,
+    password: TextOrBuffer<'a>,
+    salt: TextOrBuffer<'a>,
     iterations: u32,
     keylen: u32,
     digest: Text<'a>,
@@ -354,8 +353,8 @@ fn parse_scrypt_params<'a>(heap: &JsHeap<'a>, options: &ScryptOptions) -> Result
 
 pub(crate) fn scrypt<'a>(
     cx: &mut JsScope<'a>,
-    password: StringOrJsBytes<'a>,
-    salt: StringOrJsBytes<'a>,
+    password: TextOrBuffer<'a>,
+    salt: TextOrBuffer<'a>,
     keylen: u32,
     options: &ScryptOptions,
     callback: JsLocal<'a, Callable>,
@@ -369,8 +368,8 @@ pub(crate) fn scrypt<'a>(
 
 pub(crate) fn scrypt_with_defaults<'a>(
     cx: &mut JsScope<'a>,
-    password: StringOrJsBytes<'a>,
-    salt: StringOrJsBytes<'a>,
+    password: TextOrBuffer<'a>,
+    salt: TextOrBuffer<'a>,
     keylen: u32,
     callback: JsLocal<'a, Callable>,
 ) -> Result<'a, ()> {
@@ -380,8 +379,8 @@ pub(crate) fn scrypt_with_defaults<'a>(
 
 pub(crate) fn scrypt_sync<'a>(
     cx: &mut JsScope<'a>,
-    password: JsBytes<'a>,
-    salt: JsBytes<'a>,
+    password: TextOrBuffer<'a>,
+    salt: TextOrBuffer<'a>,
     keylen: u32,
     options: &ScryptOptions,
 ) -> Result<'a, Buffer<'a>> {

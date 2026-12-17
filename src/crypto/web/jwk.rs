@@ -59,7 +59,11 @@ impl KeyOps {
         // So the holes of a sparse array take no memory.
         self.has_obvious_duplicate =
             (self.unknown.last()).is_some_and(|it| it.eq_code_units(&name));
-        self.unknown.try_reserve(1).map_err(|_| AllocError)?;
+        let len = self.unknown.len();
+        if len == self.unknown.capacity() {
+            // By half, so that it is more often refused before the engine is, which aborts.
+            (self.unknown.try_reserve_exact(len / 2 + 4)).map_err(|_| AllocError)?;
+        }
         self.unknown.push(name);
         Ok(())
     }

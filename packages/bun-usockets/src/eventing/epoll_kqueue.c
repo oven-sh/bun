@@ -399,6 +399,10 @@ static void us_internal_dispatch_ready_polls(struct us_loop_t *loop) {
 static void us_internal_drain_ready_polls(struct us_loop_t *loop) {
     int drain_count = 48;
     while (UNLIKELY(loop->num_ready_polls == LIBUS_MAX_READY_POLLS) && --drain_count != 0 && loop->num_polls > 0) {
+        /* Not ahead of the first three: polls that are only full of what it accepted last would stay full, and timers would wait for all 48. */
+        if (drain_count < 45) {
+            us_loop_accept_backlogs(loop);
+        }
 #ifdef LIBUS_USE_EPOLL
         static const struct timespec zero = {0, 0};
         loop->num_ready_polls = bun_epoll_pwait2(loop->fd, loop->ready_polls, LIBUS_MAX_READY_POLLS, &zero);
@@ -411,7 +415,6 @@ static void us_internal_drain_ready_polls(struct us_loop_t *loop) {
             loop->num_ready_polls = 0;
             break;
         }
-        us_internal_allot_accept_time(loop, 0);
         us_internal_dispatch_ready_polls(loop);
     }
 }

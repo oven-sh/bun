@@ -365,9 +365,10 @@ static void us_internal_init_listen_socket(struct us_listen_socket_t *ls,
     ls->deferred_accept = 0;
     ls->accept_paused = (options & LIBUS_SOCKET_OPEN_PAUSED) && !ssl_ctx;
     ls->shared = 0;
+    ls->is_backlogged = 0;
 
-    if (!group->loop->data.last_poll_ns) {
-        group->loop->data.last_poll_ns = us_internal_monotonic_ns();
+    if (!group->loop->data.work_start_ns) {
+        group->loop->data.work_start_ns = us_internal_monotonic_ns();
     }
 
     /* Link into the group so close_all() / test-isolation can find it. */
@@ -480,6 +481,9 @@ void us_listen_socket_close(struct us_listen_socket_t *ls) {
             if (*pp == ls) { *pp = ls->next; break; }
         }
         ls->next = NULL;
+        for (struct us_listen_socket_t **pp = &loop->data.backlogged_head; *pp; pp = &(*pp)->next_backlogged) {
+            if (*pp == ls) { *pp = ls->next_backlogged; break; }
+        }
         us_internal_group_maybe_unlink(group);
 
         /* Link this socket to the close-list and let it be deleted after this iteration */

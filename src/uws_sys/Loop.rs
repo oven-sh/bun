@@ -307,6 +307,12 @@ impl Loop {
         unsafe { c::us_loop_run_bun_tick(self, timespec, now_ns) };
     }
 
+    /// Once per iteration, behind the timers: what arrives while it runs is seen before they run again.
+    pub fn accept_backlogs(&self) {
+        // SAFETY: as in `tick_with_timeout`.
+        unsafe { c::us_loop_accept_backlogs(self) };
+    }
+
     /// `us_socket_group_close_all()` on every group currently linked to this
     /// loop — covers Listener/App-owned groups that `RareData`'s static field
     /// list doesn't enumerate. Returns whether any group was linked.
@@ -388,6 +394,7 @@ mod c {
             timeout_ms: Option<&Timespec>,
             now_ns: u64,
         );
+        pub(super) fn us_loop_accept_backlogs(loop_: &Loop);
         /// What `loop_post` does once per tick, for a loop that has stopped.
         ///
         /// SAFETY: no frame that holds a closed socket resumes.

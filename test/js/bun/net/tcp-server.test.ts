@@ -1,6 +1,6 @@
 import { connect, listen, Socket, SocketHandler, TCPSocketListener } from "bun";
 import { getEventLoopStats } from "bun:internal-for-testing";
-import { describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
   bunEnv,
   bunExe,
@@ -16,6 +16,7 @@ import {
   tls,
 } from "harness";
 import { once } from "node:events";
+import { stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -361,7 +362,7 @@ const count = 100;
 const smallest = 32;
 const isSlowBuild = isDebug || isASAN;
 // Four times this is more than `outlast` takes for a quick iteration.
-const stall = isSlowBuild ? 150 : 60;
+const stall = isSlowBuild ? 150 : 50;
 
 /** An immediate that an immediate schedules has a poll ahead of it. */
 async function quickIterations(iterations: number) {
@@ -375,14 +376,14 @@ async function slowIteration(ms: number) {
 
 /** Takes more than the 50 ms in which a batch takes whatever comes, and more than `ms`. */
 function outlast(ms = 0) {
-  const end = performance.now() + Math.max(60, ms);
+  const end = performance.now() + Math.max(52, ms);
   while (performance.now() < end);
 }
 
 /** A batch that has to go far gets four times a slow iteration. A process that loses the CPU needs a slower one. */
 async function expectWithEnoughTime<T>(attempt: (slow: number) => Promise<T>, expected: T) {
   let result: T | undefined;
-  for (const slow of isSlowBuild ? [150, 450] : [60, 200, 450]) {
+  for (const slow of isSlowBuild ? [150, 450] : [45, 200, 450]) {
     if (Bun.deepEquals((result = await attempt(slow)), expected)) break;
   }
   expect(result).toEqual(expected);
@@ -395,17 +396,34 @@ async function expectSmallest(attempt: () => Promise<number>) {
   expect(least).toBe(smallest);
 }
 
+async function terminate(clients: Promise<Socket>[]) {
+  for (const client of await Promise.allSettled(clients)) {
+    if (client.status === "fulfilled") client.value.terminate();
+  }
+}
+
+/** A client of `address` whose failure rejects. */
+function connectTo(address: object, reject: Reject) {
+  const client = Bun.connect({
+    ...(address as Address),
+    socket: { data() {}, close: (_, error) => reject(error ?? new Error("closed in the queue")) },
+  });
+  client.catch(reject);
+  return client;
+}
+
 type Address = { unix: string };
 type Connect = (count: number) => void;
-type Queue = (connect: Connect, address: Address, fail: (error: Error) => void) => unknown;
+type Queue = (connect: Connect) => unknown;
 type Open = { batch: number; nth: number; connect: Connect };
 
-/** How many connections a listener accepts each time before the event loop goes on. */
+/** How many connections a listener accepts each time before immediates run. */
 async function batchSizes(transport: string, queue: Queue, onOpen: (open: Open) => unknown, listenOptions?: object) {
   using dir = tempDir("accept-queue", {});
   const sizes: number[] = [];
   const clients: Promise<Socket>[] = [];
   const allAccepted = Promise.withResolvers<void>();
+  const failed = allAccepted.promise.then(() => new Promise<never>(() => {}));
   let accepted = 0;
   let nth = 0;
   const unix = join(String(dir), "s");
@@ -432,25 +450,16 @@ async function batchSizes(transport: string, queue: Queue, onOpen: (open: Open) 
   const address = (transport === "unix" ? { unix } : { hostname: "127.0.0.1", port: (server as any).port }) as Address;
   // Each call runs connect(2) before it returns, so the connection is queued without a turn of the event loop.
   function connect(count: number) {
-    for (let i = 0; i < count; i++) {
-      const client = Bun.connect({
-        ...address,
-        socket: { data() {}, close: (_, error) => allAccepted.reject(error ?? new Error("closed in the queue")) },
-      });
-      client.catch(allAccepted.reject);
-      clients.push(client);
-    }
+    for (let i = 0; i < count; i++) clients.push(connectTo(address, allAccepted.reject));
   }
   try {
     // The loop forgets half of a slow iteration with each one after it.
     await quickIterations(24);
-    await queue(connect, address, allAccepted.reject);
+    await Promise.race([queue(connect), failed]);
     await allAccepted.promise;
     return sizes;
   } finally {
-    for (const client of await Promise.allSettled(clients)) {
-      if (client.status === "fulfilled") client.value.terminate();
-    }
+    await terminate(clients);
   }
 }
 
@@ -468,15 +477,11 @@ const queueFor =
     Bun.sleepSync(ms);
   };
 
+const slowFirst = ({ nth }: Open) => nth === 1 && outlast();
+
 describe.each(["tcp", "unix"])("a long %s accept queue", transport => {
   it("is taken in batches when its handlers are slow", async () => {
-    await expectSmallest(() =>
-      firstBatch(
-        transport,
-        connect => connect(count),
-        ({ nth }) => nth === 1 && outlast(),
-      ),
-    );
+    await expectSmallest(() => firstBatch(transport, connect => connect(count), slowFirst));
   });
 
   it("is not held to the smallest batch when they are not", async () => {
@@ -493,13 +498,33 @@ describe.each(["tcp", "unix"])("a long %s accept queue", transport => {
     expect(most).toBeGreaterThan(smallest);
   });
 
+  it("is not held to what was queued either", async () => {
+    let most = 0;
+    for (let attempt = 0; attempt < 20 && most <= smallest + 3; attempt++) {
+      const inThePoll = Promise.withResolvers<number>();
+      let accepted = 0;
+      await firstBatch(
+        transport,
+        connect => {
+          setTimeout(() => inThePoll.resolve(accepted));
+          connect(smallest + 2);
+          // So that the timer is due.
+          Bun.sleepSync(2);
+        },
+        ({ nth, connect }) => (accepted = nth) >= smallest && nth < 50 && connect(1),
+      );
+      most = Math.max(most, await inThePoll.promise);
+    }
+    expect(most).toBeGreaterThan(smallest + 3);
+  });
+
   // Only a kernel that tells the length of the queue lets a round be what it found. Elsewhere it is a whole backlog.
   const knowsLength = isFreeBSD || ((isLinux || isAndroid) && transport === "tcp");
 
-  // The round after the smallest batch has 68 connections. The next has to be shorter than 68 less an eighth.
+  // The first round is the 67 behind the 33rd connection. The next has to be shorter than 67 less an eighth.
   it.each([
-    [59, count + 59],
-    [60, knowsLength ? count : count + 60],
+    [58, count + 58],
+    [59, knowsLength ? count : count + 59],
   ])("after slow iterations, with %d more arriving, is taken up to the %dth", async (arrivals, expected) => {
     await expectWithEnoughTime(
       slow =>
@@ -519,7 +544,7 @@ describe.each(["tcp", "unix"])("a long %s accept queue", transport => {
           if (nth === 1) outlast();
           if (nth > smallest && nth % 20) connect(1);
         }),
-      knowsLength ? count : smallest + 512,
+      1 + (knowsLength ? count : smallest + 512),
     );
   });
 });
@@ -574,17 +599,21 @@ describe("the time for an accept queue", () => {
     await expectSmallest(() => slowBatch(stall, before, quick, {}));
   });
 
-  it("is not there for a slow iteration when the loop has slept since the last", async () => {
+  it.each([
+    ["what was ahead of a sleep", 4 * stall, 5],
+    ["a sleep", 0, 2 * stall],
+  ])("leaves out %s", async (_, before, sleep) => {
     await expectSmallest(() =>
       firstBatch(
         "tcp",
         async connect => {
-          await slowIteration(2 * stall);
-          await Bun.sleep(5);
+          await slowIteration(before);
+          await Bun.sleep(sleep);
+          await quickIterations(1);
           connect(count);
           Bun.sleepSync(stall);
         },
-        ({ nth }) => nth === 1 && outlast(),
+        slowFirst,
       ),
     );
   });
@@ -609,7 +638,7 @@ describe("the time for an accept queue", () => {
   });
 
   it("is not there for TLS handshakes", async () => {
-    expect(await firstBatch("tcp", queueFor(stall), ({ nth }) => nth === 1 && outlast(), { tls })).toBe(smallest);
+    expect(await firstBatch("tcp", queueFor(stall), slowFirst, { tls })).toBe(smallest);
   });
 
   it("is not there while TLS handshakes wait for their turn", async () => {
@@ -624,29 +653,78 @@ describe("the time for an accept queue", () => {
       socket: { open: () => void (++opens === handshakes && opened.resolve()), handshake() {}, data() {} },
     });
     const clients = Array.from({ length: handshakes }, () =>
-      Bun.connect({
-        hostname: "127.0.0.1",
-        port: server.port,
-        socket: { data() {}, close: (_, error) => opened.reject(error ?? new Error("closed in the queue")) },
-      }),
+      connectTo({ hostname: "127.0.0.1", port: server.port }, opened.reject),
     );
     try {
       const [sockets] = await Promise.all([Promise.all(clients), opened.promise]);
       const size = await firstBatch(
         "tcp",
-        (...args) => {
+        connect => {
           // The first byte of a ClientHello.
           for (const socket of sockets) socket.write("\x16");
-          return queueFor(stall)(...args);
+          return queueFor(stall)(connect);
         },
-        ({ nth }) => nth === 1 && outlast(),
+        slowFirst,
       );
       expect(size).toBe(smallest);
     } finally {
-      for (const client of await Promise.allSettled(clients)) {
-        if (client.status === "fulfilled") client.value.terminate();
-      }
+      await terminate(clients);
     }
+  });
+
+  it("doesn't come out of the 50 ms of the next batch", async () => {
+    let most = 0;
+    for (let attempt = 0; attempt < 5 && most <= smallest + 8; attempt++) {
+      const inTheNextPoll = Promise.withResolvers<number>();
+      let [start, accepted] = [0, 0];
+      const sizes = await batchSizes(
+        "tcp",
+        async connect => {
+          await slowIteration(stall);
+          start = performance.now();
+          connect(count);
+        },
+        () => {
+          if (++accepted === 1) (setTimeout(Bun.sleepSync, 0, 30), outlast());
+          if (accepted !== smallest + 1) return;
+          setTimeout(() => inTheNextPoll.resolve(accepted - smallest - 1));
+          outlast(2 * (performance.now() - start));
+        },
+      );
+      if (sizes[0] === smallest + 1) most = await inTheNextPoll.promise;
+    }
+    expect(most).toBeGreaterThan(smallest + 8);
+  });
+
+  it.each([
+    ["is there ahead of the poll for a listener that had it in the last iteration", count, isWindows ? 0 : 50],
+    ["is not there for one that has emptied its queue in the poll", 1, 0],
+  ])("%s", async (_, first, expected) => {
+    await expectWithEnoughTime(async slow => {
+      const aheadOfThePoll = Promise.withResolvers<number>();
+      let accepted = 0;
+      await batchSizes(
+        // Where only accept() tells that the queue is empty.
+        "unix",
+        async connect => {
+          await slowIteration(slow);
+          connect(first);
+          Bun.sleepSync(slow);
+          await aheadOfThePoll.promise;
+        },
+        ({ connect }) => {
+          if (++accepted === first) {
+            setTimeout(() => {
+              connect(50);
+              Bun.sleepSync(slow);
+              setImmediate(() => aheadOfThePoll.resolve(accepted - first));
+            });
+          }
+          if (accepted === 1 || accepted === first) outlast();
+        },
+      );
+      return await aheadOfThePoll.promise;
+    }, expected);
   });
 
   /** What is written to the result makes `data` run in the next poll. */
@@ -655,13 +733,7 @@ describe("the time for an accept queue", () => {
     const server = stack.use(
       Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: () => opened.resolve(), data } }),
     );
-    const client = stack.use(
-      await Bun.connect({
-        hostname: "127.0.0.1",
-        port: server.port,
-        socket: { data() {}, close: (_, error) => opened.reject(error ?? new Error("closed in the queue")) },
-      }),
-    );
+    const client = stack.use(await connectTo({ hostname: "127.0.0.1", port: server.port }, opened.reject));
     await opened.promise;
     return client;
   }
@@ -674,139 +746,200 @@ describe("the time for an accept queue", () => {
       return await firstBatch(
         "tcp",
         async connect => {
-          client.write("1");
-          Bun.sleepSync(slow);
           // A poll can't sleep after an immediate or with a timer due. Timers run between this handler and the next poll.
+          client.write("1");
           await data.promise;
           connect(count);
           Bun.sleepSync(slow);
         },
-        ({ nth }) => nth === 1 && outlast(),
+        ({ nth }) => nth === 1 && (setTimeout(Bun.sleepSync, 0, slow), outlast()),
       );
     }, count);
   });
 
-  /** The batch of another listener is ahead in the poll, and takes `times` as long as the wait of the queue. */
-  async function behindListener(ms: number, before: number, times: number) {
-    let start = 0;
-    let client: Promise<Socket> | undefined;
-    using ahead = Bun.listen({
-      hostname: "127.0.0.1",
-      port: 0,
-      socket: { open: () => Bun.sleepSync(times * (performance.now() - start)), data() {} },
-    });
+  it("doesn't let timers run over what has arrived in it", async () => {
+    await expectWithEnoughTime(
+      async slow => {
+        using stack = new DisposableStack();
+        const events: string[] = [];
+        const all = Promise.withResolvers<void>();
+        const note = (event: string) => events.push(event) === 3 && all.resolve();
+        const client = await openConnection(stack, () => note("data"));
+        await firstBatch("tcp", queueFor(slow), ({ nth }) => {
+          if (nth === 1) outlast();
+          if (nth !== smallest + 1) return;
+          setTimeout(note, 1, "timer");
+          client.write("1");
+          stat(import.meta.path).then(() => note("thread pool"), all.reject);
+          outlast();
+        });
+        await all.promise;
+        return events;
+      },
+      ["thread pool", "data", "timer"],
+    );
+  });
+
+  /** Two listeners have a queue. How many the one accepts whose turn comes after `ahead` has run in the other. */
+  async function behindListener(slow: number, ahead: (time: number, later: TCPSocketListener) => unknown) {
+    using stack = new DisposableStack();
+    const done = Promise.withResolvers<number>();
+    const accepted = [0, 0];
+    let [first, start, batches, batchStart] = [-1, 0, 0, 0];
+    const servers = accepted.map((_, i) =>
+      stack.use(
+        Bun.listen({
+          hostname: "127.0.0.1",
+          port: 0,
+          socket: {
+            open() {
+              const nth = ++accepted[i];
+              if (nth === 1) {
+                if (!batchStart) setImmediate(() => done.resolve(accepted[first < 0 ? 0 : 1 - first]));
+                batchStart = performance.now();
+                outlast();
+              } else if (nth === smallest) {
+                batches += performance.now() - batchStart;
+              } else if (nth > smallest && first < 0) {
+                first = i;
+                ahead(4 * (performance.now() - start - batches) - batches, servers[1 - i]);
+              }
+            },
+            data() {},
+          },
+        }),
+      ),
+    );
+    await quickIterations(24);
+    Bun.sleepSync(slow);
+    start = performance.now();
+    await quickIterations(1);
+    const clients = servers.flatMap(({ port }) =>
+      Array.from({ length: smallest + 8 }, () => connectTo({ hostname: "127.0.0.1", port }, done.reject)),
+    );
+    Bun.sleepSync(slow);
     try {
-      return await firstBatch(
-        "tcp",
-        async connect => {
-          Bun.sleepSync(before);
-          start = performance.now();
-          await quickIterations(1);
-          client = Bun.connect({ hostname: "127.0.0.1", port: ahead.port, socket: { data() {} } });
-          connect(count);
-          Bun.sleepSync(ms);
-        },
-        ({ nth }) => nth === 1 && outlast(),
-      );
+      return await done.promise;
     } finally {
-      (await client)?.terminate();
+      await terminate(clients);
     }
   }
 
-  // epoll reports in the order of arrival.
-  describe.skipIf(!isLinux)("behind another listener", () => {
-    it("is there when that one has used up its own", async () => {
-      await expectWithEnoughTime(slow => behindListener(slow, slow / 2, 4), count);
-    });
-
-    it("is not there when that one took twice as long", async () => {
-      expect(await behindListener(stall / 2, stall / 2, 9)).toBe(smallest);
-    });
-
-    it("is not there for one slow iteration", async () => {
-      await expectSmallest(() => behindListener(stall, 0, 0));
-    });
+  it("is there behind a listener that has used up its own", async () => {
+    await expectWithEnoughTime(slow => behindListener(slow, time => outlast(time)), smallest + 8);
   });
 
-  it.skipIf(!isLinux)(
-    "is there when the loop polls again at once because more was ready than fits a poll",
-    async () => {
-      const perPoll = 1024;
-      let reads = 0;
-      let onRead = () => {};
-      const sockets: Socket[] = [];
-      const socket = { open: (socket: Socket) => void sockets.push(socket), data: () => onRead() };
-      using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket });
-      try {
-        // Both ends of each connection make two full polls.
-        while (sockets.length < 2 * perPoll) {
-          await Promise.all(
-            Array.from({ length: 256 }, () => Bun.connect({ hostname: "127.0.0.1", port: server.port, socket })),
-          );
-          while (sockets.length % 512) await quickIterations(1);
-        }
-        await expectWithEnoughTime(
-          slow =>
-            firstBatch(
-              "tcp",
-              async connect => {
-                const queued = Promise.withResolvers<void>();
-                reads = 0;
-                onRead = () => {
-                  if (++reads % perPoll) return;
-                  if (reads > perPoll) connect(count);
-                  Bun.sleepSync(slow);
-                  if (reads > perPoll) queued.resolve();
-                };
-                for (const socket of sockets) socket.write("1");
-                await queued.promise;
-              },
-              ({ nth }) => nth === 1 && outlast(),
-            ),
-          count,
-        );
-      } finally {
-        for (const socket of sockets) socket.terminate();
-      }
-    },
-  );
+  it("is not there behind one that took twice as long", async () => {
+    expect(await behindListener(stall, time => outlast(2 * time + 20))).toBe(smallest);
+  });
 
-  it("leaves out what the loop slept, and what was ahead of that", async () => {
-    await expectSmallest(async () => {
-      await using stack = new AsyncDisposableStack();
-      return await firstBatch(
-        "tcp",
-        async (_, address, fail) => {
-          // A loop that sleeps can't say so, and it has to be asleep when the connection comes.
-          const script = `Bun.sleepSync(${2 * stall + 200}); Bun.connect({ ...${JSON.stringify(address)}, socket: { data() {} } })`;
-          const proc = Bun.spawn({
-            cmd: [bunExe(), "-e", script],
-            env: bunEnv,
-            stdio: ["ignore", "ignore", "inherit"],
-          });
-          stack.use(proc).exited.then(code => fail(new Error(`the client exited with ${code}`)));
-          await slowIteration(stall);
-          Bun.sleepSync(stall);
+  it("is not there for a listener that the one ahead has closed", async () => {
+    expect(await behindListener(stall, (_, later) => later.stop())).toBe(smallest);
+  });
+
+  it.each([
+    ["in", 10],
+    ["behind", smallest],
+  ])("is not there for a listener that was closed %s its batch", async (when, expected) => {
+    const opened = Promise.withResolvers<void>();
+    let accepted = 0;
+    using server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        open() {
+          if (++accepted === 1) (opened.resolve(), outlast());
+          if (when === "in" && accepted === expected) server.stop();
         },
-        ({ nth, connect }) => {
-          if (nth !== 1) return;
-          connect(count);
-          outlast();
-        },
-      );
+        data() {},
+      },
     });
+    await quickIterations(24);
+    const clients = Array.from({ length: smallest + 8 }, () =>
+      // In the poll that reports the listener, and in the order of arrival behind it.
+      Bun.connect({
+        hostname: "127.0.0.1",
+        port: server.port,
+        socket: { open: () => void (accepted && server.stop()), data() {} },
+      }),
+    );
+    try {
+      await Promise.all([opened.promise, Promise.allSettled(clients)]);
+      await quickIterations(1);
+      server.stop();
+      await quickIterations(2);
+      expect(accepted).toBe(expected);
+    } finally {
+      await terminate(clients);
+    }
+  });
+
+  // epoll reports in the order of arrival, so the listener is in each of them.
+  it.skipIf(!isLinux)("is there behind the fourth full poll in a row", async () => {
+    // More than a poll reports.
+    const connections = 1024 + 64;
+    const ready = Promise.withResolvers<void>();
+    const clients: Socket[] = [];
+    let [opens, reads, echo] = [0, 0, false];
+    const socket = {
+      data: (socket: Socket) => void (reads++, echo && socket.write("1")),
+      close: () => ready.reject(new Error("closed")),
+    };
+    using server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: { ...socket, open: () => void (++opens === connections && ready.resolve()) },
+    });
+    try {
+      while (clients.length < connections) {
+        const address = { hostname: "127.0.0.1", port: server.port, socket };
+        clients.push(...(await Promise.all(Array.from({ length: 64 }, () => Bun.connect(address)))));
+      }
+      await ready.promise;
+      await expectWithEnoughTime(
+        async slow => {
+          const batches: number[] = [];
+          let [accepted, readsBefore] = [0, -1];
+          await batchSizes(
+            "tcp",
+            async connect => {
+              await slowIteration(2 * slow);
+              connect(5 * smallest + 8);
+              echo = true;
+              for (const client of clients) client.write("1");
+              Bun.sleepSync(2 * slow);
+            },
+            () => {
+              if (reads !== readsBefore) (batches.push(0), outlast());
+              batches[batches.length - 1]++;
+              readsBefore = reads;
+              echo = ++accepted < 5 * smallest + 8;
+            },
+          );
+          return batches;
+        },
+        [smallest, smallest, smallest, smallest, smallest + 8],
+      );
+    } finally {
+      for (const client of clients) client.terminate();
+    }
   });
 });
 
 describe.concurrent("an accept batch in a process of its own", () => {
   type Run = { before: number; slow: number; handler?: number; http?: boolean; prefix?: string[]; env?: object };
-  async function firstBatchIn({ before, slow, handler = 60, http = false, prefix = [], env }: Run) {
+  async function firstBatchIn({ before, slow, handler = 0, http = false, prefix = [], env }: Run) {
     const script = `
+      // The first connection behind the smallest batch gets a low descriptor.
+      const hole = fs.openSync(process.execPath);
       let taken = 0;
       function take() {
-        if (++taken > 1) return;
-        setImmediate(() => (console.log(taken), process.exit(0)));
-        Bun.sleepSync(${handler});
+        if (++taken === 1) {
+          setImmediate(() => (console.log(taken), process.exit(0)));
+          Bun.sleepSync(52);
+        }
+        if (taken === ${smallest}) fs.closeSync(hole);
+        if (taken === ${smallest + 1}) Bun.sleepSync(${handler});
       }
       const address = { hostname: "127.0.0.1", port: 0 };
       address.port = (${http}
@@ -814,17 +947,19 @@ describe.concurrent("an accept batch in a process of its own", () => {
         : Bun.listen({ ...address, socket: { open: take, data() {} } })
       ).port;
       const connect = () => Array.from({ length: ${count} }, () => Bun.connect({ ...address, socket: { data() {} } }));
-      await new Promise(resolve => setImmediate(resolve));
-      if (${http}) {
-        const clients = connect();
-        Bun.sleepSync(${before});
-        for (const client of await Promise.all(clients)) client.write("GET / HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n");
-      } else {
-        Bun.sleepSync(${before});
-        await new Promise(resolve => setImmediate(resolve));
-        connect();
-      }
-      Bun.sleepSync(${slow});
+      // Behind a top-level await it would be the loop that runs the tests above.
+      setImmediate(async () => {
+        if (${http}) {
+          const clients = connect();
+          Bun.sleepSync(${before});
+          for (const client of await Promise.all(clients)) client.write("GET / HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n");
+        } else {
+          Bun.sleepSync(${before});
+          await new Promise(resolve => setImmediate(resolve));
+          connect();
+        }
+        Bun.sleepSync(${slow});
+      });
     `;
     await using proc = Bun.spawn({
       cmd: [...prefix, bunExe(), "-e", script],
@@ -832,14 +967,17 @@ describe.concurrent("an accept batch in a process of its own", () => {
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect(stderr).toBe("");
-    expect(exitCode).toBe(0);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: expect.stringMatching(/^\d+\s+$/),
+      stderr: "",
+      exitCode: 0,
+    });
     return Number(stdout);
   }
 
-  it("takes 2 s at most", async () => {
-    // Four times the second iteration is more than the handler takes.
-    expect(await firstBatchIn({ before: 280, slow: 560, handler: 2010 })).toBe(smallest);
+  it("gets 2 s at most", async () => {
+    // Only a handler that takes longer can tell, and only if four times the work is longer still.
+    expect(await firstBatchIn({ before: 280, slow: 560, handler: 2010 })).toBe(smallest + 1);
   });
 
   // Windows has no such limit. On musl Bun raises its own hard limit when it may.
@@ -849,41 +987,49 @@ describe.concurrent("an accept batch in a process of its own", () => {
     await expectWithEnoughTime(
       async slow => {
         const size = await firstBatchIn({ before: slow, slow, prefix });
-        return { more: size > smallest, all: size === count };
+        return { more: size > smallest + 8, all: size === count };
       },
       { more: true, all: false },
     );
   });
 
+  // A preloaded shim replaces getsockopt().
   const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
-  it.skipIf(!isGlibc || !cc).each([
-    ["goes on", false, count],
-    ["ends with the smallest that waits for the client's FIN", true, smallest],
-  ])("%s where TCP_INFO is all zeros, as on gVisor", async (_, http, expected) => {
-    using dir = tempDir("accept-queue-tcp-info", {
-      "shim.c": /* c */ `
-        #define _GNU_SOURCE
-        #include <dlfcn.h>
-        #include <netinet/in.h>
-        #include <netinet/tcp.h>
-        #include <string.h>
-        int getsockopt(int fd, int level, int name, void *value, socklen_t *length) {
-          if (level == IPPROTO_TCP && name == TCP_INFO) return memset(value, 0, *length), 0;
-          return ((int (*)(int, int, int, void *, socklen_t *)) dlsym(RTLD_NEXT, "getsockopt"))(fd, level, name, value, length);
-        }
-      `,
+  describe.skipIf(!isGlibc || !cc)("where TCP_INFO is all zeros, as on gVisor", () => {
+    let dir: ReturnType<typeof tempDir>;
+    beforeAll(async () => {
+      dir = tempDir("accept-queue-tcp-info", {
+        "shim.c": /* c */ `
+          #define _GNU_SOURCE
+          #include <dlfcn.h>
+          #include <netinet/in.h>
+          #include <netinet/tcp.h>
+          #include <string.h>
+          int getsockopt(int fd, int level, int name, void *value, socklen_t *length) {
+            if (level == IPPROTO_TCP && name == TCP_INFO) return memset(value, 0, *length), 0;
+            return ((int (*)(int, int, int, void *, socklen_t *)) dlsym(RTLD_NEXT, "getsockopt"))(fd, level, name, value, length);
+          }
+        `,
+      });
+      await using compiler = Bun.spawn({
+        cmd: [cc!, "-shared", "-fPIC", "-o", "shim.so", "shim.c", "-ldl"],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([compiler.stderr.text(), compiler.exited]);
+      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
     });
-    const shim = join(String(dir), "shim.so");
-    await using compiler = Bun.spawn({
-      cmd: [cc!, "-shared", "-fPIC", "-o", shim, "shim.c", "-ldl"],
-      cwd: String(dir),
-      env: bunEnv,
-      stderr: "pipe",
+    afterAll(() => dir?.[Symbol.dispose]());
+
+    it.each([
+      ["goes on", false, count],
+      ["ends with the smallest that waits for the client's FIN", true, smallest],
+    ])("%s", async (_, http, expected) => {
+      const env = { LD_PRELOAD: [join(String(dir), "shim.so"), bunEnv.LD_PRELOAD].filter(Boolean).join(":") };
+      await expectWithEnoughTime(slow => firstBatchIn({ before: slow, slow, http, env }), expected);
     });
-    expect(await compiler.stderr.text()).toBe("");
-    expect(await compiler.exited).toBe(0);
-    const env = { LD_PRELOAD: [shim, bunEnv.LD_PRELOAD].filter(Boolean).join(":") };
-    await expectWithEnoughTime(slow => firstBatchIn({ before: slow, slow, http, env }), expected);
   });
 });
 
@@ -913,13 +1059,12 @@ describe.skipIf(!isLinux && !isAndroid)("an accept queue of HTTP requests with s
     },
   };
 
-  const queued = 40;
   it.each([
-    ["node:http", "keep-alive", 0, queued],
-    ["Bun.serve", "keep-alive", 3, queued + 3],
-    // These wait for the client's FIN, so the batch ends with what is queued behind the first 32.
-    ["Bun.serve", "close", 3, queued],
-  ])("%s, connection: %s, %d arriving, answers %d after slow iterations", async (name, connection, late, expected) => {
+    ["node:http", "keep-alive", 40, 0, 40],
+    ["Bun.serve", "keep-alive", 72, 3, 75],
+    // These wait for the client's FIN, so it ends with what is queued behind the first 32.
+    ["Bun.serve", "close", 72, 3, 72],
+  ])("%s, connection: %s, %d queued and %d arriving, answers %d", async (name, connection, queued, late, expected) => {
     await expectWithEnoughTime(
       async slow => {
         // The accept of a connection that sends nothing is deferred for a second.
@@ -936,15 +1081,11 @@ describe.skipIf(!isLinux && !isAndroid)("an accept queue of HTTP requests with s
             );
             outlast();
           }
-          if (requests === queued) sockets.slice(queued).forEach(request);
+          if (requests === 40) sockets.slice(queued).forEach(request);
           return connection;
         });
         const clients = Array.from({ length: queued + late }, () =>
-          Bun.connect({
-            hostname: "127.0.0.1",
-            port: server.port,
-            socket: { data() {}, close: (_, error) => batch.reject(error ?? new Error("closed in the queue")) },
-          }),
+          connectTo({ hostname: "127.0.0.1", port: server.port }, batch.reject),
         );
         try {
           Bun.sleepSync(slow);
@@ -955,9 +1096,7 @@ describe.skipIf(!isLinux && !isAndroid)("an accept queue of HTTP requests with s
           return await batch.promise;
         } finally {
           batch.resolve();
-          for (const client of await Promise.allSettled(clients)) {
-            if (client.status === "fulfilled") client.value.terminate();
-          }
+          await terminate(clients);
         }
       },
       { requests: expected, accepted: expected },

@@ -280,8 +280,8 @@ int us_internal_loop_prepare_wait(us_loop_r loop);
 /* Must not allocate or free: the thread's heaps may be handed off to mimalloc's scavenger. */
 void us_internal_loop_wait(us_loop_r loop, const struct timespec *timeout, uint64_t now_ns, int will_idle);
 void us_internal_loop_dispatch(us_loop_r loop);
-/* After each poll. `wait_start_ns` is when it began, or 0 if it could not sleep. */
-void us_internal_allot_accept_time(us_loop_r loop, uint64_t wait_start_ns);
+/* Once between two polls, behind the timers: what arrives while it runs is seen before they run again. */
+void us_loop_accept_backlogs(us_loop_r loop);
 
 /* SSL loop data */
 void us_internal_init_loop_ssl_data(us_loop_r loop);
@@ -636,6 +636,9 @@ struct us_listen_socket_t {
   struct us_server_names_t *server_names;
   /* On a clock that stands still during accept batches: us_internal_monotonic_ns() less loop->data.accept_batches_ns. */
   uint64_t last_batch_ns;
+  struct us_listen_socket_t *next_backlogged;
+  /* What the last batch has left of its limit for lingering sockets. */
+  int backlog_last;
   unsigned int socket_ext_size;
   /* kind to stamp on accepted sockets. */
   unsigned char accept_kind;
@@ -645,6 +648,7 @@ struct us_listen_socket_t {
   unsigned char accept_paused;
   /* Another process can accept on this socket too: it was sent over IPC or adopted from a descriptor (bsd_accept_socket). */
   unsigned char shared;
+  unsigned char is_backlogged;
 };
 
 void us_internal_socket_group_link_connecting_socket(us_socket_group_r group, struct us_connecting_socket_t *c);

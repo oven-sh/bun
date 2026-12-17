@@ -3090,6 +3090,8 @@ __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* l
         object = exports;
     }
 
+    object = Bun::objectBehindLiveMockExports(object);
+
     if (auto* target = dynamicDowncast<JSMockFunction>(object); target && propertyKey == vm.propertyNames->prototype) {
         target->prototypeProperty(globalObject);
         RETURN_IF_EXCEPTION(scope, {});

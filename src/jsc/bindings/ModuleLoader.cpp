@@ -544,6 +544,12 @@ static JSValue handleVirtualModuleResult(
             if (scope.exception()) [[unlikely]] {
                 return rejectOrResolve({});
             }
+            // Not the `default` of an object marked `__esModule`.
+            if (wasModuleMock && (exports == exportsObject || exportsObject->inherits<JSCommonJSModule>())) {
+                exports = Bun::commonJSExportsOfModuleMock(globalObject, object);
+                if (scope.exception()) [[unlikely]]
+                    return rejectOrResolve({});
+            }
             if (exports) {
                 commonJSModule->setExportsObject(exports);
                 commonJSModule->hasEvaluated = true;

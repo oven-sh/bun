@@ -43,6 +43,7 @@ public:
     GCClient::IsoSubspace* m_clientSubspaceForJSCommonJSExtensions { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForJSMockImplementation { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForJSModuleMock { nullptr };
+    GCClient::IsoSubspace* m_clientSubspaceForJSLiveMockExports { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForJSMockFunction { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForAsyncContextFrame { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForMockWithImplementationCleanupData { nullptr };

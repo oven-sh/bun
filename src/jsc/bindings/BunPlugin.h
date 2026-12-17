@@ -401,6 +401,10 @@ JSC::JSPromise* runModuleMock(Zig::GlobalObject*, JSC::JSObject* moduleMock, con
 bool isModuleMockInUse(Zig::GlobalObject*, JSC::JSObject* moduleMock);
 // The exports, or a JSCommonJSModule that has them as `module.exports`. Null until the factory settles.
 JSC::JSObject* resultOfModuleMock(JSC::JSObject* moduleMock);
+// What require() returns for a mock whose factory has settled. It follows the mocks that replace this one.
+JSC::JSValue commonJSExportsOfModuleMock(Zig::GlobalObject*, JSC::JSObject* moduleMock);
+// The object that the factory returned, if `object` is what require() returned for it. Otherwise `object`.
+JSC::JSObject* objectBehindLiveMockExports(JSC::JSObject* object);
 // The factory is an async function that is running, or that nothing has called. require() can't wait for it, and calling it
 // from there would make the test file the file of a running factory, whose own import of the module gets the original.
 bool hasModuleMockUnsettledAsyncFactory(JSC::JSObject* moduleMock);

@@ -44,6 +44,7 @@ public:
     IsoSubspace* m_subspaceForJSCommonJSExtensions { nullptr };
     IsoSubspace* m_subspaceForJSMockImplementation { nullptr };
     IsoSubspace* m_subspaceForJSModuleMock { nullptr };
+    IsoSubspace* m_subspaceForJSLiveMockExports { nullptr };
     IsoSubspace* m_subspaceForJSMockFunction { nullptr };
     IsoSubspace* m_subspaceForAsyncContextFrame { nullptr };
     IsoSubspace* m_subspaceForMockWithImplementationCleanupData { nullptr };

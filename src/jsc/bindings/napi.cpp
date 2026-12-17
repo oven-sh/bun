@@ -349,13 +349,18 @@ void NAPICallFrame::extract(size_t* argc, napi_value* argv, napi_value* this_arg
 // WTF's functions are faster for short strings, and they crash if the allocation fails.
 static constexpr size_t minFallibleLength = 64 * 1024;
 
-static NEVER_INLINE WTF::String stringFromUtf8Slow(const char* utf8, size_t length)
+static bool isTooLongForString(size_t length)
 {
     // https://github.com/nodejs/node/blob/v26.12.1/deps/v8/include/v8-primitive.h#L126
     constexpr size_t v8MaxLength = (1 << 29) - 24;
-    if (length > v8MaxLength || Bun::exceedsStringLimit(length))
+    return length > v8MaxLength || Bun::exceedsStringLimit(length);
+}
+
+static NEVER_INLINE WTF::String stringFromUtf8Slow(const char* utf8, size_t length)
+{
+    if (isTooLongForString(length))
         return {};
-    return Zig::convertUTF8ToString({ reinterpret_cast<const unsigned char*>(utf8), length });
+    return Zig::tryFromUTF8ReplacingInvalidSequences({ reinterpret_cast<const unsigned char*>(utf8), length });
 }
 
 // Null if the string is too long.
@@ -370,6 +375,17 @@ static WTF::String stringFromUtf8(const char* utf8, size_t length = NAPI_AUTO_LE
     return stringFromUtf8Slow(utf8, length);
 }
 
+static NEVER_INLINE JSC::Identifier identifierFromAsciiSlow(JSC::VM& vm, std::span<const Latin1Character> characters)
+{
+    if (isTooLongForString(characters.size()))
+        return {};
+    Ref borrowed = WTF::StringImpl::createWithoutCopying(characters);
+    if (RefPtr atom = WTF::AtomStringImpl::lookUp(borrowed.ptr()))
+        return JSC::Identifier::fromString(vm, atom.releaseNonNull());
+    WTF::String copy = WTF::StringImpl::tryCreate(characters, borrowed->hash());
+    return copy.isNull() ? JSC::Identifier() : JSC::Identifier::fromString(vm, copy);
+}
+
 // For ASCII input (the common case), avoids UTF-8 decoding overhead by going
 // directly through Identifier::fromString(VM&, span<Latin1>), which uses the
 // span for a hash lookup in the atom string table without creating an
@@ -381,8 +397,8 @@ static JSC::Identifier identifierFromUtf8(JSC::VM& vm, const char* utf8Name)
 {
     size_t utf8Len = strlen(utf8Name);
     std::span<const Latin1Character> utf8Span { reinterpret_cast<const Latin1Character*>(utf8Name), utf8Len };
-    if (utf8Len < minFallibleLength && WTF::charactersAreAllASCII(utf8Span))
-        return JSC::Identifier::fromString(vm, utf8Span);
+    if (WTF::charactersAreAllASCII(utf8Span))
+        return utf8Len < minFallibleLength ? JSC::Identifier::fromString(vm, utf8Span) : identifierFromAsciiSlow(vm, utf8Span);
     auto name = stringFromUtf8(utf8Name, utf8Len);
     return name.isNull() ? JSC::Identifier() : JSC::Identifier::fromString(vm, name);
 }

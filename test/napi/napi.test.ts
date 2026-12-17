@@ -507,6 +507,31 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
       ]);
     });
 
+    // The name fits in one allocation, and the string made from it does not.
+    const maxAllocation = 8 * 1024 * 1024;
+    it.skipIf(!isASAN).each([
+      ["ASCII", [maxAllocation - 8]],
+      ["valid", [maxAllocation / 2, 0xc3, 0xa9]],
+      ["invalid", [maxAllocation / 2 + 1, 0xff]],
+      ["invalid and fits in the decoder's buffer", [maxAllocation / 2, 0xff]],
+    ])("returns napi_generic_failure when the allocation fails (%s)", async (_, args) => {
+      await using proc = spawn({
+        cmd: [bunExe(), join(__dirname, "napi-app/main.js"), "test_napi_names_with_length", JSON.stringify(args)],
+        env: {
+          ...bunEnv,
+          // Makes WTF allocate with malloc, which is what ASAN limits.
+          Malloc: "1",
+          ASAN_OPTIONS: `${bunEnv.ASAN_OPTIONS}:allocator_may_return_null=1:max_allocation_size_mb=8:detect_leaks=0`,
+        },
+        stdout: "pipe",
+        // ASAN warns about each allocation that fails.
+        stderr: "ignore",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout.match(/status=.*\d/g)).toEqual(Array(9).fill("status=9 pending=0"));
+      expect(exitCode).toBe(0);
+    });
+
     describe.each([1, 64 * 1024])("repeated %d times", count => {
       it.each([
         ["ASCII", "61", "a"],
@@ -514,7 +539,7 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
         ["an invalid sequence as U+FFFD", "61ff62", "a\uFFFDb"],
       ])("decodes %s", async (_, hex, text) => {
         const output = await checkSameOutput("test_napi_names_from_bytes", [hex, count]);
-        const name = text.repeat(count);
+        const name = Buffer.alloc(count * Buffer.byteLength(text), text).toString();
         expect(JSON.parse(output)).toEqual([name, name, name, { [name]: 42 }, true, 42, name, name]);
       });
     });

@@ -4734,7 +4734,10 @@ static napi_value test_napi_names_too_long(const Napi::CallbackInfo &info) {
 
 static napi_value test_napi_names_with_length(const Napi::CallbackInfo &info) {
   napi_env env = info.Env();
-  const std::string text(info[1].As<Napi::Number>().Uint32Value(), 'a');
+  std::string text(info[1].As<Napi::Number>().Uint32Value(), 'a');
+  for (size_t i = 2; i < info.Length(); i++) {
+    text[i - 2] = static_cast<char>(info[i].As<Napi::Number>().Uint32Value());
+  }
   const char *name = text.c_str();
   napi_value object, out;
   bool has;

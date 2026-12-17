@@ -2085,7 +2085,7 @@ nativeTests.test_threadsafe_function_call_js_throws = async () => {
 };
 
 nativeTests.test_napi_names_from_bytes = (_, hex, count) => {
-  const name = Buffer.from(hex.repeat(count) + "00", "hex");
+  const name = Buffer.concat([Buffer.alloc((count * hex.length) / 2, hex, "hex"), Buffer.alloc(1)]);
   const [fn, constructor, symbol, object, has, value, error] = nativeTests.create_values_with_name(name, 42);
   console.log(
     JSON.stringify([fn.name, constructor.name, Symbol.keyFor(symbol), object, has, value, error.message, error.code]),

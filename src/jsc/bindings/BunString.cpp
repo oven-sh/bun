@@ -24,6 +24,7 @@
 #include <JavaScriptCore/JSONObject.h>
 #include <wtf/text/AtomString.h>
 #include <wtf/text/WTFString.h>
+#include <wtf/unicode/UTF8Conversion.h>
 
 #include "JSDOMWrapperCache.h"
 #include "JSDOMAttribute.h"
@@ -78,6 +79,22 @@ extern "C" [[ZIG_EXPORT(nothrow)]] BunString BunString__tryCreateAtom(const char
     return { BunStringTag::Dead, {} };
 }
 
+WTF::String Zig::tryFromUTF8ReplacingInvalidSequences(std::span<const unsigned char> bytes)
+{
+    if (!bytes.data())
+        return {};
+    if (WTF::charactersAreAllASCII(byteCast<Latin1Character>(bytes)))
+        return Bun::tryCopyCharacters(bytes, true);
+
+    WTF::Vector<char16_t, 1024> buffer;
+    if (!buffer.tryGrow(bytes.size())) [[unlikely]]
+        return {};
+    size_t length = simdutf::convert_utf8_to_utf16(reinterpret_cast<const char*>(bytes.data()), bytes.size(), buffer.mutableSpan().data());
+    if (!length)
+        length = WTF::Unicode::convertReplacingInvalidSequences(byteCast<char8_t>(bytes), buffer.mutableSpan()).buffer.size();
+    return Bun::tryCopyCharacters(asBytes(buffer.span().first(length)), false);
+}
+
 extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue BunString__createUTF8ForJS(JSC::JSGlobalObject* globalObject, [[ZIG_NONNULL]] const char* ptr, size_t length)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -100,12 +117,7 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue BunString__createUT
         return JSValue::encode(jsString(vm, WTF::String(impl.releaseNonNull())));
     }
 
-    std::span bytes { reinterpret_cast<const unsigned char*>(ptr), length };
-    // convertUTF8ToString crashes if the allocation fails, so only use it for small or invalid input.
-    constexpr size_t minFallibleLength = 64 * 1024;
-    auto str = length >= minFallibleLength && simdutf::validate_utf8(ptr, length)
-        ? Zig::tryConvertValidUTF8ToString(bytes)
-        : Zig::convertUTF8ToString(bytes);
+    auto str = Zig::convertUTF8ToString({ reinterpret_cast<const unsigned char*>(ptr), length });
     if (str.isNull()) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
         return {};

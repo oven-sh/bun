@@ -640,27 +640,57 @@ describe("bundler", () => {
   itBundled("edgecase/PackageJSONDefaultConditionImport", {
     files: {
       "/entry.js": /* js */ `
-        import React from 'react'
+        import React from 'boop'
         console.log(React)
       `,
-      "/node_modules/react/package.json": /* json */ `
+      "/node_modules/boop/package.json": /* json */ `
         {
-          "name": "react",
+          "name": "boop",
           "exports": {
             ".": {
               "react-server": "./ignore.js",
-              "default": "./react.js"
+              "default": "./boop.js"
             }
           }
         }
       `,
-      "/node_modules/react/react.js": /* js */ `
+      "/node_modules/boop/boop.js": /* js */ `
         export default 123
       `,
     },
     run: {
       stdout: "123",
     },
+  });
+  itBundled("edgecase/ReactIsAnESModule", {
+    files: {
+      "/entry.js": `import React from "react"; console.log(React)`,
+      "/node_modules/react/package.json": `{ "name": "react", "exports": "./index.js" }`,
+      "/node_modules/react/index.js": `export default 123`,
+    },
+    run: { stdout: "123" },
+  });
+  // Node.js and esbuild throw for this mix. Bun accepts it in the packages that it unwraps.
+  itBundled("edgecase/ReactIsAnESModuleThatAssignsModuleExports", {
+    files: {
+      "/entry.js": `import React from "react"; console.log(React.version)`,
+      "/node_modules/react/package.json": `{ "name": "react", "version": "18.3.1", "exports": "./index.js" }`,
+      "/node_modules/react/index.js": `const React = { version: "18" }; export default React; module.exports = React`,
+    },
+    run: { stdout: "18" },
+  });
+  itBundled("edgecase/ReactIsAnESModuleWithItsOwnExportsAndThoseOfCommonJS", {
+    files: {
+      "/entry.js": /* js */ `
+        import React from "react";
+        import { useState } from "react";
+        console.log(React.version, useState);
+      `,
+      "/node_modules/react/package.json": `{ "name": "react", "version": "18.3.1", "exports": "./index.mjs" }`,
+      "/node_modules/react/index.mjs": `export * from "./impl.cjs"; export const version = "18"; export default { version }`,
+      "/node_modules/react/impl.cjs": `const useState = 1; module.exports = { useState }`,
+    },
+    run: { stdout: "18 1" },
   });
   for (const [name, impl] of Object.entries({
     ESM: `export const useState = 1; export default { useState }`,

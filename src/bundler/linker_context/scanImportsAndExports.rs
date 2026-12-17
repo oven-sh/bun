@@ -320,9 +320,13 @@ pub(crate) fn scan_imports_and_exports(
                                     &ast.named_exports[other_file],
                                 ))
                         {
-                            // A CommonJS wrapper would lose what `export` declares.
+                            // A CommonJS wrapper would lose what `export` declares, but a
+                            // file that also uses `module` or `exports` gets them from it.
                             if ast.commonjs_named_exports[other_file].count() == 0
                                 && ast.named_exports[other_file].contains(b"default")
+                                && !other_flags.intersects(
+                                    AstFlags::USES_MODULE_REF | AstFlags::USES_EXPORTS_REF,
+                                )
                             {
                                 default_imported_esm.insert(other_file);
                             } else {
@@ -476,6 +480,10 @@ pub(crate) fn scan_imports_and_exports(
                         dependency_wrapper.exports_kind[id] = ExportsKind::Cjs;
                         dependency_wrapper.flags[id].wrap = WrapKind::Cjs;
                         dependency_wrapper.wrap(source_index);
+                    }
+                    if has_dynamic_exports && default_imported_esm.contains(&id) {
+                        // Its default import is now the whole exports object.
+                        dyn_ref_aliases[id].merge_all();
                     }
                 }
 

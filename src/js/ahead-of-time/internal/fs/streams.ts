@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 15f90ffc93b551ab13007254ab79ac634db6e095a0286f73ec0fd196a9f5714b.
+// Written against that file with the SHA-256 f7062be9c6f7df7f7febd4262c3818e832fefa22a5668aa2cc0f4cf6f6614127.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -688,11 +688,13 @@ function WriteStream(
   if (encoding) {
     this.setDefaultEncoding(encoding);
   }
+  if (USES_THREADS && !fastPath) require("internal/fs/shared_writes").addInbox(this);
   return this as unknown as void;
 }
 $toClass(WriteStream, "WriteStream", Writable);
 if (StoredWritable !== Writable) extendStoredBase([WriteStream, StoredWritable]);
 const writeStreamPrototype = WriteStream.prototype;
+if (USES_THREADS) require("internal/fs/shared_writes").shareWrites(writeStreamPrototype, StoredWritable.prototype);
 
 writeStreamPrototype.open = streamNoop;
 writeStreamPrototype._construct = streamConstruct;

@@ -50,6 +50,7 @@ const heldByNoExecutable = new Set<string>([
 ]);
 
 const heldOnlyWithThreads = [
+  "internal:fs/shared_writes",
   "internal:process/shared_stdio",
   "internal:process/thread_ticks",
   "internal:shared_events",

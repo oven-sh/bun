@@ -33,6 +33,7 @@ description: Run a function on another core, with the same globals, modules and 
 - **mysql2** shares its row parsers between connections, so a query can return the values of another thread's query with no error, even with a pool each. Its first connections can also fail in iconv-lite, with `Encoding not recognized: 'cesu8'`. Use `Bun.SQL`, or [give each thread a copy](#give-each-thread-a-copy-of-a-package).
 - **postgres** (Postgres.js) writes all messages through one module-level buffer, so threads corrupt each other's queries, even with a client each. Use `Bun.SQL`, or [give each thread a copy](#give-each-thread-a-copy-of-a-package).
 - **msgpackr** decodes strings with a native addon if it can load one, so once the main thread has loaded it, unpacking can throw on other threads, even with a lock. Set `MSGPACKR_NATIVE_ACCELERATION_DISABLED=true` before you import it.
+- **winston** drops lines with no error when threads share a logger. Hold one `Lock` around each call, or create a logger on each thread. Its `File` transport only works on the thread that created it, even with a lock.
 - **signal-exit**, which **execa** uses, replaces `process.emit` and can leave the wrong one in place.
 
 Unless a package says that it's thread-safe, make every call to it while you hold the same [`Lock`](#lock), which runs the calls one at a time. The lock doesn't cover the package's own timers or callbacks that run after the call returns. To run the calls in parallel, use [Workers](/runtime/workers), which have their own copy of every module, or [give each thread a copy of the package](#give-each-thread-a-copy-of-a-package).
@@ -889,6 +890,12 @@ createServer(async (req, res) => {
   res.end(await new Thread(render, body).asyncJoin());
 });
 ```
+
+Any thread can call `write()` on a stream from `fs.createWriteStream()`. Bun copies the chunk and queues it for the thread that created the stream. Chunks are written whole and in the order of the calls, including the creator's own `write()` and `end()`. On other threads:
+
+- `write()` returns `true` and never waits. The data stays in memory while the creator is blocked, and `process.exit()` discards it, like any buffered write. End the stream on its own thread and wait for `"finish"`.
+- It throws if the stream has been ended or destroyed. I/O errors are emitted on the creator.
+- It throws a `ConcurrentAccessError` if you pass a callback, while something is piped to the stream, or once 256 MB are waiting.
 
 Don't count on the `ConcurrentAccessError` to protect such an object from another thread:
 

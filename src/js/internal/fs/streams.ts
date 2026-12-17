@@ -554,10 +554,12 @@ function WriteStream(this: FSStream, path: string | null | undefined, options?: 
   if (encoding) {
     this.setDefaultEncoding(encoding);
   }
+  if (USES_THREADS && !fastPath) require("internal/fs/shared_writes").addInbox(this);
   return this as unknown as void;
 }
 $toClass(WriteStream, "WriteStream", Writable);
 const writeStreamPrototype = WriteStream.prototype;
+if (USES_THREADS) require("internal/fs/shared_writes").shareWrites(writeStreamPrototype, Writable.prototype);
 
 writeStreamPrototype.open = streamNoop;
 writeStreamPrototype._construct = streamConstruct;

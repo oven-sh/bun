@@ -429,24 +429,133 @@ test.each(["socket.unref();", "socket.ref(); tlsSocket.unref();"])(
   },
 );
 
-test("TLS over TLS: unref() of the inner socket lets the process exit, and ref() takes that back", async () => {
-  const server = tls.createServer(certs, outer => wrapAndEcho(outer.on("error", () => {})));
-  await once(server.listen(0, "127.0.0.1"), "listening");
+// A process that is let go too early never prints "done", and one that is held too long exits with 3.
+test.concurrent.each([
+  [
+    "unref() of the inner socket lets the process exit",
+    `const inner = wrap(await secured(tls.connect(twoLayers)));
+     await echo(await secured(inner));
+     inner.unref();`,
+  ],
+  [
+    "ref() of the inner socket takes that back",
+    `const outer = await secured(tls.connect(twoLayers));
+     const inner = await secured(wrap(outer));
+     const unrefed = (await secured(tls.connect(oneLayer))).unref();
+     inner.unref().ref().destroy();
+     // What is left is the outer socket, which waits for the end of its peer.
+     await once(outer, "finish");
+     await echo(unrefed);
+     outer.destroy();`,
+  ],
+  [
+    "unref() reaches an outer socket that connected after it was wrapped",
+    `const outer = new tls.TLSSocket();
+     const inner = wrap(outer);
+     outer.connect(twoLayers);
+     await echo(await secured(inner));
+     inner.unref();`,
+  ],
+  [
+    "the outer socket holds the process again once it connects again",
+    `const outer = await secured(tls.connect(twoLayers));
+     (await secured(wrap(outer))).unref();
+     await closed(outer);
+     await echo(await secured(outer.connect(oneLayer)));
+     outer.unref();`,
+  ],
+  [
+    "so does a socket that had no inner one",
+    `const single = (await secured(tls.connect(oneLayer))).unref();
+     await closed(single);
+     await echo(await secured(single.connect(oneLayer)));
+     single.unref();`,
+  ],
+  [
+    "unref() does not reach a later connection of the outer socket",
+    `const outer = await secured(tls.connect(twoLayers));
+     const inner = await secured(wrap(outer));
+     // Unread text keeps it open after the close of the outer socket.
+     inner.write("bye");
+     await once(outer, "close");
+     const connected = secured(outer.connect(oneLayer));
+     inner.unref();
+     await echo(await connected);
+     outer.unref();`,
+  ],
+  [
+    "unref() does not reach an outer socket that carries another session by now",
+    `const outer = await secured(tls.connect(twoLayers));
+     const first = new tls.TLSSocket(outer, { rejectUnauthorized: false });
+     first._start();
+     await once(first, "secure");
+     await Promise.all([once(first, "close"), closed(outer)]);
+     await once(first.connect(oneLayer), "secure");
+     const second = await secured(wrap(await secured(outer.connect(twoLayers))));
+     first.unref();
+     await echo(second);
+     second.unref();`,
+  ],
+])("TLS over TLS: %s", async (_, steps) => {
+  const accepted: net.Socket[] = [];
+  const twoLayers = tls.createServer({ ...certs, allowHalfOpen: true }, outer => {
+    accepted.push(outer.on("error", () => {}));
+    const inner = wrapAndEcho(outer).on("data", data => String(data) === "bye" && inner.end());
+  });
+  const oneLayer = net.createServer(wrapAndEcho);
+  await Promise.all([twoLayers, oneLayer].map(server => once(server.listen(0, "127.0.0.1"), "listening")));
+  const options = (server: net.Server) =>
+    JSON.stringify({ port: (server.address() as net.AddressInfo).port, host: "127.0.0.1", rejectUnauthorized: false });
   const script = `
-    const tls = require("tls");
+    const { once } = require("events"), tls = require("tls");
     // A process that cannot exit must not outlive the test.
     setTimeout(() => process.exit(3), 10_000).unref();
-    const socket = tls.connect({ port: ${(server.address() as net.AddressInfo).port}, host: "127.0.0.1", rejectUnauthorized: false }, () => {
-      const inner = tls.connect({ socket, rejectUnauthorized: false }, () => {
-        inner.unref().ref().write("ping");
-        inner.once("data", data => (console.log(String(data)), inner.unref()));
-      });
-    });`;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "inherit" });
+    const twoLayers = ${options(twoLayers)}, oneLayer = ${options(oneLayer)};
+    const wrap = socket => tls.connect({ socket, rejectUnauthorized: false });
+    const secured = socket => once(socket, "secureConnect").then(() => socket);
+    // The last poll of a process that nothing holds can still deliver one.
+    async function echo(socket) {
+      for (let i = 0; i < 3; i++) {
+        socket.write("ping");
+        await once(socket, "data");
+      }
+    }
+    async function closed(socket) {
+      const hold = setInterval(() => {}, 1000);
+      await once(socket.destroy(), "close");
+      clearInterval(hold);
+    }
+    (async () => { ${steps} })().then(() => console.log("done"));`;
   try {
-    expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["ping\n", 0]);
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
   } finally {
-    server.close();
+    closeAll(twoLayers, accepted);
+    oneLayer.close();
+  }
+});
+
+test("ref() and unref() of a TLS socket call nothing of the stream under it", () => {
+  const calls: string[] = [];
+  const methods = { ref: () => void calls.push("ref"), unref: () => void calls.push("unref") };
+  const options = { read() {}, write() {} };
+  const withoutHandle = [new net.Socket(), tls.connect({ socket: new net.Socket() })];
+  const waiting = () => withoutHandle.map(socket => socket.listenerCount("connect"));
+  const streams = [
+    Object.assign(new Duplex(options), methods, { _handle: methods }),
+    Object.assign(new Duplex(options), { ref: "refs/heads/main", unref: 1 }),
+    Object.assign(wrapAndEcho(new Duplex(options)), methods),
+    Object.assign(new net.Socket(), methods, { encrypted: true, _handle: { close() {} } }),
+    ...withoutHandle,
+  ];
+  const sockets = streams.map(wrapAndEcho);
+  const listeners = waiting();
+  try {
+    for (const socket of sockets) socket.unref().ref();
+    expect({ calls, listeners: waiting() }).toEqual({ calls: [], listeners });
+  } finally {
+    for (const socket of sockets) socket.destroy();
   }
 });
 

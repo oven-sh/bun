@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 20c80773a20c7118e149d62c7b1aaf2d15d05ae3d956d22541004cbd1df0385f.
+// Written against that file with the SHA-256 ae41081a48d8520a5b6d2fc3fb032c21359a2ebe2a5117350d19b2fd62caa11a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -314,6 +314,7 @@ declare global {
       [kclosed]: boolean;
       [kended]: boolean;
       [ksocket]: Socket | undefined;
+      [kEngine]: SocketHandle<Socket> | undefined;
       [kUserUnrefed]?: boolean;
       [kPausedUnref]?: boolean;
       [kOnreadTail]?: Uint8Array;
@@ -696,6 +697,8 @@ const kAdoptedTLSRaw = Symbol("kAdoptedTLSRaw");
 const kOwesRawClose = Symbol("kOwesRawClose");
 // Emitted on a socket under the stream-level TLS engine in place of reporting a read error itself.
 const kReadError = Symbol("kReadError");
+// On such a socket: the handle of the engine, until the socket connects again.
+const kEngine = Symbol("kEngine");
 // The verdict on the peer let the session through, so the application can have written over it.
 const kSessionAccepted = Symbol("kSessionAccepted");
 const ksocket = Symbol("ksocket");
@@ -883,6 +886,7 @@ function attachTLSEngine(self: $Node.Socket, connection: $Node.Socket, options: 
   connection.once(kReadError, onUpgradedReadError.bind(null, self));
   // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/js_stream_socket.js#L117-L120
   connection.resume();
+  if (connection instanceof Socket) connection[kEngine] = handle;
   self._handle = handle;
 }
 function adoptTLSPair(
@@ -957,6 +961,11 @@ function adoptServerTLS(self: $Node.Socket, connection: $Node.Socket, options: $
 function unadoptedTransport(self: $Node.Socket): $Node.Socket | undefined {
   const upgraded = self[kupgraded];
   if (upgraded && !upgraded.destroyed && upgraded._handle?.[kAdoptedTLSRaw] !== self) return upgraded;
+}
+// The engine has no fd. Node's TLSWrap passes ref() and unref() on to the handle that it wraps, and never to a stream.
+function socketUnderEngine(self: $Node.Socket): $Node.Socket | undefined {
+  const transport = self[kupgraded];
+  if (transport?.[kEngine] === self._handle && transport._handle) return transport;
 }
 // Node destroys the transport at every close: all writes have completed by then. Here a write completes once the transport has
 // taken the ciphertext, so one that can hold some of the application's is released instead (releaseTransport).
@@ -2122,6 +2131,7 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
   this[kStandaloneWrap] = false;
   this[kOnUpgradedClose] = undefined;
   this[kOwesRawClose] = false;
+  this[kEngine] = undefined;
 
   this[kSetNoDelay] = Boolean(noDelay);
   this[kSetKeepAlive] = Boolean(keepAlive);
@@ -2448,6 +2458,11 @@ Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
   $debug("Socket.prototype.connect");
   // The closed handle cancels its queued write from the event loop. By then that would fail this connection.
   if (this.destroyed && this[kWriteReq]) onWriteComplete(this, this[kWriteReq].writeHandle, uv().UV_ECANCELED);
+  if (this.destroyed) {
+    // In Node both are in the handle, which is gone.
+    this[kEngine] = undefined;
+    this[kUserUnrefed] = false;
+  }
   const [options, cb] = $isArray(args[0]) && args[0][normalizedArgsSymbol] ? args[0] : normalizeArgs(args);
   const isTLS = typeof this[bunTlsSymbol] === "function";
   {
@@ -2917,9 +2932,9 @@ Socket.prototype.ref = function ref(this: $Node.Socket) {
   const tlsSocket = socket[kAdoptedTLSRaw] as $Node.Socket | undefined;
   if (tlsSocket) tlsSocket.ref();
   // Once the reads are over, only a pending write holds the loop.
-  else if (!this[kended] || this[kWriteReq]) socket.ref();
-  // TLS in TLS has no fd of its own.
-  unadoptedTransport(this)?.ref?.();
+  else if (!this[kended] || this[kWriteReq]) socket.ref?.();
+  const under = socketUnderEngine(this);
+  if (under) ref.$call(under);
   return this;
 };
 
@@ -3093,8 +3108,9 @@ Socket.prototype.unref = function unref(this: $Node.Socket) {
   }
   const tlsSocket = socket[kAdoptedTLSRaw] as $Node.Socket | undefined;
   if (tlsSocket) tlsSocket.unref();
-  else if (!waitsForKernel(this)) socket.unref();
-  unadoptedTransport(this)?.unref?.();
+  else if (!waitsForKernel(this)) socket.unref?.();
+  const under = socketUnderEngine(this);
+  if (under) unref.$call(under);
   return this;
 };
 

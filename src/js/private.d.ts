@@ -1720,7 +1720,7 @@ declare namespace $Node {
     _getFd(): number;
   }
 
-  // node:fs. src/runtime/node/node_fs_binding.bind.ts (NodeJSFS), node_fs.rs, Stat.rs, StatFS.rs; src/jsc/bindings/NodeFSStatBinding.cpp, NodeDirent.cpp
+  // node:fs. src/runtime/node/node_fs_binding.bind.ts (NodeJSFS), node_fs_dir.bind.ts (DirHandle), node_fs.rs, Stat.rs, StatFS.rs; src/jsc/bindings/NodeFSStatBinding.cpp, NodeDirent.cpp
 
   /** Any view, with `Buffer` said apart from `Uint8Array`: the compiler does not yet take a value of the class `Buffer` at a position that names only its parent. */
   type AnyView = Buffer | ArrayBufferView;
@@ -1852,6 +1852,14 @@ declare namespace $Node {
     chown(path: PathLike, uid: number, gid: number): Promise<void>;
     close(fd: number): Promise<void>;
     copyFile(source: PathLike, destination: PathLike, mode?: number): Promise<void>;
+    dirClose(handle: $Bindgen.DirHandle): Promise<void>;
+    /** The next entries, in an array that is never empty: `null` follows the last entry of the directory, and `handle` then has nothing open. */
+    dirRead(
+      handle: $Bindgen.DirHandle,
+      encoding: string | null | undefined,
+      bufferSize: number | undefined,
+      recursive: boolean | undefined,
+    ): Promise<(Dirent | Buffer | null)[]>;
     exists(path: PathLike): Promise<boolean>;
     fchmod(fd: number, mode: number | string): Promise<void>;
     fchown(fd: number, uid: number, gid: number): Promise<void>;
@@ -1874,6 +1882,7 @@ declare namespace $Node {
     mkdtemp(prefix: PathLike, options?: TextEncodingOption): Promise<string>;
     mkdtemp(prefix: PathLike, options: EncodingOption | undefined): Promise<string | Buffer>;
     open(path: PathLike, flags?: string | number, mode?: number | string): Promise<number>;
+    opendir(path: PathLike): Promise<$Bindgen.DirHandle>;
     read(
       fd: number,
       buffer: AnyView,
@@ -1975,6 +1984,13 @@ declare namespace $Node {
       force: boolean,
       mode: number,
     ): void;
+    dirCloseSync(handle: $Bindgen.DirHandle): void;
+    dirReadSync(
+      handle: $Bindgen.DirHandle,
+      encoding: string | null | undefined,
+      bufferSize: number | undefined,
+      recursive: boolean | undefined,
+    ): (Dirent | Buffer | null)[];
     existsSync(path: PathLike): boolean;
     fchmodSync(fd: number, mode: number | string): void;
     fchownSync(fd: number, uid: number, gid: number): void;
@@ -1996,6 +2012,7 @@ declare namespace $Node {
     mkdtempSync(prefix: PathLike, options?: TextEncodingOption): string;
     mkdtempSync(prefix: PathLike, options: EncodingOption | undefined): string | Buffer;
     openSync(path: PathLike, flags?: string | number, mode?: number | string): number;
+    opendirSync(path: PathLike): $Bindgen.DirHandle;
     readdirSync(path: PathLike): string[];
     readdirSync(path: PathLike, options: ReaddirOptions & { withFileTypes: true }): Dirent[];
     readdirSync(path: PathLike, options: ReaddirOptions | string | null | undefined): string[] | Buffer[] | Dirent[];
@@ -2075,7 +2092,7 @@ interface AddEventListenerOptions {
   signal?: AbortSignal;
 }
 
-// src/runtime/node/node_fs_watcher.bind.ts, node_fs_stat_watcher.bind.ts
+// src/runtime/node/node_fs_watcher.bind.ts, node_fs_stat_watcher.bind.ts, node_fs_dir.bind.ts
 declare namespace $Bindgen {
   interface FSWatcher {
     ref(): void;
@@ -2087,6 +2104,8 @@ declare namespace $Bindgen {
     unref(): void;
     close(): void;
   }
+  /** What an `fs.Dir` has open: `opendir` of the `node:fs` binding answers it, and `dirRead` and `dirClose` take it. It has no members. */
+  interface DirHandle {}
 }
 
 // src/runtime/node/node_zlib_binding.bind.ts, node_zlib_binding.rs, zlib/*.rs

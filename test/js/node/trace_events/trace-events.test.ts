@@ -42,3 +42,72 @@ test("http.client.request span is closed when the proxy CONNECT tunnel fails", a
   const phases = events.filter(e => e.name === "http.client.request").map(e => e.ph);
   expect({ phases: phases.sort(), exitCode }).toEqual({ phases: ["b", "e"], exitCode: 0 });
 });
+
+// What node_dir.cc traces of a directory handle: opendir, readdir and closedir under node.fs_dir.async, each from the
+// request to its completion, and nothing under node.fs.async or node.fs.sync.
+test.concurrent.each(["--trace-event-categories", "createTracing().enable() after node:fs has loaded"])(
+  "a Dir is traced as opendir, readdir and closedir under node.fs_dir.async: %s",
+  async how => {
+    const categories = ["node.fs_dir.async", "node.fs.async", "node.fs.sync"];
+    using dir = tempDir("trace-events-dir", {
+      d: { "a.txt": "" },
+      "main.cjs": `
+        const fs = require("node:fs");
+        const { opendir } = fs;
+        if (process.argv[2] === "enable") {
+          require("node:trace_events").createTracing({ categories: ${JSON.stringify(categories)} }).enable();
+        }
+        const sync = fs.opendirSync("d");
+        while (sync.readSync() !== null);
+        sync.closeSync();
+        try {
+          opendir("d");
+        } catch (error) {
+          console.log(error.code);
+        }
+        opendir("d", (error, unread) => {
+          if (error) throw error;
+          console.log(fs.opendir === opendir);
+          unread.close(async error => {
+            if (error) throw error;
+            for await (const entry of await opening) console.log(entry.name);
+          });
+        });
+        // Asked for while the first directory is still being opened.
+        const opening = fs.promises.opendir("d");
+      `,
+    });
+
+    await using proc = Bun.spawn({
+      cmd:
+        how === "--trace-event-categories"
+          ? [bunExe(), how, categories.join(","), "main.cjs"]
+          : [bunExe(), "main.cjs", "enable"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    // The call without a callback threw before it reached the directory, and tracing left fs.opendir as it was.
+    expect(stdout).toBe("ERR_INVALID_ARG_TYPE\ntrue\na.txt\n");
+
+    // The phases of each name in the order they were written. The two opens were under way at once. Reads and closes
+    // come one at a time, so however many of them the Dir needed, they read "be".
+    const phases: Record<string, Record<string, string>> = {};
+    const { traceEvents } = JSON.parse(readFileSync(join(String(dir), "node_trace.1.log"), "utf8"));
+    for (const { cat, name, ph } of traceEvents) {
+      if (!cat.startsWith("node,node.fs")) continue;
+      const names = (phases[cat] ??= {});
+      names[name] = (names[name] ?? "") + ph;
+    }
+    for (const names of Object.values(phases)) {
+      for (const name in names) names[name] = names[name].replace(/^(?:be)+$/, "be");
+    }
+    expect({ phases, exitCode }).toEqual({
+      phases: { "node,node.fs_dir,node.fs_dir.async": { opendir: "bbee", closedir: "be", readdir: "be" } },
+      exitCode: 0,
+    });
+  },
+);

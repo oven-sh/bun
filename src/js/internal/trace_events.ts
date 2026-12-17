@@ -576,29 +576,26 @@ function installFsInstrumentation() {
     write: ["write"],
     writeFile: ["open", "write", "close"],
   };
+  // node_dir.cc traces a directory handle under its own names and category: https://github.com/nodejs/node/blob/v26.3.0/src/node_dir.cc#L48-L98
+  const dirAsyncOps: Record<string, string[]> = {
+    dirClose: ["closedir"],
+    dirRead: ["readdir"],
+    opendir: ["opendir"],
+  };
   for (const method in syncOps) {
     const original = binding[method];
     if (typeof original === "function") binding[method] = wrapFsSyncMethod(original, syncOps[method]);
   }
-  for (const method in asyncOps) {
-    const original = binding[method];
-    if (typeof original === "function") binding[method] = wrapFsAsyncMethod(original, asyncOps[method]);
-    const originalCb = binding[method + "Cb"];
-    if (typeof originalCb === "function") binding[method + "Cb"] = wrapFsCallbackMethod(originalCb, asyncOps[method]);
+  function wrapAsyncOps(ops: Record<string, string[]>, cat: string) {
+    for (const method in ops) {
+      const original = binding[method];
+      if (typeof original === "function") binding[method] = wrapFsAsyncMethod(original, ops[method], cat);
+      const originalCb = binding[method + "Cb"];
+      if (typeof originalCb === "function") binding[method + "Cb"] = wrapFsCallbackMethod(originalCb, ops[method], cat);
+    }
   }
-  // fs.opendir never reaches the binding (Bun's Dir reads lazily), so wrap the
-  // node:fs export for the node.fs_dir.async category.
-  const fsExports = require("node:fs");
-  const originalOpendir = fsExports.opendir;
-  if (typeof originalOpendir === "function") {
-    fsExports.opendir = function opendir(...args) {
-      if (isCategoryGroupEnabled(kFsDirAsyncCat)) {
-        emitEvent("b", kFsDirAsyncCat, "opendir");
-        emitEvent("e", kFsDirAsyncCat, "opendir");
-      }
-      return originalOpendir.$apply(this, args);
-    };
-  }
+  wrapAsyncOps(asyncOps, kFsAsyncCat);
+  wrapAsyncOps(dirAsyncOps, kFsDirAsyncCat);
 }
 
 function wrapFsSyncMethod(original: Wrapped, names: string[]) {
@@ -613,21 +610,21 @@ function wrapFsSyncMethod(original: Wrapped, names: string[]) {
   };
 }
 
-function emitFsAsyncEnd(names: string[]) {
-  for (let i = names.length - 1; i >= 0; i--) emitEvent("e", kFsAsyncCat, names[i]);
+function emitFsAsyncEnd(names: string[], cat: string) {
+  for (let i = names.length - 1; i >= 0; i--) emitEvent("e", cat, names[i]);
 }
 
-function wrapFsAsyncMethod(original: Wrapped, names: string[]) {
+function wrapFsAsyncMethod(original: Wrapped, names: string[], cat: string) {
   return function (this: unknown, ...args: unknown[]) {
-    if (suppressFsEvents || !isCategoryGroupEnabled(kFsAsyncCat)) return original.$apply(this, args);
-    for (let i = 0; i < names.length; i++) emitEvent("b", kFsAsyncCat, names[i]);
+    if (suppressFsEvents || !isCategoryGroupEnabled(cat)) return original.$apply(this, args);
+    for (let i = 0; i < names.length; i++) emitEvent("b", cat, names[i]);
     let result: { then?(onFulfilled: (value: unknown) => unknown, onRejected: (error: unknown) => unknown): unknown };
     try {
       result = original.$apply(this, args) as typeof result;
     } catch (err) {
       // Balance the 'b' events when the binding throws synchronously
       // (e.g. argument validation), mirroring wrapFsSyncMethod's finally.
-      emitFsAsyncEnd(names);
+      emitFsAsyncEnd(names, cat);
       throw err;
     }
     if (result && typeof result.then === "function") {
@@ -635,36 +632,36 @@ function wrapFsAsyncMethod(original: Wrapped, names: string[]) {
       // never handles the returned promise.
       return result.then(
         value => {
-          emitFsAsyncEnd(names);
+          emitFsAsyncEnd(names, cat);
           return value;
         },
         err => {
-          emitFsAsyncEnd(names);
+          emitFsAsyncEnd(names, cat);
           throw err;
         },
       );
     }
-    emitFsAsyncEnd(names);
+    emitFsAsyncEnd(names, cat);
     return result;
   };
 }
 
 // The callback arm of the binding (`xCb(callback, ...args)`): the span ends when the operation calls back.
-function wrapFsCallbackMethod(original: Wrapped, names: string[]) {
+function wrapFsCallbackMethod(original: Wrapped, names: string[], cat: string) {
   return function (this: unknown, callback: Wrapped, ...args: unknown[]) {
-    if (suppressFsEvents || !isCategoryGroupEnabled(kFsAsyncCat)) return original.$apply(this, arguments);
-    for (let i = 0; i < names.length; i++) emitEvent("b", kFsAsyncCat, names[i]);
+    if (suppressFsEvents || !isCategoryGroupEnabled(cat)) return original.$apply(this, arguments);
+    for (let i = 0; i < names.length; i++) emitEvent("b", cat, names[i]);
     try {
       return original.$call(
         this,
         function () {
-          emitFsAsyncEnd(names);
+          emitFsAsyncEnd(names, cat);
           return callback.$apply(undefined, arguments);
         },
         ...args,
       );
     } catch (err) {
-      emitFsAsyncEnd(names);
+      emitFsAsyncEnd(names, cat);
       throw err;
     }
   };

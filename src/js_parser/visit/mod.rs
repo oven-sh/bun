@@ -1467,7 +1467,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     before.extend_from_slice(&visited[start..]);
                     visited.truncate(start);
                 }
-                if let Some(name) = function_in_block {
+                if let Some(name) = function_in_block
+                    // In dead code, only the last of several with one name has to declare the "var"
+                    && !(p.is_control_flow_dead && visited.len() == start)
+                {
                     places_of_functions.push((start..visited.len(), name));
                 }
                 if let Some(name) = function_named_arguments {

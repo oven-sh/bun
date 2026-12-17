@@ -172,6 +172,13 @@ const programs: Record<
     output: "function\nnumber",
     runs: ["--format=cjs", "--format=cjs --minify"],
   },
+  "two functions of one name in an unreachable switch with eval": {
+    code: `
+      if (false) { switch (1) { case 0: function f() {} function g() {} break; case 1: eval(""); function f() {} } }
+      console.log(typeof f, typeof g);`,
+    output: "undefined undefined",
+    runs: ["run", "--format=cjs", "--format=cjs --minify"],
+  },
   "two functions of one name in a block beside eval, in an ES module": {
     code: `{ function f() {} function f() { return 1; } eval(""); console.log(f()); }`,
     output: "1",

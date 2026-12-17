@@ -12,20 +12,13 @@ use bun_sema::util::FxHashSet;
 
 use super::{
     Constructor, ContentsScan, is_absolute, read_file_url, resolve_paths, source_path_of,
-    with_forward_slashes, with_separators_of_program, worker_builtins, write_file_url,
+    with_separators_of_program, without_separators_of_run, worker_builtins, write_file_url,
 };
 use crate::builtins::{BuiltinId, RuntimeModule, table};
 use crate::load::contents::FileContents;
 use crate::load::is_host_path;
 use crate::load::module_paths::{PathStyle, with_separators_of_host};
 use crate::module_keys::is_url_with_text;
-
-fn without_separators_of_run(path: Vec<u8>, style: PathStyle) -> Vec<u8> {
-    match style {
-        PathStyle::Windows => with_forward_slashes(path),
-        PathStyle::Posix => path,
-    }
-}
 
 fn join_paths(parts: &[Vec<u8>]) -> Option<Vec<u8>> {
     let written = parts.iter().map(Vec::as_slice);

@@ -1,6 +1,11 @@
 // A project that names its files in every way that the executable has to write down, for cross-compile*.test.ts.
 export const project = {
-  "app/package.json": `{ "name": "app", "type": "module" }`,
+  "app/package.json": JSON.stringify({
+    name: "app",
+    type: "module",
+    // The executable finds these by what the build wrote down alone.
+    imports: { "#resolved": "./imports/resolved.ts", "#loaded": "./imports/loaded.ts" },
+  }),
   "app/tsconfig.json": JSON.stringify({
     compilerOptions: {
       strict: true,
@@ -40,6 +45,11 @@ console.log("package by a hidden name", require(hidden("tool/plugin")).name);
 console.log("alias by a hidden name", (await import(hidden("@lib/answer.ts"))).answer);
 const folder = path.join(import.meta.dir, hidden("folder"));
 console.log("folder by a hidden name", entry.name, require(folder) === entry, Bun.resolveSync(folder, import.meta.dir));
+const requireBeside = createRequire(new URL("../imports/loaded.ts", import.meta.url));
+const lastParts = (file: string) => file.split(path.sep).slice(-2).join();
+console.log("resolved", lastParts(require.resolve("#resolved")), lastParts(requireBeside.resolve("#resolved")));
+const load = (name: string) => import(name);
+console.log("by default", (await load(process.env.NO_SUCH_VARIABLE ?? "#loaded")).name);
 const tool = require("tool");
 console.log("package", tool.data(), tool.isAbsolute(), tool.lastFolders(), await answerOf(tool.startWorkerOfText()));
 console.log("fork", await answerOf(fork(path.join(import.meta.dir, "kid.ts"))), await answerOf(tool.fork()));
@@ -123,6 +133,8 @@ for (;;) turns = (turns + 1) | 0;
   "app/src/folder/package.json": `{ "main": "./lib/entry.cjs" }`,
   "app/src/folder/lib/entry.cjs": `exports.name = "entry";\n`,
   "app/src/lib/answer.ts": `export const answer = 42;\n`,
+  "app/imports/resolved.ts": `export const name = "resolved";\n`,
+  "app/imports/loaded.ts": `export const name = "loaded";\n`,
   "app/node_modules/tool/package.json": JSON.stringify({
     name: "tool",
     version: "1.0.0",
@@ -173,6 +185,8 @@ export function outputOn(platform: string, arch: string) {
     "package by a hidden name plugin",
     "alias by a hidden name 42",
     `folder by a hidden name entry true ${spelled("root/src/folder/lib/entry.cjs")}`,
+    "resolved imports,resolved.ts imports,resolved.ts",
+    "by default loaded",
     "package data true node_modules,tool,lib index.cjs",
     "fork kid joined",
     "C 1,3,5,7,9 3 24",

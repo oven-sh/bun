@@ -114,6 +114,22 @@ function readImage(path: string) {
   };
 }
 
+/** `encode_further_package_names` in src/standalone_graph/compiled_program.rs. */
+function readFollowedName(behind: Buffer, key: string) {
+  const record = Buffer.alloc(4 + key.length);
+  record.writeUInt32LE(key.length);
+  record.write(key, 4, "latin1");
+  let at = behind.indexOf(record);
+  if (at < 0) return;
+  at += record.length;
+  const text = () => {
+    const length = behind.readUInt32LE(at);
+    at += 4;
+    return length === 0xffffffff ? null : behind.latin1Slice(at, (at += length));
+  };
+  return { required: text(), imported: text() };
+}
+
 /** Some strings are coded, so their characters aren't in the file. */
 async function readStoredStrings(path: string) {
   const cmd = [bunExe(), "build", "--aot-stored-strings", path];
@@ -217,6 +233,7 @@ describe.skipIf(!without("hardened build")).concurrent("--target", () => {
 
     expect(readEntryPointsInOrder(join(folder, "there", "out.exe"))).toEqual([
       String.raw`B:\~BUN\_.._\_.._\shared\job.ts`,
+      String.raw`B:\~BUN\root\imports\loaded.ts`,
       String.raw`B:\~BUN\root\node_modules\tool\lib\joined.cjs`,
       String.raw`B:\~BUN\root\node_modules\tool\lib\plugin.cjs`,
       String.raw`B:\~BUN\root\src\a\worker.ts`,
@@ -249,12 +266,20 @@ describe.skipIf(!without("hardened build")).concurrent("--target", () => {
       codeOfWorker: image.includes(String.raw`${root}\node_modules\tool\lib\index.cjs` + "`));"),
       pathOfThisMachine: file.includes(realpathSync(app)) || strings.includes(realpathSync(app)),
       mainFileOfFolder: /\/src\/folder\/.\0\0\0(B:[\w~./\\]+)/s.exec(behind.latin1Slice())?.[1],
+      namesFollowed: ["src//#loaded", "src//#resolved", "imports//#resolved"].map(name =>
+        readFollowedName(behind, `B:/~BUN/root/${name}`),
+      ),
     }).toEqual({
       root: true,
       dirname: true,
       codeOfWorker: true,
       pathOfThisMachine: false,
       mainFileOfFolder: String.raw`B:\~BUN\root\src\folder\lib\entry.cjs`,
+      namesFollowed: [
+        { required: null, imported: String.raw`B:\~BUN\root\imports\loaded.ts` },
+        { required: String.raw`B:\~BUN\root\imports\resolved.ts`, imported: null },
+        { required: String.raw`B:\~BUN\root\imports\resolved.ts`, imported: null },
+      ],
     });
   });
 

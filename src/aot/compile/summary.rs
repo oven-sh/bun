@@ -4,7 +4,7 @@ use crate::ir::generated::ModuleRequestKind;
 use crate::ir::{InParallel, collect_from_each, for_each_mut};
 use crate::link::ProgramModule;
 use crate::load::contents::entry_points::NameOfLoad;
-use crate::load::contents::worker_entries::source_path_of;
+use crate::load::contents::worker_entries::{source_path_of, without_separators_of_run};
 use crate::load::installed_packages::{InstalledPackages, is_loose_in_node_modules};
 use crate::load::loaders::{HostLoaderKind, host_loader_kind, loader_by_path, to_host_loader};
 use crate::load::module_paths::PathStyle;
@@ -18,7 +18,6 @@ use crate::modules::{ModuleGraph, ModuleRef, SiteAnswer, find_type_attribute};
 use crate::report::{ModuleOrigin, ModuleSource, SourceTexts};
 use crate::statistics::{Stage, StepClock};
 use bun_ast::Loader;
-use bun_paths::to_portable;
 use bun_sema::check::aot::FileOrigin;
 use bun_sema::erasure::PackedTypeRanges;
 use bun_sema::hir::ExprKind;
@@ -161,6 +160,11 @@ pub(super) fn encode_forms(
     forms.flatten().collect()
 }
 
+fn public_path_to_split(sources: &Sources, file: FileId) -> Vec<u8> {
+    let style = PathStyle::of_root_of_executable(sources.root_of_executable().unwrap_or_default());
+    without_separators_of_run(sources.public_path(file).to_vec(), style)
+}
+
 fn list_folders(path_of_file: &[u8]) -> Vec<&[u8]> {
     let mut folders: Vec<&[u8]> = Vec::new();
     for part in bun_core::strings::split(path_of_file, b"/") {
@@ -220,7 +224,7 @@ fn find_folder_looked_from(
     };
     let from_file = |known: FileId| {
         let name = files.module(known).file_name();
-        find_public_folder(&looked_from, name, &to_portable(sources.public_path(known)))
+        find_public_folder(&looked_from, name, &public_path_to_split(sources, known))
     };
     from_file(file).or_else(|| from_file(found))
 }
@@ -313,7 +317,7 @@ pub(super) fn collect_names_followed(
         {
             continue;
         }
-        let public_path = to_portable(sources.public_path(load.asked_in));
+        let public_path = public_path_to_split(sources, load.asked_in);
         let folder = list_folders(&public_path).join(&b'/');
         let found = || Some(sources.public_path(load.leads_to).to_vec());
         names.push(FollowedName {

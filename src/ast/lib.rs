@@ -1699,7 +1699,13 @@ impl Log {
     }
 
     #[cold]
-    pub fn add_fmt_no_excerpt(&self, kind: Kind, source: &Source, loc: Loc, args: fmt::Arguments<'_>) {
+    pub fn add_fmt_no_excerpt(
+        &self,
+        kind: Kind,
+        source: &Source,
+        loc: Loc,
+        args: fmt::Arguments<'_>,
+    ) {
         if !kind.should_print(self.level.get()) {
             return;
         }

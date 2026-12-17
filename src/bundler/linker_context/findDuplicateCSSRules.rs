@@ -125,7 +125,14 @@ pub(crate) fn remove_duplicate_css_rules(
         // Where a line breaks depends on the rules that are left.
         if c.options.line_limit > 0
             && let wrapped @ CompileResult::Css { result: Ok(_), .. } =
-                generate_compile_result_for_css_chunk(worker, c, order, i, Some(&duplicates.rules))
+                generate_compile_result_for_css_chunk(
+                    worker,
+                    c,
+                    chunk,
+                    order,
+                    i,
+                    Some(&duplicates.rules),
+                )
         {
             *result = wrapped;
             continue;

@@ -723,14 +723,24 @@ test.concurrent.each([
   expect({ ports, exitCode }).toEqual({ ports: [first, ...next], exitCode: 1 });
 });
 
+// The fixture refuses every call, so no port is bound.
 test.concurrent.each([
-  ["stops at port 65535", "65533", ["65533", "65534", "65535"]],
-  ["does not try another port when port 0 is refused", "0", ["0"]],
-])("bun ./index.html %s", async (_, port, expected) => {
-  const { ports, stderr, exitCode } = await portsAskedFor(["index.html", `--port=${port}`], { REFUSE_FIRST: "1" });
+  ["stops at port 65535", "65533", { REFUSE_FIRST: "EADDRINUSE" }, ["65533", "65534", "65535"]],
+  ["does not try another port when port 0 is in use", "0", { REFUSE_FIRST: "EADDRINUSE" }, ["0"]],
+  ["does not try another port after another error", "8000", { REFUSE_FIRST: "EACCES" }, ["8000"]],
+])("bun ./index.html %s", async (_, port, env, expected) => {
+  const { ports, stderr, exitCode } = await portsAskedFor(["index.html", `--port=${port}`], env);
 
-  expect(stderr).toContain(`The fixture refused port ${port}.`);
+  expect(stderr).toContain(`error: The fixture refused port ${port} with ${env.REFUSE_FIRST}.`);
   expect({ ports, exitCode }).toEqual({ ports: expected, exitCode: 1 });
+});
+
+test.concurrent("bun ./index.html stops at another error of a later port", async () => {
+  const env = { REFUSE_FIRST: "EADDRINUSE", REFUSE_NEXT: "EACCES" };
+  const { ports, stderr, exitCode } = await portsAskedFor(["index.html", "--port=8000"], env);
+
+  expect(stderr).toContain("error: The fixture refused port 8001 with EACCES.");
+  expect({ ports, exitCode }).toEqual({ ports: ["8000", "8001"], exitCode: 1 });
 });
 
 // https://github.com/oven-sh/bun/issues/24031

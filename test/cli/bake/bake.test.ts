@@ -748,26 +748,33 @@ test.concurrent.skipIf(isWindows)("bun bake tries a unix socket that is in use o
   expect(output.text.match(/^Bun\.serve port: .*$/gm)).toEqual(["Bun.serve port: undefined"]);
 });
 
-test.concurrent("bun bake uses the port of an export of app/server.ts that has an empty unix socket", async () => {
-  // Take the default port. `bun bake` must not try it: the export has a port.
-  await using blocker = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("blocker") });
-  using dir = tempDir("bake-command-unix-empty", {
-    "app/server.ts": `export default { unix: "", hostname: "127.0.0.1", port: 0, fetch: () => new Response("x") };`,
+test.concurrent("bun bake stops when Bun.serve() does not listen on the next port", async () => {
+  // No hostname, like the `Bun.serve()` call of `bun bake` for this export.
+  await using blocker = Bun.serve({ port: 0, fetch: () => new Response("blocker") });
+  using dir = tempDir("bake-command-port-not-used", {
+    // With a `unix` in the export, `bun bake` sets no port. `Bun.serve()` takes an empty one as no
+    // socket, and listens on its default port each time.
+    "app/server.ts": `export default { unix: "", fetch: () => new Response("x") };`,
   });
 
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "bake"],
-    env: { ...env, BUN_PORT: String(blocker.port) },
+    cmd: [bunExe(), "--preload", refuseFixture, "bake"],
+    // Every `Bun.serve()` call is the real one.
+    env: { ...env, BUN_PORT: String(blocker.port), REFUSE_NEXT: "none" },
     cwd: String(dir),
     killSignal: "SIGKILL",
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
   });
-  const [line] = await collectOutput(proc).waitFor(/url: http:\/\/\S+|Failed to start server[^\n]*/);
+  const output = collectOutput(proc);
+  // `bun bake` then waits for a change to `app/server.ts`.
+  await output.waitFor(new RegExp(`Failed to start server\\. Is port ${blocker.port} in use\\?`));
 
-  expect(line).toStartWith("url: http://127.0.0.1:");
-  expect(await get(line.slice("url: ".length), "/")).toBe("200 x");
+  expect(output.text.match(/^Bun\.serve port: .*$/gm)).toEqual([
+    "Bun.serve port: undefined",
+    "Bun.serve port: undefined",
+  ]);
 });
 
 /** The CSS that the page at `path` links to. */

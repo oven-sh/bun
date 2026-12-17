@@ -108,8 +108,8 @@ function serveOnFreePort(
   try {
     return Bun.serve(withId(port));
   } catch (error: any) {
-    // `port` is the TCP or UDP port that `Bun.serve` could not listen on. A unix socket has none,
-    // and port 0 has no next port.
+    // `port` is the TCP or UDP port that `Bun.serve` could not listen on, for any listen error.
+    // A unix socket has none, and port 0 has no next port.
     const refused = error?.code === "EADDRINUSE" ? error.port : undefined;
     if (typeof refused === "number" && refused !== 0) {
       for (let next = refused + 1, last = Math.min(refused + 5, 65535); next <= last; next++) {
@@ -117,6 +117,8 @@ function serveOnFreePort(
           return Bun.serve(withId(next));
         } catch (retryError: any) {
           if (retryError?.code !== "EADDRINUSE") throw retryError;
+          // `options` did not use the port: every retry would listen at the same address.
+          if (retryError.port !== next) break;
         }
       }
     }

@@ -184,12 +184,23 @@ impl<T, A: Allocator + Copy> BabyVec<T, A> {
 
     #[inline]
     pub fn push(&mut self, value: T) {
+        self.push_mut(value);
+    }
+
+    #[inline]
+    pub fn push_mut(&mut self, value: T) -> &mut T {
         if self.len == self.cap {
             self.grow_to(self.len as usize + 1);
         }
-        // SAFETY: `len < cap` after grow; slot is in-bounds and uninit.
-        unsafe { self.ptr.as_ptr().add(self.len as usize).write(value) };
+        // SAFETY: `len < cap` after grow; slot is in-bounds and uninit. The write
+        // initializes it, and the borrow of it lasts as long as that of `self`.
+        let slot = unsafe {
+            let slot = self.ptr.as_ptr().add(self.len as usize);
+            slot.write(value);
+            &mut *slot
+        };
         self.len += 1;
+        slot
     }
 
     #[inline]

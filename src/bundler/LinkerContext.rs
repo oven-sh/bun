@@ -2530,11 +2530,11 @@ impl LinkerContext<'_, '_> {
                 }
             }
 
-            // What it reads from another chunk makes that one run before this one.
+            // What it reads can lead to an import or an `import()`, which orders other chunks.
             if part.keeps_chunk_order
                 && self.graph.entry_points.len() > 1
                 && !self.file_has_no_side_effects(source_index)
-                && self.graph.ast.items_named_imports()[source_index as usize].count() > 0
+                && !self.graph.ast.items_import_records()[source_index as usize].is_empty()
                 && (part.dependencies.iter()).any(|it| {
                     it.source_index.get() != source_index || it.part_index as usize != part_index
                 })

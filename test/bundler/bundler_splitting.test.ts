@@ -1943,6 +1943,26 @@ describe("bundler", () => {
     }),
   );
 
+  for (const [name, code] of Object.entries({
+    DynamicImport: `export const unused = { [Symbol.toStringTag]: () => import("./lazy.js") }`,
+    ReaderOfDynamicImport: `const load = () => import("./lazy.js"); export const unused = { [Symbol.toStringTag]: load }`,
+  })) {
+    itBundled(`splitting/EvaluationOrderOfFileWithUnused${name}`, {
+      files: {
+        "/entry.js": `import "./a.js"; import "./lazy.js"; import("./a.js").then(a => (globalThis.a = a))`,
+        "/a.js": `import "./util.js"; import "./first.cjs"`,
+        "/first.cjs": `exports.a = console.log("first")`,
+        "/lazy.js": `import "./second.js"`,
+        "/second.js": `import "./util.js"; console.log("second")`,
+        "/util.js": code,
+      },
+      splitting: true,
+      target: "node",
+      outdir: "/out",
+      run: { file: "/out/entry.js", stdout: "first\nsecond" },
+    });
+  }
+
   itBundled("splitting/LastCallIsKeptRestructured", {
     files: { "/entry.js": `function identity(x) { return x } identity("result")` },
     splitting: true,

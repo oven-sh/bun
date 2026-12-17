@@ -4873,8 +4873,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.stmts_can_be_removed_if_unused(final_stmts.slice());
 
             // What only `affects_chunk_order` kept is tree-shaken as it is without splitting.
+            // Not with an `import()` in it: without that, other files go into other chunks.
             let mut keeps_chunk_order = false;
-            if !can_be_removed_if_unused && self.options.code_splitting {
+            if !can_be_removed_if_unused
+                && self.options.code_splitting
+                && self.import_records_for_current_part.is_empty()
+            {
                 self.options.code_splitting = false;
                 can_be_removed_if_unused = self.stmts_can_be_removed_if_unused(final_stmts.slice());
                 self.options.code_splitting = true;

@@ -523,7 +523,13 @@ const fsMethodsTakingCallback = [
   "readv",
   "fdatasync",
   "readdir",
+  "opendir",
+  "dirRead",
+  "dirClose",
 ].map(name => `%NodeJSFS%.prototype.${name}Cb`);
+
+// Each opens a directory handle. One that is collected while it is open is closed with a warning.
+const fsMethodsOpeningDirectory = ["opendir", "opendirCb", "opendirSync"].map(name => `%NodeJSFS%.prototype.${name}`);
 
 // What it answers is process.nextTick.
 const nextTickMadeBy = (...otherUses: readonly b.HostUseSpec[]) => [
@@ -687,6 +693,11 @@ const nativeCalls = [
         onBehalfOf: messagePortSources,
       },
       { file: "src/runtime/ipc.rs", caller: "on_ack_nack", onBehalfOf: channelUsers },
+      {
+        file: "src/runtime/node/node_fs_dir.rs",
+        caller: "warn_collected_while_open",
+        onBehalfOf: fsMethodsOpeningDirectory,
+      },
       { file: "src/runtime/timer/Timer.rs", caller: "warn_invalid_countdown", onBehalfOf: timersWithOtherDelays },
       {
         file: "src/runtime/valkey_jsc/js_valkey.rs",

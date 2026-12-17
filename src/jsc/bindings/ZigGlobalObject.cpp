@@ -4214,13 +4214,16 @@ NEVER_INLINE bool shouldDeferRejection(VM& vm, JSPromise* promise)
 // Each promise is followed by the owner of its rejection, or else by the realm.
 NEVER_INLINE void deferRejections(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm, const Vector<JSCell*>& cells)
 {
-    DeferredErrors::defer(globalObject, Vector { cells }, [globalObject, &queueOfRealm, cells] {
+    auto judge = [globalObject, &queueOfRealm, cells] {
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
         for (size_t i = 0; i < cells.size(); i += 2) {
             auto* promise = uncheckedDowncast<JSPromise>(cells[i]);
             if (!promise->isHandled() && !reportRejection(globalObject, queueOfRealm, scope, promise, cells[i + 1] == globalObject ? jsNull() : cells[i + 1]))
                 return;
         }
+    };
+    DeferredErrors::defer(globalObject, Vector { cells }, [judge = WTF::move(judge)] {
+        [](const ScopedLambda<void()>& function) { Bun__JSThreads__reportDeferred(&function); }([&] { judge(); });
     });
 }
 

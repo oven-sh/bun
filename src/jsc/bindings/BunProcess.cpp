@@ -1547,6 +1547,14 @@ extern "C" void Bun__promises__emitUnhandledRejectionWarning(JSC::JSGlobalObject
     CLEAR_IF_EXCEPTION(scope);
 }
 
+extern "C" bool Bun__Process__listensForError(JSC::JSGlobalObject* lexicalGlobalObject, bool isRejection)
+{
+    auto* process = defaultGlobalObject(lexicalGlobalObject)->processObject();
+    auto capture = process->getUncaughtExceptionCaptureCallback();
+    return (!isRejection && !capture.isEmpty() && !capture.isUndefinedOrNull())
+        || process->wrapped().listenerCount(Identifier::fromString(lexicalGlobalObject->vm(), isRejection ? "unhandledRejection"_s : "uncaughtException"_s)) > 0;
+}
+
 extern "C" int Bun__handleUnhandledRejection(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSValue reason, JSC::JSValue promise)
 {
     if (!lexicalGlobalObject->inherits(Zig::GlobalObject::info()))

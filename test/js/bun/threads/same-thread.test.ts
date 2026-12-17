@@ -491,8 +491,10 @@ describe.concurrent("an error that is put off for a Thread that computes", () =>
     "leak(() => new Thread(wait, stop).join())",
     "leak(compute)",
     "new Thread(leak, () => wait(stop)).join()",
-  ])("is printed at the deadline after %s", async main => {
-    using dir = tempDir("threads-same-thread", { "main.mjs": start + main });
+  ])("is printed at the deadline if there is a listener, after %s", async main => {
+    using dir = tempDir("threads-same-thread", {
+      "main.mjs": `${start} process.on("unhandledRejection", () => {}); ${main}`,
+    });
     const cmd = [bunExe(), "--useJSThreads", join(String(dir), "main.mjs")];
     await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });
     let stderr = "";
@@ -500,8 +502,68 @@ describe.concurrent("an error that is put off for a Thread that computes", () =>
     expect(stderr).toMatch(warning);
   });
 
-  // An exit only gives the thread of the error a moment, and then prints it itself.
-  const shown = { stderr: expect.stringMatching(/error: leaked/i) };
+  const shown = { stderr: expect.stringMatching(/^error: (.*Error: )?leaked/m), exitCode: 1 };
+  describe.each(["process", "Worker"])("ends its %s although its thread never gets to it", group => {
+    test.each([
+      "leak(() => new Thread(wait, stop).join())",
+      "leak(compute)",
+      "leak(); await new Promise(() => {})",
+      "new Thread(leak, () => wait(stop))",
+      "new Thread(leak, compute).join()",
+      "new Thread(leak, () => (open(putOff), wait(stop))); wait(putOff); process.exit(0)",
+      "send(); startFailing(() => wait(stop))",
+      "new Thread(() => (send(), startFailing(() => wait(stop))))",
+      "new Thread(() => (send(), startFailing(() => {}))); wait(stop)",
+    ])("%s", async body => {
+      const main = `
+        function startFailing(afterwards) {
+          new Thread(() => (queueMicrotask(() => open(putOff)), fail()));
+          wait(putOff);
+          setTimeout(setTimeout, 1, afterwards, 1);
+        }
+        if (${group === "Worker"} && isMainThread) {
+          new Worker(import.meta.filename).on("error", it => console.error("error: " + it.message)).on("exit", process.exit);
+        } else {
+          process.on("exit", code => require("node:fs").writeSync(1, "exit " + code));
+          ${body};
+        }`;
+      expect(await runProgram({ "main.mjs": start + main })).toEqual({
+        stdout: "exit 1",
+        stderr: expect.stringMatching(/^error: .*(leaked|has failed)/m),
+        exitCode: 1,
+      });
+    });
+  });
+
+  test.each(["warn", "none"])("is not fatal with --unhandled-rejections=%s", async mode => {
+    using dir = tempDir("threads-same-thread", {
+      "main.mjs": `${start} leak(() => (Bun.sleepSync(1600), open(stop), console.log("ok")));`,
+    });
+    const cmd = [bunExe(), "--useJSThreads", `--unhandled-rejections=${mode}`, join(String(dir), "main.mjs")];
+    expect(await run(cmd)).toMatchObject({ stdout: "ok", exitCode: 0 });
+  });
+
+  test("does not starve timers under steady traffic", async () => {
+    const main = `
+      const box = { resolve: null };
+      process.on("unhandledRejection", () => {});
+      setInterval(() => Atomics.exchange(box, "resolve", null)?.(), 1);
+      new Thread(() => {
+        let [steps, inRow, most] = [0, 0, 0];
+        setInterval(() => (inRow = 0), 1);
+        (function step() {
+          most = Math.max(most, ++inRow);
+          if (++steps === 200) console.log(most < 20 ? "ok" : most), process.exit();
+          const { promise, resolve } = Promise.withResolvers();
+          promise.then(step);
+          for (Atomics.store(box, "resolve", resolve); Bun.peek.status(promise) === "pending"; ) Bun.sleepSync(1);
+          Bun.sleepSync(1);
+          Promise.reject(1);
+        })();
+      });`;
+    expect(await runProgram({ "main.mjs": main })).toEqual(ok);
+  });
+
   const endings = [
     ["process", "root", "process.exit()", shown],
     ["process", "Thread", "process.exit()", shown],
@@ -540,7 +602,11 @@ describe.concurrent("an error that is put off for a Thread that computes", () =>
       `new Thread(() => { send(); new Thread(fail); setTimeout(open, 200, putOff); }); wait(putOff); process.exit(0);`,
       { stderr: expect.stringMatching(/error: leaked|has failed/) },
     ],
-    ["an exit after the warning", `leak(() => (Bun.sleepSync(1500), process.exit(0)));`, reported],
+    [
+      "an exit after the warning",
+      `process.on("unhandledRejection", () => process.exit(42)); leak(() => (Bun.sleepSync(1500), process.exit(0)));`,
+      { exitCode: 42 },
+    ],
     [
       "the last callback",
       `const { promise, resolve } = Promise.withResolvers(); new Thread(async () => await promise); process.once("beforeExit", () => (resolve(), Bun.sleepSync(100), Promise.try(fail)));`,
@@ -630,6 +696,19 @@ describe.concurrent("an error that is put off for a Thread that computes", () =>
     expect(await runProgram({ "main.mjs": start + main }, env)).toMatchObject({ stdout: "exits", exitCode: 1 });
   });
 
+  // Serial, because the exit only waits for 250 ms.
+  test.serial("is reported to the end by the main thread when its starter exits", async () => {
+    const main = `
+      process.on("uncaughtException", () => (Bun.sleepSync(20), console.log("ok")));
+      new Thread(() => {
+        send();
+        new Thread(() => (queueMicrotask(() => open(putOff)), fail()));
+        wait(putOff);
+        setTimeout(() => process.exit(0), 20);
+      });`;
+    expect(await runProgram({ "main.mjs": start + main }, noDeadline)).toEqual(ok);
+  });
+
   test("is printed at a fatal error", async () => {
     const main = `process.on("unhandledRejection", () => process.exit(0)); leak(() => { throw new Error("fa" + "tal"); })`;
     expect(await runProgram({ "main.mjs": start + main }, noDeadline)).toMatchObject({
@@ -643,7 +722,7 @@ describe.concurrent("an error that is put off for a Thread that computes", () =>
     const { stderr, exitCode } = await run([bunExe(), "test", "--useJSThreads", "--timeout=100000", String(dir)], env);
     return {
       failed: [...new Set(stderr.match(/(?<=\(fail\) )\w+/g))],
-      isShown: stderr.includes("error: leaked"),
+      isShown: /^error: (.*Error: )?leaked/m.test(stderr),
       exitCode,
     };
   }
@@ -663,6 +742,11 @@ describe.concurrent("an error that is put off for a Thread that computes", () =>
       expect(await runTests(`test("own", ${body}); ${next}`, noDeadline)).toEqual(failed);
     });
 
+    test("if its starter is a Thread", async () => {
+      const starter = `() => { new Thread(() => (done(), fail())); Bun.sleepSync(50); return Bun.sleep(200); }`;
+      expect(await runTests(`test("own", () => ${onThread(starter)}); ${next}`, noDeadline)).toEqual(failed);
+    });
+
     test("at the deadline, past its timeout and under fake timers", async () => {
       const source = `afterAll(() => open(stop)); test("own", () => { jest.useFakeTimers(); leak(); }, 900); ${next}`;
       expect(await runTests(source)).toEqual(failed);
@@ -673,6 +757,10 @@ describe.concurrent("an error that is put off for a Thread that computes", () =>
     `leak(); test("innocent", () => {}, { retry: 1 });`,
     `describe("leaks", () => { leak(); test("innocent", () => {}); });`,
     `test("innocent", () => void setImmediate(leak));`,
+    `await ${onThread(`() => { ${late} Promise.try(fail); }`)}; test("innocent", () => {});`,
+    `await ${onThread(`() => { ${late} fail(); }`)}; test("innocent", () => Bun.sleep(50));`,
+    `describe("leaks", async () => { await ${onThread(`() => { ${late} Promise.try(fail); }`)}; test("innocent", () => {}); });`,
+    `new Thread(leak, () => (open(putOff), wait(stop))); wait(putOff); test("innocent", () => {});`,
   ])("fails the run but no test after %s", async source => {
     expect(await runTests(source)).toEqual({ failed: [], isShown: true, exitCode: 1 });
   });
@@ -693,6 +781,21 @@ describe.concurrent("an error that is put off for a Thread that computes", () =>
   ])("and a test still times out in %s", async slow => {
     const source = `test("own", async () => { await ${onThread("done")}; ${slow}; }, 200);`;
     expect(await runTests(source)).toEqual({ failed: ["own"], isShown: false, exitCode: 1 });
+  });
+
+  test("fails its own test, and no other, if its thread has blocked", async () => {
+    const source = `
+      let thread;
+      test("own", () => { thread = new Thread(leak, () => (open(putOff), wait(stop))); wait(putOff); });
+      test("next", () => (open(stop), thread.asyncJoin()));`;
+    expect(await runTests(source)).toEqual({ failed: ["own"], isShown: true, exitCode: 1 });
+  });
+
+  test("ends a Worker with code 1", async () => {
+    const main = `
+      if (isMainThread) new Worker(import.meta.filename).on("error", it => console.log(it.message)).on("exit", console.log);
+      else ${onThread("done")}.then(fail);`;
+    expect(await runProgram({ "main.mjs": start + main })).toEqual({ ...ok, stdout: "leaked\n1" });
   });
 
   test("and a test without one does not time out", async () => {

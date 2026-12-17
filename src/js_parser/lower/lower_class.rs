@@ -20,6 +20,7 @@ use bun_ast::{
     StoreRef, StoreSlice,
 };
 use bun_collections::VecExt;
+use bun_core::strings;
 
 use crate::lexer as js_lexer;
 use crate::p::P;
@@ -511,20 +512,22 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         key: &mut Expr,
     ) {
         // The field is assigned in the constructor, and evaluates its key there.
-        self.visit_moved(p, self.info.analyze_property(prop), key.loc, key);
+        self.visit_moved(p, self.info.analyze_property(prop), None, key);
     }
 
-    /// Visits what may move into the constructor.
+    /// Visits what may move into the constructor. It is the key itself if `key_loc` is `None`.
     fn visit_moved(
         &mut self,
         p: &mut P<'a, '_, TYPESCRIPT>,
         analysis: PropertyAnalysis,
-        key_loc: Loc,
+        key_loc: Option<Loc>,
         expr: &mut Expr,
     ) {
         match &mut self.ctor {
             Some(ctor) if !p.will_use_renamer() && analysis.may_move_initializer_into_ctor() => {
                 let names = Self::visit_and_find_free_names(p, expr);
+                // The visit can replace a key with a part of it.
+                let key_loc = key_loc.unwrap_or(expr.loc);
                 (ctor.names_used_by_fields).extend(names.into_iter().map(|name| (key_loc, name)));
             }
             _ => p.visit_expr(expr),
@@ -546,8 +549,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         {
             p.name_to_keep = None;
         }
-        let key_loc = prop.key.map_or(Loc::EMPTY, |key| key.loc);
-        self.visit_moved(p, analysis, key_loc, value);
+        self.visit_moved(p, analysis, prop.key.map(|key| key.loc), value);
     }
 
     /// Returns the names that `expr` uses and does not declare.
@@ -1422,7 +1424,10 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     /// Only for output that no renamer sees.
     #[optimize(size)]
     fn rename_shadowing_ctor_symbols(&self, p: &mut P<'a, '_, TYPESCRIPT>, ctor: &WrittenCtor<'a>) {
-        let Some(Some(args)) = p.current_scope.children.get(ctor.scope) else {
+        // The code in a direct `eval` uses the names as written.
+        let Some(Some(args)) = (p.current_scope.children.get(ctor.scope))
+            .filter(|scope| (scope.as_ref()).is_some_and(|args| !args.contains_direct_eval))
+        else {
             return;
         };
         let body = (args.children()).filter(|it| it.kind == js_ast::scope::Kind::FunctionBody);
@@ -1446,14 +1451,13 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         let mut open: Vec<&js_ast::Scope<'a>> = vec![&**args];
         while let Some(scope) = open.pop() {
             let names = scope.members.iter().map(|(name, _)| name);
-            declared.extend(names.filter(|name| name.contains(&b'$')));
+            declared.extend(names.filter(|name| strings::contains_char(name, b'$')));
             open.extend(scope.children());
         }
 
         for (name, ref_) in shadowing {
             let index = ref_.inner_index() as usize;
-            // The code in a direct `eval` uses the names as written, and `arguments` has no other.
-            // A name can be in the list twice.
+            // `arguments` has no other name. A name can be in the list twice.
             if p.symbols[index].must_not_be_renamed() || p.symbols[index].original_name != name {
                 continue;
             }

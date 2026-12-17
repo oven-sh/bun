@@ -1486,7 +1486,7 @@ describe("ES Decorators", () => {
           @dec accessor z = 1;
         }
         class Eval {
-          constructor(a, b = eval("a")) { this.own = b; }
+          constructor(a, b = eval("a")) { var a; this.own = b; }
           @dec accessor x = 1;
           @dec accessor y = () => a;
         }
@@ -1500,11 +1500,11 @@ describe("ES Decorators", () => {
           @dec accessor x = a;
         }
         console.log(new InField().x === a, new InField().own, new Eval("own").own);
-        console.log(new Taken("own").x === a, new Set(new Taken("own").own).size);
+        console.log(new Taken("own").x === a, new Taken("own").own.filter(value => value === "own").length);
         console.log(new TakenInside("own").x === a, new TakenInside("own").own);
       `);
       expect(stderr).toBe("");
-      expect(stdout).toBe("true a own\ntrue 2\ntrue own\n");
+      expect(stdout).toBe("true a own\ntrue 1\ntrue own\n");
       expect(exitCode).toBe(0);
     });
 

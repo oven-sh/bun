@@ -10,6 +10,10 @@ const files = {
     const call = await import("./lib/x.cjs?d/e/f");
     console.log(JSON.stringify([statement, other, call.default]));
   `,
+  "main.cjs": `
+    const required = ["./lib/x.cjs?a/b", "./lib/x.cjs?c", "./lib/x.cjs?d/e/f"].map(path => require(path));
+    console.log(JSON.stringify(required));
+  `,
   "lib/x.cjs": `module.exports = __dirname;`,
 };
 
@@ -19,7 +23,7 @@ async function run(cwd: string, ...cmd: string[]) {
   return { stdout, stderr, exitCode };
 }
 
-describe.concurrent("__dirname of a CommonJS file that is imported with a query with a slash", () => {
+describe.concurrent("__dirname of a CommonJS file that is loaded with a query with a slash", () => {
   const each = (folder: string) => ({
     stdout: JSON.stringify([folder, folder, folder]) + "\n",
     stderr: "",
@@ -30,6 +34,12 @@ describe.concurrent("__dirname of a CommonJS file that is imported with a query 
     using dir = tempDir("query-with-a-slash", files);
     const cwd = realpathSync(String(dir));
     expect(await run(cwd, bunExe(), "main.mjs")).toEqual(each(join(cwd, "lib")));
+  });
+
+  test("bun run, with require()", async () => {
+    using dir = tempDir("query-with-a-slash-required", files);
+    const cwd = realpathSync(String(dir));
+    expect(await run(cwd, bunExe(), "main.cjs")).toEqual(each(join(cwd, "lib")));
   });
 
   test("bun build", async () => {

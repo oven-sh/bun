@@ -1732,6 +1732,25 @@ void RequireResolveFunctionPrototype::finishCreation(JSC::VM& vm)
     Bun::putToStringTagWithoutTransition(vm, this, info());
 }
 
+// The object of a module that is required is made before its source is known. Behind the path, the key that `__dirname` was taken from can have a query with a separator in it.
+static void leaveQueryOutOfDirname(Zig::GlobalObject* globalObject, JSCommonJSModule* module)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* filename = dynamicDowncast<JSString>(module->filename());
+    const WTF::String& url = module->sourceCode.provider()->sourceURL();
+    if (!filename || url.isEmpty() || filename->length() <= url.length()) [[likely]]
+        return;
+    WTF::String path = filename->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, void());
+    size_t index = url.reverseFind(PLATFORM_SEP);
+    if (index == WTF::notFound || !path.startsWith(url) || path.find(PLATFORM_SEP, url.length()) == WTF::notFound)
+        return;
+    JSString* dirname = JSC::jsSubstring(globalObject, filename, 0, index);
+    RETURN_IF_EXCEPTION(scope, void());
+    module->m_dirname.set(vm, module, dirname);
+}
+
 void JSCommonJSModule::evaluate(
     Zig::GlobalObject* globalObject,
     const WTF::String& key,
@@ -1765,6 +1784,10 @@ void JSCommonJSModule::evaluate(
 
     this->sourceCode = JSC::SourceCode(WTF::move(sourceProvider));
 
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    leaveQueryOutOfDirname(globalObject, this);
+    RETURN_IF_EXCEPTION(scope, void());
+    scope.release();
     evaluateCommonJSModuleOnce(vm, globalObject, this, this->m_dirname.get(), this->m_filename.get());
 }
 
@@ -1778,6 +1801,11 @@ void JSCommonJSModule::evaluate(
     if (this->hasEvaluated)
         return;
     this->sourceCode = JSC::SourceCode(WTF::move(sourceProvider));
+
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    leaveQueryOutOfDirname(globalObject, this);
+    RETURN_IF_EXCEPTION(scope, void());
+    scope.release();
     evaluateCommonJSModuleOnce(vm, globalObject, this, this->m_dirname.get(), this->m_filename.get());
 }
 

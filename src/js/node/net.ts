@@ -459,10 +459,13 @@ function onUpgradedClose(self, connection) {
   const held = self[kHeldReads];
   if (held && held[held.length - 1] === null) {
     // Two turns: a write that has finished may not have queued releaseHeldReads() yet.
-    setImmediate(() => setImmediate(closeBehindUpgraded, self, connection));
+    setImmediate(deferCloseBehindUpgraded, self, connection);
   } else {
     closeBehindUpgraded(self, connection);
   }
+}
+function deferCloseBehindUpgraded(self, connection) {
+  setImmediate(closeBehindUpgraded, self, connection);
 }
 function closeBehindUpgraded(self, connection) {
   if (self[kupgraded] !== connection) return;
@@ -1447,15 +1450,17 @@ function holdReads(self) {
   const callback = last >= 0 ? buffered[last].callback : state.writecb;
   if (callback === noWriteCallback) return;
   self[kHeldReads] = [];
-  const onWritten = err => {
-    // Behind the ticks and promise jobs that the callback queues.
-    setImmediate(releaseHeldReads, self);
-    const wasDestroyed = self[kupgraded]?.destroyed;
-    callback(err);
-    if (!wasDestroyed && self[kupgraded]?.destroyed) self.destroy();
-  };
+  const onWritten = onHoldingWriteDone.bind(null, self, AsyncContextFrame.current(), callback);
   if (last >= 0) buffered[last].callback = onWritten;
   else state.writecb = onWritten;
+}
+
+function onHoldingWriteDone(self, readFrame, callback, err) {
+  // Behind the ticks and promise jobs that the callback queues.
+  setImmediate(AsyncContextFrame.run, readFrame, releaseHeldReads, undefined, self);
+  const wasDestroyed = self[kupgraded]?.destroyed;
+  callback(err);
+  if (!wasDestroyed && self[kupgraded]?.destroyed) self.destroy();
 }
 
 const MAX_DROPPED_BYTES = 1024 * 1024;

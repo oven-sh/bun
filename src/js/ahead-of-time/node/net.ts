@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 75af88787b76feb1022a1ecec044082a6fc66c86d26044c13816951d33444bcb.
+// Written against that file with the SHA-256 46672cca4853e9b975318034f4143f5ff6f2fbabe3500ef9152db7c2991441cd.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -826,10 +826,13 @@ function onUpgradedClose(self: $Node.Socket, connection: $Node.Socket) {
   const held = self[kHeldReads];
   if (held && held[held.length - 1] === null) {
     // Two turns: a write that has finished may not have queued releaseHeldReads() yet.
-    setImmediate(() => setImmediate(closeBehindUpgraded, self, connection));
+    setImmediate(deferCloseBehindUpgraded, self, connection);
   } else {
     closeBehindUpgraded(self, connection);
   }
+}
+function deferCloseBehindUpgraded(self: $Node.Socket, connection: $Node.Socket) {
+  setImmediate(closeBehindUpgraded, self, connection);
 }
 function closeBehindUpgraded(self: $Node.Socket, connection: $Node.Socket) {
   if (self[kupgraded] !== connection) return;
@@ -1835,15 +1838,17 @@ function holdReads(self: $Node.Socket) {
   const callback = last >= 0 ? buffered[last]!.callback : state.writecb;
   if (callback === noWriteCallback) return;
   self[kHeldReads] = [];
-  const onWritten = (err?: Error | null) => {
-    // Behind the ticks and promise jobs that the callback queues.
-    setImmediate(releaseHeldReads, self);
-    const wasDestroyed = self[kupgraded]?.destroyed;
-    callback!(err);
-    if (!wasDestroyed && self[kupgraded]?.destroyed) self.destroy();
-  };
+  const onWritten = onHoldingWriteDone.bind(null, self, AsyncContextFrame.current(), callback!);
   if (last >= 0) buffered[last]!.callback = onWritten;
   else state.writecb = onWritten;
+}
+
+function onHoldingWriteDone(self: $Node.Socket, readFrame, callback: (err?: Error | null) => void, err?: Error | null) {
+  // Behind the ticks and promise jobs that the callback queues.
+  setImmediate(AsyncContextFrame.run, readFrame, releaseHeldReads, undefined, self);
+  const wasDestroyed = self[kupgraded]?.destroyed;
+  callback(err);
+  if (!wasDestroyed && self[kupgraded]?.destroyed) self.destroy();
 }
 
 const MAX_DROPPED_BYTES = 1024 * 1024;

@@ -2,6 +2,7 @@ import type { Socket } from "bun";
 import { socketFaultInjection as fault } from "bun:internal-for-testing";
 import { afterEach, describe, expect, test } from "bun:test";
 import { tls as certs, isMacOS, isWindows, tempDir } from "harness";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import https from "node:https";
@@ -521,15 +522,16 @@ test.each(["TLSv1.2", "TLSv1.3"] as const)("a read behind a greeting outlives it
   const clientSide: Duplex = side(() => serverSide);
   serverSide.on("end", () => serverSide.destroy());
 
+  const storage = new AsyncLocalStorage<string>();
   const events: string[] = [];
   const closed = Promise.withResolvers<void>();
   const options = { key: certs.key, cert: certs.cert, requestCert: true, rejectUnauthorized: false };
   const server = tls.createServer(options, socket => {
     socket.on("error", closed.reject);
-    socket.on("data", chunk => events.push(String(chunk)));
+    socket.on("data", chunk => events.push(String(chunk), storage.getStore() ?? "no store"));
     socket.on("end", () => events.push("end"));
     socket.on("close", () => closed.resolve());
-    socket.write("hi", () => {});
+    storage.run("the write's store", () => socket.write("hi", () => {}));
   });
   server.on("tlsClientError", closed.reject);
   server.emit("connection", serverSide);
@@ -537,7 +539,7 @@ test.each(["TLSv1.2", "TLSv1.3"] as const)("a read behind a greeting outlives it
   client.on("error", closed.reject).resume();
   try {
     await closed.promise;
-    expect(events).toEqual(["hello", "end"]);
+    expect(events).toEqual(["hello", "no store", "end"]);
   } finally {
     client.destroy();
   }

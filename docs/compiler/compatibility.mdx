@@ -332,6 +332,8 @@ void Bun.$;
 
 The build compiles `.wasm` files that you import or read by a constant path, and modules that are in your source as base64 strings. Bun interprets modules that your program downloads, generates or finds by a dynamic path, and they run much slower than under `bun run`.
 
+[`import source` and `import.source()`](/runtime/module-resolution#import-phases) embed and compile the file too. Under `bun run`, an `import source` that fails does so before any module runs. With `--aot`, modules that were imported before the importing file have already run.
+
 ## Loader hooks and the module cache
 
 The build resolves every `import`, and every `require()` of a constant path, ahead of time. Hooks into the module loader don't see those, and each module runs once.
@@ -420,7 +422,6 @@ These differences are rare, and most of them come without a warning.
 | `ShadowRealm`                                                   | Use a `node:vm` context                                                                    |
 | `cc()` from `bun:ffi`, on Linux 6.7 and later                   | Compile the C file first, then `dlopen()` it                                               |
 | `?raw` and `?url` imports                                       | Use `with { type: "text" }` or `with { type: "file" }`                                     |
-| `import source`, `import.source()` and `import.defer()`         | Use `new WebAssembly.Module()` for the first two, `import defer * as ns from` for the last |
 | `console.*` diagnostics channels for the global `console`       | Replace the methods of `console`, or log through `new console.Console()`                   |
 | More than 32 GB of objects in one thread                        | Build with `--aot-huge-heap`                                                               |
 | A program past a compiler limit (`TS100057`, `TS100202`)        | Pass `--no-aot`                                                                            |
@@ -445,4 +446,5 @@ A warning doesn't stop the build, but the line it points at may fail at runtime.
 | `TS100174`                         | A package searches for a `package.json` that isn't embedded                                          | Embed it with `--asset`                                                                                                                      |
 | `TS100175`                         | A package lists a folder that is only partly embedded                                                | Embed the folder with `--asset`                                                                                                              |
 | `TS100177`                         | The `type` option of a `require()` isn't a literal                                                   | Write it out: `require("./a.json", { type: "file" })`                                                                                        |
+| `TS100309`                         | The options of an `import.defer()` or `import.source()` aren't a literal                             | Write them out: `{ with: { type: "json" } }`                                                                                                 |
 | `TS100302`                         | Code reads `fn.caller` or `fn.arguments`                                                             | Pass what you need as an argument                                                                                                            |

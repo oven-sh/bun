@@ -5,7 +5,8 @@
  * @link https://buildkite.com/docs/pipelines/defining-steps
  */
 
-import { writeFileSync } from "node:fs";
+import { hash } from "node:crypto";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Arch, Abi as HostAbi, Os } from "../scripts/agent.ts";
 import { output, run } from "../scripts/agent.ts";
@@ -36,7 +37,7 @@ import {
   uploadArtifact,
 } from "../scripts/buildkite.ts";
 import { checkRelease } from "../scripts/check-release.ts";
-import { type ImageState, getImageState } from "../scripts/ci-image.ts";
+import { type ImageState, branchImagePrefix, getImageState } from "../scripts/ci-image.ts";
 
 function isBuildManual(): boolean | undefined {
   if (isBuildkite) {
@@ -57,6 +58,18 @@ function isReleaseBranch(): boolean {
 /** "New Build" on a release branch: signs what it builds and uploads it to draft releases. */
 function isReleaseBuild(): boolean {
   return isReleaseBranch() && !!isBuildManual();
+}
+
+function isProtectedBranch(): boolean {
+  return isMainBranch() || isReleaseBranch();
+}
+
+/** Whether the `bun-images` pipeline bakes the images of main and release branches. */
+const hasImagesPipeline: boolean = false;
+const isImagesPipeline = process.argv.includes("--images");
+
+function waitsForImagesPipeline(): boolean {
+  return hasImagesPipeline && isProtectedBranch() && !isImagesPipeline;
 }
 
 function parseBoolean(value = ""): boolean | undefined {
@@ -996,7 +1009,7 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
 function getImageSteps(
   platform: Platform,
   image: BakedImage,
-  { key, name }: GeneratedImage,
+  { key, name, directory }: GeneratedImage,
   state: ImageState,
 ): CommandStep[] {
   const downloadBakeDirectory = `buildkite-agent artifact download "${bakeDirectory(key)}/*" .`;
@@ -1004,6 +1017,7 @@ function getImageSteps(
   const record = `${bakeDirectory(key)}/${imageRecordName}`;
   const uploadRecord = `buildkite-agent artifact upload ${record}`;
   const bakeTimeout = 3 * 60;
+  const bakedBy = waitsForImagesPipeline() ? " --baked-by=bun-images" : "";
 
   // Another build found the name missing a moment ago and is baking it.
   const waitStep: CommandStep = {
@@ -1012,7 +1026,7 @@ function getImageSteps(
     agents: { queue: "build-image" },
     retry: getRetry(),
     cancel_on_build_failing: isMergeQueue(),
-    command: `node ./scripts/ci-image.ts wait-image --os=${image.os} --name=${name} --timeout-minutes=${bakeTimeout - 10}`,
+    command: `node ./scripts/ci-image.ts wait-image --os=${image.os} --name=${name} --timeout-minutes=${bakeTimeout - 10}${bakedBy}`,
     timeout_in_minutes: bakeTimeout,
   };
   if (state === "pending") {
@@ -1025,11 +1039,18 @@ function getImageSteps(
       {
         ...waitStep,
         label: `${getImageLabel(platform)} - bake-image`,
+        // The name stays missing until Packer is nearly done, so every build until then has this step.
+        ...(isImagesPipeline && { concurrency: 1, concurrency_group: `bake/${name}` }),
         // One command, so that a cancel reaches Packer (see bakeWindowsImage).
         command: `node ./scripts/ci-image.ts bake-image --key=${key} --name=${name} --timeout-minutes=${bakeTimeout - 10}`,
       },
     ];
   }
+
+  const checkBakeDirectory = readdirSync(directory).map(file => {
+    const sha256 = hash("sha256", readFileSync(join(directory, file)));
+    return `echo '${sha256}  ${bakeDirectory(key)}/${file}' | sha256sum -c - || exit 1`;
+  });
 
   // A Linux image bakes ON a fresh machine of its base image, requested with
   // the `bake` agent tag: bootstrap.sh provisions it, so this step's log is
@@ -1049,6 +1070,7 @@ function getImageSteps(
     // ($$ is a literal $ after pipeline-upload interpolation.)
     command: [
       downloadBakeDirectory,
+      ...checkBakeDirectory,
       `$$([ "$$(id -u)" = 0 ] || echo sudo -n) sh ${bakeDirectory(key)}/bootstrap.sh "$$BUILDKITE_COMMIT" ${name}`,
       `cp ${locations.imageRecord.linux} ${record}`,
       uploadRecord,
@@ -1240,6 +1262,8 @@ interface CommandStep {
   cancel_on_build_failing?: boolean;
   soft_fail?: boolean;
   parallelism?: number;
+  concurrency?: number;
+  concurrency_group?: string;
   timeout_in_minutes?: number;
 }
 
@@ -1468,6 +1492,13 @@ function getSelectedPlatform(platforms: Map<string, Platform>, key: string): Pla
 }
 
 function getPipelineOptions(): PipelineOptions | undefined {
+  if (isImagesPipeline) {
+    if (!isProtectedBranch()) {
+      throw new Error("--images is only for main and release branches");
+    }
+    return { canary: false };
+  }
+
   if (isReleaseBuild()) {
     checkRelease();
     return { canary: false, buildPlatforms: buildPlatforms.filter(isInRelease), testPlatforms };
@@ -1747,10 +1778,23 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
   for (const platform of isBuildkite && !isFork() ? images.map(getImagePlatform) : []) {
     const key = getImageKey(platform);
     const { image, generated } = getGeneratedImage(platform);
-    const state = await getImageState(image.os, generated.name);
+    let state = await getImageState(image.os, generated.name);
+    if (hasImagesPipeline && state !== "available" && !isProtectedBranch()) {
+      const branchName = branchImagePrefix + generated.name;
+      const branchState = await getImageState(image.os, branchName);
+      if (state !== "pending" || branchState === "available") {
+        // This is the name getImageName() gives every step below.
+        generated.name = branchName;
+        state = branchState;
+      }
+    }
     console.log(` - ${generated.name}: ${state}`);
     if (state === "available") {
       continue;
+    }
+    if (waitsForImagesPipeline()) {
+      // The same push started a build of the images pipeline.
+      state = "pending";
     }
     if (state !== "pending") {
       await run(["buildkite-agent", "artifact", "upload", `${bakeDirectory(key)}/*`]);
@@ -1763,6 +1807,10 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
 
   if (imageSteps.length) {
     steps.push({ key: "images", group: getBuildkiteEmoji("aws"), steps: imageSteps });
+  }
+
+  if (isImagesPipeline) {
+    return steps.length ? { priority, steps } : undefined;
   }
 
   const { skipBuilds, forceBuilds } = options;

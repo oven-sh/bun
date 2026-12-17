@@ -103,7 +103,6 @@ bun_core::declare_scope!(cache, visible);
 /// Version 64: `module.require()` stays next to another variable named `require`.
 /// Version 65: A `require()` in dead code is printed as `null`.
 /// Version 66: A field or an accessor that moves into the constructor does not read the constructor's variables.
-/// It also stands for the other fixes to the parser since version 65, such as a `var` read in a `with`.
 const EXPECTED_VERSION: u32 = 66;
 
 /// Source files smaller than this are not written to / read from the on-disk

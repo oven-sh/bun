@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 1152ebf9a987a8b0d4535f6431716615e1c86f61b7c76c5528873f11bd3b78f8.
+// Written against that file with the SHA-256 5a3443d770c5c17ac385076452d4e009c904ac54a2f0b7ad18a96489d6be8b71.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -778,6 +778,7 @@ function toBuffer(chunk: unknown, encoding: string) {
 
 // Only cb tells how the write went: Writable emits 'drain' and 'error' from it, and holds the next chunk until it runs.
 function writeToSink(stream: $Node.WriteStream, fileSink: FileSink, data: Buffer, cb: ErrorCallback) {
+  if (typeof cb !== "function") cb = err => err && stream.destroy(err);
   if (stream.destroyed) return cb($ERR_STREAM_DESTROYED("write"));
 
   let maybePromise;
@@ -833,7 +834,7 @@ function underscoreWriteFast(this: $Node.WriteStream, data: Buffer, encoding: st
       this.fd = fileSink._getFd();
     }
 
-    const maybePromise = fileSink.write(data);
+    const maybePromise = fileSink.write(toBuffer(data, encoding));
     if ($isPromise(maybePromise)) {
       maybePromise.then(
         () => {
@@ -953,9 +954,8 @@ function handWritesToWritable(stream: $Node.WriteStream, state: $Node.WriteStrea
   if (state === undefined || stream._isStdio || stream.fd === null) return false;
   stream[kWriteMonkeyPatchDefense] = true;
 
-  // As on the net.Socket that node's tty.WriteStream is: strings stay strings, and a failed write destroys the
-  // stream while 'finish' does not. An errored Writable that is not destroyed holds every later chunk forever.
-  state.decodeStrings = false;
+  // As on the net.Socket that node's tty.WriteStream is, a failed write destroys the stream while 'finish'
+  // does not. An errored Writable that is not destroyed holds every later chunk forever.
   const onwrite = state.onwrite;
   state.onwrite = err => {
     // Without a write in flight, this is ERR_MULTIPLE_CALLBACK.

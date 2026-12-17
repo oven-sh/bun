@@ -134,11 +134,14 @@ type Self = $Node.TTYWriteStream;
 function WriteStream(this: Self, fd: number): void {
   if (!(this instanceof WriteStream)) return new WriteStream(fd) as any;
 
-  const Base = require("internal/fs/streams").WriteStream;
+  const { WriteStream: Base, kWriteStreamFastPath } = require("internal/fs/streams");
   const write = this._write;
   Base.$call(this as any, null, { fd, $fastPath: true, autoClose: false });
   // The base stores its own _write() over that of a subclass.
   if (write !== Base.prototype._write) this._write = write;
+  // Node's is a net.Socket, whose _write() gets strings as they are. Without a sink it is that of node:fs, which needs Buffers.
+  const state = this._writableState;
+  if (state !== undefined && this[kWriteStreamFastPath]) state.decodeStrings = false;
   this.columns = undefined;
   this.rows = undefined;
   this.isTTY = isatty(this.fd);

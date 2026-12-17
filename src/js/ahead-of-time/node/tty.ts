@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tty.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9ce2bfd60f8a666772600207b67ad45160cfb5be72fa774cdea8d788a6e21bd1.
+// Written against that file with the SHA-256 3a4423c71b6aa869eb2d16a99fcbc69775fa3dfd614cc6be10492b7e2bc754fe.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 // Hardcoded module "node:tty"
 
@@ -137,11 +137,14 @@ type Self = $Node.TTYWriteStream;
 function WriteStream(this: Self, fd: number): void {
   if (!(this instanceof WriteStream)) return new WriteStream(fd) as any;
 
-  const Base = require("internal/fs/streams").WriteStream;
+  const { WriteStream: Base, kWriteStreamFastPath } = require("internal/fs/streams");
   const write = this._write;
   Base.$call(this, null, { fd, $fastPath: true, autoClose: false });
   // The base stores its own _write() over that of a subclass.
   if (write !== Base.prototype._write) this._write = write;
+  // Node's is a net.Socket, whose _write() gets strings as they are. Without a sink it is that of node:fs, which needs Buffers.
+  const state = this._writableState;
+  if (state !== undefined && this[kWriteStreamFastPath]) state.decodeStrings = false;
   this.columns = undefined;
   this.rows = undefined;
   this.isTTY = isatty(this.fd);

@@ -495,6 +495,52 @@ describe.concurrent("WriteStream with a custom _write()", () => {
     expect(await run(script)).toEqual({ stdout: "AB", log: ["end ok"], exitCode: 0 });
   });
 
+  it("hands it the string of an end() that no write() came before", async () => {
+    const script = `
+      class Upper extends tty.WriteStream {
+        _write(chunk, encoding, callback) { super._write(chunk.toUpperCase(), encoding, callback); }
+      }
+      await new Promise(resolve => new Upper(1).end("a", resolve));
+      await new Promise(resolve => new tty.WriteStream(1).end("62", "hex", resolve));
+      stream._write = (chunk, encoding, callback) => {
+        log([typeof chunk, encoding].join(" "));
+        original.call(stream, chunk, encoding, callback);
+      };
+      stream.end("63", "hex");
+    `;
+    expect(await run(script)).toEqual({ stdout: "Abc", log: ["string hex"], exitCode: 0 });
+  });
+
+  it("may call the original without a callback", async () => {
+    const script = `
+      stream._write = function (chunk, encoding, callback) {
+        original.call(this, chunk, encoding);
+        callback();
+      };
+      stream.write("a");
+      stream.write("b", logCallback("b"));
+    `;
+    expect(await run(script)).toEqual({ stdout: "ab", log: ["b ok"], exitCode: 0 });
+  });
+
+  // Node aborts at the number.
+  it("leaves the error to the stream when it calls the original without a callback", async () => {
+    const script = `
+      stream._write = function (chunk, encoding, callback) {
+        original.call(this, 123, encoding);
+        callback();
+      };
+      stream.write("a");
+      await closed();
+      stream.write("b", logCallback("b"));
+    `;
+    expect(await run(script)).toEqual({
+      stdout: "",
+      log: ["error ERR_INVALID_ARG_TYPE", "b ERR_STREAM_DESTROYED"],
+      exitCode: 0,
+    });
+  });
+
   it("does not take it from fs.WriteStream.prototype", async () => {
     const script = `
       fs.WriteStream.prototype._write = (chunk, encoding, callback) => callback();

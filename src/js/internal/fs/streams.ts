@@ -615,6 +615,7 @@ function toBuffer(chunk, encoding) {
 
 // Only cb tells how the write went: Writable emits 'drain' and 'error' from it, and holds the next chunk until it runs.
 function writeToSink(stream: FSStream, fileSink: FileSink, data, cb) {
+  if (typeof cb !== "function") cb = err => err && stream.destroy(err);
   if (stream.destroyed) return cb($ERR_STREAM_DESTROYED("write"));
 
   let maybePromise;
@@ -671,7 +672,7 @@ function underscoreWriteFast(this: FSStream, data: any, encoding: any, cb: any) 
       this.fd = fileSink._getFd();
     }
 
-    const maybePromise = fileSink.write(data);
+    const maybePromise = fileSink.write(toBuffer(data, encoding));
     if ($isPromise(maybePromise)) {
       maybePromise.then(
         () => {
@@ -780,9 +781,8 @@ function handWritesToWritable(stream: any, state: any) {
   if (state === undefined || stream._isStdio || stream.fd === null) return false;
   stream[kWriteMonkeyPatchDefense] = true;
 
-  // As on the net.Socket that node's tty.WriteStream is: strings stay strings, and a failed write destroys the
-  // stream while 'finish' does not. An errored Writable that is not destroyed holds every later chunk forever.
-  state.decodeStrings = false;
+  // As on the net.Socket that node's tty.WriteStream is, a failed write destroys the stream while 'finish'
+  // does not. An errored Writable that is not destroyed holds every later chunk forever.
   const onwrite = state.onwrite;
   state.onwrite = err => {
     // Without a write in flight, this is ERR_MULTIPLE_CALLBACK.

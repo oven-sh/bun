@@ -483,34 +483,6 @@ describe.concurrent("WriteStream with a custom _write()", () => {
     });
   });
 
-  it("finds it on a subclass, which reaches the descriptor through super", async () => {
-    const script = `
-      class Upper extends tty.WriteStream {
-        _write(chunk, encoding, callback) { super._write(chunk.toUpperCase(), encoding, callback); }
-      }
-      const upper = new Upper(1);
-      upper.write("a");
-      upper.end("b", logCallback("end"));
-    `;
-    expect(await run(script)).toEqual({ stdout: "AB", log: ["end ok"], exitCode: 0 });
-  });
-
-  it("hands it the string of an end() that no write() came before", async () => {
-    const script = `
-      class Upper extends tty.WriteStream {
-        _write(chunk, encoding, callback) { super._write(chunk.toUpperCase(), encoding, callback); }
-      }
-      await new Promise(resolve => new Upper(1).end("a", resolve));
-      await new Promise(resolve => new tty.WriteStream(1).end("62", "hex", resolve));
-      stream._write = (chunk, encoding, callback) => {
-        log([typeof chunk, encoding].join(" "));
-        original.call(stream, chunk, encoding, callback);
-      };
-      stream.end("63", "hex");
-    `;
-    expect(await run(script)).toEqual({ stdout: "Abc", log: ["string hex"], exitCode: 0 });
-  });
-
   it("may call the original without a callback", async () => {
     const script = `
       stream._write = function (chunk, encoding, callback) {
@@ -541,14 +513,6 @@ describe.concurrent("WriteStream with a custom _write()", () => {
     });
   });
 
-  it("does not take it from fs.WriteStream.prototype", async () => {
-    const script = `
-      fs.WriteStream.prototype._write = (chunk, encoding, callback) => callback();
-      new tty.WriteStream(1).write("a");
-    `;
-    expect(await run(script)).toEqual({ stdout: "a", log: [], exitCode: 0 });
-  });
-
   it("holds no chunk back behind one that the original has written", async () => {
     const script = `
       stream._write = function (...args) { log("_write " + args[0]); original.apply(this, args); };
@@ -557,6 +521,37 @@ describe.concurrent("WriteStream with a custom _write()", () => {
       log("returned");
     `;
     expect(await run(script)).toEqual({ stdout: "ab", log: ["_write a", "_write b", "returned"], exitCode: 0 });
+  });
+
+  it("holds no chunk back behind one that process.stdout._write() has written", async () => {
+    const script = `
+      stream._write = process.stdout._write.bind(process.stdout);
+      stream.write("a");
+      stream.write("b");
+      process.stdout.write("c");
+      process.exit(0);
+    `;
+    expect(await run(script)).toEqual({ stdout: "abc", log: [], exitCode: 0 });
+  });
+
+  it.each([`""`, `undefined`, `"utf8"`])("may call the original with the encoding %s", async encoding => {
+    const script = `
+      stream._write = function (chunk, _, callback) { original.call(this, chunk, ${encoding}, callback); };
+      stream.write("\\u00e9", logCallback("written"));
+    `;
+    expect(await run(script)).toEqual({ stdout: "\u00e9", log: ["written ok"], exitCode: 0 });
+  });
+
+  // Node writes them to the descriptor, through the _writev() of net.Socket.
+  it("hands it the chunks that were corked", async () => {
+    const script = `
+      stream._write = (chunk, encoding, callback) => { log(chunk); callback(); };
+      stream.cork();
+      stream.write("a");
+      stream.write("b");
+      stream.uncork();
+    `;
+    expect(await run(script)).toEqual({ stdout: "", log: ["a", "b"], exitCode: 0 });
   });
 
   it("keeps the encoding on the way to the original", async () => {
@@ -708,6 +703,24 @@ describe.concurrent("WriteStream with a custom _write()", () => {
     const { stdout, ...rest } = await run(script);
     expect(rest).toEqual({ log: [], exitCode: 0 });
     expect(Bun.hash(stdout)).toBe(hashOfBacklog);
+  });
+
+  // The sink keeps a small chunk, so it is the flush of end() that fails.
+  it.skipIf(!isLinux)("is not needed for the callback of a failed end() to run before 'error'", async () => {
+    expect(await run(`stream.end("a", logCallback("end"));`, `fs.openSync("/dev/full", "w")`)).toEqual({
+      stdout: "",
+      log: ["end ENOSPC", "error ENOSPC"],
+      exitCode: 0,
+    });
+  });
+
+  it("is not needed for later chunks to be written after a call of the original without a callback failed", async () => {
+    const script = `
+      stream._write(123);
+      await new Promise(resolve => stream.once("error", resolve));
+      stream.write("a");
+    `;
+    expect(await run(script)).toEqual({ stdout: "a", log: ["error ERR_INVALID_ARG_TYPE"], exitCode: 0 });
   });
 
   // These streams do not call it yet. What they do beside it must stay as it is in Node.

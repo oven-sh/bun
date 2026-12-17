@@ -610,7 +610,7 @@ function emitDrain(stream: FSStream) {
 }
 
 function toBuffer(chunk, encoding) {
-  return typeof chunk === "string" ? Buffer.from(chunk, encoding === "buffer" ? "utf8" : encoding) : chunk;
+  return typeof chunk === "string" ? Buffer.from(chunk, !encoding || encoding === "buffer" ? "utf8" : encoding) : chunk;
 }
 
 // Only cb tells how the write went: Writable emits 'drain' and 'error' from it, and holds the next chunk until it runs.
@@ -664,7 +664,10 @@ function underscoreWriteFast(this: FSStream, data: any, encoding: any, cb: any) 
     this._write = _write;
     return this._write(data, encoding, cb);
   }
-  if (fileSink !== true && this[kWriteMonkeyPatchDefense]) return _write.$call(this, data, encoding, cb);
+  // Another stream's _write() can forward to this one, and its chunks wait for cb too.
+  if (fileSink !== true && (this[kWriteMonkeyPatchDefense] || (cb && cb !== this._writableState?.onwrite))) {
+    return _write.$call(this, data, encoding, cb);
+  }
   try {
     if (fileSink === true) {
       fileSink = this[kWriteStreamFastPath] = Bun.file(this.path!).writer();
@@ -672,7 +675,7 @@ function underscoreWriteFast(this: FSStream, data: any, encoding: any, cb: any) 
       this.fd = fileSink._getFd();
     }
 
-    const maybePromise = fileSink.write(toBuffer(data, encoding));
+    const maybePromise = fileSink.write(data);
     if ($isPromise(maybePromise)) {
       maybePromise.then(
         () => {
@@ -774,15 +777,14 @@ function writeFast(this: FSStream, data: any, encoding: any, cb: any) {
   }
 }
 
-// For a tty.WriteStream whose _write() is the program's: https://github.com/oven-sh/bun/issues/46172
-// There is no way back, so no later chunk overtakes those that Writable holds.
+// One way, so that no later chunk overtakes those that Writable holds. https://github.com/oven-sh/bun/issues/46172
 function handWritesToWritable(stream: any, state: any) {
   // TODO: process.stdout, process.stderr and the stdin of a child process, which has no fd.
   if (state === undefined || stream._isStdio || stream.fd === null) return false;
   stream[kWriteMonkeyPatchDefense] = true;
 
-  // As on the net.Socket that node's tty.WriteStream is, a failed write destroys the stream while 'finish'
-  // does not. An errored Writable that is not destroyed holds every later chunk forever.
+  // As on node's net.Socket: strings stay strings, and a failed write destroys the stream while 'finish' does not.
+  state.decodeStrings = false;
   const onwrite = state.onwrite;
   state.onwrite = err => {
     // Without a write in flight, this is ERR_MULTIPLE_CALLBACK.

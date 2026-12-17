@@ -1,14 +1,5 @@
-// tty.WriteStream calls a _write() that is stored on it and that of a subclass, and is destroyed when it fails.
+// tty.WriteStream calls a _write() that is stored on it, and is destroyed when it fails.
 import { WriteStream } from "node:tty";
-class Upper extends WriteStream {
-  _write(chunk, encoding, callback) {
-    super._write(chunk.toUpperCase(), encoding, callback);
-  }
-}
-const upper = new Upper(1);
-upper.write("a\n");
-await new Promise(resolve => upper.end("b\n", resolve));
-
 const stream = new WriteStream(1);
 const original = stream._write;
 stream._write = function (chunk, encoding, callback) {

@@ -857,12 +857,41 @@ impl From<js_ast::AssignTarget> for UsedAs {
     }
 }
 
+/// Which calls of "x" are removed. Set by `--drop`, and by the methods of `import.meta.hot` when HMR is off.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DroppedCalls {
+    #[default]
+    None,
+    /// "x()", "x.a()", "x.a.b()" and "x[a]()"
+    All,
+    /// "x()", "x.call()" and "x.apply()"
+    Own,
+}
+
+impl DroppedCalls {
+    #[inline]
+    pub(crate) fn of_property(self, name: &[u8]) -> Self {
+        match (self, name) {
+            (Self::All, _) | (Self::Own, b"call" | b"apply") => self,
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn of_computed_property(self, key: &Expr) -> Self {
+        match (self, key.data) {
+            // A name that is not ASCII
+            (Self::All, js_ast::ExprData::EString(_)) => self,
+            (Self::All, _) => Self::Own,
+            _ => Self::None,
+        }
+    }
+}
+
 /// What a visited expression tells its parent.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ExprOut {
-    /// "x()", "x.a()" and "x.a.b()" are removed. Set by `--drop`, and by the methods of
-    /// `import.meta.hot` when HMR is off.
-    pub(crate) call_must_be_replaced_with_undefined: bool,
+    pub(crate) dropped_calls: DroppedCalls,
     /// With `--define q=document.querySelector`, "q()" is called on "document". Not so in esbuild.
     pub(crate) is_defined_as_property_access: bool,
 }

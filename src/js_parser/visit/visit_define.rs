@@ -173,15 +173,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match value {
             DefineExpr::Constant(Data::EString(string)) => self.new_expr(&**string, loc),
             &DefineExpr::Constant(data) => Expr { data, loc },
-            DefineExpr::Parts(parts) => {
-                let parts = copy_parts(self.arena, parts.iter().map(|part| &**part));
-                match parts {
-                    [name, _, ..] if crate::lexer::keyword(name).is_none() => {
-                        self.opaque_path(loc, name, parts)
-                    }
-                    _ => self.instantiate_define_parts(loc, parts, used_as),
+            DefineExpr::Parts(parts) => match &**parts {
+                [name, _, ..] if crate::lexer::keyword(name).is_none() => {
+                    self.opaque_path(loc, name, &parts.join(&b'.'))
                 }
-            }
+                _ => {
+                    let parts = copy_parts(self.arena, parts.iter().map(|part| &**part));
+                    self.instantiate_define_parts(loc, parts, used_as)
+                }
+            },
             &DefineExpr::Injected(data) => (Expr { data, loc })
                 .deep_clone_no_detach(self.arena, self.stack_check)
                 .unwrap_or_else(|_| {
@@ -198,16 +198,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// Unlike in esbuild, "process.env" is one unbound name, so no later pass binds, folds or redefines a part of it.
     #[inline(never)]
     #[optimize(size)]
-    fn opaque_path(&mut self, loc: Loc, name: &'a [u8], parts: &[&[u8]]) -> Expr {
+    fn opaque_path(&mut self, loc: Loc, name: &[u8], path: &[u8]) -> Expr {
+        let earlier =
+            (self.module_scope().members.get(path)).map(|it| self.load_name_from_ref(it.ref_));
+
         // No minified name may capture it. Otherwise, reserving the name would rename the variable that it reaches.
-        if self.options.features.minify_identifiers {
+        if earlier.is_none() && self.options.features.minify_identifiers {
+            let name = &*self.arena.alloc_slice_copy(name);
             let global = self.new_symbol(symbol::Kind::Unbound, name);
             self.module_scope_mut().generated.push(global);
             if let Some(&member) = self.module_scope().members.get(name) {
                 self.symbols[member.ref_.inner_index() as usize].set_hides_defined_path(true);
             }
         }
-        let path = self.arena.alloc_slice_copy(&parts.join(&b'.'));
+        let path = earlier.unwrap_or_else(|| self.arena.alloc_slice_copy(path));
         let id = E::Identifier::init(self.find_symbol(loc, path).r#ref);
         self.new_expr(id.with_can_be_removed_if_unused(true), loc)
     }

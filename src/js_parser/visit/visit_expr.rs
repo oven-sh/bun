@@ -11,8 +11,9 @@ use crate::lower::defer_requires::function_called_in_place;
 use crate::lower::import_meta_glob::is_object_keys_call;
 use crate::p::P;
 use crate::parser::{
-    Consumer, ExprOut, FnOrArrowDataVisit, Form, HookCalls, PrependTempRefsOpts, ReactRefresh, Ref,
-    StrictModeFeature, ThenCatchChain, TransposeState, UsedAs, VisitArgsOpts, prefill,
+    Consumer, DroppedCalls, ExprOut, FnOrArrowDataVisit, Form, HookCalls, PrependTempRefsOpts,
+    ReactRefresh, Ref, StrictModeFeature, ThenCatchChain, TransposeState, UsedAs, VisitArgsOpts,
+    prefill,
 };
 use crate::scan::scan_side_effects::SideEffects;
 use bun_alloc::ArenaVecExt as _;
@@ -280,8 +281,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 // If the user passed --drop=console, drop all property accesses to console.
-                out.call_must_be_replaced_with_undefined =
-                    flags.contains(DefineFlags::METHOD_CALLS_MUST_BE_REPLACED_WITH_UNDEFINED);
+                if flags.contains(DefineFlags::METHOD_CALLS_MUST_BE_REPLACED_WITH_UNDEFINED) {
+                    out.dropped_calls = DroppedCalls::All;
+                }
             }
 
             // See `bind_exports_and_module`
@@ -721,7 +723,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         // Substitute user-specified defines
-        let name = (e_.index.data.e_string()).map(|name| name.string(p.arena));
+        let name = (e_.index.data.e_string())
+            .filter(|name| !name.is_utf16() || p.define.has_non_ascii_dot)
+            .map(|name| name.string(p.arena));
         let mut is_dropped = false;
         if let Some(define) = name.and_then(|name| p.find_dot_define(expr, name, used_as)) {
             let DefineData { expr: value, flags } = &define.data;
@@ -740,10 +744,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 _ => UsedAs::Object,
             },
         );
-        if out.call_must_be_replaced_with_undefined && matches!(name, Some(b"bind")) {
+        if out.dropped_calls != DroppedCalls::None && matches!(name, Some(b"bind")) {
             out = p.bind_dropped_function(&mut e_.target, used_as);
         }
-        out.call_must_be_replaced_with_undefined |= is_dropped;
+        out.dropped_calls = match name {
+            _ if is_dropped => DroppedCalls::All,
+            Some(name) => out.dropped_calls.of_property(name),
+            // "console[Symbol.asyncIterator]()" reads stdin. That key is a known global.
+            None if out.dropped_calls == DroppedCalls::All
+                && (p.find_dot_define(e_.index, b"asyncIterator", UsedAs::Value)).is_some() =>
+            {
+                DroppedCalls::None
+            }
+            None => out.dropped_calls.of_computed_property(&e_.index),
+        };
         let link = &mut *e_;
         end_substituted_optional_chain(&mut link.optional_chain, &link.target);
         match e_.index.data {
@@ -1217,10 +1231,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 _ => UsedAs::Object,
             },
         );
-        if out.call_must_be_replaced_with_undefined && e_.name == b"bind" {
+        if out.dropped_calls != DroppedCalls::None && e_.name == b"bind" {
             out = p.bind_dropped_function(&mut e_.target, used_as);
         }
-        out.call_must_be_replaced_with_undefined |= is_dropped;
+        out.dropped_calls = match is_dropped {
+            true => DroppedCalls::All,
+            false => out.dropped_calls.of_property(&e_.name),
+        };
         let link = &mut *e_;
         end_substituted_optional_chain(&mut link.optional_chain, &link.target);
 
@@ -1456,7 +1473,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let prev_should_fold_typescript_constant_expressions = true;
         p.should_fold_typescript_constant_expressions = true;
 
-        p.visit_expr(&mut e_.expr);
+        p.visit_specifier(&mut e_.expr);
         p.visit_expr(&mut e_.options);
 
         // Import transposition is able to duplicate the options structure, so
@@ -1504,6 +1521,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         p.should_fold_typescript_constant_expressions =
             prev_should_fold_typescript_constant_expressions;
+    }
+
+    #[inline(never)]
+    fn visit_specifier(&mut self, specifier: &mut Expr) {
+        let was_in_specifier = core::mem::replace(&mut self.is_in_specifier, true);
+        self.visit_expr(specifier);
+        self.is_in_specifier = was_in_specifier;
     }
 
     fn e_call(p: &mut Self, e: &mut Expr, used_as: UsedAs) {
@@ -1739,7 +1763,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // When a value is targeted by `--drop`, it will be removed.
             // The HMR APIs in `import.meta.hot` are implicitly dropped when HMR is disabled.
             let mut method_call_should_be_replaced_with_undefined =
-                target_out.call_must_be_replaced_with_undefined;
+                target_out.dropped_calls != DroppedCalls::None;
             if method_call_should_be_replaced_with_undefined {
                 match &e_.target.data {
                     // If we're removing this call, don't count any arguments as symbol uses
@@ -1756,10 +1780,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
             }
 
-            let visited_args = usize::from(
-                p.options.features.test_role.injects_globals()
-                    && p.visit_import_in_mock_path(&mut e_),
-            );
+            let visited_args = if matches!(
+                e_.target.data,
+                Data::ERequireCallTarget | Data::ERequireResolveCallTarget
+            ) && let [specifier] = e_.args.slice_mut()
+            {
+                p.visit_specifier(specifier);
+                1
+            } else {
+                usize::from(
+                    p.options.features.test_role.injects_globals()
+                        && p.visit_import_in_mock_path(&mut e_),
+                )
+            };
             let mut arg_used_as = if p.has_import_meta && is_object_keys_call(&p.symbols, &e_) {
                 UsedAs::ObjectKeysArgument
             } else {
@@ -1769,18 +1802,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if p.react_compiler.is_some() && p.react_compiler_candidate_expr(&expr) == Some(true) {
                 p.react_compiler_in_react_hoc = true;
             }
-            if is_macro_ref && !p.assigned_macro_results.is_empty() {
-                p.visit_macro_args(e_.args.slice_mut());
-            } else {
-                for arg in &mut e_.args.slice_mut()[visited_args..] {
-                    p.visit_expr_as(arg, arg_used_as);
-                    arg_used_as = UsedAs::Value;
-                    p.react_compiler_candidate_name = None;
-                    p.react_compiler_in_react_hoc = false;
-                }
+            let was_in_macro_args = p.is_in_macro_args;
+            p.is_in_macro_args |= is_macro_ref;
+            for arg in &mut e_.args.slice_mut()[visited_args..] {
+                p.visit_expr_as(arg, arg_used_as);
+                arg_used_as = UsedAs::Value;
+                p.react_compiler_candidate_name = None;
+                p.react_compiler_in_react_hoc = false;
             }
 
             // Restore saved state.
+            p.is_in_macro_args = was_in_macro_args;
             p.options.ignore_dce_annotations = old_ce;
             p.should_fold_typescript_constant_expressions =
                 old_should_fold_typescript_constant_expressions;

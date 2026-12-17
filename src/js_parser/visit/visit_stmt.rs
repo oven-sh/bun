@@ -2005,8 +2005,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if let B::B::BIdentifier(id) = decl.binding.data
                         && self.symbols[id.r#ref.inner_index() as usize].kind
                             == js_ast::symbol::Kind::Constant
+                        && let Some((ref_, value)) = self.const_values.fetch_swap_remove(&id.r#ref)
                     {
-                        taken.extend(self.const_values.fetch_swap_remove(&id.r#ref));
+                        self.build_time_values.put(ref_, value);
+                        taken.push((ref_, value));
                     }
                 }
             }

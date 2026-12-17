@@ -89,6 +89,14 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     fn read_possible_types_from_namespace(&mut self, import: &mut S::Import) {
         let (namespace_ref, import_record_index) =
             (import.namespace_ref, import.import_record_index);
+        // Its names are read from `globalThis.Bun`, which has no `default`.
+        if self.import_records.items()[import_record_index as usize]
+            .path
+            .text
+            == b"bun"
+        {
+            return;
+        }
         let mut star_name_loc = None;
         let mut move_to_namespace = |name: LocRef, alias| {
             let index = name.ref_.inner_index() as usize;

@@ -206,8 +206,8 @@ use crate::resolvers::folder_resolver::{
 };
 use bun_install::lockfile::{self, Lockfile};
 use bun_install::{
-    DependencyID, NetworkTask, PackageID, PackageManifestMap, PackageNameAndVersionHash,
-    PackageNameHash, PatchTask, TaskCallbackContext, initialize_store,
+    DependencyID, NetworkTask, OptionalPackageID, PackageID, PackageManifestMap,
+    PackageNameAndVersionHash, PackageNameHash, PatchTask, TaskCallbackContext, initialize_store,
 };
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -697,7 +697,7 @@ pub struct PackageManager {
 
 #[derive(Default)]
 pub struct RootPackageId {
-    pub(crate) id: Option<PackageID>,
+    pub(crate) id: OptionalPackageID,
 }
 
 impl RootPackageId {
@@ -706,11 +706,11 @@ impl RootPackageId {
         lockfile: &Lockfile,
         workspace_name_hash: Option<PackageNameHash>,
     ) -> PackageID {
-        if let Some(id) = self.id {
+        if let Some(id) = self.id.get() {
             return id;
         }
         let id = lockfile.get_workspace_package_id(workspace_name_hash);
-        self.id = Some(id);
+        self.id = id.into();
         id
     }
 }
@@ -1003,7 +1003,7 @@ mod holder {
 
 impl PackageManager {
     pub(crate) fn clear_cached_items_depending_on_lockfile_buffer(&mut self) {
-        self.root_package_id.id = None;
+        self.root_package_id = RootPackageId::default();
     }
 
     pub fn load_lockfile_from_cwd<const ATTEMPT_OTHER: bool>(&mut self) -> lockfile::LoadResult {

@@ -21,6 +21,7 @@ use super::seats;
 use super::settings::SharedSettings;
 use super::{Blocking, Owner, SharedCell};
 use crate::cpp_task::CppTask;
+use crate::runtime_transpiler_store::Fetch;
 use crate::virtual_machine::{
     ErrorOrigin, ExceptionList, ExitHandler, InitOptions, UnhandledRejectionScope, VirtualMachine,
     VmThread, isBunTest, runtime_hooks,
@@ -1063,6 +1064,25 @@ pub(super) fn with_thread_set_aside<R>(vm: &VirtualMachine, f: impl FnOnce() -> 
     result
 }
 
+/// Only called in a build with assertions.
+// HOST_EXPORT(Bun__JSThreads__assertIsAtRest, c)
+pub fn assert_is_at_rest(vm: &VirtualMachine) {
+    let state = StateSetAside::take(vm);
+    // `deferred_task_called_js` and `had_errors` are also set outside of any scope.
+    assert!(
+        matches!(state.flags, [false, _, false, false, false, false, _]),
+        "{:?}",
+        state.flags
+    );
+    assert!(state.entered_context.is_none());
+    assert_eq!(state.entered_event_loop_count, 1);
+    assert!(state.error_handler.ctx.is_none());
+    assert!(state.exception_list.is_none());
+    assert!(state.matcher_pass.is_null());
+    assert!(state.fetches.is_empty());
+    state.put_back(vm);
+}
+
 /// What the running Thread has in the `VirtualMachine` that it shares with others.
 struct StateSetAside {
     flags: [bool; 7],
@@ -1072,6 +1092,7 @@ struct StateSetAside {
     error_handler: UnhandledRejectionScope,
     exception_list: Option<NonNull<ExceptionList>>,
     matcher_pass: *const (),
+    fetches: Vec<Fetch>,
 }
 
 impl StateSetAside {
@@ -1104,10 +1125,12 @@ impl StateSetAside {
             },
             exception_list: vm.on_unhandled_rejection_exception_list.take(),
             matcher_pass: Self::replace_matcher_pass(core::ptr::null()),
+            fetches: vm.transpiler_store.fetches.take(),
         }
     }
 
     fn put_back(self, vm: &VirtualMachine) {
+        vm.transpiler_store.fetches.replace(self.fetches);
         Self::replace_matcher_pass(self.matcher_pass);
         vm.on_unhandled_rejection_exception_list
             .set(self.exception_list);

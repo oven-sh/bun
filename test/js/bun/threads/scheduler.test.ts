@@ -1238,6 +1238,30 @@ describe("bun compile", () => {
 
   testCases(() => [executable()], !locksEnvironment);
 
+  test("a built-in can be made at the end of the stack while another Thread is set aside", async () => {
+    using dir = tempDir("threads-end-of-stack", {
+      "deep.cjs": `
+        let sum = 0;
+        function tick(i) { sum += i; }
+        const calls = [function () { for (let i = 0; i < 300; i++) process.nextTick(tick, i); }, () => {}];
+        exports.descend = function descend(which) { try { descend(which); } catch { calls[which](); } };`,
+      "main.mjs": `
+        import { descend } from "./deep.cjs";
+        const state = { waits: 0, done: 0 };
+        const set = key => (Atomics.store(state, key, 1), Atomics.notify(state, key));
+        await Promise.all([
+          () => (queueMicrotask(() => {}), set("waits"), Atomics.wait(state, "done", 0)),
+          () => (Atomics.wait(state, "waits", 0), descend(process.argv.length >> 4), set("done")),
+        ].map(run => new Thread(run).asyncJoin()));
+        process.nextTick(() => console.log("ok"));`,
+    });
+    const program = join(String(dir), isWindows ? "deep.exe" : "deep");
+    const built = await run([bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", program]);
+    expect(built).toMatchObject({ exitCode: 0 });
+    const result = await run([program], { ...oneCarrier, BUN_JSC_jsThreadTimeSlice: "10000000" });
+    expect(result).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+  }, 120_000);
+
   test("Threads that make the first calls of process.nextTick() are not stuck behind one that spins", async () => {
     using dir = tempDir("threads-first-tick", {
       // In a loop, the function is made with collections deferred.

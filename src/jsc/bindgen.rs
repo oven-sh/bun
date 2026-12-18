@@ -4,7 +4,7 @@ use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::marker::{PhantomData, PhantomPinned};
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bun_core::Environment;
 
@@ -82,6 +82,11 @@ impl<'a> JsHeap<'a> {
     pub fn from_global(global: &JSGlobalObject) -> &JsHeap<'_> {
         // SAFETY: a `JsHeap` is the global object.
         unsafe { &*core::ptr::from_ref(global).cast() }
+    }
+
+    #[inline]
+    pub fn id(&self) -> HeapId {
+        HeapId(extern_types::Bun__Bindgen__heapId(self.global_object()))
     }
 
     /// Debug check: an empty result means an exception is pending. Any other means none is, except a termination.
@@ -1373,6 +1378,79 @@ impl core::ops::Deref for PinnedBytes {
 }
 
 // ───────────────────────────── classes ─────────────────────────────
+
+/// Which heap an object is in: `JSC::VM::identifier()`, which no two VMs of the process have.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HeapId(u64);
+
+impl HeapId {
+    #[inline]
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Bytes that more than one object can hold, for a class with `sharedPayload`. Every object that holds them publishes
+/// the key of their owner, and a collection counts the bytes for the first of these that it marks. Marking threads
+/// read it.
+#[repr(C)]
+#[derive(Default)]
+pub struct SharedPayload {
+    key: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
+impl SharedPayload {
+    /// The object holds `bytes` that `key` identifies. Only the JavaScript thread calls it.
+    pub fn publish(&self, key: &SharedPayloadKey, bytes: usize) {
+        let key = key.get();
+        if self.key.load(Ordering::SeqCst) == key {
+            return;
+        }
+        // A marking thread reads `key`, `bytes`, then `key` again.
+        self.clear();
+        self.bytes.store(bytes, Ordering::SeqCst);
+        self.key.store(key, Ordering::SeqCst);
+    }
+
+    #[inline]
+    pub fn is_published(&self) -> bool {
+        self.key.load(Ordering::SeqCst) != 0
+    }
+
+    /// The object holds no such bytes now. Only the JavaScript thread calls it.
+    #[inline]
+    pub fn clear(&self) {
+        if self.is_published() {
+            self.key.store(0, Ordering::SeqCst);
+        }
+    }
+}
+
+/// What identifies the bytes of a [`SharedPayload`], in whatever owns them. No two owners get the same key, at the
+/// same address either: an object can publish a key for longer than it holds the bytes.
+#[derive(Default)]
+pub struct SharedPayloadKey(AtomicUsize);
+
+impl SharedPayloadKey {
+    fn get(&self) -> usize {
+        // Odd, because the collector keeps the keys with addresses, among its opaque roots.
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        match self.0.load(Ordering::SeqCst) {
+            0 => {}
+            key => return key,
+        }
+        let new = NEXT.fetch_add(2, Ordering::SeqCst);
+        match self
+            .0
+            .compare_exchange(0, new, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => new,
+            Err(key) => key,
+        }
+    }
+}
 
 /// The Rust struct of a generated class, stored inside its JS wrapper and dropped by the sweeper.
 ///

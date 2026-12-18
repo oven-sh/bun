@@ -79,8 +79,7 @@ pub(crate) struct Request {
     /// Bun.serve's RequestContext holds a weak reference, which can outlive the wrapper.
     pub(crate) weak_ptr_data: WeakPtrData,
     pub(crate) flags: Flags,
-    // We must report a consistent value for this
-    reported_estimated_size: Cell<usize>,
+    reported_size: body::ReportedSize,
 }
 
 // A `#[repr(C)]` 4-byte struct for direct
@@ -146,6 +145,14 @@ impl BodyMixin for Request {
     #[inline]
     fn ensure_headers(&self, global_this: &JSGlobalObject) -> bun_jsc::JsResult<()> {
         self.ensure_fetch_headers(global_this).map(|_| ())
+    }
+    #[inline]
+    fn reported_size(&self) -> &body::ReportedSize {
+        &self.reported_size
+    }
+    #[inline]
+    fn estimated_size_without_body(&self) -> usize {
+        self.estimated_size_of_url()
     }
 }
 
@@ -299,17 +306,12 @@ impl Request {
             request_context: Cell::new(AnyRequestContext::NULL),
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
-            reported_estimated_size: Cell::new(0),
+            reported_size: Default::default(),
         }
     }
 
     pub(crate) fn estimated_size(&self) -> usize {
-        self.reported_estimated_size.get()
-    }
-
-    pub(crate) fn calculate_estimated_byte_size(&self) {
-        self.reported_estimated_size
-            .set(self.body_value().estimated_size() + self.estimated_size_of_url());
+        self.reported_size.own()
     }
 }
 
@@ -329,7 +331,6 @@ impl Request {
         self: RefPtr<Self>,
         global_object: &JSGlobalObject,
     ) -> bun_jsc::WrapperGuard<'_, Self> {
-        self.calculate_estimated_byte_size();
         let this = js::wrap(self, global_object);
         this.set_js_ref_weak();
 
@@ -894,7 +895,7 @@ impl Request {
             request_context: Cell::new(AnyRequestContext::NULL),
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
-            reported_estimated_size: Cell::new(0),
+            reported_size: Default::default(),
         }
     }
 
@@ -1066,7 +1067,6 @@ impl Request {
             body,
             flags,
         );
-        req.calculate_estimated_byte_size();
         Ok(req)
     }
 
@@ -1139,7 +1139,7 @@ impl Request {
             request_context: Cell::new(request_context),
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
-            reported_estimated_size: Cell::new(0),
+            reported_size: Default::default(),
         }
     }
 }

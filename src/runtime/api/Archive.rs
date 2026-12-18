@@ -1136,7 +1136,7 @@ impl Archive {
         let mut destination = Located::new(destination);
         destination.pin();
         let operation = Operation::WriteToBlob {
-            destination,
+            destination: Box::new(destination),
             mkdirp: options.mkdirp_if_not_exists,
             mode: options.mode,
         };
@@ -1310,7 +1310,7 @@ enum Operation {
         path: Box<[u8]>,
     },
     WriteToBlob {
-        destination: Located,
+        destination: Box<Located>,
         mkdirp: Option<bool>,
         mode: Option<Mode>,
     },

@@ -12,7 +12,9 @@ use crate::webcore::jsc::{
 use bun_core::{String as BunString, StringView, Utf8Bytes};
 use bun_http_types::Method::Method;
 
-use super::body::{Body, BodyMixin, Value as BodyValue, ValueError as BodyValueError};
+use super::body::{
+    Body, BodyMixin, ReportedSize, Value as BodyValue, ValueError as BodyValueError,
+};
 use super::request::Pristine;
 use super::{FetchHeaders, ReadableStream};
 
@@ -101,8 +103,7 @@ pub(crate) struct Response {
     weak_ptr_data: WeakPtrData,
     pub(crate) js_ref: JsRef,
 
-    // We must report a consistent value for this
-    reported_estimated_size: Cell<usize>,
+    reported_size: ReportedSize,
 
     /// Fetch's `AbortSignal` listener; survives `FetchTasklet` teardown so a fully-buffered body is still errored.
     abort_listener: OnceCell<bun_ptr::AliasableBox<BodyAbortListener>>,
@@ -118,7 +119,7 @@ impl Default for Response {
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
             js_ref: JsRef::empty(),
-            reported_estimated_size: Cell::new(0),
+            reported_size: Default::default(),
             abort_listener: OnceCell::new(),
         }
     }
@@ -171,6 +172,14 @@ impl BodyMixin for Response {
     #[inline]
     fn ensure_headers(&self, global_this: &JSGlobalObject) -> bun_jsc::JsResult<()> {
         self.get_or_create_headers(global_this).map(|_| ())
+    }
+    #[inline]
+    fn reported_size(&self) -> &ReportedSize {
+        &self.reported_size
+    }
+    #[inline]
+    fn estimated_size_without_body(&self) -> usize {
+        self.url.get().byte_slice().len() + self.init.get().status_text.byte_slice().len()
     }
 }
 
@@ -305,7 +314,11 @@ impl Response {
     }
 
     pub(crate) fn estimated_size(this: &Response) -> usize {
-        this.reported_estimated_size.get()
+        this.reported_size.own()
+    }
+
+    pub(crate) fn memory_cost(&self) -> usize {
+        self.estimated_size_without_body() + self.body.value.get().memory_cost()
     }
 
     /// R-2: returns `&mut BodyValue` from `&self` via the `JsCell` escape
@@ -319,14 +332,6 @@ impl Response {
 }
 
 impl Response {
-    pub(crate) fn calculate_estimated_byte_size(&self) {
-        self.reported_estimated_size.set(
-            self.body.value.get().estimated_size()
-                + self.url.get().byte_slice().len()
-                + self.init.get().status_text.byte_slice().len(),
-        );
-    }
-
     #[inline]
     fn check_body_stream_ref(&self, global_object: &JSGlobalObject) {
         <Self as BodyMixin>::check_body_stream_ref(self, global_object)
@@ -342,7 +347,6 @@ impl Response {
         self: RefPtr<Self>,
         global_object: &JSGlobalObject,
     ) -> bun_jsc::WrapperGuard<'_, Self> {
-        self.calculate_estimated_byte_size();
         let this = js::wrap(self, global_object);
         this.set_js_ref_weak();
 
@@ -928,7 +932,6 @@ impl Response {
             init: JsCell::new(init),
             ..Default::default()
         });
-        response.calculate_estimated_byte_size();
         Ok(response)
     }
 

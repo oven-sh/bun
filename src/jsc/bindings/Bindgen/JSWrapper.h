@@ -61,6 +61,34 @@ inline JSC::GCClient::IsoSubspace* subspaceForClass(JSC::VM& vm, unsigned classI
     return createSubspaceForClass(vm, classIndex, cellSize);
 }
 
+// `bindgen::SharedPayload` in Rust: bytes that more than one object can hold. Each of them has the same `key`.
+struct SharedPayload {
+    std::atomic<void*> key;
+    std::atomic<size_t> bytes;
+
+    // The bytes, for the first object with this key that the heap marks since its last full collection began. Else 0.
+    // The heap forgets its opaque roots where it zeroes the extra memory it has visited.
+    template<typename Visitor>
+    ALWAYS_INLINE size_t sizeToVisit(Visitor& visitor) const
+    {
+        // Any other visitor counts no extra memory.
+        if constexpr (!std::is_same_v<Visitor, JSC::SlotVisitor>) {
+            UNUSED_PARAM(visitor);
+            return 0;
+        } else {
+            void* root = key.load();
+            if (!root) [[likely]]
+                return 0;
+            size_t size = bytes.load();
+            // The JavaScript thread clears `key` before it writes `bytes`. The heap counts no extra memory for an
+            // object that it marks again, so that leaves the root for an object that it marks for the first time.
+            if (key.load() != root || !visitor.isFirstVisit() || !visitor.addOpaqueRoot(root))
+                return 0;
+            return size;
+        }
+    }
+};
+
 // Reports a field that holds a cell to a heap snapshot, as a property of that name.
 void analyzeInternalField(JSC::JSCell*, JSC::HeapAnalyzer&, JSC::JSValue field, WTF::ASCIILiteral name);
 // And what it holds, which it does not report itself.

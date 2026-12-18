@@ -328,6 +328,7 @@ export const bindgen = $bindgen("bindgen_test.bind.ts", "add") && {
   privateOptionsFromBuiltin: () => $bindgen("bindgen_test.bind.ts", "privateOptions")({ $kResistStopPropagation: 1 }),
   TestNote: $bindgen("bindgen_test.bind.ts", "TestNote"),
   TestRefCountedNote: $bindgen("bindgen_test.bind.ts", "TestRefCountedNote"),
+  TestSharedNote: $bindgen("bindgen_test.bind.ts", "TestSharedNote"),
   isNoteFromJSDirect: $bindgen("bindgen_test.bind.ts", "isNoteFromJSDirect"),
   tokenIdFromJS: $bindgen("bindgen_test.bind.ts", "tokenIdFromJS"),
   errorConstructor: $bindgen("bindgen_test.bind.ts", "errorConstructor"),

@@ -26,10 +26,12 @@ use bun_jsc::JsCell;
 use bun_jsc::StringJsc as _;
 use bun_jsc::SysErrorJsc as _;
 use bun_jsc::bindgen::JsScope;
+use bun_jsc::bindgen::{HeapId, JsHeap, SharedPayload};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::webcore_types::BlobInterface;
 use bun_ptr::BackRef;
 use bun_removable_features::removable_body_behind_value;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 bun_core::declare_scope!(BodyValue, visible);
 
@@ -511,6 +513,24 @@ pub enum Value {
     Null,
 }
 
+/// What a `Request` or a `Response` reports to the GC. Marking threads read it.
+#[derive(Default)]
+pub(crate) struct ReportedSize {
+    /// The bytes that no other object holds. Relaxed: a marking thread reads this one word alone.
+    own: AtomicUsize,
+    store: SharedPayload,
+}
+
+impl ReportedSize {
+    #[inline]
+    pub(crate) fn own(&self) -> usize {
+        self.own.load(Ordering::Relaxed)
+    }
+}
+
+/// An object that reports no more has no body worth a new report.
+const MIN_REPORTED_CHANGE: usize = 256;
+
 const POOL_SIZE: usize = if bun_alloc::heap_breakdown::ENABLED {
     0
 } else {
@@ -767,17 +787,20 @@ impl Value {
             // ByteStream buffer, separately accounted), so reporting the
             // content-length here mis-trains JSC's GC live-size estimate.
             Value::Locked(_) => 0,
-            _ => 0,
+            Value::Blob(blob) => blob.memory_cost(),
+            Value::Used | Value::Empty | Value::Error(_) | Value::Null => 0,
         }
     }
 
-    pub(crate) fn estimated_size(&self) -> usize {
+    /// What the owner of the body reports to the GC as its own. Other objects can hold the store of a `Blob`, so
+    /// [`BodyMixin::size_when_created`] reports that one.
+    fn estimated_size(&self) -> usize {
         match self {
             Value::InternalBlob(b) => b.slice_const().len(),
             Value::WTFStringImpl(s) => s.byte_slice().len(),
             // See memory_cost(): size_hint is anticipated, not allocated.
             Value::Locked(_) => 0,
-            _ => 0,
+            Value::Blob(_) | Value::Used | Value::Empty | Value::Error(_) | Value::Null => 0,
         }
     }
 
@@ -1301,6 +1324,46 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
     fn get_content_type(&self) -> Option<Utf8Bytes<'_>>;
     /// Creates the header list if there is none yet, which copies the body's `Content-Type` into it.
     fn ensure_headers(&self, global_this: &JSGlobalObject) -> JsResult<()>;
+    fn reported_size(&self) -> &ReportedSize;
+    /// What the object owns beside its body.
+    fn estimated_size_without_body(&self) -> usize;
+
+    fn shared_payload(&self) -> &SharedPayload {
+        &self.reported_size().store
+    }
+
+    /// Works out what the object reports to the GC each time it is marked, from the body it has now. Returns what a
+    /// new JS object reports as allocated.
+    fn size_when_created(&self, heap: HeapId) -> usize {
+        let reported = self.reported_size();
+        let body = match self.get_body_value() {
+            Value::Blob(blob) => blob.report_store(&reported.store, heap),
+            body => {
+                reported.store.clear();
+                let size = body.estimated_size();
+                bun_jsc::webcore_types::StoreReport {
+                    marked: size,
+                    allocated: size,
+                }
+            }
+        };
+        let rest = self.estimated_size_without_body();
+        reported.own.store(rest + body.marked, Ordering::Relaxed);
+        rest + body.allocated
+    }
+
+    /// For a body that changed under its JS object: after `clone()`, which makes the bytes a store that both
+    /// bodies hold, and after a read, which takes them. The bytes are not new to the GC.
+    fn report_body_change(&self, global_this: &JSGlobalObject) {
+        let reported = self.reported_size();
+        if reported.own() <= MIN_REPORTED_CHANGE
+            && !reported.store.is_published()
+            && !matches!(self.get_body_value(), Value::Blob(_))
+        {
+            return;
+        }
+        self.size_when_created(JsHeap::from_global(global_this).id());
+    }
 
     /// Call before a reader spends the body: a used body no longer has the `Content-Type`.
     fn copy_content_type_to_headers(&self, global_this: &JSGlobalObject) -> JsResult<()> {
@@ -1420,6 +1483,7 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
             self.sync_body_stream_caches(js_ref, cx.global());
         }
         self.check_body_stream_ref(cx.global());
+        self.report_body_change(cx.global());
         Ok(cloned)
     }
 
@@ -1560,9 +1624,11 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         if matches!(self.get_body_value(), Value::Locked(_)) {
             return self.read_locked_body(global_object, action, content_type);
         }
-        JSPromise::wrap(global_object, |_| {
+        let promise = JSPromise::wrap(global_object, |_| {
             action.convert(self.get_body_value(), content_type, cx)
-        })
+        });
+        self.report_body_change(global_object);
+        promise
     }
 
     fn text(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {

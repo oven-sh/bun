@@ -1,6 +1,6 @@
 // "bun --static-tier --solve": finds what each value of a sealed program may be. See "Proofs" in packages/bun-static/DESIGN.md.
 
-#ifdef __linux__
+#if defined(__linux__) && !defined(__ANDROID__)
 
 #include <algorithm>
 #include <array>

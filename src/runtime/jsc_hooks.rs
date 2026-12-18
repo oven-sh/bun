@@ -4171,7 +4171,12 @@ pub(crate) fn transpile_as_loaded(
         flags: FetchFlags::Transpile,
         extra: &extra,
     };
-    transpile_source_code::<false>(jsc_vm, &args).ok()
+    let transpiled = transpile_source_code::<false>(jsc_vm, &args).ok()?;
+    if !transpiled.is_commonjs_module {
+        // The file has run, as compiled code.
+        jsc_vm.source_mappings.store_waiting(path);
+    }
+    Some(transpiled)
 }
 
 /// BunCompiledModules.cpp. An error of the class that `bun run` throws at the import of a file of data that its parser refuses, with the place that the parser named at the build. Empty where the build kept nothing under the path.

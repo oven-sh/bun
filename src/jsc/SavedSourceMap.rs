@@ -114,7 +114,7 @@ impl SavedSourceMap {
 
     /// The ES module text of a .cjs or .cts file doesn't run if the file has run as CommonJS. Until C++ knows that it runs, errors need the
     /// map of the text that did.
-    pub(crate) fn store_waiting(&self, path: &[u8]) {
+    pub fn store_waiting(&self, path: &[u8]) {
         let value = self.waiting.lock().remove(&hash(path));
         if let Some(value) = value {
             self.put_value(path, value);

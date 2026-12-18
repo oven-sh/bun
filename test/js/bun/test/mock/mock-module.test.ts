@@ -6075,6 +6075,10 @@ describe.concurrent("a test file mocks modules that an earlier test file loaded"
     `,
     "consumer.ts": `import { util } from "./utils"; export const run = () => util();`,
   };
+  const chainWithCommonJS = {
+    ...chain,
+    "utils.ts": `const { dep } = require("./dep"); exports.atLoad = dep(); exports.util = () => "real-util+" + dep();`,
+  };
   const api = `import { expect, jest, mock, test, vi } from "bun:test";`;
   const mockDep = (call = "mock.module", dep = "./dep") => `${call}("${dep}", () => ({ dep: () => "mock-dep" }));`;
   const mockUtils = (call = "mock.module") => `${call}("./utils", () => ({ util: () => "mock-util" }));`;
@@ -7402,6 +7406,39 @@ describe.concurrent("a test file mocks modules that an earlier test file loaded"
     );
   });
 
+  test("the mock passes on a value that a CommonJS module has when it is required again", async () => {
+    await expectToPassBetweenOtherFiles(
+      chainWithCommonJS,
+      `
+        ${api}
+        import { atLoad, util } from "./utils";
+        test("mocks", () => {
+          ${mockDep()}
+          const again = require("./utils");
+          mock.module("./utils", () => ({ ...again, util: () => "mock-util" }));
+          expect([atLoad, util()]).toEqual(["real-dep", "mock-util"]);
+        });
+      `,
+    );
+  });
+
+  test("the mock is the changed exports of a CommonJS module that was required again", async () => {
+    await expectToPassBetweenOtherFiles(
+      chainWithCommonJS,
+      `
+        ${api}
+        import { util } from "./utils";
+        test("mocks", () => {
+          ${mockDep()}
+          const again = require("./utils"), original = again.util;
+          mock.module("./utils", () => Object.assign(again, { util: () => "mock-util" }));
+          expect(util()).toBe("mock-util");
+          again.util = original;
+        });
+      `,
+    );
+  });
+
   test.each([
     `expect(() => mock.module("./utils", () => { throw new Error("fails"); })).toThrow("fails");`,
     `mock.module("./utils", () => ({})); Bun.plugin.clearAll();`,
@@ -8043,6 +8080,150 @@ describe.concurrent("a test file mocks modules that an earlier test file loaded"
       );
     },
   );
+
+  describe.each([`jest.requireActual("./utils")`, `(await vi.importActual("./utils"))`])("%s", original => {
+    test.each([
+      ["an ES module", chain],
+      ["CommonJS", chainWithCommonJS],
+    ])("is the module that the file imported, without the mock: %s", async (_, files) => {
+      await expectToPassBetweenOtherFiles(
+        files,
+        `
+          ${api}
+          import { run } from "./consumer";
+          test("mocks", async () => {
+            ${mockDep()}
+            ${mockUtils()}
+            const { atLoad, util } = ${original};
+            expect([run(), atLoad, util().slice(0, 9)]).toEqual(["mock-util", "real-dep", "real-util"]);
+          });
+        `,
+      );
+    });
+
+    test("is not the mock if a function of the mock asks", async () => {
+      await expectToPassBetweenOtherFiles(
+        chain,
+        `
+          ${api}
+          import { run } from "./consumer";
+          test("mocks", async () => {
+            ${mockDep()}
+            mock.module("./utils", () => ({ util: async () => "wrapped+" + ${original}.util() }));
+            expect(await run()).toBe("wrapped+real-util+mock-dep");
+          });
+        `,
+      );
+    });
+
+    const mocksInPart = `
+      mock.module("./utils", () => ({ ...require("./utils"), util: () => "mock-util" }));
+      await import("./utils");
+    `;
+    test.each([
+      ["once", ""],
+      ["twice", `${mocksInPart} jest.dontMock("./utils");`],
+    ])("doesn't call the mock if the file imported the module after it mocked it, %s", async (_, before) => {
+      await expectToPassBetweenOtherFiles(
+        { ...chain, "utils.ts": chain["utils.ts"] + `export const outer = () => util();` },
+        `
+          ${api}
+          test("mocks", async () => {
+            ${before}
+            ${mocksInPart}
+            ${mockDep()}
+            expect(${original}.outer()).toBe("real-util+mock-dep");
+          });
+        `,
+      );
+    });
+
+    test("is not the mock after the factory of the next one has thrown", async () => {
+      await expectToPassBetweenOtherFiles(
+        chain,
+        `
+          ${api}
+          test("mocks", async () => {
+            ${mocksInPart}
+            ${mockDep()}
+            expect(() => mock.module("./utils", () => { throw new Error("from a factory"); })).toThrow("from a factory");
+            expect(${original}.util()).toBe("real-util+mock-dep");
+          });
+        `,
+      );
+    });
+  });
+
+  test.each([`jest.requireActual("./consumer")`, `require("./consumer")`])(
+    "a mock reaches what a hoisted factory has loaded with %s",
+    async original => {
+      await expectToPassBetweenOtherFiles(
+        chain,
+        `
+          ${api}
+          import { run } from "./consumer";
+          jest.mock("./consumer", () => ({ ...${original} }));
+          ${mockDep("jest.mock")}
+          test("mocks", () => {
+            ${mockUtils()}
+            expect(run()).toBe("mock-util");
+          });
+        `,
+        `${api} import "./consumer"; test("loads it", () => {});`,
+      );
+    },
+  );
+
+  test.each([
+    ["an ES module", chain],
+    ["CommonJS", chainWithCommonJS],
+  ])("an import() while the factory is pending gets what the file imported: %s", async (_, files) => {
+    await expectToPassBetweenOtherFiles(
+      files,
+      `
+        ${api}
+        import * as utils from "./utils";
+        test("mocks", async () => {
+          ${mockDep()}
+          const { promise, resolve } = Promise.withResolvers();
+          const mocking = mock.module("./utils", () => promise);
+          const imported = await import("./utils");
+          resolve({ util: () => "mock-util" });
+          await mocking;
+          expect([imported === utils, imported.util()]).toEqual([true, "mock-util"]);
+        });
+      `,
+    );
+  });
+
+  test("the next file gets another original if the one of a CommonJS module was replaced in require.cache", async () => {
+    await expectFixturesToPass(
+      {
+        ...chainWithCommonJS,
+        "1.test.ts": loads,
+        "2.test.ts": `
+          ${api}
+          import { atLoad } from "./utils";
+          test("mocks", () => {
+            ${mockDep()}
+            ${mockUtils()}
+            require.cache[require.resolve("./utils") + "?actual"] = { exports: {} };
+            expect(atLoad).toBe("real-dep");
+          });
+        `,
+        "3.test.ts": `
+          ${api}
+          test("mocks", async () => {
+            ${mockDep("vi.doMock")}
+            ${mockUtils("vi.doMock")}
+            expect((await vi.importActual("./utils")).atLoad).toBe("mock-dep");
+          });
+        `,
+      },
+      3,
+      ["./1.test.ts", "./2.test.ts", "./3.test.ts"],
+    );
+  });
 
   test("a module that the file imports again after the first mock reads it as it runs", async () => {
     await expectToPassBetweenOtherFiles(

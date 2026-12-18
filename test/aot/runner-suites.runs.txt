@@ -49,7 +49,13 @@ test/js/bun/test/mock/mock-module.test.ts: a running factory's imports don't wai
 # A mock of a compiled WebAssembly file replaces its exports and leaves its module source. Plain finds no source in the mock.
 test/js/bun/test/mock/mock-module.test.ts: source phase imports > a module that found no module source in a mock is loaded again once the mock has ended
 # These: a mock of what an earlier test file loaded releases its importers. Plain and compiled do not run the same ones again.
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > (await vi.importActual("./utils")) > is the module that the file imported, without the mock: CommonJS
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > (await vi.importActual("./utils")) > is the module that the file imported, without the mock: an ES module
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > a factory that throws fails the call and leaves what was there: ""
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > an import() while the factory is pending gets what the file imported: CommonJS
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > an import() while the factory is pending gets what the file imported: an ES module
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > jest.requireActual("./utils") > is the module that the file imported, without the mock: CommonJS
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > jest.requireActual("./utils") > is the module that the file imported, without the mock: an ES module
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > such a variable is of ./leaf, which the preload or the file mocks: "import \"./leaf\"; mock.module(\"./leaf\", () => ({ leaf: \"preload\" }));", ""
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the factory of a module that the file hasn't loaded waits for the first import: "jest.mock(\"./manual\");"
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the factory requires the original of a module that has yet to run

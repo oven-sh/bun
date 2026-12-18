@@ -70,7 +70,7 @@ struct Argv {
 // On Windows, a single path buffer can take 64 KB.
 fn get_argv0(
     global_this: &JSGlobalObject,
-    path: Option<&[u8]>,
+    path: &[u8],
     cwd: &[u8],
     pretend_argv0: Option<ZBox>,
     first_cmd: JSValue,
@@ -97,22 +97,22 @@ fn get_argv0(
     // Spawning never appends .cmd/.bat, so a `\` path without one is still completed here.
     let names_a_file = strings::index_of_char(argv0_to_use, b'/').is_some()
         || (cfg!(windows) && bun_which::is_windows_path_with_executable_extension(argv0_to_use));
-    let path_to_use = if names_a_file {
-        None
+    let path_to_use: &[u8] = if names_a_file {
+        b""
+        // If no $PATH is provided, we fallback to the one from environ
+        // This is already the behavior of the PATH passed in here.
+    } else if !path.is_empty() {
+        path
     } else if cfg!(unix) {
-        // An empty $PATH names no folder. Only without one, the default of the OS counts, as in libuv.
-        let default_path = bun_spawn::ffi::BUN_DEFAULT_PATH_FOR_SPAWN.to_cstr();
-        Some(path.unwrap_or_else(|| default_path.to_bytes()))
+        // If the user explicitly passed an empty $PATH, we fallback to the OS-specific default (which libuv also does)
+        bun_spawn::ffi::BUN_DEFAULT_PATH_FOR_SPAWN
+            .to_cstr()
+            .to_bytes()
     } else {
-        path.filter(|path| !path.is_empty())
+        b""
     };
 
-    let actual_argv0: ZBox = if let Some(path) = path_to_use {
-        let Some(resolved) = bun_which::which_for_spawn(path, cwd, argv0_to_use) else {
-            return Err(throw_command_not_found(global_this, argv0_to_use));
-        };
-        resolved.to_zbox()
-    } else {
+    let actual_argv0: ZBox = if path_to_use.is_empty() {
         match crate::jsc_hooks::write_embedded_program(argv0_to_use) {
             Ok(Some(written)) => ZBox::from_bytes(written.as_bytes()),
             Ok(None) => ZBox::from_bytes(argv0_to_use),
@@ -121,6 +121,11 @@ fn get_argv0(
                 return Err(global_this.throw_value(described.to_error_instance(global_this)));
             }
         }
+    } else {
+        let Some(resolved) = bun_which::which_for_spawn(path_to_use, cwd, argv0_to_use) else {
+            return Err(throw_command_not_found(global_this, argv0_to_use));
+        };
+        resolved.to_zbox()
     };
 
     Ok(Argv0Result {
@@ -133,7 +138,7 @@ fn get_argv0(
 fn get_argv(
     global_this: &JSGlobalObject,
     args: JSValue,
-    path: Option<&[u8]>,
+    path: &[u8],
     cwd: &[u8],
     pretend_argv0: Option<ZBox>,
 ) -> JsResult<Argv> {
@@ -345,7 +350,7 @@ fn spawn_maybe_sync(
     let mut on_disconnect_callback = JSValue::ZERO;
     // `env_loader()` is the audited safe accessor for the per-VM DotEnv loader
     // (process-lifetime; centralised non-null deref in `VirtualMachine`).
-    let mut path = jsc_vm.env_loader().get(b"PATH");
+    let mut path: &[u8] = jsc_vm.env_loader().get(b"PATH").unwrap_or(b"");
     let argv: Argv;
     let cmd_value: JSValue;
     let mut detached = false;
@@ -1724,12 +1729,12 @@ fn borrow_c_strings(strings: &[ZBox]) -> Vec<Option<CStrRef<'_>>> {
     list
 }
 
-/// Returns `$PATH` if the object has one.
+/// Returns `$PATH`, which is empty if the object has none.
 fn append_envp_from_js<'a>(
     global_this: &JSGlobalObject,
     object: &JSObject,
     lines: &'a mut Vec<ZBox>,
-) -> JsResult<Option<&'a [u8]>> {
+) -> JsResult<&'a [u8]> {
     let object_iter = JSPropertyIterator::init(
         global_this,
         object,
@@ -1795,7 +1800,7 @@ fn append_envp_from_js<'a>(
 
         lines.push(line);
     }
-    Ok(path_line.map(|line| &lines[line].as_bytes()[b"PATH=".len()..]))
+    Ok(path_line.map_or(b"", |line| &lines[line].as_bytes()[b"PATH=".len()..]))
 }
 
 /// `cgroup` option: a cgroup directory the child starts inside.

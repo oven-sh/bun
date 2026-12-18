@@ -64,27 +64,6 @@ function isValidSemver(string: string): boolean {
 }
 
 describe("ChildProcess.spawn()", () => {
-  it.skipIf(isWindows)("an empty PATH names no folder", () => {
-    const run = (env: Record<string, string>) => {
-      const { error, status } = spawnSync("ls", ["/"], { env });
-      return error ? (error as NodeJS.ErrnoException).code : status;
-    };
-    expect([run({ PATH: "" }), run({})]).toEqual(["ENOENT", 0]);
-
-    const script = `
-      process.env.PATH = "";
-      const { spawnSync } = require("child_process");
-      console.log(spawnSync("ls", ["/"]).error?.code);
-      try {
-        Bun.spawnSync(["ls", "/"], { env: process.env });
-      } catch (error) {
-        console.log(error.code);
-      }
-    `;
-    const { stdout } = spawnSync(bunExe(), ["-e", script], { env: bunEnv, encoding: "utf8" });
-    expect(stdout).toBe("ENOENT\nENOENT\n");
-  });
-
   it("should emit `spawn` on spawn", async () => {
     const proc = new ChildProcess();
     const result = await new Promise(resolve => {

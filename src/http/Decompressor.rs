@@ -21,7 +21,9 @@ pub enum Decompressor {
 pub enum UnfinishedStream {
     Reject,
     /// Framing alone ends the body: https://fetch.spec.whatwg.org/#http-network-fetch
-    Accept,
+    /// Not so with zstd, as in Node.js: a decoder gives nothing of a block that isn't whole, and
+    /// that may be the entire body.
+    AcceptUnlessZstd,
 }
 
 pub struct ZlibDecoder {
@@ -149,7 +151,8 @@ impl Decompressor {
         }
         let out = &mut body_out_str.list;
         // A decoder that is not told of the end keeps asking for input.
-        let is_done = is_done && unfinished == UnfinishedStream::Reject;
+        let is_done =
+            is_done && (unfinished == UnfinishedStream::Reject || encoding == Encoding::Zstd);
         match self {
             Decompressor::Zlib(reader) => reader.decompress(buffer, out, max_output, is_done),
             Decompressor::Brotli(reader) => {

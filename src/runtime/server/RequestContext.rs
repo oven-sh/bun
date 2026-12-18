@@ -3061,12 +3061,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         if self.range != RangeRequest::Raw::None && !self.honor_embedded_file_range() {
             return;
         }
-        // We are not corked
-        // The body is small
-        // Faster to do the memcpy than to do the two network calls
-        // We are not streaming
-        // This is an important performance optimization
-        if self.flags.has_abort_handler() && self.blob.get().fast_size() < 16384 - 1024 {
+        // Deferred cleartext HTTP/1 responses need a cork even for a large
+        // body: it collects the header fragments, then uWS can send them
+        // together with the body without copying the body into the cork buffer.
+        let use_cork = self.flags.has_abort_handler()
+            && ((!SSL_ENABLED && !MUX) || self.blob.get().fast_size() < 16384 - 1024);
+        if use_cork {
             if let Some(resp) = self.resp.get() {
                 resp.run_corked_with_type(Self::do_render_blob_corked, self);
             }

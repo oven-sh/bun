@@ -2,7 +2,7 @@
 // those of the same build without `--aot`, and the files that have the types. What else differs is written down here, each with its reason.
 import { Database } from "bun:sqlite";
 import { expect } from "bun:test";
-import { copyFileSync, readFileSync, realpathSync, symlinkSync } from "fs";
+import { copyFileSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import { join } from "path";
 import { isBunTypesFile, withoutBunTypes } from "../harness/bun-types";
@@ -1077,6 +1077,33 @@ import("./client/late").then(it => it.late());
         expect(read(join(folder, "aot.json")).inputs["app.ts"].imports).toEqual([
           { path: "late.ts", kind: "dynamic-import", original: "./late" },
         ]);
+      }),
+    buildLimit,
+  );
+
+  test(
+    "a WebAssembly file that the program only names is listed",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-metafile-web-assembly", {
+          "main.ts": `import { readFileSync } from "node:fs";
+import { name } from "./glue";
+const { exports } = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(process.argv[2] + "/" + name)));
+console.log((exports as { add(a: number, b: number): number }).add(1, 2));
+`,
+          "glue.ts": `export const name: string = "add.wasm";\n`,
+        });
+        const folder = String(dir);
+        const add = Uint8Array.fromHex(
+          "0061736d0100000001070160027f7f017f030201000707010361646400000a09010700200020016a0b",
+        );
+        writeFileSync(join(folder, "add.wasm"), add);
+        built(await bun(folder, "build", "--compile", "--aot", "--metafile=meta.json", "main.ts", "--outfile", "app"));
+        const { stdout, stderr, exitCode } = await spawned([executable(folder, "app"), folder], folder, env);
+        expect({ stdout, stderr, exitCode }).toEqual({ stdout: "3\n", stderr: "", exitCode: 0 });
+        const metafile = read(join(folder, "meta.json"));
+        expect(Object.keys(metafile.inputs).sort()).toEqual(["add.wasm", "glue.ts", "main.ts"]);
+        expect(metafile.inputs["add.wasm"]).toEqual({ bytes: add.length, imports: [] });
       }),
     buildLimit,
   );

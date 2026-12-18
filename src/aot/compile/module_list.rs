@@ -36,6 +36,7 @@ pub(super) fn collect_module_list(
     loaded: &LoadedBuild<'_, '_>,
     bound: &BoundBuild,
     modules: &[ProgramModule],
+    web_assembly_files: &[(Vec<u8>, u64)],
     project_root: &[u8],
     runs_tests: bool,
 ) -> ListedModules {
@@ -142,6 +143,7 @@ pub(super) fn collect_module_list(
     let files_read = files_read.into_iter();
     let files_read = files_read.filter(|(module, _)| listed.contains(&module[..]));
     let files_read = files_read.flat_map(|(_, files)| files);
+    let files_read = files_read.chain(web_assembly_files.iter().cloned());
     let files_read =
         files_read.map(|(path, size)| (compute_display_path(project_root, &path).into_vec(), size));
     list.add_files(unreached);

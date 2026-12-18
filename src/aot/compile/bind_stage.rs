@@ -7,7 +7,7 @@ use super::program_reach::{
     find_left_out_code_seeding_last, find_root_folders_spelled,
 };
 use super::summary::{collect_names_followed, collect_program_file_paths, encode_forms};
-use super::{BoundBuild, BoundProject, Build, LoadedBuild};
+use super::{AdjacentWebAssembly, BoundBuild, BoundProject, Build, LoadedBuild};
 use crate::builtins::{BuiltinValuePaths, RuntimeModule, builtin_type_paths, table};
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{Diagnostic, Diagnostics, ProgramView, Span, range_of_node};
@@ -671,7 +671,7 @@ fn find_adjacent_web_assembly(
     files: &Files<'_>,
     left_out: &LeftOutCode,
     provider: &dyn SourceProvider,
-) -> Vec<(FileId, Vec<u8>)> {
+) -> Vec<AdjacentWebAssembly> {
     let is_kept = |file: FileId| left_out.files.binary_search(&file).is_err();
     let mut seen: FxHashSet<Vec<u8>> = FxHashSet::default();
     let mut found = Vec::new();
@@ -691,7 +691,13 @@ fn find_adjacent_web_assembly(
             {
                 continue;
             }
-            found.extend((provider.read_web_assembly(to_native(&path))).map(|bytes| (file, bytes)));
+            if let Some(bytes) = provider.read_web_assembly(to_native(&path)) {
+                found.push(AdjacentWebAssembly {
+                    named_by: file,
+                    path,
+                    bytes,
+                });
+            }
         }
     }
     found

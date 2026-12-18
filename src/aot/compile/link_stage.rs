@@ -1,6 +1,6 @@
 use super::module_list::collect_module_list;
 use super::summary::{collect_entry_point_paths, collect_folder_paths, collect_source_texts};
-use super::{BoundBuild, Build, FrontEndOutput, LoadedBuild};
+use super::{AdjacentWebAssembly, BoundBuild, Build, FrontEndOutput, LoadedBuild};
 use crate::builtins::{BuiltinId, table};
 use crate::emit::FunctionsWithoutCode;
 use crate::ir::generated::{
@@ -83,10 +83,19 @@ impl Build<'_> {
                 return Err(Stage::LinkAndEmit);
             }
         };
-        for (file, bytes) in core::mem::take(&mut self.adjacent_web_assembly) {
-            let project = ProjectId::Application;
-            let named_by = Some(ProgramFile { project, file });
+        let mut web_assembly_files: Vec<(Vec<u8>, u64)> = Vec::new();
+        for adjacent in core::mem::take(&mut self.adjacent_web_assembly) {
+            let AdjacentWebAssembly {
+                named_by,
+                path,
+                bytes,
+            } = adjacent;
+            let named_by = Some(ProgramFile {
+                project: ProjectId::Application,
+                file: named_by,
+            });
             if let Some(index) = modules.iter().position(|it| it.file() == named_by) {
+                web_assembly_files.push((path, bytes.len() as u64));
                 let module = ModuleId::new(index);
                 let modules = &mut program.web_assembly_modules;
                 modules.push(WebAssemblyModule { module, bytes });
@@ -293,7 +302,14 @@ impl Build<'_> {
                         steps.end("link stage: built-ins that are replaced, names, stamps");
                         let listed_modules = (self.options.lists_modules).then(|| {
                             let project_root = &self.options.load.project_root;
-                            collect_module_list(&loaded, &bound, &modules, project_root, runs_tests)
+                            collect_module_list(
+                                &loaded,
+                                &bound,
+                                &modules,
+                                &web_assembly_files,
+                                project_root,
+                                runs_tests,
+                            )
                         });
                         steps.end("link stage: list of modules");
                         (entry_points, folders, listed_modules)

@@ -88,8 +88,6 @@ function onOpened(path: PathLike, options: Options, callback: Callback<[Dir]>, e
   else callback(null, new Dir(handle, path, options));
 }
 
-const noEntries: Entry[] = [];
-
 class Dir {
   /** What the constructor got. The binding refuses what is not a handle of its own. */
   #handle: $Bindgen.DirHandle;
@@ -97,8 +95,8 @@ class Dir {
   #encoding: string | null | undefined;
   #bufferSize: number | undefined;
   #recursive: unknown;
-  /** The entries that one native read answered. #entriesIdx is the next. */
-  #entries: Entry[] = noEntries;
+  /** The entries that one native read answered, once there is one. #entriesIdx is the next. */
+  #entries: Entry[] | null = null;
   #entriesIdx = 0;
   /** The read that reached the end has closed the directory: the handle holds nothing more. */
   #ended = false;
@@ -148,16 +146,17 @@ class Dir {
     if (this.#closed) throw $ERR_DIR_CLOSED();
     if (this.#pendingCount > 0) throw this.#dirConcurrentError();
 
-    for (;;) {
-      const entries = this.#entries;
+    const entries = this.#entries;
+    if (entries !== null) {
       const index = this.#entriesIdx;
       if (index < entries.length) {
         this.#entriesIdx = index + 1;
         return entries[index];
       }
-      if (this.#ended) return null;
-      this.#fill(fs.dirReadSync(this.#handle, this.#encoding, this.#bufferSize, this.#recursive));
     }
+    if (this.#ended) return null;
+    this.#fill(fs.dirReadSync(this.#handle, this.#encoding, this.#bufferSize, this.#recursive));
+    return this.readSync();
   }
 
   read(cb?: Callback<[entry: Entry | null]>): any {
@@ -179,10 +178,12 @@ class Dir {
   #readOp(): Entry | null | Promise<Entry | null> {
     if (this.#closed) throw $ERR_DIR_CLOSED();
     const entries = this.#entries;
-    const index = this.#entriesIdx;
-    if (index < entries.length) {
-      this.#entriesIdx = index + 1;
-      return entries[index];
+    if (entries !== null) {
+      const index = this.#entriesIdx;
+      if (index < entries.length) {
+        this.#entriesIdx = index + 1;
+        return entries[index];
+      }
     }
     if (this.#ended) return null;
     return fs

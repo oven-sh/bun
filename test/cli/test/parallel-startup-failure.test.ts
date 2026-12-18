@@ -113,17 +113,20 @@ test.skipIf(!hasHook)(
 test.skipIf(!isLinux).each([
   {
     who: "the workers",
+    args: [],
     denied: `[answer, 0, 0, notPermitted]`,
     printed: ["test worker could not write to the process that started it", "2 fail"],
   },
   {
     who: "the process that started the workers",
+    // One worker runs both files: each worker that can't be told to shut down is an error.
+    args: ["--parallel-delay=600000"],
     denied: `[load, 0, 0, 16], [jumpIfEqual, 3, 0, 3], [load, 0, 0, 32], [jumpIfEqual, 0, 1, 5], [answer, 0, 0, notPermitted]`,
     printed: ["could not write to a test worker", "2 pass", "1 error"],
   },
 ])(
   "--parallel ends with an error when $who may not write to a socket",
-  async ({ denied, printed }) => {
+  async ({ args, denied, printed }) => {
     using dir = tempDir("parallel-send-denied", {
       "a.test.js": `import {test,expect} from "bun:test"; test("a",()=>expect(1).toBe(1));`,
       "b.test.js": `import {test,expect} from "bun:test"; test("b",()=>expect(1).toBe(1));`,
@@ -159,7 +162,7 @@ throw new Error("execv failed");
 `,
     });
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "deny-send.ts", bunExe(), "test", "--parallel=2"],
+      cmd: [bunExe(), "deny-send.ts", bunExe(), "test", "--parallel=2", ...args],
       env: bunEnv,
       cwd: String(dir),
       stdout: "pipe",

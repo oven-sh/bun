@@ -169,7 +169,7 @@ impl LinkerContext<'_, '_> {
         if awaited.is_empty() {
             return awaited;
         }
-        let graph_of_file = self.files_that_load_each_other();
+        let (graph_of_file, _) = self.files_that_load_each_other();
         awaited.retain(|it| graph_of_file[it.0 as usize] == graph_of_file[it.1 as usize]);
         awaited.sort_numbers();
         awaited.dedup();
@@ -215,7 +215,8 @@ impl LinkerContext<'_, '_> {
         function
     }
 
-    pub(crate) fn files_that_load_each_other(&self) -> Vec<u32> {
+    /// The number of each file's group, and the files of each group.
+    pub(crate) fn files_that_load_each_other(&self) -> (Vec<u32>, Vec<Vec<usize>>) {
         let graph = &self.graph;
         let mut edges: Vec<Vec<u32>> = vec![Vec::new(); graph.ast.len()];
         for file in &graph.reachable_files {
@@ -224,6 +225,6 @@ impl LinkerContext<'_, '_> {
             let loaded = records.iter().map(|record| record.source_index);
             edges[id].extend(loaded.filter(|it| it.is_valid()).map(|it| it.get()));
         }
-        strongly_connected_components(&edges).0
+        strongly_connected_components(&edges)
     }
 }

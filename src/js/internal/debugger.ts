@@ -121,6 +121,8 @@ type CreateBackendFn = (
   executionContextId: number,
   refEventLoop: boolean,
   receive: (...messages: string[]) => void,
+  /** A debugger client reads what `receive` is given. Only such a connection holds a pause. */
+  hasFrontend: boolean,
 ) => unknown;
 
 // CDP translation is only needed for node:inspector servers, so load it lazily.
@@ -313,7 +315,7 @@ function unescapeUnixSocketUrl(href: string) {
 
 class Debugger {
   #url?: URL;
-  #createBackend: (refEventLoop: boolean, receive: (...messages: string[]) => void) => Backend;
+  #createBackend: (refEventLoop: boolean, receive: (...messages: string[]) => void, hasFrontend: boolean) => Backend;
   // node:inspector mode: connections speak the V8 Chrome DevTools Protocol and
   // /json discovery endpoints are served.
   #nodeInspector = false;
@@ -328,8 +330,8 @@ class Debugger {
     isNodeInspector: boolean = false,
   ) {
     this.#nodeInspector = isNodeInspector;
-    this.#createBackend = (refEventLoop, receive) => {
-      const backend = createBackend(executionContextId, refEventLoop, receive);
+    this.#createBackend = (refEventLoop, receive, hasFrontend) => {
+      const backend = createBackend(executionContextId, refEventLoop, receive, hasFrontend);
       return {
         write: (message: string | string[]) => {
           send.$call(backend, message);
@@ -386,7 +388,7 @@ class Debugger {
   // A backend connection that is not tied to a WebSocket client, used for
   // commands forwarded from the in-process inspector.Session.
   createSessionBackend(receive: (...messages: string[]) => void): Backend {
-    return this.#createBackend(true, receive);
+    return this.#createBackend(true, receive, false);
   }
 
   #listen(): void {
@@ -436,7 +438,7 @@ class Debugger {
             framer = new SocketFramer((message: string | string[]) => {
               backend!.write(message);
             });
-            backend = this.#createBackend(false, callback);
+            backend = this.#createBackend(false, callback, true);
             socket.data = {
               framer,
               backend,
@@ -463,7 +465,7 @@ class Debugger {
     ).catch(err => {
       // Force us to send a disconnect message
       if (!backend) {
-        backend = this.#createBackend(false, () => {});
+        backend = this.#createBackend(false, () => {}, false);
         backend.close();
       }
 
@@ -578,15 +580,19 @@ class Debugger {
     if (this.#nodeInspector) {
       // node:inspector clients speak CDP; the adapter sits between the
       // WebSocket and the JSC-protocol backend connection. Unlike Bun's own
-      // --inspect connections, an attached client must not keep the process
-      // alive — Node exits with a debugger attached — so never ref the event
-      // loop for these connections (the `true` argument means "do not ref").
+      // --inspect connections, an attached client must not keep the event
+      // loop alive (Node waits for it only once the program has ended, Bun
+      // never), so the first argument is `true`: "do not ref".
       let adapter: InspectorCDPAdapter;
-      const backend = this.#createBackend(true, (...messages: string[]) => {
-        for (const message of messages) {
-          adapter.handleBackendMessage(message);
-        }
-      });
+      const backend = this.#createBackend(
+        true,
+        (...messages: string[]) => {
+          for (const message of messages) {
+            adapter.handleBackendMessage(message);
+          }
+        },
+        true,
+      );
       adapter = new (cdpAdapterConstructor())(
         (message: string) => void backend.write(message),
         (message: string) => void client.write(message),
@@ -598,11 +604,15 @@ class Debugger {
       return;
     }
 
-    const backend = this.#createBackend(refEventLoop, (...messages: string[]) => {
-      for (const message of messages) {
-        client.write(message);
-      }
-    });
+    const backend = this.#createBackend(
+      refEventLoop,
+      (...messages: string[]) => {
+        for (const message of messages) {
+          client.write(message);
+        }
+      },
+      true,
+    );
 
     data.client = client;
     data.backend = backend;
@@ -690,11 +700,16 @@ async function connectToUnixServer(
             backend.write(message);
           });
 
-          const backendRaw = createBackend(executionContextId, true, (...messages: string[]) => {
-            for (const message of messages) {
-              framer.send(socket, message);
-            }
-          });
+          const backendRaw = createBackend(
+            executionContextId,
+            true,
+            (...messages: string[]) => {
+              for (const message of messages) {
+                framer.send(socket, message);
+              }
+            },
+            true,
+          );
 
           const backend: Backend = {
             write: message => {
@@ -732,7 +747,7 @@ async function connectToUnixServer(
     }) as Promise<FramedSocket>
   ).catch(error => {
     // Force it to close
-    const backendRaw = createBackend(executionContextId, true, () => {});
+    const backendRaw = createBackend(executionContextId, true, () => {}, false);
     close.$call(backendRaw);
 
     $debug("error:", error);

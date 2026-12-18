@@ -6276,11 +6276,7 @@ fn output_path_errors(
         && (modules.iter()).any(|module| {
             module.redirect_for_resolution.is_none() && has_module_format_check(module)
         });
-    let depends_on_common_directory = !options.out_dir.is_empty()
-        || !options.root_dir.is_empty()
-        || options.specifies_source_or_map_root
-        || !declaration_dir.is_empty()
-        || has_module_format_check;
+    let depends_on_common_directory = options.has_common_directory() || has_module_format_check;
     if options.no_emit && !options.composite && !depends_on_common_directory {
         return (errors, None);
     }

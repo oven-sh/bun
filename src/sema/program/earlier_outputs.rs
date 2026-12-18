@@ -28,6 +28,8 @@ pub struct BuildFiles {
     pub publishes_types: bool,
     /// In `Options` they are sorted by `path`.
     pub outputs: Vec<BuildOutput>,
+    /// Of `BuildOutput::inputs`. A file of another project needs the options of that project.
+    pub own_inputs: FxHashSet<Vec<u8>>,
     /// The `output_directories` that have none of the files to check
     pub only_outputs: Vec<Vec<u8>>,
 }

@@ -2726,8 +2726,8 @@ struct Projects {
     /// An entry point is JavaScript (`Request::are_entry_points`). It belongs to the project that would include it
     /// under `allowJs`.
     includes_javascript: bool,
-    /// `owner_of` each of `BuildFiles::outputs`
-    owners_of_outputs: Vec<Result<Option<Vec<u8>>, Option<Vec<u8>>>>,
+    /// `owner_of` each of `BuildOutput::inputs`, or the best candidate
+    owners_of_inputs: FxHashMap<Vec<u8>, Option<Vec<u8>>>,
 }
 
 impl Projects {
@@ -3308,14 +3308,10 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
             false => run.sharing_only_declaration_files(),
         }
     });
-    let mut owner_of =
-        |it: &[u8]| projects.owner_of(disk, request, config_in(parent_directory(it)), it);
-    projects.owners_of_outputs = (disk.build_files.outputs.iter())
-        .map(|it| match (owner_of(&it.source), &it.hand_written) {
-            (Err(_), Some(types)) => owner_of(types),
-            (owner, _) => owner,
-        })
-        .collect();
+    for it in (disk.build_files.outputs.iter()).flat_map(|it| it.inputs()) {
+        let owner = projects.owner_of(disk, request, config_in(parent_directory(it)), it);
+        (projects.owners_of_inputs).insert(it.clone(), owner.unwrap_or_else(|nearest| nearest));
+    }
     let projects = Guarded::new(projects);
     let shared_bytes = || run.as_ref().map_or(0, Run::bytes);
     let shares =
@@ -3642,18 +3638,21 @@ fn check_project_of(
     };
     let case_sensitivity = disk.case_sensitivity();
     project.options.build_files.clone_from(&disk.build_files);
-    let needs_all_files = project.options.reports_files_outside_its_roots();
+    // TS6059 and TS6307 are about what the files of the project lead to.
+    let needs_own_file = project.options.composite || project.options.has_common_directory();
     let build = &mut project.options.build_files;
-    let mut owners = projects.lock().owners_of_outputs.clone().into_iter();
-    build.outputs.retain_mut(|output| {
+    build.own_inputs = (projects.lock().owners_of_inputs.iter())
+        .filter(|(_, owner)| owner.as_deref() == target.config)
+        .map(|it| it.0.clone())
+        .collect();
+    if needs_own_file && !build.own_inputs.is_empty() {
+        let files = project.files.iter().map(|it| to_path(it, case_sensitivity));
+        let files: FxHashSet<_> = files.collect();
+        (build.own_inputs).retain(|it| files.contains(&to_path(it, case_sensitivity)));
+    }
+    for output in &mut build.outputs {
         output.path = to_path(&output.path, case_sensitivity).into_owned();
-        // The source of another project needs the options of that project.
-        match owners.next() {
-            Some(Ok(owner)) => owner.as_deref() == target.config,
-            Some(Err(nearest)) => nearest.as_deref() == target.config && !needs_all_files,
-            None => false,
-        }
-    });
+    }
     build.outputs.shared_sort_by(|a, b| a.path.cmp(&b.path));
     let named = target.named.map(|it| it.1).unwrap_or_default();
     build.only_outputs.clone_from(&build.output_directories);

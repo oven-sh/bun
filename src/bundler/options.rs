@@ -1578,11 +1578,13 @@ impl<'a> BundleOptions<'a> {
         if path_template_needs(&self.entry_naming, PlaceholderField::Hash) {
             return None;
         }
-        let relative = bun_paths::Path::relative(&self.root_dir, entry_point);
-        let Fs::PathName { dir, base, .. } = Fs::PathName::init(&relative);
+        let Fs::PathName { dir, base, .. } = Fs::PathName::init(entry_point);
+        let mut buffer = bun_paths::path_buffer_pool::get();
+        let opened = bun_sys::Dir::open(dir).ok()?;
+        let dir = bun_paths::Path::relative(&self.root_dir, opened.get_fd_path(&mut buffer).ok()?);
         let (naming, target) = (&self.entry_naming, target.naming_placeholder());
         let mut path = Vec::new();
-        path_template_print(&mut path, naming, dir, base, b"js", None, target, true).ok()?;
+        path_template_print(&mut path, naming, &dir, base, b"js", None, target, true).ok()?;
         Some(path)
     }
 

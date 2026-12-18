@@ -479,6 +479,14 @@ impl Options {
             || (!self.no_emit && !(self.out_dir.is_empty() && self.declaration_dir.is_empty()))
     }
 
+    /// An option depends on `CommonSourceDirectory`.
+    pub fn has_common_directory(&self) -> bool {
+        !self.out_dir.is_empty()
+            || !self.root_dir.is_empty()
+            || self.specifies_source_or_map_root
+            || (self.emits_declarations && !self.declaration_dir.is_empty())
+    }
+
     /// `getParseFileRedirect`: if the file at `path` is a source of a referenced project, returns
     /// the `OutputDts` that's read instead.
     pub fn parse_file_redirect(&self, path: &[u8]) -> Option<&[u8]> {
@@ -5214,9 +5222,12 @@ impl<'h> Resolver<'h> {
             ResolutionMode::None => self.package_type(source) == ResolutionMode::Import,
             format => format == ResolutionMode::Import,
         };
-        ((!self.options.resolves_like_node() || is_esm(path) == is_esm(source))
-            && (self.options.allow_js || !is_javascript(source)))
-        .then(|| source.to_vec())
+        let needs_jsx = source.ends_with(b".tsx") || source.ends_with(b".jsx");
+        (self.options.build_files.own_inputs.contains(source)
+            && (!self.options.resolves_like_node() || is_esm(path) == is_esm(source))
+            && (self.options.allow_js || !is_javascript(source))
+            && (self.options.jsx != JsxEmit::None || !needs_jsx))
+            .then(|| source.to_vec())
     }
 
     /// `ResolutionDiagnostics` of all lookups, deduplicated: 2209 2210.

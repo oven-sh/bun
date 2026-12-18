@@ -248,9 +248,9 @@ fn emit_declarations(
     let bundled: BTreeSet<&[u8]> = sources.iter().map(|it| it.0).collect();
     let outputs_of = |it: &EntryPoint| {
         let output = output_path_of(&it.as_written)?;
-        let real = outdir.0.as_ref()?.as_bytes();
+        let dirs = [to_native(written.as_ref()?), outdir.0.as_ref()?.as_bytes()];
         // With `--allow-overwrite` the old JavaScript can be in the bundle, and the old types describe it.
-        if bundled.contains(Path::resolve(&[real, &output]).as_bytes()) {
+        if (dirs.iter()).any(|it| bundled.contains(Path::resolve(&[it, &output]).as_bytes())) {
             return None;
         }
         let path = match root_dir {
@@ -263,7 +263,7 @@ fn emit_declarations(
             hand_written: it.hand_written.as_deref().map(from_native),
             has_hand_written_types: Default::default(),
         };
-        Some([to_native(written.as_ref()?), real].map(inside))
+        Some(dirs.map(inside))
     };
     let outputs = (entry_points.iter()).filter(|it| it.kind == EntryKind::Source);
     let outputs: Vec<_> = outputs.filter_map(outputs_of).flatten().collect();

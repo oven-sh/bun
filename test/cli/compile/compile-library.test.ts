@@ -1707,10 +1707,7 @@ export class B extends A {}\n`,
   const globals = `declare var a: string;\n`;
   const node16 = withOptions({ module: "node16", moduleResolution: "node16" });
   test.each<[string[], Record<string, string>]>([
-    [
-      ["src/index.jsx"],
-      { "tsconfig.json": withOptions({ jsx: "preserve", rootDir: "src" }), "src/index.jsx": `${typedef}export {};` },
-    ],
+    [["src/index.jsx"], { "tsconfig.json": withOptions({ jsx: "preserve" }), "src/index.jsx": `${typedef}export {};` }],
     [["src/index.js"], { "src/index.js": `export {};`, "src/index.d.ts": declaresA }],
     [["src/index.js"], { "src/index.js": `${typedef}export {};`, "src/index.d.ts": globals }],
     [["src/index.js"], { "src/index.js": `export * from "./a";`, "src/a.ts": declaresA, "src/index.d.ts": globals }],
@@ -1810,14 +1807,10 @@ export class B extends A {}\n`,
       },
     ],
     [
-      "is not included by a composite project",
-      ["--entry-naming=[name].[ext]", "lib/a.ts", "src/b.ts"],
+      "cannot be imported without the jsx option",
+      ["--entry-naming=[name].[ext]", "lib/a.tsx", "src/b.ts"],
       "b.d.ts",
-      {
-        "tsconfig.json": withOptions({ composite: true }),
-        "lib/a.ts": `export type { A } from "./c";`,
-        "lib/c.ts": declaresA,
-      },
+      { "lib/a.tsx": declaresA },
     ],
     [
       "is CommonJS in an ES module",
@@ -1852,6 +1845,33 @@ export class B extends A {}\n`,
     });
     const built = await bun(String(dir), "build", "--dts", "--outdir=dist", ...args);
     expect(text(join(String(dir), "dist", written))).toEndWith(returns("number"));
+    expect(built.exitCode).toBe(0);
+  });
+
+  const shared = `export type { A } from "../../shared/a";\n`;
+  test.each<[object, string, Record<string, string>]>([
+    [{ composite: true }, "lib/a.ts", { "lib/a.ts": shared }],
+    [{ rootDir: "." }, "lib/a.ts", { "lib/a.ts": shared }],
+    [{ outDir: "out" }, "lib/a.ts", { "lib/a.ts": shared }],
+    [{ declarationDir: "out", declaration: true }, "lib/a.ts", { "lib/a.ts": shared }],
+    [{ sourceRoot: "/", sourceMap: true }, "lib/a.ts", { "lib/a.ts": shared }],
+    [{ outDir: "out" }, "js/a.js", { "js/a.js": `export * from "../../shared/a";` }],
+    [{ outDir: "out", allowJs: true }, "js/a.js", { "js/a.js": `export {};`, "js/a.d.ts": shared }],
+  ])("a.d.ts in --outdir is read as it is if %j would refuse the types of %s", async (options, entryPoint, files) => {
+    using dir = tempDir("library-not-included", {
+      "shared/a.ts": declaresA,
+      "shapes": {
+        "tsconfig.json": withOptions(options, ["src", "js/*.js"]),
+        "package.json": shapes({ exports: "./dist/a.js" }),
+        "src/b.ts": usesA("shapes"),
+        "dist/a.d.ts": `export interface A { b: number }\n`,
+        ...files,
+      },
+    });
+    const cwd = join(String(dir), "shapes");
+    const args = ["--dts", "--outdir=dist", "--entry-naming=[name].[ext]", entryPoint, "src/b.ts"];
+    const built = await bun(cwd, "build", ...args);
+    expect(text(join(cwd, "dist/b.d.ts"))).toEndWith(returns("number"));
     expect(built.exitCode).toBe(0);
   });
 
@@ -1893,17 +1913,23 @@ export class B extends A {}\n`,
     expect(built.exitCode).toBe(0);
   });
 
-  test("the name of the package leads to the source if --outdir is a link", async () => {
+  test.each<[string, string[], string]>([
+    ["dist", [], "string"],
+    ["src", ["--preserve-symlinks"], "string"],
+    ["dist", ["--preserve-symlinks", "--allow-overwrite"], "number"],
+  ])("the name of the package is followed if %s is a link: %j", async (link, args, type) => {
+    const real = (name: string) => (name === link ? "real" : name);
     using dir = tempDir("library-reads-source-link", {
       "tsconfig.json": withOptions({}),
       "package.json": shapes({ exports: "./dist/index.js" }),
-      "src/index.ts": declaresA,
-      "src/other.ts": usesA("shapes"),
-      "out": {},
+      [`${real("src")}/index.ts`]: declaresA,
+      [`${real("src")}/other.ts`]: `${type === "number" ? `import "shapes";\n` : ""}${usesA("shapes")}`,
+      [`${real("dist")}/index.js`]: ``,
+      [`${real("dist")}/index.d.ts`]: `export interface A { b: number }\n`,
     });
-    symlinkSync(join(String(dir), "out"), join(String(dir), "dist"), "junction");
-    const built = await bun(String(dir), "build", "--dts", "--outdir=dist", "src/index.ts", "src/other.ts");
-    expect(text(join(String(dir), "out/other.d.ts"))).toEndWith(returns("string"));
+    symlinkSync(join(String(dir), "real"), join(String(dir), link), "junction");
+    const built = await bun(String(dir), "build", "--dts", "--outdir=dist", ...args, "src/index.ts", "src/other.ts");
+    expect(text(join(String(dir), "dist/other.d.ts"))).toEndWith(returns(type));
     expect(built.exitCode).toBe(0);
   });
 

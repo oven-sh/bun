@@ -2046,6 +2046,14 @@ void setLoadsOfThreadAside(const ScopedLambda<void()>& function)
     answers.gotByEngine = WTF::move(gotByEngine);
 }
 
+#if ASSERT_ENABLED
+bool areLoadsOfThreadAtRest()
+{
+    AnswersOfPlugins& answers = threadPluginResolutions();
+    return !s_transferredRequire.target && !isDiagnosingFailure && !answers.engineAsks && !answers.pluginsAreSilent && answers.gotByEngine.isEmpty();
+}
+#endif
+
 // The file is read and parsed as by `require`, but not evaluated.
 static JSValue createLoadError(JSGlobalObject* realm, const String& path)
 {

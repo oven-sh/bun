@@ -152,6 +152,17 @@ static void waitForMicrotasksInProgress(VM& vm)
     });
 }
 
+// The engine sets the callback of whenIdle() aside with them.
+void setEntriesWithoutTrackingAside(VM& vm, const ScopedLambda<void()>& function)
+{
+    auto entries = std::exchange(entriesWithoutTracking, nullptr);
+    function();
+    if (!entries)
+        return;
+    entriesWithoutTracking = WTF::move(entries);
+    updateOnEachMicrotaskTick(vm);
+}
+
 static void waitForEntriesFromBeforeFirstConstructor(VM& vm)
 {
     ASSERT(!entriesWithoutTracking);

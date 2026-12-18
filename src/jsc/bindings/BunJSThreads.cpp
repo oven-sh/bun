@@ -24,6 +24,9 @@
 namespace Bun {
 
 void setLoadsOfThreadAside(const ScopedLambda<void()>&); // BunCompiledModules.cpp
+bool areLoadsOfThreadAtRest(); // BunCompiledModules.cpp
+void setEntriesWithoutTrackingAside(JSC::VM&, const ScopedLambda<void()>&); // NodeAsyncHooks.cpp
+bool waitsForMicrotasksThatBeganWithoutAsyncContextTracking(); // NodeAsyncHooks.cpp
 
 using namespace JSC;
 
@@ -103,6 +106,7 @@ extern "C" void Bun__JSThreads__attachGlobal(void* bunVM, JSGlobalObject*);
 extern "C" void Bun__JSThreads__didCreateVM(void* bunVM);
 extern "C" void Bun__JSThreads__willRunThread(void* bunVM);
 extern "C" uint64_t Bun__JSThreads__stateOfEventLoop(void* bunVM);
+extern "C" void Bun__JSThreads__assertIsAtRest(void* bunVM);
 extern "C" void Bun__JSThreads__performCheckpoint(void* bunVM);
 extern "C" void Bun__JSThreads__runEventLoop(void* bunVM);
 extern "C" void* Bun__JSThreads__claimEventLoop(ThreadMailbox*, JSThread*, uint64_t threadID);
@@ -356,17 +360,29 @@ class ThreadHost final : public ThreadScheduler::Client {
     {
         SetForScope isPreparingStackTrace { BindingsOfThread::of(vm).isInsideErrorPrepareStackTraceCallback, false };
         SetForScope isResolvingImport { Zig::BunPlugin::OnResolve::isResolvingImportStatement, false };
-        // A VMInquiry can wait, as for the thread that is formatting an error's stack.
-        SetForScope disallowVMEntryCount { vm.disallowVMEntryCount, 0u };
         auto rest = [&] {
             setChainHandlersAside(vm, vm.aotState().instances.span(), [&] {
-                setLoadsOfThreadAside([&] { Bun__JSThreads__setThreadAside(&function); });
+                setEntriesWithoutTrackingAside(vm, [&] {
+                    setLoadsOfThreadAside([&] { Bun__JSThreads__setThreadAside(&function); });
+                });
             });
         };
         if (auto* setRunsAside = stateOfThisThread->setRunsOfNodeVMAside)
             return setRunsAside(rest);
         rest();
     }
+
+#if ASSERT_ENABLED
+    void assertIsAtRest(VM& vm) final
+    {
+        ASSERT(!BindingsOfThread::of(vm).isInsideErrorPrepareStackTraceCallback);
+        ASSERT(!Zig::BunPlugin::OnResolve::isResolvingImportStatement);
+        ASSERT(stateOfThisThread->rejectedPromises.isEmpty());
+        ASSERT(!waitsForMicrotasksThatBeganWithoutAsyncContextTracking());
+        ASSERT(areLoadsOfThreadAtRest());
+        Bun__JSThreads__assertIsAtRest(WebCore::clientData(vm)->bunVM);
+    }
+#endif
 
     // A handler in a compiled chain of then() has its closure in the Instance, and can be preempted before it has read its captures.
     static void setChainHandlersAside(VM& vm, std::span<AOT::Instance* const> instances, const ScopedLambda<void()>& function)

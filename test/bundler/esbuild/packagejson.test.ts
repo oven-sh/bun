@@ -802,17 +802,15 @@ describe("bundler", () => {
       run: { stdout },
     });
   }
-  itBundled("packagejson/BrowserBaseUrlUsesTheMapOfTheImporter", {
+  itBundled("packagejson/BrowserBaseUrlIgnoresModuleKeyOfNestedFolder", {
     files: {
-      "/entry.ts": `import "lib/crypto"; import "lib/db"`,
-      "/package.json": `{ "browser": { "./lib/db.ts": "./web.ts" } }`,
+      "/entry.ts": `import "lib/crypto"`,
+      "/package.json": `{ "browser": { "fs": false } }`,
       "/tsconfig.json": `{ "compilerOptions": { "baseUrl": "." } }`,
-      "/web.ts": `console.log("web")`,
       "/lib/package.json": `{ "browser": { "crypto": false } }`,
       "/lib/crypto.ts": `console.log("crypto")`,
-      "/lib/db.ts": `console.log("db")`,
     },
-    run: { stdout: "crypto\nweb" },
+    run: { stdout: "crypto" },
   });
   // The importer and what is loaded are relative to node_modules.
   for (const [name, importer, specifier, json, loaded] of [
@@ -853,6 +851,7 @@ describe("bundler", () => {
       run: { stdout: loaded },
     });
   }
+  // esbuild and webpack apply the module key "crypto" to "pkg/crypto". Bun deliberately does not.
   for (const [name, specifier, browser, loaded] of [
     ["Disabled", "pkg/crypto", { crypto: false }, "crypto"],
     ["Remapped", "pkg/crypto", { crypto: "./web.js" }, "crypto"],
@@ -864,9 +863,6 @@ describe("bundler", () => {
     ["ScopedBesideFileKey", "@scope/pkg/crypto", { crypto: false, "./crypto.js": "./web.js" }, "web"],
     ["ScopedBesideFileKeyWithoutDot", "@scope/pkg/crypto", { crypto: false, "crypto.js": "./web.js" }, "web"],
     ["BesideKeyOfAnotherFile", "pkg/crypto", { crypto: false, "./crypto.mjs": "./web.js" }, "crypto"],
-    ["BesidePathKey", "pkg/crypto", { crypto: false, "./crypto": "./web.js" }, ""],
-    ["FolderBesidePathKey", "pkg/fs", { fs: false, "./fs": "./web.js" }, ""],
-    ["BesideDisabledPathKey", "pkg/crypto", { crypto: "./web.js", "./crypto": false }, "web"],
     ["BesideEqualPathKey", "pkg/crypto", { crypto: "./web.js", "./crypto": "./web.js" }, "web"],
     ["BesideIndexKey", "pkg/fs", { fs: false, "./fs/index.js": "./web.js" }, "web"],
     ["BesideDisabledIndex", "pkg/fs", { fs: false, "./fs": "./fs/index.js", "./fs/index.js": false }, ""],

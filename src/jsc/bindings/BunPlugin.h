@@ -162,10 +162,20 @@ public:
         WTF::HashMap<String, unsigned> testFileOfModule = {};
         // For each loaded module that the running test file has patched with a mock: its importers, direct or not, that had run by then.
         WTF::HashMap<String, WTF::HashSet<String>> importersThatRanBeforeMock = {};
-        // What has been imported or required since the running test file started. With what those import, it is what the file holds: it counts as loaded by the file, whichever file fetched it.
-        WTF::HashSet<String> modulesAskedFor = {};
-        // Those of them that have yet to be claimed. See claimModulesOfTestFile().
-        Vector<String> modulesToClaim = {};
+        // What the running test file has imported or required so far, and what those modules import. It counts as loaded by this file, whichever file fetched it.
+        WTF::HashSet<String> modulesHeldByTestFile = {};
+        struct StaticImport {
+            String key;
+            // It holds the module once its own body runs.
+            String importer;
+        };
+        // What only factories of modules that the file doesn't hold have requested. If the file ran alone, they would not have run yet.
+        WTF::HashSet<String> modulesOfEarlyFactories = {};
+        // What to add to modulesHeldByTestFile. See holdRequestedModules().
+        WTF::HashSet<String> modulesRequestedByCalls = {};
+        Vector<StaticImport> requestedImports = {};
+        // What a module requested after its body had run, as in a function. Loading that module again doesn't load these.
+        WTF::HashMap<String, WTF::HashSet<String>> lateRequests = {};
         // Importers of a mocked module that ran for an earlier test file. They leave once one of them is asked for, because on its own this file would load them under the mock.
         WTF::HashSet<String> outdatedImporters = {};
         Vector<String> mocksWithOutdatedImporters = {};
@@ -206,8 +216,10 @@ public:
 
         void forgetModulesOfTestFile()
         {
-            modulesAskedFor.clear();
-            modulesToClaim.clear();
+            modulesHeldByTestFile.clear();
+            modulesRequestedByCalls.clear();
+            requestedImports.clear();
+            modulesOfEarlyFactories.clear();
             outdatedImporters.clear();
             mocksWithOutdatedImporters.clear();
         }
@@ -463,8 +475,14 @@ JSC::JSObject* compiledMockExportHolder(JSC::JSGlobalObject*, JSC::JSObject* mod
 // Flushes modulesToEvictOnceLoaded after a synchronous load. Does nothing inside an outer synchronous load.
 void evictModulesThatHaveLoaded(Zig::GlobalObject*);
 void evictModuleThatNothingFetches(Zig::GlobalObject*, const JSC::Identifier& key);
-// The running test file is about to import or require this key. Call it only if `testFile` is over 1. It may evict the module, but runs no script.
-void willLoadForTestFile(Zig::GlobalObject*, const String& key);
+enum class ModuleRequest : uint8_t {
+    // An import statement, or anything else that isn't a call in the requester.
+    Static,
+    // import() or require().
+    Call,
+};
+// In bun test, `requester` is about to load this key. It may evict the module, but runs no script.
+void willLoadForTestFile(Zig::GlobalObject*, const String& key, const String& requester, ModuleRequest);
 JSC::Structure* createModuleMockStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSValue prototype);
 // The name of the module that the loader makes of the file.
 String pathAndQueryOfFileURL(const URL&);

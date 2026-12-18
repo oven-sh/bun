@@ -4524,6 +4524,73 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
       );
     });
 
+    const mocksDep = 'mock.module("./dep", () => ({ dep: () => "mock-dep" }));';
+    // Each file passes alone too, and there it starts with nothing loaded.
+    test.each([
+      [
+        "the factory of a module that the file hasn't loaded waits for an import",
+        `${mocksDep} const factory = mock(() => ({ util: () => "mock-util" })); mock.module("./utils", factory); expect(factory).not.toHaveBeenCalled();`,
+        'expect((await import("./consumer")).run()).toBe("mock-util");',
+      ],
+      [
+        "also if another factory has loaded it",
+        `mock.module("./other", () => require("./consumer")); ${mocksDep} const factory = mock(() => ({ util: () => "mock-util" })); mock.module("./utils", factory); expect(factory).not.toHaveBeenCalled();`,
+        'expect((await import("./consumer")).run()).toBe("mock-util");',
+      ],
+      [
+        "a second mock reaches what the file imports",
+        `import { run } from "./consumer"; ${mocksDep} mock.module("./utils", () => ({ util: () => "mock-util" }));`,
+        'expect(run()).toBe("mock-util");',
+      ],
+      [
+        "so do the mocks of a module that the file imports first",
+        'import "./setup-both"; import { run } from "./consumer";',
+        'expect(run()).toBe("mock-util");',
+      ],
+      [
+        "what runs after such a module reads the mock",
+        'import "./setup-dep"; import "./consumer";',
+        'expect((await import("./utils")).atLoad).toBe("mock-dep");',
+      ],
+      [
+        "what only a function requires is not loaded yet",
+        `import { later } from "./requires-later"; ${mocksDep} const factory = mock(() => ({ util: () => "mock-util" })); mock.module("./utils", factory); expect(factory).not.toHaveBeenCalled();`,
+        'expect(later()).toBe("mock-util");',
+      ],
+      [
+        "vi.mock() leaves what vi.importActual() returned",
+        "",
+        `const actual = await vi.importActual("./utils"); ${mocksDep} vi.mock("./utils", () => ({ util: () => "wrapped " + actual.util() })); expect((await import("./utils")).util()).toBe("wrapped mock-dep");`,
+      ],
+    ])("when an earlier file loaded everything: %s", async (_, top, inTest) => {
+      const loads = `
+        import { expect, test } from "bun:test";
+        import { later } from "./requires-later";
+        import "./other";
+        test("loads them", async () => {
+          expect([(await import("./consumer")).run(), later()]).toEqual(["real-dep", "real-dep"]);
+        });
+      `;
+      const mocks = `
+        import { expect, mock, test, vi } from "bun:test";
+        ${top}
+        test("mocks", async () => { ${inTest} });
+      `;
+      const files = {
+        "dep.ts": `export const dep = () => "real-dep";`,
+        "utils.ts": `import { dep } from "./dep"; export const atLoad = dep(); export const util = () => dep();`,
+        "consumer.ts": `import { util } from "./utils"; export const run = () => util();`,
+        "other.ts": `export {};`,
+        "requires-later.ts": `export const later = () => require("./utils").util();`,
+        "setup-dep.ts": `import { mock } from "bun:test"; ${mocksDep}`,
+        "setup-both.ts": `import { mock } from "bun:test"; ${mocksDep} mock.module("./utils", () => ({ util: () => "mock-util" }));`,
+      };
+      await Promise.all([
+        expectFixturesToPass({ ...files, "1.test.ts": mocks }, 1),
+        expectFixturesToPass({ ...files, "1.test.ts": loads, "2.test.ts": mocks, "3.test.ts": loads, "4.test.ts": mocks }, 4),
+      ]);
+    });
+
     test("but not what was still running, or ran again, under the mock", async () => {
       const file = `
         import { expect, mock, test } from "bun:test";

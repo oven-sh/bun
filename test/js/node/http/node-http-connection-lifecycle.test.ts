@@ -15,6 +15,16 @@ async function listen(server: net.Server, port = 0): Promise<number> {
   return (server.address() as AddressInfo).port;
 }
 
+/** Closes a server at the end of a test that closes it itself, in case an expectation fails before that. */
+function closing(server: net.Server): Disposable {
+  return {
+    [Symbol.dispose]() {
+      if (server instanceof http.Server) server.closeAllConnections();
+      server.close();
+    },
+  };
+}
+
 async function request(options: http.RequestOptions, body?: string) {
   const req = http.request({ host, ...options });
   req.end(body);
@@ -78,6 +88,7 @@ test("a response whose client has gone is closed unfinished", async () => {
 
 test("server.close() ends idle keep-alive connections", async () => {
   const server = http.createServer((req, res) => res.end("hello"));
+  using _ = closing(server);
   const port = await listen(server);
   const agent = new http.Agent({ keepAlive: true });
   expect((await request({ port, agent })).text).toBe("hello");
@@ -94,6 +105,7 @@ test("server.close() refuses new connections and lets a running request finish",
     await release.promise;
     res.end("late");
   });
+  using _ = closing(server);
   const port = await listen(server);
   const running = request({ port, agent: false });
   await arrived.promise;
@@ -111,6 +123,7 @@ test("server.close() refuses new connections and lets a running request finish",
 test("server.closeAllConnections() cuts off a request without an answer", async () => {
   const arrived = Promise.withResolvers<void>();
   const server = http.createServer(() => arrived.resolve());
+  using _ = closing(server);
   const req = http.get({ host, port: await listen(server) });
   const failed = once(req, "error");
   await arrived.promise;
@@ -122,6 +135,7 @@ test("server.closeAllConnections() cuts off a request without an answer", async 
 
 test("a server can listen again on the port that another one has just closed", async () => {
   const first = http.createServer((req, res) => res.end("first"));
+  using _ = closing(first);
   const port = await listen(first);
   expect((await request({ port })).text).toBe("first");
   first.close();
@@ -184,6 +198,7 @@ test("a proxy that pipes both ways passes on the request, the answer and a refus
     res.writeHead(201, { "X-Method": req.method!, "Set-Cookie": ["a=1", "b=2"] });
     req.pipe(res);
   });
+  using _ = closing(upstream);
   const upstreamPort = await listen(upstream);
   await using proxy = http.createServer((req, res) => {
     const { method, url: path, headers } = req;
@@ -231,6 +246,7 @@ test("a CONNECT tunnel carries a request to the target and closes with it", asyn
 
 test("200 sockets at once each get back what they sent", async () => {
   const server = net.createServer(socket => void socket.pipe(socket));
+  using _ = closing(server);
   const port = await listen(server);
   const results = await Promise.all(
     Array.from({ length: 200 }, async (_, i) => {

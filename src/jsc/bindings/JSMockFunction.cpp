@@ -1869,6 +1869,7 @@ void JSMockFunctionPrototype::finishCreation(JSC::VM& vm, JSC::JSGlobalObject* g
 {
     Base::finishCreation(vm);
     Bun::reifyStaticPropertyTable(vm, JSMockFunction::info(), JSMockFunctionPrototypeTableValues, *this);
+    Bun::putToStringTagWithoutTransition(vm, this, info());
 
     Bun::putDirectNamed(vm, this, "_isMockFunction"_s, jsBoolean(true));
 

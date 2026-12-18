@@ -671,22 +671,30 @@ pub mod fs {
 
     /// `<16 digits>.git`, which the install cache calls its clones.
     fn is_git_clone(name: &[u8]) -> bool {
-        split_hex::<16>(name).is_some_and(|extension| extension.eq_ignore_ascii_case(b".git"))
+        let (digits, extension) = split_hex(name);
+        digits.len() == 16 && extension.eq_ignore_ascii_case(b".git")
     }
 
-    /// Whether [`FileSystem::tmpname`] gives such names.
-    fn is_tmpname(name: &[u8]) -> bool {
-        (name.strip_prefix(b"."))
-            .and_then(split_hex::<16>)
-            .and_then(|rest| rest.strip_prefix(b"-"))
-            .and_then(split_hex::<8>)
-            .is_some_and(|extension| matches!(extension, [b'.', _, ..]))
+    /// Whether [`FileSystem::tmpname`] gives such names. Older versions of Bun wrote both numbers without leading zeros,
+    /// and their folders can still be in the install cache. One random number in 65,536 has fewer than 13 digits.
+    pub(crate) fn is_tmpname(name: &[u8]) -> bool {
+        let Some(name) = name.strip_prefix(b".") else {
+            return false;
+        };
+        let (random, rest) = split_hex(name);
+        let Some(rest) = rest.strip_prefix(b"-") else {
+            return false;
+        };
+        let (count, extension) = split_hex(rest);
+        matches!(random.len(), 13..=16)
+            && matches!(count.len(), 1..=8)
+            && matches!(extension, [b'.', _, ..])
     }
 
-    /// What comes after `N` hexadecimal digits.
-    fn split_hex<const N: usize>(text: &[u8]) -> Option<&[u8]> {
-        let (digits, rest) = text.split_first_chunk::<N>()?;
-        digits.iter().all(u8::is_ascii_hexdigit).then_some(rest)
+    /// The hexadecimal digits at the start, and what comes after them.
+    fn split_hex(text: &[u8]) -> (&[u8], &[u8]) {
+        let is_other = |it: &u8| !it.is_ascii_hexdigit();
+        text.split_at(text.iter().position(is_other).unwrap_or(text.len()))
     }
 
     impl<'a> Path<'a> {

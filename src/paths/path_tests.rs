@@ -1569,3 +1569,26 @@ fn write_fmt_rolls_back_when_display_ignores_error() {
     );
     assert_eq!(path.as_bytes_with_nul(), b"a\0");
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn is_tmpname_knows_the_names_of_tmpname() {
+    use crate::fs::{FileSystem, is_tmpname};
+    for hash in [0, 1, u64::MAX] {
+        let mut buffer = [0u8; 64];
+        let name = FileSystem::tmpname(b"tgz", &mut buffer, hash).unwrap();
+        let name = core::str::from_utf8(name.as_bytes()).unwrap();
+        assert!(is_tmpname(name.as_bytes()), "{name}");
+    }
+    for name in [".3f9a1c2b7d4e5f60-0.tgz", ".f9a1c2b7d4e5f60-1A.dep"] {
+        assert!(is_tmpname(name.as_bytes()), "{name}");
+    }
+    for name in [
+        ".2026-12.old",
+        ".name-1.tmp",
+        ".3f9a1c2b7d4e5f60-0",
+        "3f9a1c2b7d4e5f60-0.tgz",
+    ] {
+        assert!(!is_tmpname(name.as_bytes()), "{name}");
+    }
+}

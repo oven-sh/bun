@@ -298,7 +298,7 @@ Pass `--timing` to see how many files Bun checked. Pass `--force` to check all o
 
 TypeScript's result for some recursive types depends on which file uses them first. For those, an incremental check can report different errors than a full check, as `tsc --incremental` can. Pass `--force` to get the errors of a full check.
 
-Bun saves the results in `tsconfig.bun-check.tsbuildinfo`, next to where `tsc` writes `tsconfig.tsbuildinfo`. `outDir` and `tsBuildInfoFile` move both files. If Bun cannot write the file, it reports TS5033, like `tsc`. With `-b` alone, and no `incremental` or `composite`, it goes on without the file. `bun check -b --incremental false` saves nothing. The file contains absolute paths, so add `*.tsbuildinfo` to `.gitignore` and leave it out of packages that you publish.
+Bun saves the results in `tsconfig.bun-check.tsbuildinfo`, next to where `tsc` writes `tsconfig.tsbuildinfo`. `outDir` and `tsBuildInfoFile` move both files. If Bun cannot write the file, it reports TS5033, like `tsc`. With `-b` alone, and no `incremental` or `composite`, Bun saves the file too, but does not report TS5033 if it cannot write it. `bun check -b --incremental false` saves nothing. The file contains absolute paths, so add `*.tsbuildinfo` to `.gitignore` and leave it out of packages that you publish.
 
 A check is not incremental if you name files or directories, pass `--runExternalCode` or `--aot`, use `--check` with another command, or have `contentMappers` in the project or in one it references. Bun ignores `assumeChangesOnlyAffectDirectDependencies`, and reports the errors that this option makes `tsc` miss.
 
@@ -332,7 +332,7 @@ Use `-b` to follow `references`, like `tsc -b`.
 bun check -b
 ```
 
-Bun checks each project with its own options, and prints the errors one project at a time, in build order. If two projects include the same file, Bun checks it in both and reports its errors for both, like `tsc -b`.
+Bun checks each project with its own options, and prints the errors one project at a time, in build order. If two projects include the same file, Bun checks it in both and reports its errors for both, like `tsc -b`. If one of the two projects references the other, the file belongs to the referenced project. Bun checks it with the options of that project and reports its errors once.
 
 ```txt
 packages/web/src/index.ts(1,14): error TS2322: Type 'number' is not assignable to type 'string'.
@@ -404,6 +404,8 @@ bun --check vite build
 bun --check ./scripts/deploy.sh
 bun --check index.html about.html
 ```
+
+Without `run`, Bun looks for an executable in `node_modules/.bin` only. For an executable from your `PATH`, use `bun run --check <name>`.
 
 `--check` follows static imports. It does not cover a file that your code loads in another way:
 

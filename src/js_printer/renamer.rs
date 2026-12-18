@@ -1,5 +1,6 @@
 use bun_sort::SortByNumber;
 use core::cmp::Reverse;
+use core::num::NonZeroU32;
 
 use crate::keep_names::{KeptNames, NameHelper};
 use bun_alloc::Arena as Bump;
@@ -1206,16 +1207,17 @@ pub struct ScopeUses<'a> {
 #[derive(Default)]
 struct ScopeUseIndex {
     /// `scope_indices[offsets[i]..offsets[i + 1]]`: the scopes that reference
-    /// this file's symbol `i`, ascending.
+    /// row `i`, ascending. The rows are this file's symbols, then `aliased`.
     offsets: Vec<u32>,
     scope_indices: Vec<u32>,
+    /// By row, sorted. `last` is the greatest of the row up to there.
+    spans: Vec<js_ast::ast_result::ScopeUseSpan>,
     /// Printed symbols the linker added uses of: no scope on record, so they
     /// may be printed anywhere in the file.
     everywhere: HashMap<Ref, ()>,
-    /// `(printed symbol, this file's symbol that prints as it)` where the two
-    /// differ (linked import items, hoisted duplicates, namespace members).
-    /// Sorted.
-    aliases: Vec<(u64, u32)>,
+    /// The symbols that other symbols of this file print as (linked import items, hoisted
+    /// duplicates, namespace members). Sorted. The row of each has the uses of all those others.
+    aliased: Vec<u64>,
 }
 
 impl<'a> ScopeUses<'a> {
@@ -1248,40 +1250,27 @@ impl<'a> ScopeUses<'a> {
         if index.everywhere.contains_key(&symbol) {
             return true;
         }
-        if symbol.source_index() == self.source_index
-            && self.sees_own(index, symbol.inner_index(), span)
-        {
+        if symbol.source_index() == self.source_index && index.sees(symbol.inner_index(), span) {
             return true;
         }
-        let key = symbol.to_raw_bits();
-        let i = index.aliases.partition_point(|&(printed, _)| printed < key);
-        index.aliases[i..]
-            .iter()
-            .take_while(|&&(printed, _)| printed == key)
-            .any(|&(_, own)| self.sees_own(index, own, span))
-    }
-
-    /// For a symbol of this file, by inner index.
-    fn sees_own(&self, index: &ScopeUseIndex, symbol: u32, (first, last): (u32, u32)) -> bool {
-        let (lo, hi) = (
-            index.offsets[symbol as usize],
-            index.offsets[symbol as usize + 1],
-        );
-        let scopes = &index.scope_indices[lo as usize..hi as usize];
-        let i = scopes.partition_point(|&at| at < first);
-        if scopes.get(i).is_some_and(|&at| at <= last) {
-            return true;
-        }
-        let spans = self.list.spans.as_slice();
-        let i = spans.partition_point(|s| s.symbol < symbol);
-        spans[i..]
-            .iter()
-            .take_while(|s| s.symbol == symbol)
-            .any(|s| s.first <= last && first <= s.last)
+        let symbols_len = index.offsets.len() - 1 - index.aliased.len();
+        (index.aliased.binary_search(&symbol.to_raw_bits()))
+            .is_ok_and(|i| index.sees((symbols_len + i) as u32, span))
     }
 }
 
 impl ScopeUseIndex {
+    fn sees(&self, row: u32, (first, last): (u32, u32)) -> bool {
+        let (lo, hi) = (self.offsets[row as usize], self.offsets[row as usize + 1]);
+        let scopes = &self.scope_indices[lo as usize..hi as usize];
+        let i = scopes.partition_point(|&at| at < first);
+        if scopes.get(i).is_some_and(|&at| at <= last) {
+            return true;
+        }
+        let i = (self.spans).partition_point(|s| (s.symbol, s.first) <= (row, last));
+        (self.spans[..i].last()).is_some_and(|s| s.symbol == row && first <= s.last)
+    }
+
     fn build(file: &ScopeUses<'_>) -> ScopeUseIndex {
         let mut index = ScopeUseIndex::default();
 
@@ -1304,6 +1293,7 @@ impl ScopeUseIndex {
         }
 
         let file_symbols = &file.symbols.symbols_for_source[file.source_index as usize];
+        let mut aliases: Vec<(u64, u32)> = Vec::new();
         for (inner, symbol) in file_symbols.iter().enumerate() {
             if !symbol.has_link() && symbol.namespace_alias.is_none() {
                 continue;
@@ -1311,34 +1301,59 @@ impl ScopeUseIndex {
             let own = Ref::new(inner as u32, file.source_index, bun_ast::RefTag::Symbol);
             let printed = file.symbols.follow_printed(own);
             if printed != own {
-                index.aliases.push((printed.to_raw_bits(), inner as u32));
+                aliases.push((printed.to_raw_bits(), inner as u32));
             }
         }
-        index.aliases.sort_numbers();
+        aliases.sort_numbers();
+        let mut aliased_row: Vec<Option<NonZeroU32>> = vec![None; file_symbols.len()];
+        for group in aliases.chunk_by(|a, b| a.0 == b.0) {
+            let row = NonZeroU32::new((file_symbols.len() + index.aliased.len()) as u32);
+            index.aliased.push(group[0].0);
+            for &(_, own) in group {
+                aliased_row[own as usize] = row;
+            }
+        }
+        let rows_of = |symbol: u32| {
+            core::iter::once(symbol).chain(aliased_row[symbol as usize].map(NonZeroU32::get))
+        };
 
-        // Bucket the points by symbol (counting sort), then order each
-        // symbol's scopes.
+        // Bucket the points by row (counting sort), then order each
+        // row's scopes.
         let points = file.list.points.as_slice();
+        let rows_len = file_symbols.len() + index.aliased.len();
         // `offsets[i]` = end of bucket `i`; filling each bucket from its end
         // turns it into the start.
-        let mut offsets = vec![0u32; file_symbols.len() + 1];
-        for point in points {
-            offsets[point.symbol as usize] += 1;
+        let mut offsets = vec![0u32; rows_len + 1];
+        for row in points.iter().flat_map(|point| rows_of(point.symbol)) {
+            offsets[row as usize] += 1;
         }
         for i in 1..offsets.len() {
             offsets[i] += offsets[i - 1];
         }
-        let mut scope_indices = vec![0u32; points.len()];
+        let mut scope_indices = vec![0u32; offsets[rows_len] as usize];
         for point in points.iter().rev() {
-            let slot = &mut offsets[point.symbol as usize];
-            *slot -= 1;
-            scope_indices[*slot as usize] = point.scope;
+            for row in rows_of(point.symbol) {
+                let slot = &mut offsets[row as usize];
+                *slot -= 1;
+                scope_indices[*slot as usize] = point.scope;
+            }
         }
-        for symbol in 0..file_symbols.len() {
-            scope_indices[offsets[symbol] as usize..offsets[symbol + 1] as usize].sort_numbers();
+        for row in 0..rows_len {
+            scope_indices[offsets[row] as usize..offsets[row + 1] as usize].sort_numbers();
         }
         index.offsets = offsets;
         index.scope_indices = scope_indices;
+
+        for &span in file.list.spans.iter() {
+            let in_row = |symbol| js_ast::ast_result::ScopeUseSpan { symbol, ..span };
+            index.spans.extend(rows_of(span.symbol).map(in_row));
+        }
+        index.spans.sort_numbers();
+        for row in index.spans.chunk_by_mut(|a, b| a.symbol == b.symbol) {
+            for i in 1..row.len() {
+                row[i].last = row[i].last.max(row[i - 1].last);
+            }
+        }
         index
     }
 }

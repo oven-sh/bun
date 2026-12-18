@@ -129,7 +129,8 @@ impl<P: IntrusivePtr<Target: Linked>> UnboundedQueue<P> {
         }
     }
 
-    pub fn push(&self, item: P) {
+    /// Returns whether the queue was empty.
+    pub fn push(&self, item: P) -> bool {
         let item = item.into_raw();
         // SAFETY: live until a pop gives it back.
         unsafe { next_of(item) }.store(ptr::null_mut(), Ordering::Relaxed);
@@ -141,6 +142,7 @@ impl<P: IntrusivePtr<Target: Linked>> UnboundedQueue<P> {
         } else {
             self.front.0.store(item, Ordering::Release);
         }
+        old_back.is_null()
     }
 
     /// SAFETY: no other thread pops meanwhile: it could free the node that this one reads.
@@ -278,7 +280,8 @@ mod tests {
     #[test]
     fn gives_boxes_back_in_order() {
         let queue = UnboundedQueue::new();
-        (0..3).for_each(|value| queue.push(Box::new(item(value))));
+        let was_empty = [0, 1, 2].map(|value| queue.push(Box::new(item(value))));
+        assert_eq!(was_empty, [true, false, false]);
         // SAFETY: there is no other thread.
         assert_eq!(unsafe { queue.pop() }.map(|it| it.value), Some(0));
         let batch = queue.pop_batch();
@@ -311,7 +314,7 @@ mod tests {
         let (mut count, mut sum) = (0, 0);
         std::thread::scope(|scope| {
             for _ in 0..THREADS {
-                scope.spawn(|| (0..EACH).for_each(|value| queue.push(Box::new(item(value)))));
+                scope.spawn(|| (0..EACH).for_each(|value| _ = queue.push(Box::new(item(value)))));
             }
             while count < THREADS * EACH {
                 // SAFETY: the other threads only push.

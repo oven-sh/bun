@@ -3,37 +3,18 @@ use bun_collections::VecExt;
 use bun_core::feature_flags as FeatureFlags;
 
 use crate::p::P;
-use crate::parser::{self as js_parser, ExprOut, RelocateVars, RelocateVarsMode, UsedAs};
+use crate::parser::{
+    self as js_parser, DroppedCalls, ExprOut, RelocateVars, RelocateVarsMode, UsedAs,
+};
 use bun_ast::ast_result::CommonJSNamedExport;
 use bun_ast::{self as js_ast, Binding, E, Expr, Flags, G, LocRef, S};
 
-// ── local EString shims ────────────────────────────────────────────────────
-// E.rs currently carries two `impl EString` blocks (live + round-C draft) with
-// overlapping inherent methods, so calls like `EString::init`/`javascript_length`
-// /`eql_bytes` are E0034-ambiguous from here. These thin wrappers go through
-// public fields directly and are removed once E.rs is deduped.
 #[inline]
 fn e_string_init(data: &[u8]) -> E::EString {
     E::EString {
         data: data.into(),
         ..Default::default()
     }
-}
-
-#[inline]
-fn e_string_javascript_length(s: &E::EString) -> Option<u32> {
-    if s.rope_len > 0 {
-        // We only support ascii ropes for now
-        return Some(s.rope_len);
-    }
-    if !s.is_utf16() {
-        if !s.data.iter().all(|&b| b < 128) {
-            return None;
-        }
-        return Some(s.data.len() as u32);
-    }
-    // UTF-16: `data.len()` stores the u16 element count (see EString::init_utf16).
-    Some(s.data.len() as u32)
 }
 
 // File-split mixin pattern: a direct `impl P` block.
@@ -432,10 +413,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 if found.is_inside_with_scope || !found.r#ref.eql(p.require_ref) {
                                     return None;
                                 }
-                                // Keeps the file CommonJS
-                                p.record_usage(p.require_ref);
                             }
                             p.ignore_usage(p.module_ref);
+                            // Keeps the file CommonJS
+                            p.record_usage(p.require_ref);
                             return Some(p.value_for_require(name_loc));
                         } else if !p.commonjs_named_exports_deoptimized && name == b"exports" {
                             if p.is_module_hidden {
@@ -638,9 +619,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if p.options.features.minify_syntax && !used_as.is_assigned_or_deleted() {
                         // minify "long-string".length to 11
                         if name == b"length" {
-                            if let Some(len) = e_string_javascript_length(&str_) {
-                                return Some(p.new_expr(E::Number::new(len as f64), loc));
-                            }
+                            let len = str_.javascript_length();
+                            return Some(p.new_expr(E::Number::new(len.into()), loc));
                         }
                     }
                 }
@@ -838,7 +818,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                         if name == b"accept" {
                             if !enabled {
-                                out.call_must_be_replaced_with_undefined = true;
+                                out.dropped_calls = DroppedCalls::All;
                                 return Some(Expr {
                                     data: js_ast::ExprData::EUndefined(E::Undefined),
                                     loc,
@@ -872,7 +852,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     loc,
                                 ));
                             } else {
-                                out.call_must_be_replaced_with_undefined = true;
+                                out.dropped_calls = DroppedCalls::All;
                                 return Some(Expr {
                                     data: js_ast::ExprData::EUndefined(E::Undefined),
                                     loc,

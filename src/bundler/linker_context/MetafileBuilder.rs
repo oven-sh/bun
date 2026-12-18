@@ -286,9 +286,9 @@ fn output_for_chunk<'c>(
     for &source_index in chunk.files_with_parts_in_chunk.keys() {
         bytes_in_output.put(source_index, 0);
     }
-    for result in compile_results {
-        let bytes = accurate_final_byte_count(c, chunk, chunks, result.code())?;
-        if !matches!(chunk.content, ChunkContent::Html) {
+    if !matches!(chunk.content, ChunkContent::Html) {
+        for result in compile_results {
+            let bytes = accurate_final_byte_count(c, chunk, chunks, result.code())?;
             let before = bytes_in_output.get(&result.source_index()).copied();
             bytes_in_output.put(result.source_index(), before.unwrap_or(0) + bytes);
         }
@@ -333,6 +333,9 @@ fn output_for_asset<'c>(c: &'c LinkerContext, asset: &'c OutputFile) -> Output<'
         path: &asset.dest_path,
         bytes: asset.size,
         inputs: Vec::from_iter(source_index.and_then(|i| Some((input_path(c, i)?, asset.size)))),
+        entry_point: source_index
+            .filter(|_| asset.output_kind == crate::options::OutputKind::EntryPoint)
+            .and_then(|i| input_path(c, i)),
         ..Default::default()
     }
 }
@@ -1110,8 +1113,7 @@ pub fn generate_markdown(metafile_json: &[u8]) -> crate::Result<Box<[u8]>> {
                                     // Try matching by basename or suffix
                                     for (input_key, _) in inputs_obj.iter() {
                                         // Check if target ends with the input key
-                                        if target.ends_with(input_key) {
-                                            let before = &target[..target.len() - input_key.len()];
+                                        if let Some(before) = target.strip_suffix(input_key) {
                                             if (before.last()).is_none_or(|&b| bun_paths::is_sep(b))
                                             {
                                                 matched_key = Some(input_key);
@@ -1488,7 +1490,7 @@ pub fn generate_markdown(metafile_json: &[u8]) -> crate::Result<Box<[u8]>> {
                     write!(md, " `{}`", BStr::new(importer))?;
                 }
             } else {
-                for importer in importers[0..5].iter() {
+                for importer in importers.iter().take(5) {
                     write!(md, " `{}`", BStr::new(importer))?;
                 }
                 write!(md, " +{} more", importers.len() - 5)?;
@@ -1777,12 +1779,12 @@ pub fn generate_markdown(metafile_json: &[u8]) -> crate::Result<Box<[u8]>> {
 /// e.g., "../utils/logger.js" -> "utils/logger.js"
 fn strip_parent_refs(path: &[u8]) -> &[u8] {
     let mut result = path;
-    while result.len() >= 3 && result.starts_with(b"../") {
-        result = &result[3..];
+    while let Some(rest) = result.strip_prefix(b"../") {
+        result = rest;
     }
     // Also handle ./ prefix
-    while result.len() >= 2 && result.starts_with(b"./") {
-        result = &result[2..];
+    while let Some(rest) = result.strip_prefix(b"./") {
+        result = rest;
     }
     result
 }

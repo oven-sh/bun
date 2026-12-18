@@ -527,6 +527,13 @@ describe("legal comments", () => {
     });
   }
 
+  itBundled("a source map does not change the text of a comment", {
+    files: { "/entry.js": "f(function () {\n  /*!\n    a\n  */\n});" },
+    minifyWhitespace: true,
+    sourceMap: "linked",
+    onAfterBundle: api => api.expectFile("/out.js").toContain("/*!\n    a\n  */"),
+  });
+
   test("the runtime does not keep more of them", () => {
     function f() {
       /* @license */
@@ -540,6 +547,7 @@ describe("magic comments", () => {
   const cases = [
     [`import(/* webpackChunkName: "a" */ /* anything */ "ext");`],
     [`import(/* @vite-ignore */ x + 1, options);`],
+    [`import(/* 日本 */ x);`],
     [`import(/* @vite-ignore */ (x as string));`, `import(/* @vite-ignore */ x);`],
     [`import("ext" /* webpackPrefetch: true */);`, `import(/* webpackPrefetch: true */ "ext");`],
     [`import(\n  // webpackIgnore: true\n  x\n);`, `import(// webpackIgnore: true\nx);`],
@@ -556,10 +564,23 @@ describe("magic comments", () => {
     format: "cjs" as const,
   };
 
+  itBundled("are not prose that starts like an option", {
+    files: { "/entry.js": `// webpackConfig is merged here\nclass A { @dec a = 1 }` },
+    onAfterBundle: api => api.expectFile("/out.js").not.toContain("webpackConfig"),
+  });
+
   itBundled("are kept", {
     ...options,
     onAfterBundle(api) {
       api.expectFile("/out.js").toEndWith(cases.map(it => `${it.at(-1)}\n`).join(""));
+    },
+  });
+
+  itBundled("end the line for bun if they are not ASCII", {
+    files: { "/entry.js": `import(/* 日本 */ x); import(/* ascii */ y);` },
+    target: "bun",
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toEndWith(`import(/* 日本 */\nx);\nimport(/* ascii */ y);\n`);
     },
   });
 

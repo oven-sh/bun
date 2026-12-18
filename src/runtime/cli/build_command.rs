@@ -27,6 +27,13 @@ pub(crate) fn has_only_html_entry_points(entry_points: &[Box<[u8]>]) -> bool {
     !entry_points.is_empty() && entry_points.iter().all(|path| path.ends_with(b".html"))
 }
 
+pub(crate) fn refuse_fast_refresh_in_production(options: &options::BundleOptions<'_>) {
+    if options.react_fast_refresh && options.production {
+        Output::err_generic("--react-fast-refresh requires --development", ());
+        Global::exit(1);
+    }
+}
+
 pub(crate) struct BuildCommand;
 
 pub(crate) struct DependenciesScanner<'s> {
@@ -76,6 +83,7 @@ impl BuildCommand {
             super::compile_command::configure_library(ctx);
         }
 
+        let mut globstar = bun_glob::walk::Globstar::StopsAtSymlinks;
         if ctx.bundler_options.compile && ctx.bundler_options.aot.is_some() {
             if !(user_requested_browser_target
                 && has_only_html_entry_points(&ctx.args.entry_points))
@@ -83,6 +91,7 @@ impl BuildCommand {
                 return super::compile_command::CompileCommand::exec(ctx);
             }
             ctx.bundler_options.aot = None;
+            globstar = bun_glob::walk::Globstar::FollowsSymlinks;
         }
 
         let compile_target = &ctx.bundler_options.compile_target;
@@ -128,9 +137,12 @@ impl BuildCommand {
             ctx.args.clone(),
             None,
         )?);
-        this_transpiler.options.entry_points =
-            bun_bundler::entry_point_globs::expand(&this_transpiler.options.entry_points, None)
-                .into();
+        this_transpiler.options.entry_points = bun_bundler::entry_point_globs::expand(
+            &this_transpiler.options.entry_points,
+            None,
+            globstar,
+        )
+        .into();
         bun_core::asan::register_root_region(
             std::ptr::from_ref::<transpiler::Transpiler>(this_transpiler).cast(),
             core::mem::size_of::<transpiler::Transpiler>(),
@@ -613,6 +625,7 @@ impl BuildCommand {
         this_transpiler.set_node_env_of_process(ctx.bundler_options.node_env);
         this_transpiler.configure_defines()?;
         this_transpiler.configure_from_tsconfig();
+        refuse_fast_refresh_in_production(&this_transpiler.options);
 
         // After configure_defines(): downloading the target reads proxy/TLS settings from the loaded env.
         this_transpiler.options.compile_target_builtins = if ctx.bundler_options.compile
@@ -650,11 +663,8 @@ impl BuildCommand {
         this_transpiler.sync_resolver_opts();
         this_transpiler.resolver.env_loader = core::ptr::NonNull::new(this_transpiler.env);
 
-        // Allow tsconfig.json overriding, but always set it to false if --production is passed.
-        if ctx.bundler_options.node_env == options::RequestedNodeEnv::Production
-            || this_transpiler.builds_for_production()
-            || ctx.bundler_options.library
-        {
+        // Whatever tsconfig.json says: React's production build has no `jsxDEV`.
+        if this_transpiler.builds_for_production() {
             this_transpiler.options.jsx.development = false;
             this_transpiler.resolver.opts.jsx.development = false;
         }
@@ -892,7 +902,6 @@ impl BuildCommand {
             };
 
             let mut max_path_len: usize = 0;
-            let mut size_padding: usize = 0;
 
             let is_narrow = summary_ignores_dot_slash(output_files);
 
@@ -900,10 +909,6 @@ impl BuildCommand {
                 let padding = 2 + usize::from(f.dest_path.starts_with(b"./") && !is_narrow);
                 max_path_len =
                     max_path_len.max(strings::trim_prefix(&f.dest_path, b"./").len() + padding);
-                size_padding = size_padding.max(bun_fmt::count(format_args!(
-                    "{}",
-                    bun_fmt::size(f.size, Default::default())
-                )));
             }
 
             if ctx.bundler_options.compile {
@@ -1168,12 +1173,10 @@ impl BuildCommand {
                 Output::flush();
             }
 
-            for f in output_files.iter() {
-                size_padding = size_padding.max(bun_fmt::count(format_args!(
-                    "{}",
-                    bun_fmt::size(f.size, Default::default())
-                )));
-            }
+            let sizes: Vec<_> = (output_files.iter())
+                .map(|f| bun_fmt::size(f.size, Default::default()).to_string())
+                .collect();
+            let size_padding = sizes.iter().map(|size| size.len()).max().unwrap_or(0);
 
             if let Err(err) =
                 bun_bundler::output_file::buffer_overwritten_sources(output_files, root_dir.fd)
@@ -1182,7 +1185,7 @@ impl BuildCommand {
                 exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
             }
 
-            for f in output_files.iter() {
+            for (f, size) in output_files.iter().zip(&sizes) {
                 use bun_io::Write as _;
 
                 if let Err(err) = f.write_to_disk(root_dir.fd) {
@@ -1247,15 +1250,8 @@ impl BuildCommand {
                 }
 
                 writer.splat_byte_all(b' ', padding_count)?;
-                write!(writer, "{}  ", bun_fmt::size(f.size, Default::default()));
-                writer.splat_byte_all(
-                    b' ',
-                    size_padding
-                        - bun_fmt::count(format_args!(
-                            "{}",
-                            bun_fmt::size(f.size, Default::default())
-                        )),
-                )?;
+                writer.write_all(size.as_bytes());
+                writer.splat_byte_all(b' ', size_padding - size.len() + 2)?;
 
                 if Output::enable_ansi_colors_stdout() {
                     writer.write_all(b"\x1b[2m");

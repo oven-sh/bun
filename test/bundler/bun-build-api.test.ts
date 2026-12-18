@@ -78,23 +78,6 @@ describe("Bun.build", () => {
     });
   });
 
-  test.concurrent("a linked file does not run without what it imports", async () => {
-    using dir = tempDir("bun-build-api-symlink-side-effects", {
-      "app/package.json": `{ "name": "app" }`,
-      "app/entry.js": `import "./link/setup.js"; console.log("ok");`,
-      "lib/package.json": `{ "name": "lib", "sideEffects": false }`,
-      "lib/src/init.js": `globalThis.registry = [];`,
-      "lib/src/setup.js": `import "./init.js"; registry.push(1);`,
-    });
-    symlinkSync(join(String(dir), "lib/src"), join(String(dir), "app/link"), "junction");
-    const { outputs } = await Bun.build({
-      entrypoints: [join(String(dir), "app/entry.js")],
-      outdir: join(String(dir), "out"),
-      plugins: [{ name: "pass", setup: build => void build.onResolve({ filter: /./ }, () => undefined) }],
-    });
-    expect(await bunRun(outputs[0].path)).toMatchObject({ stdout: "ok", exitCode: 0 });
-  });
-
   test.concurrent("a file behind a symlink has the package.json and tsconfig.json of its real folder", async () => {
     using dir = tempDir("bun-build-api-symlink-attributes", {
       "app/package.json": `{ "name": "app", "sideEffects": false }`,

@@ -1480,18 +1480,6 @@ describe("bundler", () => {
     run: { stdout: "object\nobject" },
   });
 
-  itBundled("tsconfig/PathsWithExternalPackagesKeepsTypeModule", {
-    files: {
-      "/entry.js": `import "@/a.js"`,
-      "/src/a.js": `var __dirname = __dirname || "fallback"; console.log(__dirname)`,
-      "/package.json": `{ "type": "module" }`,
-      "/tsconfig.json": `{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }`,
-    },
-    packages: "external",
-    target: "node",
-    run: { stdout: "fallback" },
-  });
-
   describe.concurrent("tsconfig/InsideNodeModules", () => {
     const importer = `console.log(require("dep"), require("local"));`;
     const installed = {

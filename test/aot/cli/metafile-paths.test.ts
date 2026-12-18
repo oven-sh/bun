@@ -137,17 +137,29 @@ await Bun.write("./meta.json", JSON.stringify(metafile));
   buildLimit,
 );
 
-test.skipIf(!isWindows)(
-  "the icon of an executable is listed",
+test(
+  "the icon of an executable is listed on Windows, where it is put in",
   () =>
     slot(async () => {
-      const icon = Buffer.from([0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0, 0x68, 1, 0, 0, 0x16, 0, 0, 0]);
-      const main = "console.log(1);\n";
-      using dir = tempDir("aot-metafile-icon", { "main.mjs": main, "icon.ico": icon });
+      const files = {
+        "main.mjs": "console.log(1);\n",
+        "icon.ico": Buffer.from([0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0, 0x68, 1, 0, 0, 0x16, 0, 0, 0]),
+      };
+      using dir = tempDir("aot-metafile-icon", {
+        ...files,
+        "build.mjs": `const { metafile } = await Bun.build({
+  entrypoints: ["./main.mjs"], metafile: true,
+  compile: { outfile: "./app", aot: true, windows: { icon: "./icon.ico" } },
+});
+await Bun.write("./meta.json", JSON.stringify(metafile));
+`,
+      });
       const folder = String(dir);
-      const flags = ["--metafile=meta.json", "--windows-icon", "icon.ico"];
-      built(await bun(folder, "build", "--compile", "--aot", ...flags, "main.mjs", "--outfile", "app"));
-      expect(sizesOf(inputsOf(folder))).toEqual({ "main.mjs": main.length, "icon.ico": icon.length });
+      built(await bun(folder, "build.mjs"));
+      expect(sizesOf(inputsOf(folder))).toEqual({
+        "main.mjs": files["main.mjs"].length,
+        ...(isWindows && { "icon.ico": files["icon.ico"].length }),
+      });
     }),
   buildLimit,
 );

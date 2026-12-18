@@ -223,6 +223,16 @@ const text = path => readFileSync(import.meta.require.resolve(path), "utf8");
       }),
       listed: ["unused.mjs", "page.html", "app.js"],
     },
+    "a module that is left out and whose import a constant of another file rules out": {
+      files: () => ({
+        "main.mjs": unused,
+        "unused.mjs": `import { known } from "./k.mjs";\nif (!known) import("./ruled-out.mjs");\n`,
+        "k.mjs": "export const known = true;\n",
+        "ruled-out.mjs": `import file from "./data.txt" with { type: "file" };\nconsole.log(file);\n`,
+        "data.txt": "data\n",
+      }),
+      listed: ["unused.mjs", "ruled-out.mjs", "data.txt"],
+    },
     "the page of a module that the program doesn't have any more": {
       files: () => ({
         "main.mjs": `import { known } from "./k.mjs";\nif (!known) import("./unused.mjs");\n`,
@@ -412,6 +422,29 @@ eval("(() => r('./" + text("${folder}/dir/name.txt")[0] + ".node'))");
   test.skipIf(isWindows).each(Object.entries(casesOffWindows))(nameOfCase, (_, it) => listsEveryFile(it), buildLimit);
 
   test(
+    "a file of --asset is listed, and stays a file if it is the source of the entry point",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-metafile-source-as-asset", {
+          "src/index.mjs": `import { Worker, isMainThread } from "node:worker_threads";
+if (isMainThread) {
+  new Worker("/$bunfs/root/src/index.mjs").on("error", ({ message }) => console.log(message.split("'")[0]));
+} else {
+  console.log("the file has run");
+}
+`,
+        });
+        const folder = String(dir);
+        const flags = ["--metafile=meta.json", "--entry-naming=[name]-entry.[ext]", "--asset", "./src"];
+        built(await bun(folder, "build", "--compile", "--aot", ...flags, "src/index.mjs", "--outfile", "app"));
+        expect(Object.keys(read(join(folder, "meta.json")).inputs)).toEqual(["src/index.mjs"]);
+        const ran = await spawned([executable(folder, "app")], folder, env);
+        expect(ran).toMatchObject({ stdout: "Cannot load \n", exitCode: 0 });
+      }),
+    buildLimit,
+  );
+
+  test(
     "a file that a plugin gives has one row, with the name and the size that the plugin gave it",
     () =>
       slot(async () => {
@@ -454,8 +487,9 @@ console.log(JSON.stringify(Object.fromEntries(Object.entries(metafile.inputs).ma
 `;
         for (const [name, { files, rows }] of Object.entries(programs)) {
           using dir = tempDir("aot-metafile-plugin-" + name, { ...files, "logo.png": "on disk", "build.mjs": build });
-          const { stdout } = await spawned([bunExe(), "build.mjs"], String(dir), env);
-          expect({ name, rows: JSON.parse(stdout) }).toEqual({ name, rows });
+          const result = await bun(String(dir), "build.mjs");
+          built(result);
+          expect({ name, rows: JSON.parse(result.stdout) }).toEqual({ name, rows });
         }
       }),
     buildLimit,

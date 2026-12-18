@@ -217,6 +217,7 @@ pub(crate) struct UnreachedFile {
     pub loader: Loader,
     pub byte_count: usize,
     pub loads: Vec<Vec<u8>>,
+    pub asked_for_by: Vec<Vec<u8>>,
 }
 
 pub(crate) struct LoadHost<'a> {
@@ -1589,15 +1590,17 @@ impl CodeHost for LoadHost<'_> {
         self.guesses_left_out.lock().get_or_insert(file);
     }
 
+    fn notes_unreached_files(&self) -> bool {
+        self.input.options.lists_modules
+    }
+
     fn note_unreached_file(
         &self,
         path: &[u8],
         payload: Option<&HostPayload>,
         loads: &mut dyn Iterator<Item = &[u8]>,
+        asked_for_by: &mut dyn Iterator<Item = &[u8]>,
     ) {
-        if !self.input.options.lists_modules {
-            return;
-        }
         let source = payload.and_then(|it| it.downcast_ref::<ParsedSource>());
         let Some(source) = source else {
             return;
@@ -1613,6 +1616,7 @@ impl CodeHost for LoadHost<'_> {
             loader: source.loader,
             byte_count: source.byte_count,
             loads: loads.map(<[u8]>::to_vec).collect(),
+            asked_for_by: asked_for_by.map(<[u8]>::to_vec).collect(),
         });
     }
 

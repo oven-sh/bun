@@ -15,7 +15,7 @@ use bun_resolve_builtins::{Alias, Cfg, Provider};
 use bun_sema::atom::{Atom, Interner};
 use bun_sema::import_sites::{ImportSite, ImportSiteKind, ImportSpecifier};
 use bun_sema::program::{CodeAnswer, ComputedTargets, FileId, Files};
-use bun_sema::util::{FxHashSet, SharedSort};
+use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use std::borrow::Cow;
 
 pub(super) struct ListedModules {
@@ -74,20 +74,29 @@ pub(super) fn collect_module_list(
     let files_read = (loaded.files_read_by_modules)();
     let pages = bound.projects.application.page_manifests.iter();
     let pages: FxHashSet<FileId> = pages.map(|(page, _)| *page).collect();
-    let (found, chosen) =
-        find_files_that_chose_others(files, sources, &files_read, &files_of_program, &pages);
-    for file in found {
-        input_of_file[file.idx()] = Some(listed_files.len() as u32);
-        listed_files.push(file);
-    }
-
     let name_of = |file: FileId| files.module(file).file_name();
     let compiled = files.compiled_files().iter().copied();
     let compiled: FxHashSet<&[u8]> = compiled.map(name_of).collect();
     let mut unreached = (loaded.unreached_files)();
     unreached.retain(|file| !compiled.contains(&file.path[..]));
-    let chosen = chosen.into_iter().map(name_of).collect();
-    let unreached = find_unreached_files_that_chose_others(&unreached, &files_read, chosen);
+    let found = find_modules_that_chose_others(
+        files,
+        sources,
+        &files_read,
+        &files_of_program,
+        &pages,
+        &unreached,
+    );
+    let mut unreached: Vec<&UnreachedFile> = Vec::new();
+    for module in found {
+        match module {
+            ModuleNotInProgram::LeftOut(file) => {
+                input_of_file[file.idx()] = Some(listed_files.len() as u32);
+                listed_files.push(file);
+            }
+            ModuleNotInProgram::Unreached(file) => unreached.push(file),
+        }
+    }
     let unreached = unreached.into_iter();
     let unreached = unreached.map(|it| (it.display_path.clone(), it.byte_count as u64));
     let unreached: Vec<(Vec<u8>, u64)> = unreached.collect();
@@ -135,15 +144,23 @@ pub(super) fn collect_module_list(
     }
 }
 
-/// The modules that are left out, but had a say in what the executable holds: the build has read a file to evaluate their code, or they
-/// alone load a file that is embedded or listed. So has a module that loads one of them. The second list has the files that they load, too.
-fn find_files_that_chose_others(
-    files: &Files<'_>,
+#[derive(Copy, Clone)]
+enum ModuleNotInProgram<'f> {
+    LeftOut(FileId),
+    Unreached(&'f UnreachedFile),
+}
+
+/// The modules that aren't in the program, but had a say in what the executable holds: the build has read a file to evaluate their code, or
+/// they alone load a file that is embedded or listed, or loaded one until a constant ruled that out. So has a module that loads one of them.
+fn find_modules_that_chose_others<'f>(
+    files: &'f Files<'_>,
     sources: &Sources,
     files_read: &FilesReadByModules,
-    listed: &[FileId],
+    files_of_program: &[FileId],
     bundled_pages: &FxHashSet<FileId>,
-) -> (Vec<FileId>, FxHashSet<FileId>) {
+    unreached: &'f [UnreachedFile],
+) -> Vec<ModuleNotInProgram<'f>> {
+    let name_of = |file: FileId| files.module(file).file_name();
     let loaded_by = |file: FileId| {
         let answers = files.compiled(file).map_or(&[][..], |it| it.code_answers);
         answers.iter().flat_map(|answer| match answer {
@@ -152,40 +169,59 @@ fn find_files_that_chose_others(
             _ => &[],
         })
     };
-    let mut chosen: FxHashSet<FileId> = listed.iter().copied().collect();
-    let left_out = files.compiled_files().iter().copied();
-    let mut left_out: Vec<FileId> = left_out
-        .filter(|file| sources.kind(*file) == SourceKind::Program && !chosen.contains(file))
-        .collect();
-    let loaded_by_program: FxHashSet<FileId> = listed
-        .iter()
-        .flat_map(|&file| loaded_by(file))
-        .copied()
-        .collect();
-    let is_embedded_for_others = |file: &FileId| {
-        (is_embedded_when_loaded(sources.loader(*file)) || bundled_pages.contains(file))
+    let compiled = || files.compiled_files().iter().copied();
+    let is_of_program: FxHashSet<FileId> = files_of_program.iter().copied().collect();
+    let loaded_by_program = files_of_program.iter().flat_map(|&file| loaded_by(file));
+    let loaded_by_program: FxHashSet<FileId> = loaded_by_program.copied().collect();
+
+    let is_held_for_others = |file: &FileId| {
+        sources.kind(*file) == SourceKind::Data
             && !loaded_by_program.contains(file)
+            && (is_of_program.contains(file)
+                || bundled_pages.contains(file)
+                || is_embedded_when_loaded(sources.loader(*file)))
     };
-    chosen.retain(|&file| {
-        sources.kind(file) == SourceKind::Data && !loaded_by_program.contains(&file)
+    let mut chosen: FxHashSet<&[u8]> = compiled().filter(is_held_for_others).map(name_of).collect();
+    let data = unreached.iter().filter(|it| it.kind == SourceKind::Data);
+    let embedded = data.filter(|it| is_embedded_when_loaded(it.loader));
+    chosen.extend(embedded.map(|it| &it.path[..]));
+
+    let mut ruled_out: FxHashMap<&[u8], Vec<&[u8]>> = FxHashMap::default();
+    for file in unreached {
+        for asker in &file.asked_for_by {
+            ruled_out.entry(asker).or_default().push(&file.path);
+        }
+    }
+    let left_out = compiled()
+        .filter(|file| sources.kind(*file) == SourceKind::Program && !is_of_program.contains(file));
+    let left_out = left_out.map(|file| {
+        let loads: Vec<&[u8]> = loaded_by(file).map(|&loaded| name_of(loaded)).collect();
+        (ModuleNotInProgram::LeftOut(file), name_of(file), loads)
     });
+    let unreached = unreached.iter().filter(|it| it.kind == SourceKind::Program);
+    let unreached = unreached.map(|file| {
+        let loads: Vec<&[u8]> = file.loads.iter().map(|path| &path[..]).collect();
+        (ModuleNotInProgram::Unreached(file), &file.path[..], loads)
+    });
+    let mut rest: Vec<(ModuleNotInProgram<'f>, &[u8], Vec<&[u8]>)> =
+        left_out.chain(unreached).collect();
+    for (_, path, loads) in &mut rest {
+        loads.extend(ruled_out.get(path).into_iter().flatten());
+    }
+
     let mut found = Vec::new();
     loop {
-        let chooses = |file: FileId| {
-            files_read.contains_key(files.module(file).file_name())
-                || loaded_by(file)
-                    .any(|loaded| chosen.contains(loaded) || is_embedded_for_others(loaded))
-        };
-        let (added, rest): (Vec<FileId>, Vec<FileId>) =
-            left_out.into_iter().partition(|&file| chooses(file));
+        let (added, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(_, path, loads)| {
+            files_read.contains_key(*path) || loads.iter().any(|loaded| chosen.contains(loaded))
+        });
         if added.is_empty() {
-            let embedded = found.iter().flat_map(|&file| loaded_by(file));
-            chosen.extend(embedded.filter(|file| is_embedded_for_others(file)));
-            return (found, chosen);
+            return found;
         }
-        chosen.extend(&added);
-        found.extend(added);
-        left_out = rest;
+        for (module, path, _) in added {
+            chosen.insert(path);
+            found.push(module);
+        }
+        rest = others;
     }
 }
 
@@ -195,37 +231,6 @@ fn is_embedded_when_loaded(loader: Loader) -> bool {
         loader,
         Loader::File | Loader::Napi | Loader::SqliteEmbedded | Loader::Wasm
     )
-}
-
-/// `find_files_that_chose_others` among the files that the program doesn't have any more. `chosen` are the paths of those that it found.
-fn find_unreached_files_that_chose_others<'f>(
-    unreached: &'f [UnreachedFile],
-    files_read: &FilesReadByModules,
-    mut chosen: FxHashSet<&'f [u8]>,
-) -> Vec<&'f UnreachedFile> {
-    let embedded = unreached.iter();
-    let embedded =
-        embedded.filter(|it| it.kind == SourceKind::Data && is_embedded_when_loaded(it.loader));
-    chosen.extend(embedded.map(|it| &it.path[..]));
-    let modules = unreached.iter();
-    let mut modules: Vec<&UnreachedFile> = modules
-        .filter(|it| it.kind == SourceKind::Program)
-        .collect();
-    let mut found = Vec::new();
-    loop {
-        let chooses = |file: &&UnreachedFile| {
-            files_read.contains_key(&file.path)
-                || file.loads.iter().any(|path| chosen.contains(&path[..]))
-        };
-        let (added, rest): (Vec<&UnreachedFile>, Vec<&UnreachedFile>) =
-            modules.into_iter().partition(chooses);
-        if added.is_empty() {
-            return found;
-        }
-        chosen.extend(added.iter().map(|it| &it.path[..]));
-        found.extend(added);
-        modules = rest;
-    }
 }
 
 /// A parser makes objects with the members of the type that is written over what it returns, so their names are in the executable.

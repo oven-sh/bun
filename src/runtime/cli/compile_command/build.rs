@@ -232,7 +232,8 @@ fn write_product(
     if let Some(modules) = &mut build.modules {
         modules.add_files(list_sources(
             &build.output_files,
-            request.executable.windows.icon.as_deref(),
+            // `write_executable()` puts it in on Windows alone.
+            (request.executable.windows.icon.as_deref()).filter(|_| cfg!(windows)),
             &build.working_directory,
             build.preserves_symlinks,
         ));
@@ -650,12 +651,16 @@ fn list_sources(
     sources.extend(icon.and_then(|path| describe(&path, None)));
     let assets = output_files.iter();
     let assets = assets.filter(|it| it.output_kind == options::OutputKind::Asset);
-    for file in assets.filter(|it| !it.src_path.is_empty()) {
+    for file in assets {
         if let Some(name) = &file.plugin_module {
             sources.push((name.to_vec(), file.size as u64));
             continue;
         }
-        let path = Path::resolve(&[working_directory, &file.src_path]).to_vec();
+        let path = file.asset_path.as_deref().unwrap_or(&file.src_path);
+        if path.is_empty() {
+            continue;
+        }
+        let path = Path::resolve(&[working_directory, path]).to_vec();
         // It may be gone by now.
         sources.extend(describe(&path, Some(file.size)));
         if file.includes_database_log {
@@ -934,7 +939,7 @@ fn add_data_files_under_root(
             continue;
         }
         if let Some(mut file) = files.pop().filter(is_read_as_by_bun_run) {
-            file.src_path = data_file.to_vec().into();
+            file.asset_path = Some(data_file.clone());
             data.insert(spelled, file);
         }
     }
@@ -1158,7 +1163,7 @@ fn add_assets_under_root(
                 file.includes_database_log = true;
             }
             let source = Path::resolve(&[working_directory.as_bytes(), &path_on_disk]);
-            file.src_path = source.to_vec().into();
+            file.asset_path = Some(source.to_vec().into());
             if let Some(from_root) = &from_root {
                 let path_in_asset = file
                     .dest_path
@@ -1359,11 +1364,11 @@ fn add_assets_in_place(
             if embedded.contains(&written_dest[..]) {
                 continue;
             }
-            file.src_path = [written_path.as_bytes(), path_in_asset].concat().into();
+            file.asset_path = Some([written_path.as_bytes(), path_in_asset].concat().into());
             let at_real_path = (real_path != written_path.as_bytes()).then(|| {
                 let real_dest = graph_path(real_path, path_in_asset);
                 let mut copy = asset_output_file(real_dest, file.value.as_slice().to_vec());
-                copy.src_path.clone_from(&file.src_path);
+                copy.asset_path.clone_from(&file.asset_path);
                 copy
             });
             file.dest_path = written_dest.into_boxed_slice();

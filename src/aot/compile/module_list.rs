@@ -3,7 +3,6 @@ use crate::engine::EngineResult;
 use crate::ir::generated::ModuleRequestKind;
 use crate::ir::{Id, LayoutId, Program};
 use crate::link::ProgramModule;
-use crate::load::file_size;
 use crate::load::host::{FilesReadByModules, UnreachedFile};
 use crate::load::module_paths::compute_display_path;
 use crate::load::sources::parsed_source;
@@ -119,11 +118,9 @@ pub(super) fn collect_module_list(
         exports: main.map_or_else(Vec::new, |file| collector.export_names(file)),
         inlined_strings: Vec::new(),
     };
-    let files_read = files_read.into_values().flatten().map(|path| {
-        // It may be gone by now.
-        let size = file_size(&path).unwrap_or(0);
-        (compute_display_path(project_root, &path).into_vec(), size)
-    });
+    let files_read = files_read.into_values().flatten();
+    let files_read =
+        files_read.map(|(path, size)| (compute_display_path(project_root, &path).into_vec(), size));
     list.add_files(unreached);
     list.add_files(files_read.collect());
     ListedModules {

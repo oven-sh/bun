@@ -6,9 +6,11 @@ use bun_js_parser::defines::parse_non_json_define_expr;
 pub use bun_js_parser::defines::{Define, DefineData, DefineExpr, DefineFlags};
 pub(crate) use bun_js_parser::defines::{are_parts_equal, parse_global_name};
 use bun_options_types::compile_target::CompileTarget;
+use bun_options_types::schema::api::StringMap;
 use bun_parsers::json_parser;
 
 pub(crate) const NODE_ENV: &[&[u8]] = &[b"process", b"env", b"NODE_ENV"];
+const BUN_ENV: &[&[u8]] = &[b"process", b"env", b"BUN_ENV"];
 
 /// In any spelling, such as `process.env["NODE_ENV"]`.
 pub fn is_node_env_key(key: &[u8]) -> bool {
@@ -33,6 +35,32 @@ pub(crate) fn env_to_inline<'e>(
         .filter(|(name, _)| !name.is_empty())
         .filter(|(name, _)| behavior != DotEnvBehavior::Prefix || name.starts_with(prefix))
         .collect()
+}
+
+/// The names of `env_to_inline` whose values a build with a mode puts in. As in `defines_from_transform_options`, the mode and a define win
+/// over a variable.
+pub(crate) fn names_inlined_from_env<'e>(
+    env: &'e bun_dotenv::Loader,
+    behavior: bun_dotenv::DotEnvBehavior,
+    prefix: &[u8],
+    define: Option<&StringMap>,
+) -> Vec<&'e [u8]> {
+    let keys = define.map_or(&[][..], |define| &define.keys[..]);
+    let defined: Vec<_> = keys
+        .iter()
+        .filter_map(|key| parse_global_name(key))
+        .collect();
+    let mut names: Vec<&[u8]> = Vec::new();
+    for (name, _) in env_to_inline(env, behavior, prefix) {
+        let key: [&[u8]; 3] = [b"process", b"env", name];
+        if key[..] != *NODE_ENV
+            && key[..] != *BUN_ENV
+            && !defined.iter().any(|it| are_parts_equal(it, &key))
+        {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// `value` is copied, because `Bun__setEnvValue` frees the entry of the environment that it points into.

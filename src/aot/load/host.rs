@@ -1,6 +1,6 @@
 use rustc_hash::FxBuildHasher;
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::BuildHasher;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -205,7 +205,8 @@ impl FileTakenByType {
     }
 }
 
-pub(crate) type FilesReadByModules = FxHashMap<Vec<u8>, BTreeSet<Vec<u8>>>;
+/// The paths of files with the sizes that they had then, by the path of the module.
+pub(crate) type FilesReadByModules = FxHashMap<Vec<u8>, BTreeMap<Vec<u8>, u64>>;
 
 /// See `CodeHost::note_unreached_file`.
 #[derive(Clone)]
@@ -230,7 +231,7 @@ pub(crate) struct LoadHost<'a> {
     files_left_out_by_patterns: Guarded<FxHashSet<FileLeftOutByPattern>>,
     files_taken_by_types: Guarded<FxHashSet<FileTakenByType>>,
     sizes_of_embedded_texts: Guarded<FxHashMap<Vec<u8>, usize>>,
-    /// For a metafile: the files that the build has read to evaluate code of a module, by the path of the module.
+    /// For a metafile: the files that the build has read to evaluate code of a module.
     files_read_by_modules: Guarded<FilesReadByModules>,
     /// For a metafile.
     unreached_files: Guarded<Vec<UnreachedFile>>,
@@ -1253,14 +1254,15 @@ impl LoadHost<'_> {
         is_module: bool,
     ) -> TreeChange {
         let options = &self.input.options.aot;
-        let note_file_read = |file: &[u8]| {
+        let note_file_read = |file: &[u8], size: usize| {
             // As the paths of modules.
             let file = match self.input.options.code.preserves_symlinks {
                 true => bun_paths::Path::resolve(&[to_native(file)]).to_vec(),
                 false => to_native(&self.disk.realpath(file)).to_vec(),
             };
             let mut of_modules = self.files_read_by_modules.lock();
-            of_modules.entry(path.to_vec()).or_default().insert(file);
+            let of_module = of_modules.entry(path.to_vec()).or_default();
+            of_module.insert(file, size as u64);
         };
         // A coverage report has no lines for what a string holds.
         match source.kind == SourceKind::Program

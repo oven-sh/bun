@@ -307,6 +307,18 @@ if (settings.level === "high") console.log("high");
       listed: [],
       notListed: [".env"],
     },
+    "a variable of an .env file that --define replaces": {
+      files: () => ({ "main.mjs": "console.log(process.env.PUBLIC_NAME);\n", ".env": "PUBLIC_NAME=name\n" }),
+      flags: ["--env=PUBLIC_*", "--define", "process.env.PUBLIC_NAME='other'"],
+      listed: [],
+      notListed: [".env"],
+    },
+    "NODE_ENV of an .env file, which gives way to the mode of the build": {
+      files: () => ({ "main.mjs": "console.log(process.env.NODE_ENV);\n", ".env": "NODE_ENV=development\n" }),
+      flags: ["--env=inline"],
+      listed: [],
+      notListed: [".env"],
+    },
     "a define of bunfig.toml that --define replaces": {
       files: () => ({ "main.mjs": "console.log(NAME);\n", "bunfig.toml": `[define]\nNAME = "'name'"\n` }),
       flags: ["--define", "NAME='other'"],
@@ -393,6 +405,29 @@ console.log(new Function(code)(), file.length > 0);
         const rows = Object.keys(read(join(folder, "meta.json")).inputs).sort();
         const behind = flags.length ? "link" : "real";
         expect(rows).toEqual([`${behind}/data.txt`, `${behind}/reads.mjs`, "main.mjs"]);
+      }),
+    buildLimit,
+  );
+
+  test(
+    "Bun.build doesn't list an .env file that only gives NODE_ENV",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-metafile-build-mode", {
+          "main.mjs": "console.log(process.env.NODE_ENV);\n",
+          ".env": "NODE_ENV=development\n",
+          "build.mjs": `const { metafile } = await Bun.build({
+  entrypoints: ["./main.mjs"], compile: { outfile: "./app", aot: true }, env: "inline", metafile: true,
+});
+console.log(process.env.NODE_ENV, Object.keys(metafile.inputs).join());
+`,
+        });
+        const folder = String(dir);
+        const { NODE_ENV: _, ...without } = env;
+        const builds = await spawned([bunExe(), "build.mjs"], folder, without);
+        expect(builds).toMatchObject({ stdout: "development main.mjs\n", exitCode: 0 });
+        const ran = await spawned([executable(folder, "app")], folder, without);
+        expect(ran).toMatchObject({ stdout: "production\n", exitCode: 0 });
       }),
     buildLimit,
   );

@@ -33,7 +33,7 @@ use bun_sema_driver::Libs;
 use bun_sort::SharedSort;
 use core::ptr::NonNull;
 
-use crate::defines::env_to_inline;
+use crate::defines::names_inlined_from_env;
 pub use database_log::read_database_with_log;
 pub use metafile::{MetafileFiles, MetafileOutput, write_metafile, write_metafile_files};
 pub use options::expand_entry_points;
@@ -128,10 +128,11 @@ fn list_settings_files(
     file_with_defines: Option<&[u8]>,
 ) -> Vec<(Vec<u8>, u64)> {
     let (env, options) = (transpiler.env(), &transpiler.options.env);
-    let inlined = env_to_inline(env, options.behavior, &options.prefix);
+    let define = transpiler.options.transform_options.define.as_ref();
+    let inlined = names_inlined_from_env(env, options.behavior, &options.prefix, define);
     let files = inlined.iter();
     let mut files: Vec<&[u8]> = files
-        .filter_map(|(name, _)| env.file_of_variable(name))
+        .filter_map(|name| env.file_of_variable(name))
         .collect();
     files.shared_sort();
     files.dedup();

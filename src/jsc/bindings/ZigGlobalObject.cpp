@@ -4245,10 +4245,15 @@ extern "C" bool Bun__standaloneModuleHasModuleInfo(const Latin1Character*, size_
 extern "C" bool Bun__hasStandaloneModuleGraph();
 extern "C" int ModuleLoader__builtinAliasIndex(const Latin1Character*, size_t);
 extern "C" bool Bun__hasPlugins(Zig::GlobalObject*);
-extern "C" void Bun__willFetch(void* bunVM, const BunString* importer);
+extern "C" void Bun__willFetch(void* bunVM, uint32_t graph, const BunString* importer);
 extern "C" void Bun__didFetch(void* bunVM);
 extern "C" void Bun__didFetchImport(void* bunVM, const BunString* key);
-extern "C" void Bun__willImport(void* bunVM, const BunString* key, const BunString* importer);
+extern "C" void Bun__willImport(void* bunVM, uint32_t graph, const BunString* key, const BunString* importer);
+
+static uint32_t identifierOf(Bun::JSModuleGraph* graph)
+{
+    return graph ? graph->context().identifier() : 0;
+}
 
 // The files that `bun test --aot` and `bun run --aot` compile are on disk, where each can change.
 static bool isInExecutable(const WTF::String& path)
@@ -4389,10 +4394,10 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         }
 #endif
     }
-    if (isImportStatement && loader == globalObject->moduleLoader()) {
+    if (isImportStatement && loader) {
         auto keyBun = Bun::toString(resolved);
         auto referrerBun = Bun::toString(referrerString);
-        Bun__willImport(globalObject->bunVM(), &keyBun, &referrerBun);
+        Bun__willImport(globalObject->bunVM(), identifierOf(Bun::moduleGraphOfLoader(globalObject, loader)), &keyBun, &referrerBun);
     }
     return resolvedKey;
 }
@@ -4685,7 +4690,7 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     // JSC registers what an import statement asks for before it fetches it, and not what import() asks for.
     auto* bunVM = static_cast<Zig::GlobalObject*>(globalObject)->bunVM();
     auto importer = Bun::toString(referrer);
-    Bun__willFetch(bunVM, isFirstFetch ? &importer : nullptr);
+    Bun__willFetch(bunVM, identifierOf(graph), isFirstFetch ? &importer : nullptr);
     JSValue result = Bun::fetchESMSourceCodeAsync(
         static_cast<Zig::GlobalObject*>(globalObject),
         graph,
@@ -4695,7 +4700,7 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         &source,
         typeAttributeString.isEmpty() ? nullptr : &typeAttribute);
     if (isFirstFetch) {
-        auto* fetched = result && !graph && !Bun::hasCompiledModules() ? dynamicDowncast<JSC::JSPromise>(result) : nullptr;
+        auto* fetched = result && !Bun::hasCompiledModules() ? dynamicDowncast<JSC::JSPromise>(result) : nullptr;
         auto* code = fetched && fetched->status() == JSC::JSPromise::Status::Fulfilled ? dynamicDowncast<JSC::JSSourceCode>(fetched->result()) : nullptr;
         auto type = code ? code->sourceCode().provider()->sourceType() : JSC::SourceProviderSourceType::Synthetic;
         if (type == JSC::SourceProviderSourceType::Module || type == JSC::SourceProviderSourceType::BunTranspiledModule)

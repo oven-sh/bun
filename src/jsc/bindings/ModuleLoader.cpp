@@ -1240,6 +1240,7 @@ struct HeldCommonJSFile {
     WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(HeldCommonJSFile);
 
     JSC::Strong<JSPromise> promise;
+    JSC::Strong<Bun::JSModuleGraph> graph;
     JSC::Strong<JSString> key;
     Ref<JSC::SourceProvider> provider;
     bool ignoreESModuleAnnotation;
@@ -1259,7 +1260,7 @@ extern "C" void Bun__HeldCommonJSFile__handToLoader(HeldCommonJSFile* file)
     auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(promise->realm());
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto source = Bun::createCommonJSModule(globalObject, nullptr, file->key.get(), file->provider.copyRef(), file->ignoreESModuleAnnotation);
+    auto source = Bun::createCommonJSModule(globalObject, file->graph.get(), file->key.get(), file->provider.copyRef(), file->ignoreESModuleAnnotation);
     if (scope.exception()) [[unlikely]] {
         promise->rejectWithCaughtException(vm, scope);
         return;
@@ -1268,16 +1269,16 @@ extern "C" void Bun__HeldCommonJSFile__handToLoader(HeldCommonJSFile* file)
     promise->fulfill(vm, JSSourceCode::create(vm, WTF::move(source.value())));
 }
 
-static bool waitsForOtherImports(Zig::GlobalObject* globalObject, Bun::JSModuleGraph* graph, const BunString& key)
+static bool waitsForOtherImports(Zig::GlobalObject* globalObject, const BunString& key)
 {
-    return !graph && !globalObject->hasOverriddenModuleWrapper && !globalObject->onLoadPlugins.hasVirtualModules() && !Bun::hasCompiledModules() && Bun__waitsForOtherImports(globalObject->bunVM(), &key);
+    return !globalObject->hasOverriddenModuleWrapper && !globalObject->onLoadPlugins.hasVirtualModules() && !Bun::hasCompiledModules() && Bun__waitsForOtherImports(globalObject->bunVM(), &key);
 }
 
-static JSC::JSPromise* holdCommonJSFile(Zig::GlobalObject* globalObject, JSString* key, Ref<JSC::SourceProvider>&& provider, bool ignoreESModuleAnnotation)
+static JSC::JSPromise* holdCommonJSFile(Zig::GlobalObject* globalObject, Bun::JSModuleGraph* graph, JSString* key, Ref<JSC::SourceProvider>&& provider, bool ignoreESModuleAnnotation)
 {
     auto& vm = JSC::getVM(globalObject);
     auto* promise = JSPromise::create(vm, globalObject->promiseStructure());
-    auto* file = new HeldCommonJSFile { { vm, promise }, { vm, key }, WTF::move(provider), ignoreESModuleAnnotation };
+    auto* file = new HeldCommonJSFile { { vm, promise }, { vm, graph }, { vm, key }, WTF::move(provider), ignoreESModuleAnnotation };
     Bun__holdCommonJSFile(globalObject->bunVM(), file);
     return promise;
 }
@@ -1459,8 +1460,8 @@ static JSValue fetchESMSourceCode(
             // when one is active in this global — fall through to re-transpile.
             if (!globalObject->hasOverriddenModuleWrapper) {
                 if constexpr (allowPromise) {
-                    if (waitsForOtherImports(globalObject, graph, *specifier))
-                        RELEASE_AND_RETURN(scope, holdCommonJSFile(globalObject, specifierJS, Ref(*cached), cached->m_tag == ResolvedSourceTagPackageJSONTypeModule));
+                    if (waitsForOtherImports(globalObject, *specifier))
+                        RELEASE_AND_RETURN(scope, holdCommonJSFile(globalObject, graph, specifierJS, Ref(*cached), cached->m_tag == ResolvedSourceTagPackageJSONTypeModule));
                 }
                 auto created = Bun::createCommonJSModule(globalObject, graph, specifierJS, Ref(*cached), cached->m_tag == ResolvedSourceTagPackageJSONTypeModule);
                 EXCEPTION_ASSERT(created.has_value() == !scope.exception());
@@ -1496,14 +1497,14 @@ static JSValue fetchESMSourceCode(
     if (res->success && res->result.value.isCommonJSModule) {
         auto provider = commonJSProviderOfPluginContents(globalObject, specifier->toWTFString(BunString::ZeroCopy), typeAttribute, pluginContents, res->result.value);
         if constexpr (allowPromise) {
-            if (waitsForOtherImports(globalObject, graph, *specifier)) {
+            if (waitsForOtherImports(globalObject, *specifier)) {
                 bool ignoreESModuleAnnotation = res->result.value.tag == ResolvedSourceTagPackageJSONTypeModule;
                 if (!provider) {
                     provider = Zig::SourceProvider::create(globalObject, res->result.value, JSC::SourceProviderSourceType::Program);
                     if (useIsolationCache)
                         Bun::IsolatedModuleCache::insertIfAbsent(vm, specifier->toWTFString(BunString::ZeroCopy), static_cast<Zig::SourceProvider&>(*provider));
                 }
-                RELEASE_AND_RETURN(scope, holdCommonJSFile(globalObject, specifierJS, provider.releaseNonNull(), ignoreESModuleAnnotation));
+                RELEASE_AND_RETURN(scope, holdCommonJSFile(globalObject, graph, specifierJS, provider.releaseNonNull(), ignoreESModuleAnnotation));
             }
         }
         auto created = provider

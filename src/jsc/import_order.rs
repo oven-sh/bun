@@ -14,12 +14,16 @@ use crate::runtime_transpiler_store::{HeldCommonJSFile, TranspilerJob};
 ///
 /// What several `import()` calls lead to has its place below the first of them, like in Node.js. The others wait for it there, but not for what
 /// stands behind it below the first one.
+///
+/// A `Bun.ModuleGraph` loads its own instance of a file, so nothing in one graph waits for another graph.
 #[derive(Default)]
 pub(crate) struct ImportOrder {
     /// What has happened since `modules` was last brought up to date. Only a CommonJS file needs that.
     events: Vec<Event>,
     modules: Vec<ImportedModule>,
+    /// Those of the global object's loader.
     by_key: StringHashMap<ModuleIndex>,
+    by_key_in_graphs: HashMap<GraphID, StringHashMap<ModuleIndex>>,
     by_job: Vec<ModuleIndex>,
     /// The modules that no `import` statement in `modules` asked for, with what stands below them.
     roots: Vec<Root>,
@@ -45,14 +49,25 @@ pub(crate) enum Held {
 
 enum Event {
     Asked {
+        graph: GraphID,
         key: String,
         importer: Option<String>,
     },
     AskedAgain {
+        graph: GraphID,
         key: String,
         importer: String,
     },
     Finished(JobNumber),
+}
+
+/// The identifier of a `Bun.ModuleGraph`'s context. 0 is the global object's loader.
+#[repr(transparent)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct GraphID(u32);
+
+impl GraphID {
+    const GLOBAL: Self = Self(0);
 }
 
 #[derive(Clone, Copy)]
@@ -115,28 +130,39 @@ enum ImportState {
 
 impl ImportOrder {
     /// `importer` is the module with the `import` statement.
-    pub(crate) fn add(&mut self, key: String, importer: Option<String>) -> JobNumber {
+    pub(crate) fn add(
+        &mut self,
+        graph: GraphID,
+        key: String,
+        importer: Option<String>,
+    ) -> JobNumber {
         let number = JobNumber(self.jobs);
         self.jobs += 1;
         self.unfinished += 1;
         self.may_go_on = false;
-        self.events.push(Event::Asked { key, importer });
+        self.events.push(Event::Asked {
+            graph,
+            key,
+            importer,
+        });
         number
     }
 
     /// Another `import` statement asked for a module.
-    pub(crate) fn add_importer(&mut self, key: &String, importer: &String) {
+    pub(crate) fn add_importer(&mut self, graph: GraphID, key: &String, importer: &String) {
         if self.unfinished > 0 || self.may_go_on {
             let (key, importer) = (key.clone(), importer.clone());
-            self.events.push(Event::AskedAgain { key, importer });
+            self.events.push(Event::AskedAgain {
+                graph,
+                key,
+                importer,
+            });
         }
     }
 
     /// Gives `job` back if its result can go to the module loader now. Otherwise `take_next` does, later.
     pub(crate) fn admit(&mut self, job: Unique<TranspilerJob>) -> Option<Unique<TranspilerJob>> {
-        let Some(number) = job.import else {
-            return Some(job);
-        };
+        let number = job.import;
         if job.is_commonjs() {
             self.update();
             let index = self.by_job[number.0];
@@ -168,8 +194,8 @@ impl ImportOrder {
     }
 
     /// Whether it is the first since `finish_fetched`.
-    pub(crate) fn add_fetched(&mut self, key: String, importer: String) -> bool {
-        let number = self.add(key, Some(importer));
+    pub(crate) fn add_fetched(&mut self, graph: GraphID, key: String, importer: String) -> bool {
+        let number = self.add(graph, key, Some(importer));
         self.fetched.push(number);
         self.fetched.len() == 1
     }
@@ -182,8 +208,8 @@ impl ImportOrder {
     }
 
     /// A CommonJS file whose text the loader had at once. If it has to wait, `hold_file` is next.
-    pub(crate) fn add_file(&mut self, key: String, importer: String) -> bool {
-        let number = self.add(key, Some(importer));
+    pub(crate) fn add_file(&mut self, graph: GraphID, key: String, importer: String) -> bool {
+        let number = self.add(graph, key, Some(importer));
         self.update();
         let index = self.by_job[number.0];
         let waits = !self.is_first(index);
@@ -275,6 +301,7 @@ impl ImportOrder {
         self.events.clear();
         self.modules.clear();
         self.by_key.clear();
+        self.by_key_in_graphs.clear();
         self.by_job.clear();
         self.roots.clear();
         self.movable.clear();
@@ -287,16 +314,25 @@ impl ImportOrder {
     fn update(&mut self) {
         for event in core::mem::take(&mut self.events) {
             match event {
-                Event::Asked { key, importer } => {
-                    let importer = importer.map(|it| self.module_named(it.to_utf8().slice()));
+                Event::Asked {
+                    graph,
+                    key,
+                    importer,
+                } => {
+                    let importer =
+                        importer.map(|it| self.module_named(graph, it.to_utf8().slice()));
                     let key = key.to_utf8();
-                    let index = self.push(key.slice(), importer, ImportState::Transpiling);
+                    let index = self.push(graph, key.slice(), importer, ImportState::Transpiling);
                     self.by_job.push(index);
                 }
-                Event::AskedAgain { key, importer } => {
+                Event::AskedAgain {
+                    graph,
+                    key,
+                    importer,
+                } => {
                     let (key, importer) = (key.to_utf8(), importer.to_utf8());
-                    if let Some(&index) = self.by_key.get(key.slice()) {
-                        let importer = self.module_named(importer.slice());
+                    if let Some(index) = self.find(graph, key.slice()) {
+                        let importer = self.module_named(graph, importer.slice());
                         self.add_import(importer, index);
                     }
                 }
@@ -316,15 +352,25 @@ impl ImportOrder {
         self.movable.append(&mut module.waiting);
     }
 
-    fn module_named(&mut self, key: &[u8]) -> ModuleIndex {
-        match self.by_key.get(key) {
-            Some(&index) => index,
-            None => self.push(key, None, ImportState::Finished),
+    fn find(&self, graph: GraphID, key: &[u8]) -> Option<ModuleIndex> {
+        let by_key = if graph == GraphID::GLOBAL {
+            &self.by_key
+        } else {
+            self.by_key_in_graphs.get(&graph)?
+        };
+        by_key.get(key).copied()
+    }
+
+    fn module_named(&mut self, graph: GraphID, key: &[u8]) -> ModuleIndex {
+        match self.find(graph, key) {
+            Some(index) => index,
+            None => self.push(graph, key, None, ImportState::Finished),
         }
     }
 
     fn push(
         &mut self,
+        graph: GraphID,
         key: &[u8],
         importer: Option<ModuleIndex>,
         state: ImportState,
@@ -354,7 +400,12 @@ impl ImportOrder {
             is_left: false,
             is_through: false,
         });
-        self.by_key.put(key, index);
+        let by_key = if graph == GraphID::GLOBAL {
+            &mut self.by_key
+        } else {
+            self.by_key_in_graphs.entry(graph).or_default()
+        };
+        by_key.put(key, index);
         if let Some(importer) = importer {
             self.add_import(importer, index);
         }

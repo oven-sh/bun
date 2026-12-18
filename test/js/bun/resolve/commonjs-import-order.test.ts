@@ -333,6 +333,49 @@ test.concurrent.each(programs)("with a compile cache: %s", async (_, files, prin
   expect(await run(["main.mjs"], files, env)).toEqual({ stdout: printed, stderr: "", exitCode: 0 });
 });
 
+test.concurrent.each(programs)("in a Bun.ModuleGraph: %s", async (_, files, printed) => {
+  const graph = `await new Bun.ModuleGraph().import("./main.mjs");`;
+  expect(await run(["graph.mjs"], { ...files, "graph.mjs": graph })).toEqual({
+    stdout: printed,
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.concurrent("in two graphs and the program that load the same files at the same time", async () => {
+  const names = ["a", "b", "c", "d"];
+  const files = Object.fromEntries(
+    names.map(name => [`${name}.cjs`, `order.push("${name}");` + (name === "b" ? "" : long)]),
+  );
+  const load = `
+    const first = [], second = [];
+    globalThis.order = [];
+    const graphs = [first, second].map(order => new Bun.ModuleGraph({ globals: { order } }));
+    await Promise.all([graphs[0].import("./main.mjs"), graphs[1].import("./reverse.mjs"), import("./main.mjs")]);
+    console.log(first.join(""), second.join(""), order.join(""));
+  `;
+  const importAll = (names: string[]) => names.map(name => `import "./${name}.cjs";`).join("\n");
+  const modules = { "main.mjs": importAll(names), "reverse.mjs": importAll(names.toReversed()) };
+  const result = await run(["load.mjs"], { ...files, ...modules, "load.mjs": load });
+  expect(result).toEqual({ stdout: "abcd dcba abcd", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a Bun.ModuleGraph that is disposed while its files are asked for", async () => {
+  const files = {
+    "main.mjs": `import "./a.cjs"; import "./b.cjs";`,
+    "a.cjs": says("a") + long,
+    "b.cjs": says("b"),
+    "load.mjs": `
+      const graph = new Bun.ModuleGraph();
+      graph.import("./main.mjs").catch(() => {});
+      setImmediate(() => graph.dispose());
+      await import("./main.mjs");
+    `,
+  };
+  const { stdout, stderr, exitCode } = await run(["load.mjs"], files);
+  expect({ stdout: stdout.endsWith("a b"), stderr, exitCode }).toEqual({ stdout: true, stderr: "", exitCode: 0 });
+});
+
 test.concurrent.each(["cjs", "mjs", "[cm]js"])("a plugin loads the files: %s", async extension => {
   const files = {
     "plugin.js": `
@@ -445,9 +488,7 @@ describe.concurrent.each(["--isolate", "--isolate=modules", "--parallel=1"])("%s
     const testFile = `import "./main.mjs"; import { test } from "bun:test"; test("runs", () => {});`;
     const tests = { "1.test.mjs": testFile, "2.test.mjs": testFile };
     const { stdout, stderr, exitCode } = await run(["test", flag], { ...files, ...tests });
-    // With --isolate=modules each test file has a module graph of its own, which doesn't keep the order. Then b.cjs can run before a.cjs.
-    const shown = flag === "--isolate=modules" ? /^(bb|other)$/ : /^(a|b|bb|other)$/;
-    const words = (text: string) => text.split(/\s+/).filter(word => shown.test(word));
+    const words = (text: string) => text.split(/\s+/).filter(word => /^(a|b|bb|other)$/.test(word));
     expect({ printed: words(`${stdout}\n${stderr}`), exitCode }).toEqual({
       printed: words(`${printed} ${printed}`),
       exitCode: 0,

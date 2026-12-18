@@ -478,4 +478,6 @@ void holdModuleForTestFile(Zig::GlobalObject*, const String& key, const String& 
 void didRemoveModuleInTest(Zig::GlobalObject*, const String& key);
 void willRequireInTest(Zig::GlobalObject*, JSCommonJSModule* requirer, const String& from, const String& key);
 JSC::Structure* createModuleMockStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSValue prototype);
+// The name of the module that the loader makes of the file.
+String pathAndQueryOfFileURL(const URL&);
 }

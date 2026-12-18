@@ -153,14 +153,14 @@ impl<D> DimensionPercentage<D> {
         Self: crate::values::calc::CalcValue,
         D: protocol::Parse<'bump>,
     {
-        match input.try_parse(Calc::<Self>::parse) {
-            Ok(Calc::Value(v)) => return Ok(*v),
+        match Calc::<Self>::parse_or_keep_as_written(input) {
+            Some(Calc::Value(v)) => return Ok(*v),
             // `calc(0)` is a number, and unlike `0` not a dimension.
-            Ok(Calc::Number(_)) => {
+            Some(Calc::Number(_)) => {
                 return Err(input.new_custom_error(ParserError::invalid_value));
             }
-            Ok(calc) => return Ok(Self::Calc(Box::new(calc))),
-            Err(_) => {}
+            Some(calc) => return Ok(Self::Calc(Box::new(calc))),
+            None => {}
         }
 
         if let Ok(length) = input.try_parse(D::parse) {
@@ -195,18 +195,6 @@ impl<D> DimensionPercentage<D> {
             Self::Dimension(d) => d.is_compatible(browsers),
             Self::Calc(c) => c.is_compatible(browsers),
             Self::Percentage(_) => true,
-        }
-    }
-
-    pub(crate) fn deep_clone(&self) -> Self
-    where
-        D: Clone,
-    {
-        match self {
-            // D: Clone covers POD types too — Copy types' clone is a bitwise copy.
-            Self::Dimension(d) => Self::Dimension(d.clone()),
-            Self::Percentage(p) => Self::Percentage(*p),
-            Self::Calc(calc) => Self::Calc(Box::new(calc.deep_clone())),
         }
     }
 

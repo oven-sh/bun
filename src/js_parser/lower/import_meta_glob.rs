@@ -488,6 +488,7 @@ impl<'a> Arguments<'a, '_> {
         loc: Loc,
         mut host: Option<&mut (dyn crate::Host + '_)>,
         is_bundling: bool,
+        resolve_dir: Option<&[u8]>,
     ) -> Result<Expansion<'a>, Invalid<'a>> {
         // Vite's `?raw` and `?url` map to loaders, and the bundler doesn't resolve a path that has one.
         let import_type = match options.query {
@@ -516,8 +517,10 @@ impl<'a> Arguments<'a, '_> {
         let root = fs::FileSystem::instance().top_level_dir().to_vec();
         let root = &root[..strings::index_of_char_usize(&root, 0).unwrap_or(root.len())];
         let source = self.source;
-        let importer_dir = bun_paths::dirname(source.path.text)
-            .filter(|_| source.path.is_file() && bun_paths::is_absolute(source.path.text));
+        let importer_dir = resolve_dir.or_else(|| {
+            bun_paths::dirname(source.path.text)
+                .filter(|_| source.path.is_file() && bun_paths::is_absolute(source.path.text))
+        });
         let is_relative = globs
             .iter()
             .all(|(glob, _)| matches!(glob.first(), Some(b'.' | b'!')));
@@ -972,7 +975,6 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             self.options.import_meta_glob,
             ImportMetaGlobMode::LeaveAsWritten
         ) && self.import_meta_glob_use != ImportMetaGlobUse::Assigned
-            && !self.is_control_flow_dead
             && call.optional_chain.is_none()
             && is_import_meta_glob(call.target)
     }
@@ -1028,7 +1030,13 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             arena: self.arena,
         };
         let expansion = match arguments {
-            Ok(literals) => finder.expand(literals, loc, self.host.as_deref_mut(), is_bundling),
+            Ok(literals) => finder.expand(
+                literals,
+                loc,
+                self.host.as_deref_mut(),
+                is_bundling,
+                self.options.resolve_dir,
+            ),
             Err(invalid) => Err(*invalid),
         };
         record(

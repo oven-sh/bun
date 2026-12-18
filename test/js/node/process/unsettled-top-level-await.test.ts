@@ -670,6 +670,31 @@ console.log("load", (user + system) / 1000 / (performance.now() - began.time));\
   expect(Number(output.match(/load (\S+)/)![1])).toBeLessThan(0.5);
 });
 
+test("a load of --hot waits for the top-level await of the one before it", async () => {
+  // writeFileSync() changes the file twice: it empties it first.
+  using dir = tempDir("settled-tla-hot", {
+    "main.mjs": `import { readFileSync, writeFileSync } from "node:fs";
+globalThis.loads ??= 0;
+const load = ++loads;
+console.log("begins", load);
+await Bun.sleep(40);
+console.log("ends", load);
+if (load === 6) process.exit(0);
+writeFileSync(import.meta.path, readFileSync(import.meta.path));
+`,
+  });
+  await using proc = spawn({
+    cmd: [bunExe(), "--hot", "main.mjs"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe([1, 2, 3, 4, 5, 6].map(load => `begins ${load}\nends ${load}\n`).join(""));
+  expect(exitCode).toBe(0);
+});
+
 describe.concurrent("a top-level await waits for ref'd work like then() does", () => {
   const child = `Bun.spawn({ cmd: [process.execPath, "-e", ""], stdio: ["ignore", "ignore", "ignore"] })`;
   test.each([

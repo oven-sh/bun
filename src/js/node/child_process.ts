@@ -1447,6 +1447,10 @@ class ChildProcess extends EventEmitter {
     return this.#handle?.connected ?? false;
   }
 
+  set connected(value: boolean) {
+    Object.defineProperty(this, "connected", { value, enumerable: true, configurable: true, writable: true });
+  }
+
   get [kHandle]() {
     return this.#handle;
   }
@@ -1734,6 +1738,11 @@ class ChildProcess extends EventEmitter {
   // Static initializer to make stdio properties enumerable on the prototype
   // This fixes libraries like tinyspawn that use Object.assign(promise, childProcess)
   static {
+    // In Node.js they are properties of the child that a program can store into, also before spawn().
+    const storeOwn = (name: string) =>
+      function (this: ChildProcess, value: unknown) {
+        Object.defineProperty(this, name, { value, enumerable: true, configurable: true, writable: true });
+      };
     Object.defineProperties(this.prototype, {
       stdin: {
         get: function (this: ChildProcess) {
@@ -1748,6 +1757,7 @@ class ChildProcess extends EventEmitter {
           });
           return value;
         },
+        set: storeOwn("stdin"),
         enumerable: true,
         configurable: true,
       },
@@ -1764,6 +1774,7 @@ class ChildProcess extends EventEmitter {
           });
           return value;
         },
+        set: storeOwn("stdout"),
         enumerable: true,
         configurable: true,
       },
@@ -1780,6 +1791,7 @@ class ChildProcess extends EventEmitter {
           });
           return value;
         },
+        set: storeOwn("stderr"),
         enumerable: true,
         configurable: true,
       },
@@ -1796,6 +1808,7 @@ class ChildProcess extends EventEmitter {
           });
           return value;
         },
+        set: storeOwn("stdio"),
         enumerable: true,
         configurable: true,
       },

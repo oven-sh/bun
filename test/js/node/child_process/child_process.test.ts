@@ -89,6 +89,24 @@ describe("ChildProcess.spawn()", () => {
     expect(result).toBe(true);
   });
 
+  it.each(["stdin", "stdout", "stderr", "stdio", "connected"])("%s can be stored before spawn()", name => {
+    const child = new ChildProcess();
+    const value = {};
+    Object.assign(child, { [name]: value });
+    expect(child[name]).toBe(value);
+    expect(Object.keys(child)).toContain(name);
+    expect(new ChildProcess()[name]).toBe(name === "connected" ? false : undefined);
+  });
+
+  it("stdout can be replaced after spawn()", async () => {
+    const child = spawn(bunExe(), ["-e", "console.log(1)"], { env: bunEnv, stdio: ["ignore", "pipe", "inherit"] });
+    const { stdout } = child;
+    const other = {} as typeof stdout;
+    child.stdout = other;
+    expect(child.stdout).toBe(other);
+    expect(await stdout.toArray()).toEqual([Buffer.from("1\n")]);
+  });
+
   // `errors` collects every "error" the child emits, including ones emitted by
   // kill() after the awaited lifecycle events, and is asserted empty.
   it("kill() on a running process returns true and sets .killed", async () => {

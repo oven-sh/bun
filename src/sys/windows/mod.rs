@@ -1176,18 +1176,17 @@ fn lowbox_dos_name_fallback(
         );
         return Err(GetFinalPathNameByHandleError::FileNotFound);
     };
-    if !(nt.len() > device.len()
-        && nt[..device.len()] == device[..]
-        && nt[device.len()] == u16::from(b'\\'))
-    {
+    let Some(rest) = nt
+        .strip_prefix(&device[..])
+        .filter(|rest| rest.first() == Some(&u16::from(b'\\')))
+    else {
         bun_sys::syslog!(
             "GetFinalPathNameByHandleW({:p}) = denied (not on system volume: {})",
             hFile,
             bun_core::fmt::utf16(nt)
         );
         return Err(GetFinalPathNameByHandleError::FileNotFound);
-    }
-    let rest = &nt[device.len()..];
+    };
     let total = 2 + rest.len();
     if total >= out_buffer.len() {
         return Err(GetFinalPathNameByHandleError::NameTooLong);

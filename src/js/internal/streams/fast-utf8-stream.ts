@@ -859,7 +859,11 @@ class Utf8Stream extends EventEmitter {
   #endFlushSyncRetry() {
     this.#writing = false;
     process.nextTick(() => {
-      if (this.#destroyed || this.#writing) return;
+      if (this.#destroyed) {
+        this.#settleFlushOfDestroyed();
+        return;
+      }
+      if (this.#writing) return;
       if (this.#reopening) {
         this.#openFile(this.#file);
       } else if (this.#ending) {

@@ -462,6 +462,40 @@ test("Utf8Stream calls the callback of flush() if a 'ready' listener destroys it
   expect(calls).toBe(1);
 });
 
+test("Utf8Stream calls the callback of flush() if destroy() follows flushSync()", async () => {
+  using dir = tempDir("utf8-stream-flush-sync-destroy", {});
+  const dest = join(String(dir), "file");
+  const { promise: refused, resolve: refuse } = Promise.withResolvers<void>();
+  const stream = new Utf8Stream({
+    dest,
+    sync: false,
+    fs: {
+      write(...args: any[]) {
+        setImmediate(() => {
+          args.at(-1)(Object.assign(new Error("try again"), { code: "EAGAIN" }));
+          refuse();
+        });
+      },
+    },
+  });
+  await once(stream, "ready");
+  const close = new Promise(resolve => stream.once("close", resolve));
+  stream.write("text");
+  let calls = 0;
+  const flushed = new Promise<void>(resolve => {
+    stream.flush(() => {
+      calls++;
+      resolve();
+    });
+  });
+  await refused;
+  stream.flushSync();
+  stream.destroy();
+  await Promise.all([flushed, close]);
+  expect(calls).toBe(1);
+  expect(fs.readFileSync(dest, "utf8")).toBe("text");
+});
+
 describe.each([false, true])("Utf8Stream.end() after reopen(), sync: %p", sync => {
   test.each(["while a write runs", "in a 'write' listener", "while the file opens", "while a file opens that fails"])(
     "%s",

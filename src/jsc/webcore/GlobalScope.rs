@@ -110,6 +110,31 @@ impl GlobalScope {
         })
     }
 
+    // ── fetch() ──
+
+    pub fn dispatcher_resolver<'a>(heap: &JsHeap<'a>) -> Option<JsLocal<'a, JSObject>> {
+        let realm = heap.default_realm();
+        js::dispatcher_resolver(Self::existing(realm)?, realm)
+    }
+
+    pub fn set_dispatcher_resolver<'a>(heap: &JsHeap<'a>, resolver: JsLocal<'a, JSObject>) {
+        let realm = heap.default_realm();
+        js::set_dispatcher_resolver(Self::of(realm), realm, resolver);
+    }
+
+    pub fn global_dispatcher<'a>(heap: &JsHeap<'a>) -> Option<JsLocal<'a, JSObject>> {
+        let realm = heap.default_realm();
+        js::global_dispatcher(Self::existing(realm)?, realm)
+    }
+
+    pub fn set_global_dispatcher<'a>(heap: &JsHeap<'a>, dispatcher: Option<JsLocal<'a, JSObject>>) {
+        let realm = heap.default_realm();
+        match dispatcher {
+            Some(dispatcher) => js::set_global_dispatcher(Self::of(realm), realm, dispatcher),
+            None => js::clear_global_dispatcher(Self::of(realm)),
+        }
+    }
+
     // ── node:worker_threads ──
 
     /// The `Map` of `setEnvironmentData()`, of which a new worker gets a clone.

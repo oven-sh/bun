@@ -1,5 +1,6 @@
 use bun_sort::SortByNumber;
 use core::ptr::NonNull;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::time::Instant;
 
@@ -12,6 +13,7 @@ use bun_threading::{Guarded, UnboundedQueue};
 use bun_uws as uws;
 
 use crate::async_http::{ACTIVE_REQUESTS_COUNT, MAX_SIMULTANEOUS_REQUESTS};
+use crate::lookup::Resolved;
 use crate::ssl_config::{self, SSLConfig};
 use crate::{AsyncHttp, Carrier, InFlightRequest, InitError, NewHttpContext, h3};
 
@@ -70,6 +72,7 @@ struct Inbox {
     writes: Guarded<Vec<WriteMessage>>,
     receive_resumes: Guarded<Vec<u64>>,
     cert_check_resumes: Guarded<Vec<CertCheckResumeMessage>>,
+    lookup_answers: Guarded<Vec<(u64, Option<Box<Resolved>>)>>,
     /// `PoolOptions::id`s whose idle connections to close.
     pool_closes: Guarded<Vec<u64>>,
     /// Lets a tick skip the lock.
@@ -83,6 +86,7 @@ static INBOX: Inbox = Inbox {
     writes: Guarded::new(Vec::new()),
     receive_resumes: Guarded::new(Vec::new()),
     cert_check_resumes: Guarded::new(Vec::new()),
+    lookup_answers: Guarded::new(Vec::new()),
     pool_closes: Guarded::new(Vec::new()),
     has_pool_closes: AtomicBool::new(false),
 };
@@ -110,6 +114,8 @@ pub struct HttpThread {
     // `Box` is load-bearing: `INBOX.tasks` and `on_finish` pass `Box<AsyncHTTP>`.
     #[expect(clippy::vec_box)]
     deferred_tasks: Vec<Box<AsyncHttp<'static>>>,
+    /// For requests in `held`, which dial as soon as there is a slot, ahead of `deferred_tasks`.
+    resolved_lookups: VecDeque<(u64, Box<Resolved>)>,
     /// Set by `drainQueuedShutdowns` when a shutdown's `async_http_id` wasn't in
     /// `in_flight` — the request is either not yet started
     /// (still in `INBOX.tasks`/`deferred_tasks`) or already done. `drainEvents`
@@ -158,6 +164,7 @@ impl HttpThread {
             },
             lazy_https_init: None,
             deferred_tasks: Vec::new(),
+            resolved_lookups: VecDeque::new(),
             has_pending_queued_abort: false,
             dead_ssl_contexts: Vec::new(),
             timer: Instant::now(),
@@ -414,7 +421,7 @@ impl HttpThread {
             self.ensure_https_context_init();
 
             'custom_ctx: {
-                let Some(tls) = client.tls_props.clone() else {
+                let Some(tls) = client.tls_props_of(crate::Peer::Socket).cloned() else {
                     break 'custom_ctx;
                 };
                 if !tls.get().requires_custom_request_ctx {
@@ -427,6 +434,8 @@ impl HttpThread {
                 client.set_custom_ssl_ctx(ctx.clone());
                 return Self::dial(https_context_mut(&ctx), client);
             }
+            // From a hop with other options.
+            client.custom_ssl_ctx = None;
             return Self::dial(&mut self.https_context, client);
         }
         Self::dial(&mut self.http_context, client)
@@ -529,6 +538,25 @@ impl HttpThread {
         }
     }
 
+    fn drain_queued_lookup_answers(&mut self) {
+        let answers = core::mem::take(&mut *INBOX.lookup_answers.lock());
+        for (id, answer) in answers {
+            if let Some(resolved) = answer {
+                self.resolved_lookups.push_back((id, resolved));
+            } else if let Some(client) = InFlightRequest::take_waiting_for_lookup(id) {
+                client.fail(crate::Error::LookupFailed);
+            }
+        }
+        while ACTIVE_REQUESTS_COUNT.load(Ordering::Relaxed)
+            < MAX_SIMULTANEOUS_REQUESTS.load(Ordering::Relaxed)
+            && let Some((id, resolved)) = self.resolved_lookups.pop_front()
+        {
+            if let Some(client) = InFlightRequest::take_waiting_for_lookup(id) {
+                client.resume_after_lookup(resolved);
+            }
+        }
+    }
+
     fn drain_queued_pool_closes(&mut self) {
         // Read before writing so an idle tick leaves the cache line shared. The
         // flag is a hint: the queue is published by its lock, and the producer
@@ -590,6 +618,7 @@ impl HttpThread {
         // turn ends the request first, so the resume becomes a
         // no-op and the request is never transmitted after a same-tick abort.
         self.drain_queued_cert_check_resumes();
+        self.drain_queued_lookup_answers();
         self.drain_queued_pool_closes();
         if !crate::is_h3_removed() {
             h3::PendingConnect::drain_resolved();
@@ -668,7 +697,9 @@ impl HttpThread {
     }
 
     pub(crate) fn has_unstarted_tasks(&self) -> bool {
-        !INBOX.tasks.is_empty() || !self.deferred_tasks.is_empty()
+        !INBOX.tasks.is_empty()
+            || !self.deferred_tasks.is_empty()
+            || !self.resolved_lookups.is_empty()
     }
 
     pub fn schedule_receive_resume(async_http_id: u64) {
@@ -697,6 +728,13 @@ impl HttpThread {
             .cert_check_resumes
             .lock()
             .push(CertCheckResumeMessage { async_http_id });
+        Self::wakeup();
+    }
+
+    /// `None` fails the request with `LookupFailed`.
+    pub fn schedule_lookup_answer(async_http_id: u64, answer: Option<Resolved>) {
+        bun_core::scoped_log!(HTTPThread, "scheduleLookupAnswer {}", async_http_id);
+        (INBOX.lookup_answers.lock()).push((async_http_id, answer.map(Box::new)));
         Self::wakeup();
     }
 

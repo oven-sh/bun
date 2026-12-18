@@ -1,6 +1,7 @@
-import { afterAll, expect, test } from "bun:test";
-import { bunExe, isWindows, tempDir } from "harness";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { isHardened } from "../../../aot/hardened";
 import { commandsIn, envWithoutFalseLeak, helpers } from "./compiled-modules";
 
 const dir = tempDir("threads-compiled-modules-from-disk", {});
@@ -433,8 +434,8 @@ test.concurrent(
         globalThis.compilesBetween = () => import("./between.mjs");
 
         // The file runs in a link if it is imported behind another import, before the first thread starts.
-        if (how === "getter" || how.startsWith("overlap")) require("package/getter.cjs"), import("package/reader.mjs");
-        else if (how === "below disk") import("./requirer.mjs"), import("./file.cjs");
+        if (how.startsWith("getter")) require("package/getter.cjs"), import("package/reader.mjs");
+        else if (how === "below disk" || how.startsWith("overlap")) import("./requirer.mjs"), import("./file.cjs");
         else import("./earlier.mjs"), import("./file.cjs");
         loads.forEach((load, index) => new Thread(() => (until("turn", index + 1), console.log(load()))));`,
       "earlier.mjs": `export {};`,
@@ -443,13 +444,17 @@ test.concurrent(
       "file.cjs": `exports.value = inLink();`,
       "node_modules/package/importer.mjs": `import "../../between.mjs";`,
       "node_modules/package/reader.mjs": `import { ReadStream as value } from "node:fs"; export default value;`,
-      // Only the getters that a built-in module has by itself are left for the link to call.
-      "node_modules/package/getter.cjs": `require("./lists-exports.mjs"); Object.defineProperty(require("node:fs"), "ReadStream", { get: inLink });`,
+      // The first import leaves the module's own getters to be called just before a link, by each thread that needs the value.
+      "node_modules/package/getter.cjs": `
+        require("./lists-exports.mjs");
+        Object.defineProperty(require("node:fs"), "ReadStream", { get: () => Thread.current.id || inLink() });`,
       "node_modules/package/lists-exports.mjs": `import "node:fs";`,
       "node_modules/package/outermost.cjs": `passTurnOnceBlocked(); exports.value = require("./outer.cjs").value;`,
       "node_modules/package/outer.cjs": `
         beforeLink();
-        exports.value = require(process.argv[2].startsWith("overlap") ? "./above-reader.mjs" : "./lib.mjs").value;`,
+        const how = process.argv[2];
+        exports.value = require(how.startsWith("overlap") ? "./above-importer.mjs" : how.startsWith("getter of both") ? "./above-reader.mjs" : "./lib.mjs").value;`,
+      "node_modules/package/above-importer.mjs": `import "./importer.mjs"; export var value = 1;`,
       "node_modules/package/above-reader.mjs": `import "./reader.mjs"; export var value = 1;`,
       "node_modules/package/lib.mjs": `export var value = 1;`,
     });
@@ -465,11 +470,13 @@ test.concurrent(
         }
       }
     }
+    const ofGetters = { "getter": "1\n1\n", "getter of both": "1\n1\n", "getter of both in a chain": "1\n1\n1\n" };
+    const ofFiles = { "file": "1\n1\n", "below disk": "1\n1\n", "chain": "1\n1\n1\n" };
     // With an overlap the cycle is real: the thread needs the module that is being linked.
-    const ofGetters = { "getter": "1\n1\n", "overlap": "undefined\n1\n", "overlap in a chain": "undefined\n1\n1\n" };
+    const ofOverlaps = { "overlap": "undefined\n1\n", "overlap in a chain": "undefined\n1\n1\n" };
     await expectOutputs([bunExe(), "--useJSThreads", main], ofGetters);
     if (await compileWithPackagesOnDisk(main, outfile, "--compile-in-place"))
-      await expectOutputs([outfile], { "file": "1\n1\n", "below disk": "1\n1\n", "chain": "1\n1\n1\n", ...ofGetters });
+      await expectOutputs([outfile], { ...ofFiles, ...ofGetters, ...ofOverlaps });
   },
   120_000,
 );
@@ -506,3 +513,225 @@ test.concurrent(
   },
   120_000,
 );
+
+test.concurrent(
+  "a link throws if its root or an import is half linked by a thread that waits for it",
+  async () => {
+    using own = tempDir("threads-half-linked", {
+      "main.mjs": `
+        const loads = { root: () => require("package/importer.mjs"), import: () => require("package/above.mjs") };
+        const load = () => { try { return loads[process.argv[2]]().value; } catch (error) { return error.message; } };
+        globalThis.loadOnThread = () => console.log(new Thread(load).join());
+        globalThis.compilesBetween = () => import("./between.mjs");
+        // As above, this makes the file run in the link of importer.mjs.
+        Promise.all([import("./requirer.mjs"), import("./file.cjs")]).then(loadOnThread);`,
+      "requirer.mjs": `require("package/top.mjs"); export {};`,
+      "between.mjs": `import "./file.cjs";`,
+      "file.cjs": `exports.value = loadOnThread();`,
+      "node_modules/package/top.mjs": `import "./importer.mjs";`,
+      "node_modules/package/importer.mjs": `import "../../between.mjs"; export var value = 1;`,
+      "node_modules/package/above.mjs": `export { value } from "./importer.mjs";`,
+    });
+    const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
+    if (!(await compileWithPackagesOnDisk(main, outfile, "--compile-in-place"))) return;
+    for (const which of ["root", "import"]) {
+      await using proc = Bun.spawn({
+        cmd: [outfile, which],
+        cwd: String(own),
+        env: envWithoutFalseLeak,
+        stderr: "pipe",
+      });
+      const result = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect([which, ...result]).toEqual([
+        which,
+        "Cannot load a module that another thread is still linking\n1\n",
+        "",
+        0,
+      ]);
+    }
+  },
+  120_000,
+);
+
+test.concurrent.each(["an import", "its root"])(
+  "the main thread's link throws if %s is half linked by a later link that waits for it",
+  async which => {
+    using own = tempDir("threads-two-half-links", {
+      "helpers.cjs": helpers,
+      "main.mjs": `
+        import { signal, until } from "./helpers.cjs";
+        const attempt = load => { try { return load().value; } catch (error) { return error.message; } };
+        globalThis.compilesBetween = () => [import("./between1.mjs"), import("./between2.mjs")];
+        let thread, ofRoot;
+        globalThis.inFirstLink = () => {
+          thread = new Thread(() => require("package/above.mjs").value);
+          until("second link");
+          if (${which === "its root"}) ofRoot = attempt(() => require("package/second.mjs"));
+        };
+        globalThis.inSecondLink = () => (signal("second link"), until("done"));
+        globalThis.inRequirer = () => {
+          const ofBoth = attempt(() => require("package/both.mjs"));
+          signal("done");
+          console.log(${which === "its root" ? "ofRoot" : "ofBoth"}, thread.join());
+        };
+        import("./requirer.mjs"), import("./file1.cjs"), import("./file2.cjs");`,
+      "requirer.mjs": `inRequirer(); export {};`,
+      "between1.mjs": `import "./file1.cjs";`,
+      "between2.mjs": `import "./file2.cjs";`,
+      "file1.cjs": `exports.value = inFirstLink();`,
+      "file2.cjs": `exports.value = inSecondLink();`,
+      "node_modules/package/above.mjs": `export { value } from "./second.mjs";`,
+      "node_modules/package/both.mjs": `import "./first.mjs"; export { value } from "./second.mjs";`,
+      "node_modules/package/first.mjs": `import "../../between1.mjs";`,
+      "node_modules/package/second.mjs": `import "../../between2.mjs"; export var value = 1;`,
+    });
+    const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
+    if (!(await compileWithPackagesOnDisk(main, outfile, "--compile-in-place"))) return;
+    await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env: envWithoutFalseLeak, stderr: "pipe" });
+    const result = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(result).toEqual(["Cannot load a module that another thread is still linking 1\n", "", 0]);
+  },
+  120_000,
+);
+
+const overlapsOfGetters: [name: string, code: string, expected: string][] = [
+  [
+    "two loads end in the order in which they began",
+    `let thread;
+     getter("ReadStream", () => ((thread = new Thread(() => load("writes"))), until("second"), 1));
+     getter("WriteStream", () => (signal("second"), until("first ended"), 2));
+     // This looks at every load that is under way.
+     getter("FileReadStream", call => (call ? 3 : load("readsFileToo")));
+     const first = load("reads");
+     signal("first ended");
+     return [first, thread.join(), load("readsFile")];`,
+    "1 2 3",
+  ],
+  ...["aboveReads", "readsToo"].map((other): [string, string, string] => [
+    `the first value to arrive is kept when a thread loads ${other}`,
+    `getter("ReadStream", call => (call ? 2 : (signal("runs"), until("loaded"), 1)));
+     const thread = new Thread(() => (until("runs"), [load("${other}"), signal("loaded")][0]));
+     return [load("reads"), thread.join(), namespace.ReadStream];`,
+    "2 2 2",
+  ]),
+  ...[`load("reads")`, `outcome(() => namespace.ReadStream)`].map((read): [string, string, string] => [
+    `calls on two other threads are no recursion for ${read}`,
+    `getter("ReadStream", call => (call < 2 && (signal("runs"), until("read")), 1));
+     const threads = [0, 1].map(() => new Thread(() => namespace.ReadStream));
+     until("runs", 2);
+     const third = new Thread(() => ${read}).join();
+     signal("read");
+     return [third, ...threads.map(thread => thread.join())];`,
+    "1 1 1",
+  ]),
+  [
+    "a getter throws while a later one runs",
+    `getter("WriteStream", () => (signal("second"), until("read"), 2));
+     getter("ReadStream", call => {
+       if (call) return call === 1 ? namespace.ReadStream : 1;
+       signal("first"), until("second");
+       throw new RangeError();
+     });
+     const thread = new Thread(() => (until("first"), namespace.WriteStream));
+     const reads = [0, 1].map(() => outcome(() => namespace.ReadStream));
+     signal("read");
+     return [...reads, thread.join()];`,
+    "RangeError 1 2",
+  ],
+  [
+    "two threads import a module that was linked inside a getter that threw",
+    `let inner;
+     getter("ReadStream", call => {
+       if (!call) inner = load("aboveLateToo");
+       throw new RangeError();
+     });
+     const first = new Thread(() => load("aboveLate")).join();
+     getter("ReadStream", call => (call || (signal("runs"), until("loaded")), 1));
+     const thread = new Thread(() => (until("runs"), [load("callsLateToo"), signal("loaded")][0]));
+     // A compiled importer is not linked without the value: it calls the getter again.
+     const isInnerRight = mode === "compiled" ? inner === "RangeError" : typeof inner === "function";
+     return [first, isInnerRight, load("callsLate"), thread.join()];`,
+    "RangeError true 1 1",
+  ],
+  [
+    "many calls begin and end at once",
+    `const names = ["ReadStream", "WriteStream", "FileReadStream", "FileWriteStream"];
+     for (const name of names) getter(name, () => { throw { name }; });
+     return inParallel(index => {
+       until("all", 4);
+       let wrong = 0;
+       for (let i = 0; i < ${isDebug || isASAN ? 500 : 20_000}; i++) wrong += outcome(() => namespace[names[index]]) !== names[index];
+       return wrong;
+     });`,
+    "0 0 0 0",
+  ],
+];
+
+for (const mode of ["from source", "compiled", "from disk"]) {
+  describe.skipIf(mode === "from disk" && isHardened)(
+    `threads call a built-in module's getters at once, ${mode}:`,
+    () => {
+      const imports = (name: string, value = name) =>
+        `import { ${name} } from "node:fs"; export const value = ${value};`;
+      const modules = Object.entries({
+        namespace: `import * as fs from "node:fs"; export const value = fs;`,
+        reads: imports("ReadStream"),
+        readsToo: imports("ReadStream"),
+        aboveReads: `export { value } from "./reads.mjs";`,
+        writes: imports("WriteStream"),
+        readsFile: imports("FileReadStream"),
+        readsFileToo: imports("FileReadStream"),
+        late: imports("ReadStream", "() => ReadStream"),
+        aboveLate: `export { value } from "./late.mjs";`,
+        aboveLateToo: `export { value } from "./late.mjs";`,
+        callsLate: `import { value as read } from "./late.mjs"; export const value = read();`,
+        callsLateToo: `import { value as read } from "./late.mjs"; export const value = read();`,
+      });
+      const [folder, prefix] = mode === "from disk" ? ["node_modules/package/", "package/"] : ["", "./"];
+      let own: ReturnType<typeof tempDir>, command: string[];
+
+      beforeAll(async () => {
+        own = tempDir("threads-getters-of-exports", {
+          ...Object.fromEntries(modules.map(([name, text]) => [`${folder}${name}.mjs`, text])),
+          "helpers.cjs": helpers,
+          "main.cjs": `
+            const { inParallel, outcome, signal, until } = require("./helpers.cjs");
+            const mode = "${mode}";
+            const loads = { ${modules.map(([name]) => `${name}: () => require("${prefix}${name}.mjs")`)} };
+            const load = name => outcome(() => loads[name]().value);
+            // The first import calls the getters that the program has defined by then.
+            const namespace = load("namespace");
+            function getter(name, get) {
+              const calls = [0];
+              Object.defineProperty(require("node:fs"), name, { get: () => get(Atomics.add(calls, 0, 1)) });
+            }
+            console.log([${overlapsOfGetters.map(([, code]) => `() => { ${code} }`)}][process.argv[2]]().join(" "));`,
+        });
+        const [main, outfile] = ["main.cjs", isWindows ? "program.exe" : "program"].map(name =>
+          join(String(own), name),
+        );
+        command = mode === "from source" ? [bunExe(), "--useJSThreads", main] : [outfile];
+        if (mode === "from disk") await compileWithPackagesOnDisk(main, outfile);
+        if (mode === "compiled")
+          expect(await run(bunExe(), "compile", main, "--outfile", outfile)).toMatchObject({ exitCode: 0 });
+      }, 120_000);
+      afterAll(() => own[Symbol.dispose]());
+
+      overlapsOfGetters.forEach(([name, , stdout], index) => {
+        test.concurrent.each(["1", "4"])(`${name} (carriers: %s)`, async carriers => {
+          const env = {
+            ...envWithoutFalseLeak,
+            BUN_JSC_jsThreadCarriers: carriers,
+            BUN_JSC_jsThreadSpareCarriers: "0",
+          };
+          await using proc = Bun.spawn({ cmd: [...command, String(index)], cwd: String(own), env, stderr: "pipe" });
+          expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([
+            stdout + "\n",
+            "",
+            0,
+          ]);
+        });
+      });
+    },
+  );
+}

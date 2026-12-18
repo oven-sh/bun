@@ -2700,6 +2700,16 @@ __attribute__((minsize)) JSC::JSPromise* JSModuleMock::run(Zig::GlobalObject* gl
         break;
     }
 
+#if ENABLE(AOT)
+    // callFactory() does this too. Meanwhile a module can run that imports this mock.
+    if (JSValue factoryValue = factory.get(); factoryValue && factoryValue.isCallable() && vm.hasCompiledCode() && !vm.isAsyncContextTrackingEnabled()) {
+        Bun::beginTrackingAsyncContexts(globalObject);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        if (state != State::NotCalled)
+            RELEASE_AND_RETURN(scope, run(globalObject, synchronous, dependency));
+    }
+#endif
+
     state = State::Running;
 #if ENABLE(AOT)
     // Nothing has fetched the failure of the previous call. This call replaces it.

@@ -1184,6 +1184,7 @@ class ChildProcess extends EventEmitter {
   #handle: $Bindgen.Subprocess | null | undefined;
   #closesNeeded = 1;
   #closesGot = 0;
+  #hidesGetters = false;
 
   declare send?: (message, handle?, options?, callback?) => boolean;
   declare disconnect?: () => void;
@@ -1448,6 +1449,7 @@ class ChildProcess extends EventEmitter {
   }
 
   set connected(value: boolean) {
+    if (#hidesGetters in this) this.#hidesGetters = true;
     Object.defineProperty(this, "connected", { value, enumerable: true, configurable: true, writable: true });
   }
 
@@ -1555,6 +1557,7 @@ class ChildProcess extends EventEmitter {
         windowsVerbatimArguments: !!options.windowsVerbatimArguments,
       }) as unknown as $Bindgen.Subprocess;
       this.pid = this.#handle!.pid;
+      if (this.#hidesGetters) this.#removeStored(has_ipc);
 
       if ($isJSArray(stdio)) stopReadingSharedStdio(stdio);
 
@@ -1609,6 +1612,8 @@ class ChildProcess extends EventEmitter {
           this.#stdioOptions[0] = "undefined";
           this.#stdioOptions[1] = "undefined";
           this.#stdioOptions[2] = "undefined";
+        } else if (this.#hidesGetters) {
+          this.#removeStored(has_ipc);
         }
         if (publishes) spawnErrorChannel.publish({ process: this, error: ex });
         process.nextTick(() => {
@@ -1625,6 +1630,12 @@ class ChildProcess extends EventEmitter {
         throw ex;
       }
     }
+  }
+
+  /** spawn() assigns these properties in Node.js, over what the program has stored before. `connected` only if there is a channel. */
+  #removeStored(hasIpc: boolean) {
+    for (const name of ["stdin", "stdout", "stderr", "stdio"]) delete this[name];
+    if (hasIpc) delete (this as { connected?: boolean }).connected;
   }
 
   #emitIpcMessage(message, _, handle) {
@@ -1741,6 +1752,7 @@ class ChildProcess extends EventEmitter {
     // In Node.js they are properties of the child that a program can store into, also before spawn().
     const storeOwn = (name: string) =>
       function (this: ChildProcess, value: unknown) {
+        if (#hidesGetters in this) this.#hidesGetters = true;
         Object.defineProperty(this, name, { value, enumerable: true, configurable: true, writable: true });
       };
     Object.defineProperties(this.prototype, {

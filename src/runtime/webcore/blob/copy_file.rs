@@ -295,7 +295,8 @@ impl CopyFile {
             let copied = self.copy_in_kernel(syscall, src, dest, max_length)?;
             // A descriptor that is not at its start, or a file that shrinks, has less.
             if is_preallocated && copied < max_length {
-                bun_sys::ftruncate(dest, copied as i64)?;
+                // Fails for a pipe or a device, where nothing was allocated.
+                let _ = bun_sys::ftruncate(dest, copied as i64);
             }
             Ok(copied)
         }

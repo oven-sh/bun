@@ -4,6 +4,8 @@
 // heap HTTPServerWritable/JSSink plus the promise plumbing used to wait for
 // the close, and all of it must be released when end() completes the
 // response; otherwise each request leaks the struct plus its buffer.
+import { heapStats } from "bun:jsc";
+
 let controller: any;
 let pulled: { promise: Promise<void>; resolve: () => void };
 
@@ -36,12 +38,13 @@ async function once() {
   if ((await res.text()) === "x") ok++;
 }
 
-// Run N requests and exit, so LeakSanitizer reports the unfreed sinks.
+// Run N requests and exit: the test counts the controllers that are left, and LeakSanitizer the sinks.
 const iterations = Number(process.env.SINK_LEAK_ITERATIONS);
 for (let i = 0; i < iterations; i++) await once();
 server.stop(true);
 Bun.gc(true);
 await Bun.sleep(0);
 Bun.gc(true);
-process.stdout.write(JSON.stringify({ ok, iterations }));
+const sinkControllers = heapStats().objectTypeCounts.ReadableSinkController ?? 0;
+process.stdout.write(JSON.stringify({ ok, sinkControllers }));
 process.exit(0);

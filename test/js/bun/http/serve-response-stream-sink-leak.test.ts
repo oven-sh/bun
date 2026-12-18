@@ -12,8 +12,23 @@ const leaksanSupp = join(import.meta.dir, "..", "..", "..", "leaksan.supp");
 // request context (neither finalizeWithoutDeinit() nor deinit() touch
 // RequestContext.sink), otherwise the allocation plus its pooled buffer
 // leaks on every such request.
+test("sinks are freed after a sync pull() that ends later", async () => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), fixture],
+    env: { ...bunEnv, SINK_LEAK_ITERATIONS: "1000" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(exitCode, stderr).toBe(0);
+  const { ok, sinkControllers } = JSON.parse(stdout);
+  expect(ok).toBe(1000);
+  // A sink that is never destroyed keeps its controller alive: 1000 of them are left then, and one otherwise.
+  expect(sinkControllers).toBeLessThan(100);
+}, 60_000);
+
 test.skipIf(!isASAN)(
-  "HTTPResponseSink is destroyed after a sync pull() that ends later",
+  "LeakSanitizer reports no sink after a sync pull() that ends later",
   async () => {
     // LeakSanitizer reports the unfreed Box<ResponseStream> directly. Comparing two run sizes
     // cancels one-time leaks at exit.
@@ -31,10 +46,8 @@ test.skipIf(!isASAN)(
         stderr: "pipe",
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ stdout, exitCode }, stderr).toEqual({
-        stdout: JSON.stringify({ ok: iterations, iterations }),
-        exitCode: 0,
-      });
+      expect(exitCode, stderr).toBe(0);
+      expect(JSON.parse(stdout).ok).toBe(iterations);
       const m = /SUMMARY: AddressSanitizer: (\d+) byte\(s\) leaked/.exec(stderr);
       return { bytes: m ? Number(m[1]) : 0, stderr };
     }

@@ -162,11 +162,7 @@ extern "C" fn Bun__StaticTier__diff(
         out.numbers(&[units.b_lo, units.b_hi, tokens.inserted()]);
         (unit, token) = (units.b_hi, tokens.b_hi);
     }
-    let count = match b {
-        CodeUnits::U8(b) => split.count(&b[unit..]),
-        CodeUnits::U16(b) => split.count(&b[unit..]),
-    };
-    out.numbers(&[unit, new.length, count]);
+    out.numbers(&[unit, new.length, split.count_from(b, unit)]);
     true
 }
 
@@ -210,9 +206,9 @@ fn write_yaml(
             out.numbers(&[Token::Scalar as usize]);
             if x.is_utf8() {
                 // An escape can make a lone surrogate.
-                bun_core::strings::is_valid_utf8(x.slice8()).then(|| out.text(x.slice8()))?;
+                bun_core::strings::is_valid_utf8(&x.data).then(|| out.text(x.data.slice()))?;
             } else {
-                out.text(x.slice16());
+                out.text(&x.code_units());
             }
         }
         Data::EArray(list) => {

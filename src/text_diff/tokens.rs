@@ -321,6 +321,12 @@ impl Split {
         }
     }
 
+    /// The number of tokens from the code unit `from` on.
+    #[inline]
+    pub fn count_from(self, text: CodeUnits<'_>, from: usize) -> usize {
+        as_slice!(text => self.count(&text[from..]))
+    }
+
     fn is_boundary<T: Unit>(self, text: &[T], at: usize) -> bool {
         at == 0 || at == text.len() || self.end(&text[at - 1..=at], 0) == 1
     }

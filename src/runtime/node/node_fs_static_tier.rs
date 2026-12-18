@@ -149,7 +149,7 @@ fn run(request: &mut Request, reply: &Reply) -> Maybe<()> {
     let other = request.other.get();
     let file = |path| if has_fd { PathOrFileDescriptor::Fd(fd) } else { PathOrFileDescriptor::Path(path) };
     let encoding = || Encoding::from(other).unwrap_or(Encoding::Utf8);
-    let (flags, mode, uid, gid) = (FileSystemFlags(a as i32), b as Mode, a as i64 as u32, b as i64 as u32);
+    let (flags, mode, uid, gid) = (FileSystemFlags::from_validated(a as i32), b as Mode, a as i64 as u32, b as i64 as u32);
     let (atime, mtime) = (TimeLike { sec: a as i64, nsec: b as i64 }, TimeLike { sec: c as i64, nsec: d as i64 });
     let stat = |path| args::Stat { path, stats_kind: StatsKind::Small, throw_if_no_entry: a != 0.0 };
     let removal = |path| args::RmDir { path, recursive: a != 0.0, force: b != 0.0, max_retries: c as u32, retry_delay: d as u32 };
@@ -210,8 +210,8 @@ fn run(request: &mut Request, reply: &Reply) -> Maybe<()> {
         b"unlink" => fs.unlink(&args::Unlink { path }, SYNC)?,
         b"utimes" => fs.utimes(&args::Lutimes { path, atime, mtime }, SYNC)?,
         b"write" => {
-            let (buffer, position) = (StringOrBuffer::borrowed(other), (c >= 0.0).then_some(c as i64));
-            let args = args::Write { fd, buffer, offset: a as u64, length: b as u64, position, encoding: Encoding::Buffer };
+            let rest = other.get(a as usize..).unwrap_or_default();
+            let args = args::Write::of_bytes(fd, rest.get(..b as usize).unwrap_or(rest), (c >= 0.0).then_some(c as i64));
             reply.integer(fs.write(&args, SYNC)?.bytes_written);
         }
         b"writeFile" => fs.write_file(&contents(path), SYNC)?,

@@ -215,6 +215,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) has_commonjs_check_in_esm: bool,
     pub(crate) latest_return_had_semicolon: bool,
     pub(crate) has_import_meta: bool,
+    /// See `Ast::inlines_own_path`.
+    pub(crate) inlines_own_path: bool,
     pub(crate) trivia: crate::trivia::TriviaBuilder,
     pub(crate) has_es_module_syntax: bool,
     pub(crate) top_level_await_keyword: bun_ast::Range,
@@ -8282,6 +8284,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             force_cjs_to_esm,
             commonjs_lifted_to_esm: force_cjs_to_esm && !self.has_es_module_syntax,
+            inlines_own_path: self.inlines_own_path,
             uses_module_ref,
             uses_exports_ref,
             uses_require_ref,
@@ -8575,6 +8578,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             has_commonjs_check_in_esm: false,
             latest_return_had_semicolon: false,
             has_import_meta: false,
+            inlines_own_path: false,
             trivia: Default::default(),
             has_es_module_syntax: false,
             top_level_await_keyword: bun_ast::Range::NONE,

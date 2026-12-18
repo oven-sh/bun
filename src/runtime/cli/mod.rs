@@ -1169,6 +1169,14 @@ pub(crate) mod command {
         let module: Box<[u8]> = (arguments.first()?).strip_prefix(b"--bun-fork=")?.into();
         let is_held = graph.find(&module).is_some()
             || bun_resolver::StandaloneModuleGraph::compiled_entry_point(graph, &module).is_some();
+        if !is_held && graph.compiled_program.is_none() {
+            let path = bstr::BStr::new(&module);
+            pretty_errorln!(
+                "<r><red>error<r><d>:<r> <b>Module not found \"{}\"<r>",
+                path
+            );
+            Global::exit(1);
+        }
         is_held.then(|| {
             arguments.remove(0);
             module

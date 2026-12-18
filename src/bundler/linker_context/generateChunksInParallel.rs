@@ -1158,6 +1158,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
             file.load_order = position;
             file.loads_at_startup = position < startup_count;
         }
+        add_source_paths(c, chunks, &mut output_files.output_files);
     }
 
     // The internal modules the executable will carry bytecode for, as its builtins section has them.
@@ -1914,6 +1915,50 @@ fn chunk_load_order(
         position[chunk_index as usize] = i as u32;
     }
     (position, startup_count.unwrap_or(0))
+}
+
+/// `fork(__filename)` and `fork(path.join(__dirname, "worker.js"))` name files of the machine that builds the executable.
+/// A program without such a path gets none from here.
+fn add_source_paths(
+    c: &LinkerContext<'_, '_>,
+    chunks: &[Chunk<'_>],
+    files: &mut [options::OutputFile],
+) {
+    let sources = c.parse_graph().input_files.items_source();
+    let parts = c.graph.ast.items_parts();
+    let flags = c.graph.ast.items_flags();
+    let holds_own_path = |source_index: u32| {
+        let live = &c.graph.parts_live[source_index as usize];
+        flags[source_index as usize].contains(crate::bundled_ast::Flags::INLINES_OWN_PATH)
+            || (parts[source_index as usize].as_slice().iter().enumerate())
+                .any(|(i, part)| part.tag == bun_ast::PartTag::DirnameFilename && live.is_set(i))
+    };
+    let bundled: Vec<Vec<u32>> = (chunks.iter())
+        .map(|chunk| match chunk.content.is_javascript() {
+            true => (chunk.files_with_parts_in_chunk.keys().iter().copied())
+                .filter(|&source_index| holds_own_path(source_index))
+                .collect(),
+            false => Vec::new(),
+        })
+        .collect();
+    if bundled.iter().all(Vec::is_empty) {
+        return;
+    }
+    let path_of = |source_index: u32| {
+        let path = &sources[source_index as usize].path;
+        path.is_file().then(|| Box::from(path.text))
+    };
+    for ((chunk, bundled), file) in chunks.iter().zip(bundled).zip(files) {
+        let is_startable = chunk.is_entry_point() && chunk.content.is_javascript();
+        let entry_point = is_startable.then(|| chunk.entry_point.source_index());
+        file.source_paths = crate::output_file::SourcePaths {
+            entry_point: entry_point.and_then(path_of),
+            bundled: (bundled.into_iter())
+                .filter(|&source_index| Some(source_index) != entry_point)
+                .filter_map(path_of)
+                .collect(),
+        };
+    }
 }
 
 use crate::EntryPoint;

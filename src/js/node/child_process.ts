@@ -686,7 +686,7 @@ const moduleToForkInExecutable: (
   path: string,
   cwd: string | undefined,
   hasBeBun: boolean,
-) => { ownModule?: string[]; scriptOnDisk?: string; needsBeBun: boolean } | undefined = $bindgen(
+) => { ownModule?: string[]; script?: string; needsBeBun: boolean } | undefined = $bindgen(
   "node_util_binding.bind.ts",
   "moduleToForkInExecutable",
 );
@@ -855,10 +855,7 @@ function fork(modulePath, args: string[] | Record<string, unknown> | null = [], 
         )
       : undefined;
   if (inExecutable?.needsBeBun) options.env = { ...env, BUN_BE_BUN: "1" };
-  args = [
-    ...(inExecutable?.ownModule ?? [...execArgv, inExecutable?.scriptOnDisk ?? modulePath]),
-    ...(args as string[]),
-  ];
+  args = [...(inExecutable?.ownModule ?? [...execArgv, inExecutable?.script ?? modulePath]), ...(args as string[])];
 
   if (typeof options.stdio === "string") {
     options.stdio = stdioStringToArray(options.stdio, "ipc");

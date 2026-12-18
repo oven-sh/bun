@@ -43,6 +43,7 @@ pub struct OutputFile {
     pub bytecode_entry_offset: u32,
     /// Of the JavaScript of an entry point, with `is_library`.
     pub exports: BundleExports,
+    pub source_paths: SourcePaths,
     /// Of a SQLite database: `value` has what `read_database_with_log` found in the log beside it.
     pub includes_database_log: bool,
     /// `namespace:path` of a module that a plugin gave. `src_path` is its path alone, and names no file on disk.
@@ -50,6 +51,21 @@ pub struct OutputFile {
     /// For a metafile: where its bytes were read for no module, as those of `--asset`. They are no `src_path`, because that pairs a file
     /// with the entry point whose source it is.
     pub asset_paths: Vec<Box<[u8]>>,
+}
+
+/// Of the JavaScript of an executable that holds such a path as `__filename` or `__dirname`: the paths of sources.
+#[derive(Default)]
+pub struct SourcePaths {
+    /// What this file is made of, as an entry point or the target of an `import()`.
+    pub entry_point: Option<Box<[u8]>>,
+    /// The other sources in this file that hold their own path.
+    pub bundled: Vec<Box<[u8]>>,
+}
+
+impl SourcePaths {
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        (self.entry_point.iter().chain(&self.bundled)).map(|path| &**path)
+    }
 }
 
 #[derive(Default)]
@@ -88,6 +104,7 @@ impl OutputFile {
             prelinked_module_index: u32::MAX,
             bytecode_entry_offset: 0,
             exports: BundleExports::default(),
+            source_paths: SourcePaths::default(),
             includes_database_log: false,
             plugin_module: None,
             asset_paths: Vec::new(),
@@ -234,6 +251,7 @@ impl OutputFile {
             prelinked_module_index: u32::MAX,
             bytecode_entry_offset: 0,
             exports: BundleExports::default(),
+            source_paths: SourcePaths::default(),
             includes_database_log: false,
             plugin_module: None,
             asset_paths: Vec::new(),
@@ -248,6 +266,7 @@ impl OutputFile {
             value: Value::Noop,
             referenced_css_chunks: Box::default(),
             exports: BundleExports::default(),
+            source_paths: SourcePaths::default(),
             plugin_module: self.plugin_module.clone(),
             asset_paths: self.asset_paths.clone(),
             ..*self

@@ -17,8 +17,8 @@ export const ForkInExecutable = b.dictionary(
   {
     /** The arguments that start a module of the program's own, in the place of `execArgv` and the path. */
     ownModule: b.array(b.string).optional,
-    /** The path of a script on disk, spelled so that `bun` can't take it for a command or a script of package.json. */
-    scriptOnDisk: b.string.optional,
+    /** The path, spelled so that `bun` can't take it for a command or a script of package.json. */
+    script: b.string.optional,
     /** Whether the child needs BUN_BE_BUN=1. */
     needsBeBun: b.bool,
   },

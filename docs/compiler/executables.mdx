@@ -740,6 +740,30 @@ If a relative path points to a file that isn't in the executable, Bun loads it f
 
 ---
 
+## Child processes with `fork()`
+
+Add the file that `child_process.fork()` or `cluster.setupPrimary()` starts to the build, like a worker:
+
+```bash icon="terminal" terminal
+bun build --compile ./index.ts ./child.ts --outfile myapp
+```
+
+```ts index.ts icon="/icons/typescript.svg"
+import { fork } from "node:child_process";
+import { join } from "node:path";
+
+// Each of these works
+fork("./child.ts");
+fork(new URL("./child.ts", import.meta.url));
+fork(join(__dirname, "child.ts"));
+```
+
+A file that isn't in the executable runs from disk. If it isn't there either, the child exits with code 1.
+
+`fork(process.argv[1])` and `fork(__filename)` in your entry point start the program again.
+
+---
+
 ## SQLite
 
 You can use `bun:sqlite` imports with `bun build --compile`.

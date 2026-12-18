@@ -39,5 +39,5 @@ function shown(value: unknown) {
   }
   return [first, second];
 }
-console.log(shown.toString().match(/dropped|var/)![0], shown.toString().includes("dropped"));
+console.log(new Function(`return ${shown}`)()(true));
 export {};

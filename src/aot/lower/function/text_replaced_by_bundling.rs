@@ -45,16 +45,7 @@ pub(super) fn find_text_replaced_by_bundling<'s>(
     }
     finder.add_defined_names();
     finder.end_prologues();
-    // The printer finds a text by its span, and a defined name can be all of a dead branch.
-    // In `DEV: LEVEL;` the branch, which was added first, wins over the value of `LEVEL`.
-    let mut spans = FxHashSet::default();
-    (finder.replaced).retain(|it| it.start == it.end || spans.insert((it.start, it.end)));
     finder.replaced
-}
-
-/// `--drop-labels` makes a dead branch of the body of a label.
-fn has_branches(statement: StmtKind) -> bool {
-    matches!(statement, StmtKind::If { .. } | StmtKind::Labeled { .. })
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -121,23 +112,26 @@ impl Finder<'_, '_> {
             let Parent::Stmt(statement) = bound.parent_of_stmt(branch) else {
                 continue;
             };
-            let kind = hir[statement].kind;
-            if !has_branches(kind) || decisions.is_dead_stmt(statement) {
+            if decisions.is_dead_stmt(statement) {
                 continue;
             }
             let names = declared.get(&branch);
-            if let StmtKind::If { yes, no, .. } = kind
-                && branch == no
-                && names.is_none()
-                && self.can_lose_else(statement, yes)
-            {
-                self.leave_out(hir[yes].loc.end, hir[no].loc.end);
-                continue;
-            }
             let declaration = names.map_or(Vec::new(), |names| {
                 let names: Vec<&[u8]> = names.iter().map(|&name| self.atoms.bytes(name)).collect();
                 [b"var ", &names.join(&b", "[..])[..]].concat()
             });
+            // `--drop-labels` leaves only the variables: `DEV: if (a) { var b = 1 }` is `{var b}`.
+            if let StmtKind::Labeled { .. } = hir[statement].kind {
+                let block = [b"{", &declaration[..], b"}"].concat();
+                self.replace(hir[statement].start, hir[statement].loc.end, block.into());
+            }
+            let StmtKind::If { yes, no, .. } = hir[statement].kind else {
+                continue;
+            };
+            if branch == no && names.is_none() && self.can_lose_else(statement, yes) {
+                self.leave_out(hir[yes].loc.end, hir[no].loc.end);
+                continue;
+            }
             let (start, end) = (hir[branch].start, hir[branch].loc.end);
             match hir[branch].kind {
                 StmtKind::Block(_) => {
@@ -150,10 +144,6 @@ impl Finder<'_, '_> {
                 _ if self.byte_at(end - 1) == Some(b';') => {
                     self.replace(start, start, declaration.into_boxed_slice());
                     self.leave_out(start, end - 1);
-                }
-                // `if (false) f()` can stay, but `DEV: f()` would run if the text is evaluated.
-                _ if matches!(kind, StmtKind::Labeled { .. }) => {
-                    self.replace(start, end, [&declaration[..], b";"].concat().into());
                 }
                 _ => {}
             }
@@ -211,7 +201,11 @@ impl Finder<'_, '_> {
     fn find_branch_around(&self, mut statement: StmtId) -> Option<StmtId> {
         while let Parent::Stmt(parent) = self.bound.parent_of_stmt(statement) {
             if !self.decisions.is_dead_stmt(parent) {
-                return has_branches(self.hir[parent].kind).then_some(statement);
+                return matches!(
+                    self.hir[parent].kind,
+                    StmtKind::If { .. } | StmtKind::Labeled { .. }
+                )
+                .then_some(statement);
             }
             statement = parent;
         }

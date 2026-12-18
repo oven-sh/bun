@@ -82,6 +82,9 @@ describe("node:test", () => {
       "> test that imports a module with tests > test of an imported CommonJS module",
       "> test that imports a module with tests > test of an imported CommonJS module",
       "> after the import",
+      "> test with subtests that import > subtest that imports > imported",
+      "> test with subtests that import > suite > nested > imported",
+      "> test with subtests that import > imported",
     ]);
     expect({ exitCode, stderr }).toMatchObject({
       exitCode: 0,

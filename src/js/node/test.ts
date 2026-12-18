@@ -2589,7 +2589,13 @@ function scheduleSubtest(parent: TestNode, child: TestNode, fn: TestFn, ownTodo:
     try {
       startTrace(child);
       await runOwnBeforeHooks(parent);
-      failure = await executeTestNode(child, fn);
+      const root = getRootNode();
+      root.runningTest = child;
+      try {
+        failure = await executeTestNode(child, fn);
+      } finally {
+        if (root.runningTest === child) root.runningTest = parent;
+      }
     } catch (err) {
       failure = err;
       traceHookError(child, "before", err);
@@ -2721,7 +2727,9 @@ function bunTestOptions(options: TestOptions) {
 function runningNodeOfCaller(): TestNode | undefined {
   const node = currentNode();
   if (node !== undefined) return node;
-  const { runningTest } = getRootNode();
+  let { runningTest } = getRootNode();
+  // The suite that a subtest was in may have ended since.
+  while (runningTest?.finished) runningTest = runningTest.parent;
   return runningTest !== undefined && isCalledByRunningModule() ? runningTest : undefined;
 }
 

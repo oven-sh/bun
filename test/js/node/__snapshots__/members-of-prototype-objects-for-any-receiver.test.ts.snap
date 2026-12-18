@@ -4566,22 +4566,57 @@ exports[`members of the prototype objects of node:child_process 1`] = `
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
+node:child_process.ChildProcess.prototype stdin, stored to
+  undefined, stores stdin <- {}, an object without a prototype, an instance of another class, a proxy of {}, an heir of the prototype object, a proxy of such an heir
+  undefined <- the prototype object
+  throws TypeError: 7 is not an Object. <- a number
+  throws TypeError: "text" is not an Object. <- a string
+  throws TypeError: undefined is not an Object. <- undefined
+  throws TypeError: null is not an Object. <- null
 node:child_process.ChildProcess.prototype stdout, read
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
+node:child_process.ChildProcess.prototype stdout, stored to
+  undefined, stores stdout <- {}, an object without a prototype, an instance of another class, a proxy of {}, an heir of the prototype object, a proxy of such an heir
+  undefined <- the prototype object
+  throws TypeError: 7 is not an Object. <- a number
+  throws TypeError: "text" is not an Object. <- a string
+  throws TypeError: undefined is not an Object. <- undefined
+  throws TypeError: null is not an Object. <- null
 node:child_process.ChildProcess.prototype stderr, read
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
+node:child_process.ChildProcess.prototype stderr, stored to
+  undefined, stores stderr <- {}, an object without a prototype, an instance of another class, a proxy of {}, an heir of the prototype object, a proxy of such an heir
+  undefined <- the prototype object
+  throws TypeError: 7 is not an Object. <- a number
+  throws TypeError: "text" is not an Object. <- a string
+  throws TypeError: undefined is not an Object. <- undefined
+  throws TypeError: null is not an Object. <- null
 node:child_process.ChildProcess.prototype stdio, read
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
+node:child_process.ChildProcess.prototype stdio, stored to
+  undefined, stores stdio <- {}, an object without a prototype, an instance of another class, a proxy of {}, an heir of the prototype object, a proxy of such an heir
+  undefined <- the prototype object
+  throws TypeError: 7 is not an Object. <- a number
+  throws TypeError: "text" is not an Object. <- a string
+  throws TypeError: undefined is not an Object. <- undefined
+  throws TypeError: null is not an Object. <- null
 node:child_process.ChildProcess.prototype connected, read
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
+node:child_process.ChildProcess.prototype connected, stored to
+  undefined, stores connected <- {}, an object without a prototype, an instance of another class, a proxy of {}, an heir of the prototype object, a proxy of such an heir
+  undefined <- the prototype object
+  throws TypeError: 7 is not an Object. <- a number
+  throws TypeError: "text" is not an Object. <- a string
+  throws TypeError: undefined is not an Object. <- undefined
+  throws TypeError: null is not an Object. <- null
 node:child_process.ChildProcess.prototype spawn()
   throws TypeError ERR_INVALID_ARG_TYPE: The "options" argument must be of type object. Received undefined <- every receiver
 node:child_process.ChildProcess.prototype spawn("a", 1)
@@ -6409,19 +6444,23 @@ later: throws TypeError: what is called is not a function
 
 exports[`members of the prototype objects of node:tty 1`] = `
 "node:tty.ReadStream.prototype ref()
-  the receiver <- every object, a number, a string
+  the receiver, stores [isUnref] <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:tty.ReadStream.prototype ref("a", 1)
-  the receiver <- every object, a number, a string
+  the receiver, stores [isUnref] <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:tty.ReadStream.prototype unref()
-  the receiver <- every object, a number, a string
+  the receiver, stores [isUnref] <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:tty.ReadStream.prototype unref("a", 1)
-  the receiver <- every object, a number, a string
+  the receiver, stores [isUnref] <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:tty.ReadStream.prototype setRawMode()
@@ -6432,6 +6471,16 @@ node:tty.ReadStream.prototype setRawMode("a", 1)
   throws TypeError: fd must be a number, stores [rawModeState] <- every object
   throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: Cannot access property of undefined or null <- undefined, null
+node:tty.ReadStream.prototype _read()
+  throws RangeError ERR_OUT_OF_RANGE: The value of "size" is out of range. It must be >= 0 && <= 4294967296. Received NaN, stores [terminal] <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:tty.ReadStream.prototype _read("a", 1)
+  throws RangeError ERR_OUT_OF_RANGE: The value of "size" is out of range. It must be >= 0 && <= 4294967296. Received NaN, stores [terminal] <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
 node:tty.ReadStream.prototype _destroy()
   throws TypeError: what is called is not a function <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
@@ -6507,19 +6556,23 @@ node:tty.WriteStream.prototype [Symbol.asyncIterator]("a", 1)
 
 exports[`members of the prototype objects of node:tty: on Windows 1`] = `
 "node:tty.ReadStream.prototype ref()
-  the receiver <- every object, a number, a string
+  the receiver, stores [isUnref] <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:tty.ReadStream.prototype ref("a", 1)
-  the receiver <- every object, a number, a string
+  the receiver, stores [isUnref] <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:tty.ReadStream.prototype unref()
-  the receiver <- every object, a number, a string
+  the receiver, stores [isUnref] <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:tty.ReadStream.prototype unref("a", 1)
-  the receiver <- every object, a number, a string
+  the receiver, stores [isUnref] <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:tty.ReadStream.prototype setRawMode()
@@ -6530,6 +6583,16 @@ node:tty.ReadStream.prototype setRawMode()
 node:tty.ReadStream.prototype setRawMode("a", 1)
   throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
   throws Error: setRawMode failed because it was called on something that is not a TTY <- an heir of the prototype object, a proxy of such an heir, the prototype object
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:tty.ReadStream.prototype _read()
+  throws RangeError ERR_OUT_OF_RANGE: The value of "size" is out of range. It must be >= 0 && <= 4294967296. Received NaN, stores [terminal] <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:tty.ReadStream.prototype _read("a", 1)
+  throws RangeError ERR_OUT_OF_RANGE: The value of "size" is out of range. It must be >= 0 && <= 4294967296. Received NaN, stores [terminal] <- every object
+  throws TypeError: Attempted to assign to readonly property. <- a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:tty.ReadStream.prototype _destroy()

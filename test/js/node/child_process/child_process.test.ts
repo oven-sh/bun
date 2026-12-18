@@ -148,6 +148,13 @@ describe("ChildProcess.spawn()", () => {
     expect((await failed)[0]).toMatchObject({ code: "ENOENT" });
   });
 
+  it.each(["stdin", "stdout", "stderr", "stdio", "connected"])("%s on the prototype stays an accessor", name => {
+    const { prototype } = ChildProcess;
+    const before = Object.getOwnPropertyDescriptor(prototype, name);
+    prototype[name] = {};
+    expect(Object.getOwnPropertyDescriptor(prototype, name)).toEqual(before);
+  });
+
   it("spawn() replaces a stored `connected` only if there is a channel", async () => {
     const start = (stdio: StdioOptions) => {
       const child = new ChildProcess();

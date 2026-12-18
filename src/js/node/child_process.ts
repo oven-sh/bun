@@ -1449,6 +1449,7 @@ class ChildProcess extends EventEmitter {
   }
 
   set connected(value: boolean) {
+    if (this === ChildProcess.prototype) return;
     if (#hidesGetters in this) this.#hidesGetters = true;
     Object.defineProperty(this, "connected", { value, enumerable: true, configurable: true, writable: true });
   }
@@ -1752,6 +1753,7 @@ class ChildProcess extends EventEmitter {
     // In Node.js they are properties of the child that a program can store into, also before spawn().
     const storeOwn = (name: string) =>
       function (this: ChildProcess, value: unknown) {
+        if (this === ChildProcess.prototype) return;
         if (#hidesGetters in this) this.#hidesGetters = true;
         Object.defineProperty(this, name, { value, enumerable: true, configurable: true, writable: true });
       };

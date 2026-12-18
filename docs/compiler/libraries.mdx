@@ -31,7 +31,9 @@ These packages [change built-in objects](/compiler/compatibility#built-in-object
 
 Adding to a built-in object is allowed. `core-js` 3, `reflect-metadata`, `regenerator-runtime`, `colors`, `mockdate` and `sinon` with its fake timers all work. `next` works too, but logs a line that begins with `Failed to install` at startup.
 
-That holds for packages that are compiled in, which is the default. If you leave `core-js` 3 or `playwright-core` on disk with `--external`, it replaces built-in methods when it's loaded, and that throws.
+That holds for packages that are compiled in, which is the default. If you leave `core-js` 3 or `graceful-fs` on disk with `--external`, it replaces a built-in method when it's loaded, and that throws. Packages that bring `graceful-fs` with them, such as `fs-extra` and `playwright-core`, do the same.
+
+Compile the package in instead. If `graceful-fs` has to stay on disk, add `process.cwd = process.cwd` to your own code. The build sees that line and lets `graceful-fs` replace the method.
 
 These packages [hook the module loader](/compiler/compatibility#loader-hooks-and-the-module-cache). The build resolves your imports ahead of time, with or without `--no-aot`, so the hooks don't see them.
 

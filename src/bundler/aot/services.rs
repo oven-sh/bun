@@ -1178,6 +1178,7 @@ mod tests {
             let after = AstAlloc::vec_from_slice(b"after");
             assert_eq!(before, b"before");
             assert_eq!(after, b"after");
+            assert_eq!(after.as_ptr(), before.as_ptr_range().end);
         });
     }
 }

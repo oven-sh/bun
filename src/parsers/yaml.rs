@@ -58,9 +58,9 @@ impl YAML {
             }
         };
 
-        match stream.docs.len() {
-            0 => Ok(Expr::init(E::Null {}, Loc::EMPTY)),
-            1 => Ok(stream.docs[0].root),
+        match &stream.docs[..] {
+            [] => Ok(Expr::init(E::Null {}, Loc::EMPTY)),
+            [doc] => Ok(doc.root),
             _ => {
                 // multi-document yaml streams are converted into arrays
                 let mut items = ast::ExprNodeList::with_capacity_in(stream.docs.len(), bump);
@@ -494,10 +494,8 @@ pub(crate) mod chars {
 
     /// null if false, length if true
     pub(crate) fn is_ns_tag_char<Enc: Encoding>(cs: &[Enc::Unit]) -> Option<u8> {
-        if cs.is_empty() {
-            return None;
-        }
-        let c0 = Enc::wide(cs[0]);
+        let &first = cs.first()?;
+        let c0 = Enc::wide(first);
         match c0 {
             // '#' ';' '/' '?' ':' '@' '&' '=' '+' '$' '_' '.' '~' '*' '\'' '(' ')'
             0x23 | 0x3B | 0x2F | 0x3F | 0x3A | 0x40 | 0x26 | 0x3D | 0x2B | 0x24 | 0x5F | 0x2E
@@ -509,13 +507,13 @@ pub(crate) mod chars {
             _ => {
                 if c0 == 0x25
                     /* '%' */
-                    && cs.len() > 2
-                    && is_ns_hex_digit::<Enc>(cs[1])
-                    && is_ns_hex_digit::<Enc>(cs[2])
+                    && let [_, high, low, ..] = *cs
+                    && is_ns_hex_digit::<Enc>(high)
+                    && is_ns_hex_digit::<Enc>(low)
                 {
                     return Some(3);
                 }
-                if is_ns_word_char::<Enc>(cs[0]) {
+                if is_ns_word_char::<Enc>(first) {
                     Some(1)
                 } else {
                     None
@@ -539,23 +537,23 @@ pub(crate) mod chars {
     }
 
     pub(crate) fn is_ns_uri_char<Enc: Encoding>(cs: &[Enc::Unit]) -> bool {
-        if cs.is_empty() {
+        let Some(&first) = cs.first() else {
             return false;
-        }
-        let c0 = Enc::wide(cs[0]);
+        };
+        let c0 = Enc::wide(first);
         match c0 {
             // '#' ';' '/' '?' ':' '@' '&' '=' '+' '$' ',' '_' '.' '!' '~' '*' '\'' '(' ')' '[' ']'
             0x23 | 0x3B | 0x2F | 0x3F | 0x3A | 0x40 | 0x26 | 0x3D | 0x2B | 0x24 | 0x2C | 0x5F
             | 0x2E | 0x21 | 0x7E | 0x2A | 0x27 | 0x28 | 0x29 | 0x5B | 0x5D => true,
             _ => {
                 if c0 == 0x25
-                    && cs.len() > 2
-                    && is_ns_hex_digit::<Enc>(cs[1])
-                    && is_ns_hex_digit::<Enc>(cs[2])
+                    && let [_, high, low, ..] = *cs
+                    && is_ns_hex_digit::<Enc>(high)
+                    && is_ns_hex_digit::<Enc>(low)
                 {
                     return true;
                 }
-                is_ns_word_char::<Enc>(cs[0])
+                is_ns_word_char::<Enc>(first)
             }
         }
     }

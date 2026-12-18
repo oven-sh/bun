@@ -1657,11 +1657,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let Some(items) = p.promise_all_import_items(&inner) else {
                 break 'promise_all_then;
             };
-            let args = e_.args.slice();
-            if args.is_empty() || args.len() > 2 {
+            let ([callback] | [callback, _]) = e_.args.slice() else {
                 break 'promise_all_then;
-            }
-            let Data::EArrow(arrow) = args[0].data else {
+            };
+            let Data::EArrow(arrow) = callback.data else {
                 break 'promise_all_then;
             };
             if arrow.has_rest_arg {
@@ -1708,13 +1707,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if !im.namespace_ref.is_valid() {
                 break 'dyn_import_then;
             }
-            let args = e_.args.slice();
-            if args.is_empty() || args.len() > 2 {
+            let ([callback] | [callback, _]) = e_.args.slice() else {
                 break 'dyn_import_then;
-            }
+            };
             // Only arrows are safe: a `function(m){…}` body can reach the
             // namespace via `arguments[0]` without ever referencing `m`.
-            let Data::EArrow(arrow) = args[0].data else {
+            let Data::EArrow(arrow) = callback.data else {
                 break 'dyn_import_then;
             };
             // `(...ns) => …` binds `ns` to `[namespace]`, not the namespace.

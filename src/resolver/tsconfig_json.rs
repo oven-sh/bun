@@ -841,29 +841,20 @@ impl TSConfigJSON {
         source: &bun_ast::Source,
         loc: bun_ast::Loc,
     ) -> bool {
-        let c0: u8;
-        let c1: u8;
-        let c2: u8;
-        let n = text.len();
-
-        match n {
-            0 => {
+        let (c0, c1, c2) = match *text {
+            [] => {
                 return false;
             }
             // Relative "." or ".."
-            1 => {
-                return text[0] == b'.';
+            [c0] => {
+                return c0 == b'.';
             }
             // "..", ".\", "./"
-            2 => {
-                return text[0] == b'.' && (text[1] == b'.' || text[1] == b'\\' || text[1] == b'/');
+            [c0, c1] => {
+                return c0 == b'.' && (c1 == b'.' || c1 == b'\\' || c1 == b'/');
             }
-            _ => {
-                c0 = text[0];
-                c1 = text[1];
-                c2 = text[2];
-            }
-        }
+            [c0, c1, c2, ..] => (c0, c1, c2),
+        };
 
         // Relative "./" or "../" or ".\\" or "..\\"
         if c0 == b'.' && (portable::is_sep(c1) || (c1 == b'.' && portable::is_sep(c2))) {

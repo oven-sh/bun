@@ -57,7 +57,7 @@ pub use ::bun_install_types::resolver_hooks as install_types;
 pub use resolver::{Bufs, Resolver, module_type_from_ext, path_of_specifier, resolve_keeping_sep};
 pub use result::{
     DebugLogs, DirEntryResolveQueueItem, ExternalKind, FlushMode, LoadResult, MatchResult,
-    MatchStatus, PathPair, Result, ResultFlags, ResultUnion,
+    MatchStatus, PathPair, PluginData, Result, ResultFlags, ResultUnion,
 };
 pub use standalone_module_graph::{LINKED_BYTECODE_REGION_COUNT, StandaloneModuleGraph};
 

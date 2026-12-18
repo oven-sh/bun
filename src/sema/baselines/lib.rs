@@ -1796,7 +1796,8 @@ fn run_one(
             let refers = |needle: &[u8]| strings::contains(&last.content, needle);
             let has_reference = occurrences(&last.content, b"reference").any(|at| {
                 let rest = &last.content[at + 9..];
-                rest.first().is_some_and(u8::is_ascii_whitespace) && rest[1..].starts_with(b"path")
+                (rest.split_first())
+                    .is_some_and(|(it, rest)| it.is_ascii_whitespace() && rest.starts_with(b"path"))
             });
             if settings
                 .get("noimplicitreferences")

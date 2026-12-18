@@ -63,9 +63,8 @@ impl PackageFiles<'_> {
 /// Windows.
 fn is_readme_filename<T: bun_core::NoUninit + Into<u32>>(name: &[T]) -> bool {
     const README: &[u8] = b"README";
-    name.len() >= README.len()
-        && strings::eql_case_insensitive_t(&name[..README.len()], README)
-        && (name.len() == README.len() || name[README.len()].into() == u32::from(b'.'))
+    strings::has_prefix_case_insensitive_t(name, README)
+        && (name.get(README.len())).is_none_or(|&next| next.into() == u32::from(b'.'))
 }
 
 fn archive_ok<T>(result: Result<T, tar::Error>, message: &str) -> Result<T, PackError> {

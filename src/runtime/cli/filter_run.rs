@@ -457,8 +457,8 @@ impl<'a> State<'a> {
                 elided_count: 0,
             };
         }
-        if data[data.len() - 1] == b'\n' {
-            data = &data[0..data.len() - 1];
+        if let [rest @ .., b'\n'] = data {
+            data = rest;
         }
         let Some(max_lines_val) = max_lines else {
             return ElideResult {
@@ -760,8 +760,8 @@ pub(crate) fn run_scripts_with_filter(
     // Never returns normally; Result<Infallible, _> keeps `?` support.
     // Own the slice — `ctx` is reborrowed `&mut` for
     // `configure_env_for_run` below while `script_name` is still live.
-    let script_name_owned: Box<[u8]> = if ctx.positionals.len() > 1 {
-        ctx.positionals[1].clone()
+    let script_name_owned: Box<[u8]> = if let Some(second) = ctx.positionals.get(1) {
+        second.clone()
     } else if let Some(first) = ctx.positionals.first() {
         first.clone()
     } else {

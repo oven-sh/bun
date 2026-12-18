@@ -942,12 +942,14 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         let first = t[0];
         let mut i = 1;
 
-        if first == b'.' && (n < 2 || !t[1].is_ascii_digit()) {
+        if first == b'.' && !t.get(1).is_some_and(u8::is_ascii_digit) {
             return Err(self.syntax_err_at(pos));
         }
 
-        if first == b'0' && n > 1 {
-            let (radix, prefix_len, legacy_octal): (u32, usize, bool) = match t[1] {
+        if first == b'0'
+            && let Some(second) = t.get(1)
+        {
+            let (radix, prefix_len, legacy_octal): (u32, usize, bool) = match second {
                 b'b' | b'B' => (2, 2, false),
                 b'o' | b'O' => (8, 2, false),
                 b'x' | b'X' => (16, 2, false),
@@ -1178,15 +1180,15 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         let loc_tail = usize2loc(pos);
         self.token_start = pos;
         match tail[0] {
-            b't' if tail.starts_with(b"true") && self.rest_is_ws_cold(&tail[4..]) => {
+            b't' if (tail.strip_prefix(b"true")).is_some_and(|it| self.rest_is_ws_cold(it)) => {
                 self.cursor += 1;
                 Ok(Expr::init(E::Boolean { value: true }, loc_tail))
             }
-            b'f' if tail.starts_with(b"false") && self.rest_is_ws_cold(&tail[5..]) => {
+            b'f' if (tail.strip_prefix(b"false")).is_some_and(|it| self.rest_is_ws_cold(it)) => {
                 self.cursor += 1;
                 Ok(Expr::init(E::Boolean { value: false }, loc_tail))
             }
-            b'n' if tail.starts_with(b"null") && self.rest_is_ws_cold(&tail[4..]) => {
+            b'n' if (tail.strip_prefix(b"null")).is_some_and(|it| self.rest_is_ws_cold(it)) => {
                 self.cursor += 1;
                 Ok(Expr::init(E::Null {}, loc_tail))
             }

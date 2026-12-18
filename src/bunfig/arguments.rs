@@ -246,14 +246,10 @@ pub fn load_config_for_tool(
         && (user_config_path_.is_some()
             || ALWAYS_LOADS_CONFIG[cmd]
             || (cmd == CommandTag::AutoCommand
-                && (
-                    // "bun"
-                    ctx.positionals.is_empty()
-                        // "bun file.js"
-                        || (!ctx.positionals.is_empty()
-                            && options::DEFAULT_LOADERS
-                                .contains_key(bun_paths::extension(&ctx.positionals[0])))
-                ))
+                // "bun" or "bun file.js"
+                && ctx.positionals.first().is_none_or(|first| {
+                    options::DEFAULT_LOADERS.contains_key(bun_paths::extension(first))
+                }))
             // "bun [run] --filter/--workspaces/--parallel/--sequential": these
             // dispatch to their own runners right after argument parsing and
             // never reach the lazy load in `RunCommand::exec_with_cfg`. Loading

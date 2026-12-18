@@ -197,6 +197,7 @@ public:
     // as the env, which can outlive the JSC VM's client data.
     const ::BunVmHandleRef* vmHandle() const { return m_vmHandle.ptr(); }
 
+    // Relaxed: whoever may use what the VM left behind has already synchronized with its exit.
     bool isVMDestroyed() const { return m_isVMDestroyed->load(std::memory_order_relaxed); }
 
     const Box<HashCountedSet<const void*>> charactersOfAddons;

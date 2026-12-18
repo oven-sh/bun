@@ -122,6 +122,7 @@ In monorepos, Bun handles workspace dependencies specially:
 - **Workspace packages** — Symlinked directly to their source directories, not the store
 - **Workspace dependencies** — Can access other workspace packages in the monorepo
 - **External dependencies** — Installed in the isolated store
+- **One set of dependencies** — A package in `workspaces` has one `node_modules`. Bun resolves the peer dependencies of its dependencies from the workspace package and the root, not from the packages that depend on it
 - **Lifecycle scripts** — A workspace package's scripts run after every dependency is installed, so they can use the root's dependencies and executables
 
 ## Comparison with hoisted installs

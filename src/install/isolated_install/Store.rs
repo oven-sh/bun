@@ -26,6 +26,9 @@ pub struct Store {
     pub(crate) nodes: node::List,
     /// `node_modules/.bun/node_modules` names other than that of the entry's `node_id`.
     pub(crate) hidden_hoist_keys: Vec<entry::DependenciesItem>,
+    /// The workspaces that `--filter` or `bun install <pkgs>` left out and that an installed
+    /// package depends on, sorted, each with the first dependency on it.
+    pub(crate) unselected_members: Vec<(PackageID, DependencyID)>,
 }
 
 impl Drop for Store {

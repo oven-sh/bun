@@ -357,9 +357,7 @@ impl<'a> Installer<'a> {
         if offline {
             self.summary.offline_misses.push(pkg_id);
         }
-        if let Some(dep_id) = self.store.dep_id(entry_id)
-            && !self.manager().is_package_required(dep_id, pkg_id)
-        {
+        if !self.is_required(entry_id) {
             self.leave_out_entry(entry_id);
             return;
         }
@@ -561,6 +559,21 @@ impl<'a> Installer<'a> {
 
     fn is_member(&self, entry_id: StoreEntryId) -> bool {
         self.resolution(entry_id).tag == ResolutionTag::Workspace
+    }
+
+    /// False if the install goes on without the entry's package when its download or a script
+    /// fails.
+    pub(crate) fn is_required(&self, entry_id: StoreEntryId) -> bool {
+        let Some(dep_id) = self.store.dep_id(entry_id) else {
+            return true;
+        };
+        let pkg_id = self.store.pkg_id(entry_id);
+        let unselected = &self.store.unselected_members;
+        let dep_id = match unselected.binary_search_by_key(&pkg_id, |member| member.0) {
+            Ok(member) => unselected[member].1,
+            Err(_) => dep_id,
+        };
+        self.manager().is_package_required(dep_id, pkg_id)
     }
 
     /// Main thread, once every task is done. A member's scripts can write the files of its bins.

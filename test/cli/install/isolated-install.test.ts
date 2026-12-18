@@ -38,7 +38,7 @@ import {
 } from "harness";
 import { createRequire } from "module";
 import { tmpdir } from "os";
-import { basename, dirname, join } from "path";
+import { basename, dirname, join, relative } from "path";
 import { installEnv, TestRegistry } from "registry";
 import { pathToFileURL } from "url";
 import { SimpleRegistry } from "./simple-dummy-registry";
@@ -2725,6 +2725,29 @@ describe.concurrent("lifecycle scripts of workspace members", () => {
       members: { app: { lib: "workspace:*" }, lib: { other: "workspace:*" }, other: { lib: "workspace:*" } },
     },
   ])("--filter: run after the scripts of $shape that the member depends on", async ({ members }) => {
+    const packageDir = await installMembers(members, { packages: ["packages/*"] }, ["--filter", "app"]);
+
+    expect(await file(join(packageDir, "packages", "app", "built.txt")).text()).toBe("built");
+  });
+
+  // `catalog:` is not a link to the member's folder only, as `workspace:` is: with or without --filter, the
+  // dependent waits.
+  test.each([
+    {
+      shape: "is its only dependent",
+      members: { app: { lib: "catalog:" }, lib: {} },
+    },
+    {
+      shape: "comes after a workspace: dependency on the member",
+      members: { aaa: { lib: "workspace:*" }, app: { lib: "catalog:" }, lib: {} },
+    },
+  ])("run after the scripts of a member that a catalog: dependency resolves to: $shape", async ({ members }) => {
+    const packageDir = await installMembers(members, { packages: ["packages/*"], catalog: { lib: "^1.0.0" } }, []);
+
+    expect(await file(join(packageDir, "packages", "app", "built.txt")).text()).toBe("built");
+  });
+
+  async function installMembers(members: Record<string, object>, workspaces: object, packages: string[]) {
     const scripts: Record<string, string | undefined> = {
       app: "cp ../lib/built.txt built.txt",
       lib: `${bunExe()} build.js`,
@@ -2733,7 +2756,7 @@ describe.concurrent("lifecycle scripts of workspace members", () => {
     const { packageDir } = await registry.createTestDir({
       bunfigOpts: { linker: "isolated" },
       files: {
-        "package.json": JSON.stringify({ name: "root", workspaces: ["packages/*"] }),
+        "package.json": JSON.stringify({ name: "root", workspaces }),
         "packages/lib/build.js": build,
         ...Object.fromEntries(
           Object.entries(members).map(([name, dependencies]) => [
@@ -2749,10 +2772,9 @@ describe.concurrent("lifecycle scripts of workspace members", () => {
       },
     });
 
-    await runBunInstall(installEnv(packageDir), packageDir, { packages: ["--filter", "app"] });
-
-    expect(await file(join(packageDir, "packages", "app", "built.txt")).text()).toBe("built");
-  });
+    await runBunInstall(installEnv(packageDir), packageDir, { packages });
+    return packageDir;
+  }
 
   test("a failing script fails the install and keeps the member", async () => {
     const { packageDir } = await registry.createTestDir({
@@ -4068,6 +4090,340 @@ describe.concurrent("a registry package and a workspace that has a peer dependen
     expect(store.filter(entry => entry.startsWith("one-range-dep@"))).toEqual(["one-range-dep@1.0.0"]);
   });
 });
+
+// A project for the two blocks below: workspaces in `packages/*`, and a registry that serves `packages`.
+async function workspacesWithRegistry(
+  packages: { name: string; version: string }[],
+  members: Record<string, object>,
+  root: object = {},
+  bunfig = "",
+) {
+  const tarballs = new Map<string, Uint8Array>();
+  for (const manifest of packages) {
+    const archive = new Bun.Archive({ "package/package.json": JSON.stringify(manifest) }, { compress: "gzip" });
+    tarballs.set(`/${manifest.name}-${manifest.version}.tgz`, await archive.bytes());
+  }
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const { origin, pathname } = new URL(req.url);
+      const tarball = tarballs.get(pathname);
+      if (tarball) return new Response(tarball);
+      const versions = packages
+        .filter(manifest => `/${manifest.name}` === pathname)
+        .map(manifest => {
+          const tarball = `${origin}/${manifest.name}-${manifest.version}.tgz`;
+          return [manifest.version, { ...manifest, dist: { tarball } }] as const;
+        });
+      if (versions.length === 0) return new Response("not found", { status: 404 });
+      return Response.json({
+        name: pathname.slice(1),
+        "dist-tags": { latest: versions.at(-1)![0] },
+        versions: Object.fromEntries(versions),
+      });
+    },
+  });
+  const dirs: Disposable[] = [];
+  // Each checkout has its own cache. The names in the store do not depend on the checkout.
+  function checkout() {
+    const dir = tempDir("isolated-workspace-dependencies", {
+      "package.json": JSON.stringify({ name: "root", workspaces: ["packages/*"], ...root }),
+      "bunfig.toml": `[install]\nlinker = "isolated"\nregistry = "${server.url.href}"\n${bunfig}`,
+      ...Object.fromEntries(
+        Object.entries(members).map(([name, json]) => [
+          `packages/${name}/package.json`,
+          JSON.stringify({ name, ...json }),
+        ]),
+      ),
+    });
+    dirs.push(dir);
+    const cwd = realpathSync(String(dir));
+    return {
+      cwd,
+      async run(...args: string[]) {
+        await using proc = spawn({
+          cmd: [bunExe(), ...args],
+          cwd,
+          env: installEnv(cwd),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        const errors = stderr.split("\n").filter(line => line.includes("error:"));
+        // A command that fails shows what it printed.
+        const output = exitCode === 0 ? "" : stdout + stderr;
+        expect({ errors, output, exitCode }).toEqual({ errors: [], output: "", exitCode: 0 });
+        // With `--verbose`, the peer dependencies that got a version out of their range.
+        const warnings = stderr.split("\n").filter(line => line.includes("incorrect peer dependency"));
+        return { stdout, warnings: warnings.sort() };
+      },
+      // Where every link goes, in every `node_modules` of the project and of the store: the root's, the fallback
+      // `node_modules/.bun/node_modules`, each store entry's and each workspace's.
+      async links() {
+        const store = join(cwd, "node_modules", ".bun");
+        const folders = [
+          "node_modules",
+          ...(await readdirSorted(store)).map(entry => join("node_modules", ".bun", entry, "node_modules")),
+          ...Object.keys(members).map(name => join("packages", name, "node_modules")),
+          join("outside", "node_modules"),
+        ].map(folder => folder.replaceAll("\\", "/").replace("/.bun/node_modules/node_modules", "/.bun/node_modules"));
+        const links: Record<string, Record<string, string>> = {};
+        for (const folder of folders) {
+          if (!existsSync(join(cwd, folder))) continue;
+          for (const name of await readdirSorted(join(cwd, folder))) {
+            const link = join(cwd, folder, name);
+            if (!lstatSync(link).isSymbolicLink()) continue;
+            (links[folder] ??= {})[name] = relative(cwd, realpathSync(link)).replaceAll("\\", "/");
+          }
+        }
+        return links;
+      },
+    };
+  }
+  return {
+    ...checkout(),
+    checkout,
+    [Symbol.dispose]() {
+      server.stop(true);
+      for (const dir of dirs) dir[Symbol.dispose]();
+    },
+  };
+}
+
+// A workspace in the root's `workspaces` is one folder with one `node_modules`. Its dependencies are resolved once,
+// below the root, whatever depends on the workspace. `--filter` installs a workspace that it leaves out when a
+// selected package depends on it.
+describe.concurrent("the dependencies of a workspace that other packages depend on", () => {
+  const manifests = [
+    { name: "ui", version: "8.0.0" },
+    { name: "ui", version: "9.0.0" },
+    { name: "forms", version: "1.0.0", dependencies: { ui: "^8.0.0" } },
+    { name: "widget", version: "1.0.0", peerDependencies: { ui: "^8.0.0" } },
+    { name: "risk", version: "1.0.0", peerDependencies: { ui: "^9.0.0" } },
+    // 11.0.0 of the workspace is out of the range.
+    { name: "access", version: "1.0.0", peerDependencies: { ui: "^9.0.0", risk: "1.0.0", onboarding: "^9.0.0" } },
+    // Its `ob` is a registry package, not what a workspace calls `ob`.
+    { name: "ob", version: "1.0.0" },
+    { name: "uses-ob", version: "1.0.0", dependencies: { ob: "1.0.0" } },
+  ];
+  const onboarding = { version: "11.0.0", dependencies: { forms: "^1.0.0", widget: "^1.0.0" } };
+  // The `ui` of the one `widget` in the store, which is the `widget` that `folder` links.
+  function widgetOf(links: Record<string, Record<string, string>>, folder = "packages/onboarding") {
+    const entries = Object.keys(links).filter(entry => entry.startsWith("node_modules/.bun/widget@"));
+    expect(entries.map(entry => `${entry}/widget`)).toEqual([links[`${folder}/node_modules`].widget]);
+    return links[entries[0]].ui;
+  }
+
+  test.each([
+    {
+      edge: "a peer dependency that its version does not satisfy",
+      app: { access: "1.0.0" },
+      root: {},
+      dependent: "node_modules/.bun/access@",
+    },
+    {
+      edge: "a catalog: dependency",
+      app: { onboarding: "catalog:", ui: "9.0.0" },
+      root: { workspaces: { packages: ["packages/*"], catalog: { onboarding: "^11.0.0" } } },
+      dependent: "packages/app/",
+    },
+    {
+      edge: "a dist-tag that only the workspace can satisfy",
+      app: { onboarding: "latest", ui: "9.0.0" },
+      root: {},
+      dependent: "packages/app/",
+    },
+  ])("$edge on the workspace adds no store entry", async ({ app, root, dependent }) => {
+    using project = await workspacesWithRegistry(manifests, { app: { dependencies: app }, onboarding }, root);
+
+    await project.run("install");
+
+    const fresh = await project.links();
+    expect(widgetOf(fresh)).toBe("node_modules/.bun/ui@8.0.0/node_modules/ui");
+    const linksIt = Object.keys(fresh).find(folder => folder.startsWith(dependent))!;
+    expect(fresh[linksIt].onboarding).toBe("packages/onboarding");
+
+    expect((await project.run("install")).stdout).toContain("(no changes)");
+    expect(await project.links()).toEqual(fresh);
+
+    await rm(join(project.cwd, "node_modules"), { recursive: true, force: true });
+    await rm(join(project.cwd, "packages", "onboarding", "node_modules"), { recursive: true, force: true });
+    await project.run("install");
+    expect(await project.links()).toEqual(fresh);
+  });
+
+  test.each([
+    {
+      edge: "a registry package has it as a peer dependency",
+      members: { app: { dependencies: { access: "1.0.0" } }, onboarding },
+    },
+    {
+      edge: "a workspace with another version of its peer depends on it",
+      members: { app: { dependencies: { onboarding: "workspace:*", ui: "9.0.0" } }, onboarding },
+    },
+    {
+      edge: "a workspace that sorts after it depends on it, and their dependencies are hoisted to the root",
+      members: { zapp: { dependencies: { onboarding: "workspace:*", ui: "9.0.0" } }, onboarding },
+      bunfig: `publicHoistPattern = ["ui"]\n`,
+    },
+    {
+      edge: "a workspace that sorts before it depends on it, and their dependencies are hoisted to the root",
+      members: { app: { dependencies: { onboarding: "workspace:*", ui: "9.0.0" } }, onboarding },
+      bunfig: `publicHoistPattern = ["ui"]\n`,
+    },
+    {
+      edge: "two dependencies name it differently",
+      members: { app: { dependencies: { access: "1.0.0", ob: "workspace:onboarding@*" } }, onboarding },
+    },
+    {
+      edge: "a dependent names it twice, and both names are hoisted to the root",
+      members: { app: { dependencies: { onboarding: "workspace:*", ob: "workspace:onboarding@*" } }, onboarding },
+      bunfig: `publicHoistPattern = ["ob", "onboarding"]\n`,
+    },
+    {
+      edge: "a registry package has the name that a dependent calls it",
+      members: { app: { dependencies: { ob: "workspace:onboarding@*", "uses-ob": "1.0.0" } }, onboarding },
+    },
+    {
+      edge: "only the root depends on it",
+      members: { onboarding },
+      root: { dependencies: { onboarding: "workspace:*" } },
+    },
+    {
+      edge: "the root, which is left out, provides a peer of its dependencies",
+      members: { app: { dependencies: { access: "1.0.0" } }, onboarding },
+      root: { dependencies: { ui: "9.0.0" } },
+      ui: "9.0.0",
+    },
+  ])("--filter links it like an install of every workspace: $edge", async ({ members, root, bunfig, ui }) => {
+    using project = await workspacesWithRegistry(manifests, members, root, bunfig);
+    const selected = Object.keys(members).find(name => name !== "onboarding") ?? "root";
+
+    const { warnings } = await project.run("install", "--verbose", "--filter", selected);
+    const filtered = await project.links();
+    // `bun prune` keeps what an install of every workspace links.
+    await project.run("prune");
+    const pruned = await project.links();
+    const next = await project.run("install");
+
+    const everything = project.checkout();
+    const fresh = await everything.run("install", "--verbose");
+    const full = await everything.links();
+    // A filter that leaves the root out does not link the root's own dependencies.
+    const selectedOnly = structuredClone(full);
+    if (selected !== "root") {
+      for (const name in root?.dependencies) delete selectedOnly.node_modules[name];
+      if (Object.keys(selectedOnly.node_modules ?? {}).length === 0) delete selectedOnly.node_modules;
+    }
+    expect({ filtered, pruned, kept: await project.links() }).toEqual({
+      filtered: selectedOnly,
+      pruned: selectedOnly,
+      kept: full,
+    });
+    expect(next.stdout).toContain("(no changes)");
+    expect(warnings).toEqual(fresh.warnings);
+    expect(widgetOf(full)).toBe(`node_modules/.bun/ui@${ui ?? "8.0.0"}/node_modules/ui`);
+  });
+
+  test("--filter gives a dependency of the workspace that has the workspace as a peer the workspace", async () => {
+    using project = await workspacesWithRegistry(
+      [
+        { name: "plugin", version: "1.0.0", peerDependencies: { onboarding: "^9.0.0" } },
+        { name: "onboarding", version: "9.0.0" },
+        { name: "legacy", version: "1.0.0", dependencies: { onboarding: "9.0.0" } },
+      ],
+      {
+        app: { dependencies: { onboarding: "workspace:*", legacy: "1.0.0" } },
+        onboarding: { version: "11.0.0", dependencies: { plugin: "1.0.0" } },
+      },
+    );
+
+    await project.run("install", "--filter", "app");
+    const filtered = await project.links();
+
+    const everything = project.checkout();
+    await everything.run("install");
+    expect(filtered).toEqual(await everything.links());
+    const plugin = Object.keys(filtered).find(entry => entry.startsWith("node_modules/.bun/plugin@"))!;
+    expect(filtered[plugin]).toEqual({ onboarding: "packages/onboarding" });
+  });
+
+  test("--filter gives a peer what the root provides, when the root is left out", async () => {
+    // `other` makes bun.lock record 8.0.0 for the peer of `widget`. In the store, the root's 9.0.0 is nearer.
+    using project = await workspacesWithRegistry(
+      manifests,
+      { app: { dependencies: { widget: "1.0.0" } }, other: { dependencies: { ui: "8.0.0" } } },
+      { dependencies: { ui: "9.0.0" } },
+    );
+
+    await project.run("install", "--filter", "app");
+    const filtered = await project.links();
+
+    const everything = project.checkout();
+    await everything.run("install");
+    const full = await everything.links();
+    const widget = dirname(full["packages/app/node_modules"].widget);
+    expect(full[widget]).toEqual({ ui: "node_modules/.bun/ui@9.0.0/node_modules/ui" });
+    expect([filtered["packages/app/node_modules"], filtered[widget]]).toEqual([
+      full["packages/app/node_modules"],
+      full[widget],
+    ]);
+  });
+
+  // It has no `workspaces` entry, so nothing below the root owns its dependencies: every dependency on it does.
+  test("a workspace: path outside the root's workspaces keeps the peers of its workspace: dependent", async () => {
+    using project = await workspacesWithRegistry(manifests, {
+      app: { dependencies: { access: "1.0.0", onboarding: "workspace:../../outside" } },
+    });
+    await write(join(project.cwd, "outside", "package.json"), JSON.stringify({ name: "onboarding", ...onboarding }));
+
+    await project.run("install");
+
+    const links = await project.links();
+    const widget = links["outside/node_modules"].widget;
+    expect(links[dirname(widget)]).toEqual({ ui: "node_modules/.bun/ui@8.0.0/node_modules/ui" });
+    expect(links["outside/node_modules"].forms).toBe("node_modules/.bun/forms@1.0.0/node_modules/forms");
+  });
+});
+
+// The other direction: the version of the workspace satisfies the range, so the dependency is recorded as one on
+// the workspace, but in the store an ancestor provides a registry package of that name. That package has a peer, so
+// it is not one copy for every dependent.
+test.concurrent(
+  "a peer dependency that a workspace satisfies and a registry package provides follows each dependent",
+  async () => {
+    using project = await workspacesWithRegistry(
+      [
+        { name: "ui", version: "8.0.0" },
+        { name: "ui", version: "9.0.0" },
+        { name: "onboarding", version: "8.0.0", peerDependencies: { ui: "*" } },
+        { name: "access", version: "1.0.0", peerDependencies: { onboarding: "^9.0.0" } },
+      ],
+      {
+        onboarding: { version: "9.0.0" },
+        nine: { dependencies: { access: "1.0.0", onboarding: "8.0.0", ui: "9.0.0" } },
+        eight: { dependencies: { access: "1.0.0", onboarding: "8.0.0", ui: "8.0.0" } },
+      },
+    );
+
+    await project.run("install");
+
+    // The `ui` of the `onboarding` that the app's `access` loads.
+    const ui = (links: Record<string, Record<string, string>>, app: string) => {
+      const access = dirname(links[`packages/${app}/node_modules`].access);
+      return links[dirname(links[access].onboarding)].ui;
+    };
+    const fresh = await project.links();
+    expect({ nine: ui(fresh, "nine"), eight: ui(fresh, "eight") }).toEqual({
+      nine: "node_modules/.bun/ui@9.0.0/node_modules/ui",
+      eight: "node_modules/.bun/ui@8.0.0/node_modules/ui",
+    });
+
+    await rm(join(project.cwd, "node_modules"), { recursive: true, force: true });
+    await project.run("install");
+    expect(await project.links()).toEqual(fresh);
+  },
+);
 
 describe.concurrent("existing node_modules, missing node_modules/.bun", () => {
   test("root and workspace node_modules are reset", async () => {

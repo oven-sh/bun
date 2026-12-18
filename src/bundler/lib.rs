@@ -107,8 +107,11 @@ pub(crate) fn cheap_prefix_normalizer<'a>(prefix: &'a [u8], suffix: &'a [u8]) ->
             suffix,
         ];
     }
-    if bun_paths::has_trailing_sep(prefix) && bun_paths::has_leading_sep(suffix) {
-        return [prefix, &suffix[1..]];
+    if bun_paths::has_trailing_sep(prefix)
+        && let [first, rest @ ..] = suffix
+        && bun_paths::is_sep(*first)
+    {
+        return [prefix, rest];
     }
     [prefix, bun_paths::without_leading_dot_slash(suffix)]
 }

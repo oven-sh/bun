@@ -2444,15 +2444,11 @@ impl<'a> Source<'a> {
     }
 
     pub fn is_web_assembly(&self) -> bool {
-        if self.contents.len() < 4 {
+        let Some(&magic) = self.contents.first_chunk::<4>() else {
             return false;
-        }
+        };
 
-        let bytes = u32::from_ne_bytes(
-            self.contents[0..4]
-                .try_into()
-                .expect("infallible: size matches"),
-        );
+        let bytes = u32::from_ne_bytes(magic);
         bytes == 0x6d73_6100 // "\0asm"
     }
 
@@ -2530,11 +2526,9 @@ impl<'a> Source<'a> {
 
         let text = &self.contents[loc.i()..];
 
-        if text.is_empty() {
+        let Some(&quote) = text.first() else {
             return Range::NONE;
-        }
-
-        let quote = text[0];
+        };
 
         if quote == b'"' || quote == b'\'' {
             let mut i: usize = 1;

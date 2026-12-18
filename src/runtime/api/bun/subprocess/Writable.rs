@@ -118,7 +118,7 @@ impl Writable {
             Stdio::Memfd(_file) => Ok(Writable::Memfd { _file }),
             Stdio::Fd(fd) => Ok(Writable::Fd(fd)),
             Stdio::Inherit => Ok(Writable::Inherit),
-            Stdio::Path(_) | Stdio::File(_) | Stdio::Ignore => Ok(Writable::Ignore),
+            Stdio::Path(_) | Stdio::Ignore => Ok(Writable::Ignore),
             Stdio::Ipc | Stdio::Capture => Ok(Writable::Ignore),
             // Rejected at i < 3 in Stdio::extract(); stdin never sees this.
             Stdio::SocketFd => unreachable!("SocketFd at stdin"),

@@ -390,8 +390,7 @@ impl ShellSubprocess {
             | Stdio::ReadableStream(_)
             | Stdio::FileSlice(_)
             | Stdio::SocketFd
-            | Stdio::Dup2(_)
-            | Stdio::File(_) => {
+            | Stdio::Dup2(_) => {
                 unreachable!("the shell pipes stdin from a blob only")
             }
             #[cfg(any(target_os = "linux", target_os = "android"))]

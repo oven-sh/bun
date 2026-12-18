@@ -41,8 +41,6 @@ pub(crate) enum Stdio {
     Blob(webcore::blob::Any),
     #[cfg(any(target_os = "linux", target_os = "android"))]
     Memfd(sys::File),
-    /// Opened for the child, as its stdin.
-    File(sys::File),
     Pipe,
     /// Like `Pipe` at indices >= 3, but the parent end of the socketpair is
     /// stored as `ExtraPipe::UnownedFd` so `Subprocess::finalize_streams`
@@ -231,7 +229,6 @@ impl Stdio {
             Self::Fd(fd) => SpawnOptionsStdio::Pipe(*fd),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Self::Memfd(memfd) => SpawnOptionsStdio::Pipe(memfd.handle()),
-            Self::File(file) => SpawnOptionsStdio::Pipe(file.handle()),
             Self::Path(pathlike) => {
                 SpawnOptionsStdio::Path(pathlike.slice().to_vec().into_boxed_slice())
             }
@@ -487,7 +484,6 @@ impl Stdio {
             return self.extract_blob(global, blob, i);
         };
         match part.map_err(|err| global.throw_value(err.to_js(global)))? {
-            PartForChild::File(file) => *self = Stdio::File(file),
             PartForChild::Bytes(bytes) => {
                 return self.extract_blob(global, webcore::blob::Any::from_owned_slice(bytes), i);
             }

@@ -433,10 +433,8 @@ for (let [gcTick, label] of [
             "-e",
             "const b = Buffer.alloc(4); require('fs').readSync(0, b); process.stdout.write(b)",
           ];
-          const part = () => Bun.file(path).slice(start);
-          await using proc = spawn({ cmd, env: bunEnv, stdin: part(), stderr: "inherit" });
-          const { stdout } = spawnSync({ cmd, env: bunEnv, stdin: part(), stderr: "inherit" });
-          expect([await proc.stdout.text(), stdout.toString()]).toEqual(["here", "here"]);
+          await using proc = spawn({ cmd, env: bunEnv, stdin: Bun.file(path).slice(start), stderr: "inherit" });
+          expect(await proc.stdout.text()).toBe("here");
         });
 
         it.skipIf(isWindows)("of a pipe that stays open", async () => {

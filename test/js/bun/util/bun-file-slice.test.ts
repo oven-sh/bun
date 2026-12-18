@@ -34,6 +34,7 @@ const readers: Record<string, (part: Blob, target: string) => Promise<string | n
   "text()": part => part.text(),
   "stream()": part => Bun.readableStreamToText(part.stream()),
   "Response": part => new Response(part).text(),
+  "Response.body": part => Bun.readableStreamToText(new Response(part).body!),
   "size": async part => part.size,
 };
 

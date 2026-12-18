@@ -9237,9 +9237,11 @@ JSValue BunPlugin::OnLoad::run(JSC::JSGlobalObject* globalObject, const String& 
         auto* module = dynamicDowncast<JSC::CyclicModuleRecord>(entry->record());
         return module && module->status() < JSC::CyclicModuleRecord::Status::Evaluating;
     };
+    auto* graph = Bun::moduleGraphOfLoader(globalObject, matches.loader);
+    auto& answers = Bun::answersForImportsOf(defaultGlobalObject(globalObject), graph);
     if (matches.loader && isAwaitingEvaluation(key)) {
-        auto found = answersForImports.find(key);
-        if (found != answersForImports.end() && found->value.loader == matches.loader) {
+        auto found = answers.find(key);
+        if (found != answers.end() && found->value.timesCleared == timesCleared) {
             JSValue answer = found->value.answer.get();
             auto* promise = answer ? dynamicDowncast<JSPromise>(answer) : nullptr;
             // A require() can't wait for a pending promise. Another call may answer at once.
@@ -9255,13 +9257,19 @@ JSValue BunPlugin::OnLoad::run(JSC::JSGlobalObject* globalObject, const String& 
     JSValue answer = ask(globalObject, matches, jsUndefined());
     RETURN_IF_EXCEPTION(scope, {});
     if (matches.isForImport && matches.loader) {
-        // Modules that never ran leave their answers behind.
-        if (WTF::isPowerOfTwo(answersForImports.size())) {
-            answersForImports.removeIf([&](auto& other) {
-                return other.value.loader != matches.loader || !isAwaitingEvaluation(other.key);
-            });
+        JSC::JSCell* owner = graph ? static_cast<JSC::JSCell*>(graph) : defaultGlobalObject(globalObject);
+        AnswerForImport kept;
+        kept.answer.setWithoutWriteBarrier(answer);
+        kept.next = matches.next;
+        kept.timesCleared = timesCleared;
+        {
+            Locker locker { owner->cellLock() };
+            // Modules that never ran leave their answers behind.
+            if (WTF::isPowerOfTwo(answers.size()))
+                answers.removeIf([&](auto& other) { return !isAwaitingEvaluation(other.key); });
+            answers.set(key.isolatedCopy(), WTF::move(kept));
         }
-        answersForImports.set(key.isolatedCopy(), AnswerForImport { matches.loader, JSC::Strong<JSC::Unknown> { vm, answer }, matches.next });
+        vm.writeBarrier(owner, answer);
     }
     return answer;
 }

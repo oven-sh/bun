@@ -66,6 +66,7 @@ public:
     void setRequireCache(JSC::VM& vm, JSC::JSValue cache) { m_requireCache.set(vm, this, cache); }
 
     Zig::BunPlugin::OnLoad::KeysOfFileURLs keysOfFileURLs;
+    Zig::BunPlugin::OnLoad::AnswersForImports answersForImports; // cellLock()
 
     // The linked wrapper function of a CommonJS module this graph evaluated (ModuleGraphState::commonJSWrappers).
     void keepCommonJSWrapper(JSC::VM&, JSC::CodeBlock*);
@@ -150,6 +151,8 @@ JSC::JSObject* currentModuleGraphFrame(Zig::GlobalObject*);
 // `graph` null: the global object's.
 JSC::JSMap* requireMapOf(Zig::GlobalObject*, JSModuleGraph*);
 Zig::BunPlugin::OnLoad::KeysOfFileURLs& keysOfFileURLsOf(Zig::GlobalObject*, JSModuleGraph*);
+Zig::BunPlugin::OnLoad::AnswersForImports& answersForImportsOf(Zig::GlobalObject*, JSModuleGraph*);
+void forgetAnswerForImport(Zig::GlobalObject*, JSModuleGraph*, const String& key);
 // Throws ERR_INVALID_STATE once the graph (null: none) is disposed.
 void throwIfModuleGraphDisposed(JSC::JSGlobalObject*, JSC::ThrowScope&, JSModuleGraph*);
 // As above (and returns null).

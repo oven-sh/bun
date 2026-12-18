@@ -7,6 +7,7 @@
 #include <JavaScriptCore/Strong.h>
 #include <JavaScriptCore/Weak.h>
 #include <JavaScriptCore/WeakInlines.h>
+#include <JavaScriptCore/WriteBarrier.h>
 #include <wtf/ListHashSet.h>
 #include "helpers.h"
 
@@ -196,11 +197,15 @@ public:
 
         // A require() can ask for a module that an import has asked for and that has not run yet. It gets the same answer, so that the callbacks run once.
         struct AnswerForImport {
-            JSC::JSModuleLoader* loader;
-            JSC::Strong<JSC::Unknown> answer;
-            size_t next;
+            JSC::WriteBarrier<JSC::Unknown> answer;
+            size_t next { 0 };
+            unsigned timesCleared { 0 };
         };
-        WTF::HashMap<String, AnswerForImport> answersForImports = {};
+        // Those of one loader. Its graph or the global object visits them. See Bun::answersForImportsOf(). Guarded by that owner's cellLock().
+        using AnswersForImports = WTF::HashMap<String, AnswerForImport>;
+        AnswersForImports answersForImports = {};
+        // An answer from before the callbacks were cleared doesn't count.
+        unsigned timesCleared { 0 };
 
         // A key that a file: URL with a query has been resolved to. An ES module runs anew for each query. Plugins and CommonJS go by the path.
         struct KeyOfFileURL {
@@ -213,12 +218,12 @@ public:
         KeysOfFileURLs keysOfFileURLs = {};
 
         // An import whose kept answer is `previous` goes on with `answer`, having asked `numberAsked` more callbacks.
-        void replaceAnswerForImport(JSC::VM& vm, const String& key, JSC::JSValue previous, JSC::JSValue answer, size_t numberAsked)
+        static void replaceAnswerForImport(JSC::VM& vm, AnswersForImports& answers, JSC::JSCell* owner, const String& key, JSC::JSValue previous, JSC::JSValue answer, size_t numberAsked)
         {
-            auto found = answersForImports.find(key);
-            if (found == answersForImports.end() || found->value.answer.get() != previous)
+            auto found = answers.find(key);
+            if (found == answers.end() || found->value.answer.get() != previous)
                 return;
-            found->value.answer.set(vm, answer);
+            found->value.answer.set(vm, owner, answer);
             found->value.next += numberAsked;
         }
 
@@ -235,7 +240,7 @@ public:
         void clearKeepingBodyMocks()
         {
             Base::clear();
-            answersForImports.clear();
+            ++timesCleared;
             virtualModules = nullptr;
             mustDoExpensiveRelativeLookup = false;
             displacedPreloadModuleMocks.clear();

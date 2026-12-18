@@ -4457,6 +4457,82 @@ describe.concurrent("onLoad is called once for a module that an import and a req
     });
   }
 
+  // Each graph has modules of its own, so importing slow.mjs there is one more call.
+  for (const [imported, calls] of [
+    ["slow.mjs", 2],
+    ["other.mjs", 1],
+  ] as const) {
+    it(`if a Bun.ModuleGraph imports ${imported} between the two`, async () => {
+      const result = await run({
+        ...files,
+        "main.mjs": `
+          Bun.plugin({ name: "other", setup(build) {
+            build.onLoad({ filter: /other\\.mjs$/ }, () => ({ contents: "export const other = 1;", loader: "js" }));
+          } });
+          ${sync}
+          await globalThis.imported;
+        `,
+        "other.mjs": `throw new Error("the plugin has the source");`,
+        "requires.cjs": `
+          globalThis.imported = new Bun.ModuleGraph().import(__dirname + "/${imported}");
+          ${requires}
+        `,
+      });
+      expect(result.stdout.filter(line => line === "onLoad")).toHaveLength(calls);
+      expect(result.stdout).toContain("required 1");
+      expect({ stderr: result.stderr, exitCode: result.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    });
+  }
+
+  // Called again, onLoad() would answer the require() with a promise, which it can't wait for.
+  it("if a Bun.ModuleGraph imports the same modules at the same time", async () => {
+    const result = await run({
+      ...files,
+      "main.mjs": `
+        Bun.plugin({ name: "answers", setup(build) {
+          const answer = (filter, contents) => build.onLoad({ filter }, () => ({ contents, loader: "js" }));
+          answer(/index\\.mjs$/, 'import "./requires.cjs"; import "./slow.mjs";');
+          answer(/requires\\.cjs$/, 'console.log("required", require("./slow.mjs").slow);');
+          build.onLoad({ filter: /slow\\.mjs$/ }, async () => { console.log("onLoad"); await 1; return ${source}; });
+        } });
+        const path = import.meta.dir + "/index.mjs";
+        await Promise.all([import(path), new Bun.ModuleGraph().import(path)]);
+      `,
+      "requires.cjs": "",
+    });
+    expect({ ...result, stdout: result.stdout.toSorted() }).toEqual({
+      stdout: ["onLoad", "onLoad", "required 1", "required 1", "slow runs", "slow runs"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("and keeps no Bun.ModuleGraph alive whose import never ends", async () => {
+    const names = Array.from({ length: 40 }, (_, i) => `never${i}.mjs`);
+    const result = await run({
+      ...Object.fromEntries(names.map(name => [name, ""])),
+      "main.mjs": `
+        import { heapStats } from "bun:jsc";
+        let calls = 0;
+        Bun.plugin({ name: "never", setup(build) {
+          build.onLoad({ filter: /never\\d+\\.mjs$/ }, async () => {
+            calls++;
+            await new Promise(() => {});
+          });
+        } });
+        (() => {
+          for (const name of ${JSON.stringify(names)}) new Bun.ModuleGraph().import(import.meta.dir + "/" + name);
+        })();
+        for (let i = 0; i < 5; i++) {
+          await Bun.sleep(1);
+          Bun.gc(true);
+        }
+        console.log(calls, heapStats().objectTypeCounts.ModuleGraph < 10);
+      `,
+    });
+    expect(result).toEqual({ stdout: ["40 true"], stderr: "", exitCode: 0 });
+  });
+
   it("if every callback declines after a promise", async () => {
     const slow = `console.log("slow runs"); export const slow = 2;`;
     const second = `() => { console.log("second"); }`;

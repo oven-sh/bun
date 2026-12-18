@@ -1639,14 +1639,17 @@ static JSValue didFulfillPendingVirtualModule(Zig::GlobalObject* globalObject, P
         }
 
         // A require() gets the answer that the import gets in the end. While a callback runs, and after one threw, that is the promise for the module.
-        auto& plugins = globalObject->onLoadPlugins;
+        JSValue graphOfFetch = pendingModule->internalField(PendingVirtualModuleResult::ModuleGraph).get();
+        auto* graph = graphOfFetch ? uncheckedDowncast<Bun::JSModuleGraph>(graphOfFetch) : nullptr;
+        auto& answers = Bun::answersForImportsOf(globalObject, graph);
+        JSCell* owner = graph ? static_cast<JSCell*>(graph) : globalObject;
         WTF::String key = asString(pendingModule->internalField(0).get())->value(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         JSValue settled = pendingModule->internalField(PendingVirtualModuleResult::OnLoadPromise).get();
-        plugins.replaceAnswerForImport(vm, key, settled, pendingModule->internalPromise(), 0);
+        BunPlugin::OnLoad::replaceAnswerForImport(vm, answers, owner, key, settled, pendingModule->internalPromise(), 0);
         value = BunPlugin::OnLoad::ask(globalObject, matches, value);
         RETURN_IF_EXCEPTION(scope, {});
-        plugins.replaceAnswerForImport(vm, key, pendingModule->internalPromise(), value, matches.next);
+        BunPlugin::OnLoad::replaceAnswerForImport(vm, answers, owner, key, pendingModule->internalPromise(), value, matches.next);
         if (auto* promise = value ? dynamicDowncast<JSC::JSPromise>(value) : nullptr) {
             waitForOnLoad(globalObject, pendingModule, promise, matches);
             RELEASE_AND_RETURN(scope, JSValue());

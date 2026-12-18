@@ -4148,6 +4148,9 @@ void GlobalObject::visitAdditionalChildrenInGCThread(Visitor& visitor)
     ASSERT_GC_OBJECT_INHERITS(thisObject, info());
 
     thisObject->m_aboutToBeNotifiedRejectedPromises.visit(thisObject, visitor);
+    Locker locker { thisObject->cellLock() };
+    for (auto& kept : thisObject->onLoadPlugins.answersForImports.values())
+        visitor.append(kept.answer);
 }
 
 DEFINE_VISIT_ADDITIONAL_CHILDREN_IN_GC_THREAD(GlobalObject);
@@ -4625,7 +4628,7 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     bool isFirstFetch = entry && entry->status() == EntryStatus::New;
     if (isFirstFetch && runsScript) {
         entry->setStatus(EntryStatus::Fetching);
-        plugins.answersForImports.remove(moduleKey);
+        Bun::forgetAnswerForImport(defaultGlobalObject(globalObject), Bun::moduleGraphOfLoader(globalObject, loader), moduleKey);
     }
 
     // Throw instead of returning a rejected promise, which would settle the entry's fetch promise for every load waiting on it.
@@ -5220,10 +5223,10 @@ JSC::JSValue GlobalObject::moduleLoaderEvaluate(JSGlobalObject* lexicalGlobalObj
     Bun::throwIfModuleGraphDisposed(lexicalGlobalObject, scope, graph);
     RETURN_IF_EXCEPTION(scope, {});
     noteModuleEvaluation(defaultGlobalObject(lexicalGlobalObject), moduleLoader);
-    if (auto& answers = defaultGlobalObject(lexicalGlobalObject)->onLoadPlugins.answersForImports; !answers.isEmpty() && key.isString()) [[unlikely]] {
+    if (!Bun::answersForImportsOf(defaultGlobalObject(lexicalGlobalObject), graph).isEmpty() && key.isString()) [[unlikely]] {
         WTF::String keyString = asString(key)->value(lexicalGlobalObject);
         RETURN_IF_EXCEPTION(scope, {});
-        answers.remove(keyString);
+        Bun::forgetAnswerForImport(defaultGlobalObject(lexicalGlobalObject), graph, keyString);
     }
     Bun::FileOfLoaderScope fileOfLoader(defaultGlobalObject(lexicalGlobalObject), graph);
     RELEASE_AND_RETURN(scope, moduleLoader->evaluateNonVirtual(lexicalGlobalObject, key, moduleRecordValue, WTF::move(scriptFetcher), sentValue, resumeMode));

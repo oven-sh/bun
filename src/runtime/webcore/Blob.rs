@@ -3686,7 +3686,8 @@ fn write_stream_of_itself(
     });
     let promise = task.promise.value();
     bytes.collect_for(
-        webcore::body::OnReceiveValue::WriteFile(task, WriteFileWaitFromLockedValueTask::then),
+        task,
+        WriteFileWaitFromLockedValueTask::then,
         stream.value(),
         cx,
     );

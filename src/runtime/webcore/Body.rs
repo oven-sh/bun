@@ -160,14 +160,14 @@ const _: () = assert!(size_of::<PendingValue>() < size_of::<ValueError>());
 /// Runs at most once, when the body resolves or fails. A function pointer lets `--trim` remove the callee.
 pub(crate) enum OnReceiveValue {
     RenderResponse(AnyRequestContextRef, fn(AnyRequestContextRef, &mut Value)),
-    WriteFile(
-        Box<WriteFileWaitFromLockedValueTask>,
-        fn(Box<WriteFileWaitFromLockedValueTask>, &mut Value) -> JsResult<()>,
-    ),
+    WriteFile(Box<WriteFileWaitFromLockedValueTask>, WriteFileThen),
 }
 
+pub(crate) type WriteFileThen =
+    fn(Box<WriteFileWaitFromLockedValueTask>, &mut Value) -> JsResult<()>;
+
 impl OnReceiveValue {
-    pub(crate) fn call(self, value: &mut Value) {
+    fn call(self, value: &mut Value) {
         match self {
             Self::RenderResponse(ctx, render) => render(ctx, value),
             Self::WriteFile(task, then) => {

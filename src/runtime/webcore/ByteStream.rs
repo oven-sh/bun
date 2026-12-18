@@ -10,7 +10,8 @@ use bun_ptr::OptionCellExt as _;
 use bun_sys::Error as SysError;
 
 use crate::generated_bindgen::readable_stream::js_BytesInternalReadableStreamSource;
-use crate::webcore::body::OnReceiveValue;
+use crate::webcore::blob::write_file::WriteFileWaitFromLockedValueTask;
+use crate::webcore::body::WriteFileThen;
 use crate::webcore::readable_stream::NativeRef;
 use crate::webcore::streams::{self, BufferAction, IntoArray};
 use crate::webcore::{DrainResult, SinkHandle, blob, readable_stream};
@@ -548,16 +549,17 @@ impl ByteStream {
         self.producer.take().close(None);
     }
 
-    /// `receiver` gets the whole content or the error of `stream`, which has not ended and has been locked for this.
+    /// `then` gets the whole content or the error of `stream`, which has not ended and has been locked for this.
     pub(crate) fn collect_for(
         self: &Source,
-        receiver: OnReceiveValue,
+        task: Box<WriteFileWaitFromLockedValueTask>,
+        then: WriteFileThen,
         stream: JSValue,
         cx: &bun_jsc::JsThread<'_>,
     ) {
         debug_assert!(!self.has_received_last_chunk.get());
         self.buffer_action
-            .set(Some(BufferAction::for_receiver(receiver, stream, cx)));
+            .set(Some(BufferAction::for_write(task, then, stream, cx)));
         self.signal_drained();
     }
 

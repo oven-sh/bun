@@ -19,7 +19,8 @@ use crate::generated_bindgen::sink::{
     ArrayBufferSinkStartOptions, SinkPath, js_ReadableSinkController as js,
 };
 use crate::webcore::blob::Any as AnyBlob;
-use crate::webcore::body::{OnReceiveValue, Value as BodyValue, ValueError};
+use crate::webcore::blob::write_file::WriteFileWaitFromLockedValueTask;
+use crate::webcore::body::{Value as BodyValue, ValueError, WriteFileThen};
 use crate::webcore::sink::{AnyControlledSink, ReadableSinkController};
 use crate::webcore::{AutoFlusher, ByteListPool};
 
@@ -1746,8 +1747,15 @@ pub(crate) struct BufferAction {
 
 enum BufferConsumer {
     Promise(BufferActionTag, JSPromiseStrong),
-    /// With the stream, which nothing else may hold. `None` once it has been called.
-    Receiver(Option<(OnReceiveValue, jsc::strong::Optional)>),
+    /// With the stream, which nothing else may hold. `None` once it has been called. Not an `OnReceiveValue`: dropping one can end a
+    /// request, so `--trim` could no longer remove the server.
+    Write(
+        Option<(
+            Box<WriteFileWaitFromLockedValueTask>,
+            WriteFileThen,
+            jsc::strong::Optional,
+        )>,
+    ),
 }
 
 #[repr(u8)]
@@ -1772,14 +1780,15 @@ impl BufferAction {
         (action, value)
     }
 
-    pub(crate) fn for_receiver(
-        receiver: OnReceiveValue,
+    pub(crate) fn for_write(
+        task: Box<WriteFileWaitFromLockedValueTask>,
+        then: WriteFileThen,
         stream: JSValue,
         cx: &bun_jsc::JsThread<'_>,
     ) -> Self {
         let stream = jsc::strong::Optional::create(stream, cx.global());
         Self {
-            consumer: BufferConsumer::Receiver(Some((receiver, stream))),
+            consumer: BufferConsumer::Write(Some((task, then, stream))),
             context: cx.context().id(),
         }
     }
@@ -1797,10 +1806,10 @@ impl BufferAction {
                 );
                 crate::dispatch::fold(settled);
             }
-            BufferConsumer::Receiver(receiver) => {
-                if let Some((receiver, _stream)) = receiver.take() {
+            BufferConsumer::Write(write) => {
+                if let Some((task, then, _stream)) = write.take() {
                     let content = core::mem::replace(blob, AnyBlob::from_owned_slice(Vec::new()));
-                    receiver.call(&mut BodyValue::from(content));
+                    crate::dispatch::fold(then(task, &mut BodyValue::from(content)));
                 }
             }
         }
@@ -1815,10 +1824,10 @@ impl BufferAction {
                 let settled = promise.swap().reject(global, Ok(err));
                 crate::dispatch::fold(settled);
             }
-            BufferConsumer::Receiver(receiver) => {
-                if let Some((receiver, _stream)) = receiver.take() {
+            BufferConsumer::Write(write) => {
+                if let Some((task, then, _stream)) = write.take() {
                     let err = ValueError::JSValue(jsc::strong::Optional::create(err, global));
-                    receiver.call(&mut BodyValue::Error(err));
+                    crate::dispatch::fold(then(task, &mut BodyValue::Error(err)));
                 }
             }
         }

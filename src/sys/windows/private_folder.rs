@@ -466,6 +466,19 @@ pub fn make_or_find(path: &[u8], must_be_new: bool) -> bool {
     true
 }
 
+/// Whether no other user can make something in the folder that `file` is in, unless they can replace `file` too.
+pub fn is_folder_as_closed_as(file: &[u8]) -> bool {
+    let Some(user) = User::current() else {
+        return false;
+    };
+    let alone_can_change = |path: &[u8]| {
+        let sharing = SHARE_ALL_BUT_DELETION | win32::FILE_SHARE_DELETE;
+        Folder::open_for(win32::READ_CONTROL, sharing, path)
+            .is_some_and(|handle| user.alone_has(RIGHTS_TO_CHANGE, handle.as_raw_handle()))
+    };
+    bun_paths::dirname(file).is_some_and(alone_can_change) || !alone_can_change(file)
+}
+
 pub struct TemporaryFolder {
     pub path: Vec<u8>,
     /// Whether it's the one that the environment names.

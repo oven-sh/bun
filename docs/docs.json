@@ -536,6 +536,7 @@
               "/guides/install/registry-scope",
               "/guides/install/azure-artifacts",
               "/guides/install/jfrog-artifactory",
+              "/guides/install/depot-packages",
               "/guides/install/trusted",
               "/guides/install/yarnlock",
               "/guides/install/from-npm-install-to-bun-install",

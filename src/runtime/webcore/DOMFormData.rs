@@ -80,7 +80,7 @@ impl Value {
         value: JsLocal<'a>,
         filename: Option<JsLocal<'a>>,
     ) -> Result<'a, Self> {
-        let Some(blob) = js_Blob::from_js(&value.to_js()).map(|it| Blob::new(it.dupe())) else {
+        let Some(blob) = js_Blob::from_js(&value.to_js()).map(|it| Blob::new_view_of(&it)) else {
             if filename.is_some() {
                 let message = format_args!("Expected argument to be a Blob.");
                 return Err(cx.heap.type_error(message));
@@ -161,7 +161,9 @@ impl DOMFormData {
                 + match value {
                     Value::String(string) => string.byte_length(),
                     Value::File(file) => {
-                        size_of::<File>() + size_of::<RefCountedBlob>() + file.blob.estimated_size()
+                        size_of::<File>()
+                            + size_of::<RefCountedBlob>()
+                            + Blob::estimated_size(&file.blob)
                     }
                 }
         });

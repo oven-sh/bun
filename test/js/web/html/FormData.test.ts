@@ -1,4 +1,5 @@
 import { setSyntheticAllocationLimitForTesting } from "bun:internal-for-testing";
+import { estimateShallowMemoryUsageOf } from "bun:jsc";
 import { describe, expect, it, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "path";
@@ -1306,5 +1307,102 @@ describe("USVString conversion of lone surrogates", () => {
     expect(formData.get("\u{1F600}")).toBe("emoji");
     expect(formData.getAll("\u{1F600}")).toEqual(["emoji"]);
     expect(formData.get("\uFFFD")).toBeNull();
+  });
+});
+
+describe("size that a file entry reports to the GC", () => {
+  const payloadSize = 1024 * 1024;
+
+  function multipartUpload() {
+    const upload = new FormData();
+    upload.append("file", new Blob([Buffer.alloc(payloadSize, "abc")]), "upload.bin");
+    return upload;
+  }
+
+  it.each(["Request", "Response"] as const)("parsed by %s#formData()", async bodyOwner => {
+    const parsed =
+      bodyOwner === "Request"
+        ? await new Request("http://example.com/", { method: "POST", body: multipartUpload() }).formData()
+        : await new Response(multipartUpload()).formData();
+
+    // The FormData counts the entry that it holds. That entry exists before `get()` makes a File.
+    expect(estimateShallowMemoryUsageOf(parsed)).toBeGreaterThan(payloadSize);
+    expect(estimateShallowMemoryUsageOf(parsed)).toBeLessThan(payloadSize * 2);
+
+    const file = parsed.get("file") as File;
+    expect(file.size).toBe(payloadSize);
+    expect(estimateShallowMemoryUsageOf(file)).toBeGreaterThan(payloadSize);
+    expect(estimateShallowMemoryUsageOf(file)).toBeLessThan(payloadSize * 2);
+  });
+
+  it("parsed from a raw multipart body", async () => {
+    const boundary = "----bun-test-boundary";
+    const body =
+      `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="file"; filename="upload.bin"\r\n` +
+      `Content-Type: application/octet-stream\r\n\r\n` +
+      Buffer.alloc(payloadSize, "A").toString() +
+      `\r\n--${boundary}--\r\n`;
+    const parsed = await new Request("http://example.com/", {
+      method: "POST",
+      headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
+      body,
+    }).formData();
+
+    const file = parsed.get("file") as File;
+    expect(file.size).toBe(payloadSize);
+    expect(estimateShallowMemoryUsageOf(file)).toBeGreaterThan(payloadSize);
+    expect(estimateShallowMemoryUsageOf(file)).toBeLessThan(payloadSize * 2);
+  });
+
+  it("a small parsed file is not charged more than its bytes", async () => {
+    const upload = new FormData();
+    upload.append("file", new Blob(["0123456789"]), "small.txt");
+    const file = (await new Response(upload).formData()).get("file") as File;
+    const empty = estimateShallowMemoryUsageOf(new Blob([]));
+    expect(estimateShallowMemoryUsageOf(file)).toBeGreaterThanOrEqual(empty + 10);
+    expect(estimateShallowMemoryUsageOf(file)).toBeLessThan(empty + 1024);
+  });
+
+  it("a parsed file counts its filename and its type", async () => {
+    const boundary = "----bun-test-boundary";
+    const filename = Buffer.alloc(4096, "n").toString();
+    const type = "application/x-" + Buffer.alloc(4096, "t").toString();
+    const body =
+      `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
+      `Content-Type: ${type}\r\n\r\n` +
+      Buffer.alloc(payloadSize, "A").toString() +
+      `\r\n--${boundary}--\r\n`;
+    const parsed = await new Response(body, {
+      headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
+    }).formData();
+
+    const file = parsed.get("file") as File;
+    expect(file.name).toBe(filename);
+    expect(file.type).toBe(type);
+    expect(estimateShallowMemoryUsageOf(file)).toBeGreaterThanOrEqual(payloadSize + filename.length + type.length);
+  });
+
+  it("a parsed entry appended to another FormData", async () => {
+    const parsed = await new Response(multipartUpload()).formData();
+
+    const forwarded = new FormData();
+    const empty = estimateShallowMemoryUsageOf(forwarded);
+    forwarded.append("file", parsed.get("file") as File);
+    expect(estimateShallowMemoryUsageOf(forwarded)).toBeGreaterThan(empty + payloadSize);
+    expect(estimateShallowMemoryUsageOf(forwarded)).toBeLessThan(empty + payloadSize * 2);
+  });
+
+  it("counts the filename that append() gave", () => {
+    const bytes = new Uint8Array(64 * 1024);
+    const filename = Buffer.alloc(4096, "n").toString();
+    const formData = new FormData();
+    formData.append("file", new Blob([bytes]), filename);
+    const file = formData.get("file") as File;
+    expect(file.name).toBe(filename);
+    expect(estimateShallowMemoryUsageOf(file)).toBeGreaterThanOrEqual(
+      estimateShallowMemoryUsageOf(new Blob([bytes])) + filename.length,
+    );
   });
 });

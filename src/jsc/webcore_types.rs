@@ -203,7 +203,6 @@ pub enum BlobInterface {
 /// `#[repr(transparent)]`, so `#[repr(C)]` field layout is unchanged.
 #[repr(C)]
 pub struct Blob {
-    pub reported_estimated_size: Cell<usize>,
     pub size: Cell<SizeType>,
     pub offset: Cell<SizeType>,
     /// Whether this is a slice of a file, whose `size` was asked for. The `size` of a whole file is what it had when somebody
@@ -228,7 +227,6 @@ pub struct Blob {
 impl Default for Blob {
     fn default() -> Self {
         Self {
-            reported_estimated_size: Cell::new(0),
             size: Cell::new(0),
             offset: Cell::new(0),
             is_file_slice: Cell::new(false),
@@ -284,23 +282,66 @@ const _: () = {
             unsafe { WrapperGuard::new(value, Bun__Bindgen__Blob__fromJSDirect(*value).cast()) }
         }
         fn to_js(self, global: &JSGlobalObject) -> JSValue {
-            // Heap-promote and hand
-            // ownership to the codegen wrapper. The S3File fast-path (different
-            // JS wrapper) is layered on by `bun_runtime`'s `BlobExt::into_js` for
-            // S3-backed blobs; lower-tier callers never construct S3 blobs.
+            // `BlobExt::into_js` in `bun_runtime` makes an `S3File` over an S3 store. This does not.
             Bun__Bindgen__Blob__create(global, Blob::new(self))
         }
     }
 };
 
 impl Blob {
-    /// Heap-promote.
+    /// Heap-promote. This fixes the size that the GC reads: set the name and the type first.
     #[inline]
     pub fn new(blob: Blob) -> RefPtr<RefCountedBlob> {
-        RefPtr::new(RefCountedBlob {
+        let mut this = Box::new(RefCountedBlob {
             blob,
+            estimated_size: 0,
+            ref_count: RefCount::init(),
+        });
+        // Measured on the heap: a call between two moves of the `Blob` would make each move a copy.
+        this.estimated_size = this.blob.memory_cost();
+        this.into()
+    }
+
+    /// A new view of the bytes of `this`, with the size that `this` has. Only this skips `memory_cost`.
+    #[inline]
+    pub fn new_view_of(this: &RefCountedBlob) -> RefPtr<RefCountedBlob> {
+        RefPtr::new(RefCountedBlob {
+            blob: this.blob.dupe(),
+            estimated_size: this.estimated_size,
             ref_count: RefCount::init(),
         })
+    }
+
+    /// The `estimatedSize` of the class. A marking thread calls it while JavaScript runs.
+    #[inline]
+    pub fn estimated_size(this: &RefCountedBlob) -> usize {
+        this.estimated_size
+    }
+
+    /// The memory that this view keeps alive, not the size on disk. JavaScript changes what it reads, so no marking thread calls it.
+    #[inline(never)]
+    pub fn memory_cost(&self) -> usize {
+        let mut size: usize = 0;
+
+        if let Some(store) = self.store.get() {
+            size += size_of::<Store>();
+            match &store.data {
+                store::Data::Bytes(bytes) => {
+                    size += bytes.stored_name.len();
+                    size += if self.size.get() != MAX_SIZE {
+                        self.size.get() as usize
+                    } else {
+                        bytes.len() as usize
+                    };
+                }
+                store::Data::File(file) => size += file.pathlike.estimated_size(),
+                store::Data::S3(s3) => size += s3.estimated_size(),
+            }
+        }
+
+        let content_type = self.content_type.get();
+        size + (content_type.as_slice().len() * (content_type.is_owned() as usize))
+            + self.name.get().byte_slice().len()
     }
 
     #[inline]
@@ -370,7 +411,6 @@ impl Blob {
     #[inline]
     pub fn dupe(&self) -> Blob {
         Blob {
-            reported_estimated_size: Cell::new(self.reported_estimated_size.get()),
             size: Cell::new(self.size.get()),
             offset: Cell::new(self.offset.get()),
             is_file_slice: Cell::new(self.is_file_slice.get()),
@@ -468,6 +508,8 @@ impl Blob {
 #[derive(bun_ptr::RefCounted)]
 pub struct RefCountedBlob {
     blob: Blob,
+    /// [`Blob::memory_cost`] when [`Blob::new`] ran. Nothing writes it afterwards.
+    estimated_size: usize,
     ref_count: RefCount<Self>,
 }
 

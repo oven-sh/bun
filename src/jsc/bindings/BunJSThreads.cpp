@@ -354,7 +354,7 @@ class ThreadHost final : public ThreadScheduler::Client {
     // A thread-local variable or a member of the VM that is set around a call to script belongs here.
     static void setCallsAside(VM& vm, const ScopedLambda<void()>& function)
     {
-        SetForScope preparingStackTrace { BindingsOfThread::of(vm).realmsInPrepareStackTrace, Vector<JSGlobalObject*> {} };
+        SetForScope isPreparingStackTrace { BindingsOfThread::of(vm).isInsideErrorPrepareStackTraceCallback, false };
         SetForScope isResolvingImport { Zig::BunPlugin::OnResolve::isResolvingImportStatement, false };
         // A VMInquiry can wait, as for the thread that is formatting an error's stack.
         SetForScope disallowVMEntryCount { vm.disallowVMEntryCount, 0u };

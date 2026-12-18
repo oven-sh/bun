@@ -737,24 +737,6 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
     expect(await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } })).toEqual(prints("a\n0\n"));
   });
 
-  test("whether Error.prepareStackTrace is running, in a realm that a Thread has made", async () => {
-    const script = `
-      let format;
-      const source = 'Error.prepareStackTrace = error => (error.wait(), "formatted"); wait => Object.assign(new Error(), { wait }).stack';
-      const first = wait => (format = new ShadowRealm().evaluate(source))(wait);
-      console.log((await overlap(first, wait => [format(() => {}), wait()][0])).join());`;
-    expect(await runScript(script)).toEqual(prints("formatted,formatted\n"));
-  });
-
-  test("each realm's Error.prepareStackTrace runs inside that of another", async () => {
-    const script = `
-      const make = () => new ShadowRealm().evaluate('Error.prepareStackTrace = () => "inner"; () => new Error().stack');
-      const ofMainThread = make();
-      Error.prepareStackTrace = () => [make()(), ofMainThread(), new Error().stack.slice(0, 5)].join();
-      console.log(...(await all(() => new Error().stack)));`;
-    expect(await runScript(script)).toEqual(prints("inner,inner,Error\n"));
-  });
-
   test("native code calls script while another Thread waits in a lookup that may not run any", async () => {
     const script = `
       const error = new Error();

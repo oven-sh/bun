@@ -83,6 +83,16 @@ public:
     WTF::String m_url;
     WTF::String m_title;
     bool m_loading = false;
+    // Chrome: which commit ends the navigation in the slot. All clear when it settles.
+    bool m_chromeSettleOnSameDocument : 1 { false };
+    bool m_chromeSettleOnLoad : 1 { false };
+    bool m_chromeNavigationCommitted : 1 { false };
+    // Chrome: the frame stopped after a commit in place, before the reply that says whether the document has loaded.
+    bool m_chromeStoppedSinceCommit : 1 { false };
+    // Chrome: a hash of the loaderId of the last main-frame document whose commit arrived, 0 before the first.
+    unsigned m_chromeCommittedLoader = 0;
+    // Chrome: the URL of the entry that goBack()/goForward() asked for, without a text directive.
+    WTF::String m_chromeTraversalUrl;
 
     // Chrome session state. Empty until the Target.createTarget →
     // Target.attachToTarget → Page.enable chain completes (driven by the

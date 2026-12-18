@@ -63,6 +63,9 @@ uint32_t jsonId(std::span<const char> json);
 // names it's fine (no escapes in CDP method names).
 std::span<const char> jsonString(std::span<const char> field);
 
+// Decodes a JSON string field. Chrome escapes quotes, backslashes and non-ASCII, and a URL can hold each.
+WTF::String jsonStringValue(std::span<const char> field);
+
 // --- Command builder -------------------------------------------------------
 // Per-method fixed templates. The builder holds an inline-capacity
 // StringBuilder; call one of the append*() methods in the right order, then
@@ -236,6 +239,12 @@ enum class Method : uint8_t {
     // → set m_title, settle Navigate. Makes `await navigate(); view.title`
     // work like WKWebView (which packs title in NavDone).
     PageTitle,
+    // The same fetch after a load the view did not ask for: sets m_title, settles nothing.
+    PageTitleRefresh,
+    // Behind a same-document commit: null while the document still loads, and then its load ends the navigation.
+    PageTitleWhenLoaded,
+    // Asked when the frame loads or stops and no commit has announced a document.
+    PageGetFrameTree,
     // goBack/goForward chain: getNavigationHistory → navigateToHistoryEntry.
     // The first picks entries[currentIndex + delta].id; the second navigates.
     // Page.loadEventFired settles, same as navigate/reload.
@@ -468,6 +477,14 @@ public:
     void handleMessage(std::span<const char> msg);
     void handleResponse(uint32_t id, std::span<const char> result, std::span<const char> error);
     void handleEvent(std::span<const char> method, std::span<const char> params, std::span<const char> sessionId);
+    void onFrameNavigated(JSWebView*, std::span<const char> params);
+    void onNavigatedWithinDocument(JSWebView*, std::span<const char> params);
+    void onLoadEventFired(JSWebView*);
+    void onFrameStoppedLoading(JSWebView*, std::span<const char> params);
+    void sendTitleFetch(JSWebView*, Method);
+    void askWhichDocumentIsLive(JSWebView*);
+    // A title fetch that would settle the Navigate slot becomes one that only sets the title. False if there is none.
+    bool demoteTitleFetch(JSWebView*);
     void rejectAllAndMarkDead(const WTF::String& reason);
     void updateKeepAlive();
     void writeRaw(const char* data, size_t len);

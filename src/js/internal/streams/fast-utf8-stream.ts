@@ -263,7 +263,7 @@ class Utf8Stream extends EventEmitter {
           this.flush();
         }
       }, this.#periodicFlush);
-      this.#periodicFlushTimer.unref();
+      this.#periodicFlushTimer!.unref();
     }
   }
 

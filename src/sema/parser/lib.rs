@@ -182,7 +182,8 @@ pub struct Options {
     /// `following_node` of `hir::Comment`, and the HTML-like comments of a script.
     pub attach_comments: bool,
     /// Accepts `a + b as T * c`, `a ** b as T ** c`, `-a as T ** b` and a `#name` as a JSX name, which TypeScript
-    /// rejects since 7.1 (the first since 7.0), as `Dialect::is_typescript_5` does.
+    /// rejects since 7.1 (the first since 7.0), as `Dialect::is_typescript_5` does. Takes U+0085 and U+200B for white
+    /// space, which TypeScript does until 7.1.
     pub is_before_typescript_7_1: bool,
     /// Parsing for `bun compile`.
     pub compiles: bool,

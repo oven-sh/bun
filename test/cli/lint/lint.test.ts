@@ -4707,6 +4707,32 @@ maybe(() => { return f; });
         ]);
       });
 
+      // TypeScript 7.2 takes neither for white space. typescript-eslint's parser and oxlint skip both, between tokens and
+      // before a tag of a JSDoc comment.
+      test("a file with U+200B and U+0085 as white space is linted the same with and without types", async () => {
+        const texts = {
+          "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
+          "bunfig.toml": `[lint.rules]\n"typescript/no-floating-promises" = "error"\n"typescript/no-deprecated" = "error"\n"no-var" = "error"\n"no-irregular-whitespace" = "off"\n`,
+          "a.ts": `export var x\u200B = 1;
+async function f() {}
+f\u0085();
+/** Old.\u200B@deprecated use g */
+export function old(): void {}
+old();
+`,
+        };
+        const rules = async (flags: string[]) => {
+          const { raw } = await lint(texts, [...flags, "-f", "json", "a.ts"]);
+          return (JSON.parse(raw)[0].messages as any[]).map(it => `${it.ruleId} ${it.line}:${it.column}`);
+        };
+        expect(await rules(["--no-type-aware"])).toEqual(["no-var 1:8"]);
+        expect(await rules(["--type-aware"])).toEqual([
+          "no-var 1:8",
+          "@typescript-eslint/no-floating-promises 3:1",
+          "@typescript-eslint/no-deprecated 6:1",
+        ]);
+      });
+
       const assertionConfigs: [string, Record<string, string>][] = [
         [
           "a bunfig.toml",

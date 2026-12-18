@@ -1085,9 +1085,8 @@ impl Services<'_, '_, '_> {
             && let Some(scope) = self.scope_at(declaration)
         {
             let is_stack_low = || self.c.is_stack_low();
-            let links =
-                crate::check::jsdoc::links(&hir.text, comment.start, comment.end, &is_stack_low)
-                    .into_iter();
+            let links = crate::check::jsdoc::links(hir, comment.start, comment.end, &is_stack_low)
+                .into_iter();
             let names: Vec<(Atom, usize, usize)> = (links.filter(|it| it.name.len() > 1))
                 .map(|it| {
                     (

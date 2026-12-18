@@ -100,8 +100,7 @@ impl<'a> Scanner<'a> {
                         return Some(Token::Identifier);
                     }
                     let (ch, size) = lexer::char_and_size(text, self.pos);
-                    let is_trivia = lexer::is_white_space_single_line(ch)
-                        || lexer::starts_with_line_break(rest);
+                    let is_trivia = lexer::is_whitespace(ch) || lexer::starts_with_line_break(rest);
                     if !is_trivia {
                         return None;
                     }

@@ -93,11 +93,11 @@ impl Config {
         let inside = node.shrink(1, 1);
         let between = file.slice(inside);
         // Skips what a parser skips. TypeScript's parser also skips U+0085 and U+200B, which `\s` doesn't match.
-        let second = lexer::end_of_run(between, 0, lexer::is_white_space_like);
+        let second = lexer::end_of_run(between, 0, lexer::is_white_space_like_or_irregular);
         let mut penultimate_end = between.len();
         loop {
             let (last_char, start) = lexer::last_char(&between[..penultimate_end]);
-            if !lexer::is_white_space_like(last_char) {
+            if !lexer::is_white_space_like_or_irregular(last_char) {
                 break;
             }
             penultimate_end = start;

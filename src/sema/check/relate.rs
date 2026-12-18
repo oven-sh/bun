@@ -10657,9 +10657,9 @@ pub(super) fn number_from_string(s: &[u8]) -> f64 {
 /// `isValidBigIntString(s, false)`: with an `n` appended, `s` scans as a bigint literal without
 /// separators, optionally after a `-`.
 fn is_valid_bigint_string(s: &[u8]) -> bool {
-    // `Scan` continues to the next token after U+0085, U+2028 and U+2029 even with `skipTrivia` off.
+    // `Scan` continues to the next token after U+2028 and U+2029 even with `skipTrivia` off.
     fn next_token(mut s: &[u8]) -> &[u8] {
-        while let [0xC2, 0x85, rest @ ..] | [0xE2, 0x80, 0xA8 | 0xA9, rest @ ..] = s {
+        while let [0xE2, 0x80, 0xA8 | 0xA9, rest @ ..] = s {
             s = rest;
         }
         s

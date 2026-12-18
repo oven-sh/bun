@@ -19,7 +19,8 @@
 use crate::atom::{Atom, known};
 use crate::bind::{Decl, Parent};
 use crate::check::spans::{
-    jsx_identifier_name_end, skip_trivia, skip_trivia_back, start_of_token_before,
+    jsx_identifier_name_end, skip_trivia, skip_trivia_back, skip_trivia_back_or_irregular,
+    skip_trivia_or_irregular, start_of_token_before,
 };
 use crate::hir::*;
 use crate::util::SharedSort;
@@ -1762,7 +1763,7 @@ impl<'s> File<'s> {
     /// a plain identifier. The name before the `:` can be missing, with or without a `#name` in its place.
     fn colon_of_jsx_name(&self, pos: u32) -> Option<u32> {
         let end = jsx_identifier_name_end(&self.text, pos as usize);
-        let colon = skip_trivia(&self.text, end);
+        let colon = self.skip_trivia(end);
         (self.text.get(colon) == Some(&b':')).then_some(colon as u32)
     }
 
@@ -1791,7 +1792,7 @@ impl<'s> File<'s> {
         let pos = self[e].pos as usize;
         !matches!(self.text.get(pos), None | Some(b'"' | b'\'' | b'`'))
             && matches!(
-                self.text[..skip_trivia_back(&self.text, pos)].last(),
+                self.text[..self.skip_trivia_back(pos)].last(),
                 Some(b'<' | b'/')
             )
             && self.colon_of_jsx_name(self[e].pos).is_some()
@@ -2626,11 +2627,27 @@ impl<'s> File<'s> {
         }
     }
 
+    /// `SkipTrivia` from `at`, with the white space of the parser that read the file.
+    pub fn skip_trivia(&self, at: usize) -> usize {
+        match self.skips_irregular_white_space {
+            true => skip_trivia_or_irregular(&self.text, at),
+            false => skip_trivia(&self.text, at),
+        }
+    }
+
+    /// The end of the token before `pos`, with the white space of the parser that read the file.
+    pub fn skip_trivia_back(&self, pos: usize) -> usize {
+        match self.skips_irregular_white_space {
+            true => skip_trivia_back_or_irregular(&self.text, pos),
+            false => skip_trivia_back(&self.text, pos),
+        }
+    }
+
     /// `SkipTrivia`. Returns 0 without the source text.
     fn token_after(&self, end: u32) -> u32 {
         match self.text.is_empty() {
             true => 0,
-            false => skip_trivia(&self.text, end as usize) as u32,
+            false => self.skip_trivia(end as usize) as u32,
         }
     }
 

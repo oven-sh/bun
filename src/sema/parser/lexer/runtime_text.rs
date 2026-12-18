@@ -2,7 +2,7 @@ use super::{Lexer, decode_jsx_entities, fix_whitespace_and_decode_jsx_entities, 
 use crate::Rejection;
 use crate::names::Text;
 use crate::token::T;
-use bun_core::lexer::{is_white_space_single_line, is_whitespace};
+use bun_core::lexer::{is_white_space_or_irregular, is_whitespace};
 use bun_core::strings::{self, CodepointIterator, Cursor, push_codepoint_wtf8_joined};
 use bun_sema::atom::Atom;
 
@@ -35,12 +35,20 @@ impl Lexer<'_> {
         self.is_script || self.compiles()
     }
 
+    /// `IsWhiteSpaceSingleLine` of the parser that the file is read as. TypeScript 7.2, and the code that Bun runs,
+    /// take ECMAScript's WhiteSpace. oxc, and TypeScript 5 and 6, which typescript-eslint runs on, also take U+0085
+    /// and U+200B.
     #[inline]
-    pub(super) fn is_white_space_between_tokens(&self, c: i32) -> bool {
-        match self.decodes_ill_formed_text {
-            true => is_whitespace(c),
-            false => is_white_space_single_line(c),
+    pub(crate) fn white_space_single_line(&self) -> fn(i32) -> bool {
+        match self.skips_irregular_white_space {
+            true => is_white_space_or_irregular,
+            false => is_whitespace,
         }
+    }
+
+    /// `IsWhiteSpaceLike`: that, or a line break.
+    pub(super) fn is_white_space_like(&self, c: i32) -> bool {
+        (self.white_space_single_line())(c) || matches!(c, 0x0A | 0x0D | 0x2028 | 0x2029)
     }
 
     #[cold]
@@ -116,10 +124,7 @@ impl Lexer<'_> {
     }
 
     pub(super) fn jsx_text_value(&self, text: &[u8]) -> Vec<u8> {
-        match self.decodes_ill_formed_text {
-            true => fix_whitespace_and_decode_jsx_entities(text, is_whitespace),
-            false => fix_whitespace_and_decode_jsx_entities(text, is_white_space_single_line),
-        }
+        fix_whitespace_and_decode_jsx_entities(text, self.white_space_single_line())
     }
 
     pub(crate) fn jsx_attribute_text(&mut self) -> Atom {

@@ -23110,6 +23110,71 @@ for (const key in {}) @dec abstract class {}
       expect(exitCode).toBe(1);
     });
 
+    // Until TypeScript 7.1 the scanner skipped both (microsoft/TypeScript#65764). U+00A0 is white space.
+    test("U+0085 and U+200B are invalid characters, not white space", async () => {
+      using tokens = project({
+        "a.ts": "export const c = 1 +\u00852;\nexport const d = 1 +\u200B2;\nexport const e = 1 +\u00A02;\n",
+      });
+      const betweenTokens = await check(tokens);
+      expect(betweenTokens.stdout).toMatchInlineSnapshot(`
+        "a.ts(1,21): error TS1127: Invalid character.
+        a.ts(1,22): error TS1134: Variable declaration expected.
+        a.ts(2,21): error TS1127: Invalid character.
+        a.ts(2,22): error TS1134: Variable declaration expected."
+      `);
+      expect(betweenTokens.exitCode).toBe(1);
+
+      // `isValidBigIntString` scans the text. A line separator before the digits is skipped, U+0085 no longer is. `check`
+      // prints each backslash of the output as a slash.
+      using strings = project({
+        "a.ts": `type Big = \`\${bigint}\`;
+export const a: Big = "\\u008512";
+export const b: Big = "\\u202812";
+export const c: Big = "-\\u008512";
+`,
+      });
+      const inBigIntStrings = await check(strings);
+      expect(inBigIntStrings.stdout).toMatchInlineSnapshot(`
+        "a.ts(2,14): error TS2322: Type '"/u008512"' is not assignable to type '\`\${bigint}\`'.
+        a.ts(4,14): error TS2322: Type '"-/u008512"' is not assignable to type '\`\${bigint}\`'."
+      `);
+      expect(inBigIntStrings.exitCode).toBe(1);
+
+      // The same scanner reads tsconfig.json.
+      using config = project({
+        "tsconfig.json": `{\n  "compilerOptions": { "strict": t\u200Brue, "noEmit": true, "types": [] },\n  "files": ["a.ts"]\n}\n`,
+        "a.ts": "export const a = 1;\n",
+      });
+      const inConfig = await check(config);
+      expect(inConfig.stdout).toMatchInlineSnapshot(`
+        "tsconfig.json(2,33): error TS5024: Compiler option 'strict' requires a value of type boolean.
+        tsconfig.json(2,34): error TS1328: Property value can only be string literal, numeric literal, 'true', 'false', 'null', object literal or array literal.
+        tsconfig.json(2,35): error TS1127: Invalid character.
+        tsconfig.json(2,36): error TS1136: Property assignment expected."
+      `);
+      expect(inConfig.exitCode).toBe(1);
+
+      // In a JSDoc comment, a tag starts after white space. Only the third comment has one.
+      using comments = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, allowJs: true, checkJs: true },
+          files: ["a.js"],
+        }),
+        "a.js": `/** Old.\u200B@type {number} */
+export let x = "s";
+/** Old.\u0085@type {number} */
+export let y = "s";
+/** Old. @type {number} */
+export let z = "s";
+`,
+      });
+      const inComments = await check(comments);
+      expect(inComments.stdout).toMatchInlineSnapshot(
+        `"a.js(6,12): error TS2322: Type 'string' is not assignable to type 'number'."`,
+      );
+      expect(inComments.exitCode).toBe(1);
+    });
+
     test("`export default I` uses an imported type, unless the statement is misplaced", async () => {
       using dir = project({
         "types.ts": `export interface I { a: 1 }

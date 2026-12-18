@@ -1440,7 +1440,8 @@ pub struct PlanOptions {
     pub prefers_project_typescript_libs: bool,
     /// `a + b as T * c`, `a ** b as T ** c` and `-a as T ** b` are no syntax errors, and `<#a />` is an element named
     /// `#a`. `bun lint` reads the trees of the programs, and typescript-eslint's parser accepts all four. oxlint accepts
-    /// the second and the third.
+    /// the second and the third. U+0085 and U+200B are white space, which TypeScript takes them for until 7.1, and
+    /// which oxc skips.
     pub parses_as_before_typescript_7_1: bool,
     /// Selects what a request's programs share, parsed once and kept until the end (`program::Run`). Off (`bun check`):
     /// the declaration files. On (`bun lint`): every file, including sources, because a typed run over a monorepo loads

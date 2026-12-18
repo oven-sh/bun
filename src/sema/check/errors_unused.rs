@@ -820,7 +820,7 @@ impl Checker<'_, '_> {
             let comments = jsdoc_comment_ranges(hir, &host);
             let is_stack_low = || self.is_stack_low();
             let links = (comments.iter())
-                .flat_map(|&(start, end)| super::jsdoc::links(text, start, end, &is_stack_low));
+                .flat_map(|&(start, end)| super::jsdoc::links(hir, start, end, &is_stack_low));
             // `checkSourceElementWorker` visits the comments of `jsdoc` and of `jsdoc.Tags`.
             let mut names_of_links = Vec::new();
             for link in links {

@@ -18,6 +18,7 @@ import {
   tempDirWithFiles,
   tmpdirSync,
 } from "harness";
+import { once } from "node:events";
 import fs, {
   closeSync,
   constants,
@@ -58,7 +59,6 @@ import fs, {
   writeSync,
   writevSync,
 } from "node:fs";
-import { once } from "node:events";
 import * as os from "node:os";
 import path, { dirname, relative, resolve } from "node:path";
 import { inspect, promisify } from "node:util";

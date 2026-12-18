@@ -1740,8 +1740,11 @@ impl SectionParser<'_> {
             install.hoist = Some(v);
         }
 
-        if let Some(v) = install_obj.get(b"offline").and_then(|e| e.as_bool()) {
-            install.offline = Some(v);
+        if let Some(offline) = install_obj.get(b"offline") {
+            let Some(value) = offline.as_bool() else {
+                return self.expected(&offline, ExprTag::EBoolean);
+            };
+            install.offline = Some(value);
         }
 
         Ok(())

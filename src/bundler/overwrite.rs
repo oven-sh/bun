@@ -82,9 +82,10 @@ pub(crate) fn check<'a>(
     }
 
     let cwd = bun_paths::fs::FileSystem::instance().top_level_dir();
+    let dir_with_links = Path::resolve(&[cwd, output_dir]);
     let output_dir = resolve_output_dir(output_dir);
     let is_in_package = |path: &[u8]| strings::contains(path, b"node_modules");
-    let is_dir_in_package = is_in_package(&output_dir);
+    let is_dir_in_package = is_in_package(&dir_with_links) || is_in_package(&output_dir);
     let mut by_name = bun_hash::FxHashMap::<u64, Outputs>::default();
     for output in outputs {
         let same_name = by_name.entry(hash_of_name(output)).or_default();

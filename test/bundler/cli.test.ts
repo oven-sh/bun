@@ -799,6 +799,27 @@ describe.concurrent("output files", () => {
     expect(fs.readFileSync(join(String(dir), args.split(" ")[0]), "utf8")).toBe("h( )");
   });
 
+  test('".." in a linked package does not hide an input that a plugin resolves', async () => {
+    using dir = tempDir("output-files", {
+      "i.ts": `import "p";`,
+      "node_modules": {},
+      "pkg/i.js": "h( )",
+      "pkg/sub": {},
+    });
+    const link = join(String(dir), "node_modules/p");
+    fs.symlinkSync(join(String(dir), "pkg"), link, "junction");
+    const { logs } = await Bun.build({
+      entrypoints: [join(String(dir), "i.ts")],
+      outdir: `${link}/sub/..`,
+      throw: false,
+      plugins: [
+        { name: "alias", setup: b => void b.onResolve({ filter: /^p$/ }, () => ({ path: join(link, "i.js") })) },
+      ],
+    });
+    expect(logs.map(it => it.message)).toEqual([expect.stringMatching(/^Refusing to overwrite input file ".*i\.js"/)]);
+    expect(fs.readFileSync(join(link, "i.js"), "utf8")).toBe("h( )");
+  });
+
   test.each([
     ["pkg", "node_modules/p", "--outdir=pkg"],
     ["node_modules/p", "pkg", "--outdir=pkg --preserve-symlinks"],

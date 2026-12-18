@@ -1511,7 +1511,7 @@ fn check_overwritten_inputs(
     let Some(dir) = c.destination_dir(chunks) else {
         return Ok(());
     };
-    let dir: &[u8] = &crate::overwrite::resolve_output_dir(dir);
+    let resolved_dir: &[u8] = &crate::overwrite::resolve_output_dir(dir);
     let is_inlined = c.options.compile_mode.is_standalone_html();
     let chunks = (chunks.iter())
         .filter(|chunk| !is_inlined || matches!(chunk.content, crate::chunk::Content::Html))
@@ -1524,7 +1524,7 @@ fn check_overwritten_inputs(
     let copies = (c.graph.additional_output_files.iter())
         .filter(|file| file.loader == Loader::Copy && !is_inlined)
         .filter(|file| {
-            let dest = bun_paths::Path::resolve(&[dir, &file.dest_path]);
+            let dest = bun_paths::Path::resolve(&[resolved_dir, &file.dest_path]);
             (file.source_index.unwrap()).is_some_and(|index| is_loaded_by_plugin(index.get()))
                 || !crate::overwrite::is_same_file(&dest, &file.src_path)
         })

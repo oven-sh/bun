@@ -36,7 +36,9 @@ These add a test to a path that such programs take, and are not meant to change 
 
 ## Build
 
-The pinned WebKit lacks `AOTStaticCode.h`. So use a `-local` profile. **Any other, `bun bd` included, builds a Bun with no static tier, under which every test that needs it is skipped.**
+The pinned WebKit is the preview build of oven-sh/WebKit#1199, so `bun bd` and `bun run build:release` have the tier on Linux with glibc. **A hardened build, or one whose WebKit lacks `AOTStaticCode.h`, has no static tier, and every test that needs it is skipped.**
+
+To change WebKit too, use a `-local` profile:
 
 ```sh
 # In the repository's root, with both branches checked out.

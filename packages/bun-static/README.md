@@ -5,11 +5,10 @@ It runs before JavaScriptCore starts. `bun compile` does not call it yet.
 
 [DESIGN.md](DESIGN.md) explains how it works. [DEVELOPING.md](DEVELOPING.md) has how to build, test and measure it, and the open work.
 
-It needs Linux with glibc, and a Bun built from this checkout against a WebKit that has `aot/image/AOTStaticCode.h`
-(the branch of the same name in oven-sh/WebKit). `bun` below is that build.
+It needs Linux with glibc, and a Bun built from this checkout. `bun` below is that build.
 
 ```sh
-BUN_WEBKIT_PATH=<WebKit> bun run build:release:local   # in the repository's root
+bun run build:release   # in the repository's root
 bun install
 bun cli.ts app.ts -o app --explain
 ```

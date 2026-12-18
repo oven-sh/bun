@@ -4167,8 +4167,6 @@ pub mod formatter {
                         continue;
                     }
                     if nonempty_count >= 100 {
-                        // A pending hole run is part of the elided tail, not trailing holes.
-                        let elided_from = empty_start.take().unwrap_or(i);
                         writer.print_comma::<C>();
                         if this.single_line {
                             writer.space();
@@ -4177,6 +4175,8 @@ pub mod formatter {
                             *writer.estimated_line_length = 0;
                             writer.write_indent(this.indent);
                         }
+                        // A pending hole run is part of the elided tail, not trailing holes.
+                        let elided_from = empty_start.take().unwrap_or(i);
                         writer.pretty::<C>(
                             "... N more items".len(),
                             format_args!(

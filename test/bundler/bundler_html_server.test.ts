@@ -77,7 +77,7 @@ describe.concurrent("bundler", () => {
           import index from "./index.html";
           using server = Bun.serve({ port: 0, routes: { "/": index } });
           const html = await (await fetch(server.url)).text();
-          const css = await fetch(new URL(html.match(/href="(.*?)"/)[1], server.url));
+          const css = await fetch(new URL(html.match(/href="(.*?)"/)![1], server.url));
           console.log(html.includes("<script"), css.status, (await css.text()).includes("red"));
           console.log(index.files.map(file => file.loader).sort().join());
         `,

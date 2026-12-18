@@ -4296,6 +4296,101 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
     expect(exitCode).toBe(1);
   });
 
+  describe.each([[[]], [["--isolate"]]])("a module that a plugin gave to build.module() %j", flags => {
+    const preload = `
+      import { mock } from "bun:test";
+      globalThis.give = from =>
+        Bun.plugin({
+          name: "virtual",
+          setup(build) {
+            build.module("$app/environment", () => ({ exports: { from }, loader: "object" }));
+          },
+        });
+      give("plugin");
+    `;
+    const head = `
+      import { expect, jest, mock, test, vi } from "bun:test";
+      const seen = async () => [(await import("$app/environment")).from, require("$app/environment").from];
+    `;
+    const sees = (from: string) =>
+      `${head} test("sees ${from}", async () => expect(await seen()).toEqual(["${from}", "${from}"]));`;
+    const flagsOfRun = ["--preload", "./preload.ts", ...flags];
+
+    test("is there again in the next file", async () => {
+      await expectFixturesToPass(
+        {
+          "preload.ts": preload,
+          "1.test.ts": sees("mock") + `mock.module("$app/environment", () => ({ from: "mock" }));`,
+          "2.test.ts": sees("plugin"),
+          "3.test.ts": sees("mock") + `vi.mock("$app/environment", () => ({ from: "mock" }));`,
+          "4.test.ts": sees("plugin"),
+        },
+        4,
+        flagsOfRun,
+      );
+    });
+
+    test("is there again after vi.doUnmock()", async () => {
+      await expectFixturesToPass(
+        {
+          "preload.ts": preload,
+          "1.test.ts": `${head}
+            test("unmocks", async () => {
+              expect(await seen()).toEqual(["plugin", "plugin"]);
+              vi.doMock("$app/environment", () => ({ from: "mock" }));
+              vi.doMock("$app/environment", () => ({ from: "second mock" }));
+              expect(await seen()).toEqual(["second mock", "second mock"]);
+              jest.resetModules();
+              expect(await seen()).toEqual(["second mock", "second mock"]);
+              vi.doUnmock("$app/environment");
+              expect(await seen()).toEqual(["plugin", "plugin"]);
+            });
+          `,
+          "2.test.ts": sees("plugin"),
+        },
+        2,
+        flagsOfRun,
+      );
+    });
+
+    test("is there again after a preload's mock, which is back in the next file", async () => {
+      await expectFixturesToPass(
+        {
+          "preload.ts": preload + `mock.module("$app/environment", () => ({ from: "preload" }));`,
+          "1.test.ts": `${head}
+            test("unmocks", async () => {
+              vi.doMock("$app/environment", () => ({ from: "mock" }));
+              expect(await seen()).toEqual(["mock", "mock"]);
+              vi.doUnmock("$app/environment");
+              expect(await seen()).toEqual(["plugin", "plugin"]);
+            });
+          `,
+          "2.test.ts": sees("preload"),
+        },
+        2,
+        flagsOfRun,
+      );
+    });
+
+    test("replaces an earlier mock", async () => {
+      await expectFixturesToPass(
+        {
+          "preload.ts": preload,
+          "1.test.ts": `${head}
+            test("gives it again", async () => {
+              mock.module("$app/environment", () => ({ from: "mock" }));
+              expect(await seen()).toEqual(["mock", "mock"]);
+              give("plugin 2");
+              expect(await seen()).toEqual(["plugin 2", "plugin 2"]);
+            });
+          `,
+        },
+        1,
+        flagsOfRun,
+      );
+    });
+  });
+
   test("a preload's mocks are kept", async () => {
     await expectFixturesToPass(
       {

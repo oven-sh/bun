@@ -1058,6 +1058,8 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
     };
   };
 
+  // An install may replace the packages of another Bun, and a build fails if @types/node goes away while it reads it.
+  const compilesBesideInstalls = !existsSync(join(cwd, "node_modules"));
   // Installs share a cache, so they run one at a time.
   const installPaths = isQuiet ? [] : [cwd, testsPath];
   // TODO: remove windows exclusion here
@@ -1076,7 +1078,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
     const listed = new Promise(setImmediate).then(() => {
       const tests = getRelevantTests(testsPath, getTestModifiers(profileName), getTestExpectations(), bun);
       const programs = tests.filter(isAotProgram);
-      const driver = programs.length ? runAotDriver(bun, programs) : undefined;
+      const driver = compilesBesideInstalls && programs.length ? runAotDriver(bun, programs) : undefined;
       driver?.catch(() => {});
       return { tests, driver };
     });
@@ -1352,7 +1354,9 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
   // The programs need nothing from node_modules, and compiling them is CPU-bound. An install waits for the disk, so the driver
   // starts beside the installs, with the Bun that arrives first. No test runs beside it.
   const aotPrograms = tests.filter(isAotProgram);
-  let earlyAotDriver = driver ?? (aotPrograms.length ? runAotDriver(bunFor(execPath, "aot/"), aotPrograms) : undefined);
+  let earlyAotDriver =
+    driver ??
+    (compilesBesideInstalls && aotPrograms.length ? runAotDriver(bunFor(execPath, "aot/"), aotPrograms) : undefined);
   // runAotPrograms() awaits it.
   earlyAotDriver?.catch(() => {});
 

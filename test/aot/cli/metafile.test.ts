@@ -385,9 +385,12 @@ if (settings.level === "high") console.log("high");
     );
   }
 
-  test.skipIf(isWindows).each([[], ["--preserve-symlinks"]])(
-    "a file behind a link that is read and embedded has one row %j",
-    (...flags) =>
+  test.skipIf(isWindows).each([
+    ["its real path", "real", []],
+    ["the path of the link with --preserve-symlinks", "link", ["--preserve-symlinks"]],
+  ] as const)(
+    "a file behind a link that is read and embedded has one row: %s",
+    (_, folderOfRows, flags) =>
       slot(async () => {
         using dir = tempDir("aot-metafile-link", {
           "main.mjs": `import "./link/reads.mjs";\n`,
@@ -403,8 +406,7 @@ console.log(new Function(code)(), file.length > 0);
         const build = ["build", "--compile", "--aot", "--metafile=meta.json", ...flags, "main.mjs", "--outfile", "app"];
         built(await bun(folder, ...build));
         const rows = Object.keys(read(join(folder, "meta.json")).inputs).sort();
-        const behind = flags.length ? "link" : "real";
-        expect(rows).toEqual([`${behind}/data.txt`, `${behind}/reads.mjs`, "main.mjs"]);
+        expect(rows).toEqual([`${folderOfRows}/data.txt`, `${folderOfRows}/reads.mjs`, "main.mjs"].sort());
       }),
     buildLimit,
   );

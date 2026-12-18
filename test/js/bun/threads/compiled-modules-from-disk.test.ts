@@ -473,3 +473,100 @@ test.concurrent(
   },
   120_000,
 );
+
+test.concurrent(
+  "a cycle of compiled modules and code from disk loads when a thread has asked for one of its CommonJS files",
+  async () => {
+    using own = tempDir("threads-compiled-unlinked", {
+      "helpers.cjs": helpers,
+      "main.mjs": `
+        import { signal, until } from "./helpers.cjs";
+        const outcome = promise => promise.then(it => it.value, error => error.message);
+        globalThis.key = "value";
+        globalThis.runs = 0;
+        let ofThread, missing;
+        if (process.argv[2] === "waits") {
+          globalThis.inFile = () => (signal("file runs"), until("thread waits"));
+          ofThread = new Thread(() => {
+            until("file runs");
+            // There is one carrier, so this one runs once its starter waits for the file.
+            new Thread(() => signal("thread waits"));
+            return outcome(import("package/importer.mjs"));
+          }).asyncJoin();
+        } else {
+          globalThis.inFile = () => {
+            // This load makes the file count as loaded, and fails before it links anything.
+            if (runs === 2) try { require("package/fails.mjs"); } catch ({ specifier }) { missing = specifier; }
+            if (runs <= 2) throw new Error("thrown");
+          };
+          ofThread = new Thread(() => outcome(Promise.try(() => require("./file.cjs")))).join();
+        }
+        const first = [await outcome(import("./root.mjs")), await ofThread];
+        const later = [];
+        for (const load of [() => import("./root.mjs"), () => import("./requirer.cjs"), () => import("./file.cjs"), () => import("package/importer.mjs")])
+          later.push(await outcome(load()));
+        console.log(JSON.stringify({ first, later, runs, missing }));`,
+      "root.mjs": `import "package/importer.mjs"; import "./requirer.cjs"; export const value = "root";`,
+      "requirer.cjs": `exports.value = "requirer"; require("package/importer.mjs");`,
+      "file.cjs": `exports[key] = "file"; runs++; inFile(); require("./root.mjs");`,
+      "node_modules/package/importer.mjs": `
+        import "./earlier.cjs";
+        import * as file from "../../file.cjs";
+        import { name } from "./later.mjs";
+        export const value = name, namespace = file;`,
+      "node_modules/package/earlier.cjs": `exports.value = 1;`,
+      "node_modules/package/later.mjs": `export const name = "importer";`,
+      "node_modules/package/fails.mjs": `import "../../file.cjs"; import "./missing.mjs";`,
+    });
+    const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
+    if (!(await compileWithPackagesOnDisk(main, outfile, "--compile-in-place"))) return;
+    const oneCarrier = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+    const env = { ...envWithoutFalseLeak, ...oneCarrier, BUN_JSC_jsThreadTimeSlice: "1000000000" };
+    const later = ["root", "requirer", "file", "importer"];
+    const outputs = {
+      waits: { first: ["root", "importer"], later, runs: 1 },
+      throws: { first: ["root", "thrown"], later, runs: 3, missing: "./missing.mjs" },
+    };
+    for (const [how, output] of Object.entries(outputs)) {
+      await using proc = Bun.spawn({ cmd: [outfile, how], cwd: String(own), env, stderr: "pipe", timeout: 30_000 });
+      const result = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect([how, ...result]).toEqual([how, JSON.stringify(output) + "\n", "", 0]);
+    }
+  },
+  120_000,
+);
+
+test.concurrent(
+  "an import() of a cycle of compiled modules and code from disk settles when a thread has loaded one of its requests",
+  async () => {
+    using own = tempDir("threads-compiled-pending-fetch", {
+      "helpers.cjs": helpers,
+      "main.mjs": `
+        import { signal, until } from "./helpers.cjs";
+        globalThis.keep = () => import("./file.cjs");
+        globalThis.inFile = () => (signal("file runs"), until("thread waits"));
+        const thread = new Thread(() => {
+          until("file runs");
+          // There is one carrier, so this one runs once its starter waits for the file.
+          new Thread(() => signal("thread waits"));
+          return import("package/importer.mjs");
+        });
+        console.log((await import("package/importer.mjs")).value, (await thread.asyncJoin()).value);`,
+      "root.mjs": `import "package/importer.mjs";`,
+      "file.cjs": `exports.value = 1; inFile(); require("./root.mjs");`,
+      "node_modules/package/importer.mjs": `
+        import "./earlier.cjs";
+        import * as file from "../../file.cjs";
+        export const value = require("./leaf.mjs").value + file.value;`,
+      "node_modules/package/leaf.mjs": `export { value } from "./earlier.cjs";`,
+      "node_modules/package/earlier.cjs": `exports.value = 2;`,
+    });
+    const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
+    if (!(await compileWithPackagesOnDisk(main, outfile, "--compile-in-place"))) return;
+    const oneCarrier = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+    const env = { ...envWithoutFalseLeak, ...oneCarrier, BUN_JSC_jsThreadTimeSlice: "1000000000" };
+    await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env, stderr: "pipe", timeout: 30_000 });
+    expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["3 3\n", "", 0]);
+  },
+  120_000,
+);

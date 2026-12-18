@@ -3,10 +3,15 @@ import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
 
 // A module with a top-level await holds up the modules that import it, and no others. The output is the one of Node.js.
-const cases: Record<
-  string,
-  { files: Record<string, string>; stdout: string[]; functions?: string[]; isBundleOnly?: boolean }
-> = {
+// `isCompiledToo`: also in an executable. It has the same bundle and is a copy of bun, so only a few are built.
+type Case = {
+  files: Record<string, string>;
+  stdout: string[];
+  functions?: string[];
+  isBundleOnly?: boolean;
+  isCompiledToo?: boolean;
+};
+const cases: Record<string, Case> = {
   "an import() that an import cycle calls while it starts": {
     files: {
       "main.mjs": `await import("./m0.mjs").catch(e => console.log("m0:", e.message)); await globalThis.m2; console.log("main");`,
@@ -17,6 +22,7 @@ const cases: Record<
       "m4.mjs": `import "./m0.mjs"; import "./m1.mjs"; console.log("not reached"); await 0;`,
     },
     stdout: ["m1", "m0: from m1", "m2: from m1", "main"],
+    isCompiledToo: true,
   },
   "an import() of a module without an await beside one with it": {
     files: {
@@ -25,6 +31,8 @@ const cases: Record<
       "c.cjs": `console.log("c"); exports.c = 1;`,
     },
     stdout: ["c", "a starts", "a ends", "got c", "got a"],
+    // From source, "got c" comes as soon as that file is read, which can be before "a starts".
+    isBundleOnly: true,
   },
   // Node.js ends with exit code 13.
   "an import() of a module that imports the entry point": {
@@ -41,6 +49,7 @@ const cases: Record<
       "c.mjs": `import "./main.mjs"; await 0; console.log("c");`,
     },
     stdout: ["b", "c", "main"],
+    isCompiledToo: true,
   },
   "an import() of a module that imports the entry point, which doesn't await it": {
     files: {
@@ -420,6 +429,7 @@ const cases: Record<
     stdout: ["a starts", "c", "b", "e starts", "a ends", "e ends", "m 1", "end"],
     // The module loader runs CommonJS while it loads the graph.
     isBundleOnly: true,
+    isCompiledToo: true,
   },
   "import() of a module that imports a promise of CommonJS": {
     files: {
@@ -634,7 +644,7 @@ test("a top-level await changes no import() in a file that has nothing to do wit
 });
 
 describe.concurrent.each(Object.keys(cases))("%s", name => {
-  const { files, stdout, functions, isBundleOnly } = cases[name];
+  const { files, stdout, functions, isBundleOnly, isCompiledToo } = cases[name];
   const expected = { stdout: stdout.join("\n") + "\n", stderr: "", exitCode: 0 };
 
   test.each([false, true])("minify: %p", async minify => {
@@ -650,21 +660,23 @@ describe.concurrent.each(Object.keys(cases))("%s", name => {
     }
   });
 
-  test("--compile --bytecode", async () => {
-    using dir = tempDir("top-level-await-siblings-compiled", files);
-    const cwd = String(dir);
-    const outfile = join(cwd, isWindows ? "out.exe" : "out");
-    await Bun.build({
-      entrypoints: [join(cwd, "main.mjs")],
-      target: "bun",
-      format: "esm",
-      bytecode: true,
-      compile: { outfile },
+  if (isCompiledToo) {
+    test("--compile --bytecode", async () => {
+      using dir = tempDir("top-level-await-siblings-compiled", files);
+      const cwd = String(dir);
+      const outfile = join(cwd, isWindows ? "out.exe" : "out");
+      await Bun.build({
+        entrypoints: [join(cwd, "main.mjs")],
+        target: "bun",
+        format: "esm",
+        bytecode: true,
+        compile: { outfile },
+      });
+      await using proc = Bun.spawn({ cmd: [outfile], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual(expected);
     });
-    await using proc = Bun.spawn({ cmd: [outfile], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout, stderr, exitCode }).toEqual(expected);
-  });
+  }
 
   test.skipIf(!!isBundleOnly)("without a bundle", async () => {
     using dir = tempDir("top-level-await-siblings-source", files);

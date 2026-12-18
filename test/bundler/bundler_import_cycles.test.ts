@@ -7,11 +7,13 @@ import { join } from "path";
 // `isBundleOnly`: without a bundle, and with chunks, it depends on which of two modules is loaded first, or the program
 // waits for itself as in Node.js. A chunk also fails as a whole.
 // `waitsForItself`: the program stops with exit code 13, as in Node.js. With chunks it goes on.
+// `isCompiledToo`: also with --compile. An executable has the same bundle and is a copy of bun, so only a few are built.
 type Case = {
   files: Record<string, string>;
   stdout: string[];
   isBundleOnly?: true;
   waitsForItself?: true;
+  isCompiledToo?: true;
 };
 const cases: Record<string, Case> = {
   "another module of the cycle throws": {
@@ -224,6 +226,7 @@ const cases: Record<string, Case> = {
     },
     stdout: ["run b", "run a"],
     waitsForItself: true,
+    isCompiledToo: true,
   },
   "a CommonJS file catches the error of a cycle": {
     files: {
@@ -235,6 +238,7 @@ const cases: Record<string, Case> = {
       "b.mjs": `import "./a.mjs"; console.log("run b");`,
     },
     stdout: ["run b", "run a", "run c from a", "b failed from a"],
+    isCompiledToo: true,
   },
   "a CommonJS file requires a module that imports it, and throws": {
     files: {
@@ -281,6 +285,7 @@ const cases: Record<string, Case> = {
       "b.mjs": `export { main } from "./main.mjs"; export const b = "b"; console.log("run b");`,
     },
     stdout: ["run b", "run main b", "got b main"],
+    isCompiledToo: true,
   },
 };
 
@@ -302,7 +307,7 @@ async function build(flags: string[], cwd: string) {
 }
 
 describe.concurrent("import cycles", () => {
-  for (const [name, { files, stdout, isBundleOnly, waitsForItself }] of Object.entries(cases)) {
+  for (const [name, { files, stdout, isBundleOnly, waitsForItself, isCompiledToo }] of Object.entries(cases)) {
     const expected = {
       stdout: inAnyOrder(stdout),
       stderr: waitsForItself ? expect.stringContaining("Detected unsettled top-level await") : "",
@@ -323,12 +328,14 @@ describe.concurrent("import cycles", () => {
       });
     }
 
-    test(`${name}, --compile`, async () => {
-      using dir = tempDir("import-cycles", files);
-      const outfile = join(String(dir), isWindows ? "program.exe" : "program");
-      await build(["--compile", "--outfile", outfile], String(dir));
-      expect(await run([outfile], String(dir))).toEqual(expected);
-    }, 60_000);
+    if (isCompiledToo) {
+      test(`${name}, --compile`, async () => {
+        using dir = tempDir("import-cycles", files);
+        const outfile = join(String(dir), isWindows ? "program.exe" : "program");
+        await build(["--compile", "--outfile", outfile], String(dir));
+        expect(await run([outfile], String(dir))).toEqual(expected);
+      }, 60_000);
+    }
   }
 
   test("an import() that nobody waits for reports the error of the cycle", async () => {

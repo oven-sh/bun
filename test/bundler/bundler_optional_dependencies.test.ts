@@ -84,21 +84,33 @@ describe.concurrent("a package that isn't installed", () => {
         expect(await run([bunExe(), "out/main.js"], String(dir))).toEqual(expected);
       });
     }
+  }
 
-    for (const flags of unsupported ? [[]] : [[], ["--aot"]]) {
-      test(
-        [name, "--compile", ...flags].join(", "),
-        async () => {
-          using dir = tempDir("optional-dependencies", files);
-          const outfile = join(String(dir), isWindows ? "program.exe" : "program");
-          const cmd = [bunExe(), "build", "--compile", ...flags, "./main.mjs", "--outfile", outfile];
-          const build = await run(cmd, String(dir));
-          expect(build.exitCode, build.stderr).toBe(0);
-          expect(await run([outfile], String(dir))).toEqual(expected);
-        },
-        120_000,
-      );
-    }
+  // An executable is a copy of bun, so one has all of the programs and runs the one that its argument names.
+  for (const flags of unsupported ? [[]] : [[], ["--aot"]]) {
+    test(
+      ["--compile", ...flags].join(" "),
+      async () => {
+        const all = Object.values(programs);
+        const files: Record<string, string> = {
+          "main.mjs": `switch (process.argv[2]) {${all.map((_, i) => `case "${i}": import("./${i}/main.mjs"); break;`).join(" ")}}`,
+        };
+        for (const [i, program] of all.entries()) {
+          for (const [path, text] of Object.entries(program.files)) files[`${i}/${path}`] = text;
+        }
+        using dir = tempDir("optional-dependencies", files);
+        const outfile = join(String(dir), isWindows ? "program.exe" : "program");
+        const cmd = [bunExe(), "build", "--compile", ...flags, "./main.mjs", "--outfile", outfile];
+        const build = await run(cmd, String(dir));
+        expect(build.exitCode, build.stderr).toBe(0);
+        const results = await Promise.all(all.map((_, i) => run([outfile, String(i)], String(dir))));
+        const names = Object.keys(programs);
+        expect(Object.fromEntries(results.map((result, i) => [names[i], result]))).toEqual(
+          Object.fromEntries(all.map(({ stdout }, i) => [names[i], { stdout, stderr: "", exitCode: 0 }])),
+        );
+      },
+      120_000,
+    );
   }
 
   const errors: Record<string, Record<string, string>> = {

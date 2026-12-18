@@ -4433,8 +4433,11 @@ pub(crate) enum PartForChild {
     Stream,
 }
 
-/// `None` unless `blob` is a slice of a file. Reads nothing unless `is_sync`.
-pub(crate) fn part_for_child(blob: &Blob, is_sync: bool) -> Option<bun_sys::Result<PartForChild>> {
+/// `None` unless `blob` is a slice of a file. Only a synchronous call reads it here.
+pub(crate) fn part_for_child(
+    blob: &Blob,
+    flavor: crate::node::types::Flavor,
+) -> Option<bun_sys::Result<PartForChild>> {
     use crate::node::fs;
     if !blob.is_file_slice.get() {
         return None;
@@ -4453,7 +4456,7 @@ pub(crate) fn part_for_child(blob: &Blob, is_sync: bool) -> Option<bun_sys::Resu
     if size == 0 {
         return Some(Ok(PartForChild::Bytes(Vec::new())));
     }
-    if !is_sync {
+    if flavor == fs::Flavor::Async {
         return Some(Ok(PartForChild::Stream));
     }
     // A pipe cannot seek.

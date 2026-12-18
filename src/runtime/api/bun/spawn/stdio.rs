@@ -473,12 +473,11 @@ impl Stdio {
         flavor: Flavor,
     ) -> JsResult<()> {
         let global = cx.global();
-        let is_sync = flavor == Flavor::Sync;
         let webcore::blob::Any::Blob(slice) = &blob else {
             return self.extract_blob(global, blob, i);
         };
         let Some(part) = (i == 0)
-            .then(|| webcore::blob::part_for_child(slice, is_sync))
+            .then(|| webcore::blob::part_for_child(slice, flavor))
             .flatten()
         else {
             return self.extract_blob(global, blob, i);

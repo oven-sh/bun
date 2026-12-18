@@ -162,7 +162,7 @@ impl ImportOrder {
     }
 
     pub(crate) fn forget_finished(&mut self) {
-        if self.may_go_on() {
+        if self.unfinished == 0 {
             self.clear();
         }
     }

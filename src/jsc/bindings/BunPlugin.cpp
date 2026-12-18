@@ -2795,6 +2795,7 @@ static bool isBeingFetchedWithoutFactory(Zig::GlobalObject* globalObject, JSC::M
 }
 
 extern "C" int32_t Bun__onLoadNamespaceLength(const BunString* key);
+extern "C" void Bun__watchFileOfPlugin(JSC::JSGlobalObject*, const BunString* key);
 
 static bool isLoadedByPlugin(Zig::GlobalObject* globalObject, const String& key)
 {
@@ -9263,6 +9264,10 @@ JSValue BunPlugin::OnLoad::run(JSC::JSGlobalObject* globalObject, const String& 
     // `key` can borrow the caller's bytes, and `args.path` outlives this call, so give it a copy.
     matches.path = jsString(vm, path.isolatedCopy());
     matches.pathNamespace = namespaceOf(vm, key);
+    if (!namespaceLength) {
+        BunString pathString = Bun::toString(path);
+        Bun__watchFileOfPlugin(globalObject, &pathString);
+    }
 
     // An entry of a module that an import has asked for and that has not run.
     const auto isAwaitingEvaluation = [&](const String& moduleKey) {

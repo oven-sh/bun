@@ -1,10 +1,10 @@
 #!/usr/bin/env bun
 // Find the slowest test files in a CI build.
 //
-// Downloads every test-bun job log from a BuildKite build, parses per-file
-// wall-clock from the `_bk;t=<ms>` timestamps that prefix each
+// Downloads the log of every test-bun job that started in a BuildKite build,
+// parses per-file wall-clock from the `_bk;t=<ms>` timestamps that prefix each
 // `[N/TOTAL] <file>` header, aggregates as MAX across all platforms, and
-// prints the top N.
+// prints the top N. Exits 1 when the build has no test timings.
 //
 // Usage:
 //   bun scripts/ci-slowest-tests.ts                 # auto-pick a recent merged-PR build, top 500
@@ -19,6 +19,41 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { isPhaseGroupHeader } from "./ci-log-phase.mjs";
+
+// As `bk build list` and `bk build view` print them.
+export type BkJob = {
+  id: string;
+  name?: string;
+  raw_log_url?: string;
+  retried?: boolean;
+  started_at?: string | null;
+  finished_at?: string | null;
+};
+export type BkBuild = { number: number; state: string; finished_at?: string | null; jobs?: BkJob[] };
+type TestJob = BkJob & { name: string; raw_log_url: string };
+
+// A build with its test-bun jobs that started, and the count of those that did
+// not. A job that never started (its build step failed, or no agent took it)
+// still has a raw_log_url. It answers 200 with an empty body.
+export function judgeBuild(build: BkBuild) {
+  const testJobs = (build.jobs ?? []).filter(
+    (j): j is TestJob => !!j.name && !!j.raw_log_url && j.name.includes("test-bun") && !j.retried,
+  );
+  const jobs = testJobs.filter(j => j.started_at);
+  return { number: String(build.number), state: build.state, jobs, neverStarted: testJobs.length - jobs.length };
+}
+
+// The build to report on, from the builds of one branch, newest first: the
+// first finished build in which every test-bun job started. The report is a
+// MAX across platforms, so a platform that never ran leaves no trace in it.
+export function pickBuild(builds: BkBuild[]) {
+  for (const build of builds) {
+    // `failed` is fine: a failed test-bun job still ran, so its timings are valid.
+    if (!build.finished_at || build.state === "canceled" || build.state === "running") continue;
+    const judged = judgeBuild(build);
+    if (judged.jobs.length > 0 && judged.neverStarted === 0) return judged;
+  }
+}
 
 // Per-file cost is the gap between the APC timestamps Buildkite injects into
 // consecutive `[N/M] <path>` headers (ESC `_bk;t=<ms>` BEL). See
@@ -91,43 +126,65 @@ if (import.meta.main) {
     process.exit(1);
   }
 
-  // Auto-pick a build: most-recent merged PR whose branch has a finished build.
-  // Merged-PR builds usually report state=failed (flaky tests) — that's fine,
-  // we only need the timing data.
+  // Auto-pick a build from the branches of the most recent merged PRs. `bk build
+  // list` returns each build with its jobs, so only a build number needs `bk
+  // build view`.
+  let picked: ReturnType<typeof pickBuild>;
   if (!BUILD) {
     console.error("no build given, finding a recent merged-PR build...");
-    const prs = await $`gh pr list --state merged --limit 10 --json number,headRefName`.json();
+    const prs = await $`gh pr list --state merged --limit 20 --json number,headRefName`.json();
+    let failedLists = 0;
     for (const pr of prs) {
       const builds = await $`bk build list --branch ${pr.headRefName}`
         .quiet()
         .json()
-        .catch(() => []);
-      const done = builds.find((b: any) => b.finished_at && b.state !== "canceled" && b.state !== "running");
-      if (done) {
-        BUILD = String(done.number);
-        console.error(`  using build #${BUILD} (PR #${pr.number}, ${pr.headRefName}, state=${done.state})`);
+        .catch(e => {
+          failedLists++;
+          console.error(
+            `  failed to list the builds of ${pr.headRefName}: ${e.stderr?.toString().trim() || e.message}`,
+          );
+          return [];
+        });
+      picked = pickBuild(builds);
+      if (picked) {
+        BUILD = picked.number;
+        console.error(`  using build #${BUILD} (PR #${pr.number}, ${pr.headRefName}, state=${picked.state})`);
         break;
       }
     }
     if (!BUILD) {
-      console.error("error: no finished build found among the last 10 merged PRs");
+      console.error(
+        `error: no finished build in which every test-bun job started among the last ${prs.length} merged PRs` +
+          (failedLists
+            ? `: \`bk build list\` failed for ${failedLists} of them\nnote: each failed call has its error on a line above`
+            : "\nnote: pass a build number to report on that build"),
+      );
       process.exit(1);
     }
+  }
+
+  const { jobs, neverStarted, state } =
+    picked ??
+    judgeBuild(
+      JSON.parse(await new Response(spawn({ cmd: ["bk", "build", "view", BUILD], stdout: "pipe" }).stdout).text()),
+    );
+  const noTimings = (why: string, note: string) => {
+    console.error(`error: build #${BUILD} (state=${state}) has no test timings: ${why}\nnote: ${note}`);
+    process.exit(1);
+  };
+  if (jobs.length === 0) {
+    noTimings(
+      neverStarted ? `none of its ${neverStarted} test-bun jobs started` : "it has no test-bun job",
+      "pass another build number, or none to pick a recent merged-PR build",
+    );
   }
 
   const CACHE = join(tmpdir(), `bun-ci-logs-${BUILD}`);
   mkdirSync(CACHE, { recursive: true });
 
-  type Job = { id: string; name: string; raw_log_url: string; retried?: boolean };
-
-  const buildJson = JSON.parse(
-    await new Response(spawn({ cmd: ["bk", "build", "view", BUILD], stdout: "pipe" }).stdout).text(),
-  );
-  const jobs: Job[] = buildJson.jobs.filter(
-    (j: any) => j.name && j.raw_log_url && j.name.includes("test-bun") && !j.retried,
-  );
   console.error(
-    `build #${BUILD}: ${jobs.length} test-bun jobs across ${new Set(jobs.map(j => j.name)).size} platforms`,
+    `build #${BUILD}: ${jobs.length} test-bun jobs across ${new Set(jobs.map(j => j.name)).size} platforms` +
+      (neverStarted ? ` (${neverStarted} never started)` : ""),
   );
 
   const platOf = (name: string) =>
@@ -138,13 +195,14 @@ if (import.meta.main) {
 
   // Do NOT use `bk job log` — it hangs indefinitely on some Windows/alpine jobs.
   // Fetching raw_log_url directly with the token works for all of them.
-  async function fetchLog(job: Job): Promise<string> {
+  async function fetchLog(job: TestJob): Promise<string> {
     const path = join(CACHE, `${job.id}.log`);
     if (existsSync(path)) return readFileSync(path, "utf8");
     const res = await fetch(job.raw_log_url, { headers: { Authorization: `Bearer ${TOKEN}` } });
     if (!res.ok) throw new Error(`${res.status} ${job.raw_log_url}`);
     const out = await res.text();
-    writeFileSync(path, out);
+    // The log of a job that still runs is partial: a later run has to download it again.
+    if (job.finished_at) writeFileSync(path, out);
     return out;
   }
 
@@ -181,6 +239,13 @@ if (import.meta.main) {
 
   // `package.json` / `test/package.json` are setup steps, not tests.
   const isTest = (f: string) => /\.(m|c)?(j|t)sx?$/.test(f);
+  // A job that started can leave no timing: it ended in its setup step, or its log did not come down.
+  if (![...agg.keys()].some(isTest)) {
+    noTimings(
+      `no test file in the logs of its ${jobs.length} started test-bun jobs`,
+      `a \`failed <job id>\` line above names a log that could not be downloaded. The log cache is ${CACHE}`,
+    );
+  }
 
   const sorted = [...agg.entries()]
     .filter(([file]) => isTest(file))

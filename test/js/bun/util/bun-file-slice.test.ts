@@ -1065,7 +1065,7 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
       () => Bun.write(path, response().body!),
       () => Bun.write(path, longer().transform(response())),
       () => Bun.write(other, response()),
-      () => Bun.write(other, failing().transform(new Response(page))),
+      () => Bun.write(other, longer().transform(response())),
       async () => {
         const { body } = response();
         await Bun.sleep(5);

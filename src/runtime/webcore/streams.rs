@@ -763,12 +763,28 @@ impl SourceHandle {
         }
     }
 
-    /// [`Self::has_all_input`] of this rewrite, or of one whose output it reads: only a handler is waited for.
+    /// Whether this is a file that is read, maybe by other rewrites.
+    pub(crate) fn is_file(self) -> bool {
+        let mut source = self;
+        loop {
+            source = match source {
+                SourceHandle::FileReader(_) => return true,
+                SourceHandle::ByteStream(bytes) => bytes.producer.get(),
+                SourceHandle::HTMLRewriter(pipe) => {
+                    return removable_body_behind_value!(HtmlRewriter, { pipe.input_is_file() });
+                }
+                _ => return false,
+            };
+        }
+    }
+
+    /// This rewrite, or one whose output it reads, has read all of a file: only a handler is waited for. The file was no larger than one
+    /// read, or it would be read on only after the handler.
     pub(crate) fn waits_for_handler_only(self) -> bool {
         let mut source = self;
         loop {
             source = match source {
-                _ if source.has_all_input() => return true,
+                _ if source.has_all_input() => return source.is_file(),
                 SourceHandle::ByteStream(bytes) => bytes.producer.get(),
                 SourceHandle::HTMLRewriter(pipe) => {
                     removable_body_behind_value!(HtmlRewriter, { pipe.input_source() })

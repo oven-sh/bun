@@ -4756,10 +4756,17 @@ fn has_content_to_lose(file: &PathOrFileDescriptor) -> bool {
     let PathOrFileDescriptor::Path(path) = file else {
         return true;
     };
+    let mut buf = bun_paths::Path::new();
+    let path = path.slice_z(&mut buf);
+    let has_content = |stat: bun_sys::Result<bun_sys::Stat>| {
+        stat.is_ok_and(|stat| size_of_regular_file(&stat).is_some_and(|size| size > 0))
+    };
+    // The reader of a pipe would see its end when this closes it again.
+    if !has_content(bun_sys::stat(path)) {
+        return false;
+    }
     let flags = bun_sys::O::WRONLY | bun_sys::O::NONBLOCK | bun_sys::O::CLOEXEC;
-    bun_sys::File::open(path.slice_z(&mut bun_paths::Path::new()), flags, 0)
-        .and_then(|file| file.stat())
-        .is_ok_and(|stat| size_of_regular_file(&stat).is_some_and(|size| size > 0))
+    has_content(bun_sys::File::open(path, flags, 0).and_then(|file| file.stat()))
 }
 
 fn is_same_regular_file(a: &bun_sys::Stat, b: bun_sys::Result<bun_sys::Stat>) -> bool {

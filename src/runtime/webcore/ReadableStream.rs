@@ -230,7 +230,7 @@ impl ReadableStream {
         }
     }
 
-    /// Nothing more is read for this output of an `HTMLRewriter`, but a handler can still fail.
+    /// All of a file has been read for this output of an `HTMLRewriter`, but a handler can still fail.
     pub(crate) fn waits_for_handler_only(&self) -> bool {
         let source = self.source();
         source

@@ -1568,6 +1568,7 @@ interface $BunModules {
   "internal/trace_event_recorder": $ModuleValue<typeof import("./internal/trace_event_recorder")>;
   "internal/trace_events": $ModuleValue<typeof import("./internal/trace_events")>;
   "internal/tty": $ModuleValue<typeof import("./internal/tty")>;
+  "internal/tty/terminal": $ModuleValue<typeof import("./internal/tty/terminal")>;
   "internal/undici_channels": $ModuleValue<typeof import("./internal/undici_channels")>;
   "internal/url": $ModuleValue<typeof import("./internal/url")>;
   "internal/util/colors": $ModuleValue<typeof import("./internal/util/colors")>;

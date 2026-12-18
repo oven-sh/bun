@@ -362,6 +362,22 @@ describe.concurrent.skipIf(isWindows)("ReadStream of a terminal that is not stdi
     expect(exitCode).toBe(0);
   });
 
+  test("functions that the program replaces are not called", async () => {
+    const script = `
+      const refuse = () => { throw new Error("called"); };
+      const prototypes = [Blob, ReadableStream, ReadableStreamDefaultReader, Promise].map(it => it.prototype);
+      const [blob, stream, reader, promise] = prototypes;
+      Bun.file = blob.stream = stream.getReader = reader.read = reader.cancel = promise.catch = refuse;
+      input.once("data", key => setTimeout(() => {
+        console.log(String(key));
+        input.on("close", () => console.log("closed"));
+        input.destroy();
+      }, 10));
+      console.log("ready");
+    `;
+    expect(await run(script, { ready: "a" })).toEqual({ lines: ["ready", "a", "closed"], exitCode: 0 });
+  });
+
   test("unref() lets the process exit while it waits for a key", async () => {
     const script = `
       input.on("data", () => {});

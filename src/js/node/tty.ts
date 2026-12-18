@@ -29,11 +29,8 @@ const kRawModeState = Symbol("rawModeState");
 const kTerminal = Symbol("terminal");
 const kIsUnref = Symbol("isUnref");
 
-/** What a ReadStream of a terminal reads from. `null` if it reads from its descriptor like a file. */
-type Terminal = {
-  source: $Bindgen.FileInternalReadableStreamSource | undefined;
-  reader: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>>;
-} | null;
+/** `null` if it reads from its descriptor like a file. */
+type Terminal = import("../internal/tty/terminal").Terminal | null;
 
 type Environment = Record<string, string | undefined>;
 type DoneCallback = (error?: Error | null) => void;
@@ -77,37 +74,7 @@ function ReadStream(this: $Node.TTYReadStream, fd: number | null): void {
   this.isRaw = false;
   // Only set isTTY to true if the fd is actually a TTY
   this.isTTY = isatty(fd);
-}
-
-function openTerminal(stream: $Node.TTYReadStream): Terminal {
-  const path = stream.isTTY ? pathOfTerminal(stream.fd) : undefined;
-  if (path === undefined) return null;
-  const native = Bun.file(path).stream();
-  const source = native.$bunNativePtr;
-  const reader = native.getReader();
-  if (stream[kIsUnref]) source?.updateRef?.(false);
-  return { source, reader };
-}
-
-function rethrow(error: unknown) {
-  throw error;
-}
-
-async function readTerminal(stream: $Node.TTYReadStream, { reader }: NonNullable<Terminal>) {
-  let value: Uint8Array<ArrayBuffer> | undefined;
-  try {
-    ({ value } = await reader.read());
-  } catch (error) {
-    if (!stream.destroyed) require("internal/streams/destroy").errorOrDestroy(stream as $Node.Readable, error as Error);
-    return;
-  }
-  if (stream.destroyed) return;
-  if (value !== undefined) stream.bytesRead += value.byteLength;
-  try {
-    stream.push(value === undefined ? null : Buffer.from(value.buffer, value.byteOffset, value.byteLength));
-  } catch (error) {
-    process.nextTick(rethrow, error);
-  }
+  if (this.isTTY) require("internal/tty/terminal");
 }
 
 // The class stands below fs.ReadStream, and internal/fs/streams loads node:stream. So it is put there when it is first read.
@@ -165,13 +132,18 @@ const prototypeOfReadStream = {
 
     Prototype._read = function (this: $Node.TTYReadStream, size: number) {
       let terminal = this[kTerminal];
-      if (terminal === undefined) terminal = this[kTerminal] = openTerminal(this);
+      if (terminal === undefined) {
+        const path = this.isTTY ? pathOfTerminal(this.fd) : undefined;
+        terminal = path === undefined ? null : require("internal/tty/terminal").open(path, !this[kIsUnref]);
+        this[kTerminal] = terminal;
+      }
       if (terminal === null) return require("internal/fs/streams").ReadStream.prototype._read.$call(this, size);
-      readTerminal(this, terminal);
+      require("internal/tty/terminal").read(this, terminal);
     };
 
     Prototype._destroy = function (this: $Node.TTYReadStream, err: Error | null, cb: DoneCallback) {
-      this[kTerminal]?.reader.cancel().catch(() => {});
+      const terminal = this[kTerminal];
+      if (terminal) require("internal/tty/terminal").cancel(terminal);
       if (isStdio(this.fd)) return cb(err);
       require("internal/fs/streams").ReadStream.prototype._destroy.$call(this, err, cb);
     };

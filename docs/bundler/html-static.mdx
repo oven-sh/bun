@@ -282,6 +282,8 @@ env = "PUBLIC_*"  # only inline env vars starting with PUBLIC_ (recommended)
 If an environment variable is not set, you may see runtime errors like `ReferenceError: process
   is not defined` in the browser. In the dev server, `import.meta.env.FOO` is `undefined` then.
 
+A `define` for `import.meta.env` wins over `env`.
+
 </Note>
 
 Then run the dev server:

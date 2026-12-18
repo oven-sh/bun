@@ -841,6 +841,10 @@ pub(crate) fn defines_from_transform_options(
     }
     let is_for_served_page = framework_env.is_some_and(|env| env.is_for_served_page);
     define.allows_missing_import_meta_env = is_for_served_page;
+    // A define for one variable would win over the one that a project has for its own `import.meta.env`.
+    let inlines_import_meta_env = is_for_served_page
+        && define.get(&[b"import", b"meta"]).is_none()
+        && define.get(&[b"import", b"meta", b"env"]).is_none();
     if framework_env.is_some_and(|env| env.node_env != ForceNodeEnv::Unspecified) {
         // The mode stays, and so does a define, which can be there to keep a variable out of the bundle
         env_defines.retain(|&(name, _)| {
@@ -853,7 +857,7 @@ pub(crate) fn defines_from_transform_options(
             flags: DefineFlags::ONLY_MATCHES_PLAIN_DOT,
             ..defines::string_constant(value, bump)
         };
-        if is_for_served_page {
+        if inlines_import_meta_env {
             let key: [&[u8]; 4] = [b"import", b"meta", b"env", name];
             if define.get(&key).is_none() {
                 define.insert(&key, data.clone());

@@ -10,6 +10,7 @@ use bun_ptr::OptionCellExt as _;
 use bun_sys::Error as SysError;
 
 use crate::generated_bindgen::readable_stream::js_BytesInternalReadableStreamSource;
+use crate::webcore::body::OnReceiveValue;
 use crate::webcore::readable_stream::NativeRef;
 use crate::webcore::streams::{self, BufferAction, IntoArray};
 use crate::webcore::{DrainResult, SinkHandle, blob, readable_stream};
@@ -421,8 +422,7 @@ impl readable_stream::SourceContext for ByteStream {
             return blob.to_promise(cx, action);
         }
 
-        let action = BufferAction::new(action, cx);
-        let promise = action.value();
+        let (action, promise) = BufferAction::new(action, cx);
         self.buffer_action.set(Some(action));
         // Signal after the action is installed so a backpressure-gated
         // producer observes it; a synchronous producer may fulfil it inline.
@@ -546,6 +546,19 @@ impl ByteStream {
         self.has_received_last_chunk.set(true);
         self.on_cancel();
         self.producer.take().close(None);
+    }
+
+    /// `receiver` gets the whole content or the error of `stream`, which has not ended and has been locked for this.
+    pub(crate) fn collect_for(
+        self: &Source,
+        receiver: OnReceiveValue,
+        stream: JSValue,
+        cx: &bun_jsc::JsThread<'_>,
+    ) {
+        debug_assert!(!self.has_received_last_chunk.get());
+        self.buffer_action
+            .set(Some(BufferAction::for_receiver(receiver, stream, cx)));
+        self.signal_drained();
     }
 
     #[inline]

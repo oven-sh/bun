@@ -19,6 +19,7 @@ use crate::generated_bindgen::sink::{
     ArrayBufferSinkStartOptions, SinkPath, js_ReadableSinkController as js,
 };
 use crate::webcore::blob::Any as AnyBlob;
+use crate::webcore::body::{OnReceiveValue, Value as BodyValue, ValueError};
 use crate::webcore::sink::{AnyControlledSink, ReadableSinkController};
 use crate::webcore::{AutoFlusher, ByteListPool};
 
@@ -652,6 +653,21 @@ pub enum SourceHandle {
 }
 
 impl SourceHandle {
+    /// Of the file that is still read for this source, if there is one.
+    pub(crate) fn stat_file(self) -> Option<sys::Stat> {
+        let mut source = self;
+        loop {
+            source = match source {
+                SourceHandle::FileReader(reader) => return reader.stat_file(),
+                SourceHandle::ByteStream(bytes) => bytes.producer.get(),
+                SourceHandle::HTMLRewriter(pipe) => {
+                    removable_body_behind_value!(HtmlRewriter, { pipe.input_source() })
+                }
+                _ => return None,
+            };
+        }
+    }
+
     /// Disconnect the upstream source: JSController → detach; ByteStream → clear its SinkHandle.
     pub(crate) fn detach(self, global: &JSGlobalObject) {
         match self {
@@ -1722,16 +1738,16 @@ pub(crate) type HTTPResponseSink = HTTPServerWritable<false>;
 // ──────────────────────────────────────────────────────────────────────────
 // BufferAction
 // ──────────────────────────────────────────────────────────────────────────
-//
-// Every variant carries the *same* payload, so the idiomatic shape is `{tag, payload}`.
-// No caller pattern-matches on the variant — they only forward to the
-// promise.
-
 pub(crate) struct BufferAction {
-    tag: BufferActionTag,
-    promise: JSPromiseStrong,
+    consumer: BufferConsumer,
     /// The context whose script asked (as `PendingRead`).
     context: bun_jsc::ContextId,
+}
+
+enum BufferConsumer {
+    Promise(BufferActionTag, JSPromiseStrong),
+    /// With the stream, which nothing else may hold. `None` once it has been called.
+    Receiver(Option<(OnReceiveValue, jsc::strong::Optional)>),
 }
 
 #[repr(u8)]
@@ -1745,10 +1761,25 @@ pub enum BufferActionTag {
 }
 
 impl BufferAction {
-    pub(crate) fn new(tag: BufferActionTag, cx: &bun_jsc::JsThread<'_>) -> Self {
+    /// Also returns the promise.
+    pub(crate) fn new(tag: BufferActionTag, cx: &bun_jsc::JsThread<'_>) -> (Self, JSValue) {
+        let promise = JSPromiseStrong::init(cx.global());
+        let value = promise.value();
+        let action = Self {
+            consumer: BufferConsumer::Promise(tag, promise),
+            context: cx.context().id(),
+        };
+        (action, value)
+    }
+
+    pub(crate) fn for_receiver(
+        receiver: OnReceiveValue,
+        stream: JSValue,
+        cx: &bun_jsc::JsThread<'_>,
+    ) -> Self {
+        let stream = jsc::strong::Optional::create(stream, cx.global());
         Self {
-            tag,
-            promise: JSPromiseStrong::init(cx.global()),
+            consumer: BufferConsumer::Receiver(Some((receiver, stream))),
             context: cx.context().id(),
         }
     }
@@ -1757,23 +1788,40 @@ impl BufferAction {
     /// Terminal like the other settle primitives (`Pending::run`).
     pub(crate) fn fulfill(&mut self, global: &JSGlobalObject, blob: &mut AnyBlob) {
         let entered = global.bun_vm().enter_context(self.context);
-        let settled = blob.wrap(
-            jsc::AnyPromise(self.promise.swap()),
-            &global.js_thread(entered.context()),
-            self.tag,
-        );
-        crate::dispatch::fold(settled);
+        match &mut self.consumer {
+            BufferConsumer::Promise(tag, promise) => {
+                let settled = blob.wrap(
+                    jsc::AnyPromise(promise.swap()),
+                    &global.js_thread(entered.context()),
+                    *tag,
+                );
+                crate::dispatch::fold(settled);
+            }
+            BufferConsumer::Receiver(receiver) => {
+                if let Some((receiver, _stream)) = receiver.take() {
+                    let content = core::mem::replace(blob, AnyBlob::from_owned_slice(Vec::new()));
+                    receiver.call(&mut BodyValue::from(content));
+                }
+            }
+        }
     }
 
     /// Terminal like [`fulfill`](Self::fulfill).
     pub(crate) fn reject(&mut self, global: &JSGlobalObject, err: &StreamError) {
         let _context = global.bun_vm().enter_context(self.context);
-        let settled = self.promise.swap().reject(global, Ok(err.to_js(global)));
-        crate::dispatch::fold(settled);
-    }
-
-    pub(crate) fn value(&self) -> JSValue {
-        self.promise.value()
+        let err = err.to_js(global);
+        match &mut self.consumer {
+            BufferConsumer::Promise(_, promise) => {
+                let settled = promise.swap().reject(global, Ok(err));
+                crate::dispatch::fold(settled);
+            }
+            BufferConsumer::Receiver(receiver) => {
+                if let Some((receiver, _stream)) = receiver.take() {
+                    let err = ValueError::JSValue(jsc::strong::Optional::create(err, global));
+                    receiver.call(&mut BodyValue::Error(err));
+                }
+            }
+        }
     }
 }
 

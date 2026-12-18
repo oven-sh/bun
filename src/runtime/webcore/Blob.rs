@@ -1078,6 +1078,14 @@ impl BlobExt for Blob {
             .to_js());
         };
 
+        if let Some(source) = readable_stream.stat_file()
+            && is_same_regular_file(&source, stat_file(file))
+            && has_content_to_lose(&file.pathlike)
+            && let Some(promise) = write_stream_of_itself(self, cx, readable_stream, options)?
+        {
+            return Ok(promise);
+        }
+
         let file = &file.pathlike;
         let options = streams::FileSinkOptions {
             truncate: matches!(file, PathOrFileDescriptor::Path(_)),
@@ -3648,6 +3656,43 @@ pub(crate) fn write_file_internal(
     write_file_with_source_destination(cx, &mut source_blob, &mut destination_blob, &options)
 }
 
+/// `stream` still reads the file of `destination`, which opening would empty: all of it is taken first. `None`: the stream can't be.
+fn write_stream_of_itself(
+    destination: &Blob,
+    cx: &bun_jsc::JsThread<'_>,
+    mut stream: ReadableStream,
+    options: &WriteFileOptions,
+) -> JsResult<Option<JSValue>> {
+    stream.extend_to_end_of_file();
+    if let Some(content) = stream.to_any_blob(cx.global()) {
+        let mut source = webcore::body::Value::from(content).use_();
+        let mut destination = destination.dupe();
+        return write_file_with_source_destination(cx, &mut source, &mut destination, options)
+            .map(Some);
+    }
+    let source = stream.source();
+    let Some(bytes) = source.bytes() else {
+        return Ok(None);
+    };
+    if !stream.try_lock_native(cx.global()) {
+        return Ok(None);
+    }
+    let task = Box::new(WriteFileWaitFromLockedValueTask {
+        global_this: bun_ptr::BackRef::new(cx.global()),
+        context: cx.context().id(),
+        file_blob: destination.dupe(),
+        promise: jsc::JSPromiseStrong::init(cx.global()),
+        mkdirp_if_not_exists: options.mkdirp_if_not_exists.unwrap_or(true),
+    });
+    let promise = task.promise.value();
+    bytes.collect_for(
+        webcore::body::OnReceiveValue::WriteFile(task, WriteFileWaitFromLockedValueTask::then),
+        stream.value(),
+        cx,
+    );
+    Ok(Some(promise))
+}
+
 fn validate_writable_blob<'a>(
     global_this: &JSGlobalObject,
     blob: &'a Blob,
@@ -4605,7 +4650,25 @@ pub(crate) fn size_on_disk(blob: &Blob) -> Option<SizeType> {
     })
 }
 
-fn stat_file(file: &store::File) -> bun_sys::Result<bun_sys::Stat> {
+/// Whether `file` may be written and holds something that opening it would lose.
+fn has_content_to_lose(file: &PathOrFileDescriptor) -> bool {
+    let PathOrFileDescriptor::Path(path) = file else {
+        return true;
+    };
+    let mut buf = bun_paths::Path::new();
+    let path = path.slice_z(&mut buf);
+    bun_sys::access(path, bun_sys::posix::W_OK).is_ok()
+        && bun_sys::stat(path)
+            .is_ok_and(|stat| size_of_regular_file(&stat).is_some_and(|size| size > 0))
+}
+
+fn is_same_regular_file(a: &bun_sys::Stat, b: bun_sys::Result<bun_sys::Stat>) -> bool {
+    bun_sys::S::ISREG(a.st_mode as _)
+        && a.st_ino != 0
+        && b.is_ok_and(|b| (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino))
+}
+
+pub(crate) fn stat_file(file: &store::File) -> bun_sys::Result<bun_sys::Stat> {
     match &file.pathlike {
         PathOrFileDescriptor::Path(path) => {
             bun_sys::stat(path.slice_z(&mut bun_paths::Path::new()))

@@ -167,7 +167,7 @@ pub(crate) enum OnReceiveValue {
 }
 
 impl OnReceiveValue {
-    fn call(self, value: &mut Value) {
+    pub(crate) fn call(self, value: &mut Value) {
         match self {
             Self::RenderResponse(ctx, render) => render(ctx, value),
             Self::WriteFile(task, then) => {

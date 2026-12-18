@@ -202,6 +202,15 @@ impl ReadableStream {
         }
     }
 
+    /// Of the file that this stream still reads, itself or for an `HTMLRewriter`.
+    pub(crate) fn stat_file(&self) -> Option<bun_sys::Stat> {
+        match self.source().get() {
+            Source::File(reader) => reader.stat_file(),
+            Source::Bytes(bytes) => bytes.producer.get().stat_file(),
+            _ => None,
+        }
+    }
+
     /// Lift the whole payload out of an unread stream. On success the stream is spent (closed, disturbed, locked).
     pub(crate) fn to_any_blob(
         &mut self,

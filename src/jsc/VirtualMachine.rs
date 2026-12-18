@@ -1536,7 +1536,6 @@ impl VirtualMachine {
 
     /// Whether it would have without `refs` of its keep-alives.
     pub fn has_work_left_besides(&self, refs: u32) -> bool {
-        // Must be read before the queues: the waiter thread posts a child's exit, then stops counting the child.
         #[cfg(unix)]
         if bun_spawn::process::WaiterThread::is_watching() {
             return true;

@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { renameSync } from "node:fs";
 import { join } from "node:path";
 import { endChildren, spawn } from "../../../cli/children";
@@ -775,6 +775,28 @@ test.concurrent("a top-level await waits for a stopped dev server to finish its 
   };
   const { stdout, exitCode } = await run(files, ["a.mjs"]);
   expect({ stdout, exitCode }).toEqual({ stdout: expect.stringMatching(/(^|\n)stopped\n$/), exitCode: 0 });
+});
+
+// Without pidfd, a thread of the process waits for children. Only the Worker whose child it is can be told of the exit.
+test.concurrent.skipIf(isWindows)("a child of a Worker that has ended doesn't keep the main thread waiting", async () => {
+  const files = {
+    "main.mjs": `
+      import { Worker } from "node:worker_threads";
+      new Worker("./worker.cjs");
+      ${dead}
+    `,
+    "worker.cjs": `
+      require("node:child_process").spawn("sleep", ["0.5"], { stdio: "ignore", detached: true }).unref();
+      setTimeout(() => process.exit(0), 50);
+    `,
+  };
+  const { exitCode, signalCode } = await run(files, ["main.mjs"], {
+    BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1",
+    BUN_GARBAGE_COLLECTOR_LEVEL: "0",
+    // This timer would wake the thread, and then it looks again.
+    BUN_GC_TIMER_DISABLE: "1",
+  });
+  expect({ exitCode, signalCode }).toEqual({ exitCode: 13, signalCode: null });
 });
 
 // The fixtures and the expectations of Node's test/es-module/test-esm-tla-unfinished.mjs. That file itself needs

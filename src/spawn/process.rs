@@ -816,19 +816,21 @@ pub mod waiter_thread_posix {
         pub(crate) js_process: ProcessQueue,
     }
 
+    thread_local! {
+        /// The children of this thread's event loops that another thread waits for, until their exit arrives on the loop.
+        static WAITED_FOR: Cell<u32> = const { Cell::new(0) };
+    }
+
     type ProcessQueue = NewQueue<Process>;
 
     pub struct NewQueue<T: ProcessLike> {
         pub(crate) queue: ConcurrentQueue<T>,
-        /// Entries in `queue` plus the waiter thread's `active`. Decremented only after the entry's exit is posted.
-        pub(crate) watched: AtomicU32,
     }
 
     impl<T: ProcessLike> NewQueue<T> {
         pub(crate) const fn new() -> Self {
             Self {
                 queue: ConcurrentQueue::new(),
-                watched: AtomicU32::new(0),
             }
         }
     }
@@ -917,6 +919,7 @@ pub mod waiter_thread_posix {
             result: &bun_sys::Result<WaitPidResult>,
             rusage: &mut Rusage,
         ) {
+            WAITED_FOR.set(WAITED_FOR.get() - 1);
             if self.is_on_waiter_thread() {
                 self.detach_poller();
             }
@@ -929,7 +932,6 @@ pub mod waiter_thread_posix {
 
     impl<T: ProcessLike> NewQueue<T> {
         pub(crate) fn append(&self, process: RefPtr<T>) {
-            self.watched.fetch_add(1, Ordering::SeqCst);
             self.queue.push(Box::new(TaskQueueEntry {
                 process: SendPtr(process),
                 next: bun_threading::Link::new(),
@@ -956,7 +958,6 @@ pub mod waiter_thread_posix {
                     }
                     post_wait_result(active.remove(i), result, &rusage);
                 }
-                self.watched.fetch_sub(1, Ordering::SeqCst);
             }
         }
     }
@@ -1015,6 +1016,7 @@ pub mod waiter_thread_posix {
                 post_wait_result(process.get(), result, &rusage);
             })?;
         drop(thread); // detach
+        WAITED_FOR.set(WAITED_FOR.get() + 1);
         Ok(())
     }
 
@@ -1038,9 +1040,9 @@ pub mod waiter_thread_posix {
             bun_spawn_sys::waiter_thread_flag::get()
         }
 
-        /// True while any thread's child has an exit still to post. After `false`, the caller must still check its task queue.
+        /// Whether the exit of a child of this thread is still to arrive on its event loop.
         pub fn is_watching() -> bool {
-            INSTANCE.js_process.watched.load(Ordering::SeqCst) > 0
+            WAITED_FOR.get() > 0
         }
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1082,6 +1084,7 @@ pub mod waiter_thread_posix {
 
         /// Only call this after `start()` returns `Ok`.
         pub(crate) fn append(process: RefPtr<Process>) {
+            WAITED_FOR.set(WAITED_FOR.get() + 1);
             // `js_process.queue` is an MPSC lock-free queue; `append` is the producer half.
             INSTANCE.js_process.append(process);
 

@@ -4030,6 +4030,10 @@ impl<'a> Transfer<'_, 'a, '_> {
         for (index, module) in written.iter().enumerate() {
             let Some(module) = module else { continue };
             let (syntax, file) = (&module.syntax, module.syntax.file);
+            let mut ignored_tokens: Vec<u32> = (file.comment_directives.iter())
+                .map(|it| syntax.after_trivia(it.end))
+                .collect();
+            ignored_tokens.sort_numbers();
             for class in file.classes.iter() {
                 let Some(&close) =
                     output_classes.get(&(index as u32, syntax.class_body_pos(class)))
@@ -4064,10 +4068,10 @@ impl<'a> Transfer<'_, 'a, '_> {
                 for (place, member) in members.iter().enumerate() {
                     if syntax.is_type_only_member(member) {
                         // `copy_directives` needs a mapping, which `abstract run(): Missing` does not have.
-                        let line =
-                            line_start(syntax.text, member.start as usize) as u32..=member.start;
-                        let is_ignored = (file.comment_directives.iter())
-                            .any(|it| line.contains(&syntax.after_trivia(it.end)));
+                        let until = ignored_tokens.partition_point(|&it| it <= member.start);
+                        let is_ignored = ignored_tokens[..until].last().is_some_and(|&it| {
+                            it as usize >= line_start(syntax.text, member.start as usize)
+                        });
                         let directive: &[u8] = if is_ignored { b"// @ts-ignore\n" } else { b"" };
                         add(
                             place,

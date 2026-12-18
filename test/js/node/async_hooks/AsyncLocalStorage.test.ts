@@ -2021,7 +2021,8 @@ test("node:http: socket events of a server and of a client request run in the as
           response.end("ok");
         });
         server.on("upgrade", (request, socket) => {
-          socket.on("data", () => { out["server: upgraded socket 'data'"] = store(); });
+          socket.write("upgraded");
+          socket.on("data", () => { out["server: upgraded socket 'data'"] = store(); socket.write("heard"); });
           socket.on("end", () => socket.end());
           socket.on("close", () => { out["server: upgraded socket 'close'"] = store(); step3(); });
         });
@@ -2034,9 +2035,8 @@ test("node:http: socket events of a server and of a client request run in the as
           // An upgrade: the peer writes, then closes.
           const socket = net.connect(server.address().port, "127.0.0.1", () => {
             socket.write("GET / HTTP/1.1\\r\\nHost: x\\r\\nConnection: Upgrade\\r\\nUpgrade: probe\\r\\n\\r\\n");
-            setTimeout(() => { socket.write("hello"); setTimeout(() => socket.end(), 20); }, 20);
           });
-          socket.resume();
+          socket.once("data", () => { socket.write("hello"); socket.once("data", () => socket.end()); });
         }
 
         // 2. An Agent whose createConnection answers later, from a store of its own: the request's events

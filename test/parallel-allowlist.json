@@ -652,6 +652,7 @@
     "regression/issue/27890.test.ts",
     "regression/issue/28632.test.ts",
     "regression/issue/29072.test.ts",
+    "regression/issue/29240.test.ts",
     "regression/issue/29242.test.ts",
     "regression/issue/30205.test.ts",
     "regression/issue/31611.test.ts",

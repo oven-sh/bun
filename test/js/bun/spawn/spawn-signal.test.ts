@@ -4,7 +4,6 @@ import { bunEnv, bunExe } from "harness";
 test("spawn AbortSignal works after spawning", async () => {
   const controller = new AbortController();
   const { signal } = controller;
-  const start = performance.now();
   const subprocess = Bun.spawn({
     cmd: [bunExe(), "--eval", "await Bun.sleep(100000)"],
     env: bunEnv,
@@ -14,6 +13,7 @@ test("spawn AbortSignal works after spawning", async () => {
     signal,
   });
   await Bun.sleep(1);
+  const start = performance.now();
   controller.abort();
   expect(await subprocess.exited).not.toBe(0);
   const end = performance.now();

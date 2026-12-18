@@ -9,7 +9,6 @@ function maker(start: number, keep: boolean): number {
   held += 2;
   return held;
 }
-setTimeout(() => console.log("late", late), 200);
 
 const first = maker(10, true);
 console.log(maker(20, false));
@@ -18,3 +17,4 @@ const second = maker(40, true);
 console.log(maker(50, false));
 for (let turn = 0; turn < 200; turn++) maker(1000 + turn, false);
 console.log(first, second, kept.map(f => f()).join(" "));
+setTimeout(() => console.log("late", late), 0);

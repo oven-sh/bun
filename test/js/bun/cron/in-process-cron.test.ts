@@ -374,8 +374,8 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
         let caught;
         process.on("unhandledRejection", (e, p) => { caught = e.message + ":" + (p instanceof Promise); });
         const job = Bun.cron("* * * * *", async () => {
-          setTimeout(() => { job.stop(); console.log("caught=" + caught); process.exit(0); }, 100);
           await Bun.sleep(1);
+          setTimeout(() => { job.stop(); console.log("caught=" + caught); process.exit(0); }, 100);
           throw new Error("async-boom");
         });
       `,

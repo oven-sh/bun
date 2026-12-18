@@ -943,6 +943,26 @@ import("./client/late").then(it => it.late());
   );
 
   test(
+    "--splitting: a file of a page that only orders its chunk is not an input",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-metafile-chunk-order", {
+          "main.js": `import page from "./page.html";\nconsole.log(typeof page);\n`,
+          "page.html": `<script type="module" src="./app.js"></script>\n`,
+          "app.js": `import "./removed.js";\nimport { value } from "./barrel.js";\nconsole.log(value);\n`,
+          "removed.js": `export const unused = -1n;\n`,
+          "barrel.js": `export * from "./value.js";\nexport const unused = -1n;\n`,
+          "value.js": `export const value = {};\n`,
+        });
+        const folder = String(dir);
+        built(await bun(folder, "build", "--compile", "--aot", "--splitting", "--metafile=aot.json", "main.js"));
+        const [{ inputs }] = Object.values(read(join(folder, "aot.json")).outputs);
+        expect([inputs["removed.js"], inputs["barrel.js"]]).toEqual([undefined, { bytesInOutput: 0 }]);
+      }),
+    buildLimit,
+  );
+
+  test(
     "--splitting: an import() of an HTML page names its file",
     () =>
       slot(async () => {

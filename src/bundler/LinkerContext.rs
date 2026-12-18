@@ -348,6 +348,15 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         true
     }
 
+    pub(crate) fn contributes_code(&self, source_index: crate::IndexInt) -> bool {
+        let parts = &self.graph.ast.items_parts()[source_index as usize];
+        let parts_live = &self.graph.parts_live[source_index as usize];
+        !self.is_copied_css_stub(source_index)
+            && (parts.iter().enumerate()).any(|(i, part)| {
+                parts_live.is_set(i) && self.should_include_part(source_index, part)
+            })
+    }
+
     pub(crate) fn load(
         bundle: &'l BundleV2<'a>,
         mut graph: LinkerGraph<'a>,
@@ -734,6 +743,15 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
 
         compute_cross_chunk_dependencies(self, &mut chunks)?;
+
+        // A file without code was only there to order its chunk. See `Part::keeps_chunk_order`.
+        for chunk in chunks.iter_mut() {
+            if self.graph.code_splitting
+                && matches!(chunk.content, crate::chunk::Content::Javascript(_))
+            {
+                (chunk.files_with_parts_in_chunk).retain(|&file, _| self.contributes_code(file));
+            }
+        }
 
         if FeatureFlags::HELP_CATCH_MEMORY_ISSUES {
             self.check_for_memory_corruption();

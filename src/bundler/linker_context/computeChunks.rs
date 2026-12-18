@@ -290,22 +290,14 @@ pub(crate) fn compute_chunks<'a>(
     // such chunks share a content hash.
     let contributes_code = {
         let mut bits = AutoBitSet::init_empty(this.graph.files.len())?;
-        let parts = this.graph.ast.items_parts();
         let reachable: &[Index] = if this.graph.code_splitting {
             this.graph.reachable_files.slice()
         } else {
             &[]
         };
         for source_index in reachable {
-            if this.is_copied_css_stub(source_index.get()) {
-                continue;
-            }
-            let i = source_index.get() as usize;
-            let parts_live = &this.graph.parts_live[i];
-            if parts[i].as_slice().iter().enumerate().any(|(p, part)| {
-                parts_live.is_set(p) && this.should_include_part(source_index.get(), part)
-            }) {
-                bits.set(i);
+            if this.contributes_code(source_index.get()) {
+                bits.set(source_index.get() as usize);
             }
         }
         bits

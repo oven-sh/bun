@@ -293,13 +293,6 @@ fn output_for_chunk<'c>(
             bytes_in_output.put(result.source_index(), before.unwrap_or(0) + bytes);
         }
     }
-    // `compute_chunks` also adds files that only give the chunk its place.
-    bytes_in_output.retain(|&i, &mut bytes| {
-        bytes > 0
-            || i == chunk.entry_point.source_index()
-            || (c.graph.ast.items_parts().get(i as usize))
-                .is_none_or(|parts| !parts.iter().any(|it| it.keeps_chunk_order))
-    });
 
     let chunk_imports = chunk.cross_chunk_imports.iter().filter_map(|import| {
         Some(Import {

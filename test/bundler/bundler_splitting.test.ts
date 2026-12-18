@@ -1966,6 +1966,18 @@ describe("bundler", () => {
     });
   }
 
+  itBundled("splitting/EvaluationOrderOfFileWithEmptyBarrel", {
+    ...runsBeforePatch(`export * from "./barrel.js"`, {
+      "/barrel.js": `export * from "./value.js"; export const unused = { [Symbol.toStringTag]: "x" }`,
+      "/value.js": `export const value = {}`,
+    }),
+    metafile: true,
+    onAfterBundle(api) {
+      const outputs = JSON.stringify(JSON.parse(api.readFile("/metafile.json")).outputs);
+      expect(outputs).toContain(`barrel.js":{"bytesInOutput":0}`);
+    },
+  });
+
   itBundled("splitting/EvaluationOrderOfFileWithRemovedNeighbor", {
     ...runsBeforePatch(`import "./removed.js"; export const value = 1`, { "/removed.js": `export const unused = -1n` }),
     metafile: true,

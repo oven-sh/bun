@@ -6687,9 +6687,8 @@ impl NodeFS {
 
     /// What a `readSync` lists for a `Dir` without a `bufferSize`, as in node: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/fs/dir.js#L56
     const DIR_ENTRIES_PER_SYNC_READ: usize = 32;
-    /// The most that a job of the pool lists for one. A job for each 32 entries would mostly ask the OS for nothing, and one read of the OS can give hundreds.
-    const DIR_ENTRIES_PER_JOB: usize = 128;
-    /// The most folders among them. A program that opens each folder as it is handed one (`copy` of fs-extra) has the folders of one job open at once, and node hands out 32 entries for a job.
+    /// A job of the pool lists what one read of the OS gave: a job for each 32 entries would mostly ask the OS for nothing.
+    /// It stops after this many folders. A program that opens each folder as it is handed one (`copy` of fs-extra) starts on the folders of one job at once, and node hands out 32 entries for a job.
     const DIR_DIRECTORIES_PER_JOB: usize = 32;
 
     /// The next entries of the directory that `opendir` opened.
@@ -6736,10 +6735,7 @@ impl NodeFS {
                 let mut limit = match (args.buffer_size, flavor) {
                     (Some(count), _) => DirBatch::entries(count),
                     (None, Flavor::Sync) => DirBatch::entries(Self::DIR_ENTRIES_PER_SYNC_READ),
-                    (None, Flavor::Async) => DirBatch::one_refill(
-                        Self::DIR_ENTRIES_PER_JOB,
-                        Self::DIR_DIRECTORIES_PER_JOB,
-                    ),
+                    (None, Flavor::Async) => DirBatch::one_refill(Self::DIR_DIRECTORIES_PER_JOB),
                 };
                 match Self::list_entries::<T, _>(cursor, &origin, &mut limit, &mut entries) {
                     Ok(Listed::More) => false,
@@ -8622,10 +8618,10 @@ impl DirBatch {
         }
     }
 
-    /// What one read of the OS gave: at most `entries` of it, and nothing after the last of `directories` folders.
-    pub(crate) fn one_refill(entries: usize, directories: usize) -> Self {
+    /// What one read of the OS gave, and nothing after the last of `directories` folders.
+    pub(crate) fn one_refill(directories: usize) -> Self {
         Self {
-            room: entries,
+            room: usize::MAX,
             directories,
             stops_at_refill: true,
             asks_os: false,

@@ -231,7 +231,60 @@ const text = path => readFileSync(import.meta.require.resolve(path), "utf8");
         "ruled-out.mjs": `import file from "./data.txt" with { type: "file" };\nconsole.log(file);\n`,
         "data.txt": "data\n",
       }),
-      listed: ["unused.mjs", "ruled-out.mjs", "data.txt"],
+      listed: ["unused.mjs", "k.mjs", "ruled-out.mjs", "data.txt"],
+    },
+    "a text that names the addon of a module which is left out": {
+      files: () => ({
+        "main.mjs": `import { known } from "./k.mjs";\nif (!known) import("./unused.mjs");\n`,
+        "k.mjs": "export const known = true;\n",
+        "unused.mjs": `import { name } from "./names.mjs";\nimport.meta.require("./" + name + ".node");\n`,
+        "names.mjs": `export { default as name } from "./dir/name.txt" with { type: "text" };\n`,
+        "dir/name.txt": "x",
+        "x.node": addon,
+      }),
+      listed: ["k.mjs", "unused.mjs", "names.mjs", "dir/name.txt", "x.node"],
+    },
+    "constants that name the addon of a module which is left out": {
+      files: () => ({
+        "main.mjs": unused,
+        "unused.mjs": `import { name } from "./names.mjs";\nimport.meta.require("./" + name + ".node");\n`,
+        "names.mjs": `import "./nothing.mjs";\nexport * from "./name.mjs";\nexport const other = 1;\n`,
+        "name.mjs": `import { first } from "./first.mjs";\nexport const name = first;\n`,
+        "first.mjs": `export const first = "x";\n`,
+        "nothing.mjs": "console.log(3);\n",
+        "x.node": addon,
+      }),
+      listed: ["unused.mjs", "names.mjs", "name.mjs", "first.mjs", "x.node"],
+      notListed: ["nothing.mjs"],
+    },
+    "a module that exports the function by which a module that is left out loads an addon": {
+      files: () => ({
+        "main.mjs": unused,
+        "unused.mjs": `import { load } from "./load.mjs";\nload("./x.node");\n`,
+        "load.mjs": `import { createRequire } from "node:module";\nexport const load = createRequire(import.meta.url);\n`,
+        "x.node": addon,
+      }),
+      listed: ["unused.mjs", "load.mjs", "x.node"],
+    },
+    "the files that the names of a CSS module come from": {
+      files: () => ({
+        "main.mjs": `import names from "./a.module.css";\nconsole.log(names.a);\n`,
+        "a.module.css": `.a { composes: b from "./dir/b.module.css"; }\n`,
+        "dir/b.module.css": `.b { composes: c from "../c.module.css"; }\n`,
+        "c.module.css": ".c { color: red; }\n",
+      }),
+      listed: ["a.module.css", "dir/b.module.css", "c.module.css"],
+    },
+    "the CSS module of a module that the program doesn't have any more": {
+      files: () => ({
+        "main.mjs": `import { known } from "./k.mjs";\nif (!known) import("./unused.mjs");\n`,
+        "k.mjs": "export const known = true;\n",
+        "unused.mjs": `import names from "./a.module.css";\nconsole.log(names.a);\n`,
+        "a.module.css": `.a { composes: b from "./b.module.css"; }\n`,
+        "b.module.css": ".b { color: red; }\n",
+      }),
+      listed: ["k.mjs"],
+      notListed: ["unused.mjs", "a.module.css", "b.module.css"],
     },
     "the page of a module that the program doesn't have any more": {
       files: () => ({
@@ -248,6 +301,15 @@ const text = path => readFileSync(import.meta.require.resolve(path), "utf8");
       files: () => ({ "main.mjs": "console.log(1);\n", "assets/a.txt": "a\n", "assets/in/b.txt": "b\n" }),
       flags: ["--asset", "./assets"],
       listed: ["assets/a.txt", "assets/in/b.txt"],
+    },
+    "an --asset with the bytes of a file that a module imports under the same name": {
+      files: () => ({
+        "main.mjs": `import path from "./dir/a.txt" with { type: "file" };\nconsole.log(path);\n`,
+        "dir/a.txt": "a\n",
+        "a.txt": "a\n",
+      }),
+      flags: ["--asset", "./a.txt", "--asset-naming=[name].[ext]"],
+      listed: ["dir/a.txt", "a.txt"],
     },
     "--asset with --compile-in-place": {
       files: () => ({ "main.mjs": "console.log(1);\n", "assets/a.txt": "a\n", "assets/in/b.txt": "b\n" }),

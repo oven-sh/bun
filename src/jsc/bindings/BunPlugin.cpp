@@ -4106,13 +4106,44 @@ static void collectRequirers(Zig::GlobalObject* globalObject, ModuleImporters& r
     }
 }
 
+#if ENABLE(AOT)
+static Vector<JSC::AOT::ModuleID> compiledModulesMockedByTestFile(const BunPlugin::OnLoad& plugins)
+{
+    Vector<JSC::AOT::ModuleID> mocked;
+    if (!plugins.virtualModules)
+        return mocked;
+    for (auto& [key, value] : *plugins.virtualModules) {
+        auto* mock = dynamicDowncast<JSModuleMock>(value.get());
+        if (auto module = mock && !mock->isFromPreload ? Bun::findMockedModule(key) : std::nullopt)
+            mocked.append(*module);
+    }
+    return mocked;
+}
+#endif
+
 // The running test file is about to mock a module.
 static void noteModulesFromBeforeMock(Zig::GlobalObject* globalObject)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto& plugins = globalObject->onLoadPlugins;
-    if (vm.hasCompiledCode() || std::exchange(plugins.numberOfFetchesBeforeLastMock, plugins.numberOfFetches) == plugins.numberOfFetches)
+#if ENABLE(AOT)
+    if (vm.hasCompiledCode()) {
+        Vector<JSC::AOT::ModuleID> mocked = compiledModulesMockedByTestFile(plugins), mocking, requested;
+        for (auto& key : plugins.mockingModules) {
+            if (auto module = Bun::compiledModuleForPath(key))
+                mocking.append(*module);
+        }
+        // The engine knows the import() and require() of compiled code, but not vi.importActual().
+        for (auto& key : plugins.modulesRequestedByCalls) {
+            if (auto module = Bun::compiledModuleForPath(key))
+                requested.append(*module);
+        }
+        JSC::AOT::noteModulesFromBeforeMock(globalObject, mocked.span(), mocking.span(), requested.span());
+        return;
+    }
+#endif
+    if (std::exchange(plugins.numberOfFetchesBeforeLastMock, plugins.numberOfFetches) == plugins.numberOfFetches)
         return;
     auto* loader = Bun::testFileModuleLoader(globalObject);
     ModuleImporters requirersOf;
@@ -7328,6 +7359,8 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
 
 #if ENABLE(AOT)
     if (globalObject->vm().hasCompiledCode()) {
+        if (auto module = mock->isFromPreload || mock->importsOriginal ? std::nullopt : Bun::findMockedModule(specifier))
+            JSC::AOT::restoreRunForMock(globalObject, *module);
         JSC::AOT::evictLoadedModules(globalObject);
         if (auto file = Bun::isBunTest && JSC::AOT::hasRequestedPreload(globalObject) ? Bun::compiledModuleForPath(specifier) : std::nullopt)
             JSC::AOT::takeFromPreloadHook(globalObject, *file);
@@ -7521,6 +7554,8 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
         mock->keepsActiveMockForImporters = false;
         keepsLoadedModule = false;
     }
+    if (vm.hasCompiledCode())
+        JSC::AOT::setMockReloadsHeldModules(globalObject, keepsLoadedModule);
     // In `bun test` such a mock patches the entry of the preload's mock, which importers of earlier test files hold.
     if (!keepsLoadedModule && previous && previous->isFromPreload && loaded.compiledModule && JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule))
         mock->keepsActiveMockForImporters = false;
@@ -9201,7 +9236,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
     // giveBackPreloadModules() runs before the moves that the ends below request.
     forEachPreloadMock(globalObject, [](JSModuleMock* mock) { mock->isUnderActualKey |= std::exchange(mock->wasRemovedByReset, false); });
     if (vm.hasCompiledCode())
-        JSC::AOT::willEndMocksOfTestFile(globalObject);
+        JSC::AOT::willEndMocksOfTestFile(globalObject, compiledModulesMockedByTestFile(plugins).span());
 #endif
     for (auto* mock : lastPatchFirst) {
 #if ENABLE(AOT)
@@ -9462,8 +9497,10 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
         if (scope.exception()) [[unlikely]]
             (void)scope.tryClearException();
     }
-    if (globalObject->vm().hasCompiledCode())
+    if (globalObject->vm().hasCompiledCode()) {
         JSC::AOT::releaseEndedMockImporters(globalObject);
+        JSC::AOT::restoreRunsFromBeforeMocks(globalObject);
+    }
 #endif
 }
 

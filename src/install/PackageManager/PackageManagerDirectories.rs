@@ -182,7 +182,7 @@ fn get_temporary_directory_run(
     let cache_directory = &cache.handle;
     // The chosen tempdir must be on the same filesystem as the cache directory
     // This makes renameat() work
-    let temp_dir_name = FileSystem::get_default_temp_dir();
+    let temp_dir_name = FileSystem::staging_dir().unwrap_or(b"");
 
     let mut path = Path::resolve_as_os(FileSystem::get().top_level_dir(), temp_dir_name);
 

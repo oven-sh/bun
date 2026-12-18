@@ -888,10 +888,10 @@ impl<'a, 's> Evaluator<'a, 's> {
                     true => (self.beside.read_file_at_whole_path)(path),
                     false => (self.beside.read_file)(path),
                 };
-                if contents.is_some()
+                if let Some(contents) = &contents
                     && let Some(note) = self.beside.note_file_read
                 {
-                    note(path);
+                    note(path, contents.len());
                 }
                 let contents = contents.filter(|it| std::str::from_utf8(it).is_ok());
                 let contents: Option<Rc<[u8]>> = contents.map(Rc::from);

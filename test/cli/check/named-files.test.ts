@@ -545,18 +545,37 @@ describe.concurrent("a named file uses a member that another file of the project
     expect(await Promise.all([run(project), run(project, main)])).toEqual([clean, clean]);
   });
 
-  test("the first of two overloads is the same one", async () => {
-    const pick = (member: string) =>
-      `export {};\ndeclare global { interface Array<T> { pick(name: string): { ${member}: number } } }\n`;
-    const project = {
-      "tsconfig.json": JSON.stringify({ compilerOptions: base, include: ["src"] }),
-      "src/a.ts": `import "./z";\nexport const a = 1;\n`,
+  // The overload that's loaded last wins, and a file is loaded when the first one that imports it is.
+  const pick = (member: string) =>
+    `export {};\ndeclare global { interface Array<T> { pick(name: string): { ${member}: number } } }\n`;
+  const overloads: Record<string, { files: Record<string, string>; options?: object; missing: string }> = {
+    "a file imports one of them": {
+      files: { "src/a.ts": `import "./z";\nexport const a = 1;\n`, "src/z.ts": pick("zed") },
+      missing: "zed",
+    },
+    "a file leads to one of them through another": {
+      files: {
+        "src/a.ts": `export * from "./b";\n`,
+        "src/b.ts": `import "./z";\nexport const b = 1;\n`,
+        "src/z.ts": pick("zed"),
+      },
+      missing: "zed",
+    },
+    "the package of react-jsx adds one of them": {
+      options: { jsx: "react-jsx" },
+      files: { "src/view.tsx": view, ...runtime("react"), "node_modules/react/index.d.ts": pick("zed") },
+      missing: "cee",
+    },
+  };
+  test.each(Object.entries(overloads))("the first of two overloads is the same one if %s", async (_, project) => {
+    const files = {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { ...base, ...project.options }, include: ["src"] }),
       "src/c.ts": pick("cee"),
-      "src/z.ts": pick("zed"),
       "src/main.ts": `export const one = [1].pick("a").cee;\nexport const two = [1].pick("a").zed;\n`,
+      ...project.files,
     };
-    const [whole, named] = await Promise.all([run(project), run(project, "src/main.ts")]);
-    expect(whole.stdout).toContain("src/main.ts(2,34): error TS2339");
+    const [whole, named] = await Promise.all([run(files), run(files, "src/main.ts")]);
+    expect(whole.stdout).toContain(`error TS2339: Property '${project.missing}' does not exist`);
     expect(named).toEqual(whole);
   });
 });

@@ -447,10 +447,10 @@ export { join };
       expect(described(root, built.outputs)).toEqual([
         ["/out/index.aot.ts", "aot-source", "ts"],
         ["/out/index.d.ts", "declaration", "ts"],
-        ["/out/index.d.ts.map", "declaration", "ts"],
+        ["/out/index.d.ts.map", "declaration", "file"],
         ["/out/index.js", "entry-point", "ts"],
         ["/out/join.d.ts", "declaration", "ts"],
-        ["/out/join.d.ts.map", "declaration", "ts"],
+        ["/out/join.d.ts.map", "declaration", "file"],
       ]);
       for (const output of built.outputs) expect(await output.text()).toBe(readFileSync(output.path, "utf8"));
       expect(readFileSync(join(root, "out/join.d.ts"), "utf8")).toBe(

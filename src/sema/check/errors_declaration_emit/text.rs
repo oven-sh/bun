@@ -1,5 +1,7 @@
 //! The text of a declaration file, with the places in it that are copies of the source.
 
+use crate::check::spans::is_part_of_word;
+
 /// `emitted[at..at + len]` is `source[source..source + len]`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(in crate::check) struct Mark {
@@ -36,7 +38,7 @@ fn push_names_in_order(marks: &mut Vec<Mark>, printed: &[u8], written: &[u8], st
         match (ours_is, theirs_is) {
             (None, None) => return true,
             (Some(a), Some(b)) if a == b => {
-                if let Some((at, _)) = our.filter(|_| is_part_of_name(a[0])) {
+                if let Some((at, _)) = our.filter(|_| is_part_of_word(a[0])) {
                     marks.push(Mark {
                         at: at as u32,
                         source: start + their.map_or(0, |it| it.0) as u32,
@@ -50,10 +52,6 @@ fn push_names_in_order(marks: &mut Vec<Mark>, printed: &[u8], written: &[u8], st
             _ => return false,
         }
     }
-}
-
-fn is_part_of_name(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | 0x80..)
 }
 
 /// The ranges of the words of a text: each name, keyword, number and string, each part of a template that is text,
@@ -141,8 +139,8 @@ impl Iterator for Words<'_> {
                         (b'}', Some(open)) => *open -= 1,
                         _ => {}
                     }
-                    self.at += match is_part_of_name(*first) {
-                        true => rest.iter().take_while(|&&it| is_part_of_name(it)).count(),
+                    self.at += match is_part_of_word(*first) {
+                        true => rest.iter().take_while(|&&it| is_part_of_word(it)).count(),
                         false => 1,
                     };
                     return Some((start, self.at));

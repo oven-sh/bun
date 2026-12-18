@@ -153,9 +153,14 @@ pub(crate) fn add_declaration_files(
         let map = (written_at.filter(|_| file.writes_map)).map(|written_at| {
             text.add(&source_mapping_url(path));
             let map = declaration_map(&text, &written_at, &file.source);
-            declaration_output_file([&path[..], b".map"].concat(), Loader::Json, map)
+            // The loaders of the source map of a bundle.
+            OutputFile {
+                loader: Loader::Json,
+                input_loader: Loader::File,
+                ..declaration_output_file([&path[..], b".map"].concat(), map)
+            }
         });
-        let declarations = declaration_output_file(path.clone(), Loader::Ts, text.into_bytes());
+        let declarations = declaration_output_file(path.clone(), text.into_bytes());
         std::iter::once(declarations).chain(map)
     });
     output_files.extend(added);
@@ -726,9 +731,9 @@ pub(super) fn declaration_path_beside(javascript: &[u8]) -> Vec<u8> {
         .unwrap_or_else(|| [javascript, b".d.ts"].concat())
 }
 
-fn declaration_output_file(path: Vec<u8>, loader: Loader, text: Vec<u8>) -> OutputFile {
+fn declaration_output_file(path: Vec<u8>, text: Vec<u8>) -> OutputFile {
     OutputFile {
-        loader,
+        loader: Loader::Ts,
         input_loader: Loader::Ts,
         output_kind: OutputKind::Declaration,
         dest_path: path.into_boxed_slice(),

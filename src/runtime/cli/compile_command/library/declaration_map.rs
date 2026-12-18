@@ -5,7 +5,7 @@ use bun_base64::VLQ;
 use bun_core::fmt::{hex2_upper, push_json_string};
 use bun_core::strings;
 use bun_paths::Path;
-use bun_sema::check::position_after;
+use bun_sema::check::{is_part_of_word, position_after};
 use bun_sema_driver::declaration_text::DeclarationText;
 
 /// The map of `text`, which is written at `written_at` and emitted for `source`. It has a segment for the start of the
@@ -65,7 +65,7 @@ impl Mappings {
             let Some(copied) = bytes.get(start..end) else {
                 continue;
             };
-            let before = (0..start).rfind(|&at| bytes[at] & 0xC0 != 0x80);
+            let before = (0..start).rfind(|&at| strings::is_utf8_char_boundary(bytes[at]));
             if let Some(before) = before.filter(|&it| it > self.read) {
                 self.segment(bytes, before, None, out);
             }
@@ -107,8 +107,7 @@ impl Mappings {
 
 /// True if a name, a keyword or a number starts or ends at `at`.
 fn is_edge_of_word(text: &[u8], at: usize) -> bool {
-    let is_part = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | 0x80..);
-    is_part(text[at]) != is_part(text[at - 1])
+    is_part_of_word(text[at]) != is_part_of_word(text[at - 1])
 }
 
 fn push_delta(out: &mut Vec<u8>, previous: &mut i32, value: u32) {

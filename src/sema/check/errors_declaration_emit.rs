@@ -941,8 +941,9 @@ impl<'p, 's> Checker<'p, 's> {
             return Some((text, None));
         }
         let source = &self.hir(file).text[..];
-        let starts = compute_ecma_line_starts(source);
         let mut copied: Vec<Copied> = Vec::with_capacity(marks.len());
+        // Where the source has each of `copied`.
+        let mut offsets: Vec<u32> = Vec::with_capacity(marks.len());
         for Mark {
             at,
             source: from,
@@ -956,15 +957,24 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 continue;
             }
-            let line = starts.partition_point(|&start| start <= from) - 1;
-            let before = &source[starts[line] as usize..from as usize];
-            let (line, column) = position_after((line as u32, 0), before);
             copied.push(Copied {
                 at,
                 len,
-                line,
-                column,
+                line: 0,
+                column: 0,
             });
+            offsets.push(from);
+        }
+        // The declaration file need not have them in the order of the source, and a line can be the whole file. So
+        // the source is walked once, in its own order.
+        let mut in_order: Vec<u32> = (0..copied.len() as u32).collect();
+        in_order.sort_by_number(|&index| offsets[index as usize]);
+        let (mut counted, mut position) = (0, (0, 0));
+        for index in in_order {
+            let offset = offsets[index as usize] as usize;
+            position = position_after(position, &source[counted..offset]);
+            counted = offset;
+            (copied[index as usize].line, copied[index as usize].column) = position;
         }
         Some((text, Some(copied)))
     }

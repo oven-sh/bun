@@ -126,6 +126,13 @@ pub fn position_after((mut line, column): (u32, u32), bytes: &[u8]) -> (u32, u32
     }
 }
 
+/// True for a byte of a name, a keyword or a number. A declaration map has a segment where a run of them starts and
+/// where it ends, so what marks the names of a declaration file and what writes its map have to agree on it.
+#[inline]
+pub fn is_part_of_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | 0x80..)
+}
+
 #[inline]
 fn push_start_behind_line_break(text: &[u8], at: usize, starts: &mut Vec<u32>) {
     match line_break_len(text, at) {

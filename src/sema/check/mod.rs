@@ -136,7 +136,9 @@ use task::{Open, OrderDependent, Stored, Task, WORK_TRAP_DISARMED};
 
 pub use call::ResolvedCall;
 pub use shape::Members;
-pub use spans::{compute_ecma_line_starts, normalize_jsdoc_type_source_text, position_after};
+pub use spans::{
+    compute_ecma_line_starts, is_part_of_word, normalize_jsdoc_type_source_text, position_after,
+};
 pub use task::Precedence;
 
 const RECENT_SIGS: usize = 256;

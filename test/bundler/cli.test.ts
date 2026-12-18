@@ -777,6 +777,19 @@ describe.concurrent("output files", () => {
   });
 
   test.each([
+    ["pkg", "node_modules/p", "--outdir=pkg"],
+    ["node_modules/p", "pkg", "--outdir=pkg --preserve-symlinks"],
+  ])("a link from %s to %s does not hide an input from %s", async (link, target, flags) => {
+    using dir = tempDir("output-files", { "node_modules": {}, [`${target}/i.js`]: "h( )" });
+    fs.symlinkSync(join(String(dir), target), join(String(dir), link), "junction");
+    expect(await build(String(dir), `./node_modules/p/i.js ${flags}`)).toMatchObject({
+      stderr: expect.stringContaining(`overwrite input file "node_modules/p/i.js"`),
+      exitCode: 1,
+    });
+    expect(fs.readFileSync(join(String(dir), target, "i.js"), "utf8")).toBe("h( )");
+  });
+
+  test.each([
     ["m.ts m.js --loader=.js:copy --outdir=out", `have different contents: "m.js"`],
     ["a/x.txt b/x.txt --loader=.txt:copy --entry-naming=[name].[ext] --outdir=out", `have different contents: "x.txt"`],
     ["a/x.txt c/x.txt --loader=.txt:copy --entry-naming=[name].[ext] --outdir=out", null],

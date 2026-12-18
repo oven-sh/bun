@@ -4,6 +4,7 @@ use bun_ast::{Loc, Log};
 use bun_core::fmt::quote;
 use bun_core::strings;
 use bun_paths::Path;
+use bun_resolver::dir_info::cached_real_path;
 
 use crate::aot::FileIdentity;
 use crate::options::BundleOptions;
@@ -74,12 +75,26 @@ pub(crate) fn check<'a>(
         same_name.is_any_in_package |= is_dir_in_package || is_in_package(output);
     }
 
+    // A link can lead from the output directory into a package, or from a package out to it.
+    let real_output_dir = core::cell::LazyCell::new(|| {
+        let mut buffer = bun_paths::path_buffer_pool::get();
+        bun_sys::realpath(&output_dir, &mut buffer)
+            .ok()
+            .map(<[u8]>::to_vec)
+    });
+    let is_in_output_dir = |dir: &[u8]| {
+        (real_output_dir.as_ref())
+            .and_then(|it| bun_paths::strip_prefix(cached_real_path(dir), it))
+            .is_some_and(|rest| !is_in_package(rest))
+    };
+
     let mut overwritten = Vec::new();
     let mut result = Ok(());
     for input in inputs {
         if let Some(outputs) = by_name.get_mut(&hash_of_name(input.path))
+            && let dir = bun_paths::dirname_or_root(input.path)
             // Saves a `stat` of every "index.js".
-            && (!is_in_package(bun_paths::dirname_or_root(input.path)) || outputs.is_any_in_package)
+            && (!is_in_package(dir) || outputs.is_any_in_package || is_in_output_dir(dir))
             && outputs.overwrite(&output_dir, input.path)
             // One file can be several modules.
             && !overwritten.contains(&input)

@@ -43,7 +43,9 @@ fn watch_event_from_kevent(kevent: &libc::kevent) -> WatchEvent {
     if (kevent.fflags & libc::NOTE_ATTRIB) > 0 {
         op |= Op::METADATA;
     }
-    if (kevent.fflags & (libc::NOTE_RENAME | libc::NOTE_LINK)) > 0 {
+    // `NOTE_LINK` also comes with `NOTE_WRITE`, when a folder was created in this one or removed from it.
+    let is_unlinked = op.contains(Op::DELETE) && (kevent.fflags & libc::NOTE_LINK) > 0;
+    if (kevent.fflags & libc::NOTE_RENAME) > 0 || is_unlinked {
         op |= Op::RENAME;
     }
     if (kevent.fflags & libc::NOTE_WRITE) > 0 {

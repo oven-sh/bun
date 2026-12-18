@@ -1098,8 +1098,7 @@ it.if(isWindows)("dev server survives a burst of file events that includes a del
   while (!(await bundle()).includes("second bundle"));
 });
 
-// Other platforms evict the deleted import and stop watching its path, so "second" is never printed.
-it.todoIf(!isWindows)("reloads when a deleted import is recreated", async () => {
+it("reloads when a deleted import is recreated", async () => {
   using dir = tempDir("hot-import-back", {
     "main.js": `import "./imported.js";\n`,
     "imported.js": `console.log("first");`,

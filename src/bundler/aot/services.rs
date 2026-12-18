@@ -685,7 +685,7 @@ pub struct FilesForFileSystem {
     /// What that list holds, and each `package.json` of it.
     embedded_index: FxHashSet<Box<[u8]>>,
     embedded_manifests: Vec<Box<[u8]>>,
-    /// A data file's path and the warning if `node:fs` can't find it. Sorted, without duplicates.
+    /// The path of a data file or of a folder, and the warning if `node:fs` can't find it. Sorted, without duplicates.
     pub warnings_if_not_embedded: Vec<(Box<[u8]>, Msg)>,
 }
 
@@ -1027,6 +1027,13 @@ impl SourceProvider for BundlerServices {
     fn is_embedding_undecided(&self, module_path: &[u8], source_path: &[u8]) -> bool {
         self.is_found_by_pattern(source_path)
             && self.is_embeddable_as_asset(module_path, source_path)
+    }
+
+    fn holds_undecided_files(&self, folder: &[u8]) -> bool {
+        let folder = &*bun_paths::to_native(folder);
+        let files = self.files_for_file_system.lock();
+        let mut found = files.data_found_by_patterns.iter();
+        found.any(|path| path.len() > folder.len() && is_at_or_below(path, folder))
     }
 
     fn is_asset_unreachable(&self, module_path: &[u8], source_path: &[u8]) -> bool {

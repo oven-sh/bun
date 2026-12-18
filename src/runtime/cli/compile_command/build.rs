@@ -816,11 +816,20 @@ fn emit_not_embedded_warnings(
     let with_text = output_files.iter().filter(is_file);
     let with_text = with_text.filter(|file| !has_no_text(file));
     let with_text = with_text.map(|it| bun_paths::without_leading_dot_slash(&it.dest_path));
-    let mut found: std::collections::BTreeSet<&[u8]> = Default::default();
-    found.extend(fs_only_paths.chain(with_text));
+    let found = fs_only_paths.chain(with_text).map(<[u8]>::to_vec);
+    let found: std::collections::BTreeSet<Vec<u8>> = found.collect();
+    let is_found_whole = |folder: &[u8], path_under_root: &[u8]| {
+        let path_of = |name: &Vec<u8>| [path_under_root, b"/", name].concat();
+        holds_path_below(&found, path_under_root)
+            && list_in(folder).is_some_and(|(files, folders)| {
+                files.iter().all(|it| found.contains(&path_of(it)))
+                    && (folders.iter()).all(|it| holds_path_below(&found, &path_of(it)))
+            })
+    };
     for (path, warning) in &files_for_file_system.warnings_if_not_embedded {
         let spelled = to_portable(path);
-        if !found.contains(spelled.get(root.len() + 1..).unwrap_or_default()) {
+        let path_under_root = spelled.get(root.len() + 1..).unwrap_or_default();
+        if !found.contains(path_under_root) && !is_found_whole(path, path_under_root) {
             log.warnings.update(|n| n + 1);
             log.add_msg(warning.clone());
         }

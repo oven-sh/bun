@@ -942,12 +942,17 @@ fn warn_about_unembedded_reads(
                 continue;
             }
             let module = path_of(file);
+            let is_left_out_folder = !is_code
+                && read.is_listing
+                && is_excluded_folder(files, sources, provider, path, None);
+            let is_undecided = match is_left_out_folder {
+                true => provider.holds_undecided_files(to_native(path)),
+                false => provider.is_embedding_undecided(module, to_native(path)),
+            };
             let is_not_embedded = !is_code
                 && (provider.is_embeddable_only_by_asset(module, to_native(path))
-                    || read.is_listing && is_excluded_folder(files, sources, provider, path, None));
-            let may_not_be_embedded = !is_code
-                && !is_not_embedded
-                && provider.is_embedding_undecided(module, to_native(path));
+                    || is_left_out_folder && !is_undecided);
+            let may_not_be_embedded = !is_code && !is_not_embedded && is_undecided;
             if !is_not_embedded && !may_not_be_embedded {
                 let module = to_native(files.module(file).file_name());
                 let is_unreachable_asset = !is_code
@@ -1032,7 +1037,12 @@ fn warn_about_unembedded_reads(
                 name => name,
             };
             let warning = Diagnostic::new(code, Some(span), &[name, way_to_ship]);
-            diagnostics.add(Some(view), warning);
+            match code {
+                Code::NamedPathNotEmbedded => {
+                    warn_unless_found_later(diagnostics, view, provider, &path, warning);
+                }
+                _ => diagnostics.add(Some(view), warning),
+            }
         }
         for &(operand, prefix, suffix) in analysis.module_relative_patterns {
             let (prefix, suffix) = (files.atoms.bytes(prefix), files.atoms.bytes(suffix));
@@ -1060,7 +1070,7 @@ fn warn_about_unembedded_reads(
                 let root = root.map(|root| [b" --root ", &root[..]].concat());
                 let arguments: [&[u8]; 2] = [&name, &root.unwrap_or_default()];
                 let warning = Diagnostic::new(Code::UnembeddedFileRead, Some(span), &arguments);
-                diagnostics.add(Some(view), warning);
+                warn_unless_found_later(diagnostics, view, provider, &path, warning);
             }
         }
     }
@@ -1077,6 +1087,21 @@ fn warn_about_unembedded_reads(
     );
     if lists_files {
         named_files.describe(diagnostics, view, project_root, provider, noted);
+    }
+}
+
+/// A `require()` of a path made at run time can bring all files of the folder `path` into the executable.
+fn warn_unless_found_later(
+    diagnostics: &mut Diagnostics,
+    view: ProgramView<'_, '_>,
+    provider: &dyn SourceProvider,
+    path: &[u8],
+    warning: Diagnostic,
+) {
+    if !provider.holds_undecided_files(to_native(path)) {
+        diagnostics.add(Some(view), warning);
+    } else if let Some(warning) = Diagnostics::render(view, warning) {
+        provider.warn_if_not_embedded(to_native(path), warning);
     }
 }
 

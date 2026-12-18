@@ -1528,6 +1528,44 @@ try {
     expect(warnings(built)).toEqual(["warn TS100098 texts/own.txt", "warn TS100098 views"]);
   }, 120_000);
 
+  test.each([
+    ["all files of a folder", {}, "de.json,en.json", []],
+    [
+      "some files of a folder",
+      { "app/words/note.txt": "no data" },
+      "ENOENT",
+      ["warn TS100098 words", "warn TS100098 words"],
+    ],
+  ])(
+    "a require() of a computed name finds %s, which the program also reads",
+    async (_, more, listed, warned) => {
+      using dir = tempDir("aot-folder-of-computed-names", {
+        "app/package.json": "{}",
+        "app/words/de.json": `{ "word": "Haus" }`,
+        "app/words/en.json": `{ "word": "house" }`,
+        ...more,
+        "app/main.cjs": `const fs = require("node:fs"), path = require("node:path");
+const name = [..."ed"].reverse().join("");
+const attempt = read => {
+  try {
+    return String(read());
+  } catch (error) {
+    return error.code;
+  }
+};
+console.log(require("./words/" + name + ".json").word);
+console.log(attempt(() => fs.readdirSync(path.join(__dirname, "words")).sort()));
+console.log(attempt(() => JSON.parse(fs.readFileSync(path.join(__dirname, "words", name + ".json"), "utf8")).word));
+`,
+      });
+      const { built, compiled } = await bothWays(String(dir), "./main.cjs");
+      const read = listed === "ENOENT" ? listed : "Haus";
+      expect(compiled).toEqual({ stdout: `Haus\n${listed}\n${read}\n`, stderr: "", exitCode: 0 });
+      expect(warnings(built).filter(it => it.includes("TS100098"))).toEqual(warned);
+    },
+    120_000,
+  );
+
   test.skipIf(isWindows)(
     "links and hidden files in a folder that a package lists stay out",
     async () => {

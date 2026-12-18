@@ -23329,6 +23329,67 @@ export const x: string = fromDriveRoot;
       },
     );
 
+    // Since microsoft/TypeScript#65914 the map from a discriminant value to a member of the union has the literal type of the
+    // value as the key of an enum literal. A value that two members have maps to no member.
+    test("an enum literal and a literal with the same value are one key of a discriminated union", async () => {
+      using dir = project({
+        "a.ts": `enum A { X = 1 }
+enum B { Y = 1, Z = 2 }
+enum S { P = "p" }
+// Ten members. The key of the first one is an enum literal with the value 1.
+type U =
+    | { kind: A.X; a: "ax" } | { kind: 2; a: "2" } | { kind: 3; a: "3" } | { kind: 4; a: "4" } | { kind: 5; a: "5" }
+    | { kind: 6; a: "6" } | { kind: 7; a: "7" } | { kind: 8; a: "8" } | { kind: 9; a: "9" } | { kind: 10; a: "10" };
+// Eleven members. Two of them have the value "p", so the map has no member for it.
+type D =
+    | { kind: S.P; a: "sp" } | { kind: "p"; a: "p" } | { kind: "c"; a: "c" } | { kind: "d"; a: "d" }
+    | { kind: "e"; a: "e" } | { kind: "f"; a: "f" } | { kind: "g"; a: "g" } | { kind: "h"; a: "h" }
+    | { kind: "i"; a: "i" } | { kind: "j"; a: "j" } | { kind: "k"; a: "k" };
+export function literal(u: U) {
+    if (u.kind === 1) {
+        const n: never = u;
+    } else {
+        const n: never = u.a;
+    }
+}
+export function otherEnum(u: U, y: B.Y) {
+    switch (u.kind) {
+        case y: {
+            const n: never = u;
+            break;
+        }
+        case B.Z: {
+            const n: never = u;
+            break;
+        }
+        default: {
+            const n: never = u.a;
+        }
+    }
+}
+export function duplicate(d: D) {
+    if (d.kind === "p") {
+        const n: never = d.a;
+    }
+}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(15,15): error TS2322: Type '{ kind: A; a: "ax"; }' is not assignable to type 'never'.
+        a.ts(17,15): error TS2322: Type '"10" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"' is not assignable to type 'never'.
+          Type '"10"' is not assignable to type 'never'.
+        a.ts(22,14): error TS2678: Type 'B.Y' is not comparable to type '2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | A'.
+        a.ts(23,19): error TS2322: Type '{ kind: A; a: "ax"; }' is not assignable to type 'never'.
+        a.ts(27,19): error TS2322: Type '{ kind: 2; a: "2"; }' is not assignable to type 'never'.
+        a.ts(31,19): error TS2322: Type '"10" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "ax"' is not assignable to type 'never'.
+          Type '"10"' is not assignable to type 'never'.
+        a.ts(37,15): error TS2322: Type '"p" | "sp"' is not assignable to type 'never'.
+          Type '"p"' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("`export default I` uses an imported type, unless the statement is misplaced", async () => {
       using dir = project({
         "types.ts": `export interface I { a: 1 }

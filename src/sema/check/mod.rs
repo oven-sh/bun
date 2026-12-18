@@ -8539,6 +8539,22 @@ impl<'p, 's> Checker<'p, 's> {
         self.with_freshness(ty, true)
     }
 
+    /// `getDiscriminantTypeForLiteralType`: a number or string enum literal type maps to the regular literal type of
+    /// its value.
+    fn discriminant_type_for_literal_type(&mut self, ty: TypeId) -> TypeId {
+        match *self.data(ty) {
+            TypeData::EnumLit {
+                value: EnumValue::Number(bits),
+                ..
+            } => self.number_literal(f64::from_bits(bits), false),
+            TypeData::EnumLit {
+                value: EnumValue::String(value),
+                ..
+            } => self.string_literal(value, false),
+            _ => self.regular(ty),
+        }
+    }
+
     /// `getBaseTypeOfLiteralType`: `"a"` becomes `string`, fresh or not, and so do
     /// `` `a${string}` `` and `Uppercase<T>`.
     pub fn base_of_literal(&mut self, ty: TypeId) -> TypeId {

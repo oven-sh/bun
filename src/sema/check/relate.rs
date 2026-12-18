@@ -4783,7 +4783,8 @@ impl<'p, 's> Checker<'p, 's> {
         let (name, constituents) = self.key_property(union)?;
         let key = self.type_of_property(ty, *name)?;
         // `getConstituentTypeForKeyType`
-        let found = constituents.get(&self.regular(key)).copied();
+        let key = self.discriminant_type_for_literal_type(key);
+        let found = constituents.get(&key).copied();
         found.filter(|&member| member != TypeId::UNKNOWN)
     }
 

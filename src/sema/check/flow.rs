@@ -4766,7 +4766,7 @@ impl<'p, 's> Checker<'p, 's> {
             && *name == access.name
         {
             let key = self.get_type_of_expression(file, value);
-            let key = self.regular(key);
+            let key = self.discriminant_type_for_literal_type(key);
             // `getConstituentTypeForKeyType`
             if let Some(&candidate) = constituents.get(&key)
                 && candidate != TypeId::UNKNOWN
@@ -4870,7 +4870,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             let mut is_duplicate = false;
             for &d in self.parts(discriminant) {
-                let key = self.regular(d);
+                let key = self.discriminant_type_for_literal_type(d);
                 match constituents.get(&key).copied() {
                     None => {
                         constituents.insert(key, m);
@@ -6285,8 +6285,9 @@ impl<'p, 's> Checker<'p, 's> {
             let mut candidates = Vec::with_capacity(to - from);
             // `default` maps to no member, and neither does a value shared by several members, so
             // fall back to the general path.
-            for key in &switch_types[from..to] {
-                match constituents.get(key) {
+            for &key in &switch_types[from..to] {
+                // `getConstituentTypeForKeyType`
+                match constituents.get(&self.discriminant_type_for_literal_type(key)) {
                     Some(&candidate) if candidate != TypeId::UNKNOWN => candidates.push(candidate),
                     _ => break,
                 }

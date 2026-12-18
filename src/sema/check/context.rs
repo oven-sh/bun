@@ -1889,7 +1889,9 @@ impl<'p, 's> Checker<'p, 's> {
             })
         {
             let (actual, is_final) = self.context_free_discriminant_type(file, hir[p].value);
-            if let Some(&member) = constituents.get(&self.regular(actual))
+            // `getConstituentTypeForKeyType`
+            let key = self.discriminant_type_for_literal_type(actual);
+            if let Some(&member) = constituents.get(&key)
                 && member != TypeId::UNKNOWN
             {
                 return (member, is_final);

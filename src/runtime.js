@@ -115,18 +115,24 @@ export var __commonJSRetry = (cb, mod) => () => {
   }
 };
 
-// For "import()" of such a module: as in Node.js, it doesn't run again after it threw there.
+// For an import of such a module: as in Node.js, the first one settles it. If it threw then, it doesn't run again, and if a module
+// of its own cycle has imported it while it still ran, a later import gets what it had exported.
 export var __importOnce = load => {
-  var errors = (__importErrors ??= new WeakMap());
-  if (errors.has(load)) throw errors.get(load);
-  try {
-    return load();
-  } catch (e) {
-    throw (errors.set(load, e), e);
+  var modules = (__importedCommonJS ??= new WeakMap()),
+    module = modules.get(load);
+  if (!module) {
+    try {
+      module = { exports: load() };
+    } catch (e) {
+      module = { error: [e] };
+    }
+    modules.set(load, module);
   }
+  if (module.error) throw module.error[0];
+  return module.exports;
 };
 /*__PURE__*/
-var __importErrors;
+var __importedCommonJS;
 
 export var __name = (target, name) => {
   Object.defineProperty(target, "name", {

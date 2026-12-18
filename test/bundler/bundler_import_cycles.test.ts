@@ -248,6 +248,27 @@ const cases: Record<string, Case> = {
     stdout: ["run b", "run a"],
     waitsForItself: true,
   },
+  "a CommonJS file requires a module that imports it, and throws": {
+    files: {
+      "main.mjs": `import "./c.cjs"; import "./t.cjs"; console.log("run main");`,
+      "c.cjs": `try { require("./t.cjs"); } catch (e) { console.log("run c", e.message); }`,
+      "t.cjs": `console.log("run t"); require("./e.mjs"); throw new Error("from t");`,
+      "e.mjs": `import "./t.cjs"; console.log("run e");`,
+    },
+    stdout: ["run t", "run e", "run c from t", "run main"],
+  },
+  // Node.js runs the file again too, but refuses the import in the cycle. Without a bundle, it doesn't run again yet.
+  "a CommonJS file requires a module that imports it, throws, and is required again": {
+    files: {
+      "main.mjs": `import "./c.cjs"; import "./d.cjs"; console.log("run main");`,
+      "c.cjs": `try { require("./t.cjs"); } catch (e) { console.log("run c", e.message); }`,
+      "d.cjs": `try { require("./t.cjs"); } catch (e) { console.log("run d", e.message); }`,
+      "t.cjs": `console.log("run t"); require("./e.mjs"); throw new Error("from t");`,
+      "e.mjs": `import "./t.cjs"; console.log("run e");`,
+    },
+    stdout: ["run t", "run e", "run c from t", "run t", "run d from t", "run main"],
+    isBundleOnly: true,
+  },
   "a module that the failed cycle did not reach": {
     files: {
       "main.mjs": `

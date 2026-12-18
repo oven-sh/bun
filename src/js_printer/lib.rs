@@ -3173,7 +3173,7 @@ pub(crate) mod __gated_printer {
                     // Call the wrapper
                     if meta.wrapper_ref.is_valid() {
                         self.print_space_before_identifier();
-                        if (record.flags).contains(ImportRecordFlags::KEEPS_ERROR_OF_COMMONJS) {
+                        if (record.flags).contains(ImportRecordFlags::IMPORTS_COMMONJS_ONCE) {
                             self.print_symbol(self.options.import_once_ref);
                             self.print(b"(");
                             self.print_symbol(meta.wrapper_ref);

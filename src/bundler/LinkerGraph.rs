@@ -157,6 +157,8 @@ pub mod js_meta {
         pub(crate) is_imported: bool,
         /// A `require()` in a `try` block loads this file, directly or through other files.
         pub(crate) is_required_in_try: bool,
+        /// Of a CommonJS file: an ES module of its own cycle has an `import` statement of it.
+        pub(crate) is_imported_in_cycle: bool,
         /// Of a wrapped ES module: `import` statements or `require()` calls lead back to it.
         pub(crate) is_on_cycle: bool,
         /// It has a call, a constant or an enum for the printer's `late_fold` to inline.

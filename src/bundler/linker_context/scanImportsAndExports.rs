@@ -1274,13 +1274,13 @@ pub(crate) fn scan_imports_and_exports(
                                 .flags
                                 .insert(ImportRecordFlags::WRAP_WITH_TO_ESM);
                             to_esm_uses += 1;
-                            if kind == ImportKind::Dynamic
+                            if (kind == ImportKind::Dynamic || other_flags.is_imported_in_cycle)
                                 && other_flags.wrap == WrapKind::Cjs
                                 && other_flags.is_required_in_try
                             {
                                 ast.import_records[id].as_mut_slice()[import_record_index as usize]
                                     .flags
-                                    .insert(ImportRecordFlags::KEEPS_ERROR_OF_COMMONJS);
+                                    .insert(ImportRecordFlags::IMPORTS_COMMONJS_ONCE);
                                 import_once_uses += 1;
                             }
                         }
@@ -1539,6 +1539,20 @@ fn mark_wrapped_cycles(flags: &mut [js_meta::Flags], import_records: &[ImportRec
         flags.is_on_cycle = imports
             .iter()
             .any(|&it| component_of[it as usize] == *component);
+    }
+
+    // The import statement of an ES module settles a CommonJS file of the same cycle while that still runs, so before it can throw.
+    for (id, records) in import_records.iter().enumerate() {
+        if flags[id].wrap != WrapKind::Esm || !flags[id].is_on_cycle {
+            continue;
+        }
+        let imports = (records.iter())
+            .filter(|it| it.source_index.is_valid() && it.kind == ImportKind::Stmt)
+            .map(|it| it.source_index.get() as usize);
+        for import in imports {
+            flags[import].is_imported_in_cycle |=
+                component_of[import] == component_of[id] && flags[import].wrap == WrapKind::Cjs;
+        }
     }
 }
 

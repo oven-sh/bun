@@ -1,6 +1,6 @@
 // Ways from one thread to another. harness/sharing.ts says how the programs are checked.
 import { expect } from "bun:test";
-import { analyze, inBothModes, nothingAdded, passed, type Program } from "./harness/sharing";
+import { analyze, besideMain, inBothModes, nothingAdded, passed, type Program } from "./harness/sharing";
 import { test } from "./supported";
 
 inBothModes("it is found to be shared", flags => {
@@ -704,11 +704,23 @@ test.concurrent.each([
   `const inner = Promise.resolve(); inner["THEN".toLowerCase()] = 1; await (async () => inner)().then(carry);`,
 ])("what a promise is settled with can carry an object: %s", async body => {
   const result = await analyze(`const list = []; let same;
-    const carry = it => { it.carried = list; same = it.carried; };
+    const carry = it => {
+      Object.defineProperty(it, "carried", { value: list });
+      same = Object.getOwnPropertyDescriptor(it, "carried").value;
+    };
     ${body}
     const thread = new Thread(it => void (it[1] = 1), same); // shared
     list[0] = 0; // shared
     thread.join();
     console.log(list.length === 2);`);
   expect(result).toMatchObject({ missed: [], run: passed });
+});
+
+test.concurrent.each([
+  `const gate = Promise.resolve(1); // either`,
+  `const gate = new Thread(() => 1).asyncJoin(); // either`,
+  `const { promise: gate, resolve } = Promise.withResolvers(); resolve(); // either`,
+])("a promise whose resolution cannot fail shares no error: %s", async head => {
+  const result = await analyze(besideMain(head, `await gate; return true; // either`));
+  expect(result).toEqual({ missed: [], needless: [], untracked: [], run: passed });
 });

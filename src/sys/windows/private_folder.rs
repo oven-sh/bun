@@ -31,6 +31,7 @@ const FILE_ADD_FILE: DWORD = 0x0002;
 const FILE_ADD_SUBDIRECTORY: DWORD = 0x0004;
 const FILE_WRITE_EA: DWORD = 0x0010;
 const FILE_DELETE_CHILD: DWORD = 0x0040;
+const FILE_DELETE_ON_CLOSE: DWORD = 0x1000;
 const WRITE_DAC: DWORD = 0x0004_0000;
 const WRITE_OWNER: DWORD = 0x0008_0000;
 const GENERIC_ALL: DWORD = 0x1000_0000;
@@ -313,9 +314,53 @@ impl User {
         })
     }
 
-    /// Opens the folder at `path`, which nobody else can access. `disposition` is `FILE_CREATE` or `FILE_OPEN_IF`. The latter is
-    /// for a parent that only trusted accounts can write to.
+    /// Opens the folder at `path`, which nobody else can access. `disposition` is `FILE_CREATE`, `FILE_OPEN` or `FILE_OPEN_IF`. The
+    /// last one is for a parent that only trusted accounts can write to.
     fn make_private(&self, path: &[u8], disposition: u32) -> Option<Folder> {
+        self.try_make_private(path, disposition).ok()?
+    }
+
+    /// `Err` if `FILE_CREATE` finds something at `path`.
+    fn try_make_private(&self, path: &[u8], disposition: u32) -> Result<Option<Folder>, Taken> {
+        let Some((nt_path, descriptor)) = self.describe_private(path) else {
+            return Ok(None);
+        };
+        let options = crate::NtCreateFileOptions {
+            access_mask: win32::FILE_LIST_DIRECTORY
+                | win32::FILE_READ_ATTRIBUTES
+                | win32::READ_CONTROL
+                | win32::SYNCHRONIZE,
+            disposition,
+            options: win32::FILE_DIRECTORY_FILE
+                | win32::FILE_OPEN_REPARSE_POINT
+                | win32::FILE_SYNCHRONOUS_IO_NONALERT,
+            attributes: win32::FILE_ATTRIBUTE_NORMAL,
+            sharing_mode: SHARE_ALL_BUT_DELETION,
+        };
+        // SAFETY: `descriptor` is a valid security descriptor, which outlives the call.
+        let handle = match unsafe { super::NtCreateFileAs(None, &nt_path, options, descriptor.0) } {
+            Ok(handle) => handle,
+            Err(win32::NTSTATUS::OBJECT_NAME_COLLISION) => return Err(Taken),
+            Err(_) => return Ok(None),
+        };
+        let is_private =
+            is_plain_folder(&handle) && self.alone_has(ANY_RIGHT, handle.as_raw_handle());
+        // In a parent that others can write to, only the path that the system has for the folder is sure to lead to it.
+        let path = query_path(&handle)
+            .or_else(|| (disposition == win32::FILE_OPEN_IF).then(|| path.to_vec()));
+        Ok(match path.filter(|_| is_private) {
+            Some(path) => Some(Folder { handle, path }),
+            None => {
+                if disposition == win32::FILE_CREATE {
+                    let _ = super::fs::reopen_and_delete(handle);
+                }
+                None
+            }
+        })
+    }
+
+    /// The path for the system, and who can access a folder that is made there.
+    fn describe_private(&self, path: &[u8]) -> Option<(bun_paths::OSPath, Local<c_void>)> {
         let nt_path = crate::nt_path(path, Tag::mkdir).ok()?;
         let user = self.sid.to_text()?;
         let mut text = format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
@@ -337,60 +382,32 @@ impl User {
         {
             return None;
         }
-        let descriptor = Local(descriptor);
-        let options = crate::NtCreateFileOptions {
-            access_mask: win32::FILE_LIST_DIRECTORY
-                | win32::FILE_READ_ATTRIBUTES
-                | win32::READ_CONTROL
-                | win32::SYNCHRONIZE,
-            disposition,
-            options: win32::FILE_DIRECTORY_FILE
-                | win32::FILE_OPEN_REPARSE_POINT
-                | win32::FILE_SYNCHRONOUS_IO_NONALERT,
-            attributes: win32::FILE_ATTRIBUTE_NORMAL,
-            sharing_mode: SHARE_ALL_BUT_DELETION,
-        };
-        // SAFETY: `descriptor` is a valid security descriptor, which outlives the call.
-        let handle =
-            unsafe { super::NtCreateFileAs(None, &nt_path, options, descriptor.0) }.ok()?;
-        let is_private =
-            is_plain_folder(&handle) && self.alone_has(ANY_RIGHT, handle.as_raw_handle());
-        let is_always_new = disposition == win32::FILE_CREATE;
-        // In a parent that others can write to, only the path that the system has for the folder is sure to lead to it.
-        let path = query_path(&handle).or_else(|| (!is_always_new).then(|| path.to_vec()));
-        match path.filter(|_| is_private) {
-            Some(path) => Some(Folder { handle, path }),
-            None => {
-                if is_always_new {
-                    let _ = super::fs::reopen_and_delete(handle);
-                }
-                None
-            }
-        }
+        Some((nt_path, Local(descriptor)))
     }
 
-    /// Makes a new folder in `shared`, which others can write to as well. It takes the place of one that no process uses anymore,
-    /// so that there are no more of them than processes at once.
-    fn make_new_in(&self, shared: &Folder) -> Option<Folder> {
+    /// An empty folder in `shared`, which others can write to as well. One that no process uses anymore is used again, so that there
+    /// are no more of them than processes at once.
+    fn make_empty_in(&self, shared: &Folder) -> Option<Folder> {
         const NUMBERED: usize = 256;
         let prefix = format!(".bun-{}-temp-", super::user_unique_id());
         for number in 0..NUMBERED {
             let path = join(&shared.path, &format!("{prefix}{number}"));
-            let make = || self.make_private(&path, win32::FILE_CREATE);
-            let folder = make().or_else(|| self.remove_unused(&path).then(make)?);
-            if folder.is_some() {
-                return folder;
+            match self.try_make_private(&path, win32::FILE_CREATE) {
+                Ok(folder) => return folder,
+                Err(Taken) => {
+                    if let Some(folder) = self.take_unused(&path) {
+                        return Some(folder);
+                    }
+                }
             }
         }
         let name = format!("{prefix}{:x}", bun_core::fast_random());
         self.make_private(&join(&shared.path, &name), win32::FILE_CREATE)
     }
 
-    /// Removes the folder at `path` if only this user can access it, and neither it nor anything in it is open.
-    fn remove_unused(&self, path: &[u8]) -> bool {
-        let Ok(nt_path) = crate::nt_path(path, Tag::rmdir) else {
-            return false;
-        };
+    /// Empties the folder at `path` and opens it, if only this user can access it, and neither it nor anything in it is open.
+    fn take_unused(&self, path: &[u8]) -> Option<Folder> {
+        let nt_path = crate::nt_path(path, Tag::open).ok()?;
         let options = crate::NtCreateFileOptions {
             access_mask: win32::FILE_LIST_DIRECTORY
                 | win32::FILE_READ_ATTRIBUTES
@@ -404,14 +421,13 @@ impl User {
             attributes: 0,
             sharing_mode: SHARE_ALL_BUT_DELETION,
         };
-        let Ok(handle) = super::NtCreateFile(None, &nt_path, options) else {
-            return false;
-        };
-        if !is_plain_folder(&handle) || !self.alone_has(ANY_RIGHT, handle.as_raw_handle()) {
-            return false;
-        }
-        if !is_content_unused(path) {
-            return false;
+        // This fails if it is open already, and no other process gets it like this at the same time.
+        let handle = super::NtCreateFile(None, &nt_path, options).ok()?;
+        if !is_plain_folder(&handle)
+            || !self.alone_has(ANY_RIGHT, handle.as_raw_handle())
+            || !is_content_unused(path)
+        {
+            return None;
         }
         let fd = crate::Fd::from_system(handle.as_raw_handle());
         let folder = crate::Dir::borrow(&fd);
@@ -420,8 +436,23 @@ impl User {
         while let Ok(Some(entry)) = entries.next() {
             names.push(entry.name.slice_u8().to_vec());
         }
-        names.iter().all(|name| folder.delete_tree(name).is_ok())
-            && super::fs::delete_by_handle(&handle).is_ok()
+        if !names.iter().all(|name| folder.delete_tree(name).is_ok()) {
+            return None;
+        }
+        // The handle to hold doesn't go with this one. In between, an open file keeps others from taking the folder.
+        let options = crate::NtCreateFileOptions {
+            access_mask: win32::DELETE | win32::SYNCHRONIZE,
+            disposition: win32::FILE_CREATE,
+            options: win32::FILE_NON_DIRECTORY_FILE
+                | win32::FILE_SYNCHRONOUS_IO_NONALERT
+                | FILE_DELETE_ON_CLOSE,
+            attributes: win32::FILE_ATTRIBUTE_NORMAL,
+            sharing_mode: 0,
+        };
+        let name = bun_core::w!(".taken");
+        let _taken = super::NtCreateFile(Some(handle.as_raw_handle()), name, options).ok()?;
+        drop(handle);
+        self.make_private(path, win32::FILE_OPEN)
     }
 
     fn alone_can_change(&self, folder: &Folder) -> bool {
@@ -519,6 +550,9 @@ impl User {
 
 /// While a folder is open this way, nobody can rename or remove it, nor rename one that it is in.
 const SHARE_ALL_BUT_DELETION: DWORD = win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE;
+
+/// There is something at a path already.
+struct Taken;
 
 struct Folder {
     handle: OwnedHandle,
@@ -896,7 +930,7 @@ fn find_or_make_own_folder(preferred: &[u8]) -> Option<OwnFolder> {
     // An account without a profile.
     let shared = find_parent_for_own_folder(&user, preferred)?;
     Some(OwnFolder {
-        path: user.make_new_in(&shared)?.hold_with_children(),
+        path: user.make_empty_in(&shared)?.hold_with_children(),
         is_lasting: false,
     })
 }
@@ -1011,10 +1045,10 @@ mod tests {
     }
 
     #[test]
-    fn a_new_folder_takes_the_place_of_one_that_no_process_uses() {
+    fn a_folder_that_no_process_uses_is_used_again() {
         let (parent, shared) = create_parent("numbered-folders");
         let user = User::current().unwrap();
-        let make = || user.make_new_in(&shared).unwrap();
+        let make = || user.make_empty_in(&shared).unwrap();
         let is_empty = |path: &Path| std::fs::read_dir(path).unwrap().next().is_none();
 
         let first = make();
@@ -1027,10 +1061,13 @@ mod tests {
         assert_ne!(path_of(&second), path);
         assert!(path.join("b").join("c").exists());
 
+        let same = Folder::open_entry(&first.path).unwrap();
         drop(first);
         let third = make();
         assert_eq!(path_of(&third), path);
+        assert!(is_same_file(&third.handle, &same));
         assert!(is_empty(&path));
+        drop(same);
 
         // It stays, with all that is in it, while a file is open or a program from there runs.
         std::fs::write(path.join("a"), "a").unwrap();
@@ -1097,7 +1134,7 @@ mod tests {
         let (parent, shared) = create_parent("folders-with-links");
         let program = std::env::current_exe().unwrap();
         let make = || {
-            let folder = User::current().unwrap().make_new_in(&shared).unwrap();
+            let folder = User::current().unwrap().make_empty_in(&shared).unwrap();
             std::fs::hard_link(&program, path_of(&folder).join("node.exe")).unwrap();
             folder
         };
@@ -1195,7 +1232,7 @@ mod tests {
     fn a_folder_stays_while_a_program_runs_that_a_child_has_started() {
         let (parent, shared) = create_parent("folders-of-children");
         let user = User::current().unwrap();
-        let make = || user.make_new_in(&shared).unwrap();
+        let make = || user.make_empty_in(&shared).unwrap();
         let folder = make();
         let path = path_of(&folder);
         folder.hold_with_children();

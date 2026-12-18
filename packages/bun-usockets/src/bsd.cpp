@@ -1338,7 +1338,7 @@ static inline __attribute__((always_inline)) LIBUS_SOCKET_DESCRIPTOR bsd_bind_li
     }
 #endif
 
-    if (us_internal_bind_and_listen(listenFd, listenAddr->ai_addr, (socklen_t) listenAddr->ai_addrlen, LIBUS_LISTEN_BACKLOG, error)) {
+    if (us_internal_bind_and_listen(listenFd, listenAddr->ai_addr, (socklen_t) listenAddr->ai_addrlen, 512, error)) {
         return LIBUS_SOCKET_ERROR;
     }
 
@@ -1777,7 +1777,7 @@ static us_fd_t bsd_bind_socket_unix(const char *path, size_t len, int backlog, i
 }
 
 us_fd_t bsd_create_listen_socket_unix(const char *path, size_t len, int* error) {
-    return bsd_bind_socket_unix(path, len, LIBUS_LISTEN_BACKLOG, error);
+    return bsd_bind_socket_unix(path, len, 512, error);
 }
 
 LIBUS_SOCKET_DESCRIPTOR bsd_create_bound_socket_unix(const char *path, size_t len, int* error) {

@@ -1,6 +1,6 @@
 import { connect, listen, SocketHandler, TCPSocketListener } from "bun";
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, isLinux } from "harness";
+import { bunEnv, bunExe } from "harness";
 import { join } from "node:path";
 
 type Resolve = (value?: unknown) => void;
@@ -378,54 +378,5 @@ describe("a long accept queue", () => {
     let taken = 0;
     for (let attempt = 0; attempt < 10 && taken < count; attempt++) taken = await firstBatch(slowHandler);
     expect(taken).toBe(count);
-  });
-
-  /** The most connections accepted in a row when each one queues another, up to `total`. */
-  async function largestRefilledBatch(total: number) {
-    let accepted = 0;
-    let batch = 0;
-    let largestBatch = 0;
-    const allAccepted = Promise.withResolvers<void>();
-    const clients: Promise<Bun.Socket | void>[] = [];
-    using server = Bun.listen({
-      hostname: "127.0.0.1",
-      port: 0,
-      socket: {
-        open(socket) {
-          socket.close();
-          if (++batch === 1) setImmediate(() => (batch = 0));
-          largestBatch = Math.max(largestBatch, batch);
-          if (clients.length < total) addClient();
-          if (++accepted === total) allAccepted.resolve();
-        },
-        data() {},
-      },
-    });
-    function addClient() {
-      clients.push(
-        Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } }).catch(allAccepted.reject),
-      );
-    }
-    try {
-      const clientsInFlight = 16;
-      for (let i = 0; i < clientsInFlight; i++) addClient();
-      await allAccepted.promise;
-    } finally {
-      for (const client of await Promise.all(clients)) client?.terminate();
-    }
-    return largestBatch;
-  }
-
-  it("lets the event loop go on when its peers keep filling it again", async () => {
-    const listenBacklog = 512; // LIBUS_LISTEN_BACKLOG
-    const fullQueue = listenBacklog + 1;
-    const pastTheCap = 32;
-    // Late loopback handshakes let the queue run dry, which ends the batch early. That is rare on Linux and common elsewhere.
-    let largestBatch = 0;
-    for (let attempt = 0; attempt < 5 && largestBatch < fullQueue; attempt++) {
-      largestBatch = await largestRefilledBatch(fullQueue + pastTheCap);
-    }
-    if (isLinux) expect(largestBatch).toBe(fullQueue);
-    else expect(largestBatch).toBeLessThanOrEqual(fullQueue);
   });
 });

@@ -230,8 +230,11 @@ int us_udp_socket_send(struct us_udp_socket_t *s, const struct us_udp_datagram_t
 
 /* Creates a (heavy-weight) UDP socket with a user space ring buffer. Again, this one is heavy weight and
  * shoud be reused. One entire QUIC server can be implemented using only one single UDP socket so weight
- * is not a concern as is the case for TCP sockets which are 1-to-1 with TCP connections. */
-struct us_udp_socket_t *us_create_udp_socket(us_loop_r loop, void (*data_cb)(struct us_udp_socket_t *, void *, int), void (*drain_cb)(struct us_udp_socket_t *), void (*close_cb)(struct us_udp_socket_t *), void (*recv_error_cb)(struct us_udp_socket_t *, int, int), const char *host, unsigned short port, int flags, int *err, void *user);
+ * is not a concern as is the case for TCP sockets which are 1-to-1 with TCP connections.
+ *
+ * On failure it returns NULL, with the out-params as us_socket_group_listen describes them. */
+struct us_udp_socket_t *us_create_udp_socket(us_loop_r loop, void (*data_cb)(struct us_udp_socket_t *, void *, int), void (*drain_cb)(struct us_udp_socket_t *), void (*close_cb)(struct us_udp_socket_t *), void (*recv_error_cb)(struct us_udp_socket_t *, int, int), const char *host, unsigned short port, int flags, int *error, int *dns_error, void *user)
+    __attribute__((nonnull(1, 9, 10)));  /* host, recv_error_cb and user nullable */
 
 
 void us_udp_socket_close(struct us_udp_socket_t *s);
@@ -697,6 +700,9 @@ int us_socket_is_closed(us_socket_r s) nonnull_fn_decl;
  * own a socket between loop iterations use this to tell an idle connection
  * from one the peer has already written to or closed. */
 int us_socket_queued_input(us_socket_r s) nonnull_fn_decl;
+/* Whether closing a plain socket now would reset the peer over unread input while output is on its way: us_socket_close_lingering() delivers it.
+ * With nothing on its way the reset is the point, it stops a peer that is still sending. */
+int us_socket_close_would_drop_output(us_socket_r s) nonnull_fn_decl;
 
 /* Why the kernel rejected a send for good (LIBUS_ERR numbering), or 0. The socket reads on, then closes by itself with ECONNRESET. */
 int us_socket_rejected_send_error(us_socket_r s) nonnull_fn_decl;

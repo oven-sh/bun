@@ -90,6 +90,13 @@ namespace Bun {
 class StrongRootBlock;
 struct IsolatedInternalModule;
 
+struct IsolatedSource {
+    // A Zig::SourceProvider.
+    RefPtr<JSC::SourceProvider> provider;
+    // See IsolatedModuleCache::didUnloadModule().
+    bool isModuleUnloaded { false };
+};
+
 // JSC measures the live size of the heap at the end of each collection, but only
 // publishes it per scope: an eden collection updates
 // Heap::sizeAfterLastEdenCollection() and a full collection updates
@@ -297,7 +304,7 @@ public:
     // downcasts on lookup. Values hold strong refs by design: this map is the
     // only owner once the previous global is GC'd, so a weak map would empty
     // after every swap.
-    WTF::HashMap<WTF::String, RefPtr<JSC::SourceProvider>> isolationSourceProviderCache;
+    WTF::HashMap<WTF::String, Bun::IsolatedSource> isolationSourceProviderCache;
     Vector<Bun::IsolatedInternalModule> isolationInternalModules;
 
     void reconcileWeakReferencesAtGCEnd(JSC::VM&, JSC::CollectionScope) final;

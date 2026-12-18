@@ -150,10 +150,7 @@ fn pin(global: &JSGlobalObject, input: &StringOrBuffer) -> JsResult<Option<Pinne
     let StringOrBuffer::Buffer(buffer) = input else {
         return Ok(None);
     };
-    let value = buffer.value;
-    // A view without an `ArrayBuffer` has nothing to pin.
-    if value.materialize_array_buffer_view_buffer()
-        && let Some(mut pinned) = PinnedArrayBuffer::pin(global, value)
+    if let Some(mut pinned) = PinnedArrayBuffer::pin(global, buffer.value)
         && pinned.copy_for_call_if_freeable_while_pinned()
     {
         return Ok(Some(pinned));
@@ -673,7 +670,7 @@ impl<'a> ParseRenderer<'a> {
             }
             md::BlockType::Code => {
                 if entry.flags & md::BLOCK_FENCED_CODE != 0 {
-                    let lang = extract_language(self.src_text, entry.data);
+                    let lang = md::helpers::extract_language(self.src_text, entry.data);
                     if !lang.is_empty() {
                         props_count += 1;
                     }
@@ -721,7 +718,7 @@ impl<'a> ParseRenderer<'a> {
             }
             md::BlockType::Code => {
                 if entry.flags & md::BLOCK_FENCED_CODE != 0 {
-                    let lang = extract_language(self.src_text, entry.data);
+                    let lang = md::helpers::extract_language(self.src_text, entry.data);
                     if !lang.is_empty() {
                         props.put(g, b"language", bun_string_jsc::create_utf8_for_js(g, lang)?);
                     }
@@ -1456,7 +1453,7 @@ impl<'a> JsCallbackRenderer<'a> {
             }
             md::BlockType::Code => {
                 if flags & md::BLOCK_FENCED_CODE != 0 {
-                    let lang = extract_language(self.src_text, data);
+                    let lang = md::helpers::extract_language(self.src_text, data);
                     if !lang.is_empty() {
                         let obj = JSValue::create_empty_object(g, 1);
                         obj.put(g, b"language", bun_string_jsc::create_utf8_for_js(g, lang)?);
@@ -1545,22 +1542,6 @@ impl<'a> JsCallbackRenderer<'a> {
             _ => Ok(None),
         }
     }
-}
-
-/// Slice the language token out of a fenced-code info string.
-fn extract_language(src_text: &[u8], info_beg: u32) -> &[u8] {
-    let mut lang_end = info_beg;
-    while (lang_end as usize) < src_text.len() {
-        let c = src_text[lang_end as usize];
-        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
-            break;
-        }
-        lang_end += 1;
-    }
-    if lang_end > info_beg {
-        return &src_text[info_beg as usize..lang_end as usize];
-    }
-    b""
 }
 
 /// Cached tag string indices — must match `BunMarkdownTagStrings.h`.

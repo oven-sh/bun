@@ -277,6 +277,7 @@ pub(crate) fn compute_chunks<'a>(
             }
         }
     }
+    this.copied_css_stubs = this.find_copied_css_stubs()?;
     if code_splitting && this.options.fold_chunks {
         let min_chunk_size = this.options.min_chunk_size;
         merge_small_chunks(this, temp, min_chunk_size)?;
@@ -296,6 +297,9 @@ pub(crate) fn compute_chunks<'a>(
             &[]
         };
         for source_index in reachable {
+            if this.is_copied_css_stub(source_index.get()) {
+                continue;
+            }
             let i = source_index.get() as usize;
             let parts_live = &this.graph.parts_live[i];
             if parts[i].as_slice().iter().enumerate().any(|(p, part)| {
@@ -307,8 +311,7 @@ pub(crate) fn compute_chunks<'a>(
         bits
     };
 
-    // reshaped for borrowck — re-borrow file_entry_bits after the loop above mutated it
-    let file_entry_bits: &mut [AutoBitSet] = this.graph.files.items_entry_bits_mut();
+    let file_entry_bits: &[AutoBitSet] = this.graph.files.items_entry_bits();
 
     // Figure out which JS files are in which chunk
     if js_chunks.count() > 0 {
@@ -364,6 +367,12 @@ pub(crate) fn compute_chunks<'a>(
                             .files_with_parts_in_chunk
                             .put(source_index.get() as u32, ());
                     } else {
+                        // It prints nothing. esbuild adds it too, but links each entry point on its own thread.
+                        if !this.options.metafile && this.is_css_without_exports(source_index.get())
+                        {
+                            continue;
+                        }
+
                         // Pass a context struct + fn pointer to entry_bits' forEach.
                         struct Handler<'a, 'c> {
                             chunks: &'a mut [Chunk<'c>],

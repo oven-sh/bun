@@ -210,8 +210,8 @@ fn parse(raw: &[u8], original_cwd: &[u8]) -> Selector {
 
     let base = if remain == b"*" || remain == b"**" {
         Base::All
-    } else if remain.len() >= 2 && remain[0] == b'{' && remain[remain.len() - 1] == b'}' {
-        Base::Subtree(resolve(&remain[1..remain.len() - 1]))
+    } else if let [b'{', inner @ .., b'}'] = remain {
+        Base::Subtree(resolve(inner))
     } else if remain.first() == Some(&b'.') {
         Base::Path(resolve(remain))
     } else {

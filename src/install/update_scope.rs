@@ -234,7 +234,7 @@ fn strip_negations(arg: &[u8]) -> &[u8] {
 
 fn has_version_suffix(arg: &[u8]) -> bool {
     let rest = strip_negations(arg);
-    rest.len() > 1 && strings::contains_char(&rest[1..], b'@')
+    matches!(rest, [_, after_first @ ..] if strings::contains_char(after_first, b'@'))
 }
 
 fn name_of_plain_arg(arg: &[u8]) -> &[u8] {

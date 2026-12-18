@@ -91,7 +91,7 @@ pub struct EventLoop {
     // BACKREF — owning `*VirtualMachine` (EventLoop is a value field of it).
     virtual_machine: NonNull<VirtualMachine>,
     // see `hold_forever_poll`
-    holds_forever_poll: Cell<bool>,
+    pub(crate) holds_forever_poll: Cell<bool>,
     pub deferred_tasks: DeferredTaskQueue::DeferredTaskQueue,
     /// The uws loop this `EventLoop` runs on: the process loop for the VM's
     /// embedded loop, a private one for a spawnSync loop.
@@ -102,6 +102,8 @@ pub struct EventLoop {
     /// `fetch` can start and finish within one iteration. Atomic because a Worker may read it.
     task_drains: AtomicU64,
     pub(crate) concurrent_ref: AtomicI32,
+    /// The children of this loop that another thread waits for, until their exit arrives here.
+    awaited_exits: Cell<i32>,
     /// Atomic nullable pointer to the next-due `WTFTimer`.
     ///
     /// Note (§Dispatch): payload is `*mut ()` — the real
@@ -139,6 +141,7 @@ impl EventLoop {
             entered_event_loop_count: Cell::new(0),
             task_drains: AtomicU64::new(0),
             concurrent_ref: AtomicI32::new(0),
+            awaited_exits: Cell::new(0),
             imminent_gc_timer: AtomicPtr::new(core::ptr::null_mut()),
             signal_handler: Cell::new(None),
         }
@@ -147,6 +150,10 @@ impl EventLoop {
     /// `vm`, whose loop this is, may have another global object by now.
     pub(crate) fn copy_global_from(&self, vm: &VirtualMachine) {
         self.global.set(NonNull::new(vm.global.get()));
+    }
+
+    pub(crate) fn has_awaited_exits(&self) -> bool {
+        self.awaited_exits.get() > 0
     }
 
     /// For the crates that cannot name this type.
@@ -1116,6 +1123,36 @@ impl EventLoop {
         Ok(())
     }
 
+    /// [`wait_for_promise`](Self::wait_for_promise) for the entry point, which gives up as [`wait_at_top_level`](Self::wait_at_top_level) does.
+    pub(crate) fn wait_for_entry_point(
+        &self,
+        promise: jsc::AnyPromise,
+    ) -> Result<(), TopLevelWaitError> {
+        let vm = self.vm_ref();
+        debug_assert!(self.is_at_top_level());
+        while promise.status() == PromiseStatus::Pending {
+            if vm.jsc_vm().execution_forbidden() || !vm.script_allowed() {
+                return Err(TopLevelWaitError::Stopped);
+            }
+            self.tick();
+            if promise.status() != PromiseStatus::Pending {
+                break;
+            }
+            // The order spares a program that waits for ref'd work the longer look for unref'd work.
+            if vm.is_event_loop_alive_despite_errors()
+                || crate::cpp::Bun__hasJobsForCheckpoint(vm.global())
+            {
+                self.auto_tick();
+            } else if vm.has_work_left() || crate::cpp::Bun__FFI__hasThreadsafeCallbacks() {
+                // Another thread can call a threadsafe `JSCallback` until it is closed.
+                self.auto_tick_asleep();
+            } else {
+                return Err(TopLevelWaitError::NothingLeft);
+            }
+        }
+        Ok(())
+    }
+
     pub fn wakeup(&self) {
         self.uws_loop.wakeup();
     }
@@ -1324,6 +1361,11 @@ pub fn event_loop_run_callback2(
     );
 }
 
+// HOST_EXPORT(Bun__EventLoop__queuedTaskCount, c)
+pub fn event_loop_queued_task_count() -> usize {
+    VirtualMachine::get().event_loop().queued_task_count()
+}
+
 // HOST_EXPORT(Bun__EventLoop__enter, c)
 pub fn event_loop_enter(global: &JSGlobalObject) {
     global.bun_vm().event_loop().enter();
@@ -1360,6 +1402,7 @@ bun_event_loop::link_impl_JsEventLoop! {
         enqueue_task(task) => this.enqueue_task(task),
         enqueue_task_after_yield(task) => this.enqueue_task_after_yield(task),
         js_poster() => this.js_poster(),
+        add_awaited_exits(delta) => this.awaited_exits.update(|count| count + delta),
     }
 }
 

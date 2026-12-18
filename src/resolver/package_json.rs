@@ -198,6 +198,8 @@ pub enum SideEffects {
     /// "sideEffects": ["./file.js", "side_effects/*.js"]. Relative to the package, with `/` for `\`, which a glob reads as an escape.
     Listed {
         exact: bun_collections::HashMap<StringHashMapUnownedKey, ()>,
+        /// Of files in any folder.
+        names: Box<bun_collections::HashMap<StringHashMapUnownedKey, ()>>,
         globs: Vec<glob::Prepared<Box<[u8]>>>,
     },
 }
@@ -208,7 +210,7 @@ fn with_slashes(text: &[u8]) -> Cow<'_, [u8]> {
 }
 
 impl SideEffects {
-    fn parse(json: &js_ast::Expr) -> SideEffects {
+    fn parse(json: &js_ast::Expr, dir: &[u8]) -> SideEffects {
         let js_ast::ExprData::EArrayJSON(array) = &json.data else {
             return match json.as_bool() {
                 Some(true) => SideEffects::True,
@@ -218,6 +220,7 @@ impl SideEffects {
         };
 
         let mut exact = bun_collections::HashMap::default();
+        let mut names = bun_collections::HashMap::default();
         let mut globs = Vec::new();
         for item in array.get().items().iter().filter_map(|item| item.as_str()) {
             // https://github.com/webpack/webpack/blob/ed175cd22f89eb9fecd0a70572a3fd0be028e77c/lib/optimize/SideEffectsFlagPlugin.js
@@ -226,19 +229,33 @@ impl SideEffects {
                 true => b".",
                 false => b"**",
             };
-            let pattern: &[u8] = &Path::join(&[start, &item]).into_portable();
+            let mut pattern = Path::join(&[start, &item]);
+            if bun_paths::climbs_out(pattern.as_bytes()) {
+                pattern = Path::relative(dir, &Path::join(&[dir, &pattern]));
+            }
+            let pattern: &[u8] = &pattern.into_portable();
+            // "../**" leads back into the package.
+            let pattern = core::iter::successors(Some(pattern), |it| it.strip_prefix(b"../"))
+                .find(|it| *it == b"**" || it.starts_with(b"**/"))
+                .unwrap_or(pattern);
 
             // "./[id].js" is a glob and the name of a file.
-            let _ = exact.insert(StringHashMapUnownedKey::init(pattern), ());
-            if strings::index_of_any(pattern, b"*?[{").is_some()
-                || glob::has_extglob_prefix(pattern)
-            {
+            let (set, key) = match pattern.strip_prefix(b"**/") {
+                Some(name) if !strings::contains_char(name, b'/') => (&mut names, name),
+                _ => (&mut exact, pattern),
+            };
+            let _ = set.insert(StringHashMapUnownedKey::init(key), ());
+            if strings::index_of_any(key, b"*?[{").is_some() || glob::has_extglob_prefix(key) {
                 globs.push(glob::Prepared::new(pattern.into()));
             }
         }
-        match exact.is_empty() {
+        match exact.is_empty() && names.is_empty() {
             true => SideEffects::False,
-            false => SideEffects::Listed { exact, globs },
+            false => SideEffects::Listed {
+                exact,
+                names: Box::new(names),
+                globs,
+            },
         }
     }
 }
@@ -251,11 +268,16 @@ impl PackageJSON {
             SideEffects::Unspecified if self.name.is_empty() => return None,
             SideEffects::Unspecified | SideEffects::True => js_ast::SideEffects::HasSideEffects,
             SideEffects::False => js_ast::SideEffects::NoSideEffectsPackageJson,
-            SideEffects::Listed { exact, globs } => {
+            SideEffects::Listed {
+                exact,
+                names,
+                globs,
+            } => {
                 let dir = bun_paths::dirname_or_root(self.source.path.text);
                 let relative = Path::relative(dir, path);
                 let relative = with_slashes(&relative);
                 if exact.contains_key(&StringHashMapUnownedKey::init(&relative))
+                    || names.contains_key(&StringHashMapUnownedKey::init(bun_paths::basename(path)))
                     || globs.iter().any(|glob| glob.r#match(&relative).matches())
                 {
                     js_ast::SideEffects::HasSideEffects
@@ -343,6 +365,43 @@ impl PackageJSON {
         macro_map
     }
 
+    /// The text decides the fields that are not compared. The others also depend on who has parsed it.
+    pub(crate) fn is_same_as(&self, other: &Self) -> bool {
+        let same_map =
+            |a: &StringMap, b: &StringMap| a.keys() == b.keys() && a.values() == b.values();
+        let is_cut_off = |map: &Option<ExportsMap>| map.as_ref().is_some_and(|it| it.is_cut_off);
+        let Self {
+            name: _,
+            source,
+            source_contents,
+            json_tape: _,
+            main_fields,
+            module_type: _,
+            version: _,
+            scripts,
+            config,
+            package_manager_package_id,
+            dependencies,
+            installed_dependency_rows,
+            side_effects: _,
+            browser_map,
+            exports,
+            imports,
+        } = self;
+        source.path.text == other.source.path.text
+            && *source_contents == other.source_contents
+            && same_map(main_fields, &other.main_fields)
+            && scripts.is_some() == other.scripts.is_some()
+            && config.is_some() == other.config.is_some()
+            && *package_manager_package_id == other.package_manager_package_id
+            && dependencies.map.count() == other.dependencies.map.count()
+            && *installed_dependency_rows == other.installed_dependency_rows
+            && same_map(browser_map, &other.browser_map)
+            && is_cut_off(exports) == is_cut_off(&other.exports)
+            && is_cut_off(imports) == is_cut_off(&other.imports)
+    }
+
+    /// `known_path` saves a copy if it is the path of the file.
     #[inline(never)]
     pub fn parse<const INCLUDE_DEPENDENCIES: IncludeDependencies>(
         r: &mut resolver::Resolver<'_>,
@@ -350,6 +409,7 @@ impl PackageJSON {
         dirname_fd: Fd,
         package_id: Option<PackageID>,
         include_scripts_: IncludeScripts,
+        known_path: Option<&'static [u8]>,
     ) -> Option<PackageJSON> {
         bun_removable_features::removable_definition!(
             PackageFiles,
@@ -373,10 +433,7 @@ impl PackageJSON {
             );
             return None;
         }
-        let package_json_path = r_fs
-            .dirname_store
-            .append_slice(&package_json_path_)
-            .expect("unreachable");
+        let package_json_path = package_json_path_.as_bytes();
 
         // DirInfo cache is reused globally
         // So we cannot free these
@@ -409,10 +466,6 @@ impl PackageJSON {
             ));
         }
 
-        // `bun_ast::Source.path` is the lightweight `bun_paths::fs::Path<'static>` (no
-        // `pretty`/`is_node_module`); `key_path` is only used for `text`, so init the
-        // source directly from the interned path.
-        //
         // `PackageJSON.source` is a `Source<'static>`, so `json_source`
         // re-borrows `entry_contents` (lifetime-erased) instead of owning it.
         //
@@ -425,6 +478,8 @@ impl PackageJSON {
         // across the move.
         let contents_static: &'static [u8] = unsafe { bun_ptr::detach_lifetime(&entry_contents) };
         let json_source = bun_ast::Source::init_path_string(package_json_path, contents_static);
+        // It tells sources apart by their addresses, which the next one can have.
+        scopeguard::defer! { r_log.line_column_tracker.set(None) }
 
         let parsed_json = r.caches.json.parse_package_json(r_log, &json_source)?;
         let json: js_ast::Expr = parsed_json.root;
@@ -457,8 +512,7 @@ impl PackageJSON {
             exports: None,
             imports: None,
         };
-        // shadow as `&Source`; the owned value is reconstructed at the bottom
-        // (Source isn't `Clone`).
+        // shadow as `&Source`; the owned value is reconstructed at the bottom.
         let json_source = &json_source;
 
         // Note: we tried rewriting this to be fewer loops over all the properties (asProperty loops over each)
@@ -602,7 +656,8 @@ impl PackageJSON {
         }
 
         if let Some(side_effects) = json.get(b"sideEffects") {
-            package_json.side_effects = SideEffects::parse(&side_effects);
+            let dir = bun_paths::dirname_or_root(json_source.path.text);
+            package_json.side_effects = SideEffects::parse(&side_effects, dir);
         }
 
         if INCLUDE_DEPENDENCIES == IncludeDependencies::Main
@@ -833,14 +888,11 @@ impl PackageJSON {
         }
         let _ = (include_scripts, package_id);
 
-        // Reshaped for borrowck — assign source last (see struct init above).
-        // `bun_ast::Source` isn't `Clone`; reconstruct from its (all-Copy/Clone) fields.
-        package_json.source = bun_ast::Source {
-            path: json_source.path,
-            contents: std::borrow::Cow::Borrowed(contents_static),
-            identifier_name: json_source.identifier_name.clone(),
-            index: json_source.index,
+        let path = match known_path.filter(|known| *known == package_json_path) {
+            Some(known) => known,
+            None => bun_core::handle_oom(r_fs.dirname_store.append_slice(package_json_path)),
         };
+        package_json.source = bun_ast::Source::init_path_string(path, contents_static);
         // See SAFETY note on `contents_static` above — move ownership of the
         // backing buffer into the returned struct (replaces the prior
         // `mem::forget`, forbidden per docs/PORTING.md §Forbidden patterns).
@@ -852,6 +904,8 @@ impl PackageJSON {
 
 pub struct ExportsMap {
     pub(crate) root: Entry,
+    /// The stack did not have room for all of it.
+    is_cut_off: bool,
 }
 
 impl ExportsMap {
@@ -911,6 +965,7 @@ impl ExportsMap {
             source,
             log,
             stack_check: StackCheck::init(),
+            is_cut_off: false,
         };
 
         let root = visitor.visit(json);
@@ -919,7 +974,10 @@ impl ExportsMap {
             return None;
         }
 
-        Some(ExportsMap { root })
+        Some(ExportsMap {
+            root,
+            is_cut_off: visitor.is_cut_off,
+        })
     }
 }
 
@@ -927,6 +985,7 @@ pub(crate) struct Visitor<'a> {
     pub(crate) source: &'a bun_ast::Source<'a>,
     pub(crate) log: &'a bun_ast::Log,
     stack_check: StackCheck,
+    is_cut_off: bool,
 }
 
 impl<'a> Visitor<'a> {
@@ -1102,6 +1161,7 @@ impl<'a> Visitor<'a> {
 
     #[cold]
     fn too_deep(&mut self, first_token: bun_ast::Range) -> Entry {
+        self.is_cut_off = true;
         self.log.add_range_warning(
             Some(self.source),
             first_token,
@@ -2172,4 +2232,54 @@ fn is_invalid_segment(segment: &[u8]) -> bool {
     }
     let d = &decoded[..len];
     d == b"." || d == b".." || d == b"node_modules"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_same_as_tells_apart_what_the_text_does_not_decide() {
+        fn cut_off() -> Option<ExportsMap> {
+            let mut visitor = Visitor {
+                source: &bun_ast::Source::init_path_string(b"package.json", br#"{"a":null}"#),
+                log: &bun_ast::Log::init(),
+                stack_check: StackCheck::init().with_at_most(0),
+                is_cut_off: false,
+            };
+            let location = json_parser::ValueLocation::Property(bun_ast::Loc { start: 1 });
+            Some(ExportsMap {
+                root: visitor.visit_value(&js_ast::E::JsonValue::Null, location),
+                is_cut_off: visitor.is_cut_off,
+            })
+        }
+        let changes: [fn(&mut PackageJSON); 11] = [
+            |it| it.source = bun_ast::Source::init_path_string(b"/package.json", b""),
+            |it| it.source_contents = Box::from(*b"{}"),
+            |it| it.main_fields.put(b"main", Box::default()),
+            |it| it.browser_map.put(b"a", Box::default()),
+            |it| it.scripts = Some(Box::default()),
+            |it| it.config = Some(Box::default()),
+            |it| it.package_manager_package_id = PackageID::ROOT.into(),
+            |it| {
+                let (name, dependency) = (SemverString::default(), Dependency::default());
+                (it.dependencies.map).put_assume_capacity_context(
+                    name,
+                    dependency,
+                    |_| 0,
+                    |_, _, _| true,
+                )
+            },
+            |it| it.installed_dependency_rows[0] = 0..1,
+            |it| it.exports = cut_off(),
+            |it| it.imports = cut_off(),
+        ];
+        for change in changes {
+            let (mut a, mut b) = (PackageJSON::default(), PackageJSON::default());
+            change(&mut a);
+            assert!(!a.is_same_as(&b) && !b.is_same_as(&a));
+            change(&mut b);
+            assert!(a.is_same_as(&b));
+        }
+    }
 }

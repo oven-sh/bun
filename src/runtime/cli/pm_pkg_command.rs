@@ -216,14 +216,7 @@ impl PmPkgCommand {
             values => {
                 let mut object = E::Object::default();
                 for (key, value) in found.keys().iter().zip(values) {
-                    // `put` borrows the label. print_json writes ill-formed UTF-8 as `\x00`.
-                    let label: &[u8] = match bstr::ByteSlice::to_str_lossy(&key[..]) {
-                        std::borrow::Cow::Borrowed(valid) => valid.as_bytes(),
-                        std::borrow::Cow::Owned(replaced) => {
-                            cli_arena().alloc_slice_copy(replaced.as_bytes())
-                        }
-                    };
-                    object.put(cli_arena(), label, *value);
+                    object.put(cli_arena(), key, *value);
                 }
                 Expr::init(object, Loc::EMPTY)
             }

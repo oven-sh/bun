@@ -906,3 +906,28 @@ script-16 object stored
 script-17 object stored
 script-18 object stored
 script-19 object stored
+#### imported-commonjs-files-run-in-the-order-of-the-imports/main.mjs
+import "./first.mjs"; import { x } from "./d.cjs"; import "./e.cjs"; import "./a.cjs"; console.log("main", x);
+#### imported-commonjs-files-run-in-the-order-of-the-imports/first.mjs
+import { x } from "./a.cjs"; import "./second.mjs"; import "./c.cjs"; import "./e.cjs"; console.log("first", x);
+#### imported-commonjs-files-run-in-the-order-of-the-imports/second.mjs
+import { x } from "./b.cjs"; console.log("second", x);
+#### imported-commonjs-files-run-in-the-order-of-the-imports/a.cjs
+exports.x = "a"; console.log("a");
+#### imported-commonjs-files-run-in-the-order-of-the-imports/b.cjs
+exports.x = "b"; console.log("b");
+#### imported-commonjs-files-run-in-the-order-of-the-imports/c.cjs
+exports.x = "c"; console.log("c");
+#### imported-commonjs-files-run-in-the-order-of-the-imports/d.cjs
+exports.x = "d"; console.log("d");
+#### imported-commonjs-files-run-in-the-order-of-the-imports/e.cjs
+exports.x = "e"; console.log("e");
+#### imported-commonjs-files-run-in-the-order-of-the-imports prints
+a
+b
+c
+e
+d
+second b
+first a
+main d

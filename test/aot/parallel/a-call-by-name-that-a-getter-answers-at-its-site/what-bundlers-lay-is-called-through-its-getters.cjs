@@ -2,7 +2,7 @@
 // COUNT: operation:operationAOTFillSiteAnswers <= 80
 const add = (a, b) => (a + b) | 0, low = a => a & 15, none = () => 7, three = (a, b, c) => (a ^ b ^ c) | 0, four = (a, b, c, d) => (a + b - c + d) | 0;
 const impl = { add, low, none, three, four };
-const defineAll = (target, all) => { for (const name in all) Object.defineProperty(target, name, { get: all[name], enumerable: true, configurable: true }); return target; };
+const defineAll = (target, all) => { for (const name in all) Object.defineProperty(target, name, { get: all[name], configurable: true, enumerable: true }); return target; };
 const copyAll = (to, from) => { for (const key of Object.getOwnPropertyNames(from)) if (!Object.prototype.hasOwnProperty.call(to, key)) Object.defineProperty(to, key, { get: () => from[key], enumerable: true }); return to; };
 const bind = (o, m, k, k2 = k) => Object.defineProperty(o, k2, { enumerable: true, get: function () { return m[k]; } });
 const named = defineAll({}, { add: () => add, low: () => low, none: () => none, three: () => three, four: () => four });

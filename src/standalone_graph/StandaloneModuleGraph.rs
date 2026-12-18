@@ -19,12 +19,13 @@ use bun_core::{Environment, Output};
 use bun_core::{String as BunString, StringPointer, ZStr};
 use bun_exe_format::mapped_file::FileBytes;
 #[cfg(windows)]
-use bun_exe_format::pe_unwind::PayloadRow;
+use bun_exe_format::pe_unwind::PayloadRows;
 use bun_exe_format::{macho as bun_macho, pe as bun_pe};
 use bun_options_types::bundle_enums::{Format, WindowsOptions};
 pub use bun_options_types::standalone_path::is_bun_standalone_file_path;
 use bun_paths::{self as path, fs as bun_fs};
 use bun_resolver::LINKED_BYTECODE_REGION_COUNT;
+use bun_resolver::StandaloneModuleGraph as _;
 use bun_resolver::compiled_program::{
     CompiledEntryPoint, CompiledProgram, ImageFile, compare_source_paths, join_public_path,
 };
@@ -206,6 +207,15 @@ impl StandaloneModuleGraph {
         }
         self.find_embedded_file(name)
             .filter(|file| !self.is_file_of_compiled_entry_point(file))
+    }
+
+    /// Where an addon that the program finds at run time is installed with the executable, if the program loads code from disk. There it has its libraries and its data around it. It comes before the embedded one, also in another version.
+    pub fn find_installed_addon(&self, name: &[u8]) -> Option<Vec<u8>> {
+        let addon = self.entry_point_by_name(self.find_library(name)?.name)?;
+        let root = self.root_on_disk()?;
+        let paths = self.directories_of_importer(addon.module_path, &root);
+        let installed = paths.into_iter().next()?;
+        bun_sys::exists(&installed).then_some(installed)
     }
 
     pub fn contains_file(&self, name: &[u8]) -> bool {
@@ -3207,7 +3217,7 @@ fn place_of_image(
 
 /// Resources that have grown move the sections behind them.
 #[cfg(windows)]
-fn write_unwind_row(executable: &path::Path, row: &PayloadRow) -> bool {
+fn write_unwind_rows(executable: &path::Path, rows: &PayloadRows) -> bool {
     let read = || {
         let bytes = bun_sys::File::read_from(Fd::cwd(), executable.as_bytes()).ok()?;
         bun_pe::PEFile::init(&bytes).ok()
@@ -3215,7 +3225,7 @@ fn write_unwind_row(executable: &path::Path, row: &PayloadRow) -> bool {
     let Some(mut file) = read() else {
         return false;
     };
-    match file.write_payload_row(row) {
+    match file.write_payload_rows(rows) {
         Ok(true) => {}
         unchanged => return unchanged.is_ok(),
     }
@@ -3380,8 +3390,8 @@ pub fn to_executable(
             || windows_options.copyright.is_some()
         {
             // The file has been moved to dest_path
-            let unwind_row = match bun_sys::File::read_from(Fd::cwd(), output_path.as_bytes()) {
-                Ok(bytes) => PayloadRow::find(&bytes),
+            let unwind_rows = match bun_sys::File::read_from(Fd::cwd(), output_path.as_bytes()) {
+                Ok(bytes) => PayloadRows::find(&bytes),
                 Err(err) => {
                     return Ok(CompileResult::fail_fmt(format_args!(
                         "failed to read {}: {}",
@@ -3404,7 +3414,7 @@ pub fn to_executable(
                     e
                 )));
             }
-            if unwind_row.is_some_and(|row| !write_unwind_row(&output_path, &row)) {
+            if unwind_rows.is_some_and(|rows| !write_unwind_rows(&output_path, &rows)) {
                 return Ok(CompileResult::fail_fmt(format_args!(
                     "Failed to update the unwind information of {}",
                     bstr::BStr::new(output_path.as_bytes())

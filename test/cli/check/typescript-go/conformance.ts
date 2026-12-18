@@ -90,7 +90,7 @@ export function conformance(shard: number, shards: number) {
   test.concurrent.skipIf(isSkipped)(
     "Declarations: the places that a declaration map has are copies of the source",
     async () => {
-      expect(await run()).toMatch(/ [1-9]\d* places in the declaration files are copies of the source/);
+      expect(await run()).toMatch(/^ *[1-9]\d* places in the declaration files are copies of the source$/m);
     },
     10 * 60_000,
   );

@@ -611,6 +611,17 @@ describe("a size of 0 that is still right is no end", () => {
     expect(file.size).toBe(0);
     expect(await Array.fromAsync(file.stream())).not.toBeEmpty();
     expect(await Array.fromAsync(new Response(file).body!)).not.toBeEmpty();
+    expect(await file.text()).toStartWith("Name:");
+    expect(await new Response(file.stream()).text()).toStartWith("Name:");
+  });
+
+  it.if(isLinux).each(["size", "exists()"])("of a slice in /proc that was made before %s was asked", async asked => {
+    const file = Bun.file("/proc/self/status");
+    const [first, second] = [file.slice(0, 4), file.slice(1, 4)];
+    if (asked === "size") expect(file.size).toBe(0);
+    else expect(await file.exists()).toBe(true);
+    const texts = [first, second].flatMap(slice => [slice.text(), new Response(slice.stream()).text()]);
+    expect(await Promise.all(texts)).toEqual(["Name", "Name", "ame", "ame"]);
   });
 
   it("of an empty file", async () => {

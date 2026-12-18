@@ -72,9 +72,6 @@ pub struct BundleV2<'a> {
     pub(crate) line_offset_wait_group: WaitGroup,
     pub(crate) quoted_contents_wait_group: WaitGroup,
     pub bun_watcher: Option<std::sync::Arc<bun_watcher::Watcher>>,
-    /// A hash of what each had in it when `build.resolve()` last dropped its cached listing.
-    pub(crate) dirs_listed_for_plugins:
-        bun_threading::Guarded<bun_collections::StringHashMap<Option<u64>>>,
     pub plugins: Option<NonNull<JSBundlerPlugin>>,
     pub completion: Option<dispatch::CompletionHandle<'a>>,
     /// When this bundle's owning loop is a JS event loop (bake / dev server):
@@ -2922,7 +2919,6 @@ pub mod bv2_impl {
                 line_offset_wait_group: Default::default(),
                 quoted_contents_wait_group: Default::default(),
                 bun_watcher: None,
-                dirs_listed_for_plugins: Default::default(),
                 plugins: None,
                 completion: None,
                 js_poster: event_loop.js_poster(),

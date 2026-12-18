@@ -2,7 +2,6 @@
 
 use bun_ast::{ImportKind, Log, SideEffects};
 use bun_resolver::{ExternalKind, Resolver};
-use bun_sys::EntryKind;
 
 use crate::bundle_v2::BundleV2;
 use crate::bundle_v2::api::JSBundler::ResolveSuccess;
@@ -45,18 +44,9 @@ impl BundleV2<'_> {
         let mut resolve = |path: &[u8]| {
             let mut result = resolver.resolve_with_framework(&resolve_dir, path, kind);
             // As in `resolve_import_records`: the file can be newer than the cached listing of its directory.
-            if result.is_err() && self.bun_watcher.is_some() && !bun_resolver::is_package_path(path)
-            {
-                let file = bun_resolver::path_of_specifier(path, kind);
-                let file = bun_paths::Path::resolve(&[&resolve_dir, &file]);
-                let mut is_busted = false;
-                for dir in [bun_paths::dirname_or_root(&file), &file] {
-                    // A plugin can try many paths that do not exist, and a dropped listing is never freed.
-                    let hash = hash_of_listing(dir);
-                    let before = self.dirs_listed_for_plugins.lock().fetch_put(dir, hash);
-                    is_busted |= before != Some(hash) && resolver.bust_dir_cache(dir);
-                }
-                if is_busted {
+            if result.is_err() && self.bun_watcher.is_some() {
+                let importer = bun_paths::Path::from_parts(&[&resolve_dir, b"importer"]);
+                if resolver.bust_dir_cache_from_specifier(&importer, path, kind) {
                     result = resolver.resolve_with_framework(&resolve_dir, path, kind);
                 }
             }
@@ -76,32 +66,6 @@ impl BundleV2<'_> {
             can_ignore_suffix(&transpiler.options, &path, suffix).then_some(answer)
         })
     }
-}
-
-/// Two writes can leave a directory with the same modification time.
-fn hash_of_listing(dir: &[u8]) -> Option<u64> {
-    let dir = bun_sys::open_dir_for_iteration(bun_sys::Fd::cwd(), dir)
-        .map(bun_sys::File::from_fd)
-        .ok()?;
-    let mut entries = bun_sys::iterate_dir(dir.fd());
-    let mut hash = 0;
-    while let Some(entry) = entries.next().ok()? {
-        let name = entry.name.slice_u8();
-        let kind = match entry.kind() {
-            EntryKind::SymLink | EntryKind::Unknown => {
-                bun_sys::fstatat(dir.fd(), entry.name.as_zstr())
-                    .map_or(EntryKind::Unknown, |target| {
-                        bun_sys::kind_from_mode(target.st_mode as _)
-                    })
-            }
-            kind => kind,
-        };
-        hash ^= bun_wyhash::hash_with_seed(kind as u64, name);
-        if name == b"package.json" {
-            hash ^= bun_wyhash::hash(&bun_sys::File::read_from(dir.fd(), name).unwrap_or_default());
-        }
-    }
-    Some(hash)
 }
 
 /// What an `onResolve` callback returns to get the same module.

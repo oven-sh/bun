@@ -10,6 +10,7 @@ use bstr::BStr;
 use bun_ast::{Loader, Loc, Log};
 use bun_core::CodeGenerationFromStrings;
 use bun_core::strings::{contains_char, is_all_whitespace, split_once_char};
+use bun_options_types::aot_options::is_absolute_on;
 use bun_paths::fs::PathName;
 use bun_paths::path_buffer_pool;
 use bun_resolve_builtins::Alias;
@@ -1787,6 +1788,10 @@ impl CodeHost for LoadHost<'_> {
         })
     }
 
+    fn is_absolute_at_run_time(&self, specifier: &[u8]) -> bool {
+        is_absolute_on(self.input.options.aot.platform, specifier)
+    }
+
     fn holds_modules_with_queries(&self) -> bool {
         !self.input.options.load.runs_tests()
     }
@@ -2485,6 +2490,7 @@ impl CodeHost for LoadHost<'_> {
             is_data: &is_data,
             find_path_at_run_time: &find_path_at_run_time,
             path_style: (!is_host_path(request.path)).then_some(path_style),
+            platform: options.aot.platform,
             write_url: &write_url,
         };
         source.contents = scan_file(request, &source.builtins, &scan);

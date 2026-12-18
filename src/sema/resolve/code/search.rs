@@ -111,7 +111,12 @@ impl<'h> Resolver<'h> {
             FoundCode::External(_) => CodeFailure::ModuleNotFound,
             FoundCode::NotFound(failure) => failure,
         };
-        CodeResolution::NotFound(refine_failure(failure, search.specifier, search.kind))
+        CodeResolution::NotFound(
+            match self.code_host().is_absolute_at_run_time(search.specifier) {
+                true => failure,
+                false => refine_failure(failure, search.specifier, search.kind),
+            },
+        )
     }
 
     fn resolve_runtime_module(&self, specifier: &[u8]) -> Option<CodeResolution<'h>> {

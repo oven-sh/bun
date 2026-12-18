@@ -3,10 +3,35 @@ use bun_core::ffi::FfiSlice;
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct ExecutableIdentity(pub [u8; 16]);
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum TargetImageForm {
-    Absolute,
-    PositionIndependent,
+/// The `RuntimeDescription::ENGINE` record of the executable that runs the program, once
+/// `describe_difference_of_runtime` has found nothing in it: the engine aborts on other bytes. Empty: this executable.
+#[derive(Copy, Clone, Default)]
+pub struct TargetRuntime<'a>(pub &'a [u8]);
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct TargetOfEngine {
+    image_alignment: usize,
+    platform: *const core::ffi::c_char,
+    architecture: *const core::ffi::c_char,
+}
+
+impl TargetRuntime<'_> {
+    fn read(self) -> TargetOfEngine {
+        Bun__AOT__readTarget(self.0.into())
+    }
+
+    pub fn image_alignment(self) -> usize {
+        self.read().image_alignment
+    }
+
+    /// `process.platform` and `process.arch`
+    pub fn platform_and_architecture(self) -> [&'static [u8]; 2] {
+        let target = self.read();
+        // SAFETY: both are string literals.
+        [target.platform, target.architecture]
+            .map(|name| unsafe { core::ffi::CStr::from_ptr(name) }.to_bytes())
+    }
 }
 
 #[repr(transparent)]
@@ -63,10 +88,6 @@ pub fn read_stored_strings(file: &[u8], form: StoredStringsForm) -> StoredString
     stored
 }
 
-pub fn image_alignment() -> usize {
-    Bun__AOT__imageAlignment()
-}
-
 pub fn describe_difference_of_runtime(description: &[u8]) -> Option<Vec<u8>> {
     let mut sentence = vec![0u8; 256];
     // SAFETY: the engine reads `description.len()` bytes and writes at most `sentence.len()`.
@@ -118,7 +139,7 @@ pub fn relocate_image(image: &mut [u8], address: u64) {
 }
 
 unsafe extern "C" {
-    safe fn Bun__AOT__imageAlignment() -> usize;
+    safe fn Bun__AOT__readTarget(description: FfiSlice<'_>) -> TargetOfEngine;
     fn Bun__AOT__relocateImage(image: *mut u8, size: usize, address: u64);
     safe fn Bun__AOT__hasCompiler() -> bool;
     #[expect(improper_ctypes, reason = "C++ only passes `stored` back to `take`")]

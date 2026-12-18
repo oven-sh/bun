@@ -1,4 +1,5 @@
 use bun_core::strings;
+use bun_options_types::aot_options::spell_for_target;
 use bun_sema::atom::{Atom, number_to_string};
 use bun_sema::bind::{Binding, BindingInitializer, CommonJsVariable, SymbolId};
 use bun_sema::fold::{Constant, FoldedValue};
@@ -11,20 +12,13 @@ use bun_sema::util::FxHashSet;
 
 use super::{
     Constructor, ContentsScan, is_absolute, read_file_url, resolve_paths, source_path_of,
-    with_forward_slashes, with_separators_of_program, worker_builtins, write_file_url,
+    with_separators_of_program, without_separators_of_run, worker_builtins, write_file_url,
 };
 use crate::builtins::{BuiltinId, RuntimeModule, table};
 use crate::load::contents::FileContents;
 use crate::load::is_host_path;
 use crate::load::module_paths::{PathStyle, with_separators_of_host};
 use crate::module_keys::is_url_with_text;
-
-fn without_separators_of_run(path: Vec<u8>, style: PathStyle) -> Vec<u8> {
-    match style {
-        PathStyle::Windows => with_forward_slashes(path),
-        PathStyle::Posix => path,
-    }
-}
 
 fn join_paths(parts: &[Vec<u8>]) -> Option<Vec<u8>> {
     let written = parts.iter().map(Vec::as_slice);
@@ -371,16 +365,17 @@ impl ContentsScan<'_, '_> {
             return None;
         }
         let file = source_path_of(path);
-        match variable {
-            CommonJsVariable::Filename => Some(file),
+        let on_this_machine = match variable {
+            CommonJsVariable::Filename => file,
             CommonJsVariable::Dirname => {
                 let folder = find_folder(&with_separators_of_program(&file))?.to_vec();
-                Some(bun_paths::to_native(&folder).into_owned())
+                bun_paths::to_native(&folder).into_owned()
             }
             CommonJsVariable::Require | CommonJsVariable::Module | CommonJsVariable::Exports => {
-                None
+                return None;
             }
-        }
+        };
+        Some(spell_for_target(self.input.platform, &on_this_machine).into_owned())
     }
 
     fn find_builtin_named(&self, expression: ExprId) -> Option<BuiltinId> {

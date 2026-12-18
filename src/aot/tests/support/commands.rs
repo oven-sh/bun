@@ -95,6 +95,8 @@ pub fn parse_option_words<'a>(
             "platform=darwin" => aot.platform = Some(TargetPlatform::Darwin),
             "platform=linux" => aot.platform = Some(TargetPlatform::Linux),
             "platform=windows" => aot.platform = Some(TargetPlatform::Windows),
+            "platform=freebsd" => aot.platform = Some(TargetPlatform::FreeBsd),
+            "platform=android" => aot.platform = Some(TargetPlatform::Android),
             _ => {
                 let count = word.strip_prefix("threads=");
                 let Some(count) = count.and_then(parse_decimal::<NonZeroU32>) else {

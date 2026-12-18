@@ -63,11 +63,13 @@ const jsModules = moduleList.slice(0, nativeStartIndex);
 
 const transpiler = new Bun.Transpiler({ loader: "tsx" });
 
+const readText = (file: string) => fs.readFileSync(file, "utf8").replaceAll("\r\n", "\n");
+
 function preprocessModule(id: string): string {
   const file = path.join(BASE, id);
   // A module of compiled programs alone: nothing that `bun run` evaluates asks for it.
   const input = fs.existsSync(file)
-    ? fs.readFileSync(file, "utf8")
+    ? readText(file)
     : `throw new Error(${JSON.stringify(id + " is a module of compiled programs alone")});\nexport default undefined;\n`;
   assertNoStoredFunctionBehindComma(input, id);
 
@@ -325,7 +327,7 @@ generated.set(path.join(codegenPath, "JSClasses+enum.h"), jsclasses.map((name, i
 //
 // Layout (little-endian u32 unless noted; offsets in the index are relative to `data`):
 //   header:  magic[8] "BUNBLTNS", version, sourceStamp, moduleCount, modulesOffset,
-//            depOffsetsOffset, depsOffset, dataOffset, dataLength, engineStamp, 0
+//            depOffsetsOffset, depsOffset, dataOffset, dataLength, engineStamp, portableSourceStamp
 //   modules: moduleCount × { nameOffset, nameLength, urlOffset, urlLength, codeOffset, codeLength }
 //   depOffsets: u16[moduleCount + 1], deps: u16[]  (see internalModuleDependencyTable)
 //   data:    [builtin functions combined source][\0][module 0][\0][module 1][\0]...[name\0url\0]...
@@ -340,6 +342,16 @@ const BUILTINS_HEADER_SIZE = 48;
 // Identifies these module sources to bytecode generated from them ahead of time (bun build --compile embeds bytecode for
 // the internal modules an app uses); computed over the bundled outputs so it is meaningful in debug builds too.
 const internalModulesStamp = sourceStamp(outputs.values());
+
+// What internalModulesStamp is to `bun compile --target`: of what goes into the bundler, so it is the same for every platform.
+const portableInternalModulesStamp =
+  sourceStamp([
+    JSON.stringify(definesFor({ debug, platform: "", arch: "" })),
+    JSON.stringify([...preprocessed]),
+    ...["bundle-modules.ts", "bundle-each.ts", "client-js.ts", "helpers.ts", "internal-module-registry-scanner.ts"].map(
+      generator => readText(path.join(import.meta.dirname, generator)),
+    ),
+  ]) || 1;
 
 // require() edges between JS internal modules (ids are enum order), as offsets into one flat list. `bun build --compile
 // --bytecode` embeds bytecode for the builtins an app imports plus everything reachable through this table.
@@ -413,7 +425,7 @@ let blobDataOffset: number;
     blobDataOffset,
     data.length,
     engineStamp(options.webkitVersion, functions.privateNames),
-    0,
+    portableInternalModulesStamp,
   ].forEach((v, i) => blob.writeUInt32LE(v >>> 0, 8 + i * 4));
   records.forEach((v, i) => blob.writeUInt32LE(v, modulesOffset + i * 4));
   internalModuleDependencyTable.offsets.forEach((v, i) => blob.writeUInt16LE(v, depOffsetsOffset + i * 2));
@@ -486,7 +498,7 @@ struct Header {
   uint32_t dataOffset;
   uint32_t dataLength;
   uint32_t engineStamp;
-  uint32_t reserved;
+  uint32_t portableSourceStamp;
 };
 static_assert(sizeof(Header) == ${BUILTINS_HEADER_SIZE});
 

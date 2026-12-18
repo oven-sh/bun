@@ -454,14 +454,19 @@ impl User {
         true
     }
 
-    /// Whether only trusted accounts can change where `path` leads: it and the folders that it names, and the same for each link
-    /// among them. Links after `links_left` others aren't followed.
-    fn alone_can_redirect(&self, path: &[u8], links_left: u32) -> bool {
+    /// Whether `path` leads to `folder`, which is open, and only trusted accounts can change that: the folders that it names, and the
+    /// same for each link among them. Links after `links_left` others aren't followed.
+    fn alone_can_redirect(&self, path: &[u8], folder: &OwnedHandle, links_left: u32) -> bool {
         let path = bun_paths::Path::resolve(&[path]);
         let ancestors: Vec<&[u8]> = bun_paths::ancestors(&path[..]).collect();
-        // From the root on, so that there is no link in front of the first one that is found.
+        // From the root on, so that there is no link in front of the first one that is found. Each is looked for in the one before.
+        let mut parent: Option<OwnedHandle> = None;
         for &entry in ancestors.iter().rev() {
-            let Some(handle) = Folder::open_entry(entry) else {
+            let opened = match &parent {
+                Some(parent) => Folder::open_entry_in(parent, bun_paths::basename(entry)),
+                None => Folder::open_entry(entry),
+            };
+            let Some(handle) = opened else {
                 return false;
             };
             if is_plain_folder(&handle) {
@@ -472,6 +477,7 @@ impl User {
                 if !self.alone_has(rights, handle.as_raw_handle()) {
                     return false;
                 }
+                parent = Some(handle);
                 continue;
             }
             if !self.alone_has(RIGHTS_TO_CHANGE, handle.as_raw_handle()) {
@@ -485,18 +491,19 @@ impl User {
                 if !self.alone_has(RIGHTS_TO_REPLACE_ENTRIES, root.as_raw_handle()) {
                     return false;
                 }
+                parent = Some(root);
                 continue;
             }
             let mut buf = bun_paths::path_buffer_pool::get();
             let Ok(len) = crate::readlink(&bun_core::ZBox::from_bytes(entry), &mut buf[..]) else {
                 return false;
             };
-            let parent = bun_paths::dirname(entry).unwrap_or(entry);
+            let base = bun_paths::dirname(entry).unwrap_or(entry);
             let rest = bun_paths::strip_prefix(&path[..], entry).unwrap_or(b"");
-            let target = bun_paths::Path::resolve(&[parent, &buf[..len], rest]);
-            return links_left > 0 && self.alone_can_redirect(&target, links_left - 1);
+            let target = bun_paths::Path::resolve(&[base, &buf[..len], rest]);
+            return links_left > 0 && self.alone_can_redirect(&target, folder, links_left - 1);
         }
-        true
+        parent.is_some_and(|last| is_same_file(&last, folder))
     }
 
     /// If `path` is a folder that a volume is mounted at, whether only trusted accounts can change that folder. `handle` is open for
@@ -578,6 +585,15 @@ fn is_plain_folder(handle: &OwnedHandle) -> bool {
         .is_ok_and(|found| found.dwFileAttributes & kind == win32::FILE_ATTRIBUTE_DIRECTORY)
 }
 
+fn is_same_file(a: &OwnedHandle, b: &OwnedHandle) -> bool {
+    let identify = |handle: &OwnedHandle| {
+        super::GetFileInformationByHandle(handle.as_raw_handle())
+            .ok()
+            .map(|it| (it.dwVolumeSerialNumber, it.nFileIndexHigh, it.nFileIndexLow))
+    };
+    identify(a).is_some_and(|a| identify(b) == Some(a))
+}
+
 /// A volume can be mounted at a folder, and then it needs no letter.
 fn is_root_of_volume(handle: &OwnedHandle) -> bool {
     let mut buf = bun_paths::w_path_buffer_pool::get();
@@ -626,6 +642,19 @@ impl Folder {
             win32::FILE_FLAG_BACKUP_SEMANTICS | win32::FILE_OPEN_REPARSE_POINT,
         )
         .ok()
+    }
+
+    /// The same for the one called `name` in `parent`.
+    fn open_entry_in(parent: &OwnedHandle, name: &[u8]) -> Option<OwnedHandle> {
+        let options = crate::NtCreateFileOptions {
+            access_mask: win32::READ_CONTROL | win32::FILE_READ_ATTRIBUTES | win32::SYNCHRONIZE,
+            disposition: win32::FILE_OPEN,
+            options: win32::FILE_OPEN_REPARSE_POINT | win32::FILE_SYNCHRONOUS_IO_NONALERT,
+            attributes: 0,
+            sharing_mode: SHARE_ALL_BUT_DELETION | win32::FILE_SHARE_DELETE,
+        };
+        let name = bun_paths::OSPath::from(name);
+        super::NtCreateFile(Some(parent.as_raw_handle()), &name[..], options).ok()
     }
 
     /// The folder that `path` leads to, if this user can make files and folders in it.
@@ -832,7 +861,8 @@ fn find_preferred_folder(preferred: &[u8]) -> Option<Vec<u8>> {
         Folder::open(path).filter(|folder| {
             user.alone_can_change(folder)
                 && user.alone_can_replace_parents_of(folder)
-                && (folder.is_named_by(path) || user.alone_can_redirect(path, MAX_LINKS))
+                && (folder.is_named_by(path)
+                    || user.alone_can_redirect(path, &folder.handle, MAX_LINKS))
         })
     };
     let folder = open(preferred).or_else(|| {
@@ -875,7 +905,8 @@ fn find_or_make_own_folder(preferred: &[u8]) -> Option<OwnFolder> {
 fn find_parent_for_own_folder(user: &User, preferred: &[u8]) -> Option<Folder> {
     if bun_paths::is_fully_qualified(preferred)
         && let Some(folder) = Folder::open_for_folders(preferred)
-        && (folder.is_named_by(preferred) || user.alone_can_redirect(preferred, MAX_LINKS))
+        && (folder.is_named_by(preferred)
+            || user.alone_can_redirect(preferred, &folder.handle, MAX_LINKS))
     {
         return Some(folder);
     }
@@ -1135,11 +1166,26 @@ mod tests {
             Some(target.join("missing"))
         );
 
+        // It has to lead to the folder that is open.
+        let opened = Folder::open(target.to_str().unwrap().as_bytes()).unwrap();
+        let leads_to_opened = |path: &Path| {
+            let path = path.to_str().unwrap().as_bytes();
+            user.alone_can_redirect(path, &opened.handle, MAX_LINKS)
+        };
+        assert!(leads_to_opened(&target) && leads_to_opened(&own_link));
+        assert!(!leads_to_opened(&target.join("missing")));
+        assert!(!leads_to_opened(&make("other")));
+        assert!(!leads_to_opened(&link(
+            &parent.join("other"),
+            parent.join("link-to-other")
+        )));
+        drop(opened);
+
         let loops = parent.join("loop");
         link(&loops, loops.clone());
         assert_eq!(find(&loops), None);
 
-        for name in ["link", "link-to-link", "loop"] {
+        for name in ["link", "link-to-link", "link-to-other", "loop"] {
             std::fs::remove_dir(parent.join(name)).unwrap();
         }
         std::fs::remove_dir_all(&parent).unwrap();

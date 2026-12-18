@@ -137,6 +137,9 @@ pub(super) struct Reference {
     accesses: usize,
     /// `getFlowTypeInConstructor` synthesized it to infer the type of a property declaration.
     infers_property: bool,
+    /// `getSyntheticElementAccess` synthesized it for a destructuring assignment: its parent is
+    /// this element of an array literal, or the property that has this value.
+    element: ExprId,
 }
 
 impl Reference {
@@ -194,6 +197,7 @@ impl Reference {
             satisfies: usize::MAX,
             assigned: usize::MAX,
             infers_property: false,
+            element: ExprId::NONE,
         }
     }
 }
@@ -2593,6 +2597,7 @@ impl<'p, 's> Checker<'p, 's> {
                 assigned: usize::MAX,
                 accesses: 0,
                 infers_property: false,
+                element: ExprId::NONE,
             };
         }
         let mut path: SmallVec<[Step; 4]> = SmallVec::new();
@@ -2667,6 +2672,7 @@ impl<'p, 's> Checker<'p, 's> {
             assigned,
             accesses,
             infers_property: false,
+            element: ExprId::NONE,
         }
     }
 
@@ -6633,6 +6639,67 @@ impl<'p, 's> Checker<'p, 's> {
         self.map_type(declared, |c, m| c.base_constraint_or_type(m))
     }
 
+    /// `getNarrowableTypeForReference` for a reference that has no expression. `element` is its
+    /// `Reference::element`. Without one, its parent puts it in no constraint position and gives
+    /// it no contextual type.
+    fn get_narrowable_type_for_synthetic_reference(
+        &mut self,
+        file: FileId,
+        element: ExprId,
+        assigned: TypeId,
+    ) -> TypeId {
+        let assigned = match *self.data(assigned) {
+            TypeData::Substitution {
+                base,
+                constraint: TypeId::UNKNOWN,
+            } => {
+                self.flow_memo.narrowable_types_not_as_given += 1;
+                base
+            }
+            _ => assigned,
+        };
+        if element.is_none()
+            || !self.has_type_variables(assigned)
+            || !self
+                .parts(assigned)
+                .iter()
+                .any(|&m| self.is_generic_with_union_constraint(m))
+        {
+            return assigned;
+        }
+        cold_path();
+        self.flow_memo.narrowable_types_not_as_given += 1;
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        // The kind of the parent, unless that is a property or a `ParenthesizedExpression`.
+        let parent = match bound.parent_of_expr(element) {
+            Parent::Expr(_) if !is_parenthesized(hir, element) => Some(hir.checked_kind(element)),
+            _ => None,
+        };
+        let expected = match parent {
+            // `isConstraintPosition`
+            Some(ExprKind::Dot { .. }) => {
+                return self.map_type(assigned, |c, m| c.base_constraint_or_type(m));
+            }
+            Some(ExprKind::As { ty, .. } | ExprKind::Satisfies { ty, .. }) => {
+                let ty = self.type_from_node(file, ty);
+                (ty != TypeId::UNRESOLVED).then_some(ty)
+            }
+            // Under these `getContextualType` returns the contextual type that `element` has: a
+            // property gives it to its value, and the others pass their own on.
+            None | Some(ExprKind::NonNull(_) | ExprKind::AsConst(_)) => {
+                self.contextual_type(file, element, ContextFlags::empty())
+            }
+            Some(_) => None,
+        };
+        // `hasContextualTypeWithNoGenericTypes`
+        match expected {
+            Some(expected) if !self.is_generic(expected) => {
+                self.map_type(assigned, |c, m| c.base_constraint_or_type(m))
+            }
+            _ => assigned,
+        }
+    }
+
     /// The end of `checkIdentifier`, from `getNarrowableTypeForReference` on. Reports 7034, 7005
     /// and 2454. `sym` is the symbol `e` resolves to.
     pub(super) fn narrow_reference(
@@ -6883,6 +6950,16 @@ impl<'p, 's> Checker<'p, 's> {
         let hir = self.hir(file);
         matches!(self.bound(file).parent_of_expr(e), Parent::Expr(parent) if matches!(hir[parent].kind, ExprKind::NonNull(_)))
             && !is_parenthesized(hir, e)
+    }
+
+    /// The same for the reference that has this `Reference::element`: true if its parent is `x!`,
+    /// an element of an array literal.
+    fn is_non_null_element(&self, file: FileId, element: ExprId) -> bool {
+        let hir = self.hir(file);
+        element.is_some()
+            && matches!(hir[element].kind, ExprKind::NonNull(_))
+            && !is_parenthesized(hir, element)
+            && matches!(self.bound(file).parent_of_expr(element), Parent::Expr(_))
     }
 
     /// `parameterInitializerContainsUndefined`
@@ -7848,9 +7925,11 @@ impl<'p, 's> Checker<'p, 's> {
         };
         // `x!` where `x` has been narrowed to only the types that `!` removes.
         if result == TypeId::UNREACHABLE_NEVER
-            || e.is_some()
-                && !result.is_never()
-                && self.is_operand_of_non_null(file, e)
+            || !result.is_never()
+                && match e.some() {
+                    Some(e) => self.is_operand_of_non_null(file, e),
+                    None => self.is_non_null_element(file, walk.reference.element),
+                }
                 && self
                     .type_with_facts(result, facts::NE_UNDEFINED_OR_NULL)
                     .is_never()
@@ -7935,7 +8014,9 @@ impl<'p, 's> Checker<'p, 's> {
             let Some(name) = name else { return declared };
             names.push(name);
         };
-        self.with_flow_loops_visible(|c| c.narrow_path_of(file, init, &names, declared))
+        self.with_flow_loops_visible(|c| {
+            c.narrow_path_of(file, init, &names, ExprId::NONE, declared)
+        })
     }
 
     /// `getFlowTypeOfDestructuring` for `e`, an element of an array literal or a property value of
@@ -7988,17 +8069,18 @@ impl<'p, 's> Checker<'p, 's> {
             let Some(name) = name else { return declared };
             names.push(name);
         };
-        self.narrow_path_of(file, init, &names, declared)
+        self.narrow_path_of(file, init, &names, e, declared)
     }
 
     /// `getSyntheticElementAccess`, then `getFlowTypeOfReference` of the result. Returns the
     /// narrowed type of `init.a.b`, declared as `declared`, at `init`'s position. `names` is `b`,
-    /// `a`: innermost first.
+    /// `a`: innermost first. `element` is `Reference::element`.
     fn narrow_path_of(
         &mut self,
         file: FileId,
         init: ExprId,
         names: &[Atom],
+        element: ExprId,
         declared: TypeId,
     ) -> TypeId {
         // A parenthesized expression has no flow node, and neither does a call or a comma
@@ -8020,6 +8102,7 @@ impl<'p, 's> Checker<'p, 's> {
         // It doesn't occur in the source. Its parent is in the declaration or the assignment that
         // `init` is in.
         (reference.at, reference.node) = (ExprId::NONE, self.hir(file).node(init));
+        reference.element = element;
         let mut walk = Walk::new(reference, declared, declared, Crossing::No);
         self.get_flow_type_of_reference(&mut walk, flow)
     }
@@ -9939,7 +10022,9 @@ impl<'p, 's> Checker<'p, 's> {
         };
         match walk.reference.at.some() {
             Some(at) => self.get_narrowable_type_for_reference(file, at, ty, CheckMode::empty()),
-            None => ty,
+            None => {
+                self.get_narrowable_type_for_synthetic_reference(file, walk.reference.element, ty)
+            }
         }
     }
 

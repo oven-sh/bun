@@ -23643,6 +23643,47 @@ export { D1, D2, D3, D4, D5, D6, D7, D8, D9 };
       expect(exitCode).toBe(1);
     });
 
+    // `getSyntheticElementAccess` makes the access `obj[0]` a child of the element it is assigned to. A property access as
+    // the parent puts it in a constraint position, and `x!` as the parent is no declared type to keep.
+    test("the value of an array destructuring element is narrowed as a child of that element", async () => {
+      using dir = project({
+        "a.ts": `function f1(obj: (string | undefined)[], x: string) {
+    obj[0] = undefined;
+    [x!] = obj;
+}
+function f2(obj: (string | undefined)[], x: string) {
+    obj[0] = undefined;
+    [x] = obj;
+}
+function f3(obj: (string | undefined)[], x: string) {
+    obj[0] = undefined;
+    [(x!)] = obj;
+}
+function f4(obj: { p: string | undefined }, x: string) {
+    obj.p = undefined;
+    ({ p: x! } = obj);
+}
+function generic<T extends string | number>(obj: (string | number | boolean)[], t: T, a: { b: string | number }) {
+    obj[0] = t as T;
+    [a.b] = obj;
+    ({ 0: a.b } = obj);
+}
+export { f1, f2, f3, f4, generic };
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(3,6): error TS2322: Type 'string | undefined' is not assignable to type 'string'.
+          Type 'undefined' is not assignable to type 'string'.
+        a.ts(7,6): error TS2322: Type 'undefined' is not assignable to type 'string'.
+        a.ts(11,6): error TS2322: Type 'undefined' is not assignable to type 'string'.
+        a.ts(15,11): error TS2322: Type 'undefined' is not assignable to type 'string'.
+        a.ts(20,11): error TS2322: Type 'string | number | boolean' is not assignable to type 'string | number'.
+          Type 'boolean' is not assignable to type 'string | number'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("`export default I` uses an imported type, unless the statement is misplaced", async () => {
       using dir = project({
         "types.ts": `export interface I { a: 1 }

@@ -1119,6 +1119,32 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
     expect(result).toEqual(prints(`7 ${message}\n`));
   });
 
+  test("SQLite waits for a lock while another Thread has deferred collections", async () => {
+    const script = `
+      import { Database } from "bun:sqlite";
+      // Its report defers them, and waits for the stack of its prototype.
+      const error = new Error();
+      error.stack;
+      delete error.stack;
+      Error.prepareStackTrace = () => {
+        const db = new Database("locked.db");
+        db.run("BEGIN IMMEDIATE"), go(1), until(3), db.run("COMMIT"), until(4);
+      };
+      await all(
+        () => Object.getPrototypeOf(Object.setPrototypeOf(error, new Error())).stack,
+        () => (until(1), void setTimeout(() => { go(2); throw error; })),
+        () => {
+          until(2);
+          const db = new Database("locked.db");
+          db.run("PRAGMA busy_timeout = 3000"), go(3);
+          try { db.run("BEGIN IMMEDIATE"), console.log("locked"); } catch ({ code }) { console.log(code); }
+          go(4);
+        },
+      );`;
+    const result = await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } });
+    expect(result).toMatchObject({ stdout: "locked\n", exitCode: 1 });
+  });
+
   test("a callback of SQLite can wait, and on the main thread also with a shared cache", async () => {
     const result = await runScript(`
       import { DatabaseSync } from "node:sqlite";
@@ -1166,6 +1192,35 @@ describe("bun compile", () => {
   afterAll(() => dir[Symbol.dispose]());
 
   testCases(() => [executable()], !locksEnvironment);
+
+  test("Threads that make the first calls of process.nextTick() are not stuck behind one that spins", async () => {
+    using dir = tempDir("threads-first-tick", {
+      // In a loop, the function is made with collections deferred.
+      "ticks.cjs": `
+        let sum = 0;
+        function tick(i) { sum += i; }
+        exports.queueTicks = function () { for (let i = 0; i < 300; i++) process.nextTick(tick, i); };`,
+      "main.mjs": `
+        import { queueTicks } from "./ticks.cjs";
+        const left = { toStart: 24, toTick: 12 };
+        const end = Date.now() + 20_000;
+        function run(id) {
+          if (Atomics.sub(left, "toStart", 1) === 1) Atomics.notify(left, "toStart");
+          for (let count; (count = Atomics.load(left, "toStart")); ) Atomics.wait(left, "toStart", count);
+          if (id % 2) return queueTicks(), Atomics.sub(left, "toTick", 1);
+          while (Atomics.load(left, "toTick")) if (Date.now() > end) process.exit(1);
+        }
+        await Promise.all(Array.from({ length: 24 }, (_, id) => new Thread(run, id).asyncJoin()));
+        console.log("ok");`,
+    });
+    const program = join(String(dir), isWindows ? "ticks.exe" : "ticks");
+    const built = await run([bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", program]);
+    expect(built).toMatchObject({ exitCode: 0 });
+    for (let i = 0; i < 10; i++) {
+      const result = await run([program], { ...oneCarrier, BUN_JSC_jsThreadCarriers: "3" });
+      expect(result).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+    }
+  }, 120_000);
 });
 
 const canPreload = isLinux && ["cc", "clang", "gcc"].some(name => Bun.which(name));

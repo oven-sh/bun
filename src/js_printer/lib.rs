@@ -2764,12 +2764,9 @@ pub(crate) mod __gated_printer {
                 self.print_semicolon_if_needed();
                 self.print_indent();
 
-                // V8 runs the initializers in a function that starts at the first one, and "static" and "[" have no mapping.
+                // V8 runs the initializers in a function that starts at the first one, and "static" has no mapping.
                 // "a = db; static b = f()" => "a=d;static b=f()", where Node.js would name that function's frame "db".
-                if keep_names::is_static_initializer(item)
-                    || (item.value.is_none()
-                        && item.flags.contains(js_ast::flags::Property::IsComputed))
-                {
+                if keep_names::is_static_initializer(item) {
                     self.end_mapped_name();
                 }
 
@@ -5685,7 +5682,12 @@ pub(crate) mod __gated_printer {
             if self.dialect != Dialect::Json
                 && item.flags.contains(js_ast::flags::Property::IsComputed)
             {
-                self.end_name_before_modifier(&item);
+                // A method or the instance initializers can start at this "[": "static a = db; [key] = f()".
+                // A folded key, as in "[Kind.Save] = f()" => "save=f()", has no "[" and its own mapping.
+                let is_field = item.value.is_none();
+                if is_field || item.flags.contains(js_ast::flags::Property::IsMethod) {
+                    self.end_mapped_name();
+                }
                 self.print(b"[");
                 self.print_expr(key, Level::Comma, ExprFlag::none());
                 self.print(b"]");

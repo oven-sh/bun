@@ -197,6 +197,22 @@ describe.concurrent("names", () => {
     expect(await (await load(dir, "out/a.js")).origins(start)).toEqual([expect.stringMatching(/:2:\d+$/)]);
   });
 
+  test("a computed field that loses its brackets has one mapping", async () => {
+    using dir = tempDir("sourcemap", {
+      "kind.ts": `export enum Kind { Save = "save" }`,
+      "a.ts": `import { Kind } from "./kind"; const other = use();\nexport class Long { a = other;\n[Kind.Save] = use(); }`,
+    });
+    await build(dir, "a.ts", "--sourcemap", "--minify", "--outdir=out");
+    const { code, map } = await load(dir, "out/a.js");
+    const atKey: string[] = [];
+    await SourceMapConsumer.with(map, null, consumer =>
+      consumer.eachMapping(m => {
+        if (m.generatedColumn === code.indexOf("save=")) atKey.push(`${m.originalLine}:${m.originalColumn}`);
+      }),
+    );
+    expect(atKey).toEqual(["3:1"]);
+  });
+
   test("the block of --keep-names does not start in the name before it", async () => {
     using dir = tempDir("sourcemap", {
       "a.js": `const other = use();\nexport class Long { a = other; static b = use(); }`,

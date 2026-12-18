@@ -542,10 +542,8 @@ impl BlobExt for Blob {
                 // Version 4: a file-backed slice's window end. A whole file
                 // is MAX_SIZE (unknown) on the wire, whatever its size was
                 // here, and the receiver stats it locally, like v3.
-                writer.write_int_le::<u64>(match is_slice_of_its_own(self) {
-                    true => self.size.get(),
-                    false => MAX_SIZE,
-                })?;
+                let (_, size) = part_to_copy(self);
+                writer.write_int_le::<u64>(size)?;
                 file.serialize(writer)?;
             }
         }
@@ -1037,6 +1035,7 @@ impl BlobExt for Blob {
             };
 
             let path = s3.path();
+            readable_stream.extend_to_end_of_file();
 
             // When no JS overrides were supplied, hand the store's *base*
             // credentials to the upload.
@@ -1108,6 +1107,8 @@ impl BlobExt for Blob {
             }
         };
 
+        // Not before the destination is open: the stream is still the program's if it can't be.
+        readable_stream.extend_to_end_of_file();
         // `pipe_stream` takes its own refs; init's +1 drops with `file_sink` on return.
         let mut readable_stream = readable_stream;
         match file_sink.pipe_stream(&mut readable_stream, cx.global()) {
@@ -1231,6 +1232,7 @@ impl BlobExt for Blob {
         // which is okay because this will only be a <= slice
         let blob = self.dupe();
         blob.ends_like_stream.set(false);
+        blob.asked_size.set(MAX_SIZE);
         blob.offset.set(offset);
         blob.size.set(len);
 
@@ -1571,7 +1573,12 @@ impl BlobExt for Blob {
         if self.is_file_slice.get()
             && let Some(size @ 1..) = size_on_disk(self)
         {
-            self.size.set(size);
+            if is_slice_of_its_own(self) {
+                // It keeps its own end, for what copies the stream.
+                self.asked_size.set(size.min(self.asked_size.get()));
+            } else {
+                self.size.set(size);
+            }
         }
     }
 
@@ -2049,6 +2056,7 @@ impl BlobExt for Blob {
                                     offset: Cell::new(blob.offset.get()),
                                     is_file_slice: Cell::new(blob.is_file_slice.get()),
                                     ends_like_stream: Cell::new(blob.ends_like_stream.get()),
+                                    asked_size: Cell::new(blob.asked_size.get()),
                                     store: JsCell::new(blob.take_store()), // ← the move
                                     content_type: JsCell::new(blob.content_type.get().clone()),
                                     content_type_was_set: Cell::new(
@@ -3130,10 +3138,7 @@ pub(crate) fn write_file_with_source_destination(
     }
     // If this is file <> file, we can just copy the file
     else if destination_type == store::DataTag::File && source_type == store::DataTag::File {
-        let (offset, length) = match is_slice_of_its_own(source_blob) {
-            true => part_of_file(source_blob),
-            false => (0, MAX_SIZE),
-        };
+        let (offset, length) = part_to_copy(source_blob);
         // A slice of the destination limits what is written.
         let (_, limit) = part_of_file(destination_blob);
         return Ok(CopyFile::create(
@@ -3264,15 +3269,15 @@ pub(crate) fn write_file_with_source_destination(
                 }
             }
             store::Data::File(_) | store::Data::S3(_) => {
-                // A file is uploaded to its end, whatever size somebody has asked for before.
-                let whole_file = (source_store.data.tag() == store::DataTag::File
-                    && !is_slice_of_its_own(source_blob))
-                .then(|| Blob::init_with_store(source_store.clone()));
+                // A file or a slice is uploaded to its end, whatever size somebody has asked for before.
+                if source_store.data.tag() == store::DataTag::File {
+                    read_to_its_end(source_blob);
+                }
                 // stream
                 if let Some(stream) = ReadableStream::from_js(
                     ReadableStream::from_blob_copy_ref(
                         cx,
-                        whole_file.as_ref().unwrap_or(source_blob),
+                        source_blob,
                         s3.options.part_size as crate::webcore::blob::SizeType,
                     )?,
                     cx.global(),
@@ -3652,7 +3657,6 @@ pub(crate) fn write_file_internal(
             if readable.is_locked(cx.global()) || readable.is_disturbed(cx.global()) {
                 return Ok(body_used_rejection(cx.global()));
             }
-            readable.extend_to_end_of_file();
             return destination_blob.pipe_readable_stream_to_blob(cx, readable, &options);
         }
 
@@ -4464,8 +4468,10 @@ fn window_size(current: SizeType, available: SizeType) -> SizeType {
 /// Where the file of `blob` is read from, and how much of it: `MAX_SIZE` for all that there is. The `size` of a whole file is not that: it
 /// is what the file had when somebody asked.
 pub(crate) fn part_of_file(blob: &Blob) -> (SizeType, SizeType) {
+    let (offset, size) = (blob.offset.get(), blob.size.get());
     match blob.is_file_slice.get() {
-        true => (blob.offset.get(), blob.size.get()),
+        true if blob.ends_like_stream.get() => (offset, size.min(blob.asked_size.get())),
+        true => (offset, size),
         false => (0, MAX_SIZE),
     }
 }
@@ -4473,7 +4479,24 @@ pub(crate) fn part_of_file(blob: &Blob) -> (SizeType, SizeType) {
 /// Whether `blob` is a slice for what copies the file or passes it on: `Bun.write()` and the stdin of a child. The end of a stream is no end
 /// for them, as a file that has grown would be cut off without an error.
 pub(crate) fn is_slice_of_its_own(blob: &Blob) -> bool {
-    blob.is_file_slice.get() && !blob.ends_like_stream.get()
+    blob.is_file_slice.get() && (!blob.ends_like_stream.get() || blob.asked_size.get() != MAX_SIZE)
+}
+
+/// `part_of_file` for what copies `blob` or passes it on: a slice to its own end, or all of the file.
+pub(crate) fn part_to_copy(blob: &Blob) -> (SizeType, SizeType) {
+    match is_slice_of_its_own(blob) {
+        true => (blob.offset.get(), blob.size.get()),
+        false => (0, MAX_SIZE),
+    }
+}
+
+/// Takes the end of a stream off `blob`, for what passes a file on: what is left is `part_to_copy`.
+pub(crate) fn read_to_its_end(blob: &Blob) {
+    let (_, size) = part_to_copy(blob);
+    blob.is_file_slice.set(is_slice_of_its_own(blob));
+    blob.size.set(size);
+    blob.asked_size.set(MAX_SIZE);
+    blob.ends_like_stream.set(false);
 }
 
 /// Where a stream of `blob` ends: not behind the size that somebody has asked for. It may be the `Content-Length`, and what is appended later
@@ -4483,14 +4506,15 @@ pub(crate) fn part_of_stream(blob: &Blob) -> SizeType {
     if knows_size(blob) && blob.size.get() == 0 {
         return (size_on_disk(blob).filter(|&size| size > 0)).unwrap_or(MAX_SIZE);
     }
-    part_of_pipe(blob)
+    part_of_pipe(blob).min(blob.asked_size.get())
 }
 
-/// How much of `blob` is read if its file is a pipe by now, whose end may never come: no more than the file had when somebody asked.
+/// How much of `blob` is read if its file is a pipe by now, whose end may never come: no more than the file had when somebody asked. Of a
+/// slice it's its own end.
 pub(crate) fn part_of_pipe(blob: &Blob) -> SizeType {
     let was_regular =
         (blob.store()).is_some_and(|store| bun_sys::is_regular_file(store.data.as_file().mode()));
-    match was_regular {
+    match was_regular || is_slice_of_its_own(blob) {
         true => blob.size.get(),
         false => part_of_file(blob).1,
     }

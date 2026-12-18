@@ -461,6 +461,71 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
       expect(lengths).toEqual([6000, 6000, 2990]);
     });
 
+    it.each([false, true])("a slice whose stream was made before, and its size asked for: %p", async asks => {
+      using dir = tempDir("bun-file-slice-stream-copied", {});
+      const [source, target] = ["source", "target"].map(name => join(String(dir), name));
+      let received = 0;
+      await using server = Bun.serve({
+        port: 0,
+        async fetch(request) {
+          received = (await request.bytes()).length;
+          return new Response(null, { headers: { ETag: '"etag"' } });
+        },
+      });
+      const options = { accessKeyId: "key", secretAccessKey: "secret", bucket: "bucket", endpoint: server.url.href };
+      const s3 = new Bun.S3Client(options).file("target");
+      const makers: Record<string, (part: Blob) => any> = {
+        "part.stream()": part => part.stream(),
+        "Response.body": part => new Response(part).body,
+        "a stream of its Blob": async part => (await new Response(part.stream()).blob()).stream(),
+        "Response.body of its Blob": async part => new Response(await new Response(part.stream()).blob()).body,
+        "a Response whose body was looked at": part => {
+          const response = new Response(part);
+          expect(response.body).toBeInstanceOf(ReadableStream);
+          return response;
+        },
+      };
+      const lengths: Record<string, number[]> = {};
+      for (const [name, make] of Object.entries(makers)) {
+        lengths[name] = [];
+        for (const range of [[10], [10, 4000], [10, 20]]) {
+          writeFileSync(source, Buffer.alloc(3000, "a"));
+          const part = Bun.file(source).slice(...range);
+          if (asks) expect(part.size).toBe(Math.min(range[1] ?? 3000, 3000) - 10);
+          const [toFile, toS3] = [await make(part), await make(part)];
+          appendFileSync(source, Buffer.alloc(3000, "b"));
+          lengths[name].push(await Bun.write(target, toFile));
+          await Bun.write(s3, toS3);
+          lengths[name].push(received);
+        }
+      }
+      const expected = [5990, 5990, 3990, 3990, 10, 10];
+      expect(lengths).toEqual(Object.fromEntries(Object.keys(makers).map(name => [name, expected])));
+    });
+
+    it("but a stream keeps its end if the destination is refused", async () => {
+      using dir = tempDir("bun-file-stream-refused", { folder: {} });
+      const source = join(String(dir), "source");
+      const s3 = new Bun.S3Client({ accessKeyId: "key", secretAccessKey: "secret", bucket: "bucket" }).file("target");
+      const refused: Record<string, (stream: any) => Promise<number>> = {
+        "a folder": async stream => await Bun.write(join(String(dir), "folder"), stream),
+        "a missing folder": async stream =>
+          await Bun.write(join(String(dir), "missing", "file"), stream, { createPath: false }),
+        "S3 with a wrong option": async stream => await Bun.write(s3, stream, { partSize: 1 } as any),
+      };
+      const lengths: Record<string, unknown[]> = {};
+      for (const [name, write] of Object.entries(refused)) {
+        writeFileSync(source, Buffer.alloc(3000, "a"));
+        const file = Bun.file(source);
+        expect(file.size).toBe(3000);
+        const stream = file.stream();
+        appendFileSync(source, Buffer.alloc(3000, "b"));
+        const error = await write(stream).catch(error => error);
+        lengths[name] = [error instanceof Error, (await new Response(stream).bytes()).length];
+      }
+      expect(lengths).toEqual(Object.fromEntries(Object.keys(refused).map(name => [name, [true, 3000]])));
+    });
+
     it("also a file onto itself", async () => {
       using dir = tempDir("bun-file-itself", {});
       const path = join(String(dir), "source");

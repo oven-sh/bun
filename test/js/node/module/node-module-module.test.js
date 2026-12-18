@@ -1961,9 +1961,7 @@ describe.concurrent("errors and flags of Node's loader", () => {
     ["no permission", permission, "ERR_DLOPEN_DISABLED"],
     ["a dropped permission", [...permission, "--allow-addons"], "ERR_ACCESS_DENIED"],
   ])("an addon is not copied out of a virtual file system with %s", async (_, flags, expected) => {
-    using dir = tempDir("vfs-addon-refused", {});
-    // An attempt to copy it would fail with ENOENT.
-    const code = `process.env.TMPDIR = process.env.TEMP = ${JSON.stringify(path.join(String(dir), "missing"))};
+    const code = `require("fs").mkdtempSync = () => { throw { code: "COPIED" }; };
       process.permission?.drop("addon");
       try {
         process.dlopen({ exports: {} }, join(mount, "app/addon.node"));

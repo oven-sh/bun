@@ -4022,7 +4022,26 @@ impl<'a> Resolver<'a> {
         package_id: Option<Install::PackageID>,
         last: Option<&'static PackageJSON>,
     ) -> Option<&'static PackageJSON> {
-        use crate::package_json::{IncludeDependencies, IncludeScripts};
+        use crate::package_json::{IncludeDependencies, IncludeScripts, ParseOptions};
+        let depends_on_lockfile =
+            ALLOW_DEPENDENCIES && (package_id.is_some() || self.package_manager.is_some());
+        let options = (last.is_some() && !depends_on_lockfile).then(|| {
+            Box::new(ParseOptions {
+                includes_dependencies: ALLOW_DEPENDENCIES,
+                includes_scripts: self.care_about_scripts,
+                main_fields: self.opts.main_fields.clone(),
+                log_level: self.log.level.get(),
+            })
+        });
+        if let (Some(last), Some(options)) = (last, &options)
+            && last.reusable_with.get() == Some(options)
+            && crate::cache::Fs::read_file_and_close(last.source.path.text, dirname_fd)
+                .is_ok_and(|contents| *contents == *last.source_contents)
+        {
+            return Some(last);
+        }
+        let logged_before = self.log.msgs.len();
+
         // NOTE: `IncludeDependencies` is a
         // const generic on `PackageJSON::parse`, `IncludeScripts` is runtime (it only
         // gates one branch).
@@ -4053,10 +4072,22 @@ impl<'a> Resolver<'a> {
         };
         let pkg = pkg?;
 
-        Some(match last {
+        let pkg = match last {
             Some(last) if last.is_same_as(&pkg) => last,
             _ => intern_package_json(pkg),
-        })
+        };
+        // One that has logged is parsed again: its warnings are the notes of the error.
+        if let Some(options) = options
+            && self.log.msgs.len() == logged_before
+            && !(pkg.exports.iter().chain(&pkg.imports)).any(|map| map.is_cut_off)
+            // How an absolute target is spelled depends on which files exist.
+            && !(pkg.main_fields.values().iter())
+                .chain(pkg.browser_map.values())
+                .any(|target| bun_paths::is_absolute(target))
+        {
+            pkg.reusable_with.get_or_init(|| options);
+        }
+        Some(pkg)
     }
 
     fn dir_info_cached(&mut self, path: &[u8]) -> crate::CrateResult<Option<DirInfoRef>> {

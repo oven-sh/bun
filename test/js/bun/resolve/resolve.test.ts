@@ -4049,6 +4049,17 @@ describe.concurrent("after a failed require()", () => {
     expect(await run({ "package.json": "{}" }, source)).toBe(`a.js\n${expected}`);
   });
 
+  test.skipIf(isWindows)("an absolute main with a backslash is found once it exists", async () => {
+    const source = `const main = process.cwd() + "/pkg/a\\\\b.js";
+    fs.mkdirSync("pkg");
+    fs.writeFileSync("pkg/package.json", JSON.stringify({ main }));
+    for (let i = 0; i < 4; i++) find("./pkg/missing"), find("./pkg");
+    fs.writeFileSync(main, "");
+    find("./pkg/missing");
+    console.log(find("./pkg"));`;
+    expect(await run({}, source)).toBe("a\\b.js");
+  });
+
   test.skipIf(isWindows)("the new target of a symlink is seen", async () => {
     const source = `for (const target of ["a.js", "b.js"]) {
       fs.rmSync("link.js", { force: true });

@@ -1812,7 +1812,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 if let Some(&members) = self.members_up_to_a_limit.get(&ty) {
                     self.note_state_was_read();
-                    return Some((members, MapperId::IDENTITY));
+                    return Some(members);
                 }
                 let declared = self.declared_type(target);
                 if !matches!(self.data(declared), TypeData::Ref { .. }) {
@@ -1982,6 +1982,10 @@ impl<'p, 's> Checker<'p, 's> {
                 let members = match outer == MapperId::IDENTITY || !has_index_infos {
                     true => (resolved, outer),
                     false => self.instantiate_declared_index_infos(ty, target, resolved, outer),
+                };
+                let members = match self.is_instantiating(outer) {
+                    true => self.instantiate_base_types_of_reference(ty, target, outer, members),
+                    false => members,
                 };
                 self.references_in_resolution.pop();
                 for reference in &mut self.references_in_resolution {
@@ -2271,7 +2275,7 @@ impl<'p, 's> Checker<'p, 's> {
             let (members, mapper) =
                 self.members_with_values_of_index_infos(key, declared, mapper, &values, scope);
             if members.store_handle.is_none() {
-                self.members_up_to_a_limit.insert(ty, members);
+                self.members_up_to_a_limit.insert(ty, (members, mapper));
             }
             return (members, mapper);
         }
@@ -2294,13 +2298,55 @@ impl<'p, 's> Checker<'p, 's> {
         (assigned, mapper)
     }
 
+    /// `c.instantiateType(baseType, mapper)` in `resolveObjectTypeMembers` of `ty`, a reference to `target` that is its
+    /// own `this` and has `members`. No mapper changes the base types that are instantiated here, but `instantiateType`
+    /// gets to what has `ObjectFlags::HAS_OTHER_INSTANTIATION` in them. No member of `ty` is assigned yet. So if that
+    /// needs them, the call begins again, and that ends at `instantiationDepth == 100`. Returns the members of `ty`.
+    fn instantiate_base_types_of_reference(
+        &mut self,
+        ty: TypeId,
+        target: Sym,
+        mapper: MapperId,
+        mut members: (Built<'p>, MapperId),
+    ) -> (Built<'p>, MapperId) {
+        let limit_hits = self.instantiation_limit_hits;
+        // `getBaseTypes` returns `resolvedBaseTypes` while they're being resolved. Those are left as they are.
+        if !self.are_base_types_in_progress(ty) {
+            let bases = self.base_types(target);
+            let bases: SmallVec<[TypeId; 4]> = (bases.iter().copied())
+                .filter(|&base| {
+                    let flags = self.types().object_flags(base);
+                    flags.contains(ObjectFlags::HAS_OTHER_INSTANTIATION)
+                        && !flags.contains(ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES)
+                })
+                .collect();
+            if !bases.is_empty() {
+                // `resolveObjectTypeMembers` creates the mapper, so nothing is in its cache.
+                let (resolution, bases) = (MemberResolution::Reference, bases.into_iter());
+                let (_, scope, _) =
+                    self.instantiate_values_of_index_infos(ty, resolution, bases, mapper);
+                _ = self.end_scope(scope);
+            }
+        }
+        // `ObjectFlagsMembersResolved` is set at any limit, so the next request reports nothing. The outermost call
+        // assigns last, and nothing is stored, so the next visit of the file gets to the limit again.
+        if self.instantiation_limit_hits != limit_hits
+            || self.members_up_to_a_limit.contains_key(&ty)
+        {
+            members.0.store_handle = None;
+            self.members_up_to_a_limit.insert(ty, members);
+        }
+        members
+    }
+
     fn members_assigned_by_inner_call(&self, ty: TypeId) -> Option<Built<'p>> {
         let mut in_progress = self.index_infos_in_instantiation.iter();
         in_progress.find(|it| it.ty == ty)?.assigned
     }
 
-    /// Instantiates the value types of the index signatures of `ty` while it's in `index_infos_in_instantiation`. Also
-    /// returns the scope that began before that and how often members in place were read in it.
+    /// Instantiates the value types of the index signatures of `ty`, or its base types, while it's in
+    /// `index_infos_in_instantiation`. Also returns the scope that began before that and how often members in place were
+    /// read in it.
     fn instantiate_values_of_index_infos(
         &mut self,
         ty: TypeId,

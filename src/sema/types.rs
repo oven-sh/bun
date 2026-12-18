@@ -1817,7 +1817,9 @@ pub struct Provenance<'s> {
     /// of the one type is that type. Also for a union or an intersection with a constituent that has
     /// `ObjectFlags::HAS_OTHER_INSTANTIATION`, if `alias` has no type arguments and isn't declared at
     /// the top level of a file (`isNonGenericTopLevelType`). Also for a type below the type arguments
-    /// of an import type that references none of the type parameters in scope.
+    /// of an import type that references none of the type parameters in scope. Also for a union with an
+    /// alias whose string literal types `getUnionTypeEx` compares with an object type
+    /// (`Checker::compares_string_literals_with_tags`).
     pub has_other_instantiation: bool,
 }
 

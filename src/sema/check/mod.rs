@@ -2745,9 +2745,10 @@ pub struct Checker<'p, 's> {
     /// (`activeTypeMappersCaches`). The next caller hits the limit itself. An entry stored while no mapper was active has
     /// the number 0 and serves every caller until the end of the task.
     instantiations_up_to_a_limit: FxHashMap<(TypeId, MapperId), (u32, TypeId, Option<u64>)>,
-    /// The members of the references whose index infos were instantiated up to the limit, where they can't be stored.
-    /// `ObjectFlagsMembersResolved` is set at any limit, so the next request reports nothing.
-    members_up_to_a_limit: FxHashMap<TypeId, shape::Built<'p>>,
+    /// The members of the references whose index infos or base types were instantiated up to the limit, where they
+    /// can't be stored, each with the mapper that they're read with. `ObjectFlagsMembersResolved` is set at any limit,
+    /// so the next request reports nothing.
+    members_up_to_a_limit: FxHashMap<TypeId, (shape::Built<'p>, MapperId)>,
     /// See `type_of_tuple_length`. The instantiations that their members take are counted already.
     tuples_with_known_length: crate::util::FxHashSet<TypeId>,
     /// The types of the properties that were requested past 5,000,000 instantiations: `links.resolvedType`.
@@ -3261,7 +3262,7 @@ pub struct Checker<'p, 's> {
     union_members_set_in_the_meantime: Vec<(TypeId, &'p shape::Resolved<'p>)>,
     /// The `resolveAnonymousTypeMembers` calls for an instantiated type that are inside
     /// `instantiateIndexInfos`, with `ObjectFlagsMembersResolved` set and no members, and the
-    /// `resolveObjectTypeMembers` calls that are, without that flag.
+    /// `resolveObjectTypeMembers` calls that are, or that instantiate a base type, without that flag.
     index_infos_in_instantiation: Vec<shape::IndexInfosInInstantiation<'p>>,
     /// `t` of each `resolveObjectTypeMembers` call in progress for a reference that is its own `this`, with a flag that's
     /// true once a call inside it has assigned the members of `t`.

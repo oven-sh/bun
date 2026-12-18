@@ -23791,6 +23791,35 @@ export const direct: Direct = source;
       expect(instantiated.exitCode).toBe(1);
     });
 
+    // TypeScript makes the union `U<B>` again each time the base type of `B` is instantiated, and compares "a" with
+    // `${string & B}` for that, which asks for the members of `B` and instantiates the base type again. After 100 levels
+    // it reports TS5115.
+    test("a union with an alias and a template literal over the interface that extends it has no end", async () => {
+      using dir = project({
+        "a.ts": `type U<T> = "a" | \`\${string & T}\`;
+interface Box<T> { v: T }
+// The members of B are asked for while its base type is instantiated, 50 times over.
+export interface B extends Box<U<B>> { x: number }
+// Without a member of its own, "a" is assignable to B and the union is reduced at once.
+export interface Empty extends Box<U<Empty>> {}
+// A union without an alias is not made again.
+export interface Inline extends Box<"a" | \`\${string & Inline}\`> { x: number }
+class Holder<T> { v!: T }
+export class C extends Holder<U<C>> { x = 1 }
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(4,18): error TS2310: Type 'B' recursively references itself as a base type.
+        a.ts(4,18): error TS5115: Instantiations of the following types appear infinitely circular: 'Box', 'U'.
+        a.ts(6,18): error TS2310: Type 'Empty' recursively references itself as a base type.
+        a.ts(8,18): error TS2310: Type 'Inline' recursively references itself as a base type.
+        a.ts(10,14): error TS2310: Type 'C' recursively references itself as a base type.
+        a.ts(10,31): error TS5115: Instantiations of the following types appear infinitely circular: 'Holder', 'U'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("`export default I` uses an imported type, unless the statement is misplaced", async () => {
       using dir = project({
         "types.ts": `export interface I { a: 1 }

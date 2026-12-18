@@ -524,6 +524,9 @@ pub(super) struct Inheriting<'p> {
     /// `resolveObjectTypeMembers` has no guard and calls `setStructuredTypeMembers` at the end. A request for the
     /// members of `t` in the meantime resolves them again, and the next one finds what that one has set.
     set_in_the_meantime: Option<&'p Resolved<'p>>,
+    /// What `Checker::has_base_type_being_declared` was for this call. A request for `t` in the meantime gets the
+    /// same answer, and so the same key.
+    has_base_type_being_declared: bool,
 }
 
 /// `ResolvingObjectType`. See `Checker::resolving_object_types`.
@@ -592,6 +595,8 @@ enum DeclaredMembers<'p> {
 struct ResolvingType {
     ty: TypeId,
     outer: MapperId,
+    /// See `Checker::has_base_type_being_declared`.
+    has_base_type_being_declared: bool,
 }
 
 #[derive(Clone)]
@@ -1855,14 +1860,19 @@ impl<'p, 's> Checker<'p, 's> {
                 let inherits = declared != ty && self.inherits_from_type_arguments(target);
                 let may_request_members =
                     declared != ty && !inherits && self.base_types_request_members(target);
+                let has_base_type_being_declared = self.has_base_type_being_declared(target, ty);
                 self.resolving_at_base_types.pop();
                 let inherits_from_type_arguments = inherits
                     || may_request_members
-                        && self.is_requested_by_base_types(ty, target, mapper, this, binding);
-                // `thisArgument` of `resolveObjectTypeMembers` is `t` itself for the reference that inherits. With a
-                // `this` type in its place, this isn't the reference that keeps these members.
-                let is_at_base_types = !matches!(self.data(this), TypeData::ThisParam(_))
-                    && self.base_types_so_far.iter().any(|it| it.0 == target);
+                        && self.is_requested_by_base_types(
+                            ty,
+                            target,
+                            mapper,
+                            this,
+                            binding,
+                            has_base_type_being_declared,
+                        );
+                let is_at_base_types = self.are_base_types_in_progress(ty);
                 let gets_no_declared_index_infos = self.gets_no_declared_index_infos(target, ty);
                 let has_circular_base_types =
                     (self.p.circular_base_types.get(&self.task, &target)).is_some();
@@ -1876,6 +1886,7 @@ impl<'p, 's> Checker<'p, 's> {
                     || is_at_base_types
                     || gets_no_declared_index_infos
                     || has_circular_base_types
+                    || has_base_type_being_declared
                     || binding == MemberBinding::Early;
                 // This covers the members of `ty`, even if the shape already exists. The shape is covered below.
                 if depends_on_state {
@@ -1886,6 +1897,7 @@ impl<'p, 's> Checker<'p, 's> {
                 if is_other_inheriting
                     || is_at_base_types
                     || gets_no_declared_index_infos
+                    || has_base_type_being_declared
                     || binding == MemberBinding::Early
                 {
                     self.close_cycle(0);
@@ -1895,12 +1907,14 @@ impl<'p, 's> Checker<'p, 's> {
                         || has_circular_base_types
                         || is_other_inheriting
                         || is_at_base_types
+                        || has_base_type_being_declared
                         || self.has_member_layouts(declared))
                 {
                     (ty, mapper)
                 } else if binding == MemberBinding::Early
                     || gets_no_declared_index_infos
                     || is_other_inheriting
+                    || has_base_type_being_declared
                 {
                     // The declared type is the key of the shared shape, so its own shape is stored
                     // under `paddedTypeArguments`.
@@ -1923,7 +1937,11 @@ impl<'p, 's> Checker<'p, 's> {
                 } else {
                     mapper
                 };
-                let resolving = ResolvingType { ty, outer };
+                let resolving = ResolvingType {
+                    ty,
+                    outer,
+                    has_base_type_being_declared,
+                };
                 // `getResolvedMembersOrExportsOfSymbol`: while the late-bound names are being
                 // resolved, the members with literal names are available.
                 let mut resolved = self.shape_memo_bound(
@@ -3794,6 +3812,7 @@ impl<'p, 's> Checker<'p, 's> {
         mapper: MapperId,
         this: TypeId,
         binding: MemberBinding,
+        has_base_type_being_declared: bool,
     ) -> bool {
         if self.inheriting.iter().any(|it| it.key == ty) {
             return true;
@@ -3803,6 +3822,7 @@ impl<'p, 's> Checker<'p, 's> {
             key: ty,
             resolving: ty,
             set_in_the_meantime: None,
+            has_base_type_being_declared,
         });
         let on_stack = self.resolving_object_types.len();
         self.resolving_object_types.push(ResolvingObjectType {
@@ -3907,24 +3927,61 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    fn has_base_type_among(&mut self, sym: Sym, types: &[TypeId]) -> bool {
-        self.has_base_type_among_past(sym, types, &mut Default::default())
+    /// True if a base type of the class or interface `sym`, or of one of those, is at `resolveDeclaredMembers`: it is
+    /// binding the names of its members, or resolving the types of its index signatures. A reference to it that is
+    /// requested now ends up without the late-bound members or without the index signatures, and no other reference
+    /// does (`gets_early_symbols_permanently`, `gets_no_declared_index_infos`). So the request has to come from `ty`,
+    /// one reference to `sym`, and not from the shape that the references to `sym` share.
+    fn has_base_type_being_declared(&mut self, sym: Sym, ty: TypeId) -> bool {
+        if self.declared_index_infos_in_progress.is_empty()
+            && self.declared_members_in_progress.is_empty()
+        {
+            return false;
+        }
+        if let Some(outer) = self.inheriting.iter().rev().find(|it| it.resolving == ty) {
+            return outer.has_base_type_being_declared;
+        }
+        let declaring: SmallVec<[Sym; 4]> = (self.declared_index_infos_in_progress.iter())
+            .filter_map(|it| it.3)
+            .chain(self.declared_members_in_progress.iter().copied())
+            .map(|it| it.symbol)
+            .filter(|&it| it != sym)
+            .collect();
+        let is_declaring = |c: &Self, base: TypeId| match *c.data(base) {
+            TypeData::Ref { target, .. } => declaring.contains(&target),
+            _ => false,
+        };
+        !declaring.is_empty()
+            && self.has_base_type_where(sym, &is_declaring, &mut Default::default())
     }
 
-    fn has_base_type_among_past(
+    fn has_base_type_among(&mut self, sym: Sym, types: &[TypeId]) -> bool {
+        let is_among = |_: &Self, base: TypeId| types.contains(&base);
+        self.has_base_type_where(sym, &is_among, &mut Default::default())
+    }
+
+    /// True if `is_found` holds for a base type of the class or interface `sym`, or of one of those. A base type that is
+    /// an intersection stands for each of its constituents.
+    fn has_base_type_where(
         &mut self,
         sym: Sym,
-        types: &[TypeId],
+        is_found: &dyn Fn(&Self, TypeId) -> bool,
         asked: &mut crate::util::FxHashSet<Sym>,
     ) -> bool {
         for &base in self.base_types(sym).iter() {
-            let is_among = types.contains(&base)
-                || matches!(*self.data(base), TypeData::Ref { target, .. }
-                    if target != sym
-                        && asked.insert(target)
-                        && self.has_base_type_among_past(target, types, asked));
-            if is_among {
-                return true;
+            let parts = match self.data(base) {
+                TypeData::Intersection(parts) => &parts[..],
+                _ => std::slice::from_ref(&base),
+            };
+            for &part in parts {
+                let is_among = is_found(self, part)
+                    || matches!(*self.data(part), TypeData::Ref { target, .. }
+                        if target != sym
+                            && asked.insert(target)
+                            && self.has_base_type_where(target, is_found, asked));
+                if is_among {
+                    return true;
+                }
             }
         }
         false
@@ -3950,6 +4007,8 @@ impl<'p, 's> Checker<'p, 's> {
             } => (Some(resolving.ty), in_place),
             BaseMembers::OmittedWithSignatures | BaseMembers::Omitted => (None, None),
         };
+        let has_base_type_being_declared = matches!(base_members, BaseMembers::Inherited { resolving, .. }
+            if resolving.has_base_type_being_declared);
         let declaring = Declaring {
             symbol: sym,
             resolving,
@@ -4027,17 +4086,33 @@ impl<'p, 's> Checker<'p, 's> {
         if resolving.is_some() {
             self.resolving_at_base_types.pop();
         }
-        // The declared type is its own `this` argument. `getReducedType` turns an intersection into `never` for one
-        // `this` argument and not for another, and no other reference shares the shape of a type with such a base
-        // type (`inherits_from_type_arguments`).
+        // The declared type is its own `this` argument (`thisArgument := core.LastOrNil(typeArguments)`). In the shape
+        // that the references share, the `this` type of `sym` stands in for the argument of each of them. In three
+        // cases a base type doesn't have the same members for both, and in none of them does another reference share
+        // the shape (`members_uncached`):
+        // - `getReducedType` turns an intersection into `never` for one `this` argument and not for another.
+        // - The base types of `sym` are being resolved, or are circular. A type that is requested in that state keeps
+        //   the members that it gets. The call above can be the one that finds the cycle.
+        // - A base type is at `resolveDeclaredMembers`, and the same holds for a reference to it.
         if let (Some(this_type), Some(declared)) = (this, resolving)
             && under == MapperId::IDENTITY
             && self.declared_type(sym) == declared
-            && bases.iter().any(|&base| {
-                self.is_intersection(base) && self.type_with_this_argument(base, this_type) != base
-            })
         {
-            this = Some(declared);
+            let is_in_cycle = self.are_base_types_in_progress(declared)
+                || (self.p.circular_base_types.get(&self.task, &sym)).is_some();
+            // Not every task can see that the base types are circular.
+            if is_in_cycle {
+                self.note_state_was_read();
+            }
+            if is_in_cycle
+                || has_base_type_being_declared
+                || bases.iter().any(|&base| {
+                    self.is_intersection(base)
+                        && self.type_with_this_argument(base, this_type) != base
+                })
+            {
+                this = Some(declared);
+            }
         }
         let own = b.shape.props.len();
         let inherits = resolving.is_some()
@@ -4047,6 +4122,7 @@ impl<'p, 's> Checker<'p, 's> {
                 key,
                 resolving,
                 set_in_the_meantime: None,
+                has_base_type_being_declared,
             });
         }
         // "Declared members are available while the base types are instantiated, as their type arguments can refer back
@@ -4590,9 +4666,17 @@ impl<'p, 's> Checker<'p, 's> {
             left => left,
         };
         debug_assert_eq!(self.base_types_so_far.len(), so_far + 1);
-        // `t.objectFlags &^= ObjectFlagsMembersResolved`
-        self.members_resolved_before_base_types
-            .retain(|it| it.2 < so_far);
+        // `t.objectFlags &^= ObjectFlagsMembersResolved`, whichever call has resolved the members of `t`.
+        if !self.members_resolved_before_base_types.is_empty() {
+            let declared = self.p.declared_types.get(&self.task, &sym).map(|it| it.0);
+            let mut resolved = std::mem::take(&mut self.members_resolved_before_base_types);
+            resolved.retain(|it| {
+                it.2 < so_far
+                    && !declared
+                        .is_some_and(|declared| self.is_key_of_declared_type(declared, it.0))
+            });
+            self.members_resolved_before_base_types = resolved;
+        }
         let bases = self
             .base_types_so_far
             .pop()
@@ -4634,6 +4718,27 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         bases
+    }
+
+    /// True if `key` is one of the two keys of the shape of `declared`, the declared type of a class or interface: the
+    /// type itself, or the type with itself as the `this` argument.
+    pub(super) fn is_key_of_declared_type(&self, declared: TypeId, key: TypeId) -> bool {
+        if key == declared {
+            return true;
+        }
+        let (
+            TypeData::Ref { target, args },
+            TypeData::Ref {
+                target: of,
+                args: own,
+            },
+        ) = (self.data(key), self.data(declared))
+        else {
+            return false;
+        };
+        target == of
+            && matches!((args.actual(), own.actual()), (Some(args), Some(own))
+                if args.split_last() == Some((&declared, own)))
     }
 
     /// `getBaseTypes(sym)` when `pushTypeResolution` fails. `hasBaseType` rejects the base type that closes the cycle,

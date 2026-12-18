@@ -5725,19 +5725,14 @@ impl<'p, 's> Checker<'p, 's> {
                 // `t.objectFlags &^= ObjectFlagsMembersResolved` applies only to the declared type.
                 // Its shape can also be keyed with the declared type as the `this` argument.
                 let declared = self.p.declared_types.get(&self.task, &sym).map(|it| it.0);
-                let own_arguments = declared.and_then(|declared| match self.data(declared) {
-                    TypeData::Ref { args, .. } => args.actual(),
-                    _ => None,
-                });
                 let is_own = |f: &Query| {
                     let Query::Shape(t) = *f else { return false };
-                    let TypeData::Ref { target, args } = self.data(t) else {
-                        return false;
-                    };
-                    *target == sym
-                        && (declared.is_none_or(|declared| declared == t)
-                            || matches!((args.actual(), own_arguments), (Some(args), Some(own))
-                                if args.split_last() == declared.as_ref().map(|this| (this, own))))
+                    match declared {
+                        Some(declared) => self.is_key_of_declared_type(declared, t),
+                        None => {
+                            matches!(self.data(t), TypeData::Ref { target, .. } if *target == sym)
+                        }
+                    }
                 };
                 let own = self.stack[from..].iter().rposition(is_own);
                 own.map_or(self.stack.len(), |above| from + above)

@@ -4,6 +4,7 @@ import * as esbuild from "esbuild";
 import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { dirname, join, posix } from "path";
+import { isHardened } from "../../aot/hardened";
 import { slot, unsupported } from "../../aot/harness/commands";
 import { withoutDebugInformation } from "../../aot/harness/without-debug-information";
 
@@ -963,7 +964,8 @@ describe.each(Object.entries(makers))("a package from %s", (_, maker) => {
       },
     );
 
-    test.skipIf(!!unsupported)("bun run --aot runs it", async () => {
+    // A Bun built with --hardened=on only runs compiled code that is part of an executable.
+    test.skipIf(!!unsupported || isHardened)("bun run --aot runs it", async () => {
       const { app } = await installed();
       for (const entry of ["app.ts", "app.mjs", "app.cjs"])
         expect(await bun(app, "run", "--aot", entry)).toEqual({ stdout: printed, stderr: "", exitCode: 0 });

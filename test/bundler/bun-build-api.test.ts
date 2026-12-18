@@ -3749,8 +3749,11 @@ describe.concurrent("Bun.build while another build waits for its plugins", () =>
   test.skipIf(!isLinux)("builds without plugins share one thread", async () => {
     const script = `
       await Promise.all(Array.from({ length: 12 }, () => build("entry.ts")));
-      const names = readdirSync("/proc/self/task").map(id => readFileSync("/proc/self/task/" + id + "/comm", "utf8"));
-      console.log(names.filter(name => name === "Bundler\\n").length);`;
+      const names = () => readdirSync("/proc/self/task").map(id => readFileSync("/proc/self/task/" + id + "/comm", "utf8"));
+      const threads = () => names().filter(name => name === "Bundler\\n").length;
+      // A thread that the bundler's thread has started is called "Bundler" too until it sets its own name.
+      for (let i = 0; i < 100 && threads() !== 1; i++) await Bun.sleep(20);
+      console.log(threads());`;
     expect(await run(script)).toEqual(printed("1\n"));
   });
 

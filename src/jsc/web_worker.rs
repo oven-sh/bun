@@ -231,25 +231,15 @@ pub(crate) fn join_child_workers(children: &Children) {
 /// uncaught error: 'error' on the parent, exit code 1. The main thread goes on.
 /// Called inside an allocation: nothing here touches the JS heap or runs script.
 pub(crate) fn end_for_exhausted_heap(vm: &VirtualMachine) {
-    end_with(vm, ErrorReport::OutOfMemory);
-}
-
-/// The same from any thread. False if the worker is ending already.
-pub(crate) fn end_for_uncaught_error(vm: &VirtualMachine, text: &BunString) -> bool {
-    let mut message = text.thread_isolated_copy();
-    message.make_thread_shareable();
-    let value = None;
-    end_with(vm, ErrorReport::Uncaught { message, value })
-}
-
-fn end_with(vm: &VirtualMachine, error: ErrorReport) -> bool {
-    let Some(worker) = vm.worker_ref().filter(|it| !it.has_requested_terminate()) else {
-        return false;
+    let Some(worker) = vm.worker_ref() else {
+        return;
     };
+    if worker.has_requested_terminate() {
+        return;
+    }
     vm.exit_handler.exit_code.set(1);
-    worker.mailbox.report(error);
+    worker.mailbox.report(ErrorReport::OutOfMemory);
     worker.exit();
-    true
 }
 
 impl Drop for WorkerThread {
@@ -1001,6 +991,7 @@ impl WebWorker {
             // TODO: is this able to allow the event loop to continue?
             vm.on_before_exit();
             report_rejections();
+            vm.fail_for_deferred_errors();
             // Drained with the entry still pending: an unsettled top-level await,
             // Node's exit 13 (unless the user chose a nonzero exit code).
             if promise.status() == jsc::js_promise::Status::Pending
@@ -1049,6 +1040,14 @@ impl WebWorker {
     // =========================================================================
     // Helpers (worker thread)
     // =========================================================================
+
+    /// For an error that only another of its threads may read.
+    pub(crate) fn report_text_of_error(&self, text: &BunString) {
+        let mut message = text.thread_isolated_copy();
+        message.make_thread_shareable();
+        let value = None;
+        (self.mailbox).report(ErrorReport::Uncaught { message, value });
+    }
 
     /// Leaves no exception pending. Both callers see a stop by themselves.
     fn dispatch_error(&self, global: &JSGlobalObject, message: BunString, error: JSValue) {

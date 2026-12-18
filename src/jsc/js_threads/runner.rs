@@ -51,10 +51,11 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__endDormant(vm: &VM);
     safe fn Bun__JSThreads__hasTurnToEnd(vm: &VM) -> bool;
     safe fn Bun__JSThreads__judgeDeferredErrors(vm: &VM, runs_reactions: bool) -> bool;
-    safe fn Bun__JSThreads__takeOverdueErrors(global: &JSGlobalObject, only_fatal: bool)
-    -> JSValue;
+    safe fn Bun__JSThreads__takeOverdueErrors(global: &JSGlobalObject, is_exit: bool) -> JSValue;
     safe fn Bun__Process__listensForError(global: &JSGlobalObject, is_rejection: bool) -> bool;
-    safe fn Bun__JSThreads__warnOfDeferredErrors(vm: &VM);
+    safe fn Bun__JSThreads__warnOfDeferredErrors(vm: &VM, have_threads_ended: bool);
+    safe fn Bun__JSThreads__willEndLastTestFile(vm: &VM);
+    safe fn Bun__JSThreads__didEndTestFile(vm: &VM, was_slow: bool, was_last: bool);
     /// See `JSC::DeferredErrors`. False if there is nothing to wait for.
     pub safe fn Bun__JSThreads__tryCallWhenErrorsAreJudged(
         global: &JSGlobalObject,
@@ -98,6 +99,7 @@ pub struct Group {
     failed_threads: Guarded<Option<Vec<u64>>>,
     /// The exit code of `bun test` so far, only while it waits for Threads between tests.
     failure_of_test_run: AtomicU8,
+    time_that_tests_waited: Guarded<Duration>,
     is_exit_requested: AtomicBool,
     is_root_exiting: AtomicBool,
     errors_for_test_runner: Guarded<Vec<SharedError>>,
@@ -170,6 +172,7 @@ impl Group {
             failure_of_thread: AtomicU8::new(0),
             failed_threads: Guarded::new(Some(Vec::new())),
             failure_of_test_run: AtomicU8::new(0),
+            time_that_tests_waited: Guarded::default(),
             is_exit_requested: AtomicBool::new(false),
             is_root_exiting: AtomicBool::new(false),
             unrefd_waits_begun: AtomicU64::new(0),
@@ -362,8 +365,12 @@ impl VirtualMachine {
     pub fn judge_deferred_errors(&self) {
         if self.js_thread_group().is_some() && self.script_allowed() && !is_any_exiting(self) {
             Bun__JSThreads__judgeDeferredErrors(self.jsc_vm(), false);
-            raise_fatal_errors(self);
         }
+    }
+
+    /// After that, when the root has run out of work and is about to exit.
+    pub fn fail_for_deferred_errors(&self) {
+        take_turn_to_exit_and(self, &mut |group| _ = fail_for_overdue_errors(self, group));
     }
 
     /// Before a file's first test and after its last, so that no test gets the blame. True if more can follow.
@@ -377,9 +384,12 @@ impl VirtualMachine {
     }
 
     /// After a file's last test. On one thread, these reactions would have run as its microtasks.
-    pub fn finish_reactions_of_js_threads(&self, has_run_failed: &dyn Fn() -> bool) {
+    pub fn finish_reactions_of_js_threads(&self, is_last: bool, has_run_failed: &dyn Fn() -> bool) {
         if self.js_thread_group().is_none() {
             return;
+        }
+        if is_last {
+            Bun__JSThreads__willEndLastTestFile(self.jsc_vm());
         }
         let deadline = Instant::now() + Duration::from_secs(1);
         // Failures and rejections reach this thread as tasks.
@@ -392,13 +402,29 @@ impl VirtualMachine {
         {}
     }
 
+    /// The errors that are still put off fail the run.
+    pub fn end_test_file_for_js_threads(&self, is_last: bool, has_run_failed: bool) {
+        let Some(group) = self.js_thread_group().filter(|_| self.script_allowed()) else {
+            return;
+        };
+        self.judge_deferred_errors_between_tests(has_run_failed);
+        let text = Bun__JSThreads__takeOverdueErrors(self.global(), false);
+        if !text.is_undefined() {
+            let _ = self.uncaught_exception(self.global(), text, ErrorOrigin::UncaughtException);
+        }
+        let waited = core::mem::take(&mut *group.time_that_tests_waited.lock());
+        Bun__JSThreads__didEndTestFile(self.jsc_vm(), waited.as_millis() > 100, is_last);
+    }
+
     /// Script that only runs because of `wait` can call `process.exit(0)`.
     fn keeping_failure_of_test_run(&self, has_failed: bool, wait: &dyn Fn() -> bool) -> bool {
         let Some(group) = self.js_thread_group().filter(|_| self.script_allowed()) else {
             return false;
         };
         (group.failure_of_test_run).store(has_failed.into(), Ordering::SeqCst);
+        let start = Instant::now();
         let result = wait();
+        *group.time_that_tests_waited.lock() += start.elapsed();
         group.failure_of_test_run.store(0, Ordering::SeqCst);
         result
     }
@@ -409,7 +435,7 @@ impl VirtualMachine {
             Bun__JSThreads__endDormant(self.jsc_vm());
             super::alarms::cancel_all(self);
             Bun__JSThreads__terminateAndWait(self.jsc_vm());
-            Bun__JSThreads__warnOfDeferredErrors(self.jsc_vm());
+            Bun__JSThreads__warnOfDeferredErrors(self.jsc_vm(), true);
             // A Thread can have ended by itself meanwhile.
             super::alarms::cancel_all(self);
             self.send_last_messages_of_threads();
@@ -523,15 +549,30 @@ pub fn take_turn_to_exit_on_request(vm: &VirtualMachine) -> bool {
     if vm.js_thread_group().is_some() && !vm.is_handling_uncaught_exception.get() {
         report_as_thread(vm, &|| vm.judge_deferred_errors());
     }
-    take_turn_to_exit(vm)
+    let mut has_failed = false;
+    let did_take = take_turn_to_exit_and(vm, &mut |group| {
+        has_failed = fail_for_overdue_errors(vm, group)
+    });
+    // The caller could still throw or return.
+    if has_failed && vm.script_allowed() {
+        if vm.worker_ref().is_some() {
+            ExitHandler::dispatch_on_exit(vm);
+        }
+        (runtime_hooks().process_exit)(vm.global(), 1);
+    }
+    did_take
 }
 
 /// Waits while another thread is exiting, until that terminates this one. False if it is this thread's turn already.
 pub fn take_turn_to_exit(vm: &VirtualMachine) -> bool {
+    take_turn_to_exit_and(vm, &mut |_| {})
+}
+
+fn take_turn_to_exit_and(vm: &VirtualMachine, then: &mut dyn FnMut(&Group)) -> bool {
     // An `exit` listener can be waiting for this thread.
     const PATIENCE: Duration = Duration::from_secs(5);
 
-    let Some(Group { exiting, .. }) = vm.js_thread_group().map(Arc::as_ref) else {
+    let Some(group @ Group { exiting, .. }) = vm.js_thread_group().map(Arc::as_ref) else {
         return false;
     };
     let this = Bun__JSThreads__currentID(vm.jsc_vm());
@@ -546,7 +587,10 @@ pub fn take_turn_to_exit(vm: &VirtualMachine) -> bool {
     if !may_go_on() && !wait_until(PATIENCE, &may_go_on) {
         exiting.store(this, Ordering::Relaxed);
     }
-    Bun__JSThreads__warnOfDeferredErrors(vm.jsc_vm());
+    if vm.script_allowed() {
+        then(group);
+    }
+    Bun__JSThreads__warnOfDeferredErrors(vm.jsc_vm(), false);
     if vm.is_js_thread() && vm.script_allowed() {
         fence(Ordering::SeqCst);
         vm.keep_failure();
@@ -1276,59 +1320,34 @@ pub fn would_error_be_fatal(vm: &VirtualMachine, is_rejection: bool) -> bool {
     }
 }
 
-/// Those that their own thread has not got to. See `JSC::DeferredErrors`.
-// HOST_EXPORT(Bun__JSThreads__raiseFatalErrors, c)
-pub fn raise_fatal_errors(vm: &VirtualMachine) {
-    if vm.script_allowed() {
-        let error = Bun__JSThreads__takeOverdueErrors(vm.global(), true);
-        if !error.is_undefined() {
-            on_unhandled_error(vm, vm.global(), error);
-        }
-    }
-}
-
-/// On the monitor, when the root has not got to `raise_fatal_errors`.
-///
-/// # Safety
-/// `group` is the `Arc<Group>` of a live root.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__JSThreads__tryExitForFatalErrors(
-    group: *const c_void,
-    text: &bun_core::String,
-) -> bool {
-    const MONITOR: u64 = NO_THREAD - 1;
-
-    // SAFETY: fn contract.
-    let group = unsafe { &*group.cast::<Arc<Group>>() };
-    bun_core::Output::Source::configure_thread();
-    let exiting = &group.exiting;
-    if (exiting.compare_exchange(NO_THREAD, MONITOR, Ordering::Acquire, Ordering::Relaxed)).is_err()
-    {
+/// This thread is exiting, and their own threads have not got to them. See `JSC::DeferredErrors`.
+fn fail_for_overdue_errors(vm: &VirtualMachine, group: &Group) -> bool {
+    let text = Bun__JSThreads__takeOverdueErrors(vm.global(), true);
+    if text.is_undefined() {
         return false;
     }
-    // SAFETY: fn contract. Its worker and its `JSC::VM` never change, and its exit code is atomic.
-    let root = unsafe { group.root.0.as_ref() };
-    if !group.root_is_main_thread {
-        let is_reported = crate::web_worker::end_for_uncaught_error(root, text);
-        Bun__JSThreads__terminate(root.jsc_vm());
-        return is_reported;
-    }
-    bun_core::pretty_errorln!("<r><red>error<r><d>:<r> {}", text);
-    bun_core::Output::flush();
-    // The rest is as in `exit_from_js_thread`.
     group.failure_of_thread.fetch_max(1, Ordering::SeqCst);
-    root.exit_handler.exit_code.set(1);
-    group.is_exit_requested.store(true, Ordering::Release);
-    group.root_handle.request_termination();
-    Bun__JSThreads__terminate(root.jsc_vm());
-    let start = Instant::now();
-    while !group.is_root_exiting.load(Ordering::Acquire) {
-        if start.elapsed() > Duration::from_secs(1) {
-            bun_core::Global::exit(1);
+    vm.keep_failure();
+    let Ok(text) = text.to_bun_string(vm.global()) else {
+        return true;
+    };
+    match vm.worker_ref() {
+        Some(worker) => worker.report_text_of_error(&text),
+        None => {
+            bun_core::pretty_errorln!("<r><red>error<r><d>:<r> {}", text);
+            bun_core::Output::flush();
         }
-        std::thread::sleep(Duration::from_millis(1));
     }
     true
+}
+
+/// # Safety
+/// `group` is what `will_start_thread` returned.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__JSThreads__hasErrorsForTestRunner(group: *const c_void) -> bool {
+    // SAFETY: fn contract.
+    let group = unsafe { &*group.cast::<Arc<Group>>() };
+    !group.errors_for_test_runner.lock().is_empty()
 }
 
 /// For its own errors, until the end of a top-level `await`. That can be waiting for the Thread that has failed.
@@ -1381,10 +1400,6 @@ pub fn report_errors_to_test_runner(global: &JSGlobalObject) {
     for error in errors {
         let value = JSValue::from_encoded(error.encoded);
         let _ = vm.uncaught_exception(global, value, ErrorOrigin::UncaughtException);
-    }
-    let overdue = Bun__JSThreads__takeOverdueErrors(global, false);
-    if !overdue.is_undefined() {
-        let _ = vm.uncaught_exception(global, overdue, ErrorOrigin::UncaughtException);
     }
 }
 

@@ -1569,6 +1569,7 @@ impl Run<'_> {
         let _ = global.handle_rejected_promises();
         if vm.unhandled_error_counter.get() == 0 {
             vm.judge_deferred_errors();
+            vm.fail_for_deferred_errors();
         }
         // The loop stopped on an uncaught error: Node's fatal-exception exit, not a drain.
         if vm.unhandled_error_counter.get() > 0 {

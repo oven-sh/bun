@@ -4373,22 +4373,47 @@ NEVER_INLINE bool shouldDeferRejection(VM& vm, JSPromise* promise)
     return !vm.entryScope && DeferredErrors::shouldDefer(vm, promise) && !Bun__JSThreads__isEnding(WebCore::clientData(vm)->bunVM);
 }
 
-// Each promise is followed by the owner of its rejection, or else by the realm.
-NEVER_INLINE void deferRejections(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm, const Vector<JSCell*>& cells)
+struct DeferredRejection {
+    JSPromise* promise;
+    JSValue owner;
+    JSValue asyncContext;
+};
+
+static void deferRejectionsOfKind(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm, Vector<DeferredRejection> rejections, bool hasOwner)
 {
-    auto judge = [globalObject, &queueOfRealm, cells] {
-        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
-        for (size_t i = 0; i < cells.size(); i += 2) {
-            auto* promise = uncheckedDowncast<JSPromise>(cells[i]);
-            if (!promise->isHandled() && !reportRejection(globalObject, queueOfRealm, scope, promise, cells[i + 1] == globalObject ? jsNull() : cells[i + 1], jsUndefined(), globalObject->asyncContextData()->getInternalField(0)))
-                return;
+    rejections.removeAllMatching([&](auto& rejection) { return rejection.owner.isCell() != hasOwner; });
+    if (rejections.isEmpty())
+        return;
+    Vector<JSCell*> promises;
+    Vector<JSCell*> otherCells;
+    for (auto& [promise, owner, asyncContext] : rejections) {
+        promises.append(promise);
+        for (JSValue value : { owner, asyncContext }) {
+            if (value.isCell())
+                otherCells.append(value.asCell());
         }
+    }
+    auto judge = [globalObject, &queueOfRealm, rejections] {
+        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+        JSValue outerAsyncContext = globalObject->asyncContextData()->getInternalField(0);
+        for (auto& [promise, owner, asyncContext] : rejections) {
+            if (!promise->isHandled() && !reportRejection(globalObject, queueOfRealm, scope, promise, owner, asyncContext, outerAsyncContext))
+                break;
+        }
+        globalObject->asyncContextData()->putInternalField(scope.vm(), 0, outerAsyncContext);
     };
-    DeferredErrors::defer(globalObject, Vector { cells }, [judge = WTF::move(judge), isOfReaction = DeferredErrors::isInReaction(globalObject->vm())] {
+    auto report = [judge = WTF::move(judge), isOfReaction = DeferredErrors::isInReaction(globalObject->vm())] {
         if (!isOfReaction)
             return judge();
         [](const ScopedLambda<void()>& function) { Bun__JSThreads__reportForReaction(&function); }([&] { judge(); });
-    });
+    };
+    DeferredErrors::defer(globalObject, WTF::move(promises), WTF::move(report), otherCells, hasOwner);
+}
+
+NEVER_INLINE void deferRejections(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm, const Vector<DeferredRejection>& rejections)
+{
+    for (bool hasOwner : { true, false })
+        deferRejectionsOfKind(globalObject, queueOfRealm, rejections, hasOwner);
 }
 
 void GlobalObject::handleRejectedPromises()
@@ -4415,7 +4440,7 @@ void GlobalObject::handleRejectedPromises()
         JSC::MarkedArgumentBuffer asyncContexts;
         queue.drainTo(owner, promises, rejectionOwners, asyncContexts);
         RELEASE_ASSERT(!promises.hasOverflowed() && !rejectionOwners.hasOverflowed() && !asyncContexts.hasOverflowed());
-        Vector<JSCell*> deferred;
+        Vector<DeferredRejection> deferred;
         for (size_t i = 0, size = promises.size(); i < size; ++i) {
             auto* promise = static_cast<JSC::JSPromise*>(promises.at(i).asCell());
             if (promise->isHandled())
@@ -4425,15 +4450,19 @@ void GlobalObject::handleRejectedPromises()
                 if (tryLeaveRejectionToThreadOfPromise(this, m_aboutToBeNotifiedRejectedPromises, promise, rejectionOwners.at(i).getObject(), asyncContext))
                     continue;
                 if (JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, shouldDeferRejection>(virtual_machine, promise)) {
-                    deferred.appendList<JSCell*>({ promise, rejectionOwners.at(i).getObject() ?: this });
+                    // Not the one that was queued, if the rejection has been left to this Thread.
+                    asyncContexts.appendWithCrashOnOverflow(asyncContext);
+                    deferred.append({ promise, rejectionOwners.at(i), asyncContext });
                     continue;
                 }
             }
             if (!reportRejection(this, m_aboutToBeNotifiedRejectedPromises, scope, promise, rejectionOwners.at(i), asyncContext, outerAsyncContext))
                 return;
         }
-        if (!deferred.isEmpty()) [[unlikely]]
+        if (!deferred.isEmpty()) [[unlikely]] {
+            asyncContextData->putInternalField(virtual_machine, 0, outerAsyncContext);
             JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, deferRejections>(this, m_aboutToBeNotifiedRejectedPromises, deferred);
+        }
         // An unhandledRejection handler may itself reject a promise; loop
         // until the list stays empty.
     } while (!queue.isEmpty());

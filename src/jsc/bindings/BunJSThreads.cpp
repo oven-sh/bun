@@ -125,8 +125,7 @@ extern "C" void uws_for_each_unused_buffer(void (*)(void* start, size_t length))
 extern "C" void Bun__JSThreads__didWakeDormantThreads(const void* group);
 extern "C" bool Bun__JSThreads__wouldErrorBeFatal(void* bunVM, bool isRejection);
 extern "C" bool isBunTest;
-extern "C" void Bun__JSThreads__raiseFatalErrors(void* bunVM);
-extern "C" bool Bun__JSThreads__tryExitForFatalErrors(const void* group, const BunString* text);
+extern "C" bool Bun__JSThreads__hasErrorsForTestRunner(const void* group);
 extern "C" bool Bun__JSThreads__mayWakeThread(void* bunVM);
 extern "C" bool Bun__JSThreads__onlyWaitsForThreads(void* bunVM, uint32_t asyncJoins);
 extern "C" bool Bun__hasAnySignalListener();
@@ -134,8 +133,6 @@ extern "C" void* Bun__getVM();
 void willCreateVM();
 void requireCellCage(VM&);
 void leaveCellCage();
-
-static constexpr auto prefixOfOverdueErrors = "Unhandled on a thread that is blocked or busy: "_s;
 
 static thread_local ThreadState* stateOfThisThread;
 
@@ -184,17 +181,7 @@ class ThreadHost final : public ThreadScheduler::Client {
         return (isRejection || !defaultGlobalObject(realm)->hasModuleGraphs()) && Bun__JSThreads__wouldErrorBeFatal(Bun__getVM(), isRejection);
     }
 
-    void postFatalErrors(VM& vm) final
-    {
-        postTask(vm, [](VM&) { Bun__JSThreads__raiseFatalErrors(Bun__getVM()); });
-    }
-
-    bool tryExitForFatalErrors(const String& text) final
-    {
-        String message = makeString(prefixOfOverdueErrors, text);
-        BunString borrowed = Bun::toString(message);
-        return Bun__JSThreads__tryExitForFatalErrors(m_group, &borrowed);
-    }
+    bool hasErrorsForTestRunner() final { return Bun__JSThreads__hasErrorsForTestRunner(m_group); }
 
     void didWakeDormantThreads() final
     {
@@ -518,15 +505,25 @@ extern "C" bool Bun__JSThreads__judgeDeferredErrors(VM* vm, bool runsReactions)
     return callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::judgeAllNow>(*vm, runsReactions);
 }
 
-extern "C" EncodedJSValue Bun__JSThreads__takeOverdueErrors(JSGlobalObject* globalObject, bool onlyFatal)
+extern "C" EncodedJSValue Bun__JSThreads__takeOverdueErrors(JSGlobalObject* globalObject, bool isExit)
 {
-    String text = callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::takeOverdue>(globalObject->vm(), onlyFatal);
-    return JSValue::encode(text.isNull() ? jsUndefined() : createError(globalObject, makeString(prefixOfOverdueErrors, text)));
+    String text = callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::takeOverdue>(globalObject->vm(), isExit);
+    return JSValue::encode(text.isNull() ? jsUndefined() : jsString(globalObject->vm(), makeString("Unhandled on a thread that is blocked or busy: "_s, text)));
 }
 
-extern "C" void Bun__JSThreads__warnOfDeferredErrors(VM* vm)
+extern "C" void Bun__JSThreads__willEndLastTestFile(VM* vm)
 {
-    callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::warnOfAll>(*vm);
+    callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::willEndLastTestFile>(*vm);
+}
+
+extern "C" void Bun__JSThreads__didEndTestFile(VM* vm, bool wasSlow, bool wasLast)
+{
+    callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::didEndTestFile>(*vm, wasSlow, wasLast);
+}
+
+extern "C" void Bun__JSThreads__warnOfDeferredErrors(VM* vm, bool haveThreadsEnded)
+{
+    callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::warnOfAll>(*vm, haveThreadsEnded);
 }
 
 extern "C" bool Bun__JSThreads__tryCallWhenErrorsAreJudged(JSGlobalObject* globalObject, void (*function)(JSGlobalObject*, const void*), const void* key)

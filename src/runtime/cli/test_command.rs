@@ -3905,6 +3905,7 @@ impl TestCommand {
             let next_load_shares_global = !vm.test_isolation_enabled.get()
                 || vm.test_isolation_state.shares_global.get()
                 || repeat_index + 1 < repeat_count;
+            let is_last = first_last.last && repeat_index + 1 == repeat_count;
             let _entered_file = EnteredFile {
                 bun_test_root,
                 global,
@@ -4033,7 +4034,7 @@ impl TestCommand {
                 }
 
                 vm.event_loop().tick_immediate_tasks();
-                vm.finish_reactions_of_js_threads(&|| reporter.has_failures());
+                vm.finish_reactions_of_js_threads(is_last, &|| reporter.has_failures());
 
                 // Node parity: a node test file exits only when its loop drains.
                 // on_before_exit() drains and dispatches 'beforeExit' like `bun run`;
@@ -4082,7 +4083,7 @@ impl TestCommand {
             );
             // Must run after the cleanup above, so rejections from JS it runs are reported in this file.
             let _ = vm.global().handle_rejected_promises();
-            vm.judge_deferred_errors_between_tests(reporter.has_failures());
+            vm.end_test_file_for_js_threads(is_last, reporter.has_failures());
 
             if Output::is_github_action() && reporter.worker.get().is_none() {
                 pretty_errorln!("<r>\n::endgroup::\n");

@@ -13,7 +13,11 @@ const replacesB = `${idOfB} require.cache[id] = { id, filename: id, loaded: true
 const programsThatTakeBOut: [title: string, files: Record<string, string>, printed: string][] = [
   ["deletes it", { ...usesB, "a.cjs": says("a") + `delete require.cache[require.resolve("./b.cjs")];` }, "a b bb"],
   ["replaces it", { ...usesB, "a.cjs": says("a") + replacesB }, "a b bb"],
-  ["deletes it after a require()", { ...usesB, "a.cjs": says("a") + `${idOfB} require(id); delete require.cache[id];` }, "a b b bb"],
+  [
+    "deletes it after a require()",
+    { ...usesB, "a.cjs": says("a") + `${idOfB} require(id); delete require.cache[id];` },
+    "a b b bb",
+  ],
   [
     "failed to require() it",
     {
@@ -25,7 +29,11 @@ const programsThatTakeBOut: [title: string, files: Record<string, string>, print
   ],
 ].flatMap(([title, files, printed]) => [
   [`behind one that ${title}`, { ...files, "main.mjs": `import "./a.cjs"; ${files["module.mjs"]}` }, printed],
-  [`below a module behind one that ${title}`, { ...files, "main.mjs": `import "./a.cjs"; import "./module.mjs";` }, printed],
+  [
+    `below a module behind one that ${title}`,
+    { ...files, "main.mjs": `import "./a.cjs"; import "./module.mjs";` },
+    printed,
+  ],
 ]);
 
 const programs: [title: string, files: Record<string, string>, printed: string][] = [

@@ -10326,11 +10326,21 @@ impl<'p, 's> Checker<'p, 's> {
             if self.task.was_discarded() {
                 return ty;
             }
-            if self.task.is_trusted_about_every_cycle() {
+            let is_resolved = !self.task.is_trusted_about_every_cycle()
+                || self.is_resolving_array_mutation && self.has_added_before(file, expr);
+            // In a loop, the check of `a.push(x)` asks for `a` first, and the walk of `a` gets back to `x`.
+            let depth = self.flow_type_cache.depth;
+            let is_added_first = depth != usize::MAX
+                && self.is_flow_loop_visible(depth)
+                && adds_only_variables(self.hir(file), expr);
+            if !is_resolved && !is_added_first {
                 self.resolve_array_mutation(file, expr);
             }
             let before = self.type_arguments_from_any;
             let ty = self.add_mutation(file, ty, expr, unmade, delays_union);
+            if !is_resolved && is_added_first {
+                self.resolve_array_mutation(file, expr);
+            }
             if self.type_arguments_from_any != before {
                 self.task.discard_unless_first(|| false);
             }
@@ -10339,26 +10349,16 @@ impl<'p, 's> Checker<'p, 's> {
         self.add_mutation(file, ty, expr, unmade, delays_union)
     }
 
-    /// Nothing that's resolved in a loop is stored, and resolving `a.push(x)` asks for `a`, which asks for every mutation of
-    /// it in the loop. A mutation that has been added before isn't resolved again for another one. It's still resolved for
-    /// its own sake: that decides what comes first when `x` has a function that calls the one around the loop.
     #[cold]
     #[inline(never)]
     fn resolve_array_mutation(&mut self, file: FileId, expr: ExprId) {
         let hir = self.hir(file);
         let is_for_another = std::mem::replace(&mut self.is_resolving_array_mutation, true);
-        let is_settled =
-            |c: &Self, value: ExprId| is_for_another && c.has_added_before(file, value);
         match hir[expr].kind {
-            ExprKind::Call(c)
-                if !(hir.ids(hir[c].args)).all(|arg| is_settled(self, arg))
-                    && !self.is_in_flight(Query::Call(file, expr)) =>
-            {
+            ExprKind::Call(_) if !self.is_in_flight(Query::Call(file, expr)) => {
                 self.resolved_signature(file, expr);
             }
-            ExprKind::Assign { value, .. }
-                if !is_settled(self, value) && !self.is_in_flight(Query::Expr(file, value)) =>
-            {
+            ExprKind::Assign { value, .. } if !self.is_in_flight(Query::Expr(file, value)) => {
                 self.type_of_expr(file, value);
             }
             _ => {}
@@ -10366,16 +10366,28 @@ impl<'p, 's> Checker<'p, 's> {
         self.is_resolving_array_mutation = is_for_another;
     }
 
-    /// True if `add_evolving_element` has added `value` before, and finds its type in `contextFreeTypes`.
-    fn has_added_before(&self, file: FileId, value: ExprId) -> bool {
-        let value = match self.hir(file)[value].kind {
-            ExprKind::Spread(inner) => inner,
-            _ => value,
+    /// True if `add_mutation` has added the values of `expr` before, and finds their types in `contextFreeTypes`.
+    ///
+    /// Nothing that's resolved in a loop is stored, and resolving `a.push(x)` asks for `a`, which asks for every mutation of
+    /// it in the loop. A mutation that has been added before isn't resolved again for another one. It's still resolved for
+    /// its own sake: that decides what comes first when `x` has a function that calls the one around the loop.
+    fn has_added_before(&self, file: FileId, expr: ExprId) -> bool {
+        let hir = self.hir(file);
+        let has_type = |value: ExprId| {
+            let value = match hir[value].kind {
+                ExprKind::Spread(inner) => inner,
+                _ => value,
+            };
+            (self.flow_memo.context_free_types_in_loops).contains_key(&(file, value))
+                || (self.p.context_free_expr_types)
+                    .get(&self.task, &(file, value))
+                    .is_some()
         };
-        (self.flow_memo.context_free_types_in_loops).contains_key(&(file, value))
-            || (self.p.context_free_expr_types)
-                .get(&self.task, &(file, value))
-                .is_some()
+        match hir[expr].kind {
+            ExprKind::Call(c) => hir.ids(hir[c].args).all(has_type),
+            ExprKind::Assign { value, .. } => has_type(value),
+            _ => true,
+        }
     }
 
     fn add_mutation(
@@ -12998,5 +13010,52 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             self.narrow(reference, start, test, sense)
         }
+    }
+}
+
+/// True if the values that the array mutation `expr` adds are made of variables and literals, and the array isn't one of
+/// them. A function or call may ask for the array again, or for the function around the loop, so it's resolved first.
+fn adds_only_variables(hir: &File, expr: ExprId) -> bool {
+    let array = Checker::array_of_mutation(hir, expr).map(|array| hir[array].kind);
+    let Some(ExprKind::Ident(array)) = array else {
+        return false;
+    };
+    match hir[expr].kind {
+        ExprKind::Call(c) => hir
+            .ids(hir[c].args)
+            .all(|arg| is_made_of_variables(hir, arg, array)),
+        ExprKind::Assign { value, .. } => is_made_of_variables(hir, value, array),
+        _ => false,
+    }
+}
+
+fn is_made_of_variables(hir: &File, value: ExprId, array: Atom) -> bool {
+    let is_part = |value: ExprId| is_made_of_variables(hir, value, array);
+    match hir[value].kind {
+        ExprKind::Ident(name) => name != array,
+        ExprKind::Null
+        | ExprKind::True
+        | ExprKind::False
+        | ExprKind::Number(_)
+        | ExprKind::String(_)
+        | ExprKind::BigInt(_) => true,
+        ExprKind::Spread(it) | ExprKind::NonNull(it) | ExprKind::AsConst(it) => is_part(it),
+        ExprKind::As { expr, .. } | ExprKind::Satisfies { expr, .. } => is_part(expr),
+        ExprKind::Unary { operand, .. } => is_part(operand),
+        ExprKind::Binary { left, right, .. } => is_part(left) && is_part(right),
+        ExprKind::Cond { test, branches } => {
+            let branches = hir.branches(branches);
+            is_part(test) && is_part(branches.yes) && is_part(branches.no)
+        }
+        ExprKind::Template { exprs } => hir.ids(exprs).all(is_part),
+        ExprKind::Array(elements) => hir.ids(elements).all(is_part),
+        ExprKind::Object(props) => props.iter().all(|it| {
+            let prop = &hir[it];
+            matches!(
+                prop.kind,
+                PropKind::Init | PropKind::Shorthand | PropKind::Spread
+            ) && is_part(prop.value)
+        }),
+        _ => false,
     }
 }

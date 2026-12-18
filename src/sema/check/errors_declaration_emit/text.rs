@@ -112,8 +112,8 @@ impl Iterator for Words<'_> {
                     let line = bun_core::strings::index_of_any(rest, b"\r\n");
                     self.at += line.map_or(rest.len(), |line| line as usize);
                 }
-                [b'/', b'*', ..] => {
-                    let end = bun_core::strings::index_of(&rest[2..], b"*/");
+                [b'/', b'*', comment @ ..] => {
+                    let end = bun_core::strings::index_of(comment, b"*/");
                     self.at += end.map_or(rest.len(), |end| end + 4);
                 }
                 [quote @ (b'"' | b'\''), ..] => {
@@ -506,6 +506,11 @@ mod tests {
         let expected = [("A", 5), ("B", 12), ("C", 16), ("D", 30)];
         assert_eq!(
             names(printed, written),
+            expected.map(|it| (it.0.to_owned(), it.1))
+        );
+        let expected = [("A", 0), ("B", 23)];
+        assert_eq!(
+            names("A | B", "A /* one | */ // two\n| B"),
             expected.map(|it| (it.0.to_owned(), it.1))
         );
         // Another type.

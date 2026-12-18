@@ -14,7 +14,7 @@ use bun_core::strings;
 
 impl<'a> P<'a, '_> {
     #[inline]
-    fn may_make_implicit_globals(&self, target: &Expr) -> bool {
+    fn needs_implicit_globals(&self, target: &Expr) -> bool {
         matches!(
             target.data,
             ExprData::EIdentifier(_) | ExprData::EArray(_) | ExprData::EObject(_)
@@ -29,8 +29,7 @@ impl<'a> P<'a, '_> {
         let ExprData::EBinary(mut assignment) = expr.data else {
             return expr;
         };
-        if assignment.op != Op::Code::BinAssign || !self.may_make_implicit_globals(&assignment.left)
-        {
+        if assignment.op != Op::Code::BinAssign || !self.needs_implicit_globals(&assignment.left) {
             return expr;
         }
         let (target, value) = (assignment.left, assignment.right);
@@ -93,7 +92,7 @@ impl<'a> P<'a, '_> {
 
     /// "for (foo in value)" => "for (foo in (value => (declaration of foo, value))(value))". The function returns before the loop.
     pub(crate) fn make_implicit_globals_of_loop(&mut self, target: &Expr, value: &mut Expr) {
-        if !self.may_make_implicit_globals(target) {
+        if !self.needs_implicit_globals(target) {
             return;
         }
         let Some(declarations) = self.declare_implicit_globals_of(target) else {

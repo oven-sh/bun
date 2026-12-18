@@ -104,7 +104,7 @@ impl<'a> HTMLScanner<'a> {
         let top_level_dir = fs::FileSystem::get().top_level_dir();
         let directory_of_page = bun_paths::dirname_or_root(self.source.path.text());
         // "//example.com/a.png" has a host.
-        if path.is_empty() || path[0] == b'/' {
+        if matches!(path, [] | [b'/', ..]) {
             return top_level_dir;
         }
         [top_level_dir, self.root_dir, directory_of_page]

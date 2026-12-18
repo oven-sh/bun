@@ -8321,7 +8321,9 @@ let g1: G<"b", 1> = gs;`;
         });
       }
 
-      // What's left in the cache by measuring B decides what C gets.
+      // Until TypeScript 7.1, what measuring B left in the cache decided what C got, and this was TS2322. Since
+      // microsoft/TypeScript#65754 a comparison with the `sub` marker, which has a constraint, has the key of its two types
+      // alone.
       test("the variances of a type that refers to itself are measured in order", async () => {
         using dir = project({
           "a.ts": `
@@ -8330,10 +8332,43 @@ const p7: G<"a", "a", "a"> = null! as G<"a", "a", string>;
 `,
         });
         const { stdout } = await check(dir);
-        expect(stdout).toMatchInlineSnapshot(`
-          "a.ts(3,7): error TS2322: Type 'G<"a", "a", string>' is not assignable to type 'G<"a", "a", "a">'.
-            Type 'string' is not assignable to type '"a"'."
-        `);
+        expect(stdout).toBe("");
+      });
+
+      // The `super` marker and the other marker have no constraint. Each is a type parameter of the key like any other,
+      // so what one measurement leaves in the cache is found by the next. TypeScript 7.2 reports the first two and not the
+      // third.
+      test.each([
+        [
+          "the members moved one type parameter to the left",
+          `interface G<A, B, C> { f1: (x: A) => void; m2(x: B): void; next: (x: G<B, C, A>) => void }
+export const p7: G<"a", "a", "a"> = null! as G<"a", "a", 1>;
+`,
+          `a.ts(2,14): error TS2322: Type 'G<"a", "a", 1>' is not assignable to type 'G<"a", "a", "a">'.
+  Type '1' is not assignable to type '"a"'.`,
+        ],
+        [
+          "a property for the first type parameter",
+          `interface G<A, B, C> { p0: A; m1(x: B): void; next: (x: G<B, C, A>) => void }
+export const c2: G<1, 1, number> = null! as G<1, 1, string>;
+`,
+          `a.ts(2,14): error TS2322: Type 'G<1, 1, string>' is not assignable to type 'G<1, 1, number>'.
+  Type 'string' is not assignable to type 'number'.`,
+        ],
+        [
+          "four interfaces in a cycle",
+          `interface T2<H, P> { e0: T0<P, H>; }
+interface T3<H, P> { e4?: (x: T4<P, H>) => object | undefined; }
+interface T4<H, P> { h(x: H): void; e0?: (x: T0<P, H>) => object | undefined; }
+interface T0<H, P> { e3(x: T3<P, H>): void; }
+export const t21: T2<1, string> = null! as T2<1, number>;
+`,
+          "",
+        ],
+      ])("the marker types of a measurement are type parameters of a key: %s", async (_, text, expected) => {
+        using dir = project({ "a.ts": text });
+        const { stdout } = await check(dir);
+        expect(stdout).toBe(expected);
       });
 
       // `Wrapper` doesn't refer to itself, and the comparison only needs the variance of B. But measuring A is what reads the
@@ -8431,10 +8466,11 @@ interface Self<T> { t: T; f(x: (this: Self<1>) => void): Self<(this: Self<T>) =>
         expect(stdout).toBe("");
       });
 
-      // No type here refers to itself. While B is measured, `Inner<A, super>` and `Inner<A, sub>` have the same key in the cache
-      // as two marker types of `Inner`. Measuring A has compared those, so the result is found there, without the mark
-      // "unreliable" that reading the variance of `Inner` would add. So B allows no structural comparison, which would succeed.
-      test("a comparison that finds the result of an earlier measurement under its own key", async () => {
+      // No type here refers to itself. Until TypeScript 7.1, while B was measured, `Inner<A, super>` and `Inner<A, sub>` had the
+      // same key in the cache as two marker types of `Inner`. Measuring A had compared those, so the result was found there,
+      // without the mark "unreliable" that reading the variance of `Inner` adds, and B allowed no structural comparison: TS2322.
+      // Since microsoft/TypeScript#65754 the `sub` marker has a constraint and so no generic key, and the comparison succeeds.
+      test("a comparison that finds no result of an earlier measurement under its own key", async () => {
         using dir = project({
           "a.ts": `
 interface Inner<A, B> { b: B; x: { [K in keyof B]: A } }
@@ -8444,10 +8480,7 @@ export let t: Outer<1, "b", string> = s;
 `,
         });
         const { stdout } = await check(dir);
-        expect(stdout).toMatchInlineSnapshot(`
-          "a.ts(5,12): error TS2322: Type 'Outer<1, "a", any>' is not assignable to type 'Outer<1, "b", string>'.
-            Type '"a"' is not assignable to type '"b"'."
-        `);
+        expect(stdout).toBe("");
       });
 
       // The other way around. The first comparison only needs the variance of B, but measuring A measures `Mid`, and there
@@ -8570,9 +8603,11 @@ export {};
     });
 
     // The restart from T3 caches that `T0<sub, X>` is assignable to `T0<super, X>`. The suspended measurement of T0 then finds that
-    // it isn't, and that result has to replace the cached one before T2 is measured.
+    // it isn't. TypeScript 7.1 reported TS2322 for the assignment: the later result replaced the cached one before T2 was
+    // measured. TypeScript 7.2.0-dev.20261217.1 reports nothing: since microsoft/TypeScript#65754 the two comparisons no
+    // longer have one key.
     test.each([1, 8])(
-      "reports a wrong assignment to a type that points into a cycle of generic types, on %d threads",
+      "a wrong assignment to a type that points into a cycle of generic types is what tsc says it is, on %d threads",
       async threads => {
         using dir = project({
           "a.ts": `
@@ -8586,10 +8621,7 @@ export {};
 `,
         });
         const { stdout } = await check(dir, ["--threads", String(threads)]);
-        expect(stdout).toMatchInlineSnapshot(`
-        "a.ts(7,1): error TS2322: Type 'T2<1, number>' is not assignable to type 'T2<1, string>'.
-          Type 'number' is not assignable to type 'string'."
-      `);
+        expect(stdout).toBe("");
       },
     );
 
@@ -23438,6 +23470,42 @@ export {};
           Type 'undefined' is not assignable to type 'never'.
         a.ts(25,15): error TS2322: Type '"" | undefined' is not assignable to type 'never'.
           Type 'undefined' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    // Since microsoft/TypeScript#65754 a reference without type parameters has a generic key too, which an array literal and the
+    // array it is a clone of share, and the constraint of each type parameter of the source is read for the key.
+    test("the key of a comparison of type references is that of TypeScript 7.2", async () => {
+      using dir = project({
+        "a.ts": `// An array literal and the array that \`slice()\` returns have one key with a reference to a generic interface.
+interface Sliced<X> { slice(): Sliced<X>; length: string }
+export const generic: Sliced<0> = [];
+// An interface without type parameters and without \`this\` is no type reference: two keys.
+interface Plain { slice(): Plain; length: string }
+export const plain: Plain = [];
+`,
+        "b.ts": `// The constraint of \`T\` is read for the key of \`G<T>\` and any other type, which closes a cycle here.
+export {}
+interface G<X> { g: X }
+declare const c: boolean;
+function f<T extends ReturnType<typeof f>>(a: G<T>, b: { h: T }) {
+  return c ? a : b;
+}
+const probe: never = f(null!, null!);
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(3,14): error TS2322: Type 'never[]' is not assignable to type 'Sliced<0>'.
+          Types of property 'length' are incompatible.
+            Type 'number' is not assignable to type 'string'.
+        a.ts(6,14): error TS2322: Type 'never[]' is not assignable to type 'Plain'.
+          The types returned by 'slice(...).length' are incompatible between these types.
+            Type 'number' is not assignable to type 'string'.
+        b.ts(5,10): error TS7023: 'f' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.
+        b.ts(5,22): error TS2313: Type parameter 'T' has a circular constraint.
+        b.ts(8,7): error TS2322: Type 'any' is not assignable to type 'never'."
       `);
       expect(exitCode).toBe(1);
     });

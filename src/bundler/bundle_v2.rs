@@ -2346,7 +2346,8 @@ pub mod bv2_impl {
 
             // Marks the files that only `require.resolve()` reaches.
             // This cannot wait: the record of a copy, or of a split `import()`, loses its source index.
-            if has_require_resolve {
+            // With `--watch` they stay inputs: they are watched, so writing one would rebuild forever.
+            if has_require_resolve && self.bun_watcher.is_none() {
                 visitor.follows_require_resolve = false;
                 visitor.visited = DynamicBitSet::init_empty(self.graph.input_files.len())?;
                 visitor.visit::<false>(Index::RUNTIME, false);

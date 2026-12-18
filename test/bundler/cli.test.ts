@@ -876,6 +876,39 @@ describe.concurrent("output files", () => {
     expect(fs.readFileSync(join(String(dir), "index.css"), "utf8")).toBe(`a{top:0}`);
   });
 
+  // esbuild builds this once, since it does not watch what require.resolve() names.
+  test("--watch does not write a file that it watches for require.resolve()", async () => {
+    using dir = tempDir("output-files", {
+      "src/a.ts": `import "./both.js"; f(require.resolve("./both.js"));`,
+      "src/both.js": resolveWorker,
+      "src/worker.ts": `f();`,
+      "dist/a.js": `old();`,
+      "dist/worker.js": `old();`,
+    });
+    const read = (file: string) => fs.readFileSync(join(String(dir), file), "utf8");
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--watch", "src/a.ts", "src/worker.ts", "--outdir=dist"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const stdout = forEachLine(proc.stdout);
+    let line = stdout.next();
+    const first = await Promise.race([line, forEachLine(proc.stderr).next()]);
+    expect(first.value).toStartWith(`error: Refusing to overwrite input file "dist/worker.js"`);
+    expect(read("dist/worker.js")).toBe(`old();`);
+
+    fs.writeFileSync(join(String(dir), "src/both.js"), `edited();`);
+    // One write can start two builds, so the output is not read again once it is right.
+    let output = "";
+    while (!output.includes("edited()") && !(await line).done) {
+      output = read("dist/a.js");
+      line = stdout.next();
+    }
+    expect(output).toContain("edited()");
+  });
+
   test("a second build can replace the stylesheet that a plugin made up", async () => {
     using dir = tempDir("output-files", { "a.ts": `import "virtual";` });
     const setup = (build: Bun.PluginBuilder) => {

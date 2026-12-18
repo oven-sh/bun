@@ -57,6 +57,46 @@ fn careless(host: &Host, f: Item) -> Result<Item, Fault> {
     host.run(f, f)
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn reports_three(bits: usize) -> usize {
+    Item(bits).text(&Host(0)).map_or(3, |it| it.0)
+}
+
+fn handles_or_fails(host: &Host, f: Item, failed: &mut bool) -> Result<Item, Fault> {
+    if host.has_fault() {
+        return Err(Fault::Raised);
+    }
+    if host.run(f, f).is_err() {
+        *failed = true;
+    }
+    Ok(f)
+}
+
+fn drops_that(host: &Host, f: Item) -> Result<Item, Fault> {
+    let _ = handles_or_fails(host, f, &mut false);
+    host.run(f, f)
+}
+
+fn ping(host: &Host, n: u8) -> bool {
+    n > 0 && pong(host, n - 1) && host.is_stopping()
+}
+
+fn pong(host: &Host, n: u8) -> bool {
+    ping(host, n)
+}
+
+fn runs_after_ping(host: &Host, f: Item, n: u8) -> Result<Item, Fault> {
+    let _ = host.run(f, f);
+    ping(host, n);
+    host.run(f, f)
+}
+
+fn runs_after_pong(host: &Host, f: Item, n: u8) -> Result<Item, Fault> {
+    let _ = host.run(f, f);
+    pong(host, n);
+    host.run(f, f)
+}
+
 // Quiet from here on.
 
 fn careful(host: &Host, f: Item) -> Result<Item, Fault> {
@@ -143,6 +183,15 @@ fn asks_why(host: &Host, f: Item) -> Result<bool, Fault> {
 #[unsafe(no_mangle)]
 extern "C" fn reports_zero(host: &Host, bits: usize) -> usize {
     Item(bits).text(host).map_or(0, |it| it.0)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn reports_minus_one(bits: usize) -> i32 {
+    Item(bits).text(&Host(0)).map_or(-1, |_| 1)
+}
+
+fn raises_and_says_so(host: &Host, f: Item) -> Result<Item, Fault> {
+    Err(host.raise(f))
 }
 
 fn main() {}

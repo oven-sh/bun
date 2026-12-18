@@ -1625,6 +1625,8 @@ pub trait RequireOrImportMetaSource {
         id: u32,
         was_unwrapped_require: bool,
     ) -> RequireOrImportMeta;
+
+    fn is_namespace_object_live(&self, id: u32) -> bool;
 }
 
 fn is_identifier_or_numeric_constant_or_property_access(expr: &js_ast::Expr) -> bool {
@@ -7187,10 +7189,36 @@ pub(crate) mod __gated_printer {
             // In an import cycle the export may not be initialized yet, and then `typeof` throws too.
             debug_assert!(level.lt(Level::Conditional));
             self.print_whitespacer(ws!(b"(() => { try { return "));
-            self.print_expr(e.no, Level::Lowest, ExprFlag::none());
+            if self.may_be_schema(type_of.value, e.no) {
+                // class-transformer throws on a schema that has the name of its type, but type-graphql needs an enum.
+                self.print(br#"(v=>{for(var k in typeof v=="object"&&v)"#);
+                self.print(
+                    br#"if(typeof v[k]!="string"&&typeof v[k]!="number")return;return v})("#,
+                );
+                self.print_expr(e.no, Level::Comma, ExprFlag::none());
+                self.print(b")");
+            } else {
+                self.print_expr(e.no, Level::Lowest, ExprFlag::none());
+            }
             self.print_whitespacer(ws!(b" } catch {} })() ?? "));
             self.print_expr(e.yes, Level::NullishCoalescing, ExprFlag::none());
             true
+        }
+
+        /// Not if the bundle has the object of `namespace`: there, programs rely on getting any value.
+        fn may_be_schema(&self, namespace: Expr, dotted_type: Expr) -> bool {
+            use js_ast::symbol::Kind;
+            let follow = |it| Some(self.symbols().follow(self.import_ref(it)?));
+            let is_class_or_enum = (dotted_type.data.e_dot())
+                .and_then(|it| follow(self.import_member_binding(it.target, &it.name)?))
+                .and_then(|it| self.symbols().get_const(it))
+                .is_some_and(|it| matches!(it.kind, Kind::Class | Kind::TsEnum));
+            !is_class_or_enum
+                && (self
+                    .options
+                    .require_or_import_meta_source
+                    .zip(follow(namespace)))
+                .is_some_and(|(linker, it)| !linker.is_namespace_object_live(it.source_index()))
         }
 
         #[cold]

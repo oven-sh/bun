@@ -1381,6 +1381,38 @@ describe("bundler", () => {
       "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
     });
 
+    for (const minify of [false, true]) {
+      itBundled(`decorator_metadata/DottedTypeWithNameOfSchema${minify ? "Minified" : ""}`, {
+        files: {
+          ...entry(`
+            import { Models, Kept } from "./lib";
+            Object.keys(Kept).forEach(dec);
+            class A {
+              @dec schemas(a: Models.User, b: Models.Inner.User) {}
+              @dec others(a: Models.Service, b: Models.Role, c: Models.Level, d: Kept.User) {}
+            }
+          `),
+          "/lib.ts": `export * as Models from "./models"; export * as Kept from "./kept";`,
+          "/models.ts": /* ts */ `
+            export const User = { name: "schema", parse() {} };
+            export interface User { id: number }
+            export namespace Inner { export const User = { name: "schema", shape: {} }; export interface User { id: number } }
+            export const Service = class { static name = "class"; static options = {} };
+            export type Service = InstanceType<typeof Service>;
+            export enum Role { name = "enum", Admin = 1 }
+            export namespace Role { export function parse() {} }
+            export const Level = { name: "const", High: 1 } as const;
+            export type Level = "const";
+          `,
+          "/kept.ts": `export const User = { name: "kept", parse() {} }; export interface User { id: number }`,
+        },
+        minifySyntax: minify,
+        minifyWhitespace: minify,
+        minifyIdentifiers: minify,
+        run: { stdout: "Object,Object\nclass,enum,const,kept" },
+      });
+    }
+
     itBundled("decorator_metadata/DottedTypeOfImportStarWithDynamicExports", {
       files: {
         ...entry(`

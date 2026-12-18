@@ -1712,7 +1712,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let mut is_control_flow_dead = false;
             stmts.retain(|stmt| {
                 if is_control_flow_dead
-                    && !p.stmt_stops_block_level_fn(*stmt)
                     && !SideEffects::should_keep_stmt_in_dead_control_flow(*stmt, p.arena)
                 {
                     return false;

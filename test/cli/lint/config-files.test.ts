@@ -5545,6 +5545,19 @@ describe.concurrent("which tool's config files are used", () => {
     expect(chosen.stderr).not.toContain("No config file found");
     expect(chosen.exitCode).toBe(1);
     expect((await lint(files)).exitCode).toBe(1);
+    // oxlint comes with Vite+.
+    const vitePlus = await lint({ ...files, "package.json": dependsOn("vite-plus") });
+    expect(vitePlus.exitCode).toBe(0);
+  });
+
+  test("without a config file, oxlint's defaults leave out the React rules of Bun's defaults", async () => {
+    const hook = `import { useState } from "react";\nexport function App({ show }) {\n  if (show) useState(0);\n  return null;\n}\n`;
+    const found = await Promise.all(
+      [{}, { oxlint: "*" }, { "vite-plus": "*" }].map(devDependencies =>
+        lint({ "App.jsx": hook, "package.json": JSON.stringify({ dependencies: { react: "*" }, devDependencies }) }),
+      ),
+    );
+    expect(found.map(it => it.problems)).toEqual([["App.jsx:3:13 react-hooks/rules-of-hooks"], [], []]);
   });
 
   test("with an .eslintrc.json, --config with an oxlint config replaces it, and with an ESLint 8 config adds to it", async () => {

@@ -16,7 +16,7 @@ React runs an effect again, or recomputes a memoized value, only when something 
 
 The rule checks `useEffect`, `useLayoutEffect`, `useMemo`, `useCallback`, and `useImperativeHandle`. It also reports dependencies that do nothing, dependency lists it can't read, and an `async` function passed to an effect. You don't have to list values that never change between renders: a `setState` function, a `dispatch` from `useReducer`, a ref from `useRef`, and anything declared outside the component.
 
-This rule is on by default as a warning if your `package.json` depends on `react`.
+This rule is on by default as a warning if your `package.json` depends on `react`. If `package.json` also depends on `oxlint` or `vite-plus`, oxlint's defaults apply instead, and they leave this rule off.
 
 Most reports come with a suggestion that rewrites the array. `--fix` and `--fix-suggestions` don't apply it, because a new dependency changes when the effect runs. `--fix-dangerously` does.
 

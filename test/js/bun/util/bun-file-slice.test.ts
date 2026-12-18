@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { appendFileSync, closeSync, openSync, writeFileSync } from "node:fs";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
+import { mkfifo } from "mkfifo";
+import { appendFileSync, closeSync, openSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { join } from "node:path";
 
@@ -334,13 +335,113 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
   });
 });
 
+describe.each(["empty", "missing"])("a file that was %s when its size was asked for and has bytes by now", state => {
+  const mebibyte = 1024 * 1024;
+
+  function filled(dir: string, size: number) {
+    const path = join(dir, "source");
+    if (state === "empty") writeFileSync(path, "");
+    const file = Bun.file(path);
+    expect(file.size).toBe(0);
+    writeFileSync(path, Buffer.alloc(size, "a"));
+    return { file, grow: () => appendFileSync(path, Buffer.alloc(size, "b")) };
+  }
+
+  it.each<[string, (file: Bun.BunFile) => ReadableStream<Uint8Array>]>([
+    ["stream()", file => file.stream()],
+    ["Response.body", file => new Response(file).body!],
+  ])("%s ends where the file does when the stream is made", async (_, stream) => {
+    using dir = tempDir("bun-file-filled", {});
+    const { file, grow } = filled(String(dir), mebibyte);
+    const reader = stream(file).getReader();
+    let { value } = await reader.read();
+    expect(value!.length).toBeLessThan(mebibyte);
+    grow();
+    let length = 0;
+    while (value) {
+      length += value.length;
+      ({ value } = await reader.read());
+    }
+    expect(length).toBe(mebibyte);
+  });
+
+  it.each([false, true])("fetch() and Bun.serve() send it, grown after that: %p", async grows => {
+    using dir = tempDir("bun-file-filled", {});
+    let source = filled(String(dir), 3000);
+    await using server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        if (request.method === "PUT") return new Response(String((await request.bytes()).length));
+        const body = source.file.stream();
+        if (grows) source.grow();
+        return new Response(body, { headers: { "X-Name": "a" } });
+      },
+    });
+    const body = source.file.stream();
+    if (grows) source.grow();
+    expect(await (await fetch(server.url, { method: "PUT", body })).text()).toBe("3000");
+    using other = tempDir("bun-file-filled", {});
+    source = filled(String(other), 3000);
+    expect(await (await fetch(server.url)).bytes()).toHaveLength(3000);
+  });
+
+  it("a copy and a child get all of it", async () => {
+    using dir = tempDir("bun-file-filled", {});
+    const { file, grow } = filled(String(dir), 3000);
+    const [copied, passedOn] = [new Response(file.stream()), new Response(file.stream())];
+    grow();
+    expect(await Bun.write(join(String(dir), "target"), copied)).toBe(6000);
+    const script = "process.stdout.write(String(require('node:fs').readFileSync(0).length))";
+    const { stdout } = Bun.spawnSync({
+      cmd: [bunExe(), "-e", script],
+      env: bunEnv,
+      stdin: passedOn,
+      stderr: "inherit",
+    });
+    expect(stdout.toString()).toBe("6000");
+  });
+});
+
+describe("a size of 0 that is still right is no end", () => {
+  it.if(isLinux)("of a file in /proc", async () => {
+    const file = Bun.file("/proc/self/status");
+    expect(file.size).toBe(0);
+    expect(await Array.fromAsync(file.stream())).not.toBeEmpty();
+    expect(await Array.fromAsync(new Response(file).body!)).not.toBeEmpty();
+  });
+
+  it("of an empty file", async () => {
+    using dir = tempDir("bun-file-stays-empty", { source: "" });
+    const file = Bun.file(join(String(dir), "source"));
+    expect(file.size).toBe(0);
+    expect(await Array.fromAsync(file.stream())).toEqual([]);
+    expect(await Bun.readableStreamToText(new Response(file).body!)).toBe("");
+  });
+
+  it.skipIf(isWindows)("but a FIFO in its place is not waited for", async () => {
+    using dir = tempDir("bun-file-fifo", { source: "" });
+    const path = join(String(dir), "source");
+    const file = Bun.file(path);
+    expect(file.size).toBe(0);
+    unlinkSync(path);
+    mkfifo(path);
+    const writer = openSync(path, "r+");
+    try {
+      expect(await Array.fromAsync(file.stream())).toEqual([]);
+      expect(await Array.fromAsync(new Response(file).body!)).toEqual([]);
+    } finally {
+      closeSync(writer);
+    }
+  });
+});
+
 describe("HTMLRewriter rewrites a file in place", () => {
   const image = `<img src="a.png">${Buffer.alloc(47, " ")}`;
   const alt = Buffer.alloc(200, "x").toString();
   const rewritten = image.replace(">", ` alt="${alt}">`);
 
   // It stops by itself: without an end, it would fill the disk.
-  async function rewrite(kilobytes: number, response: string) {
+  async function rewrite(kilobytes: number, response: string, prepare = "") {
     const images = (kilobytes * 1024) / image.length;
     using dir = tempDir("rewritten-in-place", {
       "page.html": Buffer.alloc(kilobytes * 1024, image).toString(),
@@ -353,6 +454,7 @@ describe("HTMLRewriter rewrites a file in place", () => {
           },
         });
         const file = Bun.file("page.html");
+        ${prepare}
         await Bun.write("page.html", rewriter.transform(${response}));
       `,
     });
@@ -379,8 +481,27 @@ describe("HTMLRewriter rewrites a file in place", () => {
     for (const kilobytes of [300, 1024]) await rewrite(kilobytes, response);
   });
 
-  // One read takes it. On Windows a read takes less.
-  it.each([16, ...(isWindows ? [] : [200])])("%d KB are rewritten whole", async kilobytes => {
+  // The size that the program asked for is 0, and the page is written after that.
+  it.concurrent.each(["new Response(file)", "new Response(file.stream())"])(
+    "%s ends if the file was empty or missing when its size was asked for",
+    async response => {
+      for (const empty of [`fs.truncateSync("page.html")`, `fs.unlinkSync("page.html")`]) {
+        const prepare = `
+          const fs = require("node:fs");
+          const page = fs.readFileSync("page.html");
+          ${empty};
+          if (file.size !== 0) process.exit(4);
+          fs.writeFileSync("page.html", page);
+        `;
+        await rewrite(1024, response, prepare);
+        const text = await rewrite(16, response, prepare);
+        expect(text === Buffer.alloc(256 * rewritten.length, rewritten).toString()).toBe(true);
+      }
+    },
+  );
+
+  // One read takes it. On Windows a read takes no more than 64 KB.
+  it.each([16, 50, ...(isWindows ? [] : [64, 200])])("%d KB are rewritten whole", async kilobytes => {
     const text = await rewrite(kilobytes, "new Response(file)");
     const expected = Buffer.alloc(((kilobytes * 1024) / image.length) * rewritten.length, rewritten).toString();
     expect(text === expected).toBe(true);

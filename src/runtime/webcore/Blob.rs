@@ -4400,13 +4400,13 @@ pub(crate) fn is_slice_of_its_own(blob: &Blob) -> bool {
 }
 
 /// Where a stream of `blob` ends: not behind the size that somebody has asked for. It may be the `Content-Length`, and what is appended later
-/// can be made of what the stream has given, as when HTMLRewriter rewrites a file in place. A whole file of 0 bytes may have some by now, and
-/// those in /proc always say 0.
+/// can be made of what the stream has given, as when HTMLRewriter rewrites a file in place. A whole file that was empty or missing then may have
+/// some bytes by now, and the stream ends there. Those in /proc always say 0, which is no end.
 pub(crate) fn part_of_stream(blob: &Blob) -> SizeType {
-    match part_of_pipe(blob) {
-        0 if !blob.is_file_slice.get() => MAX_SIZE,
-        size => size,
+    if knows_size(blob) && blob.size.get() == 0 {
+        return (size_on_disk(blob).filter(|&size| size > 0)).unwrap_or(MAX_SIZE);
     }
+    part_of_pipe(blob)
 }
 
 /// How much of `blob` is read if its file is a pipe by now, whose end may never come: no more than the file had when somebody asked.

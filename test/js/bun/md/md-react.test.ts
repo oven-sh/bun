@@ -175,6 +175,21 @@ describe("Bun.markdown.react", () => {
     expect(el.props.children).toEqual(["Hello World"]);
   });
 
+  test("collapseWhitespace makes one space of a run of spaces and tabs", () => {
+    const md = "a    b *c*\td ![e\t f](u)\n";
+    const shape = (opts?: any) =>
+      children(md, undefined, opts)[0].props.children.map((c: any) => (typeof c === "string" ? c : [c.type, c.props]));
+    expect(shape({ collapseWhitespace: true })).toEqual([
+      "a ",
+      "b ",
+      ["em", { children: ["c"] }],
+      " ",
+      "d ",
+      ["img", { src: "u", alt: "e f" }],
+    ]);
+    expect(shape()).toEqual(["a    b ", ["em", { children: ["c"] }], "\td ", ["img", { src: "u", alt: "e\t f" }]]);
+  });
+
   test("default $$typeof is react.transitional.element", () => {
     const result: any = Markdown.react("# Hi\n");
     expect(result.$$typeof).toBe(REACT_TRANSITIONAL_SYMBOL);

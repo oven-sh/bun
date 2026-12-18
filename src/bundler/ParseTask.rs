@@ -122,7 +122,7 @@ pub struct Result<'a> {
     pub(crate) task: AnyTaskWithExtraContext,
     pub(crate) ctx: bun_ptr::ParentRef<BundleV2<'static>, bun_ptr::Mut>,
     pub(crate) value: ResultValue<'a>,
-    pub(crate) file_to_watch: Option<bun_sys::MaybeOwnedFile>,
+    pub(crate) is_on_disk: bool,
     /// This is used for native onBeforeParsePlugins to store
     /// a function pointer and context pointer to free the
     /// returned source code by the plugin. After `value`, which may borrow it.
@@ -2511,12 +2511,8 @@ pub mod parse_worker {
         let mut log = Log::init();
         debug_assert!(this.source_index.is_valid()); // forgot to set source_index
 
-        let mut file_to_watch = match this.contents_or_fd {
-            ContentsOrFd::Fd { file, .. } => {
-                file.unwrap_valid().map(bun_sys::MaybeOwnedFile::Borrowed)
-            }
-            ContentsOrFd::Contents(_) => None,
-        };
+        let mut is_on_disk =
+            matches!(this.contents_or_fd, ContentsOrFd::Fd { file, .. } if file.is_valid());
 
         let value: ResultValue = 'value: {
             let stage = core::mem::replace(&mut this.stage, ParseTaskStage::NeedsSourceCode);
@@ -2527,7 +2523,7 @@ pub mod parse_worker {
                         Ok(_) if log.has_errors() => Err(crate::Error::SyntaxError),
                         read => read,
                     };
-                    let entry = match read {
+                    let mut entry = match read {
                         Ok(entry) => entry,
                         Err(e) => {
                             break 'value ResultValue::Err(ResultError {
@@ -2540,6 +2536,9 @@ pub mod parse_worker {
                         }
                     };
 
+                    // Closed before the parse: Windows may refuse to put another file in the place of one that is open.
+                    entry.file = entry.file.map(|_| bun_sys::MaybeOwnedFile::INVALID);
+
                     if crate::ThreadPool::uses_io_pool() {
                         this.stage = ParseTaskStage::NeedsParse(entry);
                         ctx.graph.pool().schedule_inside_thread_pool(this);
@@ -2549,8 +2548,7 @@ pub mod parse_worker {
                 }
             };
 
-            // Without a watcher, a file that the task opened closes here.
-            file_to_watch = entry.file.filter(|_| ctx.bun_watcher.is_some());
+            is_on_disk = entry.file.is_some();
 
             let (bump, contents) = (worker.arena(), entry.contents);
             match run_with_source_code(
@@ -2603,7 +2601,7 @@ pub mod parse_worker {
             // `ExternalFreeFunction`
             // doesn't derive `Copy`, so move it out (task is consumed here).
             external: core::mem::take(&mut this.external_free_function),
-            file_to_watch,
+            is_on_disk,
         });
         // Before the post: the bundle can then finish and free what the task borrows.
         drop(this);

@@ -31,11 +31,6 @@ bun_core::define_scoped_log!(log, watcher, visible);
 
 pub const MAX_COUNT: usize = 128;
 
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
-pub const REQUIRES_FILE_DESCRIPTORS: bool = true;
-#[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
-pub const REQUIRES_FILE_DESCRIPTORS: bool = false;
-
 /// True if events match watch items by path, so an item keeps working after its file is deleted
 /// and recreated.
 pub const WATCHES_BY_PATH: bool = cfg!(windows);
@@ -679,41 +674,14 @@ impl Watcher {
     }
 
     /// Closes `file` unless the watchlist keeps it.
-    pub fn add_file(
-        &self,
-        file: Option<File>,
-        file_path: &[u8],
-        hash: HashType,
-    ) -> sys::Result<()> {
-        self.add_file_with(file, file_path, copy_path, hash)
-    }
-
-    /// [`Self::add_file`] without the copy of the path.
-    pub fn add_file_static(
-        &self,
-        file: Option<File>,
-        file_path: &'static [u8],
-        hash: HashType,
-    ) -> sys::Result<()> {
-        self.add_file_with(file, file_path, Cow::Borrowed, hash)
-    }
-
-    fn add_file_with<'a>(
-        &self,
-        file: Option<File>,
-        file_path: &'a [u8],
-        to_static: fn(&'a [u8]) -> Cow<'static, [u8]>,
-        hash: HashType,
-    ) -> sys::Result<()> {
-        // Windows may refuse to put another file in the place of one that is open, and inotify does not report that it was deleted.
-        let file = file.filter(|_| REQUIRES_FILE_DESCRIPTORS);
+    fn add_file(&self, file: Option<File>, file_path: &[u8], hash: HashType) -> sys::Result<()> {
         let file = file.map(CloseOnDrop::from);
         let state = &mut *self.state.lock();
         if state.index_of(hash).is_some() {
             return Ok(());
         }
 
-        self.append_file(state, file, file_path, to_static, hash)
+        self.append_file(state, file, file_path, copy_path, hash)
     }
 
     /// Stops watching the item with `hash` after the next change, unless `add_directory` is called for it before that.

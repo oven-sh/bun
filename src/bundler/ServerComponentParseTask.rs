@@ -97,7 +97,7 @@ fn task_callback_wrap(thread_pool_task: *mut ThreadPoolTask) {
         task: Default::default(),
         value,
         external: ExternalFreeFunction::NONE,
-        file_to_watch: None,
+        is_on_disk: false,
     });
     parse_task::parse_worker::post_result(result);
 }

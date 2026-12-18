@@ -3141,7 +3141,8 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
     fn is_at_end_of_word(&mut self) -> bool {
         const END: &[u8] = b" \t\r\n;|&<>()`";
         self.peek().is_none_or(|next| {
-            !next.escaped && u8::try_from(next.char).is_ok_and(|char| END.contains(&char))
+            !next.escaped
+                && u8::try_from(next.char).is_ok_and(|char| strings::contains_char(END, char))
         })
     }
 

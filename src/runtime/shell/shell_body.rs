@@ -17,7 +17,6 @@ use bun_ptr::RefPtr;
 use bun_simdutf_sys::simdutf;
 use bun_sys::{self as sys, SystemError};
 
-use crate::webcore::blob::is_file_slice;
 use crate::webcore::body::{self, Body};
 use crate::webcore::response::Response;
 
@@ -334,7 +333,7 @@ pub(crate) fn handle_template_value(
 
         if let Some(blob) = template_value.as_class_ref::<crate::webcore::Blob>() {
             // A path would be the whole file, so this is `< ${new Response(slice)}`.
-            if is_stdin && is_file_slice(&blob) {
+            if is_stdin && blob.is_file_slice.get() {
                 let body = Body::new(body::Value::Blob(blob.dupe()));
                 let response = Response::init(Default::default(), body, BunString::EMPTY, false);
                 return handle_template_value(

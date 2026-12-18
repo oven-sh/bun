@@ -343,7 +343,7 @@ impl PendingValue {
         // Two Blobs over a pipe, a tty, or any fd would compete for its bytes,
         // so a stream over such a file stays teed.
         if let webcore::readable_stream::Source::File(reader) = stream.source().get() {
-            let webcore::file_reader::Lazy::Blob { store, .. } = reader.lazy.get() else {
+            let webcore::file_reader::Lazy::Blob(store) = reader.lazy.get() else {
                 return None;
             };
             if !blob::store_reads_repeatably(store) {

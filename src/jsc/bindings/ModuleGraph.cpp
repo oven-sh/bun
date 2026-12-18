@@ -165,6 +165,37 @@ JSMap* requireMapOf(Zig::GlobalObject* globalObject, JSModuleGraph* graph)
     return graph ? graph->requireMap() : globalObject->requireMap();
 }
 
+Zig::BunPlugin::OnLoad::KeysOfFileURLs& keysOfFileURLsOf(Zig::GlobalObject* globalObject, JSModuleGraph* graph)
+{
+    return graph ? graph->keysOfFileURLs : globalObject->onLoadPlugins.keysOfFileURLs;
+}
+
+Zig::BunPlugin::OnLoad::AnswersForImports& answersForImportsOf(Zig::GlobalObject* globalObject, JSModuleGraph* graph)
+{
+    return graph ? graph->answersForImports : globalObject->onLoadPlugins.answersForImports;
+}
+
+void forgetAnswerForImport(Zig::GlobalObject* globalObject, JSModuleGraph* graph, const String& key)
+{
+    auto& answers = answersForImportsOf(globalObject, graph);
+    if (answers.isEmpty())
+        return;
+    JSCell* owner = graph ? static_cast<JSCell*>(graph) : globalObject;
+    Locker locker { owner->cellLock() };
+    answers.remove(key);
+}
+
+void forgetAnswerOfEvaluatedModule(Zig::GlobalObject* globalObject, JSModuleGraph* graph, const String& key)
+{
+    auto& answers = answersForImportsOf(globalObject, graph);
+    auto found = answers.find(key);
+    if (found != answers.end() && found->value.askedByRequire) {
+        found->value.hasRun = true;
+        return;
+    }
+    forgetAnswerForImport(globalObject, graph, key);
+}
+
 void throwIfModuleGraphDisposed(JSGlobalObject* globalObject, ThrowScope& scope, JSModuleGraph* graph)
 {
     if (graph && graph->disposed())
@@ -620,6 +651,8 @@ void JSModuleGraph::visitChildrenImpl(JSCell* cell, Visitor& visitor)
         visitor.appendUnbarriered(wrapper);
     for (auto& [executable, key] : thisObject->m_moduleExecutables)
         visitor.appendUnbarriered(executable);
+    for (auto& kept : thisObject->answersForImports.values())
+        visitor.append(kept.answer);
 }
 DEFINE_VISIT_CHILDREN(JSModuleGraph);
 
@@ -697,6 +730,10 @@ void JSModuleGraph::dispose(Zig::GlobalObject* globalObject)
 
 void JSModuleGraph::clearRegistry()
 {
+    {
+        Locker locker { cellLock() };
+        answersForImports.clear();
+    }
     if (!disposed())
         m_loader->clearAll();
 }

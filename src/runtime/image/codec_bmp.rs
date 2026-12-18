@@ -29,7 +29,7 @@ pub(crate) struct Header {
 /// to size and locate the pixel array. Everything is little-endian.
 pub(crate) fn parse_header(b: &[u8]) -> Result<Header, codecs::Error> {
     // BITMAPFILEHEADER(14) + at least BITMAPINFOHEADER(40).
-    if b.len() < 54 || b[0] != b'B' || b[1] != b'M' {
+    if b.len() < 54 || !matches!(b, [b'B', b'M', ..]) {
         return Err(codecs::Error::DecodeFailed);
     }
     let pix_off = u32::from_le_bytes(bytes_at(b, 10));

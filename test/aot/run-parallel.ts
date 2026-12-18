@@ -1074,7 +1074,8 @@ async function measureGrowth(
   const passes = isCounted ? Math.max(1, Math.round(growth!.passes / 8)) : growth!.passes;
   const counted = `${executable}.instructions`;
   const take = async (size: number): Promise<{ output: Output; taken: number }> => {
-    const sized = { ...env, SIZE: String(size), PASSES: String(passes) };
+    // How much the collector's helper threads count hangs on how busy the machine is.
+    const sized = { BUN_JSC_numberOfGCMarkers: "1", ...env, SIZE: String(size), PASSES: String(passes) };
     if (isCounted && !countsInstructions) {
       const run = await withSlot(() => measureHere(cwd, [executable], timeLimit([executable]) * 1000, sized));
       const output = {

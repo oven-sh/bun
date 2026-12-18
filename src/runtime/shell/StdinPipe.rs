@@ -9,9 +9,7 @@ use crate::node::PathOrFileDescriptor;
 use crate::shell::builtin::Builtin;
 use crate::shell::interpreter::{NodeId, ShellInterpreter};
 use crate::shell::states::cmd::JsRedirect;
-use crate::webcore::blob::store::{self, Data};
-use crate::webcore::blob::{Blob, is_file_slice, resolve_file_path};
-use crate::webcore::file_reader::Lazy;
+use crate::webcore::blob::{check_file_opens, locate_file_slice};
 use crate::webcore::file_sink::FileSink;
 use crate::webcore::{ReadableStream, body};
 
@@ -33,40 +31,39 @@ impl StdinPipe {
         let Some(body) = body::Value::from_request_or_response(object) else {
             return Ok(None);
         };
-        // SAFETY: the script's object keeps its body alive, and no script runs while it is borrowed.
-        let body = unsafe { &mut *body };
         if !redirect.stdin() {
             return Ok(None);
         }
+        // SAFETY: the script's object keeps its body alive, and no script runs while it is borrowed.
+        let body = unsafe { &mut *body };
         body.to_blob_if_possible();
         let body::Value::Blob(blob) = body else {
             return Ok(None);
         };
-        let Some(PathOrFileDescriptor::Path(path)) = file_of(blob).map(|file| &file.pathlike)
+        if !blob.is_file_slice.get() {
+            return Ok(None);
+        }
+        let Some(written) = blob.store().cloned() else {
+            return Ok(None);
+        };
+        interp.with_mut(|interp| locate_file_slice(blob, Builtin::shell(interp, cmd).cwd()));
+        let opens = blob
+            .store()
+            .map(|store| check_file_opens(store.data.as_file()));
+        let (Some(Err(err)), PathOrFileDescriptor::Path(path)) =
+            (opens, &written.data.as_file().pathlike)
         else {
             return Ok(None);
         };
-        let written = path.slice().to_vec();
-        let located = blob.dupe();
-        interp.with_mut(|interp| {
-            resolve_file_path(&located, Builtin::shell(interp, cmd).cwd());
-        });
-        if !is_file_slice(&located) {
-            return Ok(None);
-        }
-        *blob = located;
-        let Some(Err(err)) = file_of(blob).map(Lazy::open_file_blob) else {
-            return Ok(None);
-        };
         let message = err.to_shell_system_error().message;
-        let (message, written) = (
-            bstr::BStr::new(message.byte_slice()),
-            bstr::BStr::new(&written),
-        );
-        Ok(Some(format!("bun: {message}: {written}")))
+        let message = bstr::BStr::new(message.byte_slice());
+        Ok(Some(format!(
+            "bun: {message}: {}",
+            bstr::BStr::new(path.slice())
+        )))
     }
 
-    /// Also returns the command's end. `None` if `body` has its bytes at hand. A file counts unless `streams_files`, and a slice of one never does.
+    /// Also returns the command's end. `None` if `body` has its bytes at hand. A file counts unless `streams_files`.
     pub(crate) fn open(
         interp: &ShellInterpreter,
         global: &JSGlobalObject,
@@ -77,13 +74,11 @@ impl StdinPipe {
         let context = (interp.context.get()).and_then(|id| vm.graph_context(id));
         let cx = global.js_thread(context.unwrap_or_else(|| vm.root_context()));
         let mut stream = body.stream_unless_at_hand(&cx)?;
-        if let body::Value::Blob(blob) = body {
-            if is_file_slice(blob) {
-                let slice = ReadableStream::from_blob_copy_ref(&cx, &body.use_(), 0)?;
-                stream = ReadableStream::from_js(slice, global)?;
-            } else if streams_files && (blob.needs_to_read_file() || blob.is_s3()) {
-                stream = ReadableStream::from_js(body.to_readable_stream(&cx)?, global)?;
-            }
+        if streams_files
+            && let body::Value::Blob(blob) = body
+            && (blob.needs_to_read_file() || blob.is_s3())
+        {
+            stream = ReadableStream::from_js(body.to_readable_stream(&cx)?, global)?;
         }
         let Some(mut stream) = stream else {
             return Ok(None);
@@ -141,13 +136,6 @@ impl StdinPipe {
         let promise = done.as_any_promise()?;
         (promise.status() == Status::Rejected && !self.sink.reader_closed())
             .then(|| promise.result(global.vm()))
-    }
-}
-
-fn file_of(blob: &Blob) -> Option<&store::File> {
-    match &blob.store()?.data {
-        Data::File(file) => Some(file),
-        _ => None,
     }
 }
 

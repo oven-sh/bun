@@ -6,6 +6,7 @@ use crate::node::types::Flavor;
 // `bun.jsc.WebCore` lives in this crate (not `bun_jsc`); alias so the body can
 // say `webcore::ReadableStream` / `webcore::body::Value`.
 use crate::webcore;
+use crate::webcore::blob::PartForChild;
 use crate::webcore::blob::store::Data as StoreData;
 use crate::webcore::node_types::{PathLike, PathOrFileDescriptor};
 
@@ -50,6 +51,10 @@ pub(crate) enum Stdio {
     SocketFd,
     Ipc,
     ReadableStream(webcore::ReadableStream),
+    /// Opened for the child, as its stdin.
+    OwnedFd(sys::File),
+    /// A slice of a file that Bun streams to the child itself. `subprocess.stdin` is `undefined`, as for a whole file.
+    FileSlice(webcore::ReadableStream),
 }
 
 // These live at module scope and callers reference them as `stdio::Result` etc.
@@ -218,12 +223,15 @@ impl Stdio {
                 out: d.out,
                 to: d.to,
             }),
-            Self::Capture | Self::Pipe | Self::ReadableStream(_) => SpawnOptionsStdio::Buffer,
+            Self::Capture | Self::Pipe | Self::ReadableStream(_) | Self::FileSlice(_) => {
+                SpawnOptionsStdio::Buffer
+            }
             Self::SocketFd => SpawnOptionsStdio::SocketFd,
             Self::Ipc => SpawnOptionsStdio::Ipc,
             Self::Fd(fd) => SpawnOptionsStdio::Pipe(*fd),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Self::Memfd(memfd) => SpawnOptionsStdio::Pipe(memfd.handle()),
+            Self::OwnedFd(file) => SpawnOptionsStdio::Pipe(file.handle()),
             Self::Path(pathlike) => {
                 SpawnOptionsStdio::Path(pathlike.slice().to_vec().into_boxed_slice())
             }
@@ -235,7 +243,11 @@ impl Stdio {
 
     pub(crate) fn is_piped(&self) -> bool {
         match self {
-            Self::Capture | Self::Blob(_) | Self::Pipe | Self::ReadableStream(_) => true,
+            Self::Capture
+            | Self::Blob(_)
+            | Self::Pipe
+            | Self::ReadableStream(_)
+            | Self::FileSlice(_) => true,
             Self::Ipc => cfg!(windows),
             _ => false,
         }
@@ -466,33 +478,32 @@ impl Stdio {
         flavor: Flavor,
         cwd: &[u8],
     ) -> JsResult<()> {
+        let global = cx.global();
         let webcore::blob::Any::Blob(slice) = &blob else {
-            return self.extract_blob(cx.global(), blob, i);
+            return self.extract_blob(global, blob, i);
         };
-        let slice = &slice.dupe();
-        webcore::blob::resolve_file_path(slice, cwd);
-        let Some(StoreData::File(file)) = slice.store().map(|store| &store.data) else {
-            return self.extract_blob(cx.global(), blob, i);
-        };
-        if i != 0 || !webcore::blob::is_file_slice(slice) {
-            return self.extract_blob(cx.global(), blob, i);
+        if i == 0 {
+            webcore::blob::locate_file_slice(slice, cwd);
         }
-        // The child can't tell a file that can't be opened from an empty one.
-        let opened = webcore::file_reader::Lazy::open_file_blob(file)
-            .map_err(|err| cx.global().throw_value(err.to_js(cx.global())))?;
-        if flavor == Flavor::Async {
-            let stream = webcore::ReadableStream::from_blob_copy_ref(cx, slice, 0)?;
-            if let Some(stream) = webcore::ReadableStream::from_js(stream, cx.global())? {
-                *self = Stdio::ReadableStream(stream);
+        let Some(part) = (i == 0)
+            .then(|| webcore::blob::part_for_child(slice, flavor))
+            .flatten()
+        else {
+            return self.extract_blob(global, blob, i);
+        };
+        match part.map_err(|err| global.throw_value(err.to_js(global)))? {
+            PartForChild::Bytes(bytes) => {
+                return self.extract_blob(global, webcore::blob::Any::from_owned_slice(bytes), i);
             }
-            return Ok(());
+            PartForChild::Pipe(pipe) => *self = Stdio::OwnedFd(pipe),
+            PartForChild::Stream => {
+                let stream = webcore::ReadableStream::from_blob_copy_ref(cx, slice, 0)?;
+                *self = match webcore::ReadableStream::from_js(stream, global)? {
+                    Some(stream) => Stdio::FileSlice(stream),
+                    None => Stdio::Ignore,
+                };
+            }
         }
-        let bytes = read_slice(&opened.file, slice)
-            .map_err(|err| cx.global().throw_value(err.to_js(cx.global())))?;
-        *self = match bytes.is_empty() {
-            true => Stdio::Ignore,
-            false => Stdio::Blob(webcore::blob::Any::from_owned_slice(bytes)),
-        };
         Ok(())
     }
 
@@ -572,26 +583,5 @@ impl Stdio {
 
         *self = Stdio::Blob(blob);
         Ok(())
-    }
-}
-
-/// Does not move the position of a descriptor that is shared with the script. The size of a file in `/proc` is 0.
-fn read_slice(file: &sys::File, slice: &webcore::Blob) -> sys::Result<Vec<u8>> {
-    let start = slice.offset.get() as u64;
-    let limit = slice.sliced_size() as u64;
-    let size = sys::fstat(file.fd())?.st_size as u64;
-    let mut expected = size.saturating_sub(start);
-    let mut bytes = Vec::new();
-    loop {
-        let len = bytes.len();
-        let more = (limit - len as u64).min(expected.max(4096)) as usize;
-        bytes.try_reserve(more).map_err(|_| sys::Error::oom())?;
-        bytes.resize(len + more, 0);
-        let read = sys::pread(file.fd(), &mut bytes[len..], (start + len as u64) as i64)?;
-        bytes.truncate(len + read);
-        if read == 0 {
-            return Ok(bytes);
-        }
-        expected = expected.saturating_sub(read as u64);
     }
 }

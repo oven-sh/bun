@@ -888,13 +888,45 @@ describe("lex shell", () => {
       expect(lexed(source)).toEqual([...echo, ...expected]);
     });
 
-    // An interpolated value is data. It cannot name the variable of a `${` that the script text opens.
+    // `eat_braced_param` reads only `{NAME}` and `{0}`..`{9}`. It reads nothing of any other body, so the `$` is
+    // text and the arms that lexed the rest before still lex it. These rows say what this lexer change leaves
+    // alone. They do not say what Bun Shell is to do with these forms.
+    const unread = (...body: object[]) => [{ Text: "$" }, { BraceBegin: {} }, ...body];
     test.each([
-      ["a name after ${", () => lex`echo ${{ raw: "${" }}${"FOO"}}`],
-      ["the rest of a name", () => lex`echo ${{ raw: "${FO" }}${"O"}}`],
-      ["a name from a file path", () => lex`echo ${{ raw: "${FO" }}${Bun.file("O")}}`],
-    ])("an interpolated value is not %s", (_name, tokens) => {
-      expect(JSON.parse(tokens()).map((token: object) => Object.keys(token)[0])).not.toContain("Var");
+      ["an empty body", "echo ${}", [...unread(), { BraceEnd: {} }, { Eof: {} }]],
+      ["two digits", "echo ${10}", [...unread({ Text: "10" }), { BraceEnd: {} }, { Eof: {} }]],
+      ["a digit and then a letter", "echo ${1a}", [...unread({ Text: "1a" }), { BraceEnd: {} }, { Eof: {} }]],
+      ["an operator after the name", "echo ${FOO:-x}", [...unread({ Text: "FOO:-x" }), { BraceEnd: {} }, { Eof: {} }]],
+      ["a `#` before the name", "echo ${#FOO}", [...unread({ Text: "#FOO" }), { BraceEnd: {} }, { Eof: {} }]],
+      [
+        "a space before the name",
+        "echo ${ FOO}",
+        [...unread({ Delimit: {} }, { Text: "FOO" }), { BraceEnd: {} }, { Eof: {} }],
+      ],
+      ["a name that is not ASCII", "echo ${É}", [...unread({ Text: "É" }), { BraceEnd: {} }, { Eof: {} }]],
+      ["no `}` before the end of the script", "echo ${FOO", [...unread({ Text: "FOO" }), { Delimit: {} }, { Eof: {} }]],
+      ["an escaped `}`", "echo ${FOO\\}", [...unread({ Text: "FOO}" }), { Delimit: {} }, { Eof: {} }]],
+      [
+        "an operator after the name, in double quotes",
+        'echo "${FOO:-x}"',
+        [{ DoubleQuotedText: "$" }, { DoubleQuotedText: "{FOO:-x}" }, { Eof: {} }],
+      ],
+    ])("not read: %s", (_name, source, expected) => {
+      expect(lexed(source)).toEqual([...echo, ...expected]);
+    });
+
+    // An interpolated value is data. It cannot name the variable of a `${` that the script text opens: the `$`
+    // stays text, and the value is a `Text` of its own after the text of the script.
+    test.each([
+      ["a name after ${", () => lex`echo ${{ raw: "${" }}${"FOO"}}`, [{ Text: "FOO" }]],
+      ["the rest of a name", () => lex`echo ${{ raw: "${FO" }}${"O"}}`, [{ Text: "FO" }, { Text: "O" }]],
+      [
+        "the rest of a name, from a file path",
+        () => lex`echo ${{ raw: "${FO" }}${Bun.file("O")}}`,
+        [{ Text: "FO" }, { Text: "O" }],
+      ],
+    ])("an interpolated value is not %s", (_name, tokens, body) => {
+      expect(JSON.parse(tokens())).toEqual([...echo, ...unread(...body), { BraceEnd: {} }, { Eof: {} }]);
     });
     test("an interpolated value after a closed ${NAME} is still plain text", () => {
       expect(JSON.parse(lex`echo ${{ raw: "${FOO}" }}${"bar"} {a${"b"},c}`)).toEqual([

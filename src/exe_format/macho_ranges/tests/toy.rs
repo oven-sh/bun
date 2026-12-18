@@ -7,7 +7,7 @@ use crate::elf_program_headers::tests::toy_byte;
 use crate::macho_ranges::*;
 use crate::macho_types::{
     DYLD_CHAINED_PTR_START_NONE, PROT, dyld_chained_fixups_header, dyld_chained_starts_in_segment,
-    vm_prot_t,
+    load_command, vm_prot_t,
 };
 
 pub(super) const PAGE: u64 = CUT_ALIGNMENT;
@@ -27,6 +27,7 @@ pub(super) const TRIM_TABLE_SECTION_INDEX: usize = 4;
 pub(super) const BSS_SECTION_INDEX: usize = 1;
 pub(super) const TOY_SECTION_COUNT: usize = 11;
 const FILLER_SECTION_SIZE: u64 = 16;
+const SEGMENT_NAME_OFFSET: usize = size_of::<load_command>();
 const TEXT_ORDINAL: u8 = 1;
 const CSTRING_ORDINAL: u8 = 3;
 const DATA_CONST_ORDINAL: u8 = 8;

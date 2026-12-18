@@ -2,18 +2,26 @@
 //! [`check_before`]. `bun build --check` and `Bun.build({ check: true })` run the check during
 //! bundling, after the bundler has read every file ([`check_for_build_command`],
 //! [`check_for_bun_build`]).
+//!
+//! A project's content mappers are programs from its `node_modules`. A check only runs them if the person who ran the
+//! command typed `--runExternalCode` ([`is_allowed_to_run_code`]), or if the caller of `Bun.build` passed
+//! `check: { runExternalCode: true }`.
 
 use super::short_run;
 use bstr::BStr;
 
+use super::content_mapper_process::{KillSwitch, Programs};
 use bun_bundler::options::{TypeChecked, loaders_from_transform_options};
 use bun_clap as clap;
 use bun_core::{Global, Output, ZStr, env_var};
 use bun_options_types::context::ContextData;
 use bun_options_types::schema::api::TransformOptions;
 use bun_paths::Path;
+use bun_sema::resolve::CaseSensitivity;
 use bun_sema_driver::format::{self, Layout, Style};
-use bun_sema_driver::host::{AlreadyRead, BeforeRead, Provided, check_entry_point_dirs};
+use bun_sema_driver::host::{
+    AlreadyRead, BeforeRead, ContentMappers, Provided, check_entry_point_dirs,
+};
 use bun_sema_driver::{
     Category, CommandLine, CompilerOption, Diagnostic, FlagError, PlanOptions, Progress,
     RejectedFlag, Report, Request, ScriptKind,
@@ -30,7 +38,9 @@ mod declarations;
 mod typed_files;
 
 pub(crate) use declarations::{
-    DeclarationFile, check_and_emit_declarations, take_declaration_files, take_module_types,
+    DeclarationFile, Origin, check_and_emit_declarations,
+    check_and_emit_declarations_for_build_command, check_and_emit_declarations_with_external_code,
+    declaration_file_beside, take_declaration_files, take_module_types,
 };
 pub(crate) use typed_files::{
     CompilerOptions, TypedFilesRequest, WrittenJavaScript, typed_files_for_build,
@@ -49,6 +59,9 @@ struct Options {
     /// `--all`: never group identical errors.
     all: bool,
     timing: bool,
+    force: bool,
+    /// `--runExternalCode`. See `is_allowed_to_run_code`.
+    runs_external_code: bool,
     /// `--no-follow-imports`
     only_named_files: bool,
     aot: bool,
@@ -56,6 +69,14 @@ struct Options {
     code_generation_flag: Option<&'static [u8]>,
     defines: Vec<&'static [u8]>,
     trim: bool,
+    mode: Mode,
+}
+
+#[derive(Default, PartialEq)]
+enum Mode {
+    #[default]
+    Production,
+    Development,
 }
 
 fn usage_error(args: core::fmt::Arguments<'_>) -> ! {
@@ -67,14 +88,23 @@ fn usage_error(args: core::fmt::Arguments<'_>) -> ! {
 const PROJECT: &[clap::Param<clap::Help>] = &[clap::param!(
     "-p, --project/--tsconfig-override <path>  Path to a tsconfig.json or its directory"
 )];
-/// Only listed for `--help`. It's parsed as a compiler option.
-const PRETTY: &[clap::Param<clap::Help>] = &[clap::param!(
-    "--pretty <bool>?   Show source code around each error <d>(default in a terminal)<r>"
-)];
+/// Only listed for `--help`. They're parsed as compiler options.
+const LIKE_TSC: &[clap::Param<clap::Help>] = &[
+    clap::param!(
+        "--pretty <bool>?   Show source code around each error <d>(default in a terminal)<r>"
+    ),
+    clap::param!(
+        "-i, --incremental  Save the results, and next time check only what a change affects"
+    ),
+    clap::param!(
+        "--runExternalCode  Run the programs from <b>node_modules<r> that <b>contentMappers<r> in tsconfig.json lists"
+    ),
+];
 const OTHERS: &[clap::Param<clap::Help>] = &[
     clap::param!(
         "-b, --build        Check the projects in <b>references<r> too, like <b>tsc -b<r>"
     ),
+    clap::param!("-f, --force        Check every file, whatever an incremental check has saved"),
     clap::param!(
         "--no-pretty        One line per error, like <b>tsc --pretty false<r> <d>(default when piped)<r>"
     ),
@@ -87,13 +117,16 @@ const OTHERS: &[clap::Param<clap::Help>] = &[
     ),
     clap::param!("--timing           Print load and check times, and the slowest files"),
     clap::param!(
-        "--aot              Also report the errors <b>bun compile<r> would report for these entry points"
+        "--aot              (EXPERIMENTAL) Also report the errors <b>bun compile<r> would report for these entry points"
     ),
     clap::param!(
         "--explain <report>?...  With --aot: list the code that would compile to a slow path and how to fix it, worst first. Other reports: <b>guards<r>, <b>json<r>, <b>trim<r>"
     ),
     clap::param!(
         "--define <k=v>...  With --aot: substitute k with v while parsing, like <b>bun compile --define<r>"
+    ),
+    clap::param!(
+        "--development      With --aot: check a development build, like <b>bun compile --development<r>"
     ),
     clap::param!("--disallow-code-generation-from-strings <level>?"),
     clap::param!("--trim"),
@@ -108,7 +141,8 @@ const OTHERS: &[clap::Param<clap::Help>] = &[
     clap::param!("--no-emit"),
     clap::param!("<POS>..."),
 ];
-pub(crate) const PARAMS: &[clap::Param<clap::Help>] = clap::concat_params!(PROJECT, PRETTY, OTHERS);
+pub(crate) const PARAMS: &[clap::Param<clap::Help>] =
+    clap::concat_params!(PROJECT, LIKE_TSC, OTHERS);
 /// Compiler options aren't in the table. See `unknown_long_flags_are_positional`.
 static TABLE: &clap::ConvertedTable =
     clap::comptime_table!(clap::concat_params!(PROJECT, OTHERS), cold);
@@ -142,7 +176,7 @@ fn parse(args: &[&ZStr]) -> Options {
     let parsed = match parsed {
         Ok(parsed) => parsed,
         Err(err) => {
-            let _ = diagnostic.report(Output::error_writer(), err);
+            diagnostic.report(Output::error_writer(), err);
             bun_core::note!("run 'bun check --help' for more information");
             Global::exit(1);
         }
@@ -166,12 +200,17 @@ fn parse(args: &[&ZStr]) -> Options {
     let mut options = Options {
         all: parsed.flag(b"--all"),
         timing: parsed.flag(b"--timing"),
+        force: parsed.flag(b"--force"),
         only_named_files: parsed.flag(b"--no-follow-imports"),
         aot: parsed.flag(b"--aot"),
         explain: parsed.options(b"--explain").to_vec(),
         code_generation_flag: parsed.option(b"--disallow-code-generation-from-strings"),
         defines: parsed.options(b"--define").to_vec(),
         trim: parsed.flag(b"--trim"),
+        mode: match parsed.flag(b"--development") {
+            true => Mode::Development,
+            false => Mode::Production,
+        },
         ..Default::default()
     };
     if !options.aot {
@@ -228,11 +267,55 @@ fn parse(args: &[&ZStr]) -> Options {
         true => Some(false),
         false => bun_sema_driver::tristate(&command_line.compiler_options, b"pretty"),
     };
+    options.runs_external_code = command_line.runs_external_code && is_allowed_to_run_code(args, 0);
     if options.aot {
         compile_check::check_arguments(&command_line);
     }
     options.command_line = command_line;
     options
+}
+
+/// True if the person who ran the command typed `--runExternalCode` among the command's own flags. `args` is the end of
+/// the command line: what follows `check`, or for another command what follows the name of the program. The last
+/// `passed_on` arguments belong to the script that the command runs.
+/// The parsers of the command line also count what `BUN_OPTIONS` has, for `bun check` after a word that reads like the
+/// command, as in `--env-file check --runExternalCode`.
+pub(crate) fn is_allowed_to_run_code(args: &[&ZStr], passed_on: usize) -> bool {
+    // The arguments from `BUN_OPTIONS` follow the name of the program.
+    let typed = (bun_core::argv().len()).saturating_sub(1 + bun_core::bun_options_argc());
+    let typed = &args[args.len().saturating_sub(typed)..];
+    let own = &typed[..typed.len().saturating_sub(passed_on)];
+    (own.iter().map(|arg| arg.as_bytes()))
+        .take_while(|arg| *arg != b"--")
+        .any(bun_sema_driver::is_run_external_code_flag)
+}
+
+/// `ContextData::runs_external_code` of the command that started the process, for where there is no `ContextData`:
+/// the check of `bun build` runs on the bundler's thread, and any VM reads `process.execArgv`.
+static COMMAND_RUNS_EXTERNAL_CODE: AtomicBool = AtomicBool::new(false);
+
+/// Called where `ContextData::runs_external_code` is set. Nothing but the command line sets it.
+pub(crate) fn set_command_runs_external_code(runs_external_code: bool) {
+    COMMAND_RUNS_EXTERNAL_CODE.store(runs_external_code, Ordering::Relaxed);
+}
+
+/// `is_allowed_to_run_code`, for a command that takes `--check`.
+pub(crate) fn command_runs_external_code() -> bool {
+    COMMAND_RUNS_EXTERNAL_CODE.load(Ordering::Relaxed)
+}
+
+/// `Provided::content_mappers`. A check starts the programs it needs, and all of them have exited when it ends.
+/// `None`: it isn't allowed to run them.
+fn provided_content_mappers(stopped_by: Option<KillSwitch>) -> ContentMappers {
+    match stopped_by {
+        Some(switch) => ContentMappers::Allowed(Box::new(Programs::stopped_by(switch))),
+        None => ContentMappers::NotAllowed,
+    }
+}
+
+/// `provided_content_mappers` for a command, which nothing stops but the end of the process.
+fn content_mappers_of_command(runs_external_code: bool) -> ContentMappers {
+    provided_content_mappers(runs_external_code.then(KillSwitch::default))
 }
 
 fn reject(rejected: &RejectedFlag) -> ! {
@@ -276,19 +359,25 @@ fn show_progress(
     Output::Source::configure_thread_no_js();
     let began = std::time::Instant::now();
     let mut tick = 0;
-    while !is_done.load(Ordering::Acquire) {
-        if began.elapsed() >= initial_delay {
+    loop {
+        let done = is_done.load(Ordering::Acquire);
+        // Without a delay the line is drawn once even if the check ended before this thread ran.
+        let draws = !done || (tick == 0 && initial_delay.is_zero());
+        if draws && began.elapsed() >= initial_delay {
             let mut line = Vec::new();
             format::write_progress(&mut line, progress, style, tick);
-            let _ = Output::error_writer().write_all(&line);
+            Output::error_writer().write_all(&line);
             Output::flush();
             first_frame.set();
             tick += 1;
         }
+        if done {
+            break;
+        }
         std::thread::park_timeout(BETWEEN);
     }
     if tick > 0 {
-        let _ = Output::error_writer().write_all(format::ERASE_LINE);
+        Output::error_writer().write_all(format::ERASE_LINE);
         Output::flush();
     }
 }
@@ -421,6 +510,10 @@ fn request<'a>(
             let plan_options = PlanOptions {
                 reports_only_requested_paths: options.only_named_files,
                 times_files: options.timing,
+                incremental: match options.force {
+                    true => bun_sema_driver::Incremental::Afresh,
+                    false => bun_sema_driver::Incremental::AsConfigured,
+                },
                 ..Default::default()
             };
             (paths, Some(command_line), plan_options)
@@ -491,8 +584,8 @@ fn style_for(cwd: &[u8], pretty: Option<bool>, to: Destination, show_all: bool) 
         layout,
         color: layout == Layout::Pretty && to.colors,
         cwd,
-        // Callers that print a report override this with `Report::is_case_sensitive`.
-        is_case_sensitive: true,
+        // Callers that print a report override this with `Report::case_sensitivity`.
+        case_sensitivity: CaseSensitivity::Sensitive,
         github_annotations: Output::is_github_action(),
         width: if to.is_tty {
             bun_core::output::File::from(to.fd)
@@ -531,6 +624,7 @@ impl CheckCommand {
                 project: ctx.args.tsconfig_override.as_deref().map(<[u8]>::to_vec),
                 ..Default::default()
             },
+            runs_external_code: ctx.runs_external_code,
             ..Default::default()
         };
         Self::exec_with(ctx, &options)
@@ -538,7 +632,19 @@ impl CheckCommand {
 
     fn exec_with(ctx: &mut ContextData, options: &Options) -> ! {
         if options.aot {
-            compile_check::exec(ctx, options)
+            // Nothing else that checks types needs the compiler. With `Throw` the trim table doesn't keep it for `Bun.build({ check: true })`.
+            bun_removable_features::call_removable_or!(
+                AotCompiler,
+                Throw,
+                {
+                    usage_error(format_args!(
+                        "--aot needs the ahead-of-time compiler, which this executable doesn't include"
+                    ))
+                },
+                compile_check::exec,
+                ctx,
+                options
+            )
         }
         bun_threading::thread_pool::exit_without_any_thread();
         short_run::expect_many_threads();
@@ -550,9 +656,10 @@ impl CheckCommand {
             &Paths::Arguments(options),
             &command_line.compiler_options,
             options.threads,
-            // Only set here, because this function never returns.
             Provided {
+                // Only set here, because this function never returns.
                 ends_the_process: true,
+                content_mappers: content_mappers_of_command(options.runs_external_code),
                 ..Default::default()
             },
             |report| (print_report(&report, options, &cwd), report),
@@ -566,7 +673,7 @@ fn print_report(report: &Report, options: &Options, cwd: &[u8]) -> u8 {
     let display_cwd = bun_sema_driver::host::from_native(cwd);
     let summary_style = Style {
         color: Output::enable_ansi_colors_stderr(),
-        is_case_sensitive: report.is_case_sensitive,
+        case_sensitivity: report.case_sensitivity,
         ..style_for(
             &display_cwd,
             options.pretty,
@@ -580,7 +687,7 @@ fn print_report(report: &Report, options: &Options, cwd: &[u8]) -> u8 {
         &mut out,
         report,
         &Style {
-            is_case_sensitive: report.is_case_sensitive,
+            case_sensitivity: report.case_sensitivity,
             ..style_for(
                 &display_cwd,
                 options.pretty,
@@ -598,11 +705,18 @@ fn print_report(report: &Report, options: &Options, cwd: &[u8]) -> u8 {
             "  {} files loaded in {:.1}ms, {} checked in {:.1}ms, {} queries, {} KB of stack at the most",
             report.files_loaded,
             report.load_time.as_secs_f64() * 1000.0,
-            report.files_checked,
+            report.files_checked - report.files_reused,
             report.check_time.as_secs_f64() * 1000.0,
             report.queries,
             report.deepest_stack / 1024,
         );
+        if report.files_reused > 0 {
+            let _ = writeln!(
+                summary,
+                "  {} up to date since the last check",
+                report.files_reused
+            );
+        }
         if report.shared_parses > 0 {
             let _ = writeln!(
                 summary,
@@ -645,7 +759,7 @@ pub(crate) fn check_before(
     let cwd = working_directory();
     // `--loader`, `--conditions`
     let loaders = loaders_from_transform_options(args.loaders.as_ref(), bun_ast::Target::Bun);
-    let by_extension = script_kinds_by_extension(&loaders.unwrap_or_default());
+    let by_extension = script_kinds_by_extension(&loaders);
     let Some((paths, script_kinds)) = paths_to_check(&cwd, entry_points, &by_extension) else {
         return true;
     };
@@ -658,6 +772,7 @@ pub(crate) fn check_before(
     let provided = Provided {
         already_read: already_read(&cwd, &mut in_memory),
         before_read,
+        content_mappers: content_mappers_of_command(command_runs_external_code()),
         ..Default::default()
     };
     let entries = Entries {
@@ -735,17 +850,44 @@ fn already_read(cwd: &[u8], sources: &mut dyn Iterator<Item = (&[u8], &[u8])>) -
 
 /// `BundleOptions::type_check` for `bun build --check`.
 pub(crate) fn check_for_build_command(checked: TypeChecked, log: &bun_ast::Log) -> bool {
-    check_for_build(checked, log, true)
+    let build = Build {
+        shows_progress: true,
+        content_mappers: command_runs_external_code().then(KillSwitch::default),
+    };
+    check_for_build(checked, log, build)
 }
 
 /// `BundleOptions::type_check` for `Bun.build({ check: true })`. Prints nothing.
 pub(crate) fn check_for_bun_build(checked: TypeChecked, log: &bun_ast::Log) -> bool {
-    check_for_build(checked, log, false)
+    let build = Build {
+        shows_progress: false,
+        content_mappers: None,
+    };
+    check_for_build(checked, log, build)
+}
+
+/// `check_for_bun_build` for `check: { runExternalCode: true }`. The command line of the process has no say in it.
+pub(crate) fn check_for_bun_build_with_external_code(
+    checked: TypeChecked,
+    log: &bun_ast::Log,
+) -> bool {
+    use crate::api::js_bundle_completion_task::kill_switch_of;
+    let build = Build {
+        shows_progress: false,
+        content_mappers: Some(checked.completion.map(kill_switch_of).unwrap_or_default()),
+    };
+    check_for_build(checked, log, build)
+}
+
+struct Build {
+    shows_progress: bool,
+    /// See `provided_content_mappers`.
+    content_mappers: Option<KillSwitch>,
 }
 
 /// Doesn't reread the bundle's files (`sources`). Adds the errors to `log`, which the build reports
 /// like its own. Runs on the bundler's thread.
-fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, shows_progress: bool) -> bool {
+fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, build: Build) -> bool {
     let TypeChecked {
         cwd,
         tsconfig,
@@ -753,21 +895,21 @@ fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, shows_progress: boo
         loaders,
         entry_points,
         sources,
+        completion: _,
+        outdir,
+        ..
     } = checked;
     let by_extension = script_kinds_by_extension(loaders);
     // The bundler knows each file's loader. Files in `node_modules` always go by their extension.
     let mut script_kinds: Vec<(Vec<u8>, ScriptKind)> = Vec::new();
-    let mut sources = sources.map(|(path, text, loader)| {
+    let sources = sources.map(|(path, text, loader)| {
         let script_kind = script_kind_of(loader).filter(|it| it.differs_from_name(path));
         if !bun_core::strings::contains(path, bun_paths::NODE_MODULES_NEEDLE) {
             script_kinds.extend(script_kind.map(|it| (path.to_vec(), it)));
         }
         (path, text)
     });
-    let provided = Provided {
-        already_read: already_read(cwd, &mut sources),
-        ..Default::default()
-    };
+    let sources: Vec<(&[u8], &[u8])> = sources.collect();
     // Excludes files like `App.svelte`, which a plugin turns into TypeScript.
     let is_source = |path: &&[u8]| {
         has_types_with(&by_extension, path) || script_kinds.iter().any(|it| it.0 == **path)
@@ -782,6 +924,18 @@ fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, shows_progress: boo
     if !check_entry_point_dirs(cwd, &paths, log) {
         return false;
     }
+    let build_files = declarations::build_files(
+        cwd,
+        outdir,
+        &mut paths.iter().map(Vec::as_slice),
+        &mut sources.iter().map(|it| it.0),
+    );
+    let provided = Provided {
+        already_read: already_read(cwd, &mut sources.iter().copied()),
+        build_files,
+        content_mappers: provided_content_mappers(build.content_mappers),
+        ..Default::default()
+    };
     let paths = Paths::EntryPoints(Entries {
         paths: &paths,
         script_kinds: &script_kinds,
@@ -789,7 +943,7 @@ fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, shows_progress: boo
         conditions,
     });
     let then = |report| report;
-    let report = match shows_progress {
+    let report = match build.shows_progress {
         true => run(cwd, tsconfig, &paths, &[], 0, provided, then),
         false => run_quietly(cwd, tsconfig, &paths, &[], 0, None, provided, then),
     };
@@ -826,10 +980,9 @@ fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, shows_progress: boo
 /// location.
 fn log_data_of(reported: &Diagnostic) -> bun_ast::Data {
     use std::borrow::Cow;
-    let mut text = Vec::with_capacity(reported.text.len() + 8);
-    if reported.code != 0 {
-        use std::io::Write;
-        let _ = write!(text, "TS{}: ", reported.code);
+    let mut text = reported.code_label().unwrap_or_default();
+    if !text.is_empty() {
+        text.extend_from_slice(b": ");
     }
     text.extend_from_slice(&reported.text);
     let line_text = || {
@@ -898,12 +1051,17 @@ fn pages_of(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
     let mut pages = Vec::new();
     if !bun_core::strings::contains_any(page, b"*{") {
         pages.push(page.to_vec());
-    } else if let Ok(Ok(mut walker)) =
+    } else {
         // `scanSync`'s defaults: files only.
-        BunGlobWalker::init_with_cwd(
-            page, cwd, false, false, false, false, true, None,
-        )
-    {
+        let mut walker = BunGlobWalker::init_with_cwd(
+            page,
+            cwd,
+            walk::Options {
+                only_files: true,
+                ..Default::default()
+            },
+            None,
+        );
         let mut matches = walk::Iterator::new(&mut walker);
         if matches!(matches.init(), Ok(Ok(()))) {
             while let Ok(Ok(Some(path))) = matches.next() {
@@ -952,6 +1110,7 @@ pub(crate) fn check_project_before(
     bun_removable_features::removable_definition!(Check, check_project_before);
     let provided = Provided {
         before_read,
+        content_mappers: content_mappers_of_command(command_runs_external_code()),
         ..Default::default()
     };
     can_check(&working_directory(), &[])
@@ -978,7 +1137,7 @@ fn check_and_report(args: &TransformOptions, paths: &Paths, provided: Provided) 
     }
     let display_cwd = bun_sema_driver::host::from_native(&cwd);
     let style = Style {
-        is_case_sensitive: report.is_case_sensitive,
+        case_sensitivity: report.case_sensitivity,
         ..style_for(&display_cwd, None, Destination::stderr(), false)
     };
     let mut out = Vec::new();
@@ -986,7 +1145,7 @@ fn check_and_report(args: &TransformOptions, paths: &Paths, provided: Provided) 
     if !report.is_ok() {
         format::write_summary(&mut out, &report, &style);
     }
-    let _ = Output::error_writer().write_all(&out);
+    Output::error_writer().write_all(&out);
     Output::flush();
     report.is_ok()
 }

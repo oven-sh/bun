@@ -6,6 +6,7 @@
 #include "MimallocWTFMalloc.h"
 
 #include "ZigGlobalObject.h"
+#include "JSCommonJSModule.h"
 #include "wtf/Assertions.h"
 
 #include <JavaScriptCore/Completion.h>
@@ -13,7 +14,6 @@
 #include <wtf/text/StringHash.h>
 #include <sys/stat.h>
 #include <JavaScriptCore/SourceCodeKey.h>
-#include <mimalloc.h>
 #include <JavaScriptCore/CodeCache.h>
 #include "BunBuiltinNames.h"
 
@@ -34,6 +34,11 @@ RefPtr<JSC::CachedBytecode> ResolvedSourceBytecode::take()
         bytecode->setPayloadIsPersistent();
     bytecode->setEntryOffset(m_entryOffset);
     return bytecode;
+}
+
+// BunAOTRuntime.cpp
+namespace Bun {
+void willCreateVM();
 }
 
 namespace Zig {
@@ -92,6 +97,10 @@ Ref<SourceProvider> SourceProvider::create(
 
     auto string = resolvedSource.source_code.transferToWTFString();
     auto sourceURLString = resolvedSource.source_url.transferToWTFString();
+
+    // The record of such a file is made in Bun__analyzeTranspiledModule(), see Bun::hasRunAsCommonJS().
+    if (sourceType == JSC::SourceProviderSourceType::Module && !isBuiltin && !resolvedSource.already_bundled && Bun::hasCommonJSExtension(sourceURLString))
+        sourceType = JSC::SourceProviderSourceType::BunTranspiledModule;
 
     bool isCodeCoverageEnabled = !!globalObject->vm().controlFlowProfiler();
 
@@ -178,6 +187,7 @@ JSC::VM& vmForBytecodeCache()
 {
     if (!s_vmForBytecodeCache) {
         const auto heapSize = JSC::HeapType::Small;
+        Bun::willCreateVM();
         auto vmPtr = JSC::VM::tryCreate(heapSize);
         vmPtr->refSuppressingSaferCPPChecking();
         s_vmForBytecodeCache = vmPtr.get();

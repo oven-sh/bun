@@ -17,11 +17,10 @@ use bun_collections::HashMap;
 use bun_core::{MutableString, String, strings};
 use bun_js_parser::lower::defer_requires::{LOADS, has_react_compiler, is_in_known_package};
 use bun_js_printer::{BufferPrinter, BufferWriter};
-use bun_jsc::resolved_source::{Bytecode, PrintedAst, Tag};
+use bun_jsc::resolved_source::{Bytecode, ModuleSystem, PrintedAst, Tag};
 use bun_jsc::runtime_transpiler_cache::{ModuleType as CacheModuleType, RuntimeTranspilerCache};
 use bun_jsc::virtual_machine::{SharedResolution, VirtualMachine};
 use bun_jsc::{JSGlobalObject, ResolvedSource};
-use bun_options_types::Format;
 use bun_paths::fs::Path;
 use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_threading::{Condition, Guarded};
@@ -104,7 +103,6 @@ enum Job {
         specifier: Box<[u8]>,
         /// See [`LOADS`]
         kind: u8,
-        is_guess: bool,
     },
     /// Many plugins list the directory with their rules and require each file.
     LoadAllIn(Arc<[u8]>),
@@ -142,7 +140,7 @@ impl Template {
     fn new(vm: &VirtualMachine) -> Option<Template> {
         let mut copy = copy_of(vm.transpiler.get());
         // An assignment to `process.env` can change the one of the VM.
-        let env = bun_core::handle_oom(vm.env_loader().clone_loaded());
+        let env = vm.env_loader().clone_loaded();
         let env = core::ptr::NonNull::from(Box::leak(Box::new(env)));
         (copy.env, copy.resolver.env_loader) = (env.as_ptr(), Some(env));
         copy.load_own_defines().ok()?;
@@ -264,7 +262,6 @@ pub(crate) fn expect<'p>(paths: impl DoubleEndedIterator<Item = &'p [u8]>) {
         directory: b"/"[..].into(),
         specifier: path.into(),
         kind: b'i',
-        is_guess: false,
     }));
     if let Some(this) = READ_AHEAD.get() {
         let mut state = this.state.lock();
@@ -317,7 +314,7 @@ pub(crate) fn load(
         ..Default::default()
     };
     let list = module.mappings.clone();
-    let _ = (vm.source_mappings).put_mappings(&source, MutableString { list });
+    (vm.source_mappings).put_mappings(&source, MutableString { list });
     Some(ResolvedSource {
         source_url: specifier.create_if_different(path.text),
         tag,
@@ -367,10 +364,7 @@ impl Module {
 
     fn compile(&self, path: &[u8]) {
         let (code, depth) = (self.code.byte_slice(), self.announce_bytecode());
-        let format = match self.printed.is_commonjs_module {
-            true => Format::Cjs,
-            false => Format::Esm,
-        };
+        let format = self.printed.system.into();
         let url = String::clone_utf8(path);
         let bytecode = bun_jsc::cached_bytecode::generate(format, code, &url, depth);
         let _ = self.bytecode.set(Box::leak(bytecode.unwrap_or_default()));
@@ -435,7 +429,6 @@ impl ReadAhead {
                     directory: Arc::clone(&directory),
                     specifier: specifier.into(),
                     kind,
-                    is_guess,
                 };
                 match is_guess {
                     true => state.guesses.push_back(job),
@@ -473,7 +466,9 @@ impl ReadAhead {
         bun_ast::initialize_store();
         let mut state = self.state.lock();
         loop {
-            let Some(job) = state.jobs.pop().or_else(|| state.guesses.pop_front()) else {
+            let next = (state.jobs.pop().map(|job| (job, By::Foresight)))
+                .or_else(|| state.guesses.pop_front().map(|job| (job, By::Guess)));
+            let Some((job, by)) = next else {
                 state.idle += 1;
                 let has_waited = self.has_jobs.timed_wait_guarded(&mut state, 3_000_000);
                 if has_waited.is_err() {
@@ -503,9 +498,7 @@ impl ReadAhead {
                     directory,
                     specifier,
                     kind,
-                    is_guess,
                 } => {
-                    let by = if is_guess { By::Guess } else { By::Foresight };
                     self.with_tools(|it| self.load_ahead(it, &directory, &specifier, kind, by));
                 }
             }
@@ -531,7 +524,17 @@ impl ReadAhead {
         {
             return None;
         }
-        let shared = || SharedResolution::new(directory, specifier, kind == b'i');
+        let shared = || {
+            SharedResolution::new(
+                directory,
+                specifier,
+                if kind == b'i' {
+                    ModuleSystem::Esm
+                } else {
+                    ModuleSystem::CommonJs
+                },
+            )
+        };
         if shared().get().is_none() {
             // The resolver parses into these.
             bun_ast::initialize_store_or_reset();
@@ -625,16 +628,13 @@ fn transpile(
         macro_remappings: Default::default(),
         macro_last_argument: None,
         jsx: options.jsx.clone(),
-        emit_decorator_metadata: options.emit_decorator_metadata,
-        experimental_decorators: options.experimental_decorators,
-        use_define_for_class_fields: options.use_define_for_class_fields,
+        ts_config: options.ts_config,
         virtual_source,
         data_url_body: Some(&mut data_url_body),
-        replace_exports: Default::default(),
+        replace_exports: None,
         dont_bundle_twice: true,
         allow_commonjs: true,
-        inject_jest_globals: false,
-        is_test_entry_point: false,
+        test_role: bun_ast::runtime::TestRunRole::None,
         set_breakpoint_on_first_line: false,
         runtime_transpiler_cache: match RuntimeTranspilerCache::is_disabled() {
             true => None,
@@ -656,7 +656,11 @@ fn transpile(
     let (mut code, printed, mappings) = match cache.entry.take() {
         Some(mut entry) => (
             core::mem::take(&mut entry.output_code),
-            PrintedAst::cached(entry.metadata.module_type == CacheModuleType::Cjs),
+            PrintedAst::cached(if entry.metadata.module_type == CacheModuleType::Cjs {
+                ModuleSystem::CommonJs
+            } else {
+                ModuleSystem::Esm
+            }),
             core::mem::take(&mut entry.sourcemap).into_vec(),
         ),
         None => {

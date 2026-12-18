@@ -131,8 +131,7 @@ Only for what the analysis cannot do, each of which is a compile error from the
 macro rather than a wrong answer:
 
 - generic parameters (`impl<T> .. for ExternalSlice<T>`);
-- a field whose type is an associated type (`T::Padding`, the storage of a
-  `bitflags!` struct);
+- a field whose type is an associated type (the storage of a `bitflags!` struct);
 - pointers, which only `Zeroable` allows;
 - types over 4 KiB. The analysis recurses once per byte and overflows rustc's
   stack somewhere past 16 KiB, so the macros refuse early.

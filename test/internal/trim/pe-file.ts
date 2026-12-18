@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 
 export const x64Trap = 0xf4;
 export const arm64Trap = [0x00, 0x00, 0x00, 0x00];
+/** `DETOUR_MAX_SUPPORTED_IMAGE_SECTION_HEADERS` of Microsoft Detours, which does not start a program that has more. */
+export const mostSectionsForDetours = 32;
 const exceptionDirectory = 3;
 
 export interface PeSection {
@@ -30,9 +32,16 @@ export function readPe(path: string) {
       characteristics: file.readUInt32LE(at + 36),
     };
   });
+  function bytesAt(address: number, size: number) {
+    const section = sections.find(({ address: start, rawSize }) => start <= address && address + size <= start + rawSize);
+    if (section === undefined) throw new Error(`0x${address.toString(16)} of ${path} has no ${size} bytes in the file`);
+    const offset = section.rawPointer + address - section.address;
+    return file.subarray(offset, offset + size);
+  }
   return {
     file,
     sections,
+    bytesAt,
     isArm64: file.readUInt16LE(peHeader + 4) === 0xaa64,
     entryPoint: file.readUInt32LE(optionalHeader + 16),
     sectionAlignment: file.readUInt32LE(optionalHeader + 32),
@@ -43,11 +52,7 @@ export function readPe(path: string) {
     directoryBytes(index: number) {
       const address = file.readUInt32LE(optionalHeader + 112 + 8 * index);
       const size = file.readUInt32LE(optionalHeader + 116 + 8 * index);
-      if (size === 0) return Buffer.alloc(0);
-      const section = sections.find(({ address: start, rawSize }) => start <= address && address + size <= start + rawSize);
-      if (section === undefined) throw new Error(`data directory ${index} of ${path} has no bytes in the file`);
-      const offset = section.rawPointer + address - section.address;
-      return file.subarray(offset, offset + size);
+      return size === 0 ? Buffer.alloc(0) : bytesAt(address, size);
     },
   };
 }
@@ -65,7 +70,25 @@ function functionEntriesOf(pe: PeFile) {
   });
 }
 
-/** The exception directory and its section hold the entries of `original` whose function and record stay, and nothing else. */
+const startOfPayload = (pe: PeFile) =>
+  pe.sections.find(({ name }) => name === ".bun" || name === ".bundata")?.address ?? Infinity;
+
+/** What the entries for the compiled code of the program's payload cover, and where the record of each is. */
+export function functionEntriesOfPayload(pe: PeFile) {
+  const ofPayload = functionEntriesOf(pe).filter(({ start }) => start >= startOfPayload(pe));
+  return ofPayload.map(({ bytes, start, record }) => {
+    const size = pe.isArm64
+      ? (pe.bytesAt(record!, 4).readUInt32LE(0) & 0x3_ffff) * 4
+      : bytes.readUInt32LE(4) - start;
+    return { bytes, start, end: start + size, record: record! };
+  });
+}
+
+/**
+ * The exception directory and its section hold the entries of `original` whose function and record stay, those for the compiled
+ * code of the program's payload if there is any, and nothing else. Where the section has no room for those, the directory
+ * lies behind the payload.
+ */
 export function expectFunctionTableWithout(
   trimmed: PeFile,
   original: PeFile,
@@ -75,7 +98,12 @@ export function expectFunctionTableWithout(
   const kept = entries.filter(
     ({ start, record }) => !isRemoved(start, true) && (record === undefined || !isRemoved(record, false)),
   );
-  const expected = Buffer.concat(kept.map(entry => entry.bytes));
+  const ofPayload = functionEntriesOfPayload(trimmed);
+  expect(ofPayload.slice(1).map(({ start }) => start)).toEqual(ofPayload.slice(0, -1).map(({ end }) => end));
+  if (!trimmed.isArm64) expect(ofPayload.length).toBeLessThanOrEqual(1);
+  const expected = Buffer.concat([...kept, ...ofPayload].map(entry => entry.bytes));
+  const directoryAddress = trimmed.directoryAddress(exceptionDirectory);
+  const isInSection = directoryAddress < startOfPayload(trimmed);
   expect({
     count: functionEntriesOf(trimmed).length,
     isAsExpected: trimmed.directoryBytes(exceptionDirectory).equals(expected),
@@ -83,13 +111,24 @@ export function expectFunctionTableWithout(
       .filter(section => section.name === ".pdata")
       .map(({ address, virtualSize }) => ({ address, virtualSize })),
   }).toEqual({
-    count: kept.length,
+    count: kept.length + ofPayload.length,
     isAsExpected: true,
     sections:
-      kept.length > 0 ? [{ address: trimmed.directoryAddress(exceptionDirectory), virtualSize: expected.length }] : [],
+      kept.length > 0
+        ? [
+            {
+              address: isInSection ? directoryAddress : trimmed.sections.find(({ name }) => name === ".pdata")?.address,
+              virtualSize: isInSection ? expected.length : Buffer.concat(kept.map(entry => entry.bytes)).length,
+            },
+          ]
+        : [],
   });
   return { before: entries.length, after: kept.length };
 }
+
+/** A build copies the table of functions behind the program if the last page of .pdata has no room for the entries of its code. */
+export const sizeOfCopiedTable = (pe: PeFile) =>
+  pe.directoryAddress(exceptionDirectory) >= startOfPayload(pe) ? pe.directoryBytes(exceptionDirectory).length : 0;
 
 /** For a program whose table of removable ranges is not at hand: what has no bytes in `trimmed`, or has become fill. */
 export function isCutOrFilled(trimmed: PeFile, original: PeFile, address: number, isCode: boolean) {

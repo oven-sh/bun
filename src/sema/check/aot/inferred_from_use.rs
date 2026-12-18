@@ -14,12 +14,13 @@ use crate::bind::{
     SymbolId,
 };
 use crate::check::root_declaration;
+use crate::check::services::SignatureKind;
 use crate::check::shape::PropertyHolder;
 use crate::check::shared_indexes::{ReadsOfFields, SharedIndexes};
 use crate::hir::{
-    self, BinOp, CallId, Chain, ClassId, ExprFlags, ExprId, ExprKind, ExprTag, Flags, FnBody, FnId,
-    FnKind, MemberKey, MemberKind, ParamId, PatId, PatKind, PropId, PropKey, PropKind, StmtId,
-    StmtKind, UnOp, VarKind,
+    self, BinOp, CallId, Chain, ClassId, ClassSide, ExprFlags, ExprId, ExprKind, ExprTag, Flags,
+    FnBody, FnId, FnKind, MemberKey, MemberKind, ParamId, PatId, PatKind, PropId, PropKey,
+    PropKind, StmtId, StmtKind, UnOp, VarKind,
 };
 use crate::program::{FileId, FileRole};
 use crate::session::vec_from_iter_in;
@@ -221,10 +222,17 @@ fn first_bytes_of(name: &[u8]) -> u64 {
     u64::from_be_bytes(first)
 }
 
-fn required_if(is_required: bool) -> Facts {
-    match is_required {
-        true => Facts::REQUIRED,
-        false => Facts::empty(),
+/// Whether a use fails if the value lacks what it reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Presence {
+    Optional,
+    Required,
+}
+
+fn required_if(presence: Presence) -> Facts {
+    match presence {
+        Presence::Required => Facts::REQUIRED,
+        Presence::Optional => Facts::empty(),
     }
 }
 
@@ -1367,18 +1375,18 @@ enum Use {
     Member {
         access: ExprId,
         name: Atom,
-        is_optional: bool,
+        presence: Presence,
     },
     Keyed {
         access: ExprId,
         key: ExprId,
-        is_optional: bool,
+        presence: Presence,
     },
     Key {
         object: ExprId,
     },
     Called {
-        is_optional: bool,
+        presence: Presence,
     },
     Argument {
         call: ExprId,
@@ -1386,7 +1394,7 @@ enum Use {
     },
     Iterated(Option<PatId>),
     Object {
-        is_required: bool,
+        presence: Presence,
     },
     Number,
     Int32,
@@ -1441,9 +1449,9 @@ fn find_use_in_expression(
     match hir[parent].kind {
         ExprKind::Dot { .. } | ExprKind::Index { .. } => find_use_in_access(hir, parent, value),
         ExprKind::Call(site) | ExprKind::New(site) => find_use_in_call(hir, parent, site, value),
-        ExprKind::TaggedTemplate(site) if hir[site].callee == value => {
-            Use::Called { is_optional: false }
-        }
+        ExprKind::TaggedTemplate(site) if hir[site].callee == value => Use::Called {
+            presence: Presence::Required,
+        },
         ExprKind::Spread(_) if bound.get_assignment_target(hir, value).is_none() => {
             Use::Iterated(None)
         }
@@ -1514,22 +1522,25 @@ fn find_use_in_access(hir: &hir::File<'_>, access: ExprId, value: ExprId) -> Use
     if object != value {
         return Use::Key { object };
     }
-    let is_optional = hir
+    let presence = if hir
         .expr_flags(access)
-        .contains(ExprFlags::OPTIONAL_CHAIN_LINK);
+        .contains(ExprFlags::OPTIONAL_CHAIN_LINK)
+    {
+        Presence::Optional
+    } else {
+        Presence::Required
+    };
     match key {
         MemberKey::Name(name) => Use::Member {
             access,
             name,
-            is_optional,
+            presence,
         },
-        MemberKey::PrivateName(_) => Use::Object {
-            is_required: !is_optional,
-        },
+        MemberKey::PrivateName(_) => Use::Object { presence },
         MemberKey::Computed(key) => Use::Keyed {
             access,
             key,
-            is_optional,
+            presence,
         },
     }
 }
@@ -1538,7 +1549,10 @@ fn find_use_in_call(hir: &hir::File<'_>, call: ExprId, site: CallId, value: Expr
     let node = hir[site];
     if node.callee == value {
         return Use::Called {
-            is_optional: node.chain == Chain::Start,
+            presence: match node.chain {
+                Chain::Start => Presence::Optional,
+                Chain::No | Chain::Continue => Presence::Required,
+            },
         };
     }
     for (index, argument) in hir.ids(node.args).enumerate() {
@@ -1577,7 +1591,9 @@ fn find_use_as_binary_operand(op: BinOp, whole: ExprId, side: Side, other: ExprI
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Use::ComparedWith(other),
         BinOp::And | BinOp::Or | BinOp::Nullish => Use::PassedOn(whole),
         BinOp::Comma if side == Side::Right => Use::PassedOn(whole),
-        BinOp::In if side == Side::Right => Use::Object { is_required: true },
+        BinOp::In if side == Side::Right => Use::Object {
+            presence: Presence::Required,
+        },
         BinOp::Comma
         | BinOp::In
         | BinOp::EqEq
@@ -1595,9 +1611,9 @@ fn find_use_in_property(
     value: ExprId,
 ) -> Use {
     match hir[property].kind {
-        PropKind::Spread if bound.get_assignment_target(hir, value).is_none() => {
-            Use::Object { is_required: false }
-        }
+        PropKind::Spread if bound.get_assignment_target(hir, value).is_none() => Use::Object {
+            presence: Presence::Optional,
+        },
         PropKind::Spread
         | PropKind::Init
         | PropKind::Shorthand
@@ -1614,7 +1630,9 @@ fn find_use_in_statement(hir: &hir::File<'_>, statement: StmtId) -> Use {
             is_await: false,
             ..
         } => Use::Iterated(find_declared_pattern(hir, left)),
-        StmtKind::ForIn { .. } => Use::Object { is_required: false },
+        StmtKind::ForIn { .. } => Use::Object {
+            presence: Presence::Optional,
+        },
         StmtKind::ForOf { is_await: true, .. }
         | StmtKind::Empty
         | StmtKind::Debugger
@@ -1977,12 +1995,18 @@ fn find_name_of_function(
     }
 }
 
-/// `key` of `{ key: expression }`, and whether the literal is stored as a prototype.
+enum NameInLiteral {
+    /// The literal is stored as a prototype.
+    OfPrototype(Atom),
+    OfObject(Atom),
+}
+
+/// `key` of `{ key: expression }`.
 fn find_name_in_literal(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
     expression: ExprId,
-) -> Option<(Atom, bool)> {
+) -> Option<NameInLiteral> {
     let Parent::Prop(property) = bound.parent_of_expr(expression) else {
         return None;
     };
@@ -1992,8 +2016,10 @@ fn find_name_in_literal(
         return None;
     };
     let literal = bound.prop_owner[property.idx()];
-    let stored_under = find_name_stored_under(hir, bound, literal);
-    Some((name, stored_under == Some(known::prototype)))
+    match find_name_stored_under(hir, bound, literal) {
+        Some(known::prototype) => Some(NameInLiteral::OfPrototype(name)),
+        Some(_) | None => Some(NameInLiteral::OfObject(name)),
+    }
 }
 
 /// `key` of `object.key = expression`.
@@ -2060,7 +2086,7 @@ fn find_parameter(parameters: &[SigParam], index: usize) -> Option<SigParam> {
     parameters
         .get(index)
         .copied()
-        .filter(|parameter| !parameter.rest)
+        .filter(|parameter| !parameter.is_rest())
 }
 
 #[derive(Copy, Clone)]
@@ -3013,7 +3039,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     }
 
     fn inferred_type_within_allowance(&mut self, subject: Subject) -> TypeId {
-        if self.infers_nothing_from_use {
+        if self.answers_nothing {
             return TypeId::ANY;
         }
         let in_progress = &mut self.memo.types_in_progress;
@@ -3477,8 +3503,8 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                     }
                 }
                 FnOwner::Expr(expression) => match find_name_in_literal(hir, bound, expression) {
-                    Some((name, true)) => Some(name),
-                    Some((name, false)) => {
+                    Some(NameInLiteral::OfPrototype(name)) => Some(name),
+                    Some(NameInLiteral::OfObject(name)) => {
                         methods.names_in_literals.insert(function, name);
                         None
                     }
@@ -4015,7 +4041,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     fn find_inferred_receiver_method_result(&mut self, callee: ExprId) -> Option<TypeId> {
         let method = self.find_type_in_inferred_receiver(callee)?;
         let mut result = None;
-        for &signature in self.c.signatures(method, false).iter() {
+        for &signature in self.c.signatures(method, SignatureKind::Call).iter() {
             let returned = self.c.sig_return(signature);
             if self.c.has_type_variables(returned) {
                 continue;
@@ -4138,7 +4164,11 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let mut methods: SmallVec<[FnId; 8]> = SmallVec::new();
         if let ClassDeclaration::Function(constructor) = class {
             methods.push(constructor.function);
-            for member in shape.members.iter().filter(|member| !member.is_static) {
+            for member in shape
+                .members
+                .iter()
+                .filter(|member| member.side == ClassSide::Instance)
+            {
                 if let ClassMemberSource::PrototypeStore(store) = member.source {
                     let value = match hir[store].kind {
                         ExprKind::Assign { value, .. } => value,
@@ -4160,7 +4190,8 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         };
         let is_own = |name: Atom| {
             let name = MemberName::String(name);
-            (shape.members.iter()).any(|member| !member.is_static && member.name == name)
+            (shape.members.iter())
+                .any(|member| member.side == ClassSide::Instance && member.name == name)
                 || shape.names_stored_in_prototype.contains(&name)
         };
         let is_only_called = |access: ExprId| match bound.parent_of_expr(access) {
@@ -4576,9 +4607,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             Use::Member {
                 access,
                 name,
-                is_optional,
+                presence,
             } => {
-                usage.facts |= required_if(!is_optional);
+                usage.facts |= required_if(presence);
                 match self.calls_its_object(access) {
                     true => usage.facts |= Facts::FUNCTION,
                     false if walk.is_out_of_budget() => {}
@@ -4591,9 +4622,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             Use::Keyed {
                 access,
                 key,
-                is_optional,
+                presence,
             } => {
-                usage.facts |= required_if(!is_optional);
+                usage.facts |= required_if(presence);
                 self.add_keyed_access(walk, access, key, usage);
             }
             Use::Key { object } => {
@@ -4603,9 +4634,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                         false => Facts::KEY,
                     };
             }
-            Use::Called { is_optional } => {
+            Use::Called { presence } => {
                 usage.facts |= Facts::FUNCTION;
-                usage.facts |= required_if(!is_optional);
+                usage.facts |= required_if(presence);
             }
             Use::Argument { call, index } => self.add_uses_of_argument(walk, call, index, usage),
             Use::Iterated(pattern) => {
@@ -4615,9 +4646,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                     self.add_uses_of_pattern(walk, pattern, elements);
                 }
             }
-            Use::Object { is_required } => {
+            Use::Object { presence } => {
                 usage.facts |= Facts::OBJECT;
-                usage.facts |= required_if(is_required);
+                usage.facts |= required_if(presence);
             }
             Use::Number | Use::Int32 if self.is_combined_into_what_is_no_number(value) => {}
             Use::Number => usage.facts |= self.number_fact_of_operand(value),
@@ -4705,7 +4736,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let list = self.c.array_of(TypeId::NEVER);
         let mut taking_elements = None;
         let signatures = match self.c.type_of_property(list, method) {
-            Some(method) => self.c.signatures(method, false),
+            Some(method) => self.c.signatures(method, SignatureKind::Call),
             None => Default::default(),
         };
         for &signature in signatures.iter() {
@@ -4713,16 +4744,18 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             let Some(callback) = find_parameter(&parameters, index) else {
                 continue;
             };
-            let required = parameters.iter().rposition(|it| !it.optional && !it.rest);
+            let required = parameters
+                .iter()
+                .rposition(|it| !it.optional && !it.is_rest());
             if required.is_some_and(|last| last >= given) {
                 continue;
             }
             let mut taking_here = 0;
             let callback = self.without_nullish(callback.ty).unwrap_or(callback.ty);
-            for &signature in self.c.signatures(callback, false).iter() {
+            for &signature in self.c.signatures(callback, SignatureKind::Call).iter() {
                 let parameters = self.c.sig_params(signature);
                 for (position, parameter) in parameters.iter().enumerate().take(8) {
-                    if parameter.ty == TypeId::NEVER && !parameter.rest {
+                    if parameter.ty == TypeId::NEVER && !parameter.is_rest() {
                         taking_here |= 1 << position;
                     }
                 }
@@ -5155,7 +5188,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             return None;
         };
         let function_type = self.expression_type(function).ok()?;
-        let &[signature] = &self.c.signatures(function_type, false)[..] else {
+        let &[signature] = &self.c.signatures(function_type, SignatureKind::Call)[..] else {
             return None;
         };
         let (method, _) = self.c.get_property_of_type(function_type, name)?;
@@ -5426,17 +5459,20 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let array = self.c.array_of(TypeId::ANY);
         let mut types: SmallVec<[TypeId; 11]> =
             SmallVec::from_slice(&[array, TypeId::STRING, TypeId::NUMBER]);
-        for name in [
-            known::Object,
-            known::Function,
-            known::Map,
-            known::Set,
-            known::WeakMap,
-            known::Promise,
-            known::RegExp,
-            known::Error,
+        for (name, number_of_arguments) in [
+            (known::Object, 0),
+            (known::Function, 0),
+            (known::Map, 2),
+            (known::Set, 1),
+            (known::WeakMap, 2),
+            (known::Promise, 1),
+            (known::RegExp, 0),
+            (known::Error, 0),
         ] {
-            types.push(self.c.global_ref(name, &[]));
+            types.push(
+                self.c
+                    .global_ref(name, &[TypeId::ANY; 2][..number_of_arguments]),
+            );
         }
         let mut types = types.into_iter();
         let is_builtin = types.any(|it| self.c.get_property_of_type(it, name).is_some());
@@ -6028,8 +6064,9 @@ mod tests {
 
     #[test]
     fn trees_with_the_same_few_names_do_not_string_their_orders_together() {
+        const TREES: u32 = if cfg!(miri) { 30 } else { 100 };
         let mut next: Option<Rc<Usage>> = None;
-        for index in 0..100 {
+        for index in 0..TREES {
             let mut usage = Usage::default();
             usage.member_mut(Atom(index % 12)).facts |= Facts::NUMBER;
             if let Some(next) = &next {
@@ -6039,15 +6076,16 @@ mod tests {
             assert!(count_orders(&usage) <= 4 * 12 + 16, "{index}");
             next = Some(Rc::new(usage));
         }
-        let expected: Vec<Atom> = (0..12).map(|back| Atom((99 - back) % 12)).collect();
+        let expected: Vec<Atom> = (0..12).map(|back| Atom((TREES - 1 - back) % 12)).collect();
         assert_eq!(names(&next.unwrap()), expected);
     }
 
     #[test]
     fn a_name_behind_the_names_of_the_next_copies_no_order() {
+        const NAMES: u32 = if cfg!(miri) { 25 } else { 100 };
         let mut next: Option<Rc<Usage>> = None;
         let mut pieces = 0;
-        for index in 0..100 {
+        for index in 0..NAMES {
             let mut usage = Usage::default();
             if let Some(next) = &next {
                 usage.merge(&mut Walk::new(4096), next);
@@ -6059,8 +6097,8 @@ mod tests {
             assert_orders_are_light(&usage);
             next = Some(Rc::new(usage));
         }
-        assert!(pieces <= 3 * 100, "{pieces}");
-        let expected: Vec<Atom> = (0..100).map(Atom).collect();
+        assert!(pieces <= 3 * NAMES as usize, "{pieces}");
+        let expected: Vec<Atom> = (0..NAMES).map(Atom).collect();
         assert_eq!(names(&next.unwrap()), expected);
     }
 
@@ -6129,7 +6167,9 @@ mod tests {
         assert!(matches!(find(BinOp::In, Side::Left), Use::Nothing));
         assert!(matches!(
             find(BinOp::In, Side::Right),
-            Use::Object { is_required: true }
+            Use::Object {
+                presence: Presence::Required
+            }
         ));
         assert!(matches!(find(BinOp::Comma, Side::Left), Use::Nothing));
         assert!(matches!(

@@ -1,3 +1,4 @@
+use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::types::tsutils::is_type_reference;
 use bun_lint::types::{IdMap, IdSet, Signature, SyntaxKind, TsNode, Type, TypeFlags, TypeStructure};
@@ -52,6 +53,13 @@ fn is_type_argument(reference: Reference) -> bool {
     }
 }
 
+fn counts_as_reference(reference: Reference, tool: Tool) -> bool {
+    match tool {
+        Tool::Oxlint => is_identifier_of_type_node(reference),
+        Tool::Eslint => reference.is_type(),
+    }
+}
+
 /// True if tsgolint counts it as a reference: an identifier whose parent is a type node. Not the `T` in `T.Member`,
 /// whose parent is a qualified name.
 fn is_identifier_of_type_node(reference: Reference) -> bool {
@@ -69,14 +77,72 @@ fn is_identifier_of_type_node(reference: Reference) -> bool {
     }
 }
 
+/// Where `name` is a type in `text`, which starts at `offset`. Not the `T` in `T.Member`, `typeof T`, `"T"`, or a key as
+/// in `{ T: string }`.
+fn type_names_in<'a>(text: &'a [u8], offset: u32, name: &'a [u8]) -> impl Iterator<Item = Span> + 'a {
+    let is_part_of_name = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | 0x80..);
+    let mut from = 0;
+    let found = std::iter::from_fn(move || {
+        let at = from + strings::index_of(text.get(from..)?, name)?;
+        from = at + name.len().max(1);
+        Some(at)
+    });
+    found.filter_map(move |at| {
+        let (before, after) = (text.get(..at)?, text.get(at + name.len()..)?);
+        if before.last().is_some_and(is_part_of_name) || after.first().is_some_and(is_part_of_name) {
+            return None;
+        }
+        let (before, after) = (before.trim_ascii_end(), after.trim_ascii_start());
+        let is_key = match after {
+            // `A extends B ? T : never`
+            [b':', ..] => before.last() != Some(&b'?'),
+            [b'?', rest @ ..] => rest.trim_ascii_start().starts_with(b":"),
+            [b'(', ..] => true,
+            _ => false,
+        };
+        let is_type = (!matches!(before.last(), Some(b'.' | b'"' | b'\'')) || before.ends_with(b"..."))
+            && !after.starts_with(b".")
+            && !is_key
+            && !before.ends_with(b"typeof");
+        let start = offset + u32::try_from(at).ok()?;
+        is_type.then(|| Span::new(start, start + name.len() as u32))
+    })
+}
+
+/// tsgolint also walks the `/** */` comments in front of a declaration. TypeScript parses the `{}` of these tags as a
+/// type, so a type parameter in there is a reference like any other.
+fn references_in_jsdoc<'a>(declaration: TsNode<'a>, file: &'a File<'a>, name: &'a [u8]) -> impl Iterator<Item = Span> + 'a {
+    // A comment in front of a function type belongs to whatever the type is in.
+    let has_comments = !matches!(declaration.kind(), SyntaxKind::FunctionType | SyntaxKind::ConstructorType);
+    // A comment on the line of the token before it belongs to that token, except in front of these.
+    let mut is_leading = matches!(declaration.kind(), SyntaxKind::FunctionExpression | SyntaxKind::ArrowFunction);
+    let comments = file.comments_before(declaration.span()).filter(move |it| {
+        let before = file.text().get(..it.start() as usize).unwrap_or_default();
+        let code = before.trim_ascii_end();
+        is_leading |= code.is_empty() || strings::contains_char(&before[code.len()..], b'\n');
+        has_comments && is_leading
+    });
+    let tags = comments.filter_map(|it| file.jsdoc().at(it.start())).flat_map(|it| it.tags());
+    let types = tags.filter_map(|tag| match tag.kind.parsed() {
+        b"param" | b"arg" | b"argument" | b"returns" | b"return" | b"type" | b"this" | b"throws" | b"exception"
+        | b"satisfies" | b"typedef" | b"template" | b"implements" | b"augments" | b"extends" => tag.type_comment().0,
+        _ => None,
+    });
+    types.flat_map(move |it| type_names_in(it.raw(), it.span.start, name))
+}
+
 fn is_type_parameter_repeated_in_ast<'a>(
     node: TypeParam<'a>,
     references: impl Iterator<Item = Reference<'a>>,
     start_of_body: u32,
-    is_oxlint: bool,
+    in_jsdoc: Option<usize>,
 ) -> bool {
     let definition = node.span();
-    let mut total = 0;
+    let tool = if in_jsdoc.is_some() { Tool::Oxlint } else { Tool::Eslint };
+    let mut total = in_jsdoc.unwrap_or(0);
+    if total >= 2 {
+        return true;
+    }
     for reference in references {
         let identifier = reference.span();
         // These don't count: anything inside the type parameter's definition, anything outside the signature, and a
@@ -86,15 +152,12 @@ fn is_type_parameter_repeated_in_ast<'a>(
         {
             continue;
         }
-        let is_reference = match is_oxlint {
-            true => is_identifier_of_type_node(reference),
-            false => reference.is_type(),
-        };
+        let is_reference = counts_as_reference(reference, tool);
         if !is_reference {
             continue;
         }
         // tsgolint handles a type argument through the types: `Missing<T> & { a: 1 }` is `any`, so it has no `T`.
-        if !is_oxlint && is_type_argument(reference) {
+        if tool == Tool::Eslint && is_type_argument(reference) {
             return true;
         }
         total += 1;
@@ -261,7 +324,7 @@ impl<'a> UsageCounter<'a, '_> {
     /// examined.
     fn visit_object_type(&mut self, ty: Type<'a>) {
         let properties = ty.get_properties();
-        let is_oxlint = ty.file().language().is_oxlint;
+        let is_oxlint = ty.file().language().is_oxlint();
         // tsgolint visits the properties every time, so `{ a: T }` in a parameter and in the return type is two uses.
         if self.visited_symbol_lists.insert(ty) || is_oxlint {
             for symbol in properties {
@@ -391,18 +454,15 @@ fn replace_usages_with_constraint<'a>(
         let comma_before = file.tokens_before(es_type_parameter).find(|token| token.value() == b",")?;
         Span::new(comma_before.start(), es_type_parameter.span().end)
     };
-    let is_oxlint = file.language().is_oxlint;
+    let tool = file.language().tool();
 
     let mut fixes = Vec::new();
     for reference in variable.references() {
-        let is_reference = match is_oxlint {
-            true => is_identifier_of_type_node(reference),
-            false => reference.is_type(),
-        };
+        let is_reference = counts_as_reference(reference, tool);
         let type_reference = match reference.node() {
             Node::Type(type_reference) if is_reference => type_reference,
             // tsgolint replaces the identifier's parent, which is the `typeof T` for a value with that name.
-            Node::Expr(operand) if is_reference && is_oxlint => match operand.parent() {
+            Node::Expr(operand) if is_reference && tool == Tool::Oxlint => match operand.parent() {
                 Node::Type(type_query) => type_query,
                 _ => continue,
             },
@@ -410,7 +470,7 @@ fn replace_usages_with_constraint<'a>(
         };
         // tsgolint skips references that are removed along with the type parameter, as in `<T extends { a: T }>`.
         let identifier = reference.span();
-        if is_oxlint && identifier.start < removed.end && identifier.end > removed.start {
+        if tool == Tool::Oxlint && identifier.start < removed.end && identifier.end > removed.start {
             continue;
         }
         // tsgolint has a node for parentheses, so `(T)[]` doesn't need more of them.
@@ -426,7 +486,7 @@ fn replace_usages_with_constraint<'a>(
                     | TypeKind::Keyof(_)
                     | TypeKind::Readonly(_)
             )
-        ) && !(is_oxlint && type_reference.is_parenthesized());
+        ) && !(tool == Tool::Oxlint && type_reference.is_parenthesized());
         fixes.push(match is_weak_precedence_constraint && is_weak_precedence_type_parent {
             true => fixer.replace(type_reference, [&b"("[..], constraint_text, b")"].concat()),
             false => fixer.replace(type_reference, constraint_text),
@@ -439,6 +499,7 @@ fn replace_usages_with_constraint<'a>(
 
 fn check_node<'a>(
     cx: &mut Cx<'a, NoUnnecessaryTypeParameters>,
+    declaration: TsNode<'a>,
     type_parameters: List<'a, TypeParam<'a>>,
     start_of_body: u32,
     descriptor: &'static str,
@@ -450,20 +511,23 @@ fn check_node<'a>(
             continue;
         };
         // If it's written several times, there's no need to look at the types.
-        let is_oxlint = cx.language().is_oxlint;
-        if is_type_parameter_repeated_in_ast(type_parameter, variable.references(), start_of_body, is_oxlint) {
+        let tool = cx.language().tool();
+        let name = type_parameter.name();
+        let file = cx.file();
+        let in_jsdoc = || references_in_jsdoc(declaration, file, name.bytes());
+        let count_in_jsdoc = (tool == Tool::Oxlint).then(|| in_jsdoc().count());
+        if is_type_parameter_repeated_in_ast(type_parameter, variable.references(), start_of_body, count_in_jsdoc) {
             continue;
         }
-        let name = type_parameter.name();
         // Inferred types need the type checker.
         let counts = counts.get_or_insert_with(|| count_type_parameter_usage(&mut cx.state));
         // tsgolint counts by symbol, which a class shares with an interface of the same name.
-        let declaration = match is_oxlint {
-            true => {
+        let declaration = match tool {
+            Tool::Oxlint => {
                 let symbol = type_parameter.ts_node().get_type_at_location().get_symbol();
                 symbol.and_then(|symbol| symbol.declarations().next())
             }
-            false => Some(type_parameter.ts_node()),
+            Tool::Eslint => Some(type_parameter.ts_node()),
         };
         let uses = match declaration.and_then(|declaration| counts.get(&declaration).copied()) {
             Some(1) => "never used",
@@ -471,12 +535,13 @@ fn check_node<'a>(
             _ => continue,
         };
         // oxlint points at the first use.
-        let report_span = match is_oxlint {
-            true => {
-                let in_ast = variable.references().find(|&reference| is_identifier_of_type_node(reference));
-                in_ast.map_or_else(|| name.span(), |reference| reference.span())
+        let report_span = match tool {
+            Tool::Oxlint => {
+                let in_ast = || variable.references().find(|&reference| is_identifier_of_type_node(reference));
+                let first = in_jsdoc().next().or_else(|| in_ast().map(|reference| reference.span()));
+                first.unwrap_or_else(|| name.span())
             }
-            false => type_parameter.span(),
+            Tool::Eslint => type_parameter.span(),
         };
         cx.report(report_span, SOLE)
             .comments_apply_at(type_parameter.span())
@@ -519,11 +584,13 @@ impl Rule for NoUnnecessaryTypeParameters {
         let start_of_body = match node.body() {
             FnBody::Block(_) => node.body_span().map(|body| body.start),
             // For tsgolint whatever a returned function mentions is part of the signature.
-            FnBody::Expr(body) if cx.language().is_oxlint && body.as_fn().is_some() && !body.is_parenthesized() => None,
+            FnBody::Expr(body) if cx.language().is_oxlint() && body.as_fn().is_some() && !body.is_parenthesized() => {
+                None
+            }
             FnBody::Expr(body) => Some(body.span().start),
             FnBody::None => node.return_type().map(|return_type| return_type.annotation_span().end),
         };
-        check_node(cx, type_parameters, start_of_body.unwrap_or(u32::MAX), "function", |known| {
+        check_node(cx, node.ts_node(), type_parameters, start_of_body.unwrap_or(u32::MAX), "function", |known| {
             let ts_node = node.ts_node();
             let State { counts_by_type, without_type_parameters } = known;
             let mut count = || {
@@ -547,8 +614,8 @@ impl Rule for NoUnnecessaryTypeParameters {
         if type_parameters.is_empty() {
             return;
         }
-        let is_oxlint = cx.language().is_oxlint;
-        check_node(cx, type_parameters, node.body_span().start, "class", |known| {
+        let is_oxlint = cx.language().is_oxlint();
+        check_node(cx, node.ts_node(), type_parameters, node.body_span().start, "class", |known| {
             let (mut counts, known) = (Counts::default(), &mut known.without_type_parameters);
             for type_parameter in type_parameters {
                 collect_type_parameter_usage_counts(type_parameter.ts_node(), &mut counts, true, known);

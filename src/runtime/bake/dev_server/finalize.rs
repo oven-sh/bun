@@ -1,5 +1,6 @@
 //! Finishing a bundle: applying results to the graphs and sending hot updates.
 
+use super::incremental_graph::ServerGraph;
 use super::*;
 
 pub(crate) struct HotUpdateContext<'a> {
@@ -9,6 +10,8 @@ pub(crate) struct HotUpdateContext<'a> {
     pub import_records: &'a [bun_ast::import_record::List<'a>],
     /// bundle_v2.Graph.input_files.items(.loader)
     pub loaders: &'a [Loader],
+    /// bundle_v2.Graph.ast.items(.target)
+    pub targets: &'a [bun_ast::Target],
     /// Which files have a server-component boundary.
     pub server_to_client_bitset: DynamicBitSet,
     /// Used to reduce calls to the IncrementalGraph hash table.
@@ -16,6 +19,8 @@ pub(crate) struct HotUpdateContext<'a> {
     pub resolved_index_cache: &'a mut [CachedFileIndex],
     /// Used to tell if the server should replace or append import records.
     pub server_seen_bit_set: DynamicBitSet,
+    /// Client files that this bundle put into the hot update. Covers the files that existed before it.
+    pub client_files_updated: DynamicBitSet,
     pub gts: &'a mut GraphTraceState,
 }
 
@@ -66,7 +71,7 @@ impl<'a> HotUpdateContext<'a> {
     }
 }
 
-fn finalize_bundle_cleanup(dev: &mut DevServer, had_sent_hmr_event: bool) {
+pub(super) fn finalize_bundle_cleanup(dev: &mut DevServer, had_sent_hmr_event: bool) {
     // Held to the end: a stopped server frees `dev` with its last request.
     let (script_requests, _pending_request) = match &mut dev.current_bundle {
         Some(current_bundle) => {
@@ -82,7 +87,7 @@ fn finalize_bundle_cleanup(dev: &mut DevServer, had_sent_hmr_event: bool) {
     dev.current_bundle = None;
     dev.log.clear_and_free();
 
-    let _ = dev.graphs.assets.reindex_if_needed(); // not fatal
+    dev.graphs.assets.reindex_if_needed(); // not fatal
 
     // Answer these before `start_next_bundle_if_present` below, or they'd wait for that bundle too.
     for deferred in script_requests {
@@ -121,16 +126,11 @@ fn finalize_bundle_cleanup(dev: &mut DevServer, had_sent_hmr_event: bool) {
     dev.start_next_bundle_if_present();
 
     // If the call above started another bundle, its cleanup releases the batch.
-    if matches!(
-        dev.testing_batch_events,
-        TestingBatchEvents::ReleaseAfterBundle(_)
-    ) && dev.current_bundle.is_none()
+    if let TestingBatchEvents::ReleaseAfterBundle(batch) = &mut dev.testing_batch_events
+        && dev.current_bundle.is_none()
     {
-        let TestingBatchEvents::ReleaseAfterBundle(batch) =
-            core::mem::replace(&mut dev.testing_batch_events, TestingBatchEvents::Disabled)
-        else {
-            unreachable!()
-        };
+        let batch = core::mem::take(batch);
+        dev.testing_batch_events = TestingBatchEvents::Disabled;
         dev.release_testing_batch(batch);
     }
 }
@@ -147,26 +147,12 @@ pub(super) fn drain_current_bundle_requests(current_bundle: &mut CurrentBundle) 
     }
 }
 
-/// Called at the end of BundleV2 to index bundle contents into the `IncrementalGraph`s
-/// This function does not recover DevServer state if it fails (allocation failure)
-pub(super) fn finalize_bundle(
-    dev: &mut DevServer,
-    bv2: &mut BundleV2,
-    result: bundler::bundle_v2::DevServerOutput,
-) -> JsResult<()> {
-    debug_assert!(dev.magic == Magic::Valid);
-    let mut had_sent_hmr_event = false;
-    let finalized = finalize_bundle_inner(dev, bv2, result, &mut had_sent_hmr_event);
-    finalize_bundle_cleanup(dev, had_sent_hmr_event);
-    finalized
-}
-
 /// Evaluates the server chunk: an object of the functions of its modules. None of them runs.
 fn load_server_chunk(dev: &mut DevServer) -> crate::Result<jsc::JsResult<JSValue>> {
     let graph = &mut dev.graphs.server;
     let source_map_json = if !graph.current_chunk_source_maps.is_empty() {
         let mut source_map_entry = source_map_store::Entry::default();
-        graph.take_source_map(&mut source_map_entry)?;
+        graph.take_source_map(&mut source_map_entry);
         Some(source_map_entry.render_json(ChunkKind::HmrChunk, bake::Side::Server)?)
     } else {
         None
@@ -174,7 +160,7 @@ fn load_server_chunk(dev: &mut DevServer) -> crate::Result<jsc::JsResult<JSValue
     let server_bundle =
         graph.take_js_bundle_server(&incremental_graph::TakeJSBundleOptionsServer {
             kind: ChunkKind::HmrChunk,
-        })?;
+        });
     Ok(match source_map_json {
         Some(json) => {
             // This memory will be owned by the `DevServerSourceProvider` in C++
@@ -217,20 +203,21 @@ fn leave_out_refused_modules(dev: &mut DevServer) -> bool {
                     dev.vm().print_error_like_object_to_console(exception);
                 }
                 let index = source_map.file_index.get() as usize;
-                dev.graphs.server.stale_files.set(index);
+                dev.graphs.server.mark_stale(index);
             }
         }
     }
     !dev.graphs.server.current_chunk_code.is_empty()
 }
 
-/// Drops `result` before `finalize_bundle_cleanup` frees what it borrows.
-fn finalize_bundle_inner(
+/// Indexes the finished bundle into the `IncrementalGraph`s. Does not recover DevServer state if it fails.
+pub(super) fn finalize_bundle(
     dev: &mut DevServer,
     bv2: &mut BundleV2,
     result: bundler::bundle_v2::DevServerOutput,
     had_sent_hmr_event: &mut bool,
 ) -> JsResult<()> {
+    debug_assert!(dev.magic == Magic::Valid);
     // Note: holding `&mut CurrentBundle` for the rest of the fn locks `*dev`
     // mutably. Erase to a raw pointer and reborrow at each use site via the
     // `current_bundle!()` macro.
@@ -242,7 +229,7 @@ fn finalize_bundle_inner(
         () => {
             // SAFETY: `dev.current_bundle` is `Some` for the entire fn body —
             // it is only set to `None` by `finalize_bundle_cleanup`, which the
-            // caller runs after this fn returns. `dev.current_bundle` is never
+            // `finish_async_bundle` shim runs after this fn returns. `dev.current_bundle` is never
             // reassigned (so the inner `CurrentBundle` is not moved) before then.
             unsafe { &mut *current_bundle_ptr }
         };
@@ -250,8 +237,7 @@ fn finalize_bundle_inner(
 
     let lock = dev.graph_safety_lock.guard();
 
-    // `[js] | [css; n_css] | [html; ..]`
-    let mut chunks = result.chunks;
+    let (mut chunks, mut outputs) = (result.chunks, result.chunk_outputs);
     let n_css = result.css_file_list.count();
     let input_file_sources = bv2.graph.input_files.items_source();
     let input_file_loaders = bv2.graph.input_files.items_loader();
@@ -288,26 +274,28 @@ fn finalize_bundle_inner(
         import_records,
         sources: input_file_sources,
         loaders: input_file_loaders,
+        targets,
         server_to_client_bitset: scb_bitset,
         resolved_index_cache: &mut resolved_index_cache,
         server_seen_bit_set: DynamicBitSet::default(), // assigned below
+        client_files_updated: DynamicBitSet::init_empty(dev.graphs.client.bundled_files.len())?,
         gts: &mut gts_storage,
     };
 
     let quoted_source_contents = result.linker_graph.files.items_quoted_source_contents();
     // Pass 1, update the graph's nodes, resolving every bundler source
     // index into its `IncrementalGraph(...).FileIndex`
-    let js_chunk = &chunks[0];
+    let (js_chunk, js_results) = (&chunks[0], outputs[0].compile_results);
     debug_assert_eq!(
         js_chunk.content.javascript().parts_in_chunk_in_order.len(),
-        js_chunk.compile_results_for_chunk.len()
+        js_results.len()
     );
     for (part_range, compile_result) in js_chunk
         .content
         .javascript()
         .parts_in_chunk_in_order
         .iter()
-        .zip(js_chunk.compile_results_for_chunk.iter())
+        .zip(js_results)
     {
         let index = part_range.source_index;
         // Report a part that failed to print as its file's failure, like a parse error.
@@ -336,9 +324,9 @@ fn finalize_bundle_inner(
                 graph,
             );
             match graph {
-                bake::Graph::Client => dev.graphs.insert_failure::<{ Side::Client }>(key, &log)?,
+                bake::Graph::Client => dev.graphs.insert_failure::<{ Side::Client }>(key, &log),
                 bake::Graph::Server | bake::Graph::Ssr => {
-                    dev.graphs.insert_failure::<{ Side::Server }>(key, &log)?
+                    dev.graphs.insert_failure::<{ Side::Server }>(key, &log)
                 }
             }
             continue;
@@ -374,16 +362,18 @@ fn finalize_bundle_inner(
             }),
         };
         match targets[part_range.source_index.get() as usize].bake_graph() {
-            bake::Graph::Client => dev.receive_client_chunk(&mut ctx, index, content)?,
-            graph @ (bake::Graph::Server | bake::Graph::Ssr) => {
-                dev.receive_server_chunk(&mut ctx, index, content, graph == bake::Graph::Ssr)?
+            bake::Graph::Client => dev.receive_client_chunk(&mut ctx, index, content),
+            bake::Graph::Server => {
+                dev.receive_server_chunk(&mut ctx, index, content, ServerGraph::Rsc)
+            }
+            bake::Graph::Ssr => {
+                dev.receive_server_chunk(&mut ctx, index, content, ServerGraph::Ssr)
             }
         }
     }
 
-    for (chunk_index, metadata) in (1..).zip(result.css_file_list.values()) {
-        let mut output = ::core::mem::take(&mut chunks[chunk_index].intermediate_output);
-        let chunk = &chunks[chunk_index];
+    for chunk_index in 1..=n_css {
+        let (chunk, output) = (&chunks[chunk_index], &mut outputs[chunk_index]);
         debug_assert!(matches!(chunk.content, bundler::chunk::Content::Css(_)));
 
         let index = bun_ast::Index::init(chunk.entry_point.source_index());
@@ -392,7 +382,7 @@ fn finalize_bundle_inner(
         // good build's `receive_client_chunk` clears it.
         let entry_source = &ctx.sources[index.get() as usize];
         let log = Log::init();
-        for compile_result in chunk.compile_results_for_chunk.iter() {
+        for compile_result in output.compile_results {
             let (err, err_source_index) = match compile_result {
                 bundler::CompileResult::Css {
                     result: Err(err),
@@ -417,7 +407,7 @@ fn finalize_bundle_inner(
             dev.graphs.insert_failure::<{ Side::Client }>(
                 incremental_graph::InsertFailureKey::AbsPath(entry_key, bake::Graph::Client),
                 &log,
-            )?;
+            );
             let file_index = dev
                 .graphs
                 .client
@@ -430,19 +420,14 @@ fn finalize_bundle_inner(
             dev.graphs
                 .client
                 .restore_failed_css_root(file_index, hash(entry_key));
-            // This lets a server route's trace reach the failed client file.
-            if metadata.imported_on_server {
-                dev.graphs
-                    .server
-                    .insert_css_file_on_server(&mut ctx, index, entry_key)?;
-            }
+            output.intermediate_output = Default::default();
             continue;
         }
 
         let code = output.code(
             None,
             bv2,
-            &result.linker_graph,
+            result.linker_graph,
             b"THIS_SHOULD_NEVER_BE_EMITTED_IN_DEV_MODE",
             chunk,
             &chunks,
@@ -450,6 +435,8 @@ fn finalize_bundle_inner(
             bundler::chunk::ReferencePathStyle::ImporterRelative,
             bundler::chunk::SourceMapShiftTracking::Disabled,
         )?;
+        // Frees the pieces now: the outputs live until the function returns.
+        output.intermediate_output = Default::default();
 
         // Create an entry for this file.
         let key = ctx.sources[index.get() as usize]
@@ -469,13 +456,11 @@ fn finalize_bundle_inner(
             crate::webcore::blob::Any::from_owned_slice(code.buffer.into()),
             &MimeType::CSS,
             h,
-        )?;
+        );
 
         if let Some(map) = &mut dev.has_tailwind_plugin_hack {
             if looks_like_tailwind {
-                // Note: `get_or_put` consumes the key by value; on miss the key
-                // already lives in the map so the explicit `*key_ptr =` is redundant.
-                let _ = map.get_or_put(Box::from(key))?;
+                map.insert(Box::from(key), ());
             } else {
                 let _ = map.swap_remove(&Box::<[u8]>::from(key));
             }
@@ -485,26 +470,19 @@ fn finalize_bundle_inner(
             &mut ctx,
             index,
             incremental_graph::ReceiveChunkContent::Css(h),
-        )?;
-
-        // If imported on server, there needs to be a server-side file entry
-        // so that edges can be attached.
-        if metadata.imported_on_server {
-            dev.graphs
-                .server
-                .insert_css_file_on_server(&mut ctx, index, key)?;
-        }
+        );
     }
 
-    let (js_and_css_chunks, html_chunks) = chunks.split_at_mut(1 + n_css);
+    debug_assert_eq!(outputs.len(), 1 + n_css);
+    let (js_and_css_chunks, html_chunks) = chunks.split_at_mut(outputs.len());
     let (js_chunk, css_chunks) = (&js_and_css_chunks[0], &js_and_css_chunks[1..]);
-    for chunk in html_chunks.iter_mut() {
+    for (chunk, compile_result) in html_chunks.iter_mut().zip(result.html_compile_results) {
         let index = bun_ast::Index::init(chunk.entry_point.source_index());
         let bundler::CompileResult::Html {
             code: compile_result_code,
             script_injection_offset: compile_result_offset,
             ..
-        } = &mut chunk.compile_results_for_chunk[0]
+        } = compile_result
         else {
             unreachable!()
         };
@@ -522,7 +500,7 @@ fn finalize_bundle_inner(
                 code: generated_js,
                 source_map: None,
             },
-        )?;
+        );
         let client_index = ctx
             .get_cached_index(bake::Side::Client, index)
             .unwrap::<{ bake::Side::Client }>()
@@ -545,19 +523,36 @@ fn finalize_bundle_inner(
         {
             route_bundle.invalidate_client_bundle(&mut dev.source_maps);
         }
-        let html = match &mut route_bundle.data {
-            route_bundle::Data::Html(h) => h,
-            _ => unreachable!(),
-        };
+        let html = route_bundle.data.html_mut();
         // Drops the previous text and transfers ownership of the chunk's
         // compile-result code, leaving an empty
-        // boxed slice behind in the chunk — nothing reads it after this.
-        html.bundled_html_text = Some(std::mem::take(compile_result_code));
-        html.script_injection_offset = Some(route_bundle::ByteOffset::init(compile_result_offset));
+        // boxed slice behind — nothing reads it after this.
+        html.bundled_html = Some(route_bundle::BundledHtml {
+            text: std::mem::take(compile_result_code),
+            script_injection_offset: route_bundle::ByteOffset::init(compile_result_offset),
+        });
 
         chunk
             .entry_point
             .set_entry_point_id(route_bundle_index.get());
+    }
+
+    dev.graphs.client.settle_unchanged_files(&mut ctx)?;
+    dev.leave_out_pages_that_changed_on_server_only();
+
+    // First: a stylesheet with a failed import keeps its server-side entry as it is.
+    dev.prepare_and_log_resolution_failures();
+
+    // If imported on server, there needs to be a server-side file entry
+    // so that edges can be attached, also to a chunk that failed to print.
+    for (chunk, metadata) in css_chunks.iter().zip(result.css_file_list.values()) {
+        let index = bun_ast::Index::init(chunk.entry_point.source_index());
+        let key = input_file_sources[index.get() as usize]
+            .path
+            .key_for_incremental_graph();
+        if metadata.imported_on_server || dev.graphs.recovered_on_server(&ctx, index, key) {
+            dev.graphs.insert_css_file_on_server(&mut ctx, index, key);
+        }
     }
 
     // Sized AFTER
@@ -571,8 +566,7 @@ fn finalize_bundle_inner(
 
     dev.graphs.incremental_result.had_adjusted_edges = false;
 
-    dev.prepare_and_log_resolution_failures()?;
-    dev.report_html_routes_without_html()?;
+    dev.report_html_routes_without_html();
 
     // Pass 2, update the graph's edges by performing import diffing on each
     // changed file, removing dependencies. This pass also flags what routes
@@ -582,7 +576,7 @@ fn finalize_bundle_inner(
         .javascript()
         .parts_in_chunk_in_order
         .iter()
-        .zip(js_chunk.compile_results_for_chunk.iter())
+        .zip(js_results)
     {
         // Pass 1 didn't resolve a file index for a part that failed to print.
         if matches!(
@@ -626,6 +620,8 @@ fn finalize_bundle_inner(
         )?;
     }
 
+    dev.offer_unchanged_files();
+
     // Index all failed files now that the incremental graph has been updated.
     if !dev.graphs.incremental_result.failures_removed.is_empty()
         || !dev.graphs.incremental_result.failures_added.is_empty()
@@ -633,9 +629,6 @@ fn finalize_bundle_inner(
         *had_sent_hmr_event = true;
     }
     dev.index_failures()?;
-
-    dev.graphs.client.ensure_stale_bit_capacity(false)?;
-    dev.graphs.server.ensure_stale_bit_capacity(false)?;
 
     dev.generation = dev.generation.wrapping_add(1);
     if Environment::ENABLE_LOGS {
@@ -800,7 +793,7 @@ fn finalize_bundle_inner(
                 ctx.gts,
                 incremental_graph::TraceDependencyGoal::NoStop,
                 index,
-            )?;
+            );
         }
 
         for request in &dev.graphs.incremental_result.framework_routes_affected {
@@ -902,13 +895,13 @@ fn finalize_bundle_inner(
                 match &route_bundle.data {
                     route_bundle::Data::Framework(fw) => {
                         let route_index = fw.route_index;
-                        dev.trace_all_route_imports(route_index, ctx.gts, TraceImportGoal::FindCss)?
+                        dev.trace_all_route_imports(route_index, ctx.gts, TraceImportGoal::FindCss)
                     }
                     route_bundle::Data::Html(html) => dev.graphs.trace_imports(
                         html.bundled_file,
                         ctx.gts,
                         TraceImportGoal::FindCss,
-                    )?,
+                    ),
                 }
                 let css_ids = &dev.graphs.client.current_css_files;
 
@@ -926,26 +919,23 @@ fn finalize_bundle_inner(
     w_int!(i32, -1);
 
     // If a chunk failed to print, the page keeps its last good stylesheet.
-    let css_chunk_printed = |chunk: &bundler::chunk::Chunk| {
-        !chunk
-            .compile_results_for_chunk
-            .iter()
-            .any(|compile_result| {
-                matches!(
-                    compile_result,
-                    bundler::CompileResult::Css { result: Err(_), .. }
-                )
-            })
-    };
-    let printed_css_count = css_chunks.iter().filter(|c| css_chunk_printed(c)).count();
+    let printed_css_chunks = css_chunks.iter().zip(&outputs[1..]).filter(|(_, output)| {
+        !output.compile_results.iter().any(|compile_result| {
+            matches!(
+                compile_result,
+                bundler::CompileResult::Css { result: Err(_), .. }
+            )
+        })
+    });
+    let printed_css_count = printed_css_chunks.clone().count();
     if will_hear_hot_update {
         if dev.graphs.client.current_chunk_len > 0 || printed_css_count > 0 {
             // Send CSS mutations
-            dev.graphs.assets.reindex_if_needed()?;
+            dev.graphs.assets.reindex_if_needed();
             w_int!(u32, u32::try_from(printed_css_count).expect("int cast"));
             use bun_bundler::Graph::InputFileColumns as _;
             let sources = bv2.graph.input_files.items_source();
-            for chunk in css_chunks.iter().filter(|c| css_chunk_printed(c)) {
+            for (chunk, _) in printed_css_chunks {
                 let key = sources[chunk.entry_point.source_index() as usize]
                     .path
                     .key_for_incremental_graph();
@@ -983,23 +973,20 @@ fn finalize_bundle_inner(
                     // connection map; shared, statement-scoped.
                     if unsafe { &**socket_ptr }.is_subscribed(HmrTopic::HotUpdate) {
                         // SAFETY: as above; the exclusive borrow of the socket's
-                        // map ends when `entry` dies at the end of this block.
-                        let entry = unsafe { &mut (**socket_ptr).referenced_source_maps }
-                            .get_or_put(script_id)
-                            .expect("oom");
-                        if !entry.found_existing {
+                        // map ends at the end of this block.
+                        let referenced = unsafe { &mut (**socket_ptr).referenced_source_maps };
+                        if referenced.insert(script_id, ()).is_none() {
                             sockets += 1;
                         }
-                        *entry.value_ptr = ();
                     }
                 }
                 map_log!("inc {:x}, for {} sockets", script_id.get(), sockets);
                 let entry = match dev
                     .source_maps
-                    .put_or_increment_ref_count(script_id, sockets)?
+                    .put_or_increment_ref_count(script_id, sockets)
                 {
                     source_map_store::PutOrIncrementRefCount::Uninitialized(entry) => 'brk: {
-                        dev.graphs.client.take_source_map(entry)?;
+                        dev.graphs.client.take_source_map(entry);
                         break 'brk entry;
                     }
                     source_map_store::PutOrIncrementRefCount::Shared(entry) => entry,
@@ -1010,10 +997,8 @@ fn finalize_bundle_inner(
                 dev.graphs.client.take_js_bundle_to_list(
                     &mut hot_update_payload,
                     &incremental_graph::TakeJSBundleOptionsClient {
-                        kind: crate::bake::dev_server::ChunkKind::HmrChunk,
+                        chunk: incremental_graph::ClientChunk::HmrChunk,
                         script_id,
-                        console_log: dev.should_receive_console_log_from_browser(),
-                        ..Default::default()
                     },
                 )?;
             }
@@ -1045,7 +1030,7 @@ fn finalize_bundle_inner(
                 resp,
                 dev.graphs.bundling_failures.values(),
                 inspector_agent.take(),
-            )?;
+            );
         }
         if let Some(agent) = inspector_agent {
             let mut buf: Vec<u8> = Vec::new();
@@ -1053,7 +1038,7 @@ fn finalize_bundle_inner(
                 dev.graphs.bundling_failures.values(),
                 &mut buf,
                 Some(agent),
-            )?;
+            );
         }
 
         return Ok(());
@@ -1101,11 +1086,10 @@ fn finalize_bundle_inner(
 
             // Compute a file name to display
             let file_name: Option<&[u8]> = if current_bundle!().had_reload_event {
-                if !bv2.graph.entry_points.is_empty() {
+                if let Some(first) = bv2.graph.entry_points.first() {
                     Some(dev.relative_path(&mut buf, {
                         use bun_bundler::Graph::InputFileColumns as _;
-                        bv2.graph.input_files.items_source()
-                            [bv2.graph.entry_points[0].get() as usize]
+                        bv2.graph.input_files.items_source()[first.get() as usize]
                             .path
                             .text
                     }))
@@ -1181,7 +1165,7 @@ fn finalize_bundle_inner(
             if !failures.is_empty() {
                 let handler = req.take_handler();
                 if let Some(resp) = handler.detach_response_for_error_page() {
-                    dev.send_serialized_failures(resp, &failures, None)?;
+                    dev.send_serialized_failures(resp, &failures, None);
                 }
                 continue;
             }

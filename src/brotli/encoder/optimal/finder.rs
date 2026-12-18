@@ -1,5 +1,7 @@
 //! Finds matches ahead of the search for a path.
 
+use bun_alloc::ApartBox;
+use bun_core::vec::try_apart_zeroed;
 use bun_highway::brotli::{
     Chunk, MATCH_CHUNK, MATCH_RING, MATCH_SCRATCH, MAX_RUNGS, Matches, Rung, find_matches,
 };
@@ -23,7 +25,8 @@ pub(super) struct Finder {
     room_bits: u32,
     noted: usize,
     tables: Vec<u64>,
-    scratch: Box<[u64; MATCH_SCRATCH]>,
+    /// Holds input.
+    scratch: ApartBox<[u64; MATCH_SCRATCH]>,
 }
 
 impl Finder {
@@ -36,7 +39,7 @@ impl Finder {
             room_bits: 0,
             noted: 0,
             tables: Vec::new(),
-            scratch: memory::zeroed_array()?,
+            scratch: try_apart_zeroed()?,
         })
     }
 

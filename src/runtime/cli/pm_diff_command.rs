@@ -12,13 +12,14 @@ use bun_collections::VecExt as _;
 use bun_core::MutableString;
 use bun_core::fmt as bun_fmt;
 use bun_core::strings;
-use bun_core::{Global, Output, StackCheck, pretty, prettyln};
+use bun_core::{Global, LosslessFrom, Output, StackCheck, pretty, prettyln};
 use bun_http as http;
 use bun_install::dependency::{self, TagExt as _};
 use bun_install::lockfile::LoadResult;
 use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::lockfile::tree;
-use bun_install::npm::{self, PackageManifest};
+use bun_install::migration::ManifestSource;
+use bun_install::npm::{self, ManifestFormat, PackageManifest};
 use bun_install::package_manager::options::Do;
 use bun_install::package_manager::workspace_manifests::WorkspaceManifests;
 use bun_install::{PackageManager, resolution};
@@ -198,33 +199,37 @@ fn split_filter(arg: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// A filter names a file exactly, a directory (prefix), a bare file name anywhere in the package, or a glob.
-struct Filter<'a> {
-    glob: bun_glob::Prepared<&'a [u8]>,
-    is_glob: bool,
+enum Filter<'a> {
+    Literal(&'a [u8]),
+    Glob(bun_glob::Prepared<&'a [u8]>),
 }
 
 impl<'a> Filter<'a> {
     fn new(filter: &'a [u8]) -> Filter<'a> {
         let filter = filter.strip_prefix(b"./").unwrap_or(filter);
         let filter = filter.strip_suffix(b"/").unwrap_or(filter);
-        Filter {
-            glob: bun_glob::Prepared::new(filter),
-            is_glob: strings::index_of_any(filter, b"*?[{").is_some()
-                || bun_glob::has_extglob_prefix(filter),
+        if strings::index_of_any(filter, b"*?[{").is_some() || bun_glob::has_extglob_prefix(filter)
+        {
+            Filter::Glob(bun_glob::Prepared::new(filter))
+        } else {
+            Filter::Literal(filter)
         }
     }
 
     fn matches(&self, path: &[u8]) -> bool {
-        let filter = self.glob.pattern();
+        let filter = match self {
+            Filter::Literal(filter) => filter,
+            Filter::Glob(glob) => glob.pattern(),
+        };
         if path == filter
             || (path.len() > filter.len() && path.starts_with(filter) && path[filter.len()] == b'/')
         {
             return true;
         }
-        if self.is_glob {
-            return self.glob.r#match(path).matches()
+        if let Filter::Glob(glob) = self {
+            return glob.r#match(path).matches()
                 || (!strings::contains_char(filter, b'/')
-                    && self.glob.r#match(bun_paths::basename(path)).matches());
+                    && glob.r#match(bun_paths::basename(path)).matches());
         }
         !strings::contains_char(filter, b'/') && bun_paths::basename(path) == filter
     }
@@ -318,29 +323,25 @@ fn resolve_sides(pm: &mut PackageManager, args: &[Vec<u8>], original_cwd: &[u8])
             }
             // Matches `2`, `^2`, `>=2 <4` and `latest`: what package.json would read as a version
             // or range. Other dist-tags do not match, because a word like `next` is also a package.
-            let is_bare_version = |s: &Spec| matches!(s, Spec::Registry { name, version } if version.is_empty() && (dependency::Tag::infer(name) == dependency::Tag::Npm || name == b"latest"));
-            let right = match (classify(b), &left) {
-                // `name@1 2` — a bare second version reuses the first name.
-                (r, Spec::Registry { name, .. }) if is_bare_version(&r) => {
-                    let Spec::Registry { name: bare, .. } = r else {
-                        unreachable!()
-                    };
+            let is_version = |word: &[u8]| {
+                dependency::Tag::infer(word) == dependency::Tag::Npm || word == b"latest"
+            };
+            let right = match classify(b) {
+                Spec::Registry {
+                    name: bare,
+                    version,
+                } if version.is_empty() && is_version(&bare) => {
                     Spec::Registry {
-                        name: name.clone(),
+                        name: match &left {
+                            // `name@1 2` — a bare second version reuses the first name.
+                            Spec::Registry { name, .. } => name.clone(),
+                            // `./pkg 2` — after a folder/tarball, that package's own name (filled in once unpacked).
+                            Spec::Dir(_) | Spec::Tarball(_) => Vec::new(),
+                        },
                         version: bare,
                     }
                 }
-                // `./pkg 2` — after a folder/tarball, that package's own name (filled in once unpacked).
-                (r, Spec::Dir(_) | Spec::Tarball(_)) if is_bare_version(&r) => {
-                    let Spec::Registry { name: bare, .. } = r else {
-                        unreachable!()
-                    };
-                    Spec::Registry {
-                        name: Vec::new(),
-                        version: bare,
-                    }
-                }
-                (other, _) => other,
+                other => other,
             };
             (left, right)
         }
@@ -371,7 +372,7 @@ fn package_json_name(bytes: &[u8]) -> Option<Vec<u8>> {
         &bump,
     )
     .ok()?;
-    let name = json.get_string_cloned(&bump, b"name").ok().flatten()?;
+    let name = json.get_string_cloned(&bump, b"name")?;
     is_npm_name(name).then(|| name.to_vec())
 }
 
@@ -424,25 +425,21 @@ fn root_package_name(pm: &PackageManager, original_cwd: &[u8]) -> Vec<u8> {
 /// Returns the npm package that `name` refers to in the folder the command was run in, and the
 /// version the lockfile resolved for it. `name` may be an alias of that package.
 fn installed_version(pm: &mut PackageManager, name: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    // Detach the lockfile while it loads so it and the manager are not borrowed through each other.
-    let mut lockfile = core::mem::take(&mut pm.lockfile);
     let log = bun_ast::Log::init();
     let log_level = pm.options.log_level;
-    let loaded = match lockfile.load_from_cwd::<true>(Some(pm), &log) {
-        LoadResult::Ok(_) => true,
-        LoadResult::NotFound => false,
+    let cwd = bun_core::top_level_dir();
+    let migrate = Some(ManifestSource::Cache);
+    match pm.load_lockfile_from_dir(Fd::cwd(), cwd, &log, migrate) {
+        LoadResult::Ok(_) => {}
+        LoadResult::NotFound => return None,
         // A lockfile that exists but will not load is reported as that, not as "package not installed".
         broken @ LoadResult::Err(_) => {
             let _ = log.print(Output::error_writer());
             crate::cli::package_manager_command::PackageManagerCommand::handle_load_lockfile_errors_for(
                 &broken, log_level, "",
             );
-            false
+            return None;
         }
-    };
-    pm.lockfile = lockfile;
-    if !loaded {
-        return None;
     }
     let member = pm.root_package_id.get(&pm.lockfile, pm.workspace_name_hash);
     let lockfile = &*pm.lockfile;
@@ -451,30 +448,26 @@ fn installed_version(pm: &mut PackageManager, name: &[u8]) -> Option<(Vec<u8>, V
     let resolutions = lockfile.packages.items_resolution();
     // Several copies may be installed, so search in the order `require(name)` would: first the
     // dependencies of the package the command was run in, then the root node_modules.
-    let own = lockfile.packages.items_dependencies().get(member as usize);
+    let own = lockfile.packages.items_dependencies().get(member);
     let mut folders = tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
     let hoisted = folders
-        .next(None)
+        .next()
         .map(|root| root.dependencies)
         .unwrap_or_default();
-    let by_installed_name = own
-        .map_or(0..0, |own| own.begin()..own.end())
+    let by_installed_name = (own.copied().unwrap_or_default().ids())
         .chain(hoisted.iter().copied())
-        .filter(|&dep| {
-            lockfile.buffers.dependencies[dep as usize]
-                .name
-                .slice(string_buf)
-                == name
-        })
-        .map(|dep| lockfile.buffers.resolutions[dep as usize] as usize);
+        .filter(|&dep| lockfile.buffers.dependencies[dep].name.slice(string_buf) == name)
+        .filter_map(|dep| lockfile.buffers.resolutions[dep].within(resolutions));
     // Fall back to a copy that is nested deeper, or that is only installed under an alias.
-    let by_own_name = (0..names.len()).filter(|&id| names[id].slice(string_buf) == name);
-    let found = by_installed_name.chain(by_own_name).find(|&id| {
-        resolutions
-            .get(id)
-            .is_some_and(|resolved| resolved.tag == resolution::Tag::Npm)
+    let by_own_name = names
+        .ids()
+        .filter(|&id| names[id].slice(string_buf) == name);
+    let (found, version) = by_installed_name.chain(by_own_name).find_map(|id| {
+        let resolution::Kind::Npm(npm) = resolutions.get(id)?.kind() else {
+            return None;
+        };
+        Some((id, npm.version))
     })?;
-    let version = resolutions[found].npm().version;
     Some((
         names[found].slice(string_buf).to_vec(),
         version.fmt(string_buf).to_string().into_bytes(),
@@ -542,7 +535,7 @@ fn materialize(
                 packed: Some(bytes),
             })
         }
-        Spec::Dir(path) => read_dir_tree(path, as_published.then_some(pm)),
+        Spec::Dir(path) => Ok(read_dir_tree(path, as_published.then_some(pm))),
     }
 }
 
@@ -589,7 +582,7 @@ fn read_tarball_into(bytes: &[u8], tree: &mut Tree) -> Result<(), Unreadable> {
             continue;
         }
         let perm = (entry.perm() & 0o777) as bun_sys::Mode;
-        let size = usize::try_from(entry.size().max(0)).expect("int cast");
+        let size = usize::lossless_from(entry.size().max(0).unsigned_abs());
         let rel = bun_paths::Path::from(&bun_archive::normalize_npm_entry_path(entry));
         if rel.is_empty() {
             continue;
@@ -610,10 +603,7 @@ fn read_tarball_into(bytes: &[u8], tree: &mut Tree) -> Result<(), Unreadable> {
 }
 
 /// With `as_published_by`, `workspace:` and `catalog:` versions read as `bun pm pack` publishes them.
-fn read_dir_tree(
-    root: &[u8],
-    as_published_by: Option<&mut PackageManager>,
-) -> Result<Tree, crate::Error> {
+fn read_dir_tree(root: &[u8], as_published_by: Option<&mut PackageManager>) -> Tree {
     let mut tree = Tree {
         label: root.to_vec(),
         files: BTreeMap::new(),
@@ -674,7 +664,7 @@ fn read_dir_tree(
                     &json,
                     &bump,
                     bun_install::package_manager::LogLevel::Silent,
-                )?;
+                );
                 for path in queue.into_paths() {
                     let rel = path.as_bytes();
                     match bun_sys::File::read_from(&root_dir, rel) {
@@ -693,7 +683,7 @@ fn read_dir_tree(
                     None => pkg,
                 };
                 tree.files.insert(b"package.json".to_vec(), pkg);
-                return Ok(tree);
+                return tree;
             }
         }
     }
@@ -718,7 +708,7 @@ fn read_dir_tree(
             rel.extend_from_slice(name);
             // Some filesystems leave d_type blank: ask lstat what the entry itself is first.
             #[cfg(not(windows))]
-            let own_kind = match entry.kind {
+            let own_kind = match entry.kind() {
                 bun_sys::FileKind::Unknown => match bun_sys::lstatat(dir, entry.name.as_zstr()) {
                     Ok(st) => bun_sys::kind_from_mode(st.st_mode as bun_sys::Mode),
                     Err(err) => fail(err, &rel),
@@ -726,7 +716,7 @@ fn read_dir_tree(
                 k => k,
             };
             #[cfg(windows)]
-            let own_kind = entry.kind;
+            let own_kind = entry.kind();
             // A symlink is read through to a file; a dangling one has nothing to show and a linked folder could loop.
             #[cfg(not(windows))]
             let kind = if own_kind == bun_sys::FileKind::SymLink {
@@ -769,7 +759,7 @@ fn read_dir_tree(
             }
         }
     }
-    Ok(tree)
+    tree
 }
 
 /// Returns the manifests that `bun pm pack` in `dir` would use to resolve the `workspace:` and
@@ -861,8 +851,6 @@ fn fetch_registry_tree(
         scope,
         URL::parse(manifest_url.as_bytes()),
         true,
-        // The abbreviated packument has versions + dist, all this needs; full ones run to tens of MB.
-        Some(b"application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*"),
         Some((name, version)),
     )?;
 
@@ -875,21 +863,12 @@ fn fetch_registry_tree(
         b"",
         b"",
         0,
-        true,
+        ManifestFormat::Extended,
     ) {
-        Ok(Some(m)) => m,
-        Ok(None) => {
+        Some(m) => m,
+        None => {
             Status::clear();
             Output::err_generic(
-                "failed to parse the registry manifest for {}",
-                (BStr::new(name),),
-            );
-            Global::exit(1);
-        }
-        Err(err) => {
-            Status::clear();
-            Output::err(
-                err,
                 "failed to parse the registry manifest for {}",
                 (BStr::new(name),),
             );
@@ -956,7 +935,7 @@ fn fetch_registry_tree(
         versions.properties.slice().iter().find_map(|entry| {
             let key = entry.key.as_ref()?.as_string(&bump)?;
             let parsed = bun_semver::Version::parse(bun_semver::SlicedString::init(key, key));
-            if !parsed.valid || !parsed.version.min().eql(found.version) {
+            if !parsed.is_valid() || !parsed.version.min().eql(found.version) {
                 return None;
             }
             Some(json_text(entry.value.as_ref()?, true))
@@ -982,7 +961,7 @@ fn fetch_registry_tree(
         Some(normalized) => (normalized, true),
         None => (tarball_url.into_boxed_slice(), false),
     };
-    let tarball = registry_get(pm, scope, URL::parse(&tarball_url), normalized, None, None)?;
+    let tarball = registry_get(pm, scope, URL::parse(&tarball_url), normalized, None)?;
     if pm.options.do_.contains(Do::VERIFY_INTEGRITY) {
         let locked = pm.lockfile.npm_integrity(name, found.version);
         for expected in [Some(found.integrity()), locked].into_iter().flatten() {
@@ -1011,13 +990,15 @@ fn registry_get(
     scope: &npm::registry::Scope,
     url: URL<'_>,
     normalized: bool,
-    // `None` sends the HTTP client's default `Accept` header, as `bun install` does for a tarball.
-    accept: Option<&[u8]>,
-    for_error: Option<(&[u8], &[u8])>,
+    // `None` for a tarball, which gets the HTTP client's default `Accept` header as in `bun install`.
+    manifest_of: Option<(&[u8], &[u8])>,
 ) -> Result<MutableString, crate::Error> {
+    // The abbreviated packument has versions + dist, all this needs; full ones run to tens of MB.
+    const ACCEPT_MANIFEST: &[u8] =
+        b"application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*";
     let mut headers = http::HeaderBuilder::default();
-    if let Some(accept) = accept {
-        headers.count(b"Accept", accept);
+    if manifest_of.is_some() {
+        headers.count(b"Accept", ACCEPT_MANIFEST);
     }
     // The same rule as `bun install` decides which credentials, if any, follow the URL.
     let authorization = pm
@@ -1030,8 +1011,8 @@ fn registry_get(
         headers.count(b"npm-auth-type", b"legacy");
     }
     headers.allocate()?;
-    if let Some(accept) = accept {
-        headers.append(b"Accept", accept);
+    if manifest_of.is_some() {
+        headers.append(b"Accept", ACCEPT_MANIFEST);
     }
     // Raw-byte append: a non-UTF-8 token through Display would grow past the reserved count.
     if let Some((scheme, value)) = authorization {
@@ -1039,7 +1020,7 @@ fn registry_get(
         headers.append(b"npm-auth-type", b"legacy");
     }
 
-    let mut response_buf = MutableString::init(64 * 1024)?;
+    let mut response_buf = MutableString::init(64 * 1024);
     let display_url = url.href;
     let req = pm.registry_request(
         http::Method::GET,
@@ -1063,7 +1044,7 @@ fn registry_get(
     };
     if res.status_code() >= 400 {
         Status::clear();
-        npm::response_error::<false>(display_url, &res, for_error, &mut response_buf)?;
+        npm::response_error::<false>(display_url, &res, manifest_of, &mut response_buf)?;
     }
     Ok(response_buf)
 }
@@ -1163,7 +1144,7 @@ impl FileChange<'_> {
     fn is_parsed(&self, flags: DiffFlags, style: Style) -> bool {
         !flags.raw
             && normalize::kind_for(self.path).is_some()
-            && (self.new.is_some() || (style.pretty && style.hunks))
+            && (self.new.is_some() || (style.is_pretty() && style.hunks))
     }
 
     /// About how long comparing and coloring the file take, in bytes that are parsed or colored. Others take far less.
@@ -1595,7 +1576,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         shows_cr: !(old.iter().chain(&new)).all(|side| reads_crlf_as_lf(path, side)),
         ..style
     };
-    if style.pretty {
+    if style.is_pretty() {
         if let (Some(o), Some(n)) = (old, new) {
             if (o.len().abs_diff(n.len()) == 1
                 || strings::contains_char(o, b'\r')
@@ -1609,7 +1590,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
     }
     // Like `formatting only`, a terminal-view summary; piped output stays a complete patch.
     let only_spacing = flags.ignore_space
-        && style.pretty
+        && style.is_pretty()
         && (old.zip(new)).is_some_and(|(o, n)| collapse_whitespace(o) == collapse_whitespace(n));
     // To Python, YAML, make, a shell's here-document or a string, spacing is not layout.
     if only_spacing && (flags.raw || new.is_some_and(|n| is_only_read(path, n))) {
@@ -1628,11 +1609,11 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         minify_syntax: flags.minify,
         dce: false,
         relayout: true,
-        source_map: style.pretty && (style.hunks || (old.is_some() && new.is_some())),
+        source_map: style.is_pretty() && (style.hunks || (old.is_some() && new.is_some())),
     };
     let popts = if readable_js {
         normalize::Options {
-            source_map: style.pretty && old.is_some() && new.is_some(),
+            source_map: style.is_pretty() && old.is_some() && new.is_some(),
             ..normalize::Options::KEY
         }
     } else {
@@ -1649,7 +1630,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                 Pair::Apart { old, new } => (old, new),
             }
         }
-        (true, false, Some(o), Some(n)) if js_family && style.pretty => {
+        (true, false, Some(o), Some(n)) if js_family && style.is_pretty() => {
             match normalize::normalize_minified_pair(path, o, n, nopts, threads) {
                 Pair::Renamed {
                     old, new, apart, ..
@@ -1708,7 +1689,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
     match (old, new, &norm_old, &norm_new) {
         // Patch output must apply to the real files, so only the terminal view uses the re-print.
         (Some(o), Some(n), Some(no), Some(nn))
-            if style.pretty
+            if style.is_pretty()
                 && (js_family || no.was_minified || nn.was_minified)
                 && (no.was_minified || nn.was_minified || flags.unminify) =>
         {
@@ -1788,7 +1769,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                 }
             }
         }
-        (Some(o), Some(n), Some(ko), Some(kn)) if style.pretty && js_family => {
+        (Some(o), Some(n), Some(ko), Some(kn)) if style.is_pretty() && js_family => {
             // Readable code: decide on the aggressive canonical form, show the author's lines.
             match (ko, kn) {
                 (ko, kn) if !ko.map.is_empty() && !kn.map.is_empty() => {
@@ -1818,11 +1799,11 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                 _ => unified_hunks(o, n, flags.context, style, change),
             }
         }
-        (Some(_), Some(_), Some(_), Some(_)) if style.pretty && reprint_equal => {
+        (Some(_), Some(_), Some(_), Some(_)) if style.is_pretty() && reprint_equal => {
             // JSON / CSS: no source map to project through; an identical re-print is formatting.
             change.semantic = Semantic::FormattingOnly;
         }
-        (Some(_), Some(_), Some(no), Some(nn)) if style.pretty => {
+        (Some(_), Some(_), Some(no), Some(nn)) if style.is_pretty() => {
             // JSON / CSS with a real change: the canonical prints are what is compared and shown, so a
             // reformat around one edit is one edit.
             change.semantic = Semantic::Reprinted;
@@ -1845,7 +1826,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
             (None, None) => unreachable!(),
         };
         let shown = match norm {
-            Some(norm) if style.pretty && norm.was_minified => Some(with_banner(raw, norm))
+            Some(norm) if style.is_pretty() && norm.was_minified => Some(with_banner(raw, norm))
                 .filter(|shown| normalize::stands_for(path, norm, &shown.text, nopts)),
             _ => None,
         };
@@ -1871,7 +1852,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         if n > 0 {
             style.hunk_header(&mut change.hunks, range, true);
         }
-        let unterminated = !style.pretty && !body.is_empty() && !body.ends_with(b"\n");
+        let unterminated = !style.is_pretty() && !body.is_empty() && !body.ends_with(b"\n");
         for (i, line) in Lines(body).enumerate() {
             style.line(
                 &mut change.hunks,
@@ -1923,7 +1904,7 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
         }
         changes.push(FileChange {
             path,
-            highlight: style.pretty && is_js_like(path),
+            highlight: style.is_pretty() && is_js_like(path),
             semantic: if old == new {
                 Semantic::ModeOnly
             } else {
@@ -1947,7 +1928,7 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
         print_json(left, right, &changes, flags);
         return;
     }
-    if style.pretty {
+    if style.is_pretty() {
         prettyln!("");
     }
     print_header(left, right, style);
@@ -1955,17 +1936,17 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
         prettyln!("<d>No differences ({} files)<r>", left.files.len());
         return;
     }
-    if !style.pretty || flags.name_only || flags.stat {
+    if !style.is_pretty() || flags.name_only || flags.stat {
         prettyln!("");
     }
 
-    if style.pretty && style.hunks {
+    if style.is_pretty() && style.hunks {
         print_in_colors(&changes, style, pool);
         print_summary(left, right, &changes, style);
         return;
     }
 
-    let shown_path = if style.escape {
+    let shown_path = if style.escapes() {
         defang
     } else {
         defang_controls
@@ -2005,7 +1986,7 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
             };
             let (bar_add, bar_del) = ("+".repeat(scale(c.added)), "-".repeat(scale(c.removed)));
             let padded = format!("{:<path_width$}", BStr::new(&shown_path(c.path)));
-            let sep = if style.pretty { "│" } else { "|" };
+            let sep = if style.is_pretty() { "│" } else { "|" };
             let invisible = c.invisible_label();
             if let Semantic::FormattingOnly
             | Semantic::WhitespaceOnly
@@ -2061,13 +2042,13 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
             b"diff --bun "
         };
         let (mut a, mut b) = (patch_name(b"a/", c.path), patch_name(b"b/", c.path));
-        if style.escape {
+        if style.escapes() {
             (a, b) = (defang(&a).into_owned(), defang(&b).into_owned());
         }
         // Output that goes to a file is written as raw bytes, not through `Display`. A Latin-1
         // context line has to come out unchanged for the patch to apply.
         let put = |part: &[u8]| {
-            if style.escape {
+            if style.escapes() {
                 print_lossy(part);
             } else {
                 Output::print_bytes(part);
@@ -2253,7 +2234,7 @@ fn print_lossy(bytes: &[u8]) {
 fn print_header(left: &Tree, right: &Tree, style: Style) {
     // `react 18.2.0 → 19.0.0` when both sides are the same package, the two labels otherwise.
     match (split_label(&left.label), split_label(&right.label)) {
-        (Some((ln, lv)), Some((rn, rv))) if style.pretty && ln == rn => prettyln!(
+        (Some((ln, lv)), Some((rn, rv))) if style.is_pretty() && ln == rn => prettyln!(
             "<b>{}<r> <red>{}<r> <d>→<r> <green>{}<r>",
             BStr::new(&defang(ln)),
             BStr::new(&defang(lv)),
@@ -2283,8 +2264,8 @@ fn print_summary(left: &Tree, right: &Tree, changes: &[FileChange<'_>], style: S
     }
     prettyln!("");
     print_header(left, right, style);
-    if style.pretty {
-        let mut line = format!(
+    if style.is_pretty() {
+        pretty!(
             "<d>{} file{}<r>  <green>+{}<r> <red>-{}<r>",
             changes.len(),
             if changes.len() == 1 { "" } else { "s" },
@@ -2292,34 +2273,33 @@ fn print_summary(left: &Tree, right: &Tree, changes: &[FileChange<'_>], style: S
             lines_removed
         );
         if files_added > 0 {
-            line.push_str(&format!("  <d>·<r>  <green>{files_added} new<r>"));
+            pretty!("  <d>·<r>  <green>{} new<r>", files_added);
         }
         if files_removed > 0 {
-            line.push_str(&format!("  <d>·<r>  <red>{files_removed} deleted<r>"));
+            pretty!("  <d>·<r>  <red>{} deleted<r>", files_removed);
         }
         let formatting_only = changes
             .iter()
             .filter(|c| c.semantic == Semantic::FormattingOnly && c.gained_invisible == 0)
             .count();
         if formatting_only > 0 {
-            line.push_str(&format!("  <d>·  {formatting_only} formatting only<r>"));
+            pretty!("  <d>·  {} formatting only<r>", formatting_only);
         }
         let whitespace_only = changes
             .iter()
             .filter(|c| c.semantic == Semantic::WhitespaceOnly)
             .count();
         if whitespace_only > 0 {
-            line.push_str(&format!("  <d>·  {whitespace_only} whitespace only<r>"));
+            pretty!("  <d>·  {} whitespace only<r>", whitespace_only);
         }
         let endings_only = changes
             .iter()
             .filter(|c| c.semantic == Semantic::LineEndingsOnly)
             .count();
         if endings_only > 0 {
-            line.push_str(&format!("  <d>·  {endings_only} line endings only<r>"));
+            pretty!("  <d>·  {} line endings only<r>", endings_only);
         }
-        #[allow(clippy::disallowed_methods)]
-        Output::pretty(format_args!("{line}\n"));
+        pretty!("\n");
     } else {
         prettyln!(
             "{} file{} changed, {} added, {} removed  (+{} -{} lines)",
@@ -2332,8 +2312,8 @@ fn print_summary(left: &Tree, right: &Tree, changes: &[FileChange<'_>], style: S
         );
     }
 
-    let notes = collect_notes(left, right, changes, style.pretty);
-    let mark = if style.pretty {
+    let notes = collect_notes(left, right, changes, style.is_pretty());
+    let mark = if style.is_pretty() {
         bun_core::pretty_fmt!("  <yellow>▲<r> ", true)
     } else {
         "  ! "
@@ -2826,8 +2806,8 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
     let old_scripts = old.file.get_object(b"scripts");
     let new_scripts = new.file.get_object(b"scripts");
     for key in SCRIPT_KEYS {
-        let o = old_scripts.and_then(|s| s.get_string_cloned(&bump, key).ok().flatten());
-        let n = new_scripts.and_then(|s| s.get_string_cloned(&bump, key).ok().flatten());
+        let o = old_scripts.and_then(|s| s.get_string_cloned(&bump, key));
+        let n = new_scripts.and_then(|s| s.get_string_cloned(&bump, key));
         match (o, n) {
             (None, Some(n)) => notes.push(note!(
                 colors,
@@ -3138,10 +3118,7 @@ static PALETTES: [Palette; 4] = [
 /// Plain output is a valid unified patch; a terminal gets a gutter with line numbers instead of `@@` headers.
 #[derive(Clone, Copy)]
 struct Style {
-    pretty: bool,
-    /// True when the output goes to a terminal, either in color or (with `NO_COLOR`) as a plain
-    /// patch. Bytes from a package then go through `defang`.
-    escape: bool,
+    view: View,
     /// False with `--name-only` and `--stat`, which only count the changed lines.
     hunks: bool,
     /// The `\r` of a `\r\n` is compared and drawn.
@@ -3150,7 +3127,24 @@ struct Style {
     palette: &'static Palette,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Patch,
+    /// A patch on a terminal, with `NO_COLOR`.
+    EscapedPatch,
+    Pretty,
+}
+
 impl Style {
+    fn is_pretty(self) -> bool {
+        self.view == View::Pretty
+    }
+
+    /// The output goes to a terminal, so bytes from a package go through `defang`.
+    fn escapes(self) -> bool {
+        self.view != View::Patch
+    }
+
     fn detect(flags: DiffFlags) -> Style {
         let pretty = !flags.json && Output::enable_ansi_colors_stdout();
         // `| less -R` / `| head` still render on the terminal stderr is attached to; `COLUMNS` has the last word.
@@ -3177,8 +3171,13 @@ impl Style {
             &PALETTES[0]
         };
         Style {
-            pretty,
-            escape: pretty || (!flags.json && Output::is_stdout_tty()),
+            view: if pretty {
+                View::Pretty
+            } else if !flags.json && Output::is_stdout_tty() {
+                View::EscapedPatch
+            } else {
+                View::Patch
+            },
             hunks: !flags.name_only && !flags.stat,
             shows_cr: false,
             width,
@@ -3192,7 +3191,7 @@ impl Style {
         (old_start, old_len, new_start, new_len): (usize, usize, usize, usize),
         first: bool,
     ) {
-        if self.pretty {
+        if self.is_pretty() {
             if !first {
                 out.extend_from_slice("\x1b[2m    ⋮\x1b[0m\n".as_bytes());
             }
@@ -3222,9 +3221,9 @@ impl Style {
             Operation::Delete => b'-',
             Operation::Insert => b'+',
         };
-        if !self.pretty {
+        if !self.is_pretty() {
             out.push(sign);
-            if self.escape {
+            if self.escapes() {
                 out.extend_from_slice(&defang(text));
             } else {
                 out.extend_from_slice(text);
@@ -3579,7 +3578,7 @@ fn unified_hunks(
 ) {
     // The terminal view compares CRLF files as if they were LF, so a line-ending flip is not a wall of -/+.
     let (old_v, new_v);
-    let (old, new) = if style.pretty {
+    let (old, new) = if style.is_pretty() {
         (old_v, new_v) = (view_bytes(old, style), view_bytes(new, style));
         (&*old_v, &*new_v)
     } else {
@@ -3771,7 +3770,7 @@ fn render_ops(
                 quiet = 0;
             } else {
                 quiet += 1;
-                if quiet > 2 * context {
+                if quiet > context.saturating_mul(2) {
                     break;
                 }
             }
@@ -3831,7 +3830,7 @@ fn render_ops(
                 pos,
             );
             let idx = start + k;
-            if !style.pretty
+            if !style.is_pretty()
                 && ((Some(idx) == last_old && old_unterminated)
                     || (Some(idx) == last_new && new_unterminated))
             {

@@ -22,19 +22,25 @@ Bun.build({
   compile: {},
 });
 
+Bun.build({ entrypoints: ["hey"], check: true });
+Bun.build({ entrypoints: ["hey"], check: {} });
+Bun.build({ entrypoints: ["hey"], check: { runExternalCode: true } });
+// @ts-expect-error
+Bun.build({ entrypoints: ["hey"], check: { runExternalCode: "yes" } });
+
 Bun.build({
   entrypoints: ["hey"],
-  compile: { aot: true, aotExplain: ["guards", "guards-json"] },
+  compile: { aot: true, explain: ["guards", "guards-json"] },
 });
 
 Bun.build({
   entrypoints: ["hey"],
-  compile: { aot: true, aotExplain: "guards-json" },
+  compile: { aot: true, explain: "guards-json" },
 });
 
 Bun.build({
   entrypoints: ["hey"],
-  compile: { aot: true, aotExplain: ["allocations", "guards", "forms", "statistics"] },
+  compile: { aot: true, explain: ["allocations", "guards", "forms", "statistics"] },
 });
 
 Bun.build({
@@ -44,13 +50,13 @@ Bun.build({
 
 Bun.build({
   entrypoints: ["hey"],
-  compile: { aot: true, aotHarden: "proof-checks,ignore-told-ranges" },
+  compile: { aot: true, aotHarden: "proof-checks,bounds-checks" },
 });
 
 Bun.build({
   entrypoints: ["hey"],
   // @ts-expect-error
-  compile: { aot: true, aotExplain: "decline" },
+  compile: { aot: true, explain: "decline" },
 });
 
 Bun.build({
@@ -103,3 +109,19 @@ Bun.build({
     },
   ],
 });
+
+declare const builder: Bun.PluginBuilder;
+builder
+  .onStart(() => ({ warnings: [{ text: "a" }] }))
+  .onResolve({ filter: /a/ }, () => ({ external: true }))
+  .onResolve({ filter: /b/ }, ({ kind, resolveDir }) => builder.resolve("c", { kind, resolveDir }))
+  .onLoad({ filter: /a/ }, async () => ({ errors: [{ text: "a" }] }))
+  .onEnd(() => ({ errors: [{ text: "a" }] }));
+
+async function callPlugin(onResolve: Bun.OnResolveCallback, onLoad: Bun.OnLoadCallback, metafile: Bun.BuildMetafile) {
+  for (const { path, kind } of metafile.outputs.a!.imports) {
+    const resolved = await onResolve({ path, kind, importer: "", namespace: "file", resolveDir: "" });
+    const loaded = await onLoad({ path: resolved!.path, namespace: "file", loader: "js", defer: async () => {} });
+    loaded satisfies Bun.OnLoadResult;
+  }
+}

@@ -47,6 +47,7 @@ const {
   kSharesWrites,
   kForeignListener,
   kHandleClosed,
+  kPsk,
   kRealListen,
   kSNIContexts,
   readInProgress,
@@ -848,12 +849,14 @@ Server.prototype.listen = function () {
   let ipv6Only = false;
   let exclusive = false;
   const tlsServer = this[tlsSymbol];
+  const listenerTLS = tlsServer?.[buntls](null)[0];
   // tls.Server's context for its own listener always has the server's verify mode. socket.authorized reads requestCert.
   let tls = tlsServer && {
     __proto__: null,
-    secureContext: tlsServer[buntls](null)[0].secureContext,
+    secureContext: listenerTLS.secureContext,
     requestCert: tlsServer._requestCert === true,
     serverName: tlsServer.servername,
+    [kPsk]: listenerTLS[kPsk],
   };
 
   // This logic must align with:
@@ -904,7 +907,11 @@ Server.prototype.listen = function () {
 
     const otherTLS = options.tls;
     if ($isObject(otherTLS)) {
-      tls = normalizeServerTls({ __proto__: null, ...otherTLS, secureContext: undefined });
+      // A listener made from it takes no PSK.
+      if (tls?.[kPsk]) {
+        throw $ERR_INCOMPATIBLE_OPTION_PAIR('Option "tls" cannot be used in combination with option "pskCallback"');
+      }
+      tls = normalizeServerTls({ __proto__: null, ...otherTLS, secureContext: undefined, [kPsk]: undefined });
     }
 
     // Bun defaults to port 3000.
@@ -1134,6 +1141,11 @@ Server.prototype[kRealListen] = function (
         connectHead?: Buffer,
         isPipelinedDispatch?: boolean,
       ) {
+        if (tls && !socket[kStopParsingOnCloseListener] && (socket.writableEnded || hasPendingWriteCallback(socket))) {
+          socket.destroy();
+          return;
+        }
+
         // An earlier response is still owed on this connection.
         let pipeline;
         if (isPipelinedDispatch) {
@@ -1429,12 +1441,15 @@ function applyServerCustomOptions(server: Server) {
     onServerClientError.bind(server, server[kListenerGeneration]),
   );
   setServerMaxHeadersCount(handle, nativeMaxHeadersCount(server.maxHeadersCount));
-  const SocketClass = server[kListenerGeneration].tls ? TLSSocket : NetSocket;
+  const { tls } = server[kListenerGeneration];
+  const SocketClass = tls ? TLSSocket : NetSocket;
   const { 0: handlers, 1: data } = require("node:net").Server.prototype[kForeignListener].$call(
     server,
     SocketClass,
     attachConnection,
     attachSecureConnection,
+    tls?.[kPsk],
+    attachUnparsedConnection,
   );
   // The native side keeps the async context it's called in for every handler. What a socket emits runs in nobody's AsyncLocalStorage store, as in Node.
   const frame = AsyncContextFrame.current();
@@ -1453,7 +1468,7 @@ function applyServerCustomOptions(server: Server) {
 // 'connection', 'secureConnection', 'keylog' and the TLS callbacks are the server's: they run in the context of listen().
 function withServerEventsIn(frame, handlers) {
   const table = { ...handlers };
-  for (const name of ["open", "handshake", "keylog", "serverName", "alpnCallback"]) {
+  for (const name of ["open", "handshake", "keylog", "serverName", "alpnCallback", "pskCallback"]) {
     const handler = handlers[name];
     if (handler) table[name] = (...args) => AsyncContextFrame.run(frame, handler, undefined, ...args);
   }
@@ -2393,6 +2408,12 @@ function hasBodyHeaders(headers) {
 
 // The async context that one request enters ends before the next request of the chunk.
 function parserOnIncoming(server, socket, state, req, keepAlive) {
+  if (socket.destroyed) {
+    const { parser } = socket;
+    if (parser) parser.incoming = null;
+    return 0;
+  }
+
   const frame = AsyncContextFrame.current();
   try {
     return dispatchIncoming(server, socket, state, req, keepAlive);
@@ -2402,6 +2423,12 @@ function parserOnIncoming(server, socket, state, req, keepAlive) {
 }
 
 function dispatchIncoming(server, socket, state, req, keepAlive) {
+  if (socket.encrypted && socket.writableEnded && state.incoming.length === 0) {
+    const { parser } = socket;
+    if (parser) parser.incoming = null;
+    return 0;
+  }
+
   resetSocketTimeout(server, socket);
 
   if (req.upgrade) {
@@ -2597,6 +2624,7 @@ function attachConnection(server: Server, socket) {
   if (socket.encrypted) {
     // The native SNI dispatch asks the object in the handle's `data`, which is this socket.
     socket._SNICallback = server._SNICallback;
+    noWriteCallback ??= socket._writableState.writecb;
     socket.resetAndDestroy = resetAndDestroyNotTCP;
   } else {
     if (server[kListenerGeneration]?.isUnix) socket.resetAndDestroy = resetAndDestroyNotTCP;
@@ -2610,7 +2638,31 @@ function attachSecureConnection(server: Server, socket) {
   // What the peer's FIN ends is uWS's decision while it parses the connection, as on a plain one.
   socket.allowHalfOpen = true;
   socket[kSharesWrites] = true;
+  socket.end = nativeSocketEnd;
   nativeConnectionListener(server, socket);
+}
+
+function attachUnparsedConnection(server: Server, socket) {
+  if (socket[kHandle] === undefined) return;
+  // For the timeouts and closeAllConnections().
+  server[kTrackedConnections].add(socket);
+  leaveUnparsed(socket);
+}
+
+function leaveUnparsed(socket) {
+  if (!socket[kHandedOff]) socket[kHandle]?.stopParsing();
+}
+
+// What a Writable holds as the callback of a write() that has none.
+let noWriteCallback;
+function hasPendingWriteCallback(socket) {
+  const state = socket._writableState;
+  if (state.writecb !== noWriteCallback) return true;
+  const buffered = state.getBuffer();
+  for (let i = 0; i < buffered.length; i++) {
+    if (buffered[i].callback !== noWriteCallback) return true;
+  }
+  return false;
 }
 
 // https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L826-L829
@@ -2716,6 +2768,13 @@ function nativeSocketOnResume(this: any) {
 }
 function onSocketPause(this: any) {
   this._handle?.pause();
+}
+
+// _final waits for the writes ahead of it. As behind the FIN, no request follows meanwhile.
+function nativeSocketEnd(this: any) {
+  NetSocket.prototype.end.$apply(this, arguments);
+  if (this._writableState.writing && this.parser?.incoming?.complete !== false) leaveUnparsed(this);
+  return this;
 }
 
 // Without net.Socket's tick: what the response writes after socket.end() is dropped, as in Node, where both share the socket's Writable.
@@ -3118,7 +3177,7 @@ const kMaxNativeKeepAliveSecs = 0x7fffffff;
 let renderedAutoHeaders = 0;
 let renderedKeepAliveSecs = 0;
 
-function renderNativeHeaders(res) {
+function renderNativeHeaders(res, fromEnd) {
   // Computed in locals and published to the module out-params only at
   // return: String(value) below can run user toString() code that
   // re-enters this function, and |= on the shared slots would merge the
@@ -3218,7 +3277,11 @@ function renderNativeHeaders(res) {
         // Node's _storeHeader sets _last when useChunkedEncodingByDefault is false: no framing header, the body runs until the connection closes.
         closeDelimited = true;
         res._last = true;
-      } else if (res._removedTE) {
+      } else if (
+        res._removedTE &&
+        // Node's _storeHeader sends the length that end() knows before it looks at _removedTE.
+        (!fromEnd || res._removedContLen || res[kFramingFrozenChunked] || headersMap?.["trailer"] !== undefined)
+      ) {
         closeDelimited = true;
         res._last = true;
       } else if (res._removedContLen || res[kFramingFrozenChunked]) {
@@ -3764,7 +3827,7 @@ ServerResponse.prototype.end = function (chunk, encoding, callback) {
   // A replaced writeHead() can have sent the head itself, with write().
   if (!this._headerSent) {
     {
-      const renderedHeaders = renderNativeHeaders(this);
+      const renderedHeaders = renderNativeHeaders(this, true);
       let contentLength;
       try {
         // It throws before it sends anything.
@@ -4072,7 +4135,7 @@ ServerResponse.prototype._send = function (data, encoding, callback, _byteLength
 // The first write takes the head with it, in one native call that throws before it sends anything.
 function writeToHandle(res, handle, chunk, encoding, strict) {
   if (res._headerSent) return handle.write(chunk, encoding, undefined, strict);
-  const renderedHeaders = renderNativeHeaders(res);
+  const renderedHeaders = renderNativeHeaders(res, false);
   let result;
   try {
     result = handle.writeHeadAndWrite(
@@ -4236,7 +4299,7 @@ ServerResponse.prototype.flushHeaders = function () {
   if (handle.flags & NodeHTTPResponseFlags.closed_or_completed) return;
   let renderedHeaders;
   try {
-    renderedHeaders = renderNativeHeaders(this);
+    renderedHeaders = renderNativeHeaders(this, false);
     handle.writeHead(
       this[kSnapshotStatusCode] ?? this.statusCode,
       this[kSnapshotStatusMessage] ?? this.statusMessage,

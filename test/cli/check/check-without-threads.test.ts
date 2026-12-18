@@ -15,12 +15,11 @@ describe.skipIf(!isLinux || isASAN || isRoot)("where no thread can be started", 
       "b.ts": `export const b = 1;\n`,
     });
     const underLimit = `{ ulimit -u 1 2>/dev/null || ulimit -p 1; } && exec "$0" check --no-pretty "$@"`;
-    const { stdout, stderr, exitCode } = await run(["sh", "-c", underLimit, bunExe(), ...flags], String(dir), {
+    const { stderr, exitCode } = await run(["sh", "-c", underLimit, bunExe(), ...flags], String(dir), {
       ...bunEnv,
       NO_COLOR: "1",
     });
-    const isRefused = stderr.includes("Failed to start a thread of the thread pool");
-    expect(isRefused || stdout.includes("a.ts(2,14): error TS2322")).toBe(true);
+    expect(stderr).toContain("Failed to start a thread of the thread pool");
     expect({ hasCrashed: stderr.includes("has crashed"), exitCode }).toEqual({ hasCrashed: false, exitCode: 1 });
   });
 });

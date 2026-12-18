@@ -1,8 +1,9 @@
 // How many features --trim keeps for a small program that has exactly one reason to keep more than hello world.
 // A count that rises means that --trim removes less from every program of that kind: find out why before changing the number.
-// A new feature changes some counts by one. `bun check` decides like a build and needs no Bun that can be trimmed.
+// A new feature of Bun's changes some counts by one. `bun check` decides like a build and needs no Bun that can be trimmed.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { model } from "../bundler/compile-trim-features";
 import { run } from "./harness/run";
 import { describe, test } from "./supported";
 
@@ -29,52 +30,76 @@ const fromOutside = `process.argv[2]`;
 const helloWorld = `console.log("hi");`;
 const everyBlocker = "dynamic-import eval native-code runtime-code";
 
-type Row = readonly [title: string, name: string, text: string, kept: number, blockers: string];
+// What code that nobody sees at build time can use of the language without naming it. A new feature there is kept for all such code.
+const named = model.trimFeatures.filter(({ name }) => ["intl", "temporal", "webassembly", "inspector"].includes(name));
+const onlyWhenNamed = new Set(named.flatMap(({ features }) => features));
+const featuresOfLanguage = model.features.filter(
+  ({ name, isEngine, enteredFrom }) => isEngine && enteredFrom === "program" && !onlyWhenNamed.has(name),
+).length;
+
+type Count = number | { language: "all"; besides: number } | { allBut: number };
+const languageAnd = (besides: number): Count => ({ language: "all", besides });
+const allBut = (count: number): Count => ({ allBut: count });
+
+function inNumbers(count: Count, whole: number): number {
+  if (typeof count === "number") return count;
+  return "allBut" in count ? whole - count.allBut : featuresOfLanguage + count.besides;
+}
+
+type Row = readonly [title: string, name: string, text: string, kept: Count, blockers: string];
 
 function eachRow(rows: Row[]) {
   const whole = report("main.mjs", helloWorld).then(({ kept, removed }) => kept + removed);
-  test.each(rows)("%s", async (_, name, text, kept, blockers) => {
+  test.each(rows)("%s", async (_, name, text, count, blockers) => {
     const said = await report(name, text);
+    const kept = inNumbers(count, await whole);
     expect({ kept: said.kept, blockers: said.blockers }).toEqual({ kept, blockers });
     expect(said.kept + said.removed).toBe(await whole);
   });
 }
 
+// An executable refuses to import or require a script or an addon from outside, so a path nobody knows lets no code in that could call eval() or process.dlopen().
 describe.concurrent("one reason to keep more", () => {
   eachRow([
     ["hello world", "main.mjs", helloWorld, 5, ""],
-    ["eval", "main.mjs", `console.log(eval(${fromOutside}));`, 87, "dynamic-import eval"],
-    ["new Function", "main.mjs", `console.log(new Function(${fromOutside})());`, 86, "dynamic-import eval"],
+    ["eval", "main.mjs", `console.log(eval(${fromOutside}));`, languageAnd(44), "dynamic-import eval"],
+    [
+      "new Function",
+      "main.mjs",
+      `console.log(new Function(${fromOutside})());`,
+      languageAnd(43),
+      "dynamic-import eval",
+    ],
     [
       "import() of a computed path",
       "main.mjs",
       `console.log(typeof (await import(${fromOutside})));`,
-      153,
-      "dynamic-import eval native-code",
+      languageAnd(103),
+      "dynamic-import",
     ],
     [
       "require() of a computed path",
       "main.cjs",
       `console.log(typeof require(${fromOutside}));`,
-      163,
-      "dynamic-import eval native-code",
+      languageAnd(113),
+      "dynamic-import",
     ],
     [
       "createRequire and a constant path",
       "main.mjs",
       `import { createRequire } from "node:module";\nconsole.log(typeof createRequire(import.meta.url)("node:path").join);`,
-      146,
-      "dynamic-import runtime-code",
+      23,
+      "",
     ],
     [
       "node:vm",
       "main.mjs",
       `import vm from "node:vm";\nconsole.log(vm.runInNewContext(${fromOutside}));`,
-      148,
+      languageAnd(105),
       "dynamic-import runtime-code",
     ],
-    ["Bun.plugin", "main.mjs", `Bun.plugin({ name: "made up", setup() {} });`, 220, everyBlocker],
-    ["process.dlopen", "main.mjs", `process.dlopen({ exports: {} }, ${fromOutside});`, 144, "native-code"],
+    ["Bun.plugin", "main.mjs", `Bun.plugin({ name: "made up", setup() {} });`, allBut(57), everyBlocker],
+    ["process.dlopen", "main.mjs", `process.dlopen({ exports: {} }, ${fromOutside});`, languageAnd(101), "native-code"],
   ]);
 });
 
@@ -133,7 +158,7 @@ describe.concurrent("an alias of the global object that a closure captures", () 
       "is read under a string from outside",
       "main.mjs",
       outer("key => typeof g[key]") + `console.log(outer()(${fromOutside}));`,
-      165,
+      languageAnd(122),
       "dynamic-import eval native-code",
     ],
   ]);
@@ -141,27 +166,27 @@ describe.concurrent("an alias of the global object that a closure captures", () 
 
 describe.concurrent("a key that may be a string keeps what the object leads to", () => {
   eachRow([
-    ["a string from outside", "main.mjs", `console.log(typeof globalThis[${fromOutside}]);`, 223, everyBlocker],
+    ["a string from outside", "main.mjs", `console.log(typeof globalThis[${fromOutside}]);`, allBut(54), everyBlocker],
     [
       "a symbol or a string",
       "main.mjs",
       `const key = process.argv.length > 9 ? Symbol.for("made.up") : ${fromOutside};\nconsole.log(typeof globalThis[key]);`,
-      223,
+      allBut(54),
       everyBlocker,
     ],
     [
       "a variable that is assigned again",
       "main.mjs",
       `let key = Symbol.for("made.up");\nfunction change() {\n  key = ${fromOutside};\n}\nchange();\nconsole.log(typeof globalThis[key]);`,
-      223,
+      allBut(54),
       everyBlocker,
     ],
     [
       "a symbol made on every call",
       "main.mjs",
       `function mark() {\n  const key = Symbol("made up");\n  return globalThis[key];\n}\nconsole.log(mark());`,
-      223,
-      everyBlocker,
+      languageAnd(120),
+      "dynamic-import eval native-code",
     ],
   ]);
 });

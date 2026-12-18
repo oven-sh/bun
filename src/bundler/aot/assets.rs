@@ -3,6 +3,8 @@ use bun_aot::diagnostics::log_diagnostic;
 use bun_aot::load::source_provider::{Failed, SourceFile};
 use bun_aot::module_list::ModuleInput;
 use bun_ast::{Loader, Log, Target};
+use bun_core::strings;
+use bun_resolver::compiled_program::is_shared_library_name;
 use bun_sema::util::SharedSort;
 use bun_threading::Guarded;
 
@@ -114,7 +116,10 @@ fn create_embedded_file(
     };
     let path = match runs_in_place {
         true => bun_paths::to_native(file.path).into_owned(),
-        false => embedded_path(&context.module_prefix, &dest_path),
+        false => embedded_path(
+            &context.module_prefix,
+            &spell_folders_above_root(&dest_path),
+        ),
     };
     let output = OutputFile::init(Options {
         data: OptionsData::Buffer {
@@ -182,7 +187,16 @@ fn create_embedded_template(
     Some(template)
 }
 
-/// A native addon may load libraries by a path relative to itself, so it keeps its path from the root directory.
+/// A native addon may load libraries by a path relative to itself, and code may look for it with `node:fs`, so it keeps its path from the root directory, also above it. So does a library of a package, which addons load.
+fn keeps_path_under_root(file: &SourceFile<'_>, template: &PathTemplate) -> bool {
+    let is_library_of_package = || {
+        template.data[..] == *PathTemplate::ASSET.data
+            && is_shared_library_name(file.path)
+            && strings::contains(&posix_path(file.path), b"/node_modules/")
+    };
+    file.loader == Loader::Napi || is_library_of_package()
+}
+
 fn name_under_root(
     context: &BuildContext,
     file: &SourceFile<'_>,
@@ -191,12 +205,20 @@ fn name_under_root(
     let path_from_root = || {
         let working_directory = Fs::FileSystem::get().top_level_dir();
         let relative = relative_path(working_directory, &context.options().root_dir, file.path)?;
-        (!relative.starts_with(b"..")).then(|| posix_path(&relative))
+        (!bun_paths::is_absolute(&relative)).then(|| posix_path(&relative))
     };
     let kept = Some(())
-        .filter(|()| file.loader == Loader::Napi)
+        .filter(|()| keeps_path_under_root(file, template))
         .and_then(|()| path_from_root());
     kept.unwrap_or_else(|| print_embedded_name(template))
+}
+
+/// With `_.._` for each `..` at the start: code that normalizes the path of an embedded file would leave the executable by a `..`.
+pub(super) fn spell_folders_above_root(path: &[u8]) -> Vec<u8> {
+    let folders = strings::split(path, b"/");
+    let levels = folders.take_while(|&folder| folder == b"..").count();
+    let below = &path[path.len().min(3 * levels)..];
+    [&b"_.._/".repeat(levels)[..], below].concat()
 }
 
 fn posix_path(path: &[u8]) -> Vec<u8> {
@@ -250,13 +272,14 @@ fn retain_distinct_names(
     for &index in order {
         let file = &files[index as usize];
         let final_index = &mut final_indices[index as usize];
-        let last = retained.last().map(|&last| &files[last as usize]);
-        let same_name = last.filter(|last| last.dest_path == file.dest_path);
-        if let Some(last) = same_name {
+        if let Some(last_index) = retained.last_mut()
+            && let last = &files[*last_index as usize]
+            && last.dest_path == file.dest_path
+        {
             // A build that loads a file more than once embeds it more than once. It is still one file, and a copy whose contents are read later is empty.
             if last.src_path == file.src_path {
                 if last.value.as_slice().is_empty() {
-                    *retained.last_mut().expect("there is a last file") = index;
+                    *last_index = index;
                 }
             } else if last.value.as_slice() != file.value.as_slice() {
                 has_collision = true;
@@ -309,7 +332,6 @@ mod tests {
     use super::super::services::with_test_context;
     use super::*;
     use crate::options::BundleOptions;
-    use bun_core::strings;
 
     impl EmbeddedFiles {
         fn embed_outputs(&self, outputs: Vec<OutputFile>) {
@@ -363,6 +385,51 @@ mod tests {
         assert!(name.starts_with(b"./a-"));
         assert!(name.ends_with(b".png"));
         assert_eq!(name.len(), b"./a-".len() + 8 + b".png".len());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn addon_keeps_its_path_from_the_root() {
+        let name_of_addon = |path: &'static [u8]| {
+            let configure = |options: &mut BundleOptions<'_>| {
+                options.root_dir = Box::from(&b"/p/src"[..]);
+            };
+            with_test_context(configure, |context| {
+                let file = SourceFile {
+                    path,
+                    contents: b"addon",
+                    loader: Loader::Napi,
+                };
+                embedded_name(context, &file, ContentHasher::run(file.contents))
+            })
+        };
+        assert_eq!(name_of_addon(b"/p/src/lib/a.node"), b"lib/a.node");
+        assert_eq!(
+            name_of_addon(b"/p/node_modules/a/a.node"),
+            b"../node_modules/a/a.node"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn library_of_package_keeps_its_path_from_the_root() {
+        let name_of_library = |path: &[u8], naming: &'static [u8]| {
+            name_of(path, |options| {
+                options.root_dir = Box::from(&b"/p/src"[..]);
+                options.asset_naming = naming.into();
+            })
+        };
+        let library = b"/p/node_modules/a/lib/a.so.1";
+        for naming in [&b""[..], b"./[name]-[hash].[ext]"] {
+            assert_eq!(
+                name_of_library(library, naming),
+                b"../node_modules/a/lib/a.so.1"
+            );
+        }
+        assert_eq!(name_of_library(library, b"[name].[ext]"), b"a.so.1");
+        for other in [&b"/p/src/lib/a.so"[..], b"/p/node_modules/a/a.png"] {
+            assert!(name_of_library(other, b"").starts_with(b"./a-"));
+        }
     }
 
     #[test]

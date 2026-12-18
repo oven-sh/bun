@@ -28,7 +28,15 @@ const fetchFeatures = [
   "LibdeflateCompressor",
 ];
 const webSocketFeatures = ["WebSocket", "HttpClient", "Events", "Bodies", ...secureConnectionFeatures, "Buffer"];
-const workerFeatures = ["WorkerConstructor", "Worker", "MessageChannel", "StructuredClone", "Events", "Buffer"];
+const workerFeatures = [
+  "WorkerConstructor",
+  "Worker",
+  "MessageChannel",
+  "StructuredClone",
+  "Events",
+  "Buffer",
+  "FileResolution",
+];
 const codecStreamFeatures = ["CompressionStreams", "WebStreams"];
 const serverFeatures = ["Bodies", "Headers", "Url", ...abortSignalFeatures, "WebStreams"];
 
@@ -72,18 +80,33 @@ export default b.declarations(
   extendAll(
     ["PostMessage", "StructuredClone"],
     "postMessage",
-    ...nativeBindings("NewCppFunction", "Worker.cpp", "jsFunctionPostMessage"),
+    ...nativeBindings("Bindgen", "Worker.bind.ts", "postMessageToParent"),
   ),
   extendAll(
     workerFeatures,
     "Worker",
-    ...nativeBindings("Cpp", "Worker.cpp", "createNodeWorkerConstructor", "createNodeWorkerThreadsBinding"),
+    ...nativeBindings("Bindgen", "Worker.bind.ts", "binding", "nodeWorkerConstructor"),
   ),
   extendAll(["WorkerConstructor"], "node:worker_threads"),
   // A build with several entry points asks for it: such a Worker loads node:worker_threads before its entry point.
-  extendAll(["NodeWorker"], ...nativeBindings("Cpp", "Worker.cpp", "createNodeWorkerConstructor")),
+  extendAll(["NodeWorker"], ...nativeBindings("Bindgen", "Worker.bind.ts", "nodeWorkerConstructor")),
 
-  extendAll(webSocketFeatures, "WebSocket", ...nativeBindings("Cpp", "JSWebSocket.cpp", "createWebSocketBindingForWs")),
+  extendAll(
+    webSocketFeatures,
+    "WebSocket",
+    ...nativeBindings(
+      "Bindgen",
+      "WebSocket.bind.ts",
+      "createWebSocket",
+      "createWebSocketOverStream",
+      "detach",
+      "feed",
+      "remoteAddress",
+      "sendFrame",
+      "setRef",
+      "streamClosed",
+    ),
+  ),
 
   extendAll(
     ["WebCrypto", "X509"],
@@ -119,6 +142,8 @@ export default b.declarations(
 
   extendAll(["WebStreams", "Bodies", "FileSink"], "ReadableStream"),
   extendAll(["WebStreams", "Bodies"], "Bun.readableStreamToBlob"),
+  extendAll(["WebStreams", "JSONParse"], "Bun.readableStreamToJSON"),
+  extendAll(["JSONParse"], "ReadableStream.prototype.json"),
   extendAll(["WebStreams", ...abortSignalFeatures], "WritableStream", "WritableStreamDefaultController"),
   extendAll(["S3Client", "WebStreams"], "%NetworkSink%"),
   extendAll(
@@ -131,7 +156,6 @@ export default b.declarations(
     "Bun.readableStreamToArray",
     "Bun.readableStreamToArrayBuffer",
     "Bun.readableStreamToBytes",
-    "Bun.readableStreamToJSON",
     "Bun.readableStreamToText",
     "ByteLengthQueuingStrategy",
     "CountQueuingStrategy",
@@ -169,7 +193,7 @@ export default b.declarations(
   extendAll(["Bodies", "FsStats"], "Blob.prototype.stat"),
   extendAll(["Bodies", "FileSink"], "Blob.prototype.writer", "console.write"),
 
-  extendAll(serverFeatures, "%DebugHTTPSServer%", "%DebugHTTPServer%", "%HTTPSServer%", "%HTTPServer%", "Bun.serve"),
+  extendAll(serverFeatures, "%HTTPSServer%", "%HTTPServer%", "Bun.serve"),
   extendAll(["Bodies"], "%ServerWebSocket%", "Blob.prototype.image", "Bun.Archive", "Bun.Image"),
   extendAll(["Bodies", "WebStreams"], "Bun.build"),
   extendAll(["Bodies", ...usesWhen(b.whenOperandStartsWith("path", "s3://"), "HttpClient")], "Bun.file"),
@@ -200,7 +224,7 @@ export default b.declarations(
   ),
   extendAll(
     ["InternalForTesting", "StructuredClone", "RegExp"],
-    ...nativeBindings("NewCppFunction", "StructuredClone.cpp", "jsFunctionStructuredCloneAdvanced"),
+    ...nativeBindings("Bindgen", "StructuredClone.bind.ts", "structuredCloneAdvanced"),
   ),
   extendAll(["InternalForTesting", "WebStreams"], ...nativeBindings("Bindgen", "ByteStream.bind.ts", "cancelOnDrain")),
 );

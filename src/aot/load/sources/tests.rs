@@ -32,7 +32,7 @@ use crate::load::project::PerProject;
 use crate::load::runtime_modules::RuntimeModules;
 use crate::load::source_provider::{
     DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, Resolution, ResolveRequest, SourceFile,
-    SourceProvider, WithoutServices,
+    SourceOrigin, SourceProvider, WithoutServices,
 };
 use crate::options::{LoadOptions, Options, PathOptions};
 use crate::statistics::Stage;
@@ -68,7 +68,8 @@ impl SourceProvider for TestPlugins {
         Ok(Loaded::Source {
             contents: Cow::Borrowed(TEXT_OF_PLUGIN_MODULE),
             loader: Loader::Js,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
+            resolve_dir: None,
         })
     }
 
@@ -152,6 +153,7 @@ fn create_options<'a>(
         removable: Default::default(),
         lists_modules: false,
         minifies_identifiers: false,
+        minifies_whitespace: false,
     }
 }
 
@@ -194,6 +196,7 @@ fn with_freeze_input<R>(
         fold: &fold,
         atoms,
         libs: options.typescript_libs,
+        run: None,
         project_origin: FileOrigin::NoFile,
         threads: NonZeroUsize::MIN,
         progress: None,
@@ -490,6 +493,7 @@ fn found_entry_point_follows_the_written_ones_under_its_own_name() {
             started_at: None,
             starts: Vec::new(),
             is_guess: false,
+            only_matches_pattern: false,
         }];
         let input = FreezeInput {
             options: &options,

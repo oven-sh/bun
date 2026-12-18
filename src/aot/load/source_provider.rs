@@ -10,11 +10,9 @@ use crate::load::loaders::loader_name;
 use bstr::BStr;
 use bun_ast::runtime::ReactCompilerMode;
 use bun_ast::{ASTMemoryAllocator, ImportKind, Loader, Loc, Log, Msg, Source};
-use bun_js_parser::{
-    Define, ExpandedImportMetaGlob, ImportMetaGlobHost, Parser, ParserOptions,
-    record_import_meta_globs,
-};
+use bun_js_parser::{Define, ExpandedImportMetaGlob, ImportMetaGlobMode, Parser, ParserOptions};
 use bun_options_types::jsx;
+use bun_options_types::tsconfig::TSConfig;
 use bun_react_compiler::{Observer, observe};
 use bun_sema::atom::Interner;
 use bun_sema::fold::FoldOptions;
@@ -49,7 +47,12 @@ pub struct ModuleName<'a> {
 pub struct ResolveRequest<'a> {
     pub specifier: &'a [u8],
     pub importer: ModuleName<'a>,
+    /// Whether an onLoad plugin gave the contents of the importer.
+    pub is_importer_from_plugin: bool,
+    /// The `resolveDir` that an onLoad plugin gave the importer.
+    pub resolve_dir: Option<&'a [u8]>,
     pub kind: ImportKind,
+    pub attributes: &'a [(Vec<u8>, Vec<u8>)],
 }
 
 pub enum Resolution {
@@ -62,13 +65,22 @@ pub struct LoadRequest<'a> {
     pub module: ModuleName<'a>,
     pub default_loader: Loader,
     pub read_file: &'a dyn Fn() -> Option<Cow<'static, [u8]>>,
+    pub attributes: &'a [(Vec<u8>, Vec<u8>)],
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum SourceOrigin {
+    File,
+    Plugin,
 }
 
 pub enum Loaded {
     Source {
         contents: Cow<'static, [u8]>,
         loader: Loader,
-        is_from_plugin: bool,
+        origin: SourceOrigin,
+        /// Where its imports resolve from, if an onLoad plugin named a directory.
+        resolve_dir: Option<Box<[u8]>>,
     },
     Deferred,
     NotFound,
@@ -80,7 +92,8 @@ impl Loaded {
             Some(contents) => Loaded::Source {
                 contents,
                 loader: default_loader,
-                is_from_plugin: false,
+                origin: SourceOrigin::File,
+                resolve_dir: None,
             },
             None => Loaded::NotFound,
         }
@@ -101,6 +114,8 @@ pub struct SourceFile<'a> {
 
 pub struct ComponentFile<'a> {
     pub module: ModuleName<'a>,
+    /// For `import.meta.glob`.
+    pub resolve_dir: Option<&'a [u8]>,
     pub contents: &'a [u8],
     pub loader: Loader,
     pub mode: ReactCompilerMode,
@@ -143,6 +158,17 @@ pub trait SourceProvider: Sync {
     }
 
     fn resolve(&self, request: &ResolveRequest<'_>, log: &mut Log) -> Result<Resolution, Failed>;
+
+    fn resolve_all(
+        &self,
+        requests: &[ResolveRequest<'_>],
+    ) -> Vec<(Result<Resolution, Failed>, Log)> {
+        let resolutions = requests.iter().map(|request| {
+            let mut log = Log::init();
+            (self.resolve(request, &mut log), log)
+        });
+        resolutions.collect()
+    }
 
     fn find_file(&self, host: &dyn Host, search: &FileSearch<'_>) -> FoundCode {
         find_file_plainly(host, search)
@@ -262,7 +288,7 @@ pub trait SourceProvider: Sync {
         false
     }
 
-    /// Embeds `source_path`, which `module_path` reads through a path known at build time, and returns true. Only a file inside `node_modules` and the `package.json` nearest above `entry_path` qualify. Everything else of the application needs `--asset`.
+    /// Embeds `source_path`, which `module_path` reads through a path known at build time, and returns true. Only a file inside `node_modules`, the `package.json` nearest above `entry_path` and WebAssembly qualify. Everything else of the application needs `--asset`.
     fn embed_file_implicitly(
         &self,
         _entry_path: &[u8],
@@ -277,13 +303,23 @@ pub trait SourceProvider: Sync {
         None
     }
 
-    /// Embeds `source_path`, which `module_path` names, if it lies in an installed package and may be read as a file. A `package.json` is embedded only if the build sees the read.
+    /// Embeds `source_path`, which `module_path` names, if it lies in an installed package or is WebAssembly, and may be read as a file. A `package.json` is embedded only if the build sees the read.
     fn embed_named_file(&self, _module_path: &[u8], _source_path: &[u8]) -> bool {
         false
     }
 
     /// The files in `folder` that `embed_file_implicitly` may embed, because it lies in an installed package. With `reaches_below` those below it too, but none for the folder of a whole package.
     fn list_files_to_embed(&self, _folder: &[u8], _reaches_below: bool) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
+    /// The native addons of the installed package in `folder` that this machine can load.
+    fn list_addons_of_package(&self, _folder: &[u8]) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
+    /// The shared libraries in the folder of `addon`, a file of an installed package, that this machine can load.
+    fn list_libraries_beside_addon(&self, _addon: &[u8]) -> Vec<Vec<u8>> {
         Vec::new()
     }
 
@@ -349,12 +385,23 @@ pub fn apply_jsx_settings(pragma: &mut jsx::Pragma, settings: &JsxSettings) {
     pragma.set_import_source();
 }
 
+pub fn ts_config_of(settings: &TranspileSettings) -> TSConfig {
+    TSConfig {
+        emit_decorator_metadata: Some(settings.emits_decorator_metadata),
+        experimental_decorators: Some(settings.experimental_decorators),
+        use_define_for_class_fields: settings.use_define_for_class_fields,
+        ..Default::default()
+    }
+}
+
 pub fn compile_components_without_bundler(
     file: &ComponentFile<'_>,
     define: Option<&Define>,
     observer: &mut dyn Observer,
 ) -> bool {
-    observe(observer, || parse_without_bundler(file, define, None))
+    observe(observer, || {
+        parse_without_bundler(file, define, ImportMetaGlobMode::LeaveAsWritten)
+    })
 }
 
 pub fn expand_globs_without_bundler(
@@ -362,27 +409,25 @@ pub fn expand_globs_without_bundler(
     define: Option<&Define>,
 ) -> Vec<ExpandedImportMetaGlob> {
     let mut expanded = Vec::new();
-    record_import_meta_globs(&mut expanded, || {
-        parse_without_bundler(file, define, Some(ImportMetaGlobHost::WITHOUT_ALIASES))
-    });
+    parse_without_bundler(
+        file,
+        define,
+        ImportMetaGlobMode::ExpandAndRecord(&mut expanded),
+    );
     expanded
 }
 
 pub fn create_parser_options(
     loader: Loader,
     settings: &TranspileSettings,
-) -> ParserOptions<'static> {
+) -> ParserOptions<'static, 'static> {
     let mut pragma = jsx::Pragma::default();
     apply_jsx_settings(&mut pragma, &settings.jsx);
     let mut options = ParserOptions::init(pragma, loader);
     options.warn_about_unbundled_modules = false;
     options.tree_shaking = true;
-    options.use_define_for_class_fields = settings.use_define_for_class_fields != Some(false);
-    let has_legacy_decorators =
-        settings.experimental_decorators || settings.emits_decorator_metadata;
+    options.apply_ts_config(ts_config_of(settings));
     let features = &mut options.features;
-    features.emit_decorator_metadata = settings.emits_decorator_metadata;
-    features.standard_decorators = !loader.is_typescript() || !has_legacy_decorators;
     features.allow_runtime = true;
     features.trim_unused_imports = loader.is_typescript();
     features.no_macros = true;
@@ -393,7 +438,7 @@ pub fn create_parser_options(
 fn parse_without_bundler(
     file: &ComponentFile<'_>,
     define: Option<&Define>,
-    glob_host: Option<ImportMetaGlobHost<'_>>,
+    import_meta_glob: ImportMetaGlobMode<'_>,
 ) -> bool {
     let arena = Arena::new();
     let mut store = ASTMemoryAllocator::borrowing(&arena);
@@ -403,7 +448,8 @@ fn parse_without_bundler(
     options.bundle = true;
     options.is_entry_point = file.is_entry_point;
     options.import_meta_main_value = (!file.is_entry_point).then_some(false);
-    options.import_meta_glob = glob_host;
+    options.import_meta_glob = import_meta_glob;
+    options.resolve_dir = file.resolve_dir;
     let features = &mut options.features;
     features.react_compiler = file.mode;
     features.auto_import_jsx = true;
@@ -412,7 +458,7 @@ fn parse_without_bundler(
     let define = match define {
         Some(define) => define,
         None => {
-            default_define = Define::with_pure_globals(false, true);
+            default_define = Define::with_pure_globals(/* omit_unused_global_calls */ true);
             &*default_define
         }
     };

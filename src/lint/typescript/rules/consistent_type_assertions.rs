@@ -1,4 +1,5 @@
 use bun_lint::prelude::*;
+use bun_lint::utils::ast_utils::semicolon_in_place_of_type;
 use bun_lint::utils::ts_utils::{
     OperatorPrecedence, get_operator_precedence_for_node, get_operator_precedence_of_ts_parent,
     get_text_with_parentheses, get_wrapped_code,
@@ -164,7 +165,7 @@ impl ConsistentTypeAssertions {
             }
             Style::As => {
                 cx.report(node, AS).data("cast", cast).fix(|fixer| {
-                    if fixer.file().language().is_oxlint {
+                    if fixer.file().language().is_oxlint() {
                         return fix_as_oxlint(fixer, node, expression, cast);
                     }
                     let as_precedence = OperatorPrecedence::Relational;
@@ -257,7 +258,10 @@ impl Rule for ConsistentTypeAssertions {
             report = report.suggest_with(with_annotation, &data, |fixer| {
                 [
                     fixer.insert_after(declarator.pat(), [&b": "[..], cast].concat()),
-                    fixer.replace(node, get_text_with_parentheses(expression)),
+                    fixer.replace(
+                        node,
+                        [get_text_with_parentheses(expression), semicolon_in_place_of_type(node).as_bytes()].concat(),
+                    ),
                 ]
             });
         }

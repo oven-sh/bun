@@ -27,7 +27,7 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         value: JSValue,
         ref_type: WeakRefType,
-        ctx: *mut c_void,
+        ctx: *const c_void,
     ) -> OwnedWeakImpl;
     safe fn Bun__WeakRef__get(this: &WeakImpl) -> JSValue;
     safe fn Bun__WeakRef__clear(this: &WeakImpl);
@@ -59,17 +59,18 @@ impl<T> Weak<T> {
                 global_this,
                 value,
                 WeakRefType::None,
-                core::ptr::null_mut(),
+                core::ptr::null(),
             )),
             _ctx: PhantomData,
         }
     }
 
+    /// The finalize callback of `ref_type` borrows `ctx` as `&T`, so `ctx` must outlive the result and not move.
     pub fn create(
         value: JSValue,
         global_this: &JSGlobalObject,
         ref_type: WeakRefType,
-        ctx: &mut T,
+        ctx: &T,
     ) -> Self {
         if value.is_empty() {
             return Self::default();
@@ -79,7 +80,7 @@ impl<T> Weak<T> {
                 global_this,
                 value,
                 ref_type,
-                core::ptr::from_mut(ctx).cast(),
+                core::ptr::from_ref(ctx).cast(),
             )),
             _ctx: PhantomData,
         }

@@ -138,6 +138,45 @@ ${forms.map(form => `console.log(${call[form]});\n`).join("")}`,
     120_000,
   );
 
+  test.each([
+    [[], ["listed.txt", "longer.txt", "passed.txt", "returned.txt", "shorter.txt"], "ENOENT\n".repeat(4)],
+    [
+      ["listed", "longer", "passed", "returned", "shorter"].flatMap(it => ["--asset", `./${it}.txt`]),
+      [],
+      "longer\nlisted\npassed\nreturned\n",
+    ],
+  ])(
+    "a warning names a file whose path goes a longer way to the function that reads it: %j",
+    async (flags, missing, stdout) => {
+      const names = ["listed", "longer", "passed", "returned", "shorter"];
+      using dir = tempDir("aot-paths-that-go-a-longer-way", {
+        ...Object.fromEntries(names.map(it => [`app/${it}.txt`, it])),
+        "app/read.mjs": `import { readFileSync } from "node:fs";
+export const read = path => { try { return readFileSync(path, "utf8"); } catch (error) { return error.code; } };
+`,
+        "app/main.mjs": `import { join } from "node:path";
+import { read } from "./read.mjs";
+const shorter = join(import.meta.dirname, "shorter.txt");
+const longer = join(import.meta.dirname, "longer.txt");
+console.log(read(process.argv.length > 9 ? shorter : longer));
+for (const path of [join(import.meta.dirname, "listed.txt")]) console.log(read(path));
+const passed = join(import.meta.dirname, "passed.txt");
+const pass = path => read(path);
+console.log(pass(passed));
+const find = () => ({ file: join(import.meta.dirname, "returned.txt") });
+console.log(read(find().file));
+const missed = join(import.meta.dirname, "missed.txt");
+if (process.argv.length > 9) console.log(read(missed));
+`,
+      });
+      const { plain, built, compiled } = await bothWays(String(dir), "./main.mjs", ...flags);
+      expect(plain).toEqual({ stdout: "longer\nlisted\npassed\nreturned\n", stderr: "", exitCode: 0 });
+      expect(warnings(built)).toEqual(missing.map(it => `warn TS100172 ${it}`));
+      expect(compiled).toEqual({ stdout, stderr: "", exitCode: 0 });
+    },
+    120_000,
+  );
+
   test("a package removes by __dirname what its ES module reads", async () => {
     using dir = tempDir("aot-module-reads-removed-file", {
       "app/node_modules/store/package.json": `{ "name": "store", "version": "1.0.0", "exports": "./index.mjs" }`,
@@ -870,6 +909,93 @@ the program's manifest 7.8.9
     expect(warnings(built)).toEqual(["warn TS100098 .env", "warn TS100098 src/data.txt"]);
   }, 120_000);
 
+  test("a .wasm file that the program reads by a path known at build time", async () => {
+    const empty = Buffer.from("0061736d01000000", "hex");
+    using dir = tempDir("aot-web-assembly-embedded-unasked", {
+      "app/package.json": `{ "name": "app" }`,
+      "app/packages/member/package.json": `{ "name": "member" }`,
+      "app/packages/member/index.mjs": `import fs from "node:fs";
+export const read = () => fs.readFileSync(new URL("./member.wasm", import.meta.url)).length;
+`,
+      "app/packages/member/member.wasm": empty,
+      "app/server/node_modules/glue/package.json": `{ "name": "glue", "version": "1.0.0", "main": "index.cjs" }`,
+      "app/server/node_modules/glue/index.cjs": `exports.load = async file => (await WebAssembly.compileStreaming(fetch(file))) instanceof WebAssembly.Module;`,
+      "app/server/src/common.cjs": `const fs = require("node:fs"), path = require("node:path");
+exports.read = () => fs.readFileSync(path.join(__dirname, "common.wasm")).length;
+`,
+      "app/server/src/main.mjs": `import fs from "node:fs";
+import path from "node:path";
+import glue from "glue";
+import common from "./common.cjs";
+import { read } from "../../packages/member/index.mjs";
+const say = async (label, load) => console.log(label, await Promise.try(load).catch(error => error.code));
+const name = "joined";
+await say("a URL", () => fs.readFileSync(new URL("./url.wasm", import.meta.url)).length);
+await say("a folder", () => fs.readFileSync(path.join(import.meta.dirname, "wasm", "folder.wasm")).length);
+await say("a joined name", () => fs.readFileSync(new URL("./" + name + ".wasm", import.meta.url)).length);
+await say("Bun.file", async () => (await Bun.file(import.meta.dir + "/file.wasm").bytes()).length);
+await say("fetch", async () => (await WebAssembly.compileStreaming(fetch(new URL("./fetched.wasm", import.meta.url)))) instanceof WebAssembly.Module);
+await say("a package that is given the URL", () => glue.load(new URL("./given.wasm", import.meta.url)));
+await say("CommonJS", () => common.read());
+await say("a workspace package", () => read());
+await say("no WebAssembly", () => fs.readFileSync(new URL("./text.wasm", import.meta.url), "utf8"));
+// The build cannot see this name.
+await say("a name made at run time", () => fs.readFileSync(path.join(import.meta.dirname, Buffer.from("unseen.wasm").toString())).length);
+`,
+      ...Object.fromEntries(
+        ["url", "wasm/folder", "joined", "file", "fetched", "given", "common", "unseen"].map(name => [
+          `app/server/src/${name}.wasm`,
+          empty,
+        ]),
+      ),
+      "app/server/src/text.wasm": "a secret",
+    });
+    const metafile = join(String(dir), "meta.json");
+    const flags = ["--explain", "--metafile=" + metafile];
+    const { plain, built, compiled } = await bothWaysIn(String(dir), "app/server", "./src/main.mjs", ...flags);
+    const embedded = `a URL 8
+a folder 8
+a joined name 8
+Bun.file 8
+fetch true
+a package that is given the URL true
+CommonJS 8
+a workspace package 8
+`;
+    expect(plain).toEqual({
+      stdout: `${embedded}no WebAssembly a secret\na name made at run time 8\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(compiled).toEqual({
+      stdout: `${embedded}no WebAssembly ENOENT\na name made at run time ENOENT\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(warnings(built).filter(it => /TS100098|TS100166|TS100172/.test(it))).toEqual([
+      "note TS100166 ../packages/member/member.wasm",
+      "note TS100166 src/common.wasm",
+      "note TS100166 src/fetched.wasm",
+      "note TS100166 src/file.wasm",
+      "note TS100166 src/joined.wasm",
+      "note TS100166 src/url.wasm",
+      "note TS100166 src/wasm/folder.wasm",
+      "warn TS100098 src/text.wasm",
+    ]);
+    const inputs: Record<string, { bytes: number }> = JSON.parse(readFileSync(metafile, "utf8")).inputs;
+    const modules = Object.keys(inputs).filter(name => name.endsWith(".wasm"));
+    expect(modules.map(name => name.replaceAll("\\", "/")).sort()).toEqual([
+      "../packages/member/member.wasm",
+      "src/common.wasm",
+      "src/fetched.wasm",
+      "src/file.wasm",
+      "src/given.wasm",
+      "src/joined.wasm",
+      "src/url.wasm",
+      "src/wasm/folder.wasm",
+    ]);
+  }, 120_000);
+
   test("--explain lists them", async () => {
     using dir = tempDir("aot-package-files-listed", {
       ...packages("app/server"),
@@ -1003,6 +1129,29 @@ console.log(tester.exists(), tester.size(), await tester.start(), tester.name(),
     expect(compiled).toEqual(plain);
     expect(plain.stdout).toContain("an ES package's manifest 4.5.6\n");
     expect(warnings(built)).toEqual([]);
+  }, 120_000);
+
+  test("a native addon above the root lies where its package looks for it", async () => {
+    using dir = tempDir("aot-addon-above-the-root", {
+      "app/package.json": `{ "name": "app" }`,
+      "app/src/main.cjs": `console.log(require("database").load());`,
+      "app/node_modules/database/package.json": `{ "name": "database", "version": "1.0.0", "main": "lib/index.js" }`,
+      "app/node_modules/database/lib/index.js": `const fs = require("node:fs"), path = require("node:path");
+const prebuild = path.join(__dirname, "..", "prebuilds", \`\${process.platform}-\${process.arch}.node\`);
+exports.load = () => {
+  if (!fs.existsSync(prebuild)) return "no prebuild";
+  try {
+    require(prebuild);
+  } catch (error) {
+    return error.code;
+  }
+};
+`,
+      [`app/node_modules/database/prebuilds/${process.platform}-${process.arch}.node`]: "this is no addon",
+    });
+    const { plain, compiled } = await bothWaysIn(String(dir), "app/src", "./main.cjs");
+    expect(plain.stdout).toBe("ERR_DLOPEN_FAILED\n");
+    expect(compiled).toEqual(plain);
   }, 120_000);
 
   test("an asset that holds the file, and a large file", async () => {

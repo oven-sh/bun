@@ -32,7 +32,7 @@ impl Rule for NoSparseArrays {
         }
         // oxlint reports an array once, at the first hole's comma. With ten or more holes it reports the whole array,
         // or just the array's start if the array is long.
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let count = elements.iter().filter(|it| it.is_missing()).count();
         if is_oxlint && count >= 10 {
             let span = array.span();

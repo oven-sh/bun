@@ -1,4 +1,4 @@
-import type { Socket } from "bun";
+import type { Socket, TCPSocketListener } from "bun";
 import { connect, fileURLToPath, SocketHandler, spawn } from "bun";
 import {
   createSocketPair,
@@ -45,21 +45,39 @@ const refusedShape: ErrorShape = { name: "Error", code: "ECONNREFUSED", message:
 // so a concurrent `port: 0` listener can't be assigned the same port. `localAddress` makes the
 // holder bind() first. Linux can reuse a port that connect() picked as the local port of a later
 // connect(), and a connect to its own port succeeds.
+// It is held on both addresses of "localhost". The listeners at the other end share a number, so
+// that neither answers for a server that has it on the other address.
 async function refusedPort() {
-  const sink = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-  const holder = await Bun.connect({
-    hostname: "127.0.0.1",
-    port: sink.port,
-    localAddress: "127.0.0.1",
-    socket: { data() {} },
-  } as any);
-  return {
-    port: holder.localPort,
-    [Symbol.dispose]() {
-      holder.terminate();
-      sink.stop(true);
-    },
-  };
+  for (;;) {
+    using stack = new DisposableStack();
+    try {
+      const sinks: TCPSocketListener[] = [];
+      for (const hostname of ["127.0.0.1", "::1"]) {
+        try {
+          sinks.push(stack.use(Bun.listen({ hostname, port: sinks[0]?.port ?? 0, socket: { data() {} } })));
+        } catch (error: any) {
+          // Anything else: there is no ::1.
+          if (error.code === "EADDRINUSE" || !sinks.length) throw error;
+        }
+      }
+      let localPort = 0;
+      for (const { hostname, port } of sinks) {
+        const holder = await Bun.connect({
+          hostname,
+          port,
+          localAddress: hostname,
+          localPort,
+          socket: { data() {} },
+        } as any);
+        stack.defer(() => holder.terminate());
+        localPort = holder.localPort;
+      }
+      const held = stack.move();
+      return { port: localPort, [Symbol.dispose]: () => held.dispose() };
+    } catch (error: any) {
+      if (error.code !== "EADDRINUSE") throw error;
+    }
+  }
 }
 
 describe.concurrent("socket", () => {
@@ -432,7 +450,213 @@ describe.concurrent("socket", () => {
     expect(exitCode).toBe(0);
   });
 
-  // The one test that waits for the loop's own sweep, 4 seconds.
+  // The garbage collector's timers would wake the event loop too.
+  const noGCEnv = { ...bunEnv, BUN_GC_TIMER_DISABLE: "1", BUN_JSC_useGC: "0" };
+
+  it.concurrent.each([
+    ["thrown by a task", `require("fs").stat(".", () => { throw new Error("oops"); })`],
+    ["thrown by an immediate", `setImmediate(() => { throw new Error("oops"); })`],
+    ["rejected in an immediate", `setImmediate(() => void Promise.reject(new Error("oops")))`],
+    ["rejected in a timer", `Promise.reject(new Error("oops"))`],
+  ])("an idle connection doesn't delay the exit for an error %s", async (_, fail) => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const open = () => void setTimeout(() => void ${fail}, 10);
+        const server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open, data() {} } });
+        Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } });
+        `,
+      ],
+      env: noGCEnv,
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain("error: oops");
+    expect(exitCode).toBe(1);
+  });
+
+  it.concurrent.each([
+    [
+      "an async unhandledRejection listener",
+      "-e",
+      `process.on("unhandledRejection", async () => { await null; process.exit(42); });
+       setTimeout(() => void Promise.reject(new Error("oops")), 10);`,
+      42,
+    ],
+    [
+      "a buffered write of an unhandledRejection listener",
+      "-e",
+      `function pull(controller) {
+         process.on("unhandledRejection", () => void controller.write("event"));
+         // After the Date header's expiry, which wakes the event loop.
+         setTimeout(() => void Promise.reject(new Error("oops")), 1200);
+         return new Promise(() => {});
+       }
+       const http = Bun.serve({ port: 0, fetch: () => new Response(new ReadableStream({ type: "direct", pull })) });
+       fetch(http.url).then(response => response.body.getReader().read()).then(() => process.exit(42));`,
+      42,
+    ],
+    [
+      "the exit of --print for an error",
+      "-p",
+      `setTimeout(() => setImmediate(() => { throw new Error("oops"); }), 10); new Promise(() => {})`,
+      1,
+    ],
+    [
+      "the exit for an unsettled await once it is closed",
+      "-e",
+      `await Bun.sleep(10); (await client).terminate(); server.stop(true); await new Promise(() => {});`,
+      13,
+    ],
+  ])("an idle connection doesn't delay %s", async (_, flag, steps, exitCode) => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        flag,
+        `
+        const server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+        const client = Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } });
+        ${steps}
+        `,
+      ],
+      env: noGCEnv,
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    expect(await proc.exited).toBe(exitCode);
+  });
+
+  // These concurrent tests wait for the loop's own sweeps, which are 4 seconds apart.
+  // https://github.com/oven-sh/bun/issues/50825
+  it.concurrent(
+    "idle connections don't wake the event loop",
+    async () => {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), join(import.meta.dir, "socket-idle-wakeups-fixture.ts")],
+        env: noGCEnv,
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe("0\n");
+      expect(exitCode).toBe(0);
+    },
+    30_000,
+  );
+
+  it.concurrent.each([
+    ["is more than a sweep away", 5, `set(5);`],
+    ["is set after the loop slept through a sweep", 2, `await Bun.sleep(4100); set(2);`],
+    ["is set too late in a period for the next sweep", 3, `await Bun.sleep(5500); set(3);`],
+    ["replaces a later one", 1, `socket.timeout(600); await Bun.sleep(1); set(1);`],
+    ["replaces a sooner one", 5, `socket.timeout(1); set(5);`],
+    ["outlasts that of another socket", 5, `client.timeout(1); set(5);`],
+    ["outlasts a socket that had a sooner one", 5, `other.timeout(1); set(5); other.terminate();`],
+  ])(
+    "the event loop wakes for a timeout that %s",
+    async (_, seconds, steps) => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+          const accepted = Promise.withResolvers(), fired = Promise.withResolvers();
+          const now = () => setTimeout(() => {}, 0)._idleStart;
+          let setAt;
+          const set = seconds => ((setAt = now()), socket.timeout(seconds));
+          const timeout = () => fired.resolve(now() - setAt);
+          using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: accepted.resolve, timeout, data() {} } });
+          const connect = () => Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { timeout() {}, data() {} } });
+          using client = await connect();
+          const socket = await accepted.promise;
+          using other = await connect();
+          ${steps}
+          console.log(await fired.promise);
+          `,
+        ],
+        env: noGCEnv,
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(Number(stdout)).toBeWithin(seconds * 1000, seconds * 1000 + 5500);
+      expect(exitCode).toBe(0);
+    },
+    20_000,
+  );
+
+  it.concurrent(
+    "the time that the event loop is blocked counts as one sweep",
+    async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+          import { sweepSocketTimers } from "bun:internal-for-testing";
+          let timeouts = 0;
+          using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+          using client = await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { timeout: () => void timeouts++, data() {} } });
+          sweepSocketTimers(1);
+          // Due at the second sweep.
+          client.timeout(5);
+          Bun.sleepSync(8100);
+          for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+          const early = timeouts;
+          sweepSocketTimers(1);
+          console.log(early, timeouts);
+          `,
+        ],
+        env: bunEnv,
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe("0 1\n");
+      expect(exitCode).toBe(0);
+    },
+    20_000,
+  );
+
+  // Windows has no SIGSTOP.
+  it.concurrent.skipIf(isWindows).each([
+    ["short", "setInterval(() => {}, 100);"],
+    ["long", ""],
+  ])(
+    "the time that the process is stopped in a %s poll counts as one sweep",
+    async (_, timer) => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+          import { sweepSocketTimers } from "bun:internal-for-testing";
+          using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+          using client = await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { timeout: () => process.exit(2), data() {} } });
+          sweepSocketTimers(1);
+          // Due at the second sweep.
+          client.timeout(5);
+          ${timer}
+          const continued = new Promise(resolve => process.on("SIGCONT", resolve));
+          console.log("ready");
+          await continued;
+          for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+          process.exit(0);
+          `,
+        ],
+        env: noGCEnv,
+        stderr: "inherit",
+      });
+      await proc.stdout.getReader().read();
+      // Nothing tells that the child has entered its poll.
+      await Bun.sleep(50);
+      proc.kill("SIGSTOP");
+      await Bun.sleep(9500);
+      proc.kill("SIGCONT");
+      expect(await proc.exited).toBe(0);
+    },
+    20_000,
+  );
+
   it.concurrent(
     "the event loop fires a timeout on the clock, and not early",
     async () => {
@@ -443,12 +667,14 @@ describe.concurrent("socket", () => {
           `
           import { sweepSocketTimers } from "bun:internal-for-testing";
           const accepted = Promise.withResolvers(), fired = Promise.withResolvers();
+          // The event loop's clock. On macOS the system adjusts its rate, and not that of performance.now().
+          const now = () => setTimeout(() => {}, 0)._idleStart;
           let setAt;
           function timeout(socket) {
-            if (setAt) return fired.resolve(performance.now() - setAt);
+            if (setAt) return fired.resolve(now() - setAt);
             // The sweep began a while before this call, which the 4 seconds count from.
             Bun.sleepSync(100);
-            setAt = performance.now();
+            setAt = now();
             socket.timeout(4);
           }
           using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: accepted.resolve, timeout, data() {} } });
@@ -462,8 +688,7 @@ describe.concurrent("socket", () => {
         stderr: "inherit",
       });
       const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-      // libuv's timers count whole milliseconds.
-      expect(Number(stdout)).toBeWithin(isWindows ? 3999 : 4000, 7500);
+      expect(Number(stdout)).toBeWithin(4000, 7500);
       expect(exitCode).toBe(0);
     },
     20_000,
@@ -2298,6 +2523,7 @@ it("a TLS close that waits for unsent ciphertext ends at a fixed deadline", asyn
     for (let wrote = step.length; wrote === step.length; total += Math.max(wrote, 0)) wrote = socket.write(step);
     reported.push(total);
   };
+  const missing = (peer: number) => reported[peer] - peers[peer].data.received;
   const end = (socket: Socket) => {
     // The owner's own timeout is over with its close.
     socket.timeout(1);
@@ -2345,9 +2571,12 @@ it("a TLS close that waits for unsent ciphertext ends at a fixed deadline", asyn
   const openAfterDestroy = fdIsOpen(destroyedFd);
   if (refuses) refuseSilent();
   await once(destroyed, "close");
-  // The kernel takes the unsent rest after a while, and the next write with it. The close_notify then goes out too, and
-  // all that this close waits for is the reply of a peer that reads none of it.
-  for (let tries = 0; tries < 200 && late.write("a") !== 1; tries++) await Bun.sleep(10);
+  // With nothing ahead of it the close_notify goes out at once, and all that this close waits for is the reply of a
+  // peer that doesn't read it.
+  while (missing(LATE) > 0) {
+    peers[LATE].resume();
+    await Bun.sleep(1);
+  }
   // With no timeout of the owner's that could end the wait by chance.
   late.end();
 
@@ -2360,10 +2589,10 @@ it("a TLS close that waits for unsent ciphertext ends at a fixed deadline", asyn
       // unsent ciphertext out, the wait for that peer's close_notify is a second one. What a peer sends in place of its
       // close_notify puts nothing off.
       if (sweeps < 3) {
-        const received = peers[DRIPPING].data.received;
+        const left = missing(DRIPPING);
         peers[DRIPPING].resume();
         peers[LATE].write("still here");
-        for (let tries = 0; tries < 1000 && peers[DRIPPING].data.received === received; tries++) await Bun.sleep(1);
+        for (let tries = 0; tries < 1000 && left > 0 && missing(DRIPPING) === left; tries++) await Bun.sleep(1);
       }
       sweeps++;
       sweepSocketTimers(1);
@@ -2371,7 +2600,6 @@ it("a TLS close that waits for unsent ciphertext ends at a fixed deadline", asyn
     const closedAtSweep = await Promise.all(closed);
     const after = { fdIsOpen: fdIsOpen(destroyedFd), wrote: probeBatching(probe) };
     const batches = socketFaultInjection.available();
-    const missing = (peer: number) => reported[peer] - peers[peer].data.received;
     // Whether the peers stalled their writers at all is up to the kernel's buffers.
     const measured = {
       reported,
@@ -8486,7 +8714,7 @@ describe.concurrent("end(data) larger than the send buffer", () => {
 
   // In its own process: the rule that refuses the sends is process-wide.
   it.skipIf(isWindows || !socketFaultInjection.available())(
-    "write() in data() is refused while close() still sends what the TLS layer holds",
+    "write() in data() is refused while end() still sends what the TLS layer holds",
     async () => {
       await using proc = Bun.spawn({
         cmd: [
@@ -8530,7 +8758,7 @@ describe.concurrent("end(data) larger than the send buffer", () => {
           const [socket, peer] = await Promise.all([opened.promise, peerOpened.promise]);
           socket.write(Buffer.alloc(4 << 20, "a"));
           socketFaultInjection.set({ syscall: "send", action: "errno", errno: "EAGAIN", repeat: -1, fd: socket.fd });
-          socket.close();
+          socket.end();
           peer.write("x");
           await read.promise;
           socketFaultInjection.clear();

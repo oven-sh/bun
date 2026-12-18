@@ -9,6 +9,7 @@ pub use crate::compiled_program::{
 };
 use bun_paths::Path;
 
+use crate::compiled_program::LoadKind;
 use crate::resolver::Resolver;
 
 /// How many regions a bytecode payload laid out by an order file has (`JSC::BytecodeLinkRegions`): heads of evaluated
@@ -78,7 +79,7 @@ pub trait StandaloneModuleGraph: Send + Sync {
         &self,
         source_dir: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        load_kind: LoadKind,
         search: &ExtensionSearch<'_>,
     ) -> Option<&'static [u8]> {
         use bun_options_types::standalone_path::is_bun_standalone_file_path;
@@ -91,9 +92,7 @@ pub trait StandaloneModuleGraph: Send + Sync {
         let find_among_files = |directory: &[u8], name: &[u8]| {
             let public_root = self.base_public_path_with_default_suffix();
             match self.compiled_program() {
-                Some(program)
-                    if program.leads_outside(public_root, directory, name, is_require) =>
-                {
+                Some(program) if program.leads_outside(public_root, directory, name, load_kind) => {
                     let path = program.join_public_path(public_root, directory, name)?;
                     let file = self.find_assume_standalone_path(&path);
                     file.filter(|name| self.compiled_entry_point(name).is_none())
@@ -103,11 +102,11 @@ pub trait StandaloneModuleGraph: Send + Sync {
         };
         if let Some(program) = self.compiled_program() {
             let public_root = self.base_public_path_with_default_suffix();
-            if program.leads_outside(public_root, source_dir, specifier, is_require) {
+            if program.leads_outside(public_root, source_dir, specifier, load_kind) {
                 return find_among_files(source_dir, specifier);
             }
             let module =
-                program.resolve_module(public_root, source_dir, specifier, is_require, search);
+                program.resolve_module(public_root, source_dir, specifier, load_kind, search);
             if module.is_some() {
                 return module;
             }
@@ -143,7 +142,7 @@ pub trait StandaloneModuleGraph: Send + Sync {
                     public_root,
                     source_dir,
                     specifier,
-                    is_require,
+                    load_kind,
                     search,
                 );
                 module.is_some()
@@ -161,7 +160,7 @@ pub trait StandaloneModuleGraph: Send + Sync {
                 public_root,
                 source_dir,
                 specifier,
-                is_require,
+                load_kind,
                 search,
             );
             // `require(__dirname + "/a.js")`: the path is that of the machine that built the program, and the module is in the executable.
@@ -170,7 +169,7 @@ pub trait StandaloneModuleGraph: Send + Sync {
                     public_root,
                     source_dir,
                     specifier,
-                    is_require,
+                    load_kind,
                     search,
                 )
             })
@@ -181,7 +180,7 @@ pub trait StandaloneModuleGraph: Send + Sync {
         &self,
         source_dir: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        load_kind: LoadKind,
         search: &ExtensionSearch<'_>,
     ) -> PackageLookup {
         let Some(program) = self.compiled_program() else {
@@ -191,13 +190,13 @@ pub trait StandaloneModuleGraph: Send + Sync {
         // `createRequire(__filename)("a-package")`
         let known_to_program = program.public_path_of_source(public_root, source_dir);
         let source_dir = known_to_program.as_deref().unwrap_or(source_dir);
-        program.resolve_package(public_root, source_dir, specifier, is_require, search)
+        program.resolve_package(public_root, source_dir, specifier, load_kind, search)
     }
     /// `CompiledProgram::root_beside_executable`
     fn root_beside_executable(&self) -> Option<Vec<u8>> {
         let program = self.compiled_program()?;
         if let Some(file) = crate::compiled_program::FILE_IN_PLACE_OF_EXECUTABLE.get() {
-            return program.root_beside_executable(&file.path);
+            return program.root_beside_executable(file.path.as_bytes());
         }
         let executable = bun_core::self_exe_path().ok()?;
         program.root_beside_executable(executable.as_bytes())
@@ -304,7 +303,7 @@ mod tests {
             extra_extensions: &[],
             rewritten_extensions: &|_, _| &[],
         };
-        graph.resolve_module(source_dir, specifier, true, &search)
+        graph.resolve_module(source_dir, specifier, LoadKind::Require, &search)
     }
 
     #[test]

@@ -15,6 +15,7 @@
 #include <openssl/x509v3.h>
 
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
@@ -47,7 +48,7 @@ extern SSL_CTX *us_ssl_ctx_build_raw(
 extern int us_x509_verify_cert(X509_STORE_CTX *ctx, int purpose);
 extern struct us_bun_verify_error_t us_ssl_socket_verify_error_from_ssl(SSL *ssl);
 /* src/boringssl/lib.rs: the name check of every other TLS client. */
-extern bool Bun__X509__checkServerIdentity(X509 *leaf, const char *host, size_t host_len);
+extern bool Bun__X509__checkServerIdentity(X509 *leaf, const char *host);
 
 extern size_t BUN_DEFAULT_MAX_HTTP_HEADER_SIZE;
 
@@ -61,6 +62,8 @@ static_assert(sizeof(lsxpack_strlen_t) == 4 && offsetof(struct lsxpack_header, c
  * the same floor for the size. */
 #define US_QUIC_HSET_HARD_CAP_FACTOR 2
 #define US_QUIC_HSET_HARD_CAP_FLOOR (16 * 1024)
+/* RFC 9000 §20.1: the server refuses a new connection. */
+#define US_QUIC_CONNECTION_REFUSED 0x2
 
 /* Incoming header set: contiguous storage + index. Created before the
  * stream object exists (lsquic decodes headers ahead of on_new_stream),
@@ -123,6 +126,10 @@ struct us_quic_socket_context_s : us_allocated_t {
     int shutdown_pending;
     /* us_quic_listen_socket_close ran, or the last UDP fd closed under live conns, while the driver was processing. */
     int abort_pending;
+    /* The last conn of a graceful drain closed while the driver was processing. */
+    int release_pending;
+    /* Listens with SO_REUSEPORT. */
+    int shares_port;
     int is_client;
     /* lsquic only advertises es_max_header_list_size. This is what us_quic_hsi_process enforces. */
     unsigned int max_header_set_size;
@@ -147,7 +154,8 @@ struct us_quic_socket_context_s : us_allocated_t {
     void (*on_stream_writable)(us_quic_stream_t *);
     void (*on_stream_close)(us_quic_stream_t *);
 
-    char read_buf[US_QUIC_READ_BUF];
+    /* What peers send: not in this block, behind the functions above (us_malloc_bytes). */
+    us_unique_ptr<char, us_free> read_buf;
     /* ext follows */
 };
 
@@ -488,6 +496,12 @@ static int us_quic_packets_out(void *out_ctx, const struct lsquic_out_spec *spec
 
 /* ───── UDP callbacks ───── */
 
+/* A long header (RFC 8999, 5.1) with a destination CID that the engine doesn't know. */
+static int us_quic_starts_new_conn(us_quic_socket_context_t *ctx, const unsigned char *packet, int len) {
+    if (len < 6 || !(packet[0] & 0x80) || len < 6 + packet[5]) return 0;
+    return !lsquic_engine_cid_in_use(ctx->engine, packet + 6, packet[5]);
+}
+
 static void us_quic_udp_on_data(struct us_udp_socket_t *u, void *recvbuf, int npackets) {
     us_quic_udp_t *ls = (us_quic_udp_t *) us_udp_socket_user(u);
     us_quic_socket_context_t *ctx = (us_quic_socket_context_t *) ls->driver->owner;
@@ -495,6 +509,8 @@ static void us_quic_udp_on_data(struct us_udp_socket_t *u, void *recvbuf, int np
         char *payload = us_udp_packet_buffer_payload((struct us_udp_packet_buffer_t *) recvbuf, i);
         int len = us_udp_packet_buffer_payload_length((struct us_udp_packet_buffer_t *) recvbuf, i);
         struct sockaddr *peer = (struct sockaddr *) us_udp_packet_buffer_peer((struct us_udp_packet_buffer_t *) recvbuf, i);
+        /* A refusal is final, but a retransmit reaches another listener once this one has closed. */
+        if (ctx->closing && ctx->shares_port && us_quic_starts_new_conn(ctx, (unsigned char *) payload, len)) continue;
         lsquic_engine_packet_in(ctx->engine, (unsigned char *) payload, (size_t) len,
             (struct sockaddr *) &ls->local, peer, ls, 0);
     }
@@ -521,14 +537,27 @@ static void us_quic_udp_on_close(struct us_udp_socket_t *u) {
     if (d->on_udp_close) d->on_udp_close(qu);
 }
 
+/* A cooled-down engine drops the first packet of a new conn with no reply, so
+ * this only runs when the UDP fds close in the same call. It takes the
+ * handshakes in flight out of the engine. The engine must be off the stack. */
+static void us_quic_cooldown_and_flush(us_quic_socket_context_t *ctx) {
+    lsquic_engine_cooldown(ctx->engine);
+    us_quic_driver_process(ctx->driver);
+    us_quic_driver_send_unsent(ctx->driver);
+}
+
 /* Closes every conn right away. The engine must be off the stack. cooldown skips a conn that's going away, so abort each one first. */
 static void us_quic_abort_conns(us_quic_socket_context_t *ctx) {
     for (us_quic_socket_t *qs = ctx->conns; qs; qs = qs->next) {
         if (qs->conn) lsquic_conn_abort(qs->conn);
     }
-    lsquic_engine_cooldown(ctx->engine);
-    us_quic_driver_process(ctx->driver);
-    us_quic_driver_send_unsent(ctx->driver);
+    us_quic_cooldown_and_flush(ctx);
+}
+
+/* The end of a graceful drain: no conn is left. The engine must be off the stack. */
+static void us_quic_release_udps(us_quic_socket_context_t *ctx) {
+    us_quic_cooldown_and_flush(ctx);
+    while (ctx->driver->udps) us_udp_socket_close(ctx->driver->udps->udp);
 }
 
 int us_quic_socket_context_is_released(us_quic_socket_context_t *ctx) {
@@ -616,7 +645,7 @@ static struct lsxpack_header *us_quic_hsi_prepare(void *hset_p, struct lsxpack_h
     if (need > h->cap) {
         size_t ncap = h->cap ? h->cap : 512;
         while (ncap < need) ncap *= 2;
-        if (!us_grow(h->buf, ncap)) return NULL;
+        if (!us_grow_bytes(h->buf, ncap)) return NULL;
         h->cap = (unsigned int) ncap;
     }
     /* The whole buffer, so that lsqpack doesn't come back for every few bytes. */
@@ -700,9 +729,23 @@ static int us_quic_server_peer_verified(us_quic_socket_context_t *ctx, lsquic_co
     return us_ssl_socket_verify_error_from_ssl(ssl).error == 0;
 }
 
+/* A draining listener still owns its UDP port, so the kernel can't refuse a
+ * new conn for it. This answers the first packet with CONNECTION_REFUSED,
+ * before any TLS work. lsquic only makes mini conns on a server engine. */
+static lsquic_conn_ctx_t *us_quic_on_new_mini_conn(void *if_ctx, lsquic_conn_t *conn) {
+    us_quic_socket_context_t *ctx = (us_quic_socket_context_t *) if_ctx;
+    if (ctx->closing) lsquic_conn_abort_error(conn, 0, US_QUIC_CONNECTION_REFUSED, NULL);
+    return NULL;
+}
+
 static lsquic_conn_ctx_t *us_quic_on_new_conn(void *if_ctx, lsquic_conn_t *conn) {
     us_quic_socket_context_t *ctx = (us_quic_socket_context_t *) if_ctx;
-    if (ctx->closing || (!ctx->is_client && !us_quic_server_peer_verified(ctx, conn))) {
+    if (ctx->closing) {
+        /* Its handshake was in flight at stop(). lsquic_conn_close would send NO_ERROR, which reads as a clean close. */
+        lsquic_conn_abort_error(conn, 0, US_QUIC_CONNECTION_REFUSED, NULL);
+        return NULL;
+    }
+    if (!ctx->is_client && !us_quic_server_peer_verified(ctx, conn)) {
         lsquic_conn_close(conn);
         return NULL;
     }
@@ -715,9 +758,6 @@ static lsquic_conn_ctx_t *us_quic_on_new_conn(void *if_ctx, lsquic_conn_t *conn)
      * the same invariant H1 gets from each TCP socket being a us_poll_t. */
     ctx->driver->loop->num_polls++;
     ctx->conn_count++;
-    /* Arm the sweep-timer refcount so DateHeaderTimer runs for h3-only
-     * servers; the TCP path does this per-socket in context.cpp. */
-    us_internal_enable_sweep_timer(ctx->driver->loop);
     qs->next = ctx->conns;
     ctx->conns = qs.get();
     return (lsquic_conn_ctx_t *) qs.release();
@@ -735,12 +775,12 @@ static void us_quic_on_conn_closed(lsquic_conn_t *conn) {
     }
     ctx->driver->loop->num_polls--;
     ctx->conn_count--;
-    us_internal_disable_sweep_timer(ctx->driver->loop);
     if (ctx->conn_count == 0) {
         if (ctx->closing && ctx->driver->udps) {
             /* The graceful drain ends here. Release the UDP fd, the only thing
              * left holding the loop. us_quic_udp_on_close reports the release. */
-            while (ctx->driver->udps) us_udp_socket_close(ctx->driver->udps->udp);
+            if (ctx->driver->processing) ctx->release_pending = 1;
+            else while (ctx->driver->udps) us_udp_socket_close(ctx->driver->udps->udp);
         } else {
             us_quic_report_if_released(ctx);
         }
@@ -797,9 +837,9 @@ static void us_quic_on_read(lsquic_stream_t *stream, lsquic_stream_ctx_t *h) {
     do {
         /* lsquic queues each HEADERS block (1xx, the final response, trailers). Until it's claimed, a read fails and sets no errno. */
         if ((delivered = us_quic_deliver_hset(stream, s)) < 0) return;
-        r = lsquic_stream_read(stream, ctx->read_buf, US_QUIC_READ_BUF);
+        r = lsquic_stream_read(stream, ctx->read_buf.get(), US_QUIC_READ_BUF);
         if (r > 0 && ctx->on_stream_data)
-            ctx->on_stream_data(s, ctx->read_buf, (unsigned int) r, 0);
+            ctx->on_stream_data(s, ctx->read_buf.get(), (unsigned int) r, 0);
         if (!s->stream) return;
     } while (r > 0 || delivered);
     if (r == 0 && !s->fin_delivered) {
@@ -809,7 +849,7 @@ static void us_quic_on_read(lsquic_stream_t *stream, lsquic_stream_ctx_t *h) {
         s->fin_delivered = 1;
         lsquic_stream_wantread(stream, 0);
         lsquic_stream_shutdown(stream, 0);
-        if (ctx->on_stream_data) ctx->on_stream_data(s, ctx->read_buf, 0, 1);
+        if (ctx->on_stream_data) ctx->on_stream_data(s, ctx->read_buf.get(), 0, 1);
     } else if (r < 0 && errno == ECONNRESET) {
         /* lsquic resets a request above the id of a GOAWAY without on_reset,
          * and calls on_read on every tick until the stream is closed. */
@@ -867,6 +907,7 @@ static const struct lsquic_stream_if us_quic_stream_if = {
     .on_close = us_quic_on_close,
     .on_hsk_done = us_quic_on_hsk_done,
     .on_reset = us_quic_on_reset,
+    .on_new_mini_conn = us_quic_on_new_mini_conn,
 };
 
 static const struct lsquic_hset_if us_quic_hset_if = {
@@ -972,6 +1013,8 @@ static us_quic_socket_context_t *us_quic_context_create(struct us_loop_t *loop, 
 {
     auto ctx = us_quic_new<us_quic_socket_context_t>(ext_size);
     if (!ctx) return NULL;
+    ctx->read_buf.reset((char *) us_malloc_bytes(US_QUIC_READ_BUF));
+    if (!ctx->read_buf) return NULL;
     us_quic_driver_t *d = us_quic_driver_create(loop, us_quic_context_pass, ctx.get());
     d->ssl_ctx = ssl.get();
     d->on_leave = us_quic_after_engine_call;
@@ -1021,7 +1064,11 @@ us_quic_socket_context_t *us_create_quic_socket_context(
      * 9218 scheduler and the patched determine_bpt short-circuits the O(N)
      * stream-hash walk on every write. */
     settings.es_ext_http_prio = 0;
-    if (idle_timeout_s) settings.es_idle_timeout = idle_timeout_s > 600 ? 600 : idle_timeout_s;
+    /* 0 is no timeout, for lsquic too. */
+    settings.es_idle_timeout = idle_timeout_s > 600 ? 600 : idle_timeout_s;
+    /* lsquic's other idle timeout, which PINGs don't extend, is 60 seconds. */
+    if (!settings.es_idle_timeout || settings.es_idle_timeout > settings.es_noprogress_timeout)
+        settings.es_noprogress_timeout = settings.es_idle_timeout;
 
     return us_quic_context_create(loop, std::move(ssl), ext_size, LSENG_HTTP_SERVER, &settings);
 }
@@ -1041,15 +1088,21 @@ int us_quic_socket_context_add_server_name(us_quic_socket_context_t *ctx,
 }
 
 static void us_quic_socket_context_finish_shutdown(us_quic_socket_context_t *ctx) {
-    /* GOAWAY every conn and flush; loop_post keeps ticking so in-flight
-     * streams drain. New conns are rejected in on_new_conn while closing. */
-    lsquic_engine_cooldown(ctx->engine);
-    us_quic_driver_send_unsent(ctx->driver);
-    us_quic_driver_process(ctx->driver);
     /* Nothing to drain — release the UDP fd now so the loop can exit. */
     if (ctx->conn_count == 0) {
-        while (ctx->driver->udps) us_udp_socket_close(ctx->driver->udps->udp);
+        us_quic_release_udps(ctx);
+        return;
     }
+    /* GOAWAY every conn and flush; loop_post keeps ticking so in-flight
+     * streams drain. us_quic_on_new_mini_conn refuses new conns while closing
+     * (on a shared port us_quic_udp_on_data drops them first), and
+     * us_quic_on_new_conn one whose handshake was in flight. A conn with
+     * no open request closes in this pass, see us_quic_on_conn_closed. */
+    for (us_quic_socket_t *qs = ctx->conns; qs; qs = qs->next) {
+        if (qs->conn) lsquic_conn_going_away(qs->conn);
+    }
+    us_quic_driver_send_unsent(ctx->driver);
+    us_quic_driver_process(ctx->driver);
 }
 
 void us_quic_socket_context_shutdown(us_quic_socket_context_t *ctx) {
@@ -1127,7 +1180,7 @@ static void us_quic_release_pending_port(struct us_loop_t *loop, int port) {
     }
 }
 
-us_quic_udp_t *us_quic_udp_create(us_quic_driver_t *d, const char *host, int port, int flags, int *err,
+us_quic_udp_t *us_quic_udp_create(us_quic_driver_t *d, const char *host, int port, int flags, int *error, int *dns_error,
     void (*on_data)(struct us_udp_socket_t *, void *, int),
     void (*on_recv_error)(struct us_udp_socket_t *, int, int))
 {
@@ -1135,7 +1188,7 @@ us_quic_udp_t *us_quic_udp_create(us_quic_driver_t *d, const char *host, int por
     if (!qu) return NULL;
     qu->driver = d;
     qu->udp = us_create_udp_socket(d->loop, on_data, us_quic_udp_on_drain, us_quic_udp_on_close,
-        on_recv_error, host, (unsigned short) port, flags, err, qu.get());
+        on_recv_error, host, (unsigned short) port, flags, error, dns_error, qu.get());
     if (!qu->udp) return NULL;
     us_quic_set_dontfrag(qu->udp);
 
@@ -1173,12 +1226,12 @@ lsquic_conn_t *us_quic_udp_connect(us_quic_udp_t *qu, lsquic_engine_t *engine, c
 
 us_quic_udp_t *us_quic_socket_context_listen(
     us_quic_socket_context_t *ctx, const char *host, int port, int flags,
-    unsigned int stream_ext_size)
+    unsigned int stream_ext_size, int *error, int *dns_error)
 {
     ctx->stream_ext_size = stream_ext_size;
+    ctx->shares_port = (flags & LIBUS_LISTEN_REUSE_PORT) != 0;
     us_quic_release_pending_port(ctx->driver->loop, port);
-    int err = 0;
-    return us_quic_udp_create(ctx->driver, host, port, flags, &err, us_quic_udp_on_data, NULL);
+    return us_quic_udp_create(ctx->driver, host, port, flags, error, dns_error, us_quic_udp_on_data, NULL);
 }
 
 void us_quic_listen_socket_close(us_quic_udp_t *ls) {
@@ -1239,6 +1292,10 @@ static void us_quic_after_engine_call(us_quic_driver_t *d) {
         us_quic_abort_conns(ctx);
         us_quic_finish_pending_closes(ctx);
     }
+    if (ctx->release_pending) {
+        ctx->release_pending = 0;
+        us_quic_release_udps(ctx);
+    }
 }
 
 int us_quic_listen_socket_port(us_quic_udp_t *ls) {
@@ -1273,10 +1330,10 @@ DEF_CB(on_stream_writable, void (*cb)(us_quic_stream_t *))
 DEF_CB(on_stream_close, void (*cb)(us_quic_stream_t *))
 #undef DEF_CB
 
-int us_quic_stream_write(us_quic_stream_t *s, const char *data, unsigned int len) {
+int us_quic_stream_write(us_quic_stream_t *s, const char *data, size_t len) {
     if (!s->stream) return -1;
-    ssize_t w = lsquic_stream_write(s->stream, data, len);
-    if (w >= 0 && (unsigned int) w < len) lsquic_stream_wantwrite(s->stream, 1);
+    ssize_t w = lsquic_stream_write(s->stream, data, len < INT_MAX ? len : INT_MAX);
+    if (w >= 0 && (size_t) w < len) lsquic_stream_wantwrite(s->stream, 1);
     /* lsquic_stream_write only buffers; without a flush the connection isn't
      * marked tickable and small writes sit until an unrelated alarm fires.
      * flush() schedules the buffered bytes for the next process_conns — it
@@ -1337,7 +1394,7 @@ int us_quic_stream_send_headers(us_quic_stream_t *s,
         total += headers[i].name_len + headers[i].value_len;
 
     char stackbuf[1024];
-    us_unique_ptr<char, us_free> heapbuf{total <= sizeof(stackbuf) ? NULL : (char *) us_malloc(total)};
+    us_unique_ptr<char, us_free> heapbuf{total <= sizeof(stackbuf) ? NULL : (char *) us_malloc_bytes(total)};
     char *buf = total <= sizeof(stackbuf) ? stackbuf : heapbuf.get();
     struct lsxpack_header stackh[32];
     us_unique_ptr<struct lsxpack_header, us_free> heaph{
@@ -1498,7 +1555,7 @@ static enum ssl_verify_result_t us_quic_client_verify(SSL *ssl, uint8_t *out_ale
     if (X509_VERIFY_PARAM_set1(X509_STORE_CTX_get0_param(vctx.get()), SSL_get0_param(ssl)) != 1) return ssl_verify_invalid;
     if (us_x509_verify_cert(vctx.get(), X509_PURPOSE_SSL_SERVER) != 1) return ssl_verify_invalid;
     const char *hostname = qs->hostname.get();
-    return hostname && Bun__X509__checkServerIdentity(leaf, hostname, strlen(hostname)) ? ssl_verify_ok : ssl_verify_invalid;
+    return hostname && Bun__X509__checkServerIdentity(leaf, hostname) ? ssl_verify_ok : ssl_verify_invalid;
 }
 
 void us_quic_prepare_client_ssl_ctx(SSL_CTX *ssl) {
@@ -1540,10 +1597,12 @@ us_quic_socket_context_t *us_create_quic_client_context(
  * and refuse v6 connects. The endpoint lives for the context's lifetime. */
 static us_quic_udp_t *us_quic_client_endpoint(us_quic_socket_context_t *ctx) {
     if (ctx->client_udp) return ctx->client_udp;
-    int err = 0;
-    ctx->client_udp = us_quic_udp_create(ctx->driver, "::", 0, 0, &err, us_quic_udp_on_data, NULL);
+    int error = 0, dns_error = 0;
+    /* Windows lets another socket bind one address of a wildcard's port, and take what is sent there. */
+    const int flags = LIBUS_LISTEN_EXCLUSIVE_PORT;
+    ctx->client_udp = us_quic_udp_create(ctx->driver, "::", 0, flags, &error, &dns_error, us_quic_udp_on_data, NULL);
     if (!ctx->client_udp)
-        ctx->client_udp = us_quic_udp_create(ctx->driver, "0.0.0.0", 0, 0, &err, us_quic_udp_on_data, NULL);
+        ctx->client_udp = us_quic_udp_create(ctx->driver, "0.0.0.0", 0, flags, &error, &dns_error, us_quic_udp_on_data, NULL);
     return ctx->client_udp;
 }
 

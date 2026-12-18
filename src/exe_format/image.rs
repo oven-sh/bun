@@ -349,6 +349,7 @@ pub struct ImageEditor<'a> {
     format: ExecutableFormat,
     architecture: Architecture,
     spans: Vec<MappedSpan>,
+    kept_slots: usize,
 }
 
 impl<'a> ImageEditor<'a> {
@@ -368,7 +369,18 @@ impl<'a> ImageEditor<'a> {
             format,
             architecture,
             spans,
+            kept_slots: 0,
         })
+    }
+
+    /// Cuts leave the slots free that the sections of a payload with compiled code take.
+    pub fn keep_room_for_code(&mut self) {
+        self.kept_slots = match self.format {
+            // The slots are the program headers that a template is linked with.
+            ExecutableFormat::Elf => 0,
+            // The code, and the data behind it.
+            ExecutableFormat::MachO | ExecutableFormat::Pe => 2,
+        };
     }
 
     pub fn format(&self) -> ExecutableFormat {
@@ -410,11 +422,12 @@ impl<'a> ImageEditor<'a> {
 
     pub fn cut_model(&self) -> CutModel {
         let bytes: &[u8] = &**self.bytes;
-        match self.format {
+        let model = match self.format {
             ExecutableFormat::Elf => elf_ranges::cut_model(bytes),
             ExecutableFormat::MachO => macho_ranges::cut_model(bytes),
             ExecutableFormat::Pe => pe_ranges::cut_model(bytes),
-        }
+        };
+        model.keep_slots(self.kept_slots)
     }
 
     /// Where a cut takes slots of a table that has few, what an earlier cut took out of the file is there again, as zeros, and its
@@ -441,7 +454,7 @@ impl<'a> ImageEditor<'a> {
         }
     }
 
-    /// Takes `cuts` out of the file. From a PE file also go the entries by which what lay in `cuts` and `fills` was unwound.
+    /// Takes `cuts` out of the file. From a PE file also go the entries by which what lay in `cuts` and `fills` was unwound or relocated.
     /// Returns the number of bytes that the file has shrunk by.
     pub fn remove_ranges(&mut self, cuts: &[AddressRange], fills: &[Fill]) -> Result<u64, Error> {
         if cuts.is_empty() && (fills.is_empty() || !self.is_pe_that_can_be_laid_anew()) {
@@ -498,7 +511,7 @@ mod tests {
 
     use super::*;
     use crate::builtins::u32_at;
-    use crate::cut_model::RemovableBytes;
+    use crate::cut_model::{Contents, RemovableBytes};
     use crate::elf_program_headers::ProgramHeaderTable;
     use crate::elf_ranges::tests::toy_elf;
     use crate::macho_ranges::tests::toy_macho;
@@ -1052,7 +1065,7 @@ mod tests {
                 .iter()
                 .map(|span| RemovableBytes {
                     range: span.addresses,
-                    is_code: false,
+                    contents: Contents::Data,
                     can_be_cut: true,
                     can_be_filled: true,
                 })

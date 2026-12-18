@@ -44,7 +44,11 @@ pub(in crate::lower) fn literal_argument_position(hir: &hir::File<'_>, call: &Ca
     let (Some(argument), None) = (arguments.next(), arguments.next()) else {
         return None;
     };
-    let ExprKind::Number(number) = hir[argument].kind else {
+    literal_position(hir, argument)
+}
+
+pub(in crate::lower) fn literal_position(hir: &hir::File<'_>, expression: ExprId) -> Option<u32> {
+    let ExprKind::Number(number) = hir[expression].kind else {
         return None;
     };
     let value = hir.numbers[number as usize];

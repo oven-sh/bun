@@ -13,8 +13,8 @@
 use core::cell::Cell;
 
 use bun_collections::VecExt;
-use bun_jsc::JsCell;
 use bun_jsc::virtual_machine::VirtualMachine;
+use bun_ptr::VecCellExt as _;
 use bun_sys::File;
 #[cfg(not(windows))]
 use bun_uws as uws;
@@ -33,12 +33,12 @@ use super::frame;
 #[derive(Default)]
 pub(crate) struct Channel {
     /// Incoming bytes that the owner has not read as frames yet.
-    r#in: JsCell<Vec<u8>>,
+    r#in: Cell<Vec<u8>>,
     /// `in` has grown since the owner last took it.
     has_incoming: Cell<bool>,
     /// Outgoing bytes the kernel didn't accept yet.
     #[cfg(not(windows))]
-    out: JsCell<Vec<u8>>,
+    out: Cell<Vec<u8>>,
     pub(crate) done: Cell<bool>,
     /// The peer's byte stream stopped decoding as frames, i.e. something in
     /// the peer wrote straight to fd 3: a length `next_frame` rejected. Set
@@ -204,19 +204,14 @@ impl Channel {
         }
         #[cfg(not(windows))]
         {
-            if !self.out.get().is_empty() {
-                self.out.with_mut(|out| out.extend_from_slice(frame_bytes));
+            if !self.out.is_empty() {
+                self.out.extend_from_slice(frame_bytes);
                 return;
             }
             let wrote = self.backend.socket.get().write(frame_bytes);
-            let w: usize = if wrote > 0 {
-                usize::try_from(wrote).unwrap()
-            } else {
-                0
-            };
+            let w = usize::try_from(wrote).unwrap_or(0);
             if w < frame_bytes.len() {
-                self.out
-                    .with_mut(|out| out.extend_from_slice(&frame_bytes[w..]));
+                self.out.extend_from_slice(&frame_bytes[w..]);
             }
         }
     }
@@ -229,7 +224,7 @@ impl Channel {
         }
         #[cfg(not(windows))]
         {
-            !self.out.get().is_empty()
+            !self.out.is_empty()
         }
     }
 
@@ -259,10 +254,8 @@ impl Channel {
                 head = 0;
             }
             self.backend.out_head.set(head);
-            self.out.with_mut(|cur| {
-                pending.extend_from_slice(cur);
-                *cur = pending;
-            });
+            let queued = self.out.replace(pending);
+            self.out.extend_from_slice(&queued);
             if wrote <= 0 {
                 return;
             }
@@ -275,7 +268,7 @@ impl Channel {
         if self.done.get() {
             return;
         }
-        self.r#in.with_mut(|r#in| r#in.extend_from_slice(data));
+        self.r#in.extend_from_slice(data);
         self.has_incoming.set(true);
     }
 
@@ -293,7 +286,7 @@ impl Channel {
             return self.mark_corrupt();
         }
         incoming.bytes.drain_front(incoming.head);
-        debug_assert!(self.r#in.get().is_empty());
+        debug_assert!(self.r#in.is_empty());
         self.r#in.set(incoming.bytes);
     }
 

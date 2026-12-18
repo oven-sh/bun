@@ -1,3 +1,4 @@
+import { dlopen } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, runCommandMaxRSS, tempDir, withoutAsanQuarantine } from "harness";
 import { readdirSync } from "node:fs";
@@ -12,6 +13,7 @@ import { itBundled, type BundlerTestInput } from "../expectBundled";
 
 describe("bundler", () => {
   itBundled("react-compiler/SimpleComponent", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         export function Hello({ name }) {
@@ -35,7 +37,28 @@ describe("bundler", () => {
     },
   });
 
+  itBundled("react-compiler/ProtoKey", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        export function Hello({ a: __proto__ }) {
+          return <div a={{ __proto__ }} b={{ ["__proto__"]: __proto__ }} c={{ __proto__: __proto__ }} />;
+        }
+      `,
+    },
+    reactCompiler: true,
+    backend: "cli",
+    minifyWhitespace: true,
+    external: ["react/*"],
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain("react/compiler-runtime");
+      api
+        .expectFile("/out.js")
+        .toContain('a:{["__proto__"]:__proto__},b:{["__proto__"]:__proto__},c:{__proto__:__proto__}');
+    },
+  });
+
   itBundled("react-compiler/ComponentWithHooks", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         import { useState } from "react";
@@ -66,6 +89,7 @@ describe("bundler", () => {
   });
 
   itBundled("react-compiler/ObjectPatternRestInProps", {
+    development: true,
     files: {
       "/entry.tsx": /* tsx */ `
         export function Comp({ a, b, ...rest }: { a: number; b: number }) {
@@ -350,6 +374,7 @@ describe("bundler", () => {
   });
 
   itBundled("react-compiler/BundledReactPreservesImportRefs", {
+    development: true,
     files: {
       "/entry.tsx": /* tsx */ `
         import React, { useSyncExternalStore, useContext, createContext } from "react";
@@ -397,6 +422,32 @@ describe("bundler", () => {
       );
       // Output must round-trip through Bun's own parser.
       new Bun.Transpiler({ loader: "js" }).transformSync(out);
+    },
+  });
+
+  itBundled("react-compiler/CallsKeepTheirThis", {
+    files: {
+      "/entry.js": /* js */ `
+        function useMethod(props) { "use memo"; return props.o.kind(); }
+        function useValue(props) { "use memo"; return (0, props.o.kind)(); }
+        function useOptional(props) { "use memo"; return (0, props.o.kind)?.(); }
+        function useChain(props) { "use memo"; return (0, props.o?.kind)?.(); }
+        function useTag(props) { "use memo"; return (0, props.o.kind)\`\`; }
+        const props = { o: { kind() { return typeof this; } } };
+        for (const hook of [useMethod, useValue, useOptional, useChain, useTag]) console.log(hook.name, hook(props));
+        export {};
+      `,
+      "/node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+      "/node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
+    },
+    reactCompiler: true,
+    minifySyntax: true,
+    target: "browser",
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").match(/\$\[0\] !== /g)).toHaveLength(5);
+    },
+    run: {
+      stdout: "useMethod object\nuseValue undefined\nuseOptional undefined\nuseChain undefined\nuseTag undefined",
     },
   });
 
@@ -561,11 +612,13 @@ describe("bundler", () => {
         },
         reactCompiler: true,
         target: "browser",
+        // Without setters the writes throw.
+        deprecatedNamespaceObjectSetters: true,
         backend: "api",
         run: { stdout: "a" },
         onAfterBundle(api) {
           const out = api.readFile("/out.js");
-          expect(out).toContain("__export(exports_parts");
+          expect(out).toContain("__exportSetters(exports_parts");
           if (place === "Effect") {
             expect(out).toContain(printed);
           }
@@ -682,6 +735,7 @@ describe("bundler", () => {
   });
 
   itBundled("react-compiler/ForwardRefSiblingFn", {
+    development: true,
     files: {
       "/entry.tsx": /* tsx */ `
         import { useState } from "react";
@@ -808,8 +862,7 @@ describe("bundler", () => {
   // Function outlining hoists the anonymous callback to a module-level
   // `function _temp(s) { ... }` and rewrites the call site to reference it.
   // With minify.syntax on, the single-use `v` is substituted into the `if`
-  // test and the mangle pass re-visits the resulting `!useBar(_temp)`. That
-  // re-visit must keep the generated `_temp` `Ref` instead of resolving the
+  // test. That must keep the generated `_temp` `Ref` instead of resolving the
   // name through `find_symbol`, which only walks `scope.members` and would
   // mint a fresh unbound symbol that the identifier renamer never sees.
   for (const [minifySyntax, minifyIdentifiers] of [
@@ -993,6 +1046,7 @@ describe("bundler", () => {
   // component body scope must not capture the automatic JSX runtime import
   // when the React Compiler rewrites the component.
   itBundled("react-compiler/AutomaticLocalShadow", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         export function Comp({ a, b }) {
@@ -1141,6 +1195,38 @@ describe("bundler", () => {
     define: { "process.env.NODE_ENV": '"development"' },
     run: { stdout: "1, 2, 3" },
   });
+
+  for (const minifySyntax of [false, true]) {
+    itBundled(`react-compiler/DefineThatIsNotAscii${minifySyntax ? "Minified" : ""}`, {
+      files: {
+        "/entry.jsx": /* jsx */ `
+          function Title() {
+            let left = NAME + "é";
+            let right = "😀" + NAME;
+            let joined = \`\${NAME} CLI\`;
+            let start = process.env.PUBLIC_START;
+            let met = start + process.env.PUBLIC_REST;
+            let keyed = { "\\ud83d": 1 };
+            return <div>{[left, right, left.length, right.length, joined.length, escape(met), keyed[LEAD]]}</div>;
+          }
+          console.log(Title().p.children.join());
+        `,
+        // The start and the rest of "é"
+        "/.env": Buffer.from("PUBLIC_START=\xc3\nPUBLIC_REST=\xa9", "latin1"),
+        "/node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (t, p) => ({ t, p });`,
+        "/node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
+        "/node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+      },
+      reactCompiler: true,
+      target: "browser",
+      minifySyntax,
+      backend: "cli",
+      dotenv: "PUBLIC_*",
+      define: { NAME: '"Café"', LEAD: '"\\ud83d"' },
+      onAfterBundle: api => api.expectFile("/out.js").toContain("react.memo_cache_sentinel"),
+      run: { stdout: "Caféé,😀Café,5,6,8,%uFFFD%uFFFD,1" },
+    });
+  }
 
   // `c` is assigned in a scope that lies in the scope of `d`. Only the inner one had it as an output, so a render in which
   // the outer one is not run again gave `undefined`. babel-plugin-react-compiler 1.0.0 does the same.
@@ -1420,6 +1506,94 @@ describe("bundler", () => {
     run: { stdout: `[1,{"k":1}], [2,1], [1,{"k":1}], [1,{"k":1}]\ntrue` },
     onAfterBundle(api) {
       expect(api.readFile("/out.js")).toContain("react.memo_cache_sentinel");
+    },
+  });
+
+  itBundled("react-compiler/BreakOutOfALoopFromASwitch", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        function ForOf(props) {
+          const seen = [];
+          outer: for (const item of props.items) {
+            switch (item) {
+              case 2:
+                break outer;
+              default:
+                seen.push(item);
+            }
+            seen.push("after");
+          }
+          return <div>{seen}</div>;
+        }
+        function NothingFollowsTheSwitch(props) {
+          const seen = [];
+          let i = 0;
+          outer: while (i < props.items.length) {
+            seen.push(props.items[i++]);
+            switch (i) {
+              case 1:
+                continue;
+              default:
+                break outer;
+            }
+          }
+          return <div>{seen}</div>;
+        }
+        function TwoSwitches(props) {
+          const seen = [];
+          let i = 0;
+          outer: do {
+            switch (props.items[i]) {
+              case 2:
+                switch (i) {
+                  case 0:
+                    seen.push("first");
+                }
+                if (props.items.length > 2) break outer;
+            }
+            seen.push(props.items[i++]);
+          } while (i < props.items.length);
+          return <div>{seen}</div>;
+        }
+        function LoopInASwitch(props) {
+          const seen = [];
+          switch (props.items.length) {
+            case 3:
+              for (let i = 0; i < 3; i++) {
+                if (props.items[i] === 2) break;
+                seen.push(props.items[i]);
+              }
+              seen.push("after");
+          }
+          return <div>{seen}</div>;
+        }
+        function AfterTheSwitch(props) {
+          const seen = [];
+          for (const key in props.items) {
+            switch (key) {
+              case "0":
+                seen.push("first");
+            }
+            if (key === "1") break;
+            seen.push(key);
+          }
+          return <div>{seen}</div>;
+        }
+        for (const component of [ForOf, NothingFollowsTheSwitch, TwoSwitches, LoopInASwitch, AfterTheSwitch]) {
+          console.log(component({ items: [1, 2, 3] }).p.children.join());
+        }
+      `,
+      "/node_modules/react/jsx-runtime.js": `exports.jsx = (t, p) => ({ t, p }); exports.jsxs = exports.jsx;`,
+      "/node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (t, p) => ({ t, p });`,
+      "/node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
+      "/node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+    },
+    reactCompiler: true,
+    target: "browser",
+    backend: "cli",
+    run: { stdout: ["1,after", "1,2", "1", "1,after", "first,0"].join("\n") },
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").match(/\$\[0\] !== props\.items\b/g)).toHaveLength(5);
     },
   });
 
@@ -1708,6 +1882,7 @@ describe("bundler", () => {
   });
 
   itBundled("react-compiler/NonComponentUntouched", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         // Lowercase function name: not a component, not a hook. The React
@@ -1762,6 +1937,7 @@ describe("bundler", () => {
   });
 
   itBundled("react-compiler/ZeroMemoSlotsBeforeMemoizedComponent", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         import { useState } from "react";
@@ -1865,6 +2041,7 @@ describe("bundler", () => {
   });
 
   itBundled("react-compiler/ESMBindsMemoCacheImport", {
+    development: true,
     files: {
       "/entry.tsx": /* tsx */ `
         import { useState } from "react";
@@ -2016,6 +2193,7 @@ describe("bundler", () => {
   // reconstructs `E::Import` so the bundler's chunk linkage is preserved.
   // Previously the callee was `UnsupportedNode("Import")`, which bailed at codegen.
   itBundled("react-compiler/DynamicImportInRender", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         import { use } from "react";
@@ -2038,6 +2216,7 @@ describe("bundler", () => {
   });
 
   itBundled("react-compiler/DynamicImportInEffectClosure", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         import { useEffect } from "react";
@@ -2094,6 +2273,7 @@ describe("bundler", () => {
   // asserts the Fragment's `key` survives the round-trip when the JSX temp is
   // captured into a mutable array inside a wider mutation scope.
   itBundled("react-compiler/KeyedFragmentAsArrayPushArg", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         import { Fragment } from "react";
@@ -2306,6 +2486,7 @@ describe("bundler", () => {
   // is React Compiler's purity assumption (module-level functions are pure
   // w.r.t. props/state).
   itBundled("react-compiler/ZeroArgGlobalCallMatchesBabel", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         import { globalFn } from "./mod";
@@ -2426,6 +2607,7 @@ describe("bundler", () => {
   // (src/react_compiler/hir/environment.rs). The early return, the IIFE and
   // the namespace-loaded tag below each take a different one of those paths.
   itBundled("react-compiler/PromotedTemporariesAreNamedAfterTheirDeclaration", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         import * as Lib from "ext";
@@ -3321,6 +3503,7 @@ describe("bundler", () => {
   }
 
   itBundled("react-compiler/AutomaticRuntimeKeyAfterSpread", {
+    development: true,
     files: {
       "/entry.jsx": jsxCallShapeEntry(
         "",
@@ -4315,6 +4498,7 @@ describe("bundler", () => {
   // call, so the call stays inside the fbt() call. The value given to
   // fbt.param() can be a variable, and it keeps its place ahead of a statement.
   itBundled("react-compiler/MacroOperandStaysInsideTheMacroCall", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         import fbt from "fbt";
@@ -4409,6 +4593,7 @@ describe("bundler", () => {
   // Only a declaration or a `const` names a function: upstream has code for `{ Property: fn }` and `Assigned = fn` too,
   // but it never matches.
   itBundled("react-compiler/WhichFunctionsAreCompiled", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         import { forwardRef, memo } from "react";
@@ -4734,6 +4919,24 @@ describe("bundler", () => {
     run: { stdout: Array(4).fill(`[[0,1,2],2,"6"]`).join("\n") },
   });
 
+  itBundled("react-compiler/FunctionInCaseKeepsItsName", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        export function Button({ kind }) {
+          switch (kind) { case 1: function handleClick() { return kind; } return <p onClick={handleClick} />; }
+        }
+      `,
+    },
+    external: ["react", "react/*"],
+    format: "cjs",
+    reactCompiler: true,
+    backend: "cli",
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain("react/compiler-runtime");
+      api.expectFile("/out.js").not.toContain("handleClick2");
+    },
+  });
+
   // The parser inlines a spread object literal into the props.
   itBundled("react-compiler/JsxSpreadWithAComputedKey", {
     files: {
@@ -4940,6 +5143,165 @@ test("react-compiler memory does not grow with the square of the size of a compo
   expect(pattern - empty).toBeLessThan(small ? 70 : 300);
 });
 
+// Each statement doubles a string that the compiler knows, and each use of the string was printed whole: 30 of them made
+// an output of 4 GB.
+test.concurrent("react-compiler leaves a string that grows long to the engine", async () => {
+  const doubling = (form: string) => Array(16).fill(form).join(" ");
+  using dir = tempDir("react-compiler-long-string", {
+    "app.jsx": `
+      export function Added({ n }) {
+        let s = "ab";
+        ${doubling("s += s;")}
+        return <div title={s} n={n} />;
+      }
+      export function Template({ n }) {
+        let s = "ab";
+        ${doubling("s = `${s}${s}`;")}
+        return <div title={s} n={n} />;
+      }
+      export function Read({ n }) {
+        const s = "${Buffer.alloc(5000, "x")}";
+        return <div title={[${Array(6).fill("s").join(", ")}].join("")} n={n} />;
+      }
+      export function Keyed({ n, o }) {
+        const s = "${Buffer.alloc(5000, "x")}";
+        return <div title={[${Array(6).fill("o[s]").join(", ")}].join("")} n={n} />;
+      }
+      export function Stored({ n }) {
+        const s = "${Buffer.alloc(5000, "x")}";
+        const o = {};
+        ${Array(6).fill("o[s] = n;").join(" ")}
+        return <div title={o} n={n} />;
+      }
+      export function Known({ n }) {
+        const s = "${Buffer.alloc(5000, "x")}";
+        if (!s || s.length < 5000) {
+          useNever(n);
+        }
+        return <div title={s} n={n} />;
+      }
+      export function Short({ n }) {
+        let s = "ab";
+        s += s;
+        s = \`\${s}-\${s}\`;
+        return <div title={s} n={n} />;
+      }
+    `,
+    "main.js": `
+      import { Added, Template, Short, Read, Keyed, Stored, Known } from "./out.js";
+      const o = { [Buffer.alloc(5000, "x")]: "key" };
+      console.log(Added({ n: 1 }).title.length, Template({ n: 1 }).title.length, Short({ n: 1 }).title, Read({ n: 1 }).title.length);
+      console.log(Keyed({ n: 1, o }).title, Object.values(Stored({ n: 1 }).title), Known({ n: 1 }).title.length);
+    `,
+    "node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+    "node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
+    "node_modules/react/jsx-runtime.js": `exports.jsx = (type, props) => props;`,
+    "node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (type, props) => props;`,
+  });
+  const run = async (...args: string[]) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  };
+
+  const build = await run(
+    "build",
+    "--react-compiler",
+    "--target=browser",
+    "--external=*",
+    "--outfile=out.js",
+    "app.jsx",
+  );
+  expect(build).toMatchObject({ stderr: "", exitCode: 0 });
+  const out = await Bun.file(join(String(dir), "out.js")).text();
+  expect(out.length).toBeLessThan(48 * 1024);
+  expect(out).toContain(`"abab-abab"`);
+  expect(out.match(/ _c\(/g)).toHaveLength(7);
+  // The compiler still knows what the string is, so it drops the branch with the conditional hook, which it would refuse.
+  expect(out).not.toContain("useNever");
+  expect(await run("main.js")).toEqual({
+    stdout: "131072 131072 abab-abab 30000\nkeykeykeykeykeykey [ 1 ] 5000\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.concurrent("react-compiler folds numbers as JavaScript computes them", async () => {
+  using dir = tempDir("react-compiler-numbers", {
+    "app.jsx": `
+      export function Bits({ n }) {
+        const big = 1e300, two63 = 2 ** 63, odd = -(2 ** 64 + 4096);
+        return <div v={[big | 0, big >>> 0, big ^ 1, 7 & big, 1 << big, two63 | 0, odd | 0, odd >>> 0, -1 >>> 0, 1 << 33]} n={n} />;
+      }
+      export function Power({ n }) {
+        const inf = 1 / 0;
+        return <div v={[1 ** inf, (-1) ** inf, 1 ** -inf, 1 ** (0 / 0), (0 / 0) ** 0, 2 ** 10, 1.05 ** 4]} n={n} />;
+      }
+      export function Text({ n }) {
+        const inf = 1 / 0;
+        return <div v={[inf == "infinity", inf == "inf", inf == "Infinity", 18446744073709552000 == "0x10000000000000000", 8 == " 0o10 ", 1 == "\\u00a01\\ufeff", 0 == "\\u2028", 1 == "\\uff11"]} n={n} />;
+      }
+      export function Join({ n }) {
+        let x, y;
+        if (n) {
+          x = -0;
+          y = 3;
+        } else {
+          x = 0;
+          y = 3;
+        }
+        return <div v={[1 / x, y]} n={n} />;
+      }
+    `,
+    "main.js": `
+      import { Bits, Power, Text, Join } from "./out.js";
+      console.log(Bits({ n: 1 }).v.join(" "));
+      console.log(Power({ n: 1 }).v.join(" "));
+      console.log(Text({ n: 1 }).v.join(" "));
+      console.log(Join({ n: 1 }).v.join(" "), Join({ n: 0 }).v.join(" "));
+    `,
+    "node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+    "node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
+    "node_modules/react/jsx-runtime.js": `exports.jsx = (type, props) => props;`,
+    "node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (type, props) => props;`,
+  });
+  const run = async (...args: string[]) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  };
+
+  const build = await run(
+    "build",
+    "--react-compiler",
+    "--target=browser",
+    "--external=*",
+    "--outfile=out.js",
+    "app.jsx",
+  );
+  expect(build).toMatchObject({ stderr: "", exitCode: 0 });
+  const out = await Bun.file(join(String(dir), "out.js")).text();
+  expect(out.match(/ _c\(/g)).toHaveLength(4);
+  expect(await run("main.js")).toEqual({
+    stdout:
+      "0 0 1 0 1 0 -4096 4294963200 4294967295 2\nNaN NaN NaN NaN 1 1024 1.21550625\nfalse false true true true true true false\n-Infinity 3 Infinity 3\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 // Each default in a pattern is a join. EnterSSA made a phi at each join for each variable that is read after it, and
 // EliminateRedundantPhi took them out again: 1,000 defaults, half a million phis, 484 MB. Now 150 MB.
 // Not where the empty build takes 330 MB, which is more than either pattern does.
@@ -5073,9 +5435,30 @@ test("react-compiler does not end the process on a try in which nothing but a re
   expect(exitCode).toBe(0);
 });
 
+// The CPU time of a process on Windows is the number of 1/64 s ticks at which it happened to be running.
+function cyclesOnWindows(pid: number) {
+  const { symbols, close } = dlopen("kernel32.dll", {
+    OpenProcess: { args: ["u32", "i32", "u32"], returns: "ptr" },
+    QueryProcessCycleTime: { args: ["ptr", "ptr"], returns: "i32" },
+    CloseHandle: { args: ["ptr"], returns: "i32" },
+  });
+  const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+  const handle = symbols.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+  return {
+    read() {
+      const cycles = new BigUint64Array(1);
+      expect(symbols.QueryProcessCycleTime(handle, cycles)).not.toBe(0);
+      return Number(cycles[0]);
+    },
+    [Symbol.dispose]() {
+      symbols.CloseHandle(handle);
+      close();
+    },
+  };
+}
+
 test("react-compiler time does not grow with the cube of a chain of functions", async () => {
-  // The CPU time of a process on Windows (GetProcessTimes) is a count of 1/64 s ticks, whatever the resolution of
-  // timers is. In a release build one component of n functions takes a tick or two.
+  // In a release build one component of n functions takes no longer than starting a process on Windows.
   const components = isWindows && !isDebug ? 8 : 1;
   const component = (name: string, n: number) => `
     export function ${name}() {
@@ -5100,11 +5483,12 @@ test("react-compiler time does not grow with the cube of a chain of functions", 
       stdout: "pipe",
       stderr: "pipe",
     });
+    using cycles = isWindows ? cyclesOnWindows(proc.pid) : undefined;
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toBe("");
     expect(stdout).toContain("react/compiler-runtime");
     expect(exitCode).toBe(0);
-    return Number(proc.resourceUsage()!.cpuTime.total);
+    return cycles?.read() ?? Number(proc.resourceUsage()!.cpuTime.total);
   };
 
   // A debug build: 2 to 2.6, and 5.5 without the fix. A release build: 2.9 to 4.2, which is a square's, and 14.5 to 16.6.

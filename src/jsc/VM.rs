@@ -15,7 +15,10 @@ unsafe extern "C" {
     safe fn JSC__VM__reportExtraMemoryAllocated(vm: &VM, owner: JSValue, size: usize);
     safe fn JSC__VM__shrinkFootprint(vm: &VM);
     safe fn JSC__VM__runGC(vm: &VM, sync: bool) -> usize;
+    safe fn Bun__zeroStackBelow();
     safe fn JSC__VM__heapSize(vm: &VM) -> usize;
+    safe fn JSC__VM__heapCapacity(vm: &VM) -> usize;
+    safe fn JSC__VM__extraMemorySize(vm: &VM) -> usize;
     safe fn JSC__VM__collectAsync(vm: &VM, full: bool);
     safe fn JSC__VM__collectAsyncIdle(vm: &VM);
     safe fn JSC__VM__shrinkFootprintNow(vm: &VM) -> bool;
@@ -74,11 +77,21 @@ impl VM {
     }
 
     pub fn run_gc(&self, sync: bool) -> usize {
-        JSC__VM__runGC(self, sync)
+        Bun__zeroStackBelow();
+        // A tail call would put its frame above what was zeroed.
+        core::hint::black_box(JSC__VM__runGC(self, sync))
     }
 
     pub(crate) fn heap_size(&self) -> usize {
         JSC__VM__heapSize(self)
+    }
+
+    pub(crate) fn heap_capacity(&self) -> usize {
+        JSC__VM__heapCapacity(self)
+    }
+
+    pub(crate) fn extra_memory_size(&self) -> usize {
+        JSC__VM__extraMemorySize(self)
     }
 
     /// Request a concurrent collection; JSC picks the scope unless `full`.

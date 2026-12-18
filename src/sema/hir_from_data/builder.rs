@@ -4,8 +4,9 @@ use crate::fold::slice_in;
 use crate::hir::{
     Call, CallId, Chain, Export, ExportId, ExportSpec, ExprFlags, ExprId, ExprKind, FileBuilder,
     FileKind, Flags, ListAt, NameKind, PatKind, Prop, PropKey, PropKind, ResolutionMode, Span,
-    StmtId, StmtKind, TextRange, TypeNodeId, UnOp, VarDecl, VarKind,
+    StmtId, StmtKind, Strictness, TextRange, TypeNodeId, UnOp, VarDecl, VarKind,
 };
+use crate::resolve::ScriptKind;
 use crate::session::Arena;
 use crate::util::FxHashSet;
 use bun_core::fmt::{ItoaBuf, itoa};
@@ -27,11 +28,9 @@ pub(super) fn build<'s>(
 
 fn javascript_module_file() -> FileBuilder {
     FileBuilder {
-        kind: FileKind::Tsx,
-        is_js: true,
+        kind: FileKind::Code(ScriptKind::Jsx),
         has_module_syntax: true,
-        is_strict: true,
-        is_strict_by_syntax: true,
+        strictness: Strictness::BySyntax,
         ..Default::default()
     }
 }
@@ -123,6 +122,14 @@ impl<'s> Builder<'_, 's> {
             } => {
                 let value = self.runtime_require(specifier, loader_type, member);
                 vec![self.export_default(value)]
+            }
+            DataModule::Bytes { base64 } => {
+                let class = self.expr(ExprKind::Ident(self.atoms.intern(b"Uint8Array")));
+                let from_base64 = self.member(class, self.atoms.intern(b"fromBase64"));
+                let base64 = self.expr(ExprKind::String(base64));
+                let call = self.call(from_base64, &[base64]);
+                let bytes = self.expr(ExprKind::Call(call));
+                vec![self.export_default(bytes)]
             }
             DataModule::NativeAddon { path } => self.native_addon(path),
             DataModule::EmbeddedFile { path } => {

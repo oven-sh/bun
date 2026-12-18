@@ -22,8 +22,12 @@ pub enum LinkedSignatures {}
 // Re-exports
 // ──────────────────────────────────────────────────────────────────────────
 
-pub use bun_mimalloc_sys::mimalloc;
+#[cfg(not(miri))]
+pub use bun_malloc as mimalloc;
 pub mod c_thunks;
+#[cfg(miri)]
+#[path = "miri.rs"]
+pub mod mimalloc;
 
 // PORTING.md §Allocators: AST crates thread an `Arena`; non-AST use Vec/Box
 // (global mimalloc). `Arena` is the real per-heap `MimallocArena` — unlike
@@ -42,7 +46,7 @@ pub use arena_box::ArenaBox;
 /// allocator handle is kept inline for lifetime checking. Growth/free route
 /// through `<&MimallocArena as Allocator>` (= `mi_heap_realloc_aligned` /
 /// `mi_free`); reclaimed on arena `reset`/`Drop`.
-pub type ArenaVec<'a, T> = BabyVec<'a, T>;
+pub type ArenaVec<'a, T> = BabyVec<T, &'a MimallocArena>;
 pub use mimalloc_arena::{ArenaString, ArenaVecExt};
 
 /// `bumpalo::collections::Vec::from_iter_in` parity for [`ArenaVec`].
@@ -93,7 +97,6 @@ pub const USE_MIMALLOC: bool = cfg!(not(bun_asan));
 // ── Allocator modules: per-module disposition (PORTING.md §Allocators) ──
 //
 //   MimallocArena            → prefer `bun_alloc::Arena` (= bumpalo::Bump)
-//   basic                    → `impl GlobalAlloc for Mimalloc` above is the canonical impl
 pub mod stack_fallback;
 
 /// Raw alloc/free matching the `#[global_allocator]` (`mi_*` normally, libc under ASAN).
@@ -107,6 +110,24 @@ pub mod default_alloc {
             unsafe { libc::malloc(size) }
         } else {
             crate::mimalloc::mi_malloc(size)
+        }
+    }
+
+    /// Zeros, at a multiple of `align`, which is a power of two.
+    #[cfg(bun_hardened_malloc)]
+    pub(crate) fn zalloc_aligned(size: usize, align: usize) -> *mut c_void {
+        if cfg!(bun_asan) {
+            let mut block = core::ptr::null_mut();
+            // SAFETY: the alignment is a power of two and a multiple of a pointer's size, and a block that was allocated has `size` bytes.
+            unsafe {
+                if libc::posix_memalign(&raw mut block, align.max(size_of::<usize>()), size) != 0 {
+                    return core::ptr::null_mut();
+                }
+                block.write_bytes(0, size);
+            }
+            block
+        } else {
+            crate::mimalloc::mi_zalloc_auto_align(size, align)
         }
     }
 
@@ -383,84 +404,97 @@ macro_rules! oom_from_alloc {
     )+ };
 }
 
-/// The mimalloc-backed `#[global_allocator]` payload.
-///
-/// Per PORTING.md "Prereq for every crate":
-/// `#[global_allocator] static ALLOC: bun_alloc::Mimalloc = bun_alloc::Mimalloc;`
-/// must be set at the binary root before any `Box`/`Rc`/`Arc`/`Vec` mapping is valid.
-///
-/// Uses mimalloc's
-/// `MI_MAX_ALIGN_SIZE` (16) fast-path: alignments ≤16 go through `mi_malloc`,
-/// larger through `mi_malloc_aligned`. `mi_free` handles both.
-pub struct Mimalloc;
-
+#[cfg(bun_hardened_malloc)]
 use mimalloc::MI_MAX_ALIGN_SIZE;
 
-// SAFETY: mimalloc's allocator contract matches GlobalAlloc's:
-//   - `mi_malloc`/`mi_malloc_aligned` return null on failure or a ptr to ≥size
-//     bytes aligned to ≥layout.align() (when align > MI_MAX_ALIGN_SIZE we use
-//     the explicit aligned variant).
-//   - `mi_free` accepts any ptr returned by either alloc fn (mimalloc tracks
-//     alignment internally via the page metadata).
-//   - `mi_zalloc*` zero-fills.
-//   - `mi_realloc_aligned` preserves min(old_size, new_size) bytes.
-unsafe impl core::alloc::GlobalAlloc for Mimalloc {
-    #[inline]
-    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
-        mimalloc::mi_malloc_auto_align(layout.size(), layout.align()).cast()
+/// A `Box` for a value that has bytes of input in it, such as the state of a hash. With `bun_hardened_malloc` it lies outside of the domain of Rust's
+/// objects, among what C allocates: `GlobalAlloc` would take it for an object, by its alignment.
+#[cfg(not(bun_hardened_malloc))]
+pub type ApartBox<T> = Box<T>;
+
+#[cfg(bun_hardened_malloc)]
+pub struct ApartBox<T>(core::ptr::NonNull<T>);
+
+/// Zeros for a `T` in an [`ApartBox`], if there is memory.
+#[cfg(not(bun_hardened_malloc))]
+pub fn try_apart_zeroed<T>() -> Option<ApartBox<MaybeUninit<T>>> {
+    Box::try_new_zeroed().ok()
+}
+
+#[cfg(bun_hardened_malloc)]
+pub use apart_box::try_apart_zeroed;
+
+#[cfg(bun_hardened_malloc)]
+mod apart_box {
+    use super::{ApartBox, MI_MAX_ALIGN_SIZE, default_alloc};
+    use core::mem::MaybeUninit;
+    use core::ops::{Deref, DerefMut};
+    use core::ptr::NonNull;
+
+    impl<T> ApartBox<T> {
+        pub fn new(value: T) -> Self {
+            const { assert!(size_of::<T>() > 0 && align_of::<T>() <= MI_MAX_ALIGN_SIZE) };
+            let Some(block) = NonNull::new(default_alloc::malloc(size_of::<T>()).cast::<T>())
+            else {
+                crate::out_of_memory()
+            };
+            // SAFETY: the block was just allocated, with the size of `T` and at least its alignment.
+            unsafe { block.write(value) };
+            Self(block)
+        }
     }
 
-    #[inline]
-    unsafe fn alloc_zeroed(&self, layout: core::alloc::Layout) -> *mut u8 {
-        mimalloc::mi_zalloc_auto_align(layout.size(), layout.align()).cast()
+    pub fn try_apart_zeroed<T>() -> Option<ApartBox<MaybeUninit<T>>> {
+        const { assert!(size_of::<T>() > 0) };
+        NonNull::new(default_alloc::zalloc_aligned(size_of::<T>(), align_of::<T>()).cast())
+            .map(ApartBox)
     }
 
-    #[inline]
-    unsafe fn dealloc(&self, ptr: *mut u8, _layout: core::alloc::Layout) {
-        // SAFETY: `GlobalAlloc::dealloc` contract — `ptr` was returned by one of
-        // the mimalloc alloc paths above; `mi_free` reads size/align from page metadata.
-        unsafe { mimalloc::mi_free(ptr.cast()) }
+    impl<T> ApartBox<MaybeUninit<T>> {
+        /// # Safety
+        /// As for `Box::assume_init`.
+        pub unsafe fn assume_init(self) -> ApartBox<T> {
+            ApartBox(core::mem::ManuallyDrop::new(self).0.cast())
+        }
     }
 
-    #[inline]
-    unsafe fn realloc(
-        &self,
-        ptr: *mut u8,
-        layout: core::alloc::Layout,
-        new_size: usize,
-    ) -> *mut u8 {
-        // `mi_realloc` leaves a block where it is while it stays half full, and a list that grew by doubling is always more than half
-        // full: `shrink_to_fit` and `into_boxed_slice` gave nothing back. Whoever shrinks a block keeps it, so it moves to a block of its
-        // size. Of a large block the end was never touched and takes no memory.
-        const LARGEST_BLOCK_MOVED: usize = 64 << 10;
-        if new_size < layout.size()
-            && new_size > 0
-            && layout.size() <= LARGEST_BLOCK_MOVED
-            && layout.align() <= MI_MAX_ALIGN_SIZE
-            // SAFETY: `ptr` is a live mimalloc allocation.
-            && mimalloc::mi_good_size(new_size) < unsafe { mimalloc::mi_usable_size(ptr.cast()) }
-        {
-            let moved: *mut u8 = mimalloc::mi_malloc(new_size).cast();
-            if !moved.is_null() {
-                // SAFETY: both blocks hold `new_size` bytes and are distinct, and `ptr` is not used again.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(ptr, moved, new_size);
-                    mimalloc::mi_free(ptr.cast());
-                }
-                return moved;
+    impl<T> Deref for ApartBox<T> {
+        type Target = T;
+        #[inline]
+        fn deref(&self) -> &T {
+            // SAFETY: the value was written by `new`, or (of `MaybeUninit`) needs no writing, and it lives until `drop`.
+            unsafe { self.0.as_ref() }
+        }
+    }
+
+    impl<T> DerefMut for ApartBox<T> {
+        #[inline]
+        fn deref_mut(&mut self) -> &mut T {
+            // SAFETY: as in `deref`, and `self` is the only owner.
+            unsafe { self.0.as_mut() }
+        }
+    }
+
+    impl<T> Drop for ApartBox<T> {
+        fn drop(&mut self) {
+            // SAFETY: this is the only owner. The block came from `default_alloc`.
+            unsafe {
+                self.0.drop_in_place();
+                default_alloc::free(self.0.as_ptr().cast());
             }
         }
-        // SAFETY: `GlobalAlloc::realloc` contract — `ptr` is a live mimalloc
-        // allocation with `layout`; `mi_realloc*` preserves the `min(old, new)` prefix.
-        unsafe {
-            if layout.align() <= MI_MAX_ALIGN_SIZE {
-                mimalloc::mi_realloc(ptr.cast(), new_size)
-            } else {
-                mimalloc::mi_realloc_aligned(ptr.cast(), new_size, layout.align())
-            }
-        }
-        .cast()
     }
+
+    impl<T: Clone> Clone for ApartBox<T> {
+        fn clone(&self) -> Self {
+            Self::new((**self).clone())
+        }
+    }
+
+    // SAFETY: it owns a `T`, as a `Box` does.
+    unsafe impl<T: Send> Send for ApartBox<T> {}
+    // SAFETY: as above.
+    unsafe impl<T: Sync> Sync for ApartBox<T> {}
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -634,24 +668,27 @@ impl WTFStringImplStruct {
     }
     /// Inline port of `WTF::StringImpl::deref()` (StringImpl.h:1193).
     ///
-    /// Hot path is a single `lock xadd`; only the last-ref branch crosses FFI
+    /// Hot path is at most one `lock xadd`; only the last-ref branch crosses FFI
     /// to `StringImpl::destroy`. `Release` matches WebKit's `fetch_sub(s_refCountIncrement, std::memory_order_release)`, which `setMutableFlags()` and `destroy()` acquire.
     #[inline]
     pub fn deref(&self) {
-        if self.is_static() {
+        let count = self.m_ref_count.load(Ordering::Relaxed);
+        if count & Self::S_REF_COUNT_FLAG_IS_STATIC_STRING != 0 {
             return;
         }
-        let old = self
-            .m_ref_count
-            .fetch_sub(Self::S_REF_COUNT_INCREMENT, Ordering::Release);
-        debug_assert!(old > 0); // hasAtLeastOneRef
-        if old != Self::S_REF_COUNT_INCREMENT {
-            return;
+        // Nobody can add a reference while this is the only one.
+        if count != Self::S_REF_COUNT_INCREMENT {
+            let old = self
+                .m_ref_count
+                .fetch_sub(Self::S_REF_COUNT_INCREMENT, Ordering::Release);
+            debug_assert!(old > 0); // hasAtLeastOneRef
+            if old != Self::S_REF_COUNT_INCREMENT {
+                return;
+            }
         }
-        // Cold path: last reference dropped — hand the impl to C++ for
+        // Last reference dropped — hand the impl to C++ for
         // destruction (handles substring/symbol/external buffer ownership).
-        // SAFETY: `old == s_refCountIncrement` ⇒ count is now 0 and we held
-        // the sole ref; `self` is not touched again after this call.
+        // SAFETY: we held the sole ref; `self` is not touched again after this call.
         unsafe { Bun__WTFStringImpl__destroy(self) };
     }
     /// Borrow `len` raw bytes from `m_ptr`. The `latin1` arm of the `repr(C)`
@@ -708,6 +745,15 @@ impl WTFStringImplStruct {
     pub fn ensure_hash(&self) {
         Bun__WTFStringImpl__ensureHash(self);
     }
+    /// The same for the same text in either encoding.
+    #[inline]
+    pub fn hash(&self) -> u32 {
+        WTFStringImpl__hash(self)
+    }
+    #[inline]
+    pub fn borrows_characters(&self) -> bool {
+        WTFStringImpl__borrowsCharacters(self)
+    }
 }
 
 unsafe extern "C" {
@@ -723,6 +769,8 @@ unsafe extern "C" {
     safe fn WTFStringImpl__isThreadIsolated(this: &WTFStringImplStruct) -> bool;
     safe fn WTFStringImpl__isThreadShareable(this: &WTFStringImplStruct) -> bool;
     safe fn Bun__WTFStringImpl__ensureHash(this: &WTFStringImplStruct);
+    safe fn WTFStringImpl__hash(this: &WTFStringImplStruct) -> u32;
+    safe fn WTFStringImpl__borrowsCharacters(this: &WTFStringImplStruct) -> bool;
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -972,9 +1020,9 @@ pub(crate) fn bss_lazy_bytes(size: usize, align: usize) -> NonNull<u8> {
         // so the simpler eager allocation is kept. Use `mi_zalloc_aligned` (not
         // `mi_malloc`) so callers can uniformly rely on all-zeros — `init_at`
         // bodies skip writing zero-valued fields.
-        mimalloc::mi_zalloc_aligned(size, align).cast::<u8>()
+        mimalloc::patient::mi_zalloc_aligned(size, align).cast::<u8>()
     };
-    NonNull::new(ptr).expect("OOM")
+    NonNull::new(ptr).unwrap_or_else(|| out_of_memory())
 }
 
 /// Size of the shared demand-zero arena backing every `bss_*!` singleton on
@@ -1514,17 +1562,14 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
         bun_wyhash::hash(key)
     }
 
-    pub fn get_or_put(
-        &mut self,
-        denormalized_key: &[u8],
-    ) -> core::result::Result<Result, AllocError> {
+    pub fn get_or_put(&mut self, denormalized_key: &[u8]) -> Result {
         let _key = Self::key_hash(denormalized_key);
 
         let _guard = self.mutex.lock();
         match self.index.entry(_key) {
             std::collections::hash_map::Entry::Occupied(e) => {
                 let v = *e.get();
-                Ok(Result {
+                Result {
                     hash: _key,
                     index: v,
                     status: match v.index() {
@@ -1532,15 +1577,15 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
                         i if i == UNASSIGNED.index() => ItemStatus::Unknown,
                         _ => ItemStatus::Exists,
                     },
-                })
+                }
             }
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(UNASSIGNED);
-                Ok(Result {
+                Result {
                     hash: _key,
                     index: UNASSIGNED,
                     status: ItemStatus::Unknown,
-                })
+                }
             }
         }
     }
@@ -1709,7 +1754,6 @@ impl<ValueType, const COUNT: usize> BSSOnceMap<ValueType, COUNT> {
 // `basic` module selection
 // ──────────────────────────────────────────────────────────────────────────
 
-// The real impl is `impl GlobalAlloc for Mimalloc` above.
 #[path = "basic.rs"]
 pub mod basic;
 

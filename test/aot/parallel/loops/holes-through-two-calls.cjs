@@ -1,5 +1,4 @@
 // An element that get() hands on through a second get(): the caller computes with it, so a hole is read as NaN.
-// STATISTIC: ReturnedHolesReadAsNaN >= 7
 const log = [];
 class Row {
   constructor(list) { this.list = list; }

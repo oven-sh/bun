@@ -440,20 +440,14 @@ fn compute_simple_selector_specificity<'bump, Impl: BunSelectorImpl<'bump>>(
             }
             specificity.add(Specificity::from_u32(max));
         }
-        C::Negation(_) | C::Is(_) | C::Any { .. } => {
+        C::Negation(selectors) | C::Is(selectors) | C::Any { selectors, .. } => {
             // https://drafts.csswg.org/selectors/#specificity-rules:
             //
             //     The specificity of an :is() pseudo-class is replaced by the
             //     specificity of the most specific complex selector in its
             //     selector list argument.
-            let list: &[GenericSelector<Impl>] = match simple_selector {
-                C::Negation(list) => list,
-                C::Is(list) => list,
-                C::Any { selectors, .. } => selectors,
-                _ => unreachable!(),
-            };
             let mut max: u32 = 0;
-            for selector in list {
+            for selector in selectors {
                 max = selector.specificity().max(max);
             }
             specificity.add(Specificity::from_u32(max));
@@ -525,6 +519,7 @@ fn parse_selector<'bump, Impl: BunSelectorImpl<'bump>>(
         let combinator: Combinator;
         let mut any_whitespace = false;
         loop {
+            while eat_scope_switch(input) {}
             let before_this_token = input.state();
             let tok: &Token = match input.next_including_whitespace() {
                 Ok(vv) => vv,
@@ -648,12 +643,8 @@ fn parse_compound_selector<'bump, Impl: BunSelectorImpl<'bump>>(
 ) -> CResult<'bump, bool> {
     input.skip_whitespace();
 
-    if input.flags.css_modules() {
-        while let Ok(global) = input.try_parse(parse_scope_switch) {
-            input
-                .flags
-                .set(crate::css_parser::ParserOpts::GLOBAL_SCOPE, global);
-        }
+    while eat_scope_switch(input) {
+        input.skip_whitespace();
     }
 
     let mut empty: bool = true;
@@ -663,11 +654,22 @@ fn parse_compound_selector<'bump, Impl: BunSelectorImpl<'bump>>(
         empty = false;
     }
 
+    let location = input.current_source_location();
+    // `&div` matches something once it is flattened. No element is named `-b` or `__b`.
+    let is_sass_suffix = !empty && matches!(input.next_byte(), Some(b'-' | b'_'));
     if parse_type_selector::<Impl>(parser, input, *state, builder)? {
+        const TEXT: &str =
+            "A type selector cannot follow \"&\": CSS nesting does not join names like Sass does";
+        if is_sass_suffix {
+            parser.options.reject(TEXT, location, Box::default());
+        } else if !empty {
+            (parser.options).warn_fmt(format_args!("{TEXT}"), location.line, location.column);
+        }
         empty = false;
     }
 
     loop {
+        while eat_scope_switch(input) {}
         let result: SimpleSelectorParseResult<Impl> = {
             let ret = parse_one_simple_selector::<Impl>(parser, input, state, builder)?;
             match ret {
@@ -772,21 +774,31 @@ fn parse_compound_selector<'bump, Impl: BunSelectorImpl<'bump>>(
     Ok(empty)
 }
 
-/// A bare `:global` or `:local` of a CSS module, with white space on both sides as in css-loader.
-/// It sets the scope of the names that follow, up to the end of the selector.
-fn parse_scope_switch<'bump>(input: &mut CssParser<'_, 'bump>) -> CResult<'bump, bool> {
-    input.expect_colon()?;
-    let name = *input.next_including_whitespace()?;
-    let after = *input.next_including_whitespace()?;
-    let (Token::Ident(name), Token::Whitespace(_)) = (name, after) else {
-        return Err(input.new_unexpected_token_error(after));
-    };
-    input.skip_whitespace();
-    crate::match_ignore_ascii_case! { name, {
-        b"global" => Ok(true),
-        b"local" => Ok(false),
-        _ => Err(input.new_unexpected_token_error(after)),
-    }}
+/// In a CSS module, consumes a bare `:global` or `:local` and switches to that scope.
+#[inline]
+pub(crate) fn eat_scope_switch(input: &mut CssParser) -> bool {
+    // `/` starts a comment.
+    input.flags.css_modules()
+        && matches!(input.input.tokenizer.next_byte(), Some(b':' | b'/'))
+        && eat_global_or_local(input)
+}
+
+#[inline(never)]
+fn eat_global_or_local(input: &mut CssParser) -> bool {
+    let start = input.state();
+    if let Ok(Token::Colon) = input.next_including_whitespace()
+        && let Ok(&Token::Ident(name)) = input.next_including_whitespace()
+        && strings::eql_any_case_insensitive_ascii(name, &[b"global", b"local"])
+    {
+        input.flags.set(
+            crate::css_parser::ParserOpts::GLOBAL_SCOPE,
+            name.eq_ignore_ascii_case(b"global"),
+        );
+        input.input.has_scope_switch = true;
+        return true;
+    }
+    input.reset(&start);
+    false
 }
 
 fn parse_relative_selector<'bump, Impl: BunSelectorImpl<'bump>>(
@@ -797,6 +809,10 @@ fn parse_relative_selector<'bump, Impl: BunSelectorImpl<'bump>>(
 ) -> CResult<'bump, GenericSelector<'bump, Impl>> {
     // https://www.w3.org/TR/selectors-4/#parse-relative-selector
     let mut nesting_requirement = nesting_requirement_;
+    input.skip_whitespace();
+    while eat_scope_switch(input) {
+        input.skip_whitespace();
+    }
     let s = input.state();
 
     let combinator: Option<Combinator> = 'combinator: {
@@ -1281,28 +1297,17 @@ impl<'a> SelectorParser<'a> {
         &mut self,
         loc: css::SourceLocation,
         name: &'bump [u8],
-    ) -> CResult<'bump, PseudoClass<'bump>> {
+    ) -> PseudoClass<'bump> {
         // @compileError(css.todo_stuff.match_ignore_ascii_case);
-        let pseudo_class: PseudoClass = 'pseudo_class: {
-            if let Some(pseudo) = lookup_non_ts_pseudo_class(name) {
-                break 'pseudo_class pseudo;
-            }
-            if strings::starts_with_char(name, b'_') {
-                self.options.warn(&loc.new_custom_error(
-                    SelectorParseErrorKind::UnsupportedPseudoClassOrElement(name),
-                ));
-            } else if self.options.css_modules.is_some()
-                && (strings::eql_case_insensitive_ascii_check_length(name, b"local")
-                    || strings::eql_case_insensitive_ascii_check_length(name, b"global"))
-            {
-                return Err(
-                    loc.new_custom_error(SelectorParseErrorKind::AmbiguousCssModuleClass(name))
-                );
-            }
-            return Ok(PseudoClass::Custom { name });
-        };
-
-        Ok(pseudo_class)
+        if let Some(pseudo) = lookup_non_ts_pseudo_class(name) {
+            return pseudo;
+        }
+        if strings::starts_with_char(name, b'_') {
+            self.options.warn(&loc.new_custom_error(
+                SelectorParseErrorKind::UnsupportedPseudoClassOrElement(name),
+            ));
+        }
+        PseudoClass::Custom { name }
     }
 
     pub(crate) fn parse_host(&mut self) -> bool {
@@ -1390,17 +1395,15 @@ impl<'a> SelectorParser<'a> {
         &mut self,
         loc: css::SourceLocation,
         name: &'bump [u8],
-    ) -> CResult<'bump, PseudoElement<'bump>> {
-        let pseudo_element = lookup_pseudo_element(name).unwrap_or_else(|| {
+    ) -> PseudoElement<'bump> {
+        lookup_pseudo_element(name).unwrap_or_else(|| {
             if !strings::starts_with_char(name, b'-') {
                 self.options.warn(&loc.new_custom_error(
                     SelectorParseErrorKind::UnsupportedPseudoClassOrElement(name),
                 ));
             }
             PseudoElement::Custom { name }
-        });
-
-        Ok(pseudo_element)
+        })
     }
 }
 
@@ -2008,13 +2011,6 @@ pub enum GenericComponent<'bump, Impl: SelectorImpl<'bump>> {
 }
 
 impl<'bump, Impl: BunSelectorImpl<'bump>> GenericComponent<'bump, Impl> {
-    pub(crate) fn as_class(&self) -> Option<&Impl::LocalIdentifier> {
-        match self {
-            Self::Class(v) => Some(v),
-            _ => None,
-        }
-    }
-
     pub(crate) fn deep_clone(&self) -> Self {
         // Hand-written variant-walk.
         // Borrowed payloads are copied; owning containers (`Vec`/`Box`) recurse.
@@ -2748,7 +2744,6 @@ pub enum SelectorParseErrorKind<'bump> {
     BadValueInAttr(Token<'bump>),
     ExplicitNamespaceUnexpectedToken(Token<'bump>),
     UnexpectedIdent(&'bump [u8]),
-    AmbiguousCssModuleClass(&'bump [u8]),
 }
 
 impl<'bump> SelectorParseErrorKind<'bump> {
@@ -2793,7 +2788,6 @@ impl<'bump> SelectorParseErrorKind<'bump> {
             K::UnexpectedSelectorAfterPseudoElement(tok) => {
                 S::unexpected_selector_after_pseudo_element(tok)
             }
-            K::AmbiguousCssModuleClass(name) => S::ambiguous_css_module_class(name),
         }
     }
 }
@@ -3278,7 +3272,7 @@ pub(crate) fn parse_one_simple_selector<'bump, Impl: BunSelectorImpl<'bump>>(
                         parser.parse_functional_pseudo_element(name, i)
                     })?
                 } else {
-                    parser.parse_pseudo_element(location, name)?
+                    parser.parse_pseudo_element(location, name)
                 };
 
                 if state.contains(SelectorParsingState::AFTER_ELEMENT_BACKED)
@@ -3632,7 +3626,7 @@ pub(crate) fn parse_simple_pseudo_class<'bump, Impl: BunSelectorImpl<'bump>>(
         }
     }
 
-    let pseudo_class = parser.parse_non_ts_pseudo_class(location, name)?;
+    let pseudo_class = parser.parse_non_ts_pseudo_class(location, name);
     if state.contains(SelectorParsingState::AFTER_WEBKIT_SCROLLBAR) {
         if !pseudo_class.is_valid_after_webkit_scrollbar() {
             return Err(location.new_custom_error(
@@ -4092,6 +4086,8 @@ pub enum ViewTransitionPartName<'bump> {
     All,
     /// <custom-ident>
     Name(CustomIdent<'bump>),
+    /// A name that a CSS module does not scope.
+    GlobalName(CustomIdent<'bump>),
 }
 
 impl<'bump> ViewTransitionPartName<'bump> {
@@ -4099,6 +4095,7 @@ impl<'bump> ViewTransitionPartName<'bump> {
         match self {
             Self::All => dest.write_str("*"),
             Self::Name(name) => name.to_css(dest),
+            Self::GlobalName(name) => name.to_css_with_options(dest, false),
         }
     }
 
@@ -4109,13 +4106,24 @@ impl<'bump> ViewTransitionPartName<'bump> {
             return Ok(Self::All);
         }
 
-        Ok(Self::Name(CustomIdent::parse(input)?))
+        let name = CustomIdent::parse(input)?;
+        // It has to match a `view-transition-name`, which a bare `:global` does not reach.
+        // esbuild scopes neither of them. The browser declares `root`.
+        let is_declared_local = !input
+            .flags
+            .contains(crate::css_parser::ParserOpts::GLOBAL_BLOCK)
+            && name.v != b"root";
+        Ok(if input.flags.local_scope() || is_declared_local {
+            Self::Name(name)
+        } else {
+            Self::GlobalName(name)
+        })
     }
 
     pub fn eql(&self, rhs: &Self) -> bool {
         match (self, rhs) {
             (Self::All, Self::All) => true,
-            (Self::Name(a), Self::Name(b)) => a.eql(b),
+            (Self::Name(a), Self::Name(b)) | (Self::GlobalName(a), Self::GlobalName(b)) => a.eql(b),
             _ => false,
         }
     }
@@ -4123,7 +4131,7 @@ impl<'bump> ViewTransitionPartName<'bump> {
     pub(crate) fn hash(&self, hasher: &mut Wyhash) {
         match self {
             Self::All => hasher.update(&0u32.to_ne_bytes()),
-            Self::Name(n) => {
+            Self::Name(n) | Self::GlobalName(n) => {
                 hasher.update(&1u32.to_ne_bytes());
                 n.hash(hasher);
             }

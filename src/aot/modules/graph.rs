@@ -3,9 +3,9 @@ mod tests;
 
 use super::ModuleRef;
 use super::bindings::{
-    AccessedModule, AnswerMember, Candidates, ExportBinding, ExportLookup, ExportUse, Holder,
-    ImportBinding, ModuleExport, ModuleRequest, NO_STAR_PLACE, RequiredName, SiteAnswer,
-    SpelledModule, SyntheticExport, SyntheticExportId,
+    AccessedModule, AnswerMember, Candidates, ExportBinding, ExportLookup, ExportOrigin, ExportUse,
+    Holder, ImportBinding, ModuleExport, ModuleRequest, NO_STAR_PLACE, RequiredName, SiteAnswer,
+    SpelledModule, StarExport, SyntheticExport, SyntheticExportId,
 };
 use super::commonjs_exports::CommonJsExports;
 use super::compare_code_units;
@@ -16,7 +16,7 @@ use super::instances::InstanceLayout;
 use super::interop::{Interop, ModuleKind};
 use super::known_members::list_data_linked_by_names_alone;
 use super::order::SiteKey;
-use super::plan::{Member, Plan, StoredSite};
+use super::plan::{Member, Plan, PlanStage, StoredSite};
 use super::unread_exports::remove_unread_data_exports;
 use super::wrapped::WrappedModules;
 use crate::builtins::RuntimeModule;
@@ -29,7 +29,7 @@ use bun_sema::hir::{ExprId, FnId, PatId};
 use bun_sema::import_sites::{ImportSiteKind, JsxImport};
 use bun_sema::program::{FileId, Sym};
 use bun_sema::resolve::ExternalKind;
-use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sema::util::{FxHashMap, FxHashSet, SharedSort, find_by_key};
 use bun_sort::SortByNumber;
 use core::ops::Range;
 use std::sync::OnceLock;
@@ -100,6 +100,7 @@ pub(super) struct FileRow {
     pub members: Vec<(ExprId, ImportBinding)>,
     pub accessed: Vec<(ExprId, AccessedModule)>,
     pub fixed_members: Vec<(ExprId, (ModuleRef, Member))>,
+    pub namespaces_spread: Vec<(ExprId, Vec<(Atom, SymbolId)>)>,
     pub named_members: Vec<((ModuleRef, Atom), NamedMember<ImportBinding>)>,
     pub jsx: Vec<(JsxImport, ImportBinding)>,
     pub namespace_values: Vec<ModuleRef>,
@@ -124,13 +125,25 @@ pub(super) struct FileRow {
     pub named_by_stars: Vec<FileId>,
     pub names_from_stars: Vec<Atom>,
     pub names_of_unlisted_stars: Vec<(Atom, FileId)>,
+    pub names_of_dynamic_stars: OnceLock<Vec<(Atom, FileId)>>,
+    pub requests_by_target: OnceLock<Vec<(FileId, u32)>>,
     pub name_stars: Vec<(Atom, FileId)>,
     pub reaches_mock: bool,
 }
 
-pub(super) fn find<K: Copy + Ord, V: Copy>(entries: &[(K, V)], key: K) -> Option<V> {
-    let at = entries.binary_search_by_key(&key, |entry| entry.0).ok()?;
-    Some(entries[at].1)
+/// The names that the files list which another has `export *` of, each with such a file. Sorted.
+pub struct NamesByStar(Vec<(Atom, FileId)>);
+
+impl NamesByStar {
+    pub fn files_that_list(&self, name: Atom) -> impl Iterator<Item = FileId> + '_ {
+        find_all(&self.0, name).iter().map(|&(_, file)| file)
+    }
+}
+
+fn find_all(entries: &[(Atom, FileId)], name: Atom) -> &[(Atom, FileId)] {
+    let start = entries.partition_point(|it| it.0.0 < name.0);
+    let end = entries.partition_point(|it| it.0.0 <= name.0);
+    &entries[start..end]
 }
 
 pub(super) type FindExportUse<'a> = &'a (dyn Fn(FileId, &ModuleExport) -> ExportUse + Sync);
@@ -244,6 +257,27 @@ impl ModuleGraph {
         &self.row(file).requests
     }
 
+    /// The places in `requests` of those whose target is the file `target` or its facade.
+    pub fn request_places(&self, importer: FileId, target: FileId) -> impl Iterator<Item = u32> {
+        let row = self.row(importer);
+        let by_target = row.requests_by_target.get_or_init(|| {
+            let requests = (0..).zip(&row.requests);
+            let mut by_target: Vec<(FileId, u32)> = requests
+                .filter_map(|(index, request)| match request.target {
+                    ModuleRef::File(target) | ModuleRef::Facade(target) => Some((target, index)),
+                    _ => None,
+                })
+                .collect();
+            by_target.shared_sort_unstable_by_key(|&entry| entry);
+            by_target
+        });
+        let start = by_target.partition_point(|entry| entry.0 < target);
+        let found = by_target[start..]
+            .iter()
+            .take_while(move |entry| entry.0 == target);
+        found.map(|entry| entry.1)
+    }
+
     /// The loader binds some statements of test files at run time: those are no requests.
     pub fn requests_transitively(&self, importer: FileId, target: FileId) -> bool {
         let mut left = vec![importer];
@@ -300,7 +334,7 @@ impl ModuleGraph {
         }
         match imports.get((symbol.0 - first.0.0) as usize) {
             Some(&(import, binding)) if import == symbol => binding,
-            Some(_) | None => find(imports, symbol).unwrap_or(ImportBinding::Local),
+            Some(_) | None => find_by_key(imports, symbol).unwrap_or(ImportBinding::Local),
         }
     }
 
@@ -311,15 +345,15 @@ impl ModuleGraph {
             .binary_search_by_key(&member, |&(member, _)| member)
             .ok()?;
         let accessed = row.accessed[index].1;
-        let is_namespace =
-            accessed.is_imported || self.interop(accessed.module).kind != ModuleKind::CommonJs;
+        let is_namespace = accessed.request_kind == ModuleRequestKind::Import
+            || self.interop(accessed.module).kind != ModuleKind::CommonJs;
         is_namespace.then_some(members[index].1)
     }
 
     pub fn is_member_of_import(&self, file: FileId, member: ExprId) -> bool {
         let accessed = &self.row(file).accessed;
         let index = accessed.binary_search_by_key(&member, |&(member, _)| member);
-        index.is_ok_and(|index| accessed[index].1.is_imported)
+        index.is_ok_and(|index| accessed[index].1.request_kind == ModuleRequestKind::Import)
     }
 
     pub fn find_module_accessed(&self, file: FileId, member: ExprId) -> Option<ModuleRef> {
@@ -331,12 +365,12 @@ impl ModuleGraph {
     }
 
     pub(super) fn find_stored_site(&self, file: FileId, key: SiteKey) -> Option<StoredSite> {
-        find(&self.find_row(file)?.evaluating_sites, key)
+        find_by_key(&self.find_row(file)?.evaluating_sites, key)
     }
 
     pub fn holders(&self, file: FileId) -> &[Holder] {
         debug_assert!(
-            self.plan.are_holders_settled,
+            self.plan.stage != PlanStage::Open,
             "a shape has changed since the holders were settled"
         );
         &self.row(file).holders
@@ -420,7 +454,7 @@ impl ModuleGraph {
             let index = self.row_by_file[importer.idx()].expect("an importer has a row");
             let requests = &mut self.rows[index as usize].requests;
             let is_asked = |request: &ModuleRequest| {
-                request.target == target && request.kind == ModuleRequestKind::Import
+                request.target == target && request.kind() == ModuleRequestKind::Import
             };
             if !requests.iter().any(is_asked) {
                 requests.push(ModuleRequest::import(target));
@@ -457,7 +491,7 @@ impl ModuleGraph {
             };
             let imports = requests
                 .iter()
-                .filter(|it| it.kind == ModuleRequestKind::Import);
+                .filter(|it| it.kind() == ModuleRequestKind::Import);
             imported[importer as usize].extend(imports.filter_map(
                 |request| match request.target {
                     ModuleRef::File(target) => row_of(target),
@@ -504,7 +538,7 @@ impl ModuleGraph {
         };
         let imports = |file: FileId| {
             let requests = self.requests(file).iter();
-            requests.filter(|request| request.kind == ModuleRequestKind::Import)
+            requests.filter(|request| request.kind() == ModuleRequestKind::Import)
         };
         let edges: Vec<Vec<u32>> = files
             .iter()
@@ -539,8 +573,7 @@ impl ModuleGraph {
                         None => match request.target {
                             ModuleRef::External { importer, .. } if is_left_out(importer) => {}
                             _ if met.insert(request.target) => found.push(ModuleRequest {
-                                is_star_export: false,
-                                is_dynamic_star_export: false,
+                                star_export: StarExport::None,
                                 star_place: NO_STAR_PLACE,
                                 ..*request
                             }),
@@ -558,7 +591,7 @@ impl ModuleGraph {
         let is_left_out = |file: FileId| left_out_files.binary_search(&file).is_ok();
         let passed_on_by = self.find_forwarded_requests(left_out_files);
         let key_of = |request: &ModuleRequest| {
-            let kind = core::mem::discriminant(&request.kind);
+            let kind = core::mem::discriminant(&request.form);
             (request.target, kind)
         };
         let mut lists = Vec::with_capacity(self.rows.len() + self.plan.inner_requests.len());
@@ -570,7 +603,7 @@ impl ModuleGraph {
             for &request in written {
                 match request.target {
                     ModuleRef::File(target) | ModuleRef::Inner { file: target, .. }
-                        if is_left_out(target) && request.kind == ModuleRequestKind::Require =>
+                        if is_left_out(target) && request.kind() == ModuleRequestKind::Require =>
                     {
                         continue;
                     }
@@ -604,9 +637,8 @@ impl ModuleGraph {
                 match places.get(&key_of(&request)) {
                     Some(&place) => {
                         let earlier = &mut passed_on[place];
-                        earlier.is_star_export |= request.is_star_export;
+                        earlier.star_export = earlier.star_export.max(request.star_export);
                         earlier.star_place = earlier.star_place.min(request.star_place);
-                        earlier.is_dynamic_star_export |= request.is_dynamic_star_export;
                     }
                     None => {
                         places.insert(key_of(&request), passed_on.len());
@@ -684,8 +716,14 @@ impl ModuleGraph {
             self.assert_lists_export_if_it_has_it(row.file, name);
         }
         match position.map(|position| exports[position]) {
-            Ok(export) if export.can_be_ambiguous => ExportLookup::Unknown,
-            Ok(export) => ExportLookup::Found(export.binding),
+            Ok(export) => match export.origin {
+                ExportOrigin::Star {
+                    can_be_ambiguous: true,
+                } => ExportLookup::Unknown,
+                ExportOrigin::Star { .. } | ExportOrigin::Own => {
+                    ExportLookup::Found(export.binding)
+                }
+            },
             Err(_) if name == known::__esModule => ExportLookup::Unknown,
             Err(_) if row.has_dynamic_names && name != known::default => ExportLookup::Unknown,
             Err(_) => ExportLookup::Absent,
@@ -697,7 +735,7 @@ impl ModuleGraph {
         let name_bytes = atoms.bytes(name);
         let position = exports
             .binary_search_by(|export| compare_code_units(atoms.bytes(export.name), name_bytes));
-        position.is_ok_and(|position| exports[position].is_from_star_export)
+        position.is_ok_and(|position| exports[position].origin != ExportOrigin::Own)
     }
 
     pub fn lists_export(&self, module: ModuleRef, name: Atom, atoms: &Interner<'_>) -> bool {
@@ -760,16 +798,46 @@ impl ModuleGraph {
         &self.row(file).named_by_stars
     }
 
+    pub fn list_names_by_star(&self, file: FileId) -> NamesByStar {
+        let stars = self.files_named_by_stars(file).iter();
+        let stars = stars.filter(|&&star| self.row(star).interop.has_export_table());
+        let mut names: Vec<(Atom, FileId)> = stars
+            .flat_map(|&star| self.exports(star).iter().map(move |it| (it.name, star)))
+            .filter(|&(name, _)| self.is_brought_by_star(file, name))
+            .collect();
+        names.shared_sort_unstable_by_key(|&(name, star): &(Atom, FileId)| (name.0, star));
+        NamesByStar(names)
+    }
+
     pub fn is_brought_by_star(&self, file: FileId, name: Atom) -> bool {
         let names = &self.row(file).names_from_stars;
         names.binary_search_by_key(&name.0, |it| it.0).is_ok()
     }
 
     pub fn unlisted_stars_that_bring(&self, file: FileId, name: Atom) -> &[(Atom, FileId)] {
-        let names = &self.row(file).names_of_unlisted_stars;
-        let start = names.partition_point(|it| it.0.0 < name.0);
-        let end = names.partition_point(|it| it.0.0 <= name.0);
-        &names[start..end]
+        find_all(&self.row(file).names_of_unlisted_stars, name)
+    }
+
+    /// The files that a run searches for `name` because `file` has `export *` of them, and that list it. Which names such a
+    /// file has is only known at run time.
+    pub fn dynamic_stars_that_list(&self, file: FileId, name: Atom) -> &[(Atom, FileId)] {
+        let row = self.row(file);
+        let names = (row.names_of_dynamic_stars).get_or_init(|| {
+            let mut names = Vec::new();
+            for request in &row.requests {
+                if let ModuleRef::File(star) = request.target
+                    && request.is_dynamic_star_export()
+                    && self.has_dynamic_names(star)
+                    && self.row(star).interop.has_export_table()
+                {
+                    let exports = self.row(star).exports.iter();
+                    names.extend(exports.map(|export| (export.name, star)));
+                }
+            }
+            names.shared_sort_unstable_by_key(|&(name, star): &(Atom, FileId)| (name.0, star));
+            names
+        });
+        find_all(names, name)
     }
 
     pub fn names_from_stars(&self, file: FileId) -> &[Atom] {
@@ -875,7 +943,7 @@ impl ModuleGraph {
     }
 
     pub fn load_failure(&self, file: FileId) -> Option<ModuleFailureId> {
-        find(&self.load_failures, file)
+        find_by_key(&self.load_failures, file)
     }
 
     pub fn unloadable_files(&self) -> impl Iterator<Item = FileId> + '_ {

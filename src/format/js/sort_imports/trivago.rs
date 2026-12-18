@@ -1,8 +1,8 @@
 //! `@trivago/prettier-plugin-sort-imports` 6.0: its `preprocessor`.
 
-use super::babel::{Attached, Declaration, Model, Node, SpecifierKind};
+use super::babel::{Attached, Declaration, ImportKind, Model, Node, SpecifierKind};
 use super::compare::natural_sort;
-use super::generator::{Piece, PieceKind, Printer, Prologue};
+use super::generator::{AttributesKeyword, Piece, PieceKind, Printer, Prologue};
 use super::layout::is_unchanged;
 use super::sort::stable_sort_by;
 use bun_core::strings::locale_compare;
@@ -61,7 +61,7 @@ pub(super) struct Options {
     pub(super) sort_specifiers: bool,
     pub(super) sort_by_length: Option<ByLength>,
     pub(super) side_effects: bool,
-    pub(super) attributes_keyword: &'static [u8],
+    pub(super) attributes_keyword: AttributesKeyword,
     pub(super) exclude: Vec<Exclude>,
 }
 
@@ -79,21 +79,21 @@ impl Options {
     }
 
     /// `getImportNodesMatchedGroup`
-    fn group_of(&self, source: &[u8], is_type: bool) -> usize {
+    fn group_of(&self, source: &[u8], import_kind: ImportKind) -> usize {
         if let Some(builtin) = self
             .index_of(BUILTIN_MODULES)
             .filter(|_| is_builtin_module(source))
         {
             return builtin;
         }
+        let is_type = import_kind == ImportKind::Type;
         let mut matching = (self.order.iter())
             .filter(|group| (is_type || !group.is_for_types()) && group.regex.test(source))
             .map(|group| (group.same_as, group.is_for_types()));
         let Some(first) = matching.next() else {
-            let for_types = if is_type {
-                self.index_of(THIRD_PARTY_TYPES)
-            } else {
-                None
+            let for_types = match import_kind {
+                ImportKind::Type => self.index_of(THIRD_PARTY_TYPES),
+                ImportKind::Value => None,
             };
             return for_types
                 .or_else(|| self.index_of(THIRD_PARTY_MODULES))
@@ -131,7 +131,7 @@ fn sorted_by_import_order(
         .map(|&index| {
             let declaration = &model.declarations[index as usize];
             (
-                options.group_of(model.source_of(declaration), declaration.is_type),
+                options.group_of(model.source_of(declaration), declaration.import_kind),
                 index,
             )
         })
@@ -204,6 +204,7 @@ fn sorted_by_import_order(
 
 /// `getSortedImportSpecifiers`
 fn sort_specifiers(model: &mut Model, index: u32, options: &Options) {
+    use SpecifierKind::{Default, Named, Namespace};
     let (start, len) = model.declarations[index as usize].specifiers;
     let mut order = std::mem::take(&mut model.orders);
     if let Some(specifiers) = order.get_mut(start as usize..(start + len) as usize) {
@@ -212,14 +213,14 @@ fn sort_specifiers(model: &mut Model, index: u32, options: &Options) {
                 &model.specifiers[*a as usize],
                 &model.specifiers[*b as usize],
             );
-            match a.kind == b.kind {
-                true => natural_sort(
+            match (a.kind, b.kind) {
+                (Default, Default) | (Namespace, Namespace) | (Named(_), Named(_)) => natural_sort(
                     a.local.bytes(),
                     b.local.bytes(),
                     options.is_case_insensitive,
                 ),
-                false if a.kind == SpecifierKind::Default => Ordering::Less,
-                false => Ordering::Greater,
+                (Default, _) => Ordering::Less,
+                (Namespace | Named(_), _) => Ordering::Greater,
             }
         });
     }

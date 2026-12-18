@@ -248,7 +248,11 @@ const checkout = {
     endif ()`,
   "Source/WTF/wtf/CMakeLists.txt": `
     set(WTF_SOURCES Assertions.cpp darwin/OSLogPrintStream.mm)
-    set(WTF_PRIVATE_INCLUDE_DIRECTORIES "\${CMAKE_BINARY_DIR}" "\${WTF_DIR}" "\${WTF_DIR}/wtf")
+    set(WTF_PRIVATE_INCLUDE_DIRECTORIES
+        "\${CMAKE_BINARY_DIR}"
+        "$<$<NOT:$<COMPILE_LANGUAGE:Swift>>:\${WTF_DIR}>"
+        "$<$<NOT:$<COMPILE_LANGUAGE:Swift>>:\${WTF_DIR}/wtf>"
+        "$<$<COMPILE_LANGUAGE:Swift>:\${WTF_DIR}/swift>")
     WEBKIT_INCLUDE_CONFIG_FILES_IF_EXISTS()`,
   "Source/WTF/wtf/PlatformJSCOnly.cmake": `
     if (WIN32)
@@ -276,7 +280,6 @@ const checkout = {
     set(JavaScriptCore_OBJECT_LUT_SOURCES runtime/MapPrototype.cpp)
     list(APPEND JavaScriptCore_SOURCES \${JavaScriptCore_DERIVED_SOURCES_DIR}/JSCBuiltins.cpp)
     set(LLINT_ASM llint/LowLevelInterpreter.asm)
-    set(GENERATOR generator/main.rb)
     set(JavaScriptCore_BUILTINS_SOURCES \${JAVASCRIPTCORE_DIR}/builtins/MapPrototype.js)
     set(JavaScriptCore_PUBLIC_FRAMEWORK_HEADERS API/JSBase.h)
     set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS \${JavaScriptCore_DERIVED_SOURCES_DIR}/Bytecodes.h runtime/JSObject.h)
@@ -344,8 +347,8 @@ const checkout = {
   "Source/JavaScriptCore/inspector/scripts/generate-inspector-protocol-bindings.py": "",
   "Source/JavaScriptCore/inspector/scripts/codegen/models.py": "",
   "Source/JavaScriptCore/inspector/scripts/codegen/preprocess.pl": "",
-  "Source/JavaScriptCore/offlineasm/asm.rb": "",
-  "Source/JavaScriptCore/offlineasm/generate_offset_extractor.rb": "",
+  "Source/JavaScriptCore/offlineasm/asm.ts": "",
+  "Source/JavaScriptCore/offlineasm/generate_offset_extractor.ts": "",
   "Source/JavaScriptCore/aot/tests/AOTShell.cpp": "",
   "Source/JavaScriptCore/aot/tests/host/AOTNativeTestsOfStandInHost.cpp": "",
   "Source/JavaScriptCore/aot/tests/testaot.cpp": "",
@@ -428,8 +431,7 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     expect(group("bmalloc")).toEqual({
       // Heap.cpp is listed twice; cmake compiles it once.
       sources: ["bmalloc/bmalloc/Heap.cpp", "bmalloc/libpas/as_cxx.c", "bmalloc/libpas/pas.c"],
-      // The mimalloc bun links, not WebKit's vendored copy.
-      includes: ["B/", "bmalloc/", "bmalloc/bmalloc", "vendor/mimalloc/include"],
+      includes: ["B/", "bmalloc/", "bmalloc/bmalloc", "bmalloc/mimalloc/mimalloc/include"],
     });
     expect(spec.groups!.find(g => g.name === "bmalloc")!.sources[1]).toMatchObject({ lang: "cxx" });
     // No Objective-C++: nothing in the JSCOnly port refers to it.
@@ -440,6 +442,8 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
       "WTF/wtf/linux/MemoryFootprintLinux.cpp",
       "WTF/wtf/bun/RunLoopBun.cpp",
     ]);
+    // The list has $<...> around its directories: those of a compile that is not Swift stay, the one of Swift goes.
+    expect(group("WTF").includes).toEqual(["B/", "WTF/", "WTF/wtf", "B/bmalloc/Headers", "B/bmalloc/Headers/bmalloc"]);
     expect(group("JavaScriptCore").sources).toEqual([
       "B/JavaScriptCore/DerivedSources/unified-sources/UnifiedSource-1.cpp",
       "JSC/jit/Alone.cpp",
@@ -562,7 +566,7 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     for (const name of Object.keys(headers)) if (name.includes("unified-sources")) delete headers[name];
     expect(headers).toEqual({
       "bmalloc/Headers/bmalloc/bmalloc.h": "bmalloc/bmalloc/bmalloc.h",
-      "bmalloc/Headers/bmalloc/mimalloc.h": "vendor/mimalloc/include/mimalloc.h",
+      "bmalloc/Headers/bmalloc/mimalloc.h": "bmalloc/mimalloc/mimalloc/include/mimalloc.h",
       "bmalloc/Headers/bmalloc/pas_private.h": "bmalloc/libpas/pas_private.h",
       "JavaScriptCore/Headers/JavaScriptCore/JSBase.h": "JSC/API/JSBase.h",
       "JavaScriptCore/PrivateHeaders/JavaScriptCore/Bytecodes.h": "B/JavaScriptCore/DerivedSources/Bytecodes.h",
@@ -621,7 +625,7 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     );
     const inputsOf = (output: string) =>
       spec.steps!.flatMap(s => (s.kind !== "exe" && s.outputs.some(o => basename(o) === output) ? s.inputs : []));
-    expect(inputsOf("LLIntAssembly.h").map(short)).toContain("JSC/offlineasm/generate_offset_extractor.rb");
+    expect(inputsOf("LLIntAssembly.h").map(short)).toContain("JSC/offlineasm/generate_offset_extractor.ts");
     expect(inputsOf("InspectorProtocolObjects.h").map(short)).toEqual(
       expect.arrayContaining([
         "JSC/inspector/scripts/codegen/models.py",
@@ -631,6 +635,23 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     // bun's own compiles wait for the generated headers, not for the LLInt chain or any object.
     expect(spec.consumerOutputs!.map(short)).toContain("B/JavaScriptCore/DerivedSources/Bytecodes.h");
     expect(spec.consumerOutputs!.map(short)).not.toContain("B/JavaScriptCore/DerivedSources/LLIntAssembly.h");
+  });
+
+  test("bun runs the generators that upstream WebKit has in Ruby", () => {
+    using local = checkOut({}, checkout);
+    const { cfg, short } = local;
+    const steps = (webkit.build(cfg) as DirectBuild).steps!.filter((s): s is GenStep => s.kind !== "exe");
+    expect(steps.map(s => s.cmd[0])).not.toContain("ruby");
+    expect(
+      Object.fromEntries(steps.filter(s => s.cmd[0] === cfg.bun).map(s => [s.desc, short(s.cmd[1])])),
+    ).toMatchObject({
+      "Bytecodes": "JSC/generator/main.ts",
+      "AirOpcode": "JSC/b3/air/opcode_generator.ts",
+      "JSCWebPreferenceOptions.h": "JSC/Scripts/generate-web-preference-options.ts",
+      "LLIntDesiredSettings.h": "JSC/offlineasm/generate_settings_extractor.ts",
+      "LLIntDesiredOffsets.h": "JSC/offlineasm/generate_offset_extractor.ts",
+      "LLIntAssembly.h": "JSC/offlineasm/asm.ts",
+    });
   });
 
   test("what Bun's generators read and write in the checkout comes from its lists", () => {
@@ -680,6 +701,13 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     expect(configureError(checkoutWith({ "aot/AOT.cmake": undefined }))).toEqual({
       message: "this WebKit checkout has no aot/AOT.cmake",
       hint: "Bun needs a checkout whose JavaScriptCore has the AoT compiler: update $BUN_WEBKIT_PATH or vendor/WebKit",
+    });
+  });
+
+  test("a checkout whose generators are only in Ruby says so", () => {
+    expect(configureError(checkoutWith({ "offlineasm/asm.ts": undefined }))).toEqual({
+      message: "this WebKit checkout has no offlineasm/asm.ts",
+      hint: "Bun needs a checkout whose JavaScriptCore has its generators in TypeScript: update $BUN_WEBKIT_PATH or vendor/WebKit",
     });
   });
 
@@ -771,7 +799,7 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     using local = checkOut({}, checkout);
     const { cfg, short } = local;
     const programs = jscPrograms(cfg);
-    // Each defines what mimalloc calls when memory runs out, which Bun's run time defines for Bun.
+    // Each defines what the allocator calls when memory runs out, which Bun's run time defines for Bun.
     const isOutOfMemoryHook = (source: string) => source.endsWith("OutOfMemory.cpp");
     for (const { name, sources } of programs) {
       expect(sources.filter(isOutOfMemoryHook).map(short)).toEqual([`B/programs/${name}/OutOfMemory.cpp`]);
@@ -835,13 +863,7 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
           sources.map(short).filter(source => source.endsWith("ICUData.cpp")),
           rustCrates,
         ]),
-      ).toEqual(
-        ["jsc", "testaot"].map(name => [
-          name,
-          [`B/programs/${name}/ICUData.cpp`],
-          ["bun_icu_data", "bun_global_allocator"],
-        ]),
-      );
+      ).toEqual(["jsc", "testaot"].map(name => [name, [`B/programs/${name}/ICUData.cpp`], ["bun_icu_data"]]));
     } finally {
       if (saved === undefined) delete process.env.BUN_ICU_ROOT;
       else process.env.BUN_ICU_ROOT = saved;

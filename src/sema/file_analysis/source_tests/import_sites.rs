@@ -1259,7 +1259,7 @@ fn first_argument_of_last_call(hir: &File<'_>) -> ExprId {
     });
     let args = match hir[calls[calls.len() - 1]].kind {
         ExprKind::Call(call) => hir[call].args,
-        ExprKind::ImportCall { args } => args,
+        ExprKind::ImportCall { args, .. } => args,
         kind => panic!("{kind:?} is no call"),
     };
     hir.id_at(args, 0)
@@ -2750,6 +2750,8 @@ const ANSWERS_OF_RESOLVERS_THAT_ARE_NOT_FOLLOWED: &[&str] = &[
     "export {}; await import(new URL(x, import.meta.url));",
     "export {}; await import(new URL('/a.js', import.meta.url));",
     "export {}; await import(new URL('./a.js?b', import.meta.url));",
+    "export {}; await import(new URL('./%5Ba%5D.js', import.meta.url));",
+    "export {}; await import(new URL('./a%2Fb.js', import.meta.url));",
     "export {}; await import(new URL('https://a/' + x, import.meta.url));",
     "export {}; await import(new URL('./a.js', import.meta.url).search);",
     "export {}; await import(import.meta.resolve('a') + x);",
@@ -3328,6 +3330,11 @@ const MODULE_RELATIVE_READS: &[(&str, &str, &[&str])] = &[
     ),
     (
         "a.mjs",
+        "import { readFileSync } from 'node:fs'; readFileSync(new URL('./[a].txt', import.meta.url).pathname); readFileSync(new URL('./b c.txt', import.meta.url)); readFileSync(new URL('./d%20e.txt', import.meta.url)); readFileSync(new URL('./f g.txt', import.meta.url).pathname); readFileSync(new URL('./h%20i.txt', import.meta.url).pathname);",
+        &["./[a].txt", "./b c.txt", "./d e.txt"],
+    ),
+    (
+        "a.mjs",
         "import { readFileSync } from 'node:fs'; readFileSync(new URL('./a.txt', import.meta.url).href);",
         &[],
     ),
@@ -3550,6 +3557,31 @@ const MODULE_RELATIVE_READS: &[(&str, &str, &[&str])] = &[
         "a.cjs",
         "const fs_default = n(require('fs')); const path = require('path'); fs_default().readFileSync(path.join(__dirname, 'a.txt'));",
         &["./a.txt"],
+    ),
+    (
+        "a.cjs",
+        "function path() { const data = require('path'); path = function () { return data; }; return data; } require('fs').readFileSync(path().join(__dirname, 'a.txt'));",
+        &["./a.txt"],
+    ),
+    (
+        "a.cjs",
+        "function path() { const data = wildcard(require('path')); path = function () { return data; }; return data; } require('fs').readFileSync(path().resolve(__dirname, './a.txt'));",
+        &["./a.txt"],
+    ),
+    (
+        "a.cjs",
+        "function path() { const data = require('path'); path = function () { return other; }; return data; } require('fs').readFileSync(path().join(__dirname, 'a.txt'));",
+        &[],
+    ),
+    (
+        "a.cjs",
+        "function path() { const data = require('path'); if (other) return other; return data; } require('fs').readFileSync(path().join(__dirname, 'a.txt'));",
+        &[],
+    ),
+    (
+        "a.cjs",
+        "function path() { const data = path(); return data; } require('fs').readFileSync(path().join(__dirname, 'a.txt'));",
+        &[],
     ),
     (
         "a.cjs",
@@ -4331,6 +4363,36 @@ fn keeps_reads_that_stores_rule_out() {
 const KNOWN_LOAD_NAMES: &[(&str, &str, &[&str])] = &[
     (
         "a.mjs",
+        "import path from 'node:path'; let file; if (process.env.FILE) file = './a.mjs'; await import(file ?? path.join(import.meta.dirname, 'b.mjs'));",
+        &["./a.mjs", "./b.mjs"],
+    ),
+    (
+        "a.mjs",
+        "import path from 'node:path'; let file; if (process.env.FILE) file = './a.mjs'; await import(file ? file : path.resolve(import.meta.dirname, 'b.mjs'));",
+        &["./a.mjs", "./b.mjs"],
+    ),
+    (
+        "a.cjs",
+        "const path = require('node:path'); let file; if (process.env.FILE) file = './a.json'; require(file || path.resolve(__dirname, 'b.json'));",
+        &["./a.json", "./b.json"],
+    ),
+    (
+        "a.mjs",
+        "import path from 'node:path'; let file; if (process.env.FILE) file = process.env.FILE; const load = (file = path.join(import.meta.dirname, 'b.mjs')) => import(file); load(file);",
+        &["./b.mjs"],
+    ),
+    (
+        "a.mjs",
+        "import path from 'node:path'; let file; if (process.env.FILE) file = './a.mjs'; await import(path.join(file ?? import.meta.dirname, 'b.mjs'));",
+        &["./b.mjs"],
+    ),
+    (
+        "a.mjs",
+        "import path from 'node:path'; let file; if (process.env.FILE) file = path.join(import.meta.dirname, 'a.mjs'); await import(path.join(import.meta.dirname, file ?? 'b.mjs'));",
+        &["./b.mjs"],
+    ),
+    (
+        "a.mjs",
         "import path from 'node:path'; import.meta.require(path.join(process.argv[2] ?? import.meta.dirname, 'a.json'));",
         &["./a.json"],
     ),
@@ -4588,7 +4650,18 @@ fn finds_paths_passed_to_packages() {
 
 #[test]
 fn finds_paths_needed_on_disk() {
-    check_named_paths(PATHS_NEEDED_ON_DISK, |it| it.is_needed_on_disk);
+    check_named_paths(PATHS_NEEDED_ON_DISK, |it| it.needed_on_disk.is_some());
+}
+
+#[test]
+fn finds_programs_started() {
+    let cases: &[(&str, &[&str])] = &[(
+        "const { spawn, execFileSync, exec } = require('child_process'), path = require('path'); spawn(path.join(__dirname, 'a'), [path.join(__dirname, 'b')]); execFileSync(path.join(__dirname, 'c')); exec(path.join(__dirname, 'd')); spawn('sh', [path.join(__dirname, 'e')]);",
+        &["./a", "./c"],
+    )];
+    check_named_paths(cases, |it| {
+        it.needed_on_disk == Some(bun_sema::import_sites::DiskUse::Program)
+    });
 }
 
 #[test]

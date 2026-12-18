@@ -8,7 +8,7 @@ fn variable(name: &bun_core::ZStr) -> Option<String> {
 
 #[cfg(bun_sema_mimalloc)]
 #[global_allocator]
-static ALLOC: bun_alloc::Mimalloc = bun_alloc::Mimalloc;
+static ALLOC: bun_alloc::mimalloc::Global = bun_alloc::mimalloc::Global;
 
 fn main() {
     bun_core::output::stdio::init();
@@ -24,7 +24,7 @@ fn run(args: &[String]) {
         Some("cli") => {
             // cli [paths..] [@<response file>] [-b] [-p <project>] [--<compiler option> [value]]
             // [--threads=n] [--plain] [--no-color] [--github] [--timing]
-            // [--no-follow-imports]: behaves like `bun check`.
+            // [--no-follow-imports] [--force]: behaves like `bun check`.
             use bun_sema_driver::format::{
                 Layout, Style, write_diagnostics, write_slowest_files, write_summary,
             };
@@ -53,6 +53,10 @@ fn run(args: &[String]) {
                 discards_first_visits: has("--discard-first-visits"),
                 reports_only_requested_paths: has("--no-follow-imports"),
                 times_files: has("--timing"),
+                incremental: match has("--force") {
+                    true => bun_sema_driver::Incremental::Afresh,
+                    false => bun_sema_driver::Incremental::AsConfigured,
+                },
                 ..Default::default()
             };
             let request = bun_sema_driver::Request {
@@ -95,6 +99,7 @@ fn run(args: &[String]) {
             }
             let provided = bun_sema_driver::host::Provided {
                 ends_the_process: true,
+                content_mappers: bun_sema_driver::host::ContentMappers::NotAllowed,
                 ..Default::default()
             };
             let report = bun_sema_driver::check_provided_then(&request, provided, |report| {
@@ -109,7 +114,7 @@ fn run(args: &[String]) {
                     },
                     color: !has("--no-color") && !has("--plain") && !has("--agent"),
                     cwd: &cwd,
-                    is_case_sensitive: report.is_case_sensitive,
+                    case_sensitivity: report.case_sensitivity,
                     github_annotations: has("--github"),
                     width: args
                         .iter()
@@ -129,7 +134,7 @@ fn run(args: &[String]) {
                         "loaded {} files in {:.3}s, checked {} in {:.3}s, peak {:.2} GB",
                         report.files_loaded,
                         report.load_time.as_secs_f64(),
-                        report.files_checked,
+                        report.files_checked - report.files_reused,
                         report.check_time.as_secs_f64(),
                         bun_sema_standalone::peak_memory() as f64 / (1u64 << 30) as f64
                     );

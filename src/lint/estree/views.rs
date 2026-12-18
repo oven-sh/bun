@@ -2,7 +2,7 @@
 
 use super::Dialect;
 use super::value::Nodes;
-use super::vnode::{Part, VNode};
+use super::vnode::{DottedName, Part, VNode};
 use crate::ast::{
     Call, Case, Class, Expr, ExprKind, ExprTag, File, Flags, FnKind, Func, Jsx, Key, List, Member,
     MemberKind, Modifier, Module, Node, Param, Prop, Stmt, StmtKind, StmtTag, TupleElem, TypeKind,
@@ -210,7 +210,7 @@ pub(super) fn source_type<'a>(file: &'a File<'a>) -> &'static str {
     use crate::language::SourceType;
     let source_type = match Dialect::of(file) {
         // oxlint decides for each file, whatever the config says.
-        _ if file.language().is_oxlint => crate::utils::oxlint::source_type(file),
+        _ if file.language().is_oxlint() => crate::utils::oxlint::source_type(file),
         Dialect::Espree => file.language().source_type,
         Dialect::TypeScript if file.is_module_program() => SourceType::Module,
         Dialect::TypeScript => SourceType::Script,
@@ -223,9 +223,9 @@ pub(super) fn source_type<'a>(file: &'a File<'a>) -> &'static str {
 }
 
 /// True if the nodes use typescript-estree's values where those differ from ECMAScript's. oxlint has
-/// typescript-estree's fields but ECMAScript's values.
-fn is_typescript_estree(file: &File) -> bool {
-    Dialect::of(file) == Dialect::TypeScript && !file.language().is_oxlint
+/// typescript-estree's fields but ECMAScript's values. Only then is `parserServices` typescript-eslint's.
+pub(crate) fn is_typescript_estree(file: &File) -> bool {
+    Dialect::of(file) == Dialect::TypeScript && !file.language().is_oxlint()
 }
 
 /// True if it has the `declare` modifier.
@@ -460,7 +460,9 @@ pub(super) fn type_arguments<'a>(v: VNode<'a>) -> Option<VNode<'a>> {
 /// Returns the `A.B` of `implements A.B<T>`.
 pub(super) fn heritage_expression<'a>(v: VNode<'a>) -> Option<Option<VNode<'a>>> {
     Some(match v.ty()?.kind() {
-        TypeKind::Ref { name, .. } => VNode::from_entity_name(v.base, name.len(), true),
+        TypeKind::Ref { name, .. } => {
+            VNode::from_entity_name(v.base, name.len(), DottedName::Member)
+        }
         TypeKind::Heritage { expr, .. } => VNode::from_expr(expr),
         _ => return None,
     })
@@ -546,8 +548,7 @@ pub(super) fn jsx_text_value<'a>(e: Expr<'a>) -> Option<&'a [u8]> {
 
 /// The same for whitespace-only text, which [`crate::ast`] has no node for.
 pub(super) fn jsx_whitespace_value<'a>(v: VNode<'a>) -> &'a [u8] {
-    let is_espree = v.file().language().parser == crate::language::Parser::Espree;
-    match crate::ast::jsx_text_value_of(v.file().slice(v.span()), is_espree) {
+    match crate::ast::jsx_text_value_of(v.file().slice(v.span()), v.file().language().parser) {
         std::borrow::Cow::Borrowed(text) => text,
         std::borrow::Cow::Owned(text) => v.file().intern(&text).bytes(),
     }
@@ -557,7 +558,7 @@ pub(super) fn jsx_whitespace_value<'a>(v: VNode<'a>) -> &'a [u8] {
 /// `&amp;` and the like left undecoded. Returns `None` if `v` isn't such a string, or the tree isn't for oxlint's
 /// rules.
 pub(super) fn raw_jsx_attribute_string<'a>(v: VNode<'a>) -> Option<&'a [u8]> {
-    if !v.file().language().is_oxlint || v.part != Part::Main {
+    if !v.file().language().is_oxlint() || v.part != Part::Main {
         return None;
     }
     let e = v.expr()?;

@@ -15,7 +15,9 @@ const helpersIn = (file: string, usesByHelper: Readonly<Record<string, UsesByPar
         runsUnseenCode: false,
         uses,
         implementation: b.compiled(file, name),
-        ...(name === "applyMethodDecorators" ? { marks: ["AppliesMethodDecorators"] as const } : {}),
+        ...(name === "applyMethodDecorators" || name === "applyAccessorDecorators"
+          ? { marks: ["AppliesMethodDecorators"] as const }
+          : {}),
       } satisfies b.FunctionField,
     ]),
   );
@@ -128,6 +130,13 @@ const sortByKeysInPlace = {
     direction: b.inspected,
   },
   implementation: b.compiled("prelude/array-sort", "sortByKeys"),
+} satisfies b.FunctionField;
+
+const copySortedByKeys = {
+  ...sortByKeysInPlace,
+  returns: b.instance("Array").fresh.dense,
+  uses: { ...sortByKeysInPlace.uses, array: [b.contentsStoredIn(b.resultSlot("element"))] },
+  implementation: b.compiled("prelude/array-sort", "toSortedByKeys"),
 } satisfies b.FunctionField;
 
 // A helper calls the functions that a list holds, and defines on a class what they return. No word says either.
@@ -306,6 +315,25 @@ export default b.declarations(
       },
       implementation: b.compiled("prelude/iterator-consumers", "appendGenerator"),
     },
+    splitIterable: {
+      args: { taken: b.instance("Array"), rest: b.instance("Array"), items: b.any, count: b.any },
+      returns: b.undefined,
+      capability: "js",
+      throws: true,
+      runsOnlyOperandCode: true,
+      runsUnseenCode: false,
+      uses: {
+        taken: [b.readsContents(), b.writesContents()],
+        rest: [b.readsContents(), b.writesContents()],
+        items: [
+          b.runs("Iterate"),
+          b.iteratedValuesStoredIn(b.slot("taken", "element")),
+          b.iteratedValuesStoredIn(b.slot("rest", "element")),
+        ],
+        count: b.inspected,
+      },
+      implementation: b.compiled("prelude/iterator-consumers", "splitIterable"),
+    },
     takeFromIterable: {
       args: { items: b.any, count: b.any },
       returns: b.instance("Array").holding({ element: b.iterated("items") }).fresh,
@@ -343,6 +371,21 @@ export default b.declarations(
       capability: "none",
       uses: { ownGlobals: b.inspected },
       implementation: b.compiled("prelude/test-files", "askRunOfTestFile"),
+    },
+    ...helpersIn("prelude/import-phases", {
+      loadModuleSource: { specifier: calledOrChanged, options: calledOrChanged, referrer: calledOrChanged },
+      throwWithoutModuleSource: { key: calledOrChanged },
+      importSourceByName: { specifier: calledOrChanged, options: calledOrChanged, referrer: calledOrChanged },
+    }),
+    importDeferredByName: {
+      args: { specifier: b.any, options: b.any, referrer: b.any },
+      returns: b.any,
+      capability: "js",
+      throws: true,
+      runsOnlyOperandCode: false,
+      runsUnseenCode: true,
+      uses: { specifier: [...calledOrChanged, b.loadedAsModule], options: calledOrChanged, referrer: calledOrChanged },
+      implementation: b.compiled("prelude/import-phases", "importDeferredByName"),
     },
     ...helpersIn("prelude/decorators", {
       decorateClass: { decorators: calledOrChanged, target: changedOrReturned },
@@ -452,12 +495,14 @@ export default b.declarations(
     sortByKeys: sortByKeysInPlace,
     sortByReversedDifference: sortInPlace("sortByReversedDifference"),
     toSortedByDifference: sortedCopy("toSortedByDifference"),
+    toSortedByKeys: copySortedByKeys,
     toSortedByReversedDifference: sortedCopy("toSortedByReversedDifference"),
     // The protocol of iteration, for a loop over a value of which the engine knows nothing. The engine calls the functions directly, and goes by what their code does.
     ...helpersIn("prelude/iterator-consumers", {
       openIterator: { iterable: calledOrChanged },
       openWrappedIterator: { iterable: calledOrChanged },
       stepIterator: { iterator: calledOrChanged, next: calledOrChanged },
+      stepIteratorForPattern: { iterator: calledOrChanged, next: calledOrChanged },
       wayToStepIterator: { iterator: calledOrChanged, next: calledOrChanged },
       stepIteratorInWay: { iterator: calledOrChanged, way: calledOrChanged },
       wayToStepMatches: { iterator: calledOrChanged, next: calledOrChanged },

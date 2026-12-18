@@ -55,13 +55,13 @@ which is the cue to diff the upstream `CMakeLists.txt`.
 
 ## Iterating on a dep from a local checkout
 
-To hack on a vendored dep (e.g. chase a bug in the mimalloc fork)
+To hack on a vendored dep (e.g. chase a bug in the tinycc fork)
 without cutting a commit and bumping the pin each round, point the build at
 a git clone:
 
 ```sh
-git clone https://github.com/oven-sh/mimalloc ~/code/mimalloc
-bun bd --local-deps=mimalloc=~/code/mimalloc test foo.test.ts
+git clone https://github.com/oven-sh/tinycc ~/code/tinycc
+bun bd --local-deps=tinycc=~/code/tinycc test foo.test.ts
 ```
 
 Any `github-archive` dep the graph compiles or includes can be redirected
@@ -152,9 +152,8 @@ export const mydep: Dependency = {
 ## Worked examples
 
 - **brotli.ts** — simplest direct dep
-- **mimalloc.ts** — direct build, single unity TU compiled as C++
 - **tinycc.ts** — direct build with a build-time codegen tool; `enabled` for a dep that only some targets build
-- **boringssl.ts** — direct build with NASM assembly (win-x64) and a large gen/ manifest; `forbidUndefined` keeps a dep that bun points at mimalloc from calling libc's allocator behind its back
+- **boringssl.ts** — direct build with NASM assembly (win-x64) and a large gen/ manifest; `forbidUndefined` keeps a dep that bun points at its own allocator from calling libc's allocator behind its back
 - **sqlite.ts** — direct build, in-tree source (lives in `src/`, not `vendor/`)
 - **webkit.ts** — `prebuilt`, and for a local checkout a direct build with
   source `groups` (bmalloc, WTF, JavaScriptCore), generator and executable

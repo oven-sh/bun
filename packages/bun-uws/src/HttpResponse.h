@@ -82,12 +82,15 @@ public:
     }
 
     /* Called only once per request */
-    void writeMark() {
+    ALWAYS_INLINE void writeMark() {
         if (getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_WROTE_DATE_HEADER) {
             return;
         }
         /* Date is always written */
-        writeHeaderLine("Date", std::string_view(((LoopData *) us_loop_ext(us_socket_group_loop(us_socket_group((us_socket_t *) this))))->date, 29));
+        const std::string_view date = ((LoopData *) us_loop_ext(us_socket_group_loop(us_socket_group((us_socket_t *) this))))->dateHeader();
+        if (!Super::writeAllToCorkBuffer(std::string_view("Date: ", 6), date, std::string_view("\r\n", 2))) [[unlikely]] {
+            writeHeaderLine("Date", date);
+        }
         getHttpResponseData()->state |= HttpResponseData<SSL>::HTTP_WROTE_DATE_HEADER;
     }
 
@@ -638,12 +641,6 @@ public:
     HttpResponse *writeRawInformational(std::string_view data) {
         Super::write(data.data(), data.length());
         return this;
-    }
-
-    /* RFC 9110 8.6: a 1xx or 204 has no body and MUST NOT carry Content-Length. A 304 MAY carry one, so its caller decides. */
-    static bool isStatusWithoutBody(std::string_view status) {
-        return status.length() >= 3 && (status.length() == 3 || status[3] == ' ')
-            && (status[0] == '1' || (status[0] == '2' && status[1] == '0' && status[2] == '4'));
     }
 
     /* Write the HTTP status */

@@ -11,7 +11,7 @@ use bun_sys::{self as sys, Fd, MaybeOwnedFile};
 
 use crate::{EventLoopHandle, IoEvent, Owner};
 #[cfg(unix)]
-use crate::{FilePoll, FilePollFlag};
+use crate::{FilePoll, FilePollFlag, PollKind};
 
 #[cfg(unix)]
 use crate::pipes::{FileType, PipeHandle};
@@ -93,8 +93,8 @@ impl PosixPipeWriter {
             .unwrap_or(FileType::File)
     }
 
-    /// A short write is `Pending` or `Done`, never `Wrote`.
-    fn try_write(&self, force_sync: bool, buf: &[u8]) -> WriteResult {
+    /// A short write is `Pending` or `Done`, never `Wrote`. `buf` is left with what did not reach the fd.
+    fn try_write(&self, force_sync: bool, buf: &mut &[u8]) -> WriteResult {
         // PERF: try_write_with_write_fn is not monomorphized per FileType —
         // profile if hot.
         let ft = self.get_file_type();
@@ -119,18 +119,21 @@ impl PosixPipeWriter {
 
     /// `None` if `RWF_NOWAIT` is not usable on this fd (nothing was written).
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn try_write_nowait(&self, buf: &[u8]) -> Option<WriteResult> {
+    fn try_write_nowait(&self, buf: &mut &[u8]) -> Option<WriteResult> {
         let fd = self.handle.get_fd();
         if fd == Fd::INVALID {
             return Some(WriteResult::Done(0));
         }
         let mut offset: usize = 0;
-        while offset < buf.len() {
-            match sys::write_nowait(fd, &buf[offset..]) {
+        while !buf.is_empty() {
+            match sys::write_nowait(fd, buf) {
                 Ok(None) if offset == 0 => return None,
                 Ok(None) => return Some(WriteResult::Pending(offset)),
                 Ok(Some(0)) => return Some(WriteResult::Done(offset)),
-                Ok(Some(wrote)) => offset += wrote,
+                Ok(Some(wrote)) => {
+                    offset += wrote;
+                    *buf = &buf[wrote..];
+                }
                 Err(err) if err.is_retry() => return Some(WriteResult::Pending(offset)),
                 Err(err) => return Some(WriteResult::Err(err)),
             }
@@ -140,7 +143,7 @@ impl PosixPipeWriter {
 
     fn try_write_with_write_fn(
         &self,
-        buf: &[u8],
+        buf: &mut &[u8],
         write_fn: fn(Fd, &[u8]) -> sys::Result<usize>,
     ) -> WriteResult {
         let fd = self.handle.get_fd();
@@ -150,8 +153,8 @@ impl PosixPipeWriter {
 
         let mut offset: usize = 0;
 
-        while offset < buf.len() {
-            match write_fn(fd, &buf[offset..]) {
+        while !buf.is_empty() {
+            match write_fn(fd, buf) {
                 sys::Result::Err(err) => {
                     if err.is_retry() {
                         return WriteResult::Pending(offset);
@@ -166,6 +169,7 @@ impl PosixPipeWriter {
 
                 sys::Result::Ok(wrote) => {
                     offset += wrote;
+                    *buf = &buf[wrote..];
                     if wrote == 0 {
                         return WriteResult::Done(offset);
                     }
@@ -191,11 +195,11 @@ impl PosixPipeWriter {
             Ok(size) if size > 0 && self.get_file_type().is_blocking() => size,
             _ => usize::MAX,
         };
-        Some(self.try_write(force_sync, &buf[..buf.len().min(max_write)]))
+        Some(self.try_write(force_sync, &mut &buf[..buf.len().min(max_write)]))
     }
 
     fn register_poll(&self) -> sys::Result<()> {
-        self.handle.register(FilePollFlag::Writable)
+        self.handle.register(PollKind::Writable)
     }
 
     fn start_polling(&self, ev: EventLoopHandle, file: MaybeOwnedFile) -> sys::Result<()> {
@@ -533,38 +537,48 @@ impl PosixStreamingWriter {
             return WriteResult::Wrote(buf_len);
         }
 
-        self.try_write_newly_buffered_data(handler)
+        self.try_write_newly_buffered_data(handler, buf_len)
     }
 
+    /// `outgoing` is left with what did not reach the fd.
     fn try_write_outgoing(&self) -> WriteResult {
-        self.outgoing
-            .with_taken(|outgoing| self.base.try_write(self.force_sync.get(), outgoing.slice()))
+        self.outgoing.with_taken(|outgoing| {
+            let mut remain = outgoing.slice();
+            let rc = self.base.try_write(self.force_sync.get(), &mut remain);
+            outgoing.cursor = outgoing.list.len() - remain.len();
+            rc
+        })
     }
 
-    fn try_write_newly_buffered_data(&self, handler: &impl WriteHandler) -> WriteResult {
+    /// `Wrote` has `buf_len`: the calls that buffered the rest have returned their own lengths.
+    fn try_write_newly_buffered_data(
+        &self,
+        handler: &impl WriteHandler,
+        buf_len: usize,
+    ) -> WriteResult {
         let rc = self.try_write_outgoing();
 
         match rc {
             WriteResult::Wrote(amt) => {
                 self.outgoing.reset();
                 self.report_write(handler, amt, WriteStatus::Drained);
+                return WriteResult::Wrote(buf_len);
             }
             WriteResult::Done(amt) => {
                 self.outgoing.reset();
                 self.report_write(handler, amt, WriteStatus::EndOfFile);
             }
             WriteResult::Pending(amt) => {
-                self.outgoing.wrote(amt);
                 self.report_write(handler, amt, WriteStatus::Pending);
                 self.register_poll(handler);
             }
-            WriteResult::Err(_) => {}
+            WriteResult::Err(_) => self.outgoing.discard_last(buf_len),
         }
 
         rc
     }
 
-    pub fn write(&self, handler: &impl WriteHandler, buf: &[u8]) -> WriteResult {
+    pub fn write(&self, handler: &impl WriteHandler, mut buf: &[u8]) -> WriteResult {
         if self.is_done() {
             return WriteResult::Done(0);
         }
@@ -588,14 +602,14 @@ impl PosixStreamingWriter {
             // make sure write is in-order
             self.outgoing.write(buf);
 
-            return self.try_write_newly_buffered_data(handler);
+            return self.try_write_newly_buffered_data(handler, buf.len());
         }
 
-        let rc = self.base.try_write(self.force_sync.get(), buf);
+        let rc = self.base.try_write(self.force_sync.get(), &mut buf);
 
         match rc {
             WriteResult::Pending(amt) => {
-                self.outgoing.write(&buf[amt..]);
+                self.outgoing.write(buf);
                 self.report_write(handler, amt, WriteStatus::Pending);
                 self.register_poll(handler);
             }
@@ -628,9 +642,8 @@ impl PosixStreamingWriter {
         }
 
         let rc = self.try_write_outgoing();
-        match rc {
-            WriteResult::Pending(written) => self.outgoing.wrote(written),
-            _ => self.outgoing.reset(),
+        if !matches!(rc, WriteResult::Pending(_)) {
+            self.outgoing.reset();
         }
         // Leftover bytes = kernel refused them.
         self.backed_up.set(self.has_pending_data());
@@ -1029,10 +1042,9 @@ impl StreamBuffer {
         self.size() > 0
     }
 
-    pub fn write(&mut self, buffer: &[u8]) -> Result<(), OOM> {
+    pub fn write(&mut self, buffer: &[u8]) {
         self.compact();
         self.list.extend_from_slice(buffer);
-        Ok(())
     }
 
     /// `write` aborts without memory.
@@ -1062,10 +1074,9 @@ impl StreamBuffer {
         self.list.extend_from_slice(buffer);
     }
 
-    pub fn ensure_unused_capacity(&mut self, capacity: usize) -> Result<(), OOM> {
+    pub fn ensure_unused_capacity(&mut self, capacity: usize) {
         self.compact();
         self.list.reserve(capacity);
-        Ok(())
     }
 
     pub fn write_type_as_bytes_assume_capacity<T: bun_core::NoUninit>(&mut self, data: T) {
@@ -1136,6 +1147,14 @@ impl StreamBufferCell {
     fn write(&self, buffer: &[u8]) {
         self.compact();
         self.list.extend_from_slice(buffer);
+    }
+
+    /// Drops what is still unread of the last `amount` bytes that were written.
+    fn discard_last(&self, amount: usize) {
+        self.with_taken(|buffer| {
+            let len = buffer.list.len() - amount.min(buffer.size());
+            buffer.list.truncate(len);
+        });
     }
 
     /// For text that is not all ASCII. Returns the encoded length.
@@ -1295,15 +1314,23 @@ impl WindowsStreamingWriter {
         self.base.with_source(WriteSource::is_disk_file) == Some(true)
     }
 
-    /// `None` unless it is a disk file.
-    fn write_disk(&self, bytes: &[u8]) -> Option<WriteResult> {
+    /// `None` unless it is a disk file. `bytes` is left with what did not reach it.
+    fn write_disk(&self, bytes: &mut &[u8]) -> Option<WriteResult> {
+        let len = bytes.len();
         let result = self.base.with_source(|source| source.write_disk(bytes))??;
-        Some(result.map_or_else(WriteResult::Err, |()| WriteResult::Wrote(bytes.len())))
+        Some(result.map_or_else(WriteResult::Err, |()| WriteResult::Wrote(len)))
     }
 
-    /// `None` unless it is a disk file.
+    /// `None` unless it is a disk file. `outgoing` is left with what did not reach it.
     fn write_outgoing_to_disk(&self) -> Option<WriteResult> {
-        (self.outgoing).with_taken(|outgoing| self.write_disk(outgoing.slice()))
+        self.outgoing.with_taken(|outgoing| {
+            let mut remain = outgoing.slice();
+            let result = self.write_disk(&mut remain);
+            // Not the cursor, which `submit_outgoing` does not read.
+            let written = outgoing.size() - remain.len();
+            outgoing.list.drain(..written);
+            result
+        })
     }
 
     /// `None` unless it is a disk file.
@@ -1316,18 +1343,21 @@ impl WindowsStreamingWriter {
         const CHUNK_SIZE: usize = 4096;
         let queued_len = self.queued_len();
         match chunk {
-            WriteChunk::Bytes(bytes) if queued_len == 0 && bytes.len() >= CHUNK_SIZE => {
-                return self.write_disk(bytes);
+            WriteChunk::Bytes(mut bytes) if queued_len == 0 && bytes.len() >= CHUNK_SIZE => {
+                return self.write_disk(&mut bytes);
             }
             chunk => self.outgoing.write_chunk(chunk),
         }
+        let chunk_len = self.queued_len() - queued_len;
         if self.queued_len() < CHUNK_SIZE {
-            return Some(WriteResult::Wrote(self.queued_len() - queued_len));
+            return Some(WriteResult::Wrote(chunk_len));
         }
         let result = self.write_outgoing_to_disk();
         if let Some(WriteResult::Wrote(_)) = result {
             self.outgoing.reset();
+            return Some(WriteResult::Wrote(chunk_len));
         }
+        self.outgoing.discard_last(chunk_len);
         result
     }
 

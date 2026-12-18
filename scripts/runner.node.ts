@@ -347,6 +347,7 @@ const aotTestsThatAskTheSystem = [
   "aot/programs-that-died-in-the-shell-on-one-platform",
   "aot/back-end-options-from-environment",
   "aot/program-handover",
+  "aot/program-file",
   "aot/parallel/process/",
   "aot/parallel/globals/",
   // Workers and threads.
@@ -436,6 +437,7 @@ const aotTestsThatAskAlpine = [
 const aotTestsThatAskWindows = [
   "aot/engine/ir-",
   "aot/the-table-of-section-headers-has-room-on-windows",
+  "aot/fault-outside-the-executable",
   "aot/asking-about-a-class-keeps-none-of-its-code",
   "aot/process-env-opens-nothing",
   "aot/a-build-that-stops-says-where",

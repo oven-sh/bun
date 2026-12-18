@@ -6,6 +6,7 @@ use core::ptr::{self, NonNull};
 use bun_boringssl_sys::OwnedSslCtx;
 use bun_core::Fd;
 
+use crate::udp::SocketBuffer;
 use crate::{InitializedGroup, LIBUS_SOCKET_DESCRIPTOR, SocketGroup, SocketKind, SslCtx};
 
 bun_core::declare_scope!(uws, visible);
@@ -69,6 +70,24 @@ pub enum QueuedInput {
     Eof = LIBUS_QUEUED_INPUT_EOF,
     /// The read side failed, for example a reset.
     Error = LIBUS_QUEUED_INPUT_ERROR,
+}
+
+/// What an asynchronous SNICallback answers.
+pub enum SniAnswer {
+    Context(OwnedSslCtx),
+    DefaultContext,
+    Abort,
+}
+
+impl SniAnswer {
+    /// The `ctx` and `error` arguments of `us_socket_sni_resolve` and `us_ssl_sni_resolve`.
+    pub(crate) fn into_ffi(self) -> (Option<OwnedSslCtx>, c_int) {
+        match self {
+            SniAnswer::Context(ctx) => (Some(ctx), 0),
+            SniAnswer::DefaultContext => (None, 0),
+            SniAnswer::Abort => (None, 1),
+        }
+    }
 }
 
 /// Layout-compatible with `struct us_iovec_t` in libusockets.h (== POSIX iovec).
@@ -135,6 +154,11 @@ impl us_socket_t {
         let _ = c::us_socket_close_now(self);
     }
 
+    pub(crate) fn close_fin_then_reset(&self) {
+        bun_core::scoped_log!(uws, "us_socket_close_fin_then_reset({:p})", self);
+        let _ = c::us_socket_close_fin_then_reset(self);
+    }
+
     pub(crate) fn close_lingering(&self) {
         bun_core::scoped_log!(uws, "us_socket_close_lingering({:p})", self);
         let _ = c::us_socket_close_lingering(self);
@@ -166,7 +190,7 @@ impl us_socket_t {
             c::us_socket_write_check_error(
                 self,
                 data.as_ptr().cast(),
-                i32::try_from(data.len().min(MAX_I32)).expect("int cast"),
+                i32::try_from(data.len()).unwrap_or(i32::MAX),
                 &raw mut fatal,
             )
         };
@@ -189,34 +213,34 @@ impl us_socket_t {
 
     /// Returned slice is a view into `buf`.
     pub(crate) fn local_address<'a>(&self, buf: &'a mut [u8]) -> Result<&'a [u8], crate::Error> {
-        let mut length: i32 = i32::try_from(buf.len().min(MAX_I32)).expect("int cast");
+        let mut length: i32 = i32::try_from(buf.len()).unwrap_or(i32::MAX);
         unsafe {
             // SAFETY: buf.as_mut_ptr() valid for `length` bytes; length is in/out
             c::us_socket_local_address(self, buf.as_mut_ptr(), &raw mut length);
         }
-        if length < 0 {
+        let Ok(length) = usize::try_from(length) else {
             return Err(crate::Error::Sys(bun_errno::SystemErrno::from_raw(
                 bun_errno::last_error() as u16,
             )));
-        }
-        debug_assert!(buf.len() >= length as usize);
-        Ok(&buf[..usize::try_from(length).expect("int cast")])
+        };
+        debug_assert!(buf.len() >= length);
+        Ok(&buf[..length])
     }
 
     /// Returned slice is a view into `buf`. On error, `errno` should be set.
     pub(crate) fn remote_address<'a>(&self, buf: &'a mut [u8]) -> Result<&'a [u8], crate::Error> {
-        let mut length: i32 = i32::try_from(buf.len().min(MAX_I32)).expect("int cast");
+        let mut length: i32 = i32::try_from(buf.len()).unwrap_or(i32::MAX);
         unsafe {
             // SAFETY: buf.as_mut_ptr() valid for `length` bytes; length is in/out
             c::us_socket_remote_address(self, buf.as_mut_ptr(), &raw mut length);
         }
-        if length < 0 {
+        let Ok(length) = usize::try_from(length) else {
             return Err(crate::Error::Sys(bun_errno::SystemErrno::from_raw(
                 bun_errno::last_error() as u16,
             )));
-        }
-        debug_assert!(buf.len() >= length as usize);
-        Ok(&buf[..usize::try_from(length).expect("int cast")])
+        };
+        debug_assert!(buf.len() >= length);
+        Ok(&buf[..length])
     }
 
     /// One `getsockname()`. `None` when it fails or the address is no IP address.
@@ -262,9 +286,9 @@ impl us_socket_t {
         c::us_socket_get_tos(self)
     }
 
-    /// `None` falls through to the default context; `error` aborts instead.
-    pub(crate) fn sni_resolve(&self, ctx: Option<OwnedSslCtx>, error: bool) {
-        c::us_socket_sni_resolve(self, ctx, error as c_int);
+    pub(crate) fn sni_resolve(&self, answer: SniAnswer) {
+        let (ctx, error) = answer.into_ffi();
+        c::us_socket_sni_resolve(self, ctx, error);
     }
 
     /// Node-compat `_handle` shape: `SSL*` for TLS sockets, fd-as-pointer for
@@ -350,7 +374,7 @@ impl us_socket_t {
             c::us_socket_write(
                 self,
                 data.as_ptr(),
-                i32::try_from(data.len().min(MAX_I32)).expect("int cast"),
+                i32::try_from(data.len()).unwrap_or(i32::MAX),
             )
         };
         bun_core::scoped_log!(uws, "us_socket_write({:p}, {}) = {}", self, data.len(), rc);
@@ -378,7 +402,7 @@ impl us_socket_t {
             c::us_socket_ipc_write_fd(
                 self,
                 data.as_ptr(),
-                i32::try_from(data.len().min(MAX_I32)).expect("int cast"),
+                i32::try_from(data.len()).unwrap_or(i32::MAX),
                 file_descriptor.native(),
             )
         };
@@ -417,7 +441,7 @@ impl us_socket_t {
             c::us_socket_raw_write(
                 self,
                 data.as_ptr(),
-                i32::try_from(data.len().min(MAX_I32)).expect("int cast"),
+                i32::try_from(data.len()).unwrap_or(i32::MAX),
             )
         }
     }
@@ -432,8 +456,8 @@ impl us_socket_t {
 
     /// SO_RCVBUF / SO_SNDBUF. `size == 0` reads the current value, non-zero sets it. Returns 0
     /// and writes the resulting value to `out`, or the failing setsockopt/getsockopt result.
-    pub fn buffer_size(&self, is_recv: bool, size: i32, out: &mut c_int) -> c_int {
-        c::us_socket_buffer_size(self, is_recv as c_int, size, out)
+    pub fn buffer_size(&self, buffer: SocketBuffer, size: i32, out: &mut c_int) -> c_int {
+        c::us_socket_buffer_size(self, (buffer == SocketBuffer::Receive) as c_int, size, out)
     }
 
     pub(crate) fn get_fd(&self) -> Fd {
@@ -577,6 +601,7 @@ pub(crate) mod c {
             reason: *mut c_void,
         ) -> *mut us_socket_t;
         pub(super) safe fn us_socket_close_now(s: &us_socket_t) -> *mut us_socket_t;
+        pub(super) safe fn us_socket_close_fin_then_reset(s: &us_socket_t) -> *mut us_socket_t;
         pub(super) safe fn us_socket_close_lingering(s: &us_socket_t) -> *mut us_socket_t;
         pub(super) safe fn us_socket_shutdown(s: &us_socket_t);
         pub(super) safe fn us_socket_is_closed(s: &us_socket_t) -> i32;

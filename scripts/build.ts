@@ -450,7 +450,6 @@ const configFlags: { [K in keyof Required<PartialConfig>]: ConfigFlagKind<NonNul
   pgoUse: "string",
   asan: "boolean",
   assertions: "boolean",
-  logs: "boolean",
   baseline: "boolean",
   canary: "boolean",
   staticSqlite: "boolean",
@@ -460,6 +459,7 @@ const configFlags: { [K in keyof Required<PartialConfig>]: ConfigFlagKind<NonNul
   fuzzilli: "boolean",
   fuzzilliCompilerOnly: "boolean",
   hardened: "boolean",
+  hardenedMalloc: "boolean",
   requireMdwe: "boolean",
   lockEnvironment: "boolean",
   guardedPages: "boolean",
@@ -676,9 +676,9 @@ Options:
                                     from a non-Windows host)
   --<field>=<value>       Override a config field. Boolean fields take
                           on/off/true/false/yes/no/1/0.
-                          Fields: asan, lto, relr, assertions, logs, baseline,
+                          Fields: asan, lto, relr, assertions, baseline,
                                   canary, valgrind, hardened, requireMdwe,
-                                  lockEnvironment, guardedPages,
+                                  lockEnvironment, guardedPages, hardenedMalloc,
                                   executeOnlyStart,
                                   webkit (prebuilt|local),
                                   local-deps (name=path[,name=path] — build a
@@ -726,7 +726,7 @@ Examples:
   bun scripts/build.ts --profile=release --lto=off
   bun scripts/build.ts test foo.test.ts
   bun scripts/build.ts --profile=debug-local run script.ts
-  bun scripts/build.ts --local-deps=mimalloc=~/code/mimalloc test foo.test.ts
+  bun scripts/build.ts --local-deps=tinycc=~/code/tinycc test foo.test.ts
   bun scripts/build.ts --target=bun-rust
   bun scripts/build.ts --configure-only
 `;

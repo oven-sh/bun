@@ -41,12 +41,13 @@ import { configurations } from "./oracle/plugins/oxlint/compare-options";
 import whatOxlintReports from "./oracle/plugins/oxlint/expected.json";
 import { directoryOf, filesOf, cases as fixCases, flagSets } from "./oracle/plugins/oxlint/fixes";
 import whatOxlintFixes from "./oracle/plugins/oxlint/fixes.expected.json";
+import whatOxlintHelps from "./oracle/plugins/oxlint/helps.json";
 import whatOxlintMarks from "./oracle/plugins/oxlint/labels.json";
 import { filesOf as filesOfMessages, helpsOf, entries as messages, messagesOf } from "./oracle/plugins/oxlint/messages";
 import optionsOfOxlint from "./oracle/plugins/oxlint/options.json";
 import parenthesesExpected from "./oracle/plugins/oxlint/parentheses.expected.json";
 import parentheses from "./oracle/plugins/oxlint/parentheses.json";
-import { labelsOf, projects } from "./oracle/plugins/oxlint/projects";
+import { helpOf, labelsOf, projects } from "./oracle/plugins/oxlint/projects";
 
 afterAll(endChildren);
 
@@ -5551,7 +5552,7 @@ maybe(() => { return f; });
       });
 
       // The next tests lint the projects in oracle/plugins/oxlint. expected.json is what oxlint 1.87.0 with tsgolint
-      // 7.0.2003 reports for them.
+      // 7.0.2003 reports for them, and for a project with `tsgolint`, with that version.
       const found = (raw: string, names: string[]) => {
         const byProject = Object.fromEntries(names.map((it): [string, Set<string>] => [it, new Set()]));
         for (const it of JSON.parse(raw).diagnostics) {
@@ -5591,6 +5592,19 @@ maybe(() => { return f; });
       };
       const expectedMarks = (names: string[]) =>
         Object.fromEntries(names.map(it => [it, (whatOxlintMarks as Record<string, string[]>)[it] ?? []]));
+      // Returns the help of each report of a rule whose help has the report's types. helps.json has only the projects
+      // with such a report.
+      const helped = (raw: string, names: string[]) => {
+        const byProject = Object.fromEntries(names.map((it): [string, string[]] => [it, []]));
+        for (const it of JSON.parse(raw).diagnostics) {
+          const name = names.find(name => it.filename.startsWith(name + "/"))!;
+          const help = it.code && helpOf(it);
+          if (help) byProject[name].push(`${it.filename.slice(name.length + 1)} ${it.code} ${help}`);
+        }
+        return Object.fromEntries(names.map(it => [it, byProject[it].sort()]));
+      };
+      const expectedHelps = (names: string[]) =>
+        Object.fromEntries(names.map(it => [it, (whatOxlintHelps as Record<string, string[]>)[it] ?? []]));
 
       // The tests that lint hundreds of directories are serial. If they ran concurrently, the other tests wouldn't get
       // enough CPU time and would time out.
@@ -5637,6 +5651,7 @@ maybe(() => { return f; });
           const { raw } = await lint(files, ["-f", "json", "--type-aware"]);
           expect(foundExactly(raw, names)).toEqual(expected(names));
           expect(marked(raw, names)).toEqual(expectedMarks(names));
+          expect(helped(raw, names)).toEqual(expectedHelps(names));
         },
         isDebug || isASAN ? 120_000 : 30_000,
       );
@@ -5763,7 +5778,8 @@ maybe(() => { return f; });
         expect(foundExactly(raw, Object.keys(parenthesesExpected))).toEqual(parenthesesExpected);
       });
 
-      // messages.json has the messages of oxlint 1.87.0 with tsgolint 7.0.2003.
+      // messages.json has the messages of oxlint 1.87.0 with tsgolint 7.0.2003, and for an entry with `tsgolint`, with
+      // that version.
       test("rules that oxlint shares with ESLint and typescript-eslint print oxlint's messages", async () => {
         const { raw } = await lint(filesOfMessages(messages), ["-f", "json", "--type-aware"]);
         const printed = messagesOf(raw, messages).map((it, index) => `${messages[index].rule} ${it.join(" | ")}`);
@@ -6025,7 +6041,8 @@ maybe(() => { return f; });
               "src/lib.mjs": `export function make() { return "text"; }\n`,
               "src/use.ts": `import { make } from "./lib.mjs";\nexport const value = make();\n`,
             },
-            ["use.ts:2:22 typescript(no-unsafe-assignment)", "use.ts:2:22 typescript(no-unsafe-call)"],
+            // tsgolint 7.0.2004 reports the whole declaration for no-unsafe-assignment.
+            ["use.ts:2:14 typescript(no-unsafe-assignment)", "use.ts:2:22 typescript(no-unsafe-call)"],
           ],
           [
             "jsx and jsxImportSource, for a type inferred from an element's children",
@@ -11913,7 +11930,7 @@ export async function f(any, text, maybe, list, result, choice) {
   /** @type {void} */ (/** @type {unknown} */ (later()));
   /** @type {Promise<void>} */ (/** @type {unknown} */ (text)); // 56 no-floating-promises
   if (/** @type {boolean} */ (/** @type {unknown} */ (later()))) nothing();
-  if (/** @type {Promise<boolean>} */ (/** @type {unknown} */ (text))) nothing(); // 63 no-misused-promises, 63 no-unnecessary-condition, 63 strict-boolean-expressions
+  if (/** @type {Promise<boolean>} */ (/** @type {unknown} */ (text))) nothing(); // 39 no-unnecessary-condition, 63 no-misused-promises, 63 strict-boolean-expressions
   if (/** @type {string} */ (maybe)) nothing();
   if (/** @type {string | undefined} */ (text)) nothing(); // 42 strict-boolean-expressions
   run(/** @type {() => void} */ (/** @type {unknown} */ (later)));

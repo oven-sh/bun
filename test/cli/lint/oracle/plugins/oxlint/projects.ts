@@ -1,6 +1,8 @@
 // One project for each way oxlint's port of a rule differs from the original plugin, and some for behavior that's the
 // same.
 
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { delimiter, dirname, join } from "node:path";
 import audit from "./audit.json";
 
 export interface Project {
@@ -12,6 +14,54 @@ export interface Project {
   typed?: boolean;
   /** Directory symlinks, as link path -> target. Both are relative to the project's directory. */
   links?: Record<string, string>;
+  /**
+   * The recording is from this version of tsgolint and not from `TSGOLINT`. Every project that reports
+   * typescript/no-unnecessary-condition, typescript/no-unsafe-assignment, typescript/no-unsafe-return or
+   * typescript/no-unsafe-type-assertion has "7.0.2004": that version reports one range for each of their problems
+   * (oxc-project/tsgolint#1271), and so does `bun lint`.
+   */
+  tsgolint?: string;
+}
+
+/** The tsgolint that a recording is from, unless the project or the message has `tsgolint`. */
+export const TSGOLINT = "7.0.2003";
+
+/** The version of the tsgolint package that `path` is in. The binary doesn't print one. */
+function tsgolintVersion(path: string): string | undefined {
+  try {
+    // The platform's binary, its directory, or the script that node_modules/.bin links to.
+    for (let dir = realpathSync(path), up = 0; up < 3; dir = dirname(dir), up++) {
+      if (!existsSync(join(dir, "package.json"))) continue;
+      const { name, version } = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+      return /tsgolint/.test(name) ? version : undefined;
+    }
+  } catch {}
+  return undefined;
+}
+
+/**
+ * The environment in which oxlint runs tsgolint `version`. OXLINT_TSGOLINT_PATHS has one tsgolint for each version
+ * that a recording is from, separated like PATH. OXLINT_TSGOLINT_PATH is read too. It throws if neither has that
+ * version, so a recording is never compared with, or written from, another version.
+ */
+export function tsgolintEnv(version = TSGOLINT): Record<string, string | undefined> {
+  const { OXLINT_TSGOLINT_PATH: one, OXLINT_TSGOLINT_PATHS: more } = process.env;
+  const paths = [one, ...(more ?? "").split(delimiter)].filter(it => !!it) as string[];
+  const path = paths.find(it => tsgolintVersion(it) === version);
+  if (path) return { ...process.env, OXLINT_TSGOLINT_PATH: path };
+  const found = paths.map(it => `${it} (${tsgolintVersion(it) ?? "not in a tsgolint package"})`).join(", ");
+  throw new Error(`OXLINT_TSGOLINT_PATHS has no tsgolint ${version}. It has: ${found || "nothing"}`);
+}
+
+/** The rules whose help has the types of the report. Until tsgolint 7.0.2004 those were in its labels. */
+const typesInHelp =
+  /^typescript\((no-unnecessary-condition|no-unsafe-assignment|no-unsafe-return|no-unsafe-type-assertion)\)$/;
+
+/** Returns where a diagnostic of one of those rules is and its help, or `undefined` for another rule or without help. */
+export function helpOf({ code, help, labels }: { code?: string; help?: string; labels: Label[] }): string | undefined {
+  if (!help || !typesInHelp.test(code ?? "")) return undefined;
+  const { line, column, length } = labels[0].span;
+  return `${line}:${column}+${length} ${JSON.stringify(help)}`;
 }
 
 type Label = { label?: string; span: { line: number; column: number; length: number } };
@@ -5383,6 +5433,7 @@ const hand: Project[] = [
   },
   {
     name: "places/the-first-label-of-tsgolint",
+    tsgolint: "7.0.2004",
     about: "no-array-delete, no-unsafe-return, no-unsafe-enum-comparison, no-unsafe-assignment",
     config: rules(["typescript"], {
       "typescript/no-array-delete": "error",
@@ -5419,6 +5470,7 @@ const hand: Project[] = [
   },
   {
     name: "places/the-first-label-of-tsgolint-2",
+    tsgolint: "7.0.2004",
     about: "no-unsafe-type-assertion, no-unnecessary-type-conversion",
     config: rules(["typescript"], {
       "typescript/no-unsafe-type-assertion": "error",
@@ -5445,7 +5497,8 @@ const hand: Project[] = [
   },
   {
     name: "no-unnecessary-condition/place",
-    about: "the first label of tsgolint",
+    tsgolint: "7.0.2004",
+    about: "the range that tsgolint reports",
     config: rules(["typescript"], { "typescript/no-unnecessary-condition": "error" }),
     typed: true,
     files: {
@@ -5464,6 +5517,20 @@ const hand: Project[] = [
         `export const l = d ?? "m";`,
         `export const n = 1 === 1;`,
         `export const o = [1].filter(() => true);`,
+      ),
+    },
+  },
+  {
+    name: "no-unnecessary-condition/a-literal-in-parentheses",
+    about: "check_node, check_node_for_nullish: the parentheses are part of the range, also before tsgolint 7.0.2004",
+    config: rules(["typescript"], { "typescript/no-unnecessary-condition": "error" }),
+    typed: true,
+    files: {
+      "a.ts": lines(
+        `export const a = (null) ?? 1;`,
+        `if ((true)) {}`,
+        `while ((1)) { break; }`,
+        `export const b = !(0);`,
       ),
     },
   },
@@ -6258,6 +6325,7 @@ const hand: Project[] = [
   },
   {
     name: "no-unnecessary-condition/element-access-before-an-optional-step",
+    tsgolint: "7.0.2004",
     about: "tsgolint_has_unguarded_element_access",
     config: rules(["typescript"], { "typescript/no-unnecessary-condition": "error" }),
     typed: true,
@@ -9823,7 +9891,8 @@ const hand: Project[] = [
   },
   {
     name: "disable-comments/no-unnecessary-condition",
-    about: "a comment applies where the diagnostic of tsgolint is, which is not where its first label is",
+    tsgolint: "7.0.2004",
+    about: "a comment applies where the one range that tsgolint reports starts",
     config: rules(["typescript"], { "typescript/no-unnecessary-condition": "error" }),
     typed: true,
     files: {
@@ -9921,7 +9990,8 @@ const hand: Project[] = [
   },
   {
     name: "disable-comments/no-unsafe-assignment",
-    about: "a comment applies where the diagnostic of tsgolint is, which is not where its first label is",
+    tsgolint: "7.0.2004",
+    about: "a comment applies where the one range that tsgolint reports starts",
     config: rules(["typescript"], { "typescript/no-unsafe-assignment": "error" }),
     typed: true,
     files: {
@@ -9993,7 +10063,8 @@ const hand: Project[] = [
   },
   {
     name: "disable-comments/no-unsafe-return",
-    about: "a comment applies where the diagnostic of tsgolint is, which is not where its first label is",
+    tsgolint: "7.0.2004",
+    about: "a comment applies where the one range that tsgolint reports starts",
     config: rules(["typescript"], { "typescript/no-unsafe-return": "error" }),
     typed: true,
     files: {
@@ -10020,7 +10091,8 @@ const hand: Project[] = [
   },
   {
     name: "disable-comments/no-unsafe-type-assertion",
-    about: "a comment applies where the diagnostic of tsgolint is, which is not where its first label is",
+    tsgolint: "7.0.2004",
+    about: "a comment applies where the one range that tsgolint reports starts",
     config: rules(["typescript"], { "typescript/no-unsafe-type-assertion": "error" }),
     typed: true,
     files: {
@@ -10144,6 +10216,7 @@ const hand: Project[] = [
   },
   {
     name: "disable-comments/no-unsafe-assignment-lines-and-blocks",
+    tsgolint: "7.0.2004",
     about: "comments for a line, comments that begin and end, the spellings of ESLint",
     config: rules(["typescript"], { "typescript/no-unsafe-assignment": "error" }),
     typed: true,
@@ -10195,6 +10268,7 @@ const hand: Project[] = [
   },
   {
     name: "disable-comments/no-unnecessary-condition-lines-and-blocks",
+    tsgolint: "7.0.2004",
     about: "comments for a line, comments that begin and end, the spellings of ESLint",
     config: rules(["typescript"], { "typescript/no-unnecessary-condition": "error" }),
     typed: true,
@@ -10229,6 +10303,7 @@ const hand: Project[] = [
   },
   {
     name: "disable-comments/no-unsafe-return-lines-and-blocks",
+    tsgolint: "7.0.2004",
     about: "comments for a line, comments that begin and end, the spellings of ESLint",
     config: rules(["typescript"], { "typescript/no-unsafe-return": "error" }),
     typed: true,
@@ -10256,6 +10331,7 @@ const hand: Project[] = [
   },
   {
     name: "disable-comments/no-unsafe-type-assertion-lines-and-blocks",
+    tsgolint: "7.0.2004",
     about: "comments for a line, comments that begin and end, the spellings of ESLint",
     config: rules(["typescript"], { "typescript/no-unsafe-type-assertion": "error" }),
     typed: true,
@@ -10310,6 +10386,7 @@ const hand: Project[] = [
   },
   {
     name: "disable-comments/no-unsafe-assignment-kinds",
+    tsgolint: "7.0.2004",
     about: "the other places at which the rule reports",
     config: rules(["typescript"], { "typescript/no-unsafe-assignment": "error" }),
     typed: true,
@@ -10462,6 +10539,7 @@ const hand: Project[] = [
   },
   {
     name: "disable-comments/no-unnecessary-condition-kinds",
+    tsgolint: "7.0.2004",
     about: "the other places at which the rule reports",
     config: rules(["typescript"], { "typescript/no-unnecessary-condition": "error" }),
     typed: true,
@@ -11380,8 +11458,390 @@ const hand: Project[] = [
     },
   },
   {
+    name: "disable-comments/on-several-lines",
+    tsgolint: "7.0.2004",
+    about: "a comment before the first line of code on several lines applies: tsgolint 7.0.2004 reports the whole node",
+    config: rules(["typescript"], {
+      "typescript/no-unnecessary-condition": "error",
+      "typescript/no-unsafe-assignment": "error",
+      "typescript/no-unsafe-return": "error",
+      "typescript/no-unsafe-type-assertion": "error",
+    }),
+    typed: true,
+    files: {
+      "assertion.ts": lines(
+        `declare const x: unknown;`,
+        `declare function call(a: number, b: number): unknown;`,
+        `// oxlint-disable-next-line typescript/no-unsafe-type-assertion`,
+        `export const a = {`,
+        `} as { a: number };`,
+        `// oxlint-disable-next-line typescript/no-unsafe-type-assertion`,
+        `export const b = call(`,
+        `  1,`,
+        `  2,`,
+        `) as string;`,
+        `// eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion`,
+        `export const c = <string>`,
+        `  x;`,
+        `export function d(p: { s?: string }) {`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-type-assertion`,
+        `  return {`,
+        `    id: p.s,`,
+        `  } as unknown as { id: string };`,
+        `}`,
+        `export const e = {`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-type-assertion`,
+        `} as { a: number };`,
+        `export const f = {`,
+        `} as { a: number }; // oxlint-disable-line typescript/no-unsafe-type-assertion`,
+        `export const g = { // oxlint-disable-line typescript/no-unsafe-type-assertion`,
+        `} as { a: number };`,
+        `/* oxlint-disable typescript/no-unsafe-type-assertion */`,
+        `export const h = {`,
+        `} as { a: number };`,
+        `/* oxlint-enable typescript/no-unsafe-type-assertion */`,
+        `export const i = {`,
+        `} as { a: number };`,
+      ),
+      "assignment.ts": lines(
+        `declare const payload: any;`,
+        `// oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `export const {`,
+        `  first,`,
+        `  last,`,
+        `} = payload;`,
+        `// oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `export const a: Set<string> =`,
+        `  new Set<any>();`,
+        `export const b: Set<string> =`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `  new Set<any>();`,
+        `export const c: Set<string> =`,
+        `  new Set<any>(); // oxlint-disable-line typescript/no-unsafe-assignment`,
+        `// oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `export const d = [`,
+        `  ...payload,`,
+        `];`,
+        `export const e = [`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `  ...payload,`,
+        `];`,
+      ),
+      "return.ts": lines(
+        `declare function parse(text: string): any;`,
+        `export const a = (text: string): string =>`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-return`,
+        `  parse(text).name;`,
+        `// oxlint-disable-next-line typescript/no-unsafe-return`,
+        `export const b = (text: string): string =>`,
+        `  parse(text).name;`,
+        `export function c(text: string): string {`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-return`,
+        `  return parse(`,
+        `    text,`,
+        `  ).name;`,
+        `}`,
+        `export function d(text: string): string {`,
+        `  return parse(`,
+        `    // oxlint-disable-next-line typescript/no-unsafe-return`,
+        `    text,`,
+        `  ).name;`,
+        `}`,
+      ),
+      "condition.ts": lines(
+        `declare const names: string[];`,
+        `declare const one: 1;`,
+        `// oxlint-disable-next-line typescript/no-unnecessary-condition`,
+        `export const a = names.filter(`,
+        `  name => name.length > 1,`,
+        `)?.[0];`,
+        `export const b = names.filter(`,
+        `  name => name.length > 1,`,
+        `  // oxlint-disable-next-line typescript/no-unnecessary-condition`,
+        `)?.[0];`,
+        `// oxlint-disable-next-line typescript/no-unnecessary-condition`,
+        `export const c = one ===`,
+        `  1;`,
+        `export const d = one`,
+        `  // oxlint-disable-next-line typescript/no-unnecessary-condition`,
+        `  === 1;`,
+        `// oxlint-disable-next-line typescript/no-unnecessary-condition`,
+        `if (`,
+        `  names`,
+        `) {`,
+        `}`,
+        `if (`,
+        `  // oxlint-disable-next-line typescript/no-unnecessary-condition`,
+        `  names`,
+        `) {`,
+        `}`,
+      ),
+    },
+  },
+  {
+    name: "disable-comments/on-several-lines-where-the-node-of-tsgolint-starts",
+    tsgolint: "7.0.2004",
+    about:
+      "the node that tsgolint 7.0.2004 reports: the value of a JSX attribute, a parameter with its decorators and modifiers, a binding element with its key, a condition with its parentheses",
+    config: rules(["typescript"], {
+      "typescript/no-unnecessary-condition": "error",
+      "typescript/no-unsafe-assignment": "error",
+      "typescript/no-unsafe-return": "error",
+      "typescript/no-unsafe-type-assertion": "error",
+    }),
+    typed: true,
+    files: {
+      "tsconfig.json": JSON.stringify({
+        "compilerOptions": {
+          "strict": true,
+          "target": "esnext",
+          "module": "esnext",
+          "lib": ["esnext", "dom"],
+          "jsx": "preserve",
+          "experimentalDecorators": true,
+        },
+      }),
+      "jsx.tsx": lines(
+        `declare const x: any; declare function C(p: { a: 1; b?: 1 }): null;`,
+        `export const j1 = <C`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `  a={x} />;`,
+        `export const j2 = <C`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `  a={`,
+        `    x`,
+        `  } />;`,
+        `export const j3 = <C`,
+        `  a={`,
+        `    // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `    x`,
+        `  } />;`,
+        `// oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `export const j4 = <C a={`,
+        `  x} />;`,
+        `export const j5 = <C`,
+        `  a={ // oxlint-disable-line typescript/no-unsafe-assignment`,
+        `    x`,
+        `  } />;`,
+        `export const j6 = <C`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `  a={(`,
+        `    x`,
+        `  )} />;`,
+        `export const j7 = <C`,
+        `  a={`,
+        `    // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `    (`,
+        `    x`,
+        `  )} />;`,
+        `export const j8 = <C`,
+        `  a={`,
+        `    x // oxlint-disable-line typescript/no-unsafe-assignment`,
+        `  } />;`,
+        `export const j9 = <C`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `  a`,
+        `    ={x} />;`,
+        `export const j10 = <C`,
+        `  a={`,
+        `    x`,
+        `  } />;`,
+      ),
+      "params.ts": lines(
+        `declare const x: any; declare function dec(...a: unknown[]): void;`,
+        `export class P1 {`,
+        `  constructor(`,
+        `    // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `    private p: string`,
+        `      = x,`,
+        `  ) {}`,
+        `}`,
+        `export class P2 {`,
+        `  constructor(`,
+        `    private p: string`,
+        `      // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `      = x,`,
+        `  ) {}`,
+        `}`,
+        `export class P3 {`,
+        `  constructor(`,
+        `    private readonly p: string =`,
+        `      // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `      x,`,
+        `  ) {}`,
+        `}`,
+        `export class P4 {`,
+        `  constructor(`,
+        `    // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `    @dec`,
+        `    private p: string = x,`,
+        `  ) {}`,
+        `}`,
+        `export class P5 {`,
+        `  constructor(`,
+        `    @dec`,
+        `    // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `    private p: string = x,`,
+        `  ) {}`,
+        `}`,
+        `export class P6 {`,
+        `  constructor(`,
+        `    @dec`,
+        `    private p: string = x, // oxlint-disable-line typescript/no-unsafe-assignment`,
+        `  ) {}`,
+        `}`,
+        `export class P7 {`,
+        `  m(`,
+        `    // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `    @dec`,
+        `    p: string = x,`,
+        `  ) {}`,
+        `  n(`,
+        `    @dec`,
+        `    // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `    p: string = x,`,
+        `  ) {}`,
+        `}`,
+        `export function f8(`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `  ...[p`,
+        `    = x]: string[]`,
+        `) { return p; }`,
+      ),
+      "binding.ts": lines(
+        `declare const x: any;`,
+        `// oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `export const { k1:`,
+        `  v1 = x } = {} as { k1?: string };`,
+        `export const { k2:`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `  v2 = x } = {} as { k2?: string };`,
+        `export const { k3: v3`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `  = x } = {} as { k3?: string };`,
+        `export const { k4: v4 =`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `  x } = {} as { k4?: string };`,
+        `// oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `export const [a1`,
+        `  = x] = [] as string[];`,
+        `export const [a2`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `  = x] = [] as string[];`,
+        `export const [a3 =`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `  x] = [] as string[];`,
+        `export function f({ k5:`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `  v5 = x }: { k5?: string }) { return v5; }`,
+        `export function g({`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `  k6:`,
+        `  v6 = x }: { k6?: string }) { return v6; }`,
+        `let t1: string | undefined, t2: string | undefined, t3: string | undefined, t4: string | undefined;`,
+        `// oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `[t1`,
+        `  = x] = [] as string[];`,
+        `[t2`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `  = x] = [] as string[];`,
+        `// oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `({ k:`,
+        `  t3 = x } = {} as { k?: string });`,
+        `({ k:`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `  t4 = x } = {} as { k?: string });`,
+        `export { t1, t2, t3, t4 };`,
+      ),
+      "klass.ts": lines(
+        `declare const x: any;`,
+        `export class K {`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `  private a: 1 =`,
+        `    x;`,
+        `  private b: 1 =`,
+        `    // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `    x;`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `  static readonly c`,
+        `    = x;`,
+        `  static readonly d`,
+        `    // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `    = x;`,
+        `}`,
+      ),
+      "cond.ts": lines(
+        `declare const o: { b: 1 }; declare const w: "x"; declare const t: string; declare function isS(a: unknown): a is string;`,
+        `if (`,
+        `  // oxlint-disable-next-line typescript/no-unnecessary-condition`,
+        `  (`,
+        `    o)) {}`,
+        `if (`,
+        `  (`,
+        `    // oxlint-disable-next-line typescript/no-unnecessary-condition`,
+        `    o)) {}`,
+        `switch (w) {`,
+        `  case`,
+        `    // oxlint-disable-next-line typescript/no-unnecessary-condition`,
+        `    (`,
+        `      "y"):`,
+        `    break;`,
+        `}`,
+        `switch (w) {`,
+        `  case`,
+        `    (`,
+        `      // oxlint-disable-next-line typescript/no-unnecessary-condition`,
+        `      "y"):`,
+        `    break;`,
+        `}`,
+        `switch (`,
+        `  // oxlint-disable-next-line typescript/no-unnecessary-condition`,
+        `  w`,
+        `) {`,
+        `  case "y":`,
+        `    break;`,
+        `}`,
+        `// oxlint-disable-next-line typescript/no-unnecessary-condition`,
+        `[o].filter(a =>`,
+        `  a);`,
+        `[o].filter(a =>`,
+        `  // oxlint-disable-next-line typescript/no-unnecessary-condition`,
+        `  a);`,
+        `// oxlint-disable-next-line typescript/no-unnecessary-condition`,
+        `[o].filter(function (a) {`,
+        `  return a;`,
+        `});`,
+        `// oxlint-disable-next-line typescript/no-unnecessary-condition`,
+        `(`,
+        `  null) ?? 1;`,
+        `(`,
+        `  // oxlint-disable-next-line typescript/no-unnecessary-condition`,
+        `  null) ?? 1;`,
+        `// oxlint-disable-next-line typescript/no-unnecessary-condition`,
+        `(`,
+        `  t) ?? 1;`,
+        `(`,
+        `  // oxlint-disable-next-line typescript/no-unnecessary-condition`,
+        `  t) ?? 1;`,
+        `export {};`,
+      ),
+      "ret.ts": lines(
+        `declare const x: any;`,
+        `export const a = (): string =>`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-return`,
+        `  (`,
+        `    x);`,
+        `export const b = (): string =>`,
+        `  (`,
+        `    // oxlint-disable-next-line typescript/no-unsafe-return`,
+        `    x);`,
+      ),
+    },
+  },
+  {
     name: "disable-comments/no-unnecessary-condition-case",
-    about: "operator_span: the diagnostic is at what follows the case, its first label at what the switch compares",
+    tsgolint: "7.0.2004",
+    about: "the diagnostic is at what follows the case",
     config: rules(["typescript"], { "typescript/no-unnecessary-condition": "error" }),
     typed: true,
     files: {
@@ -12097,6 +12557,7 @@ const hand: Project[] = [
   },
   {
     name: "no-unnecessary-condition/inside-an-optional-chain",
+    tsgolint: "7.0.2004",
     about: "check_optional_chain: goes_by; is_array_index_expression",
     config: rules(["typescript"], { "typescript/no-unnecessary-condition": "error" }),
     typed: true,
@@ -12262,6 +12723,7 @@ const hand: Project[] = [
   },
   {
     name: "no-unnecessary-condition/after-an-index-with-a-question-mark",
+    tsgolint: "7.0.2004",
     about: "check_optional_chain: tsgolint_has_unguarded_element_access alone",
     config: rules(["typescript"], { "typescript/no-unnecessary-condition": "error" }),
     typed: true,
@@ -12395,6 +12857,7 @@ const hand: Project[] = [
   },
   {
     name: "no-unnecessary-condition/an-index-that-is-a-string",
+    tsgolint: "7.0.2004",
     about: "is_member_expression_nullable_origin_from_object: every index",
     config: rules(["typescript"], { "typescript/no-unnecessary-condition": "error" }),
     typed: true,
@@ -12993,6 +13456,7 @@ const hand: Project[] = [
   },
   {
     name: "no-unnecessary-condition/what-a-predicate-returns-and-the-first-signature",
+    tsgolint: "7.0.2004",
     about:
       "check_call_expression: the return type; check_optional_chain: the first signature; check_node: a literal, a conditional type",
     config: rules(["typescript"], { "typescript/no-unnecessary-condition": "error" }),
@@ -13043,6 +13507,7 @@ const hand: Project[] = [
   },
   {
     name: "no-unnecessary-condition/awaited-and-overloads",
+    tsgolint: "7.0.2004",
     about: "check_node: TypeFlags::CONDITIONAL; check_optional_chain: the first signature",
     config: rules(["typescript"], { "typescript/no-unnecessary-condition": "error" }),
     typed: true,
@@ -13085,6 +13550,7 @@ const hand: Project[] = [
   },
   {
     name: "no-unnecessary-condition/an-optional-index-before-two-question-marks",
+    tsgolint: "7.0.2004",
     about: "check_node_for_nullish: a chain root is an access",
     config: rules(["typescript"], { "typescript/no-unnecessary-condition": "error" }),
     typed: true,
@@ -13109,6 +13575,7 @@ const hand: Project[] = [
   },
   {
     name: "no-unnecessary-condition/a-conditional-type-that-is-not-resolved",
+    tsgolint: "7.0.2004",
     about: "tsgolint_is_undecided",
     config: rules(["typescript"], { "typescript/no-unnecessary-condition": "error" }),
     typed: true,
@@ -13349,7 +13816,8 @@ const hand: Project[] = [
   },
   {
     name: "no-unsafe-assignment/every-kind-of-target",
-    about: "report_any_assignment, report_unsafe_assignment: target; type_of_key",
+    tsgolint: "7.0.2004",
+    about: "report_any_assignment, report_unsafe_assignment: the whole assignment; type_of_key",
     config: rules(["typescript"], { "typescript/no-unsafe-assignment": "error" }),
     typed: true,
     files: {
@@ -13391,7 +13859,8 @@ const hand: Project[] = [
   },
   {
     name: "no-unsafe-assignment/the-contextual-type-under-a-computed-key",
-    about: "check_property: is_bare_name; sender_span",
+    tsgolint: "7.0.2004",
+    about: "check_property: is_bare_name",
     config: rules(["typescript"], { "typescript/no-unsafe-assignment": "error" }),
     typed: true,
     files: {
@@ -13425,7 +13894,8 @@ const hand: Project[] = [
   },
   {
     name: "no-unsafe-assignment/the-name-of-a-binding-element",
-    about: "Destructured::new: is_name_alone",
+    tsgolint: "7.0.2004",
+    about: "Destructured::uses_name_only",
     config: rules(["typescript"], { "typescript/no-unsafe-assignment": "error" }),
     typed: true,
     files: {
@@ -13446,11 +13916,126 @@ const hand: Project[] = [
       ),
     },
   },
+  {
+    name: "no-unsafe-assignment/the-name-of-a-shorthand-property",
+    tsgolint: "7.0.2004",
+    about: "Destructured::uses_name_only for a shorthand property, so a comment inside its default doesn't apply",
+    config: rules(["typescript"], { "typescript/no-unsafe-assignment": "error" }),
+    typed: true,
+    files: {
+      "a.ts": lines(
+        `declare const x: { a: any; b: any };`,
+        `declare const n: { c: { a: any; b: any } };`,
+        `let a: number, b: number;`,
+        `({ a = 1 } = x);`,
+        `({ a, b = 2 } = x);`,
+        `({ a: a = 1, b: b } = x);`,
+        `({ c: { a = 1, b } } = n);`,
+        `[{ a = 1 }, { b = 2 }] = [x, x];`,
+        `({ a =`,
+        `  1 } = x);`,
+        `({ a = /* oxlint-disable typescript/no-unsafe-assignment */ 1 } = x);`,
+        `/* oxlint-enable typescript/no-unsafe-assignment */`,
+        `({ b: b = /* oxlint-disable typescript/no-unsafe-assignment */ 1 } = x);`,
+        `/* oxlint-enable typescript/no-unsafe-assignment */`,
+        `export { a, b };`,
+      ),
+    },
+  },
+  {
+    name: "no-unsafe-assignment/a-target-in-parentheses",
+    tsgolint: "7.0.2004",
+    about: "Destructured::span: the parentheses are part of the value, so a comment counts from the `(` to the `)`",
+    config: rules(["typescript"], { "typescript/no-unsafe-assignment": "error" }),
+    typed: true,
+    files: {
+      "a.ts": lines(
+        `declare const x: { a: any; b: any };`,
+        `declare const t: [any, any, any];`,
+        `let a: number, b: number;`,
+        `const o = { p: 1 };`,
+        `({ a: (a) } = x);`,
+        `({ a: ((a)), b: (o.p) } = x);`,
+        `({ a: (a) = 1, b: (o).p } = x);`,
+        `({ a: (a as number), b: (o.p)! } = x);`,
+        `[(a), (o.p)] = t;`,
+        `[(a) = 1, [(b)]] = [x.a, t, 1];`,
+        `({ a: (`,
+        `  // oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `  a) } = x);`,
+        `({ a: (a /* oxlint-disable typescript/no-unsafe-assignment */) } = x);`,
+        `/* oxlint-enable typescript/no-unsafe-assignment */`,
+        `// oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `({ a: (`,
+        `  a) } = x);`,
+        `export { a, b };`,
+      ),
+    },
+  },
+  {
+    name: "no-unsafe-assignment/a-pattern-with-a-type-annotation",
+    tsgolint: "7.0.2004",
+    about: "check_array_destructure: the whole pattern is marked without its annotation, where a comment doesn't apply",
+    config: rules(["typescript"], { "typescript/no-unsafe-assignment": "error" }),
+    typed: true,
+    files: {
+      "a.ts": lines(
+        `declare const xs: any[];`,
+        `export const [a]: any[] = xs;`,
+        `export const [b]: unknown[] = xs;`,
+        `export const [c]: /* oxlint-disable typescript/no-unsafe-assignment */ any[] = xs;`,
+        `/* oxlint-enable typescript/no-unsafe-assignment */`,
+        `export function f([p]: any[] = xs) { return p; }`,
+        `export function g([q]: /* oxlint-disable typescript/no-unsafe-assignment */ any[] = xs) { return q; }`,
+        `/* oxlint-enable typescript/no-unsafe-assignment */`,
+        `export const [e]: string[] = ["e"];`,
+      ),
+    },
+  },
+  {
+    name: "no-unsafe-assignment/a-shorthand-default-outside-a-pattern",
+    tsgolint: "7.0.2004",
+    about: "check_property: in a `for` head or left of a default, tsgolint checks a shorthand name as a value",
+    config: rules(["typescript"], { "typescript/no-unsafe-assignment": "error" }),
+    typed: true,
+    files: {
+      "a.ts": lines(
+        `declare const d: { v: number };`,
+        `declare const n: { c: { v: number } };`,
+        `declare const arr: { v: number }[];`,
+        `declare const xs: { v: number }[];`,
+        `declare const o: Record<string, { v: number }>;`,
+        `declare const w: any;`,
+        `declare let v: any;`,
+        `declare let m: number;`,
+        `let u;`,
+        `for ({ v } of xs) {}`,
+        `for ({ v = 1 } of xs) {}`,
+        `for ({ v = 1 } in o) {}`,
+        `for ([{ v = 1 }] of [xs]) {}`,
+        `for ({ p: { v = 1 } } of [{ p: d }]) {}`,
+        `({ c: { v = 1 } = d } = n);`,
+        `[{ v = 1 } = d] = arr;`,
+        `for ({ u = 1 } of [{ u: 1 }]) {}`,
+        `for ({ v = w } of xs) {}`,
+        `for ({ m = 1 } of [{ m: 1 }]) {}`,
+        `for ({ v = 1, m: m = 1 } of [{ m: 1, v: 1 }]) {}`,
+        `for ({ m: m = 1, v = 1 } of [{ m: 1, v: 1 }]) {}`,
+        `for ({ v = /* oxlint-disable typescript/no-unsafe-assignment */ 1 } of xs) {}`,
+        `/* oxlint-enable typescript/no-unsafe-assignment */`,
+        `for ({ /* oxlint-disable typescript/no-unsafe-assignment */ v /* oxlint-enable typescript/no-unsafe-assignment */ = 1 } of xs) {}`,
+        `// oxlint-disable-next-line typescript/no-unsafe-assignment`,
+        `for ({ v = 1 } of xs) {}`,
+        `export { v, u, m };`,
+      ),
+    },
+  },
   ...tsconfigScopeProjects,
   ...codeOfPackages,
   ...asNodeResolves,
   {
     name: "types/an-alias-is-a-deferred-reference",
+    tsgolint: "7.0.2004",
     about: "is_unsafe_assignment: is_looked_into",
     config: rules(["typescript"], {
       "typescript/no-unsafe-assignment": "error",
@@ -13510,6 +14095,7 @@ const hand: Project[] = [
   },
   {
     name: "no-unsafe-type-assertion/literals-under-an-assertion",
+    tsgolint: "7.0.2004",
     about: "is_unsafe_assignment: is_looked_into; the contextual type of a literal",
     config: rules(["typescript"], { "typescript/no-unsafe-type-assertion": "error" }),
     typed: true,
@@ -13813,6 +14399,7 @@ const hand: Project[] = [
   },
   {
     name: "no-unsafe-assignment/methods-and-accessors-are-left-alone",
+    tsgolint: "7.0.2004",
     about: "check_property: PropKind::Method | Getter | Setter",
     config: rules(["typescript"], { "typescript/no-unsafe-assignment": "error" }),
     typed: true,

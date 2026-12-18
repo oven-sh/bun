@@ -578,15 +578,66 @@ impl Lockfile {
         log: &bun_ast::Log,
     ) -> LoadResult {
         let result = self.read_from_dir(dir, options, log);
-        self.finish_load(dir, result)
+        self.finish_load(dir, result, log)
     }
 
-    pub(crate) fn finish_load(&mut self, dir: Fd, result: LoadResult) -> LoadResult {
-        if matches!(result, LoadResult::Ok(_)) {
+    pub(crate) fn finish_load(
+        &mut self,
+        dir: Fd,
+        result: LoadResult,
+        log: &bun_ast::Log,
+    ) -> LoadResult {
+        if let LoadResult::Ok(ok) = &result {
+            if !self.has_distinct_name_hashes(log) {
+                let step = match ok.migrated {
+                    Migrated::None => LoadStep::ParseFile,
+                    _ => LoadStep::Migrating,
+                };
+                return LoadResultErr::of(step, BunError::InvalidLockfile, ok.format);
+            }
             self.convert_windows_paths(dir);
             self.rebase_folder_dependencies();
         }
         result
+    }
+
+    /// Most tables use the hash of a package's name as their key. Returns false, and logs an error,
+    /// if two names in the lockfile have the same hash.
+    pub(crate) fn has_distinct_name_hashes(&self, log: &bun_ast::Log) -> bool {
+        let buf = self.buffers.string_bytes.as_slice();
+        let mut names: BunHashMap<PackageNameHash, SemverString, IdentityContext<PackageNameHash>> =
+            BunHashMap::default();
+        let mut is_distinct = |name: SemverString| {
+            let name_hash = Semver::string::Builder::string_hash(name.slice(buf));
+            let first = *names.entry(name_hash).or_insert(name);
+            if first.eql(name, buf, buf) {
+                return true;
+            }
+            log.add_error_fmt(
+                None,
+                bun_ast::Loc::EMPTY,
+                format_args!(
+                    "\"{}\" and \"{}\" can't be in the same lockfile, because their names have the same hash",
+                    bun_core::fmt::escape_control_chars(first.slice(buf)),
+                    bun_core::fmt::escape_control_chars(name.slice(buf)),
+                ),
+            );
+            false
+        };
+        if !(self.packages.items_name().iter()).all(|&name| is_distinct(name)) {
+            return false;
+        }
+        (self.buffers.dependencies.iter())
+            .chain(self.overrides.values())
+            .all(|dependency| {
+                let package_name = match &dependency.version.value {
+                    dependency::Value::Npm(npm) => npm.name,
+                    dependency::Value::DistTag(dist_tag) => dist_tag.name,
+                    _ => dependency.name,
+                };
+                is_distinct(dependency.name)
+                    && (package_name.eql(dependency.name, buf, buf) || is_distinct(package_name))
+            })
     }
 
     fn read_from_dir(
@@ -2647,9 +2698,11 @@ impl Lockfile {
 
         if let MapEntry::Occupied(same_name) = &entry {
             let resolutions = self.packages.items_resolution();
-            if let Some(&existing_id) = (same_name.get().as_slice().iter())
-                .find(|&&id| pkg.resolution.eql(&resolutions[id], buf, buf))
-            {
+            let names = self.packages.items_name();
+            // `has_distinct_name_hashes` has to see both names.
+            if let Some(&existing_id) = (same_name.get().as_slice().iter()).find(|&&id| {
+                pkg.resolution.eql(&resolutions[id], buf, buf) && pkg.name.eql(names[id], buf, buf)
+            }) {
                 pkg.meta.id = existing_id;
                 return Ok(existing_id);
             }

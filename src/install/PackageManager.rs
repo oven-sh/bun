@@ -1034,7 +1034,7 @@ impl PackageManager {
         let result = self.lockfile.load_from_dir(dir, Some(&self.options), log);
         if let (lockfile::LoadResult::NotFound, Some(manifest_source)) = (&result, migrate) {
             let result = detect_and_load_other_lockfile(self, dir, dir_path, log, manifest_source);
-            return self.lockfile.finish_load(dir, result);
+            return self.lockfile.finish_load(dir, result, log);
         }
         result
     }

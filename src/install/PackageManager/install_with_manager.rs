@@ -102,6 +102,13 @@ pub fn install_with_manager(
     // `Lockfile::get_package_id` can tell loaded pins apart from packages
     // appended by manifest fetches in this resolve session.
     manager.lockfile.mark_loaded_packages()?;
+    let loaded_rows = match &load_result {
+        lockfile::LoadResult::Ok(_) => (
+            manager.lockfile.packages.len(),
+            manager.lockfile.buffers.dependencies.len(),
+        ),
+        _ => (0, 0),
+    };
     manager.held_messages = Some(Vec::new());
     // The other commands compare the lockfile when they are done, because a version that they move
     // a dependency to can still be dropped.
@@ -609,6 +616,16 @@ pub fn install_with_manager(
             &mut NamedUpdates::default(),
             None,
         )?;
+    }
+
+    // What was loaded has been checked already.
+    if (
+        manager.lockfile.packages.len(),
+        manager.lockfile.buffers.dependencies.len(),
+    ) != loaded_rows
+        && !manager.lockfile.has_distinct_name_hashes(manager.log)
+    {
+        manager.crash();
     }
 
     // With `--depth 0`, a transitive dependency that shared the old package with a moved dependency

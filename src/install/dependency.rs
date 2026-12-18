@@ -194,7 +194,7 @@ impl DependencyExt for Dependency {
 
     fn eql(&self, b: &Dependency, lhs_buf: &[u8], rhs_buf: &[u8]) -> bool {
         self.name_hash == b.name_hash
-            && self.name.len() == b.name.len()
+            && self.name.eql(b.name, lhs_buf, rhs_buf)
             && self.version.eql(&b.version, lhs_buf, rhs_buf)
     }
     /// Compat: dependents call `Dependency::parse` as an associated fn;
@@ -257,8 +257,12 @@ pub(crate) fn to_dependency(this: External, ctx: &mut Context<'_>) -> Dependency
     let name = String {
         bytes: bytes_at(&this, 0),
     };
-    // SAFETY: same-size POD bitcast
-    let name_hash: u64 = u64::from_ne_bytes(bytes_at(&this, 8));
+    // The hash is derived from the name. Only a name that is missing keeps the stored one.
+    let name_hash = match name.slice(ctx.buffer) {
+        // SAFETY: same-size POD bitcast
+        b"" => u64::from_ne_bytes(bytes_at(&this, 8)),
+        name => bun_semver::string::Builder::string_hash(name),
+    };
     Dependency {
         name,
         name_hash,

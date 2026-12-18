@@ -149,10 +149,13 @@ fn read_contained_package_json(package_dir: &[u8], folder: &[u8]) -> bun_sys::Ma
 impl PackageManager {
     /// Appends `package` and queues its dependencies, or reuses one of its name and resolution.
     fn append_extracted_package(&mut self, mut package: Package, data: &ExtractData) -> Package {
-        if let Some(existing_id) =
-            self.lockfile
-                .get_package_id(package.name_hash, None, &package.resolution)
-        {
+        let existing = (self.lockfile)
+            .get_package_id(package.name_hash, None, &package.resolution)
+            .filter(|&id| {
+                let buf = self.lockfile.buffers.string_bytes.as_slice();
+                (self.lockfile.packages.items_name()[id]).eql(package.name, buf, buf)
+            });
+        if let Some(existing_id) = existing {
             let mut existing = *self.lockfile.packages.get(existing_id.index());
             let from_lockfile = existing_id < self.lockfile.loaded_package_count;
             let moved = match existing.resolution.tag {

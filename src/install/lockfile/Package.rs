@@ -639,7 +639,12 @@ impl Package<u64> {
                             .iter()
                             .enumerate()
                         {
-                            if dependency.name_hash == key.hash {
+                            if dependency.name_hash == key.hash
+                                && dependency
+                                    .name
+                                    .slice(string_builder.string_bytes.as_slice())
+                                    == key.slice(&manifest.string_buf)
+                            {
                                 if group == DependencyGroup::Optional {
                                     duplicate_at = Some(j);
                                     break;
@@ -1824,7 +1829,11 @@ impl Diff {
         from.ids().find_map(|from_i| {
             let from_dep = &lockfile.buffers.dependencies[from_i];
             let locked = lockfile.buffers.resolutions[from_i];
-            if from_dep.name_hash != to_dep.name_hash || from_dep.behavior != to_dep.behavior {
+            let buf = lockfile.buffers.string_bytes.as_slice();
+            if from_dep.name_hash != to_dep.name_hash
+                || from_dep.behavior != to_dep.behavior
+                || !from_dep.name.eql(to_dep.name, buf, buf)
+            {
                 return None;
             }
             (locked.within(lockfile.packages.items_resolution()))
@@ -2411,7 +2420,11 @@ impl Package<u64> {
             let entry = duplicate_checker_map.entry(external_alias.hash);
             if let zig_hash_map::MapEntry::Occupied(original) = &entry {
                 // duplicate dependencies are allowed in optionalDependencies
-                if group == DependencyGroup::Optional {
+                if group == DependencyGroup::Optional
+                    && (package_dependencies.iter())
+                        .filter(|dep| dep.name_hash == this_dep.name_hash)
+                        .all(|dep| dep.name.eql(this_dep.name, buf, buf))
+                {
                     for package_dep in package_dependencies.iter_mut() {
                         if package_dep.name_hash == this_dep.name_hash
                             && !package_dep.behavior.is_workspace()

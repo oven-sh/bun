@@ -465,6 +465,7 @@ pub(crate) fn edit_update_entries(
                 && workspace_deps.iter().any(|row| {
                     row.behavior.is_peer()
                         && row.name_hash == workspace_dep.name_hash
+                        && row.name.eql(workspace_dep.name, string_buf, string_buf)
                         && row.version.try_npm().is_some_and(|npm_version| {
                             npm_version
                                 .version

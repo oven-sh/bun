@@ -1409,6 +1409,7 @@ fn negation_reaches_below(pattern: &Pattern<'_>, dir_rel: &[u8]) -> bool {
 /// Everything `bun pm pack` would put in the tarball besides package.json: bins, then either the `files` list or
 /// the whole tree minus ignores. Shared with `bun pm diff`, whose local side is "what would be published".
 /// `root_path` is the path `root_dir` was opened from.
+#[optimize(size)]
 pub(crate) fn published_files(
     root_dir: &Dir,
     root_path: &[u8],

@@ -1,12 +1,35 @@
 // CommonJS files run in the order in which the import statements stand, like in Node.js, however long each takes to transpile.
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 
 // Transpiling this takes longer than loading every other file here.
 const long = Array.from({ length: 6000 }, (_, i) => `function f${i}(a, b) { return a * ${i} + b; }`).join("\n");
 const says = (name: string) => `console.log("${name}"); exports.value = "${name}";\n`;
 
+// The loader can have the text of b.cjs before a.cjs runs, which takes it out of require.cache, as tests do to load a module again.
+const usesB = { "b.cjs": says("b"), "module.mjs": `import b from "./b.cjs"; console.log(b.value + b.value);` };
+const idOfB = `const id = require.resolve("./b.cjs");`;
+const replacesB = `${idOfB} require.cache[id] = { id, filename: id, loaded: true, exports: { value: "other" } };`;
+const programsThatTakeBOut: [title: string, files: Record<string, string>, printed: string][] = [
+  ["deletes it", { ...usesB, "a.cjs": says("a") + `delete require.cache[require.resolve("./b.cjs")];` }, "a b bb"],
+  ["replaces it", { ...usesB, "a.cjs": says("a") + replacesB }, "a b bb"],
+  ["deletes it after a require()", { ...usesB, "a.cjs": says("a") + `${idOfB} require(id); delete require.cache[id];` }, "a b b bb"],
+  [
+    "failed to require() it",
+    {
+      ...usesB,
+      "a.cjs": says("a") + `globalThis.fails = true; try { require("./b.cjs"); } catch {} globalThis.fails = false;`,
+      "b.cjs": `if (globalThis.fails) throw new Error();` + says("b"),
+    },
+    "a b bb",
+  ],
+].flatMap(([title, files, printed]) => [
+  [`behind one that ${title}`, { ...files, "main.mjs": `import "./a.cjs"; ${files["module.mjs"]}` }, printed],
+  [`below a module behind one that ${title}`, { ...files, "main.mjs": `import "./a.cjs"; import "./module.mjs";` }, printed],
+]);
+
 const programs: [title: string, files: Record<string, string>, printed: string][] = [
+  ...programsThatTakeBOut,
   [
     "two files",
     { "main.mjs": `import "./a.cjs"; import "./b.cjs";`, "a.cjs": says("a") + long, "b.cjs": says("b") },
@@ -247,6 +270,20 @@ test.concurrent.each(["cjs", "mjs", "[cm]js"])("a plugin loads the files: %s", a
   expect(result).toEqual({ stdout: "a b c d e", stderr: "", exitCode: 0 });
 });
 
+test.concurrent.each(programsThatTakeBOut)("a plugin loads a file %s", async (_, files, printed) => {
+  const plugin = `
+    const { readFileSync } = require("fs");
+    Bun.plugin({
+      name: "reads",
+      setup(build) {
+        build.onLoad({ filter: /\\.cjs$/ }, ({ path }) => ({ contents: readFileSync(path, "utf8"), loader: "js" }));
+      },
+    });
+  `;
+  const result = await run(["--preload", "./plugin.js", "main.mjs"], { ...files, "plugin.js": plugin });
+  expect(result).toEqual({ stdout: printed, stderr: "", exitCode: 0 });
+});
+
 test.concurrent("a plugin imports a module while a file is asked for", async () => {
   const files = {
     "plugin.js": `
@@ -280,5 +317,20 @@ test.concurrent("the test files of a run with --isolate", async () => {
   expect({ printed: stdout.replace(/^bun test \S+ \S+ /, "").split(/\s+/), exitCode }).toEqual({
     printed: ["a", "b", "a", "b"],
     exitCode: 0,
+  });
+});
+
+describe.concurrent.each(["--isolate", "--isolate=modules", "--parallel=1"])("%s", flag => {
+  test.each(programsThatTakeBOut)("every test file gets a file %s", async (_, files, printed) => {
+    const testFile = `import "./main.mjs"; import { test } from "bun:test"; test("runs", () => {});`;
+    const tests = { "1.test.mjs": testFile, "2.test.mjs": testFile };
+    const { stdout, stderr, exitCode } = await run(["test", flag], { ...files, ...tests });
+    // With --isolate=modules each test file has a module graph of its own, which doesn't keep the order. Then b.cjs can run before a.cjs.
+    const shown = flag === "--isolate=modules" ? /^bb$/ : /^(a|b|bb)$/;
+    const words = (text: string) => text.split(/\s+/).filter(word => shown.test(word));
+    expect({ printed: words(`${stdout}\n${stderr}`), exitCode }).toEqual({
+      printed: words(`${printed} ${printed}`),
+      exitCode: 0,
+    });
   });
 });

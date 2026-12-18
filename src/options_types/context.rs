@@ -159,8 +159,10 @@ pub struct BundlerOptions {
     pub compile_exec_argv: Option<Box<[u8]>>,
     pub compile_autoload_dotenv: bool,
     pub compile_autoload_bunfig: bool,
-    pub compile_autoload_tsconfig: bool,
-    pub compile_autoload_package_json: bool,
+    /// `None`: only with `--aot-allow-code-from-disk`.
+    pub compile_autoload_tsconfig: Option<bool>,
+    /// `None`: only with `--aot-allow-code-from-disk`.
+    pub compile_autoload_package_json: Option<bool>,
     pub compile_executable_path: Option<Box<[u8]>>,
     /// `--compile-jit-policy`: JSC tier-up threshold scale baked into the executable (1 = normal).
     pub compile_jit_policy: f32,
@@ -232,8 +234,8 @@ impl Default for BundlerOptions {
             compile_exec_argv: None,
             compile_autoload_dotenv: true,
             compile_autoload_bunfig: true,
-            compile_autoload_tsconfig: false,
-            compile_autoload_package_json: false,
+            compile_autoload_tsconfig: None,
+            compile_autoload_package_json: None,
             compile_executable_path: None,
             compile_jit_policy: 1.0,
             compile_assets: Vec::new(),

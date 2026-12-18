@@ -972,10 +972,10 @@ impl BuildCommand {
                     if !ctx.bundler_options.compile_autoload_bunfig {
                         flags |= Flags::DISABLE_AUTOLOAD_BUNFIG;
                     }
-                    if !ctx.bundler_options.compile_autoload_tsconfig {
+                    if ctx.bundler_options.compile_autoload_tsconfig != Some(true) {
                         flags |= Flags::DISABLE_AUTOLOAD_TSCONFIG;
                     }
-                    if !ctx.bundler_options.compile_autoload_package_json {
+                    if ctx.bundler_options.compile_autoload_package_json != Some(true) {
                         flags |= Flags::DISABLE_AUTOLOAD_PACKAGE_JSON;
                     }
                     flags

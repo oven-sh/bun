@@ -3055,7 +3055,7 @@ fn parse_build_command_options(
                 );
                 Global::crash();
             }
-            ctx.bundler_options.compile_autoload_tsconfig = has_positive;
+            ctx.bundler_options.compile_autoload_tsconfig = Some(has_positive);
         }
     }
 
@@ -3076,7 +3076,7 @@ fn parse_build_command_options(
                 );
                 Global::crash();
             }
-            ctx.bundler_options.compile_autoload_package_json = has_positive;
+            ctx.bundler_options.compile_autoload_package_json = Some(has_positive);
         }
     }
 

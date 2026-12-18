@@ -1378,8 +1378,8 @@ interface CompileBuildOptions {
   assets?: string[]; // Files/directories to embed under import.meta.dir
   execArgv?: string[]; // Runtime arguments (process.execArgv)
   executablePath?: string; // Bun executable to use instead of downloading one for target
-  autoloadTsconfig?: boolean; // Load tsconfig.json (default: false)
-  autoloadPackageJson?: boolean; // Load package.json (default: false)
+  autoloadTsconfig?: boolean; // Load tsconfig.json (default: false, or true with aotAllowCodeFromDisk)
+  autoloadPackageJson?: boolean; // Load package.json (default: false, or true with aotAllowCodeFromDisk)
   autoloadDotenv?: boolean; // Load .env files (default: true, or false with aot)
   autoloadBunfig?: boolean; // Load bunfig.toml (default: true, or false with aot or trim)
   bytecodeOrder?: string | string[] | false | null; // Order file(s) to lay the bytecode out by (requires bytecode: true)

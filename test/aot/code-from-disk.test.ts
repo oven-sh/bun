@@ -238,6 +238,28 @@ const cases: Record<string, Case> = {
     },
     prints: `plugin: {"helper":42,"legacy":"legacy sub","settings":3,"pkg":"esm","version":"1.2.3","sub":"sub","scoped":"scoped","late":"late","required":true}\n`,
   },
+  "an executable that is told not to read package.json and tsconfig.json": {
+    program: {
+      "main.ts":
+        prelude +
+        `await shown("main of a package", () => import(at("by-main.ts")));
+        await shown("path of tsconfig.json", () => import(at("by-path.ts")));
+        await shown("index.js of a package", () => import(at("by-index.ts")));`,
+    },
+    flags: ["--no-compile-autoload-package-json", "--no-compile-autoload-tsconfig"],
+    disk: {
+      "tsconfig.json": `{ "compilerOptions": { "paths": { "@/*": ["./lib/*"] } } }`,
+      "lib/value.ts": `export default "value";`,
+      "by-main.ts": `import name from "has-main"; export default name;`,
+      "by-path.ts": `import value from "@/value"; export default value;`,
+      "by-index.ts": `import name from "has-index"; export default name;`,
+      "node_modules/has-main/package.json": `{ "name": "has-main", "main": "main.js" }`,
+      "node_modules/has-main/main.js": `module.exports = "main";`,
+      "node_modules/has-index/package.json": `{ "name": "has-index" }`,
+      "node_modules/has-index/index.js": `module.exports = "index";`,
+    },
+    prints: `main of a package: threw ResolveMessage ERR_MODULE_NOT_FOUND\npath of tsconfig.json: threw ResolveMessage ERR_MODULE_NOT_FOUND\nindex.js of a package: "index"\n`,
+  },
   "what such a file imports: built-in modules that the program uses too": {
     program: {
       "main.ts":

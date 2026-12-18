@@ -238,6 +238,8 @@ The executable doesn't read `.env` or `bunfig.toml` from the folder it runs in. 
 bun compile ./server.ts --compile-autoload-dotenv --compile-autoload-bunfig
 ```
 
+With `--aot-allow-code-from-disk`, the executable also reads the `package.json` and `tsconfig.json` files on disk, so that the code it loads finds its packages. To turn that off, pass `--no-compile-autoload-package-json` and `--no-compile-autoload-tsconfig`.
+
 To read `.env.production`, also set `NODE_ENV=production` when you run it.
 
 ## Built-in objects are read-only

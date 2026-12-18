@@ -34,7 +34,9 @@ const progressLine = /^Resolv(?:ing dependencies|ed, downloaded and extracted \[
 // Set once the repository of `git-pkg` exists.
 let insteadOf: Record<string, string> = {};
 
-async function bun(dir: string, ...args: string[]) {
+const bun = (dir: string, ...args: string[]) => bunWithStdin("ignore", dir, ...args);
+
+async function bunWithStdin(stdin: "ignore" | Blob, dir: string, ...args: string[]) {
   await using proc = Bun.spawn({
     cmd: [bunExe(), ...args],
     cwd: dir,
@@ -46,7 +48,7 @@ async function bun(dir: string, ...args: string[]) {
       BUN_INSTALL_CACHE_DIR: join(dir, ".bun-cache"),
       BUN_FEATURE_FLAG_NO_ORPHANS: undefined,
     },
-    stdin: "ignore",
+    stdin,
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -173,6 +175,60 @@ test.concurrent("overrides to npm specifier", async () => {
     node_modules/one-dep/one-dep@1.0.0"
   `);
   await expectLockfileStable(dir, await lockfile(dir));
+});
+
+describe.concurrent.each([
+  ["a range", { dependencies: { "no-deps": "^1.0.0" } }],
+  [
+    "a catalog",
+    {
+      workspaces: { packages: [], catalog: { "no-deps": "^1.0.0" } },
+      dependencies: { "no-deps": "catalog:" },
+    },
+  ],
+])("%s of a dependency that an override replaces with another package", (_, manifest) => {
+  test.each([[[]], [["no-deps"]], [["--latest"]], [["no-deps", "--latest"]], [["--recursive"]]])(
+    "bun update %j keeps it",
+    async args => {
+      const packageJson = { ...manifest, overrides: { "no-deps": "npm:a-dep@1.0.5" } };
+      const dir = await project(packageJson);
+      expect((await bun(dir, "install")).exitCode).toBe(0);
+
+      const update = await bun(dir, "update", ...args);
+      expect(update.stderr).not.toContain("error:");
+      expect(update.exitCode).toBe(0);
+      expect(await file(join(dir, "package.json")).json()).toEqual(packageJson);
+      expect(nodeModulesPackages(dir)).toBe("node_modules/no-deps/a-dep@1.0.5");
+
+      await editPackageJson(dir, pkg => delete pkg.overrides);
+      const { stderr, exitCode } = await bun(dir, "install");
+      expect(stderr).not.toContain("error:");
+      expect(nodeModulesPackages(dir)).toBe("node_modules/no-deps/no-deps@1.1.0");
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  test("bun update --interactive leaves it out", async () => {
+    const packageJson = {
+      ...manifest,
+      dependencies: { ...manifest.dependencies, "what-bin": "1.0.0" },
+      overrides: { "no-deps": "npm:a-dep@1.0.5" },
+    };
+    const dir = await project(packageJson);
+    expect((await bun(dir, "install")).exitCode).toBe(0);
+
+    // "a" selects every row and Enter confirms.
+    const update = await bunWithStdin(new Blob(["a\r"]), dir, "update", "--interactive");
+    expect(update.stderr).not.toContain("error:");
+    expect(await file(join(dir, "package.json")).json()).toEqual({
+      ...packageJson,
+      dependencies: { ...packageJson.dependencies, "what-bin": "1.5.0" },
+    });
+    expect(nodeModulesPackages(dir)).toBe(
+      ["node_modules/no-deps/a-dep@1.0.5", "node_modules/what-bin/what-bin@1.5.0"].join("\n"),
+    );
+    expect(update.exitCode).toBe(0);
+  });
 });
 
 test.concurrent("changing overrides makes the lockfile changed, prevent frozen install", async () => {

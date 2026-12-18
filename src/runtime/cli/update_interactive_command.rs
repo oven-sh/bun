@@ -624,6 +624,10 @@ impl UpdateInteractiveCommand {
             if !selects(groups, dep.behavior) {
                 continue;
             }
+            // The versions of the other package say nothing about the declared range.
+            if declared.installs_another_package(row, &manager.lockfile) {
+                continue;
+            }
             let resolution = manager.lockfile.packages.items_resolution()[package_id];
 
             let name_slice = dep.name.slice(json_buf);

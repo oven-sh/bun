@@ -178,6 +178,7 @@ pub(crate) fn select_packages(
             bun_sys::Fd::invalid(),
             None,
             IncludeScripts::IncludeScripts,
+            None,
         ) else {
             bun_core::warn!(
                 "Failed to read {}, skipping this workspace package\n",

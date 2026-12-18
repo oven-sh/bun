@@ -1233,6 +1233,12 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                 }
                 // 3. relative protocols (file:, portal:, link:) are keyed per declaring package
                 if let (None, Some(owner)) = (found, &owner_locator) {
+                    // yarn binds a catalog's range to the root workspace
+                    let owner = if catalog_range.is_some() {
+                        &root_locator
+                    } else {
+                        owner
+                    };
                     let rewritten_from = range_before_rewrite(literal);
                     found = core::iter::once(literal)
                         .chain(rewritten_from.as_deref())

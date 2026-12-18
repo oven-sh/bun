@@ -743,9 +743,6 @@ impl VMHolder {
 #[thread_local]
 pub static IS_MAIN_THREAD_VM: Cell<bool> = Cell::new(false);
 
-/// The hot reloads of the program, counted for the VM that runs its macros on another thread.
-static HOT_RELOADS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
 static IS_SMOL_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 #[inline]
@@ -1668,26 +1665,6 @@ impl VirtualMachine {
         bun_analytics::features::macros.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         // The threads of the pool can all be waiting for a macro.
         self.transpiler_store.enabled.set(false);
-        let reloads = HOT_RELOADS.load(core::sync::atomic::Ordering::Relaxed);
-        self.hot_reload_counter.set(reloads);
-    }
-
-    /// For the VM that runs macros, before it calls one. The files that it loads are added to `watcher`, and after a hot reload of the
-    /// program it loads them again.
-    pub fn follow_program(
-        &self,
-        watcher: Option<std::sync::Arc<bun_watcher::Watcher>>,
-    ) -> JsResult<()> {
-        debug_assert!(self.runs_macros());
-        if watcher.is_some() {
-            self.transpiler.with_mut(|t| t.resolver.watcher = watcher);
-        }
-        let reloads = HOT_RELOADS.load(core::sync::atomic::Ordering::Relaxed);
-        if self.hot_reload_counter.replace(reloads) != reloads {
-            self.macros.with_mut(|macros| macros.clear());
-            self.global().reload()?;
-        }
-        Ok(())
     }
 
     pub fn runs_macros(&self) -> bool {
@@ -1764,15 +1741,6 @@ impl VirtualMachine {
         let specifier = bun_core::StringView::from_bytes(specifier);
         jsc::JSModuleLoader::load_and_evaluate_module(self.global(), &specifier)
             .ok_or(crate::CrateError::JSError)
-    }
-
-    /// For the VM that runs macros, the one of the program.
-    pub fn watcher(&self) -> Option<&std::sync::Arc<bun_watcher::Watcher>> {
-        match self.runs_macros() {
-            true => (self.transpiler.get_if_made())
-                .and_then(|transpiler| transpiler.resolver.watcher.as_ref()),
-            false => self.bun_watcher.get().as_deref(),
-        }
     }
 
     pub fn is_watcher_enabled(&self) -> bool {
@@ -4269,7 +4237,6 @@ impl VirtualMachine {
         };
         (runtime_hooks().end_hot_run_timers)(self, cancel);
         self.hot_reload_counter.update(|n| n + 1);
-        HOT_RELOADS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         // The first load has yet to start.
         if (self.debugger.get()).is_some_and(|it| it.must_block_until_connected.get()) {
             return;

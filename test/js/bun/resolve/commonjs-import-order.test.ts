@@ -169,9 +169,12 @@ const programs: [title: string, files: Record<string, string>, printed: string][
       "main.mjs": `await Promise.all([import("./first.mjs").catch(() => {}), import("./missing.mjs").catch(() => {}), import("./second.mjs")]);`,
       "first.mjs": `import "./broken.mjs"; import "./polyfill.cjs"; import "./last.cjs";`,
       "missing.mjs": `import "./not-there.cjs"; import "./polyfill.cjs";`,
-      "second.mjs": `import "./polyfill.cjs"; import "./library.cjs";
+      "second.mjs":
+        `import "./polyfill.cjs"; import "./library.cjs";
 ` + long,
-      "broken.mjs": long + `
+      "broken.mjs":
+        long +
+        `
 let let = ;`,
       "polyfill.cjs": says("polyfill"),
       "library.cjs": says("library"),

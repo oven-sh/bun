@@ -627,20 +627,24 @@ fn build_program(
 /// The files whose bytes the executable holds, by their paths from the working directory, with their sizes.
 fn list_sources(output_files: &[OutputFile], working_directory: &[u8]) -> Vec<(Vec<u8>, u64)> {
     let mut sources = Vec::new();
-    let mut add = |path: &[u8]| {
-        if let Ok(stat) = bun_sys::stat(&ZBox::from_bytes(path)) {
+    let mut add = |path: &[u8], size: Option<usize>| {
+        let stat = bun_sys::stat(&ZBox::from_bytes(path));
+        let stated = stat.ok().map(|it| it.st_size as u64);
+        if let Some(size) = stated.or_else(|| size.map(|it| it as u64)) {
             let name = Path::relative(working_directory, path).into_portable();
-            sources.push((name.to_vec(), stat.st_size as u64));
+            sources.push((name.to_vec(), size));
         }
     };
     let assets = output_files.iter();
     let assets = assets.filter(|it| it.output_kind == options::OutputKind::Asset);
     for file in assets.filter(|it| !it.src_path.is_empty()) {
         let path = Path::resolve(&[working_directory, &file.src_path]).to_vec();
-        add(&path);
+        // It may be gone by now. A path that isn't whole may be a name that a plugin gave.
+        let size = bun_paths::is_absolute(&file.src_path).then_some(file.size);
+        add(&path, size);
         if file.value.as_slice().starts_with(b"SQLite format 3\0") {
             // `read_database_with_log`
-            add(&[&path[..], b"-wal"].concat());
+            add(&[&path[..], b"-wal"].concat(), None);
         }
     }
     sources

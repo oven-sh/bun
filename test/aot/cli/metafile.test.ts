@@ -269,6 +269,30 @@ if (settings.level === "high") console.log("high");
             }),
             listed: ["flag.mjs", "name.mjs", "settings.json"],
           },
+          "a variable of an .env file that the build replaces by its value": {
+            files: () => ({
+              "main.mjs": "console.log(process.env.PUBLIC_NAME);\n",
+              ".env": "PUBLIC_NAME=name\n",
+              ".env.local": "OTHER=other\n",
+            }),
+            flags: ["--env=PUBLIC_*"],
+            listed: [".env"],
+            notListed: [".env.local"],
+          },
+          "an .env file whose variables are read at run time": {
+            files: () => ({ "main.mjs": "console.log(process.env.PUBLIC_NAME);\n", ".env": "PUBLIC_NAME=name\n" }),
+            listed: [],
+            notListed: [".env"],
+          },
+          "a define of bunfig.toml": {
+            files: () => ({ "main.mjs": "console.log(NAME);\n", "bunfig.toml": `[define]\nNAME = "'name'"\n` }),
+            listed: ["bunfig.toml"],
+          },
+          "a bunfig.toml without a define": {
+            files: () => ({ "main.mjs": "console.log(1);\n", "bunfig.toml": `telemetry = false\n` }),
+            listed: [],
+            notListed: ["bunfig.toml"],
+          },
           "a module that is left out and loads nothing": {
             files: () => ({ "main.mjs": unused, "unused.mjs": "console.log(2);\n" }),
             listed: [],
@@ -283,12 +307,26 @@ if (settings.level === "high") console.log("high");
           const folder = realpathSync(String(dir));
           const written = files(folder.replaceAll("\\", "/"));
           for (const [path, contents] of Object.entries(written)) await Bun.write(join(folder, path), contents);
-          const build = ["build", "--compile", "--aot", "--metafile=meta.json", ...flags, "main.mjs", "--outfile", "app"];
+          const build = [
+            "build",
+            "--compile",
+            "--aot",
+            "--metafile=meta.json",
+            ...flags,
+            "main.mjs",
+            "--outfile",
+            "app",
+          ];
           built(await bun(folder, ...build));
           const { inputs, outputs } = read(join(folder, "meta.json"));
           const [output] = Object.values(outputs);
           const all = ["main.mjs", ...listed];
-          expected[name] = { missing: [], notInOutput: [], tooMany: [], bytes: listed.map(path => written[path].length) };
+          expected[name] = {
+            missing: [],
+            notInOutput: [],
+            tooMany: [],
+            bytes: listed.map(path => written[path].length),
+          };
           found[name] = {
             missing: all.filter(path => !(path in inputs)),
             notInOutput: all.filter(path => !(path in output.inputs)),

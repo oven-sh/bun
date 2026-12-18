@@ -32,6 +32,8 @@ use bun_resolver::package_names::{
 use bun_sema_driver::Libs;
 use bun_sort::SharedSort;
 use core::ptr::NonNull;
+
+use crate::defines::env_to_inline;
 pub use database_log::read_database_with_log;
 pub use metafile::{MetafileFiles, MetafileOutput, write_metafile, write_metafile_files};
 pub use options::expand_entry_points;
@@ -117,6 +119,32 @@ pub struct AotBuildFailure {
     pub statistics: Statistics,
 }
 
+/// The bunfig.toml files with a `define` and the `.env` files with a variable that the build replaces by its value, by their paths from the
+/// working directory, with their sizes.
+fn list_settings_files(
+    transpiler: &Transpiler<'_>,
+    files_with_defines: &[Box<[u8]>],
+) -> Vec<(Vec<u8>, u64)> {
+    let env = &transpiler.options.env;
+    let mut files = transpiler.env().loaded_files();
+    files.retain(|file| {
+        let mut of_file = bun_dotenv::Loader::init();
+        of_file.quiet = true;
+        let is_loaded = of_file.load_from_cwd(core::slice::from_ref(file), true);
+        is_loaded.is_ok() && !env_to_inline(&of_file, env.behavior, &env.prefix).is_empty()
+    });
+    files.extend_from_slice(files_with_defines);
+    let working_directory = crate::bun_fs::FileSystem::get().top_level_dir();
+    let working_directory = bun_paths::without_trailing_sep(working_directory);
+    let files = files.iter().filter_map(|file| {
+        let path = bun_paths::Path::resolve(&[working_directory, file]).to_vec();
+        let stat = bun_sys::stat(&bun_core::ZBox::from_bytes(&path)).ok()?;
+        let name = bun_paths::Path::relative(working_directory, &path).into_portable();
+        Some((name.to_vec(), stat.st_size as u64))
+    });
+    files.collect()
+}
+
 pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailure> {
     let AotBuildRequest {
         transpiler,
@@ -136,6 +164,10 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         typescript_libs,
     } = request;
     let log = transpiler.log();
+    let settings_files = match transpiler.options.metafile {
+        true => list_settings_files(transpiler, &aot.files_with_defines),
+        false => Vec::new(),
+    };
 
     if let Some(outfile) = outfile {
         transpiler.resolver.pass_over_outfile(outfile);
@@ -303,6 +335,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             let mut build = output::finish_build(compilation, &names, embedded);
             if let Some(modules) = &mut build.modules {
                 metafile::add_inputs_of_pages(modules, inputs_of_pages);
+                modules.add_files(settings_files);
             }
             build.is_source_replaced = is_source_replaced;
             build.package_names = package_names;

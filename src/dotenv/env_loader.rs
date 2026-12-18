@@ -715,6 +715,15 @@ impl Loader {
         zstr!(".env.test.local"),
     ];
 
+    /// The paths of the files that were looked for, from the working directory.
+    pub fn loaded_files(&self) -> Vec<Box<[u8]>> {
+        let default_files = self.default_files_loaded.iter();
+        let default_files = default_files.map(|it| Box::from(it.name()));
+        default_files
+            .chain(self.custom_files_loaded.keys().iter().cloned())
+            .collect()
+    }
+
     fn loaded_count(&self) -> usize {
         self.default_files_loaded.len() + self.custom_files_loaded.count()
     }

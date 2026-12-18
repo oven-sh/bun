@@ -319,6 +319,12 @@ impl<'a, const PATH_STYLE: IteratorPathStyle> Iterator<'a, PATH_STYLE> {
     }
 }
 
+#[cold]
+fn crash_on_long_path() -> ! {
+    Output::err_generic("Lockfile is malformed (dependency path is too long)", ());
+    bun_core::Global::crash();
+}
+
 /// Returns relative path and the depth of the tree
 pub(crate) fn relative_path_and_depth<'b, const PATH_STYLE: IteratorPathStyle>(
     trees: &IdSlice<Id, Tree>,
@@ -343,7 +349,7 @@ pub(crate) fn relative_path_and_depth<'b, const PATH_STYLE: IteratorPathStyle>(
         let mut id = tree_id;
         while let Some(parent) = trees[id].parent() {
             if ids.len() == ids.capacity() {
-                return (path, 0);
+                crash_on_long_path();
             }
             ids.unfilled().append(&[id]);
             id = parent;
@@ -395,8 +401,7 @@ pub(crate) fn relative_path_and_depth<'b, const PATH_STYLE: IteratorPathStyle>(
                 path.push(b"node_modules");
             }
             if path.len() >= MAX_PATH_BYTES {
-                Output::err_generic("Lockfile is malformed (dependency path is too long)", ());
-                bun_core::Global::crash();
+                crash_on_long_path();
             }
         }
     }
@@ -1553,6 +1558,14 @@ impl Tree {
                 }
                 HoistDependencyResult::Contested { id, pkg_id } => {
                     builder.contested.insert((id, dependency.name_hash), ());
+                    // The tarball that ships the row ships the whole place.
+                    let shipped_row = (builder.placed.get(&(id, dependency.name_hash)).copied())
+                        .filter(|&row| builder.shipped_rows.contains_key(&(id, row)));
+                    if shipped_row.is_some() {
+                        builder.shipped_rows.insert((id, dep_id), ());
+                    }
+                    let is_bundled =
+                        shipped_row.is_some_and(|row| dependencies[row].behavior.is_bundled());
                     // The dependency gets no row but still gets a tree, so its own dependencies are
                     // placed in case `keep_linked_rows` picks it.
                     if builder.contested_rows.insert((id, dep_id), ()).is_none()
@@ -1563,7 +1576,7 @@ impl Tree {
                                 parent: id,
                                 dependency_id: dep_id,
                             },
-                            hoist_root_id,
+                            hoist_root_id: if is_bundled { id } else { hoist_root_id },
                         })?;
                     }
                 }

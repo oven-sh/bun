@@ -835,10 +835,7 @@ impl ProgramInputs {
 
 /// The file of a program in which no other file is type checked. `None` in a build, where several tasks ask about a file.
 pub(crate) fn only_checked_file(files: &Files<'_>) -> Option<FileId> {
-    // A file has the same errors with and without path arguments, so the roots that those leave unread count too.
-    let has_other_root =
-        (files.options.roots_read_when_named.iter()).any(|it| !it.ends_with(b".json"));
-    if has_other_root || files.is_compile_build() {
+    if files.is_compile_build() {
         return None;
     }
     let mut checked = (0..files.modules.len() as u32).map(FileId).filter(|&file| {

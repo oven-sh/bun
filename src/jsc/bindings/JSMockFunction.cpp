@@ -456,6 +456,8 @@ public:
     bool isSpy { false };
     // `prototype` is still the CustomValue shared by all mocks, which creates the object on first read.
     bool hasLazyPrototype { true };
+    // `new` has run an implementation, so instances may inherit its methods through `prototype`.
+    bool hasInstances { false };
     // Preloads and their beforeAll() hooks run once for all test files, so the end of a test file leaves it alone.
     bool isMadeByPreload { false };
 
@@ -464,6 +466,8 @@ public:
     static constexpr unsigned SpyAttributeAccessor = 1 << 29;
     // isOpaqueProperty() was true at install time, so restore the same way.
     static constexpr unsigned SpyAttributeOpaque = 1 << 28;
+    // The target only inherited the property, so restoring deletes the spy.
+    static constexpr unsigned SpyAttributeInherited = 1 << 27;
 
     JSString* jsName()
     {
@@ -826,7 +830,7 @@ public:
     {
         auto& vm = this->vm();
         auto scope = DECLARE_THROW_SCOPE(vm);
-        if (this->isAutomock)
+        if (this->isAutomock || (!constructor && this->hasInstances))
             return;
         if (this->hasLazyPrototype)
             this->materializePrototype(vm);
@@ -868,10 +872,39 @@ public:
         return getter && getter->boundThis() == this;
     }
 
-    // `original` is getOwnPropertyStorage() of the replaced property, or empty if the target had no own one.
+    // `original` is getOwnPropertyStorage() of the replaced property, or the inherited value with SpyAttributeInherited.
+    // It's empty if the target had no such property.
     void didInstall(JSObject* target, const Identifier& key, JSValue original, unsigned attributes);
 
     bool isRestoredSpy() const { return isSpy && !m_spyTarget; }
+
+    // Makes a spy do what it did when it was made. Runs no script, so call updatePrototype() afterwards.
+    void undoConfigurationOfSpy()
+    {
+        m_configuration.implementation.clear();
+        m_configuration.fallbackImplmentation.clear();
+        m_configuration.tail.clear();
+        m_configuration.mockName.clear();
+        if (JSValue value = m_spiedImplementation.get())
+            setFallbackImplementation(m_spiedImplementationKind, value);
+        leave(List::Configured);
+    }
+
+    // What to put on a property in place of `value`, which may be a spy that has been restored since it was read from there.
+    // Empty if that isn't known, or if the target had no such property, which sets `wasMissing`.
+    static JSValue originalOfRestoredSpy(JSValue value, bool* wasMissing)
+    {
+        while (auto* spy = value ? dynamicDowncast<JSMockFunction>(value) : nullptr) {
+            if (!spy->isRestoredSpy())
+                return value;
+            value = spy->m_spyOriginal.get();
+        }
+        if (wasMissing)
+            *wasMissing = !value;
+        // Not a value that script can see.
+        bool isAccessor = value && value.isCell() && (value.asCell()->type() == GetterSetterType || value.asCell()->type() == CustomGetterSetterType);
+        return isAccessor ? JSValue() : value;
+    }
 
     // Puts the spied-on property back as it was; that can throw (a module namespace export, an indexed slot).
     void clearSpy(JSGlobalObject* globalObject, bool shouldReset = true)
@@ -891,6 +924,35 @@ public:
             }
         }
         didUninstall();
+    }
+
+    // Only call this on an installed spy. False once something else has replaced or removed it.
+    bool isStillOnProperty(JSGlobalObject* globalObject)
+    {
+        auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+        // Script can't assign to an export. A module mock can, and puts the spy back when it ends.
+        if (m_spyAttributes & SpyAttributeESModuleNamespace)
+            return true;
+        JSObject* target = m_spyTarget.get();
+        if (!target)
+            return false;
+        JSC::Identifier identifier = m_spyIdentifier;
+        unsigned currentAttributes = 0;
+        JSValue current = getOwnPropertyStorage(globalObject, target, identifier, currentAttributes);
+        RETURN_IF_EXCEPTION(scope, false);
+        bool isOpaque = m_spyAttributes & SpyAttributeOpaque;
+        // A Proxy may hide from its descriptors what it defined, as happy-dom's `localStorage` does.
+        if (!current)
+            return isOpaque;
+        if (current == JSValue(this))
+            return true;
+        if (auto* accessor = tryJSDynamicCast<GetterSetter*>(current))
+            return this->isAccessorOf(accessor);
+        if (!isOpaque)
+            return false;
+        current = target->get(globalObject, identifier);
+        RETURN_IF_EXCEPTION(scope, false);
+        return current == JSValue(this);
     }
 
     static void clearAll(Zig::GlobalObject*);
@@ -958,7 +1020,7 @@ private:
     void didUninstall()
     {
         m_spyTarget.clear();
-        m_spyOriginal.clear();
+        // Keeps m_spyOriginal, see originalOfRestoredSpy().
         m_spyIdentifier = JSC::Identifier();
         m_spyAttributes = 0;
         leave(List::Spies);
@@ -990,6 +1052,8 @@ private:
         JSC::Identifier identifier = m_spyIdentifier;
         unsigned attributes = m_spyAttributes;
         bool isOpaque = attributes & SpyAttributeOpaque;
+        bool wasInherited = attributes & SpyAttributeInherited;
+        attributes &= ~(SpyAttributeAccessor | SpyAttributeOpaque | SpyAttributeInherited);
 
         if (attributes & SpyAttributeESModuleNamespace) {
             if (!original)
@@ -1011,7 +1075,7 @@ private:
             return;
         }
 
-        if (attributes & SpyAttributeAccessor) {
+        if (m_spyAttributes & SpyAttributeAccessor) {
             // Restoring the spy on the accessor's other half already put both halves back.
             unsigned currentAttributes = 0;
             JSValue current = getOwnPropertyStorage(globalObject, target, identifier, currentAttributes);
@@ -1023,15 +1087,27 @@ private:
 
         // Behind the lookup above: the global of a node:vm context asks its sandbox, which may be a Proxy.
         ThroughLockOfBuiltins throughLock(globalObject->vm(), isOpaque);
-        scope.release();
-        if (original) {
-            putOwnPropertyStorage(globalObject, target, identifier, original, attributes & ~(SpyAttributeAccessor | SpyAttributeOpaque), isOpaque);
+        if (original && !wasInherited) {
+            scope.release();
+            putOwnPropertyStorage(globalObject, target, identifier, original, attributes, isOpaque);
         } else if (!isOpaque && target->inherits<NodeVMGlobalObject>()) {
             // NodeVMGlobalObject::deleteProperty() deletes from the contextified object, where the spy never was.
+            scope.release();
             DeletePropertySlot slot;
             NodeVMGlobalObject::Base::deleteProperty(target, globalObject, identifier, slot);
-        } else {
+        } else if (!isOpaque) {
+            // The test may have frozen the object since.
+            VM::DeletePropertyModeScope deleteNonConfigurable(globalObject->vm(), VM::DeletePropertyMode::IgnoreConfigurable);
+            scope.release();
             JSCell::deleteProperty(target, globalObject, identifier);
+        } else {
+            bool isDeleted = JSCell::deleteProperty(target, globalObject, identifier);
+            RETURN_IF_EXCEPTION(scope, );
+            // The `deleteProperty` trap of a Proxy can refuse. Then leave what the target inherited in place of the spy.
+            if (isDeleted || !original)
+                return;
+            scope.release();
+            putOwnPropertyStorage(globalObject, target, identifier, original, attributes, isOpaque);
         }
     }
 
@@ -1039,6 +1115,9 @@ private:
     Configuration m_configuration;
     JSC::WriteBarrier<JSC::Unknown> m_initialImplementation;
     JSC::WriteBarrier<JSC::Unknown> m_spyOriginal;
+    // The function or value that the spy passed on at first. Not the same as m_spyOriginal, which may be an accessor.
+    JSC::WriteBarrier<JSC::Unknown> m_spiedImplementation;
+    JSMockImplementation::Kind m_spiedImplementationKind { JSMockImplementation::Kind::Call };
     JSC::Weak<JSObject> m_spyTarget;
     JSC::Identifier m_spyIdentifier;
     unsigned m_spyAttributes { 0 };
@@ -1062,6 +1141,7 @@ void JSMockFunction::visitAdditionalChildrenInGCThread(Visitor& visitor)
     visitor.append(fn->m_recorded.invocationCallOrder);
     visitor.append(fn->m_recorded.state);
     visitor.append(fn->m_spyOriginal);
+    visitor.append(fn->m_spiedImplementation);
     visitor.append(fn->prototypeMock);
     visitor.append(fn->ownPrototype);
     visitor.append(fn->ownPrototypeParent);
@@ -1166,6 +1246,10 @@ void JSMockFunction::didInstall(JSObject* target, const Identifier& key, JSValue
     m_spyAttributes = attributes;
     if (original)
         m_spyOriginal.set(vm(), this, original);
+    if (auto* spied = tryJSDynamicCast<JSMockImplementation*, Unknown>(m_configuration.fallbackImplmentation)) {
+        m_spiedImplementation.set(vm(), this, spied->underlyingValue.get());
+        m_spiedImplementationKind = spied->kind;
+    }
 }
 
 const ClassInfo JSMockFunctionPrototype::s_info = { "Mock"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSMockFunctionPrototype) };
@@ -1221,6 +1305,8 @@ void JSMockFunction::resetAll(Zig::GlobalObject* globalObject)
     forEachIn(globalObject, List::Configured, [globalObject](JSMockFunction* mock) { mock->resetConfiguration(globalObject); });
 }
 
+extern "C" void Bun__FakeTimers__takeOffStaleFakes(JSC::JSGlobalObject*);
+
 // The next test file shares the global object, so this file's spies and recorded calls have to go.
 // Configured mocks stay registered, because a module shared with the next file may own them.
 __attribute__((minsize)) void JSMockFunction::didFinishTestFile(Zig::GlobalObject* globalObject)
@@ -1229,6 +1315,9 @@ __attribute__((minsize)) void JSMockFunction::didFinishTestFile(Zig::GlobalObjec
     auto scope = DECLARE_THROW_SCOPE(vm);
     MarkedArgumentBuffer spiesOfPreload;
     JSC::Exception* firstException = nullptr;
+    MarkedArgumentBuffer coveredSpies;
+    bool hasRestored = false;
+    size_t previouslyCovered = std::numeric_limits<size_t>::max();
     // Loop, because a Proxy trap hit while restoring one spy may install another.
     while (globalObject->mockModule.activeSpies) {
         forEachIn(globalObject, List::Spies, [&](JSMockFunction* spy) {
@@ -1237,7 +1326,20 @@ __attribute__((minsize)) void JSMockFunction::didFinishTestFile(Zig::GlobalObjec
                 return;
             }
             auto scope = DECLARE_THROW_SCOPE(vm);
-            spy->clearSpy(globalObject, !spy->isVitest);
+            // A module shared with the next file may have taken the spy off the object, so the spy calls the original from now on,
+            // and the next file's resetAllMocks() doesn't find it.
+            spy->undoConfigurationOfSpy();
+            bool isOnProperty = spy->isStillOnProperty(globalObject);
+            if (!scope.exception()) [[likely]] {
+                if (isOnProperty) {
+                    hasRestored = true;
+                    spy->clearSpy(globalObject, false);
+                } else {
+                    coveredSpies.append(spy);
+                }
+            }
+            if (!scope.exception()) [[likely]]
+                spy->updatePrototype(globalObject);
             // Only this file gets the error. Forget the spy, so later files don't retry it.
             if (scope.exception()) [[unlikely]]
                 spy->didUninstall();
@@ -1248,6 +1350,24 @@ __attribute__((minsize)) void JSMockFunction::didFinishTestFile(Zig::GlobalObjec
             if (!firstException)
                 firstException = exception;
         }
+        if (globalObject->mockModule.activeSpies)
+            continue;
+        // Restoring a spy may have uncovered another one, or a fake timer function that was installed over one.
+        if (hasRestored)
+            Bun__FakeTimers__takeOffStaleFakes(globalObject);
+        // Ask the others again only while that uncovers some, because a Proxy trap may make and lose a spy each time it's asked.
+        bool askAgain = hasRestored && coveredSpies.size() < previouslyCovered;
+        previouslyCovered = coveredSpies.size();
+        for (size_t i = 0; i < coveredSpies.size(); ++i) {
+            auto* spy = uncheckedDowncast<JSMockFunction>(coveredSpies.at(i));
+            if (askAgain && spy->m_spyTarget)
+                spy->enter(List::Spies);
+            else // The file has put something else on the property, which isn't the spy's to undo.
+                spy->didUninstall();
+        }
+        coveredSpies.overflowCheckNotNeeded();
+        coveredSpies.clear();
+        hasRestored = false;
     }
     for (size_t i = 0; i < spiesOfPreload.size(); ++i) {
         auto* spy = uncheckedDowncast<JSMockFunction>(spiesOfPreload.at(i));
@@ -1498,6 +1618,12 @@ static JSMockFunction* createMockFunction(JSC::VM& vm, Zig::GlobalObject* global
     if (globalObject->mockModule.preloadMayBeRunning) [[unlikely]]
         mock->isMadeByPreload = JSMock__isInPreload(globalObject);
     return mock;
+}
+
+// Unlike JSMock__isInPreload(), false in a hook of a preload that runs for each test.
+extern "C" bool JSMock__isInPreloadForAllTestFiles(Zig::GlobalObject* globalObject)
+{
+    return globalObject->mockModule.preloadMayBeRunning && JSMock__isInPreload(globalObject);
 }
 
 extern "C" void JSMock__willRunTest(Zig::GlobalObject* globalObject)
@@ -1802,6 +1928,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsMockFunctionConstruct, __attribute__(
         constructor = impl->underlyingValue.get();
     fn->setPrototypeParent(globalObject, constructor);
     RETURN_IF_EXCEPTION(scope, {});
+    if (constructor)
+        fn->hasInstances = true;
     JSC::CallData constructData;
     if (constructor)
         constructData = JSC::getConstructData(constructor);
@@ -2880,10 +3008,9 @@ BUN_DEFINE_HOST_FUNCTION(JSMock__jsNow, (JSC::JSGlobalObject * globalObject, JSC
 
 extern "C" void Bun__FakeTimers__setSystemTime(JSC::JSGlobalObject* globalObject, double ms);
 
-extern "C" bool JSMock__isRestoredSpy(JSC::EncodedJSValue value)
+extern "C" JSC::EncodedJSValue JSMock__originalOfRestoredSpy(JSC::EncodedJSValue value, bool* wasMissing)
 {
-    auto* mock = dynamicDowncast<JSMockFunction>(JSValue::decode(value));
-    return mock && mock->isRestoredSpy();
+    return JSValue::encode(JSMockFunction::originalOfRestoredSpy(JSValue::decode(value), wasMissing));
 }
 
 BUN_DEFINE_HOST_FUNCTION(JSMock__jsSetSystemTime, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
@@ -3232,7 +3359,9 @@ __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* l
             RETURN_IF_EXCEPTION(scope, {});
         }
 
-        mock->didInstall(object, propertyKey, isOwn ? value : JSValue(), spyAttributes);
+        if (!isOwn)
+            spyAttributes = (spyAttributes & ~PropertyAttribute::DontDelete) | JSMockFunction::SpyAttributeInherited;
+        mock->didInstall(object, propertyKey, hasValue ? value : JSValue(), spyAttributes);
         return JSValue::encode(mock);
     }
 

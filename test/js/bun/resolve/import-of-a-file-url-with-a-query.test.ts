@@ -291,6 +291,39 @@ describe.concurrent("import of a file URL with a query", () => {
     },
   );
 
+  test.skipIf(isHardened).each(["path", "?1"])(
+    "a CommonJS file that `bun test --aot` compiles, asked for with %s first",
+    async first => {
+      using dir = tempDir("file-url-with-a-query-compiled", {
+        "file.cjs": `globalThis.runs = (globalThis.runs ?? 0) + 1; module.exports = { filename: __filename };`,
+        "file.test.mjs": `
+        import { expect, test } from "bun:test";
+        import { createRequire } from "node:module";
+        test("file", async () => {
+          const url = new URL("./file.cjs", import.meta.url).href;
+          const load = async query => (await import(url + query)).default;
+          const queries = ${JSON.stringify(first === "path" ? ["", "?1", "?2"] : ["?1", "?2", ""])};
+          const modules = [];
+          for (const query of queries) modules.push(await load(query));
+          const required = createRequire(import.meta.url)("./file.cjs");
+          expect(modules.map(module => module === required)).toEqual([true, true, true]);
+          expect(globalThis.runs).toBe(1);
+        });
+      `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "test", "--aot", "file.test.mjs"],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr).toContain(" 1 pass");
+      expect(exitCode).toBe(0);
+    },
+  );
+
   test.skipIf(isHardened).each(["import(url), import(path)", "import(path), import(url)"])(
     "a CommonJS file that `bun test --aot` compiles, imported by its URL and by its path at once: %s",
     async imports => {
@@ -298,10 +331,13 @@ describe.concurrent("import of a file URL with a query", () => {
         "file.cjs": `module.exports = { filename: __filename };`,
         "file.test.mjs": `
           import { expect, test } from "bun:test";
+          import { createRequire } from "node:module";
           test("file", async () => {
             const path = import.meta.dirname + "/file.cjs?1", url = new URL("./file.cjs?1", import.meta.url).href;
             const modules = (await Promise.all([${imports}])).map(module => module.default);
+            const required = createRequire(import.meta.url)("./file.cjs");
             const [byURL] = ${imports.startsWith("import(url)") ? "modules" : "modules.reverse()"};
+            expect(byURL === required).toBe(true);
             expect(byURL.filename.endsWith("file.cjs")).toBe(true);
           });
         `,

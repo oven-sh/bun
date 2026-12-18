@@ -250,6 +250,12 @@ std::optional<AOT::ModuleID> compiledModuleForPath(const String& path)
     return module && AOT::isNativeModule(*module) ? std::nullopt : module;
 }
 
+bool isCompiledCommonJSModule(const String& path)
+{
+    auto module = hasCompiledModules() ? compiledModuleForPath(path) : std::nullopt;
+    return module && !AOT::isESModule(*module) && !AOT::isDataFile(*module);
+}
+
 String uncompiledCallerFile(VM& vm, CallFrame* callFrame)
 {
     SourceOrigin origin = callFrame->callerSourceOrigin(vm);

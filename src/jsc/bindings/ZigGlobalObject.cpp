@@ -4357,7 +4357,7 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
                 if (found != keys.end() && found->value.hasRun && !isInRegistry())
                     keys.remove(found);
             }
-        } else if (!queryOfFileURL.isNull() && isAbsolutePath(resolved) && !isInExecutable(resolved)) {
+        } else if (!queryOfFileURL.isNull() && isAbsolutePath(resolved) && !isInExecutable(resolved) && !Bun::isCompiledCommonJSModule(resolved)) {
             unsigned pathLength = resolved.length();
             resolved = makeString(resolved, queryOfFileURL);
             if (loader && !isInRegistry())

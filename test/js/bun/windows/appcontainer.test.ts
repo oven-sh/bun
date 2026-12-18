@@ -456,7 +456,11 @@ const load = () =>
     null,
   ) > 0;
 const start = (program: string) => {
-  const { exitCode, stdout, stderr } = Bun.spawnSync([program, "/d", "/c", "echo started"], { stdio: ["inherit", "pipe", "pipe"] });
+  const { exitCode, stdout, stderr } = Bun.spawnSync([program, "/d", "/c", "echo started"], {
+    // cmd.exe also looks for switches in its own name, and that of an embedded file has slashes in it: B:/~BUN/root/.
+    argv0: "tool.exe",
+    stdio: ["inherit", "pipe", "pipe"],
+  });
   return { exitCode, stdout: stdout.toString(), stderr: stderr.toString() };
 };
 const loaded = [answer(load), answer(load)];
@@ -505,7 +509,7 @@ writeFileSync(
           exitCode: 0,
           loaded: [true, true],
           started: [first.startedDirectly, first.startedDirectly],
-          startedDirectly: { exitCode: expect.any(Number) },
+          startedDirectly: { exitCode: 0, stdout: expect.stringContaining("started"), stderr: "" },
           others: 0,
           names: [expect.stringMatching(/^\.bun-\d+$/)],
           folders: [[expect.any(String), expect.any(String)]],

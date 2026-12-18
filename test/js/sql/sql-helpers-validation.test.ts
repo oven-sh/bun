@@ -350,6 +350,7 @@ describe("the text of a postgres sql.array()", () => {
   const makeSql = () => new SQL("postgres://bun_sql_test@127.0.0.1:1/bun_sql_test", { max: 1 });
   const ownText = new Date(0);
   ownText.toISOString = () => raw`a"b\c`;
+  const long = (text: string) => Buffer.alloc(200 * Buffer.byteLength(text), text).toString();
 
   test("every kind of element", async () => {
     await using sql = makeSql();
@@ -359,7 +360,7 @@ describe("the text of a postgres sql.array()", () => {
       typedArrays: [literal(new Int32Array([1, -2])), literal(new Float64Array([3, -0, 0.5]))],
       text: literal(["", "NULL", " sp ", "com,ma", "{brace}", "$&", "é中\u{1f600}"]),
       escapes: literal(['"', "\\", raw`a"b\c`, raw`\"`, raw`""\\`, raw`中"中\中`, '\ud800"']),
-      longText: literal(["u".repeat(200) + "\\", raw`"\a`.repeat(100), "中".repeat(200) + '"']),
+      longText: literal([long("u") + "\\", long(raw`"\a`), long("中") + '"']),
       symbol: literal([Symbol('a"b')]),
       dates: literal([new Date(0), ownText]),
       bytes: literal([Buffer.from("a\\"), new Uint8Array([0, 1, 255]).subarray(1), new Uint16Array([1]).buffer]),
@@ -377,7 +378,7 @@ describe("the text of a postgres sql.array()", () => {
       typedArrays: ['{"1","-2"}', '{"3","0","0.5"}'],
       text: '{"","NULL"," sp ","com,ma","{brace}","$&","é中\u{1f600}"}',
       escapes: raw`{"\"","\\","a\"b\\c","\\\"","\"\"\\\\","中\"中\\中",` + '"\ud800\\""}',
-      longText: `{"${"u".repeat(200)}\\\\","${raw`\"\\a`.repeat(100)}","${"中".repeat(200)}\\""}`,
+      longText: `{"${long("u")}\\\\","${long(raw`\"\\a`)}","${long("中")}\\""}`,
       symbol: raw`{"Symbol(a\"b)"}`,
       dates: raw`{"1970-01-01T00:00:00.000Z","a\"b\\c"}`,
       bytes: raw`{"\\x615c","\\x01ff","\\x0100"}`,
@@ -388,16 +389,38 @@ describe("the text of a postgres sql.array()", () => {
     });
   });
 
-  test("does not call String.prototype.replace", async () => {
+  test("a number, a bigint and a boolean skip the escape", async () => {
     await using sql = makeSql();
-    const values = [1, 2n, true, "a", raw`a"b\c`, new Date(0), ownText, Buffer.from("a"), { a: 1 }, [1, "a"]];
+    const values = [1, -0, 1.5, NaN, 2 ** 31, 2n, true, false];
+    const typed = [new Int32Array([1, -2]), new Float64Array([0.5]), new BigInt64Array([3n])];
     const replace = spyOn(String.prototype, "replace");
     try {
       sql.array(values);
-      sql.array(values, "JSONB");
+      sql.array([values, [null]], "INT8");
+      for (const view of typed) sql.array(view);
       expect(replace).not.toHaveBeenCalled();
     } finally {
       replace.mockRestore();
+    }
+  });
+
+  test("a Date whose toISOString() is no string is a TypeError", async () => {
+    await using sql = makeSql();
+    for (const result of [42, undefined, { toString: () => "2024-01-02" }]) {
+      const date = new Date(0);
+      date.toISOString = () => result as any;
+      expect(() => sql.array([date])).toThrow(TypeError);
+    }
+  });
+
+  test("the text of a replaced Buffer.prototype.toString is escaped", async () => {
+    await using sql = makeSql();
+    const bytes = Buffer.from("a");
+    const toString = spyOn(Buffer.prototype, "toString").mockReturnValue('61"\\');
+    try {
+      expect(sql.array([bytes]).serializedValues).toBe(raw`{"\\x61\"\\"}`);
+    } finally {
+      toString.mockRestore();
     }
   });
 });

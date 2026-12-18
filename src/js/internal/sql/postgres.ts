@@ -118,82 +118,47 @@ function arrayKind(type: ArrayType | undefined): ArrayKind {
   return type === "JSON" || type === "JSONB" ? ArrayKind.json : type === "BOX" ? ArrayKind.box : ArrayKind.other;
 }
 
-const ArrayPrototypeJoin = Array.prototype.join;
-const StringPrototypeIndexOf = String.prototype.indexOf;
-const StringPrototypeSlice = String.prototype.slice;
-
-/// Appends `text` with a backslash before every `"` and `\`.
-function appendEscaped(parts: unknown[], text: string) {
-  let quote = StringPrototypeIndexOf.$call(text, '"');
-  let backslash = StringPrototypeIndexOf.$call(text, "\\");
-  if (quote === -1 && backslash === -1) {
-    $arrayPush(parts, text);
-    return;
-  }
-  let start = 0;
-  do {
-    const next = backslash === -1 || (quote !== -1 && quote < backslash) ? quote : backslash;
-    if (next > start) $arrayPush(parts, StringPrototypeSlice.$call(text, start, next));
-    if (next === quote) {
-      $arrayPush(parts, '\\"');
-      quote = StringPrototypeIndexOf.$call(text, '"', next + 1);
-    } else {
-      $arrayPush(parts, "\\\\");
-      backslash = StringPrototypeIndexOf.$call(text, "\\", next + 1);
-    }
-    start = next + 1;
-  } while (quote !== -1 || backslash !== -1);
-  if (start < text.length) $arrayPush(parts, StringPrototypeSlice.$call(text, start));
+const arrayEscape = /[\\"]/g;
+function quoteElement(text: string) {
+  return '"' + text.replace(arrayEscape, "\\$&") + '"';
 }
 
-function appendQuoted(parts: unknown[], text: string) {
-  $arrayPush(parts, '"');
-  appendEscaped(parts, text);
-  $arrayPush(parts, '"');
+function hex(bytes: Buffer) {
+  // The prefix is written escaped, so the pattern finds nothing in the text of a Buffer.
+  return '"\\\\x' + ("" + bytes.toString("hex")).replace(arrayEscape, "\\$&") + '"';
 }
 
-function appendHex(parts: unknown[], bytes: Buffer) {
-  $arrayPush(parts, '"\\\\x');
-  appendEscaped(parts, bytes.toString("hex"));
-  $arrayPush(parts, '"');
-}
-
-function appendJSON(parts: unknown[], value: unknown) {
+function jsonElement(value: unknown) {
   const text = typeof value === "bigint" ? String(value) : JSON.stringify(value);
-  if (text === undefined) $arrayPush(parts, "NULL");
-  else appendQuoted(parts, text);
+  return text === undefined ? "NULL" : quoteElement(text);
 }
 
 // NULL is the only unquoted element: the server's input function for the element type reads the rest.
-function appendArray(parts: unknown[], values: ArrayLike<unknown>, kind: ArrayKind) {
+function arrayLiteral(values: ArrayLike<unknown>, kind: ArrayKind): string {
   const delimiter = kind === ArrayKind.box ? ";" : ",";
-  $arrayPush(parts, "{");
+  let literal = "{";
   for (let i = 0, length = values.length; i < length; i++) {
-    if (i > 0) $arrayPush(parts, delimiter);
+    if (i > 0) literal += delimiter;
     const value = values[i];
     // null is a JSON value.
-    if (value === undefined || (value === null && kind !== ArrayKind.json)) $arrayPush(parts, "NULL");
-    else if ($isArray(value)) appendArray(parts, value, kind);
-    else if (kind === ArrayKind.json) appendJSON(parts, value);
-    else if (typeof value === "string") appendQuoted(parts, value);
-    else if (typeof value === "number" || typeof value === "bigint" || typeof value === "boolean") {
-      $arrayPush(parts, '"');
-      // join() formats an int32 in place. `value | 0` is always one: the same number held as a double goes through dtoa.
-      $arrayPush(parts, typeof value === "number" && (value | 0) === value ? value | 0 : "" + value);
-      $arrayPush(parts, '"');
-    } else if (typeof value !== "object") appendQuoted(parts, String(value));
-    else if (value instanceof Date) appendQuoted(parts, value.toISOString());
-    else if (ArrayBuffer.isView(value)) appendHex(parts, Buffer.from(value.buffer, value.byteOffset, value.byteLength));
-    else if (value instanceof ArrayBuffer || value instanceof SharedArrayBuffer) appendHex(parts, Buffer.from(value));
-    else appendJSON(parts, value);
+    if (value === undefined || (value === null && kind !== ArrayKind.json)) literal += "NULL";
+    else if ($isArray(value)) literal += arrayLiteral(value, kind);
+    else if (kind === ArrayKind.json) literal += jsonElement(value);
+    else if (typeof value !== "object") {
+      if (typeof value === "string" || typeof value === "symbol" || typeof value === "function")
+        literal += quoteElement(String(value));
+      else {
+        // The text of a number, a bigint or a boolean has no character to escape.
+        // In one expression the four strings are one strcat that nests `literal` twice.
+        const text = '"' + String(value) + '"';
+        literal += text;
+      }
+    } else if (value instanceof Date) literal += quoteElement(value.toISOString());
+    else if (ArrayBuffer.isView(value)) literal += hex(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    else if (value instanceof ArrayBuffer || value instanceof SharedArrayBuffer) literal += hex(Buffer.from(value));
+    else literal += jsonElement(value);
   }
-  $arrayPush(parts, "}");
-}
-
-function arrayLiteral(values: ArrayLike<unknown>, kind: ArrayKind): string {
-  const parts: unknown[] = [];
-  appendArray(parts, values, kind);
-  return ArrayPrototypeJoin.$call(parts, "");
+  return literal + "}";
 }
 
 /// What `sql.json(value)` returns. The JSON text of `value` would be a string, which a json parameter stores as a JSON string.

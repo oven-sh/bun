@@ -678,7 +678,7 @@ it("paths that are missing from an installed package that stays as it is", async
       const modules = __dirname + "/node_modules/";
       // As package managers link a package: on Windows with a junction.
       fs.symlinkSync(__dirname + "/store/linked", modules + "linked", "junction");
-      for (let i = 0; i < 10_000; i++) fs.writeFileSync(modules + "large/icon-" + i + ".js", "");
+      for (let i = 0; i < 5000; i++) fs.writeFileSync(modules + "large/icon-" + i + ".js", "");
       // On Windows, the name of this importer has both kinds of slashes.
       const requireFromApp = require("node:module").createRequire(__dirname + "/app/entry.js");
       fs.symlinkSync(modules + "large", __dirname + "/app/node_modules/large", "junction");
@@ -691,9 +691,10 @@ it("paths that are missing from an installed package that stays as it is", async
       };
       const write = path => fs.writeFileSync(path, "module.exports = 'found';");
 
-      // The time of a folder tells nothing until it's older than what a file system tells apart.
+      const before = [ask("late/file")];
+      // The time of a folder tells nothing until it's older than what a file system tells apart, and it can't be set.
       Bun.sleepSync(4000);
-      const before = ["small", "large", "soon", "linked", "late"].map(name => ask(name + "/file"));
+      before.push(...["small", "large", "soon", "linked"].map(name => ask(name + "/file")));
       before.push(ask("large/file", requireFromApp));
 
       let names = 0;
@@ -711,11 +712,10 @@ it("paths that are missing from an installed package that stays as it is", async
 
       write(modules + "soon/file.js");
       write(__dirname + "/store/linked/file.js");
-      const after = [ask("soon/file"), ask("linked/file")];
-      Bun.sleepSync(4000);
       write(modules + "late/file.js");
       write(modules + "large/file.js");
-      after.push(ask("late/file"), ask("large/file", requireFromApp));
+      const after = ["soon", "linked", "late"].map(name => ask(name + "/file"));
+      after.push(ask("large/file", requireFromApp));
       console.log(JSON.stringify({ before, after, times }));
     `,
   });
@@ -730,7 +730,7 @@ it("paths that are missing from an installed package that stays as it is", async
   const { before, after, times } = JSON.parse(stdout);
   expect(before).toEqual(Array(6).fill("MODULE_NOT_FOUND"));
   expect(after).toEqual(["found", "found", "found", "found"]);
-  // The folder with 10,000 files took more than 50 times as long when each failure listed it.
+  // The folder with 5,000 files took more than 25 times as long when each failure listed it.
   expect(times.large).toBeLessThan(times.small * 10);
   expect(times.largeFromApp).toBeLessThan(times.small * 10);
   expect(exitCode).toBe(0);

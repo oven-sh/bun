@@ -11990,11 +11990,11 @@
     "windows-aarch64": 100
   },
   "js/bun/resolve/resolve-error.test.ts": {
-    "default": 200,
-    "asan": 1300,
-    "musl": 300,
-    "windows": 400,
-    "windows-aarch64": 600
+    "default": 4500,
+    "asan": 6000,
+    "musl": 4600,
+    "windows": 6100,
+    "windows-aarch64": 7800
   },
   "js/bun/resolve/resolve-ts.test.ts": {
     "default": 200,

@@ -844,7 +844,7 @@ For this reason, use `vi.mock()`, `jest.mock()` or `--preload` for mocks that ne
 
 ### Live Bindings
 
-Mocked ESM modules keep live bindings, so `mock.module()`, `jest.mock()` and `jest.doMock()` update what the existing imports see. If a factory returns a plain object, `require()` returns an object that reads from it and that later mocks of the module update too, so CommonJS code that ran `const db = require("./db")` under the first mock sees the next one. To call the previous mock from the next one, copy it first with `const previous = { ...require("./db") }`: without the copy, `previous` is the next mock too. For `vi.mock()` and `vi.doMock()` it depends on the module and on who loaded it: see [Mocking a Package](#mocking-a-package) and [Differences from Vitest](#differences-from-vitest).
+Mocked ESM modules keep live bindings, so `mock.module()`, `jest.mock()` and `jest.doMock()` update what the existing imports see. If a factory returns a plain object, `require()` returns an object that reads from it and that later mocks of the module update too, so CommonJS code that ran `const db = require("./db")` under the first mock sees the next one. To call the previous mock from the next one, copy it inside the factory: `const previous = { ...require("./db") }`. An object that `require()` returned before the `mock.module()` call is the next mock too. For `vi.mock()` and `vi.doMock()` it depends on the module and on who loaded it: see [Mocking a Package](#mocking-a-package) and [Differences from Vitest](#differences-from-vitest).
 
 ## Advanced Patterns
 

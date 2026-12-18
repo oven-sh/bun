@@ -3042,12 +3042,46 @@ describe.concurrent("a later mock reaches the CommonJS modules that have require
           });
 
           test("a factory that throws leaves the current mock", () => {
-            expect(() => mock.module("${specifier}", () => { throw new Error("factory failed"); })).toThrow("factory failed");
+            const factory = () => { throw new Error(require("${specifier}").find() + " failed"); };
+            expect(() => mock.module("${specifier}", factory)).toThrow("async failed");
             expect(run()).toBe("async");
           });
         `,
       },
       10,
+    );
+  });
+
+  test("a factory whose mock calls the current one", async () => {
+    await expectFixturesToPass(
+      {
+        ...modules,
+        "a.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          ${["./db.ts", "./db.cjs", "db"]
+            .map(
+              specifier => `
+          test("${specifier}", async () => {
+            mock.module("${specifier}", () => ({ find: () => 1 }));
+            const db = require("${specifier}");
+            mock.module("${specifier}", () => {
+              const current = require("${specifier}");
+              return { find: () => current.find() + 1 };
+            });
+            expect(db.find()).toBe(2);
+            await mock.module("${specifier}", async () => {
+              const current = require("${specifier}");
+              await Promise.resolve();
+              return { find: () => current.find() + 1 };
+            });
+            expect(db.find()).toBe(3);
+            expect(require("${specifier}")).toBe(db);
+          });`,
+            )
+            .join("\n")}
+        `,
+      },
+      3,
     );
   });
 

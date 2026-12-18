@@ -135,6 +135,7 @@ pub(crate) struct ParserSnapshot<'a> {
     fn_or_arrow_data_parse: FnOrArrowDataParse,
     latest_arrow_arg_loc: bun_ast::Loc,
     forbid_suffix_after_as_loc: bun_ast::Loc,
+    forbid_type_args_loc: bun_ast::Loc,
     after_arrow_body_loc: bun_ast::Loc,
     esm_import_keyword: bun_ast::Range,
     esm_export_keyword: bun_ast::Range,
@@ -233,6 +234,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// The right operand of the last binary expression that was in parentheses.
     pub(crate) latest_parenthesized_right_loc: bun_ast::Loc,
     pub(crate) forbid_suffix_after_as_loc: bun_ast::Loc,
+    /// A "<" here follows an update expression or a cast, so it cannot start type arguments.
+    pub(crate) forbid_type_args_loc: bun_ast::Loc,
     /// The parse pass builds the tree of scopes, and the visit pass opens them again.
     pub(crate) current_scope: &'a mut js_ast::Scope<'a>,
     /// Ancestors of `current_scope`, outermost first.
@@ -7145,6 +7148,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             fn_or_arrow_data_parse: self.fn_or_arrow_data_parse.clone(),
             latest_arrow_arg_loc: self.latest_arrow_arg_loc,
             forbid_suffix_after_as_loc: self.forbid_suffix_after_as_loc,
+            forbid_type_args_loc: self.forbid_type_args_loc,
             after_arrow_body_loc: self.after_arrow_body_loc,
             esm_import_keyword: self.esm_import_keyword,
             esm_export_keyword: self.esm_export_keyword,
@@ -7190,6 +7194,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.fn_or_arrow_data_parse = snapshot.fn_or_arrow_data_parse;
         self.latest_arrow_arg_loc = snapshot.latest_arrow_arg_loc;
         self.forbid_suffix_after_as_loc = snapshot.forbid_suffix_after_as_loc;
+        self.forbid_type_args_loc = snapshot.forbid_type_args_loc;
         self.after_arrow_body_loc = snapshot.after_arrow_body_loc;
         self.esm_import_keyword = snapshot.esm_import_keyword;
         self.esm_export_keyword = snapshot.esm_export_keyword;
@@ -8587,6 +8592,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             latest_arrow_arg_loc: bun_ast::Loc::EMPTY,
             latest_parenthesized_right_loc: bun_ast::Loc::EMPTY,
             forbid_suffix_after_as_loc: bun_ast::Loc::EMPTY,
+            forbid_type_args_loc: bun_ast::Loc::EMPTY,
             symbols: BumpVec::with_capacity_in(estimated_symbol_count, arena),
             ts_use_counts: BumpVec::new_in(arena),
             metadata_use_counts: Default::default(),

@@ -3605,6 +3605,220 @@ console.log(<div {...obj} key="after" />);`),
       expectParseError("await -x ** 0", "Unexpected **");
     });
 
+    describe.each(["js", "ts"])("postfix ++ and -- end their expression (%s)", loader => {
+      const print = loader === "ts" ? code => ts.parsed(code, false, false) : code => parsed(code, false, false);
+      // Error recovery can report more errors after the first one. The first one is the cause.
+      const firstError = code => {
+        try {
+          print(code);
+        } catch (e) {
+          return (e instanceof AggregateError ? e.errors[0] : e).message;
+        }
+        return "parsed without an error";
+      };
+
+      it("a line break before [ ( or a template ends the statement", () => {
+        const rows = [
+          ['let n = 0\nn++\n(() => console.log("n=", n))()', 'let n = 0;\nn++;\n(() => console.log("n=", n))();\n'],
+          ["i++\n[a, b] = [b, a]", "i++;\n[a, b] = [b, a];\n"],
+          ["i--\n(f)()", "i--;\nf();\n"],
+          ["i++\n`t`.f()", "i++;\n`t`.f();\n"],
+          ["i++\n`t${x}`", "i++;\n`t${x}`;\n"],
+          ["o.x++\n[a] = [7]", "o.x++;\n[a] = [7];\n"],
+          ["a[0]--\n(f)()", "a[0]--;\nf();\n"],
+          // The end is also the end of every expression around the update.
+          ["a = i++\n[b] = c", "a = i++;\n[b] = c;\n"],
+          ["a + i++\n(f)()", "a + i++;\nf();\n"],
+          ["a || i++\n(f)()", "a || i++;\nf();\n"],
+          ["a ? b : i++\n[c] = d", "a ? b : i++;\n[c] = d;\n"],
+          ["x = () => i++\n[c] = d", "x = () => i++;\n[c] = d;\n"],
+          ["y = typeof i++\n[b] = c", "y = typeof i++;\n[b] = c;\n"],
+          ["async function g() { await i++\n(f)() }", "async function g() {\n  await i++;\n  f();\n}\n"],
+          ["if (a) i++\n[b] = c", "if (a)\n  i++;\n[b] = c;\n"],
+          ["class A { x = i++\n[y] = 1 }", "class A {\n  x = i++;\n  [y] = 1;\n}\n"],
+        ];
+        for (const gap of ["\r", "\r\n", "\u2028", "\u2029", " // c\n", " /* c\n */ "]) {
+          rows.push([`i++${gap}[a, b] = [b, a]`, "i++;\n[a, b] = [b, a];\n"]);
+        }
+        for (const [code, out] of rows) {
+          expect({ code, out: print(code) }).toEqual({ code, out });
+        }
+      });
+
+      it("the transpiled program runs as two statements", () => {
+        const call = print("function run() {\n  let n = 0, seen\n  n++\n  (() => { seen = n })()\n  return seen\n}");
+        expect(new Function(`${call}; return run();`)()).toBe(1);
+
+        const swap = print(
+          "function run() {\n  var i = 0, a = 1, b = 2\n  i++\n  [a, b] = [b, a]\n  return [i, a, b]\n}",
+        );
+        expect(new Function(`${swap}; return run();`)()).toEqual([1, 2, 1]);
+      });
+
+      it("a member access, a call or a template on the same line is a syntax error", () => {
+        const rows = [
+          ["i++[0]", 'Expected ";" but found "["'],
+          ["i++.y", 'Expected ";" but found "."'],
+          ["i--(1)", 'Expected ";" but found "("'],
+          ["i++`t`", 'Expected ";" but found "`t`"'],
+          ["i++`t${x}`", 'Expected ";" but found "`t${"'],
+          ["i++?.y", 'Expected ";" but found "?."'],
+          ["a + i++(1)", 'Expected ";" but found "("'],
+          ["f(i++[0])", 'Expected ")" but found "["'],
+          ["class A { x = i++ [y] = 1 }", 'Expected ";" but found "["'],
+          // A line break does not help where a statement cannot end.
+          ["f(i++\n(1))", 'Expected ")" but found "("'],
+          ["[i++\n[0]]", 'Expected "]" but found "["'],
+          ["for (;; i++\n(1)) {}", 'Expected ")" but found "("'],
+          ["a ? i++\n(1) : b", 'Expected ":" but found "("'],
+          ["i++\n.y", "Unexpected ."],
+          ["i++\n?.y", "Unexpected ?."],
+        ];
+        for (const [code, error] of rows) {
+          expect({ code, error: firstError(code) }).toEqual({ code, error });
+        }
+      });
+
+      it("other code after a postfix update parses as before", () => {
+        const rows = [
+          ["(i++)[0]", "(i++)[0];\n"],
+          ["(i++)(1)", "(i++)(1);\n"],
+          ["(i++).y", "(i++).y;\n"],
+          ["(i++)?.y", "(i++)?.y;\n"],
+          ["(i++)`t`", "(i++)`t`;\n"],
+          ["i++ + 1", "i++ + 1;\n"],
+          ["i++ ** 2", "i++ ** 2;\n"],
+          ["i++ ? a : b", "i++ ? a : b;\n"],
+          ["i++, j", "i++, j;\n"],
+          ["i++ in o", "i++ in o;\n"],
+          ["i++ instanceof C", "i++ instanceof C;\n"],
+          ["i++ < j", "i++ < j;\n"],
+          ["i++ << j", "i++ << j;\n"],
+          ["while (i++ < n >> 1) {}", "while (i++ < n >> 1) {}\n"],
+          ["i++\n/2/g", "i++ / 2 / g;\n"],
+          ["i++\n!x()", "i++;\nx();\n"],
+          ["i++\n++\nj", "i++;\n++j;\n"],
+          // No postfix update: the line break does not end this statement.
+          ["x = i\n[y] = 1", "x = i[y] = 1;\n"],
+        ];
+        for (const [code, out] of rows) {
+          expect({ code, out: print(code) }).toEqual({ code, out });
+        }
+      });
+
+      it("an arrow function body and a bare yield end their expression", () => {
+        const rows = [
+          ["x = () => {}\n(f)()", "x = () => {};\nf();\n"],
+          ["function* g() { yield\n[a, b] = [b, a] }", "function* g() {\n  yield;\n  [a, b] = [b, a];\n}\n"],
+          ["function* g() { yield\n(f)() }", "function* g() {\n  yield;\n  f();\n}\n"],
+          // An operand on the same line and a parenthesized yield still take a suffix.
+          ["function* g() { yield x\n[a] }", "function* g() {\n  yield x[a];\n}\n"],
+          ["function* g() { (yield)[a] }", "function* g() {\n  (yield)[a];\n}\n"],
+        ];
+        for (const [code, out] of rows) {
+          expect({ code, out: print(code) }).toEqual({ code, out });
+        }
+      });
+    });
+
+    it("a TypeScript non-null assertion cannot follow a postfix ++ or --", () => {
+      expect(ts.parsed("i!++\n[a] = b", false, false)).toBe("i++;\n[a] = b;\n");
+      expect(ts.parsed("a![0]", false, false)).toBe("a[0];\n");
+      expect(ts.parsed("(i++)![0]", false, false)).toBe("(i++)[0];\n");
+      ts.expectParseError("i++!", 'Expected ";" but found "!"');
+      ts.expectParseError("i++![0]", 'Expected ";" but found "!"');
+    });
+
+    it("TypeScript: `<` after a postfix update is a comparison, not type arguments", () => {
+      const rows = [
+        ["check(i++ < a, b > (c))", "check(i++ < a, b > c);\n"],
+        ["r = i++<T>(1)", "r = i++ < T > 1;\n"],
+        ["r = i--\n<T>(1)", "r = i-- < T > 1;\n"],
+        ["y = i++ < n > (x)", "y = i++ < n > x;\n"],
+        ["r = a + i++<T>(1)", "r = a + i++ < T > 1;\n"],
+        ["r = i++ << T > (x) > (1)", "r = i++ << T > x > 1;\n"],
+        // A cast between the update and the "<" changes nothing.
+        ["check(i++ as number < a, b > (c))", "check(i++ < a, b > c);\n"],
+        ["r = i-- satisfies any < T > (1)", "r = i-- < T > 1;\n"],
+        ["f(a + i++ as number < a, b > (c))", "f(a + i++ < a, b > c);\n"],
+        // In parentheses the update is a LeftHandSideExpression again.
+        ["(i++)<T>(1)", "(i++)(1);\n"],
+        ["f<T>(i++)", "f(i++);\n"],
+      ];
+      for (const [code, out] of rows) {
+        expect({ code, out: ts.parsed(code, false, false) }).toEqual({ code, out });
+      }
+    });
+
+    it("TypeScript: `<` after an `as` or `satisfies` cast is a comparison, not type arguments", () => {
+      const rows = [
+        ["check(x as any < a, b > (c))", "check(x < a, b > c);\n"],
+        ["check(x satisfies any < a, b > (c))", "check(x < a, b > c);\n"],
+        ["r = y as any\n<T>(1)", "r = y < T > 1;\n"],
+        ["r = x as any << a", "r = x << a;\n"],
+        ["r = x as any << T > (y) > (1)", "r = x << T > y > 1;\n"],
+        ["r = x satisfies any << T > (y) > (1)", "r = x << T > y > 1;\n"],
+        ["r = y as Foo\n<T>(1)", "r = y < T > 1;\n"],
+        ["r = y as Foo.Bar\n<T>(1)", "r = y < T > 1;\n"],
+        ["r = x as typeof y\n<a>(1)", "r = x < a > 1;\n"],
+        ["r = y as Foo<A> < T > (1)", "r = y < T > 1;\n"],
+        ["r = y as Foo[] < T > (1)", "r = y < T > 1;\n"],
+        // Type arguments that belong to the type of the cast are part of the cast.
+        ["r = x as Foo<T> < y", "r = x < y;\n"],
+        ["r = x as typeof f<T>", "r = x;\n"],
+        ["r = x as import('m').B<C>", "r = x;\n"],
+        ["r = x as import('m')<C>", "r = x;\n"],
+        ["r = x satisfies import('m')<C>", "r = x;\n"],
+        ["r = x as typeof import('m')<C>", "r = x;\n"],
+        ["r = x as import('m', { with: { type: 'json' } })<C>", "r = x;\n"],
+        ["r = x as import('m')<<T>() => void>", "r = x;\n"],
+        ["r = x as import('m')<C> | undefined", "r = x;\n"],
+        ["r = x as import('m')<C>[]", "r = x;\n"],
+        ["r = x as import('m')<C> < 5", "r = x < 5;\n"],
+        // "<=" cannot start type arguments.
+        ["r = x as import('m') <= y", "r = x <= y;\n"],
+        ["r = x satisfies typeof import('m') <= y", "r = x <= y;\n"],
+        ["r = x as import('m')<C> <= y", "r = x <= y;\n"],
+        ["r = x as Foo <= y", "r = x <= y;\n"],
+        ["r = x as A.B <= y", "r = x <= y;\n"],
+        ["r = x as typeof z <= y", "r = x <= y;\n"],
+        ["r = i++ as Foo <= y", "r = i++ <= y;\n"],
+        ["f(x as import('m')<C>, 1)", "f(x, 1);\n"],
+        ["r = x as import('m')<C>\n++y", "r = x;\n++y;\n"],
+        ["r = x as import('m')\n<C>(y)", "r = x < C > y;\n"],
+        ["r = f<<T>(y: T) => void>(z)", "r = f(z);\n"],
+        ["r = (x as any)<<T>(y: T) => void>(z)", "r = x(z);\n"],
+        ["(x as any)<T>(1)", "x(1);\n"],
+        // The tokens that end a cast still end it.
+        ["x = y as any\n(f)()", "x = y;\nf();\n"],
+        ["x = y as any\n[a] = b", "x = y;\n[a] = b;\n"],
+      ];
+      for (const [code, out] of rows) {
+        expect({ code, out: ts.parsed(code, false, false) }).toEqual({ code, out });
+      }
+      ts.expectParseError("y as any(1)", 'Expected ";" but found "("');
+      ts.expectParseError("r = x as import('m')<C>(y)", 'Expected ";" but found "("');
+      ts.expectParseError("r = x as Foo <<= y", 'Expected ";" but found "<<="');
+      ts.expectParseError("r = x as import('m') < y", 'Expected ">" but found end of file');
+    });
+
+    it("TypeScript: an import type takes type arguments", () => {
+      const rows = [
+        ["type X = import('m')<C>", ""],
+        ["type X = typeof import('m')<C>", ""],
+        ["let v: import('m')<C> = y", "let v = y;\n"],
+        ["let v: Array<import('m')<C>> = y", "let v = y;\n"],
+        ["function f(a: import('m')<C>): import('m')<C> {}", "function f(a) {}\n"],
+        ["r = <import('m')<C>>y", "r = y;\n"],
+        ["type T = [import: number, a: import('m')<C>]", ""],
+        // After a line break the "<" starts the type parameters of the next member.
+        ["let v: { a: import('m')\n<T>(): void } = y", "let v = y;\n"],
+      ];
+      for (const [code, out] of rows) {
+        expect({ code, out: ts.parsed(code, false, false) }).toEqual({ code, out });
+      }
+    });
+
     it("for-of loop variable named async", () => {
       // "\u0061sync" is the identifier `async`, which is legal as a for-of loop
       // variable, but printing it as the raw token sequence `async of` is a

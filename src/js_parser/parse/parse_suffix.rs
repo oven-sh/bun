@@ -47,6 +47,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     p.forbid_suffix_after_as_loc = p.lexer.loc();
                     return Ok(Continuation::Done);
                 }
+                // A cast cannot take type arguments: "<" is a comparison. esbuild reads them.
+                T::TLessThan | T::TLessThanLessThan => {
+                    p.forbid_type_args_loc = p.lexer.loc();
+                }
                 _ => {}
             }
 
@@ -526,7 +530,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(Continuation::Next)
     }
 
-    fn sfx_t_minus_minus(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
+    fn sfx_postfix_update(p: &mut Self, level: Level, left: &mut Expr, op: OpCode) -> CResult {
         if p.lexer.has_newline_before || level.gte(Level::Postfix) {
             return Ok(Continuation::Done);
         }
@@ -537,32 +541,29 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.note_assignment_to(&value);
         *left = p.new_expr(
             E::Unary {
-                op: OpCode::UnPostDec,
+                op,
                 value,
                 flags: E::UnaryFlags::default(),
             },
             loc,
         );
-        Ok(Continuation::Next)
-    }
 
-    fn sfx_t_plus_plus(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if p.lexer.has_newline_before || level.gte(Level::Postfix) {
-            return Ok(Continuation::Done);
+        // An update expression is not a LeftHandSideExpression: like the body of an arrow
+        // function it ends here, in this suffix loop and in every loop around it. esbuild
+        // continues with a call, a member access or type arguments.
+        match p.lexer.token {
+            T::TOpenBracket
+            | T::TOpenParen
+            | T::TDot
+            | T::TQuestionDot
+            | T::TNoSubstitutionTemplateLiteral
+            | T::TTemplateHead
+            | T::TExclamation => p.after_arrow_body_loc = p.lexer.loc(),
+            T::TLessThan | T::TLessThanLessThan if Self::IS_TYPESCRIPT_ENABLED => {
+                p.forbid_type_args_loc = p.lexer.loc();
+            }
+            _ => {}
         }
-
-        p.lexer.next()?;
-        let loc = left.loc;
-        let value = *left;
-        p.note_assignment_to(&value);
-        *left = p.new_expr(
-            E::Unary {
-                op: OpCode::UnPostInc,
-                value,
-                flags: E::UnaryFlags::default(),
-            },
-            loc,
-        );
         Ok(Continuation::Next)
     }
 
@@ -790,6 +791,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // inside an expression. Unlike in other languages, this unfortunately
         // appears to require backtracking to parse.
         if Self::IS_TYPESCRIPT_ENABLED
+            && p.lexer.loc().start != p.forbid_type_args_loc.start
             && p.try_skip_type_script_type_arguments_with_backtracking()?
         {
             *optional_chain = old_optional_chain;
@@ -882,6 +884,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // inside an expression. Unlike in other languages, this unfortunately
         // appears to require backtracking to parse.
         if Self::IS_TYPESCRIPT_ENABLED
+            && p.lexer.loc().start != p.forbid_type_args_loc.start
             && p.try_skip_type_script_type_arguments_with_backtracking()?
         {
             *optional_chain = old_optional_chain;
@@ -1302,12 +1305,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 T::TMinus => Self::sfx_t_minus(p, level, left),
                 T::TMinusEquals => Self::sfx_assign(p, level, left, OpCode::BinSubAssign),
-                T::TMinusMinus => Self::sfx_t_minus_minus(p, level, left),
+                T::TMinusMinus => Self::sfx_postfix_update(p, level, left, OpCode::UnPostDec),
                 T::TPercent => Self::sfx_t_percent(p, level, left),
                 T::TPercentEquals => Self::sfx_assign(p, level, left, OpCode::BinRemAssign),
                 T::TPlus => Self::sfx_t_plus(p, level, left),
                 T::TPlusEquals => Self::sfx_assign(p, level, left, OpCode::BinAddAssign),
-                T::TPlusPlus => Self::sfx_t_plus_plus(p, level, left),
+                T::TPlusPlus => Self::sfx_postfix_update(p, level, left, OpCode::UnPostInc),
                 T::TQuestionQuestion => Self::sfx_t_question_question(p, level, left),
                 T::TQuestionQuestionEquals => {
                     Self::sfx_assign(p, level, left, OpCode::BinNullishCoalescingAssign)

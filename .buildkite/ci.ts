@@ -1662,8 +1662,13 @@ const darwinBetaQueue = "test-darwin-beta";
  */
 function getPlatformsOfBuild({ buildPlatforms = [], testPlatforms = [], changedFiles = [] }: PipelineOptions) {
   // TEMPORARY: four jobs for a diagnosis. It goes out with the next commit.
-  if (/TEMPORARY/.test(getCommitMessage() ?? "")) {
-    const onMacOS = ["worker_threads/worker_threads.test", "inspector/inspector-profiler.test", "cli/run/cpu-prof.test", "cli/test/isolation.test"];
+  if (changedFiles.some(file => file.includes("temporary-diagnosis"))) {
+    const onMacOS = [
+      "worker_threads/worker_threads.test",
+      "inspector/inspector-profiler.test",
+      "cli/run/cpu-prof.test",
+      "cli/test/isolation.test",
+    ];
     return {
       buildPlatforms,
       testPlatforms: testPlatforms

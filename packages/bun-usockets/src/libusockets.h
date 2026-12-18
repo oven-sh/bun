@@ -700,9 +700,9 @@ int us_socket_is_closed(us_socket_r s) nonnull_fn_decl;
  * own a socket between loop iterations use this to tell an idle connection
  * from one the peer has already written to or closed. */
 int us_socket_queued_input(us_socket_r s) nonnull_fn_decl;
-/* For a forceful close of a plain socket that must not reset the peer over unread input while output is on its way: drops that input.
- * With nothing on its way it stays, and the reset stops a peer that is still sending. */
-void us_socket_discard_input_ahead_of_output(us_socket_r s) nonnull_fn_decl;
+/* Whether closing a plain socket now would reset the peer over unread input while output is on its way: us_socket_close_lingering() delivers it.
+ * With nothing on its way the reset is the point, it stops a peer that is still sending. */
+int us_socket_close_would_drop_output(us_socket_r s) nonnull_fn_decl;
 
 /* Why the kernel rejected a send for good (LIBUS_ERR numbering), or 0. The socket reads on, then closes by itself with ECONNRESET. */
 int us_socket_rejected_send_error(us_socket_r s) nonnull_fn_decl;

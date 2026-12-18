@@ -495,8 +495,8 @@ impl us_socket_t {
         c::us_socket_ssl_spill_pending(self)
     }
 
-    pub(crate) fn discard_input_ahead_of_output(&self) {
-        c::us_socket_discard_input_ahead_of_output(self)
+    pub(crate) fn close_would_drop_output(&self) -> bool {
+        c::us_socket_close_would_drop_output(self) != 0
     }
 
     pub(crate) fn queued_input(&self) -> QueuedInput {
@@ -630,7 +630,7 @@ pub(crate) mod c {
         pub(super) safe fn us_internal_socket_reject_send(s: &us_socket_t, error: c_int);
         pub(super) safe fn us_socket_rejected_send_error(s: &us_socket_t) -> c_int;
         pub(super) safe fn us_socket_queued_input(s: &us_socket_t) -> c_int;
-        pub(super) safe fn us_socket_discard_input_ahead_of_output(s: &us_socket_t);
+        pub(super) safe fn us_socket_close_would_drop_output(s: &us_socket_t) -> c_int;
         pub(super) safe fn us_socket_ssl_spill_pending(s: &us_socket_t) -> c_uint;
 
         pub(crate) fn us_socket_adopt(

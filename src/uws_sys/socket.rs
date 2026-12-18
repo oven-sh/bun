@@ -313,11 +313,9 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         )
     }
 
-    /// Ahead of a forceful close over TCP: without unread input it is no reset, which would lose what the kernel has yet to send.
-    pub fn discard_input_ahead_of_output(&self) {
-        if let InternalSocket::Connected(s) = self.socket {
-            s.discard_input_ahead_of_output();
-        }
+    /// Over TCP: whether unread input would make a close a reset, which loses what the kernel has yet to send.
+    pub fn close_would_drop_output(&self) -> bool {
+        matches!(self.socket, InternalSocket::Connected(s) if s.close_would_drop_output())
     }
 
     /// What the read side holds right now, without waiting for the loop to

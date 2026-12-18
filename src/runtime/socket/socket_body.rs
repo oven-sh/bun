@@ -1494,11 +1494,32 @@ impl<const SSL: bool> NewSocket<SSL> {
         }
     }
 
-    /// What `write()` handed to the kernel still arrives. Node's `destroy()` loses it over unread input, and so does `net.Socket`'s.
-    fn deliver_output_behind_close(&self, code: uws::CloseCode) {
+    /// Whether what `write()` handed to the kernel needs a close that waits. Node's `destroy()` loses it over unread input, and so does `net.Socket`'s.
+    fn closes_behind_output(&self, code: uws::CloseCode) -> bool {
         let exempt = Flags::BELONGS_TO_NODE_NET | Flags::BYPASS_TLS;
-        if !SSL && code != uws::CloseCode::Failure && !self.flags.get().intersects(exempt) {
-            self.socket.get().discard_input_ahead_of_output();
+        !SSL && code != uws::CloseCode::Failure
+            && !self.flags.get().intersects(exempt)
+            && self.has_handlers()
+            && self.socket.get().close_would_drop_output()
+    }
+
+    /// The `close` handler runs now. The descriptor, and with it the listener's group, stays until the peer has closed too or the wait is over.
+    fn close_behind_output(&self) {
+        let this = self.ref_guard();
+        let socket = self.socket.get();
+        self.socket.detach();
+        self.detach_h2();
+        socket.close_lingering();
+        self.keep_if_still_closing(socket);
+        if self.closing.get().is_detached() {
+            return;
+        }
+        self.update_flags(|f| f.insert(Flags::CLOSE_REPORTED));
+        self.poll_ref.unref(bun_io::js_vm_ctx());
+        if !self.closes_silently() {
+            let handlers = self.get_handlers();
+            let _cell = handlers.keep_cell_alive();
+            fold(this.emit_close(&handlers, None));
         }
     }
 
@@ -1507,8 +1528,8 @@ impl<const SSL: bool> NewSocket<SSL> {
         let code = self.settle_queue_for_close(code);
         let lingers =
             code == uws::CloseCode::Normal && self.flags.get().contains(Flags::QUEUED_TAIL);
-        if !lingers {
-            self.deliver_output_behind_close(code);
+        if !lingers && self.closes_behind_output(code) {
+            return self.close_behind_output();
         }
 
         self.socket.detach();
@@ -2245,7 +2266,9 @@ impl<const SSL: bool> NewSocket<SSL> {
             scope
         });
 
-        if self.closes_silently() {
+        let was_reported = self.flags.get().contains(Flags::CLOSE_REPORTED);
+        self.update_flags(|f| f.remove(Flags::CLOSE_REPORTED));
+        if was_reported || self.closes_silently() {
             return Ok(());
         }
 
@@ -2256,29 +2279,6 @@ impl<const SSL: bool> NewSocket<SSL> {
             handlers.call_write_complete(this_value, uv_status(errno));
         }
 
-        let callback = handlers.on_close();
-
-        if callback.is_empty() {
-            return Ok(());
-        }
-
-        // Reached by a nested dispatch (a close from on_open's error branch,
-        // a rejected handshake) while the handler
-        // above is unwinding with a termination pending: it belongs to that
-        // frame, so this dispatch neither enters JS over it nor claims it.
-        if handlers.global_object.has_exception() {
-            return Ok(());
-        }
-
-        // the handlers must be kept alive for the duration of the function call
-        // that way if we need to call the error handler, we can
-        let _scope = ScopeExit {
-            socket: &self,
-            scope: Some(handlers.enter()),
-        };
-
-        let global = handlers.global_object;
-        let this_value = self.get_this_value(&global);
         // `err` is overloaded: when WE closed the socket it's a libus
         // CloseCode enum (0=clean, 1=failure/RST, 2=fast-shutdown); when the
         // close was driven by a recv() failure or a poll error (loop.c's
@@ -2301,6 +2301,38 @@ impl<const SSL: bool> NewSocket<SSL> {
             )),
             None => None,
         };
+        self.emit_close(&handlers, error)
+    }
+
+    /// Calls the `close` handler.
+    fn emit_close(
+        self: &RefPtr<Self>,
+        handlers: &Rc<Handlers>,
+        error: Option<sys::Error>,
+    ) -> JsResult<()> {
+        let callback = handlers.on_close();
+
+        if callback.is_empty() {
+            return Ok(());
+        }
+
+        // Reached by a nested dispatch (a close from on_open's error branch,
+        // a rejected handshake) while the handler
+        // above is unwinding with a termination pending: it belongs to that
+        // frame, so this dispatch neither enters JS over it nor claims it.
+        if handlers.global_object.has_exception() {
+            return Ok(());
+        }
+
+        // the handlers must be kept alive for the duration of the function call
+        // that way if we need to call the error handler, we can
+        let _scope = ScopeExit {
+            socket: self,
+            scope: Some(handlers.enter()),
+        };
+
+        let global = handlers.global_object;
+        let this_value = self.get_this_value(&global);
         let js_error = error.map_or(JSValue::UNDEFINED, |error| {
             <sys::Error as jsc::SysErrorJsc>::to_js(&error, &global)
         });
@@ -3110,7 +3142,9 @@ impl<const SSL: bool> NewSocket<SSL> {
         // which `destroy()` after `write()` must not do. The SSL layer may still
         // defer behind its ciphertext write spill (`ssl_close_after_spill`).
         let code = self.settle_queue_for_close(uws::CloseCode::FastShutdown);
-        self.deliver_output_behind_close(code);
+        if self.closes_behind_output(code) {
+            return self.close_behind_output();
+        }
         socket.close(code);
         self.socket.detach();
         self.keep_if_still_closing(socket);
@@ -3540,6 +3574,8 @@ bitflags::bitflags! {
         /// handshake that failed or that the policy refused, and by a forceful close of a
         /// detached socket.
         const REJECTED             = 1 << 10;
+        /// The `close` handler has run, and the connection still waits for its peer.
+        const CLOSE_REPORTED       = 1 << 20;
         /// The handle of a `net.Socket`, dialed or accepted.
         const BELONGS_TO_NODE_NET  = 1 << 11;
         const REJECT_UNAUTHORIZED  = 1 << 12;

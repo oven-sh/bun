@@ -10,7 +10,7 @@ use crate::elf::{
     SHT_PROGBITS, read_ehdr, validate_elf64_le, write_u64_le,
 };
 use crate::elf_program_headers::{
-    PAYLOAD_SEGMENT_COUNT, PT_BUN_PAYLOAD, PT_NULL, find_reserved_segment,
+    PAYLOAD_SEGMENT_COUNT, PT_BUN_PAYLOAD, PT_NULL, find_reserved_segment, move_table_to_start,
 };
 use crate::mapped_file::{ReadOnce, TemplateBytes};
 use crate::{align_up, read_struct, write_struct};
@@ -283,6 +283,20 @@ impl<'a> ElfFile<TemplateBytes<'a>> {
 }
 
 impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
+    /// GNU strip takes a file whose program headers are behind the ELF header. Compiled code needs a section of its own then, which an
+    /// older Bun doesn't have: strip refuses an executable that is made from one.
+    pub fn move_headers_for_strip(&mut self, has_code: bool) -> Result<(), ElfError> {
+        let ehdr = read_ehdr(&self.data);
+        if has_code
+            && (self.find_section_index(ehdr, CODE_SECTION_NAME)?.is_none()
+                || self.find_section_index(ehdr, END_SECTION_NAME)?.is_none())
+        {
+            return Ok(());
+        }
+        let _ = move_table_to_start(&mut self.data);
+        Ok(())
+    }
+
     /// Where the first byte of a payload of this length is at run time. `None`: the loader chooses where the executable goes.
     pub fn payload_address(&self, payload_length: u64) -> Result<Option<u64>, ElfError> {
         if read_ehdr(&self.data).e_type != ET_EXEC {
@@ -1423,6 +1437,24 @@ mod tests {
                 assert!(linked_segment.p_vaddr + linked_segment.p_memsz <= address);
                 assert!(write_with_code(&written, &payload, code) == written);
             }
+        }
+    }
+
+    #[test]
+    fn headers_stay_if_the_code_gets_no_section() {
+        for architecture in ARCHITECTURES {
+            let mut reserved = template(architecture);
+            assert_eq!(reserve_payload_segments(&mut reserved), Ok(true));
+            let code_section = section_header_offset(&reserved, CODE_SECTION_NAME);
+            let older = edited::<Elf64_Shdr>(&reserved, code_section, |it| it.sh_name = 0);
+            let is_moved = |elf: &[u8], has_code: bool| {
+                let mut bytes = elf.to_vec();
+                let mut elf = ElfFile::over(TemplateBytes::Kept(&mut bytes)).unwrap();
+                elf.move_headers_for_strip(has_code).unwrap();
+                read_ehdr(&elf.data).e_phoff == size_of::<Elf64_Ehdr>() as u64
+            };
+            assert!(is_moved(&reserved, true) && is_moved(&reserved, false));
+            assert!(is_moved(&older, false) && !is_moved(&older, true));
         }
     }
 

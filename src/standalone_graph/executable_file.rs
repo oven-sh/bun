@@ -5,7 +5,6 @@ use bun_core::ZStr;
 use bun_exe_format::builtins::Image;
 use bun_exe_format::elf::{self as bun_elf, ElfFile};
 use bun_exe_format::elf_payload::Piece;
-use bun_exe_format::elf_program_headers::move_table_to_start;
 use bun_exe_format::elf_ranges::reserve_payload_segments;
 use bun_exe_format::elf_symbols::symbols_tail;
 use bun_exe_format::mapped_file::ReadOnce;
@@ -459,8 +458,9 @@ pub(crate) fn write_elf(
         log_part_outside_stages("behind the engine: the template");
         let _ = reserve_payload_segments(&mut template);
     }
-    let _ = move_table_to_start(&mut template);
     let mut elf = ElfFile::over(template).map_err(Template)?;
+    elf.move_headers_for_strip(payload.image_range().is_some())
+        .map_err(Elf)?;
     elf.normalize_interpreter();
     let made_for = payload.address_of_image_outside_graph();
     if let Some(image) = payload.image_range() {

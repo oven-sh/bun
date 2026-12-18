@@ -325,7 +325,7 @@ impl ProgramHeaderTable {
 
 /// Puts the program headers right behind the ELF header, where GNU strip writes them. The path of the loader and the notes that lie
 /// there move up, and the note that has room for headers gets shorter. `false`: the file is as it was.
-pub fn move_table_to_start(elf: &mut [u8]) -> Result<bool, ImageError> {
+pub(crate) fn move_table_to_start(elf: &mut [u8]) -> Result<bool, ImageError> {
     let mut ehdr = read_header(elf)?;
     let table_start = size_of::<Elf64_Ehdr>() as u64;
     if ehdr.e_phoff == table_start {

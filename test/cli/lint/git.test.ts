@@ -1090,12 +1090,19 @@ console.log(JSON.stringify([await run(), found(), size()]));
     using repo = await repository(project);
     write(repo.root, "src/main.ts", text);
     await git(repo.root, "add", "src/main.ts");
-    const { exitCode } = await bun(repo.root, ["lint", "--fix", ...rules, ...args]);
-    expect(read(repo.root, "src/main.ts")).toBe(expected);
-    expect(exitCode).toBe(0);
+    const fix = await bun(repo.root, ["lint", "--fix", ...rules, ...args]);
+    expect({ ...fix, text: read(repo.root, "src/main.ts") }).toEqual({
+      stdout: "",
+      stderr: expect.stringContaining("No problems in"),
+      exitCode: 0,
+      text: expected,
+    });
 
     using other = tempDir("bun-lint-fixed", { "program.js": program, "src/main.ts": read(repo.root, "src/main.ts") });
-    const { stdout } = await bun(String(other), ["program.js"]);
-    expect(stdout).toBe(`["caught",true,4]\n`);
+    expect(await bun(String(other), ["program.js"])).toEqual({
+      stdout: `["caught",true,4]\n`,
+      stderr: "",
+      exitCode: 0,
+    });
   });
 });

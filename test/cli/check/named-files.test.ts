@@ -398,8 +398,8 @@ describe.concurrent("a named file uses a member that another file of the project
   const imports = `import { start } from "metronome";\nstart();\n`;
   const manifest = (name: string, more: object = { types: "./index.d.ts" }) =>
     JSON.stringify({ name, version: "1.0.0", ...more });
-  const metronome = (folder: string, text: string) => ({
-    [`${folder}node_modules/metronome/package.json`]: manifest("metronome"),
+  const metronome = (folder: string, text: string, version = "1.0.0") => ({
+    [`${folder}node_modules/metronome/package.json`]: manifest("metronome", { types: "./index.d.ts", version }),
     [`${folder}node_modules/metronome/index.d.ts`]: text,
   });
   const twoForms = {
@@ -437,10 +437,10 @@ describe.concurrent("a named file uses a member that another file of the project
     },
     "a package that another folder has an older copy of": {
       files: {
-        "src/a/band.ts": imports,
-        "src/z.ts": imports,
-        ...metronome("src/a/", starts),
-        ...metronome("", adds + starts),
+        "src/a.ts": imports,
+        "src/inner/z.ts": imports,
+        ...metronome("", starts, "0.9.0"),
+        ...metronome("src/inner/", adds + starts),
       },
     },
     "a package that another file requires": {

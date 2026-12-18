@@ -49,11 +49,7 @@ BunBuiltinNames::BunBuiltinNames(JSC::VM& vm)
     : m_vm(vm)
 {
     for (size_t i = 0; i < count; ++i) {
-#if ENABLE(AOT)
         m_publicNames[i] = JSC::AOT::identifierOfNameOfHost(vm, i, builtinNameStrings[i]);
-#else
-        m_publicNames[i] = JSC::Identifier::fromString(vm, builtinNameStrings[i]);
-#endif
         m_privateNames[i] = JSC::Identifier::fromUid(*builtinPrivateNames[i]);
     }
     for (size_t i = 0; i < count; ++i)

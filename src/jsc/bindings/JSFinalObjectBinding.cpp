@@ -379,7 +379,6 @@ extern "C" EncodedJSValue JSC__JSObject__tryCopyEnumerableProperties(JSObject* s
 
 extern "C" EncodedJSValue JSC__CompiledObject__tryCopy(JSObject* source, JSGlobalObject* globalObject, bool onlyIfFlat)
 {
-#if ENABLE(AOT)
     VM& vm = globalObject->vm();
     std::array<EncodedJSValue, JSFinalObject::maxInlineCapacity> values;
     size_t count;
@@ -396,9 +395,6 @@ extern "C" EncodedJSValue JSC__CompiledObject__tryCopy(JSObject* source, JSGloba
     JSObject* copy = JSFinalObject::createWithButterflyCopyingInlineStorage(vm, structure, nullptr, std::bit_cast<const WriteBarrierBase<Unknown>*>(values.data()));
     ensureStillAliveHere(source);
     return JSValue::encode(copy);
-#else
-    return {};
-#endif
 }
 
 extern "C" void JSC__CompiledObject__rememberStructureOfCopy(JSObject* source, JSGlobalObject* globalObject, JSFinalObject* copy)

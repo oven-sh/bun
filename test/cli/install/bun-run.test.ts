@@ -1,6 +1,6 @@
 import { $ } from "bun";
 import { describe, expect, it } from "bun:test";
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, statSync } from "fs";
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, statSync, utimesSync } from "fs";
 import {
   bunEnv as bunEnv_,
   bunExe,
@@ -1647,6 +1647,40 @@ describe.concurrent("bun run", () => {
     },
     60_000, // diskpart creates, formats and mounts a volume
   );
+
+  it.if(isWindows)("scripts of two installs of one version find node at the same time", async () => {
+    using dir = tempDir("bun-run-two-installs", {
+      "package.json": JSON.stringify({ name: "two", scripts: { v: `node -e "console.log(process.execPath)"` } }),
+      "a/.keep": "",
+      "b/.keep": "",
+      "temp/.keep": "",
+    });
+    const installs = ["a", "b"].map(folder => join(String(dir), folder, "bun.exe"));
+    for (const [index, install] of installs.entries()) {
+      copyFileSync(bunExe(), install);
+      utimesSync(install, 1_700_000_000 + index, 1_700_000_000 + index);
+    }
+    const temp = join(String(dir), "temp");
+    const env = Object.fromEntries(
+      Object.entries(bunEnv).filter(
+        ([k]) => !["PATH", "NODE", "NPM_NODE_EXECPATH", "TMPDIR", "TEMP", "TMP"].includes(k.toUpperCase()),
+      ),
+    );
+    env.TEMP = env.TMP = temp;
+    env.PATH = (process.env.PATH ?? "")
+      .split(";")
+      .filter(p => p && !existsSync(join(p, "node.exe")) && !existsSync(join(p, "node.cmd")))
+      .join(";");
+    const run = async (bun: string) => {
+      await using proc = Bun.spawn({ cmd: [bun, "run", "v"], cwd: String(dir), env, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { folder: dirname(dirname(stdout.trim())).toLowerCase(), stderr, exitCode };
+    };
+    const found = { folder: temp.toLowerCase(), stderr: '$ node -e "console.log(process.execPath)"\n', exitCode: 0 };
+    for (let round = 0; round < 5; round++) {
+      expect(await Promise.all([...installs, ...installs, ...installs].map(run))).toEqual(Array(6).fill(found));
+    }
+  });
 
   // So it is for an account that isn't an administrator's if bun.exe is in Program Files. Windows refuses a hard link to such a file.
   it.if(isWindows)("scripts find node if bun.exe can't be written to, and bun stays the one in PATH", async () => {

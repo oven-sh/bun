@@ -45,6 +45,7 @@ Bun.build({
   outdir: "dist",
   target: "browser",
   sourcemap: true, // sourcemaps not yet supported
+  development: true, // turn off for prod builds, together with the one below
   plugins: [
     SveltePlugin({
       development: true, // turn off for prod builds. Defaults to false

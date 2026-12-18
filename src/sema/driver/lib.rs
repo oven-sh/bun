@@ -1617,11 +1617,11 @@ impl CommandLineParser<'_> {
         let mut i = 0;
         while let Some(&s) = args.get(i) {
             i += 1;
-            match s.first() {
-                None => {}
-                Some(b'@') => self.parse_response_file(&s[1..]),
-                Some(b'-') => i = self.parse_option_value(args, i, s),
-                Some(_) => self.parsed.paths.push(s.to_vec()),
+            match s {
+                [] => {}
+                [b'@', file_name @ ..] => self.parse_response_file(file_name),
+                [b'-', ..] => i = self.parse_option_value(args, i, s),
+                _ => self.parsed.paths.push(s.to_vec()),
             }
         }
     }
@@ -2663,7 +2663,7 @@ fn dependencies_not_installed(
             continue;
         }
         // `@scope/name/path` and `name/path`
-        let names = if specifier[0] == b'@' { 2 } else { 1 };
+        let names = if specifier.starts_with(b"@") { 2 } else { 1 };
         let package: Vec<&[u8]> = strings::split(specifier, b"/").take(names).collect();
         let package = package.join(&b'/');
         let from = match &reported.path[..] {

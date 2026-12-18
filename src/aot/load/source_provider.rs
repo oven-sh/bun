@@ -38,6 +38,9 @@ impl From<Failed> for DataFailure {
     }
 }
 
+/// Of the modules that are files on disk.
+pub const FILE_NAMESPACE: &[u8] = b"file";
+
 #[derive(Copy, Clone)]
 pub struct ModuleName<'a> {
     pub namespace: &'a [u8],
@@ -107,6 +110,7 @@ pub struct DeferredLoad {
 }
 
 pub struct SourceFile<'a> {
+    pub namespace: &'a [u8],
     pub path: &'a [u8],
     pub contents: &'a [u8],
     pub loader: Loader,
@@ -288,10 +292,6 @@ pub trait SourceProvider: Sync {
     /// Returns true if `embed_file_implicitly()` has embedded `source_path`.
     fn is_embedded_implicitly(&self, _source_path: &[u8]) -> bool {
         false
-    }
-
-    fn list_files_embedded_implicitly(&self) -> Vec<Vec<u8>> {
-        Vec::new()
     }
 
     /// The folder of the installed package that `module_path` is a file of.

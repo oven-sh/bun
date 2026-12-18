@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { copyFileSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 
 async function run(cwd: string, cmd: string[], env: Record<string, string | undefined> = bunEnv) {
@@ -55,7 +56,7 @@ console.log(exitCode, stdout.toString().trim());
     expect(await Promise.all(Array.from({ length: 6 }, together.start))).toEqual(Array(6).fill(answer));
     writtenIn(together.folder);
 
-    // Where no folder can be made in it, the files lie in the folder that Windows has for temporary files, and nothing is left behind.
+    // Where no folder can be made in it, the files lie in the folder that Windows has for this user, and nothing is left behind.
     const closed = temporary("closed");
     expect((await run(String(dir), ["icacls", closed.folder, "/deny", "*S-1-1-0:(AD)"])).exitCode).toBe(0);
     expect(await closed.start()).toEqual(answer);
@@ -64,6 +65,42 @@ console.log(exitCode, stdout.toString().trim());
     const notFolder = { ...bunEnv, BUN_TMPDIR: join(String(dir), "main.ts") };
     expect(await run(String(dir), [outfile], notFolder)).toEqual(answer);
 
+    // The same where other users can write to the folder for temporary files.
+    const shared = temporary("shared");
+    expect((await run(String(dir), ["icacls", shared.folder, "/grant", "*S-1-5-11:(OI)(CI)M"])).exitCode).toBe(0);
+    expect(await shared.start()).toEqual(answer);
+    expect(readdirSync(shared.folder)).toEqual([]);
+
+    const startWith = (env: Record<string, string | undefined>) => run(String(dir), [outfile], { ...bunEnv, ...env });
+    // A name that depends on the working directory names no folder of the user's.
+    const relative = temporary("relative");
+    expect(await startWith({ BUN_TMPDIR: "relative" })).toEqual(answer);
+    expect(await startWith({ BUN_TMPDIR: undefined, TMPDIR: "relative" })).toEqual(answer);
+    expect(await startWith({ BUN_TMPDIR: undefined, TMPDIR: undefined, TMP: "relative", TEMP: "relative" })).toEqual(
+      answer,
+    );
+    expect(readdirSync(relative.folder)).toEqual([]);
+
+    // A missing folder is made in one that belongs to the user, and nothing is made otherwise.
+    expect(await startWith({ BUN_TMPDIR: join(String(dir), "missing") })).toEqual(answer);
+    writtenIn(join(String(dir), "missing"));
+    expect(await startWith({ BUN_TMPDIR: join(String(dir), "none", "missing") })).toEqual(answer);
+    expect(existsSync(join(String(dir), "none"))).toBe(false);
+    expect(await startWith({ BUN_TMPDIR: join(shared.folder, "missing") })).toEqual(answer);
+    expect(readdirSync(shared.folder)).toEqual([]);
+
+    // Without a variable it is the folder that Windows has for temporary files, not the profile itself.
+    const home = userInfo().homedir;
+    const inHome = () => readdirSync(home).filter(name => name.startsWith(".bun-"));
+    const before = inHome();
+    const unset = Object.fromEntries(
+      Object.keys(bunEnv)
+        .filter(name => /^(BUN_TMPDIR|TMPDIR|TMP|TEMP)$/i.test(name))
+        .map(name => [name, undefined]),
+    );
+    expect(await startWith(unset)).toEqual(answer);
+    expect(inHome()).toEqual(before);
+
     // A folder that others can access is left alone.
     expect((await run(String(dir), ["icacls", written.own, "/grant", "*S-1-1-0:(OI)(CI)F"])).exitCode).toBe(0);
     expect(await once.start()).toEqual(answer);
@@ -71,3 +108,27 @@ console.log(exitCode, stdout.toString().trim());
   },
   120_000,
 );
+
+test.skipIf(!isWindows)("Windows: bun install makes nothing in a shared folder for temporary files", async () => {
+  using dir = tempDir("install-with-a-shared-temp", {
+    "package.json": JSON.stringify({ name: "app", dependencies: { dep: "file:./dep.tgz" } }),
+    "dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0" }),
+    "shared/.keep": "",
+  });
+  const shared = join(String(dir), "shared");
+  const packed = await run(join(String(dir), "dep"), [
+    bunExe(),
+    "pm",
+    "pack",
+    "--filename",
+    join(String(dir), "dep.tgz"),
+  ]);
+  expect(packed.exitCode).toBe(0);
+  expect((await run(String(dir), ["icacls", shared, "/grant", "*S-1-5-11:(OI)(CI)M"])).exitCode).toBe(0);
+  const env = { ...bunEnv, BUN_TMPDIR: shared, TEMP: shared, BUN_INSTALL_CACHE_DIR: join(String(dir), "cache") };
+  const { stderr, exitCode } = await run(String(dir), [bunExe(), "install"], env);
+  expect(stderr).not.toContain("error:");
+  expect(readdirSync(join(String(dir), "node_modules", "dep"))).toContain("package.json");
+  expect(readdirSync(shared)).toEqual([".keep"]);
+  expect(exitCode).toBe(0);
+});

@@ -2,6 +2,7 @@ use core::cmp::Ordering;
 use core::fmt;
 
 use bun_core::strings;
+use bun_wyhash::Wyhash11;
 
 use crate::ExternalString;
 use crate::SlicedString;
@@ -1104,6 +1105,20 @@ impl Tag {
 
     pub fn eql(self, rhs: Tag) -> bool {
         self.pre.hash == rhs.pre.hash
+    }
+
+    /// Computes both hashes from the text, as `parse` does.
+    pub fn update_hashes(&mut self, buf: &[u8]) {
+        for tag in [&mut self.pre, &mut self.build] {
+            tag.hash = match tag.slice(buf) {
+                b"" => 0,
+                text => Wyhash11::hash(0, text),
+            };
+        }
+    }
+
+    pub fn is_within(&self, buf: &[u8]) -> bool {
+        self.pre.value.is_within(buf) && self.build.value.is_within(buf)
     }
 
     pub(crate) fn parse(sliced_string: SlicedString) -> TagResult {

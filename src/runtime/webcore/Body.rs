@@ -518,7 +518,8 @@ pub enum Value {
 /// What a `Request` or a `Response` reports to the GC.
 #[derive(Default)]
 pub(crate) struct ReportedSize {
-    /// In bytes. A marking thread reads it.
+    /// In bytes. A marking thread reads this one word, and nothing that it would have to agree with: every access
+    /// is `Relaxed`.
     size: AtomicUsize,
     /// How many of them are those of the header list.
     headers: Cell<u32>,

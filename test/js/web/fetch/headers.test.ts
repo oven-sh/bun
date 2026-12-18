@@ -1823,9 +1823,11 @@ describe("the memory of a header list", () => {
       const tls = ${JSON.stringify(tls)};
       const value = Buffer.alloc(12_000, "a").toString();
       let before = 0;
+      // The server lets go of a Request some time after the response. None dies between two measurements.
+      const requests = [];
       // The first request of each kind makes more than its own objects.
       const sync = request =>
-        new Response(String(request.url.endsWith("?first") || collect() - before > value.length / 2));
+        new Response(String(requests.push(request) % 2 === 1 || collect() - before > value.length / 2));
       const async = async request => {
         // Until the handler returns, HTTP/1.1 has the headers only in the buffer of the socket.
         await new Promise(resolve => setImmediate(resolve));
@@ -1838,15 +1840,15 @@ describe("the memory of a header list", () => {
         http2: true,
         http3: true,
         routes: { "/routes/sync": sync, "/routes/async": async },
-        fetch: request => (request.url.includes("/fetch/sync") ? sync(request) : async(request)),
+        fetch: request => (request.url.endsWith("/fetch/sync") ? sync(request) : async(request)),
       });
 
       const results = {};
       for (const protocol of ["http1.1", "http2", "http3"]) {
         for (const path of ["/fetch/sync", "/fetch/async", "/routes/sync", "/routes/async"]) {
-          for (const first of ["?first", ""]) {
+          for (const _ of ["first", "measured"]) {
             before = collect();
-            const response = await fetch("https://127.0.0.1:" + server.port + path + first, {
+            const response = await fetch("https://127.0.0.1:" + server.port + path, {
               headers: { "x-big": value },
               protocol,
               // fetch() over HTTP/3 doesn't accept a custom CA.
@@ -1884,7 +1886,9 @@ describe("the memory of a header list", () => {
       const total = fields.length * 4096;
       let sent;
       await using server = Bun.serve({ port: 0, fetch: () => (sent = new Response("ok", { headers: fields })) });
-      await (await fetch(server.url)).text();
+      // What the first fetch() makes is not part of the difference. Neither is its Response, which stays alive.
+      const first = await fetch(server.url);
+      await first.text();
 
       const before = collect();
       const response = await fetch(server.url);
@@ -1898,11 +1902,12 @@ describe("the memory of a header list", () => {
           read: Math.round(read / total),
           received: [...headers].filter(([name]) => name.startsWith("x-big-")).length,
           sent: [...sent.headers].length,
+          first: first.status,
           body: await response.text(),
         }),
       );
     `);
-    expect(JSON.parse(stdout)).toEqual({ created: 1, read: 1, received: 16, sent: 0, body: "ok" });
+    expect(JSON.parse(stdout)).toEqual({ created: 1, read: 1, received: 16, sent: 0, first: 200, body: "ok" });
     expect(exitCode).toBe(0);
   });
 
@@ -1921,14 +1926,19 @@ describe("the memory of a header list", () => {
         const fields = "x-big: " + Buffer.alloc(12_000, "a").toString() + "\\r\\n";
         const request = "GET / HTTP/1.1\\r\\nHost: a\\r\\n" + fields + "\\r\\n";
         const answered = Promise.withResolvers();
-        let responses = 0;
+        const status = "HTTP/1.1 200";
+        let [responses, sent, unread] = [0, 1, ""];
         const socket = require("node:net").connect(server.port, "127.0.0.1", () => socket.write(request));
         socket.on("data", chunk => {
-          for (let at = -1; (at = chunk.indexOf("HTTP/1.1 200", at + 1)) !== -1; ) responses++;
-          if (responses < count) socket.write(request);
-          else answered.resolve();
+          unread += chunk.toString("latin1");
+          for (let at; (at = unread.indexOf(status)) !== -1; unread = unread.slice(at + status.length)) responses++;
+          // A status line can come in two chunks.
+          unread = unread.slice(-status.length + 1);
+          if (responses === count) answered.resolve();
+          else if (responses === sent) socket.write(request), sent++;
         });
         socket.on("error", answered.reject);
+        socket.on("close", () => answered.reject(new Error("closed after " + responses + " responses")));
         await answered.promise;
         socket.destroy();
         console.log(heapStats().objectTypeCounts.Request < count * 0.75);

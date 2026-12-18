@@ -581,10 +581,10 @@ impl HeadersInit {
 pub struct FetchHeaders {
     ref_count: Cell<u32>,
     list: RefCell<List>,
-    /// It stays at `u32::MAX` once it gets there, and every iterator then reads the list again for each field.
+    /// It wraps: see [`Cursor::next`].
     changes: Cell<u32>,
     /// In bytes, of this and of what `list` holds. At `u32::MAX` it is counted again with each change. A marking
-    /// thread reads it.
+    /// thread reads this one word, and nothing that it would have to agree with: every access is `Relaxed`.
     cost: AtomicU32,
     /// How many of the changes were not asked for by JavaScript.
     native_removals: Cell<u16>,
@@ -686,7 +686,7 @@ impl HeadersRef {
 impl FetchHeaders {
     #[inline]
     fn change(&self) -> Change<'_> {
-        self.changes.update(|it| it.saturating_add(1));
+        self.changes.update(|it| it.wrapping_add(1));
         Change {
             list: self.list.borrow_mut(),
             cost: &self.cost,
@@ -940,6 +940,17 @@ enum Place {
     Cookie(u32),
 }
 
+impl Place {
+    #[inline]
+    fn is_in(self, list: &List) -> bool {
+        match self {
+            Self::Known(_, index) => (index as usize) < list.known.len(),
+            Self::Other(index) => (index as usize) < list.others.len(),
+            Self::Cookie(index) => (index as usize) < list.cookies.len(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum NameRef<'l> {
     Known(HTTPHeaderName),
@@ -976,7 +987,7 @@ impl Cursor {
             (headers.native_removals.get()).wrapping_sub(self.native_removals),
             headers.changes.get(),
         );
-        if removals > 0 && changes < u32::MAX && u32::from(removals) == changes - self.changes {
+        if removals > 0 && u32::from(removals) == changes.wrapping_sub(self.changes) {
             let passed = self.places.iter().take(self.index);
             let is_gone = |it: &&Place| match **it {
                 Place::Known(name, _) => !list.has_known(name),
@@ -1064,11 +1075,15 @@ impl Cursor {
         headers: &FetchHeaders,
         list: &'l List,
     ) -> Option<(NameRef<'l>, &'l WTFString)> {
-        let changes = headers.changes.get();
-        if self.places.is_empty() || self.changes != changes || changes == u32::MAX {
+        if self.places.is_empty() || self.changes != headers.changes.get() {
             self.collect(headers, list);
         }
-        let place = *self.places.get(self.index)?;
+        let mut place = *self.places.get(self.index)?;
+        // `changes` is the same again if the list has changed 2^32 times since the last field was asked for.
+        if !place.is_in(list) {
+            self.collect(headers, list);
+            place = *self.places.get(self.index)?;
+        }
         self.index += 1;
         let field = match place {
             Place::Known(name, index) => {
@@ -1095,7 +1110,8 @@ fn other_name<'l>(lowercase: &'l [Option<WTFString>], list: &'l List, index: u32
 
 pub struct Headers {
     list: HeadersRef,
-    /// Whether this is the object that reports the list to the GC. A marking thread reads it.
+    /// Whether this is the object that reports the list to the GC. A marking thread reads it. `Relaxed`: a mark
+    /// that reads it as it changes counts the list for its owner and for this, or for neither, that once.
     reports: AtomicBool,
     /// The most that the list has cost when the GC was told of it.
     announced: Cell<u32>,

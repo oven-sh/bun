@@ -1020,6 +1020,31 @@ console.log(page.index, page.files.length > 0);
     }
   }
 
+  for (const loader of ["file", "copy"] as const) {
+    itBundled(`html-import/style-sheet-of-unused-module-${loader}`, {
+      files: {
+        "/server.js": `
+          import html from "./index.html";
+          console.log(html.files.map(it => it.input).filter(it => it.endsWith(".png")).sort().join());`,
+        "/index.html": `<script type="module" src="./client.js"></script>`,
+        "/client.js": `import { a } from "ui"; console.log(a);`,
+        "/node_modules/ui/package.json": `{ "name": "ui", "main": "index.js", "sideEffects": ["*.css"] }`,
+        "/node_modules/ui/index.js": `export * from "./a.js"; export * from "./theme.js";`,
+        "/node_modules/ui/a.js": `export const a = 1;`,
+        "/node_modules/ui/theme.js": `import "./theme.css"; export const theme = 1;`,
+        "/node_modules/ui/theme.css": `@import "./base.css"; body { background: url(./theme.png) }`,
+        "/node_modules/ui/base.css": `html { background: url(./base.png) }`,
+        // Smaller ones are data URLs.
+        "/node_modules/ui/theme.png": Buffer.alloc(200 * 1024, "a"),
+        "/node_modules/ui/base.png": Buffer.alloc(200 * 1024, "b"),
+      },
+      outdir: "out/",
+      target: "bun",
+      loader: { ".png": loader },
+      run: { stdout: "node_modules/ui/base.png,node_modules/ui/theme.png" },
+    });
+  }
+
   itBundled("html-import/copy-loader", {
     outdir: "out/",
     files: {

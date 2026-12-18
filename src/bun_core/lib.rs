@@ -1427,18 +1427,33 @@ pub(crate) mod strings_impl {
             };
         }
         const MIN_LEN_FOR_SIMDUTF: usize = 64;
-        if (MIN_LEN_FOR_SIMDUTF..=buf.len()).contains(&latin1.len()) {
-            let input = WithUtf8Len::latin1(latin1);
-            if buf.len() >= input.utf8_len() {
-                let mut out = BorrowedBuf::from(buf);
-                simdutf::convert::latin1::to::utf8(input, out.unfilled());
-                return EncodeIntoResult {
-                    read: latin1.len(),
-                    written: out.len(),
-                };
-            }
+        if !(MIN_LEN_FOR_SIMDUTF..=buf.len()).contains(&latin1.len()) {
+            return copy_latin1_into_utf8_in_runs(buf, latin1);
         }
-        copy_latin1_into_utf8_in_runs(buf, latin1)
+        let mut out = BorrowedBuf::from(&mut *buf);
+        let ascii = copy_ascii_prefix(out.unfilled(), latin1);
+        let rest = &latin1[ascii..];
+        if rest.is_empty() {
+            return EncodeIntoResult {
+                read: ascii,
+                written: ascii,
+            };
+        }
+        let capacity = out.capacity() - ascii;
+        let input = WithUtf8Len::latin1_worst_case(rest, capacity)
+            .unwrap_or_else(|| WithUtf8Len::latin1(rest));
+        if capacity >= input.utf8_len() {
+            simdutf::convert::latin1::to::utf8(input, out.unfilled());
+            return EncodeIntoResult {
+                read: latin1.len(),
+                written: out.len(),
+            };
+        }
+        let result = copy_latin1_into_utf8_in_runs(&mut buf[ascii..], rest);
+        EncodeIntoResult {
+            read: ascii + result.read,
+            written: ascii + result.written,
+        }
     }
 
     /// Copies at most 16 bytes with two loads and two stores that overlap. Writes nothing and

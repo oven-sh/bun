@@ -3101,22 +3101,29 @@ it.concurrent.skipIf(!isWindows)("large output is read in 128 KiB chunks", async
 });
 
 // The child would start with an empty stdin and end without an error.
-it("throws for a slice of something that can't be read as stdin", () => {
+it("throws for a slice of something that can't be read as stdin", async () => {
   using dir = tempDir("spawn-stdin-unreadable-slice", { "folder/file.txt": "text", "secret.txt": "text" });
-  const codeOf = (path: string) => {
+  const codeOf = async (path: string) => {
     try {
-      spawn({ cmd: [bunExe(), "--version"], env: bunEnv, stdin: Bun.file(path).slice(0, 2), stdout: "ignore" }).kill();
+      const proc = spawn({
+        cmd: [bunExe(), "--version"],
+        env: bunEnv,
+        stdin: Bun.file(path).slice(0, 2),
+        stdout: "ignore",
+      });
+      proc.kill();
+      await proc.exited;
       return "none";
     } catch (error: any) {
       return error.code;
     }
   };
-  expect(codeOf(join(String(dir), "folder"))).toBe("EISDIR");
+  expect(await codeOf(join(String(dir), "folder"))).toBe("EISDIR");
   const secret = join(String(dir), "secret.txt");
-  expect(codeOf(secret)).toBe("none");
+  expect(await codeOf(secret)).toBe("none");
   // Windows has no such mode, and root reads every file.
   if (!isWindows && !isRoot) {
     chmodSync(secret, 0);
-    expect(codeOf(secret)).toBe("EACCES");
+    expect(await codeOf(secret)).toBe("EACCES");
   }
 });

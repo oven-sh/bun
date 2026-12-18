@@ -24,6 +24,10 @@
     "default": 3000,
     "asan": 12000
   },
+  "aot/a-mock-factory-that-is-called-while-a-built-in-module-starts.test.ts": {
+    "default": 4500,
+    "asan": 18000
+  },
   "aot/a-link-with-code-on-disk-lists-each-importer-once.test.ts": {
     "default": 14000,
     "asan": 56000

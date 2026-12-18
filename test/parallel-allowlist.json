@@ -2023,6 +2023,7 @@
     "aot/native-files-of-packages.test.ts",
     "aot/the-export-helper-that-the-bundler-writes-is-known.test.ts",
     "aot/a-mock-reaches-commonjs-files-that-required-a-file-from-disk.test.ts",
-    "aot/a-link-with-code-on-disk-lists-each-importer-once.test.ts"
+    "aot/a-link-with-code-on-disk-lists-each-importer-once.test.ts",
+    "aot/a-mock-factory-that-is-called-while-a-built-in-module-starts.test.ts"
   ]
 }

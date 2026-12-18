@@ -36,8 +36,14 @@ pub struct FileReader {
     pub(crate) pending_value: Strong,
     /// Read-only after construction (set via struct literal in `from_blob_*`).
     pub(crate) start_offset: Option<usize>,
-    /// Length of the slice window at `start_offset`; the reader is limited to it when it is started and ends the stream there. Read-only after init.
-    pub(crate) max_size: Option<usize>,
+    /// `blob::part_of_stream`: how much is read from `start_offset`; the reader is limited to it when it is started and ends the stream there.
+    pub(crate) max_size: Cell<Option<usize>>,
+    /// `blob::part_of_pipe`: takes the place of `max_size` when the file is found to be a pipe. Read-only after init.
+    pub(crate) max_size_of_pipe: Option<usize>,
+    /// `blob::is_slice_of_its_own` of the blob that this reads.
+    pub(crate) is_file_slice: bool,
+    /// Bytes in front of `start_offset` that a native sink still has to skip: a pipe cannot seek.
+    pub(crate) bytes_to_skip: Cell<usize>,
     pub(crate) flow: Cell<Flow>,
     /// Held while a read can complete from the event loop, until the reader is done.
     pub(crate) io_ref: Cell<Option<NativeRef<FileReader>>>,
@@ -63,7 +69,10 @@ impl Default for FileReader {
             pending: streams::Pending::default(),
             pending_value: Strong::empty(),
             start_offset: None,
-            max_size: None,
+            max_size: Cell::new(None),
+            max_size_of_pipe: None,
+            is_file_slice: false,
+            bytes_to_skip: Cell::new(0),
             flow: Cell::new(Flow::NotStarted),
             io_ref: Cell::new(None),
             // Sentinel only; never dispatched (callers must overwrite before use).
@@ -191,6 +200,15 @@ impl Lazy {
                 is_nonblocking = false;
             }
 
+            if is_nonblocking
+                && !is_atty
+                && !sys::S::ISFIFO(mode)
+                && !sys::S::ISSOCK(mode)
+                && !bun_io::fd_wait::can_be_polled(fd)
+            {
+                is_nonblocking = false;
+            }
+
             // pollable: `S.ISFIFO(mode) or S.ISSOCK(mode)`
             this.pollable =
                 (sys::S::ISFIFO(mode) || sys::S::ISSOCK(mode)) || is_nonblocking || is_atty;
@@ -217,6 +235,20 @@ impl Lazy {
 
         Ok(this)
     }
+}
+
+pub(crate) fn is_stdin(file: &blob::store::File) -> bool {
+    matches!(&file.pathlike, PathOrFileDescriptor::Fd(fd)
+        if fd.stdio_tag() == Some(bun_core::Stdio::StdIn))
+}
+
+/// Where the program that had this stdin before has stopped. `None` if it's no file on disk.
+fn position_on_disk(stdin: Fd) -> Option<usize> {
+    let stat = sys::fstat(stdin).ok()?;
+    if !sys::S::ISREG(stat.st_mode as _) {
+        return None;
+    }
+    usize::try_from(sys::lseek(stdin, 0, libc::SEEK_CUR).ok()?).ok()
 }
 
 impl FileReader {
@@ -272,6 +304,7 @@ impl FileReader {
         #[cfg(unix)]
         let was_lazy = !matches!(self.lazy.get(), Lazy::None);
         let mut lazy_file = None;
+        let mut start_offset = self.start_offset;
         let mut pollable = false;
         #[cfg(unix)]
         let mut file_type = FileType::File;
@@ -285,11 +318,15 @@ impl FileReader {
                 }
                 blob::store::Data::File(file) => {
                     let open_result = Lazy::open_file_blob(file);
+                    let is_stdin = is_stdin(file);
                     // drop the RefPtr<Store>; `lazy` was already cleared above
                     drop(store);
                     match open_result {
                         Err(err) => return streams::Start::Err(err),
                         Ok(opened) => {
+                            if is_stdin && !self.is_file_slice {
+                                start_offset = position_on_disk(opened.file.fd()).or(start_offset);
+                            }
                             lazy_file = Some(opened.file);
                             pollable = opened.pollable;
                             #[cfg(unix)]
@@ -325,9 +362,23 @@ impl FileReader {
             if pollable {
                 self.io_ref.set(Some(self.ref_guard()));
             }
-            self.reader.set_limit(self.max_size);
+            // Read with pread(): also a disk opened as a descriptor, not only a regular file.
+            #[cfg(unix)]
+            let reads_at_offset = file_type == FileType::File;
+            #[cfg(windows)]
+            let reads_at_offset = self.bytes_to_skip.get() > 0
+                && sys::fstat(file.fd()).is_ok_and(|stat| sys::S::ISREG(stat.st_mode as _));
+            if reads_at_offset {
+                self.bytes_to_skip.set(0);
+            }
+            let limit = match pollable {
+                true => self.max_size_of_pipe,
+                false => self.max_size.get(),
+            };
+            self.reader
+                .set_limit(limit.map(|limit| limit.saturating_add(self.bytes_to_skip.get())));
             let (event_loop, fd) = (self.event_loop_ctx(), file.into());
-            let start_result = if let Some(offset) = self.start_offset {
+            let start_result = if let Some(offset) = start_offset {
                 self.reader
                     .start_file_offset(event_loop, fd, pollable, offset)
             } else {
@@ -416,6 +467,7 @@ impl FileReader {
             return None;
         }
         self.global_this.set(global.into());
+        self.bytes_to_skip.set(self.start_offset.unwrap_or(0));
         match self.on_start() {
             streams::Start::Ready | streams::Start::Empty | streams::Start::ChunkSize(_) => None,
             other => Some(other),
@@ -542,7 +594,9 @@ impl FileReader {
 
         let sink = self.sink.get();
         if sink.is_some() {
-            self.write_chunk_to_sink(sink, &chunk, has_more)
+            let skipped = self.bytes_to_skip.get().min(chunk.len());
+            self.bytes_to_skip.update(|count| count - skipped);
+            self.write_chunk_to_sink(sink, &chunk[skipped..], has_more)
         } else if self.pending.is_pending() {
             // Pipes may return 0-byte reads short of EOF; keep reading.
             if chunk.is_empty() && state == ReadState::Drained {

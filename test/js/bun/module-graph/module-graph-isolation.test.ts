@@ -182,8 +182,8 @@ const dir = String(
     `,
     "descriptors.mjs": `
       import fs from "node:fs";
-      // Not what another thread has open for a moment: libc asks /sys how many processors there are.
-      const lasts = fd => { try { return !fs.readlinkSync("/proc/self/fd/" + fd).startsWith("/sys/"); } catch { return false; } };
+      // Not what another thread has open for a moment: libc asks /sys or /proc/stat how many processors there are.
+      const lasts = fd => { try { return !/^\\/(sys|proc)\\//.test(fs.readlinkSync("/proc/self/fd/" + fd)); } catch { return false; } };
       export const descriptors = () =>
         process.platform === "linux" ? fs.readdirSync("/proc/self/fd").filter(lasts).length : process.platform === "win32" ? 0 : fs.readdirSync("/dev/fd").length;
     `,
@@ -1024,9 +1024,11 @@ const dir = String(
       import net from "node:net";
       // A server that keeps its connections alive, and counts them.
       const open = new Set();
+      let arrived = 0;
       let onClose = () => {};
       const server = net.createServer(socket => {
         open.add(socket);
+        arrived++;
         socket.on("close", () => { open.delete(socket); onClose(); }).on("error", () => {});
         socket.on("data", () => socket.write("HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nok"));
       });
@@ -1043,7 +1045,10 @@ const dir = String(
       graph.dispose();
       // The HTTP thread closes it, whenever the system next runs that thread: no number of this thread's turns bounds that.
       while (open.size > theHosts) await new Promise(resolve => (onClose = resolve));
-      console.log(JSON.stringify({ openBeforeDispose, openAfter: open.size - theHosts, theHostsStillThere: theHosts }));
+      const openAfter = open.size - theHosts;
+      // The host's next request goes out on the connection its session kept. (It also keeps the session: a collected one closes its connections.)
+      await (await hostsSession.fetch(url)).text();
+      console.log(JSON.stringify({ openBeforeDispose, openAfter, arrived }));
       process.exit(0);
     `,
     "dials-the-host.mjs": `
@@ -3780,7 +3785,7 @@ describe.concurrent("ModuleGraph isolation: a disposed graph leaves nothing behi
   );
   test("the connections a Bun.FetchSession it made keeps alive are closed with it", async () => {
     expect(await runsFixture("fetch-session-of-a-disposed-graph.mjs")).toEqual({
-      stdout: `{"openBeforeDispose":1,"openAfter":0,"theHostsStillThere":1}`,
+      stdout: `{"openBeforeDispose":1,"openAfter":0,"arrived":2}`,
       exitCode: 0,
     });
   });

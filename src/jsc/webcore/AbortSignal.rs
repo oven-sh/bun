@@ -140,11 +140,6 @@ impl Drop for PendingAbortSignal {
     }
 }
 
-pub enum AbortReason {
-    Common(CommonAbortReason),
-    Js(JSValue),
-}
-
 type Object<'a> = JsWrapper<'a, AbortSignalRef>;
 
 static OVERRIDES: Overrides = Overrides {
@@ -333,7 +328,7 @@ impl AbortSignal {
         let reason = self.reason.borrow().get(heap);
         let reason = reason.unwrap_or(JsLocal::UNDEFINED);
         if reason.is_undefined()
-            && let Some(common) = self.common_reason.take()
+            && let Some(common) = self.common_reason.get()
         {
             let reason = create_common_reason(heap, common);
             self.set_reason(heap, reason);
@@ -347,11 +342,9 @@ impl AbortSignal {
         self.reason(JsHeap::from_global(global)).to_js()
     }
 
-    pub fn reason_if_aborted(&self, global: &JSGlobalObject) -> Option<AbortReason> {
-        self.aborted().then(|| match self.common_reason.get() {
-            Some(common) => AbortReason::Common(common),
-            None => AbortReason::Js(self.js_reason(global)),
-        })
+    /// `signal.reason`
+    pub fn reason_if_aborted(&self, global: &JSGlobalObject) -> Option<JSValue> {
+        self.aborted().then(|| self.js_reason(global))
     }
 
     /// The `AbortError` of Node.js, whose `cause` is `signal.reason`.
@@ -491,7 +484,10 @@ impl AbortSignal {
             let dependents = this.links.get().map(|it| it.dependents.take());
             let dependents: Vec<_> = (dependents.into_iter().flat_map(Ordered::into_values))
                 .filter_map(|it| it.upgrade())
-                .map(|it| Aborting::start(AbortSignalRef(it), &cx.heap, reason, objects))
+                .map(|it| {
+                    it.common_reason.set(this.common_reason.get());
+                    Aborting::start(AbortSignalRef(it), &cx.heap, reason, objects)
+                })
                 .collect();
             let mut result = this.run_steps(cx, reason, so_far);
             for dependent in dependents {
@@ -780,6 +776,7 @@ impl AbortSignalRef {
             let object = signal.object_in(&cx.heap);
             if let Some(aborted) = sources().find(|it| it.aborted()) {
                 let reason = aborted.reason(&cx.heap);
+                signal.common_reason.set(aborted.common_reason.get());
                 signal.abort_with(cx, reason).map_err(Stopped::from)?;
                 return Ok(object);
             }

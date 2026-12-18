@@ -89,6 +89,7 @@ using namespace JSC;
     macro(fdIsWriteOnly) \
     macro(fetchRoute) \
     macro(filename) \
+    macro(filesThatThrew) \
     macro(flush) \
     macro(format) \
     macro(globScan) \

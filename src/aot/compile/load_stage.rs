@@ -1152,6 +1152,7 @@ impl<'a> Build<'a> {
             finish_asset_reads: project.finish_asset_reads,
             files_read_by_modules: &|| host.files_read_by_modules(),
             unreached_files: &|| host.unreached_files(),
+            value_sources: &|| host.value_sources(),
             known_library_regions: &|| {
                 let reach = runtime_host.reach.as_ref()?;
                 let files = runtime.files();

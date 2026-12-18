@@ -785,11 +785,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }
             Tristate::Unknown => {
                 // `parsePossibleParenthesizedArrowFunctionExpression`
-                let at = self.pos();
+                let at = (self.pos(), self.what_decides_an_arrow(allow_return_type));
                 // Outside a speculation only `reparseTopLevelAwait` goes back, so earlier positions can be dropped.
                 if self.speculations == 0 && !self.is_reparse_possible && self.first_parse_is_off()
                 {
-                    let read = self.not_arrows.partition_point(|&it| it < at);
+                    let read = self.not_arrows.partition_point(|it| it.0 < at.0);
                     self.not_arrows.drain(..read);
                 }
                 if self.not_arrows.binary_search(&at).is_err() {
@@ -831,6 +831,16 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
         self.next_after_name();
         Some(self.simple_arrow_function(name, (pos, end, full), true, start, allow_return_type))
+    }
+
+    /// What else than the text decides whether an arrow function starts at a position. `tsc` keeps its answer for the
+    /// position alone.
+    #[inline]
+    fn what_decides_an_arrow(&self, allow_return_type: bool) -> u32 {
+        match self.options.compiles {
+            true => self.context | u32::from(allow_return_type) << 31,
+            false => 0,
+        }
     }
 
     /// `isParenthesizedArrowFunctionExpressionWorker`
@@ -973,12 +983,14 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             true => Ambiguity::Allowed,
             false => Ambiguity::Disallowed,
         };
-        // oxc first parses the parameters as an expression, in the context around the arrow function.
-        let outer_context = match self.options.dialect.is_oxc() {
-            true => self.context & (ctx::YIELD | ctx::AWAIT | ctx::TOP_LEVEL),
-            false => 0,
+        // oxc first parses the parameters as an expression, in the context around the arrow function. ECMAScript has the
+        // parameters of an arrow function in that context too, so code that is compiled is read this way.
+        let outer_context = self.context & (ctx::YIELD | ctx::AWAIT | ctx::TOP_LEVEL);
+        let context = match (self.options.dialect.is_oxc(), self.options.compiles) {
+            (true, _) => signature_context(flags) | outer_context,
+            (false, true) => outer_context,
+            (false, false) => signature_context(flags),
         };
-        let context = signature_context(flags) | outer_context;
         let odd_parameters = self.odd_parameters;
         let (this_param, params) = self.parameters_if(context, ambiguity)?;
         let parameters = (odd_parameters, this_param);

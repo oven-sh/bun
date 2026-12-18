@@ -2023,7 +2023,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         was_dead
     }
 
-    fn enter_dead_clause(&mut self) {
+    pub(super) fn enter_dead_clause(&mut self) {
         self.is_in_dead_clause |= !self.is_control_flow_dead;
         self.is_control_flow_dead = true;
     }

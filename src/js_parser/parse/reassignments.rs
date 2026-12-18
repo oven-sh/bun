@@ -17,6 +17,8 @@ pub(crate) struct Reassignments<'a> {
     gives_var_require_value: bool,
     /// For "var require = require || fn", which is `fn` where the file is no CommonJS module.
     pub(crate) has_var_require_with_fallback: bool,
+    /// The file names the `exports` or `module` of the CommonJS wrapper, not one of its own functions.
+    pub(crate) has_commonjs_name: bool,
     names: Vec<&'a [u8]>,
     /// `may_assign` moves `names` here. Most files never call it.
     unique_names: HashMap<&'a [u8], ()>,
@@ -96,8 +98,18 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         }
     }
 
+    /// Of "exports" or "module", which is no parameter of a function around it.
+    #[cold]
+    pub(crate) fn note_commonjs_name(&mut self, name: &[u8]) {
+        let is_local = (self.open_scopes().take(self.outer_scopes.len()))
+            .any(|scope| scope.members.get(name).is_some());
+        self.reassignments.has_commonjs_name |= !is_local;
+    }
+
     pub(crate) fn note_var_with_value(&mut self, binding: &Binding, value: Expr) {
         if matches!(&binding.data, B::BIdentifier(id) if self.load_name_from_ref(id.r#ref) == b"require")
+            // The head of a loop keeps its declaration
+            && self.allow_in
             && self.keeps_require(value)
         {
             self.reassignments.has_var_require_with_fallback = true;
@@ -136,15 +148,14 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 {
                     e.left
                 }
-                ExprData::EBinary(e)
-                    if e.op == OpCode::BinLogicalAnd
-                        && self.result_of_require_check(e.left) == Some(true) =>
-                {
-                    e.right
+                ExprData::EBinary(e) if e.op == OpCode::BinLogicalAnd => {
+                    match self.choose_by_require(e.left, e.right, e.left) {
+                        Some(value) => value,
+                        None => return false,
+                    }
                 }
-                ExprData::EIf(e) => match self.result_of_require_check(e.test) {
-                    Some(true) => e.yes,
-                    Some(false) => e.no,
+                ExprData::EIf(e) => match self.choose_by_require(e.test, e.yes, e.no) {
+                    Some(value) => value,
                     None => return false,
                 },
                 _ => return self.is_named_require(value),
@@ -152,26 +163,36 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         }
     }
 
-    /// Of "require", "!require" or "typeof require === 'function'", where `require` is a function.
-    fn result_of_require_check(&self, test: Expr) -> Option<bool> {
-        let has_type = |type_of, name: Expr| {
-            bun_ast::simplify::operand_of(type_of, OpCode::UnTypeof)
-                .filter(|&it| self.is_named_require(it))?;
-            Some(name.data.e_string()?.eql_comptime(b"function"))
+    /// `yes` or `no`, if `test` is "require", "!require" or "typeof require === 'function'", where `require` is a function.
+    fn choose_by_require(&self, test: Expr, yes: Expr, no: Expr) -> Option<Expr> {
+        let is_type = |it| {
+            bun_ast::simplify::operand_of(it, OpCode::UnTypeof)
+                .is_some_and(|it| self.is_named_require(it))
         };
         match test.data {
             ExprData::EUnary(e) if e.op == OpCode::UnNot => {
-                self.is_named_require(e.value).then_some(false)
+                self.is_named_require(e.value).then_some(no)
             }
             ExprData::EBinary(e) => {
-                let is_equal = has_type(e.left, e.right).or_else(|| has_type(e.right, e.left))?;
+                let name = if is_type(e.left) {
+                    e.right
+                } else if is_type(e.right) {
+                    e.left
+                } else {
+                    return None;
+                };
+                let is_function = name.data.e_string()?.eql_comptime(b"function");
                 match e.op {
-                    OpCode::BinLooseEq | OpCode::BinStrictEq => Some(is_equal),
-                    OpCode::BinLooseNe | OpCode::BinStrictNe => Some(!is_equal),
+                    OpCode::BinLooseEq | OpCode::BinStrictEq => {
+                        Some(if is_function { yes } else { no })
+                    }
+                    OpCode::BinLooseNe | OpCode::BinStrictNe => {
+                        Some(if is_function { no } else { yes })
+                    }
                     _ => None,
                 }
             }
-            _ => self.is_named_require(test).then_some(true),
+            _ => self.is_named_require(test).then_some(yes),
         }
     }
 

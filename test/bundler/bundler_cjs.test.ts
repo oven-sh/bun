@@ -1917,7 +1917,17 @@ describe("a var named like a parameter of a CommonJS module", () => {
       `var require = "function" == typeof require && require; module.exports = typeof require + require("./dep.cjs");`,
       "functiondep",
     ],
-    ["or-in-a-loop", `for (var require = require || 1; ; ) { module.exports = require("./dep.cjs"); break; }`, "dep"],
+    [
+      "not-a-function",
+      `var require = typeof require !== "function" ? x => "own " + x : require; module.exports = require("./dep.cjs");`,
+      "dep",
+    ],
+    ["negated", `var require = !require ? null : require; module.exports = require("./dep.cjs");`, "dep"],
+    [
+      "or-in-a-loop",
+      `for (var require = require || (x => require(x)); ; ) { module.exports = typeof require("fs"); break; }`,
+      "object",
+    ],
     [
       "or-then-a-function",
       `var require = require || 1; var require = x => "own " + x; module.exports = require("a");`,
@@ -1997,9 +2007,24 @@ describe("a var named like a parameter of a CommonJS module", () => {
 
 describe("a fallback for require in a .js file", () => {
   const declaration = `var require = require || (x => "own " + x);`;
-  itBundled("cjs/RequireWithFallbackInScript", {
-    files: { "/src/entry.js": `${declaration} console.log(require("./missing"));` },
-    run: { stdout: "own ./missing" },
+  const call = `console.log(require("./missing"));`;
+  for (const [name, source] of [
+    ["", call],
+    ["WithComment", `${call} /* exports nothing */`],
+    ["WithParameters", `(function (module, exports) { exports.a = module; })({}, {}); ${call}`],
+    ["WithArrow", `((module, exports) => { exports.a = module; })({}, {}); ${call}`],
+  ]) {
+    itBundled(`cjs/RequireWithFallbackInScript${name}`, {
+      files: { "/src/entry.js": `${declaration} ${source}` },
+      run: { stdout: "own ./missing" },
+    });
+  }
+  itBundled("cjs/RequireWithFallbackAndModule", {
+    files: {
+      "/src/entry.js": `${declaration} module.id; console.log(require("./dep.js"));`,
+      "/src/dep.js": `module.exports = "dep";`,
+    },
+    run: { stdout: "dep" },
   });
   itBundled("cjs/RequireWithFallbackAndExports", {
     files: {
@@ -2007,6 +2032,20 @@ describe("a fallback for require in a .js file", () => {
       "/src/dep.js": `module.exports = "dep";`,
     },
     run: { stdout: "dep" },
+  });
+  itBundled("cjs/RequireWithFallbackOfMissingFile", {
+    files: {
+      "/src/entry.js": `
+        ${declaration}
+        exports.dep = require("./dep.js");
+        if (typeof window !== "undefined") console.log(require("inner"), require.resolve("./inner"));
+        try { require("./missing"); } catch { console.log("caught"); }
+        console.log(exports.dep, (() => { try { return require.resolve("./missing"); } catch { return "caught"; } })());
+        require("./missing");
+      `,
+      "/src/dep.js": `module.exports = "dep";`,
+    },
+    run: { stdout: "caught\ndep caught", exitCode: 1, error: "Cannot find module './missing'" },
   });
   itBundled("cjs/RequireWithFallbackInModule", {
     files: { "/src/entry.js": `${declaration} console.log(require("./missing")); export {};` },

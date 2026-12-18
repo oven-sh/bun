@@ -277,6 +277,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return Ok(p.new_expr(arrow_result?, loc));
         }
 
+        if matches!(name, b"exports" | b"module") {
+            p.note_commonjs_name(name);
+        }
         let ref_ = p.store_name_in_ref(name);
 
         Ok(Expr::init_identifier(ref_, loc))

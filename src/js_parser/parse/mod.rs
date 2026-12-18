@@ -601,6 +601,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let old_allow_in = p.allow_in;
         p.allow_in = true;
 
+        let had_commonjs_name = p.reassignments.has_commonjs_name;
+
         // Forbid "await" and "yield", but only for arrow functions
         let old_fn_or_arrow_data = p.fn_or_arrow_data_parse.clone();
         p.fn_or_arrow_data_parse.arrow_arg_errors = DeferredArrowArgErrors::default();
@@ -766,6 +768,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         loc_.add_error(p.log(), p.source);
                     }
                 }
+                // "(require, exports) => {}"
+                p.reassignments.has_commonjs_name = had_commonjs_name;
                 let args_slice: &'a mut [G::Arg] = args.into_bump_slice_mut();
                 let mut arrow = p.parse_arrow_body(args_slice, &mut arrow_data)?;
                 arrow.is_async = opts.is_async;

@@ -4541,19 +4541,8 @@ pub(crate) fn describe_unwritten_library(err: &bun_sys::Error) -> String {
         "{code}: {label}, {} '{}'. Bun writes the libraries of an executable to {} before it loads them. Set BUN_TMPDIR or TMPDIR to another folder",
         <&'static str>::from(err.syscall),
         bstr::BStr::new(&err.path),
-        name_folders_for_embedded_files(),
+        bstr::BStr::new(Fs::RealFS::tmpdir_path()),
     )
-}
-
-/// For the errors: where an executable writes what it embeds.
-fn name_folders_for_embedded_files() -> String {
-    let tmpdir = bstr::BStr::new(Fs::RealFS::tmpdir_path()).to_string();
-    #[cfg(windows)]
-    let tmpdir = match local_temporary_folder() {
-        Some(local) => format!("{tmpdir} or {}", bstr::BStr::new(local)),
-        None => tmpdir,
-    };
-    tmpdir
 }
 
 /// A process can't be started from a file in the executable: this one is written to the folder for temporary files.
@@ -4579,7 +4568,7 @@ pub(crate) fn describe_unwritten_program(err: &bun_sys::Error) -> bun_jsc::Syste
     let message = format!(
         "{}. Bun writes the programs of an executable to {} before it starts them. Set BUN_TMPDIR or TMPDIR to another folder",
         described.message,
-        name_folders_for_embedded_files(),
+        bstr::BStr::new(Fs::RealFS::tmpdir_path()),
     );
     described.message = bun_core::String::clone_utf8(message.as_bytes());
     described
@@ -4800,55 +4789,30 @@ fn write_embedded_file(
     }
 }
 
-/// The drive or the share of the folder for temporary files may not keep who can access a folder. That of this one does.
-#[cfg(windows)]
-fn local_temporary_folder() -> Option<&'static [u8]> {
-    static FOLDER: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
-    let folder = FOLDER.get_or_init(|| {
-        let local_app_data = bun_sys::windows::query_local_app_data()?;
-        let local_app_data = bun_core::strings::to_utf8_alloc(&local_app_data);
-        let folder = bun_paths::Path::from_parts(&[&local_app_data[..], b"Temp"]).to_vec();
-        let _ = bun_sys::mkdir(&bun_core::ZBox::from_bytes(&folder), 0o700);
-        Some(folder)
-    });
-    folder.as_deref()
-}
-
 /// In the folder for temporary files, one that only this user can access. Where the usual name is taken, the process has its own.
-/// Where neither can be had, the same in the folder that Windows has for them.
 #[cfg(windows)]
 fn make_or_find_folder_for_embedded_files() -> bun_sys::Result<bun_paths::Path> {
     let tmpdir = Fs::RealFS::tmpdir_path();
-    let uid = extract_owner_uid();
-    let make_or_find_in = |parent: &[u8]| {
-        let in_parent = |name: String| {
-            bun_paths::Path::resolve(&[bun_core::top_level_dir(), parent, name.as_bytes()])
-        };
-        let folder = in_parent(format!(".bun-{uid}"));
-        // A relative one is in the working directory, where a folder of ours can have any author.
-        if bun_paths::is_absolute(parent) && make_or_find_private_folder(folder.as_bytes(), uid) {
-            return Ok(folder);
-        }
-        let folder_of_process = in_parent(format!(".bun-{uid}-{:x}", number_of_process()));
-        match make_or_find_private_folder(folder_of_process.as_bytes(), uid) {
-            true => Ok(folder_of_process),
-            false => Err(folder_of_process),
-        }
-    };
-    let in_tmpdir = Fs::FileSystem::get()
+    Fs::FileSystem::get()
         .tmpdir()
-        .map_err(|err| err.with_path(tmpdir))
-        .and_then(|_tmpdir| {
-            make_or_find_in(tmpdir).map_err(|folder_of_process| {
-                bun_sys::Error::from_code(bun_sys::E::EACCES, bun_sys::Tag::mkdir)
-                    .with_path(folder_of_process.as_bytes())
-            })
-        });
-    in_tmpdir.or_else(|err| {
-        local_temporary_folder()
-            .and_then(|local| make_or_find_in(local).ok())
-            .ok_or(err)
-    })
+        .map_err(|err| err.with_path(tmpdir))?;
+    let uid = extract_owner_uid();
+    let in_tmpdir = |name: String| {
+        bun_paths::Path::resolve(&[bun_core::top_level_dir(), tmpdir, name.as_bytes()])
+    };
+    let folder = in_tmpdir(format!(".bun-{uid}"));
+    // A relative one is in the working directory, where a folder of ours can have any author.
+    if bun_paths::is_absolute(tmpdir) && make_or_find_private_folder(folder.as_bytes(), uid) {
+        return Ok(folder);
+    }
+    let folder_of_process = in_tmpdir(format!(".bun-{uid}-{:x}", number_of_process()));
+    if make_or_find_private_folder(folder_of_process.as_bytes(), uid) {
+        return Ok(folder_of_process);
+    }
+    Err(
+        bun_sys::Error::from_code(bun_sys::E::EACCES, bun_sys::Tag::mkdir)
+            .with_path(folder_of_process.as_bytes()),
+    )
 }
 
 /// euid, not uid: `open(2)` sets the new file's owner to euid, so a
@@ -4876,7 +4840,8 @@ fn make_or_find_private_folder(path: &[u8], uid: u32) -> bool {
 
 #[cfg(windows)]
 fn make_or_find_private_folder(path: &[u8], _uid: u32) -> bool {
-    bun_sys::windows::private_folder::make_or_find(path)
+    // Where others can make folders too, only a new one is taken.
+    bun_sys::windows::private_folder::make_or_find(path, !Fs::RealFS::is_tmpdir_closed())
 }
 
 /// An addon may load libraries by a path relative to itself (`$ORIGIN/../lib`, `@loader_path/../lib`).
@@ -4895,24 +4860,20 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
 
     let uid = extract_owner_uid();
     let name = format!(".bun-{uid}-{hash:x}");
-    let make_or_find_in = |parent: &[u8]| {
-        let persistent_folder = bun_paths::Path::from_parts(&[parent, name.as_bytes()]).to_vec();
-        let per_process_folder = [
-            &persistent_folder[..],
-            format!("-{:x}", number_of_process()).as_bytes(),
-        ]
-        .concat();
-        // A relative one is in the working directory, where a folder of ours can have any author.
-        let persistent_folder = bun_paths::is_absolute(parent).then_some(persistent_folder);
-        persistent_folder
-            .into_iter()
-            .chain([per_process_folder])
-            .find(|folder| make_or_find_private_folder(folder, uid))
-    };
-    let folder = make_or_find_in(Fs::RealFS::tmpdir_path());
-    #[cfg(windows)]
-    let folder = folder.or_else(|| make_or_find_in(local_temporary_folder()?));
-    let folder = folder?;
+    let tmpdir = Fs::RealFS::tmpdir_path();
+    let persistent_folder =
+        bun_paths::Path::resolve(&[bun_core::top_level_dir(), tmpdir, name.as_bytes()]).to_vec();
+    let per_process_folder = [
+        &persistent_folder[..],
+        format!("-{:x}", number_of_process()).as_bytes(),
+    ]
+    .concat();
+    // A relative one is in the working directory, where a folder of ours can have any author.
+    let persistent_folder = bun_paths::is_absolute(tmpdir).then_some(persistent_folder);
+    let folder = persistent_folder
+        .into_iter()
+        .chain([per_process_folder])
+        .find(|folder| make_or_find_private_folder(folder, uid))?;
     let written_path = |path: &[u8]| {
         let mut written = bun_paths::Path::from(&folder);
         match cfg!(windows) {

@@ -48,12 +48,7 @@ pub(crate) fn load_npmrc<'a>(
 
             let slice = value.to_bun_string(global)?.to_owned_slice();
 
-            envmap.put(
-                &keyslice,
-                dotenv::map::Entry {
-                    value: slice.into_boxed_slice(),
-                },
-            );
+            envmap.put(&keyslice, dotenv::map::Entry::new(slice.into_boxed_slice()));
         }
 
         env_storage.insert(dotenv::Loader::init_with_map(dotenv::Map {

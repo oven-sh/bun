@@ -900,6 +900,12 @@ static JSValue changedBuiltinExport(JSGlobalObject* globalObject, JSObject* expo
         RETURN_IF_EXCEPTION(scope, {});
         if (value == current)
             return {};
+        if (!value.isObject()) {
+            // process.title is another string each time it is read.
+            bool isSameValue = sameValue(globalObject, value, current);
+            RETURN_IF_EXCEPTION(scope, {});
+            return isSameValue ? JSValue() : value;
+        }
         // Module.wrapper is another object each time it is read.
         if (slot.isCustom()) {
             JSValue again = slot.getValue(globalObject, name);

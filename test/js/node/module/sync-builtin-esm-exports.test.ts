@@ -47,6 +47,34 @@ test.concurrent.each(modules)("syncBuiltinESMExports() updates the imports of %s
   expect(await run(source)).toEqual(Array(4).fill("true true true"));
 });
 
+// Their getters make a new value each time, or read one that the setter has changed elsewhere.
+const processProperties = { title: ["one", "two"], exitCode: [3, 4], debugPort: [9300, 9301] };
+test.concurrent.each(Object.entries(processProperties))(
+  "syncBuiltinESMExports() updates the import of process.%s",
+  async (name, values) => {
+    const source = `
+      import process, { ${name} } from "node:process";
+      import * as namespace from "node:process";
+      import { syncBuiltinESMExports } from "node:module";
+      const say = () => console.log(${name}, namespace.${name}, process.${name});
+      const original = ${name};
+      syncBuiltinESMExports();
+      console.log(${name} === original, namespace.${name} === process.${name});
+      for (const value of ${JSON.stringify(values)}) {
+        process.${name} = value;
+        syncBuiltinESMExports();
+        say();
+        syncBuiltinESMExports();
+        say();
+      }
+      process.exitCode = 0;
+    `;
+    const [unchanged, ...changed] = await run(source);
+    expect(unchanged).toBe("true true");
+    expect(changed).toEqual(values.flatMap(value => Array(2).fill(`${value} ${value} ${value}`)));
+  },
+);
+
 test.concurrent("syncBuiltinESMExports() also updates an import in compiled functions", async () => {
   const source = `
     import fs, { existsSync } from "node:fs";

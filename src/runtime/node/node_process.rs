@@ -319,7 +319,7 @@ mod _impl {
             // emulate `defer prev = arg` by setting at end of each iteration body
             let arg: &[u8] = arg;
 
-            if arg.len() >= 1 && arg[0] == b'-' {
+            if arg.first() == Some(&b'-') {
                 // `child_process.fork` passes these on as arguments. There this flag counts, so it has to have counted here.
                 if arg != b"--runExternalCode"
                     || crate::cli::check_command::command_runs_external_code()

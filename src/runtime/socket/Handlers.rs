@@ -606,11 +606,10 @@ impl SocketConfig {
         } else if let Some(unix) = generated.unix_ {
             result.hostname_or_unix = unix.into_utf8();
             let slice = result.hostname_or_unix.slice();
-            if slice.starts_with(b"file://")
-                || slice.starts_with(b"unix://")
-                || slice.starts_with(b"sock://")
+            if let Some((b"file://" | b"unix://" | b"sock://", rest)) =
+                slice.split_first_chunk::<7>()
             {
-                let without_prefix = slice[7..].to_vec();
+                let without_prefix = rest.to_vec();
                 result.hostname_or_unix = Utf8Bytes::Owned(without_prefix);
             }
         } else if let Some(hostname) = generated.hostname {

@@ -523,9 +523,11 @@ impl<const SSL: bool> NewServer<SSL> {
         let fmt = match &self.config.get().address {
             server_config::Address::Unix(unix) => {
                 let unix = unix.as_bytes();
-                if unix.len() > 1 && unix[0] == 0 {
+                if let [0, name @ ..] = unix
+                    && !name.is_empty()
+                {
                     // abstract domain socket, let's give it an "abstract" URL
-                    URLFormatter::Abstract(&unix[1..])
+                    URLFormatter::Abstract(name)
                 } else {
                     URLFormatter::Unix(unix)
                 }
@@ -1116,7 +1118,7 @@ impl<const SSL: bool> NewServer<SSL> {
                 // The socket file of an inherited descriptor belongs to the process that bound it.
                 server_config::Address::Unix(path) if self.config.get().listen_fd.is_none() => {
                     let bytes = path.as_bytes();
-                    if !bytes.is_empty() && bytes[0] != 0 {
+                    if bytes.first().is_some_and(|&first| first != 0) {
                         let _ = bun_sys::unlink(path.as_zstr());
                     }
                 }

@@ -7,12 +7,13 @@ use std::os::windows::io::{AsRawHandle as _, IntoRawHandle as _, OwnedHandle};
 use bun_windows_sys::externs as win32;
 use win32::{BOOL, DWORD, HANDLE};
 
-use super::user::profile_directory;
+use super::user::{app_container_directory, profile_directory};
 use crate::Tag;
 
 type PSID = *mut c_void;
 
 const TOKEN_USER: c_int = 1;
+const TOKEN_APP_CONTAINER_SID: c_int = 31;
 const OWNER_AND_DACL: DWORD = 1 | 4;
 const SDDL_REVISION_1: DWORD = 1;
 const CREATOR_OWNER: c_int = 3;
@@ -156,28 +157,58 @@ impl<T> Drop for Local<T> {
     }
 }
 
-struct User(Box<[u64; 16]>);
+/// What the token says of one SID: a pointer, and behind it the SID itself.
+struct TokenSid(Box<[u64; 16]>);
 
-impl User {
-    fn current() -> Option<User> {
-        let token = super::process_token()?;
-        let mut user = Box::new([0u64; 16]);
+impl TokenSid {
+    fn query(token: HANDLE, class: c_int) -> Option<TokenSid> {
+        let mut sid = Box::new([0u64; 16]);
         let mut length: DWORD = 0;
         // SAFETY: `token` is open; the buffer is writable for the length given.
         let is_read = unsafe {
             win32::GetTokenInformation(
-                token.as_raw_handle(),
-                TOKEN_USER,
-                user.as_mut_ptr().cast(),
-                size_of_val(&*user) as DWORD,
+                token,
+                class,
+                sid.as_mut_ptr().cast(),
+                size_of_val(&*sid) as DWORD,
                 &mut length,
             )
         };
-        (is_read != 0).then_some(User(user))
+        // The pointer is null where the token has no such SID.
+        (is_read != 0 && sid[0] != 0).then_some(TokenSid(sid))
     }
 
-    fn sid(&self) -> PSID {
+    fn as_ptr(&self) -> PSID {
         self.0[0] as usize as PSID
+    }
+
+    fn to_text(&self) -> Option<String> {
+        let mut text: *mut u16 = null_mut();
+        // SAFETY: a valid SID and a valid out-param.
+        if unsafe { ConvertSidToStringSidW(self.as_ptr(), &raw mut text) } == 0 {
+            return None;
+        }
+        let text = Local(text);
+        // SAFETY: the system wrote a NUL-terminated string.
+        Some(String::from_utf16_lossy(unsafe {
+            bun_core::ffi::wstr_units(text.0)
+        }))
+    }
+}
+
+struct User {
+    sid: TokenSid,
+    /// The AppContainer that the process runs in. It can only open what lets in both: the user and the container.
+    container: Option<TokenSid>,
+}
+
+impl User {
+    fn current() -> Option<User> {
+        let token = super::process_token()?;
+        Some(User {
+            sid: TokenSid::query(token.as_raw_handle(), TOKEN_USER)?,
+            container: TokenSid::query(token.as_raw_handle(), TOKEN_APP_CONTAINER_SID),
+        })
     }
 
     /// # Safety
@@ -194,9 +225,19 @@ impl User {
             ]
             .into_iter()
             .any(|kind| IsWellKnownSid(sid, kind) != 0)
-                || EqualSid(sid, self.sid()) != 0
+                || EqualSid(sid, self.sid.as_ptr()) != 0
                 || EqualSid(sid, (&raw const TRUSTED_INSTALLER).cast_mut().cast()) != 0
         }
+    }
+
+    /// # Safety
+    /// `sid` points to a valid SID.
+    unsafe fn may_have_access(&self, sid: PSID) -> bool {
+        let is_own_container = (self.container.as_ref())
+            // SAFETY: both are valid SIDs: one out of the token, the other by caller contract.
+            .is_some_and(|container| unsafe { EqualSid(sid, container.as_ptr()) } != 0);
+        // SAFETY: caller contract.
+        is_own_container || unsafe { self.trusts(sid) }
     }
 
     /// Whether the file belongs to somebody trusted, and nobody else has one of `rights` to it.
@@ -266,7 +307,8 @@ impl User {
             // SAFETY: an entry of these two kinds is a header, a mask and a SID.
             matches!(kind, ACCESS_ALLOWED_ACE | ACCESS_ALLOWED_CALLBACK_ACE)
                 && unsafe {
-                    (*ace).mask & rights.mask == 0 || self.trusts((&raw mut (*ace).sid).cast())
+                    (*ace).mask & rights.mask == 0
+                        || self.may_have_access((&raw mut (*ace).sid).cast())
                 }
         })
     }
@@ -275,18 +317,13 @@ impl User {
     /// for a parent that only trusted accounts can write to.
     fn make_private(&self, path: &[u8], disposition: u32) -> Option<Folder> {
         let path = crate::nt_path(path, Tag::mkdir).ok()?;
-        let mut sid: *mut u16 = null_mut();
-        // SAFETY: a valid SID and a valid out-param.
-        if unsafe { ConvertSidToStringSidW(self.sid(), &raw mut sid) } == 0 {
-            return None;
+        let user = self.sid.to_text()?;
+        let mut text = format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+        if let Some(container) = &self.container {
+            text.push_str(&format!("(A;OICI;FA;;;{})", container.to_text()?));
         }
-        let sid = Local(sid);
-        // SAFETY: the system wrote a NUL-terminated string.
-        let user = String::from_utf16_lossy(unsafe { bun_core::ffi::wstr_units(sid.0) });
-        let text: Vec<u16> =
-            format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0")
-                .encode_utf16()
-                .collect();
+        text.push('\0');
+        let text: Vec<u16> = text.encode_utf16().collect();
         let mut descriptor: *mut c_void = null_mut();
         // SAFETY: `text` is NUL-terminated; `descriptor` is a valid out-param.
         if unsafe {
@@ -465,11 +502,13 @@ fn choose(preferred: &[u8]) -> Option<TemporaryFolder> {
             is_closed: true,
         });
     }
-    // Such a process has its own folder already, and can open few others.
-    if super::is_app_container() || is_token_restricted() {
-        return None;
-    }
-    if let Some(folder) = find_own_folder(&user) {
+    let own = match &user.container {
+        Some(container) => find_folder_of_container(&user, container),
+        // Such a process can open few folders.
+        None if is_token_restricted() => return None,
+        None => find_own_folder(&user),
+    };
+    if let Some(folder) = own {
         return Some(TemporaryFolder {
             path: folder.path,
             is_preferred: false,
@@ -487,6 +526,14 @@ fn choose(preferred: &[u8]) -> Option<TemporaryFolder> {
         is_preferred: false,
         is_closed: true,
     })
+}
+
+/// Windows makes it along with the container.
+fn find_folder_of_container(user: &User, container: &TokenSid) -> Option<Folder> {
+    let name: Vec<u16> = container.to_text()?.encode_utf16().chain([0]).collect();
+    let folder = app_container_directory(bun_core::WStr::from_slice_with_nul(&name))?;
+    let folder = bun_core::strings::to_utf8_alloc(&folder);
+    Folder::open(&[&folder[..], b"\\Temp"].concat()).filter(|folder| user.alone_can_change(folder))
 }
 
 fn find_own_folder(user: &User) -> Option<Folder> {

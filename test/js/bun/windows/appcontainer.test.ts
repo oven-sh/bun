@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { execSync } from "child_process";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { copyFileSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { bunExe, isWindows, tempDirWithFiles } from "harness";
 import { dirname, join } from "path";
 
@@ -22,6 +22,7 @@ let skipReason = "not windows";
 let workDir = "";
 let containerSidString = "";
 let launchInContainer: ((cmdline: string, cwd: string, timeoutMs: number) => number) | undefined;
+let setVariable: ((name: string, value: string | undefined) => void) | undefined;
 // UpdateProcThreadAttribute stores raw pointers into these; keep them
 // reachable for the life of the module or the GC can reuse the memory.
 let keepAlive: Buffer[] = [];
@@ -59,6 +60,7 @@ if (isWindows) {
       TerminateProcess: { args: [FFIType.u64, FFIType.u32], returns: FFIType.i32 },
       CloseHandle: { args: [FFIType.u64], returns: FFIType.i32 },
       GetLastError: { args: [], returns: FFIType.u32 },
+      SetEnvironmentVariableW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
     }).symbols;
 
     const userenv = dlopen("userenv.dll", {
@@ -94,6 +96,10 @@ if (isWindows) {
     }).symbols;
 
     const wstr = (s: string) => Buffer.from(s + "\0", "utf16le");
+    // What a child in the container inherits.
+    setVariable = (name, value) => {
+      kernel32.SetEnvironmentVariableW(ptr(wstr(name)), value === undefined ? null : ptr(wstr(value)));
+    };
 
     // Create (or reuse) the container profile and stringify its SID.
     const sidOut = Buffer.alloc(8);
@@ -413,5 +419,90 @@ main().then(
       expect(String(r.closeInHandler)).toMatch(/^(OK$|listen:|connect:)/);
     },
     90_000,
+  );
+
+  test.skipIf(!preconditionHolds)(
+    `an executable loads a library and starts a program that it embeds${preconditionHolds ? "" : ` (skipped: ${skipReason})`}`,
+    () => {
+      const system = join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+      copyFileSync(join(system, "version.dll"), join(workDir, "library.dll"));
+      copyFileSync(join(system, "cmd.exe"), join(workDir, "tool.exe"));
+      writeFileSync(
+        join(workDir, "embeds.ts"),
+        `
+import { dlopen } from "bun:ffi";
+import { readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import library from "./library.dll" with { type: "file" };
+import tool from "./tool.exe" with { type: "file" };
+
+const folder = process.env.TEMP!;
+const answer = (action: () => unknown) => {
+  try {
+    return action();
+  } catch (error: any) {
+    const { code, syscall, path, dest } = error;
+    return { error: String(error), code, syscall, path, dest };
+  }
+};
+const system = Buffer.from("kernel32.dll\\0", "utf16le");
+const load = () =>
+  dlopen(library, { GetFileVersionInfoSizeW: { args: ["ptr", "ptr"], returns: "u32" } }).symbols.GetFileVersionInfoSizeW(
+    system,
+    null,
+  ) > 0;
+const start = () => Bun.spawnSync([tool, "/d", "/c", "exit 7"], { stdio: ["inherit", "pipe", "pipe"] }).exitCode;
+const loaded = [answer(load), answer(load)];
+const started = [answer(start), answer(start)];
+const written = readdirSync(folder, { withFileTypes: true }).filter(entry => entry.name.startsWith(".bun-"));
+const own = written.filter(entry => entry.isDirectory()).map(entry => entry.name);
+writeFileSync(
+  "embeds.json",
+  JSON.stringify({
+    loaded,
+    started,
+    others: written.length - own.length,
+    temporary: folder,
+    names: own,
+    folders: own.map(name => readdirSync(join(folder, name)).sort()),
+  }),
+);
+`,
+      );
+      const outfile = join(workDir, "embeds.exe");
+      execSync(`"${bunExe()}" build --compile ./embeds.ts --outfile "${outfile}"`, { cwd: workDir, stdio: "pipe" });
+
+      const start = () => {
+        rmSync(join(workDir, "embeds.json"), { force: true });
+        const exitCode = launchInContainer!(`"${outfile}"`, workDir, 60_000);
+        const report = join(workDir, "embeds.json");
+        return { exitCode, ...(existsSync(report) && JSON.parse(readFileSync(report, "utf8"))) };
+      };
+      // The test runner sets it to a folder that is closed to the container.
+      const { BUN_TMPDIR } = process.env;
+      try {
+        setVariable!("BUN_TMPDIR", undefined);
+        const first = start();
+        expect(first).toMatchObject({ exitCode: 0, loaded: [true, true], started: [7, 7], others: 0 });
+        // One folder, which holds one file each.
+        expect(first.folders).toHaveLength(1);
+        expect(first.folders[0]).toHaveLength(2);
+        // The next process uses the same ones.
+        expect(start()).toEqual(first);
+
+        // The container has a folder of its own where the variable names one that it can't open.
+        setVariable!("BUN_TMPDIR", BUN_TMPDIR ?? dirname(workDir));
+        expect(start()).toEqual(first);
+
+        // A process outside the container uses another folder.
+        const { temporary, names, folders } = first;
+        execSync(`"${outfile}"`, { cwd: workDir, stdio: "pipe", env: { ...process.env, BUN_TMPDIR: temporary } });
+        expect(readdirSync(temporary).filter(name => name.startsWith(".bun-"))).toEqual(names);
+        expect(readdirSync(join(temporary, names[0])).sort()).toEqual(folders[0]);
+      } finally {
+        setVariable!("BUN_TMPDIR", BUN_TMPDIR);
+      }
+    },
+    180_000,
   );
 });

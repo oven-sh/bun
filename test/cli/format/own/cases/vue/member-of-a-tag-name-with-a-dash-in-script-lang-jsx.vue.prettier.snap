@@ -1,0 +1,22 @@
+------------------
+{ printWidth: 40 }
+------------------
+<script lang="jsx">
+const x = <a-b.c d="1" />;
+</script>
+
+------------------
+{ printWidth: 80 }
+------------------
+<script lang="jsx">
+const x = <a-b.c d="1" />;
+</script>
+
+-------------------
+{ printWidth: 100 }
+-------------------
+<script lang="jsx">
+const x = <a-b.c d="1" />;
+</script>
+
+===================== End =====================

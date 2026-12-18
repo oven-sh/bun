@@ -737,6 +737,25 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
     expect(await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } })).toEqual(prints("a\n0\n"));
   });
 
+  test("a timeout of node:vm that has to wait for a built-in to be made", async () => {
+    const result = await runScript(`
+      import { Readable } from "node:stream";
+      import vm from "node:vm";
+      const { on } = Readable.prototype;
+      // Termination is deferred here, so nothing shows when the time is up.
+      Readable.prototype.on = function (...args) {
+        if (Atomics.wait(state, "step", 0, 600) === "timed-out") go(1), until(2), console.log("waited");
+        return on.apply(this, args);
+      };
+      function run() {
+        const context = vm.createContext({ read: () => process.stdin });
+        try { new vm.Script("read(); for (;;);").runInContext(context, { timeout: 500 }); }
+        catch ({ code }) { return go(3), code; }
+      }
+      console.log(...(await all(run, () => (until(1), go(2), "unharmed"))));`);
+    expect(result).toEqual(prints("waited\nERR_SCRIPT_EXECUTION_TIMEOUT unharmed\n"));
+  });
+
   test("a frozen property stays while another Thread waits in mockRestore()", async () => {
     const script = `
       import { spyOn } from "bun:test";

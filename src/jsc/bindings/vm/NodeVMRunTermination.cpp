@@ -8,6 +8,7 @@
 #include <JavaScriptCore/ThreadScheduler.h>
 #include <JavaScriptCore/TopExceptionScope.h>
 #include <JavaScriptCore/VM.h>
+#include <JavaScriptCore/VMGroup.h>
 
 namespace Bun {
 
@@ -58,9 +59,19 @@ void NodeVMRunTermination::setAside(const ScopedLambda<void()>& function)
             run->m_deadline->cancel(vm);
         time = std::min(time, run->m_endTime);
     }
+    bool hadRequest = false;
+    bool hadException = false;
     if (wasAnyCutShort() && WebCore::clientData(vm)->scriptAllowed()) {
-        vm.cancelTermination();
-        if (!WebCore::clientData(vm)->scriptAllowed())
+        // A DeferTermination goes by the request to throw again at its end.
+        hadRequest = vm.hasTerminationRequest();
+        if (vm.traps().isDeferringTermination()) {
+            vm.traps().clearTrap(VMTraps::NeedTermination);
+            vm.clearHasTerminationRequest();
+        } else {
+            hadException = vm.hasPendingTerminationException();
+            vm.cancelTermination();
+        }
+        if (!WebCore::clientData(vm)->scriptAllowed() || vm.groupMember()->isTerminated.load())
             vm.notifyNeedTermination();
     }
 
@@ -74,6 +85,10 @@ void NodeVMRunTermination::setAside(const ScopedLambda<void()>& function)
         if (!run->m_timedOutAside && !run->m_endTime.isInfinity())
             run->m_deadline = vm.addTerminationDeadline(run->m_endTime);
     }
+    if (hadRequest || hadException)
+        vm.setHasTerminationRequest();
+    if (hadException)
+        vm.throwTerminationException();
     if (wasAnyCutShort())
         vm.notifyNeedTermination();
 }

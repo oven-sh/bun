@@ -3241,13 +3241,19 @@ describe.concurrent("a file that was written again after its module was unloaded
   }
 });
 
-describe.concurrent("a file that was written again is read again once, and not after every later vi.resetModules()", () => {
-  const cases: [name: string, body: string, isReadAgain: boolean][] = [
-    ["it has not changed", `write("one"); pause(); await load();`, false],
-    ["it has changed once", `write("one"); pause(); await load(); write("two"); pause();`, true],
-    ["it has changed twice", `write("one"); pause(); await load(); write("two"); pause(); reset(); await load(); write("three"); pause();`, true],
-  ];
-  const testFile = (body: string) => `
+describe.concurrent(
+  "a file that was written again is read again once, and not after every later vi.resetModules()",
+  () => {
+    const cases: [name: string, body: string, isReadAgain: boolean][] = [
+      ["it has not changed", `write("one"); pause(); await load();`, false],
+      ["it has changed once", `write("one"); pause(); await load(); write("two"); pause();`, true],
+      [
+        "it has changed twice",
+        `write("one"); pause(); await load(); write("two"); pause(); reset(); await load(); write("three"); pause();`,
+        true,
+      ],
+    ];
+    const testFile = (body: string) => `
     import { test, vi } from "bun:test";
     import { isolatedModuleCacheSourceType } from "bun:internal-for-testing";
     import fs from "node:fs";
@@ -3267,27 +3273,28 @@ describe.concurrent("a file that was written again is read again once, and not a
       console.log("read again: " + readAgain.join());
     });
   `;
-  for (const flag of [...isolateFlags, "--parallel=1"]) {
-    test.each(cases)(`${flag}: %s`, async (_name, body, isReadAgain) => {
-      using dir = tempDir("isolate-read-again", { "a.test.ts": testFile(body), "b.test.ts": testFile("") });
-      const { stdout, stderr, exitCode } = await runTests(String(dir), [flag], ["./a.test.ts", "./b.test.ts"]);
-      const counts = [...(stdout + stderr).matchAll(/read again: (\S+)/g)].map(([, counts]) => counts);
-      expect(counts).toEqual([isReadAgain ? "3,0,0,0" : "0,0,0,0", "0,0,0,0"]);
-      expect(stderr).toContain(" 2 pass\n 0 fail\n");
+    for (const flag of [...isolateFlags, "--parallel=1"]) {
+      test.each(cases)(`${flag}: %s`, async (_name, body, isReadAgain) => {
+        using dir = tempDir("isolate-read-again", { "a.test.ts": testFile(body), "b.test.ts": testFile("") });
+        const { stdout, stderr, exitCode } = await runTests(String(dir), [flag], ["./a.test.ts", "./b.test.ts"]);
+        const counts = [...(stdout + stderr).matchAll(/read again: (\S+)/g)].map(([, counts]) => counts);
+        expect(counts).toEqual([isReadAgain ? "3,0,0,0" : "0,0,0,0", "0,0,0,0"]);
+        expect(stderr).toContain(" 2 pass\n 0 fail\n");
+        expect(exitCode).toBe(0);
+      });
+    }
+
+    // Its state isn't settled when it's read for the first time.
+    test.each([...isolateFlags, "--parallel=1"])("%s: it was written just before it was first imported", async flag => {
+      const body = `write("one"); await load(); pause(); reset(); await load();`;
+      using dir = tempDir("isolate-read-again", { "a.test.ts": testFile(body) });
+      const { stdout, stderr, exitCode } = await runTests(String(dir), [flag], ["./a.test.ts"]);
+      expect(stdout + stderr).toContain("read again: 0,0,0,0");
+      expect(stderr).toContain(" 1 pass\n 0 fail\n");
       expect(exitCode).toBe(0);
     });
-  }
-
-  // Its state isn't settled when it's read for the first time.
-  test.each([...isolateFlags, "--parallel=1"])("%s: it was written just before it was first imported", async flag => {
-    const body = `write("one"); await load(); pause(); reset(); await load();`;
-    using dir = tempDir("isolate-read-again", { "a.test.ts": testFile(body) });
-    const { stdout, stderr, exitCode } = await runTests(String(dir), [flag], ["./a.test.ts"]);
-    expect(stdout + stderr).toContain("read again: 0,0,0,0");
-    expect(stderr).toContain(" 1 pass\n 0 fail\n");
-    expect(exitCode).toBe(0);
-  });
-});
+  },
+);
 
 describe.concurrent("the SourceProvider cache tells a test file that is the entry point from an import of it", () => {
   const flags = [...isolateFlags, "--parallel=1"];

@@ -21,15 +21,12 @@ test("what PowerShell scripts remove or move is named by variables that they set
     const source = lines.join("\n");
     // An assignment, a parameter with its type, or the variable of a loop.
     const isSet = (name: string) =>
-      new RegExp(
-        String.raw`\$(script:)?${name}\s*=(?!=)|\]\s*\$${name}\b|foreach\s*\(\s*\$${name}\b`,
-        "i",
-      ).test(source);
+      new RegExp(String.raw`\$(script:)?${name}\s*=(?!=)|\]\s*\$${name}\b|foreach\s*\(\s*\$${name}\b`, "i").test(
+        source,
+      );
     return lines
       .filter(line => /\b(Remove|Move)-Item\b/i.test(line))
-      .flatMap(line =>
-        Array.from(line.matchAll(/\$\{?(?:script:)?(\w+)\b(?!:)/gi), ([, name]) => ({ line, name })),
-      )
+      .flatMap(line => Array.from(line.matchAll(/\$\{?(?:script:)?(\w+)\b(?!:)/gi), ([, name]) => ({ line, name })))
       .filter(({ name }) => !setByPowerShell.includes(name) && !isSet(name))
       .map(({ line, name }) => `${script} never sets $${name}: ${line.trim()}`);
   });

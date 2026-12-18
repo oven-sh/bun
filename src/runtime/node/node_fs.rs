@@ -6463,8 +6463,7 @@ impl NodeFS {
         let initial_cap = (temporary_read_buffer_before_stat_call.len() as u64)
             .max(size)
             .saturating_add(16)
-            .min(max_size)
-            .min(1024 * 1024 * 1024 * 8) as usize;
+            .min(max_size) as usize;
         if buf.try_reserve_exact(initial_cap).is_err() {
             return Err(with_path_like(
                 sys::Error::from_code(E::ENOMEM, sys::Tag::read),

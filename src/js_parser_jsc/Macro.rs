@@ -1,8 +1,8 @@
 //! Every macro runs on one thread, in a VM of its own. The thread that parses sleeps until it answers.
 
 use core::ptr::NonNull;
-use std::sync::OnceLock;
 use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, OnceLock};
 
 use bun_ast::{E, Expr, ExprData, ExprNodeList, G, Loc, ToJSError};
 use bun_ast::{Log, Range, Source};
@@ -14,6 +14,7 @@ use bun_core::strings;
 use bun_dotenv::Loader as DotEnvLoader;
 use bun_event_loop::{BoxedTask, ContextId, Task, TaskTag, task_tag};
 use bun_options_types::schema::api::TransformOptions;
+use bun_watcher::Watcher;
 
 use crate::Error;
 
@@ -159,7 +160,17 @@ fn call_macro(
     let thread = thread.as_ref().map_err(|err| *err)?;
 
     let last_argument = host.macro_last_argument;
-    match Invocation::post_and_wait(thread, input_specifier, function_name, args, last_argument) {
+    // The development server watches the files of its own graph, which has no macros.
+    let watcher = host.resolver.watcher.clone();
+    let watcher = watcher.filter(|_| !host.options.has_dev_server);
+    match Invocation::post_and_wait(
+        thread,
+        input_specifier,
+        function_name,
+        args,
+        last_argument,
+        watcher,
+    ) {
         Ok(nodes) => expr_from_nodes(&nodes, bump, log, caller),
         Err(Failure::Error(err)) => Err(err),
         Err(Failure::Message(text)) => {
@@ -334,6 +345,7 @@ pub struct Invocation {
     function_name: &'static [u8],
     args: &'static [Expr],
     last_argument: Option<&'static [u8]>,
+    watcher: Option<Arc<Watcher>>,
     answer: SyncSender<Result<Vec<Node>, Failure>>,
     /// `None` until the macro has been called.
     conversion: Option<Conversion>,
@@ -364,6 +376,7 @@ impl Invocation {
         function_name: &[u8],
         args: &[Expr],
         last_argument: Option<&[u8]>,
+        watcher: Option<Arc<Watcher>>,
     ) -> Result<Vec<Node>, Failure> {
         let (answer, answered) = sync_channel(1);
         // SAFETY: the macro thread reads them only before it answers, and this thread sleeps until then.
@@ -373,6 +386,7 @@ impl Invocation {
                 function_name: bun_ptr::detach_lifetime(function_name),
                 args: bun_ptr::detach_lifetime(args),
                 last_argument: last_argument.map(|bytes| bun_ptr::detach_lifetime(bytes)),
+                watcher,
                 answer,
                 conversion: None,
                 awaited: None,
@@ -415,6 +429,9 @@ impl Invocation {
         let settled = self.awaited.as_ref().map(Strong::get);
         if let Some(conversion) = &mut self.conversion {
             return conversion.run(vm, settled.expect("it waited"));
+        }
+        if settled.is_none() {
+            vm.follow_program(self.watcher.take())?;
         }
         let Some(function) = self.load(vm, settled)? else {
             return Ok(vec![Node::Caller]);

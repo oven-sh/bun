@@ -773,12 +773,13 @@ describe("bundler", () => {
   test.concurrent.skipIf(!!unsupported).each([
     ["a relative key", `"src/a.ts"`, `resolve(key)`],
     ["an absolute key that is not normalized", `process.cwd() + "/src/../src/a.ts"`, `resolve(key)`],
-    ["a key that onResolve returns as written", `process.cwd() + "/./src/a.ts"`, `key`],
+    // On Windows, onLoad gets the key with forward slashes.
+    ["a key that onResolve returns as written", `process.cwd().split(sep).join("/") + "/./src/a.ts"`, `key`],
   ])("an in-memory file with %s gets its pluginData (aot)", async (_, key, answer) => {
     using dir = tempDir("plugin-data-files", {
       "entry.js": `import "alias";`,
       "build.js": `
-        import { resolve } from "node:path";
+        import { resolve, sep } from "node:path";
         const key = ${key};
         await Bun.build({
           entrypoints: ["./entry.js"],

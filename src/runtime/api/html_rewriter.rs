@@ -665,6 +665,8 @@ impl RewriterPipe {
             };
             return Err(cx.global().throw_value(err.to_error_instance(cx.global())));
         }
+        // The output has another length anyway, and a page written back without its end would be damaged.
+        stream.extend_to_end_of_file();
 
         js_HTMLRewriterTransform::input_stream_set_cached(cell, cx.global(), stream.value());
         *value = webcore::body::Value::Used;

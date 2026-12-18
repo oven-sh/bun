@@ -1649,6 +1649,45 @@ describe.concurrent("bun run", () => {
     60_000, // diskpart creates, formats and mounts a volume
   );
 
+  // So it is for an account that isn't an administrator's if bun.exe is in Program Files. Windows refuses a hard link to such a file.
+  it.if(isWindows)("scripts find node if bun.exe can't be written to", async () => {
+    using dir = tempDir("bun-run-node-read-only", {
+      "package.json": JSON.stringify({
+        name: "read-only",
+        scripts: { v: `node -e "console.log(process.execPath)"` },
+      }),
+      "bin/.keep": "",
+      "temp/.keep": "",
+    });
+    const bun = join(String(dir), "bin", "bun.exe");
+    copyFileSync(bunExe(), bun);
+    const deny = Bun.spawnSync({ cmd: ["icacls", bun, "/deny", "*S-1-1-0:(WA)"], env: bunEnv });
+    expect(deny.exitCode).toBe(0);
+    expect(() => linkSync(bun, join(String(dir), "bin", "link.exe"))).toThrow();
+    const temp = join(String(dir), "temp");
+    const env = Object.fromEntries(
+      Object.entries(bunEnv).filter(
+        ([k]) => !["PATH", "NODE", "NPM_NODE_EXECPATH", "TMPDIR", "TEMP", "TMP"].includes(k.toUpperCase()),
+      ),
+    );
+    env.TEMP = env.TMP = temp;
+    env.PATH = (process.env.PATH ?? "")
+      .split(";")
+      .filter(p => p && !existsSync(join(p, "node.exe")) && !existsSync(join(p, "node.cmd")))
+      .join(";");
+    const files = new Set<string>();
+    for (let start = 0; start < 2; start++) {
+      await using proc = Bun.spawn({ cmd: [bun, "run", "v"], cwd: String(dir), env, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toEqual({ stderr: '$ node -e "console.log(process.execPath)"\n', exitCode: 0 });
+      const node = stdout.trim();
+      expect(dirname(dirname(node)).toLowerCase()).toBe(temp.toLowerCase());
+      files.add(`${node} ${statSync(node, { bigint: true }).ino}`);
+    }
+    // One copy is enough for both.
+    expect(files.size).toBe(1);
+  });
+
   // Windows runs a .cmd or .bat file through cmd.exe, which reads the arguments a second time: it
   // replaces `%NAME%` with the value of the environment variable, even inside quotes.
   it.if(isWindows)("the node_modules/.bin launcher of a batch file refuses cmd.exe special characters", async () => {

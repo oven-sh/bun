@@ -713,7 +713,7 @@ impl RunCommand {
                     dir.dirname() == Some(&bun_paths::OSPath::from(temp_dir)[..])
                 })
             };
-            // On another volume than bun.exe, the two are links to a copy of it.
+            // On another volume than bun.exe, or if this user may not write to bun.exe, the two are links to a copy of it.
             let mut copy: Option<TemporaryCopy> = None;
             let mut tried_to_copy = false;
 
@@ -745,7 +745,7 @@ impl RunCommand {
                             let _ = bun_sys::mkdir_w(&nt_dir);
                             made_dir = true;
                         }
-                        win::Win32Error::NOT_SAME_DEVICE
+                        win::Win32Error::NOT_SAME_DEVICE | win::Win32Error::ACCESS_DENIED
                             if !tried_to_copy && is_in_lasting_temp_dir() =>
                         {
                             if (image_stat.as_ref())

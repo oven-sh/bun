@@ -86,6 +86,8 @@ pub struct Define {
     dots_filter: DotFilter,
     pub(crate) has_non_ascii_dot: bool,
     pub drop_debugger: bool,
+    /// Reading a key of `import.meta.env`, which browsers do not have, results in `undefined` instead of an error.
+    pub allows_missing_import_meta_env: bool,
     /// The environment variables whose values are in the table. `user_hash` has them with their values.
     pub inlined_variables: Vec<Box<[u8]>>,
     /// Only a build has any, so `user_hash` leaves them out.

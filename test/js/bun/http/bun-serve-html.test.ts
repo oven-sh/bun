@@ -1,7 +1,18 @@
 import type { Server, Subprocess } from "bun";
 import { describe, expect, test } from "bun:test";
 import { writeFileSync } from "fs";
-import { bunEnv, bunExe, bunRun, forEachLine, isDebug, isLinux, isWindows, tempDir, tempDirWithFiles } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRun,
+  forEachLine,
+  isDebug,
+  isLinux,
+  isWindows,
+  nodeExe,
+  tempDir,
+  tempDirWithFiles,
+} from "harness";
 import { join } from "path";
 
 function replaceHash(html: string) {
@@ -2633,5 +2644,109 @@ describe.concurrent("bunfig [serve.static] cssTarget", () => {
       stderr: expect.stringContaining(message),
       exitCode: 1,
     });
+  });
+});
+
+describe("import.meta.env in a page", () => {
+  const reads = {
+    named: "import.meta.env.BUN_PUBLIC_NAMED",
+    notNamed: "import.meta.env.NOT_NAMED",
+    notSet: "import.meta.env.NOT_SET",
+    notSetProperty: "(() => { try { return import.meta.env.NOT_SET.length; } catch (e) { return e.name; } })()",
+    computed: 'import.meta.env["NOT" + "_SET"]',
+    mode: "import.meta.env.MODE",
+    fallback: 'import.meta.env?.NOT_SET ?? "fallback"',
+    guard: 'typeof import.meta.env === "undefined" ? "no env" : import.meta.env.NOT_SET',
+  };
+
+  async function read(development: string, env?: string, app?: string) {
+    using dir = tempDir("html-import-meta-env", {
+      "index.html": `<!DOCTYPE html><html><body><script type="module" src="./app.ts"></script></body></html>`,
+      "app.ts":
+        app ??
+        Object.entries(reads)
+          .map(([name, code]) => `console.log(${JSON.stringify(name)}, ${code});`)
+          .join("\n"),
+      "bunfig.toml": env ? `[serve.static]\nenv = ${JSON.stringify(env)}\n` : "",
+      "serve.ts": `
+        import index from "./index.html";
+        using server = Bun.serve({ port: 0, development: ${development}, routes: { "/": index } });
+        const html = await (await fetch(server.url)).text();
+        const script = await fetch(new URL(html.match(/src="([^"]+\\.js)"/)[1], server.url));
+        process.stdout.write(await script.text());
+      `,
+    });
+    await using server = Bun.spawn({
+      cmd: [bunExe(), "serve.ts"],
+      env: { ...bunEnv, NODE_ENV: undefined, BUN_PUBLIC_NAMED: "named value", NOT_NAMED: "secret", MODE: "staging" },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [script, exitCode] = await Promise.all([server.stdout.text(), server.exited]);
+    expect(script).not.toContain("secret");
+    expect(exitCode).toBe(0);
+    return script;
+  }
+
+  async function run(script: string) {
+    using dir = tempDir("html-import-meta-env-run", {
+      "page.mjs": "delete import.meta.env;\n" + script.replace(/^\/\/# .*$/gm, ""),
+    });
+    await using page = Bun.spawn({
+      cmd: [nodeExe() ?? bunExe(), "page.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([page.stdout.text(), page.stderr.text(), page.exited]);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+    return stdout;
+  }
+
+  for (const [development, mode] of [
+    ["false", "production"],
+    ["{ hmr: false }", "development"],
+  ]) {
+    test.concurrent.each([
+      [undefined, "undefined"],
+      ["BUN_PUBLIC_*", "named value"],
+    ])(`development: ${development}, env: %p`, async (env, named) => {
+      expect(await run(await read(development, env))).toBe(
+        [
+          `named ${named}`,
+          "notNamed undefined",
+          "notSet undefined",
+          "notSetProperty TypeError",
+          "computed undefined",
+          `mode ${mode}`,
+          "fallback fallback",
+          "guard no env",
+          "",
+        ].join("\n"),
+      );
+    });
+  }
+
+  test.concurrent("development: true", async () => {
+    const script = await read("true", "BUN_PUBLIC_*");
+    expect(script).toContain('"named", "named value"');
+    expect(script).toContain('"notNamed", hmr.importMeta.env?.NOT_NAMED');
+    expect(script).toContain("(hmr.importMeta.env?.NOT_SET).length");
+    expect(script).toContain('"mode", "development"');
+    expect(script).toContain('typeof hmr.importMeta.env === "undefined"');
+  });
+
+  test.concurrent("a page can assign its own", async () => {
+    const app = `
+      import.meta.env ??= {};
+      import.meta.env.OWN = "own";
+      console.log(import.meta.env.OWN, import.meta.env.NOT_SET);
+      delete import.meta.env.OWN;
+      console.log(import.meta.env.OWN);
+    `;
+    expect(await run(await read("false", undefined, app))).toBe("own undefined\nundefined\n");
   });
 });

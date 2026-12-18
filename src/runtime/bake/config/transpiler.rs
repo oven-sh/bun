@@ -101,6 +101,7 @@ impl Framework {
             out.options.env.prefix = bundler_options.env_prefix.clone().unwrap_or_default();
         }
         out.options.env.disable_default_env_files = mode == Mode::Development;
+        out.options.env.is_for_served_page = renderer == Graph::Client;
         out.options.env.node_env = match mode {
             Mode::Development => bun_bundler::options::ForceNodeEnv::Development,
             Mode::ProductionStatic => bun_bundler::options::ForceNodeEnv::Production,

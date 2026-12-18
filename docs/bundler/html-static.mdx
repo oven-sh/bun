@@ -276,11 +276,11 @@ env = "PUBLIC_*"  # only inline env vars starting with PUBLIC_ (recommended)
 ```
 
 <Note>
-  Inlining only works with literal `process.env.FOO` references, not `import.meta.env` or indirect access like `const env =
-  process.env; env.FOO`.
+  Inlining only works with literal `process.env.FOO` references, not indirect access like `const env = process.env;
+  env.FOO`. The dev server also inlines `import.meta.env.FOO`, but `bun build` doesn't.
 
 If an environment variable is not set, you may see runtime errors like `ReferenceError: process
-  is not defined` in the browser.
+  is not defined` in the browser. In the dev server, `import.meta.env.FOO` is `undefined` then.
 
 </Note>
 

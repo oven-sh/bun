@@ -839,6 +839,8 @@ pub(crate) fn defines_from_transform_options(
         parts.extend(strings::split(name, b"."));
         parts
     }
+    let is_for_served_page = framework_env.is_some_and(|env| env.is_for_served_page);
+    define.allows_missing_import_meta_env = is_for_served_page;
     if framework_env.is_some_and(|env| env.node_env != ForceNodeEnv::Unspecified) {
         // The mode stays, and so does a define, which can be there to keep a variable out of the bundle
         env_defines.retain(|&(name, _)| {
@@ -851,6 +853,12 @@ pub(crate) fn defines_from_transform_options(
             flags: DefineFlags::ONLY_MATCHES_PLAIN_DOT,
             ..defines::string_constant(value, bump)
         };
+        if is_for_served_page {
+            let key: [&[u8]; 4] = [b"import", b"meta", b"env", name];
+            if define.get(&key).is_none() {
+                define.insert(&key, data.clone());
+            }
+        }
         define.insert(&env_key(name), data);
         define.inlined_variables.push(name.into());
     }
@@ -2079,6 +2087,9 @@ pub struct Env {
 
     /// The mode of a build, which goes before `NODE_ENV` of the process and of `.env` files.
     pub node_env: ForceNodeEnv,
+
+    /// `Bun.serve` builds this for a browser, so `import.meta.env` has what `process.env` has.
+    pub is_for_served_page: bool,
 }
 
 impl Default for Env {
@@ -2089,6 +2100,7 @@ impl Default for Env {
             files: Box::default(),
             disable_default_env_files: false,
             node_env: ForceNodeEnv::Unspecified,
+            is_for_served_page: false,
         }
     }
 }

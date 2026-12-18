@@ -352,7 +352,15 @@ impl Request {
     }
 
     pub(crate) fn tuning(&self, input_len: Option<u64>, purpose: Purpose) -> Tuning {
-        let of_level = Tuning::for_level(self.level, input_len, purpose);
+        const LARGE_DICTIONARY_LEN: u64 = 128 << 10;
+        let mut of_level = Tuning::for_level(self.level, input_len, purpose);
+        let strategy = self.strategy.unwrap_or(of_level.strategy);
+        // At 1, these have a dictionary only on the first rung of the ladder, where similar records displace each other.
+        if (Strategy::Greedy..=Strategy::Lazy2).contains(&strategy)
+            && purpose.dictionary_len() > LARGE_DICTIONARY_LEN
+        {
+            of_level.search_log = of_level.search_log.max(2);
+        }
         let or = |asked: u32, of_level: u32| if asked != 0 { asked } else { of_level };
         let window_log = if self.matches_long_distance == Some(true) {
             WINDOW_LOG_LIMIT_DEFAULT
@@ -366,7 +374,7 @@ impl Request {
             search_log: or(self.search_log, of_level.search_log),
             min_match: or(self.min_match, of_level.min_match),
             target_length: or(self.target_length, of_level.target_length),
-            strategy: self.strategy.unwrap_or(of_level.strategy),
+            strategy,
         };
         tuning.fitted(input_len, purpose)
     }

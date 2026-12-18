@@ -23745,6 +23745,52 @@ export {};
       expect(exitCode).toBe(1);
     });
 
+    // Since microsoft/TypeScript#65776, two generic signatures are compared without their return types if the parameters
+    // infer every type argument. So the return type of `viaArray` is not asked for while it is inferred (TS7023), and
+    // that of `Source<1000>.viaArray` is never instantiated (TS2589). `direct` infers `T` at the top level, where the
+    // return type decides whether it is widened, and nothing infers `W`.
+    test("no inference from the return type once the parameters infer every type argument", async () => {
+      using inProgress = project({
+        "a.ts": `declare function take(callback: <U>(values: U[]) => void): number;
+declare function takeDirect(callback: <U>(value: U) => void): number;
+declare function takeTwo(callback: <U, V>(values: U[]) => void): number;
+function viaArray<T>(values: T[]) {
+  return take(viaArray);
+}
+function direct<T>(value: T) {
+  return takeDirect(direct);
+}
+function extra<T, W>(values: T[]) {
+  return takeTwo(extra);
+}
+console.log(viaArray([1]), direct(1), extra([1]));
+`,
+      });
+      const whileInferred = await check(inProgress);
+      expect(whileInferred.stdout).toMatchInlineSnapshot(`
+        "a.ts(7,10): error TS7023: 'direct' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.
+        a.ts(10,10): error TS7023: 'extra' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions."
+      `);
+      expect(whileInferred.exitCode).toBe(1);
+
+      using deep = project({
+        "a.ts": `type Run<T, Stop extends number, Count extends 0[] = []> =
+    Stop extends Count["length"] ? T : Run<T, Stop, [...Count, 0]>;
+interface Source<Stop extends number> { viaArray<T>(values: T[]): Run<T, Stop>; direct<T>(value: T): Run<T, Stop> }
+interface ViaArray { viaArray<U>(values: U[]): void }
+interface Direct { direct<U>(value: U): void }
+declare const source: Source<1000>;
+export const viaArray: ViaArray = source;
+export const direct: Direct = source;
+`,
+      });
+      const instantiated = await check(deep);
+      expect(instantiated.stdout).toMatchInlineSnapshot(
+        `"a.ts(8,14): error TS2589: Type instantiation is excessively deep and possibly infinite."`,
+      );
+      expect(instantiated.exitCode).toBe(1);
+    });
+
     test("`export default I` uses an imported type, unless the statement is misplaced", async () => {
       using dir = project({
         "types.ts": `export interface I { a: 1 }

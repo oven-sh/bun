@@ -257,8 +257,18 @@ fn forget_renamed_file(old: &[u8], new: &[u8]) {
     note_written_file(new);
 }
 
-const FLAGS_OF_WRITES: i32 =
-    sys::O::WRONLY | sys::O::RDWR | sys::O::CREAT | sys::O::TRUNC | sys::O::APPEND;
+/// The file is deleted when its last handle closes, whatever the access mode.
+#[cfg(windows)]
+const DELETE_ON_CLOSE: i32 = sys::windows_format::open_flags::TEMPORARY;
+#[cfg(not(windows))]
+const DELETE_ON_CLOSE: i32 = 0;
+
+const FLAGS_OF_WRITES: i32 = sys::O::WRONLY
+    | sys::O::RDWR
+    | sys::O::CREAT
+    | sys::O::TRUNC
+    | sys::O::APPEND
+    | DELETE_ON_CLOSE;
 
 /// The program has written `path` on the disk. Under the root of the executable the file is the same.
 fn note_written_file(path: &[u8]) {
@@ -6572,7 +6582,18 @@ impl NodeFS {
                 if (flags & sys::O::APPEND) == 0 {
                     flags &= !sys::O::TRUNC;
                 }
-                match sys::openat(args.dirfd, path, flags, args.mode) {
+                // On Windows `openat` drops the flags that only `open` translates.
+                #[cfg(windows)]
+                let needs_open = flags & sys::windows_format::open_flags::ONLY_TRANSLATED != 0
+                    && args.dirfd == FD::cwd();
+                #[cfg(not(windows))]
+                let needs_open = false;
+                let result = if needs_open {
+                    sys::open(path, flags, args.mode)
+                } else {
+                    sys::openat(args.dirfd, path, flags, args.mode)
+                };
+                match result {
                     Err(err) => return Err(err.with_path(p.slice())),
                     Ok(fd) => {
                         opened = sys::File::from_fd(fd);

@@ -628,7 +628,14 @@ function expectBundled(
   if (bundleErrors && onAfterBundle) {
     throw new Error(`expectBundled("${id}", ...): onAfterBundle never runs with bundleErrors. Use onAfterApiBundle.`);
   }
-  for (const key of ["run", "capture", "assertNotPresent", "dce", "snapshotSourceMap", "expectExactFilesize"] as const) {
+  for (const key of [
+    "run",
+    "capture",
+    "assertNotPresent",
+    "dce",
+    "snapshotSourceMap",
+    "expectExactFilesize",
+  ] as const) {
     if (bundleErrors && opts[key]) throw new Error(`expectBundled("${id}", ...): ${key} never runs with bundleErrors.`);
   }
   if (onAfterApiBundle && resolveBackend(opts) !== "api") {

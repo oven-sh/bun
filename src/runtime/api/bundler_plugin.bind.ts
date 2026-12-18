@@ -43,6 +43,7 @@ export const toBuildMessages = b.fn({
 });
 export const importAttributes = b.fn({ feature, args: request, returns: b.record(b.string.utf8).optional });
 export const isRedundantType = b.fn({ feature, args: { ...request, value: b.string.utf8 }, returns: b.bool });
+export const hasFrameworkCode = b.fn({ feature, args: { ...request, path: b.string.utf8 }, returns: b.bool });
 export const noteAttributesAreRead = b.fn({ feature, args: request });
 export const suffix = b.fn({ feature, args: request, returns: b.string.utf8 });
 export const pluginDataIndex = b.fn({ feature, args: request, returns: b.u32.optional });

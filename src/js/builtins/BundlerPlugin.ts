@@ -781,11 +781,12 @@ export function runOnResolvePlugins(
 
     const { path, namespace, suffix, external, sideEffects, pluginData } = resolved;
     if (!external) {
-      // resolve() also gives data URLs, and the polyfills of Node.js modules.
+      // resolve() also gives data URLs, the polyfills of Node.js modules, and the modules built into a framework.
       const isLoadedByBun =
         namespace === "file" ||
         namespace === "dataurl" ||
-        (namespace === "node" && path.startsWith("/bun-vfs$$/node_modules/"));
+        (namespace === "node" && path.startsWith("/bun-vfs$$/node_modules/")) ||
+        (namespace === "node" && $bindgen("bundler_plugin.bind.ts", "hasFrameworkCode")(this, internalID, path));
       if (!isLoadedByBun && !this.onLoad?.$has(namespace)) {
         throw new TypeError(
           `onResolve() returned the namespace "${namespace}", but no onLoad() callback handles that namespace`,

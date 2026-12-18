@@ -4129,7 +4129,7 @@ static void noteModulesFromBeforeMock(Zig::GlobalObject* globalObject)
     auto& plugins = globalObject->onLoadPlugins;
 #if ENABLE(AOT)
     if (vm.hasCompiledCode()) {
-        Vector<JSC::AOT::ModuleID> mocked = compiledModulesMockedByTestFile(plugins), mocking, requested;
+        Vector<JSC::AOT::ModuleID> mocked = compiledModulesMockedByTestFile(plugins), mocking, requested, givenOriginals;
         for (auto& key : plugins.mockingModules) {
             if (auto module = Bun::compiledModuleForPath(key))
                 mocking.append(*module);
@@ -4139,7 +4139,14 @@ static void noteModulesFromBeforeMock(Zig::GlobalObject* globalObject)
             if (auto module = Bun::compiledModuleForPath(key))
                 requested.append(*module);
         }
-        JSC::AOT::noteModulesFromBeforeMock(globalObject, mocked.span(), mocking.span(), requested.span());
+        if (plugins.virtualModules) {
+            for (auto& [key, value] : *plugins.virtualModules) {
+                auto* mock = dynamicDowncast<JSModuleMock>(value.get());
+                if (auto module = mock && (mock->wasOriginalRequested || !mock->factory) ? Bun::findMockedModule(key) : std::nullopt)
+                    givenOriginals.append(*module);
+            }
+        }
+        JSC::AOT::noteModulesFromBeforeMock(globalObject, mocked.span(), mocking.span(), requested.span(), givenOriginals.span());
         return;
     }
 #endif
@@ -7359,8 +7366,13 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
 
 #if ENABLE(AOT)
     if (globalObject->vm().hasCompiledCode()) {
-        if (auto module = mock->isFromPreload || mock->importsOriginal ? std::nullopt : Bun::findMockedModule(specifier))
-            JSC::AOT::restoreRunForMock(globalObject, *module);
+        if (auto module = mock->isFromPreload ? std::nullopt : Bun::findMockedModule(specifier)) {
+            if (mock->isOfVitest() && globalObject->onLoadPlugins.heldByImportActual.contains(specifier))
+                JSC::AOT::releaseHeldOriginal(globalObject, *module);
+            if (!mock->importsOriginal)
+                JSC::AOT::restoreRunForMock(globalObject, *module);
+            JSC::AOT::noteMockOfTestFile(globalObject, *module);
+        }
         JSC::AOT::evictLoadedModules(globalObject);
         if (auto file = Bun::isBunTest && JSC::AOT::hasRequestedPreload(globalObject) ? Bun::compiledModuleForPath(specifier) : std::nullopt)
             JSC::AOT::takeFromPreloadHook(globalObject, *file);

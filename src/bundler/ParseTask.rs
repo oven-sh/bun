@@ -81,6 +81,7 @@ pub struct ParseTask<'a> {
     pub(crate) loader: Option<Loader>,
     /// Of the import that the file is loaded for.
     pub(crate) import_attributes: Option<bun_ast::ImportAttributes<'a>>,
+    pub(crate) plugin_data: Option<bun_resolver::PluginData>,
     /// The `resolveDir` that an onLoad callback returned.
     pub(crate) resolve_dir: Option<Box<[u8]>>,
     pub(crate) jsx: options::jsx::Pragma,
@@ -278,6 +279,7 @@ impl<'a> ParseTask<'a> {
             is_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
+            plugin_data: resolve_result.plugin_data,
             resolve_dir: None,
         }
     }
@@ -322,6 +324,7 @@ impl Default for ParseTask<'_> {
             is_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
+            plugin_data: None,
             resolve_dir: None,
         }
     }
@@ -620,6 +623,7 @@ pub mod parse_worker {
             is_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
+            plugin_data: None,
             resolve_dir: None,
         };
         let source = Source {

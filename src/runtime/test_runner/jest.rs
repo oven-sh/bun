@@ -979,7 +979,7 @@ fn write_vitest_attributes(
         rest = &rest[end..];
 
         // `items["01"]` isn't an array index in JS.
-        let is_index = is_array_key && (key.len() == 1 || key[0] != b'0');
+        let is_index = is_array_key && !matches!(key, [b'0', _, ..]);
         let array_element = match bun_core::fmt::parse_decimal::<usize>(key) {
             Some(index) if is_index => items.get(index).copied().unwrap_or(JSValue::UNDEFINED),
             _ => JSValue::UNDEFINED,

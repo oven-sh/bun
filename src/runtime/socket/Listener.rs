@@ -34,9 +34,6 @@ use crate::socket::WindowsNamedPipe;
 #[cfg(windows)]
 use crate::socket::uws_jsc::throw_listen_errno;
 
-#[cfg(windows)]
-use bun_core::strings;
-
 bun_output::define_scoped_log!(log, Listener, visible);
 
 /// `HotMapEntry::tag` of a `Listener`. `crate::server::AnyServerTag` owns 0..=3.
@@ -1015,14 +1012,10 @@ fn is_valid_pipe_name(pipe_name: &[u8]) -> bool {
     use bun_paths::is_sep;
     // check for valid pipe names
     // at minimum we need to have \\.\pipe\ or \\?\pipe\ + 1 char that is not a separator
-    pipe_name.len() > 9
-        && is_sep(pipe_name[0])
-        && is_sep(pipe_name[1])
-        && (pipe_name[2] == b'.' || pipe_name[2] == b'?')
-        && is_sep(pipe_name[3])
-        && strings::eql(&pipe_name[4..8], b"pipe")
-        && is_sep(pipe_name[8])
-        && !is_sep(pipe_name[9])
+    let &[a, b, b'.' | b'?', c, b'p', b'i', b'p', b'e', d, next, ..] = pipe_name else {
+        return false;
+    };
+    is_sep(a) && is_sep(b) && is_sep(c) && is_sep(d) && !is_sep(next)
 }
 
 #[cfg(windows)]

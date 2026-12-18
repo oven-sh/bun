@@ -12,6 +12,14 @@ use crate::transpiler::Transpiler;
 /// The namespace of the empty modules that stand in for what a "browser" map disables.
 pub(crate) const DISABLED_NAMESPACE: &[u8] = b"(disabled)";
 
+/// What `build.resolve()` gives for such a module. BundlerPlugin.ts knows it too.
+/// With even a comment for a body, it would lose the default export of an empty file.
+pub(crate) const DISABLED_URL: &[u8] = b"data:text/javascript;disabled,";
+
+pub(crate) fn stands_for_disabled_file(path: &fs::Path) -> bool {
+    path.namespace == DISABLED_NAMESPACE || path.text == DISABLED_URL
+}
+
 pub(crate) fn resolve_import<'a>(
     transpiler: &mut Transpiler<'_>,
     arena: &'a bun_alloc::Arena,
@@ -77,6 +85,11 @@ fn is_javascript_module(path: &[u8]) -> bool {
         return false;
     }
     let contents = bun_sys::File::read_from(bun_sys::Fd::cwd(), path).unwrap_or_default();
+    // Saves parsing a big data file. A top-level `this` and a direct `eval` use `exports` too.
+    let signs: [&[u8]; 5] = [b"export", b"module", b"this", b"eval", b"\\u"];
+    if !signs.iter().any(|sign| strings::contains(&contents, sign)) {
+        return false;
+    }
     let source = bun_ast::Source::init_path_string(path, &contents[..]);
     let arena = bun_alloc::Arena::new();
     let mut store = bun_ast::ASTMemoryAllocator::borrowing(&arena);

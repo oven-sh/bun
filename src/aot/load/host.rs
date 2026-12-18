@@ -146,6 +146,11 @@ pub(crate) fn create_disk(options: &Options<'_>, threads: NonZeroUsize) -> Disk 
     let already_read: AlreadyRead = (load.in_memory_files.iter())
         .map(|(path, contents)| (from_native(path), contents.clone()))
         .collect();
+    let given = (options.entry_points.iter()).chain(&options.code.tsconfig_override);
+    bun_sema_driver::host::allow_servers_of_arguments(
+        &options.code.working_directory,
+        &mut given.map(Vec::as_slice),
+    );
     let project_root = from_native(&load.project_root);
     let mut disk = Disk::with_already_read(threads.get(), already_read, &project_root)
         .started_in(&options.code.working_directory);

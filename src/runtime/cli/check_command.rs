@@ -234,7 +234,13 @@ fn parse(args: &[&ZStr]) -> Options {
     let after_dashes =
         (args.iter().position(|arg| arg.as_bytes() == b"--")).map_or(0, |at| args.len() - at - 1);
     let (flags, paths) = positionals.split_at(positionals.len().saturating_sub(after_dashes));
-    let mut command_line = bun_sema_driver::parse_command_line(flags, &working_directory());
+    let cwd = working_directory();
+    // A response file may name the servers that these do.
+    bun_sema_driver::host::allow_servers_of_arguments(
+        &bun_sema_driver::host::from_native(&cwd),
+        &mut (positionals.iter().copied()).chain(parsed.option(b"--project")),
+    );
+    let mut command_line = bun_sema_driver::parse_command_line(flags, &cwd);
     if let Some(rejected) = command_line.rejected.first() {
         reject(rejected);
     }
@@ -1083,10 +1089,13 @@ fn pages_of(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
 /// Absolute paths of the local files that the HTML entry point `page` imports, found with the
 /// bundler's HTML scanner. Empty if the page can't be read or parsed. The bundler reports that.
 fn imports_of_page(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
+    use bun_sema_driver::host::{allow_server_named_in, from_native, is_refused, to_native};
     let page = Path::resolve(&[cwd, page]);
     let Ok(contents) = bun_sys::File::read_from(bun_core::Fd::cwd(), &page) else {
         return Vec::new();
     };
+    allow_server_named_in(&from_native(cwd));
+    allow_server_named_in(&from_native(&page));
     let source = bun_ast::Source::init_path_string(&page[..], &contents[..]);
     let log = bun_ast::Log::init();
     // The scanner resolves `/src/main.tsx` against `FileSystem`'s top-level directory, which
@@ -1101,6 +1110,8 @@ fn imports_of_page(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
         .map(|record| record.path.text())
         .filter(|path| !is_url(path))
         .map(|path| Path::resolve(&[directory, path]).to_vec())
+        // These become the paths to check, whose servers are allowed.
+        .filter(|path| !is_refused(to_native(&from_native(path))))
         .collect()
 }
 

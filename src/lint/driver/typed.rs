@@ -31,7 +31,9 @@ use bun_sema::json::Json;
 use bun_sema::program::{FileId, Files};
 use bun_sema::resolve::{CaseSensitivity, inside, is_same_path, to_file_name_lower_case};
 use bun_sema::util::{FxHashMap, FxHashSet};
-use bun_sema_driver::host::{AlreadyRead, Provided, as_read, from_native, is_bundled, to_native};
+use bun_sema_driver::host::{
+    AlreadyRead, Provided, allow_server_named_in, as_read, from_native, is_bundled, to_native,
+};
 use bun_sema_driver::{
     Category, Diagnostic, IncompleteBecause, Libs, RejectedProgram, WithoutInclude,
 };
@@ -260,7 +262,9 @@ fn resolve_project_list(options: &Json, cwd: &[u8]) -> Vec<Vec<u8>> {
     let mut seen = bun_sema::util::FxHashSet::default();
     list.retain(|it| seen.insert(it.clone()));
     let to_checker_format = |it: Vec<u8>| from_native(&crate::paths::to_native(it));
-    list.into_iter().map(to_checker_format).collect()
+    (list.into_iter().map(to_checker_format))
+        .inspect(|it| allow_server_named_in(it))
+        .collect()
 }
 
 /// Returns what tinyglobby finds for `pattern` under `root`, sorted. tinyglobby itself returns them in the order it

@@ -128,7 +128,10 @@ impl<'a> HTMLScanner<'a> {
                 }
                 // /foo/bar/index.html -> /foo/bar
                 let dirname = bun_paths::dirname_or_root(self.source.path.text());
-                if !bun_paths::is_absolute(dirname) {
+                // A network path isn't relative, and looking for it would contact its server.
+                if !bun_paths::is_absolute(dirname)
+                    || bun_sema::resolve::is_network_path(input_path)
+                {
                     break 'blk input_path;
                 }
                 resolved = Path::resolve(&[dirname, input_path]);

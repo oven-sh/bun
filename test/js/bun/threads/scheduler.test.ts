@@ -733,6 +733,30 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
     expect(await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } })).toEqual(prints("a\n0\n"));
   });
 
+  test.skipIf(isWindows).each([
+    ["on the same native thread", {}],
+    ["on another native thread", keptApart],
+  ])("spawnSync() reads a slice of a FIFO whose writer is a Thread %s", async (_, env) => {
+    const script = `
+      import { open } from "node:fs/promises";
+      const path = import.meta.dir + "/fifo";
+      expect(Bun.spawnSync(["mkfifo", path]).exitCode).toBe(0);
+      const stdin = Bun.file(path).slice(1, 3);
+      const [, text] = await all(
+        async () => {
+          go(1);
+          // This waits until the reader has opened it.
+          await using file = await open(path, "w");
+          // One takes the lock of the Blob, and the other pauses every thread.
+          stdin.type, new ArrayBuffer(8).transfer();
+          await file.write("abcd");
+        },
+        () => (until(1), Bun.spawnSync(["cat"], { stdin }).stdout.toString()),
+      );
+      console.log(text);`;
+    expect(await runScript(script, { env })).toEqual(prints("bc\n"));
+  });
+
   describe.skipIf(!isLinux)("output that waits for another Thread", () => {
     const setup = () => `
       import { dlopen } from "bun:ffi";

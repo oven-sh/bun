@@ -661,6 +661,7 @@ impl<'a> Cmd<'a> {
             }
         } else if let Some(blob_ref) = jsval.as_class_ref::<crate::webcore::Blob>() {
             let blob = blob_ref.dupe();
+            drop(blob_ref);
             if flags.stdin() && blob.is_file_slice.get() {
                 let mut body = crate::webcore::body::Value::Blob(blob);
                 return StdinPipe::open(interp, global, &mut body, true);

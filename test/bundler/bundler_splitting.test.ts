@@ -1951,7 +1951,6 @@ describe("bundler", () => {
   for (const [name, value] of Object.entries({
     SymbolKey: `{ [Symbol.toStringTag]: "x" }`,
     SymbolKeyOfClass: `class { [Symbol["iterator"]]() {} }`,
-    Accessor: `class { accessor a }`,
     NegativeBigInt: `-1n`,
     SpreadArray: `[...[1]]`,
     RecentGlobal: `RegExp.escape`,
@@ -2023,6 +2022,21 @@ describe("bundler", () => {
       run: { file: "/out/entry.js", stdout: "first\nsecond" },
     });
   }
+
+  itBundled("splitting/EvaluationOrderOfFileWithAccessor", {
+    files: {
+      "/a.js": `import { Model } from "./model.js"; import "./app.js"; new Model()`,
+      "/b.js": `import "./app.js"`,
+      "/c.js": `import "./setup.js"`,
+      "/model.js": `export class Model { accessor count = 0 }`,
+      "/app.js": `import "./setup.js"; import { Model } from "./model.js"; console.log(lib.name, new Model().count)`,
+      "/setup.js": `import lib from "./lib.cjs"; globalThis.lib = lib`,
+      "/lib.cjs": `module.exports = { name: "lib" }`,
+    },
+    entryPoints: ["/a.js", "/b.js", "/c.js"],
+    splitting: true,
+    run: { file: "/out/a.js", stdout: "lib 0" },
+  });
 
   itBundled("splitting/LastCallIsKeptRestructured", {
     files: { "/entry.js": `function identity(x) { return x } identity("result")` },

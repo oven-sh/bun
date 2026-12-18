@@ -5731,17 +5731,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     // This one is never called in places that haven't already checked if DCE is enabled.
     pub(crate) fn class_can_be_removed_if_unused(&mut self, class: &G::Class) -> bool {
-        // The field that is generated for "accessor a" has the location of the class. "accessor #a" needs none.
-        if class.has_auto_accessor
-            && self.affects_chunk_order()
-            && (class.properties.iter().filter_map(|it| it.key)).any(|key| {
-                matches!(key.data, js_ast::ExprData::EPrivateIdentifier(_))
-                    && key.loc.start < class.body_loc.start
-            })
-        {
-            return false;
-        }
-
         if let Some(extends) = &class.extends {
             if self.classes_may_throw
                 || !self.expr_can_be_removed_if_unused_without_dce_check(extends)

@@ -1711,11 +1711,22 @@ describe("ES Decorators", () => {
       expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
     });
 
-    test("a later super in an arrow that is parsed twice does not count for a private method", () => {
-      const output = new Bun.Transpiler({ loader: "ts", tsconfig: "{}" }).transformSync(`
-        x = a ? (b): T => class extends b { @dec #m(first) {} later() { super.x } } : c;
-      `);
-      expect(output).toContain("function(first)");
+    test.concurrent("a later super in an arrow that is parsed twice does not count for a private method", async () => {
+      using dir = tempDir("es-dec-parsed-twice", {
+        "tsconfig.json": "{}",
+        // After "?", "(Base: any): any =>" is first parsed as a trial, to tell whose ":" that is.
+        "test.ts": `
+          const rebuild = (fn: any, _: unknown) => new Function("return " + fn)();
+          const make: any = Date.now() ? (Base: any): any => class extends Base {
+            @rebuild #add(a: number, b: number) { return a + b }
+            sum = this.#add(1, 2);
+            later() { return super.x }
+          } : null;
+          console.log(new (make(Object))().sum);
+        `,
+      });
+      const { stdout, stderr, exitCode } = await runIn(String(dir), ["test.ts"]);
+      expect({ stdout, stderr: filterStderr(stderr), exitCode }).toEqual({ stdout: "3\n", stderr: "", exitCode: 0 });
     });
 
     test.concurrent("undecorated fields initialize in source order next to decorated fields", async () => {

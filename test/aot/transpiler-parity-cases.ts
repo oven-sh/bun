@@ -87,6 +87,8 @@ const expectedFailures: Record<string, Record<string, string>> = {
     [`${classFields} > unset: keeps native class-field ([[Define]]) semantics`]: fieldOverridesAccessor,
   },
   "test/bundler/transpiler/es-decorators.test.ts": {
+    [`${members} > a later super in an arrow that is parsed twice does not count for a private method`]:
+      "the text of a method is its source",
     [`${members} > the text of a decorated private method is an expression`]: "the text of a method is its source",
     [`${decorators} > accessor with TypeScript annotations > accessor with optional marker (?)`]:
       "TS2564: the accessor has no initializer",

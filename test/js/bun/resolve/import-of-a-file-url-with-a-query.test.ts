@@ -98,6 +98,48 @@ describe.concurrent("import of a file URL with a query", () => {
     expect(await run(main)).toEqual([false, true, { name: "data" }]);
   });
 
+  // With a path in place of the URL each query makes a copy of a CommonJS file.
+  test.each([false, true])("a CommonJS file is the module that require() has (executable: %p)", async compile => {
+    const main = `
+      import { existsSync } from "fs";
+      import { createRequire } from "module";
+      const { ROOT, FOLDER } = process.env;
+      const require = createRequire(FOLDER + "/main.mjs");
+      const load = async query => (await import(ROOT + "/file.cjs" + query)).default;
+      const [first, second] = [await load("?1"), await load("?2")];
+      const required = require("./file.cjs");
+      const { default: copy } = await import(FOLDER + "/file.cjs?3");
+      console.log(JSON.stringify({
+        name: first.filename.slice(FOLDER.length + 1),
+        exists: existsSync(first.filename),
+        same: [first === second, first === required, (await load("")) === required],
+        cached: Object.keys(require.cache).filter(key => key.endsWith("/file.cjs") || key.endsWith("\\\\file.cjs")).length,
+        copy: copy === required,
+        runs: globalThis.runs,
+      }));
+    `;
+    const file = `globalThis.runs = (globalThis.runs ?? 0) + 1; module.exports = { filename: __filename };`;
+    expect(await run(main, { compile, "file.cjs": file })).toEqual({
+      name: "file.cjs",
+      exists: true,
+      same: [true, true, true],
+      cached: 1,
+      copy: false,
+      runs: 2,
+    });
+  });
+
+  test("a CommonJS file that require() has loaded before", async () => {
+    const main = `
+      import { createRequire } from "module";
+      const required = createRequire(import.meta.url)("./file.cjs");
+      const { default: imported } = await import(process.env.ROOT + "/file.cjs?1");
+      console.log(JSON.stringify([imported === required, globalThis.runs]));
+    `;
+    const file = `globalThis.runs = (globalThis.runs ?? 0) + 1; module.exports = {};`;
+    expect(await run(main, { "file.cjs": file })).toEqual([true, 1]);
+  });
+
   test("an import statement, and the file that it loads", async () => {
     using dir = tempDir("file-url-with-a-query-static", {
       ...files,
@@ -131,6 +173,59 @@ describe.concurrent("import of a file URL with a query", () => {
     const [values, paths] = await run(main, { "plugged.mjs": "" });
     expect(values).toEqual([1, 2]);
     expect(paths[1]).toBe(paths[0].replace("1", "2"));
+  });
+
+  test("filters of a plugin for the end of the path", async () => {
+    const main = `
+      const { ROOT, FOLDER } = process.env;
+      const resolved = [], loaded = [];
+      const name = path => path.slice(path.lastIndexOf("plugged"));
+      Bun.plugin({
+        setup(build) {
+          build.onResolve({ filter: /\\.ext$/ }, ({ path }) => void resolved.push(name(path)));
+          build.onLoad({ filter: /\\.ext$/ }, ({ path }) => {
+            loaded.push(name(path));
+            return { contents: "export default " + loaded.length, loader: "js" };
+          });
+        },
+      });
+      const values = [];
+      for (const query of ["?1", "?2", "?1"]) values.push((await import(ROOT + "/plugged.ext" + query)).default);
+      console.log(JSON.stringify({ values, resolved, loaded }));
+    `;
+    expect(await run(main, { "plugged.ext": "" })).toEqual({
+      values: [1, 2, 1],
+      resolved: ["plugged.ext", "plugged.ext", "plugged.ext"],
+      loaded: ["plugged.ext", "plugged.ext"],
+    });
+  });
+
+  test.each([[], ["--aot"]])("mock.module() of a file answers for each of its queries %p", async (...flags) => {
+    using dir = tempDir("file-url-with-a-query-mock-of-a-path", {
+      ...files,
+      "mock.test.mjs": `
+        import { expect, mock, test } from "bun:test";
+        import { pathToFileURL } from "url";
+        mock.module("./gone.svg", () => ({ default: "gone" }));
+        mock.module("./module.mjs", () => ({ default: "module" }));
+        test.each(["gone.svg", "module.mjs"])("%s", async file => {
+          const url = pathToFileURL(import.meta.dirname + "/" + file).href;
+          const load = async specifier => (await import(specifier)).default;
+          const name = file.split(".")[0];
+          expect([await load("./" + file + "?react"), await load(url + "?react"), await load(url)]).toEqual([name, name, name]);
+        });
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", ...flags, "mock.test.mjs"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(" 2 pass");
+    expect(exitCode).toBe(0);
   });
 
   test("mock.module() with the same URL", async () => {

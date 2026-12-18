@@ -145,6 +145,7 @@
 #include "sqlite/NodeSqlite.h"
 #include "JSStringDecoder.h"
 #include "ModuleGraph.h"
+#include "PathInlines.h"
 #include "NodeAsyncHooks.h"
 #include "GeneratedTextEncoder.h"
 #include "streams/JSTextEncoderStream.h"
@@ -4245,6 +4246,15 @@ extern "C" void Bun__willFetch(void* bunVM, const BunString* importer);
 extern "C" void Bun__didFetch(void* bunVM);
 extern "C" void Bun__didFetchImport(void* bunVM, const BunString* key);
 extern "C" void Bun__willImport(void* bunVM, const BunString* key, const BunString* importer);
+
+WTF::String GlobalObject::pathInKeyOfFileURL(const WTF::String& key) const
+{
+    if (m_keysOfFileURLsWithQuery.isEmpty() || key.isNull()) [[likely]]
+        return {};
+    auto found = m_keysOfFileURLsWithQuery.find(key);
+    return found == m_keysOfFileURLsWithQuery.end() ? WTF::String() : key.left(found->value);
+}
+
 JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject,
     JSModuleLoader* loader, JSValue key,
     JSValue referrer, RefPtr<JSC::ScriptFetcher>, bool useImportMap)
@@ -4265,6 +4275,7 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         RELEASE_AND_RETURN(scope, key.toPropertyKey(globalObject));
 
     WTF::String keyString;
+    WTF::String queryOfFileURL;
     if (key.isString()) {
         auto moduleName = uncheckedDowncast<JSString>(key)->value(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
@@ -4285,7 +4296,9 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         if (moduleName->startsWith("file://"_s)) {
             auto url = WTF::URL(moduleName);
             if (url.isValid() && !url.isEmpty()) {
-                keyString = Bun::pathAndQueryOfFileURL(url);
+                keyString = url.fileSystemPath();
+                if (!keyString.isNull() && !url.query().isEmpty())
+                    queryOfFileURL = url.queryWithLeadingQuestionMark().toString();
             } else {
                 keyString = moduleName;
             }
@@ -4312,7 +4325,12 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
     WTF::String resolved;
     bool hasModuleMocks = globalObject->onLoadPlugins.hasVirtualModules();
     if (hasModuleMocks) {
-        if (auto resolvedString = globalObject->onLoadPlugins.resolveVirtualModule(keyString, referrerString))
+        std::optional<String> resolvedString;
+        if (!queryOfFileURL.isNull()) [[unlikely]]
+            resolvedString = globalObject->onLoadPlugins.resolveVirtualModule(makeString(keyString, queryOfFileURL), referrerString);
+        if (!resolvedString)
+            resolvedString = globalObject->onLoadPlugins.resolveVirtualModule(keyString, referrerString);
+        if (resolvedString)
             resolved = resolvedString.value();
     } else {
         ASSERT(!globalObject->onLoadPlugins.mustDoExpensiveRelativeLookup);
@@ -4333,8 +4351,18 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         resolved = res.result.value.transferToWTFString();
         auto query = queryZ.transferToWTFString();
 
-        if (!query.isEmpty())
+        // Both make the same key. The import that loads the module first decides what it is.
+        const auto isInRegistry = [&] { return loader && loader->registryEntry(Identifier::fromString(vm, resolved)); };
+        if (!query.isEmpty()) {
             resolved = makeString(resolved, query);
+            if (!globalObject->m_keysOfFileURLsWithQuery.isEmpty() && !isInRegistry()) [[unlikely]]
+                globalObject->m_keysOfFileURLsWithQuery.remove(resolved);
+        } else if (!queryOfFileURL.isNull() && isAbsolutePath(resolved)) {
+            unsigned pathLength = resolved.length();
+            resolved = makeString(resolved, queryOfFileURL);
+            if (!isInRegistry())
+                globalObject->m_keysOfFileURLsWithQuery.add(resolved, pathLength);
+        }
     }
     if (hasModuleMocks) [[unlikely]]
         resolved = Bun::packageImportKey(globalObject, resolved, referrerString, true);

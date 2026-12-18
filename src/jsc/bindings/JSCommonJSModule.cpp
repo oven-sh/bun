@@ -1941,7 +1941,8 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                 auto scope = DECLARE_THROW_SCOPE(vm);
                 RefPtr<JSC::SourceProvider> provider = WTF::move(sourceProvider);
 
-                JSValue keyValue = identifierToJSValue(vm, moduleKey);
+                WTF::String pathOfFile = globalObject->pathInKeyOfFileURL(moduleKey.string());
+                JSValue keyValue = pathOfFile.isNull() ? identifierToJSValue(vm, moduleKey) : JSC::jsString(vm, WTF::move(pathOfFile));
                 // Nothing evaluates in a disposed Bun.ModuleGraph: a module that had not run yet never does.
                 // (The graph's loader, which is evaluating this, keeps the graph alive.)
                 Bun::throwIfModuleGraphDisposed(globalObject, scope, graph.get());
@@ -2043,6 +2044,11 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     auto scope = DECLARE_THROW_SCOPE(vm);
     WTF::String sourceURL = sourceProvider->sourceURL();
     SourceOrigin sourceOrigin = sourceProvider->sourceOrigin();
+
+    WTF::String key = requireMapKey->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (WTF::String pathOfFile = globalObject->pathInKeyOfFileURL(key); !pathOfFile.isNull()) [[unlikely]]
+        requireMapKey = JSC::jsString(vm, WTF::move(pathOfFile));
 
     JSMap* requireMap = requireMapOf(globalObject, graph);
     JSValue entry = requireMap->get(globalObject, requireMapKey);

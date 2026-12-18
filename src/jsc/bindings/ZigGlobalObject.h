@@ -567,6 +567,12 @@ public:
     // Ensure that everything below here has a consistent visibility instead of taking the
     // visibility of the last thing declared with FOR_EACH_GLOBALOBJECT_GC_MEMBER
 public:
+    // The keys that file: URLs with a query have been resolved to, with the length of the path in each. An ES module runs anew for each
+    // query. Mocks, plugins and CommonJS go by the path.
+    WTF::HashMap<WTF::String, unsigned> m_keysOfFileURLsWithQuery;
+    // The path in such a key, or null.
+    WTF::String pathInKeyOfFileURL(const WTF::String& key) const;
+
     WTF::String m_moduleWrapperStart;
     WTF::String m_moduleWrapperEnd;
 

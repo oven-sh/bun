@@ -9159,11 +9159,22 @@ JSValue BunPlugin::OnLoad::run(JSC::JSGlobalObject* globalObject, const String& 
     auto scope = DECLARE_THROW_SCOPE(vm);
     String path = Zig::withoutOriginalModuleQuery(namespaceLength ? key.substringSharingImpl(namespaceLength + 1) : key);
 
-    for (size_t i = 0; i < group->filters.size(); i++) {
-        auto matchResult = group->filters[i]->match(globalObject, path, 0);
-        RETURN_IF_EXCEPTION(scope, {});
-        if (matchResult)
-            matches.callbacks.append(group->callbacks[i].get());
+    const auto findCallbacks = [&] {
+        for (size_t i = 0; i < group->filters.size(); i++) {
+            auto matchResult = group->filters[i]->match(globalObject, path, 0);
+            RETURN_IF_EXCEPTION(scope, void());
+            if (matchResult)
+                matches.callbacks.append(group->callbacks[i].get());
+        }
+    };
+    findCallbacks();
+    RETURN_IF_EXCEPTION(scope, {});
+    if (matches.callbacks.isEmpty() && !namespaceLength) {
+        if (String pathOfFile = defaultGlobalObject(globalObject)->pathInKeyOfFileURL(path); !pathOfFile.isNull()) [[unlikely]] {
+            path = WTF::move(pathOfFile);
+            findCallbacks();
+            RETURN_IF_EXCEPTION(scope, {});
+        }
     }
     if (matches.callbacks.hasOverflowed()) [[unlikely]] {
         JSC::throwOutOfMemoryError(globalObject, scope);
@@ -9261,6 +9272,11 @@ std::optional<String> BunPlugin::OnLoad::resolveVirtualModule(const String& path
             auto url = WTF::URL::fileURLWithFileSystemPath(from);
             ASSERT(url.isValid());
             joinedPath = relativeSpecifierToPathAndQuery(url, path);
+            // The mock of a file answers for each of its queries.
+            if (!virtualModules->contains(joinedPath)) {
+                if (size_t query = path.find('?'); query != notFound)
+                    joinedPath = relativeSpecifierToPathAndQuery(url, path.left(query));
+            }
         }
 
         return virtualModules->contains(joinedPath) ? std::optional<String> { joinedPath } : std::nullopt;

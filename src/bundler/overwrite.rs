@@ -88,6 +88,8 @@ pub(crate) fn check<'a>(
     }
 
     let cwd = bun_paths::fs::FileSystem::instance().top_level_dir();
+    // If "node_modules/p" links to "pkg", then "node_modules/p/sub/.." resolves to "pkg",
+    // but an input in it can still be spelled "node_modules/p/i.js".
     let dir_with_links = Path::resolve(&[cwd, output_dir]);
     let output_dir = resolve_output_dir(output_dir);
     let is_in_package = |path: &[u8]| strings::contains(path, b"node_modules");

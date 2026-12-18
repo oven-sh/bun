@@ -1476,6 +1476,7 @@ fn check_paths_of_copies(
     let mut output_file_map = StringHashMap::<Option<&options::OutputFile>>::default();
     for chunk in chunks {
         output_file_map.put(&canonical(&chunk.final_rel_path), None);
+        // "a.js" also writes "a.js.map" and "a.js.jsc".
         let has_map = chunk.content.sourcemap(&c.options).has_external_files();
         let has_bytecode = c.options.generate_bytecode_cache && c.chunk_gets_bytecode(chunk);
         for (exists, extension) in [(has_map, ".map"), (has_bytecode, BYTECODE_EXTENSION)] {

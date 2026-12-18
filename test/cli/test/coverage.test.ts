@@ -1686,3 +1686,53 @@ f(1);
   // Below the threshold.
   expect(exitCode).toBe(1);
 });
+
+describe.concurrent.each([
+  ["path", "in one test", { "a.test.mjs": `require("./lib/util.js"); await import("./lib/util.js");` }],
+  ["node:path", "in one test", { "a.test.mjs": `require("./lib/util.js"); await import("./lib/util.js");` }],
+  ["fs", "in two test files", { "a.test.js": `import "./lib/index.js";`, "b.test.js": `import "./lib/util.js";` }],
+  ["node:fs", "in two test files", { "a.test.js": `import "./lib/index.js";`, "b.test.js": `import "./lib/util.js";` }],
+])("a file with require(%j) that is required and then imported %s", (builtin, _, files) => {
+  test.each(["module.exports = { g };", "globalThis.g = g;"])("%s", async end => {
+    using dir = tempDir("coverage-require-of-a-builtin", {
+      "bunfig.toml": `[test]\ncoverageSkipTestFiles = true\ncoverageThreshold = 0.99\n`,
+      "lib/index.js": `require("./util.js");\nmodule.exports = {};\n`,
+      "lib/util.js": `const builtin = require("${builtin}");
+function g(a) {
+  if (a) return 1;
+  return builtin;
+}
+g(1);
+${end}
+`,
+      ...Object.fromEntries(
+        Object.entries(files).map(([name, body]) => [
+          name,
+          name.endsWith(".mjs")
+            ? `import { test } from "bun:test"; test("loads", async () => { ${body} });`
+            : `import { test } from "bun:test"; ${body} test("loads", () => {});`,
+        ]),
+      ),
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--coverage"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    const rows = (stdout + stderr)
+      .split("\n")
+      .filter(line => line.trim().startsWith("lib"))
+      .map(line => line.split("|").map(cell => cell.trim()))
+      .map(([file, functions, , uncovered]) => [file.replaceAll("\\", "/"), functions, uncovered]);
+    expect(rows).toEqual([
+      ...("b.test.js" in files ? [["lib/index.js", "100.00", ""]] : []),
+      ["lib/util.js", "100.00", "4"],
+    ]);
+    // Below the threshold.
+    expect(exitCode).toBe(1);
+  });
+});

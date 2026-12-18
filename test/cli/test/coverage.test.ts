@@ -1689,7 +1689,11 @@ f(1);
 
 // The import() makes a second text of the file, which never runs.
 test.concurrent.each([
-  ["that requires a built-in module", `const { join } = require("path");\nexports.a = () => join("a", "b");\nexports.b = () => 2;\n`, ""],
+  [
+    "that requires a built-in module",
+    `const { join } = require("path");\nexports.a = () => join("a", "b");\nexports.b = () => 2;\n`,
+    "",
+  ],
   [
     "under another Module.wrapper",
     `exports.a = () => 1;\nexports.b = () => 2;\n`,

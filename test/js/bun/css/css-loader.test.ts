@@ -871,7 +871,11 @@ test.concurrent.each([
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stderr).toBe("");
-  const selectors = stdout.trim().split("}").filter(Boolean).map(rule => rule.slice(0, rule.indexOf("{")));
+  const selectors = stdout
+    .trim()
+    .split("}")
+    .filter(Boolean)
+    .map(rule => rule.slice(0, rule.indexOf("{")));
   expect(selectors).toContain(selector);
   expect(exitCode).toBe(0);
 });

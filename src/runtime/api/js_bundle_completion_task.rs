@@ -52,7 +52,7 @@ pub(crate) struct JSBundleCompletionTask {
     config: JSBundlerConfig,
     build_id: u32,
     /// The context whose script called `Bun.build`. The build cannot be cancelled in a live VM
-    /// (see `arm_owner` below), so one for a `Bun.ModuleGraph` that stopped meanwhile runs to
+    /// (see `arm_owner_raw` below), so one for a `Bun.ModuleGraph` that stopped meanwhile runs to
     /// its end and its result is dropped.
     context: jsc::ContextId,
     /// This build's copy of the VM's env.
@@ -184,9 +184,9 @@ impl JSBundleCompletionTask {
         let (js, plugins) = unsafe {
             js.as_ref().abort_handle.set_only_waits_to_be_closed();
             js.as_ref().caller.handle.set_only_waits_to_be_closed();
-            jsc::AbortHandle::arm_owner(js.as_ptr(), vm.root_context());
+            jsc::AbortHandle::arm_owner_raw(js.as_ptr(), vm.root_context());
             if let Some(caller) = vm.as_graph_context(vm.context_of(context)) {
-                jsc::AbortHandle::arm_owner(&raw mut (*js.as_ptr()).caller, caller);
+                jsc::AbortHandle::arm_owner_raw(&raw mut (*js.as_ptr()).caller, caller);
             }
             if let Some(plugins) = plugins {
                 plugins.as_ref().freeze_filters();

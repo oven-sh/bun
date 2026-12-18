@@ -776,7 +776,7 @@ enum SourcePtr {
 // the generic struct over it.
 
 /// Per-context configuration and callbacks for `NewSource<C>`.
-pub trait SourceContext: Sized {
+pub trait SourceContext: Sized + 'static {
     // ─── codegen accessors (`ReadableStream.bind.ts`) ───────────
     // Each context binds its per-type codegen module via `source_context_codegen!`.
     /// `js_${NAME}InternalReadableStreamSource::wrap`
@@ -857,22 +857,20 @@ pub struct NewSource<C: SourceContext> {
     pub abort_handle: jsc::AbortHandleOf<Self>,
 }
 
-jsc::impl_abort_handle_owner!(
-    [C: SourceContext] NewSource<C>,
-    abort_handle,
-    |this, _cause| {
-        // SAFETY: trait contract — `this` is live.
-        let wrapper = unsafe { &(*this).this_jsvalue };
-        // The wrapper owns `this` and roots its peers, and nothing on the stack roots it when a context stops.
-        let keep_alive = wrapper.try_get().map(jsc::EnsureStillAlive);
+bun_core::intrusive_field!([C: SourceContext] NewSource<C>, abort_handle: jsc::AbortHandleOf<Self>);
+// SAFETY: `drop` does not move `abort_handle`. Only the creating thread takes and releases refs, none at count 0.
+unsafe impl<C: SourceContext> jsc::RefCountedAbortHandleOwner for NewSource<C> {
+    fn on_abort(self: RefPtr<Self>, _: jsc::AbortCause) {
+        // The wrapper roots the peers, and nothing on the stack roots it when a context stops.
+        let keep_alive = self.this_jsvalue.try_get().map(jsc::EnsureStillAlive);
         // Collected and not swept yet: so are those peers, and the finalizer releases this.
-        if keep_alive.is_none() && !wrapper.is_finalized() {
+        if keep_alive.is_none() && !self.this_jsvalue.is_finalized() {
             return;
         }
-        // SAFETY: as above; `wrapper` is not used again.
-        unsafe { (*this).cancel() }
+        // `NativeRef::drop` downgrades the wrapper if `cancel` released the other native refs.
+        NativeRef(self).cancel()
     }
-);
+}
 
 impl<C: SourceContext> NewSource<C> {
     pub(crate) fn new(global: &JSGlobalObject, context: C) -> RefPtr<Self> {
@@ -1106,13 +1104,10 @@ impl<C: SourceContext> NewSource<C> {
         this: RefPtr<Self>,
         cx: &'a bun_jsc::JsThread<'_>,
     ) -> jsc::WrapperGuard<'a, Self> {
-        let this = C::js_wrap(this, cx.global());
         if let Some(context) = cx.vm().as_context_that_stops_early(cx.context()) {
-            // SAFETY: the wrapper just made owns this heap allocation; the handle leaves its
-            // context when this is dropped.
-            unsafe { jsc::AbortHandle::arm_owner(this.as_ptr(), context) };
+            jsc::AbortHandle::arm_owner(&this, context);
         }
-        this
+        C::js_wrap(this, cx.global())
     }
 
     fn into_readable_stream(this: RefPtr<Self>, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {

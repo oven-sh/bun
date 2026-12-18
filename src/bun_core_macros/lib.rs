@@ -362,9 +362,9 @@ pub fn derive_cell_ref_counted(input: TokenStream) -> TokenStream {
                 unsafe { <Self as ::bun_ptr::CellRefCounted>::deref(this) }
             }
             #[inline]
-            unsafe fn rc_has_one_ref(this: *const Self) -> bool {
-                // SAFETY: caller contract — `this` is live. Raw field projection.
-                unsafe { &*::core::ptr::addr_of!((*this).#field) }.get() == 1
+            unsafe fn rc_count(this: *const Self) -> u32 {
+                // SAFETY: caller contract. Raw field projection.
+                unsafe { &*::core::ptr::addr_of!((*this).#field) }.get()
             }
         }
         // Inherent forwarders so callers don't need the trait in scope.
@@ -448,11 +448,11 @@ pub fn derive_thread_safe_ref_counted(input: TokenStream) -> TokenStream {
                 unsafe { ::bun_ptr::ThreadSafeRefCount::<Self>::deref(this) }
             }
             #[inline]
-            unsafe fn rc_has_one_ref(this: *const Self) -> bool {
-                // SAFETY: caller contract — `this` points to a live Self.
+            unsafe fn rc_count(this: *const Self) -> u32 {
+                // SAFETY: caller contract.
                 unsafe {
                     (*<Self as ::bun_ptr::ThreadSafeRefCounted>::get_ref_count(this.cast_mut()))
-                        .has_one_ref()
+                        .get()
                 }
             }
             #[inline]

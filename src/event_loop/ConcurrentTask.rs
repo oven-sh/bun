@@ -74,7 +74,6 @@ pub mod task_tag {
         FetchTaskletTrace,
         FSWatchTask,
         GraphContextStopAgain,
-        GraphContextStopAndFree,
         DeadContextStopAgain,
         DomContext,
         H2HeldInput,              // bun_runtime::api::H2FrameParser

@@ -105,10 +105,13 @@ pub(crate) struct Terminal {
     abort_handle: jsc::AbortHandleOf<Self>,
 }
 
-jsc::impl_abort_handle_owner!(Terminal, abort_handle, |this, _cause| {
-    // SAFETY: trait contract — `this` is live; the wrapper's ref outlasts the close.
-    unsafe { (*this).close_without_callbacks() }
-});
+bun_core::intrusive_field!(Terminal, abort_handle: jsc::AbortHandleOf<Self>);
+// SAFETY: `drop` does not move `abort_handle`. Only the creating thread takes and releases refs, none at count 0.
+unsafe impl jsc::RefCountedAbortHandleOwner for Terminal {
+    fn on_abort(self: bun_ptr::RefPtr<Self>, _: jsc::AbortCause) {
+        self.close_without_callbacks()
+    }
+}
 
 bitflags::bitflags! {
     #[derive(Clone, Copy, Default)]
@@ -271,12 +274,6 @@ impl Terminal {
         self.flags.set(v);
     }
 
-    /// `self`'s address for `AbortHandle::arm_owner`, whose callback borrows it shared.
-    #[inline]
-    fn as_ctx_ptr(&self) -> *mut Self {
-        std::ptr::from_ref::<Self>(self).cast_mut()
-    }
-
     // ─────────────────────────────────────────────────────────────────────────
 
     fn is_reader_done(&self) -> bool {
@@ -290,6 +287,7 @@ impl Terminal {
     /// Opens the PTY and starts reading. The caller gives the returned ref to the JS wrapper, then calls [`attach`](Self::attach).
     fn open(
         global_object: &JSGlobalObject,
+        context: &jsc::ScriptExecutionContext,
         options: &Options,
     ) -> Result<bun_ptr::RefPtr<Terminal>, InitError> {
         // Create PTY
@@ -368,17 +366,14 @@ impl Terminal {
             return Err(terminal.fail_reader_start());
         }
 
+        if let Some(context) = terminal.vm.as_graph_context(context) {
+            jsc::AbortHandle::arm_owner(&terminal, context);
+        }
         Ok(terminal)
     }
 
     /// `this_value` is the JS wrapper, which owns the ref [`open`](Self::open) returned.
-    fn attach(
-        &self,
-        global_object: &JSGlobalObject,
-        context: &jsc::ScriptExecutionContext,
-        options: &Options,
-        this_value: JSValue,
-    ) {
+    fn attach(&self, global_object: &JSGlobalObject, options: &Options, this_value: JSValue) {
         // Store callbacks via generated gc setters (prevents GC of callbacks while terminal is alive)
         // Note: callbacks were already validated in parseFromJS() and may be wrapped in AsyncContextFrame
         // by withAsyncContextIfNeeded(), so we don't re-check isCallable() here
@@ -390,11 +385,6 @@ impl Terminal {
         }
         if let Some(cb) = options.drain_callback {
             js::drain_set_cached(this_value, global_object, cb);
-        }
-
-        if let Some(context) = global_object.bun_vm().as_graph_context(context) {
-            // SAFETY: heap-allocated in `open`; leaves its context in `close_internal`.
-            unsafe { jsc::AbortHandle::arm_owner(self.as_ctx_ptr(), context) };
         }
     }
 
@@ -425,7 +415,8 @@ impl Terminal {
 
         let options = Options::parse_from_js(global_object, options)?;
 
-        let terminal = Self::open(global_object, &options).map_err(|err| match err {
+        let context = global_object.bun_vm().context_of_caller();
+        let terminal = Self::open(global_object, context, &options).map_err(|err| match err {
             InitError::OpenPtyFailed => global_object.throw(format_args!("Failed to open PTY")),
             InitError::DupFailed => {
                 global_object.throw(format_args!("Failed to duplicate PTY file descriptor"))
@@ -442,9 +433,8 @@ impl Terminal {
         })?;
         let this_value = structure.create(&cx.heap, terminal);
         let global_object = cx.global();
-        let context = global_object.bun_vm().context_of_caller();
         this_value.set_js_ref_strong(global_object);
-        Self::wrapped_by(this_value).attach(global_object, context, &options, this_value.to_js());
+        Self::wrapped_by(this_value).attach(global_object, &options, this_value.to_js());
         Ok(this_value)
     }
 
@@ -454,9 +444,9 @@ impl Terminal {
         cx: &'a jsc::JsThread<'_>,
         options: &Options,
     ) -> Result<jsc::WrapperGuard<'a, Self>, InitError> {
-        let terminal = js::wrap(Self::open(cx.global(), options)?, cx.global());
+        let terminal = js::wrap(Self::open(cx.global(), cx.context(), options)?, cx.global());
         terminal.set_js_ref_strong(cx.global());
-        terminal.attach(cx.global(), cx.context(), options, terminal.to_js());
+        terminal.attach(cx.global(), options, terminal.to_js());
         Ok(terminal)
     }
 

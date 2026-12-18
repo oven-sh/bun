@@ -382,6 +382,7 @@ pub(crate) struct StatWatcher {
     abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
 
+// Not a `RefCountedAbortHandleOwner`: a pool thread can release the last ref of a closed watcher.
 bun_jsc::impl_abort_handle_owner!(StatWatcher, abort_handle, |this, _cause| {
     // Live until `close()` disarms it (JS thread, us): `deinit` cannot fire
     // before `close()` drops the wrapper's Strong ref.
@@ -666,7 +667,7 @@ impl StatWatcher {
         let js_this = wrapper.to_js();
         js::listener_set_cached(js_this, &args.global_this, args.listener);
         // SAFETY: heap-allocated; `close()` disarms it before any drop.
-        unsafe { bun_jsc::AbortHandle::arm_owner(this.as_ptr(), vm.context_of(args.context)) };
+        unsafe { bun_jsc::AbortHandle::arm_owner_raw(this.as_ptr(), vm.context_of(args.context)) };
         WorkPool::schedule_new(InitialStatTask {
             watcher: this,
             // The watcher is JS-owned; its VM waits for this ticket.

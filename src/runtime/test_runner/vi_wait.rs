@@ -50,10 +50,7 @@ pub(crate) struct ViWait {
     root: StrongCell,
 }
 
-bun_jsc::impl_abort_handle_owner!(ViWait, abort_handle, |this, _cause| {
-    // SAFETY: trait contract: `this` is live.
-    unsafe { (*this).finish() }
-});
+bun_jsc::impl_abort_handle_owner!(ViWait: JsPayload, abort_handle, |this, _cause| this.finish());
 
 pub(crate) use crate::generated_bindgen::vi_wait::js_ViWait as js;
 
@@ -200,7 +197,7 @@ impl ViWait {
         this.root.set(Strong::create(this_value, global));
         this.keep_alive.ref_(bun_io::js_vm_ctx());
         // SAFETY: heap-allocated by `to_js`; `finish` leaves the context before `root` releases the wrapper.
-        unsafe { AbortHandle::arm_owner(this.as_ptr(), cx.context()) };
+        unsafe { AbortHandle::arm_owner_raw(this.as_ptr(), cx.context()) };
 
         if let Err(err) = this.poll(global, this_value, true) {
             match thrown_value(global, err) {

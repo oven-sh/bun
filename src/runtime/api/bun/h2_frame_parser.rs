@@ -540,6 +540,13 @@ impl TxFrameTracker {
 /// return — see `release_refs_stranded_by_exit`.
 struct Keepalive(RefPtr<H2FrameParser>);
 
+impl Keepalive {
+    fn new(parser: RefPtr<H2FrameParser>) -> Self {
+        parser.native_keepalives.update(|count| count + 1);
+        Self(parser)
+    }
+}
+
 impl Drop for Keepalive {
     fn drop(&mut self) {
         let live = &self.0.native_keepalives;
@@ -686,8 +693,7 @@ impl H2FrameParser {
     /// Hold a `+1` for the extent of a native frame that can re-enter JS (and therefore free the
     /// parser). Counted, so `finalize` can release it if `process.exit()` strands the frame.
     fn keepalive(&self) -> Keepalive {
-        self.native_keepalives.set(self.native_keepalives.get() + 1);
-        Keepalive(self.ref_guard())
+        Keepalive::new(self.ref_guard())
     }
 
     /// Hold a ref on `self` for the guard's lifetime (across re-entrant calls).
@@ -4361,7 +4367,7 @@ impl H2FrameParser {
         if let Some(context) = vm.as_graph_context(vm.context_of_caller()) {
             // SAFETY: `this` is heap-pinned (pool slot or Box); it leaves its context in
             // `release_from_js` or when it drops.
-            unsafe { bun_jsc::AbortHandle::arm_owner(this, context) };
+            unsafe { bun_jsc::AbortHandle::arm_owner_raw(this, context) };
         }
 
         if role == Role::Client {
@@ -4450,11 +4456,15 @@ impl H2FrameParser {
     }
 }
 
-bun_jsc::impl_abort_handle_owner!(H2FrameParser, abort_handle, |this, _cause| {
-    // SAFETY: trait contract — `this` is live (armed ⇒ not dropped). The wrapper this makes
-    // collectible is not finalized under this call.
-    unsafe { (*this).release_from_js(false) }
-});
+bun_core::intrusive_field!(H2FrameParser, abort_handle: bun_jsc::AbortHandleOf<Self>);
+// SAFETY: `release` drops the parser in place, and `drop` does not move `abort_handle`.
+// Only the creating thread takes and releases refs, none at count 0.
+unsafe impl bun_jsc::RefCountedAbortHandleOwner for H2FrameParser {
+    fn on_abort(self: RefPtr<Self>, _: bun_jsc::AbortCause) {
+        let keepalive = Keepalive::new(self);
+        keepalive.0.release_from_js(false)
+    }
+}
 
 impl Taskable for H2FrameParser {
     const TAG: TaskTag = task_tag::H2HeldInput;

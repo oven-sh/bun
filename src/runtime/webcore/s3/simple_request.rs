@@ -627,7 +627,7 @@ pub(crate) fn send(
     task.http_state.ticket = Some(VirtualMachine::get().ticket());
     // SAFETY: the abort handle is dropped with the task, and this thread does not access `http_state` until `post`.
     let http_state = unsafe {
-        bun_jsc::AbortHandle::arm_owner(task.into_raw(), context);
+        bun_jsc::AbortHandle::arm_owner_raw(task.into_raw(), context);
         Unique::from_raw(&raw mut (*this).http_state)
     };
     HTTPThread::schedule([http.with_owner(http_state)]);

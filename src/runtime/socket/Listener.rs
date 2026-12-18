@@ -81,15 +81,14 @@ pub(crate) struct Listener {
     pub(crate) hot_run: Cell<u32>,
 }
 
-bun_jsc::impl_abort_handle_owner!(Listener, abort_handle, |this, cause| {
+bun_jsc::impl_abort_handle_owner!(Listener: JsPayload, abort_handle, |this, cause| {
     let connections = match cause {
         bun_jsc::AbortCause::ContextStopped(bun_jsc::StopReason::VmTeardown) => {
             Connections::CloseAsThreadEnds
         }
         _ => Connections::Close,
     };
-    // SAFETY: trait contract — `this` is live (armed ⇒ not finalized).
-    Listener::do_stop(unsafe { &*this }, connections)
+    this.do_stop(connections)
 });
 
 /// What stopping a listener or a server does to the connections it accepted.
@@ -397,8 +396,8 @@ impl Listener {
                     .set_listener(Some(this_value.payload_ptr()));
                 this_value.set_js_ref_strong(cx.global());
                 this_ref.poll_ref.ref_(bun_io::js_vm_ctx());
-                // SAFETY: its address does not change; leaves its context in `Drop`.
-                unsafe { bun_jsc::AbortHandle::arm_owner(this_ref.as_ptr(), cx.context()) };
+                // SAFETY: stored in the wrapper, which is strong until `do_stop` or `mark_inactive` disarms the handle.
+                unsafe { bun_jsc::AbortHandle::arm_owner_raw(this_ref.as_ptr(), cx.context()) };
                 this_ref.register_for_hot_reload(hot_key);
                 return Ok(js_value);
             }
@@ -505,8 +504,8 @@ impl Listener {
             .set_listener(Some(this_value.payload_ptr()));
         this_value.set_js_ref_strong(cx.global());
         this_ref.poll_ref.ref_(bun_io::js_vm_ctx());
-        // SAFETY: its address does not change; leaves its context in `Drop`.
-        unsafe { bun_jsc::AbortHandle::arm_owner(this, cx.context()) };
+        // SAFETY: stored in the wrapper, which is strong until `do_stop` or `mark_inactive` disarms the handle.
+        unsafe { bun_jsc::AbortHandle::arm_owner_raw(this, cx.context()) };
         this_ref.register_for_hot_reload(hot_key);
 
         Ok(js_value)

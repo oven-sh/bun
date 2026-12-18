@@ -76,11 +76,14 @@ pub(crate) struct WindowsNamedPipe {
     pub(crate) flags: Cell<Flags>,
 }
 
-// `close` re-enters `on_close`, which may queue the free of `this`.
-bun_jsc::impl_abort_handle_owner!(WindowsNamedPipe, abort_handle, |this, _cause| {
-    // SAFETY: trait contract: `this` is live.
-    unsafe { &*this }.close()
-});
+bun_core::intrusive_field!(WindowsNamedPipe, abort_handle: bun_jsc::AbortHandleOf<Self>);
+// SAFETY: neither `queue_free`, its task nor `drop` moves `abort_handle`.
+// Only the creating thread takes and releases refs, none at count 0. See `keep_alive`.
+unsafe impl bun_jsc::RefCountedAbortHandleOwner for WindowsNamedPipe {
+    fn on_abort(self: RefPtr<Self>, _: bun_jsc::AbortCause) {
+        self.close()
+    }
+}
 
 /// What a new pipe is opened over.
 enum Target<'a> {
@@ -345,7 +348,7 @@ impl WindowsNamedPipe {
     /// The transport of `socket`.
     pub(crate) fn create(cx: &bun_jsc::JsThread<'_>, socket: OwnedSocket) -> RefPtr<Self> {
         let global_this = GlobalRef::from(cx.global());
-        let this = bun_core::heap::into_raw(Box::new(WindowsNamedPipe {
+        let this = RefPtr::new(WindowsNamedPipe {
             ref_count: Cell::new(1),
             self_ref: Cell::new(None),
             handle: Default::default(),
@@ -363,18 +366,12 @@ impl WindowsNamedPipe {
             event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::WindowsNamedPipe),
             current_timeout: Cell::new(0),
             flags: Cell::new(Flags::DISCONNECTED),
-        }));
-        // SAFETY: just allocated, and nothing else has the pointer yet.
-        unsafe {
-            (*this).root.set(this);
-            (*this).handle.set(this);
-        }
+        });
+        this.root.set(this.as_ptr());
+        // SAFETY: `this` points to the heap allocation that holds `handle`.
+        unsafe { this.handle.set(this.as_ptr()) };
         LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: initialised above with a count of 1, and heap-pinned. Dropping the handle disarms it.
-        let this = unsafe {
-            bun_jsc::AbortHandle::arm_owner(this, cx.context());
-            RefPtr::from_raw(this)
-        };
+        bun_jsc::AbortHandle::arm_owner(&this, cx.context());
         this.self_ref.set(Some(this.clone()));
         this
     }

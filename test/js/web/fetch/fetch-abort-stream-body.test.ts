@@ -3,7 +3,7 @@ import { socketFaultInjection } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isLinux, isMacOS, libcPathForDlopen, tempDir, tls as tlsCert } from "harness";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { readFileSync, truncateSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import net from "node:net";
 import { join } from "node:path";
@@ -225,6 +225,213 @@ test.concurrent.each([
   // Microtasks only: the request is given up, and its end has not been reported yet.
   for (let i = 0; i < 20; i++) await null;
   expect(await read(res).catch(e => e)).toBe(error);
+});
+
+test.concurrent.each([
+  ["a string", () => "x"],
+  ["a stream", () => new ReadableStream({ start: controller => controller.enqueue(new Uint8Array(1)) })],
+])("a response and its clone reject with separate errors after a reset (request body: %s)", async (_, body) => {
+  let peer!: net.Socket;
+  await using server = net.createServer(socket =>
+    socket
+      .on("error", () => {})
+      .once("data", data => {
+        if (data.includes("GET")) return socket.end("HTTP/1.1 204 No Content\r\n\r\n");
+        (peer = socket).write("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n");
+      }),
+  );
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+  const res = await fetch(url, { method: "POST", body: body() });
+  await once(peer.destroy(), "close");
+  // This response arrives after the first request's failure is reported.
+  await fetch(url);
+  const errors = await Promise.all([res.clone(), res].map(response => response.text().catch(e => e)));
+  expect(errors).toMatchObject([{ code: "ECONNRESET" }, { code: "ECONNRESET" }]);
+  expect(errors[0]).not.toBe(errors[1]);
+});
+
+// It relies on Linux's limits for loopback socket buffers, which are below the size of the file.
+test.skipIf(!isLinux)("a response and its clone reject with separate errors if the uploaded file shrinks", async () => {
+  using dir = tempDir("fetch-shrinking-upload", { body: Buffer.alloc(32 * 1024 * 1024, "a") });
+  let peer!: net.Socket;
+  await using server = net.createServer(socket =>
+    socket
+      .on("error", () => {})
+      .once("data", data => {
+        if (data.includes("GET")) return socket.end("HTTP/1.1 204 No Content\r\n\r\n");
+        (peer = socket.pause()).write("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n");
+      }),
+  );
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+  const res = await fetch(url, { method: "POST", body: Bun.file(join(String(dir), "body")) });
+  truncateSync(join(String(dir), "body"), 1);
+  await new Promise(resolve => peer.once("close", resolve).resume());
+  // This response arrives after the first request's failure is reported.
+  await fetch(url);
+  const errors = await Promise.all([res.clone(), res].map(response => response.text().catch(e => e)));
+  const code = "ERR_HTTP_CONTENT_LENGTH_MISMATCH";
+  expect(errors).toMatchObject([{ code }, { code }]);
+  expect(errors[0]).not.toBe(errors[1]);
+});
+
+// The peer answers at once and reads nothing until `resume()`, so this request's head is still being written.
+function peerThatAnswersFirst() {
+  const received = Promise.withResolvers<string>();
+  let accepted!: Bun.Socket;
+  let tail = "";
+  const server = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      open(socket) {
+        accepted = socket;
+        socket.pause();
+        socket.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+      },
+      data(socket, data) {
+        tail = (tail + data.subarray(-16).toString("latin1")).slice(-16);
+        if (tail.endsWith("\r\n0\r\n\r\n")) received.resolve(tail);
+      },
+      close: () => received.resolve(tail),
+    },
+  });
+  return {
+    url: `http://127.0.0.1:${server.port}`,
+    headers: { "x-large": Buffer.alloc(32 * 1024 * 1024, "a").toString() },
+    received: received.promise,
+    resume: () => accepted.resume(),
+    end: () => accepted.end("0\r\n\r\n"),
+    [Symbol.dispose]: () => server.stop(true),
+  };
+}
+
+// It relies on Linux's limits for loopback socket buffers, which are below the size of `headers`.
+test.skipIf(!isLinux)(
+  "a request body is still sent when the response head arrives before the request head is written",
+  async () => {
+    using peer = peerThatAnswersFirst();
+    const events: string[] = [];
+    const body = new ReadableStream(
+      {
+        pull(controller) {
+          events.push("pull");
+          controller.enqueue(Buffer.from("body"));
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const res = await fetch(peer.url, { method: "POST", body, headers: peer.headers });
+    events.push("head");
+    peer.resume();
+    expect(await peer.received).toEndWith("4\r\nbody\r\n0\r\n\r\n");
+    expect(events).toEqual(["head", "pull"]);
+    peer.end();
+    expect(await res.text()).toBe("");
+  },
+);
+
+describe("a file or incoming request used as a fetch request body fails", () => {
+  const readers = {
+    "res.text()": (res: Response) => res.text(),
+    "res.body": (res: Response) => res.body!.getReader().read(),
+  };
+
+  // `/proc/self/mem` opens, and reading offset 0 fails with EIO.
+  const unreadableFile = () => Bun.file("/proc/self/mem").stream();
+
+  test.skipIf(!isLinux)("a file read error before the response head rejects fetch()", async () => {
+    await using server = net.createServer(socket => socket.on("error", () => {}).resume());
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+    const error = await fetch(url, { method: "POST", body: unreadableFile() }).catch(e => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({ code: "EIO" });
+  });
+
+  test.skipIf(!isLinux).each(Object.entries(readers))(
+    "a file read error after the response head rejects %s",
+    async (_, read) => {
+      using peer = peerThatAnswersFirst();
+      const body = unreadableFile();
+      const res = await fetch(peer.url, { method: "POST", body, headers: peer.headers });
+      const result = read(res).catch(e => e);
+      peer.resume();
+      expect(await result).toBeInstanceOf(Error);
+      expect(await result).toMatchObject({ code: "EIO" });
+    },
+  );
+
+  // A server passes on the body of a request whose client goes away.
+  async function proxyUntilClientCloses(
+    read: ((res: Response) => Promise<unknown>) | undefined,
+    onClientClosed: (abort: () => void) => void,
+  ) {
+    const uploading = Promise.withResolvers<void>();
+    const reading = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<string[]>();
+    await using upstream = net.createServer(socket => {
+      socket.on("error", () => {}).on("data", data => data.includes("part") && uploading.resolve());
+      if (read) socket.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+    });
+    await once(upstream.listen(0, "127.0.0.1"), "listening");
+    await using proxy = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const events: string[] = [];
+        const controller = new AbortController();
+        req.signal.addEventListener("abort", () => {
+          events.push("client closed");
+          onClientClosed(() => controller.abort(new RangeError("aborted by the handler")));
+        });
+        try {
+          const url = `http://127.0.0.1:${(upstream.address() as net.AddressInfo).port}`;
+          const pending = fetch(url, { method: "POST", body: req.body, signal: controller.signal });
+          if (!read) reading.resolve();
+          const res = await pending;
+          events.push("head");
+          const result = read!(res);
+          reading.resolve();
+          await result;
+          events.push("read");
+        } catch (e: any) {
+          events.push(`${e.name} ${e.code} ${e.message}`);
+        }
+        finished.resolve(events);
+        return new Response();
+      },
+    });
+    const client = net.connect(proxy.port!, "127.0.0.1").on("error", () => {});
+    client.write("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npart\r\n");
+    await Promise.all([uploading.promise, reading.promise]);
+    client.destroy();
+    return await finished.promise;
+  }
+
+  describe.each([
+    ["the AbortError of a client that disconnects", () => {}, "AbortError 20 The connection was closed."],
+    [
+      "the reason of an abort() just before the request body fails",
+      abort => abort(),
+      "RangeError undefined aborted by the handler",
+    ],
+    [
+      "the reason of an abort() just after the request body fails",
+      queueMicrotask,
+      "RangeError undefined aborted by the handler",
+    ],
+  ] as [string, (abort: () => void) => void, string][])("%s", (_, onClientClosed, error) => {
+    test.concurrent("rejects fetch() before the response head", async () => {
+      expect(await proxyUntilClientCloses(undefined, onClientClosed)).toEqual(["client closed", error]);
+    });
+
+    test.concurrent.each(Object.entries(readers))("rejects %s after the response head", async (_, read) => {
+      expect(await proxyUntilClientCloses(read, onClientClosed)).toEqual(["head", "client closed", error]);
+    });
+  });
 });
 
 // Fetch spec "abort a fetch" step 4: if response's body is non-null and

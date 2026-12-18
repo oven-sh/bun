@@ -102,6 +102,14 @@ impl JSSocketHandlers {
         self.0
     }
 
+    /// The global object that the cell was created in. It is not for a finalizer.
+    pub(crate) fn global(&self) -> &JSGlobalObject {
+        // SAFETY: only `create` makes one. `root` holds the cell until it is in a slot of a wrapper, and a
+        // listener, socket or `node:http` server that can still get an event holds its wrapper strongly.
+        // Unchecked: that, and that the caller is no finalizer.
+        unsafe { bun_jsc::bindgen::global_object_of(self.0) }
+    }
+
     /// Roots the cell until the returned handle drops. Callers hold one across
     /// the window between creating the cell and the first JS wrapper that
     /// stores it in a visited slot: option getters run user JS in that window,

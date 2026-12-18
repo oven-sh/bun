@@ -987,11 +987,11 @@ is not an argument type, has no `estimatedSize`, and does not implement `JsClass
 `internalFields: ["callback"]` on `CronJob` generates these in the module `js_CronJob`, next to the schema's types.
 `this_value` is the object: `this_value.to_js()` in a member with `passThis: true`.
 
-| Function                                                 | What it does                        |
-| -------------------------------------------------------- | ----------------------------------- |
-| `js_CronJob::callback_get_cached(this_value)`            | the field, or `None` if it is empty |
-| `js_CronJob::callback_set_cached(this_value, global, v)` | sets it; `JSValue::ZERO` empties it |
-| `js_CronJob::callback_take_cached(this_value, global)`   | reads and empties it                |
+| Function                                             | What it does                        |
+| ---------------------------------------------------- | ----------------------------------- |
+| `js_CronJob::callback_get_cached(this_value)`        | the field, or `None` if it is empty |
+| `js_CronJob::callback_set_cached(this_value, vm, v)` | sets it; `JSValue::ZERO` empties it |
+| `js_CronJob::callback_take_cached(this_value, vm)`   | reads and empties it                |
 
 Every field starts empty. A heap snapshot shows what it holds as a property of its name.
 

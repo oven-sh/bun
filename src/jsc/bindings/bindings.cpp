@@ -3386,10 +3386,11 @@ extern "C" JSC::EncodedJSValue Bun__JSValue__call(JSC::JSGlobalObject* globalObj
     JSValue restoreAsyncContext;
     InternalFieldTuple* asyncContextData = nullptr;
     if (auto* wrapper = dynamicDowncast<AsyncContextFrame>(jsObject)) {
-        if (Bun::shouldDropCallbackOfStoppedModuleGraph(defaultGlobalObject(globalObject), wrapper->context.get())) [[unlikely]]
+        auto* realm = wrapper->contextRealm();
+        if (Bun::shouldDropCallbackOfStoppedModuleGraph(realm, wrapper->context.get())) [[unlikely]]
             return JSValue::encode(jsUndefined());
         jsObject = wrapper->callback.get();
-        asyncContextData = globalObject->m_asyncContextData.get();
+        asyncContextData = realm->m_asyncContextData.get();
         restoreAsyncContext = asyncContextData->getInternalField(0);
         asyncContextData->putInternalField(vm, 0, wrapper->context.get());
     }
@@ -3642,10 +3643,12 @@ JSC::EncodedJSValue JSC__JSValue__values(JSC::JSGlobalObject* globalObject, JSC:
 
 bool JSC__JSValue__asArrayBuffer(
     JSC::EncodedJSValue encodedValue,
-    JSC::JSGlobalObject* globalObject,
+    JSC::VM& vm,
     Bun__ArrayBuffer* out)
 {
-    ASSERT_NO_PENDING_EXCEPTION(globalObject);
+#if ASSERT_ENABLED
+    DECLARE_TOP_EXCEPTION_SCOPE(vm).assertNoExceptionExceptTermination();
+#endif
     JSC::JSValue value = JSC::JSValue::decode(encodedValue);
     if (!value || !value.isCell()) [[unlikely]] {
         return false;
@@ -5973,6 +5976,7 @@ extern "C" void JSC__JSGlobalObject__queueMicrotaskJob(JSC::JSGlobalObject* arg0
     // a Bun.ModuleGraph that was disposed is not called, as on the other two routes a stored
     // callback is called through (Bun__JSValue__call, AsyncContextFrame::call).
     if (auto* wrapper = dynamicDowncast<AsyncContextFrame>(microtaskArgs[0])) {
+        globalObject = wrapper->contextRealm();
         if (Bun::shouldDropCallbackOfStoppedModuleGraph(globalObject, wrapper->context.get())) [[unlikely]]
             return;
         microtaskArgs[1] = wrapper->context.get();

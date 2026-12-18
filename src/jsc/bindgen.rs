@@ -13,7 +13,7 @@ use crate::virtual_machine::VirtualMachine;
 use crate::{
     ArrayBuffer, CommonString, ErrorCode, ForEachCallback, JSArray, JSGlobalObject, JSObject,
     JSString, JSValue, JsClass, JsError, JsThread, PinnedArrayBuffer, Stopped, Strong,
-    ThreadIsolated, ThreadIsolatedArg, WrapperGuard,
+    ThreadIsolated, ThreadIsolatedArg, VM, WrapperGuard,
 };
 
 #[path = "bindgen/cells.rs"]
@@ -1536,14 +1536,14 @@ pub unsafe fn internal_field_at(this_value: JSValue, offset: usize) -> Option<JS
 #[inline(always)]
 pub unsafe fn set_internal_field_at(
     this_value: JSValue,
-    global: &JSGlobalObject,
+    vm: &impl AsRef<VM>,
     offset: usize,
     value: JSValue,
 ) {
     // SAFETY: as above; C++ stores through the `WriteBarrier`.
     unsafe {
         extern_types::Bun__Bindgen__setInternalField(
-            global.as_mut_ptr(),
+            vm.as_ref(),
             this_value.encoded() as *mut c_void,
             offset as u32,
             value,
@@ -1791,11 +1791,26 @@ impl<T: JsPayload> StrongWrapper<T> {
 
     /// The global object of the wrapper's class. In a `ShadowRealm` it is not the VM's.
     pub fn global(&self) -> &JSGlobalObject {
-        // SAFETY: as `payload`. Every structure that the cell takes holds this global object.
-        unsafe {
-            &*extern_types::Bun__Bindgen__globalObjectOf(self.to_js().encoded() as *mut c_void)
-        }
+        // SAFETY: `new` took a wrapper, `self` roots it, and `to_js` checked that the root holds.
+        unsafe { global_object_of(self.to_js()) }
     }
+}
+
+impl JSObject {
+    /// The global object that it was created in. It can be a `node:vm` context's. A WebAssembly GC object has none.
+    pub fn try_global(&self) -> Option<&JSGlobalObject> {
+        let realm = extern_types::JSC__JSObject__realmMayBeNull(JsLocal::from_raw(self.to_js()))?;
+        // SAFETY: `self` is alive for the borrow, and its structure holds the global object. Unchecked: the
+        // caller is no finalizer.
+        Some(unsafe { realm.as_ref() })
+    }
+}
+
+/// SAFETY: `object` is a live object of one of Bun's classes, either it or the result is reachable for `'a`,
+/// and the heap is not being swept: a finalizer can find the structure of `object` destroyed.
+pub unsafe fn global_object_of<'a>(object: JSValue) -> &'a JSGlobalObject {
+    // SAFETY: the caller's contract. Every structure that the cell takes holds this global object.
+    unsafe { &*extern_types::Bun__Bindgen__globalObjectOf(object.encoded() as *mut c_void) }
 }
 
 // ───────────────────────────── results ─────────────────────────────

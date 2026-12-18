@@ -9,6 +9,7 @@ use bun_collections::HashMap;
 use bun_http_types::h2::flow_control::{RecvWindow, SendWindow};
 use bun_http_types::h2::frame::ErrorCode;
 use bun_http_types::h2::stream::{Event, State, TransitionError, transition};
+use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSGlobalObject, JSValue, StrongOptional, Weak};
 use bun_ptr::JsCell;
 
@@ -355,11 +356,11 @@ impl StreamTable {
     }
 
     /// Remembers the `Http2Stream` of `stream` past its release, for as long as something else keeps it alive.
-    pub(crate) fn remember_unread(&self, stream: &Stream, global: &JSGlobalObject) {
+    pub(crate) fn remember_unread(&self, stream: &Stream, vm: &VirtualMachine) {
         let Some(context) = stream.js_context.get() else {
             return;
         };
-        let weak = Weak::create_passive(context, global);
+        let weak = Weak::create_passive(context, vm);
         self.unread.with_mut(|unread| {
             if unread.len() == unread.capacity() {
                 unread.retain(|weak| weak.get().is_some());

@@ -111,8 +111,19 @@ template<typename T> JSC::JSObject* prototypeForClass(JSC::JSGlobalObject* globa
 template<typename T> JSC::JSObject* constructorForClass(JSC::JSGlobalObject* globalObject) { return constructorForClass(globalObject, T::classIndex); }
 // A new instance of a `refCounted` class. Takes the caller's ref on `wrapped`.
 template<typename T> T* createWrapper(JSC::JSGlobalObject* globalObject, void* wrapped) { return T::create(JSC::getVM(globalObject), structureForClass<T>(globalObject), wrapped); }
+// For a `new.target` that is not the class. May throw.
+JSC::Structure* structureForSubclass(JSC::JSGlobalObject*, JSC::JSObject* newTarget, unsigned classIndex);
 // The class's own, or one for `new.target` (a subclass, Reflect.construct). May throw.
-JSC::Structure* structureForNewTarget(JSC::JSGlobalObject*, JSC::CallFrame*, unsigned classIndex);
+inline JSC::Structure* structureForNewTarget(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame, unsigned classIndex)
+{
+    // JSC_GET_DERIVED_STRUCTURE, for a Structure that is not a member of the global object.
+    JSC::JSObject* newTarget = JSC::asObject(callFrame->newTarget());
+    if (newTarget != callFrame->jsCallee()) [[unlikely]]
+        return structureForSubclass(globalObject, newTarget, classIndex);
+    // A Zig::GlobalObject created the callee, and holds `m_classes`.
+    auto* global = uncheckedDowncast<Zig::GlobalObject>(globalObject);
+    return global->m_bindgenAdditions.m_classes[classIndex].get(global);
+}
 // The same for a `webIDL` class, which also throws if `new.target` is a revoked Proxy.
 template<typename T> JSC::Structure* structureForNewTargetAsWebIDL(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame)
 {

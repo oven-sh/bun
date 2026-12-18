@@ -2079,7 +2079,6 @@ impl bun_jsc::JobContext for Task {
                 let waiting = Box::new(WaitingForBytes {
                     task,
                     js,
-                    global: bun_ptr::BackRef::new(global),
                     context: cx.context().id(),
                 });
                 blob.read_bytes_to_handler(waiting, cx)
@@ -2103,27 +2102,26 @@ impl bun_jsc::JobContext for Task {
 struct WaitingForBytes {
     task: Task,
     js: TaskJs,
-    global: bun_ptr::BackRef<JSGlobalObject>,
     context: jsc::ContextId,
 }
 
 impl ReadBytesHandler for WaitingForBytes {
     #[optimize(size)]
     fn on_read_bytes(mut self: Box<Self>, result: ReadBytesResult) -> JsResult<()> {
-        let global = self.global.get();
         match result {
             ReadBytesResult::Ok(bytes) => {
                 if let Contents::Packed { data, .. } = &mut self.task.contents {
                     *data = Located::new(blob_of(bytes));
                 }
-                let cx = global.js_thread(global.bun_vm().context_of(self.context));
-                bun_jsc::Job::<Task>::schedule(&cx, self.task, self.js);
+                let vm = jsc::virtual_machine::VirtualMachine::get();
+                bun_jsc::Job::<Task>::schedule_for_context(vm, self.context, self.task, self.js);
                 Ok(())
             }
             ReadBytesResult::Err(error) => {
                 self.task.set_drained(false);
-                let error = error.to_error_instance(global);
-                self.js.promise.reject_with_async_stack(global, Ok(error))
+                let promise = self.js.promise.swap();
+                let global = promise.global();
+                promise.reject_with_async_stack(global, Ok(error.to_error_instance(global)))
             }
         }
     }

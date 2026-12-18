@@ -406,7 +406,7 @@ impl Stdio {
 
         if let Some(stream_) = webcore::ReadableStream::from_js(value, cx.global())? {
             let mut stream = stream_;
-            if let Some(blob) = stream.to_any_blob(cx.global()) {
+            if let Some(blob) = stream.to_any_blob() {
                 return out_stdio.extract_blob_or_slice(cx, blob, i, flavor);
             }
 
@@ -428,7 +428,7 @@ impl Stdio {
                 )));
             }
 
-            if stream.is_disturbed(cx.global()) || stream.is_locked(cx.global()) {
+            if stream.is_disturbed() || stream.is_locked() {
                 return Err(cx
                     .global()
                     .err(

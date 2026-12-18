@@ -2,7 +2,7 @@
 //! each chunk (out) or each time the socket has drained (in).
 
 use super::{PostgresSQLConnection, Seat, Socket};
-use crate::jsc::{AutoFlush as _, JSValue, JsResult, js_error_to_postgres};
+use crate::jsc::{AutoFlush as _, JSGlobalObject, JSValue, JsResult, js_error_to_postgres};
 use crate::postgres::PostgresSQLQuery;
 use crate::postgres::error_jsc::postgres_error_to_js;
 use crate::postgres::postgres_sql_query::{CopyStream, js};
@@ -77,34 +77,54 @@ impl PostgresSQLConnection {
     }
 
     /// Does not borrow the request, because `callback` can remove it from the queue.
-    fn call_copy(&self, callback: Option<JSValue>, chunk: JSValue) -> JSValue {
+    fn call_copy(
+        &self,
+        global: &JSGlobalObject,
+        callback: Option<JSValue>,
+        chunk: JSValue,
+    ) -> JSValue {
         let Some(callback) = callback else {
             return JSValue::ZERO;
         };
         self.event_loop().run_callback_with_result(
             bun_event_loop::ContextId::NONE,
             callback,
-            self.global(),
+            global,
             JSValue::UNDEFINED,
             &[chunk],
         )
     }
 
     /// `false`: the head has no stream for that direction.
-    fn open_copy(&self, simple: bool, waiting: CopyStream, open: CopyStream) -> bool {
+    fn open_copy(
+        &self,
+        global: &JSGlobalObject,
+        simple: bool,
+        waiting: CopyStream,
+        open: CopyStream,
+    ) -> bool {
         let Some(request) = self.copying(waiting).filter(|_| simple) else {
             return false;
         };
         request.copy.set(open);
-        self.call_copy(request.copy_callback(), JSValue::UNDEFINED);
+        self.call_copy(global, request.copy_callback(), JSValue::UNDEFINED);
         true
     }
 
-    pub(super) fn on_copy_response(&self, writable: bool) -> Result<(), AnyPostgresError> {
+    pub(super) fn on_copy_response(
+        &self,
+        global: &JSGlobalObject,
+        writable: bool,
+    ) -> Result<(), AnyPostgresError> {
         let head = self.pipeline.get().head()?;
         let (turn, simple) = (head.turn(), head.is_simple());
         if writable {
-            if self.open_copy(simple, CopyStream::Writable, CopyStream::WritableOpen) {
+            if self.open_copy(
+                global,
+                simple,
+                CopyStream::Writable,
+                CopyStream::WritableOpen,
+            ) {
                 return Ok(());
             }
             self.write(|out| {
@@ -116,13 +136,18 @@ impl PostgresSQLConnection {
                 Ok(())
             })?;
             self.flush_data();
-        } else if self.open_copy(simple, CopyStream::Readable, CopyStream::ReadableOpen) {
+        } else if self.open_copy(
+            global,
+            simple,
+            CopyStream::Readable,
+            CopyStream::ReadableOpen,
+        ) {
             return Ok(());
         }
         self.reject_in_flight(
             turn,
             postgres_error_to_js(
-                self.global(),
+                global,
                 Some(b"COPY ... FROM STDIN needs query.writable() and COPY ... TO STDOUT needs query.readable()"),
                 AnyPostgresError::CopyNotSupported,
             ),
@@ -144,7 +169,7 @@ impl PostgresSQLConnection {
     }
 
     /// `false`: the stream has enough for now.
-    fn deliver_copy_out(&self) -> bool {
+    fn deliver_copy_out(&self, global: &JSGlobalObject) -> bool {
         if self.copy_out.get().is_empty() {
             return true;
         }
@@ -152,8 +177,8 @@ impl PostgresSQLConnection {
         let Some(request) = self.copying(CopyStream::ReadableOpen) else {
             return true;
         };
-        match JSUint8Array::from_bytes(self.global(), bytes.into_boxed_slice()) {
-            Ok(chunk) => self.call_copy(request.copy_callback(), chunk) != JSValue::FALSE,
+        match JSUint8Array::from_bytes(global, bytes.into_boxed_slice()) {
+            Ok(chunk) => self.call_copy(global, request.copy_callback(), chunk) != JSValue::FALSE,
             Err(err) => {
                 self.fail(b"Failed to read data", js_error_to_postgres(err));
                 true
@@ -162,15 +187,15 @@ impl PostgresSQLConnection {
     }
 
     /// What follows is the end of the reply: it is read however much the stream holds.
-    pub(super) fn on_copy_done(&self) {
-        self.deliver_copy_out();
+    pub(super) fn on_copy_done(&self, global: &JSGlobalObject) {
+        self.deliver_copy_out(global);
         if let Some(request) = self.copying(CopyStream::ReadableOpen) {
             request.copy.set(CopyStream::Readable);
         }
     }
 
-    pub(super) fn flush_copy_out(&self) {
-        if !self.deliver_copy_out() {
+    pub(super) fn flush_copy_out(&self, global: &JSGlobalObject) {
+        if !self.deliver_copy_out(global) {
             self.set_reading(false);
         }
     }
@@ -193,16 +218,18 @@ impl PostgresSQLConnection {
         if self.flags.get().contains(ConnectionFlags::HAS_BACKPRESSURE) {
             return;
         }
-        if let Some(request) = self.copying(CopyStream::WritableOpen) {
-            self.call_copy(request.copy_callback(), JSValue::UNDEFINED);
+        if let Some(request) = self.copying(CopyStream::WritableOpen)
+            && let Some(global) = self.js_value.try_global()
+        {
+            self.call_copy(global, request.copy_callback(), JSValue::UNDEFINED);
         }
     }
 
     /// `false`: the socket is full, and the callback says when it has drained.
-    fn write_copy_chunk(&self, bytes: &[u8]) -> bool {
+    fn write_copy_chunk(&self, global: &JSGlobalObject, bytes: &[u8]) -> bool {
         for data in bytes.chunks(MAX_COPY_DATA_LENGTH) {
             if let Err(err) = self.write(|out| frontend::copy_data(out, data)) {
-                return self.fail_write(err);
+                return self.fail_write(global, err);
             }
         }
         if (self.write_buffer.get().len() as usize) < MAX_PIPELINE_SIZE {
@@ -213,12 +240,12 @@ impl PostgresSQLConnection {
         !self.flags.get().contains(ConnectionFlags::HAS_BACKPRESSURE)
     }
 
-    fn write_copy_end(&self, failure: Option<&[u8]>) {
+    fn write_copy_end(&self, global: &JSGlobalObject, failure: Option<&[u8]>) {
         if let Err(err) = self.write(|out| match failure {
             Some(message) => frontend::copy_fail(out, message),
             None => frontend::message(out, b'c', &[]),
         }) {
-            self.fail_write(err);
+            self.fail_write(global, err);
             return;
         }
         self.flush_data();
@@ -241,18 +268,18 @@ impl PostgresSQLQuery {
         })
     }
 
-    fn end_copy_in(&self, failure: Option<&[u8]>) {
+    fn end_copy_in(&self, global: &JSGlobalObject, failure: Option<&[u8]>) {
         if let Some(seat) = self.copy_seat(CopyStream::WritableOpen) {
             self.copy.set(CopyStream::None);
-            seat.session.write_copy_end(failure);
+            seat.session.write_copy_end(global, failure);
         }
     }
 
     /// A backend waiting for room in an unread socket ignores a CancelRequest.
-    pub(super) fn cancel_copy(&self) {
+    pub(super) fn cancel_copy(&self, global: &JSGlobalObject) {
         if let Some(Seat { session, turn }) = self.copy_seat(CopyStream::ReadableOpen) {
             session.set_reading(true);
-            session.reject_in_flight(turn, session.cancelled_error(None));
+            session.reject_in_flight(turn, PostgresSQLConnection::cancelled_error(global, None));
         }
     }
 
@@ -296,15 +323,15 @@ impl PostgresSQLQuery {
         Ok(self
             .copy_seat(CopyStream::WritableOpen)
             .map(|seat| seat.session)
-            .is_none_or(|connection| connection.write_copy_chunk(bytes)))
+            .is_none_or(|connection| connection.write_copy_chunk(global, bytes)))
     }
 
-    pub fn copy_done(&self, _: &mut JsScope<'_>) {
-        self.end_copy_in(None);
+    pub fn copy_done(&self, cx: &mut JsScope<'_>) {
+        self.end_copy_in(cx.global(), None);
     }
 
-    pub fn copy_fail(&self, _: &mut JsScope<'_>, message: &[u8]) {
-        self.end_copy_in(Some(copy_fail_message(message)));
+    pub fn copy_fail(&self, cx: &mut JsScope<'_>, message: &[u8]) {
+        self.end_copy_in(cx.global(), Some(copy_fail_message(message)));
     }
 
     pub fn copy_resume(&self) {

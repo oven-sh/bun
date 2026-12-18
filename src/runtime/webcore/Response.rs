@@ -2,7 +2,8 @@ use core::cell::{Cell, OnceCell};
 
 use bun_jsc::JsCell;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
-use bun_jsc::{AbortSignal, GlobalRef, HasJsRef as _};
+use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::{AbortSignal, HasJsRef as _};
 use bun_ptr::RefPtr;
 
 use crate::server::RangeRequest;
@@ -28,7 +29,6 @@ pub(crate) struct BodyAbortListener {
     abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// `Response` owns `Self`, so a ref-counted pointer here would cycle.
     response: bun_ptr::ParentRef<Response, bun_ptr::Mut>,
-    global: GlobalRef,
     /// The context of the script that fetched: the body's error is reported to it.
     context: bun_jsc::ContextId,
 }
@@ -45,8 +45,9 @@ bun_jsc::impl_abort_handle_owner!(BodyAbortListener, abort_handle, |this, cause|
 impl BodyAbortListener {
     fn on_abort(&self, reason: JSValue) {
         reason.ensure_still_alive();
-        let (response, global) = (self.response, self.global);
-        let _context = global.bun_vm().enter_context(self.context);
+        let response = self.response;
+        let vm = VirtualMachine::get();
+        let _context = vm.enter_context(self.context);
         if !matches!(
             response.get_body_value(),
             BodyValue::Used | BodyValue::Error(_) | BodyValue::Null | BodyValue::Empty
@@ -54,12 +55,12 @@ impl BodyAbortListener {
             // `Locked.readable` is a real `JSC::Weak`: `None` exactly when the stream's source is gone.
             if let BodyValue::Locked(locked) = response.get_body_value() {
                 if let Some(readable) = locked.readable.get() {
-                    crate::dispatch::fold(readable.error(&global, reason));
+                    crate::dispatch::fold(readable.error(readable.global(), reason));
                 }
             }
-            let err = BodyValueError::JSValue(bun_jsc::strong::Optional::create(reason, &global));
+            let err = BodyValueError::JSValue(bun_jsc::strong::Optional::create(reason, vm));
             // R-2: re-derive after `error()` ran JS.
-            let _ = response.get_body_value().to_error_instance(err, &global);
+            let _ = response.get_body_value().to_error_instance(err);
         }
     }
 }
@@ -149,8 +150,8 @@ impl crate::webcore::body::BodyOwnerJs for Response {
         js::stream_get_cached(this)
     }
     #[inline]
-    fn stream_set_cached(this: JSValue, global: &JSGlobalObject, value: JSValue) {
-        js::stream_set_cached(this, global, value)
+    fn stream_set_cached(this: JSValue, vm: &impl AsRef<bun_jsc::VM>, value: JSValue) {
+        js::stream_set_cached(this, vm, value)
     }
 }
 
@@ -356,14 +357,13 @@ impl Response {
     }
 
     #[inline]
-    pub(crate) fn detach_readable_stream(&self, global_object: &JSGlobalObject) {
-        <Self as BodyMixin>::detach_readable_stream(self, global_object)
+    pub(crate) fn detach_readable_stream(&self, vm: &impl AsRef<bun_jsc::VM>) {
+        <Self as BodyMixin>::detach_readable_stream(self, vm)
     }
 
     /// Install a [`BodyAbortListener`] so abort reaches this body after `FetchTasklet` has detached.
     pub(crate) fn attach_abort_signal(
         this: &bun_jsc::WrapperGuard<'_, Self>,
-        global: &JSGlobalObject,
         signal: &AbortSignal,
         context: bun_jsc::ContextId,
     ) {
@@ -371,7 +371,6 @@ impl Response {
             abort_handle: bun_jsc::AbortHandle::for_owner::<BodyAbortListener>(),
             // SAFETY: the pointer that the wrapper holds, to the `Response` that owns the box.
             response: unsafe { bun_ptr::ParentRef::from_raw_mut(this.as_ptr()) },
-            global: GlobalRef::new(global),
             context,
         });
         // SAFETY: on the heap until it drops.

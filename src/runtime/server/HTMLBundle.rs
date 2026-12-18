@@ -42,7 +42,6 @@ use debug_scope::HTMLBundle as debug;
 #[derive(bun_ptr::RefCounted)]
 pub(crate) struct HTMLBundle {
     ref_count: RefCount<HTMLBundle>,
-    pub global: bun_ptr::BackRef<JSGlobalObject>,
     pub path: Box<[u8]>,
 }
 
@@ -53,10 +52,9 @@ impl HTMLBundle {
     }
 
     /// Initialize an HTMLBundle given a path.
-    pub(crate) fn init(global: &JSGlobalObject, path: &[u8]) -> RefPtr<HTMLBundle> {
+    pub(crate) fn init(path: &[u8]) -> RefPtr<HTMLBundle> {
         RefPtr::new(HTMLBundle {
             ref_count: RefCount::init(),
-            global: bun_ptr::BackRef::new(global),
             path: Box::<[u8]>::from(path),
         })
     }
@@ -323,10 +321,9 @@ impl Route {
         this: PendingBuild,
         plugins: Option<NonNull<JSBundler::Plugin>>,
     ) {
-        let global = this.bundle.global;
         let server = this.server.get().expect("server set");
         let development = server.config().development;
-        let vm = global.bun_vm();
+        let vm = server.vm();
 
         let is_development = development.is_development();
         let xform = &vm.transpiler.get().options.transform_options;
@@ -448,7 +445,7 @@ impl Route {
         JSBundleCompletionTask::schedule(
             config,
             bun_ast::Log::init(),
-            &global,
+            vm,
             server.context_id(),
             owner,
             None,

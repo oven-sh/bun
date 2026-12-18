@@ -46,7 +46,7 @@ struct SignJobCtx {
     static std::optional<SignJobCtx> fromJS(JSC::JSGlobalObject*, JSC::ThrowScope&, Mode mode,
         JSValue algorithmValue, JSValue dataValue, JSValue keyValue, JSValue signatureValue, JSValue callbackValue);
 
-    void runTask(JSC::JSGlobalObject*);
+    void runTask(JSC::VM&);
     JSCallbackArgs runFromJS(JSC::JSGlobalObject*);
 
     Mode m_mode;

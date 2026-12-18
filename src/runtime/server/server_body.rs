@@ -32,7 +32,7 @@ use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsWrapper};
 use bun_jsc::uuid::UUID;
 use bun_jsc::webcore::DOMURL;
 use bun_jsc::{
-    self as jsc, ArrayBuffer, GlobalRef, JSGlobalObject, JSPromise, JSValue, JsResult, Node,
+    self as jsc, ArrayBuffer, JSGlobalObject, JSPromise, JSValue, JsResult, Node,
     PendingAbortSignal, StringJsc as _, VirtualMachine,
 };
 use bun_paths as paths;
@@ -562,7 +562,7 @@ impl ServePlugins {
 
     pub(crate) fn get_or_start_load<'a>(
         self: &'a RefPtr<Self>,
-        global: &JSGlobalObject,
+        global: Option<&JSGlobalObject>,
         cb: ServePluginsCallback<'_>,
         server: super::AnyServer,
     ) -> GetOrStartLoadResult<'a> {
@@ -594,6 +594,9 @@ impl ServePlugins {
                     };
                 }
             }
+            let Some(global) = global else {
+                return GetOrStartLoadResult::Err;
+            };
             // could jump to any branch if synchronously resolved
             if let Err(err) = this_ref.load_and_resolve_plugins(global) {
                 this.handle_on_reject(global, global.take_exception(err));
@@ -908,11 +911,6 @@ impl<const SSL: bool> NewServer<SSL> {
         super::AnyServer::from(std::ptr::from_ref::<Self>(self))
     }
 
-    #[inline(always)]
-    fn global(&self) -> GlobalRef {
-        self.global_this
-    }
-
     fn clear_routes(&self) {
         let app = self.app().expect("server not listening");
         // SAFETY: only called from script and tasks. A handler that calls `set_yield(true)` returns without
@@ -979,21 +977,20 @@ impl<const SSL: bool> NewServer<SSL> {
         error_code: u8,
         raw_packet: &[u8],
     ) -> JsResult<()> {
-        if self.js_value_for_dispatch().is_none() {
+        let Some((_, global)) = self.js_value_and_global_for_dispatch() else {
             return Ok(());
-        }
+        };
         let callback = self.on_clienterror.get();
         if callback.is_empty() {
             return Ok(());
         }
         {
             let is_ssl = SSL;
-            let global = self.global();
-            let node_socket = jsc::from_js_host_call(&global, || {
+            let node_socket = jsc::from_js_host_call(global, || {
                 Bun__getOrCreateNodeHTTPServerSocket(
                     is_ssl,
                     socket.as_mut_ptr().cast::<c_void>(),
-                    &global,
+                    global,
                     self.node_socket_config_ptr(),
                 )
             })?;
@@ -1002,10 +999,10 @@ impl<const SSL: bool> NewServer<SSL> {
             }
 
             let error_code_value = JSValue::js_number(error_code as f64);
-            let raw_packet_value = ArrayBuffer::create_buffer(&global, raw_packet)?;
+            let raw_packet_value = ArrayBuffer::create_buffer(global, raw_packet)?;
             let _scope = global.bun_vm().enter_event_loop_scope();
             callback.call(
-                &global,
+                global,
                 JSValue::UNDEFINED,
                 &[node_socket, error_code_value, raw_packet_value],
             )?;
@@ -1015,18 +1012,12 @@ impl<const SSL: bool> NewServer<SSL> {
 
     /// node:http: makes the connection's socket handle at TCP accept. node:net's `open` handler emits 'connection'.
     fn on_accept(&self, socket: *mut c_void) -> JsResult<()> {
-        if self.js_value_for_dispatch().is_none() {
+        let Some((_, global)) = self.js_value_and_global_for_dispatch() else {
             return Ok(());
-        }
-        let global = self.global();
+        };
         let _scope = global.bun_vm().enter_event_loop_scope();
-        jsc::from_js_host_call(&global, || {
-            Bun__getOrCreateNodeHTTPServerSocket(
-                SSL,
-                socket,
-                &global,
-                self.node_socket_config_ptr(),
-            )
+        jsc::from_js_host_call(global, || {
+            Bun__getOrCreateNodeHTTPServerSocket(SSL, socket, global, self.node_socket_config_ptr())
         })?;
         Ok(())
     }
@@ -1080,16 +1071,16 @@ fn set_request_timeout<'a>(
 impl<const SSL: bool> NewServer<SSL> {
     /// Returns:
     /// - .ready if no plugin has to be loaded
-    /// - .err if there is a cached failure. Currently, this requires restarting the entire server.
+    /// - .err if there is a cached failure (which requires restarting the server), or the VM runs no more script.
     /// - .pending if `callback` was stored. It will call `onPluginsResolved` or `onPluginsRejected` later.
     pub(crate) fn get_or_load_plugins(
         &self,
         callback: ServePluginsCallback<'_>,
     ) -> GetOrStartLoadResult<'_> {
         if let Some(p) = self.plugins.get() {
-            let global = self.global();
+            let global = (self.js_value_and_global_for_dispatch()).map(|(_, global)| global);
             let server = self.as_any_server();
-            return p.get_or_start_load(&global, callback, server);
+            return p.get_or_start_load(global, callback, server);
         }
         // no plugins
         GetOrStartLoadResult::Ready(None)
@@ -1318,6 +1309,7 @@ impl<const SSL: bool> NewServer<SSL> {
 
             options.data.ensure_still_alive();
             let ws = ServerWebSocket::init(
+                global,
                 &self.config.get().websocket.as_ref().unwrap().handler,
                 options.data,
                 signal,
@@ -1404,7 +1396,7 @@ impl<const SSL: bool> NewServer<SSL> {
         // sync with the call-time context. The wrapper is `this` of the JS call to `reload`, alive even if
         // `js_value` was downgraded after stop(). The slot writes must reach
         // it so the new handlers are GC-rooted.
-        let server_js = self.js_value_assert_alive();
+        let (server_js, server_global) = self.js_value_and_global_assert_alive();
         if !new_config.on_request.is_empty_or_undefined_or_null() {
             super::wrap_handler_slot(
                 &mut new_config.on_request,
@@ -1499,7 +1491,7 @@ impl<const SSL: bool> NewServer<SSL> {
             self.user_routes.with_mut(|user_routes| user_routes.clear());
         }
 
-        let route_list_value = self.set_routes();
+        let route_list_value = self.set_routes(server_global);
         if new_config.had_routes_object {
             Self::js_gc_route_list_set(server_js, global, route_list_value);
         }
@@ -1533,24 +1525,24 @@ impl<const SSL: bool> NewServer<SSL> {
         {
             return Ok(());
         }
-        self.init_dev_server().inspect_err(|_| {
+        self.init_dev_server(global).inspect_err(|_| {
             self.config
                 .with_mut(|config| config.drop_dev_server_options());
         })
     }
 
     pub(crate) fn reload_static_routes(&self) {
-        if self.app().is_none() {
+        let (Some(global), Some(_)) = (self.js_value.try_global(), self.app()) else {
             // Static routes will get cleaned up when the server is stopped
             return;
-        }
+        };
         self.config
             .with_mut(|config| config.normalize_static_routes_list());
         self.clear_routes();
-        let route_list_value = self.set_routes();
+        let route_list_value = self.set_routes(global);
         if !route_list_value.is_empty() {
             if let Some(server_js_value) = self.js_value_for_dispatch() {
-                Self::js_gc_route_list_set(server_js_value, &self.global(), route_list_value);
+                Self::js_gc_route_list_set(server_js_value, global, route_list_value);
             }
         }
     }
@@ -1692,12 +1684,11 @@ impl<const SSL: bool> NewServer<SSL> {
         });
 
         debug_assert!(!self.config.get().on_request.is_empty()); // confirmed above
-        let global_this = self.global();
+        let (this_value, global_this) = self.js_value_and_global_assert_alive();
         let on_request = self.config.get().on_request;
-        let request = request.wrap(&global_this);
-        let this_value = self.js_value_assert_alive();
+        let request = request.wrap(global_this);
         let response_value =
-            match on_request.call(&global_this, this_value, &[request.to_js(), this_value]) {
+            match on_request.call(global_this, this_value, &[request.to_js(), this_value]) {
                 Ok(v) => v,
                 Err(err) => {
                     return Ok(
@@ -1818,7 +1809,7 @@ impl<const SSL: bool> NewServer<SSL> {
                     return Ok(JSValue::NULL);
                 }
             };
-            return addr.into_dto(&self.global());
+            return addr.into_dto(cx.global());
         }
         if Self::HAS_H3 {
             if let Some(h3l) = self.h3.listener() {
@@ -1834,7 +1825,7 @@ impl<const SSL: bool> NewServer<SSL> {
                         return Ok(JSValue::NULL);
                     }
                 };
-                return addr.into_dto(&self.global());
+                return addr.into_dto(cx.global());
             }
         }
         Ok(JSValue::NULL)
@@ -2008,13 +1999,13 @@ impl<const SSL: bool> NewServer<SSL> {
         resp: uws::AnyResponse,
         upgrade_ctx: Option<&WebSocketUpgradeContext>,
     ) {
-        let Some(server_js) = self.js_value_for_dispatch() else {
+        let Some((server_js, global)) = self.js_value_and_global_for_dispatch() else {
             respond_stopped_503(resp);
             return;
         };
 
         let Some((request, ctx)) =
-            self.prepare_js_request_context::<MUX>(req, resp, method, upgrade_ctx)
+            self.prepare_js_request_context::<MUX>(global, req, resp, method, upgrade_ctx)
         else {
             return;
         };
@@ -2022,13 +2013,12 @@ impl<const SSL: bool> NewServer<SSL> {
         let _entered = self.vm().enter_event_loop_scope_without_checkpoint();
         // The handler and the render of what it returns continue the script that made the server.
         let _context = self.vm().enter_context(self.context.get());
-        let global = self.global_this();
         let list =
             Self::js_route_list_get_cached(server_js).expect("routeList cached value missing");
         let (request, response_value) =
             DispatchedRequest::call_route(request, global, server_js, list, index, req);
 
-        self.handle_request(&request, ctx, req, response_value);
+        Self::handle_request(global, &request, ctx, req, response_value);
     }
 
     /// Calls the `fetch` handler. `upgrade_ctx` as in [`Self::on_user_route_request`].
@@ -2038,13 +2028,13 @@ impl<const SSL: bool> NewServer<SSL> {
         resp: uws::AnyResponse,
         upgrade_ctx: Option<&WebSocketUpgradeContext>,
     ) {
-        let Some(server_js) = self.js_value_for_dispatch() else {
+        let Some((server_js, global)) = self.js_value_and_global_for_dispatch() else {
             respond_stopped_503(resp);
             return;
         };
 
         let Some((request, ctx)) =
-            self.prepare_js_request_context::<MUX>(req, resp, None, upgrade_ctx)
+            self.prepare_js_request_context::<MUX>(global, req, resp, None, upgrade_ctx)
         else {
             return;
         };
@@ -2054,7 +2044,6 @@ impl<const SSL: bool> NewServer<SSL> {
         let _context = self.vm().enter_context(self.context.get());
         let on_request = self.config.get().on_request;
         debug_assert!(!on_request.is_empty());
-        let global = self.global_this();
         let request = DispatchedRequest(request.wrap(global));
         let response_value = match on_request.call(global, server_js, &[request.to_js(), server_js])
         {
@@ -2062,18 +2051,18 @@ impl<const SSL: bool> NewServer<SSL> {
             Err(err) => global.take_exception(err),
         };
 
-        self.handle_request(&request, ctx, req, response_value);
+        Self::handle_request(global, &request, ctx, req, response_value);
     }
 
     /// Hands what the handler returned to the `RequestContext`, then frees it or makes the request asynchronous.
     fn handle_request<const MUX: bool>(
-        &self,
+        global: &JSGlobalObject,
         request: &DispatchedRequest<'_>,
         ctx: Dispatch<SSL, MUX>,
         req: uws::AnyRequest,
         response_value: JSValue,
     ) {
-        let Some(ctx) = ServerRequestContext::respond(ctx, self, request.to_js(), response_value)
+        let Some(ctx) = ServerRequestContext::respond(ctx, global, request.to_js(), response_value)
         else {
             return;
         };
@@ -2094,6 +2083,7 @@ impl<const SSL: bool> NewServer<SSL> {
     /// Makes the `RequestContext` and the `Request` of a request that JavaScript answers. `None`: it was answered here.
     pub(super) fn prepare_js_request_context<const MUX: bool>(
         &self,
+        global: &JSGlobalObject,
         req: uws::AnyRequest,
         resp: uws::AnyResponse,
         method: Option<http::Method>,
@@ -2153,7 +2143,6 @@ impl<const SSL: bool> NewServer<SSL> {
             .jsc_vm()
             .deprecated_report_extra_memory(core::mem::size_of::<ServerRequestContext<SSL, MUX>>());
 
-        let global = self.global_this();
         // HTTP/2 and HTTP/3 frame the body by END_STREAM or QUIC FIN, not Content-Length.
         let has_body = request_body_length.is_some_and(|len| {
             len > 0
@@ -2161,7 +2150,7 @@ impl<const SSL: bool> NewServer<SSL> {
                 || (MUX && req.content_length().is_none() && !resp.request_body_ended())
         });
         let body_hive = crate::webcore::body::hive_alloc(if has_body {
-            ctx.pending_request_body(global)
+            ctx.pending_request_body()
         } else {
             BodyValue::Null
         });

@@ -326,7 +326,6 @@ test("Bun.SQL does not depend on globalThis.Array", async () => {
 });
 
 // `query.setText()` hands the native query to any program, so its methods cannot trust their arguments.
-// A child makes the calls: in a build with assertions, a method that trusts its argument aborts the process.
 test.concurrent.each(["postgres", "mysql"])(
   "%s: describeResult() of the native query rejects what is not the number of a result",
   async adapter => {

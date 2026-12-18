@@ -1636,9 +1636,8 @@ describe.concurrent("bun run", () => {
           .sort()
           .map(name => [name, statSync(join(folder, name), { bigint: true }).ino]);
       const made = files();
-      expect(made.map(([name]) => name)).toEqual(["bun.exe", "node.exe"]);
-      // The two are one file, and the next run uses it again.
-      expect(made[0][1]).toBe(made[1][1]);
+      // Only node is a copy. The next run uses it again.
+      expect(made.map(([name]) => name)).toEqual(["node.exe"]);
       expect(await run(temp, "--bun")).toEqual(found);
       expect(files()).toEqual(made);
 
@@ -1650,11 +1649,14 @@ describe.concurrent("bun run", () => {
   );
 
   // So it is for an account that isn't an administrator's if bun.exe is in Program Files. Windows refuses a hard link to such a file.
-  it.if(isWindows)("scripts find node if bun.exe can't be written to", async () => {
+  it.if(isWindows)("scripts find node if bun.exe can't be written to, and bun stays the one in PATH", async () => {
     using dir = tempDir("bun-run-node-read-only", {
       "package.json": JSON.stringify({
         name: "read-only",
-        scripts: { v: `node -e "console.log(process.execPath)"` },
+        scripts: {
+          v: `node -e "console.log(process.execPath)"`,
+          b: `bun -e "console.log(process.execPath)"`,
+        },
       }),
       "bin/.keep": "",
       "temp/.keep": "",
@@ -1671,18 +1673,33 @@ describe.concurrent("bun run", () => {
       ),
     );
     env.TEMP = env.TMP = temp;
-    env.PATH = (process.env.PATH ?? "")
+    const withoutNode = (process.env.PATH ?? "")
       .split(";")
-      .filter(p => p && !existsSync(join(p, "node.exe")) && !existsSync(join(p, "node.cmd")))
-      .join(";");
+      .filter(p => p && !existsSync(join(p, "node.exe")) && !existsSync(join(p, "node.cmd")));
+    env.PATH = [dirname(bun), ...withoutNode].join(";");
+    const run = async (script: "v" | "b") => {
+      await using proc = Bun.spawn({
+        cmd: [bun, "run", script],
+        cwd: String(dir),
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const command = script === "v" ? "node" : "bun";
+      expect({ stderr, exitCode }).toEqual({
+        stderr: `$ ${command} -e "console.log(process.execPath)"\n`,
+        exitCode: 0,
+      });
+      return stdout.trim();
+    };
     const files = new Set<string>();
     for (let start = 0; start < 2; start++) {
-      await using proc = Bun.spawn({ cmd: [bun, "run", "v"], cwd: String(dir), env, stdout: "pipe", stderr: "pipe" });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ stderr, exitCode }).toEqual({ stderr: '$ node -e "console.log(process.execPath)"\n', exitCode: 0 });
-      const node = stdout.trim();
+      const node = await run("v");
       expect(dirname(dirname(node)).toLowerCase()).toBe(temp.toLowerCase());
       files.add(`${node} ${statSync(node, { bigint: true }).ino}`);
+      expect(readdirSync(dirname(node))).toEqual(["node.exe"]);
+      expect((await run("b")).toLowerCase()).toBe(bun.toLowerCase());
     }
     // One copy is enough for both.
     expect(files.size).toBe(1);

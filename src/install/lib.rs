@@ -436,8 +436,8 @@ impl RunCommand {
     }
 
     /// Under `%TEMP%`, or beside bun.exe when that is another drive, which no hard link reaches. Beside it other users may not
-    /// be able to make files, unless they can replace bun.exe too. If they are, it's under `%TEMP%` too, with links to a copy of
-    /// bun.exe.
+    /// be able to make files, unless they can replace bun.exe too. If they are, it's under `%TEMP%` too, with a copy of bun.exe as
+    /// `node.exe`.
     #[cfg(windows)]
     pub fn windows_node_shim_dir() -> Option<&'static bun_paths::OSPath> {
         static DIR: std::sync::OnceLock<Option<bun_paths::OSPath>> = std::sync::OnceLock::new();
@@ -672,6 +672,13 @@ impl RunCommand {
             use bun_core::strings;
             use bun_sys::windows as win;
 
+            /// How a file of an earlier run leads to the running bun.exe.
+            #[derive(Copy, Clone, PartialEq, Eq)]
+            enum Existing {
+                Link,
+                Copy,
+            }
+
             // Non-fatal: PATH stays as it is.
             let Some(dir) = Self::windows_node_shim_dir() else {
                 return Ok(());
@@ -691,7 +698,7 @@ impl RunCommand {
             .and_then(|image| image.stat())
             .ok();
             // As in the POSIX EEXIST branch: a rebuilt bun is a different file.
-            let leads_to_image = |link_path: &bun_paths::OSPath, image: &bun_sys::Stat| {
+            let compare_to_image = |link_path: &bun_paths::OSPath, image: &bun_sys::Stat| {
                 bun_sys::openat_windows(
                     bun_sys::Fd::cwd(),
                     link_path,
@@ -700,12 +707,15 @@ impl RunCommand {
                 )
                 .map(bun_sys::File::from_fd)
                 .and_then(|link| link.stat())
-                .is_ok_and(|link| {
-                    let is_same = link.st_dev == image.st_dev && link.st_ino == image.st_ino;
+                .ok()
+                .and_then(|link| {
+                    if link.st_dev == image.st_dev && link.st_ino == image.st_ino {
+                        return Some(Existing::Link);
+                    }
                     // A copy has the size and the time of the original.
                     let of_content =
                         |it: &bun_sys::Stat| (it.st_size, it.st_mtime, it.st_mtime_nsec);
-                    is_same || of_content(&link) == of_content(image)
+                    (of_content(&link) == of_content(image)).then_some(Existing::Copy)
                 })
             };
             let is_in_lasting_temp_dir = || {
@@ -713,11 +723,16 @@ impl RunCommand {
                     dir.dirname() == Some(&bun_paths::OSPath::from(temp_dir)[..])
                 })
             };
-            // On another volume than bun.exe, or if this user may not write to bun.exe, the two are links to a copy of it.
+            // On another volume than bun.exe, or if this user may not write to bun.exe, `node.exe` is a copy of it.
             let mut copy: Option<TemporaryCopy> = None;
             let mut tried_to_copy = false;
+            let mut is_node_a_copy = false;
 
             for name in [strings::w!("node.exe"), strings::w!("bun.exe")] {
+                // Scripts that run `bun` then get the one in the rest of PATH, and no copy.
+                if is_node_a_copy {
+                    break;
+                }
                 let link_path = bun_paths::OSPath::from_parts(&[&nt_dir, name]);
                 let mut made_dir = false;
                 let mut replaced = false;
@@ -727,14 +742,17 @@ impl RunCommand {
                         None => image_path,
                     };
                     let Err(err) = win::CreateHardLinkW(&link_path, target) else {
+                        is_node_a_copy = copy.is_some();
                         break;
                     };
                     match err {
                         win::Win32Error::ALREADY_EXISTS => {
-                            let keep = image_stat
-                                .as_ref()
-                                .is_none_or(|image| leads_to_image(&link_path, image));
-                            if keep || replaced {
+                            let existing = match &image_stat {
+                                Some(image) => compare_to_image(&link_path, image),
+                                None => Some(Existing::Link),
+                            };
+                            if existing.is_some() || replaced {
+                                is_node_a_copy = existing == Some(Existing::Copy);
                                 break;
                             }
                             let _ =
@@ -748,9 +766,10 @@ impl RunCommand {
                         win::Win32Error::NOT_SAME_DEVICE | win::Win32Error::ACCESS_DENIED
                             if !tried_to_copy && is_in_lasting_temp_dir() =>
                         {
-                            if (image_stat.as_ref())
-                                .is_some_and(|image| leads_to_image(&link_path, image))
-                            {
+                            let existing = (image_stat.as_ref())
+                                .and_then(|image| compare_to_image(&link_path, image));
+                            if existing.is_some() {
+                                is_node_a_copy = existing == Some(Existing::Copy);
                                 break;
                             }
                             copy = TemporaryCopy::make(image_path, dir);

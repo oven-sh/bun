@@ -936,10 +936,9 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionExit, (JSC::JSGlobalObject * globalObje
     auto process = zigGlobal->processObject();
 
     auto code = callFrame->argument(0);
-    if (!code.isUndefinedOrNull()) {
-        setProcessExitCodeInner(globalObject, process, code);
-        RETURN_IF_EXCEPTION(throwScope, {});
-    }
+
+    setProcessExitCodeInner(globalObject, process, code);
+    RETURN_IF_EXCEPTION(throwScope, {});
 
     Process__dispatchOnExit(zigGlobal, Bun__getExitCode(bunVM(zigGlobal)));
     RETURN_IF_EXCEPTION(throwScope, {});
@@ -2610,12 +2609,7 @@ bool setProcessExitCodeInner(JSC::JSGlobalObject* lexicalGlobalObject, Process* 
 {
     auto throwScope = DECLARE_THROW_SCOPE(process->vm());
 
-    if (code.isUndefinedOrNull()) {
-        process->m_isExitCodeObservable = false;
-        // In an 'exit' listener, the process keeps the code that it is exiting with.
-        if (!process->m_isExiting)
-            Bun__setExitCode(process->globalObject()->bunVM(), 0);
-    } else {
+    if (!code.isUndefinedOrNull()) {
         if (code.isString()) {
             auto codeString = code.getString(lexicalGlobalObject);
             RETURN_IF_EXCEPTION(throwScope, false);

@@ -373,6 +373,8 @@ Other threads can still see a temporary value, and it can stay for good, in thes
 
 An uncaught error that has no `stack` of its own and inherits from another error waits if a thread is running `Error.prepareStackTrace` for that one. Bun can't collect garbage during that wait, so a formatter that allocates a lot can stall or use a lot of memory.
 
+During that wait, and while a thread of a compiled executable waits for another to load a built-in such as `process.nextTick`, threads on the same native thread can't force a collection. `Bun.gc(true)` returns without one, a buffer or `WebAssembly.Memory` that only fits after one throws, and a heap snapshot waits for up to three seconds and then throws. A heap snapshot on any other thread waits without a limit.
+
 In a `ShadowRealm` that a thread has created, other threads on the same native thread skip `Error.prepareStackTrace` while a call to it is waiting.
 
 ### Loops over a shared array

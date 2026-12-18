@@ -1145,6 +1145,51 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
     expect(result).toMatchObject({ stdout: "locked\n", exitCode: 1 });
   });
 
+  describe("while another Thread waits with collections deferred", () => {
+    // The deferral lasts until step 3.
+    const runMeanwhile = (code: string) =>
+      runScript(
+        `
+        import * as jsc from "bun:jsc";
+        process.on("exit", () => until(4));
+        const targets = Array.from({ length: 50 }, () => ({}));
+        const [references] = await all(() => targets.map(target => new WeakRef(target)));
+        const error = new Error();
+        error.stack;
+        delete error.stack;
+        Error.prepareStackTrace = () => {
+          Error.prepareStackTrace = undefined;
+          go(1), until(3), console.log(references.filter(reference => reference.deref()).length, "alive");
+        };
+        await all(
+          () => Object.getPrototypeOf(Object.setPrototypeOf(error, new Error())).stack,
+          () => (until(1), void setTimeout(() => { go(2); throw error; })),
+          () => { until(2), targets.fill(null); ${code}; console.log("returned"), go(4); },
+        );`,
+        { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } },
+      );
+
+    test.each([
+      "Bun.gc(true)",
+      "jsc.fullGC()",
+      "for (let i = 0; i < 20; i++) new WebAssembly.Memory({ initial: 1 })",
+      "go(3), Bun.generateHeapSnapshot()",
+      "go(3), Bun.generateHeapSnapshot('v8')",
+      "go(3), jsc.generateHeapSnapshotForDebugging()",
+      "go(3), console.takeHeapSnapshot()",
+    ])("nothing is freed by %s", async code => {
+      const { stdout, exitCode } = await runMeanwhile(code);
+      expect(stdout.match(/^(\d+ alive|returned)$/gm)?.sort()).toEqual(["50 alive", "returned"]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("a heap snapshot gives up after three seconds if that one depends on it", async () => {
+      const result = await runMeanwhile("try { Bun.generateHeapSnapshot(); } catch (e) { console.log(e.message); }");
+      const message = "Cannot take a heap snapshot while another thread keeps garbage from being collected";
+      expect(result).toMatchObject({ stdout: `${message}\nreturned\n50 alive\n`, exitCode: 1 });
+    }, 30_000);
+  });
+
   test("a callback of SQLite can wait, and on the main thread also with a shared cache", async () => {
     const result = await runScript(`
       import { DatabaseSync } from "node:sqlite";

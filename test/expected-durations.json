@@ -5435,9 +5435,13 @@
     "windows": 4200,
     "windows-aarch64": 4200
   },
+  "aot/cli/metafile-paths.test.ts": {
+    "default": 4600,
+    "asan": 18400
+  },
   "aot/cli/metafile.test.ts": {
-    "default": 1600,
-    "asan": 4000,
+    "default": 13300,
+    "asan": 53200,
     "musl": 2000,
     "windows": 3400,
     "windows-aarch64": 2600

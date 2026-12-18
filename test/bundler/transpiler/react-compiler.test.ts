@@ -1216,6 +1216,7 @@ describe("bundler", () => {
         "/node_modules/react/jsx-runtime.js": `exports.jsx = exports.jsxs = (t, p) => ({ t, p });`,
         "/node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
         "/node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+        "/node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (t, p) => ({ t, p });`,
       },
       reactCompiler: true,
       target: "browser",

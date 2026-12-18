@@ -497,16 +497,6 @@ impl<'a> Token<'a> for &'a [u8] {
 #[derive(Clone, Copy)]
 struct EitherWidth<'a>(EncodedSlice<'a>);
 
-impl<'a> EitherWidth<'a> {
-    #[inline]
-    fn units(self) -> CodeUnits<'a> {
-        match self.0.is_16bit() {
-            true => CodeUnits::U16(self.0.utf16_slice()),
-            false => CodeUnits::U8(self.0.slice()),
-        }
-    }
-}
-
 impl<'a> Token<'a> for EitherWidth<'a> {
     fn of<T: Unit>(units: &'a [T]) -> Self {
         Self(match T::units(units) {
@@ -524,7 +514,7 @@ impl Key for EitherWidth<'_> {
     #[inline(always)]
     fn hash(self) -> u64 {
         let mut wide;
-        let utf16 = match self.units() {
+        let utf16 = match self.0.code_units() {
             CodeUnits::U16(utf16) => utf16,
             CodeUnits::U8(latin1) if latin1.len() > PART => return hash_in_parts(latin1),
             CodeUnits::U8(latin1) => {
@@ -552,7 +542,7 @@ fn hash_in_parts(latin1: &[u8]) -> u64 {
 
 impl PartialEq for EitherWidth<'_> {
     fn eq(&self, other: &Self) -> bool {
-        let (a, b) = (self.units(), other.units());
+        let (a, b) = (self.0.code_units(), other.0.code_units());
         as_slices!(a, b => is_same(a, b))
     }
 }
@@ -564,7 +554,7 @@ impl PartialOrd for EitherWidth<'_> {
 }
 impl Ord for EitherWidth<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
-        let (a, b) = (self.units(), other.units());
+        let (a, b) = (self.0.code_units(), other.0.code_units());
         as_slices!(a, b => {
             let at = common_prefix(a, b);
             let unit = a.get(at).map(|&unit| u32::from(unit));

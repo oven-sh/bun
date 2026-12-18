@@ -5,6 +5,7 @@ use core::net::SocketAddr;
 use std::borrow::Cow;
 
 use bun_core::String as BunString;
+use bun_core::strings::CodeUnits;
 use bun_http::request_trace::{Event, Hop, RequestTrace};
 use bun_http::{AsyncHTTP, Headers, Protocol};
 use bun_jsc::{
@@ -289,9 +290,8 @@ fn headers_from_js(global: &JSGlobalObject, fields: JSValue) -> JsResult<Option<
 }
 
 fn bytes_of(text: &BunString) -> Cow<'_, [u8]> {
-    if text.is_utf16() {
-        text.utf16().iter().map(|&unit| unit as u8).collect()
-    } else {
-        Cow::Borrowed(text.latin1())
+    match text.code_units() {
+        CodeUnits::U16(utf16) => utf16.iter().map(|&unit| unit as u8).collect(),
+        CodeUnits::U8(latin1) => Cow::Borrowed(latin1),
     }
 }

@@ -8,7 +8,7 @@ use std::io::Write as _;
 use bun_alloc::Arena as Bump;
 use bun_core::EncodedSlice;
 use bun_core::String as BunString;
-use bun_core::strings;
+use bun_core::strings::{self, CodeUnits};
 use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::{
     self as jsc, JSArrayIterator, JSGlobalObject, JSValue, JsResult, MarkedArgumentBuffer,
@@ -532,8 +532,10 @@ impl<'a> ShellSrcBuilder<'a> {
 
     #[must_use]
     pub(crate) fn append_bun_str<const ALLOW_ESCAPE: bool>(&mut self, bunstr: BunString) -> bool {
-        let invalid = (bunstr.is_utf16() && !simdutf::validate::utf16le(bunstr.utf16()))
-            || (bunstr.is_utf8() && !simdutf::validate::utf8(bunstr.byte_slice()));
+        let invalid = match bunstr.code_units() {
+            CodeUnits::U16(utf16) => !simdutf::validate::utf16le(utf16),
+            CodeUnits::U8(bytes) => bunstr.is_utf8() && !simdutf::validate::utf8(bytes),
+        };
         if invalid {
             return false;
         }
@@ -549,15 +551,13 @@ impl<'a> ShellSrcBuilder<'a> {
                 return true;
             }
         }
-        if bunstr.is_utf16() {
-            self.append_utf16_impl(bunstr.utf16());
-            return true;
+        match bunstr.code_units() {
+            CodeUnits::U16(utf16) => self.append_utf16_impl(utf16),
+            CodeUnits::U8(utf8) if bunstr.is_utf8() || strings::is_all_ascii(utf8) => {
+                self.append_utf8_impl(utf8)
+            }
+            CodeUnits::U8(latin1) => self.append_latin1_impl(latin1),
         }
-        if bunstr.is_utf8() || strings::is_all_ascii(bunstr.byte_slice()) {
-            self.append_utf8_impl(bunstr.byte_slice());
-            return true;
-        }
-        self.append_latin1_impl(bunstr.byte_slice());
         true
     }
 

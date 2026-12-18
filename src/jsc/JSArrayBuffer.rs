@@ -263,7 +263,7 @@ impl<'a> View<'a> {
             let start = JSC__JSArrayBufferView__bytes(self, &mut length);
             bun_core::ffi::slice_mut(start, length)
         };
-        let result = match text.to_encoded_slice().code_units() {
+        let result = match text.code_units() {
             CodeUnits::U8(latin1) => strings::copy_latin1_into_utf8(to, latin1),
             CodeUnits::U16(utf16) => strings::copy_utf16_into_utf8(to, utf16),
         };

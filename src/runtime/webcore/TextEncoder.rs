@@ -77,7 +77,7 @@ impl TextEncoder {
         if let Some(bytes) = input.ascii_rope_to_uint8_array(heap)? {
             return Ok(bytes);
         }
-        Ok(match input.view(heap)?.to_encoded_slice().code_units() {
+        Ok(match input.view(heap)?.code_units() {
             CodeUnits::U8(latin1) => encode_latin1(heap, latin1)?,
             CodeUnits::U16(utf16) => encode_utf16(heap, utf16)?,
         })

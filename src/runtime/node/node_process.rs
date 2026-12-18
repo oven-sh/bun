@@ -2,7 +2,8 @@
 
 use bun_core::EncodedSlice;
 use bun_core::env_var;
-use bun_core::{self, Environment, Global};
+use bun_core::strings::CodeUnits;
+use bun_core::{self, Environment, Global, WTFStringImplExt as _};
 use bun_jsc::{EncodedSliceJsc as _, JSGlobalObject, JSValue, JsResult};
 
 // Both materialize the array on first access through `Bun__Process__createArgv`
@@ -43,12 +44,10 @@ extern "C" fn get_exec_path(global_object: &JSGlobalObject) -> JSValue {
 
 /// A copy of an entry of a worker's `argv` or `execArgv`, which can become an atom.
 pub(crate) fn worker_option_string(imp: &bun_core::SharedString) -> bun_core::String {
-    if imp.length() == 0 {
-        bun_core::String::EMPTY
-    } else if imp.is_8bit() {
-        bun_core::String::clone_latin1(imp.latin1_slice())
-    } else {
-        bun_core::String::clone_utf16(imp.utf16_slice())
+    match imp.code_units() {
+        CodeUnits::U8([]) | CodeUnits::U16([]) => bun_core::String::EMPTY,
+        CodeUnits::U8(latin1) => bun_core::String::clone_latin1(latin1),
+        CodeUnits::U16(utf16) => bun_core::String::clone_utf16(utf16),
     }
 }
 
@@ -621,20 +620,22 @@ mod _impl {
     #[unsafe(export_name = "Bun__Process__editWindowsEnvVar")]
     extern "C" fn bun_process_edit_windows_env_var(k: &BunString, v: &BunString) {
         use bun_core::WStr;
+        use bun_core::strings::CodeUnits;
         const _: () = assert!(cfg!(windows));
         if k.tag() == bun_core::Tag::Empty {
             return;
         }
-        // `String::{is_8bit,latin1,utf16,length}` dispatch to the WTF impl when
+        // `String::{code_units,length}` dispatch to the WTF impl when
         // `tag == WTFStringImpl` (guaranteed here: C++ caller passes WTF-backed
         // strings and we've already returned on `Empty`).
         let mut buf1: Vec<u16> = vec![0u16; k.utf16_byte_length() + 1];
         let mut buf2: Vec<u16> = vec![0u16; v.utf16_byte_length() + 1];
-        let len1: usize = if k.is_8bit() {
-            strings::copy_latin1_into_utf16(&mut buf1, k.latin1()).written
-        } else {
-            buf1[0..k.length()].copy_from_slice(k.utf16());
-            k.length()
+        let len1: usize = match k.code_units() {
+            CodeUnits::U8(latin1) => strings::copy_latin1_into_utf16(&mut buf1, latin1).written,
+            CodeUnits::U16(utf16) => {
+                buf1[0..k.length()].copy_from_slice(utf16);
+                k.length()
+            }
         };
         buf1[len1] = 0;
 
@@ -643,11 +644,14 @@ mod _impl {
                 if v.tag() == bun_core::Tag::Empty {
                     break 'str_ WStr::EMPTY;
                 }
-                let len2: usize = if v.is_8bit() {
-                    strings::copy_latin1_into_utf16(&mut buf2, v.latin1()).written
-                } else {
-                    buf2[0..v.length()].copy_from_slice(v.utf16());
-                    v.length()
+                let len2: usize = match v.code_units() {
+                    CodeUnits::U8(latin1) => {
+                        strings::copy_latin1_into_utf16(&mut buf2, latin1).written
+                    }
+                    CodeUnits::U16(utf16) => {
+                        buf2[0..v.length()].copy_from_slice(utf16);
+                        v.length()
+                    }
                 };
                 buf2[len2] = 0;
                 WStr::from_buf(&buf2, len2)

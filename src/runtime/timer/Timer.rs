@@ -1,6 +1,7 @@
 //! `setTimeout`, `setInterval`, `setImmediate`, `Bun.sleep` and the `clear*` functions.
 
 use bun_core::String as BunString;
+use bun_core::strings::CodeUnits;
 use bun_core::{Timespec, TimespecMockMode};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal};
 use bun_jsc::virtual_machine::VirtualMachine;
@@ -268,10 +269,9 @@ impl All {
             Self::timer_id_from_number(number)
         } else if timer.is_string_literal() {
             let string = timer.to_bun_string(global)?;
-            if string.is_utf16() {
-                Self::timer_id_from_digits(string.utf16())
-            } else {
-                Self::timer_id_from_digits(string.latin1())
+            match string.code_units() {
+                CodeUnits::U16(utf16) => Self::timer_id_from_digits(utf16),
+                CodeUnits::U8(latin1) => Self::timer_id_from_digits(latin1),
             }
         } else {
             if let Some(timeout) = timer.as_class_ref::<TimeoutObject>() {

@@ -7,7 +7,8 @@ use core::fmt;
 
 use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVecExt as _;
-use bun_core::{StackCheck, String as BunString, strings};
+use bun_core::strings::{self, CodeUnits};
+use bun_core::{StackCheck, String as BunString};
 
 // `strings::Cursor` aliased as `CodepointCursor` for readability.
 type CodepointCursor = strings::Cursor;
@@ -3027,36 +3028,37 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
 
     fn append_string_to_str_pool(&mut self, bunstr: &BunString) {
         let start = self.strpool.len();
-        if bunstr.is_utf16() {
-            let utf16 = bunstr.utf16();
-            // The transcoding helpers in bun_core take
-            // `&mut Vec<u8>` (global allocator), so go through a scratch Vec
-            // and copy. PERF: re-unify once a bumpalo-aware transcoder
-            // lands in bun_core.
-            let mut scratch: Vec<u8> = Vec::with_capacity(utf16.len() * 3);
-            bun_core::convert_utf16_to_utf8_append(&mut scratch, utf16);
-            self.strpool.extend_from_slice(&scratch);
-        } else if bunstr.is_utf8() {
-            self.strpool.extend_from_slice(bunstr.byte_slice());
-        } else if bunstr.is_8bit() {
-            let bytes = bunstr.byte_slice();
-            if is_all_ascii(bytes) {
-                self.strpool.extend_from_slice(bytes);
-            } else {
-                let non_ascii_idx = bun_core::strings::first_non_ascii(bytes).unwrap_or(0) as usize;
-                if non_ascii_idx > 0 {
-                    self.strpool.extend_from_slice(&bytes[..non_ascii_idx]);
-                }
-                // `allocateLatin1IntoUTF8WithList` round-trips
-                // through a std Vec; encode directly here instead (same
-                // mapping: 0x00–0x7F passthrough, 0x80–0xFF → 2-byte UTF-8).
-                self.strpool.reserve((bytes.len() - non_ascii_idx) * 2);
-                for &b in &bytes[non_ascii_idx..] {
-                    if b < 0x80 {
-                        self.strpool.push(b);
-                    } else {
-                        self.strpool.push(0xC0 | (b >> 6));
-                        self.strpool.push(0x80 | (b & 0x3F));
+        match bunstr.code_units() {
+            CodeUnits::U16(utf16) => {
+                // The transcoding helpers in bun_core take
+                // `&mut Vec<u8>` (global allocator), so go through a scratch Vec
+                // and copy. PERF: re-unify once a bumpalo-aware transcoder
+                // lands in bun_core.
+                let mut scratch: Vec<u8> = Vec::with_capacity(utf16.len() * 3);
+                bun_core::convert_utf16_to_utf8_append(&mut scratch, utf16);
+                self.strpool.extend_from_slice(&scratch);
+            }
+            CodeUnits::U8(utf8) if bunstr.is_utf8() => self.strpool.extend_from_slice(utf8),
+            CodeUnits::U8(bytes) => {
+                if is_all_ascii(bytes) {
+                    self.strpool.extend_from_slice(bytes);
+                } else {
+                    let non_ascii_idx =
+                        bun_core::strings::first_non_ascii(bytes).unwrap_or(0) as usize;
+                    if non_ascii_idx > 0 {
+                        self.strpool.extend_from_slice(&bytes[..non_ascii_idx]);
+                    }
+                    // `allocateLatin1IntoUTF8WithList` round-trips
+                    // through a std Vec; encode directly here instead (same
+                    // mapping: 0x00–0x7F passthrough, 0x80–0xFF → 2-byte UTF-8).
+                    self.strpool.reserve((bytes.len() - non_ascii_idx) * 2);
+                    for &b in &bytes[non_ascii_idx..] {
+                        if b < 0x80 {
+                            self.strpool.push(b);
+                        } else {
+                            self.strpool.push(0xC0 | (b >> 6));
+                            self.strpool.push(0x80 | (b & 0x3F));
+                        }
                     }
                 }
             }
@@ -3818,17 +3820,16 @@ pub(crate) const BACKSLASHABLE_CHARS: [u8; 4] = *b"$`\"\\";
 
 #[must_use]
 pub fn escape_bun_str<const ADD_QUOTES: bool>(bunstr: &BunString, outbuf: &mut Vec<u8>) -> bool {
-    if bunstr.is_utf16() {
-        let res = escape_utf16::<ADD_QUOTES>(bunstr.utf16(), outbuf);
-        return !res.is_invalid;
+    match bunstr.code_units() {
+        CodeUnits::U16(utf16) => {
+            let res = escape_utf16::<ADD_QUOTES>(utf16, outbuf);
+            return !res.is_invalid;
+        }
+        CodeUnits::U8(utf8) if bunstr.is_utf8() => escape_8bit::<ADD_QUOTES, false>(utf8, outbuf),
+        // Otherwise 8-bit (Latin-1/ASCII). `outbuf` is consumed as UTF-8, so
+        // Latin-1 code units 0x80..=0xFF must be re-encoded, not copied verbatim.
+        CodeUnits::U8(latin1) => escape_8bit::<ADD_QUOTES, true>(latin1, outbuf),
     }
-    if bunstr.is_utf8() {
-        escape_8bit::<ADD_QUOTES, false>(bunstr.byte_slice(), outbuf);
-        return true;
-    }
-    // Otherwise 8-bit (Latin-1/ASCII). `outbuf` is consumed as UTF-8, so
-    // Latin-1 code units 0x80..=0xFF must be re-encoded, not copied verbatim.
-    escape_8bit::<ADD_QUOTES, true>(bunstr.byte_slice(), outbuf);
     true
 }
 
@@ -3918,11 +3919,10 @@ pub(crate) fn escape_utf16<const ADD_QUOTES: bool>(
 }
 
 pub fn needs_escape_bunstr(bunstr: &BunString) -> bool {
-    if bunstr.is_utf16() {
-        return needs_escape_utf16(bunstr.utf16());
+    match bunstr.code_units() {
+        CodeUnits::U16(utf16) => needs_escape_utf16(utf16),
+        CodeUnits::U8(bytes) => needs_escape_utf8_ascii_latin1(bytes),
     }
-    // Otherwise is utf-8, ascii, or latin-1
-    needs_escape_utf8_ascii_latin1(bunstr.byte_slice())
 }
 
 pub(crate) fn needs_escape_utf16(str: &[u16]) -> bool {

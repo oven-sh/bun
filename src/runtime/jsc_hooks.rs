@@ -12,6 +12,7 @@
 //!   4. `__bun_get_vm_ctx` / `__bun_http_sync_download_*` — low-tier extern impls.
 
 use bun_core::WTFStringImplExt as _;
+use bun_core::strings::CodeUnits;
 use bun_options_types::LoaderExt as _;
 use core::cell::Cell;
 use core::ffi::c_void;
@@ -2376,13 +2377,9 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     let node_compile_cache_blob = if bun_jsc::node_compile_cache::is_enabled()
                         && source.path.is_file()
                         && loader.is_java_script_like()
-                        && !entry.output_code.is_utf16()
+                        && let CodeUnits::U8(code) = entry.output_code.code_units()
                     {
-                        bun_jsc::node_compile_cache::fetch(
-                            source.path.text,
-                            system,
-                            entry.output_code.byte_slice(),
-                        )
+                        bun_jsc::node_compile_cache::fetch(source.path.text, system, code)
                     } else {
                         None
                     };

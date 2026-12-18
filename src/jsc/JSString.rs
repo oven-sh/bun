@@ -213,8 +213,9 @@ impl JSString {
             unsafe { JSC__JSString__leavesOfRope(self, leaves.as_mut_ptr(), leaves.len() as u32) };
         // Nothing here runs JS or allocates a cell, so the pieces stay where they are.
         let leaves = leaves.get(..count as usize).filter(|it| !it.is_empty())?;
-        let is_ascii = |leaf: &StringView<'_>| {
-            leaf.is_8bit() && bun_core::strings::is_all_ascii(leaf.latin1())
+        let is_ascii = |leaf: &StringView<'_>| match leaf.code_units() {
+            CodeUnits::U8(latin1) => bun_core::strings::is_all_ascii(latin1),
+            CodeUnits::U16(_) => false,
         };
         let last_ropes = &global.bun_vm().rare_data().last_ropes;
         if last_ropes.remember(self) && leaves.iter().all(is_ascii) {
@@ -479,12 +480,9 @@ impl<'a> JsLocal<'a, JSString> {
 
     /// False for a rope.
     pub fn eq_ascii(self, heap: &JsHeap<'a>, ascii: &[u8]) -> bool {
-        self.resolved(heap).is_some_and(|it| {
-            if it.is_8bit() {
-                it.latin1_slice() == ascii
-            } else {
-                bun_core::strings::eql_comptime_utf16(it.utf16_slice(), ascii)
-            }
+        self.resolved(heap).is_some_and(|it| match it.code_units() {
+            CodeUnits::U8(latin1) => latin1 == ascii,
+            CodeUnits::U16(utf16) => bun_core::strings::eql_comptime_utf16(utf16, ascii),
         })
     }
 
@@ -626,12 +624,12 @@ impl<'a> JsHeap<'a> {
 
     #[inline]
     fn prepare_short_string(&self, string: &WTFStringImplStruct) -> PreparedString<'a> {
-        match string.length() {
-            0 => PreparedString::Exists(self.empty_string()),
-            _ if string.is_8bit() => {
-                PreparedString::Exists(self.create_latin1_string(&string.latin1_slice()[..1]))
+        match string.code_units() {
+            CodeUnits::U8([]) | CodeUnits::U16([]) => PreparedString::Exists(self.empty_string()),
+            CodeUnits::U8(latin1) => {
+                PreparedString::Exists(self.create_latin1_string(&latin1[..1]))
             }
-            _ => PreparedString::CodeUnit(string.utf16_slice()[0]),
+            CodeUnits::U16(&[unit, ..]) => PreparedString::CodeUnit(unit),
         }
     }
 

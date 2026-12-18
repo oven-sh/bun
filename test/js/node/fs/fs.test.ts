@@ -9023,6 +9023,17 @@ describe.skipIf(!isWindows)("Node.js compatibility on Windows", () => {
         ["x", "x", "x", "x", "x"],
       ],
       [
+        "writeFileSync opens with UV_FS_O_DIRECT as openSync does",
+        tmpPath => {
+          const flags = O_WRONLY | O_CREAT | 0x0200_0000;
+          return [
+            attempt(() => withFd(tmpPath("n"), flags, fd => fs.writeSync(fd, "x"))),
+            attempt(() => fs.writeFileSync(tmpPath("m"), "x", { flag: flags })),
+          ];
+        },
+        ["EINVAL -4071 write", "EINVAL -4071 write"],
+      ],
+      [
         "UV_FS_O_SEQUENTIAL | UV_FS_O_RANDOM fails with EINVAL",
         tmpPath => {
           const flags = O_RDWR | O_CREAT | UV_FS_O_SEQUENTIAL | UV_FS_O_RANDOM;

@@ -4073,6 +4073,12 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
         if (!requireKeys.loadedFromSource.contains(required))
             addImporter(requirersOf, requirer, required);
     }
+    for (auto& [required, requirers] : plugins.laterRequirersOfFilesFromSource) {
+        if (!requireKeys.loadedFromSource.contains(required))
+            continue;
+        for (auto& requirer : requirers)
+            addImporter(requirersOf, requirer, required);
+    }
 #endif
 
     // A load stuck behind an abandoned fetch never finishes, so the entries waiting on it don't have to stay.
@@ -4237,6 +4243,7 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
         }
         if (leavesRequireCache) {
             plugins.requirersOfCompiledFiles.remove(key);
+            plugins.laterRequirersOfFilesFromSource.remove(key);
             JSString* keyString = jsString(vm, key);
             // Only keep real CommonJS modules. require()'s wrapper for an ES module or a mock gets rebuilt, and may wrap the test file's own mock.
             auto* esModule = plugins.evictedPreloadModules.get(key).get();

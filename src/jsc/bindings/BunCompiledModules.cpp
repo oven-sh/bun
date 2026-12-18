@@ -844,6 +844,23 @@ static std::optional<AOT::ModuleID> compiledModuleOfRequirer(JSCommonJSModule* r
     return AOT::ModuleID(asker);
 }
 
+void noteRequirerOfLoadedModule(Zig::GlobalObject* globalObject, JSCommonJSModule* requirer, JSCommonJSModule* required)
+{
+    if (!reloadsFilesFromDisk() || !compiledModuleOfRequirer(requirer))
+        return;
+    if (required->compiledModule != JSCommonJSModule::noCompiledModule || required->compiledModuleLoadedInto != JSCommonJSModule::noCompiledModule)
+        return;
+    JSValue key = required->filename();
+    JSValue file = requirer->filename();
+    if (!key || !key.isString() || !file || !file.isString())
+        return;
+    String requiredPath = asString(key)->tryGetValue().data;
+    String requirerPath = asString(file)->tryGetValue().data;
+    if (requiredPath.isNull() || requirerPath.isNull())
+        return;
+    globalObject->onLoadPlugins.laterRequirersOfFilesFromSource.ensure(requiredPath, [] { return HashSet<String>(); }).iterator->value.add(requirerPath);
+}
+
 static void requireInto(Zig::GlobalObject* globalObject, JSCommonJSModule* target, AOT::ModuleID module, std::optional<AOT::ModuleID> referrer = std::nullopt)
 {
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
@@ -1226,6 +1243,7 @@ void didDeleteRequireCacheEntry(Zig::GlobalObject* globalObject, const String& k
     if (module && AOT::isLoadInFlight(globalObject, *module))
         return;
     globalObject->onLoadPlugins.requirersOfCompiledFiles.remove(key);
+    globalObject->onLoadPlugins.laterRequirersOfFilesFromSource.remove(key);
     RELEASE_AND_RETURN(scope, didDeleteModuleMockKey(globalObject, key));
 }
 

@@ -556,6 +556,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionEvaluateCommonJSModule, (JSGlobalObject * lex
             referrer->addChild(vm, moduleObject);
         }
     }
+    if (referrer && Bun::hasCompiledModules()) [[unlikely]]
+        Bun::noteRequirerOfLoadedModule(globalObject, referrer, moduleObject);
 
     moduleObject->load(vm, globalObject);
     RETURN_IF_EXCEPTION(throwScope, {});

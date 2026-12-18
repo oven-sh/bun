@@ -17,8 +17,8 @@
     }
   },
   "aot/a-mock-reaches-commonjs-files-that-required-a-file-from-disk.test.ts": {
-    "default": 3400,
-    "asan": 13600
+    "default": 4100,
+    "asan": 16400
   },
   "aot/a-require-of-a-module-that-is-being-loaded-is-refused.test.ts": {
     "default": 3000,

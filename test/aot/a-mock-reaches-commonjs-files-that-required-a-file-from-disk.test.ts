@@ -100,6 +100,34 @@ for (const [kind, leaf, content] of [
     ));
 }
 
+// The module object of a file names only the one that required it first.
+const requirers = ["one.cjs", "two.cjs", "three.cjs"];
+const readsAll = `console.log("HEARD", ${requirers.map(name => `(await import("./${name}")).read()`).join(", ")});`;
+const allHeard = ["HEARD real real real", "HEARD mocked mocked mocked", "HEARD real real real"];
+for (const [name, required, first] of [
+  ["that left the program", `"./leaf.cjs"`, `vi.resetModules();`],
+  [
+    "that an earlier test file wrote",
+    `"./written" + ".cjs"`,
+    `(await import("node:fs")).writeFileSync(import.meta.dirname + "/written.cjs", ${JSON.stringify(modules["leaf.cjs"])});`,
+  ],
+]) {
+  test(`every file that requires a mocked file ${name}`, () =>
+    expectSame(
+      {
+        ...modules,
+        ...Object.fromEntries(
+          requirers.map(it => [it, `const leaf = require(${required});\nexports.read = () => leaf.leaf();\n`]),
+        ),
+        "a.test.ts": `import { test, vi } from "bun:test";\nimport "./linked.ts";\ntest("first", async () => {\n  ${first}\n  ${readsAll}\n});\n`,
+        "b.test.ts": `import { mock, test } from "bun:test";\nmock.module(${required}, () => ({ leaf: () => "mocked" }));\ntest("second", async () => {\n  ${readsAll}\n});\n`,
+        "c.test.ts": `import { test } from "bun:test";\ntest("third", async () => {\n  ${readsAll}\n});\n`,
+      },
+      names,
+      allHeard,
+    ));
+}
+
 test("a mock keeps what its own test file loaded before it", () =>
   expectSame(
     {

@@ -163,6 +163,8 @@ public:
         WTF::HashMap<String, unsigned> testFileOfModule = {};
         // A compiled file is in no require map. This is the file that required it first, if that runs from source.
         WTF::HashMap<String, String> requirersOfCompiledFiles = {};
+        // The compiled files that required a file that runs from source after it had loaded. The module object of that file only names the first one.
+        WTF::HashMap<String, WTF::HashSet<String>> laterRequirersOfFilesFromSource = {};
         // Data files that a reset has evicted under a mock whose end restores their original, with the test file in which their next load does not show it yet.
         WTF::HashMap<String, unsigned> dataFilesResetUnderMocks = {};
         WTF::ListHashSet<String> modulesToEvictOnceLoaded = {};

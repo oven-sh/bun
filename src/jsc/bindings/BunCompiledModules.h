@@ -94,6 +94,8 @@ void willSetMainModulePath(Zig::GlobalObject*, JSC::JSValue path);
 bool appendNewChildrenOfCompiledModule(JSC::JSGlobalObject*, JSCommonJSModule* parent);
 // A store to `children` drops what was required and not yet listed.
 void dropNewChildrenOfCompiledModule(JSCommonJSModule* parent);
+// A require() has found `required` in the require map.
+void noteRequirerOfLoadedModule(Zig::GlobalObject*, JSCommonJSModule* requirer, JSCommonJSModule* required);
 // The module object of the first requirer, or null.
 JSC::JSObject* parentOfCompiledModule(JSCommonJSModule*);
 // `module.parent` in a file with the path `id` that `parent` required.

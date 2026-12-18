@@ -1199,6 +1199,7 @@ class ChildProcess extends EventEmitter {
 
   constructor() {
     super();
+    if (new.target !== ChildProcess) this.#hidesGetters = true;
     if (childProcessChannel.hasSubscribers) {
       childProcessChannel.publish({ process: this });
     }
@@ -1635,8 +1636,8 @@ class ChildProcess extends EventEmitter {
 
   /** spawn() assigns these properties in Node.js, over what the program has stored before. `connected` only if there is a channel. */
   #removeStored(hasIpc: boolean) {
-    for (const name of ["stdin", "stdout", "stderr", "stdio"]) delete this[name];
-    if (hasIpc) delete (this as { connected?: boolean }).connected;
+    for (const name of ["stdin", "stdout", "stderr", "stdio"]) Reflect.deleteProperty(this, name);
+    if (hasIpc) Reflect.deleteProperty(this, "connected");
   }
 
   #emitIpcMessage(message, _, handle) {

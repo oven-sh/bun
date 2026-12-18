@@ -138,6 +138,27 @@ describe("ChildProcess.spawn()", () => {
     await closed;
   });
 
+  it("spawn() replaces the fields of a subclass with the names of the streams", async () => {
+    class Child extends ChildProcess {
+      stdin = null;
+      stdout: any;
+      stderr: any;
+      stdio: any;
+    }
+    const child = new Child();
+    const closed = once(child, "close");
+    child.spawn({
+      file: bunExe(),
+      args: [bunExe(), "-e", "console.log(1)"],
+      envPairs: Object.entries(bunEnv).map(([name, value]) => `${name}=${value}`),
+    });
+    const { stdin, stdout, stderr, stdio } = child;
+    expect(stdio[0] === stdin && stdio[1] === stdout && stdio[2] === stderr).toBe(true);
+    stderr.resume();
+    expect(Buffer.concat(await stdout.toArray()).toString()).toBe("1\n");
+    await closed;
+  });
+
   it("spawn() replaces the streams that were stored before, also if the file doesn't exist", async () => {
     const child = new ChildProcess();
     const stored = { stdin: {}, stdout: {}, stderr: {}, stdio: {} };

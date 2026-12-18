@@ -8,7 +8,7 @@ use core::ffi::{c_int, c_uint};
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::webcore;
+use crate::webcore::{self, BlobSizeType};
 use bun_core::vec::{BorrowedBuf, BorrowedCursor, append_with};
 use bun_core::{String as BunString, Utf8WithString, ZBox, ZStr};
 use bun_event_loop::AnyTaskWithExtraContext::MiniTask;
@@ -70,13 +70,7 @@ impl<R> MaybeSysResultExt<R> for Maybe<R> {
 
 use bun_event_loop::ConcurrentTask;
 
-/// `webcore.Blob.SizeType` — logically a 52-bit unsigned integer.
-/// Rust has no native `u52`, so the *storage* width is `u64`, but **never** use
-/// `BlobSizeType::MAX` to mean the spec maximum — that yields `u64::MAX`, which
-/// wraps to `-1` under `as i64` and silently breaks bounds checks. Use
-/// [`BLOB_SIZE_MAX`] instead.
-type BlobSizeType = u64;
-/// `maxInt(u52)` == 2^52 - 1.
+/// The largest size. `BlobSizeType::MAX` is `u64::MAX`, which wraps to `-1` under `as i64` and breaks bounds checks.
 const BLOB_SIZE_MAX: u64 = (1u64 << 52) - 1;
 
 use bun_jsc::PendingAbortSignal;

@@ -370,7 +370,12 @@ impl ShellSubprocess {
             }
             Stdio::Fd(_) | Stdio::Inherit | Stdio::Path(_) | Stdio::Ignore => {}
             Stdio::Ipc | Stdio::Capture => {}
-            Stdio::Pipe | Stdio::ReadableStream(_) | Stdio::SocketFd | Stdio::Dup2(_) => {
+            Stdio::Pipe
+            | Stdio::ReadableStream(_)
+            | Stdio::FileSlice(_)
+            | Stdio::OwnedFd(_)
+            | Stdio::SocketFd
+            | Stdio::Dup2(_) => {
                 unreachable!("the shell pipes stdin from a blob only")
             }
             #[cfg(any(target_os = "linux", target_os = "android"))]

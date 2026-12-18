@@ -110,7 +110,9 @@ describe.concurrent("node:http large Buffer writes are sent zero-copy", () => {
     },
   );
 
-  // A plain Buffer has no ArrayBuffer until the pending write pins it.
+  // A plain Buffer has no ArrayBuffer until `.buffer` is touched, and the
+  // pending write pins it without materializing one (doing so registers the
+  // bytes with the GC a second time). transfer() mid-write copies, as above.
   test.skipIf(isWindows)("a plain Buffer transferred while its write is pending still arrives intact", async () => {
     const payload = makePayload(CHUNK_SIZE);
     const expectedHash = sha1(payload);

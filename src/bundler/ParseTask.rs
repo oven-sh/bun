@@ -492,7 +492,7 @@ export var __using = (stack, value, async) => {
     if (async) dispose = value[__asyncDispose]
     if (dispose == null) dispose = inner = value[__dispose]
     if (typeof dispose !== 'function') throw TypeError('Object not disposable')
-    if (async && inner) dispose = async () => { inner.call(value) }
+    if (async && inner) dispose = function() { try { inner.call(this) } catch (e) { return Promise.reject(e) } }
     stack.push([async, dispose, value])
   } else if (async) {
     stack.push([async])
@@ -1332,10 +1332,6 @@ pub mod parse_worker {
                     Some(unique_key),
                     topts.compile_mode.is_standalone_html(),
                 );
-                // Standalone HTML also puts this URL into JavaScript strings, unescaped.
-                if topts.minify_syntax && !topts.compile_mode.is_standalone_html() {
-                    ast.shorten_url_for_css(bump, source);
-                }
                 return Ok(ast);
             }
         }

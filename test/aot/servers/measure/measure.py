@@ -763,7 +763,6 @@ def main():
             if server == "rust":
                 shutil.copy(os.path.join(target, "release", "servers"), executable)
             continue
-        # The bundler inlines process.env.NODE_ENV and defaults it to "development".
         for column in options.columns:
             program = program_of(column, server)
             folder = folders["tanstack" if program == "tanstack" else "effect-sources" if program == "effect-sources" else "effect" if program in EFFECT else "app"]

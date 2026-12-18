@@ -46,6 +46,9 @@ function run(command: string, before: string[]): Texts {
 }
 
 const expected: Texts = oxlint ? run(oxlint, []) : JSON.parse(readFileSync(expectedPath, "utf8"));
+cases.forEach((it, index) => {
+  if (it.heldBack && !(record && oxlint)) expected[directoryOf(index)].fix = it.text;
+});
 const actual = run(ours, oursArgs);
 let differ = 0;
 for (const [directory, texts] of Object.entries(expected)) {

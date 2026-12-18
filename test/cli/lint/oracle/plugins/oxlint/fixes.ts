@@ -17,6 +17,8 @@ export interface Case {
   also?: string[];
   /** Extra `compilerOptions` for the `tsconfig.json`. */
   compilerOptions?: object;
+  /** oxlint's fix changes what the program does, so `bun lint --fix` leaves the file as it is. */
+  heldBack?: boolean;
 }
 
 export const flagSets = { fix: ["--fix"], suggestions: ["--fix-suggestions"], dangerously: ["--fix-dangerously"] };
@@ -65,7 +67,7 @@ export const cases: Case[] = [
   js("valid-typeof", "typeof a == undefined;"),
   js("no-implicit-coercion", "a = !!b; a = +b;"),
   js("func-names", "a = function () {};"),
-  js("sort-keys", "a = { c: 1, b: 2 };"),
+  { ...js("sort-keys", "a = { c: 1, b: 2 };"), heldBack: true },
   js("no-negated-condition", "if (!a) { b(); } else { c(); }"),
   // tsgolint fixes these, although `oxlint --rules` says they have no fix.
   typed("dot-notation", `declare const a: { b: 1 }; a["b"];`),
@@ -113,7 +115,7 @@ export const cases: Case[] = [
   js("no-var", "for (var i of x) { i; }"),
   js("no-var", "export var a = 1;\na;"),
   js("no-var", "export var a = 1;"),
-  js("no-var", "a; var a = 1;"),
+  { ...js("no-var", "a; var a = 1;"), heldBack: true },
   js("no-var", "var a = 1; var a = 2;"),
   js("no-var", "switch (x) { case 1: var a = 1; a; break; case 2: a; }"),
   js("no-var", "switch (x) { case 1: var a = 1; a; }"),
@@ -219,10 +221,13 @@ export const cases: Case[] = [
     "type A = {\n  /** b */\n  [C in D]: E;\n};\ninterface F { [g: string]: H /* i */ }",
   ),
   // oxlint has a fix where ESLint and typescript-eslint have none.
-  js(
-    "sort-keys",
-    "a = { c: 1, b: { e: 1, d: 2 }, a: 3 };\nf = {\n  /** h */\n  h: 1, // i\n  g: 2,\n};\nj = { ...k, m: 1, l: 2, ...n };\no = { q: 1, /* r */ p: 2 };",
-  ),
+  {
+    ...js(
+      "sort-keys",
+      "a = { c: 1, b: { e: 1, d: 2 }, a: 3 };\nf = {\n  /** h */\n  h: 1, // i\n  g: 2,\n};\nj = { ...k, m: 1, l: 2, ...n };\no = { q: 1, /* r */ p: 2 };",
+    ),
+    heldBack: true,
+  },
   js(
     "func-names",
     "var a = function () {}; b.c = function* () {}; d = { e: function () { e; }, 'f': async function () {}, g: h(function () {}) }; (function () {})();",

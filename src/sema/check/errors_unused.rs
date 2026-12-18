@@ -1,6 +1,6 @@
 //! Unused declarations: 6133 6138 6192 6196 6198 6199 6205, under `noUnusedLocals` and `noUnusedParameters`.
 //!
-//! Mirrors `checkUnusedIdentifiers` and its callees in TypeScript 7.1's checker.go. A type reference and a property
+//! Mirrors `checkUnusedIdentifiers` and its callees in TypeScript 7.2's checker.go. A type reference and a property
 //! access mark the symbol they resolve to where they're resolved (`Program::reference_kinds`). The binder has resolved
 //! the identifiers, and a loop at the end of the file marks their symbols.
 

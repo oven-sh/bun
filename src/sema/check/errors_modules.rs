@@ -20,7 +20,7 @@
 //!   18060 18111 18112 18113 18115 18117
 //! * `reportFlowControlError`: 2563
 //!
-//! All in TypeScript 7.1's checker.go, flow.go, grammarchecks.go, binder.go and parser/references.go. Only
+//! All in TypeScript 7.2's checker.go, flow.go, grammarchecks.go, binder.go and parser/references.go. Only
 //! `check_import_attributes` requests types.
 //!
 //! A few things the HIR doesn't store are read from the source text, starting at a position the HIR does have: whether

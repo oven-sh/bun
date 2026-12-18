@@ -831,7 +831,10 @@ static JSValue requireFromIsolatedModuleCache(Zig::GlobalObject* globalObject, J
         // active, re-transpile so the override can run.
         if (globalObject->hasOverriddenModuleWrapper)
             return {};
-        target->evaluate(globalObject, Ref(*cached), cached->m_tag == ResolvedSourceTagPackageJSONTypeModule);
+        bool ignoresESModuleAnnotation = cached->m_tag == ResolvedSourceTagPackageJSONTypeModule;
+        if (pluginContents && !typeAttribute)
+            globalObject->onLoadPlugins.addRequiredModule(target, Ref(*cached), ignoresESModuleAnnotation);
+        target->evaluate(globalObject, Ref(*cached), ignoresESModuleAnnotation);
         RETURN_IF_EXCEPTION(scope, {});
         return target;
     }
@@ -1025,7 +1028,10 @@ JSValue fetchCommonJSModuleNonBuiltin(
         if constexpr (isExtension) {
             target->evaluateWithPotentiallyOverriddenCompile(globalObject, specifierWtfString, specifierValue, res->result.value);
         } else if (auto provider = commonJSProviderOfPluginContents(globalObject, specifierWtfString, typeAttribute, pluginContents, res->result.value)) {
-            target->evaluate(globalObject, provider.releaseNonNull(), res->result.value.tag == ResolvedSourceTagPackageJSONTypeModule);
+            bool ignoresESModuleAnnotation = res->result.value.tag == ResolvedSourceTagPackageJSONTypeModule;
+            if (!typeAttribute)
+                globalObject->onLoadPlugins.addRequiredModule(target, Ref(*provider), ignoresESModuleAnnotation);
+            target->evaluate(globalObject, provider.releaseNonNull(), ignoresESModuleAnnotation);
         } else {
             target->evaluate(globalObject, specifierWtfString, res->result.value);
         }
@@ -1332,11 +1338,21 @@ static JSValue fetchESMSourceCode(
     BunPlugin::OnLoad::Matches onLoad;
     const ModuleFetch fetch { graph, specifierJS, typeAttribute, onLoad };
     const bool asksPlugins = !onLoadDeclined && !pluginContents;
-    if (asksPlugins && !typeAttribute && !globalObject->onLoadPlugins.isEmpty()) [[unlikely]] {
+    if (asksPlugins && !typeAttribute && (!globalObject->onLoadPlugins.isEmpty() || globalObject->onLoadPlugins.hasVirtualModules())) [[unlikely]] {
         onLoad.loader = Bun::moduleLoaderOf(globalObject, scope, graph);
         RETURN_IF_EXCEPTION(scope, {});
         onLoad.isForImport = true;
     }
+
+    const auto handleAnswer = [&](JSValue answer) -> JSValue {
+        if (!onLoad.requiredModule) [[likely]]
+            RELEASE_AND_RETURN(scope, handleVirtualModuleResult<allowPromise>(globalObject, answer, res, specifier, referrer, fetch, wasModuleMock));
+        auto& required = globalObject->onLoadPlugins.requiredModules.find(onLoad.requiredModule)->value;
+        auto created = Bun::createCommonJSModule(globalObject, graph, specifierJS, Ref(*required.source), required.ignoresESModuleAnnotation);
+        EXCEPTION_ASSERT(created.has_value() == !scope.exception());
+        res->success = created.has_value();
+        RELEASE_AND_RETURN(scope, rejectOrResolve(created ? JSValue(JSSourceCode::create(vm, WTF::move(created.value()))) : JSValue()));
+    };
 
     // When "bun test" is enabled, allow users to override builtin modules
     // This is important for being able to trivially mock things like the filesystem.
@@ -1344,7 +1360,7 @@ static JSValue fetchESMSourceCode(
         JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, specifier, wasModuleMock, onLoad);
         RETURN_IF_EXCEPTION(scope, {});
         if (virtualModuleResult) {
-            RELEASE_AND_RETURN(scope, handleVirtualModuleResult<allowPromise>(globalObject, virtualModuleResult, res, specifier, referrer, fetch, wasModuleMock));
+            RELEASE_AND_RETURN(scope, handleAnswer(virtualModuleResult));
         }
     }
 
@@ -1441,7 +1457,7 @@ static JSValue fetchESMSourceCode(
         JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, specifier, wasModuleMock, onLoad);
         RETURN_IF_EXCEPTION(scope, {});
         if (virtualModuleResult) {
-            RELEASE_AND_RETURN(scope, handleVirtualModuleResult<allowPromise>(globalObject, virtualModuleResult, res, specifier, referrer, fetch, wasModuleMock));
+            RELEASE_AND_RETURN(scope, handleAnswer(virtualModuleResult));
         }
     }
 
@@ -1647,10 +1663,19 @@ static JSValue didFulfillPendingVirtualModule(Zig::GlobalObject* globalObject, P
         WTF::String key = asString(pendingModule->internalField(0).get())->value(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         JSValue settled = pendingModule->internalField(PendingVirtualModuleResult::OnLoadPromise).get();
-        BunPlugin::OnLoad::replaceAnswerForImport(vm, answers, owner, key, settled, pendingModule->internalPromise(), 0);
-        value = BunPlugin::OnLoad::ask(globalObject, matches, value);
-        RETURN_IF_EXCEPTION(scope, {});
-        BunPlugin::OnLoad::replaceAnswerForImport(vm, answers, owner, key, pendingModule->internalPromise(), value, matches.next);
+        auto kept = answers.find(key);
+        if (kept != answers.end() && kept->value.askedByRequire && kept->value.timesCleared == globalObject->onLoadPlugins.timesCleared) {
+            value = kept->value.answer.get();
+            matches.next = std::exchange(kept->value.askedByRequire, 0);
+            kept->value.next += matches.next;
+            if (kept->value.hasRun)
+                Bun::forgetAnswerForImport(globalObject, graph, key);
+        } else {
+            BunPlugin::OnLoad::replaceAnswerForImport(vm, answers, owner, key, settled, pendingModule->internalPromise(), 0);
+            value = BunPlugin::OnLoad::ask(globalObject, matches, value);
+            RETURN_IF_EXCEPTION(scope, {});
+            BunPlugin::OnLoad::replaceAnswerForImport(vm, answers, owner, key, pendingModule->internalPromise(), value, matches.next);
+        }
         if (auto* promise = value ? dynamicDowncast<JSC::JSPromise>(value) : nullptr) {
             waitForOnLoad(globalObject, pendingModule, promise, matches);
             RELEASE_AND_RETURN(scope, JSValue());

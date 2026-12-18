@@ -5231,7 +5231,7 @@ JSC::JSValue GlobalObject::moduleLoaderEvaluate(JSGlobalObject* lexicalGlobalObj
     if (!Bun::answersForImportsOf(defaultGlobalObject(lexicalGlobalObject), graph).isEmpty() && key.isString()) [[unlikely]] {
         WTF::String keyString = asString(key)->value(lexicalGlobalObject);
         RETURN_IF_EXCEPTION(scope, {});
-        Bun::forgetAnswerForImport(defaultGlobalObject(lexicalGlobalObject), graph, keyString);
+        Bun::forgetAnswerOfEvaluatedModule(defaultGlobalObject(lexicalGlobalObject), graph, keyString);
     }
     Bun::FileOfLoaderScope fileOfLoader(defaultGlobalObject(lexicalGlobalObject), graph);
     RELEASE_AND_RETURN(scope, moduleLoader->evaluateNonVirtual(lexicalGlobalObject, key, moduleRecordValue, WTF::move(scriptFetcher), sentValue, resumeMode));

@@ -4433,6 +4433,44 @@ describe.concurrent("onLoad is called once for a module that an import and a req
     expect({ stderr: result.stderr, exitCode: result.exitCode }).toEqual({ stderr: "", exitCode: 0 });
   });
 
+  const commonJS = `{ contents: 'console.log("runs"); exports.list = [];', loader: "js" }`;
+  const registrations = {
+    "onLoad()": `build.onLoad({ filter: /list\\.cjs$/ }, () => { console.log("asked"); return ${commonJS}; });`,
+    "build.module()": `build.module("list", () => { console.log("asked"); return ${commonJS}; });`,
+  };
+  for (const [name, specifier, key] of [
+    ["onLoad()", "./list.cjs", `require.resolve("./list.cjs")`],
+    ["build.module()", "list", `"list"`],
+  ] as const) {
+    const requiresFirst = (between: string) => `
+      import { createRequire } from "node:module";
+      const require = createRequire(import.meta.url);
+      Bun.plugin({ name: "counts", setup(build) { ${registrations[name]} } });
+      const required = require("${specifier}");
+      ${between}
+      const imported = await import("${specifier}");
+      console.log(imported.list === required.list, require("${specifier}").list === imported.list);
+    `;
+    const list = { "list.cjs": `throw new Error("the plugin has the source");` };
+
+    it(`if require() comes first and ${name} returns CommonJS`, async () => {
+      expect(await run({ ...list, "main.mjs": requiresFirst("") })).toEqual({
+        stdout: ["asked", "runs", "true true"],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    it(`and again once the CommonJS module of ${name} has left require.cache`, async () => {
+      const deletes = `delete require.cache[${key}];`;
+      expect(await run({ ...list, "main.mjs": requiresFirst(deletes) })).toEqual({
+        stdout: ["asked", "runs", "asked", "runs", "false true"],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+  }
+
   const requires = `console.log("required", require("./slow.mjs").slow);`;
   // The promise of the first callback gives nothing, so the import goes on with the second.
   const afterPromise = (second: string) => `
@@ -4531,6 +4569,28 @@ describe.concurrent("onLoad is called once for a module that an import and a req
       `,
     });
     expect(result).toEqual({ stdout: ["40 true"], stderr: "", exitCode: 0 });
+  });
+
+  it("if a require() asks while the import waits for the promise of a callback that gave nothing", async () => {
+    const program = `
+      const loads = (name, contents) => [{ filter: new RegExp(name) }, () => ({ contents, loader: "js" })];
+      Bun.plugin({ name: "two", setup(build) {
+        build.onLoad(...loads("index.mjs$", 'import "./requires.cjs"; import { slow } from "./slow.mjs"; console.log("index", slow);'));
+        build.onLoad(...loads("requires.cjs$", 'console.log("required", require("./slow.mjs").slow);'));
+        build.onLoad({ filter: /slow\\.mjs$/ }, async () => { console.log("first"); await 1; });
+        build.onLoad({ filter: /slow\\.mjs$/ }, () => { console.log("second"); return ${source}; });
+      } });
+      await import("./index.mjs");
+      console.log("main");
+    `;
+    const onDisk = `throw new Error("the plugin has the source");`;
+    expect(
+      await run({ "main.mjs": program, "index.mjs": onDisk, "requires.cjs": onDisk, "slow.mjs": onDisk }),
+    ).toEqual({
+      stdout: ["first", "second", "slow runs", "required 1", "index 1", "main"],
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   it("if every callback declines after a promise", async () => {

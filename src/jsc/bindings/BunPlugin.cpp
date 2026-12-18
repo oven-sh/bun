@@ -9192,6 +9192,26 @@ void JSModuleMock::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 
 DEFINE_VISIT_CHILDREN(JSModuleMock);
 
+JSObject* BunPlugin::OnLoad::findRequiredModule(JSC::JSGlobalObject* lexicalGlobalObject, const String& key, Matches& matches)
+{
+    if (requiredModules.isEmpty() || !matches.isForImport || !matches.loader) [[likely]]
+        return nullptr;
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSMap* requireMap = Bun::requireMapOf(globalObject, Bun::moduleGraphOfLoader(globalObject, matches.loader));
+    JSValue entry = requireMap->get(globalObject, jsString(vm, key));
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    auto* module = entry ? dynamicDowncast<Bun::JSCommonJSModule>(entry) : nullptr;
+    if (!module)
+        return nullptr;
+    auto found = requiredModules.find(module);
+    if (found == requiredModules.end() || found->value.module.get() != module)
+        return nullptr;
+    matches.requiredModule = module;
+    return module;
+}
+
 JSValue BunPlugin::OnLoad::run(JSC::JSGlobalObject* globalObject, const String& key, Matches& matches)
 {
     if (isEmpty())
@@ -9235,6 +9255,11 @@ JSValue BunPlugin::OnLoad::run(JSC::JSGlobalObject* globalObject, const String& 
     if (matches.callbacks.isEmpty())
         return {};
 
+    JSObject* requiredModule = findRequiredModule(globalObject, key, matches);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (requiredModule)
+        return requiredModule;
+
     // `key` can borrow the caller's bytes, and `args.path` outlives this call, so give it a copy.
     matches.path = jsString(vm, path.isolatedCopy());
 
@@ -9250,6 +9275,7 @@ JSValue BunPlugin::OnLoad::run(JSC::JSGlobalObject* globalObject, const String& 
     };
     auto* graph = Bun::moduleGraphOfLoader(globalObject, matches.loader);
     auto& answers = Bun::answersForImportsOf(defaultGlobalObject(globalObject), graph);
+    JSC::JSCell* owner = graph ? static_cast<JSC::JSCell*>(graph) : defaultGlobalObject(globalObject);
     if (matches.loader && isAwaitingEvaluation(key)) {
         auto found = answers.find(key);
         if (found != answers.end() && found->value.timesCleared == timesCleared) {
@@ -9257,9 +9283,17 @@ JSValue BunPlugin::OnLoad::run(JSC::JSGlobalObject* globalObject, const String& 
             auto* promise = answer ? dynamicDowncast<JSPromise>(answer) : nullptr;
             // A require() can't wait for a pending promise. Another call may answer at once.
             if (!promise || promise->status() != JSPromise::Status::Pending) {
-                matches.next = found->value.next;
-                if (promise && promise->status() == JSPromise::Status::Fulfilled)
-                    RELEASE_AND_RETURN(scope, ask(globalObject, matches, promise->result()));
+                const size_t next = found->value.next + found->value.askedByRequire;
+                matches.next = next;
+                if (!promise || promise->status() != JSPromise::Status::Fulfilled)
+                    return answer;
+                answer = ask(globalObject, matches, promise->result());
+                RETURN_IF_EXCEPTION(scope, {});
+                // The import gets this answer when its turn comes. See didFulfillPendingVirtualModule().
+                if (auto kept = answers.find(key); matches.next != next && kept != answers.end() && kept->value.answer.get() == promise) {
+                    kept->value.answer.set(vm, owner, answer);
+                    kept->value.askedByRequire += matches.next - next;
+                }
                 return answer;
             }
         }
@@ -9268,7 +9302,6 @@ JSValue BunPlugin::OnLoad::run(JSC::JSGlobalObject* globalObject, const String& 
     JSValue answer = ask(globalObject, matches, jsUndefined());
     RETURN_IF_EXCEPTION(scope, {});
     if (matches.isForImport && matches.loader) {
-        JSC::JSCell* owner = graph ? static_cast<JSC::JSCell*>(graph) : defaultGlobalObject(globalObject);
         AnswerForImport kept;
         kept.answer.setWithoutWriteBarrier(answer);
         kept.next = matches.next;
@@ -9277,7 +9310,7 @@ JSValue BunPlugin::OnLoad::run(JSC::JSGlobalObject* globalObject, const String& 
             Locker locker { owner->cellLock() };
             // Modules that never ran leave their answers behind.
             if (WTF::isPowerOfTwo(answers.size()))
-                answers.removeIf([&](auto& other) { return !isAwaitingEvaluation(other.key); });
+                answers.removeIf([&](auto& other) { return !other.value.askedByRequire && !isAwaitingEvaluation(other.key); });
             answers.set(key.isolatedCopy(), WTF::move(kept));
         }
         vm.writeBarrier(owner, answer);
@@ -9882,6 +9915,11 @@ JSC::JSValue runVirtualModule(Zig::GlobalObject* globalObject, BunString* specif
             return moduleMock;
         } else {
             // regular function
+            JSObject* requiredModule = globalObject->onLoadPlugins.findRequiredModule(globalObject, specifierString, onLoad);
+            RETURN_IF_EXCEPTION(throwScope, JSC::jsUndefined());
+            if (requiredModule)
+                return requiredModule;
+
             JSC::MarkedArgumentBuffer arguments;
             JSC::CallData callData = JSC::getCallData(function);
             RELEASE_ASSERT(callData.type != JSC::CallData::Type::None);

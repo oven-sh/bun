@@ -185,6 +185,17 @@ void forgetAnswerForImport(Zig::GlobalObject* globalObject, JSModuleGraph* graph
     answers.remove(key);
 }
 
+void forgetAnswerOfEvaluatedModule(Zig::GlobalObject* globalObject, JSModuleGraph* graph, const String& key)
+{
+    auto& answers = answersForImportsOf(globalObject, graph);
+    auto found = answers.find(key);
+    if (found != answers.end() && found->value.askedByRequire) {
+        found->value.hasRun = true;
+        return;
+    }
+    forgetAnswerForImport(globalObject, graph, key);
+}
+
 void throwIfModuleGraphDisposed(JSGlobalObject* globalObject, ThrowScope& scope, JSModuleGraph* graph)
 {
     if (graph && graph->disposed())

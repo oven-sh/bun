@@ -153,6 +153,8 @@ JSC::JSMap* requireMapOf(Zig::GlobalObject*, JSModuleGraph*);
 Zig::BunPlugin::OnLoad::KeysOfFileURLs& keysOfFileURLsOf(Zig::GlobalObject*, JSModuleGraph*);
 Zig::BunPlugin::OnLoad::AnswersForImports& answersForImportsOf(Zig::GlobalObject*, JSModuleGraph*);
 void forgetAnswerForImport(Zig::GlobalObject*, JSModuleGraph*, const String& key);
+// As above, unless an import still waits for the answer that a require() got.
+void forgetAnswerOfEvaluatedModule(Zig::GlobalObject*, JSModuleGraph*, const String& key);
 // Throws ERR_INVALID_STATE once the graph (null: none) is disposed.
 void throwIfModuleGraphDisposed(JSC::JSGlobalObject*, JSC::ThrowScope&, JSModuleGraph*);
 // As above (and returns null).

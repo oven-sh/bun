@@ -347,8 +347,8 @@ pub(crate) fn is_on_disk_at(cwd: FD, name: &[u8]) -> bool {
 pub(crate) fn refuse_embedded_write(path: &[u8]) -> Option<sys::Error> {
     let truncates = sys::O::WRONLY | sys::O::CREAT | sys::O::TRUNC;
     refuse_open_for_write(path, truncates).or_else(|| {
-        let is_refused = !has_folder_on_disk(path)
-            && (is_embedded_source_file(path) || is_embedded_folder(path));
+        let is_refused = (is_embedded_source_file(path) || is_embedded_folder(path))
+            && !has_folder_on_disk(path);
         is_refused.then(|| sys::Error::from_code(E::EROFS, sys::Tag::open).with_path(path))
     })
 }

@@ -2554,6 +2554,17 @@ impl LinkerContext<'_, '_> {
         }
 
         let parts = self.graph.ast.items_parts()[source_index as usize].as_slice();
+        let records = &self.graph.ast.items_import_records()[source_index as usize];
+        let imports_order_chunks = self.graph.entry_points.len() > 1
+            && !self.file_has_no_side_effects(source_index)
+            && !records.is_empty()
+            && parts.iter().any(|it| it.keeps_chunk_order)
+            // Reading a CSS module would run the chunk that it is in early. See `find_copied_css_stubs`.
+            && !records.iter().any(|it| {
+                it.source_index.is_valid()
+                    && self.css_source_index(it.source_index.get()).is_some()
+                    && !self.is_css_without_exports(it.source_index.get())
+            });
         for (part_index, part) in parts.iter().enumerate() {
             let mut can_be_removed_if_unused = part.can_be_removed_if_unused;
 
@@ -2565,23 +2576,17 @@ impl LinkerContext<'_, '_> {
 
             // What it reads can lead to an import or an `import()`, which orders other chunks.
             if part.keeps_chunk_order
-                && self.graph.entry_points.len() > 1
-                && !self.file_has_no_side_effects(source_index)
-                && let records = &self.graph.ast.items_import_records()[source_index as usize]
-                && !records.is_empty()
-                // Reading a CSS module would run the chunk that it is in early. See `find_copied_css_stubs`.
-                && !records.iter().any(|it| {
-                    it.source_index.is_valid()
-                        && self.css_source_index(it.source_index.get()).is_some()
-                        && !self.is_css_without_exports(it.source_index.get())
-                })
-                && (!part.import_record_indices.is_empty() || (part.dependencies.iter()).any(|it| {
-                    it.source_index.get() != source_index
-                        || match it.target {
-                            bun_ast::DependencyTarget::Part(other) => other as usize != part_index,
-                            bun_ast::DependencyTarget::Symbol(_) => true,
-                        }
-                }))
+                && imports_order_chunks
+                && (!part.import_record_indices.is_empty()
+                    || (part.dependencies.iter()).any(|it| {
+                        it.source_index.get() != source_index
+                            || match it.target {
+                                bun_ast::DependencyTarget::Part(other) => {
+                                    other as usize != part_index
+                                }
+                                bun_ast::DependencyTarget::Symbol(_) => true,
+                            }
+                    }))
             {
                 can_be_removed_if_unused = false;
             }

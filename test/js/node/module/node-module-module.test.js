@@ -1235,6 +1235,13 @@ console.log("survived", require("./late.js"));`,
         } catch (error) {
           console.log(error.code);
         }
+        for (const parent of [[], [null], [module]]) {
+          try {
+            Module._load("/not/there", ...parent);
+          } catch ({ code, message, requireStack }) {
+            console.log(code, message.split("\\n").length, requireStack.map(file => file === __filename).join());
+          }
+        }
 
         const original = Module.prototype.require;
         const requested = [];
@@ -1247,7 +1254,16 @@ console.log("survived", require("./late.js"));`,
       `,
     });
     expect(await bunRun(path.join(String(dir), "main.cjs"))).toEqual({
-      stdout: ["dep true true", "true true true", "true true", "MODULE_NOT_FOUND", "true ./folder/dep.cjs"].join("\n"),
+      stdout: [
+        "dep true true",
+        "true true true",
+        "true true",
+        "MODULE_NOT_FOUND",
+        "MODULE_NOT_FOUND 1 ",
+        "MODULE_NOT_FOUND 1 ",
+        "MODULE_NOT_FOUND 3 true",
+        "true ./folder/dep.cjs",
+      ].join("\n"),
       stderr: "",
       exitCode: 0,
       signalCode: null,

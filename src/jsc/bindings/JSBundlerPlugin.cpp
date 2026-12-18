@@ -321,6 +321,7 @@ bool BundlerPlugin::FilterRegExp::match(JSC::VM& vm, const String& path)
 {
     if (!m_bytecode || path.isNull())
         return false;
+    // `filter: /.*/` is common and matches every path with any flags, so skip the regex interpreter.
     if (m_pattern == ".*"_s)
         return true;
     WTF::Locker locker { lock };

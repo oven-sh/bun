@@ -483,6 +483,7 @@ export function runSetupFunction(
       namespace ||= external ? "" : path === "data:text/javascript;disabled," ? "dataurl" : "file";
       if (!external && namespace === "file") {
         const isAbsolute = process.platform === "win32" ? require("node:path").isAbsolute(path) : path[0] === "/";
+        // Rejects "/a/../b.js" but not "/a/[...b].js". includes() saves the regex for most paths.
         if (!isAbsolute || (path.includes("..") && /[\\/]\.\.(?:[\\/]|$)/.test(path))) {
           throw new TypeError('onResolve plugin "path" must be absolute when the namespace is "file"');
         }

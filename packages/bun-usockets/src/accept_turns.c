@@ -122,7 +122,7 @@ int us_internal_accept_turns_pass_on(struct us_accept_turns_t *self, LIBUS_SOCKE
     self->turns_in_second++;
 
     Bun__lock(&mutex);
-    const int is_passed_on = self->had_turn && give_to_next_in_turn(self, &(struct connection) { fd, *peer, us_internal_monotonic_ns() });
+    const int is_passed_on = self->had_turn && give_to_next_in_turn(self, &(struct connection) { fd, *peer, now_ns });
     if (self->had_turn && !is_passed_on) begin_round(self);
     self->had_turn = 1;
     Bun__unlock(&mutex);

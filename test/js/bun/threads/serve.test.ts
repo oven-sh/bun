@@ -258,3 +258,48 @@ test.concurrent("a server does not send the Date that an ended thread left in it
   `);
   expect(stale).toBe(0);
 });
+
+// The Threads of one VM wait outside of the poll, and for their turn.
+test.concurrent.each([
+  ["one that sleeps", 1, "Atomics.wait(state, 'isDone', 0)"],
+  ["many that compute", 20, "while (!Atomics.load(state, 'isDone'));"],
+])(
+  "an idle connection times out on a thread whose VM has %s",
+  async (_, count, work) => {
+    const elapsed = await run(
+      `
+    const state = { isSet: 0, isDone: 0 };
+    const elapsed = new Thread(async () => {
+      const fired = Promise.withResolvers();
+      const listener = Bun.listen({
+        hostname: "127.0.0.1", port: 0,
+        socket: { open: socket => void socket.timeout(5), timeout: fired.resolve, close: fired.reject, error: fired.reject, data() {} },
+      });
+      const client = await Bun.connect({ hostname: "127.0.0.1", port: listener.port, socket: { data() {} } });
+      const setAt = performance.now();
+      Atomics.store(state, "isSet", 1);
+      await fired.promise;
+      client.terminate();
+      listener.stop(true);
+      return performance.now() - setAt;
+    }).asyncJoin();
+    while (!Atomics.load(state, "isSet")) await Bun.sleep(1);
+    for (let i = 0; i < ${count}; i++) new Thread(() => { ${work} });
+    const result = await elapsed;
+    Atomics.store(state, "isDone", 1);
+    Atomics.notify(state, "isDone");
+    return result;
+  `,
+      {
+        ...bunEnv,
+        BUN_JSC_jsThreadCarriers: "1",
+        BUN_JSC_jsThreadSpareCarriers: "0",
+        // Microseconds. Each wakeup comes more than a second late beside those that compute.
+        BUN_JSC_jsThreadTimeSlice: "100000",
+      },
+    );
+    // It can start to count a little before setAt.
+    expect(elapsed).toBeGreaterThan(4900);
+  },
+  40_000,
+);

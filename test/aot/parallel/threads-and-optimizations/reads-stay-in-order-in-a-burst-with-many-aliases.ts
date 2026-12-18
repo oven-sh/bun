@@ -28,8 +28,11 @@ function stepsBack(x: number[], y: number[], count: number, at: number) {
 }
 
 const writer = new Thread(() => {
-  Atomics.store(word, 6000, 1);
-  for (let value = 100.5; !Atomics.load(word, 7000); value++) list[41 + word[0]] = value;
+  for (let value = 100.5; !Atomics.load(word, 7000); value++) {
+    list[41 + word[0]] = value;
+    // The first stores take the list's lock. If one had to wait for a burst, loops would do without bursts for up to 100 ms.
+    if (value === 100_000.5) Atomics.store(word, 6000, 1);
+  }
 });
 while (!Atomics.load(word, 6000));
 let back = 0;

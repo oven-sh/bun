@@ -231,16 +231,16 @@ static uint32_t us_internal_idle_sweeps(struct us_loop_t *loop) {
 static void us_internal_skip_idle_sweeps(struct us_loop_t *loop, uint32_t idle_sweeps, long long wait_end_ns) {
     struct us_internal_loop_data_t *data = &loop->data;
     const long long now = (long long) us_internal_monotonic_ns();
-    /* A second late: the process was stopped in the poll. Holding a sweep back gives it a period to catch up before a timeout fires.
-     * A stop that ends sooner can't be told from sleep. */
-    if (now - wait_end_ns > 1000000000LL) idle_sweeps--;
     const long long since_first = us_internal_sooner(now, wait_end_ns) - data->sweep_next_tick_ns;
-    if (since_first < 0 || !idle_sweeps) {
+    if (since_first < 0) {
         return;
     }
     long long skipped = since_first / LIBUS_TIMEOUT_GRANULARITY_NS + 1;
     if (skipped > idle_sweeps) skipped = idle_sweeps;
-    const long long last_ns = data->sweep_next_tick_ns + (skipped - 1) * LIBUS_TIMEOUT_GRANULARITY_NS;
+    long long last_ns = data->sweep_next_tick_ns + (skipped - 1) * LIBUS_TIMEOUT_GRANULARITY_NS;
+    /* A second late: the process was stopped in the poll, or a Thread has waited for its turn. It gets a period to catch up before a timeout fires.
+     * A stop that ends sooner can't be told from sleep. */
+    if (skipped == idle_sweeps && now - wait_end_ns > 1000000000LL) last_ns = now;
     data->sweep_tick += (uint32_t) skipped;
     data->sweep_next_tick_ns = last_ns + LIBUS_TIMEOUT_GRANULARITY_NS;
     /* The coarse reading comes first, as in us_internal_restart_sweep_timer. */

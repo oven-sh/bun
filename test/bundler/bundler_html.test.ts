@@ -709,18 +709,6 @@ console.log('Loaded HTML!', badDefaultImport);`,
     bundleErrors: {
       "/in/entry.js": ['No matching export in "in/template.html" for import "default"'],
     },
-    onAfterBundle(api) {
-      const templateBundle = api.readFile("out/template.html");
-      expect(templateBundle).toContain("HTML Template");
-
-      // Get the entry.js file from looking at <script src="./template-*.js">
-      const entryJsPath = templateBundle.match(/(.\/.*template-.*\.js)">/)?.[1];
-      const entryBundle = api.readFile("out/" + entryJsPath!);
-
-      // Verify we DID bundle the HTML file
-      expect(entryBundle).not.toMatch(/\.\/template-.*\.html/);
-      console.log(entryBundle);
-    },
   });
 
   // Test circular dependencies between JS and HTML

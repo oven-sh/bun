@@ -14,6 +14,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "parallel_params",
             "tuple_wants_struct",
             "some_still_unchecked",
+            "padded_option",
         ],
     ),
     (

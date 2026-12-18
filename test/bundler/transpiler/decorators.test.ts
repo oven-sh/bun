@@ -120,6 +120,8 @@ test("decorator order of evaluation", () => {
     expect(target === BugReport.prototype).toBe(true);
     expect(propertyKey).toBe("move");
   }
+
+  expect(counter).toBe(12);
 });
 
 test("decorator factories order of evaluation", () => {
@@ -249,6 +251,8 @@ test("decorator factories order of evaluation", () => {
       expect(counter++).toBe(14);
     };
   }
+
+  expect(counter).toBe(24);
 });
 
 test("parameter decorators", () => {
@@ -340,22 +344,27 @@ test("parameter decorators", () => {
   }
 
   function m1(target, propertyKey, index) {
+    expect(counter++).toBe(10);
     expect(target === Maybe).toBe(true);
     expect(propertyKey).toBe(undefined);
     expect(index).toBe(0);
   }
 
   function m2(target, propertyKey, index) {
+    expect(counter++).toBe(9);
     expect(target === Maybe).toBe(true);
     expect(propertyKey).toBe(undefined);
     expect(index).toBe(1);
   }
 
   function m3(target, propertyKey, index) {
+    expect(counter++).toBe(8);
     expect(target === Maybe).toBe(true);
     expect(propertyKey).toBe(undefined);
     expect(index).toBe(2);
   }
+
+  expect(counter).toBe(11);
 });
 
 test("decorators random", () => {
@@ -669,6 +678,9 @@ test("class extending from another class", () => {
   function d1(target) {
     target.a = 100;
   }
+
+  expect(new F().a).toBe(60);
+  expect(F.prototype.a).toBe(100);
 });
 
 test("decorated fields moving to constructor", () => {

@@ -134,7 +134,8 @@ test.concurrent(
       }
       for (let i = 0; i < count; i++) new Thread(() => work(a, 24 + zero, at));
       for (let round = 1; round <= 5; round++) {
-        while (Atomics.load(gate, "arrived") < round * count) await new Promise(setImmediate);
+        // Polling without a pause makes tens of megabytes of garbage while a Thread waits for a core.
+        while (Atomics.load(gate, "arrived") < round * count) await Bun.sleep(1);
         if (round === 5) console.log(process.memoryUsage.rss(), ${isLinux} && await Bun.file("/proc/self/status").text());
         Atomics.store(gate, "round", round);
         Atomics.notify(gate, "round");

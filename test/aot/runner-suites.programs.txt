@@ -31,6 +31,9 @@ test/js/bun/import-attributes/import-attributes.test.ts: suffixes of an import p
 test/js/bun/import-attributes/import-attributes.test.ts: suffixes of an import path > combined suffixes follow a fixed precedence, and look-alike queries are ignored
 test/js/bun/import-attributes/import-attributes.test.ts: suffixes of an import path > in the query of import.meta.glob
 test/js/bun/import-attributes/import-attributes.test.ts: suffixes of an import path > other kinds of files
+# A typed re-export of code is a module of its own in a compiled program.
+test/js/bun/import-attributes/import-attributes.test.ts: run > a re-export of code with its type does not run it again
+test/js/bun/import-attributes/import-attributes.test.ts: test --isolate > a re-export of code with its type does not run it again
 test/js/bun/resolve/import-query.test.ts: dynamic import of a .node addon ignores a query string suffix
 test/js/bun/resolve/import-query.test.ts: require of a .node addon with a query string reaches process.dlopen
 test/js/bun/resolve/import-query.test.ts: static import of a .node addon ignores a query string suffix
@@ -41,13 +44,6 @@ test/js/bun/resolve/resolve.test.ts: TypeScript extension rewrite matrix > `dep/
 test/js/bun/resolve/resolve.test.ts: TypeScript extension rewrite matrix > `dep/m` inside node_modules resolves to null
 test/js/bun/resolve/resolve.test.ts: TypeScript extension rewrite matrix > an exact target with no extension is not probed
 test/js/bun/resolve/resolve.test.ts: can resolve with source directories that do not exist
-test/js/bun/resolve/resolve.test.ts: file url in await import resolves
-test/js/bun/resolve/resolve.test.ts: file url in import resolves
-test/js/bun/resolve/resolve.test.ts: file url in require resolves
-test/js/bun/resolve/resolve.test.ts: file url with special characters in await import resolves
-test/js/bun/resolve/resolve.test.ts: file url with special characters in import statement resolves
-test/js/bun/resolve/resolve.test.ts: file url with special characters not encoded in await import resolves
-test/js/bun/resolve/resolve.test.ts: file url with special characters not encoded in import statement resolves
 test/js/bun/resolve/resolve.test.ts: import() of a file written after its directory was read, by an absolute path with forward slashes
 test/js/bun/resolve/resolve.test.ts: require() of a file written after its directory was read, by an absolute path with forward slashes
 test/js/bun/resolve/resolve.test.ts: tsconfig paths skip `.d.ts` substitutions > a `.d.ts`-only alias with no real module still reports the original specifier
@@ -194,7 +190,6 @@ test/js/node/v8/capture-stack-trace.test.js: CallFrame.p.getFunction does not ex
 test/js/node/v8/capture-stack-trace.test.js: CallFrame.p.getFunction hides internal callees from sloppy code
 test/js/node/v8/capture-stack-trace.test.js: a stack that a collection materializes reads the same in a Worker
 test/js/bun/test/stack.test.ts: err.line and err.column are set
-test/js/bun/resolve/resolve.test.ts: file url with special characters in require resolves
 # "(unnamed)" is a beforeAll() that runs a fixture in TypeScript with a type error: the tests behind it don't run.
 test/js/bun/resolve/import-meta-glob.test.ts: bun run > import.meta.glob > (unnamed)
 test/js/bun/resolve/import-meta-glob.test.ts: errors > (unnamed)

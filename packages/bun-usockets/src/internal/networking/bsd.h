@@ -220,6 +220,8 @@ ssize_t bsd_recv(LIBUS_SOCKET_DESCRIPTOR fd, void *buf, int length, int flags);
 /* One of the LIBUS_QUEUED_INPUT_* codes. Peeks, so it consumes nothing and the
  * next readable event still reports whatever it found. */
 int bsd_queued_input(LIBUS_SOCKET_DESCRIPTOR fd);
+/* Whether the peer has not acknowledged all that was sent. Windows can't tell, and says no. */
+int bsd_has_undelivered_output(LIBUS_SOCKET_DESCRIPTOR fd);
 /* How many connections wait for accept(), or -1 where that is unknown. */
 int bsd_accept_queue_length(LIBUS_SOCKET_DESCRIPTOR fd);
 /* Whether the peer's FIN has arrived, also behind input that is still unread. */

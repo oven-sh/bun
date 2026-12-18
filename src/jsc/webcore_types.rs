@@ -205,9 +205,10 @@ pub enum BlobInterface {
 pub struct Blob {
     pub reported_estimated_size: Cell<usize>,
     pub size: Cell<SizeType>,
-    /// `size` is what a stat found, not the end of a `slice()`.
-    pub size_is_from_stat: Cell<bool>,
     pub offset: Cell<SizeType>,
+    /// Whether this is a slice of a file, whose `size` was asked for. The `size` of a whole file is what it had when somebody
+    /// looked, and it may have changed.
+    pub is_file_slice: Cell<bool>,
     pub store: JsCell<Option<RefPtr<Store>>>,
     pub content_type: JsCell<BlobContentType>,
     pub content_type_was_set: Cell<bool>,
@@ -227,8 +228,8 @@ impl Default for Blob {
         Self {
             reported_estimated_size: Cell::new(0),
             size: Cell::new(0),
-            size_is_from_stat: Cell::new(false),
             offset: Cell::new(0),
+            is_file_slice: Cell::new(false),
             store: JsCell::new(None),
             content_type: JsCell::new(BlobContentType::default()),
             content_type_was_set: Cell::new(false),
@@ -368,8 +369,8 @@ impl Blob {
         Blob {
             reported_estimated_size: Cell::new(self.reported_estimated_size.get()),
             size: Cell::new(self.size.get()),
-            size_is_from_stat: Cell::new(self.size_is_from_stat.get()),
             offset: Cell::new(self.offset.get()),
+            is_file_slice: Cell::new(self.is_file_slice.get()),
             store: JsCell::new(self.store.get().clone()),
             content_type: JsCell::new(self.content_type.get().clone()),
             content_type_was_set: Cell::new(self.content_type_was_set.get()),
@@ -378,15 +379,6 @@ impl Blob {
             body_facts: Cell::new(self.body_facts.get()),
             last_modified: Cell::new(self.last_modified.get()),
             name: self.name.clone(),
-        }
-    }
-
-    /// The size that `slice()` gave this, otherwise `MAX_SIZE`: a file can grow after a stat.
-    pub fn sliced_size(&self) -> SizeType {
-        if self.size_is_from_stat.get() {
-            MAX_SIZE
-        } else {
-            self.size.get()
         }
     }
 
@@ -805,10 +797,8 @@ pub mod store {
             } else if let Some(rest) = path_name.strip_suffix(b"\\") {
                 path_name = rest;
             }
-            if bun_core::strings::starts_with(path_name, b"/")
-                || bun_core::strings::starts_with(path_name, b"\\")
-            {
-                path_name = &path_name[1..];
+            if let [b'/' | b'\\', rest @ ..] = path_name {
+                path_name = rest;
             }
             path_name
         }

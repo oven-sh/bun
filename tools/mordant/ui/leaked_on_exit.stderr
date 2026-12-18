@@ -1,0 +1,68 @@
+warning: this path neither releases nor passes on what `reopen` returned
+  --> $DIR/leaked_on_exit.rs:48:5
+   |
+LL |     os::sync(handle)?;
+   |     ^^^^^^^^^^^^^^^^^
+   |
+note: it is held from here on
+  --> $DIR/leaked_on_exit.rs:47:18
+   |
+LL |     let handle = reopen()?;
+   |                  ^^^^^^^^
+   = help: give it an owner with a destructor at once
+   = note: `#[warn(leaked_on_exit)]` on by default
+
+warning: the next round can write over what `open` returned
+  --> $DIR/leaked_on_exit.rs:55:9
+   |
+LL |         *slot = Some(os::open()?);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: it is held from here on
+  --> $DIR/leaked_on_exit.rs:55:22
+   |
+LL |         *slot = Some(os::open()?);
+   |                      ^^^^^^^^^^
+   = help: give it an owner with a destructor at once
+
+warning: this path neither releases nor passes on what `open` returned
+  --> $DIR/leaked_on_exit.rs:91:5
+   |
+LL |     step()?;
+   |     ^^^^^^^
+   |
+note: it is held from here on
+  --> $DIR/leaked_on_exit.rs:89:18
+   |
+LL |     let handle = os::open()?;
+   |                  ^^^^^^^^^^
+   = help: give it an owner with a destructor at once
+
+warning: this path neither releases nor passes on what `create` returned
+  --> $DIR/leaked_on_exit.rs:181:6
+   |
+LL |     }
+   |      ^
+   |
+note: it is held from here on
+  --> $DIR/leaked_on_exit.rs:178:16
+   |
+LL |     let sink = Sink::create();
+   |                ^^^^^^^^^^^^^^
+   = help: give it an owner with a destructor at once
+
+warning: this error skips the release of what `create` returned
+  --> $DIR/leaked_on_exit.rs:188:5
+   |
+LL |     step()?;
+   |     ^^^^^^^
+   |
+note: it is held from here on
+  --> $DIR/leaked_on_exit.rs:186:16
+   |
+LL |     let sink = Sink::create();
+   |                ^^^^^^^^^^^^^^
+   = help: give it an owner with a destructor at once
+
+warning: 5 warnings emitted
+

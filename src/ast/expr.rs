@@ -695,9 +695,9 @@ impl Expr {
 
     pub fn join_all_with_comma(all: &[Expr]) -> Expr {
         debug_assert!(!all.is_empty());
-        match all.len() {
-            1 => all[0],
-            2 => Expr::join_with_comma(all[0], all[1]),
+        match *all {
+            [only] => only,
+            [first, second] => Expr::join_with_comma(first, second),
             _ => {
                 let mut expr = all[0];
                 for it in &all[1..] {
@@ -1489,14 +1489,6 @@ impl Data {
         }
     }
     #[inline]
-    pub fn e_binary_mut(&mut self) -> Option<&mut E::Binary> {
-        if let Data::EBinary(v) = self {
-            Some(&mut **v)
-        } else {
-            None
-        }
-    }
-    #[inline]
     pub fn e_class(&self) -> Option<StoreRef<E::Class>> {
         if let Data::EClass(v) = *self {
             Some(v)
@@ -1540,14 +1532,6 @@ impl Data {
     pub fn e_dot(&self) -> Option<StoreRef<E::Dot>> {
         if let Data::EDot(v) = *self {
             Some(v)
-        } else {
-            None
-        }
-    }
-    #[inline]
-    pub fn e_dot_mut(&mut self) -> Option<&mut E::Dot> {
-        if let Data::EDot(v) = self {
-            Some(&mut **v)
         } else {
             None
         }

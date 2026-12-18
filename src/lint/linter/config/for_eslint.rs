@@ -3,6 +3,7 @@
 use super::merge::RuleSetting;
 use crate::context::Severity;
 use crate::js_plugin::{self, Configuration, has_non_json_value};
+use crate::json::object;
 use crate::linter::registry::parse_rule_id;
 use crate::linter::resolved::{LinterOptions, find_js_rule};
 use crate::options::Json;
@@ -23,11 +24,6 @@ pub(super) struct Parts<'p> {
     pub(super) locations: &'p [(Box<[u8]>, Json)],
     /// The plugins whose contents are known.
     pub(super) js_plugins: &'p [Arc<js_plugin::Plugin>],
-}
-
-fn object(entries: Vec<(&[u8], Json)>) -> Json {
-    let entries = entries.into_iter();
-    Json::Object(entries.map(|(key, value)| (key.to_vec(), value)).collect())
 }
 
 fn number(severity: Severity) -> Json {

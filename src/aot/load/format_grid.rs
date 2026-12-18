@@ -180,7 +180,8 @@ const ARGUMENTS: &[&str] = &[
 #[rustfmt::skip]
 const EVIDENCE: &[&str] = &[
     "exports.a = 1;", "module;", "exports;", "typeof module;", "typeof exports;", "require(\"./x\");", "require;", "typeof require;", "require.main;",
-    "require.resolve(\"./x\");", "require.cache;", "__filename;", "__dirname;", "console.log(__filename);", "console.log(module);", "console.log(exports);",
+    "require.resolve(\"./x\");", "require.cache;", "module.require(\"./x\");", "module.require(unknown);", "module[\"require\"](\"./x\");", "module.require?.(\"./x\");",
+    "module?.require(\"./x\");", "module.require;", "module.require.resolve(\"./x\");", "__filename;", "__dirname;", "console.log(__filename);", "console.log(module);", "console.log(exports);",
     "console.log(require);", "console.log(this);", "this.a = 1;", "return;", "import.meta.url;", "console.log(import.meta.url);", "console.log(import.meta);", "await 0;",
     "import(\"./x\");", "module.exports;", "module.id;", "delete module.exports;", "module = 1;", "exports = 1;", "require = 1;", "var module;", "var exports = 1;",
     "let a = module;", "function module() {}", "arguments;", "console.log(arguments);", "eval(\"module\");", "with (unknown) module;", "new.target;",

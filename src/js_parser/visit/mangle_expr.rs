@@ -4,9 +4,7 @@ use crate::p::P;
 use crate::scan::scan_side_effects::SideEffects;
 use bun_ast::expr::PrimitiveType;
 use bun_ast::known_value::to_int32;
-use bun_ast::simplify::{
-    HelperContext as _, inline_spreads_of_array_literals, mangle_object_spread,
-};
+use bun_ast::simplify::{HelperContext as _, inline_spreads_in_arguments, mangle_object_spread};
 use bun_ast::{E, Expr, ExprData, G, Loc, flags};
 use bun_core::strings;
 
@@ -27,7 +25,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn mangle_call(&mut self, loc: Loc, call: &mut E::Call) -> Option<Expr> {
         // "eval(...[a])" is an indirect eval in V8
         if call.kind != E::CallKind::DirectEval
-            && let Some(args) = inline_spreads_of_array_literals(self.arena, &call.args)
+            && let Some(args) = inline_spreads_in_arguments(self.arena, &call.args)
         {
             call.args = args;
         }

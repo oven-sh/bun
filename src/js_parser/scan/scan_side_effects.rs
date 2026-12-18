@@ -1,6 +1,6 @@
 #![warn(unused_must_use)]
 use crate::p::P;
-use bun_alloc::{Arena, AstArena};
+use bun_alloc::AstArena;
 use bun_ast::known_value::{self, Known};
 use bun_ast::simplify::{self, HelperContext};
 use bun_ast::symbol;
@@ -26,7 +26,7 @@ impl<'a, const TS: bool> HelperContext<'a> for P<'a, '_, TS> {
     }
 
     fn ends_script(&self, call: &bun_ast::E::Call) -> bool {
-        self.last_calls.contains(&call.close_paren_loc)
+        self.is_last_call(call)
     }
 
     fn awaits_inlining(&self, expr: Expr) -> bool {
@@ -120,9 +120,31 @@ impl SideEffects {
         }
     }
 
+    /// "for (var {a, b = c} of d)" => "for (var [a, b] of d)". esbuild prints "for (var a, b of d)", which does not parse.
+    fn should_keep_loop_variables(init: Stmt, bump: &AstArena) -> bool {
+        let should_keep = Self::should_keep_stmt_in_dead_control_flow(init, bump);
+        if let StmtData::SLocal(mut local) = init.data
+            && local.decls.len() > 1
+        {
+            let items =
+                bump.alloc_slice_fill_iter(local.decls.iter().map(|decl| bun_ast::ArrayBinding {
+                    binding: decl.binding,
+                    default_value: None,
+                }));
+            let pattern = bun_ast::B::Array {
+                items: bun_ast::StoreSlice::new_mut(items),
+                has_spread: false,
+                is_single_line: true,
+            };
+            local.decls.truncate(1);
+            local.decls[0].binding = Binding::alloc(bump, pattern, init.loc);
+        }
+        should_keep
+    }
+
     pub(crate) fn should_keep_stmts_in_dead_control_flow(
         stmts: bun_ast::StmtNodeList,
-        bump: &Arena,
+        bump: &AstArena,
     ) -> bool {
         for child in stmts.slice() {
             if Self::should_keep_stmt_in_dead_control_flow(*child, bump) {
@@ -135,7 +157,7 @@ impl SideEffects {
     /// Whether one of the statements must be kept. If so, only those that must be are left in the list.
     fn trim_stmts_in_dead_control_flow(
         stmts: &mut bun_ast::StoreSlice<Stmt>,
-        bump: &Arena,
+        bump: &AstArena,
     ) -> bool {
         let list = stmts.slice();
         let must_be_kept = |stmt: &Stmt| Self::should_keep_stmt_in_dead_control_flow(*stmt, bump);
@@ -180,7 +202,7 @@ impl SideEffects {
     /// assign to a global variable instead.
     ///
     /// Caller is expected to first check `p.options.dead_code_elimination` so we only check it once.
-    pub(crate) fn should_keep_stmt_in_dead_control_flow(stmt: Stmt, bump: &Arena) -> bool {
+    pub(crate) fn should_keep_stmt_in_dead_control_flow(stmt: Stmt, bump: &AstArena) -> bool {
         match stmt.data {
             // Omit these statements entirely
             StmtData::SEmpty(_)
@@ -288,12 +310,12 @@ impl SideEffects {
             }
 
             StmtData::SForIn(for_) => {
-                Self::should_keep_stmt_in_dead_control_flow(for_.init, bump)
+                Self::should_keep_loop_variables(for_.init, bump)
                     || Self::should_keep_stmt_in_dead_control_flow(for_.body, bump)
             }
 
             StmtData::SForOf(for_) => {
-                Self::should_keep_stmt_in_dead_control_flow(for_.init, bump)
+                Self::should_keep_loop_variables(for_.init, bump)
                     || Self::should_keep_stmt_in_dead_control_flow(for_.body, bump)
             }
 

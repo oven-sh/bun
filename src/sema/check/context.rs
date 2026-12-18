@@ -2816,6 +2816,12 @@ impl<'p, 's> Checker<'p, 's> {
     /// the first optional one.
     fn required_own_params(&self, file: FileId, func: FnId) -> usize {
         let hir = self.hir(file);
+        // `target.Parameters()` starts with the `this` parameter. An optional one ends the count at 0, which is -1
+        // without `this`: no signature has fewer parameters.
+        let this = hir.params.get(hir[func].this_param.idx());
+        if this.is_some_and(|this| this.flags.contains(Flags::OPTIONAL)) {
+            return 0;
+        }
         hir[func]
             .params
             .iter()

@@ -3759,8 +3759,14 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some((known, _)) = self.p.pat_types.get(&self.task, &(file, pat)) {
             return known;
         }
+        // `addOptionalityEx(declaredType, isProperty, isOptional)`: a `@param` tag can make `this` optional.
+        let is_optional = (self.trees_of_any_file(file).hir[p].flags).contains(Flags::OPTIONAL);
         if let Some(known) = self.p.type_node_types.get(&self.task, &(file, declared)) {
-            return known;
+            return if is_optional {
+                self.optional(known)
+            } else {
+                known
+            };
         }
         if let Some(raw) = self.provisional(Query::Pat(file, pat)) {
             return TypeId(raw as u32);
@@ -3776,7 +3782,10 @@ impl<'p, 's> Checker<'p, 's> {
             }
             return error;
         }
-        let ty = self.type_from_node(file, declared);
+        let mut ty = self.type_from_node(file, declared);
+        if is_optional && ty != TypeId::UNRESOLVED {
+            ty = self.optional(ty);
+        }
         let left = self.leave(Query::Pat(file, pat));
         if !self.left_a_cycle {
             // `getTypeOfVariableOrParameterOrProperty` assigns `links.type` unless it has been assigned meanwhile.

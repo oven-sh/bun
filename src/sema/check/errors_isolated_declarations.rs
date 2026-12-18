@@ -1219,7 +1219,7 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(this) = hir[func].this_param.some() {
             all.push(PseudoParam {
                 param: this,
-                is_optional: false,
+                is_optional: hir[this].flags.contains(Flags::OPTIONAL),
                 ty: self.iso_pseudo_of_param(file, this),
             });
         }

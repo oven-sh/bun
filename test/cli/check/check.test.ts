@@ -23510,6 +23510,67 @@ const probe: never = f(null!, null!);
       expect(exitCode).toBe(1);
     });
 
+    // In TypeScript the `this` parameter is the first parameter of a function, also one that an `@this` tag makes. So a
+    // `@param` tag can name it and make it optional, and it counts for the tags that are matched by position.
+    test("a JSDoc `@param` tag named `this` is about the `this` parameter", async () => {
+      using dir = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: {
+            allowJs: true,
+            checkJs: true,
+            strict: true,
+            noEmit: true,
+            target: "esnext",
+            module: "esnext",
+            lib: ["esnext"],
+            types: [],
+          },
+          files: ["a.js"],
+        }),
+        "a.js": `/**
+ * @this {string}
+ * @param {number} [this]
+ * @param {number} [a]
+ */
+function optional(a) { return this; }
+/** @type {never} */
+const n1 = optional;
+/**
+ * @param {{a: number}} x
+ * @param {string} y
+ * @this {string}
+ */
+function patterns({a}, b) {}
+/** @type {never} */
+const n2 = patterns;
+class C {
+  /**
+   * @this {C}
+   * @param {C} [this]
+   */
+  set x() {}
+  /**
+   * @this {C}
+   * @param {C} [this]
+   */
+  m(...args) { return args.length; }
+}
+export { n1, n2, C };
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.js(8,7): error TS2322: Type '(this?: string | undefined, a?: number | undefined) => string | undefined' is not assignable to type 'never'.
+        a.js(10,25): error TS8024: JSDoc '@param' tag has name 'x', but there is no parameter with that name.
+        a.js(14,24): error TS7006: Parameter 'b' implicitly has an 'any' type.
+        a.js(16,7): error TS2322: Type '(this: string, { a }: { a: number; }, b: any) => void' is not assignable to type 'never'.
+        a.js(19,7): error TS2784: 'get' and 'set' accessors cannot declare 'this' parameters.
+        a.js(20,6): error TS1051: A 'set' accessor cannot have an optional parameter.
+        a.js(27,5): error TS7019: Rest parameter 'args' implicitly has an 'any[]' type."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("`export default I` uses an imported type, unless the statement is misplaced", async () => {
       using dir = project({
         "types.ts": `export interface I { a: 1 }

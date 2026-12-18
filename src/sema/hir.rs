@@ -2072,7 +2072,7 @@ pub struct Func {
     /// `GetThisParameter`: the first parameter, if it's named `this`. It isn't in `params`. The reparser synthesizes
     /// one from a `@this` tag (`Flags::REPARSED`), positioned at the tag name and with a missing name
     /// (`NewIdentifier("this")` has no range). In a `@callback` it's positioned at the tag and has the tag's text as
-    /// its name (`thisIdent.Loc = thisTag.Loc`).
+    /// its name (`thisIdent.Loc = thisTag.Loc`). A `@param` tag named `this` can make it `Flags::OPTIONAL`.
     pub this_param: ParamId,
     pub ret: TypeNodeId,
     pub body: FnBody,

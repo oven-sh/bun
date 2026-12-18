@@ -6586,3 +6586,39 @@ it("a socket reads and writes through a handle of the program's", async () => {
   await once(socket, "close");
   expect({ received, calls }).toEqual({ received: "ABC", calls: ["abc", "shutdown", "close"] });
 });
+
+it("calls back the writes of a 'connect' listener in order when the peer makes room meanwhile", async () => {
+  const peer = `const { parentPort, workerData: shared } = require("node:worker_threads");
+    const server = require("node:net").createServer(socket => {
+      Atomics.wait(shared, 0, 0);
+      socket.on("data", () => {
+        if (socket.bytesRead < Atomics.load(shared, 0)) return;
+        Atomics.store(shared, 1, 1);
+        Atomics.notify(shared, 1);
+      });
+      server.close();
+    });
+    server.listen(0, "127.0.0.1", () => parentPort.postMessage(server.address().port));`;
+  const source = `const shared = new Int32Array(new SharedArrayBuffer(8));
+    const { Worker } = require("node:worker_threads");
+    new Worker(${JSON.stringify(peer)}, { eval: true, workerData: shared, execArgv: [] }).once("message", port => {
+      const chunk = Buffer.alloc(16 * 1024);
+      const order = [];
+      let count = 0;
+      const socket = require("node:net").connect(port, "127.0.0.1", () => {
+        while (socket.writableLength === 0) {
+          const index = count++;
+          socket.write(chunk, () => order.push(index));
+        }
+        // The peer reads all that the kernel took.
+        Atomics.store(shared, 0, Math.max(1, (count - 1) * chunk.length));
+        Atomics.notify(shared, 0);
+        Atomics.wait(shared, 1, 0);
+        socket.end();
+      });
+      socket.resume().on("close", () => console.log(order.length === count, order.every((index, i) => index === i)));
+    });`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true true\n", stderr: "", exitCode: 0 });
+});

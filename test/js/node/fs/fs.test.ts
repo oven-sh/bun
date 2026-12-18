@@ -2592,11 +2592,9 @@ describe("explicit undefined behaves like an absent optional argument", () => {
   });
 
   // Node coerces a positional read `length` with `length |= 0`, so `undefined`
-  // reads 0 bytes. Bun validates it as an integer instead and throws
-  // ERR_OUT_OF_RANGE 'The value of "length" is out of range. It must be an
-  // integer. Received NaN'. The 3-argument form is the options overload in
+  // reads 0 bytes. The 3-argument form is the options overload in
   // Node, so the comparison is against an explicit 0.
-  it.failing("readSync(fd, buffer, offset, undefined) reads 0 bytes like readSync(fd, buffer, offset, 0)", () => {
+  it("readSync(fd, buffer, offset, undefined) reads 0 bytes like readSync(fd, buffer, offset, 0)", () => {
     using dir = tempDir("fs-undefined-arg", {});
     const c = makeCtx(String(dir));
     expect(outcome(() => c.withFd("r", fd => (readSync as any)(fd, Buffer.alloc(2), 0, undefined)))).toEqual(
@@ -10996,4 +10994,19 @@ it.skipIf(isWindows).each([14, 40])("readdirSync sorts names by their bytes, wit
   );
   using dir = tempDir("readdir-order", Object.fromEntries(names.map(name => [name, ""])));
   expect(fs.readdirSync(String(dir))).toEqual(names.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))));
+});
+
+it.each([
+  [2.5, 2],
+  [4.5, 4],
+  [-0.5, 0],
+  [NaN, 0],
+  [Infinity, 0],
+  [-Infinity, 0],
+  [2 ** 32 + 2, 2],
+])("read() truncates a length of %p to %p", async (length, expected) => {
+  await using handle = await promises.open(import.meta.filename);
+  const buffer = Buffer.alloc(4);
+  expect(readSync(handle.fd, buffer, 0, length, 0)).toBe(expected);
+  expect((await promisify(fs.read)(handle.fd, buffer, 0, length, 0)).bytesRead).toBe(expected);
 });

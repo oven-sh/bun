@@ -4170,6 +4170,13 @@ pub(crate) mod args {
                 })?)
             };
 
+            // Unlike in Node, a length of 2 GiB or more that fits the buffer does not wrap.
+            let length_float = if (0.0..=buffer.slice().len() as f64).contains(&length_float) {
+                length_float.trunc()
+            } else {
+                f64::from(JSValue::js_number(length_float).coerce_to_i32(ctx)?)
+            };
+
             //   if (length === 0) {
             //     return process.nextTick(function tick() {
             //       callback(null, 0, buffer);
@@ -4195,16 +4202,6 @@ pub(crate) mod args {
                 ));
             }
             // validateOffsetLengthRead(offset, length, buffer.byteLength);
-            if length_float % 1.0 != 0.0 {
-                return Err(ctx.throw_range_error(
-                    length_float,
-                    bun_jsc::RangeErrorOptions {
-                        field_name: b"length",
-                        msg: b"an integer",
-                        ..Default::default()
-                    },
-                ));
-            }
             let length_int: i64 = length_float as i64;
             // Negative `length_int` must fall through to the `< 0` arm
             // below. Guard the `as usize` cast so it doesn't wrap-to-huge here.

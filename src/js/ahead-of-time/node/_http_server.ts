@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 181142223d8caafb17e60426a45ee5eda19b3780387a7e47df21cf19fbede66a.
+// Written against that file with the SHA-256 75f05033bbf343e7d7bd6d830a5dca6d882983d09a32d3e66aa34984b78063b6.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -6074,7 +6074,8 @@ ServerResponse.prototype.end = function (
   }
 
   if (!this._header) validateImplicitHead(this);
-  if (chunk && !this._hasBody) {
+  if (!chunk) chunk = undefined;
+  else if (!this._hasBody) {
     ("unlikely");
     if (this[kRejectNonStandardBodyWrites]) {
       throw $ERR_HTTP_BODY_NOT_ALLOWED();
@@ -7070,7 +7071,7 @@ function endInFull(
 
   // Node's write_() drops the chunk of a destroyed response before _implicitHeader(), and end() goes on: https://github.com/nodejs/node/blob/v26.3.0/lib/_http_outgoing.js#L951-L964
   const droppedChunk = !!chunk && res.destroyed;
-  if (droppedChunk) chunk = undefined;
+  if (droppedChunk || !chunk) chunk = undefined;
 
   if (!res._header) validateImplicitHead(res);
   if (chunk && !res._hasBody) {

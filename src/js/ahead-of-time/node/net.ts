@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 becd0ebd6520686d1f1b0fdd60a528860e87f9d556055f372bc413b4ff3acd0b.
+// Written against that file with the SHA-256 a523bbb2792a4dde46c874b96b3a196bd1f8a197d2a06a32fa3ba7926c42b87c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -783,13 +783,14 @@ const kOnreadDeliver = Symbol("kOnreadDeliver");
 function noop() {}
 function onUpgradeAttachedWrite(
   this: $Node.Socket,
+  writeGeneric: $Node.Socket["_writeGeneric"],
   chunk: Chunk,
   encoding: BufferEncoding,
   callback: WriteCallback,
   onClose: () => void,
 ) {
   this.off("close", onClose);
-  this._write(chunk, encoding, callback);
+  writeGeneric.$call(this, false, chunk, encoding, callback);
 }
 
 function onUpgradeWriteClose(this: $Node.Socket, callback: WriteCallback) {
@@ -3611,7 +3612,10 @@ Socket.prototype._writeGeneric = function _writeGeneric(
     this._pendingData = chunk as Chunk;
     this._pendingEncoding = encoding;
     const onClose = onUpgradeWriteClose.bind(this, callback);
-    this.once(kUpgradeAttached, onUpgradeAttachedWrite.bind(this, chunk as Chunk, encoding, callback, onClose));
+    this.once(
+      kUpgradeAttached,
+      onUpgradeAttachedWrite.bind(this, _writeGeneric, chunk as Chunk, encoding, callback, onClose),
+    );
     this.once("close", onClose);
     return;
   }

@@ -2840,3 +2840,14 @@ it("spawnSync() does not read its input from Object.prototype", async () => {
     console.log(require("child_process").spawnSync(process.execPath, ["-p", "2"], { encoding: "utf8" }).stdout.trim());`;
   expect(await bunRun(["-e", script])).toSpawn("2");
 });
+
+it("takes a FileHandle as stdio", async () => {
+  using dir = tempDir("stdio-filehandle", { input: "ab" });
+  await using input = await fs.promises.open(`${dir}/input`);
+  await using output = await fs.promises.open(`${dir}/output`, "w");
+  const args = ["-e", `const byte = Buffer.alloc(1); fs.readSync(0, byte); fs.writeSync(1, byte);`];
+  const options = { env: bunEnv, stdio: [input, output, "inherit"] as StdioOptions };
+  expect(spawnSync(bunExe(), args, options).status).toBe(0);
+  expect(await once(spawn(bunExe(), args, options), "close")).toEqual([0, null]);
+  expect(fs.readFileSync(`${dir}/output`, "utf8")).toBe("ab");
+});

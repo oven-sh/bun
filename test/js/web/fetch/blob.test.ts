@@ -1284,3 +1284,10 @@ describe.each([
     expect(await create(new Uint8Array([97, 98])).text()).toBe("ab");
   });
 });
+
+test("text() of a Blob with a BOM does not change how its bytes decode elsewhere", async () => {
+  const blob = new Blob(["\ufeffabc"]);
+  const read = () => Promise.all([blob.slice(1), blob.slice(0, 2), new Blob(["x", blob]), blob].map(b => b.text()));
+  const expected = ["\ufffd\ufffdabc", "\ufffd", "x\ufeffabc", "abc"];
+  expect([await read(), await read()]).toEqual([expected, expected]);
+});

@@ -149,10 +149,10 @@ EventEmitterPrototype.getMaxListeners = function getMaxListeners() {
 };
 Object.defineProperty(EventEmitterPrototype.getMaxListeners, "name", { __proto__: null, value: "getMaxListeners" });
 
-function emitError(emitter, args) {
+function emitError(emitter, args, isUnhandled?: boolean) {
   var { _events: events } = emitter;
 
-  if (events !== undefined) {
+  if (events !== undefined && !isUnhandled) {
     const errorMonitor = events[kErrorMonitor];
     if (errorMonitor !== undefined) {
       applyHandlers(errorMonitor, emitter, args);
@@ -300,7 +300,10 @@ const emitAndCaptureRejections = function emit(type, ...args) {
   var { _events: events } = this;
   if (type === "error") {
     if (events?.error === undefined) return emitError(this, args);
-    if (events[kErrorMonitor] !== undefined) this.emit(kErrorMonitor, ...args);
+    if (events[kErrorMonitor] !== undefined) {
+      this.emit(kErrorMonitor, ...args);
+      if (events.error === undefined) return emitError(this, args, true);
+    }
   }
   if (events === undefined) return false;
   var handler = events[type];

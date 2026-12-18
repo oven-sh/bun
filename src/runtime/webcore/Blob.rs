@@ -4735,7 +4735,7 @@ fn decode_text<'a, const IN_STORE: bool>(
         Err(_) => return Err(bun_string_jsc::throw_utf16_transcode_failure(global, buf)),
     };
     if IN_STORE {
-        blob.set_is_ascii_flag(matches!(text, Text::Ascii(_)));
+        blob.set_is_ascii_flag(bom.is_none() && matches!(text, Text::Ascii(_)));
     }
     Ok(text)
 }

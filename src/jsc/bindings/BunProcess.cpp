@@ -10,6 +10,8 @@
 #include <JavaScriptCore/JSWeakMap.h>
 #include "UtilInspect.h"
 #include "BunProcess.h"
+#include "JSBuffer.h"
+#include "JSBufferEncodingType.h"
 #include "TraceSigint.h"
 #include "BunDebugger.h"
 #include "ProcessTimeout.h"
@@ -405,8 +407,8 @@ static bool runWhatRunsWhenProcessExits(JSC::JSGlobalObject* globalObject, Proce
     return !thrown || scope.tryClearException();
 }
 
-// signal-exit learns of the end of the process from a process.emit of its own.
-static bool emitThroughReplacedEmit(JSC::JSGlobalObject* globalObject, Process* process, ASCIILiteral event, int exitCode)
+// signal-exit learns of the end of the process from a process.emit of its own, and tools filter warnings with one.
+static bool emitThroughReplacedEmit(JSC::JSGlobalObject* globalObject, Process* process, ASCIILiteral event, JSValue argument)
 {
     auto& vm = JSC::getVM(globalObject);
     JSValue emit = process->getDirect(vm, Identifier::fromString(vm, "emit"_s));
@@ -414,7 +416,7 @@ static bool emitThroughReplacedEmit(JSC::JSGlobalObject* globalObject, Process* 
         return false;
     MarkedArgumentBuffer arguments;
     arguments.append(jsNontrivialString(vm, event));
-    arguments.append(jsNumber(exitCode));
+    arguments.append(argument);
     NakedPtr<JSC::Exception> exception;
     JSC::call(globalObject, emit, JSC::getCallData(emit), process, arguments, exception);
     if (exception) [[unlikely]]
@@ -439,7 +441,7 @@ static void dispatchExitInternal(JSC::JSGlobalObject* globalObject, Process* pro
 
     putDirectNamed(vm, process, "_exiting"_s, jsBoolean(true));
     auto event = Identifier::fromString(vm, "exit"_s);
-    if (!emitThroughReplacedEmit(globalObject, process, "exit"_s, exitCode) && emitter.hasEventListeners(event)) {
+    if (!emitThroughReplacedEmit(globalObject, process, "exit"_s, jsNumber(exitCode)) && emitter.hasEventListeners(event)) {
         MarkedArgumentBuffer arguments;
         arguments.append(jsNumber(exitCode));
         emitter.emit(event, arguments);
@@ -976,7 +978,7 @@ extern "C" void Process__dispatchOnBeforeExit(Zig::GlobalObject* globalObject, u
     Bun__VirtualMachine__exitDuringUncaughtException(bunVM(vm));
     // What the entry point entered is not the context of the listeners.
     globalObject->m_asyncContextData->putInternalField(vm, 0, jsUndefined());
-    auto fired = emitThroughReplacedEmit(globalObject, process, "beforeExit"_s, exitCode) || process->wrapped().emit(Identifier::fromString(vm, "beforeExit"_s), arguments);
+    auto fired = emitThroughReplacedEmit(globalObject, process, "beforeExit"_s, jsNumber(exitCode)) || process->wrapped().emit(Identifier::fromString(vm, "beforeExit"_s), arguments);
     RETURN_IF_EXCEPTION(scope, );
     if (fired) {
         // The ticks and the microtasks of the listeners run now, with or without a tick queue (node: MakeCallback).
@@ -2414,6 +2416,11 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_emitWarning, (JSC::JSGlobalObject * lexicalG
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* process = globalObject->processObject();
     auto value = callFrame->argument(0);
+
+    bool wasEmitted = emitThroughReplacedEmit(globalObject, process, "warning"_s, value);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (wasEmitted)
+        return JSValue::encode(jsUndefined());
 
     auto ident = builtinNames(vm).warningPublicName();
     JSC::MarkedArgumentBuffer args;
@@ -4210,8 +4217,19 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionWriteToStandardSink, (JSC::JSGlobalObje
     JSValue kept = defaultGlobalObject(globalObject)->processObject()->getDirect(vm, WebCore::builtinNames(vm).lightStandardStreamsPrivateName());
     JSValue sink = asObject(kept)->getDirectIndex(globalObject, callFrame->argument(0).asInt32());
     RETURN_IF_EXCEPTION(scope, {});
+    JSValue data = callFrame->argument(1);
+    if (JSValue name = callFrame->argument(2); name.isString() && data.isString()) {
+        auto encoding = WebCore::parseEnumeration<WebCore::BufferEncodingType>(*globalObject, name);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (encoding && *encoding != WebCore::BufferEncodingType::utf8) {
+            auto text = data.toWTFString(globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            data = JSValue::decode(WebCore::constructFromEncoding(globalObject, text, *encoding));
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+    }
     JSC::MarkedArgumentBuffer args;
-    args.append(callFrame->argument(1));
+    args.append(data);
     RELEASE_AND_RETURN(scope, JSValue::encode(callMethod(globalObject, sink, "write"_s, args)));
 }
 
@@ -7637,10 +7655,12 @@ extern "C" void Process__emitErrorEvent(Zig::GlobalObject* global, EncodedJSValu
 {
     auto* process = global->processObject();
     auto& vm = JSC::getVM(global);
-    if (process->wrapped().hasEventListeners(vm.propertyNames->error)) {
-        JSC::MarkedArgumentBuffer args;
-        args.append(JSValue::decode(value));
-        process->wrapped().emit(vm.propertyNames->error, args);
+    JSC::MarkedArgumentBuffer args;
+    args.append(JSValue::decode(value));
+    auto errorMonitor = vm.symbolRegistry().symbolForKey("events.errorMonitor"_s);
+    for (const auto& event : { Identifier::fromUid(vm, errorMonitor.ptr()), vm.propertyNames->error }) {
+        if (process->wrapped().hasEventListeners(event))
+            process->wrapped().emit(event, args);
     }
 }
 

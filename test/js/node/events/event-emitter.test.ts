@@ -1352,3 +1352,13 @@ test.each(["setPrototypeOf", "assign"] as const)("once() takes a MessagePort mad
   port.emit("x", 1);
   expect(await promise).toEqual([1]);
 });
+
+test.each([false, true])("throws if a monitor removes the last 'error' listener (capture: %p)", captureRejections => {
+  const emitter = new EventEmitter({ captureRejections });
+  const listener = mock();
+  const monitor = mock(() => void emitter.off("error", listener));
+  const error = new Error("oops");
+  emitter.on("error", listener).on(EventEmitter.errorMonitor, monitor);
+  expect(() => emitter.emit("error", error)).toThrow(error);
+  expect([monitor.mock.calls.length, listener.mock.calls.length]).toEqual([1, 0]);
+});

@@ -123,3 +123,16 @@ it.concurrent.each([true, false])("process calls errorMonitor listeners first (h
     0,
   ]);
 });
+
+it.concurrent("a replaced process.emit() can filter warnings", async () => {
+  const script = `
+    const { emit } = process;
+    process.emit = function (type, warning) {
+      return type === "warning" && warning.message === "hidden" ? false : emit.apply(this, arguments);
+    };
+    process.removeAllListeners("warning").on("warning", warning => console.log(warning.message));
+    process.emitWarning("hidden");
+    process.emitWarning("shown");`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+  expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["shown\n", "", 0]);
+});

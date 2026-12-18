@@ -1825,7 +1825,7 @@ impl<const SSL: bool> NewSocket<SSL> {
 
         // the handlers must be kept alive for the duration of the function call
         // that way if we need to call the error handler, we can
-        let _scope = ScopeExit {
+        let scope = ScopeExit {
             socket: &self,
             scope: Some(handlers.enter()),
         };
@@ -1851,6 +1851,8 @@ impl<const SSL: bool> NewSocket<SSL> {
             self.mark_inactive();
             delivered?;
         }
+        // Runs the handler's ticks, which call back the writes ahead of the queued one.
+        drop(scope);
         if !SSL
             && !global.has_exception()
             && !self.socket.get().is_detached()

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4ba62c0f131feede690cc24559eb4f0414df213fcd16e7a4b3e31d76c874cf37.
+// Written against that file with the SHA-256 5a64155813a715513ae28521726f7746c7177d438eeab14c08053f334b1508a3.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -298,10 +298,10 @@ EventEmitterPrototype.getMaxListeners = function getMaxListeners(this: $Node.Eve
 };
 Object.defineProperty(EventEmitterPrototype.getMaxListeners, "name", { __proto__: null, value: "getMaxListeners" });
 
-function emitError(emitter: $Node.EventEmitter, args: unknown[]) {
+function emitError(emitter: $Node.EventEmitter, args: unknown[], isUnhandled?: boolean) {
   var { _events: events } = emitter;
 
-  if (events !== undefined) {
+  if (events !== undefined && !isUnhandled) {
     const errorMonitor = events[kErrorMonitor];
     if (errorMonitor !== undefined) {
       applyHandlers(errorMonitor, emitter, args);
@@ -506,7 +506,10 @@ const emitAndCaptureRejections = function emit(this: $Node.EventEmitter, type: $
   var { _events: events } = this;
   if (type === "error") {
     if (events?.error === undefined) return emitError(this, args);
-    if (events[kErrorMonitor] !== undefined) this.emit(kErrorMonitor, ...args);
+    if (events[kErrorMonitor] !== undefined) {
+      this.emit(kErrorMonitor, ...args);
+      if (events.error === undefined) return emitError(this, args, true);
+    }
   }
   if (events === undefined) return false;
   var handler = events[type];

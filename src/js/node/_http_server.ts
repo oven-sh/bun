@@ -4162,7 +4162,7 @@ ServerResponse.prototype.end = function (chunk, encoding, callback) {
 
   // Node's write_() drops the chunk of a destroyed response before _implicitHeader(), and end() goes on: https://github.com/nodejs/node/blob/v26.3.0/lib/_http_outgoing.js#L951-L964
   const droppedChunk = !!chunk && this.destroyed;
-  if (droppedChunk) chunk = undefined;
+  if (droppedChunk || !chunk) chunk = undefined;
 
   if (!this._header) validateImplicitHead(this);
   if (chunk && !this._hasBody) {

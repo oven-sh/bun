@@ -157,3 +157,17 @@ describe.each(["json", "advanced"])("send() with %s serialization", serializatio
     });
   });
 });
+
+test.concurrent("the error of process.send() goes to errorMonitor listeners first", async () => {
+  using dir = tempDir("ipc-monitor", {
+    "child.cjs": `
+      process.on("error", error => console.log("listener", error.code));
+      process.on(require("events").errorMonitor, error => console.log("monitor", error.code));
+      process.disconnect();
+      process.send("x");`,
+  });
+  const child = fork(`${dir}/child.cjs`, { env: bunEnv, stdio: ["ignore", "pipe", "inherit", "ipc"] });
+  const [stdout, [exitCode]] = await Promise.all([Array.fromAsync(child.stdout), once(child, "close")]);
+  expect(stdout.join("")).toBe("monitor ERR_IPC_CHANNEL_CLOSED\nlistener ERR_IPC_CHANNEL_CLOSED\n");
+  expect(exitCode).toBe(0);
+});

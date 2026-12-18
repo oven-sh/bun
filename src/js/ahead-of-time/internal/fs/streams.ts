@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 db18208f94f0ab3edb07f8e825436eb3ded42654b3022aa1da20d67d786cd88f.
+// Written against that file with the SHA-256 9bf765d5064833fc15d4999e77652ccda6127735d04509117f698ccac8710334.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -911,6 +911,10 @@ function writeFast(
 
   const fileSink = this[kWriteStreamFastPath];
   if (fileSink && fileSink !== true) {
+    if (typeof data === "string") {
+      const name = encoding || state?.defaultEncoding;
+      if (name !== "utf8" && name !== "utf-8" && Buffer.isEncoding(name)) data = Buffer.from(data, name);
+    }
     const maybePromise = fileSink.write(data);
     if ($isPromise(maybePromise)) {
       // Two-arg then(): a throw from the fulfillment handler must not be

@@ -750,6 +750,10 @@ function writeFast(this: FSStream, data: any, encoding: any, cb: any) {
 
   const fileSink = this[kWriteStreamFastPath];
   if (fileSink && fileSink !== true) {
+    if (typeof data === "string") {
+      const name = encoding || state?.defaultEncoding;
+      if (name !== "utf8" && name !== "utf-8" && Buffer.isEncoding(name)) data = Buffer.from(data, name);
+    }
     const maybePromise = fileSink.write(data);
     if ($isPromise(maybePromise)) {
       // Two-arg then(): a throw from the fulfillment handler must not be

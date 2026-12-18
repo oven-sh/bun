@@ -2035,6 +2035,12 @@ function nodeToBun(item: string, index: number): Bun.Spawn.NodeStdio[number] {
   if (typeof item === "number") {
     return item;
   }
+  const FileHandle = typeof item === "object" ? require("internal/fs/file_handles").internals?.FileHandle : undefined;
+  if (FileHandle !== undefined && (item as unknown) instanceof FileHandle) {
+    const { fd } = item as any;
+    validateInt32(fd, `options.stdio[${index}].fd`, 0);
+    return fd;
+  }
   if (isNodeStreamReadable(item) || isNodeStreamWritable(item)) {
     const fd = streamFdOf(item);
     if (fd !== undefined) return fd;

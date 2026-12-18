@@ -11291,3 +11291,16 @@ it("header names and relaxed values take exactly the characters of their grammar
     ...characters.slice(0x100),
   ]);
 });
+
+it.each([false, 0, NaN])("res.end(%p) sends an empty body", async chunk => {
+  await using server = createServer().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const req = get({ port: (server.address() as AddressInfo).port, host: "127.0.0.1", agent: false });
+  try {
+    (await once(server, "request"))[1].end(chunk);
+    const [res] = await once(req, "response");
+    expect([res.headers["content-length"], await text(res)]).toEqual(["0", ""]);
+  } finally {
+    req.destroy();
+  }
+});

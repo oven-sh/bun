@@ -941,6 +941,7 @@ function getNodeParallelTestTimeout(testPath: string): number {
   if (isWindows && testPath.includes("test-inspector-exit-worker-in-wait-for-connection")) return 60_000; // the text itself sleeps 30 seconds on Windows
   if (testPath.endsWith("test-common-wpt-allowed-rejections.js")) return 180_000; // starts dozens of processes, one at a time
   if (testPath.includes("/test/wpt/")) return 180_000; // each runs a folder of Web Platform Tests
+  if (testPath.includes("/test/pummel/")) return 180_000; // Node gives this folder six times its timeout
   if (testPath.includes("test-dns")) return 60_000;
   if (testPath.includes("test-cluster-")) return 60_000; // cluster IPC + socket-handle passing is process-heavy under runner concurrency
   if (testPath.includes("-docker-")) return 60_000;
@@ -1977,7 +1978,8 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
                 // These abort a child on purpose.
                 disableCoreFiles:
                   !isWindows &&
-                  (crashesIntentionally || /js\/node\/test\/(?:abort\/|report\/test-report-fatalerror-)/.test(title)),
+                  (crashesIntentionally ||
+                    /js\/node\/test\/(?:abort\/|pummel\/test-heap|report\/test-report-fatalerror-)/.test(title)),
                 env: {
                   ...env,
                   // test/common/tmpdir.js derives `.tmp.${TEST_SERIAL_ID}` from this;

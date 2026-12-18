@@ -400,9 +400,9 @@ const kUserUnrefed = Symbol("kUserUnrefed");
 const kPausedUnref = Symbol("kPausedUnref");
 const kOnreadDeliver = Symbol("kOnreadDeliver");
 function noop() {}
-function onUpgradeAttachedWrite(chunk, encoding, callback, onClose) {
+function onUpgradeAttachedWrite(writeGeneric, chunk, encoding, callback, onClose) {
   this.off("close", onClose);
-  this._write(chunk, encoding, callback);
+  writeGeneric.$call(this, false, chunk, encoding, callback);
 }
 
 function onUpgradeWriteClose(callback) {
@@ -3163,7 +3163,7 @@ Socket.prototype._writeGeneric = function _writeGeneric(writev, chunk, encoding,
     this._pendingData = chunk;
     this._pendingEncoding = encoding;
     const onClose = onUpgradeWriteClose.bind(this, callback);
-    this.once(kUpgradeAttached, onUpgradeAttachedWrite.bind(this, chunk, encoding, callback, onClose));
+    this.once(kUpgradeAttached, onUpgradeAttachedWrite.bind(this, _writeGeneric, chunk, encoding, callback, onClose));
     this.once("close", onClose);
     return;
   }

@@ -14,8 +14,7 @@ exports[`development: true react spa (no tailwind) dev server 1`] = `
 `;
 
 exports[`development: true react spa (no tailwind) dev server 2`] = `
-"create  index.build.ts     build
-create  index.css          css
+"create  index.css          css
 create  index.html         html
 create  index.client.tsx   bun
 create  package.json       npm
@@ -143,8 +142,7 @@ exports[`development: false react spa (no tailwind) dev server 1`] = `
 `;
 
 exports[`development: false react spa (no tailwind) dev server 2`] = `
-"create  index.build.ts     build
-create  index.css          css
+"create  index.css          css
 create  index.html         html
 create  index.client.tsx   bun
 create  package.json       npm

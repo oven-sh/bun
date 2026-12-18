@@ -407,7 +407,7 @@ const SHADCN_GLOBALS_CSS = readFileSync(path.join(projects, "react-shadcn-spa/st
 // The `create` lines of each template in an empty directory, for the component `${c}.tsx`.
 // For ./index.tsx the shadcn/ui template names index.css twice: two of its rows are that one path.
 const templates = {
-  react: (c: string) => [`${c}.build.ts`, `${c}.css`, `${c}.html`, `${c}.client.tsx`, "package.json"],
+  react: (c: string) => [`${c}.css`, `${c}.html`, `${c}.client.tsx`, "package.json"],
   tailwind: (c: string) => [`${c}.build.ts`, `${c}.css`, `${c}.html`, `${c}.client.tsx`, "bunfig.toml", "package.json"],
   shadcn: (c: string) => [
     "lib/utils.ts",
@@ -432,6 +432,12 @@ const shadcnApp = `import { Button } from "@/components/ui/button";\nexport defa
 // Runs `bun create <entry>` in `cwd`. The registry has no packages, so
 // `bun create` writes the template files and then fails at the install step.
 async function create(cwd: string, entry: string, ...flags: string[]) {
+  const { install, ...result } = await createAndReadInstall(cwd, entry, ...flags);
+  return result;
+}
+
+// The same run. `install` holds the package names of its install command.
+async function createAndReadInstall(cwd: string, entry: string, ...flags: string[]) {
   using registry = Bun.serve({ port: 0, fetch: () => new Response(null, { status: 404 }) });
   await using proc = Bun.spawn({
     cmd: [bunExe(), "create", entry, ...flags],
@@ -453,6 +459,7 @@ async function create(cwd: string, entry: string, ...flags: string[]) {
   expect({ reachedInstall: install !== "", exitCode }, stderr).toEqual({ reachedInstall: true, exitCode: 1 });
   return {
     template: install.includes("tw-animate-css") ? "shadcn" : install.includes("tailwindcss") ? "tailwind" : "react",
+    install: install.slice(install.indexOf(" -- ") + " -- ".length).split(" "),
     created: stdout
       .split("\n")
       .filter(line => line.startsWith(" create "))
@@ -759,6 +766,139 @@ describe.concurrent.todoIf(isWindows)("bun create <component> and files that are
       `import { Widget as Component } from "./App";`,
     );
   });
+});
+
+// Windows: `bun create <component>` does not reach its install step there (see create-jsx.test.ts).
+describe.concurrent.todoIf(isWindows)("bun create <component> installs the packages of its template", () => {
+  const react = ["react-dom@19", "react@19"];
+  const tailwind = ["bun-plugin-tailwind", "tailwindcss"];
+  const shadcn = ["class-variance-authority", "clsx", "lucide-react", "tailwind-merge", "tw-animate-css"];
+  const button = `import { Button } from "@/components/ui/button";\n`;
+
+  test.each([
+    { title: "no Tailwind", files: { "App.tsx": reactApp }, template: "react", install: react },
+    {
+      title: "Tailwind class names",
+      files: { "App.tsx": tailwindApp },
+      template: "tailwind",
+      install: [...tailwind, ...react],
+    },
+    {
+      title: "an import of tailwindcss only",
+      files: { "App.tsx": `import "tailwindcss";\n${reactApp}` },
+      template: "tailwind",
+      install: [...tailwind, ...react],
+    },
+    {
+      title: "an import of bun-plugin-tailwind only",
+      files: { "App.tsx": `import "bun-plugin-tailwind";\n${reactApp}` },
+      template: "tailwind",
+      install: [...tailwind, ...react],
+    },
+    {
+      title: `a stylesheet with @import "tailwindcss"`,
+      files: { "App.tsx": `import "./App.css";\n${reactApp}`, "App.css": `@import "tailwindcss";\n` },
+      template: "tailwind",
+      install: [...tailwind, ...react],
+    },
+    {
+      title: "a shadcn/ui component and no Tailwind class name",
+      files: { "App.tsx": shadcnApp },
+      template: "shadcn",
+      install: [...tailwind, ...shadcn, ...react],
+    },
+    {
+      title: "a shadcn/ui component with Tailwind class names",
+      files: {
+        "App.tsx": `${button}export default function App() { return <Button className="flex items-center p-4">hi</Button>; }\n`,
+      },
+      template: "shadcn",
+      install: [...tailwind, ...shadcn, ...react],
+    },
+    {
+      title: "a shadcn/ui component and an import of tailwindcss",
+      files: { "App.tsx": `import "tailwindcss";\n${shadcnApp}` },
+      template: "shadcn",
+      install: [...tailwind, ...shadcn, ...react],
+    },
+  ])("$title", async ({ files, template, install }) => {
+    using dir = tempDir("create-jsx-install", files);
+
+    const result = await createAndReadInstall(String(dir), "./App.tsx");
+
+    expect({ template: result.template, install: result.install.toSorted() }, result.stderr).toEqual({
+      template,
+      install: install.toSorted(),
+    });
+  });
+
+  // The packages that a generated file names: its imports, and the plugins of bunfig.toml.
+  function packagesIn(name: string, content: string): string[] {
+    const specifiers = name.endsWith(".toml")
+      ? (Bun.TOML.parse(content) as { serve: { static: { plugins: string[] } } }).serve.static.plugins
+      : name.endsWith(".css")
+        ? Array.from(content.matchAll(/@import\s+(?:url\()?"([^"]+)"/g), match => match[1])
+        : /\.tsx?$/.test(name)
+          ? new Bun.Transpiler({ loader: "tsx" }).scanImports(content).map(imported => imported.path)
+          : [];
+    const packages = specifiers
+      .filter(specifier => !/^(\.|@\/|node:|bun$|bun:)/.test(specifier))
+      .map(specifier =>
+        specifier
+          .split("/")
+          .slice(0, specifier.startsWith("@") ? 2 : 1)
+          .join("/"),
+      );
+    return [...new Set(packages)].sort();
+  }
+
+  const client = ["react", "react-dom"];
+  test.each([
+    { template: "react", component: reactApp, names: { "App.client.tsx": client } },
+    {
+      template: "tailwind",
+      component: tailwindApp,
+      names: {
+        "App.build.ts": ["bun-plugin-tailwind"],
+        "App.css": ["tailwindcss"],
+        "App.client.tsx": client,
+        "bunfig.toml": ["bun-plugin-tailwind"],
+      },
+    },
+    {
+      template: "shadcn",
+      component: shadcnApp,
+      names: {
+        "lib/utils.ts": ["clsx", "tailwind-merge"],
+        "App.build.ts": ["bun-plugin-tailwind"],
+        "App.client.tsx": client,
+        "styles/globals.css": ["tailwindcss", "tw-animate-css"],
+        "bunfig.toml": ["bun-plugin-tailwind"],
+      },
+    },
+  ] as const)(
+    "the $template template installs every package that its files name",
+    async ({ template, component, names }) => {
+      using dir = tempDir("create-jsx-install", { "App.tsx": component });
+
+      const result = await createAndReadInstall(String(dir), "./App.tsx");
+
+      const installed = result.install.map(name => name.replace(/(?!^)@.*$/, ""));
+      const named = result.created
+        .map(name => [name, packagesIn(name, readFileSync(path.join(String(dir), name), "utf8"))] as const)
+        .filter(([, needs]) => needs.length > 0);
+      expect(
+        {
+          template: result.template,
+          files: result.created,
+          // Pinned, so that the test cannot pass because `packagesIn` found nothing.
+          named: Object.fromEntries(named),
+          notInstalled: named.flatMap(([, needs]) => needs).filter(needs => !installed.includes(needs)),
+        },
+        result.stderr,
+      ).toEqual({ template, files: templates[template]("App"), named: names, notInstalled: [] });
+    },
+  );
 });
 
 function normalizeHTMLFn(development: boolean = true) {

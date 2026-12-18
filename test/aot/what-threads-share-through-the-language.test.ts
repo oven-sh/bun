@@ -724,3 +724,21 @@ test.concurrent.each([
   const result = await analyze(besideMain(head, `await gate; return true; // either`));
   expect(result).toEqual({ missed: [], needless: [], untracked: [], run: passed });
 });
+
+test.concurrent.each([
+  `Object.getOwnPropertyDescriptor(unmapped(), "callee").get`,
+  `Object.getOwnPropertyDescriptors(unmapped()).callee.set`,
+  `Object.create(unmapped()).__lookupGetter__("callee")`,
+  `Object.getOwnPropertyDescriptor(new CustomEvent("a"), "isTrusted").get`,
+  `Object.getOwnPropertyDescriptors(new CloseEvent("a")).isTrusted.get`,
+])("a list is shared through a private field of %s", async accessor => {
+  const result = await analyze(`const list = []; let read;
+    function unmapped() { return arguments; }
+    class Stamp extends class { constructor(it) { return it; } } { #held = list; static { read = it => it.#held; } }
+    new Stamp(${accessor});
+    const thread = new Thread(it => void (it[1] = 1), read(${accessor})); // shared
+    list[0] = 0; // shared
+    thread.join();
+    console.log(list.length === 2);`);
+  expect(result).toMatchObject({ missed: [], run: passed });
+});

@@ -68,6 +68,24 @@ describe("node:test", () => {
     });
   });
 
+  test("should call a test from a microtask, and run the tests of a module that a test imports", async () => {
+    const { exitCode, stdout, stderr } = await runTests(["32-called-from-a-microtask.js"]);
+    expect(stdout.split("\n").filter(line => line.startsWith("> "))).toEqual([
+      "> test: promise, nextTick",
+      "> async test: promise, nextTick",
+      "> test with a callback: promise, nextTick",
+      "> subtest: promise, nextTick",
+      "> test in a suite: promise, nextTick",
+      "> test of an imported module",
+      "> test in a suite of an imported module",
+      "> after the import",
+    ]);
+    expect({ exitCode, stderr }).toMatchObject({
+      exitCode: 0,
+      stderr: expect.stringContaining("0 fail"),
+    });
+  });
+
   test("should run before hooks created on a running test once and validate hook options", async () => {
     const { exitCode, stderr } = await runTests(["06-hook-semantics.js"]);
     expect(stderr).toContain("4 pass");

@@ -1587,6 +1587,9 @@ class TestNode {
   subtestChain: Promise<unknown> = Promise.resolve();
   failedSubtests = 0;
   firstSubtestError: unknown = undefined;
+  // Of the root: the top-level test that is running. The tests of a module that it imports are its subtests, though
+  // the module has no async context.
+  runningTest: TestNode | undefined = undefined;
   // First failure from a before hook created while this test was running.
   hookFailure: unknown = undefined;
   // From tracing:node.test:start to tracing:node.test:end.
@@ -2717,6 +2720,18 @@ function currentCollectionParent(): TestNode {
   return getRootNode();
 }
 
+async function executeTopLevelTestNode(node: TestNode, fn: TestFn) {
+  const root = getRootNode();
+  root.runningTest = node;
+  try {
+    // Node calls a test from a microtask: promise reactions run before process.nextTick() callbacks in it.
+    await undefined;
+    return await executeTestNode(node, fn);
+  } finally {
+    if (root.runningTest === node) root.runningTest = undefined;
+  }
+}
+
 function createTopLevelTestRunner(node: TestNode, fn: TestFn, declaredTodo = false) {
   // bun:test invokes this with a `done` callback because the function declares
   // one parameter.
@@ -2726,7 +2741,7 @@ function createTopLevelTestRunner(node: TestNode, fn: TestFn, declaredTodo = fal
     // the flag was only inherited; under a run() child the suite registers as a
     // plain describe so bun:test has no todo scope to consult.
     const todoBefore = node.todoFlag;
-    executeTestNode(node, fn).then(
+    executeTopLevelTestNode(node, fn).then(
       failure => {
         // A runtime t.skip()/t.todo() overrides bun:test's pass/fail accounting
         // (Node counts these as skip/todo even when the body threw); a declared
@@ -2756,7 +2771,7 @@ function addTest(
   const { name, options, fn } = parseTestArgs(arg0, arg1, arg2);
   const { ownTags } = validateTestOptions(options);
 
-  const runningNode = executionParent ?? currentNode();
+  const runningNode = executionParent ?? currentNode() ?? getRootNode().runningTest;
   if (runningNode !== undefined) {
     if (runningNode.finished) {
       // t.test() escaped its parent: Node fails the late subtest but resolves
@@ -2860,7 +2875,7 @@ function addSuite(
   const { name, options, fn } = parseTestArgs(arg0, arg1, arg2);
   const { ownTags } = validateTestOptions(options);
 
-  const runningNode = executionParent ?? currentNode();
+  const runningNode = executionParent ?? currentNode() ?? getRootNode().runningTest;
   if (runningNode !== undefined && runningNode.finished) {
     return Promise.resolve(undefined);
   }

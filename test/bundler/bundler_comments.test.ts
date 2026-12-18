@@ -2,6 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { SourceMap, type SourceMapping } from "node:module";
 import { itBundled } from "./expectBundled";
 
+// A lone surrogate in a string is written to disk as U+FFFD. ED A0 80 is U+D800 and ED B0 80 is U+DC00.
+const bytes = (text: string) => Buffer.from(text, "latin1");
+
 describe("single-line comments", () => {
   itBundled("unix newlines", {
     files: {
@@ -51,7 +54,7 @@ describe("single-line comments", () => {
 
   itBundled("invalid surrogate pair at beginning", {
     files: {
-      "/entry.js": `// \uDC00 invalid surrogate\nconsole.log("hello");\n`,
+      "/entry.js": bytes(`// \xED\xB0\x80 invalid surrogate\nconsole.log("hello");\n`),
     },
     onAfterBundle(api) {
       api.expectFile("/out.js").toContain("hello");
@@ -60,7 +63,7 @@ describe("single-line comments", () => {
 
   itBundled("invalid surrogate pair at end", {
     files: {
-      "/entry.js": `// invalid surrogate \uD800\nconsole.log("hello");\n`,
+      "/entry.js": bytes(`// invalid surrogate \xED\xA0\x80\nconsole.log("hello");\n`),
     },
     onAfterBundle(api) {
       api.expectFile("/out.js").toContain("hello");
@@ -69,7 +72,7 @@ describe("single-line comments", () => {
 
   itBundled("invalid surrogate pair in middle", {
     files: {
-      "/entry.js": `// invalid \uD800\uDC00\uD800 surrogate\nconsole.log("hello");\n`,
+      "/entry.js": bytes(`// invalid \xED\xA0\x80\xED\xB0\x80\xED\xA0\x80 surrogate\nconsole.log("hello");\n`),
     },
     onAfterBundle(api) {
       api.expectFile("/out.js").toContain("hello");
@@ -345,7 +348,7 @@ describe("single-line comments", () => {
 
   itBundled("__PURE__ comment in single-line comment with invalid surrogate pair", {
     files: {
-      "/entry.js": `// \uD800 #__PURE__ \uDC00\nconsole.log("hello");`,
+      "/entry.js": bytes(`// \xED\xA0\x80 #__PURE__ \xED\xB0\x80\nconsole.log("hello");`),
     },
     onAfterBundle(api) {
       api.expectFile("/out.js").toContain("hello");
@@ -460,7 +463,7 @@ describe("legal comments", () => {
           "  (** @license icons *)",
           "*/",
           "",
-          expect.stringContaining("// footer"),
+          "// footer",
           "",
         ]);
       },
@@ -547,6 +550,7 @@ describe("magic comments", () => {
   const cases = [
     [`import(/* webpackChunkName: "a" */ /* anything */ "ext");`],
     [`import(/* @vite-ignore */ x + 1, options);`],
+    [`import(/* 日本 */ x);`],
     [`import(/* @vite-ignore */ (x as string));`, `import(/* @vite-ignore */ x);`],
     [`import("ext" /* webpackPrefetch: true */);`, `import(/* webpackPrefetch: true */ "ext");`],
     [`import(\n  // webpackIgnore: true\n  x\n);`, `import(// webpackIgnore: true\nx);`],
@@ -572,6 +576,14 @@ describe("magic comments", () => {
     ...options,
     onAfterBundle(api) {
       api.expectFile("/out.js").toEndWith(cases.map(it => `${it.at(-1)}\n`).join(""));
+    },
+  });
+
+  itBundled("end the line for bun if they are not ASCII", {
+    files: { "/entry.js": `import(/* 日本 */ x); import(/* ascii */ y);` },
+    target: "bun",
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toEndWith(`import(/* 日本 */\nx);\nimport(/* ascii */ y);\n`);
     },
   });
 

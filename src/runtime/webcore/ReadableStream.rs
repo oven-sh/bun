@@ -206,8 +206,16 @@ impl ReadableStream {
                     blob.size.set(size as webcore::blob::SizeType);
                 }
                 blob.is_file_slice.set(blobby.is_file_slice);
+                if let Some(end) = blobby.max_size
+                    && blobby.is_file_slice
+                    && blobby.max_size_of_pipe != Some(end)
+                {
+                    blob.asked_size.set(end as webcore::blob::SizeType);
+                    blob.ends_like_stream.set(true);
+                }
                 // A file that has grown still ends where the stream would have. Stdin is read on from where it is, which no slice is.
                 if let Some(end) = blobby.max_size
+                    && !blobby.is_file_slice
                     && webcore::blob::size_on_disk(&blob)
                         .is_some_and(|size| size > end as webcore::blob::SizeType)
                     && !webcore::file_reader::is_stdin(store.data.as_file())

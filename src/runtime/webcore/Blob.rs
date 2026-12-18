@@ -1217,6 +1217,7 @@ impl BlobExt for Blob {
         // which is okay because this will only be a <= slice
         let blob = self.dupe();
         blob.ends_like_stream.set(false);
+        blob.asked_size.set(MAX_SIZE);
         blob.offset.set(offset);
         blob.size.set(len);
 
@@ -2029,6 +2030,7 @@ impl BlobExt for Blob {
                                     offset: Cell::new(blob.offset.get()),
                                     is_file_slice: Cell::new(blob.is_file_slice.get()),
                                     ends_like_stream: Cell::new(blob.ends_like_stream.get()),
+                                    asked_size: Cell::new(blob.asked_size.get()),
                                     store: JsCell::new(blob.take_store()), // ← the move
                                     content_type: JsCell::new(blob.content_type.get().clone()),
                                     content_type_was_set: Cell::new(
@@ -3111,7 +3113,7 @@ pub(crate) fn write_file_with_source_destination(
     // If this is file <> file, we can just copy the file
     else if destination_type == store::DataTag::File && source_type == store::DataTag::File {
         let (offset, length) = match is_slice_of_its_own(source_blob) {
-            true => part_of_file(source_blob),
+            true => (source_blob.offset.get(), source_blob.size.get()),
             false => (0, MAX_SIZE),
         };
         // A slice of the destination limits what is written.
@@ -4396,8 +4398,10 @@ fn window_size(current: SizeType, available: SizeType) -> SizeType {
 /// Where the file of `blob` is read from, and how much of it: `MAX_SIZE` for all that there is. The `size` of a whole file is not that: it
 /// is what the file had when somebody asked.
 pub(crate) fn part_of_file(blob: &Blob) -> (SizeType, SizeType) {
+    let (offset, size) = (blob.offset.get(), blob.size.get());
     match blob.is_file_slice.get() {
-        true => (blob.offset.get(), blob.size.get()),
+        true if blob.ends_like_stream.get() => (offset, size.min(blob.asked_size.get())),
+        true => (offset, size),
         false => (0, MAX_SIZE),
     }
 }
@@ -4405,7 +4409,7 @@ pub(crate) fn part_of_file(blob: &Blob) -> (SizeType, SizeType) {
 /// Whether `blob` is a slice for what copies the file or passes it on: `Bun.write()` and the stdin of a child. The end of a stream is no end
 /// for them, as a file that has grown would be cut off without an error.
 pub(crate) fn is_slice_of_its_own(blob: &Blob) -> bool {
-    blob.is_file_slice.get() && !blob.ends_like_stream.get()
+    blob.is_file_slice.get() && (!blob.ends_like_stream.get() || blob.asked_size.get() != MAX_SIZE)
 }
 
 /// Takes the end of a stream off `blob`, for what passes a file on: see `is_slice_of_its_own`.
@@ -4414,6 +4418,7 @@ pub(crate) fn read_to_its_end(blob: &Blob) {
         blob.is_file_slice.set(false);
         blob.size.set(MAX_SIZE);
     }
+    blob.asked_size.set(MAX_SIZE);
     blob.ends_like_stream.set(false);
 }
 
@@ -4424,7 +4429,7 @@ pub(crate) fn part_of_stream(blob: &Blob) -> SizeType {
     if knows_size(blob) && blob.size.get() == 0 {
         return (size_on_disk(blob).filter(|&size| size > 0)).unwrap_or(MAX_SIZE);
     }
-    part_of_pipe(blob)
+    part_of_pipe(blob).min(blob.asked_size.get())
 }
 
 /// How much of `blob` is read if its file is a pipe by now, whose end may never come: no more than the file had when somebody asked.
@@ -4473,13 +4478,19 @@ fn size_of_part(blob: &Blob) -> Option<f64> {
     if !blob.is_file_slice.get() {
         return None;
     }
-    let (offset, size) = (blob.offset.get(), blob.size.get());
+    let (offset, size) = part_of_file(blob);
     let available = match stat_file(blob.store()?.data.as_file()) {
         Ok(stat) => size_of_regular_file(&stat).map(|size| size.saturating_sub(offset)),
         Err(_) => Some(0),
     };
     Some(match available {
-        Some(available) => size.min(available) as f64,
+        Some(available) => {
+            let size = size.min(available);
+            if !blob.ends_like_stream.get() {
+                (blob.asked_size).set(if size > 0 { size } else { MAX_SIZE });
+            }
+            size as f64
+        }
         None if is_open_ended(blob) => f64::INFINITY,
         None => size as f64,
     })

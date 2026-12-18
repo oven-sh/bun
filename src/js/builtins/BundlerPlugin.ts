@@ -386,7 +386,7 @@ export function runSetupFunction(
 
     // As AsyncLocalStorage.run(), without the time that node:async_hooks takes to load and compile.
     const prev = $getInternalField($asyncContext, 0);
-    const frame = Object.$create(null);
+    const frame = $Object.$create(null);
     frame.storage = pendingRequests;
     frame.value = id;
     frame.prev = prev;

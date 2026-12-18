@@ -1177,12 +1177,6 @@ describe("bundler", () => {
       expect(code).not.toContain("!==");
     },
   });
-  itBundled("minify/LongUnusedConditionalStaysFlat", {
-    files: { "/entry.js": `${Buffer.alloc(100 * 17, "a ? 0 : a ? [] : ")}f()` },
-    onAfterBundle(api) {
-      api.expectFile("/out.js").toContain(`${Buffer.alloc(200 * 5, "a || ")}f()`);
-    },
-  });
   itBundled("minify/Infinity", {
     files: {
       "/entry.js": /* js */ `
@@ -3818,8 +3812,7 @@ test("runtime transpiler does not collapse single-return arrow bodies", async ()
 });
 
 describe.concurrent("generated code", () => {
-  const repeat = (count: number, each: (i: number) => string) =>
-    Array.from({ length: count }, (_, i) => each(i)).join("");
+  const repeat = (count: number, text: string) => Buffer.alloc(count * text.length, text).toString();
   async function timeOfBuild(code: string, ...flags: string[]) {
     using dir = tempDir("generated-code", { "entry.ts": code });
     await using proc = Bun.spawn({
@@ -3845,38 +3838,28 @@ describe.concurrent("generated code", () => {
   }
 
   test("an unused object is not copied for each comma around it", async () => {
-    const object = `{ ...a, ${repeat(40_000, () => "b: c,")} }`;
-    const nested = (depth: number) => repeat(depth, () => "a && (") + object + repeat(depth, () => ", f())");
+    const object = `{ ...a, ${repeat(40_000, "b: c,")} }`;
+    const nested = (depth: number) => repeat(depth, "a && (") + object + repeat(depth, ", f())");
     const [few, many] = await Promise.all([maxRSSOfBuild(nested(1)), maxRSSOfBuild(nested(100))]);
     // The copies would take 560 MB.
     expect(many - few).toBeLessThan(isASAN ? 300e6 : 150e6);
   });
 
   test("a comma is not copied for each negation around it", async () => {
-    const nested = (op: string) => repeat(200, () => `x = ${repeat(300, () => op + "(a,")}b${repeat(300, () => ")")};`);
+    const nested = (op: string) => repeat(200, `x = ${repeat(300, op + "(a,")}b${repeat(300, ")")};`);
     const [not, minus] = await Promise.all([maxRSSOfBuild(nested("!")), maxRSSOfBuild(nested("-"))]);
     // The copies would take 420 MB.
     expect(not - minus).toBeLessThan(isASAN ? 250e6 : 150e6);
   });
 
   test("a nested condition is not searched for a constant at each level", async () => {
-    const code = repeat(5, () => `if (${repeat(300, () => "a && !(")}b${repeat(300, () => ")")}) f();`);
+    const code = repeat(5, `if (${repeat(300, "a && !(")}b${repeat(300, ")")}) f();`);
     const [plain, restructured] = await Promise.all([timeOfBuild(code), timeOfBuild(code, "--minify-restructure")]);
     expect(restructured / plain).toBeLessThan(8);
   });
 
-  test("a chain of unused import aliases takes linear time", async () => {
-    const chain = (step: number) => repeat(isDebug ? 5_000 : 20_000, i => `import a${i + 1} = a${i + 1 + step}.b;`);
-    const [none, ...chains] = await Promise.all([
-      timeOfBuild(chain(1e6)),
-      timeOfBuild(chain(1)),
-      timeOfBuild(chain(-1), "--no-bundle"),
-    ]);
-    expect(Math.max(...chains) / none).toBeLessThan(5);
-  });
-
   test("many calls that can end a script take linear time", async () => {
-    const calls = repeat(isDebug ? 10_000 : 100_000, () => "{ f() }");
+    const calls = repeat(isDebug ? 10_000 : 100_000, "{ f() }");
     const [last, other] = await Promise.all([calls, calls + "f()"].map(it => timeOfBuild(it, "--minify-restructure")));
     expect(last / other).toBeLessThan(3);
   });

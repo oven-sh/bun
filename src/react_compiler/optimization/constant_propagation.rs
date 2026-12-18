@@ -153,7 +153,6 @@ fn apply_constant_propagation(
     constants: &mut Constants,
 ) -> bool {
     let mut has_changes = false;
-    let mut tested_constants = Vec::new();
 
     let instructions = &mut func.instructions;
     for block in func.body.blocks.values_mut() {
@@ -181,11 +180,6 @@ fn apply_constant_propagation(
                 continue;
             }
             let instr = &mut instructions[instr_id.0 as usize];
-            // A define can leave `"a"?.length`, and codegen needs an optional chain to end in a load
-            if matches!(&instr.value, InstructionValue::PropertyLoad { object, .. } if tested_constants.contains(&object.identifier))
-            {
-                continue;
-            }
             let result = evaluate_instruction(constants, instr, env);
             if let Some(value) = result {
                 constants.insert(instr.lvalue.identifier, value);
@@ -217,9 +211,6 @@ fn apply_constant_propagation(
                     };
                     block.terminal = terminal;
                 }
-            }
-            Terminal::Branch { test, .. } if read(constants, test).is_some() => {
-                tested_constants.push(test.identifier);
             }
             Terminal::Unsupported { .. }
             | Terminal::Unreachable { .. }

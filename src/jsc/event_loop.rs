@@ -102,6 +102,8 @@ pub struct EventLoop {
     /// `fetch` can start and finish within one iteration. Atomic because a Worker may read it.
     task_drains: AtomicU64,
     pub(crate) concurrent_ref: AtomicI32,
+    /// The children of this loop that another thread waits for, until their exit arrives here.
+    awaited_exits: Cell<i32>,
     /// Atomic nullable pointer to the next-due `WTFTimer`.
     ///
     /// Note (§Dispatch): payload is `*mut ()` — the real
@@ -139,6 +141,7 @@ impl EventLoop {
             entered_event_loop_count: Cell::new(0),
             task_drains: AtomicU64::new(0),
             concurrent_ref: AtomicI32::new(0),
+            awaited_exits: Cell::new(0),
             imminent_gc_timer: AtomicPtr::new(core::ptr::null_mut()),
             signal_handler: Cell::new(None),
         }
@@ -147,6 +150,10 @@ impl EventLoop {
     /// `vm`, whose loop this is, may have another global object by now.
     pub(crate) fn copy_global_from(&self, vm: &VirtualMachine) {
         self.global.set(NonNull::new(vm.global.get()));
+    }
+
+    pub(crate) fn has_awaited_exits(&self) -> bool {
+        self.awaited_exits.get() > 0
     }
 
     /// For the crates that cannot name this type.
@@ -1395,6 +1402,7 @@ bun_event_loop::link_impl_JsEventLoop! {
         enqueue_task(task) => this.enqueue_task(task),
         enqueue_task_after_yield(task) => this.enqueue_task_after_yield(task),
         js_poster() => this.js_poster(),
+        add_awaited_exits(delta) => this.awaited_exits.update(|count| count + delta),
     }
 }
 

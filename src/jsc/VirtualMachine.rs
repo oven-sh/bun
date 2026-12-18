@@ -1538,11 +1538,7 @@ impl VirtualMachine {
 
     /// Whether it would have without `refs` of its keep-alives.
     pub fn has_work_left_besides(&self, refs: u32) -> bool {
-        #[cfg(unix)]
-        if bun_spawn::process::WaiterThread::is_watching() {
-            return true;
-        }
-        if self.has_queued_work() {
+        if self.event_loop().has_awaited_exits() || self.has_queued_work() {
             return true;
         }
         let timers = (runtime_hooks().timers_left)();

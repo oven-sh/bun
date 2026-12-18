@@ -138,6 +138,15 @@ pub enum OwnerLoop {
 }
 
 #[cfg(unix)]
+impl OwnerLoop {
+    fn add_awaited_exits(&self, delta: i32) {
+        if let Self::Js { owner, .. } = self {
+            owner.add_awaited_exits(delta);
+        }
+    }
+}
+
+#[cfg(unix)]
 impl From<EventLoopHandle> for OwnerLoop {
     fn from(handle: EventLoopHandle) -> Self {
         match handle {
@@ -322,7 +331,9 @@ impl Process {
             return Ok(());
         }
         self.leave_to_waiter_thread();
-        waiter_thread_posix::reap_on_thread(self.clone()).inspect_err(|_| self.detach_poller())
+        waiter_thread_posix::reap_on_thread(self.clone())
+            .inspect(|_| self.event_loop.add_awaited_exits(1))
+            .inspect_err(|_| self.detach_poller())
     }
 
     /// As [`Self::watch_or_reap`], with its error as the exit.
@@ -816,11 +827,6 @@ pub mod waiter_thread_posix {
         pub(crate) js_process: ProcessQueue,
     }
 
-    thread_local! {
-        /// The children of this thread's event loops that another thread waits for, until their exit arrives on the loop.
-        static WAITED_FOR: Cell<u32> = const { Cell::new(0) };
-    }
-
     type ProcessQueue = NewQueue<Process>;
 
     pub struct NewQueue<T: ProcessLike> {
@@ -919,7 +925,7 @@ pub mod waiter_thread_posix {
             result: &bun_sys::Result<WaitPidResult>,
             rusage: &mut Rusage,
         ) {
-            WAITED_FOR.set(WAITED_FOR.get() - 1);
+            self.event_loop.add_awaited_exits(-1);
             if self.is_on_waiter_thread() {
                 self.detach_poller();
             }
@@ -1016,7 +1022,6 @@ pub mod waiter_thread_posix {
                 post_wait_result(process.get(), result, &rusage);
             })?;
         drop(thread); // detach
-        WAITED_FOR.set(WAITED_FOR.get() + 1);
         Ok(())
     }
 
@@ -1038,11 +1043,6 @@ pub mod waiter_thread_posix {
         #[inline]
         pub(crate) fn should_use_waiter_thread() -> bool {
             bun_spawn_sys::waiter_thread_flag::get()
-        }
-
-        /// Whether the exit of a child of this thread is still to arrive on its event loop.
-        pub fn is_watching() -> bool {
-            WAITED_FOR.get() > 0
         }
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1084,7 +1084,7 @@ pub mod waiter_thread_posix {
 
         /// Only call this after `start()` returns `Ok`.
         pub(crate) fn append(process: RefPtr<Process>) {
-            WAITED_FOR.set(WAITED_FOR.get() + 1);
+            process.event_loop.add_awaited_exits(1);
             // `js_process.queue` is an MPSC lock-free queue; `append` is the producer half.
             INSTANCE.js_process.append(process);
 

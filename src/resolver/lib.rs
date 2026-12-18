@@ -1260,7 +1260,9 @@ pub mod fs {
     }
 
     #[cfg(windows)]
-    use bun_sys::windows::private_folder::{TemporaryFolder, choose_temporary_folder};
+    use bun_sys::windows::private_folder::{
+        TemporaryFolder, TemporaryFolderKind, choose_temporary_folder,
+    };
 
     #[cfg(windows)]
     static TEMP_DIR_OF_PLATFORM: std::sync::OnceLock<TemporaryFolder> = std::sync::OnceLock::new();
@@ -1353,7 +1355,7 @@ pub mod fs {
         /// Whether no other user can put anything in `tmpdir_path`.
         #[cfg(windows)]
         pub fn is_tmpdir_closed() -> bool {
-            Self::choose_tmpdir().is_closed
+            Self::choose_tmpdir().kind != TemporaryFolderKind::Shared
         }
 
         /// The same for a non-empty `BUN_TMPDIR`, falling back to `platform_temp_dir`.
@@ -1381,7 +1383,7 @@ pub mod fs {
         /// because Windows leaves a renamed file the access list that it has.
         pub fn staging_dir() -> Option<&'static [u8]> {
             #[cfg(windows)]
-            if !Self::choose_tmpdir().is_preferred {
+            if Self::choose_tmpdir().kind == TemporaryFolderKind::Own {
                 return None;
             }
             let dir = Self::get_default_temp_dir();

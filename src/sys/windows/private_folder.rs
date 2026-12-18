@@ -481,10 +481,17 @@ pub fn is_folder_as_closed_as(file: &[u8]) -> bool {
 
 pub struct TemporaryFolder {
     pub path: Vec<u8>,
-    /// Whether it's the one that the environment names.
-    pub is_preferred: bool,
-    /// Whether other users can't put anything in it.
-    pub is_closed: bool,
+    pub kind: TemporaryFolderKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TemporaryFolderKind {
+    /// The one that the environment names. It belongs to this user.
+    Preferred,
+    /// Another one, which belongs to this user.
+    Own,
+    /// The one that the environment names, for want of one that is known to belong to this user.
+    Shared,
 }
 
 /// `preferred` if no other user can write to it or replace it. Otherwise the one that Windows has for this user, whatever the
@@ -492,8 +499,7 @@ pub struct TemporaryFolder {
 pub fn choose_temporary_folder(preferred: &[u8]) -> TemporaryFolder {
     choose(preferred).unwrap_or_else(|| TemporaryFolder {
         path: preferred.to_vec(),
-        is_preferred: true,
-        is_closed: false,
+        kind: TemporaryFolderKind::Shared,
     })
 }
 
@@ -513,8 +519,7 @@ fn choose(preferred: &[u8]) -> Option<TemporaryFolder> {
                 true => preferred.to_vec(),
                 false => folder.path.clone(),
             },
-            is_preferred: true,
-            is_closed: true,
+            kind: TemporaryFolderKind::Preferred,
         });
     }
     let own = match &user.container {
@@ -526,8 +531,7 @@ fn choose(preferred: &[u8]) -> Option<TemporaryFolder> {
     if let Some(folder) = own {
         return Some(TemporaryFolder {
             path: folder.path,
-            is_preferred: false,
-            is_closed: true,
+            kind: TemporaryFolderKind::Own,
         });
     }
     let name = format!(
@@ -538,8 +542,7 @@ fn choose(preferred: &[u8]) -> Option<TemporaryFolder> {
     let folder = user.make_private(&found?.join(&name), win32::FILE_CREATE)?;
     Some(TemporaryFolder {
         path: folder.hold(),
-        is_preferred: false,
-        is_closed: true,
+        kind: TemporaryFolderKind::Own,
     })
 }
 

@@ -6177,37 +6177,21 @@ impl NodeFS {
     }
 
     /// Appends entries of the directory of `cursor` from where it is, as far as `limit` goes. The cursor keeps what the OS gave beyond that. An error leaves what was listed before it in `entries`.
-    pub(crate) fn list_entries<T: ReaddirEntry>(
+    pub(crate) fn list_entries<T: ReaddirEntry, L: ListLimit>(
         cursor: &mut DirIterator::WrappedIterator,
         origin: &ListOrigin<'_>,
-        limit: ListLimit,
+        limit: &mut L,
         entries: &mut Vec<T>,
     ) -> Maybe<Listed> {
         let fd = cursor.dir();
-        let (mut room, mut directories, stops_at_refill) = match limit {
-            ListLimit::None => (usize::MAX, usize::MAX, false),
-            ListLimit::Entries(count) => (count, usize::MAX, false),
-            ListLimit::Refill {
-                entries,
-                directories,
-            } => (entries, directories, true),
-        };
-        let mut listed_any = false;
         let mut dirent_path = BunString::DEAD;
 
-        while room > 0 {
-            // A listing that stops at a refill asks the OS once more only to learn whether the directory has ended, and stops with the first entry of that read.
-            let asks_os = stops_at_refill && !cursor.has_buffered();
+        while limit.admits(cursor) {
             let current = match cursor.next() {
                 Err(err) => return Err(err.with_path(origin.path)),
                 Ok(None) => return Ok(Listed::Ended),
                 Ok(Some(ent)) => ent,
             };
-            room -= 1;
-            if asks_os && listed_any {
-                room = 0;
-            }
-            listed_any = true;
 
             // On filesystems that return DT_UNKNOWN (e.g. FUSE, bind mounts),
             // fall back to lstat to determine the real file kind. NTFS never returns it.
@@ -6220,12 +6204,7 @@ impl NodeFS {
                 }
                 kind => kind,
             };
-            if kind == sys::FileKind::Directory {
-                directories -= 1;
-                if directories == 0 {
-                    room = 0;
-                }
-            }
+            limit.took(kind);
 
             // On Windows, String and Dirent results are made from the UTF-16 names.
             #[cfg(windows)]
@@ -6585,7 +6564,7 @@ impl NodeFS {
         };
         let mut cursor = DirIterator::iterate(dir.fd());
         let mut entries: Vec<T> = Vec::new();
-        Self::list_entries::<T>(&mut cursor, &origin, ListLimit::None, &mut entries)?;
+        Self::list_entries::<T, _>(&mut cursor, &origin, &mut Unlimited, &mut entries)?;
         Ok(T::into_readdir(entries))
     }
 
@@ -6754,15 +6733,15 @@ impl NodeFS {
                     parent: written,
                     encoding: args.encoding,
                 };
-                let limit = match (args.buffer_size, flavor) {
-                    (Some(count), _) => ListLimit::Entries(count),
-                    (None, Flavor::Sync) => ListLimit::Entries(Self::DIR_ENTRIES_PER_SYNC_READ),
-                    (None, Flavor::Async) => ListLimit::Refill {
-                        entries: Self::DIR_ENTRIES_PER_JOB,
-                        directories: Self::DIR_DIRECTORIES_PER_JOB,
-                    },
+                let mut limit = match (args.buffer_size, flavor) {
+                    (Some(count), _) => DirBatch::entries(count),
+                    (None, Flavor::Sync) => DirBatch::entries(Self::DIR_ENTRIES_PER_SYNC_READ),
+                    (None, Flavor::Async) => DirBatch::one_refill(
+                        Self::DIR_ENTRIES_PER_JOB,
+                        Self::DIR_DIRECTORIES_PER_JOB,
+                    ),
                 };
-                match Self::list_entries::<T>(cursor, &origin, limit, &mut entries) {
+                match Self::list_entries::<T, _>(cursor, &origin, &mut limit, &mut entries) {
                     Ok(Listed::More) => false,
                     Ok(Listed::Ended) => true,
                     // The directory was removed since it was opened: it has no more entries, as in node.
@@ -8599,15 +8578,84 @@ pub(crate) struct ListOrigin<'a> {
     pub(crate) encoding: Encoding,
 }
 
-/// How far one listing goes.
-#[derive(Clone, Copy)]
-pub(crate) enum ListLimit {
-    /// To the end of the directory.
-    None,
-    /// At most this many entries.
-    Entries(usize),
-    /// What one read of the OS gave and is not listed yet, or else one more read of it: at most `entries`, and nothing after the last of `directories` folders.
-    Refill { entries: usize, directories: usize },
+/// How far one listing goes. A listing to the end of the directory is compiled without one.
+pub(crate) trait ListLimit {
+    /// Asked before each entry is taken from `cursor`. `false` stops the listing, and the cursor keeps what the OS gave beyond it.
+    fn admits(&mut self, cursor: &DirIterator::WrappedIterator) -> bool;
+    /// Told of each entry that was taken.
+    fn took(&mut self, kind: sys::FileKind);
+}
+
+/// To the end of the directory.
+pub(crate) struct Unlimited;
+
+impl ListLimit for Unlimited {
+    #[inline]
+    fn admits(&mut self, _: &DirIterator::WrappedIterator) -> bool {
+        true
+    }
+    #[inline]
+    fn took(&mut self, _: sys::FileKind) {}
+}
+
+/// One read of an `fs.Dir`.
+pub(crate) struct DirBatch {
+    /// How many entries it still takes.
+    room: usize,
+    /// How many folders it still takes.
+    directories: usize,
+    /// It takes what one read of the OS gave and is not listed yet. It asks the OS once more only to learn whether the directory has ended, and stops with the first entry of that read.
+    stops_at_refill: bool,
+    asks_os: bool,
+    took_any: bool,
+}
+
+impl DirBatch {
+    /// At most `count` entries.
+    pub(crate) fn entries(count: usize) -> Self {
+        Self {
+            room: count,
+            directories: usize::MAX,
+            stops_at_refill: false,
+            asks_os: false,
+            took_any: false,
+        }
+    }
+
+    /// What one read of the OS gave: at most `entries` of it, and nothing after the last of `directories` folders.
+    pub(crate) fn one_refill(entries: usize, directories: usize) -> Self {
+        Self {
+            room: entries,
+            directories,
+            stops_at_refill: true,
+            asks_os: false,
+            took_any: false,
+        }
+    }
+}
+
+impl ListLimit for DirBatch {
+    fn admits(&mut self, cursor: &DirIterator::WrappedIterator) -> bool {
+        if self.room == 0 {
+            return false;
+        }
+        self.asks_os = self.stops_at_refill && !cursor.has_buffered();
+        true
+    }
+
+    fn took(&mut self, kind: sys::FileKind) {
+        self.room -= 1;
+        if self.asks_os && self.took_any {
+            self.room = 0;
+        }
+        self.took_any = true;
+        if kind == sys::FileKind::Directory {
+            self.directories -= 1;
+            if self.directories == 0 {
+                self.room = 0;
+            }
+        }
+    }
 }
 
 /// Where one listing stopped.

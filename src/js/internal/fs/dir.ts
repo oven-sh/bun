@@ -88,7 +88,7 @@ function onOpened(path: PathLike, options: Options, callback: Callback<[Dir]>, e
   else callback(null, new Dir(handle, path, options));
 }
 
-const noEntries: (Entry | null)[] = [];
+const noEntries: Entry[] = [];
 
 class Dir {
   /** What the constructor got. The binding refuses what is not a handle of its own. */
@@ -97,8 +97,8 @@ class Dir {
   #encoding: string | null | undefined;
   #bufferSize: number | undefined;
   #recursive: unknown;
-  /** What one native read answered. #entriesIdx is the next, and stays at the null that ends the directory. */
-  #entries: (Entry | null)[] = noEntries;
+  /** The entries that one native read answered. #entriesIdx is the next. */
+  #entries: Entry[] = noEntries;
   #entriesIdx = 0;
   /** The read that reached the end has closed the directory: the handle holds nothing more. */
   #ended = false;
@@ -148,15 +148,16 @@ class Dir {
     if (this.#closed) throw $ERR_DIR_CLOSED();
     if (this.#pendingCount > 0) throw this.#dirConcurrentError();
 
-    let entries = this.#entries;
-    let index = this.#entriesIdx;
-    while (index === entries.length) {
-      entries = this.#fill(fs.dirReadSync(this.#handle, this.#encoding, this.#bufferSize, this.#recursive));
-      index = 0;
+    for (;;) {
+      const entries = this.#entries;
+      const index = this.#entriesIdx;
+      if (index < entries.length) {
+        this.#entriesIdx = index + 1;
+        return entries[index];
+      }
+      if (this.#ended) return null;
+      this.#fill(fs.dirReadSync(this.#handle, this.#encoding, this.#bufferSize, this.#recursive));
     }
-    const entry = entries[index];
-    if (entry !== null) this.#entriesIdx = index + 1;
-    return entry;
   }
 
   read(cb?: Callback<[entry: Entry | null]>): any {
@@ -179,14 +180,14 @@ class Dir {
     if (this.#closed) throw $ERR_DIR_CLOSED();
     const entries = this.#entries;
     const index = this.#entriesIdx;
-    if (index === entries.length) {
-      return fs
-        .dirRead(this.#handle, this.#encoding, this.#bufferSize, this.#recursive)
-        .then(this.#onEntries.bind(this));
+    if (index < entries.length) {
+      this.#entriesIdx = index + 1;
+      return entries[index];
     }
-    const entry = entries[index];
-    if (entry !== null) this.#entriesIdx = index + 1;
-    return entry;
+    if (this.#ended) return null;
+    return fs
+      .dirRead(this.#handle, this.#encoding, this.#bufferSize, this.#recursive)
+      .then(this.#onEntries.bind(this));
   }
 
   #onEntries(entries: (Entry | null)[]): Entry | null | Promise<Entry | null> {
@@ -194,11 +195,15 @@ class Dir {
     return this.#readOp();
   }
 
+  /** Takes what one native read answered: `null` follows the last entry of the directory. */
   #fill(entries: (Entry | null)[]) {
-    if (entries[entries.length - 1] === null) this.#ended = true;
-    this.#entries = entries;
+    const last = entries.length - 1;
+    if (entries[last] === null) {
+      this.#ended = true;
+      entries.length = last;
+    }
+    this.#entries = entries as Entry[];
     this.#entriesIdx = 0;
-    return entries;
   }
 
   #closeOp() {

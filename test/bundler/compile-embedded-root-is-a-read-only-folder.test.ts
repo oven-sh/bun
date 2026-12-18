@@ -107,6 +107,7 @@ test.concurrent.skipIf(!isWindows)("an embedded file cannot be opened to be dele
       console.log(JSON.stringify({
         open: code(() => fs.closeSync(fs.openSync(asset, flag))),
         readFile: code(() => fs.readFileSync(asset, { flag })),
+        readFileCreating: code(() => fs.readFileSync(asset, { flag: flag | fs.constants.O_CREAT })),
         stillThere: fs.readFileSync(asset, "utf8"),
       }));
     `,
@@ -115,7 +116,7 @@ test.concurrent.skipIf(!isWindows)("an embedded file cannot be opened to be dele
   const build = await runCommand([bunExe(), "build", "--compile", "main.ts", "--outfile", executable], String(dir));
   expect(build).toMatchObject({ exitCode: 0 });
   expect(await runCommand([executable], String(dir))).toEqual({
-    stdout: `{"open":"EROFS","readFile":"EROFS","stillThere":"hello asset"}\n`,
+    stdout: `{"open":"EROFS","readFile":"EROFS","readFileCreating":"EROFS","stillThere":"hello asset"}\n`,
     stderr: "",
     exitCode: 0,
   });

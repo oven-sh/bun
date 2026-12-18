@@ -6333,15 +6333,22 @@ impl NodeFS {
                     read_file_in_graph(graph, path.as_bytes(), args.encoding, string_type)
                 };
 
-                // The read deletes the file, so it is an open for write.
+                // The read deletes the file, so it is an open for write: the graph answers nothing, and what only it holds is read-only.
                 let deletes = deletes_on_close(args.flag.as_int());
-                if deletes && let Some(error) = refuse_open_for_write(p.slice(), args.flag.as_int())
-                {
-                    return Err(error);
+                if deletes {
+                    if let Some(error) = refuse_open_for_write(p.slice(), args.flag.as_int()) {
+                        return Err(error);
+                    }
+                    if is_embedded_source_file(path.as_bytes()) && !sys::exists(path.as_bytes()) {
+                        let error = sys::Error::from_code(E::EROFS, sys::Tag::open);
+                        return Err(error.with_path(p.slice()));
+                    }
                 }
 
                 // A flag that creates the file would put on the disk what only the graph has.
-                let graph_in_front = if (args.flag.as_int() & sys::O::CREAT) != 0 {
+                let graph_in_front = if deletes {
+                    None
+                } else if (args.flag.as_int() & sys::O::CREAT) != 0 {
                     standalone_module_graph()
                 } else {
                     graph_before_disk(path.as_bytes())
@@ -6355,16 +6362,9 @@ impl NodeFS {
                     args.flag.as_int() | sys::O::NOCTTY,
                     DEFAULT_PERMISSION,
                 ) {
-                    Err(err)
-                        if deletes
-                            && is_missing_error(&err)
-                            && is_embedded_source_file(path.as_bytes()) =>
-                    {
-                        let error = sys::Error::from_code(E::EROFS, sys::Tag::open);
-                        return Err(error.with_path(p.slice()));
-                    }
                     Err(err) => {
-                        if let Some(result) = graph_after_disk(path.as_bytes()).and_then(read_in) {
+                        let graph = graph_after_disk(path.as_bytes()).filter(|_| !deletes);
+                        if let Some(result) = graph.and_then(read_in) {
                             return result;
                         }
                         return Err(err.with_path(p.slice()));

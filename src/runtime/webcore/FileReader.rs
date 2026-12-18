@@ -38,6 +38,10 @@ pub struct FileReader {
     pub(crate) start_offset: Option<usize>,
     /// Length of the slice window at `start_offset`; the reader is limited to it when it is started and ends the stream there. Read-only after init.
     pub(crate) max_size: Option<usize>,
+    /// `Blob::is_file_slice` of the blob that this reads.
+    pub(crate) is_file_slice: bool,
+    /// Bytes in front of `start_offset` that a native sink still has to skip: a pipe cannot seek.
+    pub(crate) bytes_to_skip: Cell<usize>,
     pub(crate) flow: Cell<Flow>,
     /// Held while a read can complete from the event loop, until the reader is done.
     pub(crate) io_ref: Cell<Option<NativeRef<FileReader>>>,
@@ -64,6 +68,8 @@ impl Default for FileReader {
             pending_value: Strong::empty(),
             start_offset: None,
             max_size: None,
+            is_file_slice: false,
+            bytes_to_skip: Cell::new(0),
             flow: Cell::new(Flow::NotStarted),
             io_ref: Cell::new(None),
             // Sentinel only; never dispatched (callers must overwrite before use).
@@ -325,7 +331,14 @@ impl FileReader {
             if pollable {
                 self.io_ref.set(Some(self.ref_guard()));
             }
-            self.reader.set_limit(self.max_size);
+            if self.bytes_to_skip.get() > 0
+                && sys::fstat(file.fd()).is_ok_and(|stat| sys::S::ISREG(stat.st_mode as _))
+            {
+                self.bytes_to_skip.set(0);
+            }
+            let limit = self.max_size;
+            self.reader
+                .set_limit(limit.map(|limit| limit.saturating_add(self.bytes_to_skip.get())));
             let (event_loop, fd) = (self.event_loop_ctx(), file.into());
             let start_result = if let Some(offset) = self.start_offset {
                 self.reader
@@ -416,6 +429,7 @@ impl FileReader {
             return None;
         }
         self.global_this.set(global.into());
+        self.bytes_to_skip.set(self.start_offset.unwrap_or(0));
         match self.on_start() {
             streams::Start::Ready | streams::Start::Empty | streams::Start::ChunkSize(_) => None,
             other => Some(other),
@@ -542,7 +556,9 @@ impl FileReader {
 
         let sink = self.sink.get();
         if sink.is_some() {
-            self.write_chunk_to_sink(sink, &chunk, has_more)
+            let skipped = self.bytes_to_skip.get().min(chunk.len());
+            self.bytes_to_skip.update(|count| count - skipped);
+            self.write_chunk_to_sink(sink, &chunk[skipped..], has_more)
         } else if self.pending.is_pending() {
             // Pipes may return 0-byte reads short of EOF; keep reading.
             if chunk.is_empty() && state == ReadState::Drained {

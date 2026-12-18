@@ -18,6 +18,7 @@ import {
   tmpdirSync,
   withoutAggressiveGC,
 } from "harness";
+import { mkfifo } from "mkfifo";
 import {
   closeSync,
   existsSync,
@@ -28,6 +29,7 @@ import {
   readSync,
   realpathSync,
   rmSync,
+  truncateSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
@@ -356,6 +358,62 @@ for (let [gcTick, label] of [
           try {
             const { stdout } = spawnSync({ cmd, env: bunEnv, stdin: Bun.file(fd).slice(6, 12), stderr: "inherit" });
             expect(stdout.toString()).toBe("     1");
+          } finally {
+            closeSync(fd);
+          }
+        });
+
+        it("of a descriptor, which stays where it is", async () => {
+          using dir = tempDir("spawn-stdin-slice", { "stdin.txt": "0123456789" });
+          const fd = openSync(join(String(dir), "stdin.txt"), "r");
+          try {
+            expect(readSync(fd, Buffer.alloc(2))).toBe(2);
+            await using proc = spawn({ cmd, env: bunEnv, stdin: Bun.file(fd).slice(6), stderr: "inherit" });
+            expect(await proc.stdout.text()).toBe("6789");
+            const rest = Buffer.alloc(8);
+            expect([readSync(fd, rest), rest.toString()]).toEqual([8, "23456789"]);
+          } finally {
+            closeSync(fd);
+          }
+        });
+
+        // Windows fills what is skipped with zeros on disk.
+        it.skipIf(isWindows)("without an end, of a file larger than memory", async () => {
+          using dir = tempDir("spawn-stdin-slice", { "stdin.txt": "" });
+          const path = join(String(dir), "stdin.txt");
+          const start = 2 ** 20;
+          truncateSync(path, 2 ** 42);
+          const fd = openSync(path, "r+");
+          writeSync(fd, "here", start);
+          closeSync(fd);
+          const cmd = [
+            bunExe(),
+            "-e",
+            "const b = Buffer.alloc(4); require('fs').readSync(0, b); process.stdout.write(b)",
+          ];
+          const part = () => Bun.file(path).slice(start);
+          await using proc = spawn({ cmd, env: bunEnv, stdin: part(), stderr: "inherit" });
+          const { stdout } = spawnSync({ cmd, env: bunEnv, stdin: part(), stderr: "inherit" });
+          expect([await proc.stdout.text(), stdout.toString()]).toEqual(["here", "here"]);
+        });
+
+        it.skipIf(isWindows)("of a pipe that stays open", async () => {
+          using dir = tempDir("spawn-stdin-slice", {});
+          const path = join(String(dir), "fifo");
+          mkfifo(path);
+          const fd = openSync(path, "r+");
+          try {
+            await using proc = spawn({ cmd, env: bunEnv, stdin: Bun.file(path).slice(4, 8), stderr: "inherit" });
+            // Nothing is there to read yet.
+            await Bun.sleep(1);
+            writeSync(fd, "01");
+            await Bun.sleep(1);
+            writeSync(fd, "23456789");
+            expect(await proc.stdout.text()).toBe("4567");
+            // The first one left "89".
+            writeSync(fd, "0123456789");
+            const { stdout } = spawnSync({ cmd, env: bunEnv, stdin: Bun.file(path).slice(4, 8), stderr: "inherit" });
+            expect(stdout.toString()).toBe("2345");
           } finally {
             closeSync(fd);
           }

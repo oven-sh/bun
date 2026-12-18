@@ -278,11 +278,6 @@ impl CopyFile {
                 let _ = bun_sys::preallocate_file(dest.native(), 0, max_length as i64);
             }
         }
-        if self.offset > 0 {
-            // A pipe cannot seek, and is read anyway.
-            let _ = bun_sys::set_file_offset(src, self.offset);
-        }
-
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             use bun_sys::S::{ISCHR, ISFIFO, ISREG, ISSOCK};
@@ -298,11 +293,13 @@ impl CopyFile {
             } else {
                 return Err(unsupported_non_regular_file_error());
             };
+            seek_or_skip(src, self.offset)?;
             Ok(self.copy_in_kernel(syscall, src, dest, max_length)?)
         }
 
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         {
+            seek_or_skip(src, self.offset)?;
             let mut copied = 0;
             // The other ways read the source from its start to its end, and fcopyfile() cuts the destination to the size of the
             // source. /dev/stdout keeps what it holds when it is opened.
@@ -425,6 +422,29 @@ fn clear_append(fd: Fd) -> bool {
 fn read_write_loop(src: Fd, dest: Fd, size: usize, total: &mut u64) -> bun_sys::Result<()> {
     let no_path = bun_core::ZStr::EMPTY;
     node_fs::NodeFS::copy_file_using_read_write_loop(no_path, no_path, src, dest, size, total)
+}
+
+/// A pipe cannot seek: the bytes in front of `offset` are read and dropped.
+fn seek_or_skip(src: Fd, offset: SizeType) -> bun_sys::Result<()> {
+    if offset > 0 && bun_sys::set_file_offset(src, offset).is_err() {
+        return skip_bytes(src, offset);
+    }
+    Ok(())
+}
+
+#[inline(never)] // 64 KB stack buffer
+fn skip_bytes(src: Fd, count: SizeType) -> bun_sys::Result<()> {
+    let mut stack_buf = [const { core::mem::MaybeUninit::uninit() }; 64 * 1024];
+    let mut remaining = count;
+    while remaining > 0 {
+        let want = (stack_buf.len() as SizeType).min(remaining) as usize;
+        let mut buf = bun_core::vec::BorrowedBuf::from(&mut stack_buf[..want]);
+        match bun_sys::read_buf(src, buf.unfilled())? {
+            0 => break,
+            amt => remaining -= amt as SizeType,
+        }
+    }
+    Ok(())
 }
 
 #[inline(never)] // 64 KB stack buffer

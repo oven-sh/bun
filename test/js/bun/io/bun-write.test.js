@@ -427,6 +427,33 @@ const IS_UV_FS_COPYFILE_DISABLED =
     });
   });
 
+  describe("a file that has grown since its size was asked for", () => {
+    it.each([
+      ["a whole file", file => file, "0123456789"],
+      ["a clone of a whole file", structuredClone, "0123456789"],
+      ["a slice up to the size it had", file => file.slice(0, 4), "0123"],
+      ["a clone of that slice", file => structuredClone(file.slice(0, 4)), "0123"],
+      ["a slice without an end", file => file.slice(1), "123"],
+      ["a clone of that slice", file => structuredClone(file.slice(1)), "123"],
+    ])("%s", async (_, partOf, expected) => {
+      using dir = tempDir("bun-write-grown-source", { source: "0123" });
+      const [source, target] = ["source", "target"].map(name => join(String(dir), name));
+      const file = Bun.file(source);
+      expect([await file.exists(), file.size]).toEqual([true, 4]);
+      const part = partOf(file);
+      fs.appendFileSync(source, "456789");
+      expect(await Bun.write(target, part)).toBe(expected.length);
+      expect(fs.readFileSync(target, "utf8")).toBe(expected);
+    });
+
+    it("the size of a slice that ends behind the file", () => {
+      using dir = tempDir("bun-file-slice-size", { source: "0123456789" });
+      const file = Bun.file(join(String(dir), "source"));
+      expect(file.lastModified).toBeGreaterThan(0);
+      expect([file.slice(0, 1000).size, file.slice(4, 1000).size, file.slice(0, 4).size]).toEqual([10, 6, 4]);
+    });
+  });
+
   describe("a file onto itself", () => {
     const makeBytes = size => Buffer.alloc(size, Buffer.from(Array.from({ length: 251 }, (_, i) => i)));
     const names = {
@@ -465,6 +492,7 @@ const IS_UV_FS_COPYFILE_DISABLED =
       ["behind the slice", "r+", 10, 1_000],
       ["in front of the slice", "r+", 1_000, 10],
       ["the end of the file", "a", 1_000, 5_000_000],
+      ["the end of the file", "r+", 1_000, 5_000_000],
     ])("through a descriptor, which keeps what it doesn't write: %s", async (_, flags, start, target) => {
       using dir = tempDir("bun-write-onto-itself-fd", {});
       const source = join(String(dir), "source");
@@ -480,6 +508,18 @@ const IS_UV_FS_COPYFILE_DISABLED =
         fs.closeSync(fd);
       }
       expect(fs.readFileSync(source).equals(expected)).toBe(true);
+    });
+
+    it("through a descriptor, an empty one", async () => {
+      using dir = tempDir("bun-write-onto-itself-empty", { source: "" });
+      const source = join(String(dir), "source");
+      const fd = fs.openSync(source, "r+");
+      try {
+        expect(await Bun.write(Bun.file(fd), Bun.file(source).slice(10))).toBe(0);
+      } finally {
+        fs.closeSync(fd);
+      }
+      expect(fs.statSync(source).size).toBe(0);
     });
   });
 
@@ -557,6 +597,8 @@ const IS_UV_FS_COPYFILE_DISABLED =
         fs.writeSync(fd, "0123456789");
         expect(await Bun.write(target, Bun.file(fifo).slice(0, 4))).toBe(4);
         expect(fs.readFileSync(target, "utf8")).toBe("0123");
+        expect(await Bun.write(target, Bun.file(fifo).slice(2, 5))).toBe(3);
+        expect(fs.readFileSync(target, "utf8")).toBe("678");
       } finally {
         fs.closeSync(fd);
       }

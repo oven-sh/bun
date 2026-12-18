@@ -346,16 +346,22 @@ impl Transfer {
         const CHUNK_SIZE: SizeType = 256 * 1024;
         const MAX_SECTOR_SIZE: SizeType = 4096;
         let limit = match self.source_size {
+            0 if self.is_same_file => 0,
             0 => self.max_length,
             size => size.saturating_sub(self.offset).min(self.max_length),
         };
-        // Only a move towards the end of the file overwrites parts that have not been read. The caller's file may be at any position.
-        let is_behind_source = || {
+        // Only a move towards the end of the file overwrites parts that have not been read. The caller's file may be at any position,
+        // and reading moves it if it's both the source and the destination.
+        let overwrites_source = || {
             let target = sys::lseek(self.destination.fd(), 0, libc::SEEK_CUR);
-            !self.source.is_borrowed() && target.is_ok_and(|target| target as u64 <= self.offset)
+            self.source.is_borrowed()
+                || target.map_or(true, |target| {
+                    let target = target as u64;
+                    self.offset < target && target < self.offset + limit
+                })
         };
         let reads_all_first =
-            self.is_same_file && self.destination.is_borrowed() && !is_behind_source();
+            self.is_same_file && self.destination.is_borrowed() && overwrites_source();
         let chunk_size = match reads_all_first {
             true => limit,
             false => limit.min(CHUNK_SIZE),

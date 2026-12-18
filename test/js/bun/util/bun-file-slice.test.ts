@@ -371,6 +371,46 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
     expect(await get()).toBe('<p a="b">much longer than it was</p>');
   });
 
+  describe("and it's a response with status 200 if the file has grown", () => {
+    const bodyOfRequest = (file: Bun.BunFile) => new Request("http://a", { method: "POST", body: file }).body;
+    const responses: Record<string, (file: Bun.BunFile, init?: ResponseInit) => Response> = {
+      "file.stream()": (file, init) => new Response(file.stream(), init),
+      "Response.body": (file, init) => new Response(new Response(file).body, init),
+      "a clone": (file, init) => new Response(file.stream(), init).clone(),
+      "the body of a Request": (file, init) => new Response(bodyOfRequest(file), init),
+    };
+    it.each(Object.keys(responses))("%s", async name => {
+      using dir = tempDir("bun-file-grown", { source: "0123456789" });
+      const path = join(String(dir), "source");
+      const file = Bun.file(path);
+      expect(file.size).toBe(10);
+      appendFileSync(path, "abc");
+      await using server = Bun.serve({
+        port: 0,
+        routes: {
+          "/plain": () => responses[name](file),
+          "/headers": () => responses[name](file, { headers: { "X-Name": name } }),
+        },
+      });
+      const requests: RequestInit[] = [{}, { method: "HEAD" }, { headers: { Range: "bytes=2-4" } }];
+      for (const route of ["/plain", "/headers"]) {
+        for (const init of requests) {
+          const response = await fetch(new URL(route, server.url), init);
+          const range = response.headers.get("content-range");
+          const length = response.headers.get("content-length");
+          expect({ route, init, status: response.status, range, length, text: await response.text() }).toEqual({
+            route,
+            init,
+            status: 200,
+            range: null,
+            length: "10",
+            text: init.method === "HEAD" ? "" : "0123456789",
+          });
+        }
+      }
+    });
+  });
+
   it("a stream is followed if nobody has asked", async () => {
     using dir = tempDir("bun-file-grows", {});
     const path = join(String(dir), "source");

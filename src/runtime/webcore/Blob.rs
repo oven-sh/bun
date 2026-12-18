@@ -4474,8 +4474,15 @@ pub(crate) fn part_for_child(
     if flavor == Flavor::Async {
         return Some(Ok(PartForChild::Stream));
     }
-    if size_of_regular_file(&stat).is_some() {
-        return Some(read_part(file.pathlike.clone(), offset, size).map(PartForChild::Bytes));
+    if let Some(size_of_file) = size_of_regular_file(&stat) {
+        let read = match &file.pathlike {
+            // A file that reports no size, as in /proc, is read to its end.
+            PathOrFileDescriptor::Fd(fd) if size_of_file > 0 => {
+                read_at(*fd, offset, size.min(size_of_file.saturating_sub(offset)))
+            }
+            pathlike => read_part(pathlike.clone(), offset, size),
+        };
+        return Some(read.map(PartForChild::Bytes));
     }
     // A pipe cannot seek.
     Some(if is_open_ended(blob) {
@@ -4503,6 +4510,25 @@ fn read_part(
     };
     let read = fs::NodeFS::default().read_file(&args, fs::Flavor::Sync)?;
     Ok(read.slice().to_vec())
+}
+
+/// Leaves the position of `fd` as it is.
+fn read_at(fd: Fd, offset: SizeType, size: SizeType) -> bun_sys::Result<Vec<u8>> {
+    let size = size as usize;
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(size).is_err() {
+        return Err(bun_sys::Error::oom().with_fd(fd));
+    }
+    while bytes.len() < size {
+        let (position, rest) = (offset as i64 + bytes.len() as i64, size - bytes.len());
+        let count = bun_core::vec::append_with(&mut bytes, rest, |spare| {
+            bun_sys::pread_buf(fd, spare, position)
+        })?;
+        if count == 0 {
+            break;
+        }
+    }
+    Ok(bytes)
 }
 
 /// Reads and drops the first `count` bytes. The writer may never close the pipe, so the child gets it and not its bytes.

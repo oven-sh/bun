@@ -356,8 +356,16 @@ for (let [gcTick, label] of [
           using dir = tempDir("spawn-stdin-slice", { "stdin.txt": text });
           const fd = openSync(join(String(dir), "stdin.txt"), "r");
           try {
-            const { stdout } = spawnSync({ cmd, env: bunEnv, stdin: Bun.file(fd).slice(6, 12), stderr: "inherit" });
-            expect(stdout.toString()).toBe("     1");
+            const read = (start: number, end: number) => {
+              const stdin = Bun.file(fd).slice(start, end);
+              return spawnSync({ cmd, env: bunEnv, stdin, stderr: "inherit" }).stdout.toString();
+            };
+            expect(read(6, 12)).toBe("     1");
+            // Where the descriptor stands has no meaning for a slice, and it stays there.
+            expect(readSync(fd, Buffer.alloc(9))).toBe(9);
+            expect([read(0, 6), read(6, 12)]).toEqual(["     0", "     1"]);
+            const next = Buffer.alloc(3);
+            expect([readSync(fd, next), next.toString()]).toEqual([3, "  1"]);
           } finally {
             closeSync(fd);
           }

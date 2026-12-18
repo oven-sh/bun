@@ -81,6 +81,98 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.concurrent.each([
+    ["useDefineForClassFields: false", { useDefineForClassFields: false }, ""],
+    ["experimentalDecorators", { experimentalDecorators: true }, "@dec"],
+  ])("%s: a field does not read the constructor's variables", async (_, compilerOptions, decorator) => {
+    using dir = tempDir("udfcf-shadowed", {
+      "tsconfig.json": JSON.stringify({ compilerOptions }),
+      "index.ts": `
+        function dec(..._: any[]) {}
+        function value() { return "outer"; }
+        let key = "k";
+        key += "1";
+        class C {
+          ${decorator} field = value();
+          constructor(public value: any) {}
+        }
+        class WithKey {
+          ${decorator} [(() => key)()] = value();
+          constructor(public value: any, key: string) {
+            this[key] = value;
+          }
+        }
+        class WithFoldedKey {
+          ${decorator} [true ? key : "k3"] = value();
+          constructor(key: string) {}
+        }
+        namespace N {
+          export const inner = [value()];
+          export class InNamespace {
+            ${decorator} field = inner;
+            constructor(N: any) {}
+          }
+        }
+        console.log(JSON.stringify([new C("own"), new WithKey("own", "k2"), new WithFoldedKey("k2"), new N.InNamespace("own")]));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await run(String(dir));
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual([
+      { field: "outer", value: "own" },
+      { k1: "outer", value: "own", k2: "own" },
+      { k1: "outer" },
+      { field: ["outer"] },
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent.each([
+    ["useDefineForClassFields: false", { useDefineForClassFields: false }, ""],
+    ["experimentalDecorators", { experimentalDecorators: true }, "@dec"],
+  ])("%s: super() can return the same object again", async (_, compilerOptions, decorator) => {
+    using dir = tempDir("udfcf-same-object", {
+      "tsconfig.json": JSON.stringify({ compilerOptions }),
+      "index.ts": `
+        function dec(..._: any[]) {}
+        let value = ["outer"], only: any;
+        class Base { constructor() { return (only ??= this); } }
+        class Shadowed extends Base {
+          ${decorator} field = value;
+          constructor(value: string) { super(); }
+        }
+        new Shadowed("own");
+        console.log(JSON.stringify(new Shadowed("own")), Reflect.ownKeys(Shadowed.prototype));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await run(String(dir));
+    expect(stderr).toBe("");
+    expect(stdout).toBe('{"field":["outer"]} [ "constructor" ]\n');
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("a constructor keeps its `arguments` if the key of a decorated field uses that name", async () => {
+    using dir = tempDir("udfcf-arguments", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { experimentalDecorators: true } }),
+      "index.ts": `
+        function dec(..._: any[]) {}
+        function make(_key: string) {
+          class C {
+            [key: string]: any;
+            @dec [arguments[0]] = 1;
+            constructor(..._args: any[]) { this.count = arguments.length; }
+          }
+          return new C("k", 2);
+        }
+        console.log(JSON.stringify(make("k")));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await run(String(dir));
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual({ k: 1, count: 2 });
+    expect(exitCode).toBe(0);
+  });
+
   test.concurrent("false: synthesizes constructor when none is declared", async () => {
     using dir = tempDir("udfcf-synth", {
       "tsconfig.json": JSON.stringify({ compilerOptions: { useDefineForClassFields: false } }),

@@ -177,6 +177,25 @@ function isBeforeBinding(use: Node, id: Node) {
     if (n.parent.left === n && n.end <= use.start && use.end <= n.parent.end) return true;
   return false;
 }
+/** The position that no path through `n` gets past unless `super()` has returned, if there is one. */
+export function afterSuper(n: Node): number | undefined {
+  switch (n?.type) {
+    case "CallExpression":
+      return n.callee.type === "Super" ? n.end : undefined;
+    case "ExpressionStatement":
+      return afterSuper(n.expression);
+    case "BlockStatement":
+    case "SequenceExpression":
+      for (const part of n.body ?? n.expressions) {
+        const at = afterSuper(part);
+        if (at !== undefined) return at;
+      }
+      return;
+    case "IfStatement":
+    case "ConditionalExpression":
+      return afterSuper(n.test) ?? (afterSuper(n.consequent) && afterSuper(n.alternate));
+  }
+}
 export const privateMembers = (n: Node, isStatic?: boolean): Node[] =>
   n.body.body.filter((m: Node) => m.key?.type === "PrivateIdentifier" && m.static === (isStatic ?? m.static));
 export const PRIVATE = HIDDEN + "private";
@@ -362,15 +381,8 @@ export function resolve(program: Node, prelude: boolean, open = false, topLevel?
     }
     visit(ctor, scope);
     n.ctor = Object.assign(ctor.fn, { classNode: n, name: inferredName(n, prelude) });
-    // Without any `super()`, it never has a value.
     const receiver = ctor.fn.scope.parent.vars.get("this");
-    if (
-      open &&
-      n.superClass &&
-      !prelude &&
-      !contains(ctor, c => c.callee?.type === "Super" || c.callee?.name === "eval")
-    )
-      receiver.ready = ctor.end;
+    if (open && n.superClass && !prelude) receiver.ready = Math.max(receiver.ready, afterSuper(ctor.body) ?? ctor.end);
     for (const m of members) {
       if (m.kind === "constructor") continue;
       if (m.computed || m.key?.type === "PrivateIdentifier")

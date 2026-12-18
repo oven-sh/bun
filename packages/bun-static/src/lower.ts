@@ -4,6 +4,7 @@ import { isMostlyStatic } from "./library";
 import { placeAt, Placer, places, START } from "./places";
 import type { Fn, Node, PrivateName, Scope, Var } from "./scope";
 import {
+  afterSuper,
   awaitsIn,
   brandOf,
   children,
@@ -165,7 +166,7 @@ const spreadsIntoCall = (n: Node) =>
 const nestingOfSpreads = (n: Node): number =>
   children(n).reduce((most, c) => Math.max(most, nestingOfSpreads(c)), 0) + +!!spreadsIntoCall(n);
 const unbornKey = (fn: Fn) => `${HIDDEN}unborn${fn.id}`;
-/** Whether this `this` is in a closure that a derived constructor calls before `super()`. One that it passes on would pay for the check. */
+/** Whether this `this` is in a closure that a derived constructor calls before `super()` or may make without it. One that it passes on would pay for the check. */
 function mayPrecedeSuper(use: Node) {
   const fn: Fn | undefined = use.v?.fn;
   if (!fn?.classNode?.superClass || fn.prelude) return false;
@@ -175,9 +176,9 @@ function mayPrecedeSuper(use: Node) {
     if (isFunction(n)) closure = n;
   }
   if (!closure) return false;
-  const precedesSuper = (at: number) => !contains(fn.node, n => n.callee?.type === "Super" && n.end <= at);
+  const ready = afterSuper(fn.node.body);
   const mentions: Node[] = closure.parent.id?.v?.refs.map((r: Var["refs"][0]) => r.node) ?? [closure];
-  return precedesSuper(Infinity) || mentions.some(n => n.parent.callee === n && precedesSuper(n.start));
+  return ready === undefined || mentions.some(n => n.parent.callee === n && n.start < ready);
 }
 /** Whether the body of a loop runs at most once. */
 function leavesAtOnce(body: Node) {

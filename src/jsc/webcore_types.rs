@@ -392,11 +392,15 @@ impl Blob {
         self.own_cost() + self.store_cost()
     }
 
-    /// What the store tells the GC, for the JS object that holds this Blob and has `payload`. A JS `Blob`, a
-    /// `Request` and a `Response` can hold one store. The first to do so reports the bytes as allocated. For a heap
-    /// store of [`store::COUNTED_ONCE_MIN`] bytes, all of them publish its key, so the GC counts the bytes while any
-    /// of them lives, once. Of a smaller one each reports what it views, as it does of a file.
-    pub fn report_store(&self, payload: &crate::bindgen::SharedPayload) -> StoreReport {
+    /// What the store tells the GC, for the JS object of `heap` that holds this Blob and has `payload`. A JS `Blob`,
+    /// a `Request` and a `Response` can hold one store. The first of a heap to do so reports the bytes as allocated.
+    /// For a heap store of [`store::COUNTED_ONCE_MIN`] bytes, all of them publish its key, so the GC counts the bytes
+    /// while any of them lives, once. Of a smaller one each reports what it views, as it does of a file.
+    pub fn report_store(
+        &self,
+        payload: &crate::bindgen::SharedPayload,
+        heap: crate::bindgen::HeapId,
+    ) -> StoreReport {
         let Some(store) = self.store() else {
             payload.clear();
             return StoreReport::default();
@@ -409,7 +413,7 @@ impl Blob {
                 allocated: cost,
             };
         };
-        let allocated = if store.claim() { size } else { 0 };
+        let allocated = if store.claim(heap) { size } else { 0 };
         if size < store::COUNTED_ONCE_MIN {
             payload.clear();
             return StoreReport {
@@ -580,8 +584,8 @@ pub mod store {
         ref_count: bun_ptr::ThreadSafeRefCount<Store>,
         pub is_all_ascii: IsAllAscii,
         gc_key: crate::bindgen::SharedPayloadKey,
-        /// A JS object has reported the bytes to a GC as allocated.
-        claimed: AtomicBool,
+        /// The heap that a JS object last reported the bytes to as allocated. 0 for none.
+        heard_by: AtomicU64,
     }
 
     /// Tri-state "are the bytes all ASCII", learned lazily by whichever
@@ -914,7 +918,7 @@ pub mod store {
                 ref_count: bun_ptr::ThreadSafeRefCount::init(),
                 is_all_ascii: IsAllAscii::default(),
                 gc_key: Default::default(),
-                claimed: AtomicBool::new(false),
+                heard_by: AtomicU64::new(0),
             }
         }
 
@@ -955,11 +959,14 @@ pub mod store {
             Some(core::mem::size_of::<Self>() + bytes.stored_name.len() + bytes.len() as usize)
         }
 
-        /// True for the first JS object to hold the store: the GC has not heard of the bytes.
-        pub(super) fn claim(&self) -> bool {
-            !self
-                .claimed
-                .swap(true, core::sync::atomic::Ordering::SeqCst)
+        /// True for the first JS object of `heap` to hold the store: that heap has not heard of the bytes. Also
+        /// true again after an object of another heap got the same answer, so two threads that make holders of
+        /// one store in turn both report it at each turn.
+        pub(super) fn claim(&self, heap: crate::bindgen::HeapId) -> bool {
+            let heap = heap.get();
+            self.heard_by
+                .swap(heap, core::sync::atomic::Ordering::SeqCst)
+                != heap
         }
 
         pub(super) fn gc_key(&self) -> &crate::bindgen::SharedPayloadKey {

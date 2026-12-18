@@ -1161,7 +1161,7 @@ any of the objects lives. The class also has `estimatedSize`, `memoryCost` and `
 | Rust                                                  | Who calls it                                            |
 | ----------------------------------------------------- | ------------------------------------------------------- |
 | `fn shared_payload(&self) -> &bindgen::SharedPayload` | the GC, each time the object is marked                  |
-| `fn size_when_created(&self) -> usize`                | the JavaScript thread, once, when the object is created |
+| `fn size_when_created(&self, heap: HeapId) -> usize`  | the JavaScript thread, once, when the object is created |
 
 A `SharedPayload` is a field of the struct. What owns the bytes has a `bindgen::SharedPayloadKey`, and every object
 that holds the bytes publishes it: `payload.publish(&key, bytes)`. `payload.clear()` says that the object holds no such

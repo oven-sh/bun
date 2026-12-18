@@ -145,6 +145,11 @@ extern "C" JSC::JSGlobalObject* Bun__Bindgen__globalObjectOf(JSC::JSObject* wrap
     return wrapper->globalObject();
 }
 
+extern "C" uint64_t Bun__Bindgen__heapId(JSC::JSGlobalObject* globalObject)
+{
+    return JSC::getVM(globalObject).identifier().toUInt64();
+}
+
 // The payload was written after `finishCreation`: the fence of ~ObjectInitializationScope.
 extern "C" void Bun__Bindgen__notifyInitialized(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell, size_t extraMemorySize)
 {

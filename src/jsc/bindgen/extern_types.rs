@@ -199,6 +199,7 @@ unsafe extern "C" {
         global: *mut JSGlobalObject,
         index: u32,
     ) -> JSValue;
+    pub(super) safe fn Bun__Bindgen__heapId(global: &JSGlobalObject) -> u64;
     pub(super) safe fn Bun__Bindgen__exceptionPresenceMatches(
         global: &JSGlobalObject,
         should_have_exception: bool,

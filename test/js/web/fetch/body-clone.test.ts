@@ -1820,6 +1820,9 @@ describe("the GC counts the bytes that a Blob, a Request and a Response hold onc
       const { edenGC, estimateShallowMemoryUsageOf, heapStats } = require("bun:jsc");
       const size = ${size};
       const bytes = (length = size) => new Uint8Array(length).fill(66);
+      // A body for json() to read: the result is an empty array. What bytes() and text() return is as large as
+      // the body, and the GC counts that too while it lives.
+      const json = () => Object.assign(bytes().fill(32), { 0: 91, [size - 1]: 93 });
       const request = () => new Request("https://example.com", { method: "POST", body: bytes() });
       const times = (count, make) => Array.from({ length: count }, make);
       const live = type => heapStats().objectTypeCounts[type] ?? 0;
@@ -1880,7 +1883,7 @@ describe("the GC counts the bytes that a Blob, a Request and a Response hold onc
 
     test("the clone of a body that was read", async () => {
       const kept =
-        "(async response => { const clone = response.clone(); await response.bytes(); return [clone, response]; })(new Response(bytes()))";
+        "(async response => { const clone = response.clone(); await response.json(); return [clone, response]; })(new Response(json()))";
       const { reported, shallow } = await measure({ kept });
       once(reported);
       expect(shallow[0]).toBeGreaterThanOrEqual(size);
@@ -1958,15 +1961,48 @@ describe("the GC counts the bytes that a Blob, a Request and a Response hold onc
       once(inWorker.reported);
       once(reported);
     });
+
+    // A report of allocated bytes asks for a collection. Nothing holds the small Blobs, so one frees them.
+    test("a thread reports the allocation of bytes that came from another thread, once", async () => {
+      const { collected, made } = await measure({
+        script: `const urls = times(3, () => URL.createObjectURL(new Blob([bytes()])));
+        const worker = new Worker(URL.createObjectURL(new Blob([\`
+          const { heapStats } = require("bun:jsc");
+          const { resolveObjectURL } = require("node:buffer");
+          const live = () => heapStats().objectTypeCounts.Blob ?? 0;
+          Bun.gc(true);
+          for (let i = 0; i < 64; i++) new Blob(["small"]);
+          const before = live();
+          const blobs = \${JSON.stringify(urls)}.map(url => resolveObjectURL(url));
+          // Other threads mark, and the collection ends at an allocation of this one.
+          for (let i = 0; i < 300 && live() >= before; i++) {
+            Bun.sleepSync(10);
+            new Blob(["small"]);
+          }
+          const collected = live() < before;
+          Bun.gc(true);
+          const count = live();
+          for (let i = 0; i < 256; i++) blobs[i % 3].slice();
+          postMessage({ collected, made: live() - count, blobs: blobs.length });
+        \`], { type: "text/javascript" })));
+        const inWorker = await new Promise((resolve, reject) => {
+          worker.onmessage = event => resolve(event.data);
+          worker.onerror = event => reject(new Error(event.message));
+        });
+        console.log(JSON.stringify(inWorker));
+        worker.terminate();`,
+      });
+      expect({ collected, made }).toEqual({ collected: true, made: 256 });
+    });
   });
 
   describe.concurrent("nothing", () => {
     test.each([
       [
         "for a body and its clone once both are read",
-        "(async response => { const clone = response.clone(); await response.bytes(); await clone.bytes(); return [response, clone]; })(new Response(bytes()))",
+        "(async response => { const clone = response.clone(); await response.json(); await clone.json(); return [response, clone]; })(new Response(json()))",
       ],
-      ["for a body that was read", "(async response => (await response.bytes(), [response]))(new Response(bytes()))"],
+      ["for a body that was read", "(async response => (await response.json(), [response]))(new Response(json()))"],
       [
         "for the bytes of a file",
         `(async () => { await Bun.write("big.bin", bytes()); return [new Response(Bun.file("big.bin")), Bun.file("big.bin")]; })()`,

@@ -84,6 +84,11 @@ impl<'a> JsHeap<'a> {
         unsafe { &*core::ptr::from_ref(global).cast() }
     }
 
+    #[inline]
+    pub fn id(&self) -> HeapId {
+        HeapId(extern_types::Bun__Bindgen__heapId(self.global_object()))
+    }
+
     /// Debug check: an empty result means an exception is pending. Any other means none is, except a termination.
     fn exception_presence_matches(&self, should_have_exception: bool) -> bool {
         extern_types::Bun__Bindgen__exceptionPresenceMatches(
@@ -1373,6 +1378,18 @@ impl core::ops::Deref for PinnedBytes {
 }
 
 // ───────────────────────────── classes ─────────────────────────────
+
+/// Which heap an object is in: `JSC::VM::identifier()`, which no two VMs of the process have.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HeapId(u64);
+
+impl HeapId {
+    #[inline]
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
 
 /// Bytes that more than one object can hold, for a class with `sharedPayload`. Every object that holds them publishes
 /// the key of their owner, and a collection counts the bytes for the first of these that it marks. Marking threads

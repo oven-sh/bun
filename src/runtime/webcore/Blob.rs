@@ -335,7 +335,7 @@ pub(crate) trait BlobExt {
     fn shared_payload(&self) -> &bun_jsc::bindgen::SharedPayload;
     /// Runs when the JS object is created: works out what it reports to the GC each time it is marked. Returns
     /// what it reports as allocated.
-    fn size_when_created(&self) -> usize;
+    fn size_when_created(&self, heap: bun_jsc::bindgen::HeapId) -> usize;
     /// A new JS `Blob` (an `S3File` over an S3 store) that owns `self`. `JsClass::to_js` makes no `S3File`.
     fn into_js(self, global_object: &JSGlobalObject) -> JSValue;
     fn find_or_create_file_from_path(
@@ -2233,9 +2233,9 @@ impl BlobExt for Blob {
         &self.shared_payload
     }
 
-    fn size_when_created(&self) -> usize {
+    fn size_when_created(&self, heap: bun_jsc::bindgen::HeapId) -> usize {
         let own = self.own_cost();
-        let store = self.report_store(&self.shared_payload);
+        let store = self.report_store(&self.shared_payload, heap);
         self.reported_estimated_size
             .store(own + store.marked, core::sync::atomic::Ordering::Relaxed);
         own + store.allocated

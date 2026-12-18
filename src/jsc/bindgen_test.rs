@@ -772,7 +772,7 @@ impl TestSharedNote {
     }
 
     pub(crate) fn share<'a>(&self, heap: &JsHeap<'a>) -> JsWrapper<'a, Self> {
-        js_TestSharedNote::create(heap, Self::holding(self.bytes.clone()))
+        js_TestSharedNote::create(heap, Self::holding(Rc::clone(&self.bytes)))
     }
 
     pub(crate) fn estimated_size(&self) -> usize {
@@ -787,7 +787,7 @@ impl TestSharedNote {
         self.bytes.size
     }
 
-    pub(crate) fn size_when_created(&self) -> usize {
+    pub(crate) fn size_when_created(&self, _heap: bindgen::HeapId) -> usize {
         self.payload.publish(&self.bytes.key, self.bytes.size);
         if self.bytes.reported.replace(true) {
             0

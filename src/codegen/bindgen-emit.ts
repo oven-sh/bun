@@ -1090,7 +1090,7 @@ extern "C" void ${classSymbolName(type, "finalize")}(void*);
     .join("")}${
     type.sharedPayload && type.hasOwnStruct
       ? `extern "C" const Bun::Bindgen::SharedPayload* ${symbolName(type, "sharedPayload")}(void*);
-extern "C" size_t ${symbolName(type, "sizeWhenCreated")}(void*);
+extern "C" size_t ${symbolName(type, "sizeWhenCreated")}(void*, uint64_t heap);
 `
       : ""
   }${[
@@ -1243,7 +1243,7 @@ void ${cpp}::finishCreation(JSC::VM& vm)
     Base::finishCreation(vm);
 ${
   type.sharedPayload
-    ? `    vm.heap.reportExtraMemoryAllocated(this, ${symbolName(type, "structSize")} + ${symbolName(type, "sizeWhenCreated")}(m_wrapped));`
+    ? `    vm.heap.reportExtraMemoryAllocated(this, ${symbolName(type, "structSize")} + ${symbolName(type, "sizeWhenCreated")}(m_wrapped, vm.identifier().toUInt64()));`
     : "    vm.heap.reportExtraMemoryAllocated(this, extraMemorySize(m_wrapped));"
 }
 }
@@ -2733,8 +2733,8 @@ pub extern "C" fn ${symbolName(type, "sharedPayload")}(this: &${rustPath}) -> &b
     <${rustTarget}>::shared_payload(this)
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn ${symbolName(type, "sizeWhenCreated")}(this: &${rustPath}) -> usize {
-    <${rustTarget}>::size_when_created(this)
+pub extern "C" fn ${symbolName(type, "sizeWhenCreated")}(this: &${rustPath}, heap: bindgen::HeapId) -> usize {
+    <${rustTarget}>::size_when_created(this, heap)
 }
 `
       : ""

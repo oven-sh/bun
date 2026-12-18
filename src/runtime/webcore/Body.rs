@@ -26,7 +26,7 @@ use bun_jsc::JsCell;
 use bun_jsc::StringJsc as _;
 use bun_jsc::SysErrorJsc as _;
 use bun_jsc::bindgen::JsScope;
-use bun_jsc::bindgen::SharedPayload;
+use bun_jsc::bindgen::{HeapId, JsHeap, SharedPayload};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::webcore_types::BlobInterface;
 use bun_ptr::BackRef;
@@ -1334,10 +1334,10 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
 
     /// Works out what the object reports to the GC each time it is marked, from the body it has now. Returns what a
     /// new JS object reports as allocated.
-    fn size_when_created(&self) -> usize {
+    fn size_when_created(&self, heap: HeapId) -> usize {
         let reported = self.reported_size();
         let body = match self.get_body_value() {
-            Value::Blob(blob) => blob.report_store(&reported.store),
+            Value::Blob(blob) => blob.report_store(&reported.store, heap),
             body => {
                 reported.store.clear();
                 let size = body.estimated_size();
@@ -1352,18 +1352,17 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         rest + body.allocated
     }
 
-    /// For a body that changed under a JS object: after `clone()`, which makes the bytes a store that both bodies
-    /// hold, and after a read, which takes them. The bytes are not new to the GC.
-    fn report_body_change(&self) {
+    /// For a body that changed under its JS object: after `clone()`, which makes the bytes a store that both
+    /// bodies hold, and after a read, which takes them. The bytes are not new to the GC.
+    fn report_body_change(&self, global_this: &JSGlobalObject) {
         let reported = self.reported_size();
-        if self.js_ref().is_none()
-            || (reported.own() <= MIN_REPORTED_CHANGE
-                && !reported.store.is_published()
-                && !matches!(self.get_body_value(), Value::Blob(_)))
+        if reported.own() <= MIN_REPORTED_CHANGE
+            && !reported.store.is_published()
+            && !matches!(self.get_body_value(), Value::Blob(_))
         {
             return;
         }
-        self.size_when_created();
+        self.size_when_created(JsHeap::from_global(global_this).id());
     }
 
     /// Call before a reader spends the body: a used body no longer has the `Content-Type`.
@@ -1484,7 +1483,7 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
             self.sync_body_stream_caches(js_ref, cx.global());
         }
         self.check_body_stream_ref(cx.global());
-        self.report_body_change();
+        self.report_body_change(cx.global());
         Ok(cloned)
     }
 
@@ -1628,7 +1627,7 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         let promise = JSPromise::wrap(global_object, |_| {
             action.convert(self.get_body_value(), content_type, cx)
         });
-        self.report_body_change();
+        self.report_body_change(global_object);
         promise
     }
 

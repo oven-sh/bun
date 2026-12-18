@@ -3668,7 +3668,7 @@ export interface ClassOptions extends ClassTableColumns {
   memoryCost?: boolean;
   /** `fn estimated_size(&self) -> usize`: the same for the GC, whose marking threads call it. For a heap snapshot too, without `memoryCost`. */
   estimatedSize?: boolean;
-  /** `fn shared_payload(&self) -> &bindgen::SharedPayload` and `fn size_when_created(&self) -> usize`: bytes that other objects can hold too, which the GC counts once for all of them. With `estimatedSize`, `memoryCost` and `refCounted`. */
+  /** `fn shared_payload(&self) -> &bindgen::SharedPayload` and `fn size_when_created(&self, heap: bindgen::HeapId) -> usize`: bytes that other objects can hold too, which the GC counts once for all of them. With `estimatedSize`, `memoryCost` and `refCounted`. */
   sharedPayload?: boolean;
   /** Absent: JavaScript cannot construct one, and there is no constructor object. `"illegal"`: there is one, and `new` on it throws `Illegal constructor`. With `webIDL`, several are overloads. */
   construct?: ConstructOptions | readonly ConstructOptions[] | "illegal";

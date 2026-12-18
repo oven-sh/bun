@@ -348,6 +348,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         true
     }
 
+    /// False for a file such as `import "./a.js"; const unused = 1`, which has no part left to print.
     pub(crate) fn contributes_code(&self, source_index: crate::IndexInt) -> bool {
         let parts = &self.graph.ast.items_parts()[source_index as usize];
         let parts_live = &self.graph.parts_live[source_index as usize];
@@ -744,7 +745,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
         compute_cross_chunk_dependencies(self, &mut chunks)?;
 
-        // A file without code was only there to order its chunk. See `Part::keeps_chunk_order`.
+        // `compute_chunks` adds a file such as `const unused = -1n` to a chunk only to order that chunk.
+        // The order is known now, and the metafile must not list the file as an input.
         for chunk in chunks.iter_mut() {
             if self.graph.code_splitting
                 && matches!(chunk.content, crate::chunk::Content::Javascript(_))

@@ -4936,7 +4936,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let mut can_be_removed_if_unused =
                 self.stmts_can_be_removed_if_unused(final_stmts.slice());
 
-            // What only `affects_chunk_order` kept is tree-shaken as it is without splitting.
+            // With splitting, the check above also says no to `const a = -1n` (see `affects_chunk_order`).
+            // Ask again with splitting off, to tell that from a real side effect such as `const a = f()`.
+            // If the answer is now yes, the part is removable and only has to keep the order.
             let mut keeps_chunk_order = false;
             if !can_be_removed_if_unused && self.options.code_splitting {
                 self.options.code_splitting = false;
@@ -5568,13 +5570,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             .then_some(symbol.original_name)
     }
 
-    /// The linker runs a chunk whose parts are all removable in any order. See `Part::keeps_chunk_order`.
+    /// Whether this is top-level code of a split build, where a chunk whose parts are all removable runs last.
+    /// Callers then treat `-1n`, `Symbol()` and the like as side effects. See `Part::keeps_chunk_order`.
     #[inline]
     fn affects_chunk_order(&self) -> bool {
         self.options.code_splitting && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
     }
 
-    /// Of a known global. The others have always run in any order, which programs can depend on too.
+    /// The reads of known globals that Bun 1.4.5 took for side effects: `Math?.PI`, and the names added since.
+    /// `const escape = RegExp.escape` keeps its file in import order. `const keys = Object.keys` never
+    /// did, and must not start to: its whole chunk would move ahead of others.
     fn may_be_polyfilled(&self, dot: &E::Dot) -> bool {
         dot.optional_chain.is_some()
             || matches!(
@@ -5770,6 +5775,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         | js_ast::ExprData::ECommonjsExportIdentifier(_)
                         | js_ast::ExprData::EDot(_)
                 );
+                // `[Symbol["iterator"]]` keeps the chunk order. `[Symbol.iterator]` is a reference, and never did.
                 if !key.is_primitive_literal()
                     && (!self.is_symbol_instance(&key)
                         || (!is_reference && self.affects_chunk_order()))

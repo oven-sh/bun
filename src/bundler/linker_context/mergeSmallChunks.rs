@@ -47,7 +47,8 @@ impl LinkerContext<'_, '_> {
                 && !self.file_keeps_chunk_order(source_index))
     }
 
-    /// See `Part::keeps_chunk_order`. `loading_file_side_effects` does not count this.
+    /// Whether the file has a `Part::keeps_chunk_order` part such as `const a = -1n`, used or not. Like a side
+    /// effect, it does not count in a wrapper or with `"sideEffects": false`. `loading_file_side_effects` ignores it.
     pub(crate) fn file_keeps_chunk_order(&self, source_index: u32) -> bool {
         self.graph.meta.items_flags()[source_index as usize].wrap == WrapKind::None
             && !self.file_has_no_side_effects(source_index)
@@ -1045,6 +1046,7 @@ pub(crate) fn merge_small_chunks(
         // of its live parts run anything at the top level.
         let wrapped = flags[source_index as usize].wrap != WrapKind::None;
         inits.clear();
+        // Folded into another chunk, a file with `const a = -1n` would lose its place.
         let pure = fold_pure
             && !this.file_keeps_chunk_order(source_index)
             && this.loading_file_side_effects(source_index, Some(&mut inits));

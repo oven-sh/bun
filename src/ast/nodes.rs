@@ -1061,7 +1061,10 @@ pub struct Part {
     /// don't have this flag enabled must be included.
     pub can_be_removed_if_unused: bool,
 
-    /// With code splitting, its file runs in import order whether or not this part is removed.
+    /// With code splitting, a chunk without side effects is imported last. Bun 1.4.5 took
+    /// `{ [Symbol.iterator]: f }`, `-1n`, `[...[x]]` and `RegExp.escape` for side effects, so a
+    /// `const saved = setTimeout` in the same file ran before a later import patched it.
+    /// Such a part is removable, but its file still runs in import order, even once it is removed.
     pub keeps_chunk_order: bool,
 
     /// Not removed after all. See `mark_parts_that_order_other_chunks`.

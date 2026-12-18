@@ -392,7 +392,8 @@ pub(crate) fn compute_chunks<'a>(
         }
     }
 
-    // These get no chunk of their own, but they give their place to one that other files make.
+    // A file with only `const unused = -1n` prints nothing, so it gets no chunk of its own. If other files
+    // make the chunk that it would be in, it joins them so that they run in its place. See `Part::keeps_chunk_order`.
     for source_index in files_without_code {
         let i = source_index as usize;
         if this.file_keeps_chunk_order(source_index)

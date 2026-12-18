@@ -29,12 +29,14 @@ pub(crate) fn is_same_file(a: &[u8], b: &[u8]) -> bool {
 }
 
 pub(crate) fn has_contents(path: &Path, contents: &[u8]) -> bool {
+    // Only a regular file is read: opening a FIFO would wait for a writer.
     bun_sys::stat(path)
         .is_ok_and(|it| bun_sys::S::ISREG(it.st_mode as _) && it.st_size as usize == contents.len())
         && bun_sys::File::read_from(bun_sys::Fd::cwd(), path).is_ok_and(|it| it == contents)
 }
 
-/// Where the OS will find `dir`, which may not exist yet. Except on Windows, ".." leaves the target of a link.
+/// Where the OS will find `dir`, which may not exist yet. Except on Windows, ".." leaves the target of a link:
+/// with "link" -> "deploy/current", "link/.." is "deploy".
 pub(crate) fn resolve_output_dir(dir: &[u8]) -> Path {
     if cfg!(windows) || !strings::contains(dir, b"..") {
         return Path::resolve(&[bun_core::top_level_dir(), dir]);
@@ -111,6 +113,7 @@ pub(crate) fn check<'a>(
     let is_in_output_dir = |dir: &[u8]| {
         (real_output_dir.as_ref())
             .and_then(|it| bun_paths::strip_prefix(cached_real_path(dir), it))
+            // `--outdir=.` contains all of "node_modules". `is_any_in_package` covers an output in there.
             .is_some_and(|rest| !is_in_package(rest))
     };
 
@@ -119,7 +122,7 @@ pub(crate) fn check<'a>(
     for input in inputs {
         if let Some(outputs) = by_name.get_mut(&hash_of_name(input.path))
             && let dir = bun_paths::dirname_or_root(input.path)
-            // Saves a `stat` of every "index.js".
+            // Saves a `stat` of every "index.js". An installed "file:." can also be a hard link to the last output.
             && (!is_in_package(dir) || outputs.is_any_in_package || is_in_output_dir(dir))
             && outputs.overwrite(&output_dir, input.path)
             // One file can be several modules.

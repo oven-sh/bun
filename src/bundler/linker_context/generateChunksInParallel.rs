@@ -1476,11 +1476,15 @@ fn check_paths_of_copies(
     let mut output_file_map = StringHashMap::<Option<&options::OutputFile>>::default();
     for chunk in chunks {
         output_file_map.put(&canonical(&chunk.final_rel_path), None);
+        // An executable stores the source map and bytecode with the chunk, not under a path of their own.
+        if c.options.compile_mode.is_executable() {
+            continue;
+        }
         // "a.js" also writes "a.js.map" and "a.js.jsc".
         let has_map = chunk.content.sourcemap(&c.options).has_external_files();
         let has_bytecode = c.options.generate_bytecode_cache && c.chunk_gets_bytecode(chunk);
         for (exists, extension) in [(has_map, ".map"), (has_bytecode, BYTECODE_EXTENSION)] {
-            if exists && !c.options.compile_mode.is_executable() {
+            if exists {
                 let path = [&chunk.final_rel_path[..], extension.as_bytes()].concat();
                 output_file_map.put(&canonical(&path), None);
             }

@@ -192,6 +192,8 @@ The `timeout` of an unref'd child from `node:child_process` is dropped too, so t
 
 A top-level `await` doesn't wait for the unref'd work of a thread that has ended, such as that timeout or that child's exit. If nothing else is left to wait for, the process exits with code 13.
 
+On a Linux without `pidfd_open()`, the process can hang instead. That takes a thread that has used a timer and then awaits a promise that never settles, while the child of another thread is still running.
+
 ### Errors
 
 An exception that `fn` throws, or rejects with, goes to whoever joins the thread. If nobody does, it's an uncaught exception: `process` emits `"uncaughtException"` on the main thread, and without a listener Bun prints the error and exits with code 1. It doesn't wait for a top-level `await` to end, and neither does the unhandled rejection of an `asyncJoin()`, one in the callbacks of a promise that a `Thread` has just settled, or one whose reason is an object that a `Thread` created. Any other unhandled rejection on the main thread is printed, and the exit waits for that `await`. In a `Worker`, the exception is an error of that `Worker`.
@@ -478,7 +480,7 @@ await thread.asyncJoin();
 
 The main thread gets that error from `join()` or `hold()` once every other thread is blocked or only awaits promises. If another thread is stuck in such a `join()` and the main thread has nothing left but to wait for threads, it's an uncaught error, and the threads stay stuck if a listener handles that. The errors of threads that have failed meanwhile are printed first.
 
-Other such cycles hang without an error, because something could still settle the promise. That's the case while a thread that isn't blocked has a timer or a server, while the main thread is idle and there is a signal listener, while a `BroadcastChannel` or a threadsafe `JSCallback` is open, while any child process is running on a Linux without `pidfd_open()`, or while an ended thread has left a pipe or an `AbortSignal.timeout()`. So does a main thread that spins, or that waits in `Atomics.wait()` or a `Condition`'s `wait()`. If a thread has failed behind such a `join()`, Bun prints its error as a warning after 5 seconds.
+Other such cycles hang without an error, because something could still settle the promise. That's the case while a thread that isn't blocked has a timer or a server, while the main thread is idle and there is a signal listener, while a `BroadcastChannel` or a threadsafe `JSCallback` is open, while any child process is running on a Linux without `pidfd_open()`, or while an ended thread has left a running child, a pipe or an `AbortSignal.timeout()`. So does a main thread that spins, or that waits in `Atomics.wait()` or a `Condition`'s `wait()`. If a thread has failed behind such a `join()`, Bun prints its error as a warning after 5 seconds.
 
 Steps that run none of your code wait too: those of `Promise.all()`, `allSettled()`, `any()` and `race()`, and of resolving one promise with another. So a worker that calls `resolve(asyncJob())` and then blocks for its next job leaves the promise pending, without an error. Call `resolve(await asyncJob())`.
 

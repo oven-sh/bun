@@ -2,6 +2,7 @@
 
 import { isMostlyStatic } from "./library";
 import { placeAt, Placer, places, START } from "./places";
+import type { Fn, Node, PrivateName, Scope, Var } from "./scope";
 import {
   awaitsIn,
   brandOf,
@@ -17,13 +18,12 @@ import {
   privateMembers,
   says,
 } from "./scope";
-import type { Fn, Node, PrivateName, Scope, Var } from "./scope";
+import { UNREACHED } from "./signatures";
 import type { Closure, Global, Key, Snapshot } from "./snapshot";
-import { finerNodes, OFFENDER, QUOTES_ACCESS, QUOTES_IN, QUOTES_NOTHING, refusalOf } from "./wording";
 import { liveRegisters, type RegBlock } from "./ssa";
 import { isTable, tableOf } from "./tables";
-import { UNREACHED } from "./signatures";
 import { TYPEOF } from "./types";
+import { finerNodes, OFFENDER, QUOTES_ACCESS, QUOTES_IN, QUOTES_NOTHING, refusalOf } from "./wording";
 
 /** A function, and the build-time closure whose variables it sees as globals. */
 export interface Code {

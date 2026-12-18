@@ -1,37 +1,33 @@
 // Runs the top-level statements that come before the program's first contact with the outside world.
 // What they leave behind is the constant heap that the rest is compiled against.
 
-import { IMPORTS_STREAMS, LOADS_STREAMS } from "./bundle";
-import { ownFile } from "./home";
-import { COMMON_JS_ENTRY } from "./loader";
-import { mayName, renamedFor } from "./open/eval";
-import { parse, statementsOf } from "./parse";
-import { inputsOf, isModuleLevel, postpone, resultsOf } from "./postpone";
 import { edenGC, fullGC } from "bun:jsc";
 import { readFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { types } from "node:util";
 import vm from "node:vm";
+import { IMPORTS_STREAMS, LOADS_STREAMS } from "./bundle";
 import type { Unit } from "./engine";
+import { ownFile } from "./home";
 import {
   casePairs,
   evaluates,
-  TWINS,
   EVALUATOR,
   homesOfOverrides,
   HOST_DATA,
+  MOSTLY_STATIC,
   OPEN_PRELUDE,
   PRELUDE,
-  MOSTLY_STATIC,
   spelledPrelude,
   takesGifts,
+  TWINS,
 } from "./library";
-import { stackMender, UNWRITTEN, type Origins } from "./origins";
-import { EARLY_CLOCK, namesForEngine, rulesOf, Signatures } from "./signatures";
+import { COMMON_JS_ENTRY } from "./loader";
 import { declarationsOf, makerOf, WATCH_FUNCTION } from "./made";
-import { ProgramText } from "./text";
-import { EmbeddedModules } from "./wasm";
-import { conform } from "./wording";
+import { mayName, renamedFor } from "./open/eval";
+import { stackMender, UNWRITTEN, type Origins } from "./origins";
+import { parse, statementsOf } from "./parse";
+import { inputsOf, isModuleLevel, postpone, resultsOf } from "./postpone";
 import {
   awaits,
   boundNames,
@@ -41,6 +37,7 @@ import {
   isClass,
   isFunction,
   isHoistedClass,
+  originalNames,
   prefixOfName,
   privateMembers,
   resolve,
@@ -48,9 +45,12 @@ import {
   type Fn,
   type Node,
   type Var,
-  originalNames,
 } from "./scope";
+import { EARLY_CLOCK, namesForEngine, rulesOf, Signatures } from "./signatures";
+import { ProgramText } from "./text";
 import { MAX_BYTES, MAX_LENGTH } from "./types";
+import { EmbeddedModules } from "./wasm";
+import { conform } from "./wording";
 
 const READS_BYTES =
   /\b(readFile(Sync)?\d*\((?![^\n;()]*(\([^\n()]*\))?[^\n;()]*"utf-?8")|readSync|createReadStream)|\.(bytes|arrayBuffer)\(\)|\bprocess\.stdin\b/;

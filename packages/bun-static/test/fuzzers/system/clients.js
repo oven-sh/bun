@@ -4,14 +4,13 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import zlib from "node:zlib";
-import { root, other } from "../../system/peers/network.json";
+import { other, root } from "../../system/peers/network.json";
 import {
   bytes,
   chance,
   damage,
   data,
   int,
-  junk,
   log,
   main,
   nothing,
@@ -25,7 +24,6 @@ import {
   steps,
   text,
   times,
-  turn,
   wait,
 } from "./kit.js";
 import { FIELDS, listen, message, raw, secured, send } from "./wire.js";

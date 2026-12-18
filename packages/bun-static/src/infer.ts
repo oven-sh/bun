@@ -1,26 +1,26 @@
 // Whole-program type inference. Starts from "nothing runs" and grows until no type changes.
 
 import { types } from "node:util";
+import { admits, ANY_KEY, isFinite, isNumeric, keysOf, type Keys } from "./keys";
 import {
-  awaitedEntries,
   ABOVE,
+  awaitedEntries,
   hasDirective,
   initializesThis,
   isClassKey,
   isVariadic,
-  takesKey,
   Lowering,
   SPREAD,
+  takesKey,
   usesThis,
-  type Code,
   WALKERS,
+  type Code,
 } from "./lower";
-import { admits, ANY_KEY, isFinite, isNumeric, keysOf, type Keys } from "./keys";
 import { COUNT_BYTES, NATIVES } from "./natives";
 import { RUNTIME } from "./runtime";
-import { HIDDEN, isFunction, type Fn, type Node, prefixOfName } from "./scope";
+import { HIDDEN, isFunction, prefixOfName, type Fn, type Node } from "./scope";
 import { functionName, isHidden, MAKER, type Global, type Key, type Snapshot } from "./snapshot";
-import { base, isQuiet, Instr, toSSA, type Block, type RegBlock } from "./ssa";
+import { base, Instr, isQuiet, toSSA, type Block, type RegBlock } from "./ssa";
 import * as T from "./types";
 import { constantOf, filter, instanceOf, isNever, join, make, NEVER, type Type } from "./types";
 import { refusalOfCall } from "./wording";

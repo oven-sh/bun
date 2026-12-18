@@ -10,7 +10,6 @@ import {
   encoding,
   hide,
   int,
-  isWild,
   log,
   main,
   nothing,

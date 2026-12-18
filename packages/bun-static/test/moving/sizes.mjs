@@ -58,7 +58,7 @@ const cases = {
   },
   // The buffers stay young, since marking them costs nothing.
   "buffers in the place of objects"() {
-    for (kept = []; kept.length < 8000; ) kept.push(Array.from({ length: 500 }, (_, n) => ({ n, list: [n] })));
+    for (kept = []; kept.length < 8000;) kept.push(Array.from({ length: 500 }, (_, n) => ({ n, list: [n] })));
     const before = status("VmHWM");
     for (const n of kept.keys()) kept[n] = new Uint8Array(40000).fill(1);
     return peak(1.5 * before);

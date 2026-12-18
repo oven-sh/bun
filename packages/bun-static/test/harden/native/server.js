@@ -18,26 +18,57 @@ const ENCODERS = {
 
 function frameOf(first, payload) {
   const { length } = payload;
-  const size = length < 126 ? [length] : length < 65536 ? [126, length >> 8, length] : [127, 0, 0, 0, 0, length >> 24, length >> 16, length >> 8, length];
+  const size =
+    length < 126
+      ? [length]
+      : length < 65536
+        ? [126, length >> 8, length]
+        : [127, 0, 0, 0, 0, length >> 24, length >> 16, length >> 8, length];
   return Buffer.concat([Buffer.from([first, ...size]), payload]);
 }
 /** A WebSocket that uses what the protocol allows: any terms of compression, fragments, and pings between those. */
 function talk(socket, head, compresses, state) {
   const below = limit => ((state = Math.imul(state + 1, 0x2c1b3c6d)) >>> 9) % limit;
-  const [client, server] = ["client", "server"].map(name => ({ name, forgets: !below(3), windowBits: below(2) ? 15 : 9 + below(6), dictionary: undefined }));
-  const remember = (side, bytes) => side.forgets || (side.dictionary = Buffer.concat([side.dictionary ?? Buffer.alloc(0), bytes]).subarray(-(2 ** side.windowBits)));
-  const terms = [client, server].map(({ name, forgets, windowBits }) => `; ${name}_max_window_bits=${windowBits}${forgets ? `; ${name}_no_context_takeover` : ""}`);
+  const [client, server] = ["client", "server"].map(name => ({
+    name,
+    forgets: !below(3),
+    windowBits: below(2) ? 15 : 9 + below(6),
+    dictionary: undefined,
+  }));
+  const remember = (side, bytes) =>
+    side.forgets ||
+    (side.dictionary = Buffer.concat([side.dictionary ?? Buffer.alloc(0), bytes]).subarray(-(2 ** side.windowBits)));
+  const terms = [client, server].map(
+    ({ name, forgets, windowBits }) =>
+      `; ${name}_max_window_bits=${windowBits}${forgets ? `; ${name}_no_context_takeover` : ""}`,
+  );
   const accept = Bun.SHA1.hash(/key: (\S+)/i.exec(head)[1] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", "base64");
   const extensions = compresses ? `Sec-WebSocket-Extensions: permessage-deflate${terms.join("")}\r\n` : "";
-  socket.write(`HTTP/1.1 101 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${extensions}\r\n`);
+  socket.write(
+    `HTTP/1.1 101 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${extensions}\r\n`,
+  );
   function answer(first, payload) {
     if (first & 8) return (first & 15) === 8 && socket.end(frameOf(first, payload));
-    if (first & 64) remember(client, (payload = zlib.inflateRawSync(Buffer.concat([payload, Buffer.from([0, 0, 255, 255])]), { ...client, ...partly })));
+    if (first & 64)
+      remember(
+        client,
+        (payload = zlib.inflateRawSync(Buffer.concat([payload, Buffer.from([0, 0, 255, 255])]), {
+          ...client,
+          ...partly,
+        })),
+      );
     // A last block ends the stream, and the next message starts another.
     if (((first &= 15), compresses && payload.length && !below(6)))
-      [first, payload, server.dictionary] = [first | 64, Buffer.concat([zlib.deflateRawSync(payload, server), Buffer.alloc(1)])];
+      [first, payload, server.dictionary] = [
+        first | 64,
+        Buffer.concat([zlib.deflateRawSync(payload, server), Buffer.alloc(1)]),
+      ];
     else if (compresses && payload.length && below(4))
-      [first, payload] = [first | 64, zlib.deflateRawSync(payload, { ...server, ...partly, level: below(3) }).subarray(0, -4), remember(server, payload)];
+      [first, payload] = [
+        first | 64,
+        zlib.deflateRawSync(payload, { ...server, ...partly, level: below(3) }).subarray(0, -4),
+        remember(server, payload),
+      ];
     for (; below(2); first = 0) {
       const size = below(3) ? below(payload.length + 1) : [0, 1, 125, 126, 65535, 65536][below(6)];
       (socket.write(frameOf(first, payload.subarray(0, size))), (payload = payload.subarray(size)));
@@ -49,10 +80,16 @@ function talk(socket, head, compresses, state) {
   }
   let [pieces, missing] = [[], 0];
   socket.removeAllListeners("data").on("data", bytes => {
-    for (pieces.push(bytes), missing -= bytes.length; missing <= 0; ) {
+    for (pieces.push(bytes), missing -= bytes.length; missing <= 0;) {
       const all = Buffer.concat(pieces);
       const start = { 254: 8, 255: 14 }[all[1]] ?? 6;
-      const end = start + (all.length < start ? 0 : start === 6 ? all[1] & 127 : all.readUIntBE(start === 8 ? 2 : 6, start === 8 ? 2 : 4));
+      const end =
+        start +
+        (all.length < start
+          ? 0
+          : start === 6
+            ? all[1] & 127
+            : all.readUIntBE(start === 8 ? 2 : 6, start === 8 ? 2 : 4));
       if ((missing = end - all.length) > 0) return;
       pieces = [all.subarray(end)];
       for (let at = start; at < end; at++) all[at] ^= all[start - 4 + ((at - start) & 3)];
@@ -90,13 +127,18 @@ function serve(socket) {
     const frames = [];
     for (let at = 0, most = Math.max(step, body.length >> 7, 1); at < body.length; at += most) {
       const chunk = body.subarray(at, at + most);
-      frames.push(Buffer.from(SIZE_LINES[manner === "odd" ? (step + frames.length) % 5 : 0](chunk.length.toString(16)) + "\r\n"), chunk, Buffer.from("\r\n"));
+      frames.push(
+        Buffer.from(SIZE_LINES[manner === "odd" ? (step + frames.length) % 5 : 0](chunk.length.toString(16)) + "\r\n"),
+        chunk,
+        Buffer.from("\r\n"),
+      );
     }
     const all = Buffer.concat([...frames, Buffer.from("0\r\n\r\n")]);
     const cut = Math.min((step + (step % 11)) % all.length, all.length - 1);
     if (manner === "cut") return socket.end(all.subarray(0, Math.min(cut, all.length - 5)));
     let at = 0;
-    for (let end = cut; end < all.length && end <= cut + (manner === "odd" ? 14 : 0); at = end++) (socket.write(all.subarray(at, end)), await Bun.sleep(1));
+    for (let end = cut; end < all.length && end <= cut + (manner === "odd" ? 14 : 0); at = end++)
+      (socket.write(all.subarray(at, end)), await Bun.sleep(1));
     socket.write(all.subarray(at));
   }
   socket.setNoDelay(true).on("error", () => {});
@@ -107,7 +149,9 @@ function serve(socket) {
       [bytes, head] = [Buffer.from(head.slice(end + 4), "latin1"), head.slice(0, end)];
       const [, manner, encoding, step] = head.split(" ")[1].split("/");
       if (manner === "talk") return talk(socket, head, encoding === "wss", +step);
-      const [length, coding] = ["length", "encoding"].map(name => RegExp(`content-${name}: (\\w+)`, "i").exec(head)?.[1]);
+      const [length, coding] = ["length", "encoding"].map(
+        name => RegExp(`content-${name}: (\\w+)`, "i").exec(head)?.[1],
+      );
       request = { manner, encoding, step: +step, length: +(length ?? 0), decode: DECODERS[coding] };
       if (manner === "early") sendHead("Transfer-Encoding: chunked\r\nConnection: close");
       if (manner === "early" || manner === "slow") (socket.pause(), setTimeout(() => socket.resume(), 40));
@@ -123,7 +167,9 @@ const directory = mkdtempSync(process.cwd() + "/run-");
 const secrets = { key, cert: leaf + middle };
 const echo = socket => socket.on("error", () => {}).pipe(socket);
 const listen = (server, ...place) =>
-  new Promise(resolve => server.listen(...(place.length ? place : [0, "127.0.0.1"]), () => resolve(server.address().port)));
+  new Promise(resolve =>
+    server.listen(...(place.length ? place : [0, "127.0.0.1"]), () => resolve(server.address().port)),
+  );
 const talker = tls =>
   Bun.serve({
     ...{ port: 0, hostname: "127.0.0.1", tls },

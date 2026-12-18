@@ -3,8 +3,8 @@
 import type { Reg } from "../lower";
 import type { Body } from "./bodies";
 import { leafOf, madeBy, Prover, sortOf, Summary, Walk, type Hold } from "./borrows";
-import { flagsOf, numberOfFunction, IS_ASYNC, IS_CLASS, IS_GENERATOR, RUNS_ONCE, type IrInstr } from "./ir";
 import { dropsOf } from "./coroutines";
+import { flagsOf, IS_ASYNC, IS_CLASS, IS_GENERATOR, numberOfFunction, RUNS_ONCE, type IrInstr } from "./ir";
 import { modelsOf } from "./lending";
 import { BOXED, familiesOf, MAX_BOXES, type Depth, type Home, type Kind, type Site } from "./owned";
 import { WALKS } from "./sealed";

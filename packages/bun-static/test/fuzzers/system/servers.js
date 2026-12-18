@@ -5,18 +5,15 @@ import http from "node:http";
 import net from "node:net";
 import {
   bytes,
-  call,
   chance,
   cut,
   data,
-  hide,
   int,
   junk,
   log,
   main,
   nothing,
   odd,
-  one,
   pick,
   pieces,
   rarely,
@@ -27,7 +24,7 @@ import {
   times,
   turn,
 } from "./kit.js";
-import { FIELDS, message, quiet, raw, send } from "./wire.js";
+import { FIELDS, message, quiet, raw } from "./wire.js";
 
 function request() {
   const method = rarely(

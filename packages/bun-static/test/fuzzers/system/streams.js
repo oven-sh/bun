@@ -1,6 +1,6 @@
 // node:stream, its adapters and node:readline. Most of that is Bun's own code, so this tests how it is compiled and what it stands on.
 
-import { createInterface, emitKeypressEvents } from "node:readline";
+import { createInterface } from "node:readline";
 import {
   addAbortSignal,
   compose,

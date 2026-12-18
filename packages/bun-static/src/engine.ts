@@ -11,8 +11,8 @@ import { children, HIDDEN, isClass, isFunction, type Fn, type Node, type Var } f
 import { BrokenRule } from "./signatures";
 import { isHidden, type Key, type Snapshot } from "./snapshot";
 import { base, type Instr } from "./ssa";
-import { unusualUse } from "./unusual";
 import { constantOf, instanceOf, isNever, NUMBER, STR } from "./types";
+import { unusualUse } from "./unusual";
 
 /** The body of a function, or a statement or initializer of the top level. The function object itself stays static. */
 export interface Unit {

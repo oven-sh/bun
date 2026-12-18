@@ -29,7 +29,11 @@ export function reachLimit() {
   const seed = +process.argv[2];
   reseed(seed, 0);
   const [maker, use, unit] = [pick(Object.keys(MAKERS)), pick(Object.keys(USES)), pick(UNITS)];
-  const [piece, limit, more] = [unit.repeat(pick([1 << 16, 1 << 16, 65535, 300000])), 2 ** pick([29, 29, 30, 31, 32, 32]), below(2)];
+  const [piece, limit, more] = [
+    unit.repeat(pick([1 << 16, 1 << 16, 65535, 300000])),
+    2 ** pick([29, 29, 30, 31, 32, 32]),
+    below(2),
+  ];
   function facts(count) {
     reseed(seed, 1);
     const x = USES[use](MAKERS[maker](piece, 3 * count));

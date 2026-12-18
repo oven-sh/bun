@@ -1,12 +1,12 @@
 // The table by which frames.h turns return addresses into the frames of a stack trace.
 
-import { lastUpTo, lineStarts, type Origin, type Origins } from "./origins";
+import type { Class } from "./infer";
 import { hasDirective } from "./lower";
 import { isConstructor } from "./open/lower";
+import { lastUpTo, lineStarts, type Origin, type Origins } from "./origins";
 import { ACTIONS, CALLBACK, frameName, NOWHERE, placeAt, positionOf } from "./places";
 import { RUNTIME } from "./runtime";
 import { isCoroutine, type Fn } from "./scope";
-import type { Class } from "./infer";
 import type { Snapshot } from "./snapshot";
 import type { SystemLibrary } from "./system";
 

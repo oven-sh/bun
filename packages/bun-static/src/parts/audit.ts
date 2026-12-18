@@ -12,10 +12,10 @@ import { INFO, KIND, TAG } from "../open/image";
 import { FUNCTIONS, RUNTIME } from "../runtime";
 import { TYPEOF } from "../types";
 import { annotations, headerOf, placesOf, structIn, type Struct } from "./annotations";
-import { guessed, guessedIn } from "./packing";
 import { MAY, type Known as Proven } from "./facts";
 import * as types from "./flow";
 import { CAPTURES } from "./lower";
+import { guessed, guessedIn } from "./packing";
 import { Terms, valueOf, type Known, type Term } from "./terms";
 
 export class Claims {

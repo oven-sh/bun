@@ -15,7 +15,10 @@ class Tree {
   }
 }
 const chain = (length, last, link) => Array.from({ length }).reduce(link, last);
-const [asked, walked] = [{ set: new Set(), next: 0 }, { list: [0], test: Boolean }];
+const [asked, walked] = [
+  { set: new Set(), next: 0 },
+  { list: [0], test: Boolean },
+];
 const tree = length => chain(length, new Tree(), next => Object.assign(new Tree(), { next }));
 for (let n = 0; n < 3000; n++) (nested([n, n]), asks(asked), walks(walked), tree(2).size);
 

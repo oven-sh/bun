@@ -1,6 +1,5 @@
 // Compiles the WebAssembly modules that a program has in its source, if they import nothing and only compute with integers.
 
-import type { ProgramText } from "./text";
 import {
   add,
   and,
@@ -40,6 +39,7 @@ import {
 } from "./lir";
 import { DATA, lengthOf, load, native, place, store } from "./primitives";
 import { RUNTIME } from "./runtime";
+import type { ProgramText } from "./text";
 
 interface Signature {
   params: Kind[];

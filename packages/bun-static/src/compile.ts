@@ -16,11 +16,9 @@ import {
 } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { OPTIONS } from "../runtime/system/options.build";
-import { asksForThread } from "./computed";
 import { adopt, EMBEDDED, flatten, withNamespaces, workerName, type Bundle } from "./bundle";
-import { ENTRIES, Emitter } from "./emit";
-import { TARGET } from "./home";
-import { RUNTIME } from "./runtime";
+import { asksForThread } from "./computed";
+import { Emitter, ENTRIES } from "./emit";
 import {
   caveats,
   engineSource,
@@ -33,6 +31,7 @@ import {
 } from "./engine";
 import { CODE_FILE, forkedBy, otherSpellings } from "./forks";
 import { FrameTable, linkProcedures, ownerOf } from "./frames";
+import { TARGET } from "./home";
 import { Inference } from "./infer";
 import { withCompiledModules } from "./library";
 import { virtualPath } from "./loader";
@@ -49,6 +48,7 @@ import { prebuild } from "./parts/prebuilt";
 import { placeAt } from "./places";
 import { Plan } from "./plan";
 import { brokenNoHeapContracts, leftToCollector, locate, summaryOf } from "./report";
+import { RUNTIME } from "./runtime";
 import { BrokenRule, namesForEngine, rulesOf } from "./signatures";
 import { NeedsRunTime, SHARES_HASHES, Snapshot, type Changes } from "./snapshot";
 import type { Instr } from "./ssa";

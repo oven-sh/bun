@@ -70,7 +70,12 @@ if (process.argv[2]) {
     () => last(-1),
     () => through(through, 0),
     () => asks({ has: asks }),
-    () => walks({ some() { return !walks(this); } }),
+    () =>
+      walks({
+        some() {
+          return !walks(this);
+        },
+      }),
   ];
   for (const f of [...cases.flatMap(f => unusual.map(make => () => f(make()))), ...endless]) {
     log = [];

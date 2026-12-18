@@ -30,7 +30,8 @@ const GUEST = `(() => {
 })()`;
 let guests;
 /** Having a second realm changes how long wrappers live, so some runs have none. */
-const guest = () => pick((guests ??= below(2) ? [(0, eval)(GUEST)] : [vm.runInThisContext(GUEST), vm.runInNewContext(GUEST)]));
+const guest = () =>
+  pick((guests ??= below(2) ? [(0, eval)(GUEST)] : [vm.runInThisContext(GUEST), vm.runInNewContext(GUEST)]));
 const opened = x => (typeof x === "function" ? opened(x()) : x);
 const kept = [];
 /** Returns what an earlier one gives. */

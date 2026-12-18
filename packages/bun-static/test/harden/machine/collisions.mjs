@@ -36,7 +36,12 @@ function compare(name, use, colliding, others) {
 }
 compare("names", inObject, words(first, second, ""), words(first, "anything", ""));
 compare("wide names", inObject, words(first, second, "あ"), words(first, "anything", "あ"));
-compare("numbers", inObject, numbers, many(n => String(1e8 + 77 * n)));
+compare(
+  "numbers",
+  inObject,
+  numbers,
+  many(n => String(1e8 + 77 * n)),
+);
 // With inference, a Map has chains without a bound.
 if (mode === "in parts") compare("keys", inMap, words(first, second, ""), words(first, "anything", ""));
 console.log("done");

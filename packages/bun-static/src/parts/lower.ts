@@ -3,12 +3,8 @@
 import { RUNS_AGAIN } from "../loader";
 import { FRAME_KEYS, implicitVar, isOnlyPeekedAt, NEEDS_SUPER, READY, VALUE, type Args, type Reg } from "../lower";
 import { OpenLowering, usesTarget } from "../open/lower";
-import { RUNTIME, SYSTEM_NATIVES } from "../runtime";
 import { positionOfAwait } from "../places";
-import { mayBeDeclared, type Struct } from "./annotations";
-import type { Loan } from "./loans";
-import { breachIn } from "./breaches";
-import { fieldsOf, lowerFields, lowerLiteral } from "./literals";
+import { RUNTIME, SYSTEM_NATIVES } from "../runtime";
 import {
   boundNames,
   contains,
@@ -24,7 +20,11 @@ import {
 } from "../scope";
 import type { Snapshot } from "../snapshot";
 import { reversePostorder, type RegBlock, type RegInstr } from "../ssa";
+import { mayBeDeclared, type Struct } from "./annotations";
+import { breachIn } from "./breaches";
 import { operandsOfCopy } from "./copies";
+import { fieldsOf, lowerFields, lowerLiteral } from "./literals";
+import type { Loan } from "./loans";
 import { idAt, NO_MODULE, PLAIN, type Callee, type SharedOutline, type TopLevel } from "./outline";
 import { DECLARATION, EFFECT, MEMBER, UNRELATED, UNTRIED } from "./prebuilt";
 import { mayChange, SEALED_VALUES, sealedMember, unsealed } from "./sealed";

@@ -6,9 +6,14 @@ import { collect, item, meddle } from "./world.js";
 class Special extends Promise {}
 export function promises() {
   const [log, all, settlers, collectsAt] = [[], [Promise.resolve(item())], [], below(150)];
-  const note = (name, x) => (log.push([name, typeof x === "object" && x ? Object.keys(x).length : x]) === collectsAt && collect(), x);
-  const value = () => (below(4) ? pick(all) : below(4) ? item() : (x => ({ then: (f, g) => (note("then"), f(x), g(1), f(2)) }))(item()));
-  const list = () => pick([x => x, x => x, x => x, x => new Set(x), x => (delete x[1], x)])(times(below(pick([3, 3, 12])), value));
+  const note = (name, x) => (
+    log.push([name, typeof x === "object" && x ? Object.keys(x).length : x]) === collectsAt && collect(),
+    x
+  );
+  const value = () =>
+    below(4) ? pick(all) : below(4) ? item() : (x => ({ then: (f, g) => (note("then"), f(x), g(1), f(2)) }))(item());
+  const list = () =>
+    pick([x => x, x => x, x => x, x => new Set(x), x => (delete x[1], x)])(times(below(pick([3, 3, 12])), value));
   async function* produce(values, inner) {
     try {
       for (const x of values) note("sent", yield x);
@@ -37,7 +42,12 @@ export function promises() {
   ];
   times(below(pick([6, 30])), n => all.push(pick(MAKERS)(n, value())));
   const results = [];
-  all.splice(0).forEach((promise, n) => promise.then(x => (results[n & 3] = note(n, x)), x => void note(-n, x)));
+  all.splice(0).forEach((promise, n) =>
+    promise.then(
+      x => (results[n & 3] = note(n, x)),
+      x => void note(-n, x),
+    ),
+  );
   return (async () => {
     for (let n = 0; n < 400; n++) await (n % 3 || settlers.pop()?.());
     return [log, results];
@@ -47,10 +57,18 @@ export function promises() {
 export function listeners() {
   const [log, target, controller] = [[], new EventTarget(), new AbortController()];
   let fuel = 60;
-  const callbacks = times(4, n => event => (log.push(n, event.type), below(3) || change(), below(20) || event.stopImmediatePropagation()));
+  const callbacks = times(
+    4,
+    n => event => (log.push(n, event.type), below(3) || change(), below(20) || event.stopImmediatePropagation()),
+  );
   function change() {
     const [n, type] = [fuel-- > 0 ? below(20) : 20, pick("ab")];
-    if (n < 9) target.addEventListener(type, pick(callbacks), pick([undefined, true, { once: true }, { signal: controller.signal }]));
+    if (n < 9)
+      target.addEventListener(
+        type,
+        pick(callbacks),
+        pick([undefined, true, { once: true }, { signal: controller.signal }]),
+      );
     else if (n < 14) target.removeEventListener(type, pick(callbacks), !below(3));
     else if (n < 19) target.dispatchEvent(new Event(type));
     else if (n === 19) controller.abort();

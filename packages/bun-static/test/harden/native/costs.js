@@ -14,13 +14,129 @@ import { digest } from "./world.js";
 
 // A "#" is a counter.
 const UNITS = [
-  ...["a", "a", "ab", "A", " ", "\n", "\r", "\r\n", "\t", "\0", "/", "../", "./", "a/", "a/../", "\\", "%", "%41", "%e6%bc%a2", "&", "&a=", "&a#=", "=", "+", ",", "a,", ";", ":", "-", ".", "a.", "@", "?"],
-  ...["0", "9", "1e", "[", "]", "[],", "{", '{"a":', "(", "()", "|", "a|", "$", "$&", '"', '\\"', "\\u0041", "'", "<", "*", "- ", "a: ", "k#: v\n", "#\n", "#,", "line #\n", "# ", "%s", "\x1b", "\x1b[", "\x1b[1m", "\x1b[#ma"],
-  ...["\x1b]8;;", "é", "ß", "\xa0", "€", "漢", "İ", "Σ", "ﬃ", "\u0301", "\u0301\u0323", "a\u0301", "🇯", "👩\u200d", "😀", "\ud83d", "\ude00", "\ufeff", "\u2028", "각", "ᄀ", "x".repeat(300) + "#" + "y".repeat(300) + "\n"],
+  ...[
+    "a",
+    "a",
+    "ab",
+    "A",
+    " ",
+    "\n",
+    "\r",
+    "\r\n",
+    "\t",
+    "\0",
+    "/",
+    "../",
+    "./",
+    "a/",
+    "a/../",
+    "\\",
+    "%",
+    "%41",
+    "%e6%bc%a2",
+    "&",
+    "&a=",
+    "&a#=",
+    "=",
+    "+",
+    ",",
+    "a,",
+    ";",
+    ":",
+    "-",
+    ".",
+    "a.",
+    "@",
+    "?",
+  ],
+  ...[
+    "0",
+    "9",
+    "1e",
+    "[",
+    "]",
+    "[],",
+    "{",
+    '{"a":',
+    "(",
+    "()",
+    "|",
+    "a|",
+    "$",
+    "$&",
+    '"',
+    '\\"',
+    "\\u0041",
+    "'",
+    "<",
+    "*",
+    "- ",
+    "a: ",
+    "k#: v\n",
+    "#\n",
+    "#,",
+    "line #\n",
+    "# ",
+    "%s",
+    "\x1b",
+    "\x1b[",
+    "\x1b[1m",
+    "\x1b[#ma",
+  ],
+  ...[
+    "\x1b]8;;",
+    "é",
+    "ß",
+    "\xa0",
+    "€",
+    "漢",
+    "İ",
+    "Σ",
+    "ﬃ",
+    "\u0301",
+    "\u0301\u0323",
+    "a\u0301",
+    "🇯",
+    "👩\u200d",
+    "😀",
+    "\ud83d",
+    "\ude00",
+    "\ufeff",
+    "\u2028",
+    "각",
+    "ᄀ",
+    "x".repeat(300) + "#" + "y".repeat(300) + "\n",
+  ],
 ];
 const MEMBERS = [
-  ...['{"k#":1}', '{"k#":1,"a":2,"b":3}', '{"a":1,"k#":{"k#":2}}', '{"#":1}', '{"#000":1}', '{"4294#":1}', '{"__proto__":{"a#":1}}', '{"漢#":"€"}', '{"a\\n#":1}', '{"toJSON":#,"length":#}'],
-  ...["#", "-#.5e-300", '"#"', '"\\u6f22#"', '"a\\n€"', "[]", "{}", "[[[#]]]", "null", `"${"x".repeat(97)}"`, `"${"x".repeat(40)}#${"x".repeat(99)}"`, `{"${"k".repeat(200)}#${"k".repeat(200)}":1}`, "#.5", "#00000000000"],
+  ...[
+    '{"k#":1}',
+    '{"k#":1,"a":2,"b":3}',
+    '{"a":1,"k#":{"k#":2}}',
+    '{"#":1}',
+    '{"#000":1}',
+    '{"4294#":1}',
+    '{"__proto__":{"a#":1}}',
+    '{"漢#":"€"}',
+    '{"a\\n#":1}',
+    '{"toJSON":#,"length":#}',
+  ],
+  ...[
+    "#",
+    "-#.5e-300",
+    '"#"',
+    '"\\u6f22#"',
+    '"a\\n€"',
+    "[]",
+    "{}",
+    "[[[#]]]",
+    "null",
+    `"${"x".repeat(97)}"`,
+    `"${"x".repeat(40)}#${"x".repeat(99)}"`,
+    `{"${"k".repeat(200)}#${"k".repeat(200)}":1}`,
+    "#.5",
+    "#00000000000",
+  ],
   "[".repeat(499) + "#" + "]".repeat(499),
   '{"a#":'.repeat(510) + 1 + "}".repeat(510),
   `{${Array.from({ length: 60 }, (_, n) => `"k${n}":1`)},"k#":1}`,
@@ -34,26 +150,79 @@ function filled(unit, size, between = "") {
 }
 const described = [];
 const edge = () => (below(2) ? "" : pick(UNITS));
-const text = size => edge() + filled(pick(UNITS) + (below(4) ? "" : pick(UNITS)), size) + (below(4) ? "" : filled(pick(UNITS), size)) + edge();
+const text = size =>
+  edge() +
+  filled(pick(UNITS) + (below(4) ? "" : pick(UNITS)), size) +
+  (below(4) ? "" : filled(pick(UNITS), size)) +
+  edge();
 function json(size) {
   const depth = pick([size >> 8, size >> 5, size >> 4, size >> 3]);
   return pick([
     () => `[${filled(pick(MEMBERS), size, ",")}${pick(["", "", ",", ',"€"', "," + pick(MEMBERS).replaceAll("#", 1)])}]`,
     () => `[${filled(pick(MEMBERS), size, ",")}]`,
     () => `{${filled(pick(['"k#":', '"#":', '"a":', '"-#":', '"#.5":']) + pick(MEMBERS), size, ",")}}`,
-    () => (described.push("nested"), pick([["[", "]"], ['{"a":', "}"], ['[1,{"a":"b","c":', "}]"]]).map(end => end.repeat(depth)).join("1")),
+    () => (
+      described.push("nested"),
+      pick([
+        ["[", "]"],
+        ['{"a":', "}"],
+        ['[1,{"a":"b","c":', "}]"],
+      ])
+        .map(end => end.repeat(depth))
+        .join("1")
+    ),
     () => JSON.stringify([text(size)]),
   ])();
 }
 
 const lines = s => s.split(/[\n, ]/);
-const needle = s => pick([s.slice(9, 9 + (s.length >> 7)) + "b", "b" + s.slice(9, 9 + (s.length >> 7)), s.slice(9, 99) + "b" + s.slice(9, 99), "b", s.slice(9, 11)]);
+const needle = s =>
+  pick([
+    s.slice(9, 9 + (s.length >> 7)) + "b",
+    "b" + s.slice(9, 9 + (s.length >> 7)),
+    s.slice(9, 99) + "b" + s.slice(9, 99),
+    "b",
+    s.slice(9, 11),
+  ]);
 const PATTERNS = [
-  ...[/\s+/g, /^\s+|\s+$/g, /(.)*/s, /(?:a|b|\s|\W)*$/y, /^(?:[^"\\]|\\.)*$/, /^(.*?)(\d+)?$/m, /[^]*?b/y, /(?:.|\n)+/u, /\p{L}+|\p{M}/gu, /(?<=^|\n)./g, /\b\w+\b/g, /^.*b/gm, /.*b.*/, /b$/, /(a)\1*/gi],
-  ...[/\x1b\[[0-9;]*m/g, /\r\n?/g, /^/gm, /(?:)/gu, /\/+$/, /[A-Z]/gi, /^(\w+\s?)*$/, /(?:(a)|(.))+?$/sy, /\p{RGI_Emoji}/gv, /.{1,80}(?:\s|$)/g, /(?=.*a)(?!.*b)./y, /\n{3,}/g, /[\ud800-\udfff]/g],
+  ...[
+    /\s+/g,
+    /^\s+|\s+$/g,
+    /(.)*/s,
+    /(?:a|b|\s|\W)*$/y,
+    /^(?:[^"\\]|\\.)*$/,
+    /^(.*?)(\d+)?$/m,
+    /[^]*?b/y,
+    /(?:.|\n)+/u,
+    /\p{L}+|\p{M}/gu,
+    /(?<=^|\n)./g,
+    /\b\w+\b/g,
+    /^.*b/gm,
+    /.*b.*/,
+    /b$/,
+    /(a)\1*/gi,
+  ],
+  ...[
+    /\x1b\[[0-9;]*m/g,
+    /\r\n?/g,
+    /^/gm,
+    /(?:)/gu,
+    /\/+$/,
+    /[A-Z]/gi,
+    /^(\w+\s?)*$/,
+    /(?:(a)|(.))+?$/sy,
+    /\p{RGI_Emoji}/gv,
+    /.{1,80}(?:\s|$)/g,
+    /(?=.*a)(?!.*b)./y,
+    /\n{3,}/g,
+    /[\ud800-\udfff]/g,
+  ],
 ];
 const pattern = () => (described.push(pick(PATTERNS)), described.at(-1));
-const encoding = () => (described.push(pick(["utf8", "latin1", "utf16le", "hex", "base64", "base64url", "ascii"])), described.at(-1));
+const encoding = () => (
+  described.push(pick(["utf8", "latin1", "utf16le", "hex", "base64", "base64url", "ascii"])),
+  described.at(-1)
+);
 function piecemeal(whole, f) {
   let sum = 0;
   for (let at = 0, size = pick([1, 7, 300]); at < whole.length; at += size) sum += f(whole.slice(at, at + size)).length;
@@ -109,14 +278,21 @@ export async function measure(loops) {
   } else {
     const [n, piece] = [below(loops.length), pick(["a", "ab\n", "some words, ", "漢字\n", "x".repeat(300) + "\n"])];
     const first = pick(["", "", "start\n".repeat(3000), "€\n".repeat(3e5), "long line ".repeat(1e5)]);
-    const goesOn = n => n < size && (n % 64 || !process.env.IS_REFERENCE || milliseconds() - start < 150 || ((size = n), false));
+    const goesOn = n =>
+      n < size && (n % 64 || !process.env.IS_REFERENCE || milliseconds() - start < 150 || ((size = n), false));
     described.push("loop " + n, `${piece.length} and ${first.length} characters`);
     work = () => loops[n](goesOn, piece, first);
   }
   const start = milliseconds();
   const result = await (async () => work())().catch(error => error);
-  const [time, peak] = [milliseconds() - start, /VmHWM:\s*(\d+)/.exec(fs.readFileSync("/proc/self/status", "latin1"))[1] >> 10];
+  const [time, peak] = [
+    milliseconds() - start,
+    /VmHWM:\s*(\d+)/.exec(fs.readFileSync("/proc/self/status", "latin1"))[1] >> 10,
+  ];
   // Stacks differ in size, and Bun gives up on a match that has too many choices left.
-  const hash = result instanceof RangeError || described.some(x => x instanceof RegExp && /\)[*+]/.test(x.source) && size > 3e5) ? "too much" : digest(result);
+  const hash =
+    result instanceof RangeError || described.some(x => x instanceof RegExp && /\)[*+]/.test(x.source) && size > 3e5)
+      ? "too much"
+      : digest(result);
   console.log(JSON.stringify({ described: described.map(String), size, time, peak, hash }));
 }

@@ -48,7 +48,8 @@ const loops = {
     }
   },
 };
-const show = x => JSON.stringify(x, (_, v) => (typeof v === "object" ? v : typeof v + (Object.is(v, -0) ? "-0" : String(v))));
+const show = x =>
+  JSON.stringify(x, (_, v) => (typeof v === "object" ? v : typeof v + (Object.is(v, -0) ? "-0" : String(v))));
 function attempt(f, ...args) {
   try {
     const result = f(...args);
@@ -81,15 +82,83 @@ for (let n = 0; n < 300; n++) for (const [site, usual] of sites) site(usual(n));
 for (const [name, f] of Object.entries(loops)) console.log(attempt(f, name === "codes" ? `${bytes}` : bytes, 0, 400));
 
 if (process.argv[2]) {
-  const failing = { 0: 34, get 3() { throw new RangeError(); }, charCodeAt: n => failing[n] };
-  const subjects = [bytes, `${bytes}`, "aé{あ", [34, , 10, 123.5], new Int8Array([-1, 10]), new Float64Array([NaN, 10]), failing, 0, 5e-324, null];
-  const ranges = [[0, 20], [-0, 0], [-2, 5], [0.5, 6], ["1", 9], [1n, 4n], [undefined, 3], [null, 3], [2 ** 31 - 2, 2 ** 31 + 2], [2 ** 32 - 1, 2 ** 32 + 15], [-(2 ** 31) - 2, -(2 ** 31) + 1]];
-  for (const f of Object.values(loops)) for (const b of subjects) console.log(ranges.map(range => attempt(f, b, ...range)).join(" "));
+  const failing = {
+    0: 34,
+    get 3() {
+      throw new RangeError();
+    },
+    charCodeAt: n => failing[n],
+  };
+  const subjects = [
+    bytes,
+    `${bytes}`,
+    "aé{あ",
+    [34, , 10, 123.5],
+    new Int8Array([-1, 10]),
+    new Float64Array([NaN, 10]),
+    failing,
+    0,
+    5e-324,
+    null,
+  ];
+  const ranges = [
+    [0, 20],
+    [-0, 0],
+    [-2, 5],
+    [0.5, 6],
+    ["1", 9],
+    [1n, 4n],
+    [undefined, 3],
+    [null, 3],
+    [2 ** 31 - 2, 2 ** 31 + 2],
+    [2 ** 32 - 1, 2 ** 32 + 15],
+    [-(2 ** 31) - 2, -(2 ** 31) + 1],
+  ];
+  for (const f of Object.values(loops))
+    for (const b of subjects) console.log(ranges.map(range => attempt(f, b, ...range)).join(" "));
 
   const others = () => [
-    ...[undefined, null, true, 0, 5e-324, 2e-323, 1.5, "x", 1n, Symbol(), [], new Set([1, 2]), Object.create(Map.prototype)],
-    ...[twice, adder("a"), Math.max, Point, class Other extends Point {}, twice.bind(0, 9), new Proxy(twice, {}), (...all) => all],
-    ...[{ __proto__: { x: 1, z: 2 } }, new Proxy({}, { has: () => true }), { x: 1, y: 2, change() { delete this.x; } }],
+    ...[
+      undefined,
+      null,
+      true,
+      0,
+      5e-324,
+      2e-323,
+      1.5,
+      "x",
+      1n,
+      Symbol(),
+      [],
+      new Set([1, 2]),
+      Object.create(Map.prototype),
+    ],
+    ...[
+      twice,
+      adder("a"),
+      Math.max,
+      Point,
+      class Other extends Point {},
+      twice.bind(0, 9),
+      new Proxy(twice, {}),
+      (...all) => all,
+    ],
+    ...[
+      { __proto__: { x: 1, z: 2 } },
+      new Proxy({}, { has: () => true }),
+      {
+        x: 1,
+        y: 2,
+        change() {
+          delete this.x;
+        },
+      },
+    ],
   ];
-  for (const [site] of sites) console.log(others().map(other => attempt(site, other)).join(" "));
+  for (const [site] of sites)
+    console.log(
+      others()
+        .map(other => attempt(site, other))
+        .join(" "),
+    );
 }

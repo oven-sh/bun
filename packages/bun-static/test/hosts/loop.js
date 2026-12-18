@@ -33,6 +33,7 @@ const interval = setInterval(() => ++count === 3 && clearInterval(interval), 5);
 const again = setTimeout(() => repeats++ < 2 && again.refresh(), 150);
 setTimeout(() => console.log("not held"), 1e6).unref();
 setTimeout(
-  () => console.log(log.join(), fired.join(), count + repeats, timers.map(t => +t.hasRef()).join(), (process.exitCode = 3)),
+  () =>
+    console.log(log.join(), fired.join(), count + repeats, timers.map(t => +t.hasRef()).join(), (process.exitCode = 3)),
   900,
 );

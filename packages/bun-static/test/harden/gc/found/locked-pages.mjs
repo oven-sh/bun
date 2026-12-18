@@ -7,7 +7,7 @@ setTimeout(async () => {
   let [dirty, all] = [0, []];
   for (let round = 0; round < 12; round++) {
     all = Array.from({ length: 1000 }, () => new Uint8Array(1e5));
-    for (const bytes of all) (dirty += bytes[0] + bytes.at(-1)), bytes.fill(7);
+    for (const bytes of all) ((dirty += bytes[0] + bytes.at(-1)), bytes.fill(7));
     if (round < 2) all.forEach((bytes, n) => mlock(bytes, n % 250 === 9 ? 1 : 0));
     all.length = 0;
     Bun.gc(true);

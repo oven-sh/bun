@@ -2,8 +2,8 @@
 
 import type { Class } from "./infer";
 import { flagsOf, type Plan, type Rep } from "./plan";
-import { NeedsRunTime, type Key } from "./snapshot";
 import { RUNTIME } from "./runtime";
+import { NeedsRunTime, type Key } from "./snapshot";
 
 const { IMAGE, SEGMENT } = RUNTIME;
 const IMAGE_LIMIT = RUNTIME.WIDE_UNITS - IMAGE;

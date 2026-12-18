@@ -1,8 +1,9 @@
 // The syntax that only an open program can have, and the entries of dynamic functions.
 
+import type { Class } from "../infer";
 import {
-  DENSE,
   captureKey,
+  DENSE,
   hasDirective,
   implicitVar,
   isVariadic,
@@ -13,7 +14,6 @@ import {
   type Reg,
 } from "../lower";
 import { positionOfAwait } from "../places";
-import type { Class } from "../infer";
 import {
   boundNames,
   contains,

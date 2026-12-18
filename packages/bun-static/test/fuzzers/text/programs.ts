@@ -120,7 +120,8 @@ function expand(line: string, setup: string[], lines: string[], depth: number): 
   if (style === "strange" && rarely(2))
     line = line.replace(
       /^#(s|short|n|b)\.(\w+)\(/,
-      (_, kind, name) => `${{ n: "Number", b: "BigInt" }[kind as string] ?? "String"}.prototype.${name}.call(#${kind}, `,
+      (_, kind, name) =>
+        `${{ n: "Number", b: "BigInt" }[kind as string] ?? "String"}.prototype.${name}.call(#${kind}, `,
     );
   return line.replace(/#(\w+)/g, (_, kind) => operands[(+kind || operands.push(styled(operand(kind)))) - 1]);
 }

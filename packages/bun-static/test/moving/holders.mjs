@@ -9,7 +9,11 @@ const zero = () => process.argv.length >> 9;
 const some = (length, f) => Array.from({ length }, (_, n) => f(n + zero()));
 const text = (n, length, fill = "ab") => String(n + zero()).padEnd(length, fill);
 const [early, earlyMap] = [{ list: [] }, new Map(Array.from({ length: 20 }, (_, n) => [{ n }, n]))];
-const earlySlices = Array.from({ length: 8 }, (_, n) => String(n).padEnd(900 << n, "cd").slice(1, 500 << n));
+const earlySlices = Array.from({ length: 8 }, (_, n) =>
+  String(n)
+    .padEnd(900 << n, "cd")
+    .slice(1, 500 << n),
+);
 
 const cases = {
   objects() {

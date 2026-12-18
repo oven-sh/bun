@@ -21,7 +21,6 @@ import {
   type Procedure,
   type Translated,
 } from "./assemble";
-import { Leads } from "./leads";
 import { audit } from "./audit";
 import { chaotic } from "./chaos";
 import { useChunks } from "./chunks";
@@ -33,22 +32,23 @@ import { unreachedBlocksOf, useFacts } from "./facts";
 import { Flow, type Block } from "./flow";
 import { UNUSED } from "./groups";
 import { forgetTexts, useParts } from "./ir";
+import { Leads } from "./leads";
 import { checkLoans } from "./loans";
 import { idOf, PartLowering, standInFor, type Part } from "./lower";
 import { compilePattern, lowerMatchers } from "./matchers";
+import { FIRST_FUNCTION, FOR_CALLER, INITIALIZER, MAIN, RESUME, TREATMENTS, type SharedOutline } from "./outline";
 import { boxesOf, type Depth } from "./owned";
 import { explainPlans, finishPlans, MIN_RUNS, planOf, startPlans, usePlans, type Hints, type Plans } from "./ownership";
-import { FIRST_FUNCTION, FOR_CALLER, INITIALIZER, MAIN, RESUME, TREATMENTS, type SharedOutline } from "./outline";
+import { useGuesses, type Guess } from "./packing";
 import { applyFacts, exportPart } from "./phases";
 import { readProfile, Recording, SavedProfile, type Profile, type Summary } from "./profile";
 import { candidatesIn } from "./proposals";
 import { settleIdle } from "./proven";
-import { useGuesses, type Guess } from "./packing";
-import { structOf } from "./shapes";
 import { hasOwnedFields, makeRecords } from "./records";
 import { scan, stepsOf } from "./scan";
 import { unseal } from "./sealed";
 import { settleVariables } from "./settled";
+import { structOf } from "./shapes";
 import { flowOf, labelOf, newShelf, shelvedCounts, useShelves, type Label } from "./shelf";
 import { resolveStores, storesOf } from "./stores";
 import { readerOf, type Table } from "./table";

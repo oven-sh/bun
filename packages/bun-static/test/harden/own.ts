@@ -5,6 +5,7 @@
 import { renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { startCompilerIn } from "../../src/bootstrap";
+import type { Outcome } from "./common";
 import {
   build,
   cannotCheck,
@@ -18,7 +19,6 @@ import {
   run,
   seed,
 } from "./common";
-import type { Outcome } from "./common";
 import { ADDABLE, caseOf, programOf, twisted } from "./own/cases";
 import { uniqueCase, uniqueProgram } from "./own/unique";
 

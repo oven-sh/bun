@@ -53,7 +53,10 @@ export const ALPHABETS = [
 
 /** What the collector might take for an address or for a header, or cold.h for its mark. */
 function lookalike() {
-  if (below(3)) return (pick([0x4d200000, 0x4d600000, 0x6d200000, 0x7ff00000, 0x30000000, 0x50000000]) + 4 * below(4 << below(21))) | 0;
+  if (below(3))
+    return (
+      (pick([0x4d200000, 0x4d600000, 0x6d200000, 0x7ff00000, 0x30000000, 0x50000000]) + 4 * below(4 << below(21))) | 0
+    );
   return pick([0, 0, 0, 8, 8, below(40), 0x80000008, 0x10008, 0xfd9cb51f, 0x7ff80000, -1]) | 0;
 }
 function tiled(array, fill) {
@@ -95,12 +98,13 @@ export function flatText(size) {
     return at + s.length;
   };
   tiled(units, count => {
-    for (let at = 0; at < count; ) at = write(at, pick(alphabet));
+    for (let at = 0; at < count;) at = write(at, pick(alphabet));
   });
   const specials = pick([ESCAPED, LATIN, PAIRS, SPECIAL]);
-  for (let n = pick([0, 0, 1, 1, 2, 9]); n--; ) write(Math.max(position(size), 0), pick(specials));
+  for (let n = pick([0, 0, 1, 1, 2, 9]); n--;) write(Math.max(position(size), 0), pick(specials));
   // Across every edge of a block.
-  if (!below(8)) for (let step = pick([16, 500, 512]), at = step - 1, s = pick(specials); at < size; at += step) write(at, s);
+  if (!below(8))
+    for (let step = pick([16, 500, 512]), at = step - 1, s = pick(specials); at < size; at += step) write(at, s);
   const s = Buffer.from(units.buffer).toString("utf16le");
   return alphabet === HALVES || below(2) ? s : s.toWellFormed();
 }
@@ -111,7 +115,9 @@ export function disguised(s) {
     case 0:
     case 1: {
       // A routine that looks past an end finds something that matters.
-      const [left, right] = times(2, () => pick([pick(SPECIAL), "7", s.slice(-3), s.slice(0, 9)]).repeat(1 + below(20)));
+      const [left, right] = times(2, () =>
+        pick([pick(SPECIAL), "7", s.slice(-3), s.slice(0, 9)]).repeat(1 + below(20)),
+      );
       return [left, s, right].join("").slice(left.length, left.length + s.length);
     }
     case 2:
@@ -138,23 +144,35 @@ export function altered(s) {
   return s.slice(0, at) + pick(below(2) ? SPECIAL : ["a", "b", "1", ""]) + s.slice(at + pick([1, 1, 1, 0]));
 }
 
-const KEYS = "a b c id type text length 0 1 7 -0 01 4294967294 4294967295 1e3 stack é 漢 a\"b a\\b".split(" ");
+const KEYS = 'a b c id type text length 0 1 7 -0 01 4294967294 4294967295 1e3 stack é 漢 a"b a\\b'.split(" ");
 export const key = () =>
-  below(4) ? pick(KEYS) : below(2) ? "key".repeat(below(12)) + below(30) : below(2) ? altered(pick(KEYS)) : below(2) ? text(300) : colliding(pick([12, 16, 300]));
+  below(4)
+    ? pick(KEYS)
+    : below(2)
+      ? "key".repeat(below(12)) + below(30)
+      : below(2)
+        ? altered(pick(KEYS))
+        : below(2)
+          ? text(300)
+          : colliding(pick([12, 16, 300]));
 
-const BAD_BYTES = "80 bf c0af c2 e080af e282 eda080 edb080 efbbbf efbfbd f08f f09f98 f4908080 f8 ff c3a9 c480 00".split(" ");
+const BAD_BYTES = "80 bf c0af c2 e080af e282 eda080 edb080 efbbbf efbfbd f08f f09f98 f4908080 f8 ff c3a9 c480 00".split(
+  " ",
+);
 export function bytes(most = taste.most) {
   const made = below(3) ? Buffer.from(below(4) ? text(most) : jsonLines()) : rawBytes(length(most));
-  for (let n = pick([0, 0, 1, 5]); n-- && made.length; )
+  for (let n = pick([0, 0, 1, 5]); n-- && made.length;)
     made.write(pick(BAD_BYTES), Math.abs(position(made.length)) % made.length, "hex");
   return below(3) ? made : made.subarray(below(20), made.length - below(3));
 }
 
-const NUMBERS = "0 -0 1 -1 0.5 1e21 1e-7 2147483647 2147483648 -2147483649 9007199254740993 5e-324 1e400 1E+2 0.1e1".split(" ");
+const NUMBERS =
+  "0 -0 1 -1 0.5 1e21 1e-7 2147483647 2147483648 -2147483649 9007199254740993 5e-324 1e400 1E+2 0.1e1".split(" ");
 const digits = () => times(1 + below(pick([3, 10, 22])), () => below(10)).join("");
 function numberText() {
   if (below(3)) return below(2) ? pick(NUMBERS) : `${below(1000)}`;
-  if (below(2)) return `${pick(["", "-"])}${1 + below(9)}${digits()}${pick(["", "." + digits()])}${pick(["", "", "e-" + below(40)])}`;
+  if (below(2))
+    return `${pick(["", "-"])}${1 + below(9)}${digits()}${pick(["", "." + digits()])}${pick(["", "", "e-" + below(40)])}`;
   const x = new Float64Array(Int32Array.of(lookalike(), lookalike()).buffer)[0];
   return Number.isFinite(x) ? `${x}` : "0";
 }
@@ -174,7 +192,9 @@ function quoted(s) {
   const escape = c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0");
   const plain = JSON.stringify(s);
   if (below(3) || s.length > 20000) return plain;
-  return below(2) ? plain.replace(pick([/[^\0-\x7f]/g, /[\u0100-\uffff]/g, /[Az ]/g]), escape) : plain.replaceAll("/", "\\/");
+  return below(2)
+    ? plain.replace(pick([/[^\0-\x7f]/g, /[\u0100-\uffff]/g, /[Az ]/g]), escape)
+    : plain.replaceAll("/", "\\/");
 }
 /** It has what JSON.stringify would not write, and texts and keys that it has had before. */
 export function jsonText(size = pick([1, 1, 4, 12, 60])) {
@@ -187,7 +207,14 @@ export function jsonText(size = pick([1, 1, 4, 12, 60])) {
     if (size <= 1) return below(3) ? string() : below(3) ? numberText() : pick(["null", "true", "false", "[]", "{}"]);
     const count = 1 + below(below(2) ? size : Math.min(size, 5));
     const child = () => space + value(Math.floor((size - 1) / count)) + space;
-    if (below(2)) return `[${below(20) ? times(count, child) : times(length(most >> 3), () => pick(NUMBERS)).concat(times(9, numberText)).reverse()}]`;
+    if (below(2))
+      return `[${
+        below(20)
+          ? times(count, child)
+          : times(length(most >> 3), () => pick(NUMBERS))
+              .concat(times(9, numberText))
+              .reverse()
+      }]`;
     const name = n => (below(4) ? (KEYS[n] ?? "k" + n) : below(20) ? key() : "__proto__");
     return `{${times(count, n => space + quoted(name(n)) + space + ":" + child())}}`;
   }
@@ -201,28 +228,60 @@ export function twins() {
   const more = size < 60 ? size : 8 + below(9);
   const short = "a".repeat(size - 8) + String.fromCharCode(97 + more) + "aaaaaaa";
   const long = Buffer.from(short + "a".repeat(more)).toString(size < 60 ? "utf16le" : "latin1");
-  return times(6, () => `[${quoted(pick([short, short, long, long, short.slice(0, 9) + pick(["b", "š"]) + short.slice(10)]))}${pick(["", "", ',"€"'])}]`);
+  return times(
+    6,
+    () =>
+      `[${quoted(pick([short, short, long, long, short.slice(0, 9) + pick(["b", "š"]) + short.slice(10)]))}${pick(["", "", ',"€"'])}]`,
+  );
 }
-export const manyKeys = () => `{${times(pick([60, 92, 124, 252]) + below(9), n => `"k${below(200) ? n : below(n + 1)}":${n}`)}}`;
+export const manyKeys = () =>
+  `{${times(pick([60, 92, 124, 252]) + below(9), n => `"k${below(200) ? n : below(n + 1)}":${n}`)}}`;
 /** With BUN_STATIC_PACK_ALL, these have fields of a byte and of half a word. */
-export const row = (name, n) => ({ isOdd: !!(n & 1), name, n: n | 0, none: n & 2 ? null : undefined, inner: { part: n / 4, name } });
-export const jsonLines = () => times(1 + below(4), () => jsonText()).join(pick(["\n", "\n", "\r\n", "\n\n"])) + pick(["", "\n"]);
+export const row = (name, n) => ({
+  isOdd: !!(n & 1),
+  name,
+  n: n | 0,
+  none: n & 2 ? null : undefined,
+  inner: { part: n / 4, name },
+});
+export const jsonLines = () =>
+  times(1 + below(4), () => jsonText()).join(pick(["\n", "\n", "\r\n", "\n\n"])) + pick(["", "\n"]);
 
 /** The methods of Date go by the system's rules, which may be newer than Bun's. These have not changed for years. */
-export const SETTLED_ZONES = "UTC Asia/Tokyo America/Los_Angeles Europe/London Asia/Kathmandu America/St_Johns Australia/Lord_Howe Pacific/Kiritimati".split(" ");
+export const SETTLED_ZONES =
+  "UTC Asia/Tokyo America/Los_Angeles Europe/London Asia/Kathmandu America/St_Johns Australia/Lord_Howe Pacific/Kiritimati".split(
+    " ",
+  );
 export const hasSettledZone = () => SETTLED_ZONES.includes(process.env.TZ);
-export const time = () => pick([0, 0, 946e9, 17e11, 17e11, 17e11, 399e10, -3e12]) + 36e5 * (below(2 ** below(20)) - 9) + pick([0, -1, below(36e5)]);
+export const time = () =>
+  pick([0, 0, 946e9, 17e11, 17e11, 17e11, 399e10, -3e12]) +
+  36e5 * (below(2 ** below(20)) - 9) +
+  pick([0, -1, below(36e5)]);
 export function dateOptions() {
   const some = (names, ...values) => (below(2) ? names.map(name => [name, pick(values)]) : []);
   const [day, clock] = [["year", "month", "day"], ["hour", "minute", "second"].slice(0, 2 + below(2))];
   const zones = some(["timeZone"], "UTC", "Asia/Kolkata", "America/St_Johns");
-  return Object.fromEntries([...some(day, "numeric", "numeric", "numeric", "2-digit"), ...some(clock, "numeric", "2-digit"), ...pick([some(["hour12"], true, false), some(["hourCycle"], "h11", "h12", "h23", "h24")]), ...zones]);
+  return Object.fromEntries([
+    ...some(day, "numeric", "numeric", "numeric", "2-digit"),
+    ...some(clock, "numeric", "2-digit"),
+    ...pick([some(["hour12"], true, false), some(["hourCycle"], "h11", "h12", "h23", "h24")]),
+    ...zones,
+  ]);
 }
 const several = (most, list, between = "") => times(below(most + 1), () => pick(list.split(" "))).join(between);
 export function address() {
-  if (below(2)) return pick(["http://a.b", "HTTP://A.b", "https://é.b:443", ""]) + pick(["", "/a/../b?c#d", "/" + "long".repeat(50)]);
-  const host = below(2) ? several(3, "a b-c com a1 1a xn--a xn--bcher-kva A 0x1 7 ", ".") : times(pick([4, 4, 4, 3, 5]), () => pick([0, 1, 9, 127, 255, 256, "01", "010"])).join(".");
-  const made = pick(["http://", "https://", "https://", "ws://"]) + host + several(1, ":80 :443 :0 :080 :8080 :65535 :65536 : :4294967376 :1a") + several(7, "/ / / /a . .. %2e %2E %41 % ? # b=c ' \\ ^ |");
+  if (below(2))
+    return (
+      pick(["http://a.b", "HTTP://A.b", "https://é.b:443", ""]) + pick(["", "/a/../b?c#d", "/" + "long".repeat(50)])
+    );
+  const host = below(2)
+    ? several(3, "a b-c com a1 1a xn--a xn--bcher-kva A 0x1 7 ", ".")
+    : times(pick([4, 4, 4, 3, 5]), () => pick([0, 1, 9, 127, 255, 256, "01", "010"])).join(".");
+  const made =
+    pick(["http://", "https://", "https://", "ws://"]) +
+    host +
+    several(1, ":80 :443 :0 :080 :8080 :65535 :65536 : :4294967376 :1a") +
+    several(7, "/ / / /a . .. %2e %2E %41 % ? # b=c ' \\ ^ |");
   return disguised(below(4) ? made : altered(made));
 }
 const word = () => pick(["0".repeat(8), "f".repeat(8), "80000000", "00000001", below(2 ** 32).toString(16)]);
@@ -236,21 +295,36 @@ export const numeral = () => disguised(several(4, "0 0 1 9 x X 0x f e . - + \n 0
 /** Little but one character. */
 export function sparse(s) {
   const filler = pick([..."--x7 ÿ─\u0161\u6100"]);
-  return disguised(times(1 + below(5), () => filler.repeat(length(2500)) + pick([s, s, "", ..."ab the €A é漢 a€".split(" ")]) + flatText(below(4))).join(""));
+  return disguised(
+    times(
+      1 + below(5),
+      () => filler.repeat(length(2500)) + pick([s, s, "", ..."ab the €A é漢 a€".split(" ")]) + flatText(below(4)),
+    ).join(""),
+  );
 }
 /** A text, and a part that almost matches everywhere. */
 export function nearMiss() {
   const [unit, size] = [pick(["a", "ab", "aab", "€", "a€", "\u6161"]), 2 + length(300)];
-  const [part, other] = times(2, () => unit.repeat(size) + pick(["b", "\u0162", "\u6261", ""]) + unit.repeat(size >> below(3)));
+  const [part, other] = times(
+    2,
+    () => unit.repeat(size) + pick(["b", "\u0162", "\u6261", ""]) + unit.repeat(size >> below(3)),
+  );
   return [times(1 + below(3), () => unit.repeat(length(9000))).join(pick([part, other])), part].map(disguised);
 }
 export const pathText = () =>
-  disguised(times(below(pick([4, 9, 9, 200, 900])), () => pick(["/", "/", "/", ".", "..", "/..", "/.", "a", "b.c", "é", "n".repeat(below(20))])).join(""));
+  disguised(
+    times(below(pick([4, 9, 9, 200, 900])), () =>
+      pick(["/", "/", "/", ".", "..", "/..", "/.", "a", "b.c", "é", "n".repeat(below(20))]),
+    ).join(""),
+  );
 /** One that the profile has, or one that looks like it. */
 export function familiarPattern() {
   const [long, isOther] = [below(4) ? "" : "zzzzzzzzy|".repeat(pick([500, 900, 1300])), !taste.isTraining && below(2)];
   const short = pick(["(a)b\\d", "[a-z]+7", "é\\S"]).replace(isOther && below(2) ? /[a7S]/ : "!", "B");
-  return [disguised(long + short + "|" + long + "z!"), pick(isOther && below(2) ? ["i", "gi", "y", "u"] : ["", "g", "ms"])];
+  return [
+    disguised(long + short + "|" + long + "z!"),
+    pick(isOther && below(2) ? ["i", "gi", "y", "u"] : ["", "g", "ms"]),
+  ];
 }
 
 /** A pattern that takes no more than a few passes over a short text. */
@@ -259,7 +333,10 @@ export function patternText(depth = 2, mayLoop = true) {
   let loops = 0;
   function term(depth, mayLoop) {
     if (!below(7)) return pick(["^", "$", "\\b", "\\B"]);
-    const count = !below(2) && mayLoop && loops++ < 2 ? pick(["*", "+", "+", "{2,}", "{0,17}", "{3}", "{15,33}"]) + pick(["", "", "?"]) : "";
+    const count =
+      !below(2) && mayLoop && loops++ < 2
+        ? pick(["*", "+", "+", "{2,}", "{0,17}", "{3}", "{15,33}"]) + pick(["", "", "?"])
+        : "";
     if (!depth || below(3)) return pick(ATOMS.split(" ")) + (count || pick(["", "", "", "?"]));
     if (count) return `${pick(["(", "(?:"])}${times(1 + below(2), () => pick(ATOMS.split(" "))).join("")})${count}`;
     const open = pick(["(", "(", "(", "(?:", "(?=", "(?!", "(?<=", "(?<!"]);

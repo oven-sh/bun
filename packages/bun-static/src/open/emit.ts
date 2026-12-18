@@ -4,6 +4,7 @@ import { argument, as, Emitter, ENTRIES, INDEX, nameOf, OPERATORS, type Value } 
 import { TRACKED } from "../frames";
 import { STRING_TAG } from "../image";
 import { keyOf, type Arm, type Class, type Field, type Instance } from "../infer";
+import type { Integers } from "../integers";
 import type { Arrangement } from "../linearize";
 import {
   add,
@@ -47,7 +48,7 @@ import {
   type Node,
   type Procedure,
 } from "../lir";
-import { DENSE, captureKey, FRAME_KEYS, IDLE_SLOTS, isIdleKey, Lowering, MAX_IDLE } from "../lower";
+import { captureKey, DENSE, FRAME_KEYS, IDLE_SLOTS, isIdleKey, Lowering, MAX_IDLE } from "../lower";
 import type { Ownership } from "../ownership";
 import { written } from "../plan";
 import {
@@ -70,11 +71,11 @@ import {
   unbox,
   type Place,
 } from "../primitives";
-import type { Integers } from "../integers";
 import { RUNTIME } from "../runtime";
 import { isHidden, type Key } from "../snapshot";
 import { isQuiet, type Block, type Instr } from "../ssa";
 import { DEEP } from "../tails";
+import { TooWide } from "../tools";
 import * as T from "../types";
 import { guessHeat } from "./heat";
 import {
@@ -93,7 +94,6 @@ import {
 } from "./image";
 import { isDynamic, type OpenInference } from "./infer";
 import { CALLEE, RECEIVER, TARGET } from "./lower";
-import { TooWide } from "../tools";
 import { DYNAMIC_NATIVES } from "./natives";
 
 const ENTRY = ["callee", "receiver", "count", "arguments", "target"].map(name => parameter(name));

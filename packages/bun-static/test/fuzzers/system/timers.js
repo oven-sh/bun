@@ -6,10 +6,9 @@ import {
   call,
   chance,
   int,
-  junk,
+  isTame,
   log,
   main,
-  one,
   pick,
   rarely,
   settings,
@@ -19,7 +18,6 @@ import {
   times,
   turn,
   watch,
-  isTame,
 } from "./kit.js";
 
 function spin(ms) {

@@ -20,7 +20,11 @@ const CONTAINERS: Record<string, [make: string, read: string, write: string]> = 
     "#.get(0) | [...#.values()][0] | [...#][0][1]",
     "#.set(0, $)",
   ],
-  l: ["({ v: $, get() { return this.v; }, write(v) { this.v = v; } })", "#.get() | #.v", "#.write($) | #.get = hold($)"],
+  l: [
+    "({ v: $, get() { return this.v; }, write(v) { this.v = v; } })",
+    "#.get() | #.v",
+    "#.write($) | #.get = hold($)",
+  ],
   c: ["new Box($) | new Crate($) | #.copy()", "#.v | #.read() | #.seen", "#.v = $ | #.write($)"],
 };
 const HELPERS = `const same = v => v, wrap = v => ({ v }), all = (...l) => l, apply = (f, v) => f(v), put = (l, v) => l.push(v);

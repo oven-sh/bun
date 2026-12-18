@@ -8,6 +8,27 @@ import { HIDDEN, type Node } from "../scope";
 import { reversePostorder, type RegInstr } from "../ssa";
 import { BITWISE, TYPEOF } from "../types";
 import {
+  annotations,
+  fieldAt,
+  headerOf,
+  isWithin,
+  structIn,
+  structsById,
+  structsByKey,
+  typeOfStruct,
+  usableField,
+  type Field,
+  type Struct,
+} from "./annotations";
+import { findAppends, type Appends } from "./appends";
+import { Claims } from "./audit";
+import { CENSUS, Census } from "./census";
+import { FICKLE, isChaotic } from "./chaos";
+import { DOUBTS, type Doubt } from "./doubts";
+import { Ledger, type Copy } from "./drops";
+import { calls, isOnlyUsed, isReturnedAtOnce, readsEmptyList, readsList, readsObject, type Use } from "./escape";
+import { KINDS as KINDS_OF_FACTS, MAY, mayOfType, UNKNOWN, type Known } from "./facts";
+import {
   ANY,
   BIGINT,
   BOOL,
@@ -25,28 +46,6 @@ import {
   type Flow,
 } from "./flow";
 import {
-  annotations,
-  fieldAt,
-  headerOf,
-  isWithin,
-  structIn,
-  structsById,
-  structsByKey,
-  typeOfStruct,
-  usableField,
-  type Field,
-  type Struct,
-} from "./annotations";
-import { guessed, guessedAs, guessedWith, guessedWithKeys, isWholeLiteral, mayBePacked } from "./packing";
-import { Claims } from "./audit";
-import { CENSUS, Census } from "./census";
-import { FICKLE, isChaotic } from "./chaos";
-import { DOUBTS, type Doubt } from "./doubts";
-import { Ledger, type Copy } from "./drops";
-import { calls, isOnlyUsed, isReturnedAtOnce, readsEmptyList, readsList, readsObject, type Use } from "./escape";
-import { NOT_TAKEN, SELDOM, UNUSED } from "./groups";
-import { CAPTURES, HOLE, idOf, Link } from "./lower";
-import {
   FOR_SINKS,
   IS_UNSEALED,
   isAwaitedAtOnce,
@@ -56,23 +55,24 @@ import {
   TAKES_ITEM,
   variantOf,
 } from "./futures";
-import { flagsOf, IS_ROOT, IS_ASYNC } from "./ir";
-import { FIRST_FUNCTION, FOR_CALLER, INITIALIZER, RESUME, type Callee } from "./outline";
-import type { Scan } from "./loops";
-import { CARDS, CONTENTS, LAYOUTS, optimize, RECHECK } from "./optimize";
-import { boxesOf, FINDS_DANGLING, NO_PLAN, ownedStub, type Depth, type Plan, type Site } from "./owned";
+import { NOT_TAKEN, SELDOM, UNUSED } from "./groups";
 import { replacesWith, spreadOf, testOf } from "./idioms";
-import { findAppends, type Appends } from "./appends";
-import { MAX_FRAME, MAX_FRAMED, Storage, WHOLE } from "./storage";
-import { fieldsOf, findScalars, isCopy, isLiteral, keyReadBy, keysOf, returnsLiteral, type Key } from "./scalars";
-import { claimOf } from "./shapes";
+import { costOf, isFormula, isLoopHead, type Cost } from "./inlining";
+import type { IrInstr } from "./ir";
+import { flagsOf, IS_ASYNC, IS_ROOT } from "./ir";
+import type { Scan } from "./loops";
+import { CAPTURES, HOLE, idOf, Link } from "./lower";
+import { CARDS, CONTENTS, LAYOUTS, optimize, RECHECK } from "./optimize";
+import { FIRST_FUNCTION, FOR_CALLER, INITIALIZER, RESUME, type Callee } from "./outline";
+import { boxesOf, FINDS_DANGLING, NO_PLAN, ownedStub, type Depth, type Plan, type Site } from "./owned";
+import { guessed, guessedAs, guessedWith, guessedWithKeys, isWholeLiteral, mayBePacked } from "./packing";
 import {
   FINDS_CLOSURE,
   HAS_MOVED,
   IS_ABSENT,
   IS_ELSEWHERE,
-  IS_PACKED,
   IS_OWN,
+  IS_PACKED,
   OF_ARRAY,
   OF_LIST,
   OF_OBJECT,
@@ -82,7 +82,6 @@ import {
   type Facts,
   type Profile,
 } from "./profile";
-import { KINDS as KINDS_OF_FACTS, MAY, mayOfType, UNKNOWN, type Known } from "./facts";
 import {
   factOf,
   isPlainList,
@@ -93,8 +92,9 @@ import {
   runsNoCode,
   SMALL as SPECIAL,
 } from "./proven";
-import { costOf, isFormula, isLoopHead, type Cost } from "./inlining";
-import type { IrInstr } from "./ir";
+import { fieldsOf, findScalars, isCopy, isLiteral, keyReadBy, keysOf, returnsLiteral, type Key } from "./scalars";
+import { claimOf } from "./shapes";
+import { MAX_FRAME, MAX_FRAMED, Storage, WHOLE } from "./storage";
 
 import { commonKinds, SEEN } from "./seen";
 

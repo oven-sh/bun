@@ -3,7 +3,7 @@
 import { spawnSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { begin, bytes, chance, int, log, main, nothing, odd, pick, rarely, show, steps, text, times } from "./kit.js";
+import { begin, bytes, chance, int, log, main, nothing, odd, pick, show, steps, text, times } from "./kit.js";
 
 const say = (...values) =>
   appendFileSync(`trace${process.argv[2]}`, values.map((x, k) => (k ? show(x) : x)).join(" ") + "\n");

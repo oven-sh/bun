@@ -1,18 +1,30 @@
 // SSA with types and ownership to the low-level IR.
+import { types } from "node:util";
 import { Builders } from "./builders";
-import { hasDirective } from "./lower";
+import { ownerOfCode, UNSEEN, type Frame, type FrameOwner } from "./frames";
+import { hashOf, Image, STRING_TAG } from "./image";
 import {
-  NO,
-  NOTHING,
-  OOPS,
-  YES,
+  ANY_NAME,
+  keyOf,
+  mayPassDense,
+  mayStray,
+  type Arm,
+  type Class,
+  type Field,
+  type Instance,
+  type Step,
+} from "./infer";
+import { Integers } from "./integers";
+import { linearize, type Arrangement } from "./linearize";
+import {
   add,
   and,
+  atFrame,
   below,
   bitAnd,
   bitOr,
-  bitXor,
   bits,
+  bitXor,
   call,
   choose,
   constant,
@@ -32,9 +44,12 @@ import {
   mul,
   mulHigh,
   ne,
+  NO,
   node,
   not,
+  NOTHING,
   once,
+  OOPS,
   or,
   parameter,
   ret,
@@ -56,38 +71,35 @@ import {
   variable,
   when,
   wordsOf,
+  YES,
   type Code,
   type Node,
   type Operand,
   type Procedure,
-  atFrame,
 } from "./lir";
-import { ownerOfCode, UNSEEN, type Frame, type FrameOwner } from "./frames";
+import { hasDirective } from "./lower";
+import { NATIVES, OPERAND_KINDS } from "./natives";
+import { isConstructor } from "./open/lower";
+import { parameterOf, type Ownership } from "./ownership";
+import { Patterns } from "./patterns";
 import { ACTIONS, NEW, placeAt, places, TAIL_CALL } from "./places";
-import { DEEP } from "./tails";
-import { linearize, type Arrangement } from "./linearize";
+import { created, flagsOf, isVisible, measuredOperands, written, type Plan, type Rep } from "./plan";
 import {
-  DATA,
-  EXTRA,
-  HEADER,
-  INDICES,
-  LENGTH,
-  NO_INDEX,
-  STRUCTS,
   byteAt,
   charactersOf,
   convert,
+  DATA,
+  EXTRA,
   hasText,
-  recycle,
-  reuseCell,
-  setLeastCell,
-  plainStore,
+  HEADER,
   increase,
+  INDICES,
   isInteger,
   isNonzero,
   isNumber,
   isReference,
   isSafe,
+  LENGTH,
   lengthOf,
   load,
   local,
@@ -96,14 +108,20 @@ import {
   native,
   newCell,
   newInArena,
+  NO_INDEX,
   place,
+  plainStore,
   primitive,
   purify,
   quotient,
+  recycle,
   remainder,
+  reuseCell,
+  setLeastCell,
   shaped,
   state,
   store,
+  STRUCTS,
   tableGet,
   toInt32,
   toNumber,
@@ -112,33 +130,15 @@ import {
   type Place,
 } from "./primitives";
 import { IS_FOR_STRESS, RUNTIME } from "./runtime";
-import { types } from "node:util";
-import { isConstructor } from "./open/lower";
 import { HIDDEN } from "./scope";
-import { hashOf, Image, STRING_TAG } from "./image";
-import {
-  ANY_NAME,
-  keyOf,
-  mayPassDense,
-  mayStray,
-  type Arm,
-  type Class,
-  type Field,
-  type Instance,
-  type Step,
-} from "./infer";
-import { Integers } from "./integers";
-import { Patterns } from "./patterns";
-import { NATIVES, OPERAND_KINDS } from "./natives";
-import { parameterOf, type Ownership } from "./ownership";
-import { created, flagsOf, isVisible, measuredOperands, written, type Plan, type Rep } from "./plan";
-import { complaintOf, OFFENDER, quotedNode } from "./wording";
 import { functionName, isHidden, type Key } from "./snapshot";
 import { base, isQuiet, type Block, type Instr } from "./ssa";
+import { DEEP } from "./tails";
+import { TooWide } from "./tools";
 import { Turns } from "./turns";
 import * as T from "./types";
-import { TooWide } from "./tools";
 import { constantOf, isNever, type Type } from "./types";
+import { complaintOf, OFFENDER, quotedNode } from "./wording";
 
 /** An expression without side effects. */
 export interface Value {

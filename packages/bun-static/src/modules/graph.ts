@@ -1,13 +1,13 @@
 // The files of a program, and which of them can simply stand in a row.
 
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import { dirname, join } from "node:path";
 import type { Contents } from "../computed";
 import { nearest, virtualPath } from "../loader";
-import type { Undeclared } from "../sloppy";
 import { awaitsIn, type Node } from "../scope";
-import { compilerOptionsFor, File, loaderFor, NeedsBundler, typeIn, PARSERS, type Request } from "./file";
+import type { Undeclared } from "../sloppy";
+import { compilerOptionsFor, File, loaderFor, NeedsBundler, PARSERS, typeIn, type Request } from "./file";
 
 export interface Host {
   entry: string;

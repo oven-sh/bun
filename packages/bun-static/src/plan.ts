@@ -2,8 +2,8 @@
 
 import {
   changesProtocol,
-  parts,
   Field,
+  parts,
   TYPED,
   type Class,
   type Inference,

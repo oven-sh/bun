@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { promisify } from "node:util";
 import { checkpoint, log } from "./common.js";
-import { key as leafKey, leaf, root } from "./peers/network.json";
+import { leaf, key as leafKey, root } from "./peers/network.json";
 
 const attempt = f => Promise.try(f).catch(e => [e.name, e.code, e.message]);
 const inPlainBun = code => JSON.parse(Bun.spawnSync([process.env.PLAIN_BUN, "-p", `JSON.stringify(${code})`]).stdout);

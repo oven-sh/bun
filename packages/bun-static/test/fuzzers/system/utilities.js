@@ -3,24 +3,7 @@
 import net from "node:net";
 import querystring from "node:querystring";
 import url from "node:url";
-import {
-  call,
-  chance,
-  cut,
-  damage,
-  int,
-  junk,
-  main,
-  odd,
-  one,
-  pick,
-  rarely,
-  some,
-  steps,
-  text,
-  times,
-  view,
-} from "./kit.js";
+import { call, chance, cut, damage, int, junk, main, odd, one, pick, rarely, some, steps, text, times } from "./kit.js";
 
 const soup = (n, ...words) => times(int(n), () => pick(...words)).join("");
 const v4 = () => times(rarely(4, 3, 5), () => rarely(pick(0, 1, 10, 127, 255), 256, "01", "", "1 ")).join(".");

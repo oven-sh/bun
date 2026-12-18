@@ -9,9 +9,9 @@ import { holdInSuspension, lendUntilSettled, useInCoroutine } from "./coroutines
 import { FunctionFacts, MAY, NO_FACT, type Known, type Target } from "./facts";
 import { groundOf } from "./guards";
 import { flagsOf, functionOf, IS_ASYNC, IS_CLASS, IS_GENERATOR, type IrBlock, type IrInstr } from "./ir";
-import { CAPTURES, VARIABLES } from "./lower";
 import { modelsOf, TRUSTED } from "./lending";
 import { LIES } from "./lies";
+import { CAPTURES, VARIABLES } from "./lower";
 import { CALLED, prefixOf, PRIMITIVES, REST, RESULT, Use, type Model, type Place } from "./models";
 import { unsealed } from "./sealed";
 

@@ -17,7 +17,10 @@ const cases = [
     const r = again(o);
     return r?.ok ? r.value : [r.code, r.missing];
   },
-  o => [1 / (o.n % 2), 1 / (-o.n % 2), 7 % (o.n - 2), (o.n * 2) % 2.5, (o.n * 2) % 7, 1 / (((o.n - 2) * -1) % 3)].join().split(","),
+  o =>
+    [1 / (o.n % 2), 1 / (-o.n % 2), 7 % (o.n - 2), (o.n * 2) % 2.5, (o.n * 2) % 7, 1 / (((o.n - 2) * -1) % 3)]
+      .join()
+      .split(","),
   o => typeof check(o).toString + check(o)[0],
   o => {
     const [a, b] = pair(o);
@@ -73,7 +76,9 @@ const unusual = [
   () => ({ text: "" }),
   ...[[], [, 1, , 2], Array(99).fill("x"), new Uint8Array(3), spy([1, 2])].map(list => () => ({ list })),
   () => ({ list: { reduce: keeps, filter: keeps, map: keeps } }),
-  ...[a => a.pop(), a => a.push(9), a => (a.length = 0), a => delete a[2], a => a.x.y].map(meddle => () => ({ meddle })),
+  ...[a => a.pop(), a => a.push(9), a => (a.length = 0), a => delete a[2], a => a.x.y].map(meddle => () => ({
+    meddle,
+  })),
 ];
 for (const f of process.argv[2] ? cases : [])
   for (const make of unusual) {
@@ -84,5 +89,9 @@ for (const f of process.argv[2] ? cases : [])
     } catch (error) {
       log.push(error.name);
     }
-    console.log(JSON.stringify(log.slice(), (_, x) => (typeof x === "bigint" ? `${x}n` : typeof x === "string" ? x.slice(0, 12) : x)));
+    console.log(
+      JSON.stringify(log.slice(), (_, x) =>
+        typeof x === "bigint" ? `${x}n` : typeof x === "string" ? x.slice(0, 12) : x,
+      ),
+    );
   }

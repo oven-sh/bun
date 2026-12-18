@@ -6,7 +6,17 @@ import { below, pick, taste, times } from "./data.js";
 
 export const world = { texts: [], origins: [], buffers: [], trees: [], lists: [], maps: [], sets: [], tables: [] };
 /** Of the current step. "work" is about the characters that the run has dealt with. */
-export const now = { step: 0, operation: 0, hash: 0, fuel: 0, work: 0, shown: -1, isStatic: false, latest: [0, 0], again() {} };
+export const now = {
+  step: 0,
+  operation: 0,
+  hash: 0,
+  fuel: 0,
+  work: 0,
+  shown: -1,
+  isStatic: false,
+  latest: [0, 0],
+  again() {},
+};
 
 const mix = (hash, n) => (Math.imul(hash ^ n, 0x01000193) + (hash >>> 15)) | 0;
 /** It uses none of the routines that are under test. */
@@ -34,13 +44,14 @@ export function see(x) {
   now.hash = digest(x, now.hash);
 }
 export function show(what, x) {
-  const plain = (_, x) => (x instanceof Map || x instanceof Set ? [...x] : x instanceof Error || typeof x === "bigint" ? `${x}` : x);
+  const plain = (_, x) =>
+    x instanceof Map || x instanceof Set ? [...x] : x instanceof Error || typeof x === "bigint" ? `${x}` : x;
   console.error(what, JSON.stringify(x, plain));
 }
 let lines = "";
 export const report = (operation, hash) => void (lines += `${now.step} ${operation} ${hash}\n`);
 export function flush() {
-  for (let rest = Buffer.from(lines); rest.length; )
+  for (let rest = Buffer.from(lines); rest.length;)
     try {
       rest = rest.subarray(writeSync(1, rest));
     } catch (error) {
@@ -61,7 +72,8 @@ export function hold(s) {
 }
 /** Without reading any string. */
 function weight(x, left, depth = 0) {
-  if (typeof x !== "object" || !x) return typeof x === "function" ? Infinity : 16 + (typeof x === "string" ? x.length : 0);
+  if (typeof x !== "object" || !x)
+    return typeof x === "function" ? Infinity : 16 + (typeof x === "string" ? x.length : 0);
   if (ArrayBuffer.isView(x)) return depth ? Infinity : x.length;
   if (x instanceof Map || x instanceof Set) return depth ? Infinity : weight([...x], left);
   // Only the outermost ever changes, so there are no cycles.
@@ -83,7 +95,11 @@ export const item = () => (below(3) ? (below(2) ? part() : below(9)) : data.tree
 const MAKERS = {
   buffers: () => data.bytes(),
   trees: () => data.tree(pick([1, 3, 3, 10, 40, 200]), below(2) ? part : () => data.text(taste.most >> below(8))),
-  lists: () => times(data.length(Math.min(taste.most >> 5, below(9) ? 40 : 1500) + 9), pick([item, item, data.key, () => below(99), data.number])),
+  lists: () =>
+    times(
+      data.length(Math.min(taste.most >> 5, below(9) ? 40 : 1500) + 9),
+      pick([item, item, data.key, () => below(99), data.number]),
+    ),
   maps: () => new Map(times(data.length(40), () => [below(4) ? data.key() : item(), item()])),
   sets: () => new Set(times(data.length(40), item)),
   tables: () => Object.fromEntries(times(data.length(below(5) ? 9 : 150), () => [data.key(), item()])),
@@ -121,7 +137,8 @@ export function needleFor(s) {
 export function collect() {
   if (!now.isStatic || taste.isTraining) return;
   Bun.gc(true);
-  for (let size = 1; size < 300; size += 1 + (size >> 2)) litter = ["#".repeat(size), Array(size).fill(litter.length), { size }];
+  for (let size = 1; size < 300; size += 1 + (size >> 2))
+    litter = ["#".repeat(size), Array(size).fill(litter.length), { size }];
 }
 let litter = [];
 
@@ -132,7 +149,13 @@ export function meddle(o, isConversion) {
   const n = below(12);
   // Bun takes a join of the same list for a cycle, even while it converts the separator.
   if (n === 0) return now.again(isConversion && o);
-  if (n === 1) return see([JSON.stringify([part(), "é漢"]), [part(), 1].join(), "a1b22".replace(/(\d)(\d)?/g, "$2€"), JSON.parse('{"a":["b\\n"]}')]);
+  if (n === 1)
+    return see([
+      JSON.stringify([part(), "é漢"]),
+      [part(), 1].join(),
+      "a1b22".replace(/(\d)(\d)?/g, "$2€"),
+      JSON.parse('{"a":["b\\n"]}'),
+    ]);
   if (n === 2 && !below(3)) throw new EvalError();
   if (Array.isArray(o) && world.lists.includes(o)) {
     if (n === 3) o.length = 0;
@@ -159,19 +182,52 @@ export function sly(x, o) {
   return { valueOf: convert, toString: convert, toJSON: convert };
 }
 export function oddArguments(text, n, list) {
-  const usual = [[text, text, text, n & 255, x => (meddle(list), x)], [n, n & 7, -n, undefined], [undefined, undefined], [undefined, "latin1", "utf16le"]];
-  const odd = () => pick([text, n, sly(n & 7, list), undefined, null, NaN, -0, n + 0.5, -0.5, Infinity, -Infinity, 2 ** 31, 2 ** 32 + n, n - 2 ** 32, 1e30, true, "1", "hex"]);
+  const usual = [
+    [text, text, text, n & 255, x => (meddle(list), x)],
+    [n, n & 7, -n, undefined],
+    [undefined, undefined],
+    [undefined, "latin1", "utf16le"],
+  ];
+  const odd = () =>
+    pick([
+      text,
+      n,
+      sly(n & 7, list),
+      undefined,
+      null,
+      NaN,
+      -0,
+      n + 0.5,
+      -0.5,
+      Infinity,
+      -Infinity,
+      2 ** 31,
+      2 ** 32 + n,
+      n - 2 ** 32,
+      1e30,
+      true,
+      "1",
+      "hex",
+    ]);
   return times(below(6), at => (below(3) && at < 4 ? pick(usual[at]) : odd()));
 }
-export const detaching = (bytes, x) => ({ valueOf: () => (bytes.buffer.detached || (bytes.buffer.transfer(), below(4) || collect()), x), toString: undefined });
+export const detaching = (bytes, x) => ({
+  valueOf: () => (bytes.buffer.detached || (bytes.buffer.transfer(), below(4) || collect()), x),
+  toString: undefined,
+});
 /** Uses it as a queue, a stack or a cache, with an iterator on it. */
 export function churn(o, size, manner) {
   const flood = pick([0, 0, 0, 12, 300]);
-  const [keyOf, most] = [flood ? n => data.colliding(flood, n) : pick([n => n, n => "k" + n, n => n / 4, n => 9000 - n]), Math.abs(size) % (flood ? 400 : 1500)];
+  const [keyOf, most] = [
+    flood ? n => data.colliding(flood, n) : pick([n => n, n => "k" + n, n => n / 4, n => 9000 - n]),
+    Math.abs(size) % (flood ? 400 : 1500),
+  ];
   for (let n = 0, cursor = o.keys?.(); n < 3 * most; n++, now.work += 30 + flood) {
     const old = n > most && keyOf(manner & 1 ? n - most : below(n));
-    if (Array.isArray(o)) (o[manner & 2 ? "unshift" : "push"](keyOf(n)), old && (manner & 1 ? o.shift() : o.splice(below(3), below(3))));
-    else if (cursor) (o.set ? o.set(keyOf(n), n) : o.add(keyOf(n)), old && o.delete(manner & 2 ? o.keys().next().value : old));
+    if (Array.isArray(o))
+      (o[manner & 2 ? "unshift" : "push"](keyOf(n)), old && (manner & 1 ? o.shift() : o.splice(below(3), below(3))));
+    else if (cursor)
+      (o.set ? o.set(keyOf(n), n) : o.add(keyOf(n)), old && o.delete(manner & 2 ? o.keys().next().value : old));
     else ((o[keyOf(n)] = n), delete o[old]);
     if (!below(40)) see(cursor ? [cursor.next(), o.has?.(keyOf(below(n + 1)))] : o[keyOf(below(n + 1))]);
   }
@@ -184,15 +240,22 @@ export function flooded(n) {
   const entries = () => times(300, n => [data.colliding(size, 2 * n), n]);
   const [map, table] = ((veterans ??= {})[size] ??= [new Map(entries()), Object.fromEntries(entries())]);
   const key = () => data.colliding(size, 2 * below(400));
-  return [map.get(key()), table[key()], map.delete(key()), delete table[key()], map.set(key(), n).size, (table[key()] = n)];
+  return [
+    map.get(key()),
+    table[key()],
+    map.delete(key()),
+    delete table[key()],
+    map.set(key(), n).size,
+    (table[key()] = n),
+  ];
 }
 let elders;
 /** A new value in an old list of many cards, which then moves to another. */
 export function stir(move) {
   const list = pick((elders ??= [40, 63, 300].map(size => times(size, () => 1))));
   const size = list.length;
-  for (let n = 3; n--; ) list[below(size)] = below(2) ? 1 : "new " + data.key().slice(0, 30);
-  for (move(list); list.length !== size; ) list.length < size ? list.push(1) : list.pop();
+  for (let n = 3; n--;) list[below(size)] = below(2) ? 1 : "new " + data.key().slice(0, 30);
+  for (move(list); list.length !== size;) list.length < size ? list.push(1) : list.pop();
   return list;
 }
 /** For what would be too slow or too long with all of it. */
@@ -212,7 +275,15 @@ export async function main(operations) {
   [now.shown, now.isStatic] = [+shown, !process.env.IS_REFERENCE];
   data.reseed(+seed, 0);
   const waits = kinds.includes("task");
-  taste.most = pick(waits ? [3e3, 7e4, 3e5, 6e5, 15e5] : /^(odd|pattern|worst|relatives)$/.test(kinds) ? [70] : kinds === "sum" ? [400, 3e3, 3e3, 1e4, 1e4, 2e4, 2e4, 7e4, 15e4] : [70, 300, 300, 1100, 3e3, 1e4, 2e4, 2e4, 4e4, 7e4, 7e4, 15e4, 3e5, below(3) ? 7e4 : 23e5]);
+  taste.most = pick(
+    waits
+      ? [3e3, 7e4, 3e5, 6e5, 15e5]
+      : /^(odd|pattern|worst|relatives)$/.test(kinds)
+        ? [70]
+        : kinds === "sum"
+          ? [400, 3e3, 3e3, 1e4, 1e4, 2e4, 2e4, 7e4, 15e4]
+          : [70, 300, 300, 1100, 3e3, 1e4, 2e4, 2e4, 4e4, 7e4, 7e4, 15e4, 3e5, below(3) ? 7e4 : 23e5],
+  );
   taste.alphabets = times(1 + below(4), () => pick(data.ALPHABETS));
   // A few operations meet each other more often than all would. Seed 0 is for a profile.
   const chosen = kinds.split(",").map(kind => {

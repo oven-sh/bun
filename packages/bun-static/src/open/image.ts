@@ -2,9 +2,9 @@
 
 import { hashOf, Image, type SavedImage } from "../image";
 import { isIndex, type Class, type Instance } from "../infer";
-import { flagsOf, type Plan } from "../plan";
-import { hasDirective } from "../lower";
 import { evaluates } from "../library";
+import { hasDirective } from "../lower";
+import { flagsOf, type Plan } from "../plan";
 
 import { HIDDEN, prefixOfName, PRIVATE } from "../scope";
 import { isHidden, type Key } from "../snapshot";

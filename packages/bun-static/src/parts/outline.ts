@@ -1,6 +1,5 @@
 // What the parts of a large program have to know of each other: the top-level variables. scan.ts has looked at each part.
 
-import { type Node } from "../scope";
 import { SYSTEM_PREFIX, type SystemLibrary } from "../system";
 import { Purity, type Claim } from "./pure";
 import type { Scanned } from "./scan";

@@ -1,14 +1,14 @@
 // What the standard library is made of: the prelude, and those of Bun's own modules that are compiled with an open program.
 
-import { ownFile } from "./home";
-import type { ProgramText } from "./text";
 import { getHashes } from "node:crypto";
 import { constants, readdirSync, readFileSync } from "node:fs";
 import { builtinModules, isBuiltin } from "node:module";
 import { join } from "node:path";
 import { getSystemErrorMap, inspect } from "node:util";
 import ERROR_CODES from "../../../src/jsc/bindings/ErrorCode";
+import { ownFile } from "./home";
 import { SYSTEM_NATIVES } from "./runtime";
+import type { ProgramText } from "./text";
 
 const files = (names: string, directory = "") => names.split(" ").map(name => `${directory}${name}.js`);
 export const PRELUDE = files(

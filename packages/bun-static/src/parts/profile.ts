@@ -9,18 +9,18 @@
 // It is a compressed `Table` with an entry for each chunk that has run.
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { FUNCTIONS, RUNTIME } from "../runtime";
 import { nameOfKey } from "../open/image";
+import { FUNCTIONS, RUNTIME } from "../runtime";
 import type { Node } from "../scope";
 import type { RegInstr } from "../ssa";
 import { Anchors, type Anchor } from "./anchors";
 import { chunkAt, chunks } from "./chunks";
 import type { Block, Flow } from "./flow";
 import { BUILT, groupsOf, Sets, turnsOf, UNUSED } from "./groups";
-import { idOf } from "./lower";
 import { BRANCHES, leaningsOf } from "./leanings";
-import { mergedOrder } from "./orders";
+import { idOf } from "./lower";
 import { markOf } from "./matchers";
+import { mergedOrder } from "./orders";
 import { FIRST_FUNCTION, idAt, positionOfId } from "./outline";
 import { guessesIn, type Guess } from "./packing";
 import { shelvedCounts } from "./shelf";

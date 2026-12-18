@@ -5,8 +5,8 @@ import * as os from "node:os";
 import path, * as paths from "node:path";
 import * as processes from "node:process";
 import * as stream from "node:stream";
-import * as v8 from "node:v8";
 import { types } from "node:util";
+import * as v8 from "node:v8";
 
 for (const space of [events, files, os, paths, processes, stream, v8])
   console.log(

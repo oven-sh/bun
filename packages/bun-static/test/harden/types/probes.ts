@@ -6,8 +6,8 @@
 
 import { unseal } from "../../../src/parts/sealed";
 import { describeWorld } from "../../../src/parts/world";
-import { bundlerHelpers, FAR, sectionsOf, type Random } from "./program";
 import TEXT from "./probes.txt";
+import { bundlerHelpers, FAR, sectionsOf, type Random } from "./program";
 
 const FORMS = sectionsOf(TEXT);
 const words = (text: string) => text.split(" ");

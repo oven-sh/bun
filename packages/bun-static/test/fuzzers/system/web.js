@@ -1,11 +1,9 @@
 // Web streams: sources, sinks and transformers that misbehave, under any sequence of calls.
 
 import {
-  bytes,
   call,
   chance,
   int,
-  isWild,
   junk,
   log,
   main,
@@ -15,7 +13,6 @@ import {
   some,
   sortLatest,
   steps,
-  text,
   times,
   turn,
   watch,

@@ -11,12 +11,13 @@ import {
   variablesIn,
   virtualPath,
 } from "../loader";
-import { shownPath } from "../origins";
-import { children, isClass, isFunction, isHoistedClass, type Node, type Var } from "../scope";
-import { declarationsOf } from "../sloppy";
 import { mayName, RENAMED } from "../open/eval";
+import { shownPath } from "../origins";
+import { isClass, isFunction, isHoistedClass, type Node, type Var } from "../scope";
+import { declarationsOf } from "../sloppy";
 import { Bindings, namesOf, type Binding, type Resolution } from "./bindings";
 import {
+  constantOf,
   isCalled,
   isDefault,
   keyOf,
@@ -26,7 +27,6 @@ import {
   type File,
   type Import,
   type Request,
-  constantOf,
 } from "./file";
 import { Graph, inOrder, PLUGIN, reach, type Host } from "./graph";
 import { loaderDeclarations, Output } from "./output";

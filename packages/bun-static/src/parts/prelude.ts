@@ -22,8 +22,8 @@ import type { SystemLibrary } from "../system";
 import { ProgramText } from "../text";
 import { assembleUnlinked, progress, textOfError } from "../tools";
 import { counting, Leanings } from "./leanings";
+import { marking, markOf, marksOfMatchers } from "./matchers";
 import { FIRST_BRANCH } from "./profile";
-import { markOf, marking, marksOfMatchers } from "./matchers";
 import { Words } from "./words";
 
 export interface Order {

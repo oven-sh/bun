@@ -10,13 +10,13 @@ import { annotations, checkApplied, checkBranded, fileAt, readAnnotations, useAn
 import { CENSUS } from "./census";
 import { chunks, chunksOf, partEnds, shared, useChunks } from "./chunks";
 import { DOUBTS } from "./doubts";
-import { explainGuesses, useGuesses } from "./packing";
+import { UNUSED } from "./groups";
 import { distribute, Helper, PreludeCompiler } from "./helpers";
 import { likelyValues, LOWERED_KEYS } from "./lower";
 import { outliner, TREATMENTS, type Outline } from "./outline";
+import { explainGuesses, useGuesses } from "./packing";
 import { solve } from "./phases";
 import type { Needs } from "./prelude";
-import { UNUSED } from "./groups";
 import { roomFor, type Summary } from "./profile";
 import { signaturesOf, startObservations } from "./proposals";
 import type { Scanned } from "./scan";

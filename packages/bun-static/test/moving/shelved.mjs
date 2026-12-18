@@ -21,7 +21,7 @@ const makers = [
   s => below(99) + s,
   s => s + s,
   s => {
-    for (let n = below(3000); n--; ) s += n;
+    for (let n = below(3000); n--;) s += n;
     return s;
   },
   s => `<${s}|${below(9)}>`,

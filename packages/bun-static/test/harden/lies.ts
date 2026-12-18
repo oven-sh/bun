@@ -6,8 +6,8 @@
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { startCompilerIn } from "../../src/bootstrap";
-import { build, count, directory, finding, finish, inParallel, jobs, left, randomFor, run, seed } from "./common";
 import type { Outcome } from "./common";
+import { build, count, directory, finding, finish, inParallel, jobs, left, randomFor, run, seed } from "./common";
 import { KEY, SPIES, swap } from "./lies/swaps";
 import * as own from "./own/cases";
 import * as types from "./types/program";

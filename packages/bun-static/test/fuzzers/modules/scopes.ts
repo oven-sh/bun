@@ -2,8 +2,8 @@
 
 import { parse } from "acorn";
 import type { Files, Random, Subject } from "./common";
-import { treeOf } from "./reduce";
 import { magicNames, magicText } from "./magic";
+import { treeOf } from "./reduce";
 
 /** The text of an eval has a copy of arguments. */
 export const featuresOf = (r: Random, has = anyFeatures(r)) => ({ ...has, arguments: has.arguments && !has.eval });

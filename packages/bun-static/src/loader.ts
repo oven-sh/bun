@@ -3,8 +3,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { mentions, statementsOf } from "./parse";
 import type { Bundle } from "./bundle";
+import { mentions, statementsOf } from "./parse";
 import { awaits, boundNames, children, isClass, isFunction, type Node, type Var } from "./scope";
 import { hasInCode } from "./skim";
 import {

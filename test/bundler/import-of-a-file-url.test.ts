@@ -61,7 +61,10 @@ describe.concurrent("a file URL in an import", () => {
   test("the bundle needs none of the files", async () => {
     const { dir, url, project } = createProject();
     using _dir = dir;
-    await Bun.write(join(project, "main.mjs"), `import outside from "${url("out side/é#.mjs")}"; console.log(outside);`);
+    await Bun.write(
+      join(project, "main.mjs"),
+      `import outside from "${url("out side/é#.mjs")}"; console.log(outside);`,
+    );
     const { outputs } = await Bun.build({ entrypoints: [join(project, "main.mjs")], target: "bun" });
     const text = await outputs[0].text();
     expect(text).toContain("outside ");

@@ -1505,7 +1505,8 @@ impl<const SSL: bool> NewSocket<SSL> {
     pub(crate) fn close_and_detach(&self, code: uws::CloseCode) {
         let socket = self.socket.get();
         let code = self.settle_queue_for_close(code);
-        let lingers = code == uws::CloseCode::Normal && self.flags.get().contains(Flags::QUEUED_TAIL);
+        let lingers =
+            code == uws::CloseCode::Normal && self.flags.get().contains(Flags::QUEUED_TAIL);
         if !lingers {
             self.deliver_output_behind_close(code);
         }

@@ -398,6 +398,14 @@ private:
 template<> struct WebCore::Converter<Bun::Bindgen::IDLRawAtomString> : WebCore::DefaultConverter<Bun::Bindgen::IDLRawAtomString> {
     static JSC::JSString* convert(JSC::JSGlobalObject& globalObject, JSC::JSValue value)
     {
+        if (value.isString() && JSC::asString(value)->isDefinitelyAtom()) [[likely]]
+            return JSC::asString(value);
+        return convertSlow(globalObject, value);
+    }
+
+private:
+    static NEVER_INLINE JSC::JSString* convertSlow(JSC::JSGlobalObject& globalObject, JSC::JSValue value)
+    {
         auto scope = DECLARE_THROW_SCOPE(JSC::getVM(&globalObject));
         JSC::JSString* string = value.toString(&globalObject);
         RETURN_IF_EXCEPTION(scope, nullptr);

@@ -592,13 +592,20 @@ extern "C" JSC::EncodedJSValue JSBuffer__bufferFromLength(JSC::JSGlobalObject* l
     return JSC::JSValue::encode(JSBuffer__bufferFromLengthAsArray(lexicalGlobalObject, length));
 }
 
+static ALWAYS_INLINE void validateSize(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, JSValue size)
+{
+    static_assert(Bun::Buffer::kMaxLength >= std::numeric_limits<int32_t>::max());
+    if (!size.isUInt32()) [[unlikely]]
+        Bun::V::validateNumber(scope, globalObject, size, "size"_s, jsNumber(0), jsNumber(Bun::Buffer::kMaxLength));
+}
+
 // https://github.com/nodejs/node/blob/v22.9.0/lib/buffer.js#L404
 static JSC::EncodedJSValue jsBufferConstructorFunction_allocUnsafeBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     JSValue lengthValue = callFrame->argument(0);
-    Bun::V::validateNumber(throwScope, lexicalGlobalObject, lengthValue, "size"_s, jsNumber(0), jsNumber(Bun::Buffer::kMaxLength));
+    validateSize(throwScope, lexicalGlobalObject, lengthValue);
     RETURN_IF_EXCEPTION(throwScope, {});
     size_t length = lengthValue.toLength(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(throwScope, {});
@@ -732,7 +739,7 @@ static JSC::EncodedJSValue jsBufferConstructorFunction_allocBody(JSC::JSGlobalOb
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSValue lengthValue = callFrame->argument(0);
-    Bun::V::validateNumber(scope, lexicalGlobalObject, lengthValue, "size"_s, jsNumber(0), jsNumber(Bun::Buffer::kMaxLength));
+    validateSize(scope, lexicalGlobalObject, lengthValue);
     RETURN_IF_EXCEPTION(scope, {});
     size_t length = lengthValue.toLength(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(scope, {});
@@ -3986,7 +3993,7 @@ static JSC::EncodedJSValue createJSBufferFromJS(JSC::JSGlobalObject* lexicalGlob
         RELEASE_AND_RETURN(throwScope, JSValue::encode(allocBuffer(lexicalGlobalObject, anyint)));
     } else if (distinguishingArg.isNumber()) {
         JSValue lengthValue = distinguishingArg;
-        Bun::V::validateNumber(throwScope, lexicalGlobalObject, lengthValue, "size"_s, jsNumber(0), jsNumber(Bun::Buffer::kMaxLength));
+        validateSize(throwScope, lexicalGlobalObject, lengthValue);
         RETURN_IF_EXCEPTION(throwScope, {});
         size_t length = lengthValue.toLength(lexicalGlobalObject);
         RETURN_IF_EXCEPTION(throwScope, {});

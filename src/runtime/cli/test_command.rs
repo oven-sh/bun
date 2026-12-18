@@ -461,6 +461,7 @@ fn find_all_that_is_reached_from(
 const MICROSECONDS_OF_TEST_FILES_FOR_THOUSAND_BYTES_TO_BUILD: u64 = 8300;
 
 // `bun test --aot --shard`. Keeps the files of the shard, compacted to the front of `test_files`, and returns how many they are.
+#[optimize(size)]
 fn select_shard_by_reach(
     vm: &VirtualMachine,
     ctx: &crate::cli::command::ContextData,

@@ -439,13 +439,18 @@ extern "C" EncodedJSValue JSC__GetterSetter__callGetter(GetterSetter* accessor, 
 }
 
 // For an array, a Map or a Set.
-extern "C" bool JSC__JSObject__mayHaveEnumerableNames(JSObject* collection)
+static ALWAYS_INLINE bool mayHaveEnumerableNames(JSObject* collection)
 {
     SharedCellLocker locker { collection };
     Structure* structure = collection->structure();
     if (structure->maxOffset() != invalidOffset || structure->hasNonReifiedStaticProperties() || isRestrictedToThread(collection))
         return true;
     return collection->type() != ArrayType && (collection->type() == DerivedArrayType || hasIndexedProperties(structure->indexingType()));
+}
+
+extern "C" bool JSC__JSObject__mayHaveEnumerableNames(JSObject* collection)
+{
+    return JSC_CALL_WITH_COPY_FOR_THREADS(mayHaveEnumerableNames, collection);
 }
 
 // As JSObject::getOwnPropertySlotByIndex() finds it, for a final object or an array.

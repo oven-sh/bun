@@ -42,14 +42,8 @@ static JSC::JSPromise* performWriteAlgorithm(JSC::VM& vm, JSC::JSGlobalObject* g
         JSC::JSObject* writeMethod = controller->m_algorithms.method1.get();
         if (!writeMethod)
             return nullptr;
-        JSC::MarkedArgumentBuffer args;
-        args.append(chunk);
-        args.append(controller);
-        if (args.hasOverflowed()) [[unlikely]] {
-            JSC::throwOutOfMemoryError(globalObject, scope);
-            return nullptr;
-        }
-        RELEASE_AND_RETURN(scope, invokeCallbackReturningPromiseFast(globalObject, writeMethod, controller->m_algorithms.underlyingObject.get(), args));
+        JSC::EncodedJSValue args[] = { JSC::JSValue::encode(chunk), JSC::JSValue::encode(controller) };
+        RELEASE_AND_RETURN(scope, invokeCallbackReturningPromiseFast(globalObject, writeMethod, controller->m_algorithms.underlyingObject.get(), JSC::ArgList(args, std::size(args))));
     }
     case SinkKind::Nothing:
         return nullptr;
@@ -73,8 +67,7 @@ static JSC::JSPromise* performCloseAlgorithm(JSC::VM& vm, JSC::JSGlobalObject* g
         JSC::JSObject* closeMethod = controller->m_algorithms.method2.get();
         if (!closeMethod)
             return nullptr;
-        JSC::MarkedArgumentBuffer args;
-        RELEASE_AND_RETURN(scope, invokeCallbackReturningPromiseFast(globalObject, closeMethod, controller->m_algorithms.underlyingObject.get(), args));
+        RELEASE_AND_RETURN(scope, invokeCallbackReturningPromiseFast(globalObject, closeMethod, controller->m_algorithms.underlyingObject.get(), JSC::ArgList()));
     }
     case SinkKind::Nothing:
         return nullptr;

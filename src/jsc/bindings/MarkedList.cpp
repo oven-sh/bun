@@ -43,10 +43,15 @@ void MarkedList::pushEmpty(size_t count)
 static_assert(sizeof(MarkedList) <= 21 * sizeof(void*) && alignof(MarkedList) == alignof(void*), "Storage in MarkedList.rs");
 extern "C" void Bun__MarkedList__construct(MarkedList* local, VM& vm) { ::new (local) MarkedList(vm); }
 
+static NEVER_INLINE void destroyOutgrownList(MarkedList& list)
+{
+    list.~MarkedList();
+}
+
 extern "C" void Bun__MarkedList__destroy(MarkedList& list)
 {
-    if (list.hasOutgrownStack())
-        list.~MarkedList();
+    if (list.hasOutgrownStack()) [[unlikely]]
+        destroyOutgrownList(list);
 }
 
 extern "C" void Bun__MarkedList__push(MarkedList& list, EncodedJSValue value) { list.push(JSValue::decode(value)); }

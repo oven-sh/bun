@@ -3077,6 +3077,12 @@ double JSC__JSValue__getLengthIfPropertyExistsInternal(JSC::EncodedJSValue value
     }
 
     default: {
+        // Looking the length up would allocate rare data and property storage for it.
+        if (type == JSC::JSFunctionType) {
+            auto* function = uncheckedDowncast<JSC::JSFunction>(cell);
+            if (!function->isHostOrBuiltinFunction() && !function->rareData() && !function->hasCustomProperties())
+                return function->originalLength(globalObject->vm());
+        }
 
         if (auto* object = dynamicDowncast<JSObject>(cell)) {
             auto scope = DECLARE_THROW_SCOPE(globalObject->vm());

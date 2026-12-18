@@ -318,7 +318,7 @@ extern "C" UniquedStringImpl* JSC__Identifier__createUnlessIndex(JSGlobalObject*
     return parseIndex(identifier) ? nullptr : identifier.releaseImpl().leakRef();
 }
 
-extern "C" EncodedJSValue JSC__JSFinalObject__shapeForCopy(JSFinalObject* source, JSGlobalObject* globalObject)
+static ALWAYS_INLINE EncodedJSValue shapeForCopy(JSFinalObject* source, JSGlobalObject* globalObject)
 {
     SharedCellLocker locker { source };
     Structure* structure = source->structure();
@@ -330,13 +330,18 @@ extern "C" EncodedJSValue JSC__JSFinalObject__shapeForCopy(JSFinalObject* source
     return structure->didTransition() || structure == globalObject->objectStructureForObjectConstructor() ? JSValue::encode(structure) : EncodedJSValue {};
 }
 
+extern "C" EncodedJSValue JSC__JSFinalObject__shapeForCopy(JSFinalObject* source, JSGlobalObject* globalObject)
+{
+    return JSC_CALL_WITH_COPY_FOR_THREADS(shapeForCopy, source, globalObject);
+}
+
 static NEVER_INLINE JSFinalObject* copyObjectWithButterfly(VM& vm, JSFinalObject* source, Structure* shape)
 {
     Butterfly* butterfly = createOutOfLineStorage(vm, shape, [&](size_t i) { return source->getDirect(offsetForPropertyNumber(i, shape->inlineCapacity())); });
     return JSFinalObject::createWithButterflyCopyingInlineStorage(vm, shape, butterfly, source->inlineStorageUnsafe());
 }
 
-extern "C" EncodedJSValue JSC__JSFinalObject__tryCopy(JSFinalObject* source, JSGlobalObject* globalObject, Structure* shape)
+static ALWAYS_INLINE EncodedJSValue tryCopyFinalObject(JSFinalObject* source, JSGlobalObject* globalObject, Structure* shape)
 {
     SharedCellLocker locker { source };
     if (source->structure() != shape)
@@ -344,6 +349,11 @@ extern "C" EncodedJSValue JSC__JSFinalObject__tryCopy(JSFinalObject* source, JSG
     if (isInlineOffset(shape->maxOffset())) [[likely]]
         return JSValue::encode(JSFinalObject::createWithButterflyCopyingInlineStorage(globalObject->vm(), shape, nullptr, source->inlineStorageUnsafe()));
     return JSValue::encode(copyObjectWithButterfly(globalObject->vm(), source, shape));
+}
+
+extern "C" EncodedJSValue JSC__JSFinalObject__tryCopy(JSFinalObject* source, JSGlobalObject* globalObject, Structure* shape)
+{
+    return JSC_CALL_WITH_COPY_FOR_THREADS(tryCopyFinalObject, source, globalObject, shape);
 }
 
 extern "C" EncodedJSValue JSC__JSObject__tryCopyEnumerableProperties(JSObject* source, JSGlobalObject* globalObject)

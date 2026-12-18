@@ -671,6 +671,7 @@ fn list_sources(
 }
 
 /// Returns `CompiledProgram::assets_named_at_root` and `CompiledProgram::files_for_file_system_alone`.
+#[optimize(size)]
 fn add_assets(
     request: &CompileRequest<'_, '_>,
     outfile: Option<&[u8]>,
@@ -883,6 +884,7 @@ fn modified_at(path: &[u8]) -> Option<i64> {
 /// What `require()` finds by a path made at run time, `node:fs` lists, stats and opens under the same path.
 /// A listing is whole or it is what it was: a folder gets these files only if the executable then holds all that lay in it when the program was built;
 /// for a folder that only they would bring into sight that goes for all that lay below the highest such folder.
+#[optimize(size)]
 fn add_data_files_under_root(
     files_for_file_system: &FilesForFileSystem,
     entry_name: &[u8],

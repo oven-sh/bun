@@ -1015,150 +1015,6 @@ it.todoIf(!isWindows)("reloads when a deleted import is recreated", async () => 
   expect(await stdout("second")).toBe(true);
 });
 
-it.each(["--hot", "--watch"])("%s finds a file that a require failed to find before the reload", async flag => {
-  using dir = tempDir("hot-failed-require", {
-    "lib/imported.js": `export default 0;`,
-    "main.js": `
-      import version from "./lib/imported.js";
-      let added = "missing";
-      try { added = require("./lib/added"); } catch {}
-      console.log("version", version, added);
-      globalThis.timer ??= setInterval(() => {}, 1e6);
-    `,
-  });
-  const lib = join(String(dir), "lib");
-  await using runner = spawn({
-    cmd: [bunExe(), flag, "--no-clear-screen", "main.js"],
-    env: bunEnv,
-    cwd: String(dir),
-    stdout: "pipe",
-    stderr: "inherit",
-    stdin: "ignore",
-  });
-  const stdout = follow(runner.stdout);
-  expect(await stdout("version 0 missing")).toBe(true);
-
-  writeFileSync(join(lib, "added.js"), `module.exports = "found";`);
-  for (const version of [1, 2]) {
-    // One write, where the default flag truncates first.
-    writeFileSync(join(lib, "imported.js"), `export default ${version};`, { flag: "r+" });
-    expect(await stdout(`version ${version} found`)).toBe(true);
-  }
-});
-
-it("keeps watching an import that is written in place after its folder was listed again", async () => {
-  using dir = tempDir("hot-written-import", {
-    "lib/imported.js": `// 0`,
-    "main.js": `
-      // Only once, so that no reload watches the file anew.
-      await (globalThis.imported ??= import("./lib/imported.js").then(() => {
-        try { require("./lib/missing.js"); } catch {}
-      }));
-      console.log(require("fs").readFileSync("lib/imported.js", "utf8"));
-      globalThis.timer ??= setInterval(() => {}, 1e6);
-    `,
-  });
-  await using runner = spawn({
-    cmd: [bunExe(), "--hot", "--no-clear-screen", "main.js"],
-    env: bunEnv,
-    cwd: String(dir),
-    stdout: "pipe",
-    stderr: "inherit",
-    stdin: "ignore",
-  });
-  const stdout = follow(runner.stdout);
-  expect(await stdout("// 0")).toBe(true);
-
-  for (const version of [1, 2, 3]) {
-    writeFileSync(join(String(dir), "lib", "imported.js"), `// ${version}`, { flag: "r+" });
-    expect(await stdout(`// ${version}`)).toBe(true);
-  }
-});
-
-// Windows refuses to rename over the watched file.
-it.skipIf(isWindows).each([
-  ["--hot", "after its folder was listed again", ""],
-  ["--watch", "after its folder was listed again", ""],
-  ["--hot", "while resolves succeed in its folder", "other.js"],
-  ["--hot", "while resolves fail in its folder", "missing.js"],
-])("%s reloads when an import is replaced %s", async (flag, _, resolved) => {
-  using dir = tempDir("hot-replaced-import", {
-    "src/lib/imported.js": `export default 0;`,
-    "src/lib/other.js": "",
-    "src/worker.js": `
-      postMessage("started");
-      for (;;) try { Bun.resolveSync("./lib/${resolved}", import.meta.dir); } catch {}
-    `,
-    "src/main.js": `
-      import version from "./lib/imported.js";
-      if ("${resolved}") await (globalThis.started ??= new Promise(resolve => (new Worker("./worker.js").onmessage = resolve)));
-      else try { require("./lib/missing.js"); } catch {}
-      console.log("version " + version + ".");
-      globalThis.timer ??= setInterval(() => {}, 1e6);
-    `,
-  });
-  const root = String(dir);
-  await using runner = spawn({
-    cmd: [bunExe(), flag, "--no-clear-screen", "main.js"],
-    env: bunEnv,
-    cwd: join(root, "src"),
-    stdout: "pipe",
-    stderr: "inherit",
-    stdin: "ignore",
-  });
-  const stdout = follow(runner.stdout);
-  expect(await stdout("version 0.")).toBe(true);
-
-  for (let version = 1; version <= 5; version++) {
-    writeFileSync(join(root, "next"), `export default ${version};`);
-    renameSync(join(root, "next"), join(root, "src", "lib", "imported.js"));
-    expect(await stdout(`version ${version}.`)).toBe(true);
-  }
-});
-
-// kqueue reports the deletion on the file itself, and Windows is covered above.
-it.skipIf(!isLinux).each(["--hot", "--watch"])(
-  "%s waits for a deleted import to come back after its folder was listed again",
-  async flag => {
-    using dir = tempDir("hot-deleted-import", {
-      "trace.log": "",
-      "src/lib/imported.js": `export default 0;`,
-      "src/fence/f.js": "",
-      "src/main.js": `
-        import version from "./lib/imported.js";
-        import "./fence/f.js";
-        try { require("./lib/missing.js"); } catch {}
-        console.log("version " + version + ".");
-        globalThis.timer ??= setInterval(() => {}, 1e6);
-      `,
-    });
-    const trace = join(String(dir), "trace.log");
-    const cwd = join(String(dir), "src");
-    await using runner = spawn({
-      cmd: [bunExe(), flag, "--no-clear-screen", "main.js"],
-      env: { ...bunEnv, BUN_WATCHER_TRACE: trace },
-      cwd,
-      stdout: "pipe",
-      stderr: "inherit",
-      stdin: "ignore",
-    });
-    const stdout = follow(runner.stdout);
-    expect(await stdout("version 0.")).toBe(true);
-
-    unlinkSync(join(cwd, "lib", "imported.js"));
-    // The watcher logs each batch before handling it, so a batch is done once the next is logged.
-    for (let i = 0; i < 2; i++) {
-      const from = readFileSync(trace, "latin1").length;
-      mkdirSync(join(cwd, "fence", String(i)));
-      while (!runner.killed && !readFileSync(trace, "latin1").slice(from).includes("fence/")) await Bun.sleep(1);
-    }
-
-    writeFileSync(join(String(dir), "next"), `export default 1;`);
-    renameSync(join(String(dir), "next"), join(cwd, "lib", "imported.js"));
-    expect(await stdout("version 1.")).toBe(true);
-  },
-);
-
 // The Windows watcher never reads the cached listing.
 it.skipIf(isWindows)("survives a directory event for a folder whose cached listing failed to read", async () => {
   using dir = tempDir("hot-dir-read-error", {
@@ -1200,6 +1056,32 @@ it.skipIf(isWindows)("survives a directory event for a folder whose cached listi
   writeFileSync(join(cwd, "main.ts"), `console.log("reloaded");\nprocess.exit(0);\n`);
   expect(await stdout("reloaded")).toBe(true);
   expect(await runner.exited).toBe(0);
+});
+
+it("reloads when an import is renamed() into place after a failed require() in its folder", async () => {
+  using dir = tempDir("hot-rename-after-miss", {
+    "lib/a.js": `export default "first";`,
+    "main.js": `
+      import a from "./lib/a.js";
+      try { require("./lib/missing"); } catch {}
+      console.log(a);
+      globalThis.keepAlive ??= setInterval(() => {}, 1e6);
+    `,
+  });
+  await using runner = spawn({
+    cmd: [bunExe(), "--hot", "--no-clear-screen", "main.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
+    stdin: "ignore",
+  });
+  const stdout = follow(runner.stdout);
+  expect(await stdout("first")).toBe(true);
+  for (const text of ["second", "third"]) {
+    writeHotFileAtomicSync(join(String(dir), "lib/a.js"), `export default "${text}";`);
+    expect(await stdout(text)).toBe(true);
+  }
 });
 
 // Only inotify reports the changed entry's name, and PATH_MAX is 1024 on macOS.

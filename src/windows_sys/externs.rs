@@ -921,7 +921,12 @@ pub mod kernel32 {
             flAllocationType: DWORD,
             flProtect: DWORD,
         ) -> LPVOID;
-        #[cfg(target_arch = "x86_64")]
+        pub fn VirtualProtect(
+            lpAddress: LPVOID,
+            dwSize: usize,
+            flNewProtect: DWORD,
+            lpflOldProtect: &mut DWORD,
+        ) -> BOOL;
         pub fn RtlAddFunctionTable(
             FunctionTable: *mut RUNTIME_FUNCTION,
             EntryCount: DWORD,

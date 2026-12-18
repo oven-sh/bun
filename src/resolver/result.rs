@@ -191,7 +191,7 @@ pub struct DirEntryResolveQueueItem {
     pub(crate) result: allocators::OnceResult<DirInfo>,
     /// The directory is the first `path_len` bytes of the input path.
     pub(crate) path_len: usize,
-    /// Empty, or a `DirEntry::dir` from the dirname store.
+    /// Empty, or a `DirEntry::dir` or `DirInfo::abs_path` from the dirname store.
     pub(crate) safe_path: &'static [u8],
     pub(crate) fd: FD,
 }
@@ -300,6 +300,8 @@ pub struct MatchResult {
     pub(crate) file_fd: FD,
     pub(crate) package_json: Option<&'static PackageJSON>,
     pub(crate) external_kind: ExternalKind,
+    /// The "browser" map of its package led to it.
+    pub(crate) is_remapped: bool,
 }
 
 impl Default for MatchResult {
@@ -310,6 +312,7 @@ impl Default for MatchResult {
             file_fd: FD::INVALID,
             package_json: None,
             external_kind: ExternalKind::NotExternal,
+            is_remapped: false,
         }
     }
 }

@@ -90,6 +90,26 @@ namespace Bun {
 class StrongRootBlock;
 struct IsolatedInternalModule;
 
+// In ModuleLoader.rs too.
+struct SourceFileState {
+    int64_t modifiedAt { 0 };
+    int64_t changedAt { 0 };
+    int64_t size { 0 };
+    bool isFile { false };
+    bool isSettled { false };
+
+    // False if the file was written shortly before its state was read, as another write may leave the same times.
+    bool isKnownToEqual(const SourceFileState& other) const { return isSettled && modifiedAt == other.modifiedAt && changedAt == other.changedAt && size == other.size; }
+};
+
+struct IsolatedSource {
+    // A Zig::SourceProvider.
+    RefPtr<JSC::SourceProvider> provider;
+    SourceFileState file;
+    // See IsolatedModuleCache::didUnloadModule().
+    bool isModuleUnloaded { false };
+};
+
 // JSC measures the live size of the heap at the end of each collection, but only
 // publishes it per scope: an eden collection updates
 // Heap::sizeAfterLastEdenCollection() and a full collection updates
@@ -300,7 +320,7 @@ public:
     // downcasts on lookup. Values hold strong refs by design: this map is the
     // only owner once the previous global is GC'd, so a weak map would empty
     // after every swap.
-    WTF::HashMap<WTF::String, RefPtr<JSC::SourceProvider>> isolationSourceProviderCache;
+    WTF::HashMap<WTF::String, Bun::IsolatedSource> isolationSourceProviderCache;
     Vector<Bun::IsolatedInternalModule> isolationInternalModules;
 
     void reconcileWeakReferencesAtGCEnd(JSC::VM&, JSC::CollectionScope) final;

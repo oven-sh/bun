@@ -52,9 +52,10 @@ use crate::known_helpers::KnownHelpers;
 use crate::link::{Leftovers, LinkedFunctions, run_beside, run_one_after_the_other};
 use crate::load::contents::ProgramContents;
 use crate::load::contents::entry_points::{
-    NameOfLoad, join_below_root, name_from_working_directory,
+    NameOfLoad, is_relative_path, join_below_root, name_from_working_directory,
 };
 use crate::load::contents::worker_entries::{find_file_named_as_in_executable, source_path_of};
+use crate::load::host::{FilesReadByModules, UnreachedFile};
 use crate::load::source_provider::{PathsOfProgram, SourceProvider};
 use crate::load::{PerProject, ProgramFile, ProjectId, Sources, host_platform};
 use crate::module_keys::is_name_of_text;
@@ -216,6 +217,10 @@ pub(crate) struct LoadedBuild<'b, 's> {
     pub holds_it_for_uses_of_files_alone: bool,
     pub is_held_only_for_loads_by_unknown_names: bool,
     pub finish_asset_reads: &'b dyn Fn(),
+    /// `LoadHost::files_read_by_modules` of the application.
+    pub files_read_by_modules: &'b dyn Fn() -> FilesReadByModules,
+    /// `LoadHost::unreached_files` of the application.
+    pub unreached_files: &'b dyn Fn() -> Vec<UnreachedFile>,
     pub known_library_regions: &'b dyn Fn() -> Option<KnownRegions>,
 }
 
@@ -364,10 +369,6 @@ fn describe_missing_library_modules(
         "the program evaluates built-in modules that the load stage removed: {}",
         names.join(", ")
     ))
-}
-
-fn is_relative_path(path: &[u8]) -> bool {
-    path.starts_with(b"./") || path.starts_with(b"../")
 }
 
 fn names_one_of<'f>(

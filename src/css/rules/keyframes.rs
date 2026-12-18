@@ -246,7 +246,7 @@ impl KeyframesRule<'_> {
                 }
 
                 dest.write_char(b'@')?;
-                super::vendor_prefix_to_css(prefix, dest)?;
+                prefix.to_css(dest)?;
                 dest.write_str("keyframes ")?;
                 let css_module = dest.css_module.take_if(|_| !self.is_local);
                 self.name.to_css(dest)?;
@@ -352,7 +352,7 @@ const _: () = {
         ) -> Result<'bump, Self::QualifiedRule> {
             let mut options = ParserOptions::default(None);
             // Unlike lightningcss: a browser drops an invalid item and keeps the keyframe.
-            options.error_recovery = true;
+            options.error_recovery = css::css_parser::ErrorRecovery::All;
             let declarations = DeclarationBlock::parse(input, &options)?;
             Ok(Keyframe {
                 selectors: prelude,

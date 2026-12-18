@@ -1,5 +1,14 @@
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, bunRun, hideFromStackTrace, integersThatNeedRounding, isDebug, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRun,
+  hideFromStackTrace,
+  integersThatNeedRounding,
+  isDebug,
+  isWindows,
+  tempDir,
+} from "harness";
 import { join } from "path";
 
 describe("Bun.Transpiler", () => {
@@ -6265,7 +6274,7 @@ describe.concurrent("a chain of unused import aliases takes linear time", () => 
       exitCode: 0,
     });
     // Windows counts in ticks of 15.6 ms.
-    return Number(proc.resourceUsage().cpuTime.total) + 4 * 15_600;
+    return Number(proc.resourceUsage().cpuTime.total) + (isWindows ? 4 * 15_600 : 0);
   }
 
   it.each([

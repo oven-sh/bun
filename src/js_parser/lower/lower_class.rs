@@ -1249,8 +1249,8 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     /// Returns the function as written. If it may use `super`, it is defined as a public method first:
     ///
     ///   static { _m = this.prototype["@#m"]; delete this.prototype["@#m"] }
-    ///   get #m() { return _m_fn }
     ///   "@#m"() {}
+    ///   get #m() { return _m_fn }
     #[optimize(size)]
     fn lower_private_method(
         &mut self,
@@ -1260,23 +1260,37 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         hint: &[u8],
         fn_ref: Ref,
     ) -> Expr {
-        let (like, function) = (&unmapped(*prop), Self::use_ref(p, fn_ref, UNMAPPED));
-        match analysis.kind {
-            ElementKind::Getter => self.push_getter(p, like, call_on_this(function, None)),
-            ElementKind::Setter => self.push_setter(p, like, UNMAPPED, |_, value| {
-                call_on_this(function, Some(value))
-            }),
-            _ => self.push_getter(p, like, function),
-        }
-
-        if let Some(value) = prop.value
+        let method = if let Some(value) = prop.value
             && let ExprData::EFunction(function) = value.data
             && !function.func.flags.contains(Flags::Function::ContainsSuper)
             && !p.current_scope.contains_direct_eval
         {
-            return value;
-        }
+            value
+        } else {
+            self.define_as_public_method(p, prop, analysis, hint)
+        };
 
+        // The accessor goes last: it has no source mapping, so its stack frame shows the line of what is before it.
+        let (prop, function) = (&unmapped(*prop), Self::use_ref(p, fn_ref, UNMAPPED));
+        match analysis.kind {
+            ElementKind::Getter => self.push_getter(p, prop, call_on_this(function, None)),
+            ElementKind::Setter => self.push_setter(p, prop, UNMAPPED, |_, value| {
+                call_on_this(function, Some(value))
+            }),
+            _ => self.push_getter(p, prop, function),
+        }
+        method
+    }
+
+    /// Adds `"@#m"() {}` to the class, and returns the `_m` that the static block moves it into.
+    #[optimize(size)]
+    fn define_as_public_method(
+        &mut self,
+        p: &mut P<'a, '_, TYPESCRIPT>,
+        prop: &Property,
+        analysis: PropertyAnalysis,
+        hint: &[u8],
+    ) -> Expr {
         let (arena, loc) = (p.arena, self.class_loc);
         let prefix: &[u8] = match analysis.kind {
             ElementKind::Getter => b"@get #",

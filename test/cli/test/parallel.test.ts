@@ -456,20 +456,20 @@ test.skipIf(isWindows)(
 );
 
 // Windows delivers no signals: a native fault that bypasses Bun's crash
-// handler (__fastfail — UCRT abort(), Rust aborts in addons, /GS checks)
-// terminates the worker with the raw NTSTATUS as its exit code. The
+// handler (__fastfail — Rust aborts, /GS checks) terminates the worker with
+// the raw NTSTATUS as its exit code, and so does abort(), reported or not. The
 // coordinator must recognize that as a crash and abort the run like the
 // fatal-signal path above, not narrow 0xC0000409 to "exit code 9" and carry
 // on as if the test had called process.exit(9).
-test.skipIf(!isWindows)(
-  "--parallel: a worker dying with a fatal NTSTATUS prints the crash banner and aborts",
-  async () => {
+test.skipIf(!isWindows).each(["fastfail", "abort"])(
+  "--parallel: a worker dying with a fatal NTSTATUS prints the crash banner and aborts (%s)",
+  async approach => {
     using dir = tempDir("parallel-ntstatus", {
       // Hangs forever so its worker is still mid-file when the sibling
       // crashes: the abort must terminate it (TerminateProcess) rather than
       // wait for it, or the run would stall past the banner.
       "a-hang.test.js": `import {test} from "bun:test"; test("hang", async () => { await new Promise(() => {}); }, 999999);`,
-      "b-fastfail.test.js": `import {test} from "bun:test"; import { crash_handler } from "bun:internal-for-testing"; test("fastfail", () => { crash_handler.fastfail(); });`,
+      "b-crash.test.js": `import {test} from "bun:test"; import { crash_handler } from "bun:internal-for-testing"; test("crash", () => { crash_handler.${approach}(); });`,
     });
     await using proc = Bun.spawn({
       cmd: [bunExe(), "test", "--parallel=2"],

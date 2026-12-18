@@ -1,7 +1,8 @@
 // RUN: lower
 // OPTIONS: builtin-modules
+// DIAGNOSTIC: TS1359 29
 
-// Declares a variable named `await` at the top of a CommonJS file, reads it, stores to it and calls it there. The file stays sloppy-mode code. Plain Bun prints another output.
+// Declares a variable named `await` at the top of a CommonJS file, reads it, stores to it and calls it there. Code that is compiled cannot use that name in an expression, so each use is reported.
 var await = 1;
 console.log("read:", await);
 var copy = await;
@@ -46,6 +47,3 @@ async function waits() {
 }
 waits().then(value => console.log("the operator in an async function:", value));
 console.log("on the module:", typeof module, typeof exports, typeof require);
-
-// CHECK-LABEL: function {{*}}name="waits"
-// CHECK-LABEL: function {{*}}name="await"

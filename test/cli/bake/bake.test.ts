@@ -7,6 +7,8 @@ import { join } from "node:path";
 const env = { ...bunEnv, BUN_FEATURE_FLAG_EXPERIMENTAL_BAKE: "1", NO_COLOR: "1" };
 
 const clientFixture = join(import.meta.dir, "../../bake/client-fixture.mjs");
+// A preload: prints the port of each `Bun.serve()` call, and refuses each call after the first one.
+const refuseFixture = join(import.meta.dir, "../../js/bun/http/bun-serve-refuse-fixture.ts");
 
 const page = `<!doctype html><html><body></body></html>`;
 
@@ -103,6 +105,27 @@ test.concurrent("bun bake tries the next port when the UDP port of an HTTP/3 exp
   } finally {
     udp.close();
   }
+});
+
+// https://github.com/oven-sh/bun/issues/51001
+test.concurrent("bun bake tries each of the 5 ports after a port in use once", async () => {
+  await using blocker = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("blocker") });
+  const inUse = blocker.port!;
+  using dir = tempDir("bake-command-port-in-use", { "app/pages/index.html": page });
+
+  await using proc = spawnBake(String(dir), [
+    "--preload",
+    refuseFixture,
+    "bake",
+    "--host=127.0.0.1",
+    `--port=${inUse}`,
+  ]);
+  const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+  const ports: string[] = [];
+  for (let port = inUse; port <= inUse + 5 && port <= 65535; port++) ports.push(String(port));
+  expect(stderr).toContain(`Failed to start server. Is port ${inUse} in use?`);
+  expect({ ports: stderr.match(/(?<=^Bun\.serve port: ).*$/gm), exitCode }).toEqual({ ports, exitCode: 1 });
 });
 
 test.concurrent("bun bake --check serves a project with no type errors", async () => {
@@ -706,6 +729,52 @@ test.concurrent.skipIf(isWindows)("bun bake keeps a unix socket from the export 
 
   const res = await fetch("http://localhost/", { unix: socket });
   expect(await res.text()).toBe("via unix");
+});
+
+test.concurrent.skipIf(isWindows)("bun bake tries a unix socket that is in use once", async () => {
+  using dir = tempDir("bake-command-unix-in-use", {});
+  const socket = join(String(dir), "s.sock");
+  await using holder = Bun.serve({ unix: socket, fetch: () => new Response("holder") });
+  await save(
+    join(String(dir), "app/server.ts"),
+    `export default { unix: ${JSON.stringify(socket)}, fetch: () => new Response("x") };`,
+  );
+
+  await using proc = spawnBake(String(dir), ["--preload", refuseFixture, "bake"]);
+  const output = collectOutput(proc);
+  // In the error of the last `Bun.serve()` call. `bun bake` then waits for a change to `app/server.ts`.
+  await output.waitFor(/EADDRINUSE/);
+
+  expect(output.text.match(/^Bun\.serve port: .*$/gm)).toEqual(["Bun.serve port: undefined"]);
+});
+
+test.concurrent("bun bake stops when Bun.serve() does not listen on the next port", async () => {
+  // No hostname, like the `Bun.serve()` call of `bun bake` for this export.
+  await using blocker = Bun.serve({ port: 0, fetch: () => new Response("blocker") });
+  using dir = tempDir("bake-command-port-not-used", {
+    // With a `unix` in the export, `bun bake` sets no port. `Bun.serve()` takes an empty one as no
+    // socket, and listens on its default port each time.
+    "app/server.ts": `export default { unix: "", fetch: () => new Response("x") };`,
+  });
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--preload", refuseFixture, "bake"],
+    // Every `Bun.serve()` call is the real one.
+    env: { ...env, BUN_PORT: String(blocker.port), REFUSE_NEXT: "none" },
+    cwd: String(dir),
+    killSignal: "SIGKILL",
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const output = collectOutput(proc);
+  // `bun bake` then waits for a change to `app/server.ts`.
+  await output.waitFor(new RegExp(`Failed to start server\\. Is port ${blocker.port} in use\\?`));
+
+  expect(output.text.match(/^Bun\.serve port: .*$/gm)).toEqual([
+    "Bun.serve port: undefined",
+    "Bun.serve port: undefined",
+  ]);
 });
 
 /** The CSS that the page at `path` links to. */

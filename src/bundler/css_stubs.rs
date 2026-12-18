@@ -4,10 +4,12 @@ use bun_alloc::{Arena, ArenaString, AstAlloc};
 use bun_ast::ast_result::ScopeUseSpan;
 use bun_ast::symbol::{self, Kind, Symbol};
 use bun_ast::{
-    E, ExprData, ImportRecordFlags, Loc, Part, Ref, RefTag, Source, Stmt, StmtData, StoreRef, scope,
+    Dependency, E, ExprData, ImportRecordFlags, Loc, Part, Ref, RefTag, Source, Stmt, StmtData,
+    StoreRef, scope,
 };
 use bun_collections::{ArrayHashMap, AutoBitSet, DynamicBitSet, HashMap};
 use bun_core::handle_oom;
+use bun_hash::FxHashSet;
 
 use crate::Graph::{InputFile, InputFileFlags};
 use crate::mal_prelude::*;
@@ -178,7 +180,8 @@ impl LinkerContext<'_, '_> {
         let entry_bits = graph.files.items_entry_bits();
         let mut copied = DynamicBitSet::init_empty(graph.files.len())?;
         for file in live_files {
-            for (other, _) in self.parts_read_by(file) {
+            for dependency in self.live_dependencies_of(file) {
+                let other = dependency.source_index.get();
                 if can_be_copied(other)
                     && !entry_bits[file as usize].eql(&entry_bits[other as usize])
                 {
@@ -227,7 +230,9 @@ impl LinkerContext<'_, '_> {
                     }
                 }
             }
-            for (stub, index) in self.parts_read_by(file) {
+            let mut seen = FxHashSet::default();
+            for dependency in self.live_dependencies_of(file) {
+                let stub = dependency.source_index.get();
                 if !self.is_copied_css_stub(stub) {
                     continue;
                 }
@@ -236,25 +241,26 @@ impl LinkerContext<'_, '_> {
                     .or_insert_with(|| handle_oom(AutoBitSet::init_empty(parts.len())));
                 // The default export is printed with the variable of every live name. No other part reads one.
                 let is_default = |stmt: &Stmt| matches!(stmt.data, StmtData::SExportDefault(_));
-                if scope.contains_direct_eval
-                    || (!copy.is_set(index as usize)
-                        && parts[index as usize].stmts.iter().any(is_default))
-                {
-                    *copy = handle_oom(graph.parts_live[stub as usize].clone());
+                for &index in graph.unseen_parts_of(dependency, &mut seen) {
+                    if scope.contains_direct_eval
+                        || (!copy.is_set(index as usize)
+                            && parts[index as usize].stmts.iter().any(is_default))
+                    {
+                        *copy = handle_oom(graph.parts_live[stub as usize].clone());
+                    }
+                    copy.set(index as usize);
                 }
-                copy.set(index as usize);
             }
         }
         copies
     }
 
-    fn parts_read_by(&self, file: IndexInt) -> impl Iterator<Item = (IndexInt, u32)> {
+    fn live_dependencies_of(&self, file: IndexInt) -> impl Iterator<Item = &Dependency> {
         let is_live = &self.graph.parts_live[file as usize];
         (self.graph.ast.items_parts()[file as usize]
             .iter()
             .enumerate())
         .filter(|&(index, _)| is_live.is_set(index))
         .flat_map(|(_, part)| part.dependencies.iter())
-        .map(|dependency| (dependency.source_index.get(), dependency.part_index))
     }
 }

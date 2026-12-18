@@ -3235,11 +3235,15 @@ pub(crate) fn write_file_with_source_destination(
                 }
             }
             store::Data::File(_) | store::Data::S3(_) => {
+                // A file is uploaded to its end, whatever size somebody has asked for before.
+                let whole_file = (source_store.data.tag() == store::DataTag::File
+                    && !is_slice_of_its_own(source_blob))
+                .then(|| Blob::init_with_store(source_store.clone()));
                 // stream
                 if let Some(stream) = ReadableStream::from_js(
                     ReadableStream::from_blob_copy_ref(
                         cx,
-                        source_blob,
+                        whole_file.as_ref().unwrap_or(source_blob),
                         s3.options.part_size as crate::webcore::blob::SizeType,
                     )?,
                     cx.global(),

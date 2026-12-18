@@ -278,6 +278,20 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
       },
       "Bun.spawnSync()": async body => Number(Bun.spawnSync({ ...options, stdin: body }).stdout.toString()),
       "Bun.$": async body => Number(await Bun.$`${bunExe()} -e ${count} < ${body}`.env(bunEnv).text()),
+      "Bun.write() to S3": async body => {
+        let received = 0;
+        await using server = Bun.serve({
+          port: 0,
+          async fetch(request) {
+            received = (await request.bytes()).length;
+            return new Response(null, { headers: { ETag: '"etag"' } });
+          },
+        });
+        const options = { accessKeyId: "key", secretAccessKey: "secret", bucket: "bucket", endpoint: server.url.href };
+        const written = await Bun.write(new Bun.S3Client(options).file("target"), body);
+        expect(written).toBe(received);
+        return received;
+      },
     };
 
     it.concurrent.each(Object.keys(consumers))("%s", async consumer => {

@@ -98,7 +98,7 @@ async function readTerminal(stream: $Node.TTYReadStream, { reader }: NonNullable
   try {
     ({ value } = await reader.read());
   } catch (error) {
-    if (!stream.destroyed) require("internal/streams/destroy").errorOrDestroy(stream, error);
+    if (!stream.destroyed) require("internal/streams/destroy").errorOrDestroy(stream as $Node.Readable, error as Error);
     return;
   }
   if (stream.destroyed) return;

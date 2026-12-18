@@ -5575,9 +5575,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// The linker runs a chunk whose parts are all removable in any order. See `Part::keeps_chunk_order`.
     #[inline]
     fn affects_chunk_order(&self) -> bool {
-        // Not `is_outside_fn_or_arrow`, which a static block resets
-        self.options.code_splitting
-            && !(self.open_scopes()).any(|it| it.kind == js_ast::scope::Kind::FunctionArgs)
+        self.options.code_splitting && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
     }
 
     /// Of a known global. The others have always run in any order, which programs can depend on too.
@@ -5613,11 +5611,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// `bun run` makes every call that is not written with `@__PURE__`. So does a function that is not mangled: libraries read `fn.toString()`.
     #[inline]
     pub(crate) fn infers_pure_calls(&self) -> bool {
-        (self.should_mangle()
+        if self.affects_chunk_order() {
+            return false;
+        }
+        self.should_mangle()
             || ((self.options.bundle || self.options.features.remove_unused_parts)
                 && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
-                && !self.options.features.hot_module_reloading))
-            && !self.affects_chunk_order()
+                && !self.options.features.hot_module_reloading)
     }
 
     /// In "try { RegExp.escape('') } catch {}" the error is the point. `bun run` has to agree with `--aot`.

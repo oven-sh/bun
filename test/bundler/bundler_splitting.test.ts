@@ -1987,11 +1987,6 @@ describe("bundler", () => {
     },
   });
 
-  itBundled("splitting/EvaluationOrderOfFileWithStaticBlockRestructured", {
-    ...runsBeforePatch(`export class value { static { Symbol("brand") } }`),
-    minifyRestructure: true,
-  });
-
   itBundled(
     "splitting/EvaluationOrderOfFileWithUnusedReader",
     runsBeforePatch(`export const value = 1`, {
@@ -2040,6 +2035,7 @@ describe("bundler", () => {
 
   for (const [name, value] of Object.entries({
     SymbolKey: `{ [Symbol.toStringTag]: "x" }`,
+    StaticBlock: `class { static { Symbol("brand") } }`,
   })) {
     itBundled(`splitting/EvaluationOrderOfSharedEntryPointWith${name}`, {
       files: {

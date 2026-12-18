@@ -333,16 +333,36 @@ describe.each(["compileStreaming", "instantiateStreaming"] as const)(
     }
     const keepsItsFrames = /^Error: made by the program\n {4}at makeReason \(/;
 
+    const whoseGetterThrows = (reason: unknown) => ({
+      get constructor() {
+        throw reason;
+      },
+    });
+    // A Response whose body has failed with the reason.
+    async function downloadAbortedWith(reason: unknown) {
+      const server = Bun.serve({
+        port: 0,
+        fetch: () =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(wasmBody().subarray(0, 8));
+              },
+            }),
+            { headers: wasmHeaders },
+          ),
+      });
+      const controller = new AbortController();
+      const response = await fetch(server.url, { signal: controller.signal });
+      controller.abort(reason);
+      return { response, [Symbol.asyncDispose]: () => server.stop(true) };
+    }
+
     test.each(runners)(
       "an error that a getter of the source throws keeps its frames, called from $from",
       async ({ run }) => {
         const reason = makeReason();
-        const source = {
-          get constructor() {
-            throw reason;
-          },
-        };
-        const caught = await rejectionOf(run, source);
+        const caught = await rejectionOf(run, whoseGetterThrows(reason));
 
         expect(caught).toBe(reason);
         expect(caught.stack).toMatch(keepsItsFrames);
@@ -353,29 +373,94 @@ describe.each(["compileStreaming", "instantiateStreaming"] as const)(
     test.each(runners)(
       "the reason that the program aborted the download with keeps its frames, called from $from",
       async ({ run }) => {
-        await using server = Bun.serve({
-          port: 0,
-          fetch: () =>
-            new Response(
-              new ReadableStream({
-                start(controller) {
-                  controller.enqueue(wasmBody().subarray(0, 8));
-                },
-              }),
-              { headers: wasmHeaders },
-            ),
-        });
-        const controller = new AbortController();
-        const response = await fetch(server.url, { signal: controller.signal });
         const reason = makeReason();
-        controller.abort(reason);
-        const caught = await rejectionOf(run, response);
+        await using download = await downloadAbortedWith(reason);
+        const caught = await rejectionOf(run, download.response);
 
         expect(caught).toBe(reason);
         expect(caught.stack).toMatch(keepsItsFrames);
         expect(caught.stack).not.toContain("at async level2");
       },
     );
+
+    // An error without a frame is the program's too, once something has decided its stack.
+    function madeWithoutFrames() {
+      const limit = Error.stackTraceLimit;
+      Error.stackTraceLimit = 0;
+      try {
+        return new Error("made by the program");
+      } finally {
+        Error.stackTraceLimit = limit;
+      }
+    }
+    const fromTheTest = runners[0].run;
+
+    test.each([
+      {
+        through: "a getter of the source",
+        source: async (reason: unknown) => ({ response: whoseGetterThrows(reason), async [Symbol.asyncDispose]() {} }),
+      },
+      { through: "the body of a download", source: downloadAbortedWith },
+    ])("an error keeps the stack that the program assigned, thrown through $through", async ({ source }) => {
+      const reason = madeWithoutFrames();
+      reason.stack = "assigned by the program";
+      await using given = await source(reason);
+      const caught = await rejectionOf(fromTheTest, given.response);
+
+      expect(caught).toBe(reason);
+      expect(caught.stack).toBe("assigned by the program");
+    });
+
+    test("a frozen error gains no property", async () => {
+      const reason = Object.freeze(madeWithoutFrames());
+      const caught = await rejectionOf(fromTheTest, whoseGetterThrows(reason));
+
+      expect(caught).toBe(reason);
+      expect({ frozen: Object.isFrozen(caught), own: Object.getOwnPropertyNames(caught) }).toEqual({
+        frozen: true,
+        own: ["message"],
+      });
+    });
+
+    test("a SyntaxError keeps the place that the parser gave it", async () => {
+      // Only the engine's parser reads the groups of a regular expression. It makes the error when the module
+      // is linked, with no function on the stack.
+      const module = `data:text/javascript,export const method = "${method}";%0Aexport const expression = /(?<a>x)(?<a>y)/;`;
+      const reason = await import(module).catch(error => error);
+      expect(reason).toBeInstanceOf(SyntaxError);
+      const caught = await rejectionOf(fromTheTest, whoseGetterThrows(reason));
+
+      expect(caught).toBe(reason);
+      expect(caught.line).toBe(2);
+      expect(String(caught.stack)).not.toContain("at async");
+    });
+
+    test("an error keeps the frames that a collection turned into text", async () => {
+      // The function that the frames name is dead at the collection.
+      const reason = new Function(
+        "return (function madeByADeadFunction() { return new Error('made by the program'); })()",
+      )();
+      Bun.gc(true);
+      const caught = await rejectionOf(fromTheTest, whoseGetterThrows(reason));
+
+      expect(caught).toBe(reason);
+      expect(caught.stack).toMatch(/^Error: made by the program\n {4}at madeByADeadFunction \(/);
+    });
+
+    // 0 allows no frame. A value that is no number turns stack traces off.
+    test.each([0, "off"])("no frame is made up while Error.stackTraceLimit is %p", async limit => {
+      const previous = Error.stackTraceLimit;
+      Error.stackTraceLimit = limit as number;
+      let caught: any;
+      try {
+        caught = await rejectionOf(fromTheTest, {});
+      } finally {
+        Error.stackTraceLimit = previous;
+      }
+
+      expect(caught).toBeInstanceOf(TypeError);
+      expect(String(caught.stack)).not.toContain("at async");
+    });
 
     test("no frame is made up when no async function awaits the call", async () => {
       const { promise, resolve } = Promise.withResolvers<any>();

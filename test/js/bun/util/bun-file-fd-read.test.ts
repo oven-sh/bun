@@ -1,6 +1,15 @@
 import { dlopen, ptr } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { closeSync, existsSync, constants as fsConstants, openSync, readSync, renameSync, writeSync } from "fs";
+import {
+  closeSync,
+  existsSync,
+  constants as fsConstants,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  writeSync,
+} from "fs";
 import { bunEnv, bunExe, isLinux, isMacOS, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { constants } from "os";
 import { join } from "path";
@@ -102,6 +111,18 @@ test.skipIf(isWindows).each(Object.entries(reads))(
     }
   },
 );
+
+describe.skipIf(!isLinux).each<[string, (file: Bun.BunFile) => unknown]>([
+  ["exists()", file => file.exists()],
+  ["size", file => file.size],
+  ["lastModified", file => file.lastModified],
+])("a file of procfs, which reports a size of 0, is read after %s", (_, ask) => {
+  test.each(Object.entries(reads))("%s", async (_, read) => {
+    const file = Bun.file("/proc/version");
+    await ask(file);
+    expect(await read(file)).toBe(readFileSync("/proc/version", "utf8"));
+  });
+});
 
 test.skipIf(isWindows)("a read of a pipe waits again after each chunk", async () => {
   using dir = tempDir("bun-file-fd-read", {});

@@ -36,6 +36,9 @@ struct SharedDeflate;
 extern "C" SharedDeflate *Bun__SharedDeflate__create();
 extern "C" void Bun__SharedDeflate__destroy(SharedDeflate *);
 
+/* src/runtime/timer/DateHeaderTimer.rs */
+extern "C" void Bun__DateHeaderTimer__start();
+
 struct us_socket_t;
 
 namespace uWS {
@@ -167,11 +170,10 @@ public:
     }
 
     NEVER_INLINE void updateDate() {
+        dateExpired = false;
+        Bun__DateHeaderTimer__start();
+
         time_t now = time(0);
-        /* Every connection that finds the server idle gets here. */
-        if (std::exchange(dateSecond, now) == now) {
-            return;
-        }
         struct tm tstruct = {};
 #ifdef _WIN32
         gmtime_s(&tstruct, &now);
@@ -195,16 +197,16 @@ public:
             tstruct.tm_sec % 99);
     }
 
-    /* The first response asks for it, and then a timer keeps it up to date. */
+    /* A timer expires the text a second after it was formatted, so that a response doesn't have to read the clock. */
     ALWAYS_INLINE std::string_view dateHeader() {
-        if (dateSecond == -1) [[unlikely]] {
+        if (dateExpired) [[unlikely]] {
             updateDate();
         }
         return std::string_view(date, 29);
     }
 
     char date[32];
-    time_t dateSecond = -1;
+    bool dateExpired = true;
 
     /* Good 16k for SSL perf. */
     static constexpr unsigned int CORK_BUFFER_SIZE = 128 * 1024;

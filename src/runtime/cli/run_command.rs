@@ -1632,6 +1632,8 @@ fn print_entry_point_result(vm: &VirtualMachine, global: &JSGlobalObject) {
                         crate::generated_bindgen::hw_exports::Bun__onRejectEntryPointResult,
                     );
                     vm.tick();
+                    // Don't block: after an unhandled error the loop can still have active handles.
+                    vm.event_loop().wakeup();
                     vm.auto_tick_active();
                     while vm.is_event_loop_alive() {
                         vm.tick();
@@ -1715,7 +1717,6 @@ fn unsettled_entry_point(vm: &VirtualMachine, global: &JSGlobalObject, prints: b
             vm.tick();
             report_rejection();
             if vm.is_event_loop_alive() {
-                // `auto_tick_active` would sleep after an immediate that settles the promise.
                 vm.event_loop().auto_tick();
                 report_rejection();
                 loop_was_alive = true;

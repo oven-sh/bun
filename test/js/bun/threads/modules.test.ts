@@ -1596,3 +1596,93 @@ describe("a file that is required as a path and imported", () => {
     [true, true],
   );
 });
+
+describe("the main thread's import of a file that a thread is running", () => {
+  // Spinning keeps the thread on a VM of its own, and is never taken for a deadlock.
+  const prelude = `
+    globalThis.state = { hasBegun: false, isImported: false, isReady: false };
+    globalThis.spinUntil = name => { while (!Atomics.load(state, name)) if (performance.now() > 60_000) process.exit(2); };
+    const begin = fn => {
+      const thread = new Thread(async () => { try { return await fn(); } finally { Atomics.store(state, "hasBegun", true); } });
+      return spinUntil("hasBegun"), thread;
+    };`;
+  const cases = [
+    ["required", "file.cjs", `require(path)`, `import(path)`, ""],
+    ["required as TypeScript", "file.cts", `require(path)`, `import(path)`, ""],
+    ["imported", "file.cjs", `import(path)`, `import(path)`, ""],
+    ["required in a graph", "file.cjs", `inGraph(path)`, `graph.import(path)`, ""],
+    [
+      "given to require.extensions",
+      "file.cjs",
+      `require.extensions[".js"](require.cache[path] = new (require("node:module"))(path), path)`,
+      `import(path)`,
+      "",
+    ],
+    ["about to throw", "file.cjs", `caught(() => require(path))`, `import(path)`, `throw new Error();`],
+  ];
+  for (const [name, file, theirs, ours, end] of cases) {
+    prints(
+      `ends with a whole run of one without exports that is ${name}`,
+      {
+        "main.mjs": `${prelude}
+          const path = require.resolve("./${file}"), graph = new Bun.ModuleGraph();
+          const { inGraph } = await graph.import(require.resolve("./graph.cjs"));
+          const thread = begin(() => ${theirs});
+          await ${ours};
+          print(state.isReady);
+          Atomics.store(state, "isImported", true);
+          await thread.join();`,
+        "graph.cjs": `exports.inGraph = path => require(path);`,
+        [file]: `if (!Atomics.exchange(state, "hasBegun", true)) { spinUntil("isImported"); ${end} } state.isReady = true;`,
+      },
+      true,
+    );
+  }
+
+  prints(
+    "does not wait for a deferred one with exports",
+    {
+      "main.mjs": `${prelude}
+        let thread;
+        const onResolve = () => void (thread ??= begin(() => require("./file.cts").value));
+        Bun.plugin({ setup: build => void build.onResolve({ filter: /last.mjs$/ }, onResolve) });
+        await import("./app.mjs");
+        Atomics.store(state, "isImported", true);
+        print(await thread.join());`,
+      "app.mjs": `import defer * as file from "./file.cts"; import "./last.mjs"; export const get = () => file.value;`,
+      "last.mjs": `export {};`,
+      "file.cts": `Atomics.store(state, "hasBegun", true); spinUntil("isImported"); export const value = 1;`,
+    },
+    1,
+  );
+});
+
+prints(
+  "an import does not run a .cjs file without exports that a thread has run",
+  {
+    "main.mjs": `onThread(() => require("./file.cjs")); await import("./file.cjs"); print(runs);`,
+    "file.cjs": `ran("file");`,
+  },
+  { file: 1 },
+);
+
+prints(
+  "require() of a module that is being loaded does not run it before an import that a thread begins during the link",
+  {
+    "main.mjs": `
+      import fs from "node:fs";
+      // Nothing shows that the thread has come to wait for c.cjs, so this gives it time to.
+      Object.defineProperty(fs, "ReadStream", { get: () => (signal("links"), until("runs"), Bun.sleepSync(100)) });
+      new Thread(() => (until("links"), import("./d2.mjs")));
+      print(require("./outer.mjs").copy);`,
+    "outer.mjs": `export { copy } from "./b.mjs"; import "./m1.mjs";`,
+    ...Object.fromEntries([1, 2, 3].map(i => [`m${i}.mjs`, `import "./m${i + 1}.mjs";`])),
+    "m4.mjs": `import "./c.cjs";`,
+    "c.cjs": `caught(() => require("./b.mjs"));`,
+    "b.mjs": `import { ReadStream } from "node:fs"; import { value } from "./d2.mjs"; export const copy = value, stream = ReadStream;`,
+    "d2.mjs": `import "./d3.mjs"; signal("runs"); require("./c.cjs"); export var value = Number("1");`,
+    "d3.mjs": `import "./d4.mjs";`,
+    "d4.mjs": `export {};`,
+  },
+  1,
+);

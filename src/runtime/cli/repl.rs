@@ -1064,7 +1064,10 @@ impl<'a> Repl<'a> {
             if promise.status() == PromiseStatus::Pending
                 && !SIGINT_DURING_WAIT.load(Ordering::Acquire)
             {
-                vm.event_loop().auto_tick();
+                crate::jsc_hooks::auto_tick_within(
+                    vm,
+                    Some(crate::jsc_hooks::MS_BETWEEN_SIGNAL_CHECKS),
+                );
             }
         }
         false
@@ -2689,8 +2692,7 @@ impl<'a> Drop for Repl<'a> {
 
 /// The REPL is waiting on a promise and wants SIGINT to cut the wait short (async-signal-safe: atomics only).
 static SIGINT_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// A SIGINT arrived during such a wait: stop waiting (the signal itself interrupts the loop's poll). Not a
-/// VM stop — the VM stays usable.
+/// A SIGINT arrived during such a wait: stop waiting. Not a VM stop — the VM stays usable.
 static SIGINT_DURING_WAIT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 

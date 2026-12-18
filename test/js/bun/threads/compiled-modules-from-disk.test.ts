@@ -473,3 +473,36 @@ test.concurrent(
   },
   120_000,
 );
+
+test.concurrent(
+  "require() of a module that is being loaded, above a compiled one that a thread has loaded",
+  async () => {
+    const chain = (name: string, length: number, statement: string) =>
+      Array.from({ length }, (_, i) => [
+        `node_modules/package/${name}${i}.mjs`,
+        `${statement} "./${name}${i + 1}.mjs";`,
+      ]);
+    using own = tempDir("threads-compiled-disk", {
+      "main.cjs": `
+        globalThis.onThread = fn => new Thread(fn).join();
+        if (globalThis.never) import("./member.mjs");
+        setImmediate(() => require("package/entry.cjs"));`,
+      "member.mjs": `import { value } from "package/deep0.mjs"; export const member = value + 1;`,
+      "node_modules/package/entry.cjs": `require("./outer.mjs"); console.log("done");`,
+      "node_modules/package/outer.mjs": `import "./starts.cjs"; import "./late0.mjs";`,
+      "node_modules/package/starts.cjs": `exports.loading = import("./b.mjs");`,
+      ...Object.fromEntries([...chain("late", 4, "import"), ...chain("deep", 12, "export { value } from")]),
+      "node_modules/package/late4.mjs": `import "./asks.cjs";`,
+      "node_modules/package/deep12.mjs": `export const value = 1;`,
+      "node_modules/package/asks.cjs": `onThread(() => require("./defers.mjs")); console.log("b", require("./b.mjs").b);`,
+      "node_modules/package/defers.mjs": `import defer * as ns from "../../member.mjs"; export const get = () => ns.member;`,
+      "node_modules/package/b.mjs": `import { member } from "../../member.mjs"; export const b = member + 1;`,
+    });
+    const outfile = join(String(own), isWindows ? "program.exe" : "program");
+    if (!(await compileWithPackagesOnDisk(join(String(own), "main.cjs"), outfile, "--compile-in-place"))) return;
+    await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env: envWithoutFalseLeak, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "b 3\ndone\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);

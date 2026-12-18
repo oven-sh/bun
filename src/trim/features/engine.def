@@ -268,6 +268,7 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function ModuleClaim (^|\s)JSC::ModuleClaim::(acquire|pathIn|takeSlow|releaseSlow|waitFor|wouldWaitFor|isUnfinished(OnOtherThread)?|involvesWaitingThread|isSeenByOtherThread)\(
   cxx-function syntheticProviderOf (^|\s)JSC::syntheticProviderOf\(
   cxx-function continueSourceImportWithThreads (^|\s)JSC::continueSourceImportWithThreads\(
+  cxx-function hasRunAsCommonJSWithThreads (^|\s)Bun::hasRunAsCommonJSWithThreads\(
   cxx-function KeptCommonJSText (^|\s)Bun::KeptCommonJSText::(create|addModuleAgain|providerToRunAgain|~KeptCommonJSText)\(
   cxx-function Modules (^|\s)JSC::AOT::Modules::(claimEvaluation|keyOfCycle|(wait|wouldWait)ForOtherThreads|didRequireOnThisThread|evaluateFilesInPlaceOfLoader|rejectImportsOfFailedRecord|(steps|takeStep)OfDirectLoad|loadFileDirectly|isInLoadOfOtherThread|waitForImportsOnOtherThreads)\(
   cxx-function VMGroup (^|\s)JSC::VMGroup::((acquire|release)Access|(pace|report)Allocation|(stop|resume|waitFor)\w*|actAsEachVM|requestCollection|runWithOtherThreadsStopped|sweepWhileIdle|willDestroyAllVMs|~VMGroup)\(

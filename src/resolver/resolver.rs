@@ -2829,8 +2829,23 @@ impl<'a> Resolver<'a> {
                         return false;
                     }
                     let dir = bun_paths::Path::resolve(&[cwd, &path, name]);
-                    !this.dir_cache.get_or_put(&dir).has_checked_if_exists()
-                        && !bun_sys::exists_z(&dir)
+                    let known = this.dir_cache.get_or_put(&dir);
+                    if known.value().is_some() {
+                        return false;
+                    }
+                    if !bun_sys::exists_z(&dir) {
+                        return true;
+                    }
+                    if known.has_checked_if_exists() {
+                        let scope = bun_paths::dirname_or_root(&dir).len();
+                        let requested = bun_paths::Path::resolve(&[cwd, &path, as_path]);
+                        for missed in bun_paths::ancestors(requested.as_bytes())
+                            .take_while(|it| it.len() >= scope)
+                        {
+                            Self::bust_dir_cache_in(this.rfs(), missed);
+                        }
+                    }
+                    false
                 };
                 let esm = esm_.filter(|esm| esm.version.is_empty() && !is_missing(esm.name));
                 let query = PackageQuery { esm, ..query };

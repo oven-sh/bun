@@ -454,7 +454,7 @@ impl<'a> ImageEditor<'a> {
         }
     }
 
-    /// Takes `cuts` out of the file. From a PE file also go the entries by which what lay in `cuts` and `fills` was unwound.
+    /// Takes `cuts` out of the file. From a PE file also go the entries by which what lay in `cuts` and `fills` was unwound or relocated.
     /// Returns the number of bytes that the file has shrunk by.
     pub fn remove_ranges(&mut self, cuts: &[AddressRange], fills: &[Fill]) -> Result<u64, Error> {
         if cuts.is_empty() && (fills.is_empty() || !self.is_pe_that_can_be_laid_anew()) {

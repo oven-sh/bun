@@ -170,12 +170,6 @@ impl VirtualMachine {
         self.is_js_thread
     }
 
-    /// Microtasks, ticks or unreported rejections. Nothing would wake it for them.
-    #[inline]
-    pub fn is_js_thread_with_jobs(&self) -> bool {
-        self.is_js_thread() && crate::cpp::Bun__hasJobsForCheckpoint(self.global())
-    }
-
     /// `None` until the realm has started a thread.
     #[inline]
     pub fn js_thread_group(&self) -> Option<&Arc<Group>> {

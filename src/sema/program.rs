@@ -533,7 +533,7 @@ impl<'a> Mapping<'a> {
     fn new(host: &'a dyn Host, options: &'a Options) -> Option<Mapping<'a>> {
         let mappers = &options.content_mappers[..];
         let compiler_options = options.compiler_options_for_content_mappers.as_ref()?;
-        let processes = host.content_mapper_processes()?;
+        let processes = host.content_mapper_processes();
         let config_file_name = &options.config_path;
         Some(Mapping {
             project: content_mapper::Project::new(
@@ -4672,8 +4672,11 @@ fn unsupported_extension_error_of_canonical_name(
     options: &Options,
     canonical_file_name: &[u8],
 ) -> Option<u32> {
-    let is_supported = has_ts_implementation_extension(canonical_file_name)
-        || options.allow_js && is_javascript(canonical_file_name)
+    if has_ts_implementation_extension(canonical_file_name) {
+        return None;
+    }
+    let options = options.config_for_source(canonical_file_name);
+    let is_supported = options.allow_js && is_javascript(canonical_file_name)
         || options.resolve_json_module && canonical_file_name.ends_with(b".json")
         || content_mapper::has_extension_of(&options.content_mappers, canonical_file_name);
     if is_supported {
@@ -6159,7 +6162,7 @@ pub fn change_to_declaration_extension_for_source(
     source: &[u8],
     case_sensitivity: CaseSensitivity,
 ) -> Vec<u8> {
-    let extension = (options.content_mapper_file_matcher).extension_for_file_name(source);
+    let extension = options.content_mapper_extension_for_file_name(source);
     if extension.is_empty() {
         return change_to_plain_declaration_extension(output);
     }
@@ -6210,7 +6213,7 @@ fn external_output_file_name(
     common: Option<&[u8]>,
     case_sensitivity: CaseSensitivity,
 ) -> Option<Vec<u8>> {
-    let extension = (options.content_mapper_file_matcher).extension_for_file_name(path);
+    let extension = options.content_mapper_extension_for_file_name(path);
     if extension.is_empty() {
         return None;
     }

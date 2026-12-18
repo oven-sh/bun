@@ -113,9 +113,9 @@ void us_internal_accept_turns_leave(struct us_listen_socket_t *listener, int kee
     us_free(self);
 }
 
-int us_internal_accept_turns_pass_on(struct us_accept_turns_t *self, LIBUS_SOCKET_DESCRIPTOR fd, const struct bsd_addr_t *peer, uint64_t batch_ns) {
-    if (self->second != batch_ns / 1000000000) {
-        self->second = batch_ns / 1000000000;
+int us_internal_accept_turns_pass_on(struct us_accept_turns_t *self, LIBUS_SOCKET_DESCRIPTOR fd, const struct bsd_addr_t *peer, uint64_t now_ns) {
+    if (self->second != now_ns / 1000000000) {
+        self->second = now_ns / 1000000000;
         self->turns_in_second = 0;
     }
     if (self->turns_in_second == MAX_TURNS_PER_SECOND) return 0;

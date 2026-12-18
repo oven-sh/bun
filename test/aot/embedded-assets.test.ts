@@ -533,6 +533,29 @@ busy.close();
     120_000,
   );
 
+  test("an import embeds a database in WAL mode with what its log has committed", async () => {
+    using dir = tempDir("aot-embedded-database-with-log", {
+      "app/make.mjs": `import { Database } from "bun:sqlite";
+import fs from "node:fs";
+const database = new Database("./open.sqlite");
+database.run("pragma journal_mode = wal");
+database.run("create table words (word)");
+database.run("insert into words values ('a')");
+for (const end of ["", "-wal"]) fs.copyFileSync("./open.sqlite" + end, "./words.sqlite" + end);
+database.close();
+`,
+      "app/main.mjs": `import words from "./words.sqlite" with { type: "sqlite", embed: "true" };
+console.log(words.query("select word from words").get().word);
+`,
+    });
+    const app = join(String(dir), "app");
+    expect(await run(app, [bunExe(), "run", "./make.mjs"])).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    const { plain, built, compiled } = await plainAndBeside(String(dir));
+    expect(warnings(built)).toEqual([]);
+    expect(plain).toEqual({ stdout: "a\n", stderr: "", exitCode: 0 });
+    expect(compiled).toEqual(plain);
+  }, 120_000);
+
   test("the asynchronous forms of node:fs answer as the synchronous ones", async () => {
     using dir = tempDir("aot-asynchronous-forms-of-fs", {
       "app/node_modules/store/package.json": `{ "name": "store", "version": "1.0.0", "exports": "./index.cjs" }`,

@@ -58,6 +58,11 @@ enum Event {
         key: String,
         importer: String,
     },
+    AskedOfPlugin {
+        graph: GraphID,
+        key: String,
+        importer: String,
+    },
     Finished(JobNumber),
 }
 
@@ -116,6 +121,8 @@ struct ImportedModule {
     /// The roots whose ways stop here.
     waiting: Vec<RootIndex>,
     is_imported: bool,
+    /// It counts as finished, though its `import` statements are yet to be heard of.
+    awaits_plugin: bool,
     /// A way has left it behind, with all of its imports.
     is_left: bool,
     /// It has finished, with everything that stands below it.
@@ -153,6 +160,18 @@ impl ImportOrder {
         if self.unfinished > 0 || self.may_go_on {
             let (key, importer) = (key.clone(), importer.clone());
             self.events.push(Event::AskedAgain {
+                graph,
+                key,
+                importer,
+            });
+        }
+    }
+
+    /// A plugin answers for `key` later. What that imports waits for what stands before it.
+    /// Nothing waits for the plugin, which may itself be waiting for a file that stands behind `key`.
+    pub(crate) fn add_pending(&mut self, graph: GraphID, key: String, importer: String) {
+        if self.unfinished > 0 {
+            self.events.push(Event::AskedOfPlugin {
                 graph,
                 key,
                 importer,
@@ -336,6 +355,16 @@ impl ImportOrder {
                         self.add_import(importer, index);
                     }
                 }
+                Event::AskedOfPlugin {
+                    graph,
+                    key,
+                    importer,
+                } => {
+                    let importer = Some(self.module_named(graph, importer.to_utf8().slice()));
+                    let key = key.to_utf8();
+                    let index = self.push(graph, key.slice(), importer, ImportState::Finished);
+                    self.modules[index.0].awaits_plugin = true;
+                }
                 Event::Finished(number) => {
                     self.set_finished(self.by_job[number.0]);
                 }
@@ -362,10 +391,15 @@ impl ImportOrder {
     }
 
     fn module_named(&mut self, graph: GraphID, key: &[u8]) -> ModuleIndex {
-        match self.find(graph, key) {
-            Some(index) => index,
-            None => self.push(graph, key, None, ImportState::Finished),
+        if let Some(index) = self.find(graph, key) {
+            let module = &mut self.modules[index.0];
+            // Nothing stands before it anymore. As a root, it does not make every way begin anew.
+            let was_passed = core::mem::take(&mut module.awaits_plugin) && module.is_left;
+            if !was_passed {
+                return index;
+            }
         }
+        self.push(graph, key, None, ImportState::Finished)
     }
 
     fn push(
@@ -397,6 +431,7 @@ impl ImportOrder {
             walked_by: None,
             waiting: Vec::new(),
             is_imported: false,
+            awaits_plugin: false,
             is_left: false,
             is_through: false,
         });

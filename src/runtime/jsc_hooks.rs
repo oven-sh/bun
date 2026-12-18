@@ -3958,6 +3958,13 @@ fn transpile_file<const DATA_ONLY: bool>(
         if DATA_ONLY {
             break 'transpile_async;
         }
+        // Disgusting workaround: polyfills like
+        // `reflect-metadata` are CJS-with-side-effects that other ESM
+        // depends on synchronously, so they must transpile on-thread.
+        if pkg_name.is_some_and(|name| ALWAYS_SYNC_MODULES.contains(&name)) {
+            jsc_vm.transpiler_store.add_polyfill(specifier);
+            break 'transpile_async;
+        }
         let concurrent_loader = lr.loader.unwrap_or(Loader::File);
         let (has_loaded, is_in_preload, store_enabled) = (
             jsc_vm.has_loaded.get(),
@@ -3975,17 +3982,6 @@ fn transpile_file<const DATA_ONLY: bool>(
             // fetch hook sees every module.
             && !bun_jsc::node_compile_cache::is_enabled()
         {
-            // Disgusting workaround: polyfills like
-            // `reflect-metadata` are CJS-with-side-effects that other ESM
-            // depends on synchronously, so they must transpile on-thread.
-            if let Some(pkg_name_) = pkg_name {
-                for always_sync in ALWAYS_SYNC_MODULES {
-                    if pkg_name_ == *always_sync {
-                        break 'transpile_async;
-                    }
-                }
-            }
-
             let aot_package_config = (jsc_vm.transpiler)
                 .with_mut(|t| t.find_aot_package_config(lr.path.text, concurrent_loader));
             let extra_cjs_extensions =

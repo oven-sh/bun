@@ -460,6 +460,7 @@ test("responds", async ({ url }) => {
 ```
 
 - By default, a fixture is only set up for tests that destructure it, so the first parameter must be an object destructuring pattern. A fixture declares the fixtures it depends on the same way.
+- A helper that wraps a callback in `(...args) => callback(...args)` hides those parameters. Give the wrapper a `toString()` that returns `callback.toString()`, and Bun reads the parameters from that text.
 - `test.beforeEach()` and `test.afterEach()` on the extended `test` receive fixtures, like a test does. `beforeEach` and `afterEach` imported from `"bun:test"` don't. Their parameter is a `done` callback.
 - An [`aroundEach`](/test/lifecycle#wrapping-tests) hook receives fixtures in its second parameter: `aroundEach(async (runTest, { server }) => {})`.
 - Fixtures are torn down in reverse order, after the `afterEach` hooks. A fixture that an `aroundEach` hook destructures is torn down after the hook finishes.

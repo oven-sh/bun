@@ -1179,9 +1179,15 @@ fn step_sequence_one(
             && let Some(parameter) = &next_item.parameter
         {
             // An around hook's first parameter is `runTest` or `runSuite`.
-            let parameter = parameter.get_or_init(|| ContextParameter::of(callback, usize::from(next_item.around.is_some())));
+            let parameter = match parameter.get() {
+                Some(parsed) => Ok(parsed),
+                None => ContextParameter::of(global_this, callback, usize::from(next_item.around.is_some()))
+                    .map(|parsed| parameter.get_or_init(|| parsed)),
+            };
             let into = context.or_else(|| args.first().copied()).unwrap_or(JSValue::UNDEFINED);
-            match TestFixtures::next(fixtures, global_this, into, buntest.scopes_from(fixtures_scope), parameter, next_item.timeout) {
+            match parameter.and_then(|parameter| {
+                TestFixtures::next(fixtures, global_this, into, buntest.scopes_from(fixtures_scope), parameter, next_item.timeout)
+            }) {
                 Ok(NextFixture::Ready) => {}
                 Ok(NextFixture::SetUp(set_up)) => {
                     let set_up = buntest.create_vitest_entry(set_up, next_item.timeout);

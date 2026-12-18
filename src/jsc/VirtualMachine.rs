@@ -3943,8 +3943,8 @@ impl VirtualMachine {
     fn report_unhandled_error(&self, global_object: &JSGlobalObject, error: JSValue) {
         (self.on_unhandled_rejection.get())(self, global_object, error);
         if self.is_watcher_enabled() {
-            bun_removable_features::removable_body!(FileResolution, ReturnDefault, {
-                self.watch_missing_module(error);
+            bun_removable_features::removable_body_behind_value!(HotReload, {
+                self.watch_missing_module(error)
             });
         }
     }

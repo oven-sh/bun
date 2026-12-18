@@ -7429,6 +7429,30 @@ describe.concurrent("a test file mocks modules that an earlier test file loaded"
     );
   });
 
+  test.each([`...jest.requireActual("./service")`, `...require("./service")`])(
+    "the original runs under a mock that was made after its own: %s",
+    async original => {
+      await expectToPassBetweenOtherFiles(
+        {
+          ...chain,
+          "service.ts": `
+          import { dep } from "./dep";
+          const atLoad = dep();
+          export const inner = () => "inner+" + atLoad;
+          export const outer = () => inner();
+        `,
+        },
+        `
+        ${api}
+        jest.mock("./service", () => ({ ${original}, inner: () => "mock-inner" }));
+        jest.mock("./dep", () => ({ dep: () => "mock-dep" }));
+        test("mocks", () => expect(jest.requireActual("./service").outer()).toBe("inner+mock-dep"));
+      `,
+        loads + `await import("./service");`,
+      );
+    },
+  );
+
   test("a module that the file imports again after the first mock reads it as it runs", async () => {
     await expectToPassBetweenOtherFiles(
       { ...chain, "setup.ts": `import { mock } from "bun:test"; ${mockDep()}` },

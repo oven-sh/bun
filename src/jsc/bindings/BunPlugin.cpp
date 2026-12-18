@@ -1256,7 +1256,8 @@ __attribute__((minsize)) static JSObject* esmExportsBeforePatches(Zig::GlobalObj
     if (overwritten) {
         findLoadedESModule(globalObject, mock->specifier.get(), loaded);
         RETURN_IF_EXCEPTION(scope, nullptr);
-    } else if (auto* evicted = evictedHeldOriginal(globalObject, specifier); evicted && evicted->record->inherits<JSC::CyclicModuleRecord>()) {
+    } else if (auto* evicted = mock->state == JSModuleMock::State::Running ? evictedHeldOriginal(globalObject, specifier) : nullptr; evicted && evicted->record->inherits<JSC::CyclicModuleRecord>()) {
+        // Once the factory has run, the original runs again: what it imports may have been mocked since.
         overwritten = evicted->originalExports.get();
         loaded.esmNamespace = uncheckedDowncast<JSC::AbstractModuleRecord>(evicted->record.get())->getModuleNamespace(globalObject);
         RETURN_IF_EXCEPTION(scope, nullptr);

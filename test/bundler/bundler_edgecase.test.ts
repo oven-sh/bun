@@ -724,6 +724,14 @@ describe("bundler", () => {
       }
     },
   });
+  itBundled("edgecase/ScriptTagEscapeInUTF16", {
+    files: { "/entry.js": `f("é</script", "</SCRIPT</scripté", "é</scrip", "/scripté", "</ſcript");` },
+    onAfterBundle(api) {
+      api
+        .expectFile("/out.js")
+        .toContain(`f("é<\\/script", "<\\/SCRIPT<\\/scripté", "é</scrip", "/scripté", "</ſcript");`);
+    },
+  });
   itBundled("edgecase/ScriptTagInTaggedTemplateNeedsNoHelper", {
     files: {
       "/entry.js": "const page = () => String.raw`<script></script>`; console.log((0, eval)(page.toString())());",

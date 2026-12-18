@@ -1100,7 +1100,7 @@ pub fn write_pre_quoted_string<
 where
     W: Write + ?Sized,
 {
-    write_pre_quoted_string_inner::<W, ENCODING>(
+    write_pre_quoted_string_inner::<W, ENCODING, false>(
         text_in,
         writer,
         QUOTE_CHAR,
@@ -1125,7 +1125,7 @@ pub enum NotUtf8 {
 /// `ENCODING` stays `const` — it changes the code-unit indexing structure of the
 /// loop, so a per-encoding copy is genuinely different code.
 #[inline(never)]
-pub fn write_pre_quoted_string_inner<W, const ENCODING: Encoding>(
+pub fn write_pre_quoted_string_inner<W, const ENCODING: Encoding, const INLINE_SCRIPT: bool>(
     text_in: &[u8],
     writer: &mut W,
     quote_char: u8,
@@ -1221,6 +1221,17 @@ where
                     }
                 }
                 Encoding::Utf16 if c < 0x80 => {
+                    // Avoid generating the sequence "</script" in JS code
+                    if INLINE_SCRIPT
+                        && c == i32::from(b'/')
+                        && i >= 1
+                        && code_unit_at!(i - 1) == i32::from(b'<')
+                        && i + 6 < n
+                        && (0..6)
+                            .all(|j| code_unit_at!(i + 1 + j) | 0x20 == i32::from(b"script"[j]))
+                    {
+                        writer.write_all(b"\\")?;
+                    }
                     writer.write_all(&[c as u8])?;
                     i += 1;
                 }
@@ -1351,7 +1362,7 @@ pub fn quote_for_json(
     // source. The writer still grows on demand if this under-shoots.
     bytes.grow_if_needed(text.len() + (text.len() >> 3) + 8)?;
     bytes.append_char(b'"');
-    write_pre_quoted_string_inner::<_, { Encoding::Utf8 }>(
+    write_pre_quoted_string_inner::<_, { Encoding::Utf8 }, false>(
         text,
         bytes,
         b'"',
@@ -1368,7 +1379,7 @@ pub fn write_json_string<W: Write + ?Sized, const ENCODING: Encoding>(
     writer: &mut W,
 ) -> crate::Result<()> {
     writer.write_all(b"\"")?;
-    write_pre_quoted_string_inner::<_, ENCODING>(
+    write_pre_quoted_string_inner::<_, ENCODING, false>(
         input,
         writer,
         b'"',
@@ -2722,11 +2733,25 @@ pub(crate) mod __gated_printer {
             self.print_newline();
             self.indent();
 
-            for item in slice_of(class.properties).iter() {
+            let properties = slice_of(class.properties);
+            let mut moved_method = None;
+            for (i, item) in properties.iter().enumerate() {
                 if let Some(name) =
                     name_to_keep.take_if(|_| keep_names::is_static_initializer(item))
                 {
+                    // Unlike in esbuild, the first method goes ahead of the name block. Code that reads a
+                    // constructor's parameters from `toString()` takes the first "(" in the class.
+                    moved_method = keep_names::method_to_move_before(properties, i);
+                    if let Some(method) = moved_method {
+                        self.print_semicolon_if_needed();
+                        self.print_indent();
+                        self.print_property(&properties[method]);
+                        self.print_newline();
+                    }
                     self.print_class_name_block(class, name);
+                }
+                if moved_method == Some(i) {
+                    continue;
                 }
                 self.print_semicolon_if_needed();
                 self.print_indent();
@@ -2888,36 +2913,36 @@ pub(crate) mod __gated_printer {
         }
 
         pub(crate) fn print_string_characters_utf8(&mut self, mut text: &[u8], quote: u8) {
+            // esbuild has only UTF-16. The loop for UTF-8 skips plain text with SIMD, and does not stop at a "/".
             while self.options.inline_script
                 && let Some(slash) = strings::index_of_closing_tag(text, b"/script")
                 && let Some((before, after)) = text.split_at_checked(slash)
             {
-                self.print_unquoted::<{ Encoding::Utf8 }>(before, quote);
+                self.print_unquoted::<{ Encoding::Utf8 }, false>(before, quote);
                 self.print(b"\\");
                 text = after;
             }
-            self.print_unquoted::<{ Encoding::Utf8 }>(text, quote);
+            self.print_unquoted::<{ Encoding::Utf8 }, false>(text, quote);
         }
 
-        pub(crate) fn print_string_characters_utf16(&mut self, mut text: &[u16], quote: u8) {
-            while self.options.inline_script
-                && let Some(tag) = (0..text.len())
-                    .filter(|&i| text[i] == u16::from(b'<'))
-                    .find(|&i| strings::has_prefix_case_insensitive_t(&text[i..], b"</script"))
-                && let Some((before, after)) = text.split_at_checked(tag + 1)
-            {
-                self.print_unquoted::<{ Encoding::Utf16 }>(bun_core::slice_as_bytes(before), quote);
-                self.print(b"\\");
-                text = after;
+        pub(crate) fn print_string_characters_utf16(&mut self, text: &[u16], quote: u8) {
+            let text = bun_core::slice_as_bytes(text);
+            if self.options.inline_script {
+                self.print_unquoted::<{ Encoding::Utf16 }, true>(text, quote);
+            } else {
+                self.print_unquoted::<{ Encoding::Utf16 }, false>(text, quote);
             }
-            self.print_unquoted::<{ Encoding::Utf16 }>(bun_core::slice_as_bytes(text), quote);
         }
 
         #[inline]
-        fn print_unquoted<const ENCODING: Encoding>(&mut self, text: &[u8], quote: u8) {
+        fn print_unquoted<const ENCODING: Encoding, const INLINE_SCRIPT: bool>(
+            &mut self,
+            text: &[u8],
+            quote: u8,
+        ) {
             debug_assert!(matches!(quote, b'\'' | b'"' | b'`'));
             let mut writer = self.writer.std_writer();
-            let _ = write_pre_quoted_string_inner::<_, ENCODING>(
+            let _ = write_pre_quoted_string_inner::<_, ENCODING, INLINE_SCRIPT>(
                 text,
                 &mut writer,
                 quote,
@@ -5196,7 +5221,11 @@ pub(crate) mod __gated_printer {
         #[inline(never)]
         fn print_expr_comments(&mut self, comments: &[ExprComment<'_>]) {
             for &(_, text) in comments {
-                if text.starts_with(b"/*") && !strings::contains_char(text, b'\n') {
+                // Bun counts the columns of its own output in bytes, and a source map does not. esbuild always ends the line.
+                if text.starts_with(b"/*")
+                    && (self.dialect != Dialect::BunJs || text.is_ascii())
+                    && !strings::contains_char(text, b'\n')
+                {
                     self.print(&*self.escape_comment(text));
                     self.print_space();
                 } else {
@@ -5223,11 +5252,9 @@ pub(crate) mod __gated_printer {
         fn is_in_first_word_of_returned_value(&self) -> bool {
             let text = self.writer.slice();
             !self.options.minify_whitespace
-                && (text
-                    .iter()
-                    .rposition(|&it| it.is_ascii_whitespace() || it == b')'))
-                .and_then(|end| text.get(..=end))
-                .is_some_and(|it| it.ends_with(b"return ") || it.ends_with(b"=> "))
+                && strings::last_index_of_any(text, b" \t\n\x0C\r)")
+                    .and_then(|end| text.get(..=end))
+                    .is_some_and(|it| it.ends_with(b"return ") || it.ends_with(b"=> "))
         }
 
         /// The frame that calls an immediately called function gets this position. The mapping in front of it is inside the function.
@@ -5482,6 +5509,18 @@ pub(crate) mod __gated_printer {
             }
         }
 
+        /// Node.js names a stack frame after the mapping that covers the start of its method.
+        /// esbuild maps a modifier to `property.Loc`, which `G::Property` does not have.
+        #[inline]
+        fn end_name_before_modifier(&mut self, item: &G::Property) {
+            if self.generate_source_map
+                && self.maps_every_token()
+                && item.flags.contains(js_ast::flags::Property::IsMethod)
+            {
+                self.source_map_builder.end_name(self.writer.slice());
+            }
+        }
+
         pub(crate) fn print_property(&mut self, item_in: &G::Property) {
             let mut item = *item_in;
             if self.dialect != Dialect::Json {
@@ -5512,11 +5551,13 @@ pub(crate) mod __gated_printer {
                 match item.kind {
                     G::PropertyKind::Get => {
                         self.print_space_before_identifier();
+                        self.end_name_before_modifier(&item);
                         self.print(b"get");
                         self.print_space();
                     }
                     G::PropertyKind::Set => {
                         self.print_space_before_identifier();
+                        self.end_name_before_modifier(&item);
                         self.print(b"set");
                         self.print_space();
                     }
@@ -5533,9 +5574,11 @@ pub(crate) mod __gated_printer {
                         if item.flags.contains(js_ast::flags::Property::IsMethod) {
                             if func.func.flags.contains(G::FnFlags::IsAsync) {
                                 self.print_space_before_identifier();
+                                self.end_name_before_modifier(&item);
                                 self.print(b"async");
                             }
                             if func.func.flags.contains(G::FnFlags::IsGenerator) {
+                                self.end_name_before_modifier(&item);
                                 self.print(b"*");
                             }
                             if func.func.flags.contains(G::FnFlags::IsAsync) {
@@ -5568,6 +5611,7 @@ pub(crate) mod __gated_printer {
             if self.dialect != Dialect::Json
                 && item.flags.contains(js_ast::flags::Property::IsComputed)
             {
+                self.end_name_before_modifier(&item);
                 self.print(b"[");
                 self.print_expr(key, Level::Comma, ExprFlag::none());
                 self.print(b"]");

@@ -13,6 +13,7 @@ import { itBundled, type BundlerTestInput } from "../expectBundled";
 
 describe("bundler", () => {
   itBundled("react-compiler/SimpleComponent", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         export function Hello({ name }) {
@@ -57,6 +58,7 @@ describe("bundler", () => {
   });
 
   itBundled("react-compiler/ComponentWithHooks", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         import { useState } from "react";
@@ -87,6 +89,7 @@ describe("bundler", () => {
   });
 
   itBundled("react-compiler/ObjectPatternRestInProps", {
+    development: true,
     files: {
       "/entry.tsx": /* tsx */ `
         export function Comp({ a, b, ...rest }: { a: number; b: number }) {
@@ -390,6 +393,7 @@ describe("bundler", () => {
   });
 
   itBundled("react-compiler/BundledReactPreservesImportRefs", {
+    development: true,
     files: {
       "/entry.tsx": /* tsx */ `
         import React, { useSyncExternalStore, useContext, createContext } from "react";
@@ -750,6 +754,7 @@ describe("bundler", () => {
   });
 
   itBundled("react-compiler/ForwardRefSiblingFn", {
+    development: true,
     files: {
       "/entry.tsx": /* tsx */ `
         import { useState } from "react";
@@ -1060,6 +1065,7 @@ describe("bundler", () => {
   // component body scope must not capture the automatic JSX runtime import
   // when the React Compiler rewrites the component.
   itBundled("react-compiler/AutomaticLocalShadow", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         export function Comp({ a, b }) {
@@ -1226,9 +1232,10 @@ describe("bundler", () => {
         `,
         // The start and the rest of "é"
         "/.env": Buffer.from("PUBLIC_START=\xc3\nPUBLIC_REST=\xa9", "latin1"),
-        "/node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (t, p) => ({ t, p });`,
+        "/node_modules/react/jsx-runtime.js": `exports.jsx = exports.jsxs = (t, p) => ({ t, p });`,
         "/node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
         "/node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+        "/node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (t, p) => ({ t, p });`,
       },
       reactCompiler: true,
       target: "browser",
@@ -1895,6 +1902,7 @@ describe("bundler", () => {
   });
 
   itBundled("react-compiler/NonComponentUntouched", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         // Lowercase function name: not a component, not a hook. The React
@@ -1949,6 +1957,7 @@ describe("bundler", () => {
   });
 
   itBundled("react-compiler/ZeroMemoSlotsBeforeMemoizedComponent", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         import { useState } from "react";
@@ -2052,6 +2061,7 @@ describe("bundler", () => {
   });
 
   itBundled("react-compiler/ESMBindsMemoCacheImport", {
+    development: true,
     files: {
       "/entry.tsx": /* tsx */ `
         import { useState } from "react";
@@ -2203,6 +2213,7 @@ describe("bundler", () => {
   // reconstructs `E::Import` so the bundler's chunk linkage is preserved.
   // Previously the callee was `UnsupportedNode("Import")`, which bailed at codegen.
   itBundled("react-compiler/DynamicImportInRender", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         import { use } from "react";
@@ -2225,6 +2236,7 @@ describe("bundler", () => {
   });
 
   itBundled("react-compiler/DynamicImportInEffectClosure", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         import { useEffect } from "react";
@@ -2281,6 +2293,7 @@ describe("bundler", () => {
   // asserts the Fragment's `key` survives the round-trip when the JSX temp is
   // captured into a mutable array inside a wider mutation scope.
   itBundled("react-compiler/KeyedFragmentAsArrayPushArg", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         import { Fragment } from "react";
@@ -2493,6 +2506,7 @@ describe("bundler", () => {
   // is React Compiler's purity assumption (module-level functions are pure
   // w.r.t. props/state).
   itBundled("react-compiler/ZeroArgGlobalCallMatchesBabel", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         import { globalFn } from "./mod";
@@ -2613,6 +2627,7 @@ describe("bundler", () => {
   // (src/react_compiler/hir/environment.rs). The early return, the IIFE and
   // the namespace-loaded tag below each take a different one of those paths.
   itBundled("react-compiler/PromotedTemporariesAreNamedAfterTheirDeclaration", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         import * as Lib from "ext";
@@ -3508,6 +3523,7 @@ describe("bundler", () => {
   }
 
   itBundled("react-compiler/AutomaticRuntimeKeyAfterSpread", {
+    development: true,
     files: {
       "/entry.jsx": jsxCallShapeEntry(
         "",
@@ -4502,6 +4518,7 @@ describe("bundler", () => {
   // call, so the call stays inside the fbt() call. The value given to
   // fbt.param() can be a variable, and it keeps its place ahead of a statement.
   itBundled("react-compiler/MacroOperandStaysInsideTheMacroCall", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         import fbt from "fbt";
@@ -4596,6 +4613,7 @@ describe("bundler", () => {
   // Only a declaration or a `const` names a function: upstream has code for `{ Property: fn }` and `Assigned = fn` too,
   // but it never matches.
   itBundled("react-compiler/WhichFunctionsAreCompiled", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         import { forwardRef, memo } from "react";

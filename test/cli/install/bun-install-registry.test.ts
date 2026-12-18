@@ -8826,6 +8826,54 @@ describe.concurrent("transitive file dependencies", () => {
       expect(await file(join(packageDir, "bun.lock")).text()).toBe(lockfile);
     });
 
+    // The package.json of a tarball is read from the disk, and so is that of each `file:` folder that it declares.
+    // `host` declares `"x": "file:./x"`, and its tarball has no such folder.
+    describe("of a file: dependency that a tarball does not ship", () => {
+      async function setup(overrides: object) {
+        const { packageDir, packageJson, env } = await setupTest();
+        const host = { name: "host", version: "1.0.0", dependencies: { x: "file:./x" } };
+        await Promise.all([
+          write(packageJson, JSON.stringify({ name: "foo", dependencies: { host: "file:./host.tgz" }, overrides })),
+          write(
+            join(packageDir, "host.tgz"),
+            await new Bun.Archive({ "package/package.json": JSON.stringify(host) }, { compress: "gzip" }).bytes(),
+          ),
+          write(join(packageDir, "vendor", "package.json"), JSON.stringify({ name: "x", version: "9.9.9" })),
+        ]);
+        return { packageDir, env };
+      }
+
+      test.each([
+        ["every package", { x: "file:./vendor" }],
+        ["that package only", { host: { x: "file:./vendor" } }],
+      ])("installs the folder of a rule for %s", async (_, overrides) => {
+        const { packageDir, env } = await setup(overrides);
+
+        expect(await install(packageDir, env)).toContain("2 packages installed");
+        expect(await versionSeenThrough(packageDir, "host", "x")).toBe("9.9.9");
+        expect(await file(join(packageDir, "bun.lock")).text()).toContain(`"host/x": ["x@file:vendor", {}]`);
+        await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+        expect(await install(packageDir, env, "--frozen-lockfile")).toContain("2 packages installed");
+        expect(await versionSeenThrough(packageDir, "host", "x")).toBe("9.9.9");
+      });
+
+      test("is still an error with a rule for another package", async () => {
+        const { packageDir, env } = await setup({ other: { x: "file:./vendor" } });
+        await using proc = spawn({
+          cmd: [bunExe(), "install", "--linker", linker],
+          cwd: packageDir,
+          stdout: "pipe",
+          stderr: "pipe",
+          env,
+        });
+        const [, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+        expect(err).toContain('error: failed to read package.json of "x@file:./x" declared by host@./host.tgz: ENOENT');
+        expect(await exists(join(packageDir, "bun.lock"))).toBe(false);
+        expect(exitCode).toBe(1);
+      });
+    });
+
     // Its path is trusted like one that a root `file:` package declares.
     test("outside the project is installed with its own file: dependency", async () => {
       const { packageDir, packageJson, env } = await setupTest();

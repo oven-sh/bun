@@ -278,7 +278,13 @@ impl PackageManager {
             let json = match read_contained_package_json(package_dir, &folder) {
                 Ok(json) => json,
                 Err(err) => {
-                    if row.behavior.is_required() {
+                    // A rule for this package replaces the dependency, so the folder can be missing.
+                    // `Lockfile::package_version` has no version for a git or tarball package.
+                    let owner = (package.name_hash, None);
+                    let is_replaced = (self.lockfile.overrides)
+                        .lookup_for_owner(buf, owner, &row)
+                        .is_some();
+                    if row.behavior.is_required() && !is_replaced {
                         self.log.add_error_fmt(
                             None,
                             bun_ast::Loc::EMPTY,

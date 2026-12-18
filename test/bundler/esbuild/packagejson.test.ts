@@ -816,7 +816,8 @@ describe("bundler", () => {
   });
   // The importer and what is loaded are relative to node_modules.
   for (const [name, importer, specifier, json, loaded] of [
-    ["SubpathKeyWithoutDot", "../entry", "pkg/lib/a", { browser: { "lib/a.js": "./shim" } }, "pkg/shim"],
+    ["SubpathKeyWithoutDot", "../entry", "pkg/lib/a", { browser: { "lib/a": "./shim" } }, "pkg/shim"],
+    ["SubpathMissingAddon", "../entry", "pkg/lib/b.node", { browser: { "lib/b.node": false } }, ""],
     ["SubpathThatDoesNotExist", "../entry", "pkg/lib/b", { browser: { "./lib/b.js": "./shim" } }, "pkg/shim"],
     ["SubpathToPackage", "../entry", "pkg/lib/a", { browser: { "./lib/a": "dep" } }, "dep/index"],
     ["SubpathToMissingPackage", "../entry", "pkg/lib/a", { browser: { "./lib/a": "missing" } }, "pkg/lib/a"],

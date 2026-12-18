@@ -2,6 +2,7 @@
 
 use bun_core::strings;
 use bun_paths::Path;
+use bun_resolve_builtins::{Alias, Cfg};
 
 use crate::dir_info::DirInfoRef;
 use crate::is_package_path;
@@ -128,7 +129,11 @@ impl Resolver<'_> {
         let browser_map = &scope.package_json?.browser_map;
         let path: &[u8] = &Path::relative(scope.abs_path, abs_path).into_portable();
         let extensions = self.opts.ext_order_slice(self.extension_order);
-        if browser_map.get(path).is_none() || extensions.iter().any(|ext| path.ends_with(ext)) {
+        if browser_map.get(path).is_none()
+            || extensions.iter().any(|ext| path.ends_with(ext))
+            // "lib/a" is a path, and "fs/promises" a module.
+            || (strings::contains_char(path, b'/') && !Alias::has(path, bun_ast::Target::Node, Cfg::default()))
+        {
             return Some(remapped);
         }
 

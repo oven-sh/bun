@@ -444,7 +444,14 @@ describe.each(["compileStreaming", "instantiateStreaming"] as const)(
       const caught = await rejectionOf(fromTheTest, whoseGetterThrows(reason));
 
       expect(caught).toBe(reason);
-      expect(caught.stack).toMatch(/^Error: made by the program\n {4}at madeByADeadFunction \(/);
+      // Text has no call sites: a list of frames would go through Error.prepareStackTrace.
+      const previous = Error.prepareStackTrace;
+      Error.prepareStackTrace = () => "made from call sites";
+      try {
+        expect(caught.stack).toMatch(/^Error: made by the program\n {4}at madeByADeadFunction \(/);
+      } finally {
+        Error.prepareStackTrace = previous;
+      }
     });
 
     // 0 allows no frame. A value that is no number turns stack traces off.

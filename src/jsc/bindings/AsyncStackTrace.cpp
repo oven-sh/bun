@@ -237,11 +237,16 @@ JSC::BytecodeIndex Bun::bytecodeIndexOfSuspension(JSC::CodeBlock* codeBlock, JSC
     return JSC::BytecodeIndex(codeBlock->unlinkedSwitchJumpTable(numberOfJumpTables - 1).offsetForValue(state));
 }
 
-// A frame of a hidden builtin is no stack of the error's own: what drains the jobs (processTicksAndRejections) is below
-// every error that native code makes in a job.
-static bool hasFrameOfItsOwn(const WTF::Vector<JSC::StackFrame>& frames)
+// For an error whose `stack` nothing has read.
+static bool hasStackOfItsOwn(JSC::ErrorInstance* error)
 {
-    return frames.containsIf([](auto& frame) { return frame.isWasmFrame() || (frame.hasLineAndColumnInfo() && !Zig::isHiddenBuiltinFrame(frame)); });
+    // A frame of a hidden builtin is no stack of the error's own: what drains the jobs (processTicksAndRejections) is
+    // below every error that native code makes in a job.
+    if (auto* frames = error->stackTrace(); frames && frames->containsIf([](auto& frame) { return frame.isWasmFrame() || (frame.hasLineAndColumnInfo() && !Zig::isHiddenBuiltinFrame(frame)); }))
+        return true;
+    // A source URL is the place that the parser gave a SyntaxError. Formatting adds `stack`, `line` and `column`,
+    // which an error that is not extensible must not gain.
+    return !error->sourceURL().isEmpty() || !error->isStructureExtensible();
 }
 
 extern "C" void Bun__attachAsyncStackFromPromise(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue errorValue, JSC::JSPromise* promise)
@@ -255,9 +260,7 @@ extern "C" void Bun__attachAsyncStackFromPromise(JSC::JSGlobalObject* globalObje
     // meaningful synchronous stack from where they were created. Also skip if
     // .stack was already accessed — setStackFrames after materialization
     // would desync m_stackTrace from the cached property.
-    if (instance->hasMaterializedErrorInfo())
-        return;
-    if (auto* existing = instance->stackTrace(); existing && hasFrameOfItsOwn(*existing))
+    if (instance->hasMaterializedErrorInfo() || hasStackOfItsOwn(instance))
         return;
 
     setAsyncStackFrames(globalObject, instance, promise);
@@ -271,16 +274,8 @@ extern "C" bool Bun__preferAsyncStackFromPromise(JSC::JSGlobalObject* globalObje
 
 static bool stackIsUndecided(JSC::VM& vm, JSC::ErrorInstance* error)
 {
-    if (error->hasMaterializedErrorInfo())
-        return false;
-    // No list: the error keeps its stack as text (frames that a collection formatted), or stack traces were off when
-    // it was made.
-    auto* frames = error->stackTrace();
-    if (!frames || hasFrameOfItsOwn(*frames))
-        return false;
-    // A source URL is the place that the parser gave a SyntaxError. Formatting adds `stack`, `line` and `column`,
-    // which an error that is not extensible must not gain.
-    if (!error->sourceURL().isEmpty() || !error->isStructureExtensible())
+    // No frame list: the error keeps its stack as text, or stack traces were off when it was made.
+    if (error->hasMaterializedErrorInfo() || !error->stackTrace() || hasStackOfItsOwn(error))
         return false;
     // Script assigned a `stack`, or called Error.captureStackTrace().
     return !JSC::isValidOffset(error->getDirectOffset(vm, vm.propertyNames->stack));

@@ -1061,7 +1061,8 @@ class Utf8Stream extends EventEmitter {
       data = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
     }
 
-    const len = this.#len + data.length;
+    const { length } = data;
+    const len = this.#len + length;
     const bufs = this.#bufs;
     const lens = this.#lens;
 
@@ -1070,12 +1071,12 @@ class Utf8Stream extends EventEmitter {
       return this.#len < this.#hwm;
     }
 
-    if (bufs.length === 0 || lens[lens.length - 1] + data.length > this.#maxWrite) {
+    if (bufs.length === 0 || lens[lens.length - 1] + length > this.#maxWrite) {
       bufs.push([data]);
-      lens.push(data.length);
+      lens.push(length);
     } else {
       bufs[bufs.length - 1].push(data);
-      lens[lens.length - 1] += data.length;
+      lens[lens.length - 1] += length;
     }
 
     this.#len = len;

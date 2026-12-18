@@ -848,6 +848,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
 
         let entry_points_len = self.graph.entry_points.len();
+        if self.graph.code_splitting && entry_points_len > 1 {
+            self.mark_parts_that_order_other_chunks();
+        }
 
         {
             let _trace2 = bun::perf::trace("Bundler.markFileLiveForTreeShaking");
@@ -2454,6 +2457,43 @@ impl LinkerContext<'_, '_> {
         Ok(())
     }
 
+    /// Keeps an unused `Part::keeps_chunk_order` part if removing it could move other chunks:
+    ///
+    /// ```js
+    /// import { a } from "./a.js";
+    /// const x = [-1n, a]; // This chunk imports the one of a.js, so that one runs first
+    /// const y = [-1n, () => import("./b.js")]; // b.js gets a chunk of its own
+    /// ```
+    fn mark_parts_that_order_other_chunks(&mut self) {
+        let mut kept = Vec::new();
+        for file in self.graph.reachable_files.iter().map(|it| it.get()) {
+            if self.file_has_no_side_effects(file)
+                || self.graph.ast.items_import_records()[file as usize].is_empty()
+            {
+                continue;
+            }
+            for (index, part) in (0..).zip(self.graph.ast.items_parts()[file as usize].iter()) {
+                // Any other part counts, since it can lead to an import in turn.
+                let is_other_part = |it: &bun_ast::Dependency| {
+                    it.source_index.get() != file
+                        || it.target != bun_ast::DependencyTarget::Part(index)
+                };
+                if part.keeps_chunk_order
+                    && (!part.import_record_indices.is_empty()
+                        || part.dependencies.iter().any(is_other_part))
+                {
+                    kept.push((file, index));
+                }
+            }
+        }
+        // Class names can be in the chunk of an unrelated file, which would then run early. See `find_copied_css_stubs`.
+        self.remove_readers_of_css_modules(&mut kept);
+        for (file, index) in kept {
+            self.graph.ast.items_parts_mut()[file as usize][index as usize].orders_other_chunks =
+                true;
+        }
+    }
+
     pub(crate) fn mark_file_live_for_tree_shaking(
         &mut self,
         worklist: &mut Vec<TreeShakeWork>,
@@ -2554,41 +2594,14 @@ impl LinkerContext<'_, '_> {
         }
 
         let parts = self.graph.ast.items_parts()[source_index as usize].as_slice();
-        let records = &self.graph.ast.items_import_records()[source_index as usize];
-        let imports_order_chunks = self.graph.entry_points.len() > 1
-            && !self.file_has_no_side_effects(source_index)
-            && !records.is_empty()
-            && parts.iter().any(|it| it.keeps_chunk_order)
-            // Reading a CSS module would run the chunk that it is in early. See `find_copied_css_stubs`.
-            && !records.iter().any(|it| {
-                it.source_index.is_valid()
-                    && self.css_source_index(it.source_index.get()).is_some()
-                    && !self.is_css_without_exports(it.source_index.get())
-            });
         for (part_index, part) in parts.iter().enumerate() {
-            let mut can_be_removed_if_unused = part.can_be_removed_if_unused;
+            let mut can_be_removed_if_unused =
+                part.can_be_removed_if_unused && !part.orders_other_chunks;
 
             if can_be_removed_if_unused && part.tag == bun_ast::PartTag::CommonjsNamedExport {
                 if self.graph.meta.items_flags()[source_index as usize].wrap == WrapKind::Cjs {
                     can_be_removed_if_unused = false;
                 }
-            }
-
-            // What it reads can lead to an import or an `import()`, which orders other chunks.
-            if part.keeps_chunk_order
-                && imports_order_chunks
-                && (!part.import_record_indices.is_empty()
-                    || (part.dependencies.iter()).any(|it| {
-                        it.source_index.get() != source_index
-                            || match it.target {
-                                bun_ast::DependencyTarget::Part(other) => {
-                                    other as usize != part_index
-                                }
-                                bun_ast::DependencyTarget::Symbol(_) => true,
-                            }
-                    }))
-            {
-                can_be_removed_if_unused = false;
             }
 
             // A destructuring of an import namespace reads like a member

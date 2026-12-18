@@ -2068,17 +2068,27 @@ describe("bundler", () => {
     onAfterBundle: api => api.expectFile("/out/entry.js").not.toContain("REMOVE"),
   });
 
-  itBundled("splitting/EvaluationOrderOfFileWithUnusedReaderOfCssModule", {
-    files: {
-      "/main.js": `import "./first.js"; import "./second.js"`,
-      "/first.js": `import { a } from "./s.module.css"; const unused = [...[a]]; console.log("first")`,
-      "/second.js": `export { b } from "./s.module.css"; export const lazy = () => import("./first.js"); console.log("second")`,
-      "/s.module.css": `.a { color: red } .b { color: blue }`,
-    },
-    entryPoints: ["/main.js", "/second.js"],
-    splitting: true,
-    run: { file: "/out/main.js", stdout: "first\nsecond" },
-  });
+  for (const [name, code] of Object.entries({
+    "": `import { a } from "./s.module.css"`,
+    ThroughReExport: `import { a } from "./re-export.js"`,
+    ThroughFunction: `import { a } from "./function.js"`,
+    ThroughOwnPart: `import { a as b } from "./re-export.js"; const a = () => [a, b]`,
+    ThroughRedeclaredVar: `import { a as b } from "./re-export.js"; var a; var a = [b]`,
+  })) {
+    itBundled(`splitting/EvaluationOrderOfFileWithUnusedReaderOfCssModule${name}`, {
+      files: {
+        "/main.js": `import "./first.js"; import "./second.js"`,
+        "/first.js": `${code}; const unused = [...[a]]; console.log("first")`,
+        "/second.js": `export { b } from "./s.module.css"; export const lazy = () => import("./first.js"); console.log("second")`,
+        "/re-export.js": `export { a } from "./s.module.css"`,
+        "/function.js": `import s from "./s.module.css"; export const a = () => s.a`,
+        "/s.module.css": `.a { color: red } .b { color: blue }`,
+      },
+      entryPoints: ["/main.js", "/second.js"],
+      splitting: true,
+      run: { file: "/out/main.js", stdout: "first\nsecond" },
+    });
+  }
 
   itBundled("splitting/DiscardedClassWithSymbolKey", {
     files: { "/entry.js": `console.log(!class { [Symbol.iterator]() {} })` },

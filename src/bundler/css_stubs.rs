@@ -4,9 +4,11 @@ use bun_alloc::{Arena, ArenaString, AstAlloc};
 use bun_ast::ast_result::ScopeUseSpan;
 use bun_ast::symbol::{self, Kind, Symbol};
 use bun_ast::{
-    E, ExprData, ImportRecordFlags, Loc, Part, Ref, RefTag, Source, Stmt, StmtData, StoreRef, scope,
+    DependencyTarget, E, ExprData, ImportRecordFlags, Loc, Part, Ref, RefTag, Source, Stmt,
+    StmtData, StoreRef, scope,
 };
 use bun_collections::{DynamicBitSet, HashMap};
+use bun_hash::FxHashMap;
 use bun_sort::SortByNumber;
 
 use crate::Graph::{InputFile, InputFileFlags};
@@ -216,6 +218,49 @@ impl LinkerContext<'_, '_> {
         stubs.sort_by_number(|&stub| self.graph.stable_source_indices[stub as usize]);
         stubs.dedup();
         stubs
+    }
+
+    /// Removes each `(file, part)` that reads a CSS module, also through other parts such as `const a = () => styles.a`.
+    pub(crate) fn remove_readers_of_css_modules(&self, parts: &mut Vec<(IndexInt, u32)>) {
+        let node_of = |&(file, part): &(IndexInt, u32)| (file, DependencyTarget::Part(part));
+
+        // Visit what they read once, and note who reads it.
+        let mut stack: Vec<_> = parts.iter().map(node_of).collect();
+        let mut readers: FxHashMap<_, Vec<_>> = stack.iter().map(|&it| (it, Vec::new())).collect();
+        let mut reads_css = Vec::new();
+        while let Some(node @ (file, target)) = stack.pop() {
+            if self.css_source_index(file).is_some() && !self.is_css_without_exports(file) {
+                reads_css.push(node);
+                continue;
+            }
+            let mut read = |other| {
+                let list = readers.entry(other).or_insert_with(|| {
+                    stack.push(other);
+                    Vec::new()
+                });
+                list.push(node);
+            };
+            match target {
+                DependencyTarget::Part(part) => {
+                    let part = &self.graph.ast.items_parts()[file as usize][part as usize];
+                    for it in part.dependencies.iter() {
+                        read((it.source_index.get(), it.target));
+                    }
+                }
+                DependencyTarget::Symbol(symbol) => {
+                    let symbol = Ref::new(symbol, file, RefTag::Symbol);
+                    for &part in self.graph.top_level_symbol_to_parts(file, symbol) {
+                        read(node_of(&(file, part)));
+                    }
+                }
+            }
+        }
+
+        // Go back from the CSS modules. What is left reads none.
+        while let Some(node) = reads_css.pop() {
+            reads_css.extend(readers.remove(&node).unwrap_or_default());
+        }
+        parts.retain(|it| readers.contains_key(&node_of(it)));
     }
 
     fn files_read_by(&self, file: IndexInt) -> impl Iterator<Item = IndexInt> {

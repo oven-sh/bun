@@ -1661,6 +1661,16 @@ const darwinBetaQueue = "test-darwin-beta";
  * version of WebKit, or has [hardened-malloc tests] in its commit's subject, also runs the ordinary tests, and both on arm64 too.
  */
 function getPlatformsOfBuild({ buildPlatforms = [], testPlatforms = [], changedFiles = [] }: PipelineOptions) {
+  // TEMPORARY: four jobs for a diagnosis. It goes out with the next commit.
+  if (/TEMPORARY/.test(getCommitMessage() ?? "")) {
+    const onMacOS = ["worker_threads/worker_threads.test", "inspector/inspector-profiler.test", "cli/run/cpu-prof.test", "cli/test/isolation.test"];
+    return {
+      buildPlatforms,
+      testPlatforms: testPlatforms
+        .filter(({ os, abi, arch }) => os === "darwin" || (abi === "musl" && arch === "x64"))
+        .map(it => ({ ...it, tests: it.os === "darwin" ? onMacOS : ["worker_threads/temporary-diagnosis.test"] })),
+    };
+  }
   const paths = ["src/malloc/", "src/bun_alloc/", "src/global_allocator/", "scripts/build/deps/webkit.sha256"];
   const runsEverything =
     !isBuildManual() &&

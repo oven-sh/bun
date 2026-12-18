@@ -2461,6 +2461,10 @@ export default class {
       return <div id='user'>{user.name}</div>;
     }
   `);
+      expect(out).not.toContain("my-database");
+      expect(out).not.toContain("getUserById");
+      expect(out).toContain("export var __N_SSG = true;");
+      expect(out).toContain("export default function MyComponent(");
     });
 
     it("deletes dead exports and any imports only referenced in dead regions", () => {
@@ -4273,12 +4277,12 @@ console.log(resolve.length)
     });
 
     it("identifier escapes", () => {
-      expectPrinted_("var _\u0076\u0061\u0072", "var _var");
-      expectParseError("var \u0076\u0061\u0072", 'Expected identifier but found "\u0076\u0061\u0072"');
+      expectPrinted_("var _\\u0076\\u0061\\u0072", "var _var");
+      expectParseError("var \\u0076\\u0061\\u0072", 'Expected identifier but found "\\u0076\\u0061\\u0072"');
       expectParseError("\\u0076\\u0061\\u0072 foo", "Unexpected \\u0076\\u0061\\u0072");
 
-      expectPrinted_("foo._\u0076\u0061\u0072", "foo._var");
-      expectPrinted_("foo.\u0076\u0061\u0072", "foo.var");
+      expectPrinted_("foo._\\u0076\\u0061\\u0072", "foo._var");
+      expectPrinted_("foo.\\u0076\\u0061\\u0072", "foo.var");
 
       // expectParseError("\u200Ca", 'Unexpected "\\u200c"');
       // expectParseError("\u200Da", 'Unexpected "\\u200d"');

@@ -1125,7 +1125,26 @@ impl SourceProvider for BundlerServices {
         atoms: &Interner<'s>,
         log: &mut Log,
     ) -> Result<DataModule<'s>, DataFailure> {
-        data_loaders::parse_data(&self.context, &self.embedded, file, arena, atoms, log)
+        self.parse_data_noting_files(file, arena, atoms, log, &|_, _| {})
+    }
+
+    fn parse_data_noting_files<'s>(
+        &self,
+        file: &SourceFile<'_>,
+        arena: &'s Arena,
+        atoms: &Interner<'s>,
+        log: &mut Log,
+        note_file_read: &dyn Fn(&[u8], usize),
+    ) -> Result<DataModule<'s>, DataFailure> {
+        data_loaders::parse_data(
+            &self.context,
+            &self.embedded,
+            file,
+            arena,
+            atoms,
+            log,
+            note_file_read,
+        )
     }
 
     fn bundle_pages(&self, pages: &[&[u8]], log: &mut Log) -> Result<Vec<Vec<u8>>, Failed> {

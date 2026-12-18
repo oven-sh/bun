@@ -139,7 +139,7 @@ describe("json imports", () => {
       players,
       version,
       creator,
-      default: { a: 1 },
+      default: defaultExport,
     }).toEqual(obj);
     expect(other).toEqual({});
 
@@ -365,6 +365,59 @@ test.concurrent("a function named arguments in a switch replaces the arguments o
   await using proc = Bun.spawn({ cmd: [bunExe(), "index.cjs"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "object function object object\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a block function named arguments does not change what default parameters see", async () => {
+  using dir = tempDir("arguments-in-block", {
+    "index.cjs": `
+      const show = value => (typeof value === "object" ? Object.prototype.toString.call(value).slice(8, -1) : typeof value);
+      const print = (name, values) => console.log(name, ...values.map(show));
+      function closure(a, b = () => arguments) { const before = arguments; { function arguments() {} } return [before, b(), arguments]; }
+      print("closure", closure(1));
+      function store(a, b = value => (arguments = value)) { { function arguments() {} } b(1); return [arguments]; }
+      print("store", store(1));
+      function notReached(a, b = () => arguments) { arguments = 1; if (!a) { function arguments() {} } return [b(), arguments]; }
+      print("not reached", notReached(1));
+      function inSwitch(a, b = () => arguments) { switch (a) { case 1: function arguments() {} } return [b(), arguments]; }
+      print("switch", inSwitch(1));
+      function inWith(a, b = () => arguments) { with ({}) { { function arguments() {} } } return [b(), arguments]; }
+      print("with", inWith(1));
+      function evaluated(a, b = () => eval("arguments")) { "directive"; { function arguments() {} } return [b(), eval("arguments")]; }
+      print("eval", evaluated(1));
+      function pattern({ a }, b = () => arguments) { { function arguments() {} } return [b(), arguments]; }
+      print("pattern", pattern({}));
+      function parameter(arguments, b = () => arguments) { { function arguments() {} } return [b(), arguments]; }
+      print("parameter", parameter(1));
+      function* generator(a, b = value => (arguments = value)) { b(1); const before = arguments; { function arguments() {} } b(2); yield [before, arguments]; }
+      print("generator", generator(1).next().value);
+      function around(a, b = () => arguments) { const arrow = () => { { function arguments() {} } return arguments; }; arguments = 1; return [arrow(), b(), arguments]; }
+      print("arrow", around(1));
+      const object = { method(a, b = () => arguments) { { function arguments() {} } return [b(), arguments]; } };
+      print("method", object.method(1));
+      async function withoutAwait(a, b = () => arguments) { { function arguments() {} } return [b(), arguments]; }
+      async function withAwait(a, b = () => arguments) { await 0; { function arguments() {} } return [b(), arguments]; }
+      withoutAwait(1).then(values => print("async", values)).then(() => withAwait(1)).then(values => print("await", values));
+    `,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "index.cjs"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(stdout.trim().split("\n")).toEqual([
+    "closure Arguments Arguments function",
+    "store function",
+    "not reached Arguments number",
+    "switch Arguments function",
+    "with Arguments function",
+    "eval Arguments function",
+    "pattern Arguments function",
+    "parameter number number",
+    "generator Arguments function",
+    "arrow function number number",
+    "method Arguments function",
+    "async Arguments function",
+    "await Arguments function",
+  ]);
+  expect(exitCode).toBe(0);
 });
 
 test.concurrent.each([

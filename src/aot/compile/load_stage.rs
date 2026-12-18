@@ -411,11 +411,14 @@ fn find_resolves_that_miss(view: ProgramView<'_, '_>, host: &LoadHost<'_>) -> Ve
                     given.remove(0);
                     object
                 }
-                Some((object, b"apply")) if is_resolver(object) && given.len() > 1 => {
-                    if let ExprKind::Array(listed) = hir[hir.skip_type_assertions(given[1])].kind {
+                Some((object, b"apply"))
+                    if is_resolver(object)
+                        && let Some(&second) = given.get(1) =>
+                {
+                    if let ExprKind::Array(listed) = hir[hir.skip_type_assertions(second)].kind {
                         given = hir.ids(listed).collect();
                     } else {
-                        given = vec![given[1]];
+                        given = vec![second];
                     }
                     object
                 }
@@ -1148,6 +1151,7 @@ impl<'a> Build<'a> {
             finish_asset_reads: project.finish_asset_reads,
             files_read_by_modules: &|| host.files_read_by_modules(),
             unreached_files: &|| host.unreached_files(),
+            value_sources: &|| host.value_sources(),
             known_library_regions: &|| {
                 let reach = runtime_host.reach.as_ref()?;
                 let files = runtime.files();

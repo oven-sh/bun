@@ -1045,16 +1045,20 @@ pub(crate) struct Valid;
 
 impl Valid {
     /// The ENAMETOOLONG the syscall would return: no `PathBuffer` fits this path plus its NUL.
+    #[inline]
     pub(crate) fn path_too_long(path: &[u8]) -> Option<bun_sys::SystemError> {
-        if path.len() < MAX_PATH_BYTES {
-            return None;
-        }
+        (path.len() >= MAX_PATH_BYTES).then(|| Self::name_too_long_error(path))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn name_too_long_error(path: &[u8]) -> bun_sys::SystemError {
         let mut system_error =
             bun_sys::Error::from_code(bun_sys::E::ENAMETOOLONG, bun_sys::Tag::open)
                 .with_path(path)
                 .to_system_error();
         system_error.syscall = bun_core::String::DEAD;
-        Some(system_error)
+        system_error
     }
 
     /// Sync bindings throw; async ones get it as their `deferred_error` and a placeholder path.

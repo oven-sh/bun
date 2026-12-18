@@ -74,6 +74,7 @@
 #include "JSCommonJSModule.h"
 #include <wtf/Scope.h>
 #include "ModuleGraph.h"
+#include "NodeAsyncHooks.h"
 #include <JavaScriptCore/JSBoundFunction.h>
 #include <JavaScriptCore/JSLexicalEnvironment.h>
 #include <JavaScriptCore/FunctionCodeBlock.h>
@@ -1956,6 +1957,7 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                 if (entry) {
                     if (auto* moduleObject = dynamicDowncast<JSCommonJSModule>(entry)) {
                         if (!moduleObject->hasEvaluated) {
+                            FileOfLoaderScope fileOfLoader(globalObject, graph.get());
                             if (JSObject* hook = globalObject->diagnosticsHook(DiagnosticsHook::ModuleRequire); hook && !moduleObject->sourceCode.isNull()) [[unlikely]] {
                                 MarkedArgumentBuffer arguments;
                                 arguments.append(moduleObject);

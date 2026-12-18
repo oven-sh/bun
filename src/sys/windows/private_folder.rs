@@ -454,20 +454,59 @@ impl User {
         true
     }
 
+    /// Whether only trusted accounts can change where `path` leads: it and the folders that it names, and the same for each link
+    /// among them. Links after `links_left` others aren't followed.
+    fn alone_can_redirect(&self, path: &[u8], links_left: u32) -> bool {
+        let path = bun_paths::Path::resolve(&[path]);
+        let ancestors: Vec<&[u8]> = bun_paths::ancestors(&path[..]).collect();
+        // From the root on, so that there is no link in front of the first one that is found.
+        for &entry in ancestors.iter().rev() {
+            let Some(handle) = Folder::open_entry(entry) else {
+                return false;
+            };
+            if is_plain_folder(&handle) {
+                let rights = match bun_paths::dirname(entry) {
+                    None => RIGHTS_TO_REPLACE_ENTRIES,
+                    Some(_) => RIGHTS_TO_REPLACE,
+                };
+                if !self.alone_has(rights, handle.as_raw_handle()) {
+                    return false;
+                }
+                continue;
+            }
+            if !self.alone_has(RIGHTS_TO_CHANGE, handle.as_raw_handle()) {
+                return false;
+            }
+            let sharing = SHARE_ALL_BUT_DELETION | win32::FILE_SHARE_DELETE;
+            let root = Folder::open_for(win32::READ_CONTROL, sharing, entry)
+                .filter(|target| is_root_of_volume(target));
+            if let Some(root) = root {
+                // What is below it can be opened by this path too.
+                if !self.alone_has(RIGHTS_TO_REPLACE_ENTRIES, root.as_raw_handle()) {
+                    return false;
+                }
+                continue;
+            }
+            let mut buf = bun_paths::path_buffer_pool::get();
+            let Ok(len) = crate::readlink(&bun_core::ZBox::from_bytes(entry), &mut buf[..]) else {
+                return false;
+            };
+            let parent = bun_paths::dirname(entry).unwrap_or(entry);
+            let rest = bun_paths::strip_prefix(&path[..], entry).unwrap_or(b"");
+            let target = bun_paths::Path::resolve(&[parent, &buf[..len], rest]);
+            return links_left > 0 && self.alone_can_redirect(&target, links_left - 1);
+        }
+        true
+    }
+
     /// If `path` is a folder that a volume is mounted at, whether only trusted accounts can change that folder. `handle` is open for
     /// what `path` leads to.
     fn alone_can_unmount(&self, path: &[u8], handle: &OwnedHandle) -> bool {
         if bun_paths::dirname(path).is_none() || !is_root_of_volume(handle) {
             return true;
         }
-        let Ok(path) = crate::long_path(path, Tag::open) else {
-            return false;
-        };
-        let sharing = SHARE_ALL_BUT_DELETION | win32::FILE_SHARE_DELETE;
-        let flags = win32::FILE_FLAG_BACKUP_SEMANTICS | win32::FILE_OPEN_REPARSE_POINT;
-        let existing = win32::OPEN_EXISTING;
-        super::CreateFileW(&path, win32::READ_CONTROL, sharing, existing, flags)
-            .is_ok_and(|mount| self.alone_has(RIGHTS_TO_CHANGE, mount.as_raw_handle()))
+        Folder::open_entry(path)
+            .is_some_and(|mount| self.alone_has(RIGHTS_TO_CHANGE, mount.as_raw_handle()))
     }
 }
 
@@ -566,10 +605,37 @@ impl Folder {
         .ok()
     }
 
+    /// What lies at `path`, which can be a link or a folder that a volume is mounted at.
+    fn open_entry(path: &[u8]) -> Option<OwnedHandle> {
+        super::CreateFileW(
+            &crate::long_path(path, Tag::open).ok()?,
+            win32::READ_CONTROL,
+            SHARE_ALL_BUT_DELETION | win32::FILE_SHARE_DELETE,
+            win32::OPEN_EXISTING,
+            win32::FILE_FLAG_BACKUP_SEMANTICS | win32::FILE_OPEN_REPARSE_POINT,
+        )
+        .ok()
+    }
+
     /// The folder that `path` leads to, if this user can make files and folders in it.
     fn open(path: &[u8]) -> Option<Folder> {
         let access = win32::READ_CONTROL | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
         Folder::new(Folder::open_for(access, SHARE_ALL_BUT_DELETION, path)?)
+    }
+
+    /// The folder that `path` leads to, if this user can make folders in it. More isn't needed for one of its own in there.
+    fn open_for_folders(path: &[u8]) -> Option<Folder> {
+        Folder::new(Folder::open_for(
+            FILE_ADD_SUBDIRECTORY,
+            SHARE_ALL_BUT_DELETION,
+            path,
+        )?)
+    }
+
+    /// Whether `path` names this folder without a link. Case makes no difference, nor do short names.
+    fn is_named_by(&self, path: &[u8]) -> bool {
+        self.path.eq_ignore_ascii_case(path)
+            || expand_short_names(path).is_some_and(|long| self.path.eq_ignore_ascii_case(&long))
     }
 
     /// The path, without links, of the folder that `path` leads to.
@@ -740,29 +806,33 @@ impl TemporaryFolder {
     }
 }
 
-/// The folder that `preferred` names in the environment, if no other user can write to it or replace it. One that is missing is
-/// made, if that holds for the folder that it is to be in. A name that isn't fully qualified depends on where Bun was started.
+/// As many as Windows follows.
+const MAX_LINKS: u32 = 63;
+
+/// The folder that `preferred` names in the environment, if no other user can write to it or replace it, or a link that leads to
+/// it. One that is missing is made, if that holds for the folder that it is to be in. A name that isn't fully qualified depends on
+/// where Bun was started.
 fn find_preferred_folder(preferred: &[u8]) -> Option<Vec<u8>> {
     let user = User::current()?;
     if !bun_paths::is_fully_qualified(preferred) {
         return None;
     }
-    let belongs_to_user = |folder: &Folder| {
-        user.alone_can_change(folder) && user.alone_can_replace_parents_of(folder)
+    let open = |path: &[u8]| {
+        Folder::open(path).filter(|folder| {
+            user.alone_can_change(folder)
+                && user.alone_can_replace_parents_of(folder)
+                && (folder.is_named_by(path) || user.alone_can_redirect(path, MAX_LINKS))
+        })
     };
-    let found = Folder::open(preferred).or_else(|| {
+    let folder = open(preferred).or_else(|| {
         let preferred = bun_paths::without_trailing_sep(preferred);
-        Folder::open(bun_paths::dirname(preferred)?).filter(belongs_to_user)?;
+        open(bun_paths::dirname(preferred)?)?;
         // Another process may be making it too.
         let _ = crate::mkdir(&bun_core::ZBox::from_bytes(preferred), 0o700);
-        Folder::open(preferred)
-    });
-    let folder = found.filter(belongs_to_user)?;
+        open(preferred)
+    })?;
     // Only a link makes a difference. The spelling stays.
-    let is_same = folder.path.eq_ignore_ascii_case(preferred)
-        || expand_short_names(preferred)
-            .is_some_and(|long| folder.path.eq_ignore_ascii_case(&long));
-    Some(match is_same {
+    Some(match folder.is_named_by(preferred) {
         true => preferred.to_vec(),
         false => folder.path,
     })
@@ -783,11 +853,24 @@ fn find_or_make_own_folder(preferred: &[u8]) -> Option<OwnFolder> {
         });
     }
     // An account without a profile.
-    let shared = Folder::open(preferred).filter(|_| bun_paths::is_fully_qualified(preferred))?;
+    let shared = find_parent_for_own_folder(&user, preferred)?;
     Some(OwnFolder {
         path: user.make_new_in(&shared)?.hold_with_children(),
         is_lasting: false,
     })
+}
+
+/// `preferred`, or the folder that every account of this Windows can make folders in.
+fn find_parent_for_own_folder(user: &User, preferred: &[u8]) -> Option<Folder> {
+    if bun_paths::is_fully_qualified(preferred)
+        && let Some(folder) = Folder::open_for_folders(preferred)
+        && (folder.is_named_by(preferred) || user.alone_can_redirect(preferred, MAX_LINKS))
+    {
+        return Some(folder);
+    }
+    let windows =
+        bun_core::strings::to_utf8_alloc(&super::getenv_w(bun_core::wstr!("SystemRoot"))?);
+    Folder::open_for_folders(&join(&windows, "Temp"))
 }
 
 /// Windows makes it along with the container, and sets `TEMP` to it: `AppData\Local\Packages\<container>\AC\Temp` in the profile.
@@ -962,6 +1045,57 @@ mod tests {
 
         drop((second, shared));
         std::fs::remove_dir(&path).unwrap();
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn a_link_in_the_name_of_the_preferred_folder() {
+        let user = User::current().unwrap();
+        let own = String::from_utf8(find_own_folder(&user).unwrap()).unwrap();
+        let parent = Path::new(&own).join(format!("preferred-folders-{}", std::process::id()));
+        std::fs::create_dir(&parent).unwrap();
+        let closed = Folder::open(parent.to_str().unwrap().as_bytes()).unwrap();
+        assert!(user.alone_can_change(&closed) && user.alone_can_replace_parents_of(&closed));
+        drop(closed);
+
+        let make = |name: &str| {
+            let path = parent.join(name);
+            std::fs::create_dir(&path).unwrap();
+            path
+        };
+        let link = |target: &Path, name: PathBuf| {
+            let [target, link] = [target, &name]
+                .map(|it| bun_core::ZBox::from_bytes(it.to_str().unwrap().as_bytes()));
+            super::super::create_junction(&target, &link).unwrap();
+            name
+        };
+        let find = |path: &Path| {
+            find_preferred_folder(path.to_str().unwrap().as_bytes())
+                .map(|it| PathBuf::from(String::from_utf8(it).unwrap()))
+        };
+        let target = make("target");
+
+        assert_eq!(find(&target), Some(target.clone()));
+        let own_link = link(&target, parent.join("link"));
+        assert_eq!(find(&own_link), Some(target.clone()));
+        assert_eq!(
+            find(&link(&own_link, parent.join("link-to-link"))),
+            Some(target.clone())
+        );
+
+        // A missing folder is made where the link leads.
+        assert_eq!(
+            find(&own_link.join("missing")),
+            Some(target.join("missing"))
+        );
+
+        let loops = parent.join("loop");
+        link(&loops, loops.clone());
+        assert_eq!(find(&loops), None);
+
+        for name in ["link", "link-to-link", "loop"] {
+            std::fs::remove_dir(parent.join(name)).unwrap();
+        }
         std::fs::remove_dir_all(&parent).unwrap();
     }
 

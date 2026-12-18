@@ -42,6 +42,34 @@ impl<'a> JSArrayIterator<'a> {
         })
     }
 
+    /// The length of `value`, and its element if it has exactly one.
+    #[inline]
+    pub fn sole_element(
+        value: JSValue,
+        global: &'a JSGlobalObject,
+    ) -> JsResult<(u32, Option<JSValue>)> {
+        let mut length: u32 = 0;
+        let elements = Bun__JSArray__getContiguousVector(value, &mut length);
+        if elements.is_null() {
+            return Self::sole_element_slow(value, global);
+        }
+        if length != 1 {
+            return Ok((length, None));
+        }
+        // SAFETY: there is one element, and nothing ran since that could change the array.
+        Ok((1, Some(hole_to_undefined(unsafe { *elements }))))
+    }
+
+    #[inline(never)]
+    fn sole_element_slow(
+        value: JSValue,
+        global: &'a JSGlobalObject,
+    ) -> JsResult<(u32, Option<JSValue>)> {
+        let mut iter = Self::resume(value, global, 0, value.get_length(global)? as u32);
+        let element = if iter.len == 1 { iter.next()? } else { None };
+        Ok((iter.len, element))
+    }
+
     /// Goes on from the `i` and `len` of an earlier iterator of `array`.
     pub fn resume(array: JSValue, global: &'a JSGlobalObject, i: u32, len: u32) -> Self {
         JSArrayIterator {
@@ -64,15 +92,20 @@ impl<'a> JSArrayIterator<'a> {
                 // SAFETY: validity check above guarantees `elements[0..self.len]`
                 // still backs the array's butterfly; `i < self.len`.
                 let val = unsafe { *elements.add(i as usize) };
-                return Ok(Some(if val.is_empty() {
-                    JSValue::UNDEFINED
-                } else {
-                    val
-                }));
+                return Ok(Some(hole_to_undefined(val)));
             }
             self.fast = None;
         }
         Ok(Some(JSObject::get_index(self.array, self.global, i)?))
+    }
+}
+
+#[inline]
+fn hole_to_undefined(element: JSValue) -> JSValue {
+    if element.is_empty() {
+        JSValue::UNDEFINED
+    } else {
+        element
     }
 }
 

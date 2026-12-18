@@ -972,7 +972,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         // An output that is not written anywhere has `sources` relative to the working directory.
         let mut chunk_abs_dir = Path::from(&self.resolver.opts.output_dir);
         if let Some(dir) = self.destination_dir(core::slice::from_ref(chunk)) {
-            chunk_abs_dir.set(dir);
+            chunk_abs_dir = crate::options::source_map_dir(dir);
             // An inline map ends up in the page.
             let pages = (is_in_html && !has_map_file).then_some(chunks);
             let page = pages.into_iter().flatten().find(|it| {

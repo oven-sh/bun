@@ -2381,6 +2381,38 @@ fn path_template_print_tolerates_malformed_brackets() {
     assert_eq!(find_unterminated_placeholder(b"[foo]-[name].[ext]"), None);
 }
 
+/// The end of `dir` may not exist yet. It stays as written.
+fn real_path_of_dir(dir: &[u8]) -> Option<bun_paths::Path> {
+    let mut buf = bun_paths::path_buffer_pool::get();
+    for ancestor in bun_paths::ancestors(dir) {
+        if let Ok(real) = bun_sys::realpath(&bun_paths::Path::from(ancestor), &mut buf) {
+            return Some(bun_paths::Path::join(&[real, &dir[ancestor.len()..]]));
+        }
+    }
+    None
+}
+
+/// What the `sources` of a source map in `dir` are relative to. They are real paths, so if `dir` leads through a link to the project,
+/// as "/tmp" does on macOS, it's the real path of `dir`. A link from the project to another place is kept.
+pub(crate) fn source_map_dir(dir: &[u8]) -> bun_paths::Path {
+    use bun_paths::Path;
+    let cwd = bun_paths::fs::FileSystem::instance().top_level_dir();
+    let dir = Path::resolve(&[cwd, dir]);
+    let distance_to_cwd = |dir: &[u8]| {
+        let path = Path::relative(dir, cwd).into_portable();
+        strings::split(&path, b"/")
+            .take_while(|&it| it == b"..")
+            .count()
+    };
+    if bun_paths::is_parent_or_equal(cwd, &dir) != bun_paths::ParentEqual::Unrelated {
+        return dir;
+    }
+    match real_path_of_dir(&dir) {
+        Some(real) if distance_to_cwd(&real) < distance_to_cwd(&dir) => real,
+        _ => dir,
+    }
+}
+
 impl PathTemplate {
     pub(crate) fn needs(&self, field: PlaceholderField) -> bool {
         path_template_needs(&self.data, field)
@@ -2407,13 +2439,8 @@ impl PathTemplate {
         if cfg!(windows) && !matches!(bun_paths::volume(&dir), [_, b':']) {
             return;
         }
-        let mut buf = bun_paths::path_buffer_pool::get();
-        for ancestor in bun_paths::ancestors(&dir) {
-            if let Ok(real) = bun_sys::realpath(&Path::from(ancestor), &mut buf) {
-                let real = Path::join(&[real, &dir[ancestor.len()..]]);
-                self.placeholder.dir = Path::relative(root_dir, &real).as_bytes().into();
-                return;
-            }
+        if let Some(real) = real_path_of_dir(&dir) {
+            self.placeholder.dir = Path::relative(root_dir, &real).as_bytes().into();
         }
     }
 

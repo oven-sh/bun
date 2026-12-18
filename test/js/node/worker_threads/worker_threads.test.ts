@@ -1181,21 +1181,25 @@ describe.concurrent("a profile of startCpuProfile() that nothing can stop any mo
           for (const end = performance.now() + ${patience}; !isDone(); await Bun.sleep(1))
             if (performance.now() > end) throw new Error("In vain: " + what);
         }
-        export async function drop(worker, count) {
-          for (let i = 0; i < count; i++) await worker.startCpuProfile();
+        export const handles = [];
+        export async function start(worker, count) {
+          for (let i = 0; i < count; i++) handles.push(await worker.startCpuProfile());
         }
-        export const collectAllBut = count =>
-          until(count + " are left", () => (Bun.gc(true), (heapStats().objectTypeCounts.WorkerCpuProfile ?? 0) === count));`,
+        // Never the last one: what was awaited last can stay in a slot of the frames above a script that nothing writes.
+        export function collectAllButTheLast(count) {
+          handles.splice(0, handles.length - count);
+          return until(count + " are left", () => (Bun.gc(true), heapStats().objectTypeCounts.WorkerCpuProfile === count));
+        }`,
       "worker.mjs": `
         import { profile } from "bun:jsc";
         import { Worker, parentPort, workerData as state } from "node:worker_threads";
-        import { collectAllBut } from "./common.mjs";
+        import { collectAllButTheLast, start } from "./common.mjs";
         ${worker}`,
       "parent.mjs": `
         import { once } from "node:events";
         import { readdirSync, readFileSync } from "node:fs";
         import { Worker } from "node:worker_threads";
-        import { collectAllBut, drop, until } from "./common.mjs";
+        import { collectAllButTheLast, handles, start, until } from "./common.mjs";
         const state = new Int32Array(new SharedArrayBuffer(8));
         const worker = new Worker(new URL("./worker.mjs", import.meta.url), { workerData: state });
         ${parent}`,
@@ -1216,21 +1220,20 @@ describe.concurrent("a profile of startCpuProfile() that nothing can stop any mo
            samples += profile(work).stackTraces.traces.length;
          parentPort.postMessage(samples >= 20);
        });`,
-      `await drop(worker, 50);
-       const { stop } = await worker.startCpuProfile();
-       await drop(worker, 49);
+      `await start(worker, 100);
        worker.postMessage("work");
        const [isFull] = await once(worker, "message");
-       await collectAllBut(1);
-       const kept = [];
-       for (let i = 0; i < 99; i++) kept.push(await worker.startCpuProfile());
+       // The function alone is enough to keep one.
+       handles.push(handles.pop().stop);
+       await collectAllButTheLast(1);
+       await start(worker, 99);
        const { code } = await worker.startCpuProfile().catch(error => error);
-       console.log(isFull, kept.length, code, JSON.parse(await stop()).endTime > 0);
+       console.log(isFull, code, JSON.parse(await handles[0]()).endTime > 0);
        await worker.terminate();`,
       { ...bunEnv, BUN_JSC_forceSamplingProfilerToBeFullAtSize: "5" },
     );
     expect(result).toEqual({
-      stdout: "true 99 ERR_CPU_PROFILE_TOO_MANY true\n",
+      stdout: "true ERR_CPU_PROFILE_TOO_MANY true\n",
       // Only of the one that is stopped.
       stderr:
         "warn: The CPU profile ends early: there was no room for more samples\n" +
@@ -1246,10 +1249,10 @@ describe.concurrent("a profile of startCpuProfile() that nothing can stop any mo
     const result = await run(
       source,
       `const samplers = ${countSamplers};
-       globalThis.handle = await worker.startCpuProfile();
+       await start(worker, 2);
+       await handles[1].stop();
        await until("it has started", samplers);
-       globalThis.handle = undefined;
-       await collectAllBut(0);
+       await collectAllButTheLast(1);
        await until("it has ended", () => !samplers());
        await worker.terminate();`,
       // Their timers would end the wait.
@@ -1266,12 +1269,10 @@ describe.concurrent("a profile of startCpuProfile() that nothing can stop any mo
          Atomics.store(state, 0, 1);
          Atomics.wait(state, 0, 1);
        });`,
-      `globalThis.handle = await worker.startCpuProfile();
+      `await start(worker, 2);
        worker.postMessage("leave");
        await until("it leaves", () => Atomics.load(state, 0));
-       await collectAllBut(1);
-       globalThis.handle = undefined;
-       await collectAllBut(0);
+       await collectAllButTheLast(1);
        Atomics.store(state, 0, 2);
        Atomics.notify(state, 0);
        await once(worker, "exit");
@@ -1286,13 +1287,10 @@ describe.concurrent("a profile of startCpuProfile() that nothing can stop any mo
          Atomics.store(state, 0, 1);
          Atomics.wait(state, 0, 1);
        });`,
-      `const kept = [];
-       for (let i = 0; i < 100; i++) kept.push(await worker.startCpuProfile());
+      `await start(worker, 100);
        worker.postMessage("block");
        await until("it is blocked", () => Atomics.load(state, 0));
-       await collectAllBut(100);
-       kept.length = 0;
-       await collectAllBut(0);
+       await collectAllButTheLast(1);
        const started = worker.startCpuProfile();
        Atomics.store(state, 0, 2);
        Atomics.notify(state, 0);
@@ -1307,15 +1305,12 @@ describe.concurrent("a profile of startCpuProfile() that nothing can stop any mo
       `parentPort.once("message", () => {
          for (Atomics.store(state, 0, 1); ; );
        });`,
-      `const kept = [];
-       for (let i = 0; i < 40; i++) kept.push(await worker.startCpuProfile());
+      `await start(worker, 40);
        worker.postMessage("block");
        await until("it is blocked", () => Atomics.load(state, 0));
-       kept.length = 20;
-       await collectAllBut(20);
+       await collectAllButTheLast(20);
        await worker.terminate();
-       kept.length = 0;
-       await collectAllBut(0);`,
+       await collectAllButTheLast(1);`,
     );
     expect(result).toEqual({ stdout: "", stderr: "", exitCode: 0 });
   });
@@ -1324,8 +1319,8 @@ describe.concurrent("a profile of startCpuProfile() that nothing can stop any mo
     const result = await run(
       `if (state) {
          const inner = new Worker(new URL(import.meta.url));
-         globalThis.handles = await Promise.all(Array.from({ length: 20 }, () => inner.startCpuProfile()));
-         await collectAllBut(20);
+         await start(inner, 20);
+         await collectAllButTheLast(10);
          // Their answers arrive too late.
          for (let i = 0; i < 20; i++) inner.startCpuProfile();
          for (Atomics.store(state, 0, 1); ; );

@@ -302,12 +302,13 @@ test("a collection ends the profiles that nothing can stop, and no other", async
       }
 
       const worker = new Worker(new URL("./worker.mjs", import.meta.url));
-      async function drop(count) {
-        for (let i = 0; i < count; i++) await worker.startCpuProfile();
+      // What was awaited last can stay in a slot of the frames above a script that nothing writes.
+      async function dropAllButTheLast(count) {
+        let stop;
+        for (let i = 0; i < count; i++) ({ stop } = await worker.startCpuProfile());
+        return stop;
       }
-      await drop(50);
-      const { stop } = await worker.startCpuProfile();
-      await drop(49);
+      const stop = await dropAllButTheLast(100);
       const kept = [];
       function unlessTooMany(error) {
         if (error.code !== "ERR_CPU_PROFILE_TOO_MANY") throw error;

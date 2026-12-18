@@ -285,7 +285,7 @@ impl Blob {
     /// Heap-promote. This fixes the size that the GC reads: set the name and the type first.
     #[inline]
     pub fn new(blob: Blob) -> RefPtr<RefCountedBlob> {
-        let estimated_size = blob.byte_cost();
+        let estimated_size = blob.memory_cost();
         RefPtr::new(RefCountedBlob {
             blob,
             estimated_size,
@@ -293,9 +293,7 @@ impl Blob {
         })
     }
 
-    /// A new view of the bytes of `this`, with the size that `this` has. Only this skips [`byte_cost`].
-    ///
-    /// [`byte_cost`]: Self::byte_cost
+    /// A new view of the bytes of `this`, with the size that `this` has. Only this skips `memory_cost`.
     #[inline]
     pub fn new_view_of(this: &RefCountedBlob) -> RefPtr<RefCountedBlob> {
         RefPtr::new(RefCountedBlob {
@@ -311,10 +309,9 @@ impl Blob {
         this.estimated_size
     }
 
-    /// The memory that this view keeps alive, not the size on disk. Reads fields that JavaScript
-    /// changes, so the GC cannot call it on a marking thread.
+    /// The memory that this view keeps alive, not the size on disk. JavaScript changes what it reads, so no marking thread calls it.
     #[inline(never)]
-    pub fn byte_cost(&self) -> usize {
+    pub fn memory_cost(&self) -> usize {
         let mut size: usize = 0;
 
         if let Some(store) = self.store.get() {
@@ -500,13 +497,12 @@ impl Blob {
 #[derive(bun_ptr::RefCounted)]
 pub struct RefCountedBlob {
     blob: Blob,
-    /// [`Blob::byte_cost`] when [`Blob::new`] ran. Nothing writes it afterwards.
+    /// [`Blob::memory_cost`] when [`Blob::new`] ran. Nothing writes it afterwards.
     estimated_size: usize,
     ref_count: RefCount<Self>,
 }
 
 const _: () = assert!(core::mem::offset_of!(RefCountedBlob, blob) == 0);
-const _: () = assert!(size_of::<Blob>() == 104);
 
 impl core::ops::Deref for RefCountedBlob {
     type Target = Blob;

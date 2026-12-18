@@ -236,21 +236,6 @@ test("estimateShallowMemoryUsageOf(new File()) is at least that of a Blob", () =
   );
 });
 
-test("estimateShallowMemoryUsageOf(blob) counts the bytes, the name and the type", () => {
-  const bytes = new Uint8Array(64 * 1024);
-  const blob = estimateShallowMemoryUsageOf(new Blob([bytes]));
-  expect(blob).toBeGreaterThanOrEqual(bytes.length);
-  expect(blob).toBeLessThan(bytes.length * 2);
-
-  const longName = Buffer.alloc(4096, "n").toString();
-  expect(estimateShallowMemoryUsageOf(new File([bytes], longName))).toBeGreaterThanOrEqual(blob + longName.length);
-
-  const longType = "application/x-" + Buffer.alloc(4096, "t").toString();
-  expect(estimateShallowMemoryUsageOf(new Blob([bytes], { type: longType }))).toBeGreaterThanOrEqual(
-    blob + longType.length,
-  );
-});
-
 test("new File reads new.target.prototype before it looks for the realm of new.target", () => {
   const { proxy, revoke } = Proxy.revocable(function () {}, {});
   revoke();

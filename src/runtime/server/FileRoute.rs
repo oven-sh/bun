@@ -103,7 +103,7 @@ impl FileRoute {
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
-        size_of::<FileRoute>() + self.headers.memory_cost() + self.blob.byte_cost()
+        size_of::<FileRoute>() + self.headers.memory_cost() + self.blob.memory_cost()
     }
 
     pub(crate) fn last_modified_date(&self) -> JsResult<Option<u64>> {

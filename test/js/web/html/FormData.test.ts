@@ -1364,6 +1364,26 @@ describe("size that a file entry reports to the GC", () => {
     expect(estimateShallowMemoryUsageOf(file)).toBeLessThan(empty + 1024);
   });
 
+  it("a parsed file counts its filename and its type", async () => {
+    const boundary = "----bun-test-boundary";
+    const filename = Buffer.alloc(4096, "n").toString();
+    const type = "application/x-" + Buffer.alloc(4096, "t").toString();
+    const body =
+      `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
+      `Content-Type: ${type}\r\n\r\n` +
+      Buffer.alloc(payloadSize, "A").toString() +
+      `\r\n--${boundary}--\r\n`;
+    const parsed = await new Response(body, {
+      headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
+    }).formData();
+
+    const file = parsed.get("file") as File;
+    expect(file.name).toBe(filename);
+    expect(file.type).toBe(type);
+    expect(estimateShallowMemoryUsageOf(file)).toBeGreaterThanOrEqual(payloadSize + filename.length + type.length);
+  });
+
   it("a parsed entry appended to another FormData", async () => {
     const parsed = await new Response(multipartUpload()).formData();
 

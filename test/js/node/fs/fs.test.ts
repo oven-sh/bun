@@ -1164,6 +1164,28 @@ it("Dirent has the expected fields", () => {
   expect(dirs[0].parentPath).toBe(dir);
 });
 
+it("promises.open() doesn't use a FinalizationRegistry that the program has put in place", async () => {
+  using dir = tempDir("file-handle", { "file": "text" });
+  const script = `
+    const fs = require("fs");
+    globalThis.FinalizationRegistry = globalThis.WeakRef = function () {
+      throw new Error("replaced");
+    };
+    (async () => {
+      const handle = await fs.promises.open("file");
+      console.log(await handle.readFile("utf8"));
+      await handle.close();
+      const controller = new AbortController();
+      const aborted = require("util").aborted(controller.signal, {});
+      controller.abort();
+      await aborted;
+    })().catch(error => console.log(error.message));
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], cwd: String(dir), env: bunEnv, stderr: "inherit" });
+  expect(await proc.stdout.text()).toBe("text\n");
+  expect(await proc.exited).toBe(0);
+});
+
 it("promises.readdir on a large folder", async () => {
   const huge = tmpdirSync();
   for (let i = 0; i < 128; i++) {

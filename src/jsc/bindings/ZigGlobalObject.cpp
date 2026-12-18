@@ -5628,12 +5628,21 @@ bool NativeGlobals::getOwnPropertySlot(JSC::JSObject* object, JSC::JSGlobalObjec
     if (Base::getOwnPropertySlot(object, lexicalGlobalObject, propertyName, slot))
         return true;
 
-    const JSC::HashTableValue* entry = bunGlobalObjectTable.entry(propertyName);
-    if (!entry)
-        return false;
-
     auto& vm = JSC::getVM(lexicalGlobalObject);
     JSC::JSGlobalObject* globalObject = object->globalObject();
+    const JSC::HashTableValue* entry = bunGlobalObjectTable.entry(propertyName);
+    if (!entry) {
+        JSC::JSObject* constructor;
+        if (WTF::equal(propertyName.uid(), "FinalizationRegistry"_s))
+            constructor = globalObject->finalizationRegistryConstructor();
+        else if (WTF::equal(propertyName.uid(), "WeakRef"_s))
+            constructor = globalObject->weakObjectRefConstructor();
+        else
+            return false;
+        object->putDirect(vm, propertyName, constructor, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+        return Base::getOwnPropertySlot(object, lexicalGlobalObject, propertyName, slot);
+    }
+
     char* fields = std::bit_cast<char*>(globalObject);
     JSValue value;
     if (entry->attributes() & PropertyAttribute::CellProperty)

@@ -110,7 +110,9 @@ export const nativeGlobals = Array.from(
       /\b(CellProperty|ClassStructure)\b/.test(kind) || /ConstructorCallback$|::get\w+Constructor$/.test(value),
   )
   .map(({ 1: name }) => name)
-  .filter(name => !globalsToPrefix.includes(name) && name !== "Bun" && name !== "process");
+  .filter(name => !globalsToPrefix.includes(name) && name !== "Bun" && name !== "process")
+  // Two of the engine's, which NativeGlobals knows by name.
+  .concat("FinalizationRegistry", "WeakRef");
 
 // What fake timers replace. As in Node, they don't stop the timers of builtin modules.
 // Only the bare name is `@natives.setTimeout`. `globalThis.setTimeout` is what script sees, for node:timers.

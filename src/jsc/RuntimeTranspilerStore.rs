@@ -825,8 +825,6 @@ impl TranspilerJob {
         // only, so skipping `Drop` is sound.
         let mut fallback_source = core::mem::MaybeUninit::<bun_ast::Source>::uninit();
 
-        let mut input_file = None;
-
         // SAFETY: leaf scalar field reads on `*vm`; see `vm` note above.
         let (vm_main, vm_main_hash) = unsafe { ((*vm).main(), (*vm).main_hash.get()) };
         let is_main = vm_main
@@ -852,7 +850,6 @@ impl TranspilerJob {
             loader,
             dirname_fd: Fd::INVALID,
             file_descriptor: None,
-            opened_file: Some(&mut input_file),
             macro_remappings: Default::default(),
             macro_last_argument: None,
             jsx: transpiler.options.jsx.clone(),
@@ -898,22 +895,15 @@ impl TranspilerJob {
         if let Some(own) = &this.aot_package_config {
             parse_options.apply_aot_package_config(own);
         }
-        let watcher = transpiler.resolver.watcher.clone().filter(|_| {
-            !is_node_override
-                && bun_paths::is_absolute(path.text)
-                && !strings::contains(path.text, b"node_modules")
-        });
         // Before the read, so that a change during it is an event too.
-        if let Some(watcher) = &watcher {
+        if let Some(watcher) = &transpiler.resolver.watcher
+            && !is_node_override
+            && bun_paths::is_absolute(path.text)
+            && !strings::contains(path.text, b"node_modules")
+        {
             let _ = watcher.add_file_by_path_slow(path.text);
         }
         let parse_result = transpiler.parse_maybe_return_file_only::<false>(parse_options, None);
-
-        if let Some(watcher) = &watcher
-            && input_file.is_some()
-        {
-            let _ = watcher.add_file(input_file, path.text, hash);
-        }
 
         // The block moves the whole `Option`, so its borrow of `data_url_body` ends with the print.
         let Some(mut parse_result) = ({ parse_result }) else {

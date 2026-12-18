@@ -818,7 +818,7 @@ const watchCloexecFiles = {
 // The numbered fds of `pid` under `cwd`, keyed by the path relative to it
 // ("/" is the directory itself). The watcher thread registers the entrypoint,
 // its import and their directory after the script starts, so this polls until
-// all three are open.
+// all three are open. Linux watches by path and keeps no file open.
 async function watchedFds(pid: number, cwd: string): Promise<Map<string, string[]>> {
   for (;;) {
     const watched = new Map<string, string[]>();
@@ -828,7 +828,7 @@ async function watchedFds(pid: number, cwd: string): Promise<Map<string, string[
       const rel = path.slice(cwd.length) || "/";
       watched.set(rel, [...(watched.get(rel) ?? []), fd]);
     }
-    if (watched.size >= 3) return watched;
+    if (isLinux || watched.size >= 3) return watched;
     await Bun.sleep(10);
   }
 }
@@ -850,24 +850,25 @@ it.skipIf(isWindows || (isMacOS && !Bun.which("lsof")))(
     });
     const out = stdoutWaiter(watchee);
     await out.waitFor("started 1");
-    const before = (await watchedFds(watchee.pid, cwd)).get("/")!.length;
+    const countFds = async () => (await watchedFds(watchee.pid, cwd)).get("/")?.length ?? 0;
+    const before = await countFds();
 
     for (let i = 2; i <= 3; i++) {
       save(join(cwd, "dep.ts"), `export const x = ${i};`);
       await out.waitFor(`started ${i}`);
     }
-    const after = (await watchedFds(watchee.pid, cwd)).get("/")!.length;
+    const after = await countFds();
     out.release();
 
-    expect(before).toBe(1);
+    if (!isLinux) expect(before).toBe(1);
     expect(after).toBe(before);
   },
 );
 
-// The flag itself. Linux hides the leak behind its close_range() sweep, so
-// this reads O_CLOEXEC from /proc for every fd the watcher holds instead of
-// counting fds across reloads.
-it.skipIf(!isLinux)("watcher opens the watched directory and files with O_CLOEXEC", async () => {
+// inotify reports that a file was deleted only when nobody has it open.
+// Linux hides a leak behind its close_range() sweep, so this reads O_CLOEXEC
+// from /proc instead of counting fds across reloads.
+it.skipIf(!isLinux)("watcher keeps no file open and opens inotify with O_CLOEXEC", async () => {
   using dir = tempDir("watch-cloexec", watchCloexecFiles);
   const cwd = realpathSync(String(dir));
   watchee = spawn({
@@ -881,6 +882,7 @@ it.skipIf(!isLinux)("watcher opens the watched directory and files with O_CLOEXE
   const out = stdoutWaiter(watchee);
   await out.waitFor("started 1");
   const watched = await watchedFds(watchee.pid, cwd);
+  const inotify = openFds(watchee.pid).filter(({ path }) => path === "anon_inode:inotify");
   out.release();
 
   const O_CLOEXEC = 0o2000000;
@@ -889,11 +891,8 @@ it.skipIf(!isLinux)("watcher opens the watched directory and files with O_CLOEXE
       const fdinfo = readFileSync(`/proc/${watchee.pid}/fdinfo/${fd}`, "utf8");
       return parseInt(/flags:\s*(\d+)/.exec(fdinfo)![1], 8) & O_CLOEXEC;
     });
-  expect(Object.fromEntries([...watched].sort().map(([rel, fds]) => [rel, flagsOf(fds)]))).toEqual({
-    "/": [O_CLOEXEC],
-    "/dep.ts": [O_CLOEXEC],
-    "/main.ts": [O_CLOEXEC],
-  });
+  expect([...watched.keys()].filter(path => path !== "/")).toEqual([]);
+  expect(flagsOf(inotify.map(({ fd }) => fd))).toEqual([O_CLOEXEC]);
 });
 
 // The macro changes the file after the build read it, and before the build is done with it.

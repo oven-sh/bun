@@ -798,9 +798,6 @@ pub struct ParseOptions<'a, 'b> {
     pub dirname_fd: FD,
     pub file_descriptor: Option<FD>,
 
-    /// On exception, we might still want to watch the file.
-    pub opened_file: Option<&'b mut Option<bun_sys::File>>,
-
     pub path: bun_paths::fs::Path<'a>,
     pub loader: options::Loader,
     /// `BundleOptions.jsx` — the file-backed `options_impl::jsx::Pragma`, NOT
@@ -1204,13 +1201,6 @@ impl<'a> Transpiler<'a> {
                     return None;
                 }
             };
-            // Windows may refuse to put another file in the place of one that is open, and watches by path.
-            if !cfg!(windows)
-                && let Some(opened_file) = this_parse.opened_file
-                && let Some(bun_sys::MaybeOwnedFile::Owned(file)) = entry.file
-            {
-                *opened_file = Some(file);
-            }
             bun_ast::Source {
                 path: bun_paths::fs::Path {
                     namespace: b"file",
@@ -2545,7 +2535,6 @@ impl<'a> Transpiler<'a> {
                     loader,
                     dirname_fd,
                     file_descriptor: None,
-                    opened_file: None,
                     macro_remappings,
                     macro_last_argument: None,
                     jsx,

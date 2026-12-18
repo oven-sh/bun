@@ -7,7 +7,7 @@
 #include <JavaScriptCore/Heap.h>
 #include <JavaScriptCore/VMGroup.h>
 
-// bun_core::Timespec. On Windows tv_nsec has 32 bits.
+// bun_core::Timespec
 struct TimeoutOfLoop {
     int64_t sec;
     int64_t nsec;

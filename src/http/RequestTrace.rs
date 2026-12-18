@@ -9,6 +9,7 @@ use bun_http_types::ETag::{Header, HeaderEntryColumns as _};
 use bun_http1::Response;
 use bun_ptr::{RefPtr, Unique};
 use bun_threading::Guarded;
+use bun_url::URL;
 
 use crate::http_context::HTTPSocket;
 use crate::internal_state::{RequestStage, Traced, WaitingFor};
@@ -201,9 +202,10 @@ impl HTTPClient<'_> {
         tracing: &mut Option<Box<Tracing>>,
         request: &Request<'_>,
         protocol: Protocol,
+        url: &URL<'_>,
     ) {
         if let Some(tracing) = tracing {
-            tracing.head = text_of_head(request, protocol);
+            tracing.head = text_of_head(request, protocol, url);
         }
     }
 
@@ -340,7 +342,7 @@ fn endpoints_of<const IS_SSL: bool>(socket: HTTPSocket<IS_SSL>) -> Arc<Endpoints
 
 /// Without the empty line, and without what only a proxy is to read.
 #[cold]
-fn text_of_head(request: &Request<'_>, protocol: Protocol) -> Vec<u8> {
+fn text_of_head(request: &Request<'_>, protocol: Protocol, url: &URL<'_>) -> Vec<u8> {
     let is_http1 = protocol == Protocol::Http1_1;
     let (method, path) = (request.method, request.path);
     let start: &[&[u8]] = if is_http1 {
@@ -349,7 +351,9 @@ fn text_of_head(request: &Request<'_>, protocol: Protocol) -> Vec<u8> {
         &[
             b":method: ",
             method,
-            b"\r\n:scheme: https\r\n:path: ",
+            b"\r\n:scheme: ",
+            if url.is_https() { b"https" } else { b"http" },
+            b"\r\n:path: ",
             path,
             b"\r\n",
         ]

@@ -36,6 +36,60 @@ export function greet(options: Options): string {
 };
 
 describe.concurrent("bun build --dts", () => {
+  test("writes the declaration file that TypeScript looks for beside a .proto file", async () => {
+    using dir = tempDir("build-dts", {
+      "tsconfig.json": project["tsconfig.json"],
+      "src/index.ts": `export { Line } from "./line.proto";\n`,
+      "src/line.proto": `syntax = "proto3";\nimport "point.proto";\n// Straight.\nmessage Line { Point from = 1; }\n`,
+      "src/point.proto": `syntax = "proto3";\nmessage Point { int64 x = 1; }\n`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readdirSync(join(String(dir), "out")).sort()).toEqual([
+      "index.aot.ts",
+      "index.d.ts",
+      "index.js",
+      "line.proto.d.ts",
+      "point.proto.d.ts",
+    ]);
+    const read = (name: string) => readFileSync(join(String(dir), "out", name), "utf8");
+    expect(read("index.d.ts")).toBe(`export { Line } from "./line.proto.js";\n`);
+    expect(read("line.proto.d.ts")).toContain("/**\n * Straight.\n */\nexport interface Line {");
+    expect(read("index.aot.ts")).toContain("decode($bytes: Uint8Array): Line {");
+    expect(read("point.proto.d.ts")).toContain("x?: bigint | number | undefined;");
+  });
+
+  test.each(["text", "base64"])("warns about a .proto file that is re-exported as %s", async type => {
+    const source = `export { default as a } from "./a.proto" with { type: "${type}" };\n`;
+    using dir = tempDir("build-dts", {
+      "tsconfig.json": project["tsconfig.json"],
+      "src/index.ts": source,
+      "src/a.proto": `syntax = "proto3";\nmessage A {}\n`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+    expect(built.stderr).toContain(`warn: "./a.proto" has no types for this import attribute`);
+    expect(readFileSync(join(String(dir), "out/index.d.ts"), "utf8")).toBe(source);
+    expect(built.exitCode).toBe(0);
+  });
+
+  test("names it after the bundle if the .proto file is an entry point", async () => {
+    using dir = tempDir("build-dts", {
+      "tsconfig.json": project["tsconfig.json"],
+      "protos/line.proto": `syntax = "proto3";\nimport "point.proto";\nmessage Line { Point from = 1; }\n`,
+      "protos/point.proto": `syntax = "proto3";\nmessage Point { int64 x = 1; }\n`,
+    });
+    const flags = ["--dts", "--root", ".", "--outdir", ".types", "--entry-naming", "[dir]/[name].proto.[ext]"];
+    const built = await bun(String(dir), "build", ...flags, "./protos/line.proto", "./protos/point.proto");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const out = join(String(dir), ".types/protos");
+    expect(
+      readdirSync(out)
+        .filter(it => it.endsWith(".d.ts"))
+        .sort(),
+    ).toEqual(["line.proto.d.ts", "point.proto.d.ts"]);
+    expect(readFileSync(join(out, "line.proto.d.ts"), "utf8")).toContain(`from "./point.proto.js";`);
+  });
+
   test("writes the bundle, its declaration files and the bundle with its types kept", async () => {
     using dir = tempDir("build-dts", project);
     const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");

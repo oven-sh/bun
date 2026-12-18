@@ -559,6 +559,7 @@ fn check_and_lint_in(
     };
     let provided = Provided {
         already_read,
+        schema_extensions: (environment.schema_extensions)(),
         keeps_byte_order_marks: true,
         ..Default::default()
     };

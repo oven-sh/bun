@@ -139,10 +139,6 @@ impl<T> RawSlice<T> {
         RawSlice(core::ptr::from_ref(s))
     }
     #[inline]
-    pub const fn len(self) -> usize {
-        self.0.len()
-    }
-    #[inline]
     pub const fn is_empty(self) -> bool {
         self.0.len() == 0
     }

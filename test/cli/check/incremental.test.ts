@@ -342,6 +342,63 @@ describe.concurrent("an edit that no other file is checked for", () => {
   });
 });
 
+describe.concurrent("a schema", () => {
+  const files = {
+    "tsconfig.json": config({ lib: ["esnext"] }, { files: ["user.ts"] }),
+    "a.proto": `syntax = "proto3";\nimport "b.proto";\nmessage A { B b = 1; }\n`,
+    "b.proto": `syntax = "proto3";\nmessage B { string text = 1; }\n`,
+    "user.ts": `import type { A } from "./a.proto";\nexport type T = A;\n`,
+  };
+  const broken: Edit = { "a.proto": ["B b", "Missing b"] };
+
+  test("isn't loaded again without a change", async () => {
+    using it = project(files);
+    const first = await it.check();
+    expect(first.output.exitCode).toBe(0);
+    expect(await it.check()).toEqual({ ...first, loaded: 0, checked: 0 });
+  });
+
+  // The times of a file are trusted once it's two seconds old, as the one behind the link is.
+  test.skipIf(isWindows)("keeps its error until the schema that it imports is there", async () => {
+    using it = project({
+      "tsconfig.json": config({ lib: ["esnext"], preserveSymlinks: true }, { files: ["user.ts"] }),
+      "user.ts": `import type { Outer } from "./a.proto";\nexport type T = Outer;\n`,
+    });
+    symlinkSync(join(import.meta.dir, "../../js/bun/resolve/proto/proto3.proto"), join(it.cwd, "a.proto"));
+    const first = await it.check();
+    expect(first.output.stdout).toContain("is not defined");
+    expect(await it.check()).toEqual({ ...first, loaded: 0, checked: 0 });
+    it.edit({
+      "shared/forwards.proto": `syntax = "proto3";\npackage fixture.shared;\nmessage Point {}\nenum Unit { A = 0; }\n`,
+    });
+    expect((await it.check()).output).toMatchObject({ stdout: "", exitCode: 0 });
+  });
+
+  test.each<[string, Edit]>([
+    ["nothing imports it any more", { "user.ts": `export {};` }],
+    ["it gets a declaration file", { "a.proto.d.ts": `export type A = 1;` }],
+  ])("has no error once %s", async (_, edit) => {
+    using it = project(files);
+    await it.check();
+    it.edit({ ...broken, ...edit });
+    expect((await it.check()).output).toMatchObject({ stdout: "", exitCode: 0 });
+  });
+
+  test("gives way to a new declaration file", async () => {
+    using it = project(files);
+    await it.check();
+    it.edit({ "a.proto.d.ts": `export {};` });
+    expect((await it.check()).codes).toEqual(["TS2305"]);
+  });
+
+  test("comes back without a declaration file that the program doesn't have", async () => {
+    using it = project({ ...files, "a.proto.ts": `export {};`, "a.proto.d.ts": `export {};` });
+    expect((await it.check()).codes).toEqual(["TS2305"]);
+    it.edit({ "a.proto.d.ts": null });
+    expect((await it.check()).codes).toEqual([]);
+  });
+});
+
 describe.concurrent("a checkout at another path", () => {
   /** Checks `files` in `one`, copies that directory to `to`, and checks the copy. */
   async function copied(files: Files, { to = "deeper/two", edit = {} as Edit, args = [] as string[] } = {}) {
@@ -411,6 +468,26 @@ describe.concurrent("a checkout at another path", () => {
   test("with a package that both find in the same place", async () => {
     const files = { "../node_modules/dep/index.d.ts": a, "user.ts": uses("dep") };
     expect(await copied(files)).toMatchObject({ codes: [], checked: 0 });
+  });
+
+  const schemas = {
+    "tsconfig.json": config({ lib: ["esnext"] }),
+    "a.proto": `syntax = "proto3";\nimport "b.proto";\nmessage A { B b = 1; }\n`,
+    "b.proto": `syntax = "proto3";\nmessage B { string text = 1; }\n`,
+    "user.ts": `import type { A } from "./a.proto";\nexport const text: NonNullable<A["b"]>["text"] = "";\n`,
+  };
+
+  test("an edit of a schema that another imports", async () => {
+    expect(await copied(schemas)).toMatchObject({ codes: [] });
+    const edit: Edit = { "deeper/two/b.proto": ["string", "int32"] };
+    expect(await copied(schemas, { edit })).toMatchObject({ codes: ["TS2322"] });
+  });
+
+  test("a mistake in a schema has the new path", async () => {
+    const files = { ...schemas, "b.proto": schemas["b.proto"].replace("string", "Missing") };
+    const { output } = await copied(files);
+    expect(output.stdout).toMatch(/^b\.proto\(2,13\): error.*is not defined/m);
+    expect(output.exitCode).toBe(1);
   });
 
   test("an edit checks what it affects", async () => {

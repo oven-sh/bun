@@ -96,6 +96,9 @@ void uws_h2_res_end_without_body(uws_h2_res_t* res)
 }
 
 void uws_h2_res_grow_request_window(uws_h2_res_t* res) { ((uWS::Http2Response*)res)->growReceiveWindow(); }
+void uws_h2_res_hold_request_window(uws_h2_res_t* res, bool hold) { ((Http2Response*)res)->holdReceiveWindow(hold); }
+void uws_h2_res_accept_request_body_of_any_size(uws_h2_res_t* res, uws_h3_req_t* req) { ((Http2Response*)res)->acceptRequestBodyOfAnySize(((Http2Request*)req)->getExpectsContinue()); }
+void uws_h2_res_omit_date_header(uws_h2_res_t* res) { ((Http2Response*)res)->data.state |= Http2ResponseData::HTTP_WROTE_DATE_HEADER; }
 void uws_h2_res_pause(uws_h2_res_t* res) { ((Http2Response*)res)->pause(); }
 void uws_h2_res_resume(uws_h2_res_t* res) { ((Http2Response*)res)->resume(); }
 
@@ -107,6 +110,11 @@ void uws_h2_res_write_status(uws_h2_res_t* res, const us_iovec_t* status)
 void uws_h2_res_write_header(uws_h2_res_t* res, const us_iovec_t* key, const us_iovec_t* value)
 {
     ((Http2Response*)res)->writeHeader(h2sv(key), h2sv(value));
+}
+
+void uws_h2_res_write_trailer(uws_h2_res_t* res, const us_iovec_t* key, const us_iovec_t* value)
+{
+    ((Http2Response*)res)->writeTrailer(h2sv(key), h2sv(value));
 }
 
 void uws_h2_res_write_header_int(uws_h2_res_t* res, const us_iovec_t* key, uint64_t value)

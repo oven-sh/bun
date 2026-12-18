@@ -428,8 +428,8 @@ describe.concurrent("bun check", () => {
       expect(exitCode).toBe(1);
     });
 
-    // None of its settings affect the type checker.
-    test("are loaded without reading bunfig.toml", async () => {
+    // Only `[loader]` matters to the type checker.
+    test("are loaded whatever bunfig.toml has", async () => {
       using dir = project({
         "index.ts": `export const a: number = "1";\n`,
         "bunfig.toml": `[install]\nglobalDir = 1\n`,
@@ -3862,12 +3862,15 @@ export const a: number[] = [file, one, two];
     });
 
     // Opening such a pipe blocks until a writer opens it. package.json is opened to look for a "check" script.
-    test.skipIf(isWindows)("doesn't hang when package.json is a symlink to a named pipe with no writer", async () => {
-      using dir = project({ "a.ts": `export {};\n` });
-      expect(Bun.spawnSync(["mkfifo", join(String(dir), "pipe")]).exitCode).toBe(0);
-      symlinkSync("pipe", join(String(dir), "package.json"));
-      expect((await check(dir)).exitCode).toBe(0);
-    });
+    test.skipIf(isWindows).each(["package.json", "bunfig.toml"])(
+      "doesn't hang when %s is a symlink to a named pipe with no writer",
+      async name => {
+        using dir = project({ "a.ts": `export {};\n` });
+        expect(Bun.spawnSync(["mkfifo", join(String(dir), "pipe")]).exitCode).toBe(0);
+        symlinkSync("pipe", join(String(dir), name));
+        expect((await check(dir)).exitCode).toBe(0);
+      },
+    );
 
     // Every write to /dev/full fails with ENOSPC, as on a full disk.
     test.skipIf(!isLinux)("exits 2 with an error when stdout can't be written", async () => {

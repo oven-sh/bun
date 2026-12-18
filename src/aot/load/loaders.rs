@@ -76,6 +76,7 @@ define_host_numbers! {
     Copy = 25,
     LocalCss = 26,
     GlobalCss = 27,
+    Proto = 28,
 }
 
 pub(crate) fn to_host_loader(loader: Loader, path: &[u8]) -> HostLoader {
@@ -100,7 +101,7 @@ pub(crate) fn script_kind_of(loader: Loader) -> Option<ScriptKind> {
     match loader {
         Loader::Js => Some(ScriptKind::Js),
         Loader::Jsx => Some(ScriptKind::Jsx),
-        Loader::Ts => Some(ScriptKind::Ts),
+        Loader::Ts | Loader::Proto => Some(ScriptKind::Ts),
         Loader::Tsx => Some(ScriptKind::Tsx),
         _ => None,
     }
@@ -108,7 +109,13 @@ pub(crate) fn script_kind_of(loader: Loader) -> Option<ScriptKind> {
 
 pub(crate) fn gives_data(loader: Loader) -> bool {
     match loader {
-        Loader::Jsx | Loader::Js | Loader::Ts | Loader::Tsx | Loader::Wasm | Loader::Napi => false,
+        Loader::Jsx
+        | Loader::Js
+        | Loader::Ts
+        | Loader::Tsx
+        | Loader::Proto
+        | Loader::Wasm
+        | Loader::Napi => false,
         Loader::Bunsh
         | Loader::Md
         | Loader::Html
@@ -217,10 +224,10 @@ mod tests {
 
     #[test]
     fn host_loader_kind_rejects_unassigned_numbers() {
-        let last = HostLoaderKind::Loader(Loader::GlobalCss);
+        let last = HostLoaderKind::Loader(Loader::Proto);
         assert_eq!(host_loader_kind(BY_NAME), Some(HostLoaderKind::ByName));
-        assert_eq!(host_loader_kind(HostLoader(27)), Some(last));
-        for number in 28..=u8::MAX {
+        assert_eq!(host_loader_kind(HostLoader(28)), Some(last));
+        for number in 29..=u8::MAX {
             assert_eq!(host_loader_kind(HostLoader(number)), None);
         }
     }
@@ -283,8 +290,9 @@ mod tests {
         assert_eq!(script_kind_of(Loader::Jsx), Some(ScriptKind::Jsx));
         assert_eq!(script_kind_of(Loader::Ts), Some(ScriptKind::Ts));
         assert_eq!(script_kind_of(Loader::Tsx), Some(ScriptKind::Tsx));
+        assert_eq!(script_kind_of(Loader::Proto), Some(ScriptKind::Ts));
         let script_kinds = ALL_LOADERS.iter().copied().filter_map(script_kind_of);
-        assert_eq!(script_kinds.count(), 4);
+        assert_eq!(script_kinds.count(), 5);
     }
 
     #[test]

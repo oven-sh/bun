@@ -302,6 +302,15 @@ const text = path => readFileSync(import.meta.require.resolve(path), "utf8");
       flags: ["--asset", "./assets"],
       listed: ["assets/a.txt", "assets/in/b.txt"],
     },
+    "an --asset with the bytes of a file that a module imports under the same name": {
+      files: () => ({
+        "main.mjs": `import path from "./dir/a.txt" with { type: "file" };\nconsole.log(path);\n`,
+        "dir/a.txt": "a\n",
+        "a.txt": "a\n",
+      }),
+      flags: ["--asset", "./a.txt", "--asset-naming=[name].[ext]"],
+      listed: ["dir/a.txt", "a.txt"],
+    },
     "--asset with --compile-in-place": {
       files: () => ({ "main.mjs": "console.log(1);\n", "assets/a.txt": "a\n", "assets/in/b.txt": "b\n" }),
       flags: ["--compile-in-place", "--asset", "./assets"],

@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { isLinux, tempDir } from "harness";
-import { constants, copyFileSync, cpSync, promises, readFileSync, statSync, writeFileSync } from "node:fs";
+import { bunEnv, bunExe, isLinux, libcPathForDlopen, tempDir } from "harness";
+import { constants, copyFileSync, cpSync, linkSync, promises, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 // XFS and btrfs copy a file by cloning its blocks, which leaves a longer target's end in place. Elsewhere these copies go
-// another way. A clone that is refused turns cloning off for the process, so the lengths that it refuses come last.
+// another way.
 const block = 64 * 1024;
 const lengths = [
   [1, 0],
@@ -12,6 +12,7 @@ const lengths = [
   [2 * block, block],
   [16 * block, block],
   [block, 2 * block],
+  [2 * block, block + 100],
   [block, 100],
   [100, block],
   [100, 100],
@@ -63,4 +64,57 @@ test.skipIf(!clones).each(lengths)("COPYFILE_FICLONE_FORCE over %d bytes with %d
   copyFileSync(source, target, constants.COPYFILE_FICLONE_FORCE);
   expect(statSync(target).size).toBe(after);
   expect(readFileSync(target).equals(readFileSync(source))).toBe(true);
+});
+
+test.each(["fs.copyFileSync()", "fs.promises.copyFile()", "Bun.write()"])(
+  "%s onto a hard link of the file",
+  async way => {
+    using dir = tempDir("copy-onto-itself", {});
+    const [source] = write(String(dir), 0, block + 100);
+    const link = join(String(dir), "link");
+    linkSync(source, link);
+    await ways[way](source, link);
+    expect(readFileSync(source).equals(Buffer.alloc(block + 100, "new"))).toBe(true);
+  },
+);
+
+// The target of a clone may not go on behind a source that ends inside a block, and a file is no clone of itself.
+test.skipIf(!clones).each([
+  ["fs.copyFileSync() over a longer file", "copyFileSync('uneven', 'longer')"],
+  ["fs.promises.cp() over a longer file", "await promises.cp('uneven', 'longer')"],
+  ["fs.copyFileSync() onto a hard link of the file", "linkSync('uneven', 'link'); copyFileSync('uneven', 'link')"],
+])("files are still cloned after %s", async (_, copy) => {
+  using dir = tempDir("copy-goes-on-cloning", {
+    "copy.mjs": `
+      import { dlopen, ptr } from "bun:ffi";
+      import { copyFileSync, linkSync, openSync, promises, writeFileSync } from "node:fs";
+      writeFileSync("uneven", Buffer.alloc(${block + 100}, "new"));
+      writeFileSync("longer", Buffer.alloc(${2 * block}, "old"));
+      writeFileSync("large", Buffer.alloc(${16 * block}, "new"));
+      ${copy};
+      copyFileSync("large", "copy");
+
+      // struct fiemap with room for one extent, whose flags say whether it is shared.
+      const { symbols } = dlopen(${JSON.stringify(libcPathForDlopen())}, {
+        ioctl: { args: ["i32", "u64", "ptr"], returns: "i32" },
+      });
+      const map = new DataView(new ArrayBuffer(32 + 56));
+      const FS_IOC_FIEMAP = 0xc020660b, FIEMAP_FLAG_SYNC = 1, FIEMAP_EXTENT_SHARED = 0x2000;
+      map.setBigUint64(8, ${16 * block}n, true);
+      map.setUint32(16, FIEMAP_FLAG_SYNC, true);
+      map.setUint32(24, 1, true);
+      const result = symbols.ioctl(openSync("copy", "r"), FS_IOC_FIEMAP, ptr(map));
+      console.log(result, map.getUint32(20, true), (map.getUint32(32 + 40, true) & FIEMAP_EXTENT_SHARED) !== 0);
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "copy.mjs"],
+    // copy_file_range() shares blocks too.
+    env: { ...bunEnv, BUN_CONFIG_DISABLE_COPY_FILE_RANGE: "1" },
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0 1 true\n", stderr: "", exitCode: 0 });
 });

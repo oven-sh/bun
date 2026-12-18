@@ -5031,7 +5031,6 @@ impl NodeFS {
 
             // https://manpages.debian.org/testing/manpages-dev/ioctl_ficlone.2.en.html
             if args.mode.is_force_clone() {
-                // First, as a clone may not end inside a file. The destination is gone anyway if it fails.
                 cut_to_source(dest_fd, stat_.st_size)?;
                 if let Some(err) = Maybe::<ret::CopyFile>::errno_sys_p(
                     sys::linux::ioctl_ficlone(dest_fd, src_fd),
@@ -5052,15 +5051,13 @@ impl NodeFS {
                 && may_clone
                 && sys::copy_file::can_use_ioctl_ficlone()
             {
+                cut_to_source(dest_fd, stat_.st_size)?;
                 let rc = sys::linux::ioctl_ficlone(dest_fd, src_fd);
                 if rc == 0 {
-                    cut_to_source(dest_fd, stat_.st_size)?;
                     let _ = sys::fchmod(dest_fd, stat_.st_mode as u32);
                     return Ok(());
                 }
-                // If this fails for any reason, we say it's disabled
-                // We don't want to add the system call overhead of running this function on a lot of files that don't support it
-                sys::copy_file::disable_ioctl_ficlone();
+                turn_cloning_off_unless_file_is_refused(rc);
             }
 
             let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
@@ -7639,13 +7636,13 @@ impl NodeFS {
                 && may_clone
                 && sys::copy_file::can_use_ioctl_ficlone()
             {
+                cut_to_source(dest_fd, stat_.st_size)?;
                 let rc = sys::linux::ioctl_ficlone(dest_fd, src_fd);
                 if rc == 0 {
-                    cut_to_source(dest_fd, stat_.st_size)?;
                     let _ = sys::fchmod(dest_fd, stat_.st_mode as u32);
                     return Ok(());
                 }
-                sys::copy_file::disable_ioctl_ficlone();
+                turn_cloning_off_unless_file_is_refused(rc);
             }
 
             let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
@@ -8439,13 +8436,23 @@ fn dt_delete_dir(parent: &sys::Dir, name: &ZStr) -> Result<(), E> {
     sys::rmdirat(parent.fd, name).map_err(|err| err.get_errno())
 }
 
-/// `FICLONE` leaves what a longer destination has behind the end of the source. An empty source changes nothing at all.
+/// Before `FICLONE`, which leaves what a longer destination has behind the end of the source, and is refused where the
+/// source ends inside a block. A file that is copied onto itself keeps its size.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn cut_to_source(dest: FD, source_size: i64) -> Maybe<()> {
     if sys::fstat(dest)?.st_size > source_size {
         sys::ftruncate(dest, source_size)?;
     }
     Ok(())
+}
+
+/// Most file systems have no `FICLONE`, and are asked once. `EINVAL` is about the two files, for example when they are the
+/// same one.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn turn_cloning_off_unless_file_is_refused(result: isize) {
+    if sys::get_errno(result) != E::EINVAL {
+        sys::copy_file::disable_ioctl_ficlone();
+    }
 }
 
 /// A copy's destination, opened without `O_TRUNC`: cut to what was written however the copy ends.

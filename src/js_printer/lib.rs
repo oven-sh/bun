@@ -4323,10 +4323,7 @@ pub(crate) mod __gated_printer {
                             self.print_expr(e.index, Level::Lowest, ExprFlag::none());
                             // "handlers[action]()" => "h[a]()", where the mapping of "a" would reach the call,
                             // and Node.js would name the frame of the handler "action". esbuild maps the "]".
-                            if self.generate_source_map && self.options.full_source_map {
-                                self.source_map_builder
-                                    .end_name_on_this_line(self.writer.slice());
-                            }
+                            self.end_mapped_name();
                             self.print(b"]");
                         }
                     }

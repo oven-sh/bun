@@ -667,29 +667,16 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
         }
     }
 
-    /// Repeats the last mapping without its name, if it has one. Node.js also looks for it on earlier lines.
-    /// A name is the fifth field and ";" is a new line: "AAAAA" => "AAAAA,EAAA", and "AAAAA;" => "AAAAA;EAAA".
-    /// The second is not needed with `cover_lines_without_mappings`, which starts each line with a mapping.
+    /// Repeats the last mapping without its name, if it has one and is on this line.
     pub fn end_name(&mut self, output: &[u8]) {
         self.update_generated_line_and_column(output);
         if self.names.names.is_some()
-            && let Some(after_name) =
-                (self.source_map.ctx.data.list).get(self.names.last_name_end..)
-            && (after_name.is_empty()
-                || (!self.cover_lines_without_mappings && after_name.iter().all(|&it| it == b';')))
+            && self.names.last_name_end == self.source_map.ctx.data.list.len()
         {
             self.append_mapping_without_remapping(SourceMapState {
                 generated_column: self.generated_column,
                 ..self.prev_state
             });
-        }
-    }
-
-    /// Like `end_name`, but "AAAAA;" stays "AAAAA;", so a line that an input map leaves unmapped stays unmapped.
-    pub fn end_name_on_this_line(&mut self, output: &[u8]) {
-        self.update_generated_line_and_column(output);
-        if self.names.last_name_end == self.source_map.ctx.data.list.len() {
-            self.end_name(output);
         }
     }
 

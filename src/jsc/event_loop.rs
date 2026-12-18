@@ -91,7 +91,7 @@ pub struct EventLoop {
     // BACKREF — owning `*VirtualMachine` (EventLoop is a value field of it).
     virtual_machine: NonNull<VirtualMachine>,
     // see `hold_forever_poll`
-    holds_forever_poll: Cell<bool>,
+    pub(crate) holds_forever_poll: Cell<bool>,
     pub deferred_tasks: DeferredTaskQueue::DeferredTaskQueue,
     /// The uws loop this `EventLoop` runs on: the process loop for the VM's
     /// embedded loop, a private one for a spawnSync loop.

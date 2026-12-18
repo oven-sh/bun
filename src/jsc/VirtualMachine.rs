@@ -3268,7 +3268,13 @@ impl VirtualMachine {
                     break;
                 };
                 if p.status() == crate::js_promise::Status::Pending {
-                    self.auto_tick();
+                    if self.hot_reload_deferred.get() && !self.can_settle_pending_load() {
+                        bun_removable_features::removable_body_behind_value!(HotReload, {
+                            self.reload()
+                        });
+                        continue;
+                    }
+                    self.event_loop().auto_tick_asleep();
                 }
             }
         } else {
@@ -4038,7 +4044,11 @@ impl VirtualMachine {
     pub fn report_exception_in_hot_reloaded_module_if_needed(&self) {
         while let Some(promise) = self.pending_internal_promise() {
             match promise.status() {
-                crate::js_promise::Status::Pending => break,
+                crate::js_promise::Status::Pending => {
+                    if !self.hot_reload_deferred.get() || self.can_settle_pending_load() {
+                        break;
+                    }
+                }
                 crate::js_promise::Status::Rejected => {
                     if self.pending_internal_promise_reported_at.get()
                         != self.hot_reload_counter.get()
@@ -4111,6 +4121,12 @@ impl VirtualMachine {
         crate::posix_signal_handle::did_not_restart();
     }
 
+    /// `false` if the entry point waits at a top-level await that nothing can settle anymore. A hot reload doesn't wait for it.
+    fn can_settle_pending_load(&self) -> bool {
+        let held = u32::from(self.event_loop().holds_forever_poll.get());
+        self.has_work_left_besides(held) || crate::cpp::Bun__FFI__hasThreadsafeCallbacks()
+    }
+
     /// Performs a hot reload: re-evaluates the entry point once any pending entry-point load settles.
     pub(crate) fn reload(&self) {
         if self.hot_reload.get() == HotReload::Watch {
@@ -4123,8 +4139,10 @@ impl VirtualMachine {
         if let Some(p) = self.pending_internal_promise() {
             match p.status() {
                 crate::js_promise::Status::Pending => {
-                    self.hot_reload_deferred.set(true);
-                    return;
+                    if self.can_settle_pending_load() {
+                        self.hot_reload_deferred.set(true);
+                        return;
+                    }
                 }
                 crate::js_promise::Status::Rejected => {
                     if self.pending_internal_promise_reported_at.get()

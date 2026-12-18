@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { renameSync } from "node:fs";
 import { join } from "node:path";
 import { endChildren, spawn } from "../../../cli/children";
 
@@ -632,6 +633,41 @@ describe.concurrent("an unsettled top-level await in other kinds of entry", () =
       ]),
     ).toEqual({ stdout: "preload\n", stderr: warning("preload.mjs", 2, dead), exitCode: 13, signalCode: null });
   });
+});
+
+test("an unsettled top-level await under --hot sleeps until a file changes, and the file runs then", async () => {
+  // The second one waits in another loop, because the load before it has ended.
+  const sources = [
+    `globalThis.began = { time: performance.now(), cpu: process.cpuUsage() };\nconsole.log("waits");\n${dead}\n`,
+    `console.log("ends");\n`,
+    `console.log("waits again");\n${dead}\n`,
+    `const { user, system } = process.cpuUsage(began.cpu);
+console.log("load", (user + system) / 1000 / (performance.now() - began.time));\n`,
+  ];
+  using dir = tempDir("unsettled-tla-hot", { "main.mjs": sources[0] });
+  const main = join(String(dir), "main.mjs");
+  await using proc = spawn({
+    cmd: [bunExe(), "--hot", main],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  let output = "";
+  let written = 1;
+  for await (const chunk of proc.stdout.pipeThrough(new TextDecoderStream())) {
+    output += chunk;
+    // One change can reload the file twice.
+    if (!output.includes(["waits\n", "ends\n", "waits again\n", "load "][written - 1])) continue;
+    if (written === sources.length) break;
+    // Long enough for a loop that doesn't sleep to show.
+    if (written !== 2) await Bun.sleep(1000);
+    await Bun.write(join(String(dir), "next.mjs"), sources[written++]);
+    renameSync(join(String(dir), "next.mjs"), main);
+  }
+  expect(output).toMatch(/^waits\n(ends\n)+(waits again\n)+load [\d.e-]+\n/);
+  // It was a whole core.
+  expect(Number(output.match(/load (\S+)/)![1])).toBeLessThan(0.5);
 });
 
 describe.concurrent("a top-level await waits for ref'd work like then() does", () => {

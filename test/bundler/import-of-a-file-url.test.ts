@@ -65,7 +65,12 @@ describe.concurrent("a file URL in an import", () => {
       join(project, "main.mjs"),
       `import outside from "${url("out side/é#.mjs")}"; console.log(outside);`,
     );
-    const { outputs } = await Bun.build({ entrypoints: [join(project, "main.mjs")], target: "bun" });
+    // Without `minify`, the comments with the paths of the modules can lead through the directory.
+    const { outputs } = await Bun.build({
+      entrypoints: [join(project, "main.mjs")],
+      target: "bun",
+      minify: { whitespace: true },
+    });
     const text = await outputs[0].text();
     expect(text).toContain("outside ");
     expect(text).not.toContain("file://");

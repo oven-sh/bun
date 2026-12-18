@@ -35,6 +35,7 @@
 #include "JSKeyObject.h"
 
 #include "NodeUtilTypesModule.h"
+#include "headers-handwritten.h"
 
 using namespace JSC;
 
@@ -895,6 +896,19 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsDeepStrictEqual,
     bool result = skipPrototype
         ? Bun__deepEqualsNodeStrictSkipProto(JSValue::encode(callframe->argument(0)), JSValue::encode(callframe->argument(1)), globalObject)
         : Bun__deepEqualsNodeStrict(JSValue::encode(callframe->argument(0)), JSValue::encode(callframe->argument(1)), globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(jsBoolean(result));
+}
+
+// assert.deepEqual
+JSC_DEFINE_HOST_FUNCTION(jsFunctionIsDeepEqual,
+    (JSC::JSGlobalObject * globalObject,
+        JSC::CallFrame* callframe))
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    Vector<std::pair<JSValue, JSValue>, 16> stack;
+    MarkedArgumentBuffer gcBuffer;
+    bool result = Bun__deepEquals<true, false, true, true, true>(globalObject, callframe->argument(0), callframe->argument(1), gcBuffer, stack, scope, true);
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(jsBoolean(result));
 }

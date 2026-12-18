@@ -886,14 +886,29 @@ JSValue getIndexWithoutAccessors(JSGlobalObject* globalObject, JSObject* obj, ui
     return JSValue();
 }
 
-template<bool isStrict, bool enableAsymmetricMatchers, bool checkPrototypes, bool skipPrototypeIdentity = false>
+template<bool isStrict, bool enableAsymmetricMatchers, bool checkPrototypes, bool skipPrototypeIdentity = false, bool isNodeLoose = false>
 std::optional<bool> specialObjectsDequal(JSC::JSGlobalObject* globalObject, MarkedArgumentBuffer& gcBuffer, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>& stack, ThrowScope& scope, JSCell* _Nonnull c1, JSCell* _Nonnull c2);
 
 template<typename T>
 static bool looseFloatContentsEqual(std::span<const T> a, std::span<const T> b)
 {
-    for (size_t i = 0; i < a.size(); i++) {
-        if (a[i] != b[i])
+    size_t length = a.size();
+    if (b.size() != length)
+        return false;
+    const T* left = a.data();
+    const T* right = b.data();
+    // Without an exit inside a block the compiler can use vector instructions.
+    constexpr size_t blockLength = 32;
+    size_t i = 0;
+    for (; length - i >= blockLength; i += blockLength) {
+        bool isDifferent = false;
+        for (size_t j = 0; j < blockLength; j++)
+            isDifferent |= left[i + j] != right[i + j];
+        if (isDifferent)
+            return false;
+    }
+    for (; i < length; i++) {
+        if (left[i] != right[i])
             return false;
     }
     return true;
@@ -905,20 +920,105 @@ static bool looseFloatContentsEqual(std::span<const T> a, std::span<const T> b)
 // Checking this keeps those comparisons off the index-enumerating slow path.
 // Indexed storage counts too: an out-of-range index (`new String("ab")[5] = "x"`)
 // is an own property node compares but the contents check would miss.
+static ALWAYS_INLINE bool hasNamedOwnProperties(JSC::Structure* structure)
+{
+    return structure->outOfLineSize() != 0 || structure->inlineSize() != 0;
+}
+
 static ALWAYS_INLINE bool hasExtraOwnProperties(JSC::Structure* structure)
 {
-    return structure->outOfLineSize() != 0 || structure->inlineSize() != 0
-        || hasIndexedProperties(structure->indexingType());
+    return hasNamedOwnProperties(structure) || hasIndexedProperties(structure->indexingType());
+}
+
+static ALWAYS_INLINE bool hasNoOwnProperties(JSC::Structure* structure)
+{
+    return !hasExtraOwnProperties(structure) && Bun::listsOwnProperties(structure);
+}
+
+// The same question for two Maps, two Sets or two boxed numbers.
+static ALWAYS_INLINE bool haveNoOwnProperties(JSCell* c1, JSCell* c2)
+{
+    return hasNoOwnProperties(c1->structure()) && (c1->structureID() == c2->structureID() || hasNoOwnProperties(c2->structure()));
+}
+
+static NEVER_INLINE bool looseFloatArraysEqual(JSC::JSType type, const void* left, const void* right, size_t byteLength)
+{
+    if (type == Float16ArrayType)
+        return looseFloatContentsEqual(std::span { static_cast<const WTF::Float16*>(left), byteLength / sizeof(WTF::Float16) }, std::span { static_cast<const WTF::Float16*>(right), byteLength / sizeof(WTF::Float16) });
+    if (type == Float32ArrayType)
+        return looseFloatContentsEqual(std::span { static_cast<const float*>(left), byteLength / sizeof(float) }, std::span { static_cast<const float*>(right), byteLength / sizeof(float) });
+    return looseFloatContentsEqual(std::span { static_cast<const double*>(left), byteLength / sizeof(double) }, std::span { static_cast<const double*>(right), byteLength / sizeof(double) });
+}
+
+// With `isLoose`, floats are compared like numbers: 0 equals -0 and NaN equals nothing. All else goes by the bytes.
+static ALWAYS_INLINE bool typedArrayContentsEqual(JSC::JSType type, const void* left, const void* right, size_t byteLength, bool isLoose)
+{
+    if (isLoose && (type == Float16ArrayType || type == Float32ArrayType || type == Float64ArrayType))
+        return looseFloatArraysEqual(type, left, right, byteLength);
+    return WTF::equalSpans(std::span { static_cast<const uint8_t*>(left), byteLength }, std::span { static_cast<const uint8_t*>(right), byteLength });
+}
+
+// An object with its original Structure has the original prototype and no property of its own, so two typed arrays,
+// Buffers, ArrayBuffers, Dates or RegExps that have it differ in their contents or not at all.
+// Returns nullopt for all others.
+static ALWAYS_INLINE std::optional<bool> originalObjectsEqual(JSC::JSGlobalObject* globalObject, JSCell* c1, JSCell* c2, bool isLoose)
+{
+    if (c1->structureID() != c2->structureID())
+        return std::nullopt;
+    JSC::JSType type = c1->type();
+    JSC::Structure* structure = c1->structure();
+    if (isTypedArrayType(type)) {
+        bool isResizableOrGrowableShared = false;
+        if (structure != globalObject->typedArrayStructure(typedArrayType(type), isResizableOrGrowableShared)
+            && structure != defaultGlobalObject(globalObject)->JSBufferSubclassStructure())
+            return std::nullopt;
+        auto* left = uncheckedDowncast<JSArrayBufferView>(c1);
+        auto* right = uncheckedDowncast<JSArrayBufferView>(c2);
+        size_t byteLength = left->byteLength();
+        if (right->byteLength() != byteLength)
+            return false;
+        return !byteLength || typedArrayContentsEqual(type, left->vector(), right->vector(), byteLength, isLoose);
+    }
+    switch (type) {
+    case JSDateType: {
+        if (structure != globalObject->dateStructure())
+            return std::nullopt;
+        double left = uncheckedDowncast<DateInstance>(c1)->internalNumber();
+        double right = uncheckedDowncast<DateInstance>(c2)->internalNumber();
+        return left == right || (std::isnan(left) && std::isnan(right));
+    }
+    case RegExpObjectType: {
+        if (structure != globalObject->regExpStructure())
+            return std::nullopt;
+        auto* left = uncheckedDowncast<RegExpObject>(c1);
+        auto* right = uncheckedDowncast<RegExpObject>(c2);
+        if (!left->getLastIndex().isInt32() || !right->getLastIndex().isInt32())
+            return std::nullopt;
+        return left->getLastIndex() == right->getLastIndex() && (left->regExp() == right->regExp() || left->regExp()->key() == right->regExp()->key());
+    }
+    case ArrayBufferType: {
+        if (structure != globalObject->arrayBufferStructure(ArrayBufferSharingMode::Default))
+            return std::nullopt;
+        auto* left = uncheckedDowncast<JSArrayBuffer>(c1)->impl();
+        auto* right = uncheckedDowncast<JSArrayBuffer>(c2)->impl();
+        if (left->isDetached() || right->isDetached())
+            return std::nullopt;
+        return left->byteLength() == right->byteLength() && WTF::equalSpans(left->span(), right->span());
+    }
+    default:
+        return std::nullopt;
+    }
 }
 
 // node compares the non-index own properties of typed arrays as well;
 // only the node entry point (checkPrototypes) pays for this.
-template<bool isStrict, bool enableAsymmetricMatchers, bool checkPrototypes, bool skipPrototypeIdentity = false>
+template<bool isStrict, bool enableAsymmetricMatchers, bool checkPrototypes, bool skipPrototypeIdentity = false, bool isNodeLoose = false>
 static bool nonIndexOwnPropertiesEqual(JSC::JSGlobalObject* globalObject, MarkedArgumentBuffer& gcBuffer, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>& stack, ThrowScope& scope, JSC::JSObject* o1, JSC::JSObject* o2)
 {
     VM& vm = globalObject->vm();
-    JSC::PropertyNameArrayBuilder a1(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Exclude);
-    JSC::PropertyNameArrayBuilder a2(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Exclude);
+    constexpr auto nameMode = isNodeLoose ? PropertyNameMode::Strings : PropertyNameMode::StringsAndSymbols;
+    JSC::PropertyNameArrayBuilder a1(vm, nameMode, PrivateSymbolMode::Exclude);
+    JSC::PropertyNameArrayBuilder a2(vm, nameMode, PrivateSymbolMode::Exclude);
     o1->getOwnNonIndexPropertyNames(globalObject, a1, DontEnumPropertiesMode::Exclude);
     RETURN_IF_EXCEPTION(scope, false);
     o2->getOwnNonIndexPropertyNames(globalObject, a2, DontEnumPropertiesMode::Exclude);
@@ -949,7 +1049,7 @@ static bool nonIndexOwnPropertiesEqual(JSC::JSGlobalObject* globalObject, Marked
         }
         JSValue v1 = slot1.getValue(globalObject, propertyName);
         RETURN_IF_EXCEPTION(scope, false);
-        bool eq = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(globalObject, v1, v2, gcBuffer, stack, scope, true);
+        bool eq = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>(globalObject, v1, v2, gcBuffer, stack, scope, true);
         RETURN_IF_EXCEPTION(scope, false);
         if (!eq) {
             return false;
@@ -982,20 +1082,22 @@ struct DeepEqualsMode {
     bool enableAsymmetricMatchers;
     bool checkPrototypes;
     bool skipPrototypeIdentity;
+    bool isNodeLoose;
     bool (*deepEquals)(JSC::JSGlobalObject*, JSValue, JSValue, MarkedArgumentBuffer&, Vector<std::pair<JSValue, JSValue>, 16>&, ThrowScope&, bool);
     bool (*nonIndexOwnPropertiesEqual)(JSC::JSGlobalObject*, MarkedArgumentBuffer&, Vector<std::pair<JSValue, JSValue>, 16>&, ThrowScope&, JSObject*, JSObject*);
     // A pointer, so that the modes without matchers don't refer to the test runner, which src/trim can remove.
     bool (*isMatcherOfUnlistedProperty)(JSC::JSGlobalObject*, MarkedArgumentBuffer&, Vector<std::pair<JSValue, JSValue>, 16>&, ThrowScope&, JSValue, JSObject*, PropertyName);
 };
 
-template<bool isStrict, bool enableAsymmetricMatchers, bool checkPrototypes, bool skipPrototypeIdentity>
+template<bool isStrict, bool enableAsymmetricMatchers, bool checkPrototypes, bool skipPrototypeIdentity, bool isNodeLoose>
 static constexpr DeepEqualsMode deepEqualsMode {
     isStrict,
     enableAsymmetricMatchers,
     checkPrototypes,
     skipPrototypeIdentity,
-    &Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>,
-    checkPrototypes ? &nonIndexOwnPropertiesEqual<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity> : nullptr,
+    isNodeLoose,
+    &Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>,
+    checkPrototypes ? &nonIndexOwnPropertiesEqual<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose> : nullptr,
     enableAsymmetricMatchers ? &isMatcherOfUnlistedProperty : nullptr,
 };
 
@@ -1185,7 +1287,20 @@ static NEVER_INLINE bool haveSameConstructorBesideTheirOwn(JSC::JSGlobalObject* 
 
 extern "C" bool Bun__VM__isRunningVitestEntry(void* bunVM);
 
-template<bool isStrict, bool enableAsymmetricMatchers, bool checkPrototypes, bool skipPrototypeIdentity>
+// Whether every object with the Structure of this one has the same Object.prototype.toString() tag.
+static ALWAYS_INLINE bool structureDeterminesTag(JSC::JSGlobalObject* globalObject, JSObject* object)
+{
+    JSC::Structure* structure = object->structure();
+    if (structure->cachedSpecialProperty(CachedSpecialPropertyKey::ToStringTag)) [[likely]]
+        return true;
+    // An Error's Structure doesn't cache it.
+    if (object->type() != ErrorInstanceType || structure->hasPolyProto())
+        return false;
+    PropertySlot slot(object, PropertySlot::InternalMethodType::Get);
+    return !object->getPropertySlot(globalObject, JSC::getVM(globalObject).propertyNames->toStringTagSymbol, slot);
+}
+
+template<bool isStrict, bool enableAsymmetricMatchers, bool checkPrototypes, bool skipPrototypeIdentity, bool isNodeLoose>
 bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, MarkedArgumentBuffer& gcBuffer, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>& stack, ThrowScope& scope, bool addToStack)
 {
     VM& vm = globalObject->vm();
@@ -1241,11 +1356,27 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
     if (v1.isEmpty() || v2.isEmpty())
         return v1.isEmpty() == v2.isEmpty();
 
+    if constexpr (isNodeLoose) {
+        // node goes by `typeof value === "object"`, so a function is compared with `==` too.
+        bool isObject1 = v1.isObject() && !v1.isCallable();
+        bool isObject2 = v2.isObject() && !v2.isCallable();
+        if (!isObject1 || !isObject2) {
+            if (isObject1 || isObject2)
+                return false;
+            RELEASE_AND_RETURN(scope, JSC::JSValue::equal(globalObject, v1, v2));
+        }
+    }
+
     if (v1.isPrimitive() || v2.isPrimitive())
         return false;
 
     RELEASE_ASSERT(v1.isCell());
     RELEASE_ASSERT(v2.isCell());
+
+    if constexpr (checkPrototypes) {
+        if (auto areEqual = originalObjectsEqual(globalObject, v1.asCell(), v2.asCell(), isNodeLoose))
+            return *areEqual;
+    }
 
     const size_t length = stack.size();
     const auto originalGCBufferSize = gcBuffer.size();
@@ -1282,55 +1413,57 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
     // node's objectComparisonStart (lib/internal/util/comparisons.js): the constructor /
     // [[Prototype]] rule in strict mode, then equal Object.prototype.toString tags in every mode.
     if constexpr (checkPrototypes) {
-        JSObject* protoCheck1 = v1.getObject();
-        JSObject* protoCheck2 = v2.getObject();
-        if (protoCheck1 && protoCheck2) {
-            if constexpr (!skipPrototypeIdentity) {
-                const auto& constructorName = vm.propertyNames->constructor;
-                PropertySlot slot1(protoCheck1, PropertySlot::InternalMethodType::Get);
-                bool hasConstructor1 = protoCheck1->getPropertySlot(globalObject, constructorName, slot1);
-                RETURN_IF_EXCEPTION(scope, false);
-                JSValue constructor1 = hasConstructor1 ? slot1.getValue(globalObject, constructorName) : jsUndefined();
-                RETURN_IF_EXCEPTION(scope, false);
-                bool compareConstructors = isWellKnownConstructor(constructor1);
-                if (!compareConstructors && !constructor1.isUndefined()) {
-                    if (slot1.isTaintedByOpaqueObject()) {
-                        PropertySlot ownSlot(protoCheck1, PropertySlot::InternalMethodType::GetOwnProperty);
-                        bool hasOwnConstructor = protoCheck1->methodTable()->getOwnPropertySlot(protoCheck1, globalObject, constructorName, ownSlot);
-                        RETURN_IF_EXCEPTION(scope, false);
-                        compareConstructors = !hasOwnConstructor;
-                    } else {
-                        compareConstructors = slot1.slotBase() != protoCheck1;
-#if ENABLE(AOT)
-                        // An object of compiled code has what its layout lacks in a second object, which is then the slotBase().
-                        if (compareConstructors && JSC::AOT::PropertyWalk::isCompiledObject(protoCheck1)) [[unlikely]]
-                            compareConstructors = !JSC::AOT::PropertyWalk::getDirect(vm, protoCheck1, constructorName, nullptr);
-#endif
-                    }
-                }
-                if (compareConstructors) {
-                    // Same mono-proto structure means the same prototype chain, so a data slot found on it is val2.constructor too.
-                    bool inheritedFromSharedChain = slot1.isCacheableValue() && slot1.slotBase() != protoCheck1
-                        && protoCheck1->structureID() == protoCheck2->structureID() && !protoCheck1->structure()->hasPolyProto();
-                    if (!inheritedFromSharedChain) {
-                        JSValue constructor2 = protoCheck2->get(globalObject, constructorName);
-                        RETURN_IF_EXCEPTION(scope, false);
-                        bool sameConstructor = JSC::JSValue::strictEqual(globalObject, constructor1, constructor2);
-                        RETURN_IF_EXCEPTION(scope, false);
-                        if (!sameConstructor) {
-                            return false;
-                        }
-                    }
+        JSObject* protoCheck1 = asObject(v1);
+        JSObject* protoCheck2 = asObject(v2);
+        if constexpr (!skipPrototypeIdentity) {
+            const auto& constructorName = vm.propertyNames->constructor;
+            PropertySlot slot1(protoCheck1, PropertySlot::InternalMethodType::Get);
+            bool hasConstructor1 = protoCheck1->getPropertySlot(globalObject, constructorName, slot1);
+            RETURN_IF_EXCEPTION(scope, false);
+            JSValue constructor1 = hasConstructor1 ? slot1.getValue(globalObject, constructorName) : jsUndefined();
+            RETURN_IF_EXCEPTION(scope, false);
+            bool compareConstructors = isWellKnownConstructor(constructor1);
+            if (!compareConstructors && !constructor1.isUndefined()) {
+                if (slot1.isTaintedByOpaqueObject()) {
+                    PropertySlot ownSlot(protoCheck1, PropertySlot::InternalMethodType::GetOwnProperty);
+                    bool hasOwnConstructor = protoCheck1->methodTable()->getOwnPropertySlot(protoCheck1, globalObject, constructorName, ownSlot);
+                    RETURN_IF_EXCEPTION(scope, false);
+                    compareConstructors = !hasOwnConstructor;
                 } else {
-                    JSValue proto1 = protoCheck1->getPrototype(globalObject);
+                    compareConstructors = slot1.slotBase() != protoCheck1;
+#if ENABLE(AOT)
+                    // An object of compiled code has what its layout lacks in a second object, which is then the slotBase().
+                    if (compareConstructors && JSC::AOT::PropertyWalk::isCompiledObject(protoCheck1)) [[unlikely]]
+                        compareConstructors = !JSC::AOT::PropertyWalk::getDirect(vm, protoCheck1, constructorName, nullptr);
+#endif
+                }
+            }
+            if (compareConstructors) {
+                // Same mono-proto structure means the same prototype chain, so a data slot found on it is val2.constructor too.
+                bool inheritedFromSharedChain = slot1.isCacheableValue() && slot1.slotBase() != protoCheck1
+                    && protoCheck1->structureID() == protoCheck2->structureID() && !protoCheck1->structure()->hasPolyProto();
+                if (!inheritedFromSharedChain) {
+                    JSValue constructor2 = protoCheck2->get(globalObject, constructorName);
                     RETURN_IF_EXCEPTION(scope, false);
-                    JSValue proto2 = protoCheck2->getPrototype(globalObject);
+                    bool sameConstructor = JSC::JSValue::strictEqual(globalObject, constructor1, constructor2);
                     RETURN_IF_EXCEPTION(scope, false);
-                    if (proto1 != proto2) {
+                    if (!sameConstructor) {
                         return false;
                     }
                 }
+            } else {
+                JSValue proto1 = protoCheck1->getPrototype(globalObject);
+                RETURN_IF_EXCEPTION(scope, false);
+                JSValue proto2 = protoCheck2->getPrototype(globalObject);
+                RETURN_IF_EXCEPTION(scope, false);
+                if (proto1 != proto2) {
+                    return false;
+                }
             }
+        }
+        bool haveSameTag = protoCheck1->structureID() == protoCheck2->structureID() && structureDeterminesTag(globalObject, protoCheck1);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (!haveSameTag) {
             JSString* tag1 = objectPrototypeToString(globalObject, protoCheck1);
             RETURN_IF_EXCEPTION(scope, false);
             JSString* tag2 = objectPrototypeToString(globalObject, protoCheck2);
@@ -1345,21 +1478,27 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
         }
     }
 
-    std::optional<bool> isSpecialEqual = specialObjectsDequal<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(globalObject, gcBuffer, stack, scope, c1, c2);
-    RETURN_IF_EXCEPTION(scope, false);
-    if (isSpecialEqual.has_value()) return WTF::move(*isSpecialEqual);
-    // The order makes no difference to two wrappers.
-    if (c1->type() != c2->type() || (c1->type() != JSAsJSONType && c1->type() != JSDOMWrapperType)) {
-        isSpecialEqual = specialObjectsDequal<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(globalObject, gcBuffer, stack, scope, c2, c1);
+    // Plain objects aren't special, nor are they arrays.
+    bool arePlainObjects = checkPrototypes && c1->type() == FinalObjectType && c2->type() == FinalObjectType;
+    if (!arePlainObjects) {
+        std::optional<bool> isSpecialEqual = specialObjectsDequal<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>(globalObject, gcBuffer, stack, scope, c1, c2);
         RETURN_IF_EXCEPTION(scope, false);
         if (isSpecialEqual.has_value()) return WTF::move(*isSpecialEqual);
+        // The order makes no difference to two wrappers. Only with `checkPrototypes` do two Maps or Sets get here.
+        bool isOrderIndifferent = c1->type() == c2->type()
+            && (c1->type() == JSAsJSONType || c1->type() == JSDOMWrapperType || (checkPrototypes && (c1->type() == JSMapType || c1->type() == JSSetType)));
+        if (!isOrderIndifferent) {
+            isSpecialEqual = specialObjectsDequal<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>(globalObject, gcBuffer, stack, scope, c2, c1);
+            RETURN_IF_EXCEPTION(scope, false);
+            if (isSpecialEqual.has_value()) return WTF::move(*isSpecialEqual);
+        }
     }
     JSObject* o1 = v1.getObject();
     JSObject* o2 = v2.getObject();
 
-    bool v1Array = isArray(globalObject, v1);
+    bool v1Array = !arePlainObjects && isArray(globalObject, v1);
     RETURN_IF_EXCEPTION(scope, false);
-    bool v2Array = isArray(globalObject, v2);
+    bool v2Array = !arePlainObjects && isArray(globalObject, v2);
     RETURN_IF_EXCEPTION(scope, false);
 
     if (v1Array != v2Array)
@@ -1415,7 +1554,7 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
                 }
             }
 
-            auto eql = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(globalObject, left, right, gcBuffer, stack, scope, true);
+            auto eql = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>(globalObject, left, right, gcBuffer, stack, scope, true);
             RETURN_IF_EXCEPTION(scope, false);
             if (!eql) return false;
         }
@@ -1434,7 +1573,9 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
         if constexpr (checkPrototypes) {
             // node compares own enumerable non-index string+symbol props via getOwnNonIndexProperties;
             // the Bun.deepEquals block below only compares symbols, so diverge here.
-            return nonIndexOwnPropertiesEqual<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(globalObject, gcBuffer, stack, scope, o1, o2);
+            if (isJSArray(o1) && isJSArray(o2) && !hasNamedOwnProperties(o1->structure()) && !hasNamedOwnProperties(o2->structure()))
+                return true;
+            return nonIndexOwnPropertiesEqual<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>(globalObject, gcBuffer, stack, scope, o1, o2);
         }
 
         JSC::PropertyNameArrayBuilder a1(vm, PropertyNameMode::Symbols, PrivateSymbolMode::Exclude);
@@ -1446,7 +1587,7 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
 
         if (!a1.size() && !a2.size()) [[likely]]
             return true;
-        return enumeratedPropertiesEqual(deepEqualsMode<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>, globalObject, gcBuffer, stack, scope, o1, a1, o2, a2);
+        return enumeratedPropertiesEqual(deepEqualsMode<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>, globalObject, gcBuffer, stack, scope, o1, a1, o2, a2);
     }
 
     if constexpr (enableAsymmetricMatchers) {
@@ -1479,9 +1620,14 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
             bool sameStructure = o2Structure->id() == o1Structure->id();
             // Comparing values runs user getters that can rehash this PropertyTable mid-walk (use-after-free), so collect the pairs first and compare after.
             MarkedArgumentBuffer pairs;
+            auto isPassedOver = [](const PropertyTableEntry& entry) {
+                if (entry.attributes() & PropertyAttribute::DontEnum)
+                    return true;
+                return isNodeLoose ? entry.key()->isSymbol() : PropertyName(entry.key()).isPrivateName();
+            };
             if (sameStructure) {
                 o1Structure->forEachProperty(vm, [&](const PropertyTableEntry& entry) -> bool {
-                    if (entry.attributes() & PropertyAttribute::DontEnum || PropertyName(entry.key()).isPrivateName()) {
+                    if (isPassedOver(entry)) {
                         return true;
                     }
 
@@ -1507,7 +1653,7 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
                 // How many of the properties that the walk over o2 counts are in `pairs`.
                 size_t remain = 0;
                 o1Structure->forEachProperty(vm, [&](const PropertyTableEntry& entry) -> bool {
-                    if (entry.attributes() & PropertyAttribute::DontEnum || PropertyName(entry.key()).isPrivateName()) {
+                    if (isPassedOver(entry)) {
                         return true;
                     }
 
@@ -1540,7 +1686,7 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
 
                 if (result) {
                     o2Structure->forEachProperty(vm, [&](const PropertyTableEntry& entry) -> bool {
-                        if (entry.attributes() & PropertyAttribute::DontEnum || PropertyName(entry.key()).isPrivateName()) {
+                        if (isPassedOver(entry)) {
                             return true;
                         }
 
@@ -1581,7 +1727,7 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
                     if (same) continue;
                 }
 
-                auto eql = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(globalObject, left, right, gcBuffer, stack, scope, true);
+                auto eql = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>(globalObject, left, right, gcBuffer, stack, scope, true);
                 RETURN_IF_EXCEPTION(scope, false);
                 if (!eql) {
                     return false;
@@ -1593,14 +1739,14 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
     }
 
 #if ENABLE(AOT)
-    if (JSC::AOT::PropertyWalk::isCompiledObject(o1) || JSC::AOT::PropertyWalk::isCompiledObject(o2)) {
+    if (!isNodeLoose && (JSC::AOT::PropertyWalk::isCompiledObject(o1) || JSC::AOT::PropertyWalk::isCompiledObject(o2))) {
         static_assert(!checkPrototypes || isStrict);
         bool sameIsEqual = true;
         if constexpr (enableAsymmetricMatchers)
             sameIsEqual = !hasEqualityTesters(globalObject);
         constexpr Bun::CompareCompiledObjects compareWhatIsNotListed = checkPrototypes && !skipPrototypeIdentity ? haveSameConstructorBesideTheirOwn : nullptr;
         auto areEqual = Bun::compareCompiledObjectProperties<isStrict, compareWhatIsNotListed>(globalObject, scope, o1, o2, sameIsEqual, [&](JSValue left, JSValue right) {
-            return Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(globalObject, left, right, gcBuffer, stack, scope, true);
+            return Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>(globalObject, left, right, gcBuffer, stack, scope, true);
         });
         RETURN_IF_EXCEPTION(scope, false);
         if (areEqual)
@@ -1608,8 +1754,9 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
     }
 #endif
 
-    JSC::PropertyNameArrayBuilder a1(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Exclude);
-    JSC::PropertyNameArrayBuilder a2(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Exclude);
+    constexpr auto nameMode = isNodeLoose ? PropertyNameMode::Strings : PropertyNameMode::StringsAndSymbols;
+    JSC::PropertyNameArrayBuilder a1(vm, nameMode, PrivateSymbolMode::Exclude);
+    JSC::PropertyNameArrayBuilder a2(vm, nameMode, PrivateSymbolMode::Exclude);
     if constexpr (checkPrototypes) {
         // node compares own enumerable properties only; getPropertyNames also
         // collects enumerable properties from the prototype chain.
@@ -1624,7 +1771,7 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
         RETURN_IF_EXCEPTION(scope, false);
     }
 
-    return enumeratedPropertiesEqual(deepEqualsMode<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>, globalObject, gcBuffer, stack, scope, o1, a1, o2, a2);
+    return enumeratedPropertiesEqual(deepEqualsMode<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>, globalObject, gcBuffer, stack, scope, o1, a1, o2, a2);
 }
 
 static bool isTemporalObject(JSC::JSObject* object)
@@ -1802,6 +1949,8 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
             if (time1 != time2 && !(std::isnan(time1) && std::isnan(time2))) {
                 return false;
             }
+            if (haveNoOwnProperties(c1, c2))
+                return true;
             break;
         }
 
@@ -1849,33 +1998,47 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
                 return false;
             }
 
-            if (left->errorType() != right->errorType()) {
-                // quick check on ctors (does not handle subclasses)
-                return false;
-            }
+            if (mode.checkPrototypes) {
+                // node reads these two like any other property, wherever the error inherits them from.
+                for (const auto& name : { JSC::getVM(globalObject).propertyNames->name, JSC::getVM(globalObject).propertyNames->message }) {
+                    JSValue leftValue = left->get(globalObject, name);
+                    RETURN_IF_EXCEPTION(scope, {});
+                    JSValue rightValue = right->get(globalObject, name);
+                    RETURN_IF_EXCEPTION(scope, {});
+                    bool valuesEqual = mode.deepEquals(globalObject, leftValue, rightValue, gcBuffer, stack, scope, true);
+                    RETURN_IF_EXCEPTION(scope, {});
+                    if (!valuesEqual)
+                        return false;
+                }
+            } else {
+                if (left->errorType() != right->errorType()) {
+                    // quick check on ctors (does not handle subclasses)
+                    return false;
+                }
 
-            auto leftName = left->sanitizedNameString(globalObject);
-            RETURN_IF_EXCEPTION(scope, {});
-            auto rightName = right->sanitizedNameString(globalObject);
-            RETURN_IF_EXCEPTION(scope, {});
-            if (leftName != rightName) {
-                // manual `.name` changes (usually in subclasses)
-                return false;
-            }
+                auto leftName = left->sanitizedNameString(globalObject);
+                RETURN_IF_EXCEPTION(scope, {});
+                auto rightName = right->sanitizedNameString(globalObject);
+                RETURN_IF_EXCEPTION(scope, {});
+                if (leftName != rightName) {
+                    // manual `.name` changes (usually in subclasses)
+                    return false;
+                }
 
-            auto leftMessage = left->sanitizedMessageString(globalObject);
-            RETURN_IF_EXCEPTION(scope, {});
-            auto rightMessage = right->sanitizedMessageString(globalObject);
-            RETURN_IF_EXCEPTION(scope, {});
-            if (leftMessage != rightMessage) {
-                // `.message`
-                return false;
+                auto leftMessage = left->sanitizedMessageString(globalObject);
+                RETURN_IF_EXCEPTION(scope, {});
+                auto rightMessage = right->sanitizedMessageString(globalObject);
+                RETURN_IF_EXCEPTION(scope, {});
+                if (leftMessage != rightMessage) {
+                    // `.message`
+                    return false;
+                }
             }
 
             // Vitest compares the causes only if the expected error has one, and the `errors` of an AggregateError.
             bool isLikeVitest = mode.enableAsymmetricMatchers && Bun__VM__isRunningVitestEntry(bunVM(globalObject));
 
-            if (mode.isStrict && !isLikeVitest) {
+            if (mode.isStrict && !mode.isNodeLoose && !isLikeVitest) {
                 if (left->runtimeTypeForCause() != right->runtimeTypeForCause()) {
                     return false;
                 }
@@ -1887,18 +2050,18 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
             // note that an undefined cause is different than a missing cause in
             // strict mode.
             const PropertyName cause(vm.propertyNames->cause);
-            if (mode.isStrict && !isLikeVitest) {
-                bool leftHasCause = left->hasProperty(globalObject, cause);
-                RETURN_IF_EXCEPTION(scope, {});
-                bool rightHasCause = right->hasProperty(globalObject, cause);
-                RETURN_IF_EXCEPTION(scope, {});
-                if (leftHasCause != rightHasCause) {
-                    return false;
-                }
-            }
-            auto leftCause = left->get(globalObject, cause);
+            PropertySlot leftSlot(left, PropertySlot::InternalMethodType::Get);
+            bool leftHasCause = left->getPropertySlot(globalObject, cause, leftSlot);
             RETURN_IF_EXCEPTION(scope, {});
-            auto rightCause = right->get(globalObject, cause);
+            PropertySlot rightSlot(right, PropertySlot::InternalMethodType::Get);
+            bool rightHasCause = right->getPropertySlot(globalObject, cause, rightSlot);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (mode.isStrict && !isLikeVitest && leftHasCause != rightHasCause) {
+                return false;
+            }
+            JSValue leftCause = leftHasCause ? leftSlot.getValue(globalObject, cause) : jsUndefined();
+            RETURN_IF_EXCEPTION(scope, {});
+            JSValue rightCause = rightHasCause ? rightSlot.getValue(globalObject, cause) : jsUndefined();
             RETURN_IF_EXCEPTION(scope, {});
             bool causesEqual = (isLikeVitest && rightCause.isUndefined()) || mode.deepEquals(globalObject, leftCause, rightCause, gcBuffer, stack, scope, true);
             RETURN_IF_EXCEPTION(scope, {});
@@ -1923,8 +2086,9 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
             RETURN_IF_EXCEPTION(scope, {});
             right->materializeErrorInfoIfNeeded(vm);
             RETURN_IF_EXCEPTION(scope, {});
-            JSC::PropertyNameArrayBuilder a1(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Exclude);
-            JSC::PropertyNameArrayBuilder a2(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Exclude);
+            auto nameMode = mode.isNodeLoose ? PropertyNameMode::Strings : PropertyNameMode::StringsAndSymbols;
+            JSC::PropertyNameArrayBuilder a1(vm, nameMode, PrivateSymbolMode::Exclude);
+            JSC::PropertyNameArrayBuilder a2(vm, nameMode, PrivateSymbolMode::Exclude);
             left->getPropertyNames(globalObject, a1, DontEnumPropertiesMode::Exclude);
             RETURN_IF_EXCEPTION(scope, {});
             right->getPropertyNames(globalObject, a2, DontEnumPropertiesMode::Exclude);
@@ -1974,7 +2138,7 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
         }
 
         if (byteLength == 0) {
-            if (mode.checkPrototypes) {
+            if (mode.checkPrototypes && compareOwnProperties) {
                 return mode.nonIndexOwnPropertiesEqual(globalObject, gcBuffer, stack, scope, left, right);
             }
             if (compareOwnProperties) break;
@@ -2008,36 +2172,20 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
             return true;
         }
 
-        if (vector == rightVector) [[unlikely]] {
-            if (mode.checkPrototypes) {
+        if (vector == rightVector && !mode.isNodeLoose) [[unlikely]] {
+            if (mode.checkPrototypes && compareOwnProperties) {
                 return mode.nonIndexOwnPropertiesEqual(globalObject, gcBuffer, stack, scope, left, right);
             }
             if (compareOwnProperties) break;
             return true;
         }
 
-        // Float arrays in non-strict mode use IEEE == (+0/-0 equal, NaN != NaN); everything else
-        // compares raw bytes. All results funnel to one tail so node-parity never skips own props.
-        bool contentsEqual;
-        if (!mode.isStrict && (c1Type == Float16ArrayType || c1Type == Float32ArrayType || c1Type == Float64ArrayType)) {
-            if (c1Type == Float16ArrayType) {
-                contentsEqual = looseFloatContentsEqual(std::span { static_cast<const WTF::Float16*>(vector), byteLength / sizeof(WTF::Float16) },
-                    std::span { static_cast<const WTF::Float16*>(rightVector), byteLength / sizeof(WTF::Float16) });
-            } else if (c1Type == Float32ArrayType) {
-                contentsEqual = looseFloatContentsEqual(std::span { static_cast<const float*>(vector), byteLength / sizeof(float) },
-                    std::span { static_cast<const float*>(rightVector), byteLength / sizeof(float) });
-            } else { // Float64Array
-                contentsEqual = looseFloatContentsEqual(std::span { static_cast<const double*>(vector), byteLength / sizeof(double) },
-                    std::span { static_cast<const double*>(rightVector), byteLength / sizeof(double) });
-            }
-        } else {
-            contentsEqual = WTF::equalSpans(std::span { static_cast<const uint8_t*>(vector), byteLength },
-                std::span { static_cast<const uint8_t*>(rightVector), byteLength });
-        }
+        bool isLoose = !mode.isStrict || mode.isNodeLoose;
+        bool contentsEqual = typedArrayContentsEqual(static_cast<JSC::JSType>(c1Type), vector, rightVector, byteLength, isLoose);
         if (!contentsEqual) {
             return false;
         }
-        if (mode.checkPrototypes) {
+        if (mode.checkPrototypes && compareOwnProperties) {
             return mode.nonIndexOwnPropertiesEqual(globalObject, gcBuffer, stack, scope, left, right);
         }
         if (compareOwnProperties) break;
@@ -2061,9 +2209,15 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
             }
         }
 
-        JSString* s1 = c1->toStringInline(globalObject);
+        // node compares the strings in the wrappers, whatever their toString() returns.
+        auto stringOf = [&](JSCell* wrapper) -> JSString* {
+            if (mode.checkPrototypes)
+                return asString(uncheckedDowncast<JSWrapperObject>(wrapper)->internalValue());
+            return wrapper->toStringInline(globalObject);
+        };
+        JSString* s1 = stringOf(c1);
         RETURN_IF_EXCEPTION(scope, {});
-        JSString* s2 = c2->toStringInline(globalObject);
+        JSString* s2 = stringOf(c2);
         RETURN_IF_EXCEPTION(scope, {});
 
         bool stringsEqual = s1->equal(globalObject, s2);
@@ -2203,6 +2357,8 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
         bool same = JSC::sameValue(globalObject, val1, val2);
         RETURN_IF_EXCEPTION(scope, {});
         if (!same) return false;
+        if (mode.checkPrototypes && haveNoOwnProperties(c1, c2))
+            return true;
         // Fall through to check own properties
         break;
     }
@@ -2250,7 +2406,120 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
     return std::nullopt;
 }
 
-template<bool isStrict, bool enableAsymmetricMatchers, bool checkPrototypes, bool skipPrototypeIdentity>
+// As in node, an entry of the second collection is the counterpart of one entry of the first at most.
+template<bool isStrict, bool enableAsymmetricMatchers, bool checkPrototypes, bool skipPrototypeIdentity, bool isNodeLoose>
+static bool haveCounterparts(JSC::JSGlobalObject* globalObject, MarkedArgumentBuffer& gcBuffer, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>& stack, ThrowScope& scope, const MarkedArgumentBuffer& first, const MarkedArgumentBuffer& second, size_t valuesPerEntry)
+{
+    if (first.size() != second.size())
+        return false;
+    BitVector taken(second.size() / valuesPerEntry);
+    for (size_t i = 0; i < first.size(); i += valuesPerEntry) {
+        bool isFound = false;
+        for (size_t j = 0; j < second.size() && !isFound; j += valuesPerEntry) {
+            if (taken.get(j / valuesPerEntry))
+                continue;
+            isFound = true;
+            for (size_t k = 0; k < valuesPerEntry && isFound; k++) {
+                isFound = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>(globalObject, first.at(i + k), second.at(j + k), gcBuffer, stack, scope, false);
+                RETURN_IF_EXCEPTION(scope, false);
+            }
+            if (isFound)
+                taken.set(j / valuesPerEntry);
+        }
+        if (!isFound)
+            return false;
+    }
+    return true;
+}
+
+// Visits what an iterator of the Map or Set would, without allocating one, until the function returns false.
+template<typename Collection, typename Function>
+static ALWAYS_INLINE bool forEachEntryWhile(VM& vm, Collection* collection, const Function& function)
+{
+    using Helper = typename Collection::Helper;
+    JSCell* storage = collection->storage();
+    if (!storage)
+        return true;
+    for (auto next = Helper::transitAndNext(vm, *storage, 0); next.storage; next = Helper::transitAndNext(vm, *next.storage, next.entry + 1)) {
+        if (!function(next.key, next.value))
+            return false;
+    }
+    return true;
+}
+
+template<bool isStrict, bool enableAsymmetricMatchers, bool checkPrototypes, bool skipPrototypeIdentity, bool isNodeLoose>
+static bool setEntriesEqualAsInNode(JSC::JSGlobalObject* globalObject, MarkedArgumentBuffer& gcBuffer, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>& stack, ThrowScope& scope, JSSet* set1, JSSet* set2)
+{
+    auto collectEntriesNotIn = [&](JSSet* set, JSSet* other, MarkedArgumentBuffer& entries) ALWAYS_INLINE_LAMBDA {
+        return forEachEntryWhile(globalObject->vm(), set, [&](JSValue key, JSValue) ALWAYS_INLINE_LAMBDA {
+            bool isShared = other->has(globalObject, key);
+            RETURN_IF_EXCEPTION(scope, false);
+            if (isShared)
+                return true;
+            if (!isNodeLoose && !key.isObject())
+                return false;
+            entries.appendWithCrashOnOverflow(key);
+            return true;
+        });
+    };
+    MarkedArgumentBuffer first, second;
+    bool mayBeEqual = collectEntriesNotIn(set1, set2, first);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (!mayBeEqual || first.isEmpty())
+        return mayBeEqual;
+    mayBeEqual = collectEntriesNotIn(set2, set1, second);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (!mayBeEqual)
+        return false;
+    RELEASE_AND_RETURN(scope, (haveCounterparts<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>(globalObject, gcBuffer, stack, scope, first, second, 1)));
+}
+
+template<bool isStrict, bool enableAsymmetricMatchers, bool checkPrototypes, bool skipPrototypeIdentity, bool isNodeLoose>
+static bool mapEntriesEqualAsInNode(JSC::JSGlobalObject* globalObject, MarkedArgumentBuffer& gcBuffer, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>& stack, ThrowScope& scope, JSMap* map1, JSMap* map2)
+{
+    VM& vm = globalObject->vm();
+    MarkedArgumentBuffer first, second;
+    bool mayBeEqual = forEachEntryWhile(vm, map1, [&](JSValue key, JSValue value) ALWAYS_INLINE_LAMBDA {
+        JSValue other = map2->get(globalObject, key);
+        RETURN_IF_EXCEPTION(scope, false);
+        bool isShared = !other.isUndefined();
+        if (!isShared) {
+            isShared = map2->has(globalObject, key);
+            RETURN_IF_EXCEPTION(scope, false);
+        }
+        if (isShared) {
+            bool areEqual = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>(globalObject, value, other, gcBuffer, stack, scope, false);
+            RETURN_IF_EXCEPTION(scope, false);
+            if (areEqual)
+                return true;
+            // Another key may be loosely equal to this one.
+            if (!isNodeLoose || key.isObject())
+                return false;
+            second.appendWithCrashOnOverflow(key);
+            second.appendWithCrashOnOverflow(other);
+        } else if (!isNodeLoose && !key.isObject())
+            return false;
+        first.appendWithCrashOnOverflow(key);
+        first.appendWithCrashOnOverflow(value);
+        return true;
+    });
+    RETURN_IF_EXCEPTION(scope, false);
+    if (!mayBeEqual || first.isEmpty())
+        return mayBeEqual;
+    forEachEntryWhile(vm, map2, [&](JSValue key, JSValue value) ALWAYS_INLINE_LAMBDA {
+        bool isShared = map1->has(globalObject, key);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (!isShared) {
+            second.appendWithCrashOnOverflow(key);
+            second.appendWithCrashOnOverflow(value);
+        }
+        return true;
+    });
+    RETURN_IF_EXCEPTION(scope, false);
+    RELEASE_AND_RETURN(scope, (haveCounterparts<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>(globalObject, gcBuffer, stack, scope, first, second, 2)));
+}
+
+template<bool isStrict, bool enableAsymmetricMatchers, bool checkPrototypes, bool skipPrototypeIdentity, bool isNodeLoose>
 std::optional<bool> specialObjectsDequal(JSC::JSGlobalObject* globalObject, MarkedArgumentBuffer& gcBuffer, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>& stack, ThrowScope& scope, JSCell* _Nonnull c1, JSCell* _Nonnull c2)
 {
     VM& vm = globalObject->vm();
@@ -2272,6 +2541,17 @@ std::optional<bool> specialObjectsDequal(JSC::JSGlobalObject* globalObject, Mark
             return false;
         }
 
+        if constexpr (checkPrototypes) {
+            bool entriesEqual = setEntriesEqualAsInNode<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>(globalObject, gcBuffer, stack, scope, set1, set2);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (!entriesEqual)
+                return false;
+            if (haveNoOwnProperties(c1, c2))
+                return true;
+            // node also compares own enumerable properties of Sets.
+            break;
+        }
+
         auto iter1 = JSSetIterator::create(vm, globalObject->setIteratorStructure(), set1, IterationKind::Keys);
         JSValue key1;
         while (iter1->next(globalObject, key1)) {
@@ -2287,7 +2567,7 @@ std::optional<bool> specialObjectsDequal(JSC::JSGlobalObject* globalObject, Mark
             JSValue key2;
             bool foundMatchingKey = false;
             while (iter2->next(globalObject, key2)) {
-                bool equal = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(globalObject, key1, key2, gcBuffer, stack, scope, false);
+                bool equal = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>(globalObject, key1, key2, gcBuffer, stack, scope, false);
                 RETURN_IF_EXCEPTION(scope, {});
                 if (equal) {
                     foundMatchingKey = true;
@@ -2300,10 +2580,6 @@ std::optional<bool> specialObjectsDequal(JSC::JSGlobalObject* globalObject, Mark
             }
         }
 
-        if constexpr (checkPrototypes) {
-            // node also compares own enumerable properties of Sets.
-            break;
-        }
         return true;
     }
     case JSMapType: {
@@ -2319,6 +2595,17 @@ std::optional<bool> specialObjectsDequal(JSC::JSGlobalObject* globalObject, Mark
             return false;
         }
 
+        if constexpr (checkPrototypes) {
+            bool entriesEqual = mapEntriesEqualAsInNode<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>(globalObject, gcBuffer, stack, scope, map1, map2);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (!entriesEqual)
+                return false;
+            if (haveNoOwnProperties(c1, c2))
+                return true;
+            // node also compares own enumerable properties of Maps.
+            break;
+        }
+
         auto iter1 = JSMapIterator::create(vm, globalObject->mapIteratorStructure(), map1, IterationKind::Entries);
         JSValue key1, value1;
         while (iter1->nextKeyValue(globalObject, key1, value1)) {
@@ -2332,7 +2619,7 @@ std::optional<bool> specialObjectsDequal(JSC::JSGlobalObject* globalObject, Mark
                 JSValue key2;
                 bool foundMatchingKey = false;
                 while (iter2->nextKeyValue(globalObject, key2, value2)) {
-                    bool keysEqual = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(globalObject, key1, key2, gcBuffer, stack, scope, false);
+                    bool keysEqual = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>(globalObject, key1, key2, gcBuffer, stack, scope, false);
                     RETURN_IF_EXCEPTION(scope, {});
                     if (keysEqual) {
                         foundMatchingKey = true;
@@ -2347,17 +2634,13 @@ std::optional<bool> specialObjectsDequal(JSC::JSGlobalObject* globalObject, Mark
                 // Compare both values below.
             }
 
-            bool valuesEqual = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(globalObject, value1, value2, gcBuffer, stack, scope, false);
+            bool valuesEqual = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>(globalObject, value1, value2, gcBuffer, stack, scope, false);
             RETURN_IF_EXCEPTION(scope, {});
             if (!valuesEqual) {
                 return false;
             }
         }
 
-        if constexpr (checkPrototypes) {
-            // node also compares own enumerable properties of Maps.
-            break;
-        }
         return true;
     }
     case ArrayBufferType:
@@ -2389,7 +2672,7 @@ std::optional<bool> specialObjectsDequal(JSC::JSGlobalObject* globalObject, Mark
     case GlobalProxyType:
     case NumberObjectType:
     case BooleanObjectType:
-        return specialObjectsDequalSlow(deepEqualsMode<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>, globalObject, gcBuffer, stack, scope, c1, c2);
+        return specialObjectsDequalSlow(deepEqualsMode<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>, globalObject, gcBuffer, stack, scope, c1, c2);
     default:
         break;
     }
@@ -2440,6 +2723,8 @@ std::optional<bool> specialObjectsDequal(JSC::JSGlobalObject* globalObject, Mark
 // Only `Bun.deepEquals` in BunObject.cpp uses these two. The others are instantiated by their uses in this file.
 template bool Bun__deepEquals<true, false, false, true>(JSC::JSGlobalObject*, JSValue, JSValue, MarkedArgumentBuffer&, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>&, ThrowScope&, bool);
 template bool Bun__deepEquals<false, false, false, false>(JSC::JSGlobalObject*, JSValue, JSValue, MarkedArgumentBuffer&, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>&, ThrowScope&, bool);
+// assert.deepEqual() in NodeUtilTypesModule.cpp.
+template bool Bun__deepEquals<true, false, true, true, true>(JSC::JSGlobalObject*, JSValue, JSValue, MarkedArgumentBuffer&, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>&, ThrowScope&, bool);
 
 // Like Jest's `hasPropertyInObject`, but it stops at the Object.prototype of any realm.
 static NEVER_INLINE bool hasPropertyBelowObjectPrototype(JSGlobalObject* globalObject, ThrowScope& scope, JSObject* object, PropertyName name)
@@ -2728,14 +3013,14 @@ bool Bun__deepMatch(
 
 // anonymous namespace to avoid name collision
 namespace {
-template<bool isStrict, bool enableAsymmetricMatchers, bool checkPrototypes, bool skipPrototypeIdentity = false>
+template<bool isStrict, bool enableAsymmetricMatchers, bool checkPrototypes, bool skipPrototypeIdentity = false, bool isNodeLoose = false>
 inline bool deepEqualsWrapperImpl(JSC::EncodedJSValue a, JSC::EncodedJSValue b, JSC::JSGlobalObject* global)
 {
     auto& vm = global->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16> stack;
     MarkedArgumentBuffer args;
-    bool result = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(global, JSC::JSValue::decode(a), JSC::JSValue::decode(b), args, stack, scope, true);
+    bool result = Bun__deepEquals<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity, isNodeLoose>(global, JSC::JSValue::decode(a), JSC::JSValue::decode(b), args, stack, scope, true);
     RELEASE_AND_RETURN(scope, result);
 }
 }

@@ -2,7 +2,7 @@
 
 use core::ffi::{c_int, c_void};
 use core::ptr::null_mut;
-use std::os::windows::io::{AsRawHandle as _, IntoRawHandle as _};
+use std::os::windows::io::{AsRawHandle as _, IntoRawHandle as _, OwnedHandle};
 
 use bun_core::WStr;
 use bun_windows_sys::externs as win32;
@@ -71,6 +71,7 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    fn RemoveDirectoryW(path: *const u16) -> BOOL;
 }
 
 /// What the system allocated with `LocalAlloc`.
@@ -164,11 +165,12 @@ impl User {
         })
     }
 
-    fn create(&self, path: &WStr) {
+    /// Returns whether there is a new folder at `path`.
+    fn create(&self, path: &WStr) -> bool {
         let mut sid: *mut u16 = null_mut();
         // SAFETY: a valid SID and a valid out-param.
-        if unsafe { ConvertSidToStringSidW(self.sid(), &mut sid) } == 0 {
-            return;
+        if unsafe { ConvertSidToStringSidW(self.sid(), &raw mut sid) } == 0 {
+            return false;
         }
         let sid = Local(sid);
         // SAFETY: the system wrote a NUL-terminated string.
@@ -188,7 +190,7 @@ impl User {
             )
         } == 0
         {
-            return;
+            return false;
         }
         let descriptor = Local(descriptor);
         let mut attributes = win32::SECURITY_ATTRIBUTES {
@@ -197,11 +199,30 @@ impl User {
             bInheritHandle: 0,
         };
         // SAFETY: `path` is NUL-terminated; `descriptor` outlives the call.
-        unsafe { win32::CreateDirectoryW(path.as_ptr(), &mut attributes) };
+        unsafe { win32::CreateDirectoryW(path.as_ptr(), &raw mut attributes) != 0 }
     }
 }
 
-/// Makes the folder unless there is something at `path`.
+/// The folder at `path`, held open, if it's one that `user` can open and has for itself.
+fn open(path: &WStr, user: &User) -> Option<OwnedHandle> {
+    let handle = super::CreateFileW(
+        path,
+        win32::FILE_LIST_DIRECTORY | win32::READ_CONTROL,
+        win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE,
+        win32::OPEN_EXISTING,
+        win32::FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    )
+    .ok()?;
+    let is_folder = super::GetFileInformationByHandle(handle.as_raw_handle()).is_ok_and(|found| {
+        found.dwFileAttributes
+            & (win32::FILE_ATTRIBUTE_DIRECTORY | win32::FILE_ATTRIBUTE_REPARSE_POINT)
+            == win32::FILE_ATTRIBUTE_DIRECTORY
+    });
+    (is_folder && user.has_exclusive_access(handle.as_raw_handle())).then_some(handle)
+}
+
+/// Makes the folder unless there is something at `path`. An empty folder that turns out to be of no use is removed: not every
+/// drive keeps who can access one.
 pub fn make_or_find(path: &[u8]) -> bool {
     static VERIFIED_FOLDERS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
     let Ok(mut verified_folders) = VERIFIED_FOLDERS.lock() else {
@@ -216,24 +237,24 @@ pub fn make_or_find(path: &[u8]) -> bool {
     let Ok(wide) = crate::long_path(path, crate::Tag::mkdir) else {
         return false;
     };
-    user.create(&wide);
-    let Ok(handle) = super::CreateFileW(
-        &wide,
-        win32::FILE_LIST_DIRECTORY | win32::READ_CONTROL,
-        win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE,
-        win32::OPEN_EXISTING,
-        win32::FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-    ) else {
+    let mut opened = None;
+    // It tries twice: an empty folder that was there before makes room for a new one.
+    for _ in 0..2 {
+        let is_new = user.create(&wide);
+        opened = open(&wide, &user);
+        if opened.is_some() {
+            break;
+        }
+        // SAFETY: `wide` is NUL-terminated.
+        let is_removed = unsafe { RemoveDirectoryW(wide.as_ptr()) } != 0;
+        // Another new one would be of no more use.
+        if is_new || !is_removed {
+            break;
+        }
+    }
+    let Some(handle) = opened else {
         return false;
     };
-    let is_folder = super::GetFileInformationByHandle(handle.as_raw_handle()).is_ok_and(|found| {
-        found.dwFileAttributes
-            & (win32::FILE_ATTRIBUTE_DIRECTORY | win32::FILE_ATTRIBUTE_REPARSE_POINT)
-            == win32::FILE_ATTRIBUTE_DIRECTORY
-    });
-    if !is_folder || !user.has_exclusive_access(handle.as_raw_handle()) {
-        return false;
-    }
     // `handle` stays open on purpose: it does not share deletion, so nobody can put another folder in this one's place.
     let _ = handle.into_raw_handle();
     verified_folders.push(path.to_vec());

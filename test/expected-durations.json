@@ -28,6 +28,10 @@
     "default": 5400,
     "asan": 21600
   },
+  "aot/an-import-call-after-a-load-that-failed-on-a-circle.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
   "aot/native-files-of-packages.test.ts": {
     "default": 60000,
     "asan": 240000

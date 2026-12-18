@@ -16,6 +16,8 @@ const parts: Record<string, Part> = {
   "slice(100)": { of: file => file.slice(100), expected: (text, end) => text.slice(100, end) },
   "slice(0, size)": { of: file => file.slice(0, before.length), expected: text => text.slice(0, before.length) },
   "slice(0, 9999)": { of: file => file.slice(0, 9999), expected: (text, end) => text.slice(0, end) },
+  "slice(-100)": { of: file => file.slice(-100), expected: text => text.slice(before.length - 100, before.length) },
+  "slice(-99999)": { of: file => file.slice(-99999), expected: text => text.slice(0, before.length) },
   "slice(5, 5)": { of: file => file.slice(5, 5), expected: () => "" },
   "slice(90000)": { of: file => file.slice(90000), expected: () => "" },
   "slice(10).slice(5, 50)": { of: file => file.slice(10).slice(5, 50), expected: text => text.slice(15, 60) },
@@ -72,6 +74,17 @@ describe("a slice of a Bun.file() that grows after it was made", () => {
       }
     }
     expect(wrong).toEqual([]);
+  });
+
+  it("a slice from the end of an empty one stays empty", async () => {
+    using dir = tempDir("bun-file-slice-empty", { source: "" });
+    const path = join(String(dir), "source");
+    const part = Bun.file(path).slice(-100);
+    appendFileSync(path, "abc");
+    expect(part.size).toBe(0);
+    expect(await part.text()).toBe("");
+    expect(await Bun.readableStreamToText(part.stream())).toBe("");
+    expect(await Bun.write(path + ".copy", part)).toBe(0);
   });
 
   it("as the stdin of a child", async () => {

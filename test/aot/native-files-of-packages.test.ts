@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir } from "harness";
-import { chmodSync, cpSync, mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { cCompiler, without } from "./harness/capabilities";
 import { bothWays, run, warnings } from "./harness/embedded-files";
@@ -8,19 +8,27 @@ import { describe, test } from "./supported";
 
 const addonSource = join(import.meta.dir, "addons-named-by-the-platform", "addon.c");
 
+/** On Windows an addon has no library to link to: it asks the program for each function that it calls. */
+function writeHeaderForWindows(folder: string) {
+  const called = new Set(readFileSync(addonSource, "utf8").match(/\bnapi_\w+(?=\()/g));
+  const header = join(folder, "functions-of-the-host.h");
+  writeFileSync(
+    header,
+    `#include <node_api.h>
+void* GetModuleHandleW(const void*);
+void* GetProcAddress(void*, const char*);
+#define HOST(function) ((__typeof__(&function))GetProcAddress(GetModuleHandleW(NULL), #function))
+` + [...called].map(name => `#define ${name} HOST(${name})\n`).join(""),
+  );
+  return header;
+}
+
 async function compileC(folder: string, output: string, ...args: string[]) {
-  const platform = process.platform === "darwin" ? ["-undefined", "dynamic_lookup"] : [];
+  const platform = isWindows
+    ? ["-include", writeHeaderForWindows(folder)]
+    : ["-fPIC", ...(process.platform === "darwin" ? ["-undefined", "dynamic_lookup"] : [])];
   const headers = "-I" + resolve(import.meta.dir, "../../src/runtime/napi");
-  const { stderr, exitCode } = await run(folder, [
-    cCompiler!,
-    "-shared",
-    "-fPIC",
-    ...platform,
-    headers,
-    ...args,
-    "-o",
-    output,
-  ]);
+  const { stderr, exitCode } = await run(folder, [cCompiler!, "-shared", ...platform, headers, ...args, "-o", output]);
   expect({ stderr: exitCode ? stderr : "", exitCode }).toEqual({ stderr: "", exitCode: 0 });
 }
 
@@ -63,6 +71,55 @@ module.exports = folder => {
 };
 `,
 };
+
+test.skipIf(!!without("C compiler")).each([
+  ["in the folder of the build", "app", "app/program.exe", "app/program.exe"],
+  ["in another folder", "app", "outside/program.exe", "outside/program.exe"],
+  ["far from the folder of the build", "far/from/here/app", "outside/program.exe", "outside/program.exe"],
+  ["that was moved", "app", "app/program.exe", "moved/program.exe"],
+])(
+  "an addon that is compiled in is loaded from the executable %s",
+  async (_, project, outfile, program) => {
+    using dir = tempDir("aot-addon-of-executable", {
+      ...loaders,
+      "app/main.mjs": `import { createRequire } from "node:module";
+import numbers from "numbers";
+console.log(numbers.add(40, 2), createRequire(import.meta.url)("./beside.node").add(1, 2));
+`,
+      "app/node_modules/numbers/package.json": manifest("numbers"),
+      "app/node_modules/numbers/lib/index.js": `module.exports = require("finds-by-list")("numbers.node", __filename);\n`,
+    });
+    const at = (path: string) => join(String(dir), path);
+    const addons = ["node_modules/numbers/build/Release/numbers.node", "beside.node"];
+    for (const addon of addons) {
+      mkdirSync(dirname(at(`app/${addon}`)), { recursive: true });
+      await compileC(String(dir), at(`app/${addon}`), addonSource);
+    }
+    for (const folder of ["outside", "moved", "elsewhere"]) mkdirSync(at(folder));
+    if (project !== "app") {
+      mkdirSync(dirname(at(project)), { recursive: true });
+      renameSync(at("app"), at(project));
+    }
+    const flags = ["--compile", "--aot", "--aot-allow-code-from-disk", "--outfile", at(outfile)];
+    const built = await run(at(project), [bunExe(), "build", "./main.mjs", ...flags]);
+    expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+      stderr: "",
+      exitCode: 0,
+    });
+    if (outfile !== program) renameSync(at(outfile), at(program));
+    for (const folder of [project, "outside", "moved", "elsewhere"]) {
+      for (const addon of addons) {
+        mkdirSync(dirname(at(`${folder}/${addon}`)), { recursive: true });
+        writeFileSync(at(`${folder}/${addon}`), "not machine code");
+      }
+    }
+    for (const folder of [project, "elsewhere"]) {
+      const ran = await run(at(folder), [at(program)]);
+      expect({ folder, ...ran }).toEqual({ folder, stdout: "42 3\n", stderr: "", exitCode: 0 });
+    }
+  },
+  120_000,
+);
 
 describe.skipIf(isWindows)("native files of packages", () => {
   test.skipIf(!!without("C compiler")).each([
@@ -121,55 +178,6 @@ describe.skipIf(isWindows)("native files of packages", () => {
       const { plain, compiled } = await bothWays(String(dir), `./${entryPoint}`, ...flags);
       expect(plain).toEqual({ stdout: "42\n", stderr: "", exitCode: 0 });
       expect(compiled).toEqual(plain);
-    },
-    120_000,
-  );
-
-  test.skipIf(!!without("C compiler")).each([
-    ["in the folder of the build", "app", "app/program", "app/program"],
-    ["in another folder", "app", "outside/program", "outside/program"],
-    ["far from the folder of the build", "far/from/here/app", "outside/program", "outside/program"],
-    ["that was moved", "app", "app/program", "moved/program"],
-  ])(
-    "an addon that is compiled in is loaded from the executable %s",
-    async (_, project, outfile, program) => {
-      using dir = tempDir("aot-addon-of-executable", {
-        ...loaders,
-        "app/main.mjs": `import { createRequire } from "node:module";
-import numbers from "numbers";
-console.log(numbers.add(40, 2), createRequire(import.meta.url)("./beside.node").add(1, 2));
-`,
-        "app/node_modules/numbers/package.json": manifest("numbers"),
-        "app/node_modules/numbers/lib/index.js": `module.exports = require("finds-by-list")("numbers.node", __filename);\n`,
-      });
-      const at = (path: string) => join(String(dir), path);
-      const addons = ["node_modules/numbers/build/Release/numbers.node", "beside.node"];
-      for (const addon of addons) {
-        mkdirSync(dirname(at(`app/${addon}`)), { recursive: true });
-        await compileC(String(dir), at(`app/${addon}`), addonSource);
-      }
-      for (const folder of ["outside", "moved", "elsewhere"]) mkdirSync(at(folder));
-      if (project !== "app") {
-        mkdirSync(dirname(at(project)), { recursive: true });
-        renameSync(at("app"), at(project));
-      }
-      const flags = ["--compile", "--aot", "--aot-allow-code-from-disk", "--outfile", at(outfile)];
-      const built = await run(at(project), [bunExe(), "build", "./main.mjs", ...flags]);
-      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
-        stderr: "",
-        exitCode: 0,
-      });
-      if (outfile !== program) renameSync(at(outfile), at(program));
-      for (const folder of [project, "outside", "moved", "elsewhere"]) {
-        for (const addon of addons) {
-          mkdirSync(dirname(at(`${folder}/${addon}`)), { recursive: true });
-          writeFileSync(at(`${folder}/${addon}`), "not machine code");
-        }
-      }
-      for (const folder of [project, "elsewhere"]) {
-        const ran = await run(at(folder), [at(program)]);
-        expect({ folder, ...ran }).toEqual({ folder, stdout: "42 3\n", stderr: "", exitCode: 0 });
-      }
     },
     120_000,
   );

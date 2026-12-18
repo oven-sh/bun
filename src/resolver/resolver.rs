@@ -298,6 +298,11 @@ fn with_suffix_in<'b>(
     Some(path)
 }
 
+/// The spelling under which `read_dir_info` keeps an absolute path. On Windows, code can write `/` in the name of its file.
+fn normalize_for_dir_cache(path: &[u8]) -> Option<Vec<u8>> {
+    cfg!(windows).then(|| bun_paths::Path::resolve(&[path]).to_vec())
+}
+
 /// The path that `specifier` spells. As in Node, `import` takes a URL, where `\` is `/` after the name of the package, and `require` takes a path.
 pub fn path_of_specifier(specifier: &[u8], kind: ast::ImportKind) -> Cow<'_, [u8]> {
     if kind.is_common_js() || kind.is_entry_point() {
@@ -2515,7 +2520,9 @@ impl<'a> Resolver<'a> {
             Some(name) if !name.is_empty() => name,
             _ => return false,
         };
-        let source_dir = bun_paths::without_trailing_sep(source_dir);
+        let normalized = normalize_for_dir_cache(source_dir);
+        let source_dir =
+            bun_paths::without_trailing_sep(normalized.as_deref().unwrap_or(source_dir));
         let Some(folder) = self.find_folder_with_package(source_dir, name) else {
             return false;
         };
@@ -2622,6 +2629,8 @@ impl<'a> Resolver<'a> {
 
     /// The first dependency of the package of `file` makes a "node_modules" that its `DirInfo` lacks.
     fn bust_dir_cache_for_new_node_modules(&mut self, file: &[u8]) -> bool {
+        let normalized = normalize_for_dir_cache(file);
+        let file = normalized.as_deref().unwrap_or(file);
         let cached = self.dir_cache.get_or_put(bun_paths::dirname_or_root(file));
         let dirs = core::iter::successors(cached.value(), |dir| dir.parent);
         let Some(package) = (dirs.clone())

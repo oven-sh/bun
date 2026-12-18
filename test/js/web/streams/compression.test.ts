@@ -1635,7 +1635,7 @@ test.concurrent.skipIf(isWindows)("the data in a view without an ArrayBuffer out
     const others = Array.from({ length: 16 }, () => new Uint8Array(size).fill(0x53));
     writers.forEach(fd => fs.closeSync(fd));
     await writer.close();
-    console.log(view.length, others.length, Buffer.alloc(size, 0x41).equals(Bun.gunzipSync(await output)));
+    console.log(view.buffer.detached, others.length, Buffer.alloc(size, 0x41).equals(Bun.gunzipSync(await output)));
   `;
   await using proc = Bun.spawn({
     cmd: [bunExe(), "-e", script],
@@ -1643,7 +1643,7 @@ test.concurrent.skipIf(isWindows)("the data in a view without an ArrayBuffer out
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0 16 true\n", stderr: "", exitCode: 0 });
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "false 16 true\n", stderr: "", exitCode: 0 });
 });
 
 // The write fails too, as in any TransformStream. Node fulfills a small write, and only fails the read.

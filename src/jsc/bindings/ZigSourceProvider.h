@@ -20,7 +20,11 @@ class SourceProvider;
 namespace Zig {
 
 class GlobalObject;
+class SourceProvider;
 
+// To be called before the text of an ES module is used. That of a .cjs or .cts file never runs if the file has run as CommonJS, so it takes the
+// place of the other text in stack traces and in the coverage report only here.
+void willRunModuleText(GlobalObject*, SourceProvider&);
 // A provider that wraps another one has a SourceID of its own, which `bun test --coverage` has to learn of.
 void addCodeCoverageSourceID(JSC::VM&, JSC::SourceProvider& provider);
 JSC::SourceOrigin toSourceOrigin(const String& sourceURL, bool isBuiltin);
@@ -49,6 +53,8 @@ public:
     bool m_alreadyBundled { false };
     bool m_dependsOnMoreThanSource { false };
     BunOwnSourceMapBinding m_ownSourceMap { BunOwnSourceMapBinding::None };
+    // See willRunModuleText().
+    bool m_mayNeverRun { false };
     // Set by IsolatedModuleCache::insert() and compared by lookup().
     uint64_t m_madeFromHash { 0 };
 

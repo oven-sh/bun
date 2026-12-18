@@ -7,7 +7,6 @@
 #include "JSWritableStream.h"
 
 #include "BunClientData.h"
-#include "HeldVectors.h"
 #include "JSBuffer.h"
 #include "JSDOMConvertNumbers.h"
 #include "ErrorCode.h"
@@ -217,8 +216,6 @@ RefPtr<JSC::ArrayBuffer> transferArrayBufferImpl(JSGlobalObject* globalObject, J
         ASSERT_UNUSED(detached, detached);
         return copy;
     }
-    // A view's buffer need not have a wrapper.
-    Bun::HeldVectors::willBeDetachable(buffer);
     JSC::ArrayBufferContents contents;
     bool transferred = buffer.transferTo(vm, contents);
     ASSERT_UNUSED(transferred, transferred);

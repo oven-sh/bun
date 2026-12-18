@@ -14,11 +14,13 @@ use bun_threading::Guarded;
 use bun_watcher::Watcher;
 use bun_wyhash::hash;
 
-use crate::resolved_source::OwnSourceMapBinding;
+use crate::resolved_source::{ModuleSystem, OwnSourceMapBinding};
 
 #[derive(Default)]
 pub struct SavedSourceMap {
     map: Guarded<HashTable>,
+    /// Of texts that may never run, see [`Self::store_waiting`].
+    waiting: Guarded<HashTable>,
     /// A [`SourceMapsSupport`] as the bits of one word, so a reader on another thread never sees two calls mixed.
     source_maps_support: AtomicU8,
 }
@@ -437,7 +439,15 @@ impl SavedSourceMap {
 // zig_hash_map uses an 80% max load factor.
 type HashTable = HashMap<u64, Value, IdentityContext<u64>>;
 
+/// As `Bun::hasCommonJSExtension()` has it, which decides whether C++ calls [`SavedSourceMap::store_waiting`].
+fn has_common_js_extension(path: &[u8]) -> bool {
+    let end = bun_core::strings::index_of_char_usize(path, b'?').unwrap_or(path.len());
+    let path = &path[..end];
+    path.ends_with(b".cjs") || path.ends_with(b".cts")
+}
+
 impl SavedSourceMap {
+    /// `system` is that of the text that the mappings are for.
     /// `source_mapping_url` is `Ast::source_mapping_url` of `source`, from the parse or from the transpiler cache, and `support` is the switch as the JS thread had it when it asked for the module. While the switch is on, the URL is kept with `mappings` for [`PositionSpace::Original`] readers. No file is read here.
     pub fn put_mappings(
         &self,
@@ -445,6 +455,7 @@ impl SavedSourceMap {
         mappings: MutableString,
         source_mapping_url: bun_ast::Range,
         support: SourceMapsSupport,
+        system: ModuleSystem,
     ) {
         let Some(incoming) = InternalSourceMap::new(&mappings.list) else {
             return;
@@ -475,7 +486,20 @@ impl SavedSourceMap {
                 own: OwnSourceMap::new(source, url),
             })),
         };
+        if system == ModuleSystem::Esm && has_common_js_extension(source.path.text) {
+            self.waiting.lock().insert(hash(source.path.text), value);
+            return;
+        }
         self.put_value(source.path.text, value);
+    }
+
+    /// The ES module text of a .cjs or .cts file doesn't run if the file has run as CommonJS. Until C++ knows that it runs, errors need the
+    /// map of the text that did.
+    pub fn store_waiting(&self, path: &[u8]) {
+        let value = self.waiting.lock().remove(&hash(path));
+        if let Some(value) = value {
+            self.put_value(path, value);
+        }
     }
 
     fn put_value(&self, path: &[u8], value: Value) {

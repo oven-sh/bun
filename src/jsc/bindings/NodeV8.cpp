@@ -223,7 +223,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionGetHeapSizes, (JSGlobalObject * globalObject,
     size_t youngLimit = clientData->heapLimit.maxYoungGenerationSize;
     size_t young = vm.heap.bytesAllocatedSinceLastCollection();
     bool isSmall = vm.heap.bytesCountedTowardSizeLimit() + young < 32 * MB;
-    if (youngLimit && isSmall && young > youngLimit * Options::concurrentGCMaxHeadroom() && !vm.heap.isDeferred()) {
+    if (youngLimit && isSmall && young > youngLimit * JSC::Options::concurrentGCMaxHeadroom() && !vm.heap.isDeferred()) {
         PreventCollectionScope waitForCollection(vm.heap);
     }
     // The same as process.memoryUsage().heapUsed: heap.size() walks every block.

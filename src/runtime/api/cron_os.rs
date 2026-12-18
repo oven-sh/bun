@@ -40,6 +40,12 @@ pub(crate) fn register(
     crate::permission::check(global, crate::permission::Scope::ChildProcess, b"")?;
     let title = parse_title(global, title)?;
     let schedule = super::cron::parse_expression(global, schedule)?;
+    // The job runs `self_exe_path()`, and an executable starts its own program, whatever its arguments are.
+    if super::bun_object::is_standalone_executable(global) {
+        return Err(global.throw(format_args!(
+            "Bun.cron(path, schedule, title) can't run a script from a standalone executable: use Bun.cron(schedule, handler) in this process, or register the script with `bun`"
+        )));
+    }
     let script = match path {
         CronPath::Text(text) if text.starts_with(b"file://") => {
             let href = bun_core::String::clone_utf8(text);

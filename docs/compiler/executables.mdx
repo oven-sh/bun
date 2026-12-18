@@ -962,6 +962,8 @@ bun build --compile ./index.ts --outfile mycli
 
 In the compiled executable, the embedded database is read-write. Because the database is stored in memory, all changes are lost when the executable exits.
 
+If the database is in WAL mode, the embedded copy includes the commits that are still in its `-wal` file. An import with `type: "file"` embeds the database file exactly as it is on disk, except with `--aot`, which adds those commits to every database that it embeds.
+
 ### Embed N-API Addons
 
 You can embed `.node` files into executables.

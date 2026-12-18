@@ -47,7 +47,9 @@ impl Crypto {
                 .into());
         }
 
-        bun_boringssl_sys::rand_bytes(array_buffer.byte_slice_mut());
+        VirtualMachine::get()
+            .rare_data()
+            .fill_with_entropy(array_buffer.byte_slice_mut());
 
         Ok(array)
     }

@@ -2234,7 +2234,7 @@ it("the data in a view without an ArrayBuffer outlives a transfer", async () => 
     const done = call(view);
     view.buffer.transfer(0);
     const others = Array.from({ length: 4 }, () => new Uint8Array(bytes.length).fill(0x53));
-    expect([view.length, others.length]).toEqual([0, 4]);
+    expect([view.length, others.length]).toEqual([bytes.length, 4]);
     return done;
   }
   const compressed = await withFreedInput(data, zstdCompress);

@@ -106,9 +106,11 @@ bun_core::declare_scope!(cache, visible);
 /// Version 67: A string from a define, a macro, a path or a regular expression is folded by its UTF-16 code units,
 /// and bytes that are not UTF-8 are printed as U+FFFD.
 /// Version 68: Fixes to the parser of version 61.
-/// Version 69: An entry has the place of the URL of the source's `sourceMappingURL` comment. As `node`, "ffi" is printed as it is written.
-/// Version 70: As `node`, a file with `const require` or the like is an ES module.
-const EXPECTED_VERSION: u32 = 70;
+/// Version 69: The computed key of a member with an experimental decorator is evaluated once.
+/// `var arguments` is printed in a function with a block function of that name beside parameters that are not simple.
+/// Version 70: An entry has the place of the URL of the source's `sourceMappingURL` comment. As `node`, "ffi" is printed as it is written.
+/// Version 71: As `node`, a file with `const require` or the like is an ES module.
+const EXPECTED_VERSION: u32 = 71;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

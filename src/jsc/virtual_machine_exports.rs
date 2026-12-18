@@ -233,6 +233,11 @@ pub fn remove_source_provider_source_map(
         .remove_source_provider(opaque_source_provider, slice.slice());
 }
 
+// HOST_EXPORT(Bun__storeWaitingSourceMap, c)
+pub fn store_waiting_source_map(vm: &VirtualMachine, path: &BunString) {
+    vm.source_mappings.store_waiting(path.to_utf8().slice());
+}
+
 pub(crate) fn set_synthetic_allocation_limit_for_testing(limit: f64) -> usize {
     let limit = usize::lossless_from((limit as i64).max(1024 * 1024).unsigned_abs());
     let prev = crate::virtual_machine::SYNTHETIC_ALLOCATION_LIMIT

@@ -26,7 +26,7 @@ bool IsolatedModuleCache::canUse(JSC::VM&, void* bunVM, const BunString* typeAtt
     return true;
 }
 
-extern "C" bool Bun__readSourceFileState(const BunString* path, SourceFileState*);
+extern "C" bool Bun__VM__isSourceFileUnchanged(void* bunVM, const BunString* key);
 extern "C" uint64_t Bun__hashPluginContents(const EncodedSlice* contents, BunLoaderType loader);
 extern "C" bool Bun__VM__hasGlobalsOfVitest(void* bunVM);
 
@@ -41,14 +41,6 @@ static uint64_t madeFromHash(JSC::VM& vm, const WTF::String& key, const CodeStri
     return Bun__VM__hasGlobalsOfVitest(bunVM) ? ~hash : hash;
 }
 
-static SourceFileState readSourceFileState(const WTF::String& key)
-{
-    SourceFileState state;
-    BunString path = Bun::toString(key);
-    Bun__readSourceFileState(&path, &state);
-    return state;
-}
-
 Zig::SourceProvider* IsolatedModuleCache::lookup(JSC::VM& vm, const WTF::String& key, const CodeString* pluginContents)
 {
     auto& cache = WebCore::clientData(vm)->isolationSourceProviderCache;
@@ -61,7 +53,8 @@ Zig::SourceProvider* IsolatedModuleCache::lookup(JSC::VM& vm, const WTF::String&
     if (provider->m_madeFromHash != madeFromHash(vm, key, pluginContents))
         return nullptr;
     if (source.isModuleUnloaded && !pluginContents) [[unlikely]] {
-        if (source.file.isFile && !source.file.isKnownToEqual(readSourceFileState(key))) {
+        BunString borrowedKey = Bun::toString(key);
+        if (!Bun__VM__isSourceFileUnchanged(WebCore::clientData(vm)->bunVM, &borrowedKey)) {
             cache.remove(it);
             return nullptr;
         }
@@ -82,7 +75,7 @@ void IsolatedModuleCache::insert(JSC::VM& vm, const WTF::String& key, Zig::Sourc
     if (!isTagCacheable(static_cast<SyntheticModuleType>(provider.m_tag)) || provider.m_dependsOnMoreThanSource)
         return;
     provider.m_madeFromHash = madeFromHash(vm, key, pluginContents);
-    WebCore::clientData(vm)->isolationSourceProviderCache.set(key, IsolatedSource { &provider, pluginContents ? SourceFileState {} : readSourceFileState(key) });
+    WebCore::clientData(vm)->isolationSourceProviderCache.set(key, IsolatedSource { &provider });
 #if ENABLE(AOT)
     didCacheSource(vm, key, !!pluginContents);
 #endif

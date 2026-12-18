@@ -553,6 +553,8 @@ impl Listener {
         );
         flags.set(SocketFlags::PAUSE_ON_CONNECT, self.pause_on_connect);
         flags.set(SocketFlags::ENDS_ON_PEER_FIN, !self.allow_half_open);
+        // Only node:net's listener has no default timeout.
+        flags.set(SocketFlags::BELONGS_TO_NODE_NET, !self.default_timeout);
         flags
     }
 

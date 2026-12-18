@@ -57,7 +57,7 @@ pub use ::bun_install_types::resolver_hooks as install_types;
 pub use resolver::{Bufs, Resolver, module_type_from_ext, path_of_specifier, resolve_keeping_sep};
 pub use result::{
     DebugLogs, DirEntryResolveQueueItem, ExternalKind, FlushMode, LoadResult, MatchResult,
-    MatchStatus, PathPair, Result, ResultFlags, ResultUnion,
+    MatchStatus, PathPair, PluginData, Result, ResultFlags, ResultUnion,
 };
 pub use standalone_module_graph::{LINKED_BYTECODE_REGION_COUNT, StandaloneModuleGraph};
 
@@ -1380,6 +1380,12 @@ pub mod fs {
         #[cfg(windows)]
         pub fn platform_temp_dir() -> &'static [u8] {
             TemporaryFolder::of(Self::platform_temp_dir_compute()).path()
+        }
+
+        /// `platform_temp_dir`, if no other user can put anything in it and later processes of this user find it again.
+        #[cfg(windows)]
+        pub fn lasting_platform_temp_dir() -> Option<&'static [u8]> {
+            TemporaryFolder::of(Self::platform_temp_dir_compute()).lasting_path()
         }
 
         /// That of a non-empty `BUN_TMPDIR`, or else the one behind `platform_temp_dir`.

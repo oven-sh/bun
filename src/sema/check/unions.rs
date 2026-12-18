@@ -2645,9 +2645,9 @@ impl<'p, 's> Checker<'p, 's> {
             .copied()
             .filter(|&t| self.is_primitive_union(t))
             .collect();
-        if unions.len() < 2 {
+        let [first, _, ..] = &unions[..] else {
             return false;
-        }
+        };
         let mut common: Vec<TypeId> = Vec::new();
         let mut checked = crate::util::FxHashSet::default();
         for &union in &unions {
@@ -2669,9 +2669,8 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         let common = self.union(&common);
-        let first = unions[0];
-        set.retain(|t| *t == first || !unions.contains(t));
-        if let Some(at) = set.iter().position(|&t| t == first) {
+        set.retain(|t| t == first || !unions.contains(t));
+        if let Some(at) = set.iter().position(|t| t == first) {
             set[at] = common;
         }
         true

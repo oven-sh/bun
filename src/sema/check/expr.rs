@@ -639,8 +639,11 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if !IS_PLAIN && !self.contextual_binding_patterns.is_empty() {
             cold_path();
+            // `getTypeFromBindingElement` checks the pattern's defaults with `checkExpressionWithContextualType`,
+            // which neither reads nor assigns `links.resolvedType`, and the pattern's names are
+            // `nonInferrableAnyType` in them. Only what `checkExpressionCached` checks there has a stored type.
             if let Some(floor) = self.contextual_pattern_floor(file, e) {
-                is_uncached = true;
+                is_uncached |= !self.is_check_expression_cached_in_pattern(file, e);
                 visible_from = visible_from.max(floor.min(self.stack.len()));
             }
             if !is_uncached && let Some(known) = self.cached_type_of_expr(file, e) {
@@ -758,6 +761,10 @@ impl<'p, 's> Checker<'p, 's> {
                 };
                 let is_checked_again = (self.frames.last())
                     .is_some_and(|it| it.in_place_members == InPlaceMembers::ReadAndCheckedAgain);
+                if !is_final && !self.checks_around_failed_calls.is_empty() {
+                    cold_path();
+                    self.end_check_around_failed_call();
+                }
                 let left = self.leave(Query::Expr(file, e));
                 if let Err(open) = left {
                     cold_path();
@@ -776,7 +783,18 @@ impl<'p, 's> Checker<'p, 's> {
                         self.cache_provisionally(Query::Expr(file, e), u64::from(ty.0), open);
                     }
                 }
-                (ty, left.ok().filter(|_| is_final), may_be_nested)
+                let stored = match left {
+                    Ok(stored) if is_final => Some(stored),
+                    _ => {
+                        cold_path();
+                        // The rest of the same `checkExpressionEx` finds it.
+                        if !is_final && !self.type_only_roots.is_empty() {
+                            self.keep_type_under_type_only_root(file, e, ty);
+                        }
+                        None
+                    }
+                };
+                (ty, stored, may_be_nested)
             }
         };
         if let Some(stored) = stored
@@ -811,6 +829,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// on nothing but cycles.
     #[inline(never)]
     fn keep_type_of_returned_expression_in_cycle(&mut self, file: FileId, e: ExprId, ty: TypeId) {
+        if !self.type_only_roots.is_empty() {
+            self.note_type_of_node_in_cycle(file, e, ty);
+        }
         let [.., resolution, returned] = &self.frames[..] else {
             return;
         };
@@ -883,6 +904,52 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(returned) = self.frames.last_mut() {
             returned.marks.clear_tainted(&mut self.fully_marked);
             (returned.marks).set_drops_reported(false, &mut self.fully_marked);
+        }
+    }
+
+    /// `assign_signature_of_failed_call` has replaced the signature of `call`. The node of a `getTypeOfExpression`
+    /// around `call` keeps the type that the check of its statement stored (`is_node_checked_with_statement`) or
+    /// computed in a cycle (`note_type_of_node_in_cycle`), and the next `getTypeOfExpression` computes its type again,
+    /// from the new signature.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn keep_type_of_node_around_failed_call(&mut self, file: FileId, call: ExprId) {
+        for root in (0..self.type_only_roots.len()).rev() {
+            let Some(at) = self.frame_of_type_only_root(root) else {
+                continue;
+            };
+            let Some(&Query::Expr(of, node)) = self.stack.get(at) else {
+                continue;
+            };
+            if of != file
+                || self.frames[at].is_quick_type
+                || !(node == call
+                    || self.is_part_of(Query::Expr(file, call), Query::Expr(file, node)))
+            {
+                continue;
+            }
+            let key = (at, self.frames[at].serial);
+            let in_cycle = self.types_of_nodes_in_cycles.iter();
+            if let Some(&(.., ty)) = in_cycle.rev().find(|it| (it.0, it.1) == key)
+                && !self.frames[at].is_stored_by_nested_visit
+                && (self.task.file == Some(file)
+                    || !self.has_side_effect_for_check_file(file, node))
+            {
+                self.cache_type_of_expr(file, node, ty, Stored::new());
+                self.frames[at].is_stored_by_nested_visit = true;
+                self.frames[at].in_place_members.count_as_read();
+            }
+            if self.frames[at].is_stored_by_nested_visit
+                && self.frames[at].in_place_members == InPlaceMembers::Unread
+                && self.is_statement_of_node_checked(file, node)
+            {
+                self.frames[at].in_place_members.count_as_read();
+            }
+            let frame = &self.frames[at];
+            let is_kept = frame.in_place_members != InPlaceMembers::Unread;
+            if is_kept && frame.is_stored_by_nested_visit {
+                self.note_type_from_replaced_signature(file, node);
+            }
         }
     }
 
@@ -1047,6 +1114,54 @@ impl<'p, 's> Checker<'p, 's> {
                 let pattern = hir.node(implied.1);
                 hir.find_ancestor(hir.node(e), |n| n == pattern).is_some()
             })
+    }
+
+    /// True if the check of `e`, which is in a pattern whose implied type is being computed, is a
+    /// `checkExpressionCached`. That's the check of a default by `getBindingElementTypeFromParentType`
+    /// (`checkDeclarationInitializer` without a contextual type) or by `checkVariableLikeDeclaration`, and that of an
+    /// initializer or a returned expression under a resolution in a default. When two such checks nest, the outer
+    /// one assigns last.
+    #[cold]
+    #[inline(never)]
+    fn is_check_expression_cached_in_pattern(&self, file: FileId, e: ExprId) -> bool {
+        match self.bound(file).parent_of_expr(e) {
+            Parent::PatPropDefault(_) | Parent::PatElemDefault(_) => {
+                !self.is_checked_by_get_type_from_binding_element(file, e)
+            }
+            _ => self.is_checked_by_check_expression_cached(file, e),
+        }
+    }
+
+    /// `getTypeFromBindingElement` checks a default with `checkExpressionWithContextualType`: `checkExpressionEx`
+    /// checks the default and everything in it again each time, and `links.resolvedType` of the default is neither
+    /// read nor assigned. So the type that `getBindingElementTypeFromParentType` stored for the default, which can be
+    /// from before a call in it failed (`assign_signature_of_failed_call`), isn't the type of that check.
+    ///
+    /// True if `e` is in a default that's being checked that way, and that check is the one that asks for `e`: no
+    /// resolution that stores its result was entered since it began. `getBindingElementTypeFromParentType` is under
+    /// the resolution of the element's name.
+    #[cold]
+    #[inline(never)]
+    fn is_checked_by_get_type_from_binding_element(&self, file: FileId, e: ExprId) -> bool {
+        let is_asking = |began_at: usize| {
+            let since = &self.stack[began_at.min(self.stack.len())..];
+            !since.iter().any(|q| q.is_stored_in_any_state())
+        };
+        // The last check began at the greatest depth: what was entered since then was entered since each of the
+        // others began.
+        if !(self.defaults_of_implied_types.last()).is_some_and(|it| is_asking(it.2)) {
+            return false;
+        }
+        let hir = self.hir(file);
+        let mut began_at = None;
+        hir.find_ancestor(hir.node(e), |n| {
+            if let NodeData::Expr(outer) = hir.data(n) {
+                let mut checks = self.defaults_of_implied_types.iter().rev();
+                began_at = (checks.find(|it| it.0 == file && it.1 == outer)).map(|it| it.2);
+            }
+            began_at.is_some()
+        });
+        began_at.is_some_and(is_asking)
     }
 
     /// If `e` is in a default inside a pattern whose implied initializer type is being computed,
@@ -2559,8 +2674,10 @@ impl<'p, 's> Checker<'p, 's> {
             ExprKind::Object(props) => {
                 self.push_cached_contextual_type(file, e);
                 let checked = self.members_checked_in_literal.len();
+                let kept = self.members_that_read_unassigned_type.len();
                 let ty = self.type_of_object_literal(file, e, props);
                 self.members_checked_in_literal.truncate(checked);
+                self.members_that_read_unassigned_type.truncate(kept);
                 self.pop_contextual_type();
                 ty
             }
@@ -4316,7 +4433,8 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `source_of_literal_member`. `is_written` means `p`'s cached type won't be the type it has in
-    /// this check, see `object_literal_in_flow_loop`.
+    /// this check, see `object_literal_in_flow_loop`. `members_that_read_unassigned_type` has that type if another
+    /// check of `p` wouldn't compute it.
     fn source_of_literal_member_in(
         &mut self,
         file: FileId,
@@ -4325,7 +4443,11 @@ impl<'p, 's> Checker<'p, 's> {
         is_written: bool,
     ) -> (PropSource<'s>, PropFlags) {
         if is_written && !matches!(self.hir(file)[p].kind, PropKind::Getter | PropKind::Setter) {
-            let ty = self.check_literal_member(file, p);
+            let kept = self.members_that_read_unassigned_type.iter();
+            let ty = match kept.rev().find(|kept| (kept.0, kept.1) == (file, p)) {
+                Some(kept) => kept.2,
+                None => self.check_literal_member(file, p),
+            };
             let source = Self::literal_member_of_type(file, p, name, ty, self.arena).source;
             return (source, PropFlags::DECLARED_IN_LITERAL);
         }
@@ -4371,9 +4493,10 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `checkObjectLiteral` when a member has read a loop's incomplete type
-    /// (`getTypeAtFlowLoopLabel`) or `anySignature`. The properties get the types just computed.
-    /// `lazy_type`'s members are resolved lazily, from the loop's complete type or the resolved
-    /// signature.
+    /// (`getTypeAtFlowLoopLabel`), `anySignature`, or a type that later requests don't get
+    /// (`has_read_unassigned_type`). The properties get the types just computed. `lazy_type`'s
+    /// members are resolved lazily, from the loop's complete type, the resolved signature or the
+    /// assigned type.
     fn object_literal_in_flow_loop(
         &mut self,
         file: FileId,
@@ -4899,7 +5022,8 @@ impl<'p, 's> Checker<'p, 's> {
         if self.pattern_implying_contextual_type(file, e) == Some(PatternKind::Assignment) {
             self.apparent_type_of_contextual_type(file, e, ContextFlags::empty());
         }
-        let reads = (self.taints, self.any_signature_reads);
+        let kept = self.members_that_read_unassigned_type.len();
+        let reads = (self.taints, self.any_signature_reads, kept);
         // "Spreads may cause an early bail; ensure computed names are always checked (this is cached)"
         for p in props.iter() {
             if let PropKey::Computed(key) = hir[p].key {
@@ -5032,7 +5156,7 @@ impl<'p, 's> Checker<'p, 's> {
         e: ExprId,
         props: Span<PropId>,
         object_flags: ObjectFlags,
-        reads: (u64, u32),
+        reads: (u64, u32, usize),
     ) -> TypeId {
         let is_written = self.has_read_unfinished_type_since(reads);
         let scope = self.enclosing_scope_of_expr(file, e);
@@ -5092,9 +5216,10 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// True if a member of the object literal being checked has read a loop's incomplete type, a type that the next check doesn't
-    /// see (`note_unassigned_type`) or `anySignature` since `(taints, any_signature_reads)` was `reads`. See
+    /// see (`note_unassigned_type`) or `anySignature` since `(taints, any_signature_reads)` was `reads`, or is one of those that
+    /// `members_that_read_unassigned_type` has got since its length was `reads.2`. See
     /// `object_literal_in_flow_loop`.
-    fn has_read_unfinished_type_since(&self, reads: (u64, u32)) -> bool {
+    fn has_read_unfinished_type_since(&self, reads: (u64, u32, usize)) -> bool {
         // `recheck_in_flow_loop` taints the frame before anything is read.
         let is_in_flow_loop = self.taints != reads.0
             && (self.frames.last())
@@ -5102,7 +5227,9 @@ impl<'p, 's> Checker<'p, 's> {
         // Or a member is `any` because it read `anySignature`. A type resolution in progress stores
         // the literal's type with that `any`: `const a = { k: ((p) => p)(a) }` is `{ k: any }`. See
         // `any_signature_while_arguments_are_checked`.
-        is_in_flow_loop || self.any_signature_reads != reads.1
+        is_in_flow_loop
+            || self.any_signature_reads != reads.1
+            || self.members_that_read_unassigned_type.len() != reads.2
     }
 
     /// `checkFunctionExpressionOrObjectLiteralMethod`
@@ -5748,7 +5875,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// Whoever asks for types alone (`Requested::Types`, `Requested::EarlyErrors`) walks next to no file, and a build asks for the
     /// types of a file behind its walk and of other files ahead of theirs. There nobody runs it ahead: the walk of the file does,
     /// so that the answer hangs on no order of tasks.
-    fn runs_checks_ahead_of_the_walk(&self) -> bool {
+    pub(super) fn runs_checks_ahead_of_the_walk(&self) -> bool {
         !matches!(self.expected, Requested::Types | Requested::EarlyErrors)
             && !self.files().is_compile_build()
     }
@@ -5846,13 +5973,55 @@ impl<'p, 's> Checker<'p, 's> {
                 (self.reported.len(), self.reported_iteration_requests.len());
             let outer = std::mem::replace(&mut self.is_prechecking, true);
             check(self);
-            self.is_prechecking = outer;
-            // The walk may find other types than a question before the check did.
-            if !self.is_asked_before_check() {
-                self.reported.truncate(reported);
-            }
-            self.settle_iteration_requests(requests, true);
+            self.end_precheck(outer, reported, requests);
         }
+    }
+
+    /// The end of `precheck_with`, whose arguments are what it saved before the check.
+    fn end_precheck(&mut self, outer: bool, reported: usize, requests: usize) {
+        self.is_prechecking = outer;
+        if self.reported.len() > reported && !self.checks_around_failed_calls.is_empty() {
+            self.keep_reported_around_failed_call(reported);
+        }
+        // The walk may find other types than a question before the check did.
+        if !self.is_asked_before_check() {
+            self.reported.truncate(reported);
+        }
+        self.settle_iteration_requests(requests, true);
+    }
+
+    /// See `CheckAroundFailedCall`. The innermost frame has reported the diagnostics from index `from` on, in a part
+    /// of its check that the walk runs again. The walk reads the types of the first check, and doesn't find them.
+    #[cold]
+    #[inline(never)]
+    fn keep_reported_around_failed_call(&mut self, from: usize) {
+        let at = self.frames.len() - 1;
+        let key = (at, self.frames[at].serial);
+        let mut checks = self.checks_around_failed_calls.iter();
+        if let Query::Expr(file, e) = self.stack[at]
+            && checks.any(|it| it.frames.contains(&key))
+        {
+            self.log_reported_in_flow_loop(from, file, e);
+        }
+    }
+
+    /// See `CheckAroundFailedCall`. The innermost frame is about to be left.
+    #[cold]
+    #[inline(never)]
+    fn end_check_around_failed_call(&mut self) {
+        let at = self.frames.len() - 1;
+        let key = (at, self.frames[at].serial);
+        let mut checks = std::mem::take(&mut self.checks_around_failed_calls);
+        checks.retain(|it| {
+            if it.frames[0] != key {
+                return true;
+            }
+            for &(e, stored) in &it.types {
+                self.cache_type_of_expr(it.file, e, stored, Stored::new());
+            }
+            false
+        });
+        self.checks_around_failed_calls = checks;
     }
 
     /// `checkBinaryLikeExpression` for `e`, which is `target = ..`. Runs
@@ -5907,8 +6076,18 @@ impl<'p, 's> Checker<'p, 's> {
             if param.default.is_some()
                 && !self.is_binding_pattern_in_ambient_or_type_node(file, param.pat)
             {
+                // `getTypeOfSymbol(symbol)` comes before `checkExpressionCached(initializer)`. Nothing has typed the name
+                // if the function isn't context sensitive.
+                let type_of_name = if is_name
+                    && param.ty.is_none()
+                    && !self.is_parameter_of_context_sensitive_signature(file, p)
+                {
+                    self.precheck_name_with_initializer(file, param.pat)
+                } else {
+                    None
+                };
                 self.type_of_expr(file, param.default);
-                self.precheck_with(|c| c.check_parameter_initializer(file, p));
+                self.precheck_with(|c| c.check_parameter_initializer(file, p, type_of_name));
             }
             if is_name && param.flags.contains(Flags::REST) {
                 self.precheck_with(|c| c.check_rest_parameter_type(file, func, p));
@@ -5922,6 +6101,23 @@ impl<'p, 's> Checker<'p, 's> {
             c.check_async_function_return_type(file, func);
             c.check_generator_return_annotation(file, func);
         });
+    }
+
+    /// `t := c.getTypeOfSymbol(symbol)` of `checkVariableLikeDeclaration` for the identifier `name`. `getTypeOfSymbol`
+    /// returns the type that this request computed, and `links.resolvedType` may be what a request inside it assigned
+    /// first. `check_parameter` would then get the latter, so `t` is stored for it.
+    fn precheck_name_with_initializer(&mut self, file: FileId, name: PatId) -> Option<TypeId> {
+        let cuts = self.cuts_of_requested_type();
+        let (ty, is_unassigned) = self.type_of_pat_and_is_unassigned(file, name);
+        if cuts != self.cuts_of_requested_type() {
+            return None;
+        }
+        if is_unassigned {
+            cold_path();
+            let stored = Stored::new();
+            (self.p.unassigned_types_of_names).insert(&self.task, (file, name), ty, stored);
+        }
+        Some(ty)
     }
 
     /// The `node.Name()` part of `checkVariableLikeDeclaration`. `check_binding_name` reports the
@@ -6481,6 +6677,12 @@ impl<'p, 's> Checker<'p, 's> {
             (self.frames.last()).is_none_or(|it| it.in_place_members == InPlaceMembers::Unread);
         let is_checked_again = (self.frames.last())
             .is_some_and(|it| it.in_place_members == InPlaceMembers::ReadAndCheckedAgain);
+        // Not for what a loop alone has marked: the second visit of the check in the loop computes the type again.
+        if (self.frames.last()).is_some_and(|it| it.has_read_unassigned_type)
+            && self.is_under_type_only_root_with_unassigned_type()
+        {
+            self.keep_type_of_member_in_this_check(file, p, ty);
+        }
         let left = self.leave(Query::LiteralProp(file, p));
         // `getTypeOfAccessors`: `if links.resolvedType == nil`. When two visits of an accessor nest, the inner one assigns.
         let is_accessor = matches!(self.hir(file)[p].kind, PropKind::Getter | PropKind::Setter);
@@ -6541,6 +6743,22 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 ty
             }
+        }
+    }
+
+    /// The innermost frame is that of the member `p`, whose type in this check of its literal is `ty`, and it
+    /// `has_read_unassigned_type`: nothing is stored for it, and the next check of `p` computes another type.
+    /// `checkObjectLiteral` creates the property with `ty`. Not for a member that's read through the type of the
+    /// literal when the literal isn't being checked, nor for a JSX attribute.
+    #[cold]
+    #[inline(never)]
+    fn keep_type_of_member_in_this_check(&mut self, file: FileId, p: PropId, ty: TypeId) {
+        let literal = self.bound(file).prop_owner[p.idx()];
+        let below = self.stack.len().checked_sub(2);
+        if below.is_some_and(|below| self.stack[below] == Query::Expr(file, literal))
+            && matches!(self.hir(file)[literal].kind, ExprKind::Object(_))
+        {
+            self.members_that_read_unassigned_type.push((file, p, ty));
         }
     }
 
@@ -6890,11 +7108,17 @@ impl<'p, 's> Checker<'p, 's> {
                 // `checkMode&CheckModeTypeOnly == 0`: while a loop analysis is in progress the
                 // operand types may be narrower than the final ones. Outside a loop analysis this
                 // check also replaces the later one in the normal mode, so it reports, unless it's
-                // a recheck or nothing is stored because a walk ended with an incomplete type.
+                // a recheck or nothing is stored because a walk ended with an incomplete type or
+                // an operand read a type that later requests don't get. It replaces nothing either if the check
+                // in the normal mode ran inside this one and stored the type.
                 let (l, r) = self.check_operands(file, left, right);
                 let is_type_only = self.is_checked_type_only(file, e);
                 let is_checked_again = self.is_rechecking()
-                    || (self.frames.last()).is_some_and(|frame| frame.incomplete_flow);
+                    || (self.frames.last()).is_some_and(|frame| {
+                        frame.incomplete_flow
+                            || frame.has_read_unassigned_type
+                            || frame.is_stored_by_nested_visit
+                    });
                 if let Some(pushed_at) = self.flow_loop_pushed_at()
                     && is_type_only
                 {

@@ -278,6 +278,248 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// `c.signatureLinks.Get(node).resolvedSignature = result` in `resolveCall`, over what a resolution inside this one
+    /// stored. A decorator has `replace_resolved_decorator`. Not for a resolution whose result isn't used:
+    /// `getResolvedSignature` returns the signature that's assigned and runs none. Not for one that a rejected query or
+    /// a limit has cut short: it may not fail when it's made from elsewhere, and what was computed inside it is
+    /// computed again and has to find the same signature. It is for a resolution under a loop that's being analyzed,
+    /// until that resolution ends (`keep_signature_of_failed_call`).
+    #[cold]
+    #[inline(never)]
+    fn assign_signature_of_failed_call(
+        &mut self,
+        file: FileId,
+        call: ExprId,
+        resolved: ResolvedCall,
+        is_reached_by_walks: bool,
+    ) {
+        let frame = self.innermost_in_flight(Query::Call(file, call));
+        if self.calls_to_resolve_afresh.is_some_and(|it| it.0 == file)
+            && (self.calls_resolved_afresh.iter()).any(|it| it.0 == call && it.1.is_none())
+            || frame.is_none_or(|at| {
+                at as u32 + 1 == self.innermost_resolution_with_unused_result
+                    || self.rejected_at.max(self.limit_at) >= self.frames[at].serial
+            })
+        {
+            return;
+        }
+        let known = self.cached_resolved_signature(file, call);
+        // The resolution inside chose the same signature: nothing that was computed from it changes.
+        let Some(replaced) = known.filter(|replaced| replaced.sig != resolved.sig) else {
+            // No resolution inside has accepted the call, but in the check of an earlier file one may: a walk there can
+            // get to the call before the check of its statement does.
+            if known.is_none() && is_reached_by_walks {
+                self.task.commit_only_between_files();
+                self.task.discard_unless_first(|| false);
+            }
+            return;
+        };
+        // What was stored with the signature of the resolution inside stays, so the result depends on which file's
+        // check got here first. A task that isn't first starts over: nothing of it needs the write. That includes a
+        // task whose file only its importers reach (`discard_task_unless_first`): the check of a file that imports a
+        // ring gets into the ring through another file of it, and stores other types there.
+        self.task.commit_only_between_files();
+        self.task.discard_unless_first(|| false);
+        if self.task.was_discarded() {
+            return;
+        }
+        self.replaced_signatures.push((file, call, replaced));
+        self.keep_check_of_statement_inside(file, call);
+        self.rewrite_call(file, call, Some(resolved));
+        self.keep_members_stored_inside(file, call);
+        self.keep_type_of_node_around_failed_call(file, call);
+    }
+
+    /// `checkExpressionCached` has checked the expression of the statement around `call` inside the resolution that's
+    /// about to assign another signature, and reported what it found with the signature of the resolution inside.
+    /// Nothing is retracted. If another check of that expression is in progress around this resolution, it goes on
+    /// with the new signature and reports what it finds too, and so does the `checkExpression` of an expression body
+    /// or of a parenthesized expression of a `return` statement. The walk is that check here, so what the first one
+    /// found is reported now, while everything still has the types that it computed. Otherwise tsgo doesn't check the
+    /// expression again: `links.resolvedType` is assigned. The walk reads the types of `call` and of the expressions
+    /// around it, so they are to stay what the first check stored: see `CheckAroundFailedCall`.
+    fn keep_check_of_statement_inside(&mut self, file: FileId, call: ExprId) {
+        let Some((around, is_only_check)) = self.checked_expression_of_statement_around(file, call)
+        else {
+            return;
+        };
+        if around == call {
+            return;
+        }
+        let is_visit = |c: &Self, at: usize| !c.frames[at].is_quick_type;
+        let is_checked_again = !is_only_check
+            || (self.positions_in_progress(Query::Expr(file, around))).any(|at| is_visit(self, at))
+            || self.is_in_flight(Query::Call(file, around));
+        if is_checked_again {
+            if is_only_check {
+                let p = self.p;
+                (p.has_initializers_checked_twice)
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                (p.initializers_checked_twice).insert(
+                    &self.task,
+                    (file, around),
+                    (),
+                    Stored::new(),
+                );
+            }
+            // The first check has stored the type of each expression between the two, and the signature of each
+            // call. What it didn't store is computed again, and then this check of the statement would store what
+            // the one in progress is to find. A call in the statement that's being resolved would be resolved again.
+            if !self.runs_checks_ahead_of_the_walk()
+                || !self.is_stored_up_to(file, call, around)
+                || self.is_other_call_in_progress_within(file, call, around)
+            {
+                return;
+            }
+            let (from, cuts) = (self.reported.len(), self.interruptions());
+            let outer = std::mem::replace(&mut self.is_checking_in_flow_loop, true);
+            self.check_expression(file, around);
+            self.is_checking_in_flow_loop = outer;
+            if cuts == self.interruptions() {
+                self.log_reported_in_flow_loop(from, file, around);
+            } else {
+                self.reported.truncate(from);
+            }
+            return;
+        }
+        let failed = Query::Expr(file, call);
+        let frames = &self.frames;
+        (self.checks_around_failed_calls).retain(|it| {
+            let (at, serial) = it.frames[0];
+            frames.get(at).is_some_and(|frame| frame.serial == serial)
+        });
+        let mut check = super::CheckAroundFailedCall {
+            file,
+            frames: SmallVec::new(),
+            types: SmallVec::new(),
+        };
+        for at in 0..self.stack.len() {
+            if let Query::Expr(of, e) = self.stack[at]
+                && of == file
+                && is_visit(self, at)
+                && (e == call || self.is_part_of(failed, self.stack[at]))
+                && let Some(stored) = self.cached_type_of_expr(file, e)
+            {
+                check.frames.push((at, self.frames[at].serial));
+                check.types.push((e, stored));
+                // `getTypeOfExpression` reads no `links.resolvedType`: the next one computes the type again.
+                self.note_type_from_replaced_signature(file, e);
+            }
+        }
+        if let Some(&(outermost, _)) = check.frames.first() {
+            self.frames[outermost].in_place_members.count_as_read();
+            self.checks_around_failed_calls.push(check);
+        }
+    }
+
+    /// True if a call other than `call` is being resolved that is `whole` or a part of it.
+    fn is_other_call_in_progress_within(&self, file: FileId, call: ExprId, whole: ExprId) -> bool {
+        let whole = Query::Expr(file, whole);
+        self.stack.iter().any(|&q| match q {
+            Query::Call(of, other) if of == file && other != call => {
+                let other = Query::Expr(file, other);
+                other == whole || self.is_part_of(other, whole)
+            }
+            _ => false,
+        })
+    }
+
+    /// True if the types of `part`, of `whole` and of each expression between them are stored, and the signature of
+    /// each call around `part`. `part` is in `whole`.
+    fn is_stored_up_to(&mut self, file: FileId, part: ExprId, whole: ExprId) -> bool {
+        use crate::bind::Parent;
+        let mut e = part;
+        loop {
+            let is_call = matches!(
+                self.hir(file)[e].kind,
+                ExprKind::Call(_) | ExprKind::New(_) | ExprKind::TaggedTemplate(_)
+            );
+            if self.cached_type_of_expr(file, e).is_none()
+                || e != part && is_call && self.cached_resolved_signature(file, e).is_none()
+            {
+                return false;
+            }
+            if e == whole {
+                return true;
+            }
+            let bound = self.bound(file);
+            e = match bound.parent_of_expr(e) {
+                Parent::Expr(parent) if parent.is_some() => parent,
+                Parent::Prop(p) => bound.prop_owner[p.idx()],
+                _ => return false,
+            };
+        }
+    }
+
+    /// tsgo has an object type for each check of an object literal. Here the literal has one type, whose members
+    /// are read from `literal_prop_types`. What a check inside the resolution of a call that fails stored there is
+    /// part of the types that were stored with it, such as that of the literal's variable or of the function that
+    /// returns it, which every later request gets. So the check of a member that `call` is a part of, and that's in
+    /// progress around it, stores nothing, as in `note_members_in_place_read_above`. A member that was stored under
+    /// something else that's in progress, such as a variance measurement, isn't one of them.
+    fn keep_members_stored_inside(&mut self, file: FileId, call: ExprId) {
+        let failed = Query::Expr(file, call);
+        for at in 0..self.stack.len() {
+            if let Query::LiteralProp(of, p) = self.stack[at]
+                && (self.p.literal_prop_types.get(&self.task, &(of, p))).is_some()
+                && self.is_part_of(failed, self.stack[at])
+            {
+                self.frames[at].in_place_members.count_as_read();
+            }
+        }
+    }
+
+    /// The resolution of `call`, whose frame had the serial number `serial`, is over, and no candidate accepted it:
+    /// `resolveCall` assigned `resolved` after the resolutions inside it assigned theirs. What
+    /// `assign_signature_of_failed_call` stored has no return type yet, and what `reportCallResolutionErrors` printed
+    /// since may have stored a member too. Returns true if `calls` has `resolved` now. That's not for a resolution that
+    /// a rejected query or a limit has cut short: `calls` has again what it had before. It's not for one under a loop
+    /// that's being analyzed either: `calls` has nothing then.
+    #[cold]
+    #[inline(never)]
+    fn keep_signature_of_failed_call(
+        &mut self,
+        file: FileId,
+        call: ExprId,
+        resolved: ResolvedCall,
+        serial: u64,
+    ) -> bool {
+        self.forget_signature_resolved_within(file, call);
+        let known = self.cached_resolved_signature(file, call);
+        let has_failure = known.is_some_and(|it| it.sig == resolved.sig);
+        let replaced =
+            (self.replaced_signatures.iter()).rposition(|it| (it.0, it.1) == (file, call));
+        let replaced = replaced.map(|at| self.replaced_signatures.swap_remove(at).2);
+        if !has_failure {
+            return false;
+        }
+        // `getResolvedSignature`: `links.resolvedSignature = cached` while `flowLoopStack` isn't empty. What the
+        // resolutions inside this one assigned goes too, and the next request resolves the call again.
+        if self.is_in_flow_loop() {
+            self.rewrite_call(file, call, None);
+            return false;
+        }
+        let is_kept = self.rejected_at.max(self.limit_at) < serial;
+        if is_kept {
+            self.rewrite_call(file, call, Some(resolved));
+            self.keep_members_stored_inside(file, call);
+        } else if let Some(replaced) = replaced {
+            // It was cut short while the errors were reported: the resolution assigns nothing.
+            self.rewrite_call(file, call, Some(replaced));
+        }
+        is_kept
+    }
+
+    /// `links.resolvedSignature = resolved` over the value that's stored, which isn't published: the task commits
+    /// nothing between the store of a resolution inside another one and the end of that one. `None` removes it.
+    fn rewrite_call(&mut self, file: FileId, call: ExprId, resolved: Option<ResolvedCall>) {
+        let key = (file, call);
+        (self.p.call_return_types).replace(&self.task, key, resolved.map(|it| it.ret));
+        self.p
+            .calls
+            .replace(&self.task, key, resolved.map(|it| it.sig));
+    }
+
     /// `anySignature`, which `getContextuallyTypedParameterType` assigns to
     /// `links.resolvedSignature` of an immediately invoked function expression while it checks the
     /// arguments. A type resolution stores what it computes from it:
@@ -400,22 +642,34 @@ impl<'p, 's> Checker<'p, 's> {
         call: ExprId,
         sig: Option<SigId>,
     ) -> ResolvedCall {
-        // `new` on something that isn't a constructor yields `any`.
-        if let ExprKind::New(c) = self.hir(file)[call].kind
-            && let Some(known) = sig
-            && let Some((of, func, _)) = self.sig_decl(self.types().sig_origin(known))
-            && !matches!(
-                self.hir(of)[func].kind,
-                FnKind::Constructor | FnKind::ConstructSignature | FnKind::ConstructorType
-            )
-        {
-            let callee = self.hir(file)[c].callee;
-            let constructed = self.type_constructed_by_function(file, callee, sig);
-            let ret = constructed.unwrap_or(TypeId::ANY);
+        if let Some(ret) = self.type_of_new_on_call_signature(file, call, sig) {
             return ResolvedCall { sig, ret };
         }
         let ret = TypeId::UNRESOLVED;
         self.with_return_type(ResolvedCall { sig, ret })
+    }
+
+    /// `checkCallExpression`: `new` on something that isn't a constructor yields `any`, whatever its signature returns.
+    /// `None` if `call` isn't that.
+    fn type_of_new_on_call_signature(
+        &mut self,
+        file: FileId,
+        call: ExprId,
+        sig: Option<SigId>,
+    ) -> Option<TypeId> {
+        let ExprKind::New(c) = self.hir(file)[call].kind else {
+            return None;
+        };
+        let (of, func, _) = self.sig_decl(self.types().sig_origin(sig?))?;
+        if matches!(
+            self.hir(of)[func].kind,
+            FnKind::Constructor | FnKind::ConstructSignature | FnKind::ConstructorType
+        ) {
+            return None;
+        }
+        let callee = self.hir(file)[c].callee;
+        let constructed = self.type_constructed_by_function(file, callee, sig);
+        Some(constructed.unwrap_or(TypeId::ANY))
     }
 
     /// Call before the type is computed of an expression that `check_expression_in_flow_loop` then checks. Returns false if
@@ -603,8 +857,11 @@ impl<'p, 's> Checker<'p, 's> {
             is_in_progress && self.signatures_resolved_within.contains_key(&(file, call));
         let outer_errors = self.call_resolution_errors.take();
         let is_re_resolved = std::mem::replace(&mut self.is_call_re_resolved, is_in_progress);
-        self.last_call_outcome = CallOutcome::Chosen;
-        self.resolutions_with_unused_result += u32::from(is_assigned);
+        let outcome_around = std::mem::replace(&mut self.last_call_outcome, CallOutcome::Chosen);
+        let unused_around = self.innermost_resolution_with_unused_result;
+        if is_assigned {
+            self.innermost_resolution_with_unused_result = self.stack.len() as u32;
+        }
         let cycles = self.cycles;
         let (start, end) = (self.hir(file)[call].pos, self.hir(file)[call].end);
         let outer_call = self.types().enter_call(CallSpan { file, start, end });
@@ -612,8 +869,8 @@ impl<'p, 's> Checker<'p, 's> {
         // `resolveUntypedCall`
         let is_untyped_in_cycle =
             self.cycles != cycles && resolved.sig.is_none() && resolved.ret == TypeId::ANY;
-        self.resolutions_with_unused_result -= u32::from(is_assigned);
-        let outcome = std::mem::replace(&mut self.last_call_outcome, CallOutcome::Chosen);
+        self.innermost_resolution_with_unused_result = unused_around;
+        let outcome = std::mem::replace(&mut self.last_call_outcome, outcome_around);
         self.is_call_re_resolved = is_re_resolved;
         let reported = std::mem::replace(&mut self.call_resolution_errors, outer_errors);
         self.resolution_start = resolution_start;
@@ -633,9 +890,9 @@ impl<'p, 's> Checker<'p, 's> {
             && !is_assigned
             && (self.signatures_resolved_within.get(&(file, call)))
                 .is_some_and(|r| r.sig.is_none());
-        if outcome != CallOutcome::Chosen && !is_assigned {
-            self.forget_signature_resolved_within(file, call);
-        }
+        let is_kept = outcome != CallOutcome::Chosen
+            && !is_assigned
+            && self.keep_signature_of_failed_call(file, call, resolved, serial);
         let assigned_within = (self.signatures_resolved_within.get(&(file, call))).copied();
         let resolved = assigned_within.unwrap_or(resolved);
         if !is_in_progress {
@@ -671,7 +928,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let is_tainted_by_patterns_only = !self.contextual_binding_patterns.is_empty()
             && self.taints == self.taints_before_patterns;
-        let stored = (left.ok()).or_else(|| is_tainted_by_patterns_only.then(Stored::new));
+        // `resolveCall` reports the errors of the signature it assigns. `calls` has that signature whatever this
+        // resolution depends on, and the next request finds it there and resolves nothing. So its errors are stored too.
+        let is_stored_anyway = is_tainted_by_patterns_only || is_kept;
+        let stored = (left.ok()).or_else(|| is_stored_anyway.then(Stored::new));
         if stored.is_none()
             && !is_in_progress
             && self.rejected_at < serial
@@ -845,6 +1105,9 @@ impl<'p, 's> Checker<'p, 's> {
         if let Ok(stored) = left
             && !self.is_in_flow_loop()
         {
+            // The resolution around this one may fail and assign another signature. Until then what's computed
+            // from this one stays with the task.
+            self.task.stop_writing_immediately();
             return self.cache_call(file, call, resolved, stored);
         }
         if left.is_err()
@@ -1021,7 +1284,9 @@ impl<'p, 's> Checker<'p, 's> {
         self.calls_resolved_afresh.push((call, None));
         self.resolution_start = self.stack.len();
         let outer_errors = self.call_resolution_errors.take();
+        let outcome_around = self.last_call_outcome;
         let resolved = self.resolve_signature(file, call);
+        self.last_call_outcome = outcome_around;
         self.call_resolution_errors = outer_errors;
         self.resolution_start = resolution_start;
         self.push_resolved_meanwhile(file, call, resolved, false);
@@ -1881,7 +2146,16 @@ impl<'p, 's> Checker<'p, 's> {
             // `resolvedSignature = result`, before the errors are reported.
             let outer = match is_decorator {
                 true => self.replace_resolved_decorator(file, call, Some(resolved)),
-                false => None,
+                false => {
+                    // Such a call is resolved by the walk for a reference too, and then inside its own resolution, where
+                    // one candidate is accepted without its constraints (`no_constraint_checks`).
+                    let is_reached_by_walks = candidates.len() == 1
+                        && type_args.is_empty()
+                        && !self.sig_type_params(candidates[0]).is_empty()
+                        && self.has_type_predicate_or_never_return_type(candidates[0]);
+                    self.assign_signature_of_failed_call(file, call, resolved, is_reached_by_walks);
+                    None
+                }
             };
             self.push_resolved_meanwhile(file, call, resolved, true);
             let marked = self.calls_with_own_instantiation.len();
@@ -1963,6 +2237,9 @@ impl<'p, 's> Checker<'p, 's> {
         {
             let height = self.resolved_meanwhile[at].height;
             self.close_ring_from(height.saturating_sub(1));
+        }
+        if let Some(ret) = self.type_of_new_on_call_signature(file, call, resolved.sig) {
+            return ResolvedCall { ret, ..resolved };
         }
         self.with_return_type_of_call(file, call, resolved)
     }

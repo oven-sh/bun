@@ -1155,7 +1155,6 @@ impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ByNode<K, V
     }
 
     /// Sets or removes an entry that isn't published. Returns the old one.
-    #[cfg(feature = "baselines")]
     pub(crate) fn replace(&self, task: &Task, key: K, value: Option<V>) -> Option<V> {
         let old = self.get(task, &key);
         if old.is_some() || value.is_some() {

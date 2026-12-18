@@ -686,9 +686,10 @@ impl<'p, 's> Checker<'p, 's> {
                 self.resolution_start = self.stack.len();
             }
             let outer_errors = self.call_resolution_errors.take();
-            self.last_call_outcome = CallOutcome::Chosen;
+            let outcome_around =
+                std::mem::replace(&mut self.last_call_outcome, CallOutcome::Chosen);
             let own = self.resolve_decorator(file, owner, e);
-            let outcome = std::mem::replace(&mut self.last_call_outcome, CallOutcome::Chosen);
+            let outcome = std::mem::replace(&mut self.last_call_outcome, outcome_around);
             self.call_resolution_errors = outer_errors;
             self.resolution_start = resolution_start;
             // "this inner resolution sets the resolvedSignature first". For a decorator that no candidate accepts,

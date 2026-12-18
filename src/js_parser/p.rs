@@ -266,6 +266,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) macro_call_count: MacroCallCountType,
 
     pub(crate) hoisted_ref_for_sloppy_mode_block_fn: RefRefMap,
+    /// Variables, classes and enums that keep a block-level function of their name from being hoisted,
+    /// such as the `let f` in `{ function f() {} } return; let f`. Only filled when there is no renamer.
+    pub(crate) names_that_stop_block_fn: RefMap,
 
     /// `export =` or `import x = require()`. TypeScript compiles such a file to CommonJS in strict mode.
     pub(crate) has_typescript_commonjs_syntax: bool,
@@ -2965,11 +2968,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let hash = Scope::get_member_hash(name);
         let mut scopes = outer.iter().rev().map(|(scope, members)| {
             let member = members.get_hashed(hash, name);
-            (*scope, member.map(|it| it.ref_.inner_index() as usize))
+            (*scope, member.map(|it| it.ref_))
         });
         let keeps_names = !self.will_use_renamer();
         for (scope, member) in scopes.by_ref() {
-            if let Some(existing) = member.and_then(|it| self.symbols.get_mut(it)) {
+            if let Some(ref_) = member
+                && let Some(existing) = self.symbols.get_mut(ref_.inner_index() as usize)
+            {
                 match existing.kind {
                     Kind::Unbound | Kind::Hoisted | Kind::CatchIdentifier | Kind::Arguments => {}
                     kind if kind.is_function() && scope.stops_hoisting() => {}
@@ -2977,7 +2982,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // If this were inlined or removed, the engine would hoist the function
                         existing.use_count_estimate += u32::from(keeps_names);
                         if keeps_names && !existing.kind.is_function() {
-                            existing.set_stops_block_level_fn(true);
+                            self.names_that_stop_block_fn.insert(ref_, ());
                         }
                         return false;
                     }
@@ -2989,7 +2994,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         match scopes.next() {
             Some((js_ast::scope::Kind::FunctionArgs, Some(member))) => {
-                self.symbols[member].kind != Kind::Hoisted
+                self.symbols[member.inner_index() as usize].kind != Kind::Hoisted
             }
             _ => true,
         }
@@ -2999,7 +3004,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn stmt_stops_block_level_fn(&self, stmt: Stmt) -> bool {
         let mut found = false;
         let mut check = |name: LocRef| {
-            found |= self.symbols[name.ref_.inner_index() as usize].stops_block_level_fn();
+            found |= self.names_that_stop_block_fn.contains_key(&name.ref_);
         };
         match stmt.data {
             js_ast::StmtData::SLocal(local) if local.kind != S::Kind::KVar => {
@@ -3029,7 +3034,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             .is_some_and(|it| {
                 let symbol = &self.symbols[it.ref_.inner_index() as usize];
                 matches!(symbol.kind, Kind::TsEnum | Kind::TsNamespace)
-                    && symbol.stops_block_level_fn()
+                    && self.names_that_stop_block_fn.contains_key(&it.ref_)
             })
     }
 
@@ -8649,6 +8654,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             has_classic_runtime_warned: false,
             macro_call_count: 0,
             hoisted_ref_for_sloppy_mode_block_fn: Default::default(),
+            names_that_stop_block_fn: Default::default(),
             has_typescript_commonjs_syntax: false,
             has_with_scope: false,
             has_top_level_function_merged_with_var: false,

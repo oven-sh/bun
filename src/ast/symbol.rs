@@ -121,9 +121,6 @@ bitflags::bitflags! {
 
         const REMOVE_OVERWRITTEN_FUNCTION_DECLARATION = 1 << 4;
 
-        /// Keeps a block-level function of its name from being hoisted. Never a function itself, so it shares that bit.
-        const STOPS_BLOCK_LEVEL_FN = 1 << 4;
-
         /// The file assigns this variable after its declaration (or a mapped
         /// `arguments` object can). Set on the root of the symbol's link
         /// chain. Read by HMR live bindings and the printer's same-target fold.
@@ -192,7 +189,6 @@ symbol_flag_accessors! {
     calls_are_kept, set_calls_are_kept => CALLS_ARE_KEPT;
     names_its_value, set_names_its_value => NAMES_ITS_VALUE;
     hides_defined_path, set_hides_defined_path => HIDES_DEFINED_PATH;
-    stops_block_level_fn, set_stops_block_level_fn => STOPS_BLOCK_LEVEL_FN;
     starts_dotted_type, set_starts_dotted_type => STARTS_DOTTED_TYPE;
 }
 

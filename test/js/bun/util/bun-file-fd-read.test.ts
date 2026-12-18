@@ -158,13 +158,14 @@ describe.skipIf(!isLinux)("EPOLLERR while Bun.file(fd).text() waits for a socket
       dup: { args: ["i32"], returns: "i32" },
       dup2: { args: ["i32", "i32"], returns: "i32" },
     }).symbols;
+  const owned = (fd: number) => ({ fd, [Symbol.dispose]: () => closeSync(fd) });
 
   /** A socket that the event loop does not know. */
   function connectTo(port: number, type: number) {
     const fd = libc().socket(AF_INET, type, 0);
     const address = new Uint8Array([AF_INET, 0, port >> 8, port & 255, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
     expect(libc().connect(fd, ptr(address), address.length)).toBe(0);
-    return { fd, [Symbol.dispose]: () => closeSync(fd) };
+    return owned(fd);
   }
 
   // read() has nothing to report here, and epoll never stops reporting it.
@@ -203,13 +204,12 @@ describe.skipIf(!isLinux)("EPOLLERR while Bun.file(fd).text() waits for a socket
     using socket = connectTo(server.port, SOCK_STREAM);
     const text = Bun.file(socket.fd).text();
     await untilWatched(socket.fd);
-    const [duplicate, other] = [libc().dup(socket.fd), openSync("/dev/null", "r")];
-    expect(libc().dup2(other, socket.fd)).toBe(socket.fd);
+    // Keeps the socket open, and with it the entry that epoll has for the wait.
+    using duplicate = owned(libc().dup(socket.fd));
+    using other = owned(openSync("/dev/null", "r"));
+    expect(libc().dup2(other.fd, socket.fd)).toBe(socket.fd);
     (await accepted.promise).terminate();
-    const result = await text.catch(error => `rejected: ${error.syscall}`);
-    closeSync(duplicate);
-    closeSync(other);
-    expect(result).toBe("rejected: epoll_ctl");
+    expect(await text.catch(error => `rejected: ${error.syscall}`)).toBe("rejected: epoll_ctl");
   });
 });
 

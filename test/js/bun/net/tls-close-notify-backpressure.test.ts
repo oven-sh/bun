@@ -602,8 +602,13 @@ test("a client whose garbage fails the handshake hears of the close from a reset
   const client = net.connect((server.address() as AddressInfo).port, "127.0.0.1", () => client.write(garbage));
   setImmediate(() => client.write(garbage));
   try {
-    const { promise: error, resolve } = Promise.withResolvers<NodeJS.ErrnoException>();
+    const { promise: error, resolve, reject } = Promise.withResolvers<NodeJS.ErrnoException>();
+    // The first event counts: the close that follows an error changes nothing.
     client.once("error", resolve);
+    for (const event of ["end", "close"] as const) {
+      client.once(event, () => reject(new Error(`the client got "${event}" without an error`)));
+    }
+    server.once("close", () => reject(new Error('the server got "close" before the client got an error')));
     expect(["ECONNRESET", "ECONNABORTED", "EPIPE"]).toContain((await error).code!);
     expect((await failed.promise).message).toContain("WRONG_VERSION_NUMBER");
   } finally {

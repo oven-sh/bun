@@ -174,8 +174,8 @@ describe("Decimal", () => {
             expect(() => expect(money).toEqual(new Money("2"))).toThrow("[Decimal (Money): 2]");
             expect(() => expect(Object.assign(d("1.5"), { a: 1 })).toEqual(Object.assign(d("2.5"), { a: 1 }))).toThrow("[Decimal: 2.5]");
           });
-          test.each([[d("1.5")]])("title %d %i %f %s", () => {});
-          test.each([[d("1.5")], [{ a: d("1.5") }]])("title %j", () => {});
+          test.each([[d("1.5"), d("2.5"), d("3.5"), d("4.5")]])("title %d %i %f %s;", () => {});
+          test.each([[d("1.5")], [{ a: d("1.5") }]])("title %j;", () => {});
           test("snapshots", () => {
             class Money extends Decimal { currency = "EUR" }
             const read = (value: unknown) => {
@@ -210,6 +210,11 @@ describe("Decimal", () => {
         stderr: "pipe",
       });
       const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr.match(/title .*;/g)).toEqual([
+        "title 1.5 2 3.5 4.5;",
+        "title [Decimal: 1.5];",
+        "title { a: [Decimal: 1.5] };",
+      ]);
       expect(stderr).toContain(" 8 pass");
       expect(stderr).toContain(" 0 fail");
       expect(exitCode).toBe(0);
@@ -220,7 +225,14 @@ describe("Decimal", () => {
     using dir = tempDir("decimal-vitest", {
       "a.test.ts": `
         import { test, expect } from "vitest";
-        test.each([[new Decimal("1.5")]])("title %d %j", () => {});
+        test.each([["1.5", "2.5", "3.5", "4.5", "5.5"].map(text => new Decimal(text))])("title %d %i %f %s %o;", () => {});
+        test("%j throws, as for a BigInt", () => expect(thrown).toBe("Decimal cannot be serialized as JSON"));
+        let thrown;
+        try {
+          test.each([[new Decimal("1.5")]])("%j", () => {});
+        } catch (error) {
+          thrown = error.message;
+        }
         test("snapshot", () => {
           class Money extends Decimal { currency = "EUR" }
           expect({ a: new Decimal("1.5"), m: new Money("2"), n: [new (class Plain extends Decimal {})("3")] }).toMatchSnapshot();
@@ -235,7 +247,8 @@ describe("Decimal", () => {
       stderr: "pipe",
     });
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-    expect(stderr).toContain(" 2 pass");
+    expect(stderr).toContain("title 1.5 2 3.5 4.5 [Decimal: 5.5];");
+    expect(stderr).toContain(" 3 pass");
     expect(await Bun.file(`${dir}/__snapshots__/a.test.ts.snap`).text()).toMatchInlineSnapshot(`
       "// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
 
@@ -463,6 +476,8 @@ describe("Decimal", () => {
         console.log(Bun.inspect(d("1e40")));
         console.log("%s %o %d %i %f", d("1.5"), d("2.5"), d("3.5"), d("-4.5"), d("5.5"));
         console.log("%d %i %f %f", d("NaN"), d("Infinity"), d("Infinity"), d("-Infinity"));
+        console.log("%d %i %d %i", d("1.99999999999999999999"), d("-1.99999999999999999999"), d("12345678901234567890.5"), d("1e21"));
+        console.log("%d %i %d %i", d("-0.5"), d("-Infinity"), d("2e-400"), d("3e400"));
         console.log([{ order: { price: d("19.90") } }]);
         console.log(Bun.inspect({ a: d("1") }, { depth: 0 }));
         console.log(Object.setPrototypeOf(d("4"), null), new (class extends Decimal {})("5"));
@@ -493,6 +508,8 @@ describe("Decimal", () => {
         [Decimal: 1e40]
         1.5 [Decimal: 2.5] 3 -4 5.5
         NaN NaN Infinity -Infinity
+        1 -1 12345678901234567890 1000000000000000000000
+        -0 NaN 2 3
         [
           {
             order: {
@@ -1240,6 +1257,16 @@ describe.concurrent("literals", () => {
     const isCompiled = stdout.split("function useValue").map(text => text.includes("$["));
     expect([...onDecimals, ...others].filter((_, i) => !isCompiled[i + 1])).toEqual(+operators ? onDecimals : []);
     expect(exitCode).toBe(0);
+  });
+
+  test("the highlighter colors the suffix, but not without the variable", async () => {
+    const code = [`require("bun:internal-for-testing").highlightJavaScript("1.5m")`];
+    const [[on], [off]] = await Promise.all([
+      evaluate("", code, { BUN_JSC_useDecimalLiterals: "1" }),
+      evaluate("", code),
+    ]);
+    expect(on).toContain("\x1b[33m1.5m\x1b[0m");
+    expect(off).toContain("\x1b[33m1.5\x1b[0mm");
   });
 
   test("Bun.Transpiler, eval and node:vm", async () => {

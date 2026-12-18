@@ -76,7 +76,7 @@ impl<'a> Builtins<'a> {
     /// Parse a builtins section (header onward). Trailing bytes past the blob are ignored.
     pub fn parse(section: &'a [u8]) -> Result<Self, BuiltinsError> {
         use BuiltinsError::Invalid;
-        if section.len() < HEADER_SIZE || &section[..8] != MAGIC {
+        if section.len() < HEADER_SIZE || !section.starts_with(MAGIC) {
             return Err(Invalid);
         }
         let field = |i: usize| u32_at(section, 8 + i * 4);

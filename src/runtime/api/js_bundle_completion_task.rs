@@ -50,6 +50,7 @@ mod compile_ahead_of_time;
 /// Goes to the bundle thread and comes back with the result.
 pub(crate) struct JSBundleCompletionTask {
     config: JSBundlerConfig,
+    build_id: u32,
     /// The context whose script called `Bun.build`. The build cannot be cancelled in a live VM
     /// (see `arm_owner` below), so one for a `Bun.ModuleGraph` that stopped meanwhile runs to
     /// its end and its result is dropped.
@@ -195,6 +196,7 @@ impl JSBundleCompletionTask {
 
         let task = Box::new(JSBundleCompletionTask {
             config,
+            build_id: super::bundler_plugin::next_build_id(),
             context,
             // Copy on the JS thread because only the JS thread writes to the VM's loader.
             env: vm.env_loader().clone_loaded(),
@@ -698,9 +700,12 @@ impl JSBundleCompletionTask {
             BuildOwner::Route {
                 route,
                 started_at_ns,
-                ..
+                plugins,
             } => {
                 if deliver {
+                    if let Some(plugins) = *plugins {
+                        super::bundler_plugin::release_plugin_data(plugins, self.build_id);
+                    }
                     route.on_complete(self.result, &self.log, *started_at_ns);
                 } else {
                     route.on_build_abandoned();
@@ -1223,6 +1228,7 @@ impl JSBundleCompletionTask {
             cancelled: &seat.cancelled,
             poster: ticket,
             turn: seat,
+            build_id: self.build_id,
         };
         let file_map = (!config.files.map.is_empty()).then_some(&config.files);
         let entry_points: Vec<&[u8]> = config.entry_points.keys().iter().map(|b| &**b).collect();

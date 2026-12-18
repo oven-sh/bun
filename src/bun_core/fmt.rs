@@ -1893,6 +1893,7 @@ impl RedactedKeywords {
 
 impl Display for QuickAndDirtyJavaScriptSyntaxHighlighter<'_> {
     fn fmt(&self, writer: &mut Formatter<'_>) -> fmt::Result {
+        use crate::decimal_options::DecimalOptions;
         use crate::js_lexer;
 
         let mut text = self.text;
@@ -2064,9 +2065,11 @@ impl Display for QuickAndDirtyJavaScriptSyntaxHighlighter<'_> {
                             }
                         }
 
-                        // BigInt suffix
-                        if i < text.len() && text[i] == b'n' {
-                            i += 1;
+                        // BigInt or Decimal suffix
+                        match text.get(i) {
+                            Some(b'n') => i += 1,
+                            Some(b'm') if DecimalOptions::of_process().has_literals() => i += 1,
+                            _ => {}
                         }
 
                         write!(

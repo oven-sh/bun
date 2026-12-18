@@ -778,12 +778,26 @@ describe.concurrent("an error that is put off for a Thread that computes", () =>
     expect(await runTests(source, noDeadline)).toEqual({ failed: [], isShown: true, exitCode: 0 });
   });
 
-  // The failure is only a queued task when the test ends, so it fails the run or a later test instead.
-  test.todo("can be retried by its own test if the Thread fails before that ends", async () => {
+  // The failure is only a queued task when the test ends, so that test is not retried.
+  test("fails the run if the Thread fails before its test with retries ends", async () => {
     const source = `${receive}
       let attempts = 0;
-      test("own", () => { if (!attempts++) receive(a, fail), a.resolve(), Bun.sleepSync(200); }, { retry: 1 });`;
-    expect(await runTests(source, noDeadline)).toEqual({ failed: [], isShown: true, exitCode: 0 });
+      test("own", () => {
+        if (attempts++) return;
+        receive(a, () => (open(putOff), fail()));
+        a.resolve();
+        wait(putOff);
+        // This one only gets the native thread when the other has failed.
+        new Thread(open, stop);
+        wait(stop);
+      }, { retry: 1 });`;
+    const env = {
+      ...noDeadline,
+      BUN_JSC_jsThreadCarriers: "1",
+      BUN_JSC_jsThreadSpareCarriers: "0",
+      BUN_JSC_jsThreadTimeSlice: "10000000",
+    };
+    expect(await runTests(source, env)).toEqual({ failed: [], isShown: true, exitCode: 1 });
   });
 
   test.each(["await it.terminate()", ""])("in a Worker is cut off silently by a test's %j", async end => {

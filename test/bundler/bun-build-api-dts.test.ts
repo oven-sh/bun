@@ -31,6 +31,25 @@ const described = (root: string, outputs: Bun.BuildArtifact[]) =>
     .sort();
 
 describe("Bun.build({ dts: true })", () => {
+  test.concurrent.each([
+    ["Bun.build()", ["-e", `await Bun.build({ entrypoints: ["src/index.ts"], outdir: "out", dts: true })`]],
+    ["bun build", ["build", "src/index.ts", "--outdir=out", "--dts"]],
+  ])('%s takes the types from the file that the "production" condition picks', async (_, args) => {
+    using dir = tempDir("build-api-dts", {
+      "tsconfig.json": project["tsconfig.json"],
+      "package.json": JSON.stringify({ imports: { "#mode": { production: "./src/a.ts", default: "./src/b.ts" } } }),
+      "src/index.ts": `import { mode } from "#mode"; export const value = mode();`,
+      "src/a.ts": `export function mode(): number { return 1; }`,
+      "src/b.ts": `export function mode(): string { return ""; }`,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env: bunEnv, cwd: String(dir), stdout: "ignore" });
+    const exitCode = await proc.exited;
+    const read = (name: string) => readFileSync(join(String(dir), "out", name), "utf8");
+    expect(read("index.d.ts").trim()).toBe("export declare const value: number;");
+    expect(read("index.aot.ts")).toContain("mode(): number");
+    expect(exitCode).toBe(0);
+  });
+
   test("writes the bundle, its declaration files and the bundle with its types kept to outdir", async () => {
     using dir = tempDir("build-api-dts", project);
     const root = String(dir);

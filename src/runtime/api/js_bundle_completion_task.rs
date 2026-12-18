@@ -99,6 +99,7 @@ enum Delivery {
 
 struct DeclarationOutputs {
     loaders: bun_ast::LoaderHashTable,
+    conditions: Vec<Box<[u8]>>,
     typed_files: TypedFiles,
 }
 
@@ -334,7 +335,7 @@ impl JSBundleCompletionTask {
                     outdir: &outdir,
                     writes_to_outdir: !config.outdir.list.is_empty(),
                     tsconfig: (!tsconfig.is_empty()).then_some(&tsconfig[..]),
-                    conditions: config.conditions.keys(),
+                    conditions: &declarations.conditions,
                     loaders: &declarations.loaders,
                     drops_source_maps,
                     writes_package_json: false,
@@ -1022,6 +1023,7 @@ impl JSBundleCompletionTask {
             };
             *declarations = Some(DeclarationOutputs {
                 loaders: transpiler.options.loaders.clone(),
+                conditions: Vec::new(),
                 typed_files,
             });
         }
@@ -1106,11 +1108,25 @@ impl JSBundleCompletionTask {
             _ => options::CompileTargetBuiltins::Host,
         };
 
+        // A program that is compiled ahead of time runs the files that `bun run` runs.
+        let is_aot = config.compile.as_ref().is_some_and(|it| it.aot.is_some());
         if !transpiler.options.production {
             transpiler
                 .options
                 .conditions
                 .append_slice(&[b"development"]);
+        } else if !is_aot && transpiler.implies_production_condition() {
+            transpiler.options.conditions.append_slice(&[b"production"]);
+            // For the type checker, which resolves imports by itself.
+            transpiler
+                .options
+                .custom_conditions
+                .push(Box::from(&b"production"[..]));
+        }
+        if let Some(declarations) = declarations {
+            declarations
+                .conditions
+                .clone_from(&transpiler.options.custom_conditions);
         }
         // `transpiler.env` is the dotenv loader installed by
         // `Transpiler::init`; non-null and valid for `'a`.

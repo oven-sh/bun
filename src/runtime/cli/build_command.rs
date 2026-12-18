@@ -655,6 +655,17 @@ impl BuildCommand {
                 .options
                 .conditions
                 .append_slice(&[b"development" as &[u8]]);
+        } else if this_transpiler.implies_production_condition() {
+            this_transpiler
+                .options
+                .conditions
+                .append_slice(&[b"production"]);
+            // For the type checker, which resolves imports by itself.
+            this_transpiler
+                .options
+                .custom_conditions
+                .push(Box::from(&b"production"[..]));
+            ctx.args.conditions.push(Box::from(&b"production"[..]));
         }
 
         // Note: `resolver.opts` is the canonical

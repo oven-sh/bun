@@ -423,6 +423,14 @@ impl<'a> Transpiler<'a> {
         self.options.production && self.options.env.node_env != options::ForceNodeEnv::Unspecified
     }
 
+    /// Whether `"production"` matches in `"exports"` and `"imports"`. Not where `NODE_ENV` is left to be read at run time.
+    pub fn implies_production_condition(&self) -> bool {
+        self.options.production
+            && (self.options.define.get(defines::NODE_ENV))
+                .is_some_and(|it| matches!(it.expr, Some(defines::DefineExpr::Constant(_))))
+            && !(self.options.custom_conditions.iter()).any(|it| **it == *b"development")
+    }
+
     /// Load env files and build `options.define`. Idempotent — a no-op once
     /// `options.defines_loaded` is set.
     pub fn configure_defines(&mut self) -> crate::Result<()> {

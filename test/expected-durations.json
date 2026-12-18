@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/an-import-call-after-a-load-that-failed-on-a-circle.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
   "aot/native-files-of-packages.test.ts": {
     "default": 60000,
     "asan": 240000
@@ -14635,8 +14639,8 @@
     "default": 100,
     "asan": 100,
     "musl": 100,
-    "windows": 700,
-    "windows-aarch64": 900
+    "windows": 5000,
+    "windows-aarch64": 6000
   },
   "js/bun/xml/xml-test-suite.test.ts": {
     "default": 900,

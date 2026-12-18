@@ -164,18 +164,17 @@ impl Expect {
     pub(crate) fn to_be_empty(&self, this: This<'_>, cx: &mut JsScope<'_>) -> Verdict {
         let (m, received) = this.start(cx, "toBeEmpty", NO_PARAMS)?;
         let global = m.global;
-        // As in jest-extended, null, undefined, a number and the like are not empty.
-        let has_contents = received.is_object() || received.is_string();
-        let length = match has_contents {
-            true => received.get_length_if_property_exists_internal(global)?,
-            false => f64::INFINITY,
-        };
+        let length = received.get_length_if_property_exists_internal(global)?;
         let is_empty = if length.is_nan() {
             return Err(throw_length_is_nan(global));
         } else if length != f64::INFINITY {
             length == 0.0
-        } else if !has_contents {
-            false
+        } else if !received.is_object() {
+            return fail!(
+                m.signed_not(false),
+                "Expected value to be a string, object, or iterable\n\nReceived: <red>{}<r>\n",
+                m.show(received),
+            );
         } else if received.is_iterable(global)? {
             !any_iterated(global, received, |_| Ok(true))?
         } else {

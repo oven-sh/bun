@@ -4524,22 +4524,6 @@ describe("expect()", () => {
     /** @type {any[]} */
     const values = [
       {
-        label: `null`,
-        value: null,
-      },
-      {
-        label: `undefined`,
-        value: undefined,
-      },
-      {
-        label: `0`,
-        value: 0,
-      },
-      {
-        label: `false`,
-        value: false,
-      },
-      {
         label: `" "`,
         value: " ",
       },

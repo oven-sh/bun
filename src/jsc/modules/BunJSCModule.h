@@ -887,8 +887,10 @@ JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshotForDebugging,
 {
     VM& vm = globalObject->vm();
     JSLockHolder lock(vm);
-    DeferTermination deferScope(vm);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    ThreadScheduler::prepareForHeapSnapshot(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    DeferTermination deferScope(vm);
 
     Bun__Feature__heap_snapshot += 1;
 

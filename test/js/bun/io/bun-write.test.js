@@ -618,7 +618,7 @@ const IS_UV_FS_COPYFILE_DISABLED =
           const written = await Bun.write(to, Bun.file(fd));
           if (to === target) expect(written).toBe(fs.statSync(target).size);
           // Windows reads a descriptor from its start.
-          if (isLinux) expect(written).toBe(10);
+          if (!isWindows) expect(written).toBe(10);
         } finally {
           fs.closeSync(fd);
         }

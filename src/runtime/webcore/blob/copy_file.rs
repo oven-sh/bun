@@ -319,7 +319,12 @@ impl CopyFile {
 
             #[cfg(target_os = "macos")]
             {
-                let size = size_of_file(stat);
+                // It copies from where the source stands. A path has just been opened.
+                let start = match self.source.data.as_file().pathlike.is_fd() {
+                    true => bun_sys::lseek(src, 0, libc::SEEK_CUR).unwrap_or(0) as SizeType,
+                    false => 0,
+                };
+                let size = size_of_file(stat).saturating_sub(start);
                 let data = bun_sys::darwin::COPYFILE {
                     data: true,
                     ..Default::default()

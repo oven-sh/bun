@@ -24,7 +24,9 @@ pub use store::entry::Id as EntryId;
 
 use crate::Position;
 use crate::lockfile::package::PackageColumns as _;
+use std::cell::LazyCell;
 use std::io::Write as _;
+use std::ops::Range;
 use std::sync::atomic::Ordering;
 
 use crate::resolvers::folder_resolver::is_whole_file_system;
@@ -675,6 +677,8 @@ fn build_store(
             && root_folder.is_some_and(|placed| !dep_id.is_in(placed))
     };
 
+    let mut ctx_buf: Vec<u8> = Vec::new();
+
     let mut peer_dep_ids: Vec<DependencyID> = Vec::new();
 
     let mut first_named = FirstNamed::default();
@@ -753,7 +757,7 @@ fn build_store(
                         }
 
                         let peer_names = peer_name_idx.keys();
-                        let mut hasher = Wyhash11::init(0);
+                        ctx_buf.clear();
                         let mut it = leaks.iterator::<true, true>();
                         while let Some(bit) = it.next() {
                             let peer_name_hash = peer_names[bit];
@@ -788,10 +792,10 @@ fn build_store(
                             // `resolutions[peer_dep_id]`, which is position-
                             // independent, so two positions that both leave
                             // the name unresolved expand identically.
-                            hasher.update(bun_core::bytes_of(&peer_name_hash));
-                            hasher.update(bun_core::bytes_of(&resolved));
+                            ctx_buf.extend_from_slice(bun_core::bytes_of(&peer_name_hash));
+                            ctx_buf.extend_from_slice(bun_core::bytes_of(&resolved));
                         }
-                        break 'ctx hasher.final_();
+                        break 'ctx Wyhash11::hash(0, &ctx_buf);
                     }
                 };
 
@@ -997,15 +1001,17 @@ fn build_store(
                 // are deduplicated only if their package id and their transitive peer package
                 // ids are equal.
                 let peer_dep = &dependencies[peer_dep_id];
-                let best_version = (peer_ranges.shared_version(node_pkg_id, peer_dep))
-                    .map_or(resolutions[peer_dep_id], OptionalPackageID::some);
-                let best_version = if is_omitted_peer(peer_dep)
-                    || nested_folders.is_set_allow_out_of_bound(best_version, false)
-                {
-                    None
-                } else {
-                    best_version.get()
-                };
+                let best_version = LazyCell::new(|| {
+                    let best_version = (peer_ranges.shared_version(node_pkg_id, peer_dep))
+                        .map_or(resolutions[peer_dep_id], OptionalPackageID::some);
+                    if is_omitted_peer(peer_dep)
+                        || nested_folders.is_set_allow_out_of_bound(best_version, false)
+                    {
+                        None
+                    } else {
+                        best_version.get()
+                    }
+                });
 
                 // TODO: double check this
                 // Start with the current package. A package
@@ -1034,7 +1040,8 @@ fn build_store(
                         // As in `hoist_dependency`, no other package stands in for an overridden
                         // peer.
                         if curr_id != node_id
-                            && let Some(best_version) = best_version
+                            && lockfile.overrides.has_rule_for_name(peer_dep.name_hash)
+                            && let Some(best_version) = *best_version
                             && pkgs.items_name_hash()[ids.pkg_id]
                                 != pkgs.items_name_hash()[best_version]
                             && lockfile.is_overridden_dependency(peer_dep_id)
@@ -1067,7 +1074,7 @@ fn build_store(
                         // version. Only mark all parents if resolution is
                         // different from this transitive peer.
 
-                        let Some(best_version) = best_version else {
+                        let Some(best_version) = *best_version else {
                             break 'resolved_pkg_id (None, true);
                         };
 
@@ -1090,7 +1097,7 @@ fn build_store(
                 }
 
                 // choose the current best version
-                break 'resolved_pkg_id (best_version, true);
+                break 'resolved_pkg_id (*best_version, true);
             };
 
             let Some(resolved_pkg_id) = resolved_pkg_id else {
@@ -1162,7 +1169,9 @@ fn build_store(
 
     let mut dedupe: HashMap<PackageID, Vec<DedupeInfo>> = HashMap::default();
 
-    let mut res_fmt_buf: Vec<u8> = Vec::new();
+    // What each peer package adds to a peer hash, and where it is in `peer_text`.
+    let mut peer_text: Vec<u8> = Vec::new();
+    let mut peer_text_ranges: HashMap<PackageID, Range<usize>> = HashMap::default();
 
     let node_pkg_ids = nodes.items_pkg_id();
     let node_dep_ids = nodes.items_dep_id();
@@ -1264,15 +1273,17 @@ fn build_store(
             let mut hasher = Wyhash11::init(0);
             hasher.update(pinned);
             for peer_ids in peers.slice() {
-                let pkg_name = pkg_names[peer_ids.pkg_id];
-                hasher.update(pkg_name.slice(string_buf));
-                let pkg_res = &pkg_resolutions[peer_ids.pkg_id];
-                res_fmt_buf.clear();
-                res_fmt_buf.push_fmt(format_args!(
-                    "{}",
-                    pkg_res.fmt(string_buf, bun_fmt::PathSep::Posix)
-                ));
-                hasher.update(&res_fmt_buf);
+                let range = peer_text_ranges.entry(peer_ids.pkg_id).or_insert_with(|| {
+                    let start = peer_text.len();
+                    peer_text.extend_from_slice(pkg_names[peer_ids.pkg_id].slice(string_buf));
+                    let pkg_res = &pkg_resolutions[peer_ids.pkg_id];
+                    peer_text.push_fmt(format_args!(
+                        "{}",
+                        pkg_res.fmt(string_buf, bun_fmt::PathSep::Posix)
+                    ));
+                    start..peer_text.len()
+                });
+                hasher.update(&peer_text[range.clone()]);
             }
             break 'peer_hash store::entry::PeerHash::from(hasher.final_());
         };

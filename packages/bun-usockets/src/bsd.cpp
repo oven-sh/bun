@@ -1045,6 +1045,33 @@ int bsd_queued_input(LIBUS_SOCKET_DESCRIPTOR fd) {
     return bsd_would_block() ? LIBUS_QUEUED_INPUT_NONE : LIBUS_QUEUED_INPUT_ERROR;
 }
 
+#ifdef _WIN32
+/* SIO_TCP_INFO and TCP_INFO_v0. mstcpip.h has them only for a build whose NTDDI_VERSION is at least Windows 10 1703. */
+#define LIBUS_SIO_TCP_INFO _WSAIORW(IOC_VENDOR, 39)
+struct us_windows_tcp_info {
+    int state;
+    ULONG mss;
+    ULONG64 connection_time_ms;
+    BOOLEAN timestamps_enabled;
+    ULONG rtt_us;
+    ULONG min_rtt_us;
+    ULONG bytes_in_flight;
+    ULONG congestion_window;
+    ULONG send_window;
+    ULONG receive_window;
+    ULONG receive_buffer;
+    ULONG64 bytes_out;
+    ULONG64 bytes_in;
+    ULONG bytes_reordered;
+    ULONG bytes_retransmitted;
+    ULONG fast_retransmits;
+    ULONG duplicate_acks_in;
+    ULONG timeout_episodes;
+    UCHAR syn_retransmits;
+};
+static_assert(sizeof(struct us_windows_tcp_info) == 88, "TCP_INFO_v0 has 88 bytes");
+#endif
+
 int bsd_has_undelivered_output(LIBUS_SOCKET_DESCRIPTOR fd) {
     int bytes = 0;
 #if defined(__linux__)
@@ -1058,9 +1085,9 @@ int bsd_has_undelivered_output(LIBUS_SOCKET_DESCRIPTOR fd) {
     /* Windows doesn't say how much it has queued. Nothing is in flight while the peer's window is closed, and that is when the rest waits. */
     DWORD version = 0;
     DWORD length = 0;
-    TCP_INFO_v0 info;
-    if (WSAIoctl(fd, SIO_TCP_INFO, &version, sizeof(version), &info, sizeof(info), &length, NULL, NULL) == 0) {
-        bytes = info.BytesInFlight > 0 || info.SndWnd < info.Mss;
+    struct us_windows_tcp_info info;
+    if (WSAIoctl(fd, LIBUS_SIO_TCP_INFO, &version, sizeof(version), &info, sizeof(info), &length, NULL, NULL) == 0) {
+        bytes = info.bytes_in_flight > 0 || info.send_window < info.mss;
     }
 #endif
     return bytes > 0;

@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { rmSync } from "fs";
+import { copyFileSync, readFileSync, rmSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { BundlerTestInput, itBundled as itBundledBase } from "./expectBundled";
@@ -184,6 +184,55 @@ describe("bundler", () => {
       })(),
     },
     run: { stdout: "Hello, world!", setCwd: true },
+  });
+
+  describe("a database in WAL mode, whose newest commit is in its log", () => {
+    const run = async (entry: string, ...flags: string[]) => {
+      using dir = tempDir("compile-sqlite-log", { "entry.ts": entry });
+      const cwd = String(dir);
+      const database = join(cwd, "messages.sqlite");
+      {
+        using db = new Database(join(cwd, "open.sqlite"));
+        db.run("pragma journal_mode = wal");
+        db.run("create table messages (message text)");
+        db.run("insert into messages values ('in the log')");
+        for (const end of ["", "-wal"]) copyFileSync(join(cwd, "open.sqlite" + end), database + end);
+      }
+      const onDisk = new Bun.CryptoHasher("sha256").update(readFileSync(database)).digest("hex");
+      const app = join(cwd, isWindows ? "app.exe" : "app");
+      await using build = Bun.spawn({
+        cmd: [bunExe(), "build", "--compile", ...flags, "entry.ts", "--outfile", app],
+        cwd,
+        env: bunEnv,
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [errors, built] = await Promise.all([build.stderr.text(), build.exited]);
+      expect({ errors: built ? errors : "", built }).toEqual({ errors: "", built: 0 });
+      for (const end of ["", "-wal"]) rmSync(database + end);
+      await using proc = Bun.spawn({ cmd: [app], cwd, env: bunEnv, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { onDisk, stdout, stderr, exitCode };
+    };
+
+    test.each([[], ["--aot"]])(
+      "is embedded with that commit as a database %j",
+      async (...flags) => {
+        const entry = `import db from "./messages.sqlite" with { type: "sqlite", embed: "true" };
+console.log(db.query("select message from messages").get().message);
+`;
+        expect(await run(entry, ...flags)).toMatchObject({ stdout: "in the log\n", stderr: "", exitCode: 0 });
+      },
+      120_000,
+    );
+
+    test("is embedded as it is on disk as a file", async () => {
+      const entry = `import path from "./messages.sqlite" with { type: "file" };
+console.log(new Bun.CryptoHasher("sha256").update(await Bun.file(path).bytes()).digest("hex"));
+`;
+      const { onDisk, ...ran } = await run(entry);
+      expect(ran).toEqual({ stdout: onDisk + "\n", stderr: "", exitCode: 0 });
+    }, 120_000);
   });
 
   // A text import in a compiled executable is embedded as a string body

@@ -1279,6 +1279,10 @@ pub mod fs {
                     let e_ptr: *mut DirEntry = std::ptr::from_mut::<DirEntry>(*existing);
                     // SAFETY: BSSMap-owned `DirEntry` (boxed/leaked into `EntriesOption`); `entries` locked.
                     let dir = unsafe { (*e_ptr).dir };
+                    // An error holds until the bust, as for those who ask by name.
+                    if matches!(self.get(dir), Some(EntriesOption::Err(_))) {
+                        return self.get(dir).map(|error| &*error);
+                    }
                     let handle = match bun_sys::Dir::open(dir) {
                         Ok(handle) => handle,
                         Err(err) => {
@@ -1418,6 +1422,7 @@ pub mod fs {
                     .unwrap()
             };
             let listing = list(&mut map);
+            let index = map.get_or_put(b"/a").index;
             let error = core::ptr::from_ref(map.put_error(b"/b", denied).unwrap());
             for is_busted in [false, true] {
                 for is_listed in [false, false, true, true, false, true] {
@@ -1429,6 +1434,9 @@ pub mod fs {
                         }
                     }
                     assert_eq!(map.get(b"/a").unwrap().try_entries().is_ok(), is_listed);
+                    if !is_listed {
+                        assert!(core::ptr::eq(map.entries_at(index, 1).unwrap(), error));
+                    }
                 }
             }
         }

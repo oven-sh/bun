@@ -3293,6 +3293,8 @@ describe.concurrent("after a failed lookup", () => {
     const { createRequire } = require("node:module");
     const at = (...parts) => join(__dirname, ...parts);
     const from = folder => createRequire(at(folder, "importer.js"));
+    // Where this runs compiled, require.resolve() answers from the executable for what the build has found.
+    const here = from(".");
     const write = (file, text = "") => {
       fs.mkdirSync(at(file, ".."), { recursive: true });
       fs.writeFileSync(at(file), text);
@@ -3439,7 +3441,7 @@ describe.concurrent("after a failed lookup", () => {
     test.serial.skipIf(isWindows)("a package that cannot be read", async () => {
       const files = { ...manyFiles("node_modules"), "node_modules/shut/a.js": "" };
       const setup = `fs.chmodSync(at("node_modules/shut"), 0);`;
-      const { growth, found } = await measure(files, setup, `require("shut/a.js")`, runUnprivileged);
+      const { growth, found } = await measure(files, setup, `here("shut/a.js")`, runUnprivileged);
       expect(found).toEqual(["MODULE_NOT_FOUND"]);
       expect(growth).toBeLessThan(limit);
     });
@@ -3456,55 +3458,55 @@ describe.concurrent("after a failed lookup", () => {
     [
       "a file that was removed is gone, and back when it is written again",
       { "a.js": "" },
-      `show(() => require.resolve("./a"));
+      `show(() => here.resolve("./a"));
       fs.rmSync(at("a.js"));
       missIn(".");
-      show(() => require.resolve("./a"));
+      show(() => here.resolve("./a"));
       write("a.js");
-      show(() => require.resolve("./a"));`,
+      show(() => here.resolve("./a"));`,
       ["a.js", "MODULE_NOT_FOUND", "a.js"],
     ],
     [
       "a folder that was removed is gone, and back with what it holds now",
       { "src/a.js": "", "src/b.js": "" },
-      `show(() => require.resolve("./src/a"));
+      `show(() => here.resolve("./src/a"));
       fs.rmSync(at("src"), { recursive: true });
       missIn("src");
-      show(() => require.resolve("./src/a"));
+      show(() => here.resolve("./src/a"));
       write("src/b.js");
-      show(() => require.resolve("./src/b"));
-      show(() => require.resolve("./src/a"));`,
+      show(() => here.resolve("./src/b"));
+      show(() => here.resolve("./src/a"));`,
       ["src/a.js", "MODULE_NOT_FOUND", "src/b.js", "MODULE_NOT_FOUND"],
     ],
     [
       "a file has the case that it was renamed to",
       { "a.js": "" },
-      `show(() => require.resolve("./missing"));
+      `show(() => here.resolve("./missing"));
       fs.renameSync(at("a.js"), at("A.js"));
       missIn(".");
-      show(() => require.resolve("./A.js"));`,
+      show(() => here.resolve("./A.js"));`,
       ["MODULE_NOT_FOUND", "A.js"],
     ],
     [
       "a file no longer has the case that it was first asked for with",
       { "a.js": "" },
-      `find(() => require.resolve("./A"));
+      `find(() => here.resolve("./A"));
       missIn(".");
-      show(() => require.resolve("./a"));`,
+      show(() => here.resolve("./a"));`,
       ["a.js"],
     ],
     [
       "a file that became a folder, and a folder that became a file",
       { "a.js": "", "b.js/index.js": "" },
-      `show(() => require.resolve("./a.js"));
-      show(() => require.resolve("./b.js"));
+      `show(() => here.resolve("./a.js"));
+      show(() => here.resolve("./b.js"));
       fs.rmSync(at("a.js"));
       fs.rmSync(at("b.js"), { recursive: true });
       write("a.js/index.js");
       write("b.js");
       missIn(".");
-      show(() => require.resolve("./a.js"));
-      show(() => require.resolve("./b.js"));`,
+      show(() => here.resolve("./a.js"));
+      show(() => here.resolve("./b.js"));`,
       ["a.js", "b.js/index.js", "a.js/index.js", "b.js"],
     ],
     [
@@ -3535,13 +3537,13 @@ describe.concurrent("after a failed lookup", () => {
     [
       "an edit of package.json that keeps its size",
       { "package.json": `{ "imports": { "#it": "./a.js" } }`, "a.js": "", "b.js": "" },
-      `show(() => require.resolve("#it"));
+      `show(() => here.resolve("#it"));
       write("package.json", '{ "imports": { "#it": "./b.js" } }');
       missIn(".");
-      show(() => require.resolve("#it"));
+      show(() => here.resolve("#it"));
       fs.rmSync(at("package.json"));
       missIn(".");
-      show(() => require.resolve("#it"));`,
+      show(() => here.resolve("#it"));`,
       ["a.js", "b.js", "MODULE_NOT_FOUND"],
     ],
     [
@@ -3552,13 +3554,13 @@ describe.concurrent("after a failed lookup", () => {
         "a.js": "",
         "b.js": "",
       },
-      `show(() => require.resolve("it"));
+      `show(() => here.resolve("it"));
       write("config/base.json", '{ "compilerOptions": { "paths": { "it": ["../b.js"] } } }');
       missIn(".");
-      show(() => require.resolve("it"));
+      show(() => here.resolve("it"));
       write("config/base.json", '{ "compilerOptions": { "paths": { "as": ["../b.js"] } } }');
       missIn(".");
-      show(() => require.resolve("it"));`,
+      show(() => here.resolve("it"));`,
       ["a.js", "b.js", "MODULE_NOT_FOUND"],
     ],
     [
@@ -3661,8 +3663,8 @@ describe.concurrent("after a failed lookup", () => {
       for (const mode of [0, 0o755, 0, 0o755]) {
         fs.chmodSync(at("node_modules/shut"), mode);
         missIn("node_modules/shut");
-        show(() => require.resolve("shut/a.js"));
-        show(() => require.resolve("./node_modules/shut/a.js"));
+        show(() => here.resolve("shut/a.js"));
+        show(() => here.resolve("./node_modules/shut/a.js"));
       }`;
     const [shut, open] = ["MODULE_NOT_FOUND\nMODULE_NOT_FOUND", "node_modules/shut/a.js\nnode_modules/shut/a.js"];
     expect(await runUnprivileged({ "node_modules/shut/a.js": "" }, main)).toSpawn([shut, open, shut, open].join("\n"));
@@ -3692,7 +3694,7 @@ describe.concurrent("after a failed lookup", () => {
     type Case = { files: DirectoryTree; links?: Record<string, string>; main: string; expected: string[] };
     const missing = "MODULE_NOT_FOUND";
     const importers = {
-      "an importer on disk": `require.resolve(name)`,
+      "a folder on disk": `here.resolve(name)`,
       "a folder that does not exist": `from("virtual").resolve(name)`,
       "a folder that does not exist, written with slashes": `Bun.resolveSync(name, at("virtual").replaceAll("\\\\", "/"))`,
       "a file in the place of the folder": `Bun.resolveSync(name, __filename)`,
@@ -3765,10 +3767,10 @@ describe.concurrent("after a failed lookup", () => {
         } catch {}
         // Enough for node_modules, and not for the package as well.
         fs.closeSync(descriptors.pop());
-        const found = find(() => require.resolve("it"));
+        const found = find(() => here.resolve("it"));
         descriptors.forEach(fs.closeSync);
         console.log(found);
-        show(() => require.resolve("it"));`,
+        show(() => here.resolve("it"));`,
       expected: [missing, "node_modules/it/index.js"],
     };
     const denied: Record<string, Case & { folder: string; mode: number }> = {

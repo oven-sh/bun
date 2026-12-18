@@ -1515,6 +1515,10 @@ impl<'a, 'log> Parser<'a, 'log> {
             }
         }
 
+        if let Some(part) = p.declaration_of_assigned_values() {
+            before.push(part);
+        }
+
         // Finalize referenced-export tracking for `import("str")` /
         // `require("str")`. Several namespace refs may exist for one import
         // record (the synthetic ref from `transpose_import` plus a

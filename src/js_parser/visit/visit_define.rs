@@ -122,13 +122,7 @@ impl<'a> P<'a, '_> {
         }
         let id = self.instantiate_define_expr(loc, value, UsedAs::Value);
         let name = self.arena.alloc_slice_copy(self.unbound_name(&id)?);
-        let is_shadowed = (self
-            .open_scopes()
-            .find_map(|scope| scope.members.get(b"globalThis")))
-        .is_some_and(|it| {
-            self.symbols[it.ref_.inner_index() as usize].kind != symbol::Kind::Unbound
-        });
-        if is_shadowed {
+        if self.is_global_this_shadowed() {
             let is_strict = self.is_strict_mode()
                 || (self.options.bundle && self.options.output_format == Format::Esm);
             return (!is_strict).then_some(id);
@@ -219,7 +213,7 @@ impl<'a> P<'a, '_> {
     /// "a.b.c" as if it were written at `loc`, except that no define applies to it.
     #[inline(never)]
     #[optimize(size)]
-    pub(super) fn instantiate_define_parts(
+    pub(crate) fn instantiate_define_parts(
         &mut self,
         loc: Loc,
         parts: &[&'a [u8]],

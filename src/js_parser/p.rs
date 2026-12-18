@@ -631,6 +631,8 @@ pub struct P<'a, 'log> {
 
     // Temporary variables used for lowering
     pub(crate) temp_ref_count: i32,
+    /// For each undeclared name that a sloppy file assigns: the variable that holds the value meanwhile.
+    pub(crate) assigned_values: Vec<(&'a [u8], Ref)>,
 
     /// `(inner_class_name_ref, class name)` of each enclosing class whose body
     /// reads the class through the former. A write to the name targets
@@ -8712,6 +8714,7 @@ impl<'a, 'log> P<'a, 'log> {
             has_non_local_export_declare_inside_namespace: false,
             await_target: None,
             temp_ref_count: 0,
+            assigned_values: Vec::new(),
             decorated_class_names: BumpVec::new_in(arena),
             super_ctor: None,
             relocated_top_level_vars: BumpVec::new_in(arena),

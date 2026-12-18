@@ -163,7 +163,12 @@ impl BinaryExpressionVisitor {
             _ => {}
         }
 
-        Self::fold_visited_operands(v, p)
+        let is_assignment = e_.op == Op::Code::BinAssign;
+        let expr = Self::fold_visited_operands(v, p);
+        match is_assignment {
+            true => p.make_implicit_globals(expr),
+            false => expr,
+        }
     }
 
     pub(crate) fn fold_visited_operands<'a>(v: &mut Self, p: &mut P<'a, '_>) -> Expr {

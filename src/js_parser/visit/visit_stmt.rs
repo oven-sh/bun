@@ -1402,6 +1402,7 @@ impl<'a> P<'a, '_> {
         let is_super_call = (data.value.data.e_call())
             .is_some_and(|call| matches!(call.target.data, js_ast::ExprData::ESuper(_)));
         p.visit_expr(&mut data.value);
+        p.clear_assigned_value(&mut data.value);
         if is_super_call && p.current_scope.kind == js_ast::scope::Kind::FunctionBody {
             p.fn_only_data_visit.is_this_possibly_uninitialized = false;
         }
@@ -1884,6 +1885,9 @@ impl<'a> P<'a, '_> {
             p.push_scope_for_visit_pass(js_ast::scope::Kind::Block, stmt.loc);
             p.visit_loop_head(|p| p.visit_for_loop_init(data.init, true));
             p.visit_loop_head(|p| p.visit_expr(&mut data.value));
+            if let StmtData::SExpr(target) = data.init.data {
+                p.make_implicit_globals_of_loop(&target.value, &mut data.value);
+            }
             data.body = p.visit_loop_body(data.body);
 
             // Check for a variable initializer
@@ -1928,6 +1932,9 @@ impl<'a> P<'a, '_> {
         p.push_scope_for_visit_pass(js_ast::scope::Kind::Block, stmt.loc);
         p.visit_loop_head(|p| p.visit_for_loop_init(data.init, true));
         p.visit_loop_head(|p| p.visit_expr(&mut data.value));
+        if let StmtData::SExpr(target) = data.init.data {
+            p.make_implicit_globals_of_loop(&target.value, &mut data.value);
+        }
         data.body = p.visit_loop_body(data.body);
 
         if let StmtData::SLocal(_) = data.init.data {

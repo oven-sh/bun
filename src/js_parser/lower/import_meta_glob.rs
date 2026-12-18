@@ -874,7 +874,7 @@ fn arrow_of(arena: &Arena, args: &[js_ast::Ref], body: Stmt) -> Expr {
     )
 }
 
-fn arrow(arena: &Arena, args: &[js_ast::Ref], value: Expr) -> Expr {
+pub(crate) fn arrow(arena: &Arena, args: &[js_ast::Ref], value: Expr) -> Expr {
     arrow_of(
         arena,
         args,

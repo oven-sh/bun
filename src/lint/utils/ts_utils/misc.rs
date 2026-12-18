@@ -10,9 +10,7 @@ use std::borrow::Cow;
 
 /// typescript-eslint's `isDefinitionFile`: `*.d.ts`, `*.d.cts`, `*.d.mts`, `*.d.*.ts`, in any case.
 pub fn is_definition_file(file_name: &[u8]) -> bool {
-    let ends_with = |text: &[u8], suffix: &[u8]| {
-        text.len() >= suffix.len() && text[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-    };
+    use crate::utils::text::ends_with_ignore_ascii_case as ends_with;
     if [b".d.ts".as_slice(), b".d.cts", b".d.mts"]
         .iter()
         .any(|it| ends_with(file_name, it))

@@ -48,6 +48,25 @@ describe("compile --target=browser", () => {
     expect(html).not.toContain('href="');
   });
 
+  test.each([undefined, "dist"])("inlines copied files that have the same name, with outdir %p", async outdir => {
+    using dir = tempDir("compile-browser-copies", {
+      "index.html": `<img src="./a/logo.png"><img src="./b/logo.png">`,
+      "a/logo.png": "first",
+      "b/logo.png": "second",
+    });
+    const { outputs } = await Bun.build({
+      entrypoints: [`${dir}/index.html`],
+      outdir: outdir && `${dir}/${outdir}`,
+      compile: true,
+      target: "browser",
+      loader: { ".png": "copy" },
+      naming: { asset: "[name].[ext]" },
+    });
+    expect(outputs.map(it => it.loader)).toEqual(["html"]);
+    const images = (await outputs[0].text()).matchAll(/src="data:image\/png;base64,([^"]*)"/g);
+    expect(Array.from(images, it => atob(it[1]))).toEqual(["first", "second"]);
+  });
+
   test("the data URL of an asset keeps the fragment of its import, but not the query", async () => {
     using dir = tempDir("compile-browser-suffix", {
       "index.html": `<script src="./app.js"></script>`,
@@ -283,7 +302,7 @@ console.log("app with css");`,
     expect(html).toContain("</style>");
     // shared.css content
     expect(html).toContain("font-family:");
-    expect(html).toContain("sans-serif");
+    expect(html.match(/sans-serif/g)).toHaveLength(1);
     // components.css content
     expect(html).toContain(".card");
     expect(html).toContain("padding:");
@@ -598,6 +617,9 @@ console.log(message);`,
     expect(html).toContain("</style>");
     expect(html).toContain('<script type="module">');
     expect(html).toContain("</script>");
+    expect(html).toContain("body{color:red;background:#00f}");
+    expect(html).toContain('"hello world"');
+    expect(html).not.toContain("message");
   });
 
   // https://github.com/oven-sh/bun/issues/32114

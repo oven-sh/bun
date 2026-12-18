@@ -2932,3 +2932,63 @@ test.concurrent("a worker that is gone can be collected", async () => {
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
 });
+
+// A worker on Windows binds port 0 itself.
+test.skipIf(isWindows)("an http server on port 0 keeps its port when bun --hot reloads the worker", async () => {
+  const worker = (version: number | string) => `
+    import { createServer } from "node:http";
+    const listen = name =>
+      new Promise(resolve => {
+        const server = createServer((req, res) => res.end(name + " ${version}"));
+        server.listen(0, "127.0.0.1", () => resolve(server.address().port));
+      });
+    process.send({ version: "${version}", ports: [await listen("first"), await listen("second")] });
+  `;
+  using dir = tempDir("cluster-hot-reload", {
+    "worker.mjs": worker(1),
+    "primary.mjs": `
+      import cluster from "node:cluster";
+      import { once } from "node:events";
+      import { writeFileSync } from "node:fs";
+      cluster.setupPrimary({ exec: "worker.mjs", execArgv: ["--hot"] });
+      const listening = [];
+      cluster.on("listening", (_, { port }) => listening.push(port));
+      const worker = cluster.fork();
+      const ask = async port => (await fetch("http://127.0.0.1:" + port, { keepalive: false })).text();
+      // One write can reload the worker twice, so a message of the version before can come late.
+      const portsOf = version =>
+        new Promise(resolve => {
+          worker.on("message", function listener(message) {
+            if (message.version !== version) return;
+            worker.off("message", listener);
+            resolve(message.ports);
+          });
+        });
+      const ports = await portsOf("1");
+      console.log(await ask(ports[0]), await ask(ports[1]));
+      for (const version of ["2", "3"]) {
+        const reloaded = portsOf(version);
+        writeFileSync("worker.mjs", process.env.WORKER.replaceAll("VERSION", version));
+        const portsNow = await reloaded;
+        console.log(await ask(ports[0]), await ask(ports[1]), Bun.deepEquals(portsNow, ports));
+      }
+      while (listening.length < 6) await once(cluster, "listening");
+      console.log(listening.every(port => ports.includes(port)));
+      worker.process.kill("SIGKILL");
+      process.exit(0);
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "primary.mjs"],
+    env: { ...bunEnv, WORKER: worker("VERSION") },
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
+    stdout: ["first 1 second 1", "first 2 second 2 true", "first 3 second 3 true", "true"],
+    stderr: "",
+    exitCode: 0,
+  });
+});

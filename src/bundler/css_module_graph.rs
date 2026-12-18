@@ -27,15 +27,12 @@ pub trait Host {
     /// `path` is a file that a `composes` names.
     fn watch(&mut self, _path: &[u8]) {}
 
+    /// `path` is such a file, and it was there.
+    fn note_read(&mut self, _path: &[u8], _size: usize) {}
+
     /// For a process that loads a module many times: a path that isn't interned may be added to the `FilenameStore` each time.
     fn intern(&mut self, _path: &[u8]) -> Option<&'static [u8]> {
         None
-    }
-}
-
-impl Host for Transpiler<'static> {
-    fn transpiler(&mut self) -> &mut Transpiler<'static> {
-        self
     }
 }
 
@@ -240,6 +237,7 @@ impl<'a> CssModuleGraph<'a> {
                         {
                             match read(path.text, log) {
                                 Some(contents) => {
+                                    host.note_read(path.text, contents.len());
                                     Some((loader, &*bump.alloc_slice_copy(&contents)))
                                 }
                                 None => continue,

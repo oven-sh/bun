@@ -293,14 +293,7 @@ impl Build<'_> {
                         steps.end("link stage: built-ins that are replaced, names, stamps");
                         let listed_modules = (self.options.lists_modules).then(|| {
                             let project_root = &self.options.load.project_root;
-                            collect_module_list(
-                                &loaded,
-                                &bound,
-                                &program,
-                                &modules,
-                                project_root,
-                                runs_tests,
-                            )
+                            collect_module_list(&loaded, &bound, &modules, project_root, runs_tests)
                         });
                         steps.end("link stage: list of modules");
                         (entry_points, folders, listed_modules)

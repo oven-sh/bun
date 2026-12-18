@@ -120,11 +120,11 @@ pub struct AotBuildFailure {
     pub statistics: Statistics,
 }
 
-/// The bunfig.toml file whose `define` is in effect, and the `.env` files that the value of a variable which the build replaces is made of. By
+/// `bunfig_files`, and the `.env` files that the value of a variable which the build replaces is made of. By
 /// their paths from the working directory, with their sizes.
 fn list_settings_files(
     transpiler: &Transpiler<'_>,
-    file_with_defines: Option<&[u8]>,
+    bunfig_files: &[Box<[u8]>],
 ) -> Vec<(Vec<u8>, u64)> {
     let (env, options) = (transpiler.env(), &transpiler.options);
     let files = options.define.inlined_variables.iter();
@@ -132,7 +132,7 @@ fn list_settings_files(
     let mut files: Vec<&[u8]> = files.map(|file| &**file).collect();
     files.shared_sort();
     files.dedup();
-    files.extend(file_with_defines);
+    files.extend(bunfig_files.iter().map(|file| &**file));
     let working_directory = crate::bun_fs::FileSystem::get().top_level_dir();
     let working_directory = bun_paths::without_trailing_sep(working_directory);
     let files = files.iter().filter_map(|file| {
@@ -166,7 +166,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
     } = request;
     let log = transpiler.log();
     let settings_files = match transpiler.options.metafile {
-        true => list_settings_files(transpiler, aot.file_with_defines.as_deref()),
+        true => list_settings_files(transpiler, &aot.bunfig_files),
         false => Vec::new(),
     };
 

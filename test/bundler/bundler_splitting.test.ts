@@ -3965,6 +3965,38 @@ describe("bundler", () => {
     run: { file: "/out/main.js", stdout: "side effect\n19.0.0 rendered" },
   });
 
+  for (const [name, load, rest, stdout] of [
+    ["Namespace", "require", `export default "default";`, "true default c"],
+    [
+      "ModuleExports",
+      "require",
+      `const own = { default: "own" }; export { own as "module.exports" };`,
+      "undefined own undefined",
+    ],
+    ["Cycle", "require", `import back from "./back.cjs"; export default back;`, "true object c"],
+    ["CycleBehindImport", "await import", `import back from "./back.cjs"; export default back;`, "undefined object c"],
+    ["CycleBeforeItRuns", "await import", `export { own as default } from "./early.mjs";`, "undefined object c"],
+  ]) {
+    itBundled(`splitting/SplitRequireOfExportStarFromCommonJS-${name}`, {
+      files: {
+        "/main.js": /* js */ `
+          const m = ${load}("./module.mjs");
+          console.log(m.__esModule, m.default, m.c);
+        `,
+        "/module.mjs": `export * from "./c.cjs"; ${rest}`,
+        "/c.cjs": `const c = { c: "c" }; module.exports = c;`,
+        "/back.cjs": `module.exports = typeof require("./module.mjs");`,
+        "/early.mjs": `export const own = typeof require("./module.mjs");`,
+      },
+      entryPoints: ["/main.js"],
+      splitting: true,
+      target: "bun",
+      outdir: "/out",
+      format: "esm",
+      run: { file: "/out/main.js", stdout },
+    });
+  }
+
   // A top-level require() in a module that the required chunk imports back
   // (the registry ↔ tool shape): the chunk is evaluated while the entry is
   // still evaluating and sees the entry's hoisted functions through live

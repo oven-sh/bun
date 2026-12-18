@@ -24,15 +24,6 @@ pub(crate) enum Remapped {
     },
 }
 
-impl Remapped {
-    fn new(scope: DirInfoRef, value: &'static [u8]) -> Self {
-        match value {
-            b"" => Remapped::Disabled,
-            path => Remapped::To { scope, path },
-        }
-    }
-}
-
 /// The spelling under which [`Resolver::check_browser_map`] finds `key`. "./pkg" and "pkg" stay different keys.
 pub(crate) fn normalize_key(key: &[u8]) -> Vec<u8> {
     let key = strings::replace_char(key, b'\\', b'/');
@@ -120,7 +111,10 @@ impl Resolver<'_> {
             }
         }?;
 
-        Some(Remapped::new(scope, remapped))
+        Some(match &**remapped {
+            b"" => Remapped::Disabled,
+            path => Remapped::To { scope, path },
+        })
     }
 
     /// Unlike in esbuild, the key "crypto" is for that module and not for "pkg/crypto".
@@ -141,10 +135,11 @@ impl Resolver<'_> {
         let of_path = browser_map.get(&[b"./", path].concat()[..]);
         let of_file = (self.load_as_file(abs_path, self.extension_order))
             .and_then(|file| self.check_browser_map(dir, file.path, BrowserPathKind::AbsolutePath));
-        match of_file.or_else(|| Some(Remapped::new(scope, of_path?)))? {
+        match of_file {
+            Some(Remapped::To { .. }) => of_file,
             // What replaces the module stands in for a disabled file.
-            Remapped::Disabled => Some(remapped),
-            to @ Remapped::To { .. } => Some(to),
+            Some(Remapped::Disabled) => Some(remapped),
+            None => (of_path == browser_map.get(path)).then_some(remapped),
         }
     }
 }

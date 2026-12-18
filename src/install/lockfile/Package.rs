@@ -2134,9 +2134,7 @@ impl Package<u64> {
                 if let Some(input) = literal.strip_prefix(b"workspace:") {
                     'brk: {
                         let trimmed = strings::trim(input, &strings::WHITESPACE_CHARS);
-                        if trimmed.len() != 1
-                            || (trimmed[0] != b'*' && trimmed[0] != b'^' && trimmed[0] != b'~')
-                        {
+                        if !matches!(trimmed, [b'*' | b'^' | b'~']) {
                             let at = strings::last_index_of_char(input, b'@').unwrap_or(0);
                             if at > 0 {
                                 let range = &input[at as usize + 1..];

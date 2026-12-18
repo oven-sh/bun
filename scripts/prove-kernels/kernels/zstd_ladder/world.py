@@ -542,6 +542,7 @@ class Step:
             s.memory[part] = Unknown(str(s.fresh(name, 1)), None)
             s.run.assume_all(s, lambda s: w.each(s, name, lambda it: self.is_better(it, w.cell(s, name, it))))
         result = [s.fresh("result", min(64, it.type.bits or 64)) for _ in range((it.type.size + 7) // 8)]
+        result = [resized(it, 8) if it.size() == 1 else it for it in result]
         renewed = {self.array(s, a, name)[0] for name in self.writes}
         ensures = partial(
             self.ensures, a=a, result=[*map(wide, result), None][0] if len(result) < 2 else result, post=self.post

@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/compiler";
 import { raiseDefaultTimeout } from "../aot/harness/default-timeout";
+import "../aot/harness/real-executables";
 
 raiseDefaultTimeout(120_000);
 

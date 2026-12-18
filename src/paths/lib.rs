@@ -523,10 +523,10 @@ pub mod fs {
             // so if dir does not have a trailing slash, but is spaced one apart from the basename
             // we can assume there is a trailing slash there
             // so we extend the original slice's length by one
-            if self.dir.is_empty() {
+            let Some(&last) = self.dir.last() else {
                 return b"./";
-            }
-            let extend = (!is_sep(self.dir[self.dir.len() - 1])
+            };
+            let extend = (!is_sep(last)
                 && (self.dir.as_ptr() as usize + self.dir.len() + 1) == self.base.as_ptr() as usize)
                 as usize;
             // SAFETY: when `extend == 1`, `dir.ptr[dir.len]` is the separator byte

@@ -179,11 +179,10 @@ impl<'a> fmt::Display for SourceURLFormatter<'a> {
         if self.remapped
             && self.enable_color
             && self.root_path.len() > bun_paths::root(self.root_path).len()
-            && source_slice.starts_with(self.root_path)
+            && let Some(below_root) = source_slice.strip_prefix(self.root_path)
         {
             let root_path = bun_paths::without_trailing_sep(self.root_path);
-            let relative_path =
-                bun_paths::without_leading_sep(&source_slice[self.root_path.len()..]);
+            let relative_path = bun_paths::without_leading_sep(below_root);
             f.write_str(Output::pretty_fmt!("<d>", true))?;
             write!(f, "{}", BStr::new(root_path))?;
             f.write_str(bun_paths::SEP_STR)?;

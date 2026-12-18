@@ -251,6 +251,8 @@ await Bun.cron("./worker.ts", "0 * * * *", "my-job"); // every hour
 await Bun.cron("./worker.ts", "*/15 * * * *", "my-job"); // replaces: every 15 min
 ```
 
+In a [standalone executable](/compiler/executables), this call throws: the job would start your program again instead of the script. Use `Bun.cron(schedule, handler)` there, or register the script with `bun`. `Bun.cron.remove()` works in both.
+
 ### The `scheduled()` handler
 
 The registered script must export a default object with a `scheduled()` method, following the [Cloudflare Workers Cron Triggers API](https://developers.cloudflare.com/workers/runtime-apis/handlers/scheduled/):

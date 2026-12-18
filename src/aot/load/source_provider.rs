@@ -38,6 +38,9 @@ impl From<Failed> for DataFailure {
     }
 }
 
+/// Of the modules that are files on disk.
+pub const FILE_NAMESPACE: &[u8] = b"file";
+
 #[derive(Copy, Clone)]
 pub struct ModuleName<'a> {
     pub namespace: &'a [u8],
@@ -107,6 +110,7 @@ pub struct DeferredLoad {
 }
 
 pub struct SourceFile<'a> {
+    pub namespace: &'a [u8],
     pub path: &'a [u8],
     pub contents: &'a [u8],
     pub loader: Loader,
@@ -274,10 +278,6 @@ pub trait SourceProvider: Sync {
         false
     }
 
-    fn list_files_embedded_implicitly(&self) -> Vec<Vec<u8>> {
-        Vec::new()
-    }
-
     /// The folder of the installed package that `module_path` is a file of.
     fn find_package_folder(&self, _module_path: &[u8]) -> Option<Vec<u8>> {
         None
@@ -338,6 +338,18 @@ pub trait SourceProvider: Sync {
         atoms: &Interner<'s>,
         log: &mut Log,
     ) -> Result<DataModule<'s>, DataFailure>;
+
+    /// `note_file_read` gets the path and the size of each other file that the value of `file` depends on.
+    fn parse_data_noting_files<'s>(
+        &self,
+        file: &SourceFile<'_>,
+        arena: &'s Arena,
+        atoms: &Interner<'s>,
+        log: &mut Log,
+        _note_file_read: &dyn Fn(&[u8], usize),
+    ) -> Result<DataModule<'s>, DataFailure> {
+        self.parse_data(file, arena, atoms, log)
+    }
 
     fn bundle_pages(&self, pages: &[&[u8]], log: &mut Log) -> Result<Vec<Vec<u8>>, Failed> {
         match pages.is_empty() {

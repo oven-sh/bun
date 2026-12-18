@@ -210,6 +210,26 @@ test("the coverage report is made while threads call functions for the first tim
   expect(exitCode).toBe(0);
 });
 
+const callsOfFakeTimers = [
+  "useFakeTimers()",
+  "useRealTimers()",
+  "setSystemTime(0)",
+  "advanceTimersByTime(1)",
+  "advanceTimersByTimeAsync(1)",
+  "advanceTimersToNextTimer()",
+  "advanceTimersToNextTimerAsync()",
+  "advanceTimersToNextFrame()",
+  "runAllTimers()",
+  "runAllTimersAsync()",
+  "runOnlyPendingTimers()",
+  "runOnlyPendingTimersAsync()",
+  "runAllTicks()",
+  "runAllImmediates()",
+  'setTimerTickMode("manual")',
+  "getTimerCount()",
+  "clearAllTimers()",
+];
+
 const compiledRuns: Record<string, Record<string, string>> = {
   "import() waits for the factory of a mock that takes the original": {
     "value.js": `export const value = 1;`,
@@ -298,6 +318,27 @@ const compiledRuns: Record<string, Record<string, string>> = {
           expect(() => new Thread(call).join()).toThrow(ConcurrentAccessError);
         }
         expect(Date.now()).toBe(50_000);
+        jest.useRealTimers();
+      });`,
+  },
+  "every call of the fake timers tells a thread why it is refused": {
+    "one.test.js": `
+      import { expect, jest, test, vi } from "bun:test";
+      import { vi as vitest } from "vitest";
+      const calls = [${["jest", "vi", "vitest"].flatMap(api => callsOfFakeTimers.map(call => `['${api}.${call}', () => ${api}.${call}]`))}];
+      test("calls", async () => {
+        const unexpected = [];
+        for (const start of [() => jest.useFakeTimers(), () => jest.useRealTimers()]) {
+          start();
+          for (const [text, call] of calls) {
+            const error = await new Thread(call).asyncJoin().catch(String);
+            if (error !== "ConcurrentAccessError: Fake timers can only be used on the main thread") unexpected.push([text, error]);
+          }
+        }
+        expect(unexpected).toEqual([]);
+        jest.useFakeTimers({ now: 50_000 });
+        const notRefused = new Thread(async () => [await vi.waitFor(() => 1), vi.isFakeTimers(), +vi.getMockedSystemTime()]);
+        expect(await notRefused.asyncJoin()).toEqual([1, false, 50_000]);
         jest.useRealTimers();
       });`,
   },

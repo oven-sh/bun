@@ -2635,3 +2635,39 @@ describe.concurrent("bunfig [serve.static] cssTarget", () => {
     });
   });
 });
+
+// The macro changes the file after the dev server read it, and before the dev server is done with it.
+test("the dev server loads a file again that changes while it is parsed", async () => {
+  using dir = tempDir("html-change-during-parse", {
+    "index.html": `<!DOCTYPE html><html><head><script type="module" src="./index.js"></script></head></html>`,
+    "index.js": `import { version } from "./lib/version.js"; console.log(version);`,
+    "lib/version.js": `
+      import { change } from "../change.js" with { type: "macro" };
+      export const version = "version " + change();
+    `,
+    "change.js": `
+      import { statSync, writeFileSync } from "node:fs";
+      import { join } from "node:path";
+      export function change() {
+        const path = join(import.meta.dir, "lib", "version.js");
+        writeFileSync(path, 'export const version = "version 2";'.padEnd(statSync(path).size), { flag: "r+" });
+        return "1";
+      }
+    `,
+    "serve.js": `
+      import index from "./index.html";
+      const server = Bun.serve({ port: 0, development: true, routes: { "/": index } });
+      let script = "";
+      while (!script.includes('"version 2"')) {
+        await Bun.sleep(10);
+        const [, src] = (await (await fetch(server.url)).text()).match(/src="([^"]+)"/);
+        script = await (await fetch(new URL(src, server.url))).text();
+      }
+      console.log("version 2");
+      process.exit(0);
+    `,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "serve.js"], env: bunEnv, cwd: String(dir), stderr: "inherit" });
+  expect(await proc.stdout.text()).toBe("version 2\n");
+  expect(await proc.exited).toBe(0);
+});

@@ -5292,7 +5292,7 @@ pub mod bv2_impl {
             namespace == b"file" && bun_paths::is_absolute(path) && self.should_add_watcher(path)
         }
 
-        fn should_add_watcher(&self, path: &[u8]) -> bool {
+        pub(crate) fn should_add_watcher(&self, path: &[u8]) -> bool {
             if self.dev_server.is_some() {
                 strings::index_of(path, b"/node_modules/").is_none()
                     && !(cfg!(windows) && strings::contains(path, bun_paths::NODE_MODULES_NEEDLE))

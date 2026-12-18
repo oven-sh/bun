@@ -1466,6 +1466,13 @@ pub mod parse_worker {
                     }
                 }
 
+                // Before the read, so that a change during it is an event too.
+                if let Some(watcher) = &ctx.bun_watcher
+                    && ctx.should_add_watcher(file_path.text)
+                {
+                    let _ = watcher.add_file_by_path_slow(file_path.text);
+                }
+
                 // Always read into the worker arena: it is pinned for the
                 // entire bundle pass (freed only with the pool, which follows
                 // `BundleV2::drop`, after `process_files_to_copy`

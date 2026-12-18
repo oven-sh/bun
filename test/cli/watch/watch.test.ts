@@ -895,3 +895,39 @@ it.skipIf(!isLinux)("watcher opens the watched directory and files with O_CLOEXE
     "/main.ts": [O_CLOEXEC],
   });
 });
+
+// The macro changes the file after the build read it, and before the build is done with it.
+// Windows may refuse to put another file in the place of one that is being read.
+it.each(isWindows ? ["written"] : ["written", "replaced"])(
+  "bun build --watch builds again when a file is %s while it is parsed",
+  async how => {
+    using dir = tempDir("watch-build-change-during-parse", {
+      "entry.js": `
+        import { change } from "./change.js" with { type: "macro" };
+        console.log("version " + change());
+      `,
+      "next.js": `console.log("version 2");`,
+      "change.js": `
+        import { readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+        import { join } from "node:path";
+        export function change() {
+          const [path, next] = ["entry.js", "next.js"].map(name => join(import.meta.dir, name));
+          if (${how === "replaced"}) renameSync(next, path);
+          else writeFileSync(path, readFileSync(next, "utf8").padEnd(statSync(path).size), { flag: "r+" });
+          return "1";
+        }
+      `,
+    });
+    watchee = spawn({
+      cwd: String(dir),
+      cmd: [bunExe(), "build", "--watch", "--no-clear-screen", "entry.js"],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+    const stdout = stdoutWaiter(watchee as Subprocess<"ignore", "pipe", any>);
+    await stdout.waitFor("version 2");
+    expect(stdout.output()).toContain("version 2");
+  },
+);

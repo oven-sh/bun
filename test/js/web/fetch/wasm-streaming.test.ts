@@ -352,10 +352,15 @@ describe.each(["compileStreaming", "instantiateStreaming"] as const)(
             { headers: wasmHeaders },
           ),
       });
-      const controller = new AbortController();
-      const response = await fetch(server.url, { signal: controller.signal });
-      controller.abort(reason);
-      return { response, [Symbol.asyncDispose]: () => server.stop(true) };
+      try {
+        const controller = new AbortController();
+        const response = await fetch(server.url, { signal: controller.signal });
+        controller.abort(reason);
+        return { response, [Symbol.asyncDispose]: () => server.stop(true) };
+      } catch (error) {
+        await server.stop(true);
+        throw error;
+      }
     }
 
     test.each(runners)(

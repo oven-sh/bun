@@ -1865,7 +1865,8 @@ pub mod bv2_impl {
                 // instead of "./chunk-abc.js"). Relative paths break when the HTML is
                 // served from a nested route like "/foo/".
                 ct.options.public_path = b"/".to_vec().into_boxed_slice();
-                crate::defines::narrow_compile_defines(&mut ct.options.define);
+                let define = std::sync::Arc::make_mut(&mut ct.options.define);
+                crate::defines::narrow_compile_defines(define);
             }
 
             // `Box` (global mimalloc heap) so `Drop` runs on the

@@ -1161,7 +1161,8 @@ pub struct BundleOptions<'a> {
     pub no_bundle_trivia: bun_ast::trivia::TriviaOptions,
     pub footer: Cow<'static, [u8]>,
     pub banner: Cow<'static, [u8]>,
-    pub define: Box<defines::Define>,
+    /// Shared with the options of the workers.
+    pub define: std::sync::Arc<defines::Define>,
     pub drop: Box<[Box<[u8]>]>,
     pub drop_labels: Box<[Box<[u8]>]>,
     /// Set of enabled feature flags for dead-code elimination via `import { feature } from "bun:bundle"`.
@@ -1430,7 +1431,7 @@ impl<'a> BundleOptions<'a> {
             no_bundle_trivia: self.no_bundle_trivia,
             footer: self.footer.clone(),
             banner: self.banner.clone(),
-            define: self.define.clone(),
+            define: std::sync::Arc::clone(&self.define),
             drop: self.drop.clone(),
             drop_labels: self.drop_labels.clone(),
             bundler_feature_flags: self
@@ -1669,7 +1670,7 @@ impl<'a> BundleOptions<'a> {
             None if self.production => Some(b"production"),
             node_env => node_env,
         };
-        self.define = defines_from_transform_options(
+        let mut define = defines_from_transform_options(
             log,
             self.transform_options.define.as_ref(),
             self.target,
@@ -1682,18 +1683,19 @@ impl<'a> BundleOptions<'a> {
             self.dead_code_elimination && self.minify_syntax,
             arena,
         )?;
-        self.define.drop_labels.clone_from(&self.drop_labels);
+        define.drop_labels.clone_from(&self.drop_labels);
         for ext in (self.transform_options.loaders.iter()).flat_map(|it| &it.extensions) {
             if (self.loaders.get(&**ext)).is_some_and(|it| it.is_data() || it.is_javascript_like())
             {
-                let seed = self.define.user_hash.unwrap_or(0);
-                self.define.user_hash = Some(bun_wyhash::hash_with_seed(seed, ext));
-                self.define.parsed_extensions.push(ext.clone());
+                let seed = define.user_hash.unwrap_or(0);
+                define.user_hash = Some(bun_wyhash::hash_with_seed(seed, ext));
+                define.parsed_extensions.push(ext.clone());
             }
         }
         if self.compile_mode.is_standalone_html() {
-            defines::narrow_compile_defines(&mut self.define);
+            defines::narrow_compile_defines(&mut define);
         }
+        self.define = define.into();
         self.defines_loaded = true;
         Ok(())
     }
@@ -1737,7 +1739,7 @@ impl<'a> BundleOptions<'a> {
             banner: Cow::Borrowed(b""),
             // `define` is filled by `load_defines` later;
             // initialize empty so the struct is well-formed before `load_defines` runs.
-            define: Box::new(defines::Define::default()),
+            define: std::sync::Arc::default(),
             loaders,
             output_dir: Box::from(transform.output_dir.as_deref().unwrap_or(b"out")),
             target,

@@ -118,8 +118,9 @@ impl Framework {
         }
         out.configure_defines()?;
 
+        let define = std::sync::Arc::make_mut(&mut out.options.define);
         add_import_meta_defines(
-            &mut out.options.define,
+            define,
             mode,
             match renderer {
                 Graph::Client => Side::Client,
@@ -139,12 +140,7 @@ impl Framework {
                 .iter()
                 .zip(bundler_options.define.values.iter())
             {
-                insert_define(
-                    &mut out.options.define,
-                    k,
-                    parse_define_expr(v, log, arena)?,
-                    log,
-                );
+                insert_define(define, k, parse_define_expr(v, log, arena)?, log);
             }
         }
 

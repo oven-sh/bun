@@ -223,8 +223,9 @@ JSC::EncodedJSValue createRejectedPromiseWithTypeError(JSC::JSGlobalObject& lexi
 void fulfillPromiseWithArrayBuffer(Ref<DeferredPromise>&& promise, ArrayBuffer* arrayBuffer)
 {
     if (!arrayBuffer) {
-        JSC::JSLockHolder lock(promise->globalObject());
-        promise->reject<IDLAny>(createOutOfMemoryError(promise->globalObject()));
+        promise->rejectWithCallback([](JSDOMGlobalObject& globalObject) {
+            return createOutOfMemoryError(&globalObject);
+        });
         return;
     }
     promise->resolve<IDLInterface<ArrayBuffer>>(*arrayBuffer);

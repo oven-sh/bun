@@ -303,6 +303,21 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
       expect(actual).toEqual(expected);
     });
 
+    it("also from a clone of its blob", async () => {
+      using dir = tempDir("bun-file-cloned", {});
+      const path = join(String(dir), "source");
+      writeFileSync(path, Buffer.alloc(3000, "a"));
+      const file = Bun.file(path);
+      expect(file.size).toBe(3000);
+      appendFileSync(path, Buffer.alloc(3000, "b"));
+      const blob = await new Response(file.stream()).blob();
+      expect(blob.size).toBe(3000);
+      const target = join(String(dir), "target");
+      expect(await Bun.write(target, blob)).toBe(6000);
+      expect(await Bun.write(target, structuredClone(blob))).toBe(6000);
+      expect(await Bun.write(target, structuredClone(file.slice(10, 20)))).toBe(10);
+    });
+
     it("also a file onto itself", async () => {
       using dir = tempDir("bun-file-itself", {});
       const path = join(String(dir), "source");

@@ -1245,19 +1245,24 @@ impl BlobExt for Blob {
             return Ok(Blob::default().into_js(global_this));
         }
 
-        let size_i64 = i64::try_from(self.size.get()).unwrap_or(i64::MAX);
-
-        // If the optional start parameter is not used as a parameter, let relativeStart be 0.
-        let mut relative_start: i64 = 0;
-        // If the optional end parameter is not used, let relativeEnd be size.
-        let mut relative_end: i64 = size_i64;
-
         // A string in place of `start` or `end` is the content type.
         let (start, end, content_type) = match (start.to_js(), end.to_js(), content_type.to_js()) {
             (start, _, _) if start.is_string() => (JSValue::UNDEFINED, JSValue::UNDEFINED, start),
             (start, end, _) if end.is_string() => (start, JSValue::UNDEFINED, end),
             args => args,
         };
+
+        let is_negative = |index: JSValue| index.is_number() && index.to_int64() < 0;
+        let size = match is_negative(start) || is_negative(end) {
+            true => size_on_disk(self),
+            false => None,
+        };
+        let size_i64 = i64::try_from(size.unwrap_or_else(|| self.size.get())).unwrap_or(i64::MAX);
+
+        // If the optional start parameter is not used as a parameter, let relativeStart be 0.
+        let mut relative_start: i64 = 0;
+        // If the optional end parameter is not used, let relativeEnd be size.
+        let mut relative_end: i64 = size_i64;
 
         if start.is_number() {
             let start = start.to_int64();
@@ -1285,6 +1290,15 @@ impl BlobExt for Blob {
             if is_valid_blob_type(slice) {
                 blob_content_type = BlobContentType::from_script(slice);
             }
+        }
+
+        // What the file holds tells an empty slice from a whole file that wasn't there yet: `part_of_file`.
+        if relative_end <= relative_start
+            && let Some(store) = self.store.get()
+            && let store::Data::File(file) = &store.data
+            && file.seekable().is_none()
+        {
+            resolve_file_stat(file);
         }
 
         Ok(self.get_slice_from(global_this, relative_start, relative_end, blob_content_type))
@@ -3078,12 +3092,14 @@ pub(crate) fn write_file_with_source_destination(
     }
     // If this is file <> file, we can just copy the file
     else if destination_type == store::DataTag::File && source_type == store::DataTag::File {
+        let (offset, length) = part_of_file(source_blob, source_store.data.as_file());
+        // A slice of the destination limits what is written.
+        let (_, limit) = part_of_file(destination_blob, destination_store.data.as_file());
         return Ok(CopyFile::create(
             destination_store,
             source_store,
-            #[cfg(not(windows))]
-            destination_blob.offset.get(),
-            destination_blob.size.get(),
+            offset,
+            length.min(limit),
             cx,
             options.mkdirp_if_not_exists.unwrap_or(true),
             options.mode,
@@ -4356,16 +4372,50 @@ fn window_size(current: SizeType, available: SizeType) -> SizeType {
     }
 }
 
-/// resolve file stat like size, last_modified
-fn resolve_file_stat(file: &store::File) {
-    let stat = match &file.pathlike {
+/// Where `blob` starts in `file`, and how much of it there is: `MAX_SIZE` for the whole file. The `size` of that is what the file
+/// had when somebody asked for it, or 0 if there was no file yet, and it may have changed.
+fn part_of_file(blob: &Blob, file: &store::File) -> (SizeType, SizeType) {
+    let (offset, size) = (blob.offset.get(), blob.size.get());
+    let had_whole_size = match file.seekable() {
+        None => size == 0,
+        Some(_) => size >= file.max_size(),
+    };
+    match offset == 0 && had_whole_size {
+        true => (0, MAX_SIZE),
+        false => (offset, size),
+    }
+}
+
+/// The end that a negative index of `slice` counts from, if `blob` is a file on disk with a size.
+fn size_on_disk(blob: &Blob) -> Option<SizeType> {
+    let store::Data::File(file) = &blob.store.get().as_ref()?.data else {
+        return None;
+    };
+    let size = size_of_regular_file(&stat_file(file).ok()?)?;
+    Some(window_size(
+        blob.size.get(),
+        size.saturating_sub(blob.offset.get()),
+    ))
+}
+
+fn stat_file(file: &store::File) -> bun_sys::Result<bun_sys::Stat> {
+    match &file.pathlike {
         PathOrFileDescriptor::Path(path) => {
             bun_sys::stat(path.slice_z(&mut bun_paths::Path::new()))
         }
         PathOrFileDescriptor::Fd(fd) => bun_sys::fstat(*fd),
-    };
+    }
+}
+
+/// Some systems report the unread bytes of a pipe as its size.
+fn size_of_regular_file(stat: &bun_sys::Stat) -> Option<SizeType> {
+    bun_sys::S::ISREG(stat.st_mode as _).then(|| stat.st_size.max(0) as SizeType)
+}
+
+/// resolve file stat like size, last_modified
+fn resolve_file_stat(file: &store::File) {
     // the file may not exist yet. That's okay.
-    let Ok(stat) = stat else { return };
+    let Ok(stat) = stat_file(file) else { return };
     let max_size = if bun_sys::S::ISREG(stat.st_mode as _) || stat.st_size > 0 {
         ((stat.st_size.max(0)) as u64) as SizeType
     } else {

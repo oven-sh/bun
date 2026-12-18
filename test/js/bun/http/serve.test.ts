@@ -2993,10 +2993,30 @@ describe("should support Content-Range with Bun.file()", () => {
     });
   }
 
+  // A negative index of slice() counts from the end: https://w3c.github.io/FileAPI/#slice-blob
+  const rangesFromEnd = [
+    [-(full.byteLength / 2) | 0, Infinity], // Was empty up to Bun 1.5.
+    [-10, -5],
+    [-1, full.byteLength],
+    [-full.byteLength - 5, 20],
+  ];
+
+  for (const [start, end] of rangesFromEnd) {
+    it(`range from the end: ${start} - ${end}`, async () => {
+      await getServer(async server => {
+        const response = await fetch(`${server.url.origin}/?start=${start}&end=${end}`);
+        const expected = full.slice(start, end);
+        const first = Math.max(full.byteLength + start, 0);
+        expect(new Uint8Array(await response.arrayBuffer())).toEqual(expected);
+        expect(response.status).toBe(206);
+        expect(response.headers.get("Content-Range")).toBe(`bytes ${first}-${first + expected.byteLength - 1}/*`);
+      });
+    });
+  }
+
   const badRanges = [
     [10, NaN],
     [10, -Infinity],
-    [-(full.byteLength / 2) | 0, Infinity],
     [-(full.byteLength / 2) | 0, -Infinity],
     [full.byteLength + 100, full.byteLength],
     [full.byteLength + 100, full.byteLength + 100],

@@ -7308,9 +7308,9 @@ declare module "bun" {
   interface PluginMessage {
     text?: string;
     /**
-     * Used when there is no `text`, as in an `Error`
+     * Used when it is a string and there is no `text`, as in an `Error`
      */
-    message?: string;
+    message?: unknown;
     location?: PluginMessageLocation | null;
     notes?: { text?: string; location?: PluginMessageLocation | null }[];
   }

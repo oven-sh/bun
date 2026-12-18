@@ -130,6 +130,8 @@ declare const compiled: { contents: string; warnings: { code: string; message: s
 builder
   .onLoad({ filter: /a/ }, () => compiled)
   .onLoad({ filter: /b/ }, () => ({ contents: "", warnings: ["a"], errors: [new Error("b")] }));
+declare const diagnostics: { text: string; message: string | null }[];
+builder.onLoad({ filter: /a/ }, () => ({ contents: "", warnings: diagnostics }));
 declare const loadResult: Bun.OnLoadResultSourceCode;
 loadResult.warnings?.push({ text: "a" });
 builder.resolve("a", { kind: "entry-point" }).then(({ errors }) => errors.map(error => error.text));

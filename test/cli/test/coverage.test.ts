@@ -1680,7 +1680,9 @@ f(1);
   const row = (stdout + stderr).split("\n").find(line => line.trim().startsWith(file));
   expect(row?.split("|").map(cell => cell.trim())).toEqual([file, "100.00", "75.00", "3"]);
   const lcov = readFileSync(path.join(String(dir), "coverage", "lcov.info"), "utf-8");
-  expect(lcov.split("end_of_record").find(record => record.includes(`SF:${file}\n`))).toContain("DA:3,0\nDA:5,1\nLF:4\nLH:3");
+  expect(lcov.split("end_of_record").find(record => record.includes(`SF:${file}\n`))).toContain(
+    "DA:3,0\nDA:5,1\nLF:4\nLH:3",
+  );
   // Below the threshold.
   expect(exitCode).toBe(1);
 });

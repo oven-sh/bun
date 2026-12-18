@@ -206,7 +206,9 @@ globalThis.fail = isWrong => {
   });
 
   test.concurrent.each([[[]], [["--isolate"]]])("in test files: bun test %j", async flags => {
-    const loads = (body: string) => `${requires} import { expect, test } from "bun:test"; const file = "./file.cjs"; ${line}
+    const loads = (
+      body: string,
+    ) => `${requires} import { expect, test } from "bun:test"; const file = "./file.cjs"; ${line}
       test("loads", async () => { ${body} expect(line()).toBe("5"); });`;
     const { stderr, exitCode } = await run(
       {

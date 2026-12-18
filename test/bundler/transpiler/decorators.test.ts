@@ -897,6 +897,26 @@ describe("members of a decorated class", () => {
     expect(classes.map(A => Object.keys(new A())[0][0])).toEqual(["a", "b"]);
   });
 
+  test("the computed key of a decorated field is evaluated once if it is null or undefined", () => {
+    let count = 0;
+    const key = value => {
+      count++;
+      return value;
+    };
+    const keys = [];
+    const note = (_target, property) => void keys.push(property);
+    class A {
+      @note [key(undefined)] = 1;
+      @note [key(null)] = 2;
+    }
+    expect([new A(), new A()].map(instance => Object.entries(instance))).toEqual([
+      [["undefined", 1], ["null", 2]],
+      [["undefined", 1], ["null", 2]],
+    ]);
+    expect(keys.map(String)).toEqual(["undefined", "null"]);
+    expect(count).toBe(2);
+  });
+
   test("the computed key of a decorated method can be a symbol or a number", () => {
     const symbol = Symbol("key");
     const two = 2;

@@ -857,14 +857,15 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             || p.is_symbol_instance(&key)
     }
 
-    /// `_computedKey ??= key`: an instance can be made before the decorators of the class run.
+    /// `(_computedKey ??= [key])[0]`: an instance can be made before the decorators of the class run, and the key can be
+    /// null or undefined.
     fn evaluate_once(p: &mut P<'a, '_, TYPESCRIPT>, ref_: Ref, key: Expr) -> Expr {
         let assignment = E::Binary {
             op: js_ast::OpCode::BinNullishCoalescingAssign,
             left: Self::use_ref(p, ref_, key.loc),
-            right: key,
+            right: array(&[key], key.loc),
         };
-        Expr::init(assignment, key.loc)
+        member(Expr::init(assignment, key.loc), number(0, key.loc))
     }
 
     fn append_to_computed_property_chain(&mut self, expr: Expr) {

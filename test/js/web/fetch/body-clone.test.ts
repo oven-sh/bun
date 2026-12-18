@@ -2018,24 +2018,28 @@ describe("the GC counts the bytes that a Blob, a Request and a Response hold onc
       // thread reported them again for a slice that it made after the other thread made one.
       expect(result).toEqual({ collected: true, made: 256, madeInTurns: 256 });
     });
-    // A store keeps the first 63 heaps of a process in one word, and the later ones in a list.
-    test("each of two threads that a process made after 63 others reports the allocation once", async () => {
-      const made = await measure({
-        script: `const spare = URL.createObjectURL(new Blob(["postMessage(1)"], { type: "text/javascript" }));
-        await Promise.all(times(64, () => new Promise((resolve, reject) => {
-          const worker = new Worker(spare);
-          worker.onmessage = () => resolve(worker.terminate());
-          worker.onerror = event => reject(new Error(event.message));
-        })));
-        const urls = times(3, () => URL.createObjectURL(new Blob([bytes()])));
+
+    // The same for two threads that both got the bytes from a third.
+    test("each of two threads reports the allocation of bytes that came from a third, once", async () => {
+      const result = await measure({
+        script: `const urls = times(3, () => URL.createObjectURL(new Blob([bytes()])));
         // Which of the two threads makes the next slice.
         const turn = new Int32Array(new SharedArrayBuffer(4));
         const source = URL.createObjectURL(new Blob([\`
           const { heapStats } = require("bun:jsc");
           const { resolveObjectURL } = require("node:buffer");
           const live = () => heapStats().objectTypeCounts.Blob ?? 0;
+          Bun.gc(true);
+          for (let i = 0; i < 64; i++) new Blob(["small"]);
+          const before = live();
+          const blobs = \${JSON.stringify(urls)}.map(url => resolveObjectURL(url));
+          // Other threads mark, and the collection ends at an allocation of this one.
+          for (let i = 0; i < 300 && live() >= before; i++) {
+            Bun.sleepSync(10);
+            new Blob(["small"]);
+          }
+          const collected = live() < before;
           onmessage = ({ data: { turn, mine } }) => {
-            const blobs = \${JSON.stringify(urls)}.map(url => resolveObjectURL(url));
             Bun.gc(true);
             const count = live();
             for (let i = 0; i < 256; i++) {
@@ -2047,17 +2051,20 @@ describe("the GC counts the bytes that a Blob, a Request and a Response hold onc
             }
             postMessage(live() - count);
           };
+          postMessage(collected);
         \`], { type: "text/javascript" }));
-        const made = await Promise.all([0, 1].map(mine => new Promise((resolve, reject) => {
-          const worker = new Worker(source);
+        const workers = times(2, () => new Worker(source));
+        const next = () => Promise.all(workers.map(worker => new Promise((resolve, reject) => {
           worker.onmessage = event => resolve(event.data);
           worker.onerror = event => reject(new Error(event.message));
-          worker.postMessage({ turn, mine });
         })));
-        console.log(JSON.stringify(made));
+        // The turns start once both threads have the bytes.
+        const collected = await next();
+        workers.forEach((worker, mine) => worker.postMessage({ turn, mine }));
+        console.log(JSON.stringify({ collected, madeInTurns: await next() }));
         process.exit(0);`,
       });
-      expect(made).toEqual([256, 256]);
+      expect(result).toEqual({ collected: [true, true], madeInTurns: [256, 256] });
     });
   });
 

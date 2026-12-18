@@ -584,10 +584,10 @@ pub mod store {
         ref_count: bun_ptr::ThreadSafeRefCount<Store>,
         pub is_all_ascii: IsAllAscii,
         gc_key: crate::bindgen::SharedPayloadKey,
-        /// The heaps that a JS object has reported the bytes to as allocated: a bit for each `HeapId` below 64.
+        /// The first heap that a JS object reported the bytes to as allocated. 0 for none.
         heard_by: AtomicU64,
-        /// The other heaps that one has reported them to. A process has such a heap once it has made 63 VMs.
-        heard_by_late: bun_core::Mutex<Vec<u64>>,
+        /// The other heaps: those of the threads that got the store from the first one.
+        heard_by_others: bun_core::Mutex<Vec<u64>>,
     }
 
     /// Tri-state "are the bytes all ASCII", learned lazily by whichever
@@ -921,7 +921,7 @@ pub mod store {
                 is_all_ascii: IsAllAscii::default(),
                 gc_key: Default::default(),
                 heard_by: AtomicU64::new(0),
-                heard_by_late: bun_core::Mutex::new(Vec::new()),
+                heard_by_others: bun_core::Mutex::new(Vec::new()),
             }
         }
 
@@ -965,21 +965,20 @@ pub mod store {
         /// True for the first JS object of `heap` to hold the store, and for no other: that heap has not heard of
         /// the bytes.
         pub(super) fn claim(&self, heap: crate::bindgen::HeapId) -> bool {
+            use core::sync::atomic::Ordering::SeqCst;
             let id = heap.get();
-            if id < 64 {
-                let bit = 1 << id;
-                return self
-                    .heard_by
-                    .fetch_or(bit, core::sync::atomic::Ordering::SeqCst)
-                    & bit
-                    == 0;
+            match self.heard_by.compare_exchange(0, id, SeqCst, SeqCst) {
+                Ok(_) => true,
+                Err(first) if first == id => false,
+                Err(_) => {
+                    let mut others = self.heard_by_others.lock();
+                    let is_new = !others.contains(&id);
+                    if is_new {
+                        others.push(id);
+                    }
+                    is_new
+                }
             }
-            let mut late = self.heard_by_late.lock();
-            let is_first = !late.contains(&id);
-            if is_first {
-                late.push(id);
-            }
-            is_first
         }
 
         pub(super) fn gc_key(&self) -> &crate::bindgen::SharedPayloadKey {

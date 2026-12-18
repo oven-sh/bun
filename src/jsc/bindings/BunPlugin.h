@@ -466,4 +466,6 @@ void evictModuleThatNothingFetches(Zig::GlobalObject*, const JSC::Identifier& ke
 // The running test file is about to import or require this key. Call it only if `testFile` is over 1. It may evict the module, but runs no script.
 void willLoadForTestFile(Zig::GlobalObject*, const String& key);
 JSC::Structure* createModuleMockStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSValue prototype);
+// The name of the module that the loader makes of the file.
+String pathAndQueryOfFileURL(const URL&);
 }

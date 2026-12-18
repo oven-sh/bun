@@ -49,6 +49,7 @@
 #include "CodeGenerationFromStrings.h"
 #include "JSCommonJSModule.h"
 #include "ModuleGraph.h"
+#include "IsolatedModuleCache.h"
 #include "ModuleLoader.h"
 #include "PathInlines.h"
 #include "isBuiltinModule.h"
@@ -474,12 +475,12 @@ JSC::JSObject* BunPlugin::Group::find(JSC::JSGlobalObject* globalObject, String&
     return nullptr;
 }
 
-// fileSystemPath() returns null if a percent escape in the specifier doesn't decode to UTF-8. Retry with every "%" escaped.
-static String relativeSpecifierToFileSystemPath(const URL& base, const String& specifier)
+// pathAndQueryOfFileURL() returns null if a percent escape in the specifier doesn't decode to UTF-8. Retry with every "%" escaped.
+static String relativeSpecifierToPathAndQuery(const URL& base, const String& specifier)
 {
-    String path = URL(base, specifier).fileSystemPath();
+    String path = Bun::pathAndQueryOfFileURL(URL(base, specifier));
     if (path.isNull()) [[unlikely]]
-        path = URL(base, makeStringByReplacingAll(specifier, "%"_s, "%25"_s)).fileSystemPath();
+        path = Bun::pathAndQueryOfFileURL(URL(base, makeStringByReplacingAll(specifier, "%"_s, "%25"_s)));
     return path;
 }
 
@@ -4350,6 +4351,8 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
             requirersOfOriginals.append(*file);
     }
 #endif
+    if (evict.all)
+        Bun::IsolatedModuleCache::didUnloadAllModules(vm);
     HashSet<JSC::JSPromise*> awaited;
     WTF::ListHashSet<String> stay;
     for (auto& key : keys) {
@@ -4360,9 +4363,9 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
         }
         bool leavesRegistry = !staysInRegistry.contains(key), leavesRequireCache = !staysInRequireCache.contains(key);
         plugins.importersThatRanBeforeMock.remove(key);
-        if (leavesRegistry && leavesRequireCache) {
+        if (leavesRegistry && leavesRequireCache)
             plugins.forgetThatRanBeforeMock(key);
-        }
+        Bun::IsolatedModuleCache::didUnloadModule(vm, key);
 #if ENABLE(AOT)
         // A compiled test file that required a mock which isn't compiled.
         if (auto file = leavesRequireCache && vm.hasCompiledCode() && !evict.all ? Bun::compiledModuleForPath(key) : std::nullopt)
@@ -4991,7 +4994,7 @@ __attribute__((minsize)) static bool resolveModuleMockSpecifier(Zig::GlobalObjec
             scope.throwException(globalObject, JSC::createTypeError(globalObject, "Invalid \"file:\" URL"_s));
             return false;
         }
-        specifier = path;
+        specifier = Bun::pathAndQueryOfFileURL(fileURL);
         specifierString = jsString(vm, specifier);
 #if ENABLE(AOT)
         // A compiled importer that uses this name is linked to the file, so it gets the mock.
@@ -5044,7 +5047,7 @@ __attribute__((minsize)) static bool resolveModuleMockSpecifier(Zig::GlobalObjec
     auto relativeURL = URL(url, specifier);
     if (!relativeURL.isValid())
         return false;
-    specifier = relativeURL.protocolIsFile() ? relativeSpecifierToFileSystemPath(url, specifier) : relativeURL.string();
+    specifier = relativeURL.protocolIsFile() ? relativeSpecifierToPathAndQuery(url, specifier) : relativeURL.string();
     specifierString = jsString(vm, specifier);
     return true;
 }
@@ -9444,7 +9447,7 @@ std::optional<String> BunPlugin::OnLoad::resolveVirtualModule(const String& path
         if (path.startsWith("./"_s) || path.startsWith(".."_s)) {
             auto url = WTF::URL::fileURLWithFileSystemPath(from);
             ASSERT(url.isValid());
-            joinedPath = relativeSpecifierToFileSystemPath(url, path);
+            joinedPath = relativeSpecifierToPathAndQuery(url, path);
         }
 
         return virtualModules->contains(joinedPath) ? std::optional<String> { joinedPath } : std::nullopt;
@@ -9898,6 +9901,12 @@ extern "C" bool Bun__hasOnLoad(Zig::GlobalObject* globalObject, const BunString*
 }
 
 namespace Bun {
+
+String pathAndQueryOfFileURL(const URL& url)
+{
+    String path = url.fileSystemPath();
+    return path.isNull() || url.query().isEmpty() ? path : makeString(path, url.queryWithLeadingQuestionMark());
+}
 
 #if ENABLE(AOT)
 void willDeleteEntryOfModuleMock(Zig::GlobalObject* globalObject, const String& key)

@@ -4058,3 +4058,88 @@ test.concurrent(
     expect(exitCode).toBe(0);
   },
 );
+
+describe.concurrent("require.resolve() of a package that the bundle also imports", () => {
+  const files = {
+    "app.js": `console.log(JSON.stringify(require("tool")));`,
+    "node_modules/tool/index.js": `
+      const names = [require("nested"), require("shadowed"), require("hoisted")];
+      module.exports = { names, nested: require.resolve("nested"), shadowed: require.resolve("shadowed"), hoisted: require.resolve("hoisted") };
+    `,
+    "node_modules/tool/node_modules/nested/index.js": `module.exports = "nested";`,
+    "node_modules/tool/node_modules/shadowed/index.js": `module.exports = "shadowed by tool";`,
+    "node_modules/shadowed/index.js": `module.exports = "shadowed";`,
+    "node_modules/hoisted/index.js": `module.exports = "hoisted";`,
+  };
+  const packages = (root: string) => ({
+    names: ["nested", "shadowed by tool", "hoisted"],
+    nested: join(root, "node_modules", "tool", "node_modules", "nested", "index.js"),
+    shadowed: join(root, "node_modules", "tool", "node_modules", "shadowed", "index.js"),
+    hoisted: join(root, "node_modules", "hoisted", "index.js"),
+  });
+  const run = async (cmd: string[], cwd: string) => {
+    await using proc = Bun.spawn({ cmd, cwd, env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  };
+  const bareNames = (source: string) => [...source.matchAll(/\.resolve\("(\w+)"\)/g)].map(match => match[1]);
+  const expectPackages = async (cmd: string[], cwd: string, root: string) => {
+    const { stdout, stderr, exitCode } = await run(cmd, cwd);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual(packages(root));
+    expect(exitCode).toBe(0);
+  };
+
+  test.each(["bun", "node"] as const)("keeps a name that the output finds (--target=%s)", async target => {
+    using dir = tempDir("require-resolve-outdir", files);
+    const root = String(dir);
+    const { outputs } = await Bun.build({
+      entrypoints: [join(root, "app.js")],
+      outdir: join(root, "not", "there", "yet"),
+      target,
+    });
+    expect(bareNames(await outputs[0].text())).toEqual(["hoisted"]);
+    await expectPackages([bunExe(), outputs[0].path], root, root);
+  });
+
+  test.each([
+    ["--outfile", ["--outfile", "out/app.js"], ["hoisted"]],
+    ["stdout", [], ["hoisted"]],
+    ["--outfile in a folder with packages of its own", ["--outfile", "other/app.js"], []],
+  ])("bun build: %s", async (_, args, expected) => {
+    using dir = tempDir("require-resolve-outfile", {
+      ...files,
+      "other/node_modules/hoisted/index.js": `module.exports = "other";`,
+    });
+    const root = String(dir);
+    const build = await run([bunExe(), "build", "app.js", "--target=bun", ...args], root);
+    expect(build.stderr).toBe("");
+    const output = join(root, args[1] ?? "app.out.js");
+    if (args.length === 0) writeFileSync(output, build.stdout);
+    expect(bareNames(readFileSync(output, "utf8"))).toEqual(expected);
+    await expectPackages([bunExe(), output], root, root);
+  });
+
+  test("gives the path where the output is in another project, also through a link", async () => {
+    using dir = tempDir("require-resolve-elsewhere", files);
+    using elsewhere = tempDir("require-resolve-elsewhere-out", {});
+    const root = String(dir);
+    symlinkSync(String(elsewhere), join(root, "link"), "junction");
+    for (const outdir of [String(elsewhere), join(root, "link")]) {
+      const { outputs } = await Bun.build({ entrypoints: [join(root, "app.js")], outdir, target: "bun" });
+      expect(bareNames(await outputs[0].text())).toEqual([]);
+      await expectPackages([bunExe(), outputs[0].path], root, root);
+    }
+  });
+
+  test("gives the path in an executable, which can be started anywhere", async () => {
+    using dir = tempDir("require-resolve-executable", files);
+    using elsewhere = tempDir("require-resolve-executable-cwd", {});
+    const root = String(dir);
+    const { outputs } = await Bun.build({
+      entrypoints: [join(root, "app.js")],
+      compile: { outfile: join(root, "app") },
+    });
+    await expectPackages([outputs[0].path], String(elsewhere), root);
+  });
+});

@@ -2162,7 +2162,8 @@ pub mod bv2_impl {
         /// to, or its specifier.
         ///
         /// An entry point keeps its specifier where that finds its output. So does a package that the
-        /// bundle also imports: its path is only good on this machine.
+        /// bundle also imports, where the output finds the same file by that name: its path is only
+        /// good on this machine.
         ///
         /// This must not depend on which file was parsed first. Once a file that only redirects
         /// (`module.exports = require("./lib")`) is parsed, imports of it get the index of its target.
@@ -2227,16 +2228,39 @@ pub mod bv2_impl {
                     && (is_executable || matches!(extension, b"" | b".js" | b".css" | b".html"))
             };
             let mut keep_specifier: Vec<(usize, usize)> = Vec::new();
+            let mut package_specifiers: Vec<(usize, usize)> = Vec::new();
             for (index, records) in import_records.iter().enumerate() {
                 for (i, record) in records.as_slice().iter().enumerate() {
-                    if record.kind == ImportKind::RequireResolve
-                        && !record.original_path.is_empty()
-                        && let Some(target) = target_of(record)
-                        && ((entry_points.contains(record.path.text)
-                            && specifier_finds_output(index, record.original_path))
-                            || (imported.is_set(target)
-                                && record.path.is_node_module()
-                                && is_package_path(record.original_path)))
+                    if record.kind != ImportKind::RequireResolve || record.original_path.is_empty()
+                    {
+                        continue;
+                    }
+                    let Some(target) = target_of(record) else {
+                        continue;
+                    };
+                    if entry_points.contains(record.path.text)
+                        && specifier_finds_output(index, record.original_path)
+                    {
+                        keep_specifier.push((index, i));
+                    } else if imported.is_set(target)
+                        && record.path.is_node_module()
+                        && is_package_path(record.original_path)
+                    {
+                        package_specifiers.push((index, i));
+                    }
+                }
+            }
+            // An executable looks for a package from the directory that it is started in.
+            if !package_specifiers.is_empty() && !is_executable {
+                let folder = self.existing_output_folder();
+                for (index, i) in package_specifiers {
+                    let record = &self.graph.ast.items_import_records()[index].as_slice()[i];
+                    let (specifier, path) = (record.original_path, record.path.text);
+                    let target = self.graph.ast.items_target()[index];
+                    let resolver = &mut self.transpiler_for_target(target).resolver;
+                    if resolver
+                        .resolve(&folder, specifier, ImportKind::RequireResolve)
+                        .is_ok_and(|found| found.path_pair.primary.text == path)
                     {
                         keep_specifier.push((index, i));
                     }
@@ -2248,6 +2272,27 @@ pub mod bv2_impl {
                 record.path.text = record.original_path;
             }
             Ok(())
+        }
+
+        /// The folder that the output goes to, or the nearest parent that exists before the build. It is
+        /// the working directory if the output is only returned or printed.
+        fn existing_output_folder(&mut self) -> bun_paths::Path {
+            let cwd = Fs::FileSystem::get().top_level_dir();
+            let folder = self.transpiler.options.destination_dir(false);
+            let mut folder = bun_paths::Path::resolve(&[cwd, folder.unwrap_or(b".")]);
+            // The resolver would remember that a folder is missing, and the build creates it.
+            while !bun_sys::directory_exists_at(bun_sys::Fd::cwd(), &folder).unwrap_or(false)
+                && let Some(parent) = bun_paths::dirname(&folder)
+            {
+                folder = bun_paths::Path::from(parent);
+            }
+            // The output looks for packages from where it really is.
+            match self.transpiler.resolver.read_dir_info_ignore_error(&folder) {
+                Some(dir) if !dir.abs_real_path.is_empty() => {
+                    bun_paths::Path::from(dir.abs_real_path)
+                }
+                _ => folder,
+            }
         }
 
         pub(crate) fn find_reachable_files(&mut self) -> Result<Box<[Index]>, Error> {

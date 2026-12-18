@@ -235,6 +235,8 @@ pub(crate) struct Parser<'a, const GENERAL: bool> {
     pub(crate) function_type_starts: Vec<(u32, u32, bool)>,
     /// See `try_type_arguments_in_expression`. Each entry is the position of a `<` and the context. Sorted.
     pub(crate) not_type_arguments: Vec<(u32, u32)>,
+    /// See `constraint_of_infer_type`. Each entry is the position of an `extends`, the context and `lists`. Sorted.
+    pub(crate) not_infer_constraints: Vec<(u32, u32, u32)>,
     pub(crate) declaration_scan: stmt::DeclarationScan,
     /// The token where `fail` was last called, and its position.
     failed_at: (T, u32),
@@ -836,6 +838,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             not_arrows: Vec::new(),
             function_type_starts: Vec::new(),
             not_type_arguments: Vec::new(),
+            not_infer_constraints: Vec::new(),
             last_nullable_type: (TypeNodeId::NONE, 0),
             speculations: 0,
             has_reported: false,

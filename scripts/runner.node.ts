@@ -2470,12 +2470,25 @@ interface RemappedTrace {
   remap?: string;
 }
 
+/** Bun makes no temporary files in a folder that other users can write to, and tests look into the one that they set. */
+function closeToOtherUsers(folder: string) {
+  // The owner, SYSTEM and Administrators.
+  const rights = ["S-1-3-4", "S-1-5-18", "S-1-5-32-544"].map(sid => `*${sid}:(OI)(CI)F`);
+  const icacls = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
+  const { status, stdout, stderr } = spawnSync(icacls, [folder, "/inheritance:r", "/grant:r", ...rights], {
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  if (status !== 0) console.warn(`${folder} stays open to other users: ${stderr || stdout}`);
+}
+
 async function spawnBun(
   execPath: string,
   { args, cwd, timeout, gracefulTimeout, idleTimeout, env, stdout, stderr }: SpawnBunOptions,
 ): Promise<SpawnBunResult> {
   const path = getCombinedPath(execPath);
   const tmpdirPath = ownTemporaryFolder(mkdtempSync(join(tmpdir(), "buntmp-")));
+  if (isWindows) closeToOtherUsers(tmpdirPath);
   // See test/aot/harness/without-installing-packages.ts.
   mkdirSync(join(tmpdirPath, "node_modules"));
   const { username, homedir } = userInfo();

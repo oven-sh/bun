@@ -337,26 +337,18 @@ pub fn enable(explicit_dir: Option<&[u8]>, portable: Option<bool>) -> EnableResu
     enable_with_dir(dir, portable.unwrap_or_else(portable_from_env))
 }
 
-/// Node's `os.tmpdir()` order: TEMP -> TMP on Windows, TMPDIR -> TMP ->
-/// TEMP -> /tmp on POSIX.
+/// Node's `os.tmpdir()` order on POSIX: TMPDIR -> TMP -> TEMP -> /tmp.
+#[cfg(not(windows))]
 fn platform_tmp_dir() -> &'static [u8] {
-    #[cfg(windows)]
-    let candidate = env_var::TEMP::get_not_empty().or_else(env_var::TMP::get_not_empty);
-    #[cfg(not(windows))]
-    let candidate = env_var::TMPDIR::get_not_empty()
+    env_var::TMPDIR::get_not_empty()
         .or_else(env_var::TMP::get_not_empty)
-        .or_else(env_var::TEMP::get_not_empty);
-    if let Some(dir) = candidate {
-        return dir;
-    }
-    #[cfg(windows)]
-    {
-        b"C:\\Windows\\Temp"
-    }
-    #[cfg(not(windows))]
-    {
-        b"/tmp"
-    }
+        .or_else(env_var::TEMP::get_not_empty)
+        .unwrap_or(b"/tmp")
+}
+
+#[cfg(windows)]
+fn platform_tmp_dir() -> &'static [u8] {
+    bun_resolver::fs::RealFS::platform_temp_dir()
 }
 
 fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {

@@ -318,11 +318,10 @@ pub mod fs {
             self.filename_store
         }
 
-        /// `BUN_TMPDIR` or the
-        /// platform fallback. Process-static once-computed.
+        /// See `RealFS::staging_dir`.
         #[inline]
-        pub fn get_default_temp_dir() -> &'static [u8] {
-            RealFS::get_default_temp_dir()
+        pub fn staging_dir() -> Option<&'static [u8]> {
+            RealFS::staging_dir()
         }
 
         /// Returns the cached
@@ -1260,6 +1259,14 @@ pub mod fs {
         }
     }
 
+    #[cfg(windows)]
+    use bun_sys::windows::private_folder::{TemporaryFolder, choose_temporary_folder};
+
+    #[cfg(windows)]
+    static TEMP_DIR_OF_PLATFORM: std::sync::OnceLock<TemporaryFolder> = std::sync::OnceLock::new();
+    #[cfg(windows)]
+    static TEMP_DIR_OF_BUN: std::sync::OnceLock<TemporaryFolder> = std::sync::OnceLock::new();
+
     impl RealFS {
         fn platform_temp_dir_compute() -> &'static [u8] {
             use bun_core::env_var;
@@ -1317,12 +1324,46 @@ pub mod fs {
         }
 
         /// Platform temp directory, computed once per process.
+        #[cfg(not(windows))]
         pub fn platform_temp_dir() -> &'static [u8] {
             static ONCE: bun_core::Once<&'static [u8]> = bun_core::Once::new();
             ONCE.call(Self::platform_temp_dir_compute)
         }
 
+        /// The one of the environment if no other user can write to it.
+        #[cfg(windows)]
+        pub fn platform_temp_dir() -> &'static [u8] {
+            &Self::choose_platform_temp_dir().path
+        }
+
+        #[cfg(windows)]
+        fn choose_platform_temp_dir() -> &'static TemporaryFolder {
+            TEMP_DIR_OF_PLATFORM
+                .get_or_init(|| choose_temporary_folder(Self::platform_temp_dir_compute()))
+        }
+
+        #[cfg(windows)]
+        fn choose_tmpdir() -> &'static TemporaryFolder {
+            match bun_core::env_var::BUN_TMPDIR.get_not_empty() {
+                Some(dir) => TEMP_DIR_OF_BUN.get_or_init(|| choose_temporary_folder(dir)),
+                None => Self::choose_platform_temp_dir(),
+            }
+        }
+
+        /// Whether no other user can put anything in `tmpdir_path`.
+        #[cfg(windows)]
+        pub fn is_tmpdir_closed() -> bool {
+            Self::choose_tmpdir().is_closed
+        }
+
+        /// The same for a non-empty `BUN_TMPDIR`, falling back to `platform_temp_dir`.
+        #[cfg(windows)]
+        pub fn tmpdir_path() -> &'static [u8] {
+            &Self::choose_tmpdir().path
+        }
+
         /// Non-empty `BUN_TMPDIR`, falling back to `platform_temp_dir`.
+        #[cfg(not(windows))]
         pub fn tmpdir_path() -> &'static [u8] {
             bun_core::env_var::BUN_TMPDIR
                 .get_not_empty()
@@ -1330,9 +1371,21 @@ pub mod fs {
         }
 
         pub fn get_default_temp_dir() -> &'static [u8] {
-            bun_core::env_var::BUN_TMPDIR
-                .get()
-                .unwrap_or_else(Self::platform_temp_dir)
+            match bun_core::env_var::BUN_TMPDIR.get() {
+                Some(b"") => b"",
+                _ => Self::tmpdir_path(),
+            }
+        }
+
+        /// The folder in which files are made that are then renamed into another one. `None`: they are to be made in that one,
+        /// because Windows leaves a renamed file the access list that it has.
+        pub fn staging_dir() -> Option<&'static [u8]> {
+            #[cfg(windows)]
+            if !Self::choose_tmpdir().is_preferred {
+                return None;
+            }
+            let dir = Self::get_default_temp_dir();
+            (!dir.is_empty()).then_some(dir)
         }
     }
 

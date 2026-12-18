@@ -1,0 +1,1 @@
+"b real" | "b mock b": the first file mocks in place what the reader has imported. `bun test` keeps that reader, and vi.doMock() changes no loaded module. A compiled run runs the reader again, behind the second file's mock

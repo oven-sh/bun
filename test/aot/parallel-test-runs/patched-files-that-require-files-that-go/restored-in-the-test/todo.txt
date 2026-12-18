@@ -1,0 +1,2 @@
+"lib in b lib 1 run undefined tries 1" | "lib in b lib 2 run undefined tries 2": `bun test` keeps a module that ran before what it imports was mocked. A compiled run releases it when the mock's test file ends, and runs it again
+"mid in b early 1 run 1 tries 1" | "mid in b early 2 run 2 tries 2": `bun test` keeps a module that ran before what it imports was mocked. A compiled run releases it when the mock's test file ends, and runs it again

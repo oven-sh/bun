@@ -48,3 +48,25 @@ test/js/bun/test/mock/mock-module.test.ts: a running factory's imports don't wai
 test/js/bun/test/mock/mock-module.test.ts: a running factory's imports don't wait for its own mock > while the test loads a module that waits for that and imports the mock too
 # A mock of a compiled WebAssembly file replaces its exports and leaves its module source. Plain finds no source in the mock.
 test/js/bun/test/mock/mock-module.test.ts: source phase imports > a module that found no module source in a mock is loaded again once the mock has ended
+# These: plain keeps a module that ran before the mock of what it imports. Compiled releases it when the mock's test file ends, and runs it again.
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks a module that a preload has loaded > in one process > with mock.module(), the mock reaches modules the preload loaded and mocked
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks a module that a preload has loaded > in one process > with mock.module(), the mock reaches modules the preload loaded and not mocked
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > await mock.module("./dep", async () => ({ dep: () => "mock" }));
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > and is the same module for each file that gets it by an import statement and mocks again
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > and is the same module for each file that gets it by import() and mocks again
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > and is the same module for each file that gets it by require() and mocks again
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > and is the same module for each file that gets it by vi.importActual() and mocks again
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > but not what ran under the mock, or got it from a later require()
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > but not what was still running, or ran again, under the mock
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > jest.doMock("./dep", () => ({ dep: () => "mock" }));
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > mock.module("./dep", () => ({ dep: () => "first" })); mock.module("./dep", () => ({ dep: () => "mock" }));
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > vi.mock("./dep", () => ({ dep: () => "mock" }));
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > what a hook of a preload set up
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > with an import cycle
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > with import statements
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > with require() in CommonJS modules
+test/js/bun/test/mock/mock-module.test.ts: a test file's module mocks are undone when it ends > a module that ran before the mock stays loaded > with require() in an ES module
+test/js/bun/test/mock/mock-module.test.ts: two mocks that patch one variable, which two modules export, are both undone when the file ends > the first made is the last to patch
+test/js/bun/test/mock/mock-module.test.ts: two mocks that patch one variable, which two modules export, are both undone when the file ends > the module that re-exports it, then the one that re-exports that
+test/js/bun/test/mock/mock-module.test.ts: two mocks that patch one variable, which two modules export, are both undone when the file ends > the other way round
+test/js/bun/test/mock/mock-module.test.ts: two mocks that patch one variable, which two modules export, are both undone when the file ends > the second without a factory

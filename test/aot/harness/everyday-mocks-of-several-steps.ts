@@ -60,14 +60,19 @@ type Outcome = Awaited<ReturnType<typeof outcomeOf>>;
 export { each };
 
 // In a compiled run the top-level code of a file runs once, also for the next test file, and the run says at its end which files that was. So a compiled run may print other lines than `bun test` here, and
-// then it has to say so.
+// then it has to say so. It may also run a file again that `bun test` keeps: one that ran before the mock.
 export function mocksFromOneTestFileToTheNextIn(part: number, parts: number) {
   each(mocksFromOneTestFileToTheNext(), part, parts, (name, plain, compiled) => {
     expect({ ...compiled, printed: [], didNotRunAgain: 0 }).toEqual({ ...plain, printed: [] });
     // What a line says may differ then, but not that each test file prints its line, and how it is made.
     const shapeOf = (line: string) => line.replace(/^(SAID \S+) .* ran \d+$/, "$1 ran");
     expect(compiled.printed.map(shapeOf)).toEqual(plain.printed.map(shapeOf));
-    if (!Bun.deepEquals(compiled.printed, plain.printed)) expect(compiled.didNotRunAgain).toBeGreaterThan(0);
+    if (Bun.deepEquals(compiled.printed, plain.printed) || compiled.didNotRunAgain > 0) return;
+    // Plain Bun keeps a module that ran before the mock. A compiled run runs it again for the next test file: the lines say the same, and count more runs.
+    const withoutCount = (line: string) => line.replace(/ ran \d+$/, "");
+    const countOf = (line: string) => Number(line.match(/ ran (\d+)$/)![1]);
+    expect(compiled.printed.map(withoutCount)).toEqual(plain.printed.map(withoutCount));
+    compiled.printed.forEach((line, i) => expect(countOf(line)).toBeGreaterThanOrEqual(countOf(plain.printed[i])));
   });
 }
 

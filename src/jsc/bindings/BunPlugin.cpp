@@ -73,6 +73,7 @@ extern "C" bool Bun__AOT__runsTestFilesAgain();
 namespace Zig {
 
 static void evictModulesAndTheirImporters(Zig::GlobalObject*, Vector<String>&& modules);
+static void holdRequestedModules(Zig::GlobalObject*);
 #if ENABLE(AOT)
 static void clearCompiledProgramFailures(Zig::GlobalObject*, std::optional<JSC::AOT::ModuleID> patched = std::nullopt);
 #endif
@@ -588,6 +589,8 @@ public:
     bool wasInstalledAtEnd { false };
     bool spy { false };
     bool isFromPreload { false };
+    // It is of a module that its test file hadn't loaded, though an earlier one may have. So what imports the module has none of the original's imports.
+    bool isOfModuleNotHeld { false };
     // unmockModule() registers that module under its own key again.
     bool didStashLoadedModule { false };
 #if ENABLE(AOT)
@@ -1016,6 +1019,7 @@ static void overrideModuleExport(JSC::JSGlobalObject* globalObject, JSC::JSModul
 
 static JSC::JSPromise* importModuleKey(Zig::GlobalObject* globalObject, const String& key)
 {
+    Bun::willLoadForTestFile(globalObject, key, String(), Bun::ModuleRequest::Call);
     if (globalObject->onLoadPlugins.loadRoots.add(key).isNewEntry)
         globalObject->onLoadPlugins.hasNewLoad = true;
     return Bun::testFileModuleLoader(globalObject)->loadModule(globalObject, JSC::Identifier::fromString(globalObject->vm(), key), nullptr, nullptr, { JSC::ModuleLoadFlag::Evaluate, JSC::ModuleLoadFlag::Dynamic });
@@ -2365,6 +2369,8 @@ __attribute__((minsize)) JSValue JSModuleMock::callFactory(Zig::GlobalObject* gl
         addToImportChain(globalObject, *running, key);
     }
 
+    if (auto& plugins = globalObject->onLoadPlugins; plugins.testFile > 1 && !plugins.modulesHeldByTestFile.contains(specifier->tryGetValue().data))
+        plugins.modulesOfEarlyFactories.add(key);
     if (synchronous) {
         JSValue moduleNamespace = importModuleKeySync(globalObject, key);
         RETURN_IF_EXCEPTION(scope, {});
@@ -3590,6 +3596,51 @@ static void addRequirer(Zig::GlobalObject* globalObject, ModuleImporters& import
     addImporter(importersOf, importerKey, importedKey);
 }
 
+// Who has require()d what, from the modules in the require cache.
+static void collectRequirers(Zig::GlobalObject* globalObject, ModuleImporters& requirersOf, RequireKeys& requireKeys)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSC::JSMap* requireMap = Bun::testFileRequireMap(globalObject);
+    JSValue requireKey, value;
+    auto* entries = JSC::JSMapIterator::create(vm, globalObject->mapIteratorStructure(), requireMap, JSC::IterationKind::Entries);
+    RETURN_IF_EXCEPTION(scope, );
+    while (entries->nextKeyValue(globalObject, requireKey, value)) {
+        auto* commonJSModule = dynamicDowncast<Bun::JSCommonJSModule>(value);
+        if (!commonJSModule || !requireKey.isString())
+            continue;
+        requireKeys.ofModules.add(commonJSModule, asString(requireKey)->value(globalObject));
+        RETURN_IF_EXCEPTION(scope, );
+#if ENABLE(AOT)
+        if (vm.hasCompiledCode() && !isModuleObjectOfCompiledFile(commonJSModule)) {
+            requireKeys.loadedFromSource.add(asString(requireKey)->value(globalObject));
+            RETURN_IF_EXCEPTION(scope, );
+        }
+#endif
+    }
+    auto* iterator = JSC::JSMapIterator::create(vm, globalObject->mapIteratorStructure(), requireMap, JSC::IterationKind::Entries);
+    RETURN_IF_EXCEPTION(scope, );
+    while (iterator->nextKeyValue(globalObject, requireKey, value)) {
+        auto* commonJSModule = dynamicDowncast<Bun::JSCommonJSModule>(value);
+        if (!commonJSModule)
+            continue;
+        // The wrapper of a require()d ES module isn't in its requirer's m_children, so only its parent links the two.
+        addRequirer(globalObject, requirersOf, requireKeys, commonJSModule->m_parent.get(), commonJSModule->parentFilename(), commonJSModule);
+        RETURN_IF_EXCEPTION(scope, );
+        for (auto& child : commonJSModule->m_children) {
+            addRequirer(globalObject, requirersOf, requireKeys, commonJSModule, commonJSModule->filename(), child.get());
+            RETURN_IF_EXCEPTION(scope, );
+        }
+        if (auto* children = commonJSModule->m_childrenValue ? dynamicDowncast<JSC::JSArray>(commonJSModule->m_childrenValue.get()) : nullptr) {
+            for (unsigned i = 0; i < children->length(); ++i) {
+                // canGetIndexQuickly() skips accessors, so no script runs here.
+                addRequirer(globalObject, requirersOf, requireKeys, commonJSModule, commonJSModule->filename(), children->canGetIndexQuickly(i) ? children->getIndexQuickly(i) : JSValue());
+                RETURN_IF_EXCEPTION(scope, );
+            }
+        }
+    }
+}
+
 static bool isInNodeModules(const String& path)
 {
     return path.contains(makeString(PLATFORM_SEP, "node_modules"_s, PLATFORM_SEP));
@@ -3916,6 +3967,202 @@ bool evictOriginalOfCommonJSFile(Zig::GlobalObject* globalObject, const String& 
 }
 #endif
 
+static bool hasRun(JSC::ModuleRegistryEntry* entry)
+{
+    auto* record = entry->record();
+    if (!record || entry->status() >= JSC::ModuleRegistryEntry::Status::FetchFailed)
+        return false;
+    auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(record);
+    return !cyclic || (cyclic->status() == JSC::CyclicModuleRecord::Status::Evaluated && !cyclic->evaluationError());
+}
+
+static bool isMockOfModuleNotHeld(Zig::GlobalObject* globalObject, const String& key)
+{
+    auto* mock = registeredModuleMock(globalObject, key);
+    return mock && mock->isOfModuleNotHeld;
+}
+
+// The body of an ES module starts once everything that it imports has run.
+static bool hasBodyStarted(JSC::ModuleRegistryEntry* entry)
+{
+    auto* record = entry ? dynamicDowncast<JSC::CyclicModuleRecord>(entry->record()) : nullptr;
+    if (!record || record->status() == JSC::CyclicModuleRecord::Status::Evaluated)
+        return true;
+    for (auto& loaded : record->loadedModules().values()) {
+        auto* imported = dynamicDowncast<JSC::CyclicModuleRecord>(loaded.m_module.get());
+        if (imported && imported->status() != JSC::CyclicModuleRecord::Status::Evaluated)
+            return false;
+    }
+    return true;
+}
+
+// The modules, and what they import, less what modulesHeldByTestFile has.
+__attribute__((minsize)) static HashSet<String> modulesLoadedWith(Zig::GlobalObject* globalObject, Vector<String>&& modules)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto& plugins = globalObject->onLoadPlugins;
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    HashSet<String> loaded;
+    Vector<String> work;
+    auto add = [&](const String& key) {
+        // Where the file has mocked a module that it didn't hold, it only has the mock.
+        if (!plugins.modulesHeldByTestFile.contains(key) && !isMockOfModuleNotHeld(globalObject, key) && loaded.add(key).isNewEntry)
+            work.append(key);
+    };
+    for (auto& module : modules)
+        add(module);
+    if (work.isEmpty())
+        return loaded;
+    ModuleImporters requirersOf, requiredBy;
+    RequireKeys requireKeys;
+    collectRequirers(globalObject, requirersOf, requireKeys);
+    RETURN_IF_EXCEPTION(scope, {});
+    for (auto& [required, requirers] : requirersOf) {
+        for (auto& requirer : requirers)
+            requiredBy.ensure(requirer, [] { return Vector<String>(); }).iterator->value.append(required);
+    }
+    auto* loader = Bun::testFileModuleLoader(globalObject);
+    // After moveLoadedModule() a record's own key is not the one it is registered under.
+    HashMap<JSC::AbstractModuleRecord*, String> keyOfRecord;
+    for (auto& [mapKey, entry] : loader->moduleMap()) {
+        if (auto* record = entry->record())
+            keyOfRecord.add(record, String(mapKey.first));
+    }
+    while (!work.isEmpty()) {
+        String key = work.takeLast();
+        auto late = plugins.lateRequests.find(key);
+        auto addImported = [&](const String& imported) {
+            if (late == plugins.lateRequests.end() || !late->value.contains(imported))
+                add(imported);
+        };
+        auto* entry = loader->registryEntry(JSC::Identifier::fromString(vm, key));
+        if (auto* record = entry && hasBodyStarted(entry) ? entry->record() : nullptr) {
+            for (auto& request : record->loadedModules().values()) {
+                if (auto imported = keyOfRecord.find(request.m_module.get()); imported != keyOfRecord.end())
+                    addImported(imported->value);
+            }
+        }
+        if (auto required = requiredBy.find(key); required != requiredBy.end()) {
+            for (auto& module : required->value)
+                addImported(module);
+        }
+    }
+    return loaded;
+}
+
+// The file's mocks keep the modules that it holds, as they do when it runs alone.
+__attribute__((minsize)) static void holdRequestedModules(Zig::GlobalObject* globalObject)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto& plugins = globalObject->onLoadPlugins;
+    Vector<String> requested = copyToVector(std::exchange(plugins.modulesRequestedByCalls, {}));
+    plugins.requestedImports.removeAllMatching([&](const auto& request) {
+        if (!hasBodyStarted(Bun::testFileModuleLoader(globalObject)->registryEntry(JSC::Identifier::fromString(vm, request.importer))))
+            return false;
+        requested.append(request.key);
+        return true;
+    });
+    HashSet<String> held = modulesLoadedWith(globalObject, WTF::move(requested));
+    RETURN_IF_EXCEPTION(scope, );
+    for (auto& key : held) {
+        plugins.modulesHeldByTestFile.add(key);
+        if (auto owner = plugins.testFileOfModule.find(key); owner != plugins.testFileOfModule.end() && owner->value)
+            owner->value = plugins.testFile;
+    }
+}
+
+// Returns false if they have to leave now: one of them is still loading, failed or is mocked too.
+__attribute__((minsize)) static bool deferEvictionOfEarlierImporters(Zig::GlobalObject* globalObject, const String& specifier)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto& plugins = globalObject->onLoadPlugins;
+    if (vm.hasCompiledCode())
+        return false;
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* loader = Bun::testFileModuleLoader(globalObject);
+    ModuleImporters requirersOf;
+    RequireKeys requireKeys;
+    collectRequirers(globalObject, requirersOf, requireKeys);
+    RETURN_IF_EXCEPTION(scope, false);
+    HashSet<String> ranByRequire;
+    for (auto& [commonJSModule, key] : requireKeys.ofModules) {
+        if (commonJSModule->hasEvaluated && !commonJSModule->isEvaluating)
+            ranByRequire.add(key);
+    }
+    RegisteredImporters registeredImporters(vm, loader);
+    HashSet<String> outdated;
+    Vector<String> work { specifier };
+    while (!work.isEmpty()) {
+        String key = work.takeLast();
+        Vector<String> importers = registeredImporters.of(key);
+        if (auto requirers = requirersOf.find(key); requirers != requirersOf.end())
+            importers.appendVector(requirers->value);
+        for (auto& importer : importers) {
+            unsigned testFile = plugins.testFileOfModule.get(importer);
+            if (!testFile || testFile == plugins.testFile || importer == specifier)
+                continue;
+            auto* entry = loader->registryEntry(JSC::Identifier::fromString(vm, importer));
+            if (registeredModuleMock(globalObject, importer) || !(entry ? hasRun(entry) : ranByRequire.contains(importer)))
+                return false;
+            if (outdated.add(importer).isNewEntry)
+                work.append(importer);
+        }
+    }
+    if (!outdated.isEmpty()) {
+        plugins.outdatedImporters.addAll(outdated);
+        plugins.mocksWithOutdatedImporters.append(specifier);
+    }
+    return true;
+}
+
+// A mock is about to patch a loaded module, or just has. The importers that have run by now read the original as they ran, so they can stay when the test file ends.
+__attribute__((minsize)) static void noteImportersThatRanBeforeMock(Zig::GlobalObject* globalObject, const String& specifier, bool replacesMockOfTestFile)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto& plugins = globalObject->onLoadPlugins;
+    auto& ranBeforeMock = plugins.importersThatRanBeforeMock;
+    // The engine releases the importers of compiled modules itself, and the loader has to agree with it.
+    if (vm.hasCompiledCode() || ranBeforeMock.contains(specifier))
+        return;
+    if (replacesMockOfTestFile) {
+        // Nobody knows which of them ran under the earlier mock, so all go.
+        ranBeforeMock.add(specifier, HashSet<String>());
+        return;
+    }
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* loader = Bun::testFileModuleLoader(globalObject);
+    ModuleImporters requirersOf;
+    RequireKeys requireKeys;
+    collectRequirers(globalObject, requirersOf, requireKeys);
+    RETURN_IF_EXCEPTION(scope, );
+    HashSet<String> ranByRequire, stillRunning;
+    for (auto& [commonJSModule, key] : requireKeys.ofModules) {
+        if (commonJSModule->isEvaluating)
+            stillRunning.add(key);
+        else if (commonJSModule->hasEvaluated)
+            ranByRequire.add(key);
+    }
+
+    RegisteredImporters registeredImporters(vm, loader);
+    HashSet<String> ran;
+    Vector<String> work { specifier };
+    while (!work.isEmpty()) {
+        String key = work.takeLast();
+        Vector<String> importers = registeredImporters.of(key);
+        if (auto requirers = requirersOf.find(key); requirers != requirersOf.end())
+            importers.appendVector(requirers->value);
+        for (auto& importer : importers) {
+            if (importer == specifier || plugins.mockingModules.contains(importer) || stillRunning.contains(importer))
+                continue;
+            auto* entry = loader->registryEntry(JSC::Identifier::fromString(vm, importer));
+            if ((entry ? hasRun(entry) : ranByRequire.contains(importer)) && ran.add(importer).isNewEntry)
+                work.append(importer);
+        }
+    }
+    ranBeforeMock.add(specifier, WTF::move(ran));
+}
+
 __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalObject* globalObject, ModulesToEvict&& evict)
 {
     auto& plugins = globalObject->onLoadPlugins;
@@ -4018,29 +4265,12 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
         }
     }
 
-    JSValue requireKey, value;
     RequireKeys requireKeys;
-    if (!evict.all) {
-        auto* entries = JSC::JSMapIterator::create(vm, globalObject->mapIteratorStructure(), requireMap, JSC::IterationKind::Entries);
+    if (evict.all) {
+        JSValue requireKey, value;
+        auto* iterator = JSC::JSMapIterator::create(vm, globalObject->mapIteratorStructure(), requireMap, JSC::IterationKind::Entries);
         RETURN_IF_EXCEPTION(scope, );
-        while (entries->nextKeyValue(globalObject, requireKey, value)) {
-            auto* commonJSModule = dynamicDowncast<Bun::JSCommonJSModule>(value);
-            if (!commonJSModule || !requireKey.isString())
-                continue;
-            requireKeys.ofModules.add(commonJSModule, asString(requireKey)->value(globalObject));
-            RETURN_IF_EXCEPTION(scope, );
-#if ENABLE(AOT)
-            if (vm.hasCompiledCode() && !isModuleObjectOfCompiledFile(commonJSModule)) {
-                requireKeys.loadedFromSource.add(asString(requireKey)->value(globalObject));
-                RETURN_IF_EXCEPTION(scope, );
-            }
-#endif
-        }
-    }
-    auto* iterator = JSC::JSMapIterator::create(vm, globalObject->mapIteratorStructure(), requireMap, JSC::IterationKind::Entries);
-    RETURN_IF_EXCEPTION(scope, );
-    while (iterator->nextKeyValue(globalObject, requireKey, value)) {
-        if (evict.all) {
+        while (iterator->nextKeyValue(globalObject, requireKey, value)) {
             if (!requireKey.isString())
                 continue;
             String path = asString(requireKey)->value(globalObject);
@@ -4049,25 +4279,10 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
             size_t query = path.find('?');
             if (!(query == notFound ? StringView(path) : StringView(path).left(query)).endsWith(".node"_s) && !(evict.exceptPackages && isInNodeModules(path)))
                 keys.append(path);
-            continue;
         }
-        auto* commonJSModule = dynamicDowncast<Bun::JSCommonJSModule>(value);
-        if (!commonJSModule)
-            continue;
-        // The wrapper of a require()d ES module isn't in its requirer's m_children, so only its parent links the two.
-        addRequirer(globalObject, requirersOf, requireKeys, commonJSModule->m_parent.get(), commonJSModule->parentFilename(), commonJSModule);
+    } else {
+        collectRequirers(globalObject, requirersOf, requireKeys);
         RETURN_IF_EXCEPTION(scope, );
-        for (auto& child : commonJSModule->m_children) {
-            addRequirer(globalObject, requirersOf, requireKeys, commonJSModule, commonJSModule->filename(), child.get());
-            RETURN_IF_EXCEPTION(scope, );
-        }
-        if (auto* children = commonJSModule->m_childrenValue ? dynamicDowncast<JSC::JSArray>(commonJSModule->m_childrenValue.get()) : nullptr) {
-            for (unsigned i = 0; i < children->length(); ++i) {
-                // canGetIndexQuickly() skips accessors, so no script runs here.
-                addRequirer(globalObject, requirersOf, requireKeys, commonJSModule, commonJSModule->filename(), children->canGetIndexQuickly(i) ? children->getIndexQuickly(i) : JSValue());
-                RETURN_IF_EXCEPTION(scope, );
-            }
-        }
     }
 
 #if ENABLE(AOT)
@@ -4121,7 +4336,25 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
         if (entry && entry->record() && entry->record()->hasLiveExports() && JSC::AOT::releaseAbsentModuleImporters(globalObject, key, stays && evict.onlyImportersFromEarlierTestFiles))
             evictReleased();
 #endif
-        for (auto& importer : importersOf(key)) {
+        Vector<String> importers = importersOf(key);
+        if (auto ran = stays && evict.isEndOfTestFile ? plugins.importersThatRanBeforeMock.find(key) : plugins.importersThatRanBeforeMock.end(); ran != plugins.importersThatRanBeforeMock.end()) {
+            // These stay, but what imports them may have run under the mock. While the test file runs they go, so that its next import() of them reads the next mock.
+            Vector<String> ranUnderMock;
+            Vector<String> kept { key };
+            HashSet<String> seen;
+            for (size_t next = 0; next < kept.size(); ++next) {
+                String imported = kept[next];
+                for (auto& importer : next ? importersOf(imported) : importers) {
+                    if (!ran->value.contains(importer))
+                        ranUnderMock.append(importer);
+                    // No mock evicts a module of a preload, so what imports one stays with it.
+                    else if (plugins.testFileOfModule.get(importer) && seen.add(importer).isNewEntry)
+                        kept.append(importer);
+                }
+            }
+            importers = WTF::move(ranUnderMock);
+        }
+        for (auto& importer : importers) {
             unsigned testFile = plugins.testFileOfModule.get(importer);
             // It imports the real package whether or not vi.mock() mocks it.
             if (isExternalizedByVitest(globalObject, importer) && (evict.packagesToRestore.contains(key) || evict.packagesToStash.contains(key)))
@@ -4227,6 +4460,9 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
             continue;
         }
         bool leavesRegistry = !staysInRegistry.contains(key), leavesRequireCache = !staysInRequireCache.contains(key);
+        plugins.importersThatRanBeforeMock.remove(key);
+        if (leavesRegistry && leavesRequireCache)
+            plugins.forgetThatRanBeforeMock(key);
         Bun::IsolatedModuleCache::didUnloadModule(vm, key);
 #if ENABLE(AOT)
         // A compiled test file that required a mock which isn't compiled.
@@ -6631,6 +6867,29 @@ static std::optional<size_t> recordBodyMock(Zig::GlobalObject* globalObject, JSC
 }
 #endif
 
+__attribute__((minsize)) static void evictOutdatedImporters(Zig::GlobalObject* globalObject)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto& plugins = globalObject->onLoadPlugins;
+    plugins.outdatedImporters.clear();
+    ModulesToEvict evict;
+    evict.onlyImportersFromEarlierTestFiles = true;
+    for (auto& specifier : std::exchange(plugins.mocksWithOutdatedImporters, {})) {
+        auto* mock = registeredModuleMock(globalObject, specifier);
+        // After vi.doUnmock() they read the original again.
+        if (!mock || mock->isFromPreload)
+            continue;
+        if (mock->originalExports)
+            evict.patchedESModules.append(specifier);
+        if (mock->originalCommonJSExports)
+            evict.patchedCommonJSModules.append(specifier);
+    }
+    if (!evict.patchedESModules.isEmpty() || !evict.patchedCommonJSModules.isEmpty())
+        evictModulesAndTheirImporters(globalObject, WTF::move(evict));
+    RETURN_IF_EXCEPTION(scope, );
+}
+
 __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callframe, ModuleMockFunction function)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
@@ -6756,6 +7015,18 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
             JSC::AOT::takeFromPreloadHook(globalObject, *file);
     }
 #endif
+    if (auto& plugins = globalObject->onLoadPlugins; plugins.outdatedImporters.contains(specifier)) {
+        // An import statement may have linked it, in a module that has yet to run. That needs a patch.
+        Vector<String> requested;
+        for (auto& request : plugins.requestedImports)
+            requested.append(request.key);
+        bool isLinked = modulesLoadedWith(globalObject, WTF::move(requested)).contains(specifier);
+        RETURN_IF_EXCEPTION(scope, {});
+        // Otherwise the file hasn't loaded it, so the factory waits for the first import.
+        if (!isLinked)
+            evictOutdatedImporters(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
     LoadedModule loaded = findLoadedModule(globalObject, specifierString);
     RETURN_IF_EXCEPTION(scope, {});
     JSModuleMock* previous = registeredModuleMock(globalObject, specifier);
@@ -6843,6 +7114,11 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     // Nor does it patch a package, which vi.resetModules() leaves loaded, or what vi.importActual() returned: the factory has to stay lazy.
     // Nor does vi.doMock() patch what a test file loaded. This file's importers keep it. What an earlier file left is loaded again: in Vitest a file starts with nothing loaded.
     bool isDoMock = function == ModuleMockFunction::ViDoMock;
+    if (globalObject->onLoadPlugins.testFile > 1 && !mock->isFromPreload && !vm.hasCompiledCode()) {
+        holdRequestedModules(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        mock->isOfModuleNotHeld = !mock->importsOriginal && (previous && !previous->isFromPreload ? previous->isOfModuleNotHeld : !globalObject->onLoadPlugins.modulesHeldByTestFile.contains(specifier));
+    }
     unsigned loadedByTestFile = globalObject->onLoadPlugins.testFileOfModule.get(specifier);
 #if ENABLE(AOT)
     // The loader fetches nothing for a compiled module.
@@ -7590,11 +7866,18 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
             plugins.displacedPreloadModuleMocks.append(JSC::Strong<JSC::JSObject> { vm, previous });
 #endif
 
-        bool wasLoadedByEarlierTestFile = (mock->originalExports || mock->originalCommonJSExports) && !mock->isFromPreload && (!previous || previous->isFromPreload) && plugins.testFile > 1 && plugins.testFileOfModule.get(specifier) != plugins.testFile;
+        bool isFirstPatch = (mock->originalExports || mock->originalCommonJSExports) && !mock->isFromPreload && (!previous || previous->isFromPreload) && plugins.testFile > 1;
+        // This file may hold the module, and not all that an earlier one loaded to import it.
+        bool mayHaveEarlierImporters = isFirstPatch && (!vm.hasCompiledCode() || plugins.testFileOfModule.get(specifier) != plugins.testFile);
+        if (mayHaveEarlierImporters && !loaded.staleESMEntry && !loaded.staleCommonJSEntry) {
+            bool isDeferred = deferEvictionOfEarlierImporters(globalObject, specifier);
+            RETURN_IF_EXCEPTION(scope, {});
+            mayHaveEarlierImporters = !isDeferred;
+        }
 #if ENABLE(AOT)
         loaded.staleESMEntry |= didDisplacedMockLoadFail;
 #endif
-        if (wasLoadedByEarlierTestFile || loaded.staleESMEntry || loaded.staleCommonJSEntry) {
+        if (mayHaveEarlierImporters || loaded.staleESMEntry || loaded.staleCommonJSEntry) {
             ModulesToEvict evict;
             evict.onlyImportersFromEarlierTestFiles = true;
             if (loaded.esmNamespace)
@@ -7604,6 +7887,10 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
             if (!loaded.esmNamespace && !loaded.commonJSModule)
                 evict.modules.append(specifier);
             evictModulesAndTheirImporters(globalObject, WTF::move(evict));
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+        if ((mock->originalExports || mock->originalCommonJSExports) && !mock->isFromPreload) {
+            noteImportersThatRanBeforeMock(globalObject, specifier, previous && !previous->isFromPreload);
             RETURN_IF_EXCEPTION(scope, {});
         }
 #if ENABLE(AOT)
@@ -7951,8 +8238,13 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionImportActualModule, (JSC::JSGlobalObject * le
         Bun::recordRepeatedFileRun(globalObject, specifier.key, "an earlier test file mocked a later run of it"_s);
     isLoaded |= loaded.compiledModule && JSC::AOT::hasStartedLoading(globalObject, *loaded.compiledModule) && !JSC::AOT::wasReleasedByLoader(globalObject, *loaded.compiledModule);
 #endif
+    bool isLeftByEarlierTestFile = false;
+    if (auto& plugins = globalObject->onLoadPlugins; isLoaded && plugins.testFile > 1 && !vm.hasCompiledCode()) {
+        unsigned testFile = plugins.testFileOfModule.get(specifier.key);
+        isLeftByEarlierTestFile = testFile && testFile != plugins.testFile && !plugins.modulesHeldByTestFile.contains(specifier.key) && !plugins.modulesRequestedByCalls.contains(specifier.key) && !plugins.requestedImports.containsIf([&](const auto& requested) { return requested.key == specifier.key; });
+    }
     // What a preload loads is given back to the next test file under its own key.
-    if (!isLoaded && !JSMock__isInPreload(globalObject))
+    if ((!isLoaded || isLeftByEarlierTestFile) && !JSMock__isInPreload(globalObject))
         globalObject->onLoadPlugins.loadedByImportActual.add(specifier.key);
 #if ENABLE(AOT)
     if (auto requested = vm.hasCompiledCode() && Bun::isBunTest ? Bun::compiledModuleForPath(specifier.key) : std::nullopt; requested && !JSC::AOT::hasStartedLoading(globalObject, *requested)) {
@@ -8434,6 +8726,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
     }
 #endif
     plugins.loadedByImportActual.clear();
+    plugins.forgetModulesOfTestFile();
     ModulesToEvict evict;
 #if ENABLE(AOT)
     plugins.waitingMockFetches.clear();
@@ -8736,6 +9029,8 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
         evict.modules.append(module);
     evict.isEndOfTestFile = plugins.hasVirtualModules();
     evictModulesAndTheirImporters(globalObject, WTF::move(evict));
+    plugins.importersThatRanBeforeMock.clear();
+    plugins.forgetModulesOfTestFile();
 #if ENABLE(AOT)
     if (globalObject->vm().hasCompiledCode())
         JSC::AOT::forgetRequirersBehindMocks(globalObject);
@@ -9873,8 +10168,10 @@ JSC::JSValue runVirtualModule(Zig::GlobalObject* globalObject, BunString* specif
         JSValue cached = JSValue::decode(JSC__JSMap__get(Bun::testFileRequireMap(globalObject), globalObject, JSValue::encode(jsString(vm, specifier->toWTFString()))));
         scope.assertNoExceptionExceptTermination();
         auto* commonJSModule = cached ? dynamicDowncast<Bun::JSCommonJSModule>(cached) : nullptr;
-        if ((!entry || !entry->record()) && !(commonJSModule && commonJSModule->hasEvaluated))
+        if ((!entry || !entry->record()) && !(commonJSModule && commonJSModule->hasEvaluated)) {
             globalObject->onLoadPlugins.testFileOfModule.set(specifier->toWTFString(), globalObject->onLoadPlugins.testFile);
+            globalObject->onLoadPlugins.forgetThatRanBeforeMock(specifier->toWTFString());
+        }
     }
 
     WTF::String specifierString = specifier->toWTFString(BunString::ZeroCopy);
@@ -10025,6 +10322,50 @@ bool isModuleMockInUse(Zig::GlobalObject* globalObject, JSC::JSObject* moduleMoc
     String key = mock->specifier->value(globalObject);
     RETURN_IF_EXCEPTION(scope, true);
     return Zig::registeredModuleMock(globalObject, key) == mock;
+}
+
+static bool hasBodyRun(Zig::GlobalObject* globalObject, const String& key)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto* entry = testFileModuleLoader(globalObject)->registryEntry(JSC::Identifier::fromString(vm, key));
+    if (auto* record = entry ? dynamicDowncast<JSC::CyclicModuleRecord>(entry->record()) : nullptr)
+        return record->status() == JSC::CyclicModuleRecord::Status::Evaluated;
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    JSValue cached = JSValue::decode(JSC__JSMap__get(testFileRequireMap(globalObject), globalObject, JSValue::encode(jsString(vm, key))));
+    scope.assertNoExceptionExceptTermination();
+    auto* module = cached ? dynamicDowncast<JSCommonJSModule>(cached) : nullptr;
+    return module && module->hasEvaluated && !module->isEvaluating;
+}
+
+void willLoadForTestFile(Zig::GlobalObject* globalObject, const String& key, const String& requester, ModuleRequest request)
+{
+    auto& plugins = globalObject->onLoadPlugins;
+    if (!isBunTest || globalObject->vm().hasCompiledCode() || key.isEmpty())
+        return;
+    if (request == ModuleRequest::Call && !requester.isEmpty()) {
+        if (hasBodyRun(globalObject, requester))
+            plugins.lateRequests.ensure(requester, [] { return WTF::HashSet<String>(); }).iterator->value.add(key);
+        else if (auto late = plugins.lateRequests.find(requester); late != plugins.lateRequests.end())
+            late->value.remove(key);
+    }
+    if (plugins.testFile <= 1)
+        return;
+    if (plugins.outdatedImporters.contains(key)) [[unlikely]]
+        Zig::evictOutdatedImporters(globalObject);
+    if (plugins.modulesHeldByTestFile.contains(key) || Zig::isMockOfModuleNotHeld(globalObject, key))
+        return;
+    bool isEarly = plugins.modulesOfEarlyFactories.contains(requester.isEmpty() ? key : requester);
+    for (JSObject* factory : Zig::factoriesInAsyncContext(globalObject))
+        isEarly |= !plugins.modulesHeldByTestFile.contains(uncheckedDowncast<Zig::JSModuleMock>(factory)->specifier->tryGetValue().data);
+    if (isEarly) {
+        plugins.modulesOfEarlyFactories.add(key);
+        return;
+    }
+    plugins.modulesOfEarlyFactories.remove(key);
+    if (request == ModuleRequest::Call || requester.isEmpty())
+        plugins.modulesRequestedByCalls.add(key);
+    else
+        plugins.requestedImports.append({ key, requester });
 }
 
 void evictModulesThatHaveLoaded(Zig::GlobalObject* globalObject)

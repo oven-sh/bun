@@ -34,7 +34,7 @@ test("next", () => { console.log("SAID next", lib.read()); });`,
   expect(stdout + stderr).toContain(" 4 pass");
 });
 
-// bun test evicts a mocked CommonJS file with a module that it required. The next test file runs it again.
+// bun test keeps a CommonJS file that ran before it and what it required were mocked. A compiled run evicts the two, and the next test file runs them again.
 test.each([
   ["the file before what it requires", [mockLib, mockBase], "./base.mjs"],
   ["the file after what it requires", [mockBase, mockLib], "./base.mjs"],
@@ -64,7 +64,7 @@ test("next", () => { console.log("SAID next", lib.read(), lib.live, lib === requ
   const plain = await run([bunExe(), "test", ...names], String(directory), bunEnv);
   const { stdout, stderr } = await run([bunExe(), "test", "--aot", ...names], String(directory), bunEnv);
   const said = (text: string) => text.split("\n").filter(line => line.startsWith("SAID "));
-  expect(said(plain.stdout)).toContain("SAID next live 2 1 1 live 2 true");
-  expect(said(stdout)).toEqual(said(plain.stdout));
+  expect(said(plain.stdout)).toContain("SAID next live 1 1 2 live 1 true");
+  expect(said(stdout)).toEqual([...said(plain.stdout).slice(0, -1), "SAID run 2", "SAID next live 2 1 1 live 2 true"]);
   expect(stdout + stderr).toContain(` ${steps.length + 1} pass`);
 });

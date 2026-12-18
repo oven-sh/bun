@@ -161,6 +161,25 @@ public:
         // The modules that have called mock.module(), vi.mock() and the like since the running test file started.
         WTF::HashSet<String> mockingModules = {};
         WTF::HashMap<String, unsigned> testFileOfModule = {};
+        // For each loaded module that the running test file has patched with a mock: its importers, direct or not, that had run by then.
+        WTF::HashMap<String, WTF::HashSet<String>> importersThatRanBeforeMock = {};
+        // What the running test file has imported or required so far, and what those modules import. It counts as loaded by this file, whichever file fetched it.
+        WTF::HashSet<String> modulesHeldByTestFile = {};
+        struct StaticImport {
+            String key;
+            // It holds the module once its own body runs.
+            String importer;
+        };
+        // What only factories of modules that the file doesn't hold have requested. If the file ran alone, they would not have run yet.
+        WTF::HashSet<String> modulesOfEarlyFactories = {};
+        // What to add to modulesHeldByTestFile. See holdRequestedModules().
+        WTF::HashSet<String> modulesRequestedByCalls = {};
+        Vector<StaticImport> requestedImports = {};
+        // What a module requested after its body had run, as in a function. Loading that module again doesn't load these.
+        WTF::HashMap<String, WTF::HashSet<String>> lateRequests = {};
+        // Importers of a mocked module that ran for an earlier test file. They leave once one of them is asked for, because on its own this file would load them under the mock.
+        WTF::HashSet<String> outdatedImporters = {};
+        Vector<String> mocksWithOutdatedImporters = {};
         // A compiled file is in no require map. This is the file that required it first, if that runs from source.
         WTF::HashMap<String, String> requirersOfCompiledFiles = {};
         // The compiled files that required a file that runs from source after it had loaded. The module object of that file only names the first one.
@@ -257,6 +276,23 @@ public:
         // Calls callbacks while `answer` is null or undefined. Returns an object, a pending or rejected promise, or empty if all declined.
         static JSC::JSValue ask(JSC::JSGlobalObject* globalObject, Matches& matches, JSC::JSValue answer);
 
+        void forgetModulesOfTestFile()
+        {
+            modulesHeldByTestFile.clear();
+            modulesRequestedByCalls.clear();
+            requestedImports.clear();
+            modulesOfEarlyFactories.clear();
+            outdatedImporters.clear();
+            mocksWithOutdatedImporters.clear();
+        }
+
+        // The next module under this key runs after the mocks of what it imports.
+        void forgetThatRanBeforeMock(const String& key)
+        {
+            for (auto& ran : importersThatRanBeforeMock.values())
+                ran.remove(key);
+        }
+
         bool hasVirtualModules() const { return virtualModules != nullptr; }
 
         void addModuleMock(JSC::VM& vm, const String& path, JSC::JSObject* mock);
@@ -280,6 +316,9 @@ public:
             loadRootFetches.clear();
             moduleMocksBeingLoaded.clear();
             loadedByImportActual.clear();
+            importersThatRanBeforeMock.clear();
+            outdatedImporters.clear();
+            mocksWithOutdatedImporters.clear();
             filesWithEarlierOriginal.clear();
             filesWithRestoredOriginal.clear();
             filesMockedOverHook.clear();
@@ -500,6 +539,14 @@ JSC::JSObject* compiledMockExportHolder(JSC::JSGlobalObject*, JSC::JSObject* mod
 // Flushes modulesToEvictOnceLoaded after a synchronous load. Does nothing inside an outer synchronous load.
 void evictModulesThatHaveLoaded(Zig::GlobalObject*);
 void evictModuleThatNothingFetches(Zig::GlobalObject*, const JSC::Identifier& key);
+enum class ModuleRequest : uint8_t {
+    // An import statement, or anything else that isn't a call in the requester.
+    Static,
+    // import() or require().
+    Call,
+};
+// In bun test, `requester` is about to load this key. It may evict the module, but runs no script.
+void willLoadForTestFile(Zig::GlobalObject*, const String& key, const String& requester, ModuleRequest);
 JSC::Structure* createModuleMockStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSValue prototype);
 // The name of the module that the loader makes of the file.
 String pathAndQueryOfFileURL(const URL&);

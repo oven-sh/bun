@@ -4378,6 +4378,10 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         Bun::evictModuleThatNothingFetches(globalObject, resolvedKey);
         RETURN_IF_EXCEPTION(scope, {});
     }
+    if (Bun::isBunTest && loader == Bun::testFileModuleLoader(globalObject)) [[unlikely]] {
+        Bun::willLoadForTestFile(globalObject, resolved, referrerString, isImportCall ? Bun::ModuleRequest::Call : Bun::ModuleRequest::Static);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
     // Only module mocks need these, and only the end of a test file is sure to clear them.
     if (isImportCall && globalObject->m_lazyTestModuleObject.isInitialized()) [[unlikely]] {
         globalObject->onLoadPlugins.keyOfImportCall = resolved;

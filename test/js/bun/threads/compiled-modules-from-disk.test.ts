@@ -570,3 +570,46 @@ test.concurrent(
   },
   120_000,
 );
+
+test.concurrent(
+  "code from disk can import a compiled module that failed to load on a thread, in a program with a plugin",
+  async () => {
+    using own = tempDir("threads-compiled-evicted", {
+      "main.mjs": `
+        const outcome = promise => promise.then(it => it.value, error => error.message);
+        const onThread = load => new Thread(() => outcome(load())).asyncJoin();
+        const addModule = () => Bun.plugin({ name: "plugin", setup: build => void build.module("virtual", () => ({ exports: {}, loader: "object" })) });
+        if (process.argv[2] === "evicted") {
+          try { require("./compiled.mjs"); } catch {}
+          const ofThread = await onThread(() => import("package/imports-module.mjs"));
+          globalThis.isReady = true;
+          addModule();
+          console.log(ofThread, await outcome(import("package/imports-module.mjs")));
+        } else {
+          addModule();
+          const ofThread = await onThread(() => import("./file.cjs"));
+          await outcome(import("package/requirer.cjs"));
+          console.log(ofThread, await outcome(import("package/imports-file.mjs")));
+        }`,
+      "compiled.mjs": `import "package/throws.cjs"; export const value = 1;`,
+      "file.cjs": `require("package/imports-cycle.mjs"); module.exports = { value: 1 };`,
+      "outer.mjs": `import "package/requires-inner.cjs"; import "./inner.mjs";`,
+      "inner.mjs": `import "package/throws-in-cycle.cjs";`,
+      "node_modules/package/imports-cycle.mjs": `import "../../outer.mjs";`,
+      "node_modules/package/requires-inner.cjs": `require("../../inner.mjs");`,
+      "node_modules/package/throws-in-cycle.cjs": `require("../../outer.mjs"); throw new Error("thrown");`,
+      "node_modules/package/throws.cjs": `if (!globalThis.isReady) throw new Error("thrown");`,
+      "node_modules/package/imports-module.mjs": `export { value } from "../../compiled.mjs";`,
+      "node_modules/package/imports-file.mjs": `import * as file from "../../file.cjs"; import "./requirer.cjs"; export const { value } = file;`,
+      "node_modules/package/requirer.cjs": `require("./requires-inner.cjs");`,
+    });
+    const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
+    if (!(await compileWithPackagesOnDisk(main, outfile, "--compile-in-place"))) return;
+    for (const how of ["evicted", "runs-again"]) {
+      await using proc = Bun.spawn({ cmd: [outfile, how], cwd: String(own), env: envWithoutFalseLeak, stderr: "pipe" });
+      const result = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect([how, ...result]).toEqual([how, "thrown 1\n", "", 0]);
+    }
+  },
+  120_000,
+);

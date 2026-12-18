@@ -273,6 +273,22 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         id
     }
 
+    /// [`Parser::token_expr`] for a word that's used as a name: `createIdentifier`.
+    #[inline(always)]
+    pub(crate) fn name_expr(&mut self, name: Atom) -> ExprId {
+        let id = self.add_expr(ExprKind::Ident(name), self.lx.start, self.lx.end);
+        self.lx.next();
+        id
+    }
+
+    /// [`Parser::token_expr`] at a token that a match arm has fixed and that isn't a word.
+    #[inline(always)]
+    pub(crate) fn literal_expr(&mut self, kind: ExprKind) -> ExprId {
+        let id = self.add_expr(kind, self.lx.start, self.lx.end);
+        self.next_after_non_word();
+        id
+    }
+
     /// Records that an `await` was parsed as a keyword.
     #[inline]
     pub(crate) fn note_await(&mut self) {
@@ -468,7 +484,15 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             T::Null => ExprKind::Null,
             _ => return None,
         };
-        Some(self.token_expr(kind))
+        // A name and a literal are no keywords. The fast parser checks nothing, and keeps one path.
+        let is_keyword = !matches!(
+            kind,
+            ExprKind::Ident(_) | ExprKind::String(_) | ExprKind::Number(_)
+        );
+        if !GENERAL || is_keyword {
+            return Some(self.token_expr(kind));
+        }
+        Some(self.literal_expr(kind))
     }
 
     #[inline(never)]
@@ -614,7 +638,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         {
             self.report();
         }
-        self.next();
+        self.next_after_non_word();
         let value = self.assignment_expression_or_higher(allow_return_type);
         let kind = ExprKind::Assign {
             op: assignment_operator(token),
@@ -1028,7 +1052,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// Consumes the `const` of `e as const` or `<const>e`.
     fn const_assertion_type(&mut self) {
-        self.next();
+        // `parseTypeReference`
+        self.next_after_keyword_as_name();
         // `const<>`: `checkAssertion` checks the type node, so `checkGrammarTypeArguments` sees the list.
         if self.recovers() && self.token() == T::LessThan {
             let less_than = self.pos();
@@ -1374,7 +1399,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             T::PlusPlus => UnOp::PostInc,
             _ => UnOp::PostDec,
         };
-        self.next();
+        self.next_after_non_word();
         self.note_target(operand);
         self.finish_expr(ExprKind::Unary { op, operand }, start)
     }
@@ -2071,7 +2096,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// `parseElementAccessExpressionRest`, at the `[`.
     fn element_access(&mut self, start: u32, obj: ExprId, chain: Chain) -> ExprId {
-        self.next();
+        self.next_after_non_word();
         let index = match self.token() {
             T::CloseBracket => {
                 self.error(1011, (self.full_start(), Diagnostic::NO_LENGTH), &[]);
@@ -2109,7 +2134,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `parseArgumentList`, at the `(`. Returns the arguments and the position of the `)`.
     #[inline(always)]
     fn argument_list(&mut self) -> (IdList<ExprId>, u32) {
-        self.next();
+        self.next_after_non_word();
         self.rest_of_argument_list()
     }
 
@@ -2151,7 +2176,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `parseSpreadElement`
     fn spread_element(&mut self) -> ExprId {
         let start = self.pos();
-        self.next();
+        self.next_after_non_word();
         let operand = self.assignment_expression();
         self.finish_expr(ExprKind::Spread(operand), start)
     }
@@ -2286,14 +2311,14 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             T::Identifier => {
                 let name = self.lx.atom;
                 self.note_identifier(name, self.lx.start);
-                self.token_expr(ExprKind::Ident(name))
+                self.name_expr(name)
             }
-            T::String => self.token_expr(ExprKind::String(self.lx.atom)),
+            T::String => self.literal_expr(ExprKind::String(self.lx.atom)),
             T::This => self.token_expr(ExprKind::This),
             T::OpenParen => self.parenthesized_expression(),
             T::Number => {
                 let number = self.f.number(self.lx.number);
-                self.token_expr(ExprKind::Number(number))
+                self.literal_expr(ExprKind::Number(number))
             }
             T::OpenBrace => self.object_literal(),
             T::OpenBracket => self.array_literal(),
@@ -2309,9 +2334,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             T::Slash | T::SlashEquals => {
                 self.lx.rescan_slash();
                 let kind = self.regex_kind();
-                self.token_expr(kind)
+                self.literal_expr(kind)
             }
-            T::BigInt => self.token_expr(ExprKind::BigInt(self.lx.atom)),
+            T::BigInt => self.literal_expr(ExprKind::BigInt(self.lx.atom)),
             T::PrivateIdentifier => {
                 self.f.rare_syntax |= rare::ODD_PRIVATE_NAME;
                 if self.is_ecmascript && self.private_name_before_in != self.pos() {
@@ -2332,10 +2357,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 if self.token() == T::Await {
                     self.note_await_as_a_name();
                 }
-                self.take_as_name();
                 let name = self.lx.atom;
                 self.note_identifier(name, self.lx.start);
-                self.token_expr(ExprKind::Ident(name))
+                self.name_expr(name)
             }
             _ => self.missing_expression(1109),
         }
@@ -2353,7 +2377,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(never)]
     fn parenthesized_expression(&mut self) -> ExprId {
         let open = self.pos();
-        self.next();
+        self.next_after_non_word();
         let saved = self.enter_context(0, ctx::DISALLOW_IN);
         let expression = self.expression_maybe_in_parentheses(true);
         self.context = saved;
@@ -2394,7 +2418,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(never)]
     fn array_literal(&mut self) -> ExprId {
         let start = self.pos();
-        self.next();
+        self.next_after_non_word();
         let cleared = self.disallow_in_if_cleared_by_brackets() | ctx::DECORATOR;
         let saved = self.enter_context(0, cleared);
         let base = self.s.ids.len();
@@ -2428,7 +2452,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         // A `NoSubstitutionTemplateLiteral` is a string.
         if self.token() == T::NoSubstitutionTemplate {
             self.untagged_template_piece();
-            let literal = self.token_expr(ExprKind::String(self.lx.atom));
+            let literal = self.literal_expr(ExprKind::String(self.lx.atom));
             self.f.add_flags(literal, ExprFlags::TEMPLATE_LITERAL);
             return literal;
         }
@@ -2498,7 +2522,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.s.ids.push(self.lx.atom.0);
         let mut has_more_spans = self.token() == T::TemplateHead;
         let mut is_incomplete = has_tag && !has_more_spans && self.is_at_unterminated_piece();
-        self.next();
+        self.next_after_non_word();
         while has_more_spans {
             let expression = self.expression_allowing_in();
             self.s.ids.push(expression.0);
@@ -2518,7 +2542,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             self.s.ids.push(self.lx.atom.0);
             has_more_spans = self.token() == T::TemplateMiddle;
             is_incomplete = has_tag && !has_more_spans && self.is_at_unterminated_piece();
-            self.next();
+            self.next_after_non_word();
         }
         let parts = self.s.ids.get(base..).unwrap_or_default();
         let start = self.f.ids.len() as u32;

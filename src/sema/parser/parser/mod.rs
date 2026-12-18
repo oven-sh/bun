@@ -941,7 +941,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             Language::Tsx => FileKind::Code(ScriptKind::Tsx),
         };
         self.f.is_flow = self.is_flow();
-        self.next();
+        self.next_after_non_word();
         let base = self.s.ids.len();
         self.lists = 1 << ListKind::SourceElements as u32;
         if self.options.language == Language::Json {
@@ -1073,15 +1073,58 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         self.lx.token
     }
 
+    /// `nextToken`: an escape in a keyword that the parser moves past is an error. A word that's used as a name is
+    /// left with `Lexer::next`, as `nextTokenWithoutCheck` does.
     #[inline(always)]
     pub(crate) fn next(&mut self) {
+        if GENERAL && self.lx.token.is_keyword() && self.lx.has_escape {
+            self.lx.report_escape_of_keyword();
+        }
+        self.lx.next();
+    }
+
+    /// `next` at a token that a match arm has fixed and that isn't a word, so there is nothing to check.
+    #[inline(always)]
+    pub(crate) fn next_after_non_word(&mut self) {
+        debug_assert!(!self.lx.token.is_keyword());
+        self.lx.next();
+    }
+
+    /// The check of `nextToken`, for a caller that moves past the token with `Lexer::next`.
+    #[inline(always)]
+    pub(crate) fn leave_keyword(&mut self) {
+        if GENERAL && self.lx.has_escape {
+            self.lx.report_escape_of_keyword();
+        }
+    }
+
+    /// True if a `this` or a `const` that TypeScript's parser makes a name of is a name here too, so that an escape in
+    /// it is no error. That holds where tsc is the oracle. It doesn't hold
+    /// - with another dialect than the default: the linter and the formatter find the word by its spelling;
+    /// - in a file that a build compiles (`compiles`), where `bun run` reads the keyword. The files that a build only
+    ///   reads for their types have `compiles: false` and follow tsc;
+    /// - with `is_before_typescript_7_1`, which the linter sets for the tree that it lints with types.
+    #[inline]
+    fn takes_keyword_as_name(&self) -> bool {
+        let options = self.options;
+        options.dialect == Default::default()
+            && !options.compiles
+            && !options.is_before_typescript_7_1
+    }
+
+    /// Moves past a `this` or a `const` that TypeScript's parser makes a name of, and that is `this` or `const` to
+    /// whatever reads the tree.
+    #[inline]
+    pub(crate) fn next_after_keyword_as_name(&mut self) {
+        if !self.takes_keyword_as_name() {
+            self.leave_keyword();
+        }
         self.lx.next();
     }
 
     /// `nextTokenWithoutCheck`: advances past a word that's used as a name.
     #[inline(always)]
     pub(crate) fn next_after_name(&mut self) {
-        self.take_as_name();
         let (pos, end) = (self.lx.start, self.lx.end);
         self.lx.next();
         self.finish_name(pos, end);
@@ -1093,14 +1136,6 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         let (pos, end) = (self.lx.start, self.lx.end);
         self.next();
         self.finish_name(pos, end);
-    }
-
-    /// Marks the current token, a word, as used as a name.
-    #[inline(always)]
-    pub(crate) fn take_as_name(&mut self) {
-        if GENERAL && self.lx.has_escape {
-            self.discard_escaped_keyword_error();
-        }
     }
 
     /// The current token's start.
@@ -1152,6 +1187,9 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         if self.lx.rejection == Some(Rejection::Syntax) {
             self.lx.rejection = None;
         }
+        // The file gets one error: the first one that was reported, or else a generic one at this token. TypeScript's
+        // parser goes on from here. If it moves past the token, it reports the escape of a keyword first.
+        self.leave_keyword();
         self.lx.reject(why);
     }
 
@@ -1234,7 +1272,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     #[inline(always)]
     pub(crate) fn eat(&mut self, token: T) -> bool {
         if self.lx.token == token {
-            self.lx.next();
+            self.next();
             return true;
         }
         false
@@ -1245,7 +1283,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     #[track_caller]
     pub(crate) fn expect(&mut self, token: T) -> bool {
         if self.lx.token == token {
-            self.lx.next();
+            self.next();
             return true;
         }
         self.expected(token);
@@ -1345,7 +1383,9 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
 
     // ───────────────────────────── lookahead ─────────────────────────────
 
-    /// `lookAhead` for a test that only reads tokens.
+    /// `lookAhead` for a test that only reads tokens. The reset drops what the test reported, as long as that is still
+    /// in the scanner's queue: the test must not call `error`, `expect`, `checkpoint` or `take_scanner_errors`. It may
+    /// record a diagnostic of oxc.
     #[inline]
     pub(crate) fn look_ahead<R>(&mut self, test: impl FnOnce(&mut Self) -> R) -> R {
         let mark = self.lx.mark();

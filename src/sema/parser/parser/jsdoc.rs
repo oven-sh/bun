@@ -525,11 +525,6 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         if self.has_failed() {
             return;
         }
-        // A keyword with an escape keeps its error in the lexer until the parser moves past it or takes it as a name.
-        // If the lexer is at this token, the scan below reports that error a second time.
-        if self.lx.start as usize == at.start {
-            self.lx.discard_escaped_keyword_error();
-        }
         // Scan from the token's start, not its full start. Whether a `*` in the preceding trivia was skipped depends on
         // what `skips_jsdoc_asterisks` was when the token was first scanned.
         self.scan_from(at.start);
@@ -859,6 +854,8 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
 
     /// The second half of `parseJSDocComment`, without the diagnostics.
     fn leave_comment(&mut self, outer: Outer<'a>) {
+        // Each method of `Syntax` takes the scanner's errors before it returns.
+        debug_assert!(self.lx.errors.is_empty());
         self.lx.skips_jsdoc_asterisks = false;
         self.lx.set_src(outer.src);
         self.lx.reset(outer.mark);

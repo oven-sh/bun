@@ -602,6 +602,7 @@ class Utf8Stream extends EventEmitter {
 
     if (!this.#writing && this.#writingBuf.length > 0) {
       this.#bufs.unshift([this.#writingBuf]);
+      this.#lens.unshift(this.#writingBuf.length);
       this.#writingBuf = kEmptyBuffer;
     }
 
@@ -797,7 +798,7 @@ class Utf8Stream extends EventEmitter {
     }
 
     if (bufs.length === 0 || lens[lens.length - 1] + dataLength > this.#maxWrite) {
-      bufs.push([]);
+      bufs.push([data]);
       lens.push(dataLength);
     } else {
       (bufs[bufs.length - 1] as Uint8Array[]).push(data);

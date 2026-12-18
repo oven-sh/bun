@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/an-import-call-below-a-refused-require-settles.test.ts": {
+    "default": 3800,
+    "asan": 49400
+  },
   "aot/a-mock-reaches-commonjs-files-that-required-a-file-from-disk.test.ts": {
     "default": 4100,
     "asan": 16400

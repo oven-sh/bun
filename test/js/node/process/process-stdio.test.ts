@@ -7,6 +7,50 @@ import { release } from "node:os";
 import type { Readable } from "node:stream";
 import path from "path";
 import { isatty } from "tty";
+// `bun` runs a script. What follows it in the command shares its stdout, whose reader is slow.
+async function bytesOfCommand(command: string) {
+  const cmd = ["sh", "-c", `bun() { "$BUN" -e "$@"; }\n{ ${command}; } | { sleep 0.3; wc -c; }`];
+  await using proc = spawn({ cmd, env: { ...bunEnv, BUN: bunExe() }, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr] = await Promise.all([proc.stdout.text(), proc.stderr.text()]);
+  return { bytes: Number(stdout), stderr: stderr.trim() };
+}
+
+describe.skipIf(isWindows).concurrent("a pipe that others write to as well is blocking again after the exit", () => {
+  test.each([
+    ["process.stdout.isTTY", 0],
+    ["process.stdout.write('12345')", 5],
+    ["process.stdout.write('12345', () => process.exit())", 5],
+    ["const writer = Bun.stdout.writer(); writer.write('12345'); writer.end()", 5],
+  ])("%s", async (script, length) => {
+    const command = `bun "${script}"; head -c 1000000 /dev/zero`;
+    expect(await bytesOfCommand(command)).toEqual({ bytes: length + 1_000_000, stderr: "" });
+  });
+
+  test("a child that goes on writing loses nothing", async () => {
+    const child = `
+      let left = 20;
+      const write = () => left-- > 0 && process.stdout.write(Buffer.alloc(50_000, "x"), write);
+      setTimeout(write, 50);
+    `;
+    const script = `
+      process.stdout.write("12345");
+      const options = { stdio: "inherit", detached: true };
+      require("child_process").spawn(process.execPath, ["-e", process.env.CHILD], options).unref();
+    `;
+    const command = `export CHILD='${child}'; bun '${script}'`;
+    expect(await bytesOfCommand(command)).toEqual({ bytes: 1_000_005, stderr: "" });
+  });
+
+  test.skipIf(!isLinux)("one that wasn't blocking before stays so", async () => {
+    const show = `grep -c "^flags:.*4...$" /proc/self/fdinfo/3 3>&1 >&2`;
+    const touch = `bun "process.stdout.isTTY"`;
+    // Nothing is put back after SIGKILL.
+    const leave = `bun "process.stdout.isTTY; process.kill(process.pid, 'SIGKILL')" 2> /dev/null`;
+    const { stderr } = await bytesOfCommand(`${show}; ${touch}; ${show}; ${leave}; ${show}; ${touch}; ${show}`);
+    expect(stderr.replace(/^.*Killed.*\n/gm, "").split("\n")).toEqual(["0", "0", "1", "1"]);
+  });
+});
+
 describe.concurrent("process-stdio", () => {
   test("process.stdin", () => {
     expect(process.stdin).toBeDefined();

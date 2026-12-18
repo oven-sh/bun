@@ -6143,10 +6143,39 @@ pub fn get_fcntl_flags(_fd: Fd) -> Maybe<FcntlInt> {
 pub fn set_nonblocking(fd: Fd) -> Maybe<()> {
     update_nonblocking(fd, true)
 }
+/// 1 for a standard stream that was blocking until Bun needed it otherwise. Other processes share the pipe, and the flag belongs to the pipe, so
+/// `bun_restore_stdio` takes it away at the exit, as Node.js does.
+#[cfg(unix)]
+#[allow(non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static bun_stdio_made_nonblocking: [core::sync::atomic::AtomicI32; 3] =
+    [const { core::sync::atomic::AtomicI32::new(0) }; 3];
+
+#[cfg(unix)]
+fn note_stdio_made_nonblocking(stdio: Fd, by_bun: bool) {
+    let noted = usize::try_from(stdio.native())
+        .ok()
+        .and_then(|index| bun_stdio_made_nonblocking.get(index));
+    if let Some(noted) = noted {
+        noted.store(by_bun.into(), core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `duplicate` is one of `original`, which may be a standard stream. It is blocking by now.
+#[cfg(unix)]
+pub fn set_duplicate_nonblocking(original: Fd, duplicate: Fd) -> Maybe<()> {
+    set_nonblocking(duplicate)?;
+    note_stdio_made_nonblocking(original, true);
+    Ok(())
+}
+
 /// GETFL → toggle O_NONBLOCK → SETFL (only if changed).
 pub fn update_nonblocking(fd: Fd, nonblocking: bool) -> Maybe<()> {
     #[cfg(unix)]
     {
+        if !nonblocking {
+            note_stdio_made_nonblocking(fd, false);
+        }
         let cur = get_fcntl_flags(fd)? as i32;
         let new = if nonblocking {
             cur | O::NONBLOCK

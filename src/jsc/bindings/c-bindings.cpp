@@ -771,8 +771,20 @@ static termios termios_to_restore_later[3];
 // guarantees can be accessed atomically across that boundary.
 extern "C" volatile sig_atomic_t bun_stdio_modified[3] = { 0, 0, 0 };
 
+// Set by bun_sys where Bun makes the pipe or socket of a standard stream non-blocking.
+extern "C" volatile int32_t bun_stdio_made_nonblocking[3];
+
 extern "C" void bun_restore_stdio()
 {
+    for (int32_t fd = 0; fd < 3; fd++) {
+        if (!bun_stdio_made_nonblocking[fd])
+            continue;
+        bun_stdio_made_nonblocking[fd] = 0;
+        int flags = fcntl(fd, F_GETFL);
+        if (flags != -1)
+            fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+    }
+
     // Only suppress the restore when Bun is a pipeline producer (stdout is a
     // pipe, not a TTY) and it didn't touch termios itself. That's the #29592
     // case — a downstream consumer on the same /dev/pts/* device has already

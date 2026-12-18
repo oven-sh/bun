@@ -270,6 +270,18 @@ const FLAGS_OF_WRITES: i32 = sys::O::WRONLY
     | sys::O::APPEND
     | DELETE_ON_CLOSE;
 
+#[cfg(windows)]
+#[inline]
+fn deletes_on_close(flags: i32) -> bool {
+    flags & DELETE_ON_CLOSE != 0
+}
+/// Only Windows has a flag for it.
+#[cfg(not(windows))]
+#[inline]
+fn deletes_on_close(_flags: i32) -> bool {
+    false
+}
+
 /// The program has written `path` on the disk. Under the root of the executable the file is the same.
 fn note_written_file(path: &[u8]) {
     if let Some(graph) = graph_after_disk(path).filter(|graph| graph.may_answer_for(path)) {
@@ -385,7 +397,7 @@ pub(crate) fn note_opened_for_write(path: &[u8], is_whole: bool) {
 
 /// `note_opened_for_write` for an open with `flags`. A file that is deleted on close is as good as removed.
 fn note_opened_with_flags(path: &[u8], flags: i32, is_whole: bool) {
-    if flags & DELETE_ON_CLOSE != 0 {
+    if deletes_on_close(flags) {
         forget_in_executable(path);
     } else {
         note_opened_for_write(path, is_whole);
@@ -6321,6 +6333,13 @@ impl NodeFS {
                     read_file_in_graph(graph, path.as_bytes(), args.encoding, string_type)
                 };
 
+                // The read deletes the file, so it is an open for write.
+                let deletes = deletes_on_close(args.flag.as_int());
+                if deletes && let Some(error) = refuse_open_for_write(p.slice(), args.flag.as_int())
+                {
+                    return Err(error);
+                }
+
                 // A flag that creates the file would put on the disk what only the graph has.
                 let graph_in_front = if (args.flag.as_int() & sys::O::CREAT) != 0 {
                     standalone_module_graph()
@@ -6336,6 +6355,14 @@ impl NodeFS {
                     args.flag.as_int() | sys::O::NOCTTY,
                     DEFAULT_PERMISSION,
                 ) {
+                    Err(err)
+                        if deletes
+                            && is_missing_error(&err)
+                            && is_embedded_source_file(path.as_bytes()) =>
+                    {
+                        let error = sys::Error::from_code(E::EROFS, sys::Tag::open);
+                        return Err(error.with_path(p.slice()));
+                    }
                     Err(err) => {
                         if let Some(result) = graph_after_disk(path.as_bytes()).and_then(read_in) {
                             return result;
@@ -6344,6 +6371,9 @@ impl NodeFS {
                     }
                     Ok(fd) => {
                         opened = sys::File::from_fd(fd);
+                        if deletes {
+                            forget_in_executable(path.as_bytes());
+                        }
                         &opened
                     }
                 }

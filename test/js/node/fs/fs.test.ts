@@ -58,6 +58,7 @@ import fs, {
   writeSync,
   writevSync,
 } from "node:fs";
+import { once } from "node:events";
 import * as os from "node:os";
 import path, { dirname, relative, resolve } from "node:path";
 import { inspect, promisify } from "node:util";
@@ -8985,12 +8986,14 @@ describe.skipIf(!isWindows)("Node.js compatibility on Windows", () => {
         "a write stream deletes the file when it closes",
         async tmpPath => {
           const stream = fs.createWriteStream(tmpPath("n"), { flags: (O_WRONLY | O_CREAT | UV_FS_O_TEMPORARY) as any });
-          const closed = new Promise(resolve => stream.once("close", resolve));
+          // `once` rejects if the stream emits "error".
+          await once(stream, "open");
+          const existedWhileOpen = fs.existsSync(tmpPath("n"));
           stream.end("x");
-          await closed;
-          return fs.existsSync(tmpPath("n"));
+          await once(stream, "close");
+          return [existedWhileOpen, fs.existsSync(tmpPath("n"))];
         },
-        false,
+        [true, false],
       ],
       [
         "readFile, appendFile and writeFile leave no file",
@@ -9032,6 +9035,18 @@ describe.skipIf(!isWindows)("Node.js compatibility on Windows", () => {
           ];
         },
         ["EINVAL -4071 write", "EINVAL -4071 write"],
+      ],
+      [
+        "writeFileSync with O_APPEND | O_TRUNC and a hint fails with EINVAL, as openSync does",
+        tmpPath => {
+          const flags = O_WRONLY | O_APPEND | O_TRUNC | UV_FS_O_SEQUENTIAL;
+          return [
+            attempt(() => fs.closeSync(fs.openSync(tmpPath("f"), flags))),
+            attempt(() => fs.writeFileSync(tmpPath("f"), "x", { flag: flags })),
+            fs.readFileSync(tmpPath("f"), "utf8"),
+          ];
+        },
+        ["EINVAL -4071 open", "EINVAL -4071 open", "abc"],
       ],
       [
         "UV_FS_O_SEQUENTIAL | UV_FS_O_RANDOM fails with EINVAL",

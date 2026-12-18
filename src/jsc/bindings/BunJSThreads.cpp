@@ -124,7 +124,9 @@ extern "C" void Bun__JSThreads__swapStateOfThread();
 extern "C" void uws_for_each_unused_buffer(void (*)(void* start, size_t length));
 extern "C" void Bun__JSThreads__didWakeDormantThreads(const void* group);
 extern "C" bool Bun__JSThreads__wouldErrorBeFatal(void* bunVM, bool isRejection);
+extern "C" bool Bun__JSThreads__rejectionsOnlySetExitCode(void* bunVM);
 extern "C" bool isBunTest;
+extern "C" bool Bun__hasJobsForCheckpoint(Zig::GlobalObject*);
 extern "C" bool Bun__JSThreads__hasErrorsForTestRunner(const void* group);
 extern "C" bool Bun__JSThreads__mayWakeThread(void* bunVM);
 extern "C" bool Bun__JSThreads__onlyWaitsForThreads(void* bunVM, uint32_t asyncJoins);
@@ -175,13 +177,26 @@ class ThreadHost final : public ThreadScheduler::Client {
 
     bool runsTests() final { return isBunTest; }
 
-    bool wouldErrorBeFatal(JSGlobalObject* realm, bool isRejection) final
+    TriState wouldErrorBeFatal(JSGlobalObject* realm, bool isRejection) final
     {
-        // The onError of a graph may take it. A rejection comes with its owner.
-        return (isRejection || !defaultGlobalObject(realm)->hasModuleGraphs()) && Bun__JSThreads__wouldErrorBeFatal(Bun__getVM(), isRejection);
+        if (!Bun__JSThreads__wouldErrorBeFatal(Bun__getVM(), isRejection))
+            return TriState::False;
+        // The onError of a graph may take a failure. A rejection comes with its owner.
+        bool mayGoOn = isRejection ? Bun__JSThreads__rejectionsOnlySetExitCode(Bun__getVM()) : defaultGlobalObject(realm)->hasModuleGraphs();
+        return mayGoOn ? TriState::Indeterminate : TriState::True;
     }
 
     bool hasErrorsForTestRunner() final { return Bun__JSThreads__hasErrorsForTestRunner(m_group); }
+
+    bool hasJobsForCheckpoint(JSGlobalObject* realm) final { return Bun__hasJobsForCheckpoint(defaultGlobalObject(realm)); }
+
+    void callForWholeRealm(JSGlobalObject* realm, const ScopedLambda<void()>& function) final
+    {
+        if (realm->vm().isThreadVM() || !defaultGlobalObject(realm)->hasModuleGraphs())
+            return function();
+        ModuleGraphContextScope scope { defaultGlobalObject(realm) };
+        function();
+    }
 
     void didWakeDormantThreads() final
     {
@@ -521,9 +536,39 @@ extern "C" void Bun__JSThreads__didEndTestFile(VM* vm, bool wasSlow, bool wasLas
     callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::didEndTestFile>(*vm, wasSlow, wasLast);
 }
 
-extern "C" void Bun__JSThreads__warnOfDeferredErrors(VM* vm, bool haveThreadsEnded)
+extern "C" bool Bun__JSThreads__mayEarlierErrorCome(Zig::GlobalObject* globalObject)
 {
-    callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::warnOfAll>(*vm, haveThreadsEnded);
+    return callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::mayEarlierErrorCome>(globalObject->vm()) || globalObject->hasRejectedPromisesToReport();
+}
+
+extern "C" bool Bun__JSThreads__isAnyErrorStillToJudge(VM* vm)
+{
+    return callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::isAnyStillToJudge>(*vm);
+}
+
+static void leaveToTestRunner(JSGlobalObject* globalObject, EncodedJSValue error, bool (*addToQueue)(JSGlobalObject*, EncodedJSValue))
+{
+    DeferredErrors::leaveToTestRunner(globalObject, JSValue::decode(error), [&] { return addToQueue(globalObject, error); });
+}
+
+extern "C" void Bun__JSThreads__leaveToTestRunner(JSGlobalObject* globalObject, EncodedJSValue error, bool (*addToQueue)(JSGlobalObject*, EncodedJSValue))
+{
+    callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, leaveToTestRunner>(globalObject, error, addToQueue);
+}
+
+extern "C" bool Bun__JSThreads__warnOfErrorsOfWorkers(VM* vm)
+{
+    return callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::warnOfThoseOfOtherGroups>(*vm);
+}
+
+extern "C" void Bun__JSThreads__reportAllFailures(VM* vm)
+{
+    callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, ThreadScheduler::reportAllFailures>(*vm);
+}
+
+extern "C" bool Bun__JSThreads__warnOfDeferredErrors(VM* vm, bool haveThreadsEnded)
+{
+    return callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::warnOfAll>(*vm, haveThreadsEnded);
 }
 
 extern "C" bool Bun__JSThreads__tryCallWhenErrorsAreJudged(JSGlobalObject* globalObject, void (*function)(JSGlobalObject*, const void*), const void* key)

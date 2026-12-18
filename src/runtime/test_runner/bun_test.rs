@@ -596,6 +596,8 @@ impl<'a> Iterator for ScopeChain<'a> {
 pub(crate) struct FirstLast {
     pub(crate) first: bool,
     pub(crate) last: bool,
+    /// Unlike `last`, not for each isolated file.
+    pub(crate) may_end_run: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, strum::IntoStaticStr)]
@@ -931,6 +933,19 @@ impl BunTest {
         Self::run_next_tick(&refdata.buntest_weak, global_this, refdata.phase);
     }
 
+    pub(crate) fn mark_before_all_hooks(&self, hooks: &Hooks) {
+        if jsc::js_threads::enabled() {
+            for &hook in hooks.before_all.iter() {
+                self.entry(hook).is_before_all.set(true);
+            }
+        }
+    }
+
+    /// A timer that only fires because of `waits_for_threads` can call `process.exit(0)`.
+    pub(crate) fn keep_failure_while_waiting(&self, global_this: &JSGlobalObject, sequence: &Execution::ExecutionSequence) {
+        global_this.bun_vm().set_failure_of_test_run(self.reporter.has_failures() || sequence.has_failed_for_good(self));
+    }
+
     /// A Thread that has let an entry end can fail later in the same turn. If true, this adds the result again after that.
     pub(crate) fn waits_for_threads(this: &BunTestPtr, global_this: &JSGlobalObject, sequence: &Execution::ExecutionSequence, data: RefDataValue) -> bool {
         extern "C" fn add_result(global_this: &JSGlobalObject, key: *const core::ffi::c_void) {
@@ -943,13 +958,16 @@ impl BunTest {
                 BunTest::run_next_tick(&refdata.buntest_weak, global_this, refdata.phase);
             }
         }
-        if !jsc::js_threads::enabled() {
+        // The test can be about to handle a promise that its hook has left.
+        if !jsc::js_threads::enabled() || sequence.is_setting_up_test(this) {
             return false;
         }
         let refdata = Self::ref_(this, data);
         let waits = jsc::js_threads::runner::Bun__JSThreads__tryCallWhenErrorsAreJudged(global_this, add_result, refdata.as_ptr().cast());
         if waits {
             sequence.wait_for_threads.set(Some(Execution::WaitForThreads::Begun));
+            sequence.start_of_wait.set(Timespec::now_force_real_time());
+            this.keep_failure_while_waiting(global_this, sequence);
             this.reporter.jest.bun_test_root.pending_then_refs.with_taken(|pending| pending.push(refdata));
         } else {
             // A Thread can have judged one since the last look.
@@ -1220,6 +1238,7 @@ impl BunTest {
                 });
 
                 let preload = self.preload.scope.hooks.take();
+                self.mark_before_all_hooks(&preload);
                 if preload.before_all.iter().chain(&preload.after_all).chain(&preload.around_all).any(|&hook| self.entry(hook).fixtures.is_some()) {
                     self.expect_file_scoped_fixtures();
                 }
@@ -2102,6 +2121,8 @@ pub(crate) struct ExecutionEntry {
     pub(crate) repeat_count: u32,
     /// An entry with no callback until this Vitest `beforeAll` returns a function, or this `aroundAll` calls `runSuite()`.
     teardown: Option<EntryId>,
+    /// Set when the tests are ordered.
+    pub(crate) is_before_all: Cell<bool>,
 }
 
 impl ExecutionEntry {
@@ -2134,6 +2155,7 @@ impl ExecutionEntry {
             retry_count: cfg.retry_count,
             repeat_count: cfg.repeat_count,
             teardown: None,
+            is_before_all: Cell::new(false),
         }
     }
 

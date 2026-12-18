@@ -4370,7 +4370,8 @@ static ALWAYS_INLINE bool reportRejection(GlobalObject* globalObject, Bun::Rejec
 // Script that asks for the reports, as toThrow() does, needs them now. So does a Thread that is closing its event loop.
 NEVER_INLINE bool shouldDeferRejection(VM& vm, JSPromise* promise)
 {
-    return !vm.entryScope && DeferredErrors::shouldDefer(vm, promise) && !Bun__JSThreads__isEnding(WebCore::clientData(vm)->bunVM);
+    // That also notes its arrival from another thread.
+    return DeferredErrors::shouldDefer(vm, promise) && !vm.entryScope && !Bun__JSThreads__isEnding(WebCore::clientData(vm)->bunVM);
 }
 
 struct DeferredRejection {

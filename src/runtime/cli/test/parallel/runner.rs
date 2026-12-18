@@ -592,13 +592,13 @@ fn run_files(
         let first_last = FirstLast {
             first: true,
             last: true,
+            may_end_run: true,
         };
         if let Err(err) = TestCommand::run(reporter, vm, path, first_last) {
             test_command::handle_top_level_test_error_before_javascript_start(&err);
         }
         if vm.test_isolation_enabled.get() {
-            crate::jsc_hooks::stop_active_handles_for_test_isolation(vm);
-            vm.swap_global_for_test_isolation();
+            TestCommand::swap_global(reporter, vm);
             reporter
                 .jest
                 .bun_test_root

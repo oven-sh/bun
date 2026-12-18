@@ -1477,9 +1477,9 @@ fn stop_dns_for_vm_teardown() -> SweepResult {
 /// handles when it runs, so drain first so they are armed before the sweep,
 /// then stop. (VM teardown must *not* drain here — its
 /// prepareForDestruction discards the pre-exit queues.)
-pub(crate) fn stop_active_handles_for_test_isolation(vm: &VirtualMachine) {
+pub(crate) fn stop_active_handles_for_test_isolation(vm: &VirtualMachine) -> SweepResult {
     let _ = vm.event_loop().drain_microtasks();
-    let _ = stop_active_handles(vm, bun_jsc::StopReason::Disposed);
+    stop_active_handles(vm, bun_jsc::StopReason::Disposed)
 }
 
 /// `RuntimeHooks::stop_active_handles_for_vm_teardown`

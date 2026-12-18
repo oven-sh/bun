@@ -684,6 +684,7 @@ describe("bundler", () => {
     },
   });
   itBundled("tsconfig/ReactJSXDevNotReact", {
+    development: true,
     files: {
       "/Users/user/project/entry.tsx": `console.log(<><div/><div/></>)`,
       "/Users/user/project/node_modules/notreact/jsx-dev-runtime.ts": `
@@ -710,6 +711,7 @@ describe("bundler", () => {
     },
   });
   itBundled("tsconfig/ReactJSXDev", {
+    development: true,
     files: {
       "/Users/user/project/entry.tsx": `console.log(<><div/><div/></>)`,
       "/Users/user/project/node_modules/react/jsx-dev-runtime.ts": `
@@ -754,6 +756,7 @@ describe("bundler", () => {
       `,
     },
     external: ["react"],
+    development: true,
     env: {
       NODE_ENV: "development",
     },
@@ -861,6 +864,7 @@ describe("bundler", () => {
     },
     external: ["react"],
     outfile: "/Users/user/project/out.js",
+    development: true,
     env: {
       NODE_ENV: "development",
     },
@@ -1060,6 +1064,7 @@ describe("bundler", () => {
       `,
     },
     outfile: "/Users/user/project/out.js",
+    development: true,
     jsx: {
       development: true,
     },

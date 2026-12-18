@@ -1305,6 +1305,13 @@ describe.concurrent("bun test --isolate", () => {
     const context = `globalThis.context = vm.createContext({ kept }); vm.runInContext("1", context);`;
     const bareContext = `globalThis.bareContext = vm.createContext(vm.constants.DONT_CONTEXTIFY); bareContext.kept = kept;`;
     const channel = `new ShadowRealm().evaluate('globalThis.channel = new BroadcastChannel("kept"); channel.onmessage = () => {}; 0');`;
+    const read = `
+      const path = import.meta.path + ".never-written";
+      Bun.spawnSync(["mkfifo", path]);
+      const pipe = fs.openSync(path, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+      Bun.file(pipe).stream().getReader().read();
+      await Bun.sleep(5);
+    `;
 
     describe.each([
       ["nothing", ""],
@@ -1313,15 +1320,17 @@ describe.concurrent("bun test --isolate", () => {
       ["a node:vm context without a sandbox", bareContext],
       ["a BroadcastChannel in a ShadowRealm", channel],
       ["all of them", shadowRealm + context + bareContext + channel],
+      ...(isWindows ? [] : [["a read of a pipe that nobody writes", read]]),
     ])("that makes %s", (_, make) => {
       test.each([3, 12, 48])("%d files", async count => {
         const files: Record<string, string> = {};
         for (let file = 0; file < count; file++) {
           files[`${String(file).padStart(2, "0")}.test.ts`] = `
             import { test } from "bun:test";
+            import fs from "node:fs";
             import vm from "node:vm";
             globalThis.kept = Array.from({ length: 100 }, () => new URLSearchParams());
-            test("makes it", () => {
+            test("makes it", async () => {
               ${make}
             });
           `;
@@ -3119,6 +3128,99 @@ test.concurrent("--isolate: two concurrent import()s of a file both add it to th
   expect(exitCode).toBe(0);
 });
 
+describe.concurrent("a file that was written again after its module was unloaded is read again", () => {
+  const imports = `(await import(path)).value`;
+  const write = (value: string, file = "path") => `fs.writeFileSync(${file}, 'export const value = "${value}";');`;
+  const writeUser = `fs.writeFileSync(user, 'export { value } from "./generated.ts"; export { other } from "./other.ts";'); fs.writeFileSync(other, "export const other = 1;");`;
+  const cases: [name: string, first: string, second: string][] = [
+    [
+      "vi.resetModules() in an earlier file",
+      `${write("one")} values.push(${imports}); vi.resetModules();`,
+      `${write("two")} values.push(${imports});`,
+    ],
+    [
+      "vi.resetModules() in the same file",
+      `${write("one")} values.push(${imports}); vi.resetModules(); ${write("two")} values.push(${imports});`,
+      ``,
+    ],
+    [
+      "vi.resetModules() in the later file",
+      `${write("one")} values.push(${imports});`,
+      `${write("two")} vi.resetModules(); values.push(${imports});`,
+    ],
+    [
+      "vi.resetModules() in the later file and require()",
+      `fs.writeFileSync(cjs, 'exports.value = "one";'); values.push(require(cjs).value);`,
+      `fs.writeFileSync(cjs, 'exports.value = "two";'); vi.resetModules(); values.push(require(cjs).value);`,
+    ],
+    [
+      "vi.resetModules() and require()",
+      `fs.writeFileSync(cjs, 'exports.value = "one";'); values.push(require(cjs).value); vi.resetModules();`,
+      `fs.writeFileSync(cjs, 'exports.value = "two";'); values.push(require(cjs).value);`,
+    ],
+    [
+      "vi.resetModules() and a query string",
+      `${write("one")} values.push((await import(path + "?1")).value); vi.resetModules();`,
+      `${write("two")} values.push((await import(path + "?1")).value);`,
+    ],
+    [
+      "an importer of it was unloaded too",
+      `${writeUser} ${write("one")} values.push((await import(user)).value); vi.resetModules();`,
+      `${write("two")} values.push((await import(user)).value);`,
+    ],
+    [
+      "vi.doMock() of another module",
+      `${writeUser} ${write("one")} values.push((await import(user)).value); vi.resetModules();
+       ${write("two")} vi.doMock(other, () => ({ other: 2 })); values.push((await import(user)).value);`,
+      ``,
+    ],
+    [
+      "only a Bun.ModuleGraph had loaded it",
+      `${write("one")} values.push((await new Bun.ModuleGraph().import(path)).value);`,
+      `${write("two")} values.push(${imports});`,
+    ],
+    [
+      "two Bun.ModuleGraphs",
+      `${write("one")} values.push((await new Bun.ModuleGraph().import(path)).value);
+       ${write("two")} values.push((await new Bun.ModuleGraph().import(path)).value);`,
+      ``,
+    ],
+    [
+      "its size and modification time are the same",
+      `${write("one")} values.push(${imports}); const { atime, mtime } = fs.statSync(path); vi.resetModules();
+       ${write("two")} fs.utimesSync(path, atime, mtime); values.push(${imports});`,
+      ``,
+    ],
+    [
+      // The times and the size of a file are only compared if it wasn't written just before.
+      "it was written some time before it was first imported",
+      `${write("one")} await Bun.sleep(100); values.push(${imports}); vi.resetModules(); values.push(${imports}); vi.resetModules();`,
+      `${write("two")} values.push(${imports});`,
+    ],
+  ];
+  const testFile = (body: string) => `
+    import { test, vi } from "bun:test";
+    import fs from "node:fs";
+    import { join } from "node:path";
+    const [path, cjs, user, other] = ["generated.ts", "generated.cjs", "user.ts", "other.ts"].map(name => join(import.meta.dir, name));
+    test("writes and imports", async () => {
+      const values: string[] = [];
+      ${body}
+      if (values.length) console.log("values: " + values.join());
+    });
+  `;
+  for (const flag of [...isolateFlags, "--parallel=1"]) {
+    test.each(cases)(`${flag}: %s`, async (name, first, second) => {
+      using dir = tempDir("isolate-written-again", { "a.test.ts": testFile(first), "b.test.ts": testFile(second) });
+      const { stdout, stderr, exitCode } = await runTests(String(dir), [flag], ["./a.test.ts", "./b.test.ts"]);
+      const values = [...(stdout + stderr).matchAll(/values: (\S+)/g)].flatMap(([, values]) => values.split(","));
+      expect(values).toEqual(name.startsWith("it was written") ? ["one", "one", "two"] : ["one", "two"]);
+      expect(stderr).toContain(" 2 pass\n 0 fail\n");
+      expect(exitCode).toBe(0);
+    });
+  }
+});
+
 describe.concurrent("the SourceProvider cache tells a test file that is the entry point from an import of it", () => {
   const flags = [...isolateFlags, "--parallel=1"];
 
@@ -3768,7 +3870,11 @@ describe.concurrent.each([[[]], ...isolateFlags.map(flag => [[flag]])])("bun tes
   });
 });
 
-test.concurrent("--isolate collects a global that had an inspector frontend", async () => {
+test.concurrent.each([
+  ["that had an inspector frontend", ""],
+  // The engine's record of calls for the debugger ends with a tail call to a native function.
+  ["whose last call under a debugger was a tail call", "(value => structuredClone(value))(1);"],
+])("--isolate collects a global %s", async (_, lastCall) => {
   const passes = `import { test } from "bun:test"; test("passes", () => {});`;
   const files = {
     // A debug build keeps the first file alive.
@@ -3789,6 +3895,7 @@ test.concurrent("--isolate collects a global that had an inspector frontend", as
         };
         await promise;
         inspector.close();
+        ${lastCall}
       });
     `,
     "c.test.ts": passes,

@@ -123,4 +123,38 @@ describe("bundler", () => {
     target: "bun",
     run: { stdout: "a starts\nc\nb starts\nb ends\na ends\nmid\na 1 1" },
   });
+
+  // Both imports fail, and the second one throws at once. The error of the first isn't an unhandled rejection.
+  itBundled("export-star/FailureBesideFailingTopLevelAwaitIsCaught", {
+    files: {
+      "/entry.js": `
+        try { await import("./top.js"); } catch (error) { console.log("caught", error.message); }
+        await new Promise(resolve => setTimeout(resolve, 5));
+        console.log("end");
+      `,
+      "/top.js": `import "./wait.js"; export * from "./bad.js"; export const top = 1;`,
+      "/wait.js": `import "./bad.js"; await 0;`,
+      "/bad.js": `throw new Error("bad");`,
+    },
+    format: "esm",
+    target: "bun",
+    run: { stdout: "caught bad\nend" },
+  });
+
+  itBundled("export-star/NothingRunsBehindFileThatThrows", {
+    files: {
+      "/entry.js": `
+        await import("./top.js").catch(error => console.log("caught", error.message));
+        console.log((await import("./c.js")).c, (await import("./d.js")).d);
+      `,
+      "/top.js": `export * from "./a.js"; export * from "./bad.js"; export * from "./c.js"; export * from "./d.js";`,
+      "/a.js": `console.log("a starts"); export const a = await new Promise(resolve => setTimeout(resolve, 5, "a"));`,
+      "/bad.js": `console.log("bad"); throw new Error("no");`,
+      "/c.js": `console.log("c"); export const c = 1;`,
+      "/d.js": `console.log("d"); export const d = await 2;`,
+    },
+    format: "esm",
+    target: "bun",
+    run: { stdout: "a starts\nbad\ncaught no\nc\nd\n1 2" },
+  });
 });

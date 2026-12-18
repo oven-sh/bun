@@ -1115,6 +1115,37 @@ describe("bundler", async () => {
       },
     });
   });
+
+  // Command-line tools in node_modules/.bin have no extension.
+  for (const [program, hashbang] of [
+    ["node", "#!/usr/bin/env node"],
+    ["bun", "#!/usr/local/bin/bun run"],
+  ]) {
+    for (const compile of [false, true]) {
+      itBundled(`loader/entry-without-extension-run-by-${program}${compile ? "-compiled" : ""}`, {
+        target: "bun",
+        compile,
+        files: {
+          "/tool": `${hashbang}\nimport { name } from "./name";\nconsole.log("run by", name);\n`,
+          "/name.js": `export const name = "${program}";`,
+        },
+        entryPoints: ["/tool"],
+        run: { stdout: `run by ${program}` },
+      });
+    }
+  }
+
+  itBundled("loader/entry-without-extension-that-is-no-script-is-copied", {
+    target: "bun",
+    outdir: "/out",
+    files: { "/LICENSE": "#!/bin/sh\nno script of ours\n" },
+    entryPoints: ["/LICENSE"],
+    outputPaths: ["/out/LICENSE.js"],
+    onAfterBundle(api) {
+      const copied = readdirSync(api.outdir).find(it => it.startsWith("LICENSE-"))!;
+      expect(api.readFile(join("/out", copied))).toContain("no script of ours");
+    },
+  });
 });
 
 describe("source phase imports", () => {

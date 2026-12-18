@@ -115,7 +115,7 @@ pub(crate) fn cheap_prefix_normalizer<'a>(prefix: &'a [u8], suffix: &'a [u8]) ->
 
 pub use bundle_v2::{
     CompileResult, ContentHasher, ImportTracker, PartRange, StableRef, WrapKind,
-    generic_path_with_pretty_initialized, target_from_hashbang,
+    generic_path_with_pretty_initialized, loader_from_hashbang, target_from_hashbang,
 };
 pub use chunk::{CrossChunkImportItem, CrossChunkImportItemList, bun_renamer};
 pub use linker_graph::{

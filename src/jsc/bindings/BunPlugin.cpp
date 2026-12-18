@@ -9174,7 +9174,44 @@ JSValue BunPlugin::OnLoad::run(JSC::JSGlobalObject* globalObject, const String& 
 
     // `key` can borrow the caller's bytes, and `args.path` outlives this call, so give it a copy.
     matches.path = jsString(vm, path.isolatedCopy());
-    RELEASE_AND_RETURN(scope, ask(globalObject, matches, jsUndefined()));
+
+    // An entry of a module that an import has asked for and that has not run.
+    const auto isAwaitingEvaluation = [&](const String& moduleKey) {
+        auto* entry = matches.loader->registryEntry(JSC::Identifier::fromString(vm, moduleKey));
+        if (!entry || (entry->status() != JSC::ModuleRegistryEntry::Status::Fetching && entry->status() != JSC::ModuleRegistryEntry::Status::Fetched))
+            return false;
+        if (!entry->record())
+            return true;
+        auto* module = dynamicDowncast<JSC::CyclicModuleRecord>(entry->record());
+        return module && module->status() < JSC::CyclicModuleRecord::Status::Evaluating;
+    };
+    if (matches.loader && isAwaitingEvaluation(key)) {
+        auto found = answersForImports.find(key);
+        if (found != answersForImports.end() && found->value.loader == matches.loader) {
+            JSValue answer = found->value.answer.get();
+            auto* promise = answer ? dynamicDowncast<JSPromise>(answer) : nullptr;
+            // A require() can't wait for a pending promise. Another call may answer at once.
+            if (!promise || promise->status() != JSPromise::Status::Pending) {
+                matches.next = found->value.next;
+                if (promise && promise->status() == JSPromise::Status::Fulfilled)
+                    RELEASE_AND_RETURN(scope, ask(globalObject, matches, promise->result()));
+                return answer;
+            }
+        }
+    }
+
+    JSValue answer = ask(globalObject, matches, jsUndefined());
+    RETURN_IF_EXCEPTION(scope, {});
+    if (matches.isForImport && matches.loader) {
+        // Modules that never ran leave their answers behind.
+        if (WTF::isPowerOfTwo(answersForImports.size())) {
+            answersForImports.removeIf([&](auto& other) {
+                return other.value.loader != matches.loader || !isAwaitingEvaluation(other.key);
+            });
+        }
+        answersForImports.set(key.isolatedCopy(), AnswerForImport { matches.loader, JSC::Strong<JSC::Unknown> { vm, answer }, matches.next });
+    }
+    return answer;
 }
 
 JSValue BunPlugin::OnLoad::ask(JSC::JSGlobalObject* globalObject, Matches& matches, JSValue answer)

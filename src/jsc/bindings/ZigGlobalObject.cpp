@@ -4598,8 +4598,10 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     bool runsScript = plugins.hasVirtualModules() || !plugins.isEmpty();
     JSC::ModuleRegistryEntry* entry = loader->getRegisteredMayBeNull(JSC::Identifier::fromString(vm, moduleKey), parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript);
     bool isFirstFetch = entry && entry->status() == EntryStatus::New;
-    if (isFirstFetch && runsScript)
+    if (isFirstFetch && runsScript) {
         entry->setStatus(EntryStatus::Fetching);
+        plugins.answersForImports.remove(moduleKey);
+    }
 
     // Throw instead of returning a rejected promise, which would settle the entry's fetch promise for every load waiting on it.
     // After a throw JSC leaves the entry New and each later importer would refetch, so the first fetch records the error on the entry.
@@ -5193,6 +5195,11 @@ JSC::JSValue GlobalObject::moduleLoaderEvaluate(JSGlobalObject* lexicalGlobalObj
     Bun::throwIfModuleGraphDisposed(lexicalGlobalObject, scope, graph);
     RETURN_IF_EXCEPTION(scope, {});
     noteModuleEvaluation(defaultGlobalObject(lexicalGlobalObject), moduleLoader);
+    if (auto& answers = defaultGlobalObject(lexicalGlobalObject)->onLoadPlugins.answersForImports; !answers.isEmpty() && key.isString()) [[unlikely]] {
+        WTF::String keyString = asString(key)->value(lexicalGlobalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        answers.remove(keyString);
+    }
     Bun::FileOfLoaderScope fileOfLoader(defaultGlobalObject(lexicalGlobalObject), graph);
     RELEASE_AND_RETURN(scope, moduleLoader->evaluateNonVirtual(lexicalGlobalObject, key, moduleRecordValue, WTF::move(scriptFetcher), sentValue, resumeMode));
 }

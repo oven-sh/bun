@@ -932,6 +932,7 @@ JSValue fetchCommonJSModule(
 
     bool wasModuleMock = false;
     BunPlugin::OnLoad::Matches onLoad;
+    onLoad.loader = typeAttribute ? nullptr : loader;
     const ModuleFetch fetch { target->moduleGraph(), specifierValue.isString() ? asString(specifierValue) : nullptr, typeAttribute, onLoad };
 
     // When "bun test" is enabled, allow users to override builtin modules
@@ -1329,6 +1330,11 @@ static JSValue fetchESMSourceCode(
     BunPlugin::OnLoad::Matches onLoad;
     const ModuleFetch fetch { graph, specifierJS, typeAttribute, onLoad };
     const bool asksPlugins = !onLoadDeclined && !pluginContents;
+    if (asksPlugins && !typeAttribute && !globalObject->onLoadPlugins.isEmpty()) [[unlikely]] {
+        onLoad.loader = Bun::moduleLoaderOf(globalObject, scope, graph);
+        RETURN_IF_EXCEPTION(scope, {});
+        onLoad.isForImport = true;
+    }
 
     // When "bun test" is enabled, allow users to override builtin modules
     // This is important for being able to trivially mock things like the filesystem.

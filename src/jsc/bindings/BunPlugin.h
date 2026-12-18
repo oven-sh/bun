@@ -189,7 +189,18 @@ public:
             JSC::JSString* path { nullptr };
             JSC::MarkedArgumentBuffer callbacks;
             size_t next { 0 };
+            // Null if the load has an import attribute: the loader keeps such modules under another key.
+            JSC::JSModuleLoader* loader { nullptr };
+            bool isForImport { false };
         };
+
+        // A require() can ask for a module that an import has asked for and that has not run yet. It gets the same answer, so that the callbacks run once.
+        struct AnswerForImport {
+            JSC::JSModuleLoader* loader;
+            JSC::Strong<JSC::Unknown> answer;
+            size_t next;
+        };
+        WTF::HashMap<String, AnswerForImport> answersForImports = {};
 
         JSC::JSValue run(JSC::JSGlobalObject* globalObject, const String& key, Matches& matches);
         // Calls callbacks while `answer` is null or undefined. Returns an object, a pending or rejected promise, or empty if all declined.
@@ -204,6 +215,7 @@ public:
         void clearKeepingBodyMocks()
         {
             Base::clear();
+            answersForImports.clear();
             virtualModules = nullptr;
             mustDoExpensiveRelativeLookup = false;
             displacedPreloadModuleMocks.clear();

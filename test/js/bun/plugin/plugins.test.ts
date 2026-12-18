@@ -4376,6 +4376,64 @@ describe.concurrent("an onLoad callback that loads an importer of the module it'
   });
 });
 
+describe.concurrent("onLoad is called once for a module that an import and a require() load", () => {
+  const run = async (files: Record<string, string>) => {
+    using dir = tempDir("plugin-onload-once", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: stdout.trim().split("\n"), stderr, exitCode };
+  };
+  const main = (onLoad: string) => `
+    Bun.plugin({ name: "counts", setup(build) { build.onLoad({ filter: /slow\\.mjs$/ }, ${onLoad}); } });
+    await import("./index.mjs");
+    console.log("main");
+  `;
+  const source = `{ contents: 'console.log("slow runs"); export const slow = 1;', loader: "js" }`;
+  const sync = main(`() => { console.log("onLoad"); return ${source}; }`);
+  const files = {
+    "index.mjs": `import "./requires.cjs"; import { slow } from "./slow.mjs"; console.log("index", slow);`,
+    "slow.mjs": `throw new Error("the plugin has the source");`,
+  };
+
+  it("if it answers at once", async () => {
+    const requires = `console.log("required", require("./slow.mjs").slow);`;
+    expect(await run({ ...files, "main.mjs": sync, "requires.cjs": requires })).toEqual({
+      stdout: ["onLoad", "slow runs", "required 1", "index 1", "main"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("if it declines", async () => {
+    const declines = main(`() => { console.log("onLoad"); }`);
+    const requires = `console.log("required", require("./slow.mjs").slow);`;
+    const slow = `console.log("slow runs"); export const slow = 2;`;
+    expect(await run({ ...files, "main.mjs": declines, "requires.cjs": requires, "slow.mjs": slow })).toEqual({
+      stdout: ["onLoad", "slow runs", "required 2", "index 2", "main"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("under an import() of its importer", async () => {
+    const result = await run({
+      ...files,
+      "main.mjs": sync,
+      "requires.cjs": `require("./imports.mjs");`,
+      "imports.mjs": `import("./index.mjs").then(() => console.log("index answered"));`,
+    });
+    expect(result.stdout.filter(line => line === "onLoad")).toHaveLength(1);
+    expect(result.stdout.toSorted()).toEqual(["index 1", "index answered", "main", "onLoad", "slow runs"]);
+    expect({ stderr: result.stderr, exitCode: result.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  });
+});
+
 describe.concurrent("object loader: keeps the exports object alive as long as its source", () => {
   async function run(entry: string) {
     using dir = tempDir("plugin-object-loader-source", {

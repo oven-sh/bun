@@ -530,6 +530,24 @@ const IS_UV_FS_COPYFILE_DISABLED =
     });
   });
 
+  it("a descriptor that is not at the start of a large file", async () => {
+    const size = 3 * 1024 * 1024;
+    using dir = tempDir("bun-write-from-descriptor", { "src.bin": Buffer.alloc(size, "x") });
+    const target = join(String(dir), "target");
+    // Windows reads a descriptor from its start.
+    const expected = isWindows ? size : 10;
+    for (const to of isWindows ? [target] : [target, "/dev/null"]) {
+      const fd = fs.openSync(join(String(dir), "src.bin"), "r");
+      try {
+        fs.readSync(fd, Buffer.alloc(size - 10));
+        expect(await Bun.write(to, Bun.file(fd))).toBe(expected);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    expect(fs.statSync(target).size).toBe(expected);
+  });
+
   describe.skipIf(isWindows)("a file to a path that is no file on disk", () => {
     const contents = Buffer.alloc(1000, "S").toString();
     const script = `
@@ -604,24 +622,6 @@ const IS_UV_FS_COPYFILE_DISABLED =
         expect(fs.readFileSync(target, "utf8")).toBe("important data");
       } finally {
         fs.closeSync(fd);
-      }
-    });
-
-    it("a descriptor that is not at the start of a large file", async () => {
-      const size = 3 * 1024 * 1024;
-      using dir = tempDir("bun-write-from-descriptor", { "src.bin": Buffer.alloc(size, "x") });
-      const target = join(String(dir), "target");
-      for (const to of isWindows ? [target] : [target, "/dev/null"]) {
-        const fd = fs.openSync(join(String(dir), "src.bin"), "r");
-        try {
-          fs.readSync(fd, Buffer.alloc(size - 10));
-          const written = await Bun.write(to, Bun.file(fd));
-          if (to === target) expect(written).toBe(fs.statSync(target).size);
-          // Windows reads a descriptor from its start.
-          if (!isWindows) expect(written).toBe(10);
-        } finally {
-          fs.closeSync(fd);
-        }
       }
     });
 

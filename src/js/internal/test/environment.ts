@@ -363,7 +363,7 @@ function createHappyDOM(_: NodeJS.Require, exports: any, options: any): Environm
   let isClosing = false;
   const { requestAnimationFrame } = win;
   if (requestAnimationFrame) {
-    win.requestAnimationFrame = (callback: FrameRequestCallback) =>
+    win.requestAnimationFrame = (callback: (time: number) => void) =>
       isClosing ? 0 : requestAnimationFrame.$call(win, callback);
   }
   // prettier-ignore

@@ -6,6 +6,14 @@ import { bunEnv, bunExe, tempDir } from "harness";
 const long = Array.from({ length: 6000 }, (_, i) => `function f${i}(a, b) { return a * ${i} + b; }`).join("\n");
 const says = (name: string) => `console.log("${name}"); exports.value = "${name}";\n`;
 
+// What an import() leads to gets its place when its module has been transpiled, and of two modules that are transpiled at the same time either can
+// be through first. So the second import() begins when the first one has led to begins.cjs, which has no CommonJS file before it.
+const secondBegins = {
+  "main.mjs": `await Promise.all([import("./first.mjs"), import("./later.mjs")]);`,
+  "later.mjs": `while (!globalThis.begins) await new Promise(setImmediate); await import("./second.mjs");`,
+  "begins.cjs": `globalThis.begins = true; exports.value = 1;`,
+};
+
 // The loader can have the text of b.cjs before a.cjs runs, which takes it out of require.cache, as tests do to load a module again.
 const usesB = { "b.cjs": says("b"), "module.mjs": `import b from "./b.cjs"; console.log(b.value + b.value);` };
 const idOfB = `const id = require.resolve("./b.cjs");`;
@@ -181,9 +189,9 @@ const programs: [title: string, files: Record<string, string>, printed: string][
   [
     "one that two import() calls lead to",
     {
-      "main.mjs": `await Promise.all([import("./first.mjs"), import("./second.mjs")]);`,
-      "first.mjs": `import "./slow.cjs"; import "./polyfill.cjs";`,
-      "second.mjs": `import "./polyfill.cjs"; import "./library.cjs";\n` + long,
+      ...secondBegins,
+      "first.mjs": `import "./begins.cjs"; import "./slow.cjs"; import "./polyfill.cjs";`,
+      "second.mjs": `import "./polyfill.cjs"; import "./library.cjs";`,
       "slow.cjs": says("slow") + long + long,
       "polyfill.cjs": says("polyfill"),
       "library.cjs": says("library"),
@@ -193,9 +201,9 @@ const programs: [title: string, files: Record<string, string>, printed: string][
   [
     "one that two import() calls lead to through an ES module",
     {
-      "main.mjs": `await Promise.all([import("./first.mjs"), import("./second.mjs")]);`,
-      "first.mjs": `import "./slow.cjs"; import "./module.mjs";`,
-      "second.mjs": `import "./module.mjs"; import "./requires.cjs";\n` + long,
+      ...secondBegins,
+      "first.mjs": `import "./begins.cjs"; import "./slow.cjs"; import "./module.mjs";`,
+      "second.mjs": `import "./module.mjs"; import "./requires.cjs";`,
       "module.mjs": `import "./polyfill.cjs";`,
       "slow.cjs": says("slow") + long + long,
       "polyfill.cjs": says("polyfill"),
@@ -207,9 +215,9 @@ const programs: [title: string, files: Record<string, string>, printed: string][
   [
     "one that the second import() leads to without what the first has before it",
     {
-      "main.mjs": `await Promise.all([import("./first.mjs"), import("./second.mjs")]);`,
-      "first.mjs": `import "./polyfill.cjs"; import "./library.cjs";`,
-      "second.mjs": `import "./library.cjs"; import "./last.cjs";\n` + long,
+      ...secondBegins,
+      "first.mjs": `import "./begins.cjs"; import "./polyfill.cjs"; import "./library.cjs";`,
+      "second.mjs": `import "./library.cjs"; import "./last.cjs";`,
       "polyfill.cjs": says("polyfill") + long + long,
       "library.cjs": says("library"),
       "last.cjs": says("last"),
@@ -264,9 +272,8 @@ let let = ;`,
   [
     "behind a cycle that two import() calls lead to",
     {
-      "main.mjs": `await Promise.all([import("./first.mjs"), import("./later.mjs")]);`,
-      "later.mjs": `await new Promise(resolve => setTimeout(resolve, 5)); await import("./second.mjs");`,
-      "first.mjs": `import "./b.mjs"; import "./d.mjs"; import "./e.cjs";`,
+      ...secondBegins,
+      "first.mjs": `import "./b.mjs"; import "./d.mjs"; import "./begins.cjs"; import "./e.cjs";`,
       "b.mjs": `import "./c.mjs"; import "./first.mjs";`,
       "c.mjs": `import "./b.mjs";`,
       "d.mjs": `import "./c.mjs";`,
@@ -279,13 +286,11 @@ let let = ;`,
   [
     "below a chain of modules that a later import() leads to",
     {
-      "main.mjs": `await Promise.all([import("./first.mjs"), import("./later.mjs")]);`,
-      "later.mjs": `while (!globalThis.begins) await new Promise(setImmediate); await import("./second.mjs");`,
+      ...secondBegins,
       "first.mjs": `import "./chain1.mjs";`,
       "chain1.mjs": `import "./chain2.mjs";`,
       "chain2.mjs": `import "./chain3.mjs";`,
       "chain3.mjs": `import "./begins.cjs"; import "./e.cjs";`,
-      "begins.cjs": `globalThis.begins = true; exports.value = 1;`,
       "second.mjs": `import "./chain1.mjs"; import "./f.cjs";`,
       "e.cjs": says("e") + long + long,
       "f.cjs": says("f"),

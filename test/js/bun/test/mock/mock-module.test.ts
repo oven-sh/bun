@@ -5107,6 +5107,91 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
       );
     });
 
+    test("with one copy of what a file that loads after the mock requires", async () => {
+      const one = `
+        ${api}
+        test("one copy", () => {
+          const late = require("./late.cjs");
+          expect(late.app.service()).toBe("real");
+          expect(late.app).toBe(require("./app.cjs"));
+        });
+      `;
+      await expectFixturesToPass(
+        {
+          "db.cjs": `exports.db = () => "real";`,
+          "users.cjs": `exports.late = () => require("./db.cjs").db();`,
+          "service.cjs": `
+            exports.users = require("./users.cjs");
+            const { db } = require("./db.cjs");
+            exports.service = () => db();
+          `,
+          "app.cjs": `const service = require("./service.cjs"); exports.service = () => service.service();`,
+          "late.cjs": `exports.app = require("./app.cjs");`,
+          "1.test.ts": `${api} import { service } from "./app.cjs"; test("loads", () => expect(service()).toBe("real"));`,
+          "2.test.ts": `
+            ${api}
+            import "./app.cjs";
+            test("mocks", () => {
+              const users = require("./users.cjs");
+              mock.module("./db.cjs", () => ({ db: () => "mock" }));
+              expect(require("./late.cjs").app).toBe(require("./app.cjs"));
+              expect(users.late()).toBe("mock");
+            });
+          `,
+          "3.test.ts": one,
+          "4.test.ts": one,
+        },
+        4,
+      );
+    });
+
+    test("with one copy of a module that still waits under the mock when its file ends", async () => {
+      const one = `
+        ${api}
+        test("one copy", async () => {
+          const user = await import("./user.mjs");
+          expect(user.user()).toBe("real");
+          expect(user.held).toBe((await import("./waits.mjs")).set);
+        });
+      `;
+      await expectFixturesToPass(
+        {
+          "dep.mjs": `export const dep = "real";`,
+          "other.mjs": `export const other = "real";`,
+          "waits.mjs": `
+            export { dep } from "./dep.mjs";
+            export const set = new Set();
+            globalThis.gate?.reached();
+            await globalThis.gate?.promise;
+          `,
+          "user.mjs": `import { dep, set } from "./waits.mjs"; export const user = () => dep; export const held = set;`,
+          "1.test.ts": `${api} import { dep } from "./waits.mjs"; test("loads", () => expect(dep).toBe("real"));`,
+          "2.test.ts": `
+            ${api}
+            test("mocks", async () => {
+              const { promise, resolve: reached } = Promise.withResolvers();
+              globalThis.gate = { ...Promise.withResolvers(), reached };
+              mock.module("./dep.mjs", () => ({ dep: "mock" }));
+              void import("./waits.mjs");
+              await promise;
+            });
+          `,
+          "3.test.ts": `
+            ${api}
+            test("mocks something else", async () => {
+              globalThis.gate.resolve();
+              const { held } = await import("./user.mjs");
+              mock.module("./other.mjs", () => ({ other: "mock" }));
+              expect((await import("./waits.mjs")).set).toBe(held);
+            });
+          `,
+          "4.test.ts": one,
+          "5.test.ts": one,
+        },
+        5,
+      );
+    });
+
     test("mocked again after a file that deleted it from require.cache under a mock", async () => {
       const mocks = `
         ${api}

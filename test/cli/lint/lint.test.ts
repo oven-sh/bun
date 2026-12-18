@@ -3784,6 +3784,21 @@ describe.concurrent("bun lint", () => {
         isDebug || isASAN ? 120_000 : 30_000,
       );
 
+      // oxlint 1.87 sorts them with --fix, but `Object.keys()` has the order of the source.
+      test("only --fix-dangerously sorts the keys that sort-keys reports", async () => {
+        const rules = { "sort-keys": "error" };
+        const oxlintrc = JSON.stringify({ plugins: [], categories: { correctness: "off" }, rules });
+        const code = "console.log(Object.keys({ b: 1, a: 2 }));\n";
+        const files = { ".oxlintrc.json": oxlintrc, "a.js": code };
+        for (const flags of [["--fix"], ["--fix", "--fix-suggestions"]]) {
+          const result = await lint(files, [...flags, "a.js"], { reads: ["a.js"] });
+          expect(result.files["a.js"]).toBe(code);
+          expect(result.stdout).toContain("sort-keys");
+        }
+        const result = await lint(files, ["--fix-dangerously", "a.js"], { reads: ["a.js"] });
+        expect(result.files["a.js"]).toBe("console.log(Object.keys({ a: 2, b: 1 }));\n");
+      });
+
       // oxlint 1.87 removes it with --fix, but then the function no longer yields to its caller.
       test("only --fix-dangerously removes an await that unicorn/no-unnecessary-await reports", async () => {
         const code = "async function worker() {\n  await null;\n  const retries = await 3;\n  return retries;\n}\n";
@@ -6588,7 +6603,9 @@ maybe(() => { return f; });
             Object.fromEntries(
               some.map(({ it, directory }) => [
                 `${directory}/${it.file}`,
-                whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags],
+                it.heldBack && flags === "fix"
+                  ? it.text
+                  : whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags],
               ]),
             ),
           );

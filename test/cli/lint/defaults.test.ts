@@ -1351,6 +1351,94 @@ export function Timer({ ms, cb }) {
     expect(reportsOf(dangerous)).toEqual([]);
   });
 
+  // ESLint's or oxlint's --fix applies all of these.
+  test("--fix skips fixes that would change what a program does", async () => {
+    const config = {
+      "bunfig.toml":
+        '[lint.rules]\n"no-var" = "warn"\n"prefer-const" = "warn"\n"n/no-exports-assign" = "error"\n"unicorn/no-typeof-undefined" = ["error", { checkGlobalVariables = true }]\n',
+      "make-array.ts": "export function Array(x: number, y: number) {\n  return x + y;\n}\n",
+    };
+    const kept = {
+      "callback.ts":
+        "[1, 2].forEach(keep);\nvar last;\nfunction keep(n: number) {\n  last = n;\n}\nconsole.log(last);\nexport {};\n",
+      "through-another.ts":
+        "first();\nvar count = 1;\nfunction first() {\n  second();\n}\nfunction second() {\n  count = 2;\n}\nconsole.log(count);\nexport {};\n",
+      "own-initializer.ts":
+        "var size = measure();\nfunction measure() {\n  return size === undefined ? 1 : 2;\n}\nconsole.log(size);\nexport {};\n",
+      "pattern.ts":
+        "let { size, place: { left, top } } = { size: 3, place: { left: 1, top: 2 } }, step = 4;\nstep += size;\nconsole.log(left, top, step);\nexport {};\n",
+      "through-type.ts":
+        "let total = 1;\n(total satisfies number) = 2;\nlet count = 3;\n(count as unknown as number) += 4;\nconsole.log(total, count);\nexport {};\n",
+      "loop.ts": 'for (var item of [typeof item, "last"]) console.log(item);\nexport {};\n',
+      "no-semicolons.ts":
+        "const list = () => [5, 6, 7]\nconst first = list()\nArray(1, 2).forEach(n => console.log(n, first))\nexport {}\n",
+      "own-array.ts": 'import { Array } from "./make-array";\nconsole.log(Array(1, 2));\n',
+      "undeclared.ts":
+        'declare const BUILD: string;\nconsole.log(typeof BUILD === "undefined", typeof (missing) === "undefined", typeof missing === "undefined");\nexport {};\n',
+      "exports.cjs": "exports = { a: 1 };\n",
+      "getter-of-a-function.cjs":
+        'Object.defineProperty(exports, "read", { get: () => read });\nvar size = require("./handed-out.cjs");\nfunction read() {\n  return size;\n}\n',
+      "called-while-loading.cjs":
+        'exports.read = read;\nconst other = require("./handed-out.cjs");\nvar size = 1;\nfunction read() {\n  return size;\n}\nconsole.log(other);\n',
+      "getter.ts":
+        "const box = {\n  get size() {\n    return size;\n  },\n};\nconst early = box.size;\nvar size = 1;\nconsole.log(early, size);\nexport {};\n",
+      "conversion.ts":
+        'const label = { toString: () => text };\nconst early = "" + label;\nvar text = "a";\nconsole.log(early, text);\nexport {};\n',
+    };
+    const fixed = {
+      "handed-out.cjs": "exports.read = read;\nvar size = 1;\nfunction read() {\n  return size;\n}\n",
+      "getter-of-a-later-function.cjs":
+        'Object.defineProperty(exports, "read", { get: () => read });\nvar size = require("./handed-out.cjs");\nconst read = () => size;\n',
+      "method.ts":
+        "var api = {\n  start() {\n    return helper();\n  },\n};\nfunction helper() {\n  return api;\n}\nconsole.log(api.start());\nexport {};\n",
+      "called-after.ts":
+        "var total = 0;\n[1, 2].forEach(add);\nfunction add(n: number) {\n  total += n;\n}\nconsole.log(total);\nexport {};\n",
+      "array.ts": "console.log(Array(1, 2));\nexport {};\n",
+      "declared.ts": 'const value = process.env.NAME;\nconsole.log(typeof value === "undefined");\nexport {};\n',
+    };
+    const files = { ...config, ...kept, ...fixed };
+    const [safe, dangerous] = await Promise.all([lint(files, ["--fix"]), lint(files, ["--fix-dangerously"])]);
+    const afterFix = {
+      "handed-out.cjs": fixed["handed-out.cjs"].replace("var", "const"),
+      "getter-of-a-later-function.cjs": fixed["getter-of-a-later-function.cjs"].replace("var", "const"),
+      "method.ts": fixed["method.ts"].replace("var", "const"),
+      "called-after.ts": fixed["called-after.ts"].replace("var", "let"),
+      "array.ts": fixed["array.ts"].replace("Array(1, 2)", "[1, 2]"),
+      "declared.ts": fixed["declared.ts"].replace('typeof value === "undefined"', "value === undefined"),
+    };
+    expect(safe.texts).toEqual({ ...config, ...kept, ...afterFix });
+    const rules = /(no-var|prefer-const|no-array-constructor|no-exports-assign|no-typeof-undefined)$/;
+    expect(safe.reports.filter(it => rules.test(it)).sort()).toEqual([
+      "callback.ts:2:1 warning no-var",
+      "called-while-loading.cjs:3:1 warning no-var",
+      "conversion.ts:3:1 warning no-var",
+      "exports.cjs:1:1 error n/no-exports-assign",
+      "getter-of-a-function.cjs:2:1 warning no-var",
+      "getter.ts:7:1 warning no-var",
+      "loop.ts:1:6 warning no-var",
+      "no-semicolons.ts:3:1 warning @typescript-eslint/no-array-constructor",
+      "own-array.ts:2:13 warning @typescript-eslint/no-array-constructor",
+      "own-initializer.ts:1:1 warning no-var",
+      "pattern.ts:1:22 warning prefer-const",
+      "pattern.ts:1:28 warning prefer-const",
+      "pattern.ts:1:7 warning prefer-const",
+      "through-another.ts:2:1 warning no-var",
+      "through-type.ts:1:5 warning prefer-const",
+      "through-type.ts:3:5 warning prefer-const",
+      "undeclared.ts:2:13 error unicorn/no-typeof-undefined",
+      "undeclared.ts:2:43 error unicorn/no-typeof-undefined",
+      "undeclared.ts:2:77 error unicorn/no-typeof-undefined",
+    ]);
+    expect(dangerous.texts).toMatchObject({
+      ...afterFix,
+      "callback.ts": kept["callback.ts"].replace("var", "let"),
+      "own-array.ts": "console.log([1, 2]);\n",
+      "exports.cjs": "module.exports = { a: 1 };\n",
+      "undeclared.ts":
+        "declare const BUILD: string;\nconsole.log(BUILD === undefined, (missing) === undefined, missing === undefined);\nexport {};\n",
+    });
+  });
+
   test("skips suggestions that would change working code or break the type check", async () => {
     const files = {
       "tsconfig.json": `{ "compilerOptions": { "strict": true, "lib": ["esnext", "dom"], "types": [] } }`,

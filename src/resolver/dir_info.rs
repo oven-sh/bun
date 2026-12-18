@@ -255,11 +255,15 @@ mod tests {
     }
 
     #[test]
-    fn once_map_fails_after_the_last_block() {
+    fn once_map_and_string_list_hold_more_than_4096_blocks() {
+        const COUNT: usize = 4 + 4096 * 2048 + 1;
         let map = BSSOnceMap::<u8, 4>::init();
         let result = map.get_or_put(b"a");
-        let count = core::iter::from_fn(|| map.put(&result, 0, true).ok()).count();
-        assert_eq!(count, 4 + 4096 * 2048);
+        assert!((0..COUNT).all(|_| map.put(&result, 0, true).is_ok()));
+        // The NULs of so many empty strings fit into the backing buffer.
+        let list = BSSStringList::<4, { 3 << 20 }>::init();
+        assert!((0..COUNT).all(|_| list.append(&&b""[..]).is_ok()));
+        assert_eq!(list.append(&&b"last"[..]), Ok(&b"last"[..]));
     }
 
     bun_alloc::bss_map_inner! { overflowing_map : usize, 4, true }

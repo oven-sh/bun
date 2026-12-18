@@ -1287,12 +1287,11 @@ impl<ValueType, const COUNT: usize> OverflowList<ValueType, COUNT> {
     }
 }
 
-/// The unused slots of an append-only store: the backing buffer, then up to `MAX_BLOCKS` heap blocks.
-struct BSSSlots<ValueType: 'static, const BLOCK_SIZE: usize, const MAX_BLOCKS: usize> {
+/// The unused slots of an append-only store: the backing buffer, then heap blocks.
+struct BSSSlots<ValueType: 'static, const BLOCK_SIZE: usize> {
     unused: &'static mut [MaybeUninit<ValueType>],
     /// The newest heap block. LSan reaches the older ones through `prev`.
     head: BlockLink,
-    block_count: usize,
 }
 
 struct BlockLink(Option<&'static BlockLink>);
@@ -1303,14 +1302,11 @@ struct BSSBlock<ValueType, const BLOCK_SIZE: usize> {
     data: [MaybeUninit<ValueType>; BLOCK_SIZE],
 }
 
-impl<ValueType, const BLOCK_SIZE: usize, const MAX_BLOCKS: usize>
-    BSSSlots<ValueType, BLOCK_SIZE, MAX_BLOCKS>
-{
+impl<ValueType, const BLOCK_SIZE: usize> BSSSlots<ValueType, BLOCK_SIZE> {
     fn new(backing_buf: &'static mut [MaybeUninit<ValueType>]) -> Self {
         Self {
             unused: backing_buf,
             head: BlockLink(None),
-            block_count: 0,
         }
     }
 
@@ -1323,10 +1319,6 @@ impl<ValueType, const BLOCK_SIZE: usize, const MAX_BLOCKS: usize>
 
     #[cold]
     fn add_block(&mut self) {
-        if self.block_count == MAX_BLOCKS {
-            return;
-        }
-        self.block_count += 1;
         let mut block = Box::<BSSBlock<ValueType, BLOCK_SIZE>>::new_uninit();
         // SAFETY: `data` is `MaybeUninit`, so `prev` is the only field that needs a value.
         let BSSBlock { prev, data } = Box::leak(unsafe {
@@ -1352,7 +1344,7 @@ impl<ValueType, const BLOCK_SIZE: usize, const MAX_BLOCKS: usize>
 /// raw mutable INSTANCE static are not expressible on stable Rust; callers
 /// pin concrete `COUNT` constants per use-site.
 pub struct BSSList<ValueType: 'static, const COUNT: usize /* = _COUNT * 2 */>(
-    Mutex<BSSSlots<ValueType, BSS_LIST_CHUNK_SIZE, { usize::MAX }>>,
+    Mutex<BSSSlots<ValueType, BSS_LIST_CHUNK_SIZE>>,
 );
 
 const BSS_LIST_CHUNK_SIZE: usize = 256;
@@ -1397,8 +1389,8 @@ pub struct BSSStringList<
 
 struct BSSStringListUnused {
     backing_buf: &'static mut [MaybeUninit<u8>],
-    /// One slot per string: limits the string count, and LSan finds heap strings through it.
-    slice_buf: BSSSlots<&'static [u8], BSS_OVERFLOW_BLOCK_SIZE, OVERFLOW_MAX_BLOCKS>,
+    /// One slot per string: LSan finds heap strings through it.
+    slice_buf: BSSSlots<&'static [u8], BSS_OVERFLOW_BLOCK_SIZE>,
 }
 
 mod sealed {
@@ -1682,7 +1674,7 @@ pub struct BSSOnceMap<ValueType: 'static, const COUNT: usize>(Mutex<BSSOnceMapIn
 
 struct BSSOnceMapInner<ValueType: 'static> {
     index: HashMap<HashKeyType, OnceSlot<ValueType>, IndexMapHasher>,
-    slots: BSSSlots<Option<ValueType>, BSS_OVERFLOW_BLOCK_SIZE, OVERFLOW_MAX_BLOCKS>,
+    slots: BSSSlots<Option<ValueType>, BSS_OVERFLOW_BLOCK_SIZE>,
 }
 
 /// The [`Result`] of a [`BSSOnceMap`].

@@ -107,6 +107,8 @@ class Utf8Stream extends EventEmitter {
   #file = null;
   #destroyed = false;
   #writeInFlight = false;
+  // How many calls of #writeDone() are running. A listener that they call can come before the rest of a partial write.
+  #writesBeingDone = 0;
   #closeAfterWrite = false;
   #minLength = 0;
   #maxLength = 0;
@@ -439,7 +441,9 @@ class Utf8Stream extends EventEmitter {
         !retriesExhausted &&
         this.#retryEAGAIN(err, this.#writingBuf.length, this.#len - this.#writingBuf.length)
       ) {
-        if (this.#sync) {
+        if (this.#destroyed) {
+          this.#giveUpWrite();
+        } else if (this.#sync) {
           // This error code should not happen in sync mode, because it is
           // not using the underlining operating system asynchronous functions.
           // However it happens, and so we handle it.
@@ -691,9 +695,10 @@ class Utf8Stream extends EventEmitter {
 
     // fs.write() runs on the thread pool, so the fd cannot be closed while
     // one is in flight: the write would fail with EBADF, or land in whatever
-    // file is opened next and reuses the fd number. #writeDone() closes it
-    // once the write completes.
-    if (this.#writeInFlight) {
+    // file is opened next and reuses the fd number. Nor can it be closed from
+    // a listener that #release() calls, because it may write the rest of a
+    // partial write next. #writeDone() closes it once both are over.
+    if (this.#writeInFlight || this.#writesBeingDone > 0) {
       this.#closeAfterWrite = true;
       return;
     }
@@ -715,15 +720,17 @@ class Utf8Stream extends EventEmitter {
     }
   }
 
-  #writeDone(err, n) {
+  #writeDone(err, n?) {
     this.#writeInFlight = false;
+    this.#writesBeingDone++;
     try {
       this.#release(err, n);
     } finally {
+      this.#writesBeingDone--;
       // #release() may have started another write, for the rest of a partial
       // write or from an 'error' listener that then called destroy(). The
       // close then waits for that one.
-      if (this.#closeAfterWrite && !this.#writeInFlight) {
+      if (this.#closeAfterWrite && !this.#writeInFlight && this.#writesBeingDone === 0) {
         this.#closeAfterWrite = false;
         this.#closeFd();
       }
@@ -767,9 +774,9 @@ class Utf8Stream extends EventEmitter {
     if (this.#sync) {
       try {
         const written = this.#fs.writeSync(this.#fd, this.#writingBuf);
-        this.#release(null, written);
+        this.#writeDone(null, written);
       } catch (err) {
-        this.#release(err);
+        this.#writeDone(err);
       }
     } else {
       // fs.write will need to copy string to buffer anyway so
@@ -791,9 +798,9 @@ class Utf8Stream extends EventEmitter {
     if (this.#sync) {
       try {
         const written = this.#fsWriteSync();
-        this.#release(null, written);
+        this.#writeDone(null, written);
       } catch (err) {
-        this.#release(err);
+        this.#writeDone(err);
       }
     } else {
       this.#fsWrite();

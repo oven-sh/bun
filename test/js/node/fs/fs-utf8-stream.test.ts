@@ -139,6 +139,96 @@ test("Utf8Stream.destroy() from a 'write' listener closes the file after the res
   expect(fs.readFileSync(dest, "utf8")).toBe("0123456789");
 });
 
+// Each one calls destroy() or end() while the stream goes through what follows a write.
+const closers: Record<string, { before?: (stream: any) => void; after?: (stream: any) => void }> = {
+  "destroy() in a 'write' listener": { before: stream => stream.once("write", () => stream.destroy()) },
+  "end() in a 'write' listener": { before: stream => stream.once("write", () => stream.end()) },
+  "destroy() in a 'drain' listener": { before: stream => stream.once("drain", () => stream.destroy()) },
+  "end() in a 'drain' listener": { before: stream => stream.once("drain", () => stream.end()) },
+  "destroy() in a callback of flush()": { after: stream => stream.flush(() => stream.destroy()) },
+  "end() in a callback of flush()": { after: stream => stream.flush(() => stream.end()) },
+  "reopen() in a 'write' listener": {
+    before: stream => {
+      stream.once("write", () => stream.reopen());
+      stream.once("drain", () => stream.end());
+    },
+  },
+};
+
+describe.each([false, true])("Utf8Stream closes the file after the rest of a partial write, sync: %p", sync => {
+  test.each(Object.keys(closers))("%s", async name => {
+    using dir = tempDir("utf8-stream-rest", {});
+    const dest = join(String(dir), "file");
+    const { before, after } = closers[name];
+    const closed = new Set<number>();
+    const faults: string[] = [];
+    let unfinished = 0;
+    const part = (fd: number, data: string) => {
+      if (closed.has(fd)) faults.push("a write after close()");
+      return data.slice(0, 5);
+    };
+    const stream = new Utf8Stream({
+      dest,
+      sync,
+      fs: {
+        write(fd: number, data: string, _: string, callback: (error: Error | null, written: number) => void) {
+          const text = part(fd, data);
+          unfinished++;
+          fs.write(fd, text, null, "utf8", (error, written) => {
+            unfinished--;
+            callback(error, written);
+          });
+        },
+        writeSync: (fd: number, data: string) => fs.writeSync(fd, part(fd, data)),
+        // Quicker than any write.
+        fsync: (_: number, callback: () => void) => callback(),
+        close(fd: number, callback: (error?: Error | null) => void) {
+          if (unfinished > 0) faults.push("close() during a write");
+          closed.add(fd);
+          fs.close(fd, callback);
+        },
+      },
+    });
+    await once(stream, "ready");
+    const close = once(stream, "close");
+    before?.(stream);
+    stream.write("0123456789");
+    after?.(stream);
+    await close;
+    expect(faults).toEqual([]);
+    expect(fs.readFileSync(dest, "utf8")).toBe("0123456789");
+  });
+});
+
+test("Utf8Stream makes no attempt after retryEAGAIN() has called destroy()", async () => {
+  using dir = tempDir("utf8-stream-again", {});
+  let attempts = 0;
+  const { promise: refused, resolve } = Promise.withResolvers<void>();
+  const stream = new Utf8Stream({
+    dest: join(String(dir), "file"),
+    sync: false,
+    retryEAGAIN() {
+      stream.destroy();
+      resolve();
+      return true;
+    },
+    fs: {
+      write(_fd: number, _data: string, _encoding: string, callback: (error: Error | null, written: number) => void) {
+        attempts++;
+        setImmediate(callback, Object.assign(new Error("again"), { code: "EAGAIN" }), 0);
+      },
+    },
+  });
+  await once(stream, "ready");
+  const close = once(stream, "close");
+  stream.write("0123456789");
+  await refused;
+  await close;
+  // Longer than the stream waits before it tries again.
+  await Bun.sleep(300);
+  expect(attempts).toBe(1);
+});
+
 test.skipIf(isWindows)("Utf8Stream.destroy() gives up a write that waits for a full pipe", async () => {
   using dir = tempDir("utf8-stream-pipe", {});
   const path = join(String(dir), "pipe");

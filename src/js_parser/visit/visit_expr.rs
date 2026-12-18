@@ -1593,9 +1593,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && p.symbols[ident.ref_.inner_index() as usize].original_name == b"eval"
                 {
                     e_.kind = E::CallKind::DirectEval;
-                    if p.options.features.inlining {
-                        p.note_declarations_of_direct_eval(&e_.args);
-                    }
 
                     // Pessimistically assume that if this looks like a CommonJS module
                     // (e.g. no "export" keywords), a direct call to "eval" means that

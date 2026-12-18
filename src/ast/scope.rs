@@ -336,9 +336,6 @@ pub struct Scope<'a> {
     // evaluated code might reference anything that it has access to.
     pub contains_direct_eval: bool,
 
-    /// A direct eval() in this very function may have declared a "var" that hides a constant.
-    pub eval_may_hide_constant: bool,
-
     // Set on a "with" scope and every scope that encloses it, for compute_reserved_names_for_scope.
     pub contains_with: bool,
 
@@ -373,7 +370,6 @@ impl<'a> Scope<'a> {
             label_ref: Ref::NONE,
             label_stmt_is_loop: false,
             contains_direct_eval: false,
-            eval_may_hide_constant: false,
             contains_with: false,
             forbid_arguments: false,
             strict_mode,

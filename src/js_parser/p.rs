@@ -2165,30 +2165,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// esbuild stops inlining beside any direct eval, and then `if (DEV) require("x")` does not build.
-    #[cold]
-    pub(crate) fn note_declarations_of_direct_eval(&mut self, args: &[Expr]) {
-        let may_hide_constant = match args.first().and_then(|it| it.data.e_string()) {
-            _ if self.is_strict_mode() => false,
-            Some(code) => self.may_name_constant(code.string(self.arena)),
-            None => !self.is_strict_mode_output_format(),
-        };
-        if let Some(scope) = self.open_scopes_mut().find(|it| it.kind_stops_hoisting()) {
-            scope.eval_may_hide_constant |= may_hide_constant;
-        }
-    }
-
-    fn may_name_constant(&self, code: &[u8]) -> bool {
-        let is_constant = |name| {
-            (self.open_scopes().filter_map(|it| it.members.get(name)))
-                .any(|it| self.may_have_const_value.contains(it.ref_))
-        };
-        !code.is_ascii()
-            || strings::contains_char(code, b'\\')
-            || (code.split(|&c| !js_lexer::is_identifier_continue(c.into())))
-                .any(|word| word == b"eval" || is_constant(word))
-    }
-
     /// A sloppy `eval("var x")` in a function between here and the declaration of `x` shadows it.
     #[inline(never)]
     fn could_be_shadowed_by_direct_eval(&self, ref_: Ref) -> bool {
@@ -2199,7 +2175,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let hash = Scope::get_member_hash(name);
         self.open_scopes()
             .take_while(|scope| scope.get_member_with_hash(name, hash).is_none())
-            .any(|scope| scope.eval_may_hide_constant)
+            .any(|scope| {
+                scope.contains_direct_eval
+                    && scope.kind_stops_hoisting()
+                    && scope.strict_mode == js_ast::StrictModeKind::SloppyMode
+            })
     }
 
     /// This function is very very hot.

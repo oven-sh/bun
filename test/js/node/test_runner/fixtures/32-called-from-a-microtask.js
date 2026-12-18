@@ -28,5 +28,7 @@ describe("suite", () => {
 
 test("test that imports a module with tests", async () => {
   await import("./32-imported.mjs");
+  await import("./32-imported.cjs");
+  await import("./32-imported.cjs?again");
   console.log("> after the import");
 });

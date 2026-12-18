@@ -1680,6 +1680,8 @@ const hookTimeout: (own: number) => number = $bindgen("jest.bind.ts", "nodeTestH
 // moved on cannot write onto the currently-running test.
 const markCurrentResult: (todo: boolean, done: Done) => void = $bindgen("jest.bind.ts", "nodeTestMarkResult");
 
+const isCalledByRunningModule: () => boolean = $newCppFunction("BunPlugin.cpp", "jsFunctionIsCalledByRunningModule", 0);
+
 let rootNode: TestNode | undefined;
 let rootGeneration = -1;
 
@@ -2714,6 +2716,15 @@ function bunTestOptions(options: TestOptions) {
   return undefined;
 }
 
+// The body of a module that a test imports has no async context, and what it declares belongs to that test.
+// Nothing else without one does: a timer or a promise from the top level of a file may come while any test runs.
+function runningNodeOfCaller(): TestNode | undefined {
+  const node = currentNode();
+  if (node !== undefined) return node;
+  const { runningTest } = getRootNode();
+  return runningTest !== undefined && isCalledByRunningModule() ? runningTest : undefined;
+}
+
 function bunTestHookTimeout(hook: Hook | undefined) {
   return typeof hook?.timeout === "number" ? hookTimeout(hook.timeout) : undefined;
 }
@@ -2777,7 +2788,7 @@ function addTest(
   const { name, options, fn } = parseTestArgs(arg0, arg1, arg2);
   const { ownTags } = validateTestOptions(options);
 
-  const runningNode = executionParent ?? currentNode() ?? getRootNode().runningTest;
+  const runningNode = executionParent ?? runningNodeOfCaller();
   if (runningNode !== undefined) {
     if (runningNode.finished) {
       // t.test() escaped its parent: Node fails the late subtest but resolves
@@ -2881,7 +2892,7 @@ function addSuite(
   const { name, options, fn } = parseTestArgs(arg0, arg1, arg2);
   const { ownTags } = validateTestOptions(options);
 
-  const runningNode = executionParent ?? currentNode() ?? getRootNode().runningTest;
+  const runningNode = executionParent ?? runningNodeOfCaller();
   if (runningNode !== undefined && runningNode.finished) {
     return Promise.resolve(undefined);
   }

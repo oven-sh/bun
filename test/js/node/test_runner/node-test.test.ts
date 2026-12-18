@@ -78,12 +78,28 @@ describe("node:test", () => {
       "> test in a suite: promise, nextTick",
       "> test of an imported module",
       "> test in a suite of an imported module",
+      "> test that imports a module with tests > test that a function of an imported module declares",
+      "> test that imports a module with tests > test of an imported CommonJS module",
+      "> test that imports a module with tests > test of an imported CommonJS module",
       "> after the import",
     ]);
     expect({ exitCode, stderr }).toMatchObject({
       exitCode: 0,
       stderr: expect.stringContaining("0 fail"),
     });
+  });
+
+  test("should not make a subtest of what a timer or a promise from the top level declares", async () => {
+    const { exitCode, stdout, stderr } = await runTests(["35-declared-by-no-test.js"]);
+    const refused = (name: string) => `Cannot call ${name}() inside a test. Call it inside describe() instead.`;
+    expect(stdout.split("\n").filter(line => line.startsWith("> "))).toEqual([
+      `> test from a promise: ${refused("test")}`,
+      `> describe from a promise: ${refused("describe")}`,
+      `> test from a timer: ${refused("test")}`,
+      `> describe from a timer: ${refused("describe")}`,
+    ]);
+    expect(stderr).toContain(" 1 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
   });
 
   test("should run before hooks created on a running test once and validate hook options", async () => {

@@ -459,6 +459,9 @@ class JSModuleNamespaceObject;
 class JSSourceCode;
 }
 
+// Whether the body of a module that is running, or waits at a top-level await, has called it, or has called what calls it.
+JSC_DECLARE_HOST_FUNCTION(jsFunctionIsCalledByRunningModule);
+
 namespace Bun {
 JSC::JSValue runVirtualModule(Zig::GlobalObject*, BunString* specifier, bool& wasModuleMock, Zig::BunPlugin::OnLoad::Matches& onLoad);
 JSC::JSValue findModuleMock(Zig::GlobalObject*, const BunString* specifier);

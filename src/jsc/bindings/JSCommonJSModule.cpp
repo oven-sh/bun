@@ -503,6 +503,17 @@ bool isRunningAsCommonJS(Zig::GlobalObject* globalObject, JSModuleLoader* loader
     return false;
 }
 
+// Its code runs in one go, so whatever is called meanwhile is called by it.
+bool isRunningCommonJSFile(Zig::GlobalObject* globalObject, JSModuleLoader* loader)
+{
+    JSModuleGraph* graph = moduleGraphOfLoader(globalObject, loader);
+    for (auto* file = innermostRunningFile; file; file = file->requirer) {
+        if (file->globalObject == globalObject && file->graph == graph)
+            return true;
+    }
+    return false;
+}
+
 // The files that an import awaited when require() of them threw, by `requireMap`'s keys. The import doesn't run them again.
 static JSMap* filesThatThrew(VM& vm, JSMap* requireMap)
 {

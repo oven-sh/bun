@@ -10484,6 +10484,43 @@ JSC::JSObject* compiledMockExportHolder(JSC::JSGlobalObject* globalObject, JSC::
 
 } // namespace Bun
 
+JSC_DEFINE_HOST_FUNCTION(jsFunctionIsCalledByRunningModule, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame*))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto& vm = JSC::getVM(globalObject);
+    auto* loader = Bun::testFileModuleLoader(globalObject);
+    if (Bun::isRunningCommonJSFile(globalObject, loader))
+        return JSC::JSValue::encode(JSC::jsBoolean(true));
+
+    HashSet<String> callers;
+    {
+        Vector<JSC::StackFrame> frames;
+        vm.interpreter.getStackTrace(globalObject, frames);
+        for (auto& frame : frames) {
+            if (String file = frame.sourceURL(vm); !file.isEmpty())
+                callers.add(WTF::move(file));
+        }
+    }
+    // The key of a file that was imported under a query has the query, and nothing on the stack has it.
+    for (auto& [mapKey, entry] : loader->moduleMap()) {
+        auto* module = dynamicDowncast<JSC::CyclicModuleRecord>(entry->record());
+        if (!module || (module->status() != JSC::CyclicModuleRecord::Status::Evaluating && module->status() != JSC::CyclicModuleRecord::Status::EvaluatingAsync))
+            continue;
+        String key(mapKey.first);
+        if (callers.contains(key.left(key.find('?'))))
+            return JSC::JSValue::encode(JSC::jsBoolean(true));
+    }
+#if ENABLE(AOT)
+    if (vm.hasCompiledCode()) {
+        for (auto& caller : callers) {
+            if (auto module = Bun::compiledModuleForPath(caller); module && JSC::AOT::isBeingEvaluated(globalObject, *module))
+                return JSC::JSValue::encode(JSC::jsBoolean(true));
+        }
+    }
+#endif
+    return JSC::JSValue::encode(JSC::jsBoolean(false));
+}
+
 BUN_DEFINE_HOST_FUNCTION(jsFunctionBunPluginClear, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
     Zig::GlobalObject* global = static_cast<Zig::GlobalObject*>(globalObject);

@@ -175,6 +175,7 @@ export default b.declarations(
       "nodeTestHookTimeout",
       "nodeTestMarkResult",
     ),
+    ...nativeBindings("NewCppFunction", "BunPlugin.cpp", "jsFunctionIsCalledByRunningModule"),
   ),
   extendAll(
     bundlerFeatures,

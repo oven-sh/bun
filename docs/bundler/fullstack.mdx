@@ -575,6 +575,8 @@ env = "PUBLIC_*"  # only inline env vars starting with PUBLIC_ (recommended)
 If an environment variable is not set, `import.meta.env.FOO` is `undefined`, and `process.env.FOO` can throw an error like
 `ReferenceError: process is not defined` in the browser.
 
+A `define` for `import.meta.env` wins over `env`.
+
 </Note>
 
 A page gets the values that the server process starts with. To read `.env.production`, start the server with `NODE_ENV=production`.

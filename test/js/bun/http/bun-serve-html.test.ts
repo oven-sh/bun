@@ -2659,7 +2659,7 @@ describe("import.meta.env in a page", () => {
     guard: 'typeof import.meta.env === "undefined" ? "no env" : import.meta.env.NOT_SET',
   };
 
-  async function read(development: string, env?: string, app?: string) {
+  async function read(development: string, env?: string, app?: string, define = "") {
     using dir = tempDir("html-import-meta-env", {
       "index.html": `<!DOCTYPE html><html><body><script type="module" src="./app.ts"></script></body></html>`,
       "app.ts":
@@ -2667,7 +2667,7 @@ describe("import.meta.env in a page", () => {
         Object.entries(reads)
           .map(([name, code]) => `console.log(${JSON.stringify(name)}, ${code});`)
           .join("\n"),
-      "bunfig.toml": env ? `[serve.static]\nenv = ${JSON.stringify(env)}\n` : "",
+      "bunfig.toml": env ? `[serve.static]\nenv = ${JSON.stringify(env)}\n${define}\n` : "",
       "serve.ts": `
         import index from "./index.html";
         using server = Bun.serve({ port: 0, development: ${development}, routes: { "/": index } });
@@ -2727,6 +2727,19 @@ describe("import.meta.env in a page", () => {
           "",
         ].join("\n"),
       );
+    });
+
+    test.concurrent.each([
+      ["import.meta.env", "globalThis.ownEnv"],
+      ["import.meta", "globalThis.ownMeta"],
+    ])(`development: ${development}, a define for %s wins over env`, async (name, value) => {
+      const app = `
+        globalThis.ownEnv = { BUN_PUBLIC_NAMED: "own value" };
+        globalThis.ownMeta = { env: globalThis.ownEnv };
+        console.log(import.meta.env.BUN_PUBLIC_NAMED, import.meta.env.NOT_SET, process.env.BUN_PUBLIC_NAMED);
+      `;
+      const script = await read(development, "BUN_PUBLIC_*", app, `define = { "${name}" = "${value}" }`);
+      expect(await run(script)).toBe("own value undefined named value\n");
     });
   }
 

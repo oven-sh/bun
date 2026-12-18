@@ -1,13 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows } from "harness";
-import { BundlerTestInput, itBundled as itBundledBase } from "./expectBundled";
+import { BundlerTestInput, BundlerTestRunOptions, itBundled as itBundledBase } from "./expectBundled";
 
-// Default to the CLI backend. We intentionally use plain `describe` here
-// (not `describe.concurrent`): since the ELF-section inject path was added,
-// each `bun build --compile` on Linux reads + rewrites the full executable
-// (~500MB for profile builds). Running 20 of these concurrently exhausts CI
-// memory/IO and causes subprocess timeouts — see build #40193 failures.
-const itBundled = (id: string, opts: BundlerTestInput) => itBundledBase(id, { backend: "cli", ...opts });
+// Default to the CLI backend, and to an executable that prints nothing on stderr. A case whose executable does print
+// there sets `stderr`, or reads the text in `validate`.
+//
+// Plain `describe` on purpose, not `describe.concurrent`. Each case links an executable, a copy of the bun that runs
+// the test, and the copy stays in the page cache until the case removes it. Three copies of bun-profile (about 370 MB
+// each) are over the dirty page limit of the 8 GB Linux CI machines: the disk then writes at its 125 MB/s cap, every
+// link waits for it, and the file takes longer than it does one case at a time. Twenty at a time failed build #40193.
+// macOS scans a new executable before its first start, one at a time, so cases that overlap end no sooner there.
+const itBundled = (id: string, { run, ...opts }: BundlerTestInput & { run: BundlerTestRunOptions }) =>
+  itBundledBase(id, { backend: "cli", ...opts, run: run.validate ? run : { stderr: "", ...run } });
 
 describe("bundler", () => {
   // Two entry points that import() each other: the executable runs the first one.
@@ -36,17 +40,15 @@ describe("bundler", () => {
     files: {
       "/entry.ts": /* js */ `
         import bar from './foo.file' with {type: "file"};
-        if ((await Bun.file(bar).text()).trim() !== "abcd") throw "fail";
         // The embedded file isn't on disk, and fetch() rejects a file: URL whose path doesn't exist.
-        if ((await (await fetch(Bun.pathToFileURL(bar))).text()).trim() !== "abcd") throw "fetch fail";
-        console.log("Hello, world!");
+        console.log(JSON.stringify([await Bun.file(bar).text(), await (await fetch(Bun.pathToFileURL(bar))).text()]));
       `,
       "/foo.file": /* js */ `
       abcd
     `.trim(),
     },
     outfile: "dist/out",
-    run: { stdout: "Hello, world!" },
+    run: { stdout: '["abcd","abcd"]' },
   });
   // Two modules with the same bytes. The executable reads each by its own type.
   for (const order of ["file-first", "text-first"]) {
@@ -338,12 +340,12 @@ describe("bundler", () => {
       },
       // The main thread and the worker each report one hit and one miss (the
       // miss is bun:main). The two threads interleave, so only the multiset of
-      // lines is stable, not their order.
+      // lines is stable, not their order. stderr holds nothing else.
       validate({ stderr }) {
         const lines = stderr
           .split("\n")
           .map(line => line.trim())
-          .filter(line => line.startsWith("[Disk Cache]"))
+          .filter(line => line !== "")
           .sort();
         expect(lines).toEqual([
           "[Disk Cache] Cache hit for sourceCode",
@@ -370,27 +372,16 @@ describe("bundler", () => {
         rmSync('./foo.file', {force: true});
         rmSync('./1.embed', {force: true});
         rmSync('./2.embed', {force: true});
-        const names = {
-          "1.embed": "1.embed",
-          "2.embed": "2.embed",
-          "foo.file": "foo.file",
-        }
-        // We want to verify it omits source code.
-        for (let f of Bun.embeddedFiles) {
-          const name = f.name;
-          if (!names[name]) {
-            throw new Error("Unexpected embedded file: " + name);
-          }
-        }
-
-        if (Bun.embeddedFiles.length !== 3) throw "fail";
-        if ((await Bun.file(createRequire(import.meta.url).resolve('./1.embed')).text()).trim() !== "abcd") throw "fail";
-        if ((await Bun.file(createRequire(import.meta.url).resolve('./2.embed')).text()).trim() !== "abcd") throw "fail";
-        if ((await Bun.file(createRequire(import.meta.url).resolve('./foo.file')).text()).trim() !== "abcd") throw "fail";
-        if ((await Bun.file(import.meta.require.resolve('./1.embed')).text()).trim() !== "abcd") throw "fail";
-        if ((await Bun.file(import.meta.require.resolve('./2.embed')).text()).trim() !== "abcd") throw "fail";
-        if ((await Bun.file(import.meta.require.resolve('./foo.file')).text()).trim() !== "abcd") throw "fail";
-        console.log("Hello, world!");
+        // The list omits source code: it names the three assets, each once, and nothing else.
+        console.log(JSON.stringify(Bun.embeddedFiles.map(f => f.name).sort()));
+        console.log(JSON.stringify([
+          await Bun.file(createRequire(import.meta.url).resolve('./1.embed')).text(),
+          await Bun.file(createRequire(import.meta.url).resolve('./2.embed')).text(),
+          await Bun.file(createRequire(import.meta.url).resolve('./foo.file')).text(),
+          await Bun.file(import.meta.require.resolve('./1.embed')).text(),
+          await Bun.file(import.meta.require.resolve('./2.embed')).text(),
+          await Bun.file(import.meta.require.resolve('./foo.file')).text(),
+        ]));
       `,
       "/1.embed": /* js */ `
       abcd
@@ -403,7 +394,10 @@ describe("bundler", () => {
     `.trim(),
     },
     outfile: "dist/out",
-    run: { stdout: "Hello, world!", setCwd: true },
+    run: {
+      stdout: '["1.embed","2.embed","foo.file"]\n["abcd","abcd","abcd","abcd","abcd","abcd"]',
+      setCwd: true,
+    },
   });
   itBundled("compile/EmbeddedFileNamesPerThread", {
     compile: true,
@@ -485,7 +479,7 @@ describe("bundler", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
       stdout: `{"value":false,"type":"boolean"}`,
-      stderr: expect.not.stringContaining("error"),
+      stderr: "",
       exitCode: 0,
     });
   });
@@ -499,15 +493,15 @@ describe("bundler", () => {
       import {rmSync} from 'fs';
         import './foo.file';
         rmSync('./foo.file', {force: true});
-        if ((await Bun.file(import.meta.require.resolve('./foo.file')).text()).trim() !== "abcd") throw "fail";
-        console.log("Hello, world!");
+        console.log(JSON.stringify(await Bun.file(import.meta.require.resolve('./foo.file')).text()));
       `,
       "/foo.file": /* js */ `
       abcd
     `.trim(),
     },
     outfile: "dist/out",
-    run: { stdout: "Hello, world!" },
+    // In the folder of the sources, so that the rmSync() removes the file that was embedded.
+    run: { stdout: '"abcd"', setCwd: true },
   });
   itBundled("compile/pathToFileURLWorks", {
     compile: true,
@@ -542,11 +536,10 @@ describe("bundler", () => {
         import { getRandomSeed } from 'bun:jsc';
         const db = new Database("test.db");
         const query = db.query(\`select "Hello world" as message\`);
-        if (query.get().message !== "Hello world") throw "fail from sqlite";
+        const message = query.get().message;
         const icon = new Uint8Array(256);
         for (let i = 0; i < 256; i++) icon[i] = i;
-        if(icon.byteLength < 100) throw "fail from icon";
-        if (typeof getRandomSeed() !== 'number') throw "fail from bun:jsc";
+        const seed = typeof getRandomSeed();
         const server = serve({
           fetch() {
             return new Response("Hello world");
@@ -554,13 +547,12 @@ describe("bundler", () => {
           port: 0,
         });
         const res = await fetch(\`http://\${server.hostname}:\${server.port}\`);
-        if (res.status !== 200) throw "fail from server";
-        if (await res.text() !== "Hello world") throw "fail from server";
+        console.log(JSON.stringify([message, icon.byteLength, seed, res.status, await res.text()]));
         server.stop();
-        console.log("ok");
       `,
     },
-    run: { stdout: "ok" },
+    // In the temporary folder, so that test.db is not left in the folder that the tests run from.
+    run: { stdout: '["Hello world",256,"number",200,"Hello world"]', setCwd: true },
   });
 
   const additionalOptionsIters: Array<{
@@ -625,9 +617,7 @@ describe("bundler", () => {
       },
       run: {
         stdout: "<!DOCTYPE html><html><head></head><body><h1>Hello World</h1><p>This is an example.</p></body></html>",
-        stderr: bytecode
-          ? "[Disk Cache] Cache hit for sourceCode\n[Disk Cache] Cache miss for sourceCode\n"
-          : undefined,
+        stderr: bytecode ? "[Disk Cache] Cache hit for sourceCode\n[Disk Cache] Cache miss for sourceCode\n" : "",
         env: bytecode
           ? {
               BUN_JSC_verboseDiskCache: "1",

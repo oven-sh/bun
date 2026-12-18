@@ -1,0 +1,17 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: an importer of the second test file runs once more after the mock has ended.",
+  "printed": [
+    "SAID a front 1 leaf 1,leaf 1,leaf 1,leaf 1,say/word|leaf 1",
+    "SAID a laid 1 patch,patch,patch,patch,say/word|patch",
+    "SAID a under 1 patch,patch,patch,patch,say/word|patch",
+    "SAID a ended 1 leaf 1,leaf 1,leaf 1,leaf 1,say/word|leaf 1",
+    "SAID a behind 1 leaf 1,leaf 1,leaf 1,leaf 1,say/word|leaf 1 leaf 1,leaf 1,leaf 1,leaf 1,say/word|leaf 1",
+    "SAID b front 1 leaf 1,leaf 1,leaf 1,leaf 1,say/word|leaf 1 leaf 1,leaf 1,leaf 1,leaf 1,say/word|leaf 1",
+    "SAID b laid 1 patch,patch,patch,patch,say/word|patch patch,patch,patch,patch,say/word|patch",
+    "SAID b under 1 patch,patch,patch,patch,say/word|patch patch,patch,patch,patch,say/word|patch",
+    "SAID b ended 1 leaf 1,leaf 1,leaf 1,leaf 1,say/word|leaf 1 leaf 1,leaf 1,leaf 1,leaf 1,say/word|leaf 1",
+    "SAID b behind 1 leaf 1,leaf 1,leaf 1,leaf 1,say/word|leaf 1 leaf 1,leaf 1,leaf 1,leaf 1,say/word|leaf 1 leaf 1,leaf 1,leaf 1,leaf 1,say/word|leaf 1"
+  ],
+  "tests": ["(pass) a", "(pass) b"],
+  "exitCode": 0
+}

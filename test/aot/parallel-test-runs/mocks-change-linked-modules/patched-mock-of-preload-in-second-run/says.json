@@ -1,0 +1,9 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: in the second run the module and its importers still read the mock of the preload. `bun test` gives them the original, `real`, and runs it.",
+  "printed": [
+    "SAID preload | patch | patch | preload | preload | preload 0",
+    "SAID preload | patch | patch | preload | preload | preload 0"
+  ],
+  "tests": ["(pass) it", "(pass) it"],
+  "exitCode": 0
+}

@@ -1,0 +1,6 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: a later test file gets the importer of the mocked file back that ran before. `bun test` runs it once more.",
+  "printed": ["sale runs aMock", "a aMock", "sale runs tax", "b bMock", "c tax"],
+  "tests": ["(pass) a", "(pass) b", "(pass) c"],
+  "exitCode": 0
+}

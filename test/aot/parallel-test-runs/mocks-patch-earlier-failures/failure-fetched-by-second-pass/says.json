@@ -1,0 +1,21 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: a file that failed to load in an earlier run fails with the same error object. `bun test` loads it again, so a later mock reaches it.",
+  "printed": [
+    "SAID load body",
+    "SAID the same refusal true",
+    "SAID factory",
+    "SAID mocked value mock",
+    "SAID required value mock",
+    "SAID root body",
+    "SAID the same refusal true",
+    "SAID load body",
+    "SAID the same refusal true",
+    "SAID factory",
+    "SAID mocked value mock",
+    "SAID required value mock",
+    "SAID root body",
+    "SAID the same refusal true"
+  ],
+  "tests": ["(pass) a", "(pass) a"],
+  "exitCode": 0
+}

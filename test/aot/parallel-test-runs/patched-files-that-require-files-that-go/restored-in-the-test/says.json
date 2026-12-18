@@ -1,0 +1,13 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: a file that is not in the program, which an earlier test file has required, runs once more and reads `lib`. `bun test` gives it back with what it read before, `early`.",
+  "printed": [
+    "lib lib 1 run undefined tries 1",
+    "mid early 1 run 1 tries 1",
+    "lib mock run undefined tries 1",
+    "mid early 1 run 1 tries 1",
+    "lib in b lib 1 run undefined tries 1",
+    "mid in b lib 1 run 2 tries 1"
+  ],
+  "tests": ["(pass) a", "(pass) b"],
+  "exitCode": 0
+}

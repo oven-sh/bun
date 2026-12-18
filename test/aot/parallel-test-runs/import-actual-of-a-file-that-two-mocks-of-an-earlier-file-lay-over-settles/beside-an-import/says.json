@@ -1,0 +1,6 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: vi.importActual() runs the file once more. `bun test` gives the run of the earlier test file.",
+  "printed": ["SAID config runs 1", "SAID first real 1 real 1", "SAID config runs 2", "SAID both real 2 real 1"],
+  "tests": ["(pass) loads it", "(pass) one", "(pass) two", "(pass) asks"],
+  "exitCode": 0
+}

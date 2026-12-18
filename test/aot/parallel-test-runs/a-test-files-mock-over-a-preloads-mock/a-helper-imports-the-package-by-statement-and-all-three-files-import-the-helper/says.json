@@ -1,0 +1,14 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: after vi.doUnmock() require() and the helper read the original, `real 1`. `bun test` gives them the mock of the preload, `preload -9`, and does not run the original.",
+  "printed": [
+    "SAID first undefined preload -9 / preload -9",
+    "SAID mocked undefined mine -1 / preload -9",
+    "SAID again undefined again -2 / again -2",
+    "SAID behind the second undefined preload -9 / preload -9",
+    "SAID theirs undefined theirs -3 / theirs -3",
+    "SAID ended 1 real 1 / real 1 real 1 / real 1",
+    "SAID last 1 preload -9 / preload -9"
+  ],
+  "tests": ["(pass) a", "(pass) b", "(pass) c"],
+  "exitCode": 0
+}

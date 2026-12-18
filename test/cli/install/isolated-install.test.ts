@@ -20,7 +20,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "fs";
-import { chmod, mkdir, readlink, rm, symlink } from "fs/promises";
+import { chmod, mkdir, readlink, realpath, rm, symlink } from "fs/promises";
 import {
   bunEnv,
   bunExe,
@@ -3871,6 +3871,39 @@ test.concurrent("aliased peer dependency binds to its real package across instal
   await rm(join(packageDir, "packages", "m", "node_modules"), { recursive: true, force: true });
   await runBunInstall(installEnv(packageDir), packageDir, { savesLockfile: false });
   expect(await file(aliasLink).json()).toEqual(fresh);
+});
+
+test.concurrent("a peer keeps the root's own dependency across installs from bun.lock", async () => {
+  const { packageDir } = await registry.createTestDir({
+    bunfigOpts: { linker: "isolated" },
+    files: {
+      "package.json": JSON.stringify({
+        name: "peer-of-the-root",
+        dependencies: {
+          "no-deps": "2.0.0",
+          "peer-deps-fixed": "1.0.0",
+          "vendored": "file:./vendored",
+        },
+      }),
+      "vendored/package.json": JSON.stringify({
+        name: "vendored",
+        version: "1.0.0",
+        dependencies: { "no-deps": "npm:a-dep@1.0.1", "peer-deps-fixed": "1.0.0" },
+      }),
+    },
+  });
+  const peer = async () => {
+    const dependent = await realpath(join(packageDir, "node_modules", "peer-deps-fixed"));
+    const { name, version } = await file(join(dependent, "..", "no-deps", "package.json")).json();
+    return `${name}@${version}`;
+  };
+
+  await runBunInstall(installEnv(packageDir), packageDir, { allowWarnings: true });
+  expect(await peer()).toBe("no-deps@2.0.0");
+
+  await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+  await runBunInstall(installEnv(packageDir), packageDir, { allowWarnings: true, frozenLockfile: true });
+  expect(await peer()).toBe("no-deps@2.0.0");
 });
 
 test.concurrent("optional ranged peer keeps its hoisted-tree binding across installs from bun.lock", async () => {

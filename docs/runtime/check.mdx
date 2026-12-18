@@ -278,7 +278,7 @@ Bun uses the compiler options that [`bun init`](/runtime/templating/init) writes
 
 ## Incremental checks
 
-With `--incremental`, `bun check` saves its results. The next run checks only the files that your changes can affect, and reports the saved errors of the others.
+With `--incremental`, `bun check` saves its results. The next run checks only the files that your changes can affect, and reports the saved errors of the others. (The saved `tsconfig.bun-check.tsbuildinfo` cache and `--force` require a canary build; stable 1.4.5 accepts `--incremental` but writes no cache file and rejects `--force` as an unknown flag.)
 
 ```bash terminal icon="terminal"
 bun check --incremental
@@ -481,7 +481,7 @@ for (const log of result.logs) {
 
 ### `bun compile`
 
-[`bun compile`](/compiler/aot) always type checks, because it uses your types to generate machine code. `bun check --aot ./server.ts` reports every error that the build would report, and builds nothing. Like the build, it takes entry points. It also reports the type errors in code that the executable leaves out, such as a function that nothing calls. `bun compile --check` stops at those too.
+[`bun compile`](/compiler/aot) always type checks, because it uses your types to generate machine code. `bun check --aot ./server.ts` reports every error that the build would report, and builds nothing. Like the build, it takes entry points. It also reports the type errors in code that the executable leaves out, such as a function that nothing calls. `bun compile --check` stops at those too. (The `bun compile` subcommand itself requires a canary build; on stable, use `bun build --compile`.)
 
 Type errors in the TypeScript of a package don't stop the build:
 
@@ -733,7 +733,7 @@ src/App.vue(12,7): error TS2322: Type 'string' is not assignable to type 'number
   projects whose `tsconfig.json` and `node_modules` you trust.
 </Warning>
 
-The flag counts only if you type it on the command line, after `check`. It has no effect in `tsconfig.json`, `bunfig.toml`, `BUN_OPTIONS`, or a response file (`@file`). Without the flag, `bun check` starts nothing and reports TS18068:
+The flag counts only if you type it on the command line, after `check`. It has no effect in `tsconfig.json`, `bunfig.toml`, `BUN_OPTIONS`, or a response file (`@file`). Without the flag, `bun check` starts nothing and reports TS18068 (canary / TypeScript 7.1 checker; stable 1.4.5 instead skips mapped files silently and reports no error):
 
 ```txt
 tsconfig.json(2,3): error TS18068: Content mappers require the '--runExternalCode' command line flag to be enabled.
@@ -803,6 +803,8 @@ These differences are intentional:
 ```bash
 bun check [flags] [...files or directories]
 ```
+
+> **Version availability:** `--runExternalCode`, `--force`, `--no-follow-imports`, `--aot`, `--explain`, `--define`, and `--development` require a canary build. On stable 1.4.5 they fail with `Unknown flag` when placed after `check` — except `--aot`, which works in global-flag position (`bun --aot check <entrypoint>`), and `--incremental`, which is accepted but writes no cache file (see [Incremental checks](#incremental-checks)).
 
 | Flag                     | Description                                                         |
 | ------------------------ | ------------------------------------------------------------------- |

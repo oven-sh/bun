@@ -129,8 +129,8 @@ impl<'a> Installer<'a> {
     pub fn lockfile(&self) -> &'a Lockfile {
         // SAFETY: BACKREF — never null; pointee outlives `'a`. Never aliased by
         // a *whole-struct* `&mut Lockfile` while a task runs. `Lockfile` is not `Sync`: a task
-        // only reads it, and never looks up the override of a dependency, which fills
-        // `OverrideMap`'s owner index. The main thread makes those lookups before a task starts.
+        // only reads it, and never looks up the override of a dependency. That lookup fills
+        // `OverrideMap`'s owner index, which the main thread alone touches, also while tasks run.
         unsafe { &*self.lockfile }
     }
 

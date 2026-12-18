@@ -423,9 +423,9 @@ impl Checker<'_, '_> {
             .members
             .iter()
             .filter(|&block| hir[block].kind == MemberKind::StaticBlock && hir[block].start <= end);
-        let mut ty = None;
+        // `isUsedInFunctionOrInstanceProperty` requests the type, also for a class without a static block.
+        let ty = self.type_of_member_declaration(file, member);
         for block in blocks {
-            let ty = *ty.get_or_insert_with(|| self.type_of_member_declaration(file, member));
             let key = super::flow::AccessKey::Name(name);
             if self.is_assigned_in_constructor(file, hir[block].func, key, ty) {
                 return true;
@@ -483,6 +483,40 @@ impl Checker<'_, '_> {
             (file, decl) = self.value_declaration_of_property(sym)?;
         }
         Some((file, self.hir(file).node(decl)))
+    }
+
+    /// The type that `checkPropertyNotUsedBeforeDeclaration` requests for the property access `e`, which finds
+    /// `prop`: `isUsedInFunctionOrInstanceProperty` requests the type of a property of the class whose static
+    /// initializer `e` is in. `check_property_not_used_before_declaration` reports the errors.
+    pub(super) fn request_type_of_property_used_before_declaration(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        prop: &Prop,
+    ) {
+        let hir = self.hir(file);
+        let node = hir.node(e);
+        if hir.kind == FileKind::Declaration
+            || !hir.is_in_property_initializer_or_class_static_block(node, false)
+            || hir.kind(hir.expression(node)).is_access_expression()
+        {
+            return;
+        }
+        let Some((declared_in, declaration)) = self.value_declaration_of(prop) else {
+            return;
+        };
+        // A declaration in another file counts as declared.
+        if declared_in != file {
+            return;
+        }
+        let flags = hir.flags(declaration);
+        // `isOptionalPropertyDeclaration`
+        let is_optional = hir.kind(declaration) == Kind::PropertyDeclaration
+            && flags.contains(Flags::OPTIONAL)
+            && !flags.contains(Flags::ACCESSOR);
+        if !is_optional {
+            self.is_block_scoped_name_declared_before_use(file, declaration, hir.name(node));
+        }
     }
 
     /// `checkPropertyNotUsedBeforeDeclaration` for the property access `e`.

@@ -1690,10 +1690,27 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             self.apparent_type_or_type_variable(receiver, access.apparent)
         };
+        let mut is_readonly_target = false;
         let found = if is_private && !self.is_private_name_in_reach(file, e, left, name)
             || self.is_apparently_unknown(receiver)
         {
             None
+        } else if target != AssignmentKind::None
+            && !self.is_any(holder)
+            && let Some((prop, _)) =
+                self.get_property_of_type_ex(holder, name, self.is_const_enum_object(holder))
+            && self.is_assignment_to_readonly_entity(file, e, obj, prop)
+        {
+            cold_path();
+            // `isAssignmentToReadonlyEntity` returns before `getTypeOfSymbol(prop)`. Until then only
+            // `checkPropertyNotUsedBeforeDeclaration` requests the type of the property.
+            self.request_type_of_property_used_before_declaration(file, e, prop);
+            is_readonly_target = true;
+            Some(FoundProperty {
+                ty: TypeId::ERROR,
+                how: Found::Property,
+                prop: Some(prop),
+            })
         } else if target != AssignmentKind::None {
             cold_path();
             // You can't assign through an index signature of a type parameter's constraint.
@@ -1906,7 +1923,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if target != AssignmentKind::None
             && let Some(prop) = prop
-            && self.is_assignment_to_readonly_entity(file, e, obj, prop)
+            && (is_readonly_target || self.is_assignment_to_readonly_entity(file, e, obj, prop))
         {
             cold_path();
             let right = self.span_of_right(file, name, name_pos);

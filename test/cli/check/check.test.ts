@@ -23218,6 +23218,43 @@ class Same {
       expect(assigned.exitCode).toBe(1);
     });
 
+    // TypeScript tests `isAssignmentToReadonlyEntity` before it asks for the type of the property. Before that, only
+    // `checkPropertyNotUsedBeforeDeclaration` asks for it, and only for a property of the class whose initializer has the
+    // access. So `Direct` gets TS7022 and the others do not.
+    test("an assignment to a read-only property does not ask for the type of the property", async () => {
+      using dir = project({
+        "a.ts": `class Nested {
+  static self: typeof Nested = Nested;
+  static value = (Nested.self.later = 1);
+  static readonly later = Nested.value;
+}
+class Direct {
+  static value = (Direct.later = 1);
+  static readonly later = Direct.value;
+}
+class Instance {
+  value = (this.later = 1);
+  readonly later = this.value;
+}
+const x = (o.later = 1);
+declare const o: { readonly later: typeof x };
+export { Nested, Direct, Instance, x };
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(3,31): error TS2540: Cannot assign to 'later' because it is a read-only property.
+        a.ts(7,10): error TS7022: 'value' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
+        a.ts(7,26): error TS2540: Cannot assign to 'later' because it is a read-only property.
+        a.ts(7,26): error TS2729: Property 'later' is used before its initialization.
+        a.ts(8,19): error TS7022: 'later' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
+        a.ts(11,17): error TS2540: Cannot assign to 'later' because it is a read-only property.
+        a.ts(11,17): error TS2729: Property 'later' is used before its initialization.
+        a.ts(14,14): error TS2540: Cannot assign to 'later' because it is a read-only property."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("`export default I` uses an imported type, unless the statement is misplaced", async () => {
       using dir = project({
         "types.ts": `export interface I { a: 1 }

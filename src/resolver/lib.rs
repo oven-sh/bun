@@ -1401,12 +1401,6 @@ pub mod fs {
             Self::temporary_folder().belongs_to_user()
         }
 
-        /// For a process in a sandbox that can't write to `tmpdir_path` of its user: that one, to read what is there.
-        #[cfg(windows)]
-        pub fn tmpdir_of_other_processes() -> Option<&'static [u8]> {
-            Self::temporary_folder().of_other_processes()
-        }
-
         /// The same as `platform_temp_dir` for a non-empty `BUN_TMPDIR`, falling back to that.
         #[cfg(windows)]
         pub fn tmpdir_path() -> &'static [u8] {

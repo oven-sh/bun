@@ -24,9 +24,10 @@ use crate::resolve::{
     CaseSensitivity, JsxEmit, ModuleResolutionKind, ObjectKind, Paths, ancestors, best_pattern,
     contains_path, ensure_path_is_non_module_name, equate_string_case_insensitive,
     get_base_file_name, get_declaration_file_extension, get_relative_path_from_directory,
-    get_root_length, has_ts_implementation_extension, inside, is_declaration_file_name,
-    is_relative, is_rooted_disk_path, join, known_extension, node_module_path_parts, object_kind,
-    parent_directory, path_is_relative, paths_of_types_versions, remove_file_extension,
+    get_root_length, has_trailing_directory_separator, has_ts_implementation_extension, inside,
+    is_declaration_file_name, is_relative, is_rooted_disk_path, join, known_extension,
+    node_module_path_parts, object_kind, parent_directory, path_is_relative,
+    paths_of_types_versions, remove_file_extension, resolve_path,
 };
 use crate::util::SharedSort;
 use crate::verify::relative_from_file;
@@ -6352,10 +6353,18 @@ fn try_get_module_name_from_exports_or_imports(
 ) -> Vec<u8> {
     match exports {
         Json::String(value) => {
-            let path_or_pattern = join(package_directory, value);
+            // `ResolvePath` keeps a separator at the end of a pattern. `ResolveFile` and `ResolveDirectory` drop it.
+            let path_or_pattern = match matching {
+                Matching::Exact | Matching::Directory => join(package_directory, value),
+                Matching::Pattern => resolve_path(package_directory, value),
+            };
             let case_sensitivity = target.case_sensitivity;
             match matching {
                 Matching::Exact => {
+                    // `HasTrailingDirectorySeparator(strValue)`: the target names a directory.
+                    if has_trailing_directory_separator(value) {
+                        return Vec::new();
+                    }
                     let is_at_path = |candidate: &[u8]| {
                         !candidate.is_empty()
                             && compare_paths(candidate, &path_or_pattern, case_sensitivity).is_eq()

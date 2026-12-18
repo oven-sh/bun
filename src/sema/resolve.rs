@@ -2097,7 +2097,7 @@ pub(crate) fn combine_paths(first_path: &[u8], trailing_path: &[u8]) -> Vec<u8> 
 
 /// `ResolvePath`, which is `NormalizePath(CombinePaths(dir, rest))`: `join`, but a separator at the
 /// end of `rest` is kept.
-fn resolve_path(dir: &[u8], rest: &[u8]) -> Vec<u8> {
+pub(crate) fn resolve_path(dir: &[u8], rest: &[u8]) -> Vec<u8> {
     let mut path = join(dir, rest);
     if has_trailing_directory_separator(rest) && !path.ends_with(b"/") {
         path.push(b'/');

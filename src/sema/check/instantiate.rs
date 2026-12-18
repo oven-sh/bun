@@ -194,7 +194,7 @@ pub(super) struct ActiveMappers {
 struct Activation {
     /// Unique, and never 0. Entries of `recent_instantiations` made under it are tagged with it.
     serial: u32,
-    /// The type parameters instantiated under it.
+    /// The type parameters instantiated under it, and the type arguments counted under it that no mapper changes.
     params: SeenParams,
 }
 
@@ -668,7 +668,9 @@ impl<'p, 's> Checker<'p, 's> {
         for (at, (pair, &(param, value))) in pairs.iter_mut().zip(stored).enumerate() {
             let new = if value == param {
                 types.map(second, param).unwrap_or(param)
-            } else if types.instantiation_class(value) == InstantiationClass::Unchanged {
+            } else if types.instantiation_class(value) == InstantiationClass::Unchanged
+                && !self.could_contain_type_variables(value)
+            {
                 value
             } else if instantiated.is_none() && !self.is_distributed_pair((param, value)) {
                 instantiated = Some(at);
@@ -680,7 +682,7 @@ impl<'p, 's> Checker<'p, 's> {
             *pair = (param, new);
         }
         if let Some(at) = instantiated {
-            let new = self.instantiate(pairs[at].1, second);
+            let new = self.instantiate_type_argument(pairs[at].1, second);
             changed |= new != pairs[at].1;
             pairs[at].1 = new;
         }
@@ -709,7 +711,7 @@ impl<'p, 's> Checker<'p, 's> {
             let new = if value == param {
                 self.types().map(second, param).unwrap_or(param)
             } else {
-                self.instantiate(value, second)
+                self.instantiate_type_argument(value, second)
             };
             changed |= new != value;
             pairs.push((param, new));
@@ -718,6 +720,29 @@ impl<'p, 's> Checker<'p, 's> {
             return first;
         }
         self.types().mapper_of(&pairs)
+    }
+
+    /// `instantiateType(t1, m2)` in `CompositeTypeMapper.Map`. `couldContainTypeVariables` also holds for a type
+    /// literal, a function type or a mapped type that no mapper changes. `instantiate` returns that as it is. tsgo
+    /// counts its instantiation, and caches it under an active mapper, like a type parameter's.
+    fn instantiate_type_argument(&mut self, value: TypeId, mapper: MapperId) -> TypeId {
+        if self.types().instantiation_class(value) != InstantiationClass::Unchanged {
+            return self.instantiate(value, mapper);
+        }
+        if !self.could_contain_type_variables(value) {
+            return value;
+        }
+        if (self.instantiation_depth >= 100 || self.instantiation_count >= 5_000_000)
+            && !self.reset_instantiation_count_if_idle()
+        {
+            return self.instantiation_too_deep();
+        }
+        let active = self.active_mappers.find(mapper);
+        let seen = active.map(|at| &mut self.active_mappers.activations[at].params);
+        if seen.is_none_or(|seen| seen.insert(value)) {
+            self.instantiation_count += 1;
+        }
+        value
     }
 
     /// True if `pair` maps the distributed form of a type parameter back to the type parameter. Only the mapper of an

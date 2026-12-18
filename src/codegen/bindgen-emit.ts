@@ -1011,11 +1011,6 @@ function cppExtraMemorySize(type: ClassType, caller: "heapSnapshot" | "gc"): str
 /** A C++ expression for the `Bun::Bindgen::SharedPayload` of `wrapped`. */
 const cppSharedPayload = (type: ClassType, wrapped: string) => `${symbolName(type, "sharedPayload")}(${wrapped})`;
 
-/** What a heap snapshot adds for a `sharedPayload`: each object that holds the bytes shows them. */
-function cppSharedPayloadBytes(type: ClassType): string {
-  return type.sharedPayload ? ` + ${cppSharedPayload(type, "thisObject->wrapped()")}->size()` : "";
-}
-
 /** The C++ type of an argument or a result that is passed between C++ and Rust without conversion. */
 const cppMemberFunctionType = (type: Type) =>
   type instanceof UnitType
@@ -1279,7 +1274,7 @@ void ${cpp}::destroy(JSC::JSCell* cell)
       ? `
 size_t ${cpp}::estimatedSize(JSC::JSCell* cell, JSC::VM& vm)
 {
-    ${type.memoryCost || type.estimatedSize ? `auto* thisObject = uncheckedDowncast<${cpp}>(cell);\n    ` : ""}return Base::estimatedSize(cell, vm) + ${cppExtraMemorySize(type, "heapSnapshot")}${cppSharedPayloadBytes(type)};
+    ${type.memoryCost || type.estimatedSize ? `auto* thisObject = uncheckedDowncast<${cpp}>(cell);\n    ` : ""}return Base::estimatedSize(cell, vm) + ${cppExtraMemorySize(type, "heapSnapshot")};
 }
 `
       : ""
@@ -1297,7 +1292,7 @@ ${
     ? `    // Hidden: \`analyzeHeap\` reports them by name.
 ${type.internalFields.map(field => `    visitor.appendHidden(thisObject->m_${field});\n`).join("")}`
     : ""
-}${type.estimatedSize ? `    visitor.reportExtraMemoryVisited(${cppExtraMemorySize(type, "gc")}${type.sharedPayload ? ` + ${cppSharedPayload(type, "thisObject->wrapped()")}->sizeToVisit(visitor, thisObject)` : ""});\n` : ""}}
+}${type.estimatedSize ? `    visitor.reportExtraMemoryVisited(${cppExtraMemorySize(type, "gc")}${type.sharedPayload ? ` + ${cppSharedPayload(type, "thisObject->wrapped()")}->sizeToVisit(visitor)` : ""});\n` : ""}}
 
 DEFINE_VISIT_CHILDREN(${cpp});
 `
@@ -2739,9 +2734,7 @@ pub extern "C" fn ${symbolName(type, "sharedPayload")}(this: &${rustPath}) -> &b
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ${symbolName(type, "sizeWhenCreated")}(this: &${rustPath}) -> usize {
-    // In this order: the struct can work out both sizes in the first.
-    let unclaimed = <${rustTarget}>::claim_shared_payload(this);
-    unclaimed + <${rustTarget}>::estimated_size(this)
+    <${rustTarget}>::size_when_created(this)
 }
 `
       : ""

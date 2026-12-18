@@ -450,6 +450,7 @@ export const TestRefCountedNote = b.class({
 export const TestSharedNote = b.class({
   rustPath: "crate::bindgen_test::TestSharedNote",
   refCounted: true,
+  memoryCost: true,
   estimatedSize: true,
   sharedPayload: true,
   construct: { args: { size: b.usize } },

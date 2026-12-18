@@ -333,8 +333,9 @@ pub(crate) trait BlobExt {
         Self: Sized;
     fn estimated_size(&self) -> usize;
     fn shared_payload(&self) -> &bun_jsc::bindgen::SharedPayload;
-    /// Runs when the JS object is created, before `estimated_size`: works out what the object reports to the GC.
-    fn claim_shared_payload(&self) -> usize;
+    /// Runs when the JS object is created: works out what it reports to the GC each time it is marked. Returns
+    /// what it reports as allocated.
+    fn size_when_created(&self) -> usize;
     /// A new JS `Blob` (an `S3File` over an S3 store) that owns `self`. `JsClass::to_js` makes no `S3File`.
     fn into_js(self, global_object: &JSGlobalObject) -> JSValue;
     fn find_or_create_file_from_path(
@@ -1996,7 +1997,7 @@ impl BlobExt for Blob {
                                 // rest, deep-owning `name`/`content_type` — net 0 on
                                 // the store refcount.
                                 let _blob = Blob {
-                                    reported_estimated_size: Cell::new(0),
+                                    reported_estimated_size: Default::default(),
                                     shared_payload: Default::default(),
                                     size: Cell::new(blob.size.get()),
                                     offset: Cell::new(blob.offset.get()),
@@ -2223,37 +2224,23 @@ impl BlobExt for Blob {
     // is_detached: defined once above; duplicate removed to fix E0034.
 
     fn estimated_size(&self) -> usize {
-        self.reported_estimated_size.get()
+        // Relaxed, here and where it is stored: a marking thread reads this one word alone.
+        self.reported_estimated_size
+            .load(core::sync::atomic::Ordering::Relaxed)
     }
 
     fn shared_payload(&self) -> &bun_jsc::bindgen::SharedPayload {
         &self.shared_payload
     }
 
-    fn claim_shared_payload(&self) -> usize {
-        // in-memory size. not the size on disk.
-        let mut size: usize = 0;
-        let mut unclaimed: usize = 0;
-
-        if let Some(store) = self.store.get() {
-            unclaimed = store.publish_to(&self.shared_payload);
-            match &store.data {
-                store::Data::Bytes(_) => {}
-                store::Data::File(file) => {
-                    size += core::mem::size_of::<Store>() + file.pathlike.estimated_size()
-                }
-                store::Data::S3(s3) => size += core::mem::size_of::<Store>() + s3.estimated_size(),
-            }
-        } else {
-            self.shared_payload.clear();
-        }
-
-        let ct = self.content_type.get();
-        self.reported_estimated_size.set(
-            size + (ct.as_slice().len() * (ct.is_owned() as usize))
-                + self.name.get().byte_slice().len(),
+    fn size_when_created(&self) -> usize {
+        let own = self.own_report();
+        let store = self.report_store(&self.shared_payload);
+        self.reported_estimated_size.store(
+            own.marked + store.marked,
+            core::sync::atomic::Ordering::Relaxed,
         );
-        unclaimed
+        own.allocated + store.allocated
     }
 
     fn into_js(self, global_object: &JSGlobalObject) -> JSValue {
@@ -3987,7 +3974,7 @@ pub(crate) fn jsdom_file_construct(
 // estimatedSize / constructBunFile / findOrCreateFileFromPath
 // ──────────────────────────────────────────────────────────────────────────
 
-// `claim_shared_payload` / `estimated_size`: canonical impls live
+// `size_when_created` / `estimated_size`: canonical impls live
 // later in this file (near `dupe`/`into_js`). Duplicates removed here.
 
 impl<'a> BlobOrBuildArtifact<'a> {

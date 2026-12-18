@@ -317,6 +317,10 @@ impl Response {
         this.reported_size.own()
     }
 
+    pub(crate) fn memory_cost(&self) -> usize {
+        self.estimated_size_without_body() + self.body.value.get().memory_cost()
+    }
+
     /// R-2: returns `&mut BodyValue` from `&self` via the `JsCell` escape
     /// hatch. Callers must keep the borrow short and not hold it across calls
     /// that may re-enter a `Response` host-fn (which could project a second

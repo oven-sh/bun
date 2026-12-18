@@ -204,8 +204,8 @@ pub enum BlobInterface {
 #[repr(C)]
 pub struct Blob {
     /// What the JS object reports to the GC beside `shared_payload`.
-    pub reported_estimated_size: Cell<usize>,
-    /// The bytes of a [`Store`] that owns them, which every object that holds the store reports under one key.
+    pub reported_estimated_size: core::sync::atomic::AtomicUsize,
+    /// The store, if the GC counts it once for all the objects that hold it: [`Blob::report_store`].
     pub shared_payload: crate::bindgen::SharedPayload,
     pub size: Cell<SizeType>,
     pub offset: Cell<SizeType>,
@@ -223,10 +223,19 @@ pub struct Blob {
     pub name: bun_ptr::JsCell<bun_core::String>,
 }
 
+/// What a JS object tells the GC about a store that it holds.
+#[derive(Default)]
+pub struct StoreReport {
+    /// The bytes it reports as its own each time the GC marks it.
+    pub marked: usize,
+    /// The bytes it reports as allocated when it is created.
+    pub allocated: usize,
+}
+
 impl Default for Blob {
     fn default() -> Self {
         Self {
-            reported_estimated_size: Cell::new(0),
+            reported_estimated_size: Default::default(),
             shared_payload: Default::default(),
             size: Cell::new(0),
             offset: Cell::new(0),
@@ -357,11 +366,70 @@ impl Blob {
         }
     }
 
-    /// What the store owns, for a heap snapshot: each Blob that holds it shows the bytes.
-    pub fn store_memory_cost(&self) -> usize {
-        self.store()
-            .and_then(|store| store.shared_size())
-            .unwrap_or(0)
+    /// The store and the bytes of it that the Blob views, or what names a file or an S3 object.
+    fn store_cost(&self) -> usize {
+        let Some(store) = self.store() else {
+            return 0;
+        };
+        core::mem::size_of::<Store>()
+            + match &store.data {
+                store::Data::Bytes(bytes) if store.heap_size().is_none() => bytes.stored_name.len(),
+                store::Data::Bytes(bytes) => bytes.stored_name.len() + self.shared_view().len(),
+                store::Data::File(file) => file.pathlike.estimated_size(),
+                store::Data::S3(s3) => s3.estimated_size(),
+            }
+    }
+
+    fn own_cost(&self) -> usize {
+        let content_type = self.content_type.get();
+        content_type.as_slice().len() * usize::from(content_type.is_owned())
+            + self.name.get().byte_slice().len()
+    }
+
+    /// For a heap snapshot, where each Blob that views a store shows what it views.
+    pub fn memory_cost(&self) -> usize {
+        self.own_cost() + self.store_cost()
+    }
+
+    /// What the Blob alone tells the GC, for a JS `Blob`.
+    pub fn own_report(&self) -> StoreReport {
+        let own = self.own_cost();
+        StoreReport {
+            marked: own,
+            allocated: own,
+        }
+    }
+
+    /// What the store tells the GC, for the JS object that holds this Blob and has `payload`. A JS `Blob`, a
+    /// `Request` and a `Response` can hold one store. The first to do so reports the bytes as allocated. For a heap
+    /// store of [`store::COUNTED_ONCE_MIN`] bytes, all of them publish its key, so the GC counts the bytes while any
+    /// of them lives, once. Of a smaller one each reports what it views, as it does of a file.
+    pub fn report_store(&self, payload: &crate::bindgen::SharedPayload) -> StoreReport {
+        let Some(store) = self.store() else {
+            payload.clear();
+            return StoreReport::default();
+        };
+        let Some(size) = store.heap_size() else {
+            payload.clear();
+            let cost = self.store_cost();
+            return StoreReport {
+                marked: cost,
+                allocated: cost,
+            };
+        };
+        let allocated = if store.claim() { size } else { 0 };
+        if size < store::COUNTED_ONCE_MIN {
+            payload.clear();
+            return StoreReport {
+                marked: self.store_cost(),
+                allocated,
+            };
+        }
+        payload.publish(store.gc_key(), size);
+        StoreReport {
+            marked: 0,
+            allocated,
+        }
     }
 
     /// Release the store ref without
@@ -376,7 +444,7 @@ impl Blob {
     #[inline]
     pub fn dupe(&self) -> Blob {
         Blob {
-            reported_estimated_size: Cell::new(self.reported_estimated_size.get()),
+            reported_estimated_size: Default::default(),
             shared_payload: Default::default(),
             size: Cell::new(self.size.get()),
             offset: Cell::new(self.offset.get()),
@@ -507,6 +575,10 @@ pub mod store {
 
     use super::*;
 
+    /// A smaller heap store is cheap to count once for each object that holds it. A larger one costs the GC a lookup
+    /// of its key for each of these objects that it marks, which is at most one lookup for as many live bytes.
+    pub const COUNTED_ONCE_MIN: usize = 64 * 1024;
+
     /// Intrusively-refcounted; always
     /// heap-allocated.
     #[derive(bun_ptr::ThreadSafeRefCounted)]
@@ -516,6 +588,8 @@ pub mod store {
         ref_count: bun_ptr::ThreadSafeRefCount<Store>,
         pub is_all_ascii: IsAllAscii,
         gc_key: crate::bindgen::SharedPayloadKey,
+        /// A JS object has reported the bytes to a GC as allocated.
+        claimed: AtomicBool,
     }
 
     /// Tri-state "are the bytes all ASCII", learned lazily by whichever
@@ -848,6 +922,7 @@ pub mod store {
                 ref_count: bun_ptr::ThreadSafeRefCount::init(),
                 is_all_ascii: IsAllAscii::default(),
                 gc_key: Default::default(),
+                claimed: AtomicBool::new(false),
             }
         }
 
@@ -877,9 +952,8 @@ pub mod store {
             }
         }
 
-        /// The size of the bytes that the store owns. `None` for what is not on the heap: a file, an S3 object,
-        /// static bytes.
-        pub fn shared_size(&self) -> Option<usize> {
+        /// What the store has on the heap, itself included. `None` for a file, an S3 object and static bytes.
+        pub fn heap_size(&self) -> Option<usize> {
             let Data::Bytes(bytes) = &self.data else {
                 return None;
             };
@@ -889,17 +963,15 @@ pub mod store {
             Some(core::mem::size_of::<Self>() + bytes.stored_name.len() + bytes.len() as usize)
         }
 
-        /// For the JS object that `payload` is in, which holds the store. A Blob, a Request and a Response that hold
-        /// the store all publish its bytes, so the GC counts them while any of these lives, once. Returns their size
-        /// for the first object to hold the store, which reports them to the GC as allocated.
-        pub fn publish_to(&self, payload: &crate::bindgen::SharedPayload) -> usize {
-            match self.shared_size() {
-                Some(size) => payload.publish(&self.gc_key, size),
-                None => {
-                    payload.clear();
-                    0
-                }
-            }
+        /// True for the first JS object to hold the store: the GC has not heard of the bytes.
+        pub(super) fn claim(&self) -> bool {
+            !self
+                .claimed
+                .swap(true, core::sync::atomic::Ordering::SeqCst)
+        }
+
+        pub(super) fn gc_key(&self) -> &crate::bindgen::SharedPayloadKey {
+            &self.gc_key
         }
 
         pub fn memory_cost(&self) -> usize {

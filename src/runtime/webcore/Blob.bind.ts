@@ -15,6 +15,7 @@ export const Blob = b.class({
   overridesToJS: true,
   rustTraits: ["crate::webcore::blob::BlobExt"],
   rustTarget: "bun_jsc::webcore_types::Blob",
+  memoryCost: true,
   estimatedSize: true,
   sharedPayload: true,
   types: [table.viewType("Blob"), table.viewType("bun.BunFile"), table.exactType("$Bindgen.Blob")],

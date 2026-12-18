@@ -1154,20 +1154,22 @@ change once the object is created, or atomics: if the size changes, keep it in a
 When the size grows, the member that grew it calls `heap.report_extra_memory(this, grown)`, like
 `JSWebAssemblyMemory::growSuccessCallback` in WebKit. Objects that grow without saying so pile up once they are dropped.
 
-`estimated_size` is for bytes that only this object holds. If each of two objects that hold the same bytes reports
-them, the GC counts them twice, and if only one does, they are not counted once that one is collected. For such bytes
-a `refCounted` class with `estimatedSize` sets `sharedPayload: true`:
+Two objects can hold the same bytes. If `estimated_size` counts them for both, the GC counts them twice. If it counts
+them for one, the GC loses them when it collects that one. `sharedPayload: true` makes the GC count them once while
+any of the objects lives. The class also has `estimatedSize`, `memoryCost` and `refCounted`:
 
 | Rust                                                  | Who calls it                                            |
 | ----------------------------------------------------- | ------------------------------------------------------- |
-| `fn shared_payload(&self) -> &bindgen::SharedPayload` | the GC, each time the object is marked; a heap snapshot |
-| `fn claim_shared_payload(&self) -> usize`             | the JavaScript thread, once, when the object is created |
+| `fn shared_payload(&self) -> &bindgen::SharedPayload` | the GC, each time the object is marked                  |
+| `fn size_when_created(&self) -> usize`                | the JavaScript thread, once, when the object is created |
 
 A `SharedPayload` is a field of the struct. What owns the bytes has a `bindgen::SharedPayloadKey`, and every object
 that holds the bytes publishes it: `payload.publish(&key, bytes)`. `payload.clear()` says that the object holds no such
-bytes now. A collection counts the bytes for the first object that it marks with a key, and a heap snapshot shows
-them for each object. `claim_shared_payload` runs before the first `estimated_size`, so it can work out both sizes. It
-returns what `publish` returns: the bytes for the first object to publish the key, which the GC has not heard of, else 0. `blob::Store` is the example.
+bytes now. In a collection, the first object that the GC marks with a key adds the bytes to what its `estimated_size`
+counts. That costs the GC a lookup of the key for each object that publishes one. `size_when_created` returns what the
+object reports as allocated, which has the bytes only if no other object has reported them. It runs before the first
+`estimated_size`, so it can work out what that returns. `memory_cost` counts the bytes for each object.
+`Blob::report_store` is the example: a `Blob`, a `Request` and a `Response` can hold one `blob::Store`.
 
 ### `ownClocks`
 

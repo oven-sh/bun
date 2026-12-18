@@ -744,6 +744,7 @@ impl TestRefCountedNote {
 struct TestSharedBytes {
     size: usize,
     key: bindgen::SharedPayloadKey,
+    reported: Cell<bool>,
 }
 
 #[derive(bun_ptr::CellRefCounted)]
@@ -763,8 +764,11 @@ impl TestSharedNote {
     }
 
     pub(crate) fn constructor(size: usize) -> RefPtr<Self> {
-        let key = bindgen::SharedPayloadKey::default();
-        Self::holding(Rc::new(TestSharedBytes { size, key }))
+        Self::holding(Rc::new(TestSharedBytes {
+            size,
+            key: Default::default(),
+            reported: Cell::new(false),
+        }))
     }
 
     pub(crate) fn share<'a>(&self, heap: &JsHeap<'a>) -> JsWrapper<'a, Self> {
@@ -779,8 +783,17 @@ impl TestSharedNote {
         &self.payload
     }
 
-    pub(crate) fn claim_shared_payload(&self) -> usize {
-        self.payload.publish(&self.bytes.key, self.bytes.size)
+    pub(crate) fn memory_cost(&self) -> usize {
+        self.bytes.size
+    }
+
+    pub(crate) fn size_when_created(&self) -> usize {
+        self.payload.publish(&self.bytes.key, self.bytes.size);
+        if self.bytes.reported.replace(true) {
+            0
+        } else {
+            self.bytes.size
+        }
     }
 }
 

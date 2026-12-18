@@ -72,6 +72,7 @@ export const Response = b.class({
   thisValue: "js_ref",
   overridesToJS: true,
   rustTraits: body.rustTraits,
+  memoryCost: true,
   estimatedSize: true,
   sharedPayload: true,
   types: [table.viewType("Response"), table.exactType("$Bindgen.Response")],

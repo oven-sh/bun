@@ -1970,6 +1970,12 @@ describe("bundler", () => {
     });
   }
 
+  const inputsOfNativesChunk = (metafile: string) =>
+    Object.values<{ inputs: Record<string, unknown> }>(JSON.parse(metafile).outputs)
+      .map(({ inputs }) => Object.fromEntries(Object.entries(inputs).map(([path, it]) => [path.split("/").pop(), it])))
+      .filter(inputs => "natives.js" in inputs);
+  const someBytes = { bytesInOutput: expect.any(Number) };
+
   itBundled("splitting/EvaluationOrderOfFileWithEmptyBarrel", {
     ...runsBeforePatch(`export * from "./barrel.js"`, {
       "/barrel.js": `export * from "./value.js"; export const unused = { [Symbol.toStringTag]: "x" }`,
@@ -1977,8 +1983,9 @@ describe("bundler", () => {
     }),
     metafile: true,
     onAfterBundle(api) {
-      const outputs = JSON.stringify(JSON.parse(api.readFile("/metafile.json")).outputs);
-      expect(outputs).toContain(`barrel.js":{"bytesInOutput":0}`);
+      expect(inputsOfNativesChunk(api.readFile("/metafile.json"))).toEqual([
+        { "natives.js": someBytes, "value.js": someBytes, "barrel.js": { bytesInOutput: 0 } },
+      ]);
     },
   });
 
@@ -1986,9 +1993,7 @@ describe("bundler", () => {
     ...runsBeforePatch(`import "./removed.js"; export const value = 1`, { "/removed.js": `export const unused = -1n` }),
     metafile: true,
     onAfterBundle(api) {
-      const outputs = JSON.stringify(JSON.parse(api.readFile("/metafile.json")).outputs);
-      expect(outputs).toContain("natives.js");
-      expect(outputs).not.toContain("removed.js");
+      expect(inputsOfNativesChunk(api.readFile("/metafile.json"))).toEqual([{ "natives.js": someBytes }]);
     },
   });
 

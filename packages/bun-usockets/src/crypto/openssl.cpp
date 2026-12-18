@@ -2289,7 +2289,7 @@ static int ssl_has_undelivered_output(struct us_socket_t *s) {
    * sends none once its input has been read. */
   if (s->ssl_fatal_error && !SSL_is_init_finished(s_ssl(s))) return 0;
 #endif
-  return bsd_has_undelivered_output(us_poll_fd(&s->p));
+  return us_internal_reset_would_drop_output(s);
 }
 
 struct us_socket_t *us_internal_ssl_close(struct us_socket_t *s, int code, void *reason) {

@@ -967,8 +967,14 @@ class Utf8Stream extends EventEmitter {
           this.#writeRetries++;
         }
         const retriesExhausted = this.#maxWriteRetries > 0 && this.#writeRetries > this.#maxWriteRetries;
+        const written = this.#writtenOfQueuedCharacter;
         if (!shouldRetry || retriesExhausted || !this.#retryEAGAIN(err, buf.length, this.#len - buf.length)) {
           throw err;
+        }
+        if (this.#destroyed) {
+          // destroy() drops what is buffered, but not the text being written.
+          this.#bufs = [buf];
+          this.#writtenOfQueuedCharacter = written;
         }
 
         sleep(BUSY_WRITE_TIMEOUT);

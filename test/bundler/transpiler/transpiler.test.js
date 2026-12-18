@@ -2471,6 +2471,10 @@ export default class {
       return <div id='user'>{user.name}</div>;
     }
   `);
+      expect(out).not.toContain("my-database");
+      expect(out).not.toContain("getUserById");
+      expect(out).toContain("export var __N_SSG = true;");
+      expect(out).toContain("export default function MyComponent(");
     });
 
     it("deletes dead exports and any imports only referenced in dead regions", () => {
@@ -4283,12 +4287,12 @@ console.log(resolve.length)
     });
 
     it("identifier escapes", () => {
-      expectPrinted_("var _\u0076\u0061\u0072", "var _var");
-      expectParseError("var \u0076\u0061\u0072", 'Expected identifier but found "\u0076\u0061\u0072"');
+      expectPrinted_("var _\\u0076\\u0061\\u0072", "var _var");
+      expectParseError("var \\u0076\\u0061\\u0072", 'Expected identifier but found "\\u0076\\u0061\\u0072"');
       expectParseError("\\u0076\\u0061\\u0072 foo", "Unexpected \\u0076\\u0061\\u0072");
 
-      expectPrinted_("foo._\u0076\u0061\u0072", "foo._var");
-      expectPrinted_("foo.\u0076\u0061\u0072", "foo.var");
+      expectPrinted_("foo._\\u0076\\u0061\\u0072", "foo._var");
+      expectPrinted_("foo.\\u0076\\u0061\\u0072", "foo.var");
 
       // expectParseError("\u200Ca", 'Unexpected "\\u200c"');
       // expectParseError("\u200Da", 'Unexpected "\\u200d"');
@@ -6240,6 +6244,41 @@ const Layout = () => {
     const result = transpiler.transformSync(code);
     expect(result).toContain("a: 1");
     expect(result).not.toContain("fn(");
+  });
+});
+
+describe.concurrent("a chain of unused import aliases takes linear time", () => {
+  const length = isDebug ? 6_000 : 20_000;
+  const alias = (i, step) => `import a${i} = a${i + step}.b;`;
+
+  let seed = 1;
+  const shuffled = Array.from({ length }, (_, i) => i);
+  for (let i = length - 1; i > 0; i--) {
+    const j = (seed = (seed * 48271) % 2147483647) % (i + 1);
+    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+  }
+
+  async function timeOfBuild(line, step, flags) {
+    using dir = tempDir("import-aliases", { "entry.ts": Array.from({ length }, (_, i) => line(i, step)).join("\n") });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "build", ...flags, "entry.ts"], env: bunEnv, cwd: String(dir) });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect({ keepsAlias: stdout.includes(".b"), exitCode }).toEqual({ keepsAlias: false, exitCode: 0 });
+    // Windows counts in ticks of 15.6 ms.
+    return Number(proc.resourceUsage().cpuTime.total) + 15_600;
+  }
+
+  it.each([
+    ["forwards", alias, ["--minify"]],
+    ["backwards", (i, step) => alias(length - i, step), ["--no-bundle", "--minify"]],
+    [
+      "in pairs that change direction",
+      (i, step) => alias((length - 1 - i) ^ 1, step) + (i % 2 ? `var s${i};` : ""),
+      ["--no-bundle", "--minify-syntax"],
+    ],
+    ["shuffled", (i, step) => alias(shuffled[i], step), []],
+  ])("%s", async (_, line, flags) => {
+    const [chain, unrelated] = await Promise.all([1, 1e6].map(step => timeOfBuild(line, step, flags)));
+    expect(chain / unrelated).toBeLessThan(5);
   });
 });
 

@@ -340,12 +340,14 @@ describe("bundler", () => {
     run: { stdout: "true false" },
   });
   // ESM bytecode test matrix: each scenario × {default, minified} = 2 tests per scenario.
-  // With --compile, static imports are inlined into one chunk, but dynamic imports
+  // With --compile --splitting, static imports are inlined into one chunk, but dynamic imports
   // create separate modules in the standalone graph — each with its own bytecode + ModuleInfo.
   const esmBytecodeScenarios: Array<{
     name: string;
     files: Record<string, string>;
     stdout: string;
+    /** Turns on splitting. Each chunk must run from its bytecode. */
+    chunks?: number;
   }> = [
     {
       name: "HelloWorld",
@@ -389,6 +391,7 @@ describe("bundler", () => {
         "/lazy.ts": `export const value = 42;`,
       },
       stdout: "lazy: 42",
+      chunks: 2,
     },
     {
       // Dynamic import of a module that itself uses top-level await.
@@ -403,6 +406,7 @@ describe("bundler", () => {
         "/async-mod.ts": `export const value = await Promise.resolve(99);`,
       },
       stdout: "value: 99",
+      chunks: 2,
     },
     {
       // The only `await` outside of a function is the `await init_config()` that the linker writes.
@@ -445,6 +449,7 @@ describe("bundler", () => {
         "/mod-b.ts": `export const value = "b";`,
       },
       stdout: "a b",
+      chunks: 3,
     },
     {
       // When the re-exporting file is inlined into the chunk, `export * as ns from`
@@ -512,8 +517,17 @@ describe("bundler", () => {
           minifyIdentifiers: true,
           minifyWhitespace: true,
         }),
+        splitting: scenario.chunks !== undefined,
         files: scenario.files,
-        run: { stdout: scenario.stdout },
+        run: {
+          stdout: scenario.stdout,
+          ...(scenario.chunks !== undefined && {
+            env: { BUN_JSC_verboseDiskCache: "1" },
+            validate({ stderr }) {
+              expect(stderr.match(/\[Disk Cache\] Cache hit/g)?.length).toBe(scenario.chunks);
+            },
+          }),
+        },
       });
     }
   }

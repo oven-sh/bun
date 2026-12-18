@@ -631,7 +631,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             }
         }
 
-        if self.info.decorators == Decorators::Standard
+        if self.info.decorators != Decorators::None
             || class.has_auto_accessor
             || !self.out.computed_property_chain.is_missing()
         {
@@ -766,8 +766,11 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
             let is_computed = prop.flags.contains(Flags::Property::IsComputed)
                 && !key.unwrap_inlined().is_primitive_literal();
-            // Unlike in tsc, an experimental decorator evaluates the key again behind the class, so `[Foo.KEY]` works.
+            // Unlike in tsc, the key of a field with an experimental decorator is evaluated behind the class, so `[Foo.KEY]` works.
             let needs_value_of_key = analysis.decorators == Decorators::Standard
+                || (analysis.decorators == Decorators::Experimental
+                    && !analysis.is_moved_field()
+                    && !Self::is_constant_key(p, key))
                 || analysis.kind == ElementKind::AutoAccessor
                 // `keep_field` may have to name the function.
                 || (self.info.decorators == Decorators::Standard
@@ -776,7 +779,13 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
             let is_captured = is_computed && needs_value_of_key;
             if is_captured {
-                let (ref_, assign) = self.capture_key(p, key);
+                // As tsc does, an experimental decorator is told the value that was written, such as a number.
+                let (ref_, assign) = match analysis.decorators {
+                    Decorators::Experimental if analysis.kind != ElementKind::AutoAccessor => {
+                        self.capture(p, b"_computedKey", key)
+                    }
+                    _ => self.capture_key(p, key),
+                };
                 self.append_to_computed_property_chain(p.arena, assign);
                 element.key_no_side_effects = Self::use_ref(p, ref_, key.loc);
             }
@@ -854,6 +863,29 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         self.capture(p, b"_computedKey", member(p.arena, keys, number(0, loc)))
     }
 
+    /// Whether evaluating the key again gives the same value.
+    fn is_constant_key(p: &P<'a, '_, TYPESCRIPT>, key: Expr) -> bool {
+        let is_constant =
+            |ref_: Ref| p.symbols[ref_.inner_index() as usize].kind == SymbolKind::Constant;
+        matches!(key.data, ExprData::EIdentifier(id) if is_constant(id.ref_))
+            || p.is_symbol_instance(&key)
+    }
+
+    /// `(_computedKey ??= [key])[0]`: an instance can be made before the decorators of the class run, and the key can be
+    /// null or undefined.
+    fn evaluate_once(p: &mut P<'a, '_, TYPESCRIPT>, ref_: Ref, key: Expr) -> Expr {
+        let assignment = E::Binary {
+            op: js_ast::OpCode::BinNullishCoalescingAssign,
+            left: Self::use_ref(p, ref_, key.loc),
+            right: array(p.arena, &[key], key.loc),
+        };
+        member(
+            p.arena,
+            Expr::allocate(p.arena, assignment, key.loc),
+            number(0, key.loc),
+        )
+    }
+
     fn append_to_computed_property_chain(&mut self, arena: &AstArena, expr: Expr) {
         self.out.computed_property_chain = self
             .out
@@ -885,8 +917,20 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
                 ..element.prop
             };
 
+            let mut key = key;
             if analysis.decorators == Decorators::Experimental {
-                self.lower_experimental_decorators(p, class, element);
+                let mut decorator_key = key;
+                if analysis.is_moved_field()
+                    && !analysis.should_omit_field_initializer
+                    && prop.flags.contains(Flags::Property::IsComputed)
+                    && !key.unwrap_inlined().is_primitive_literal()
+                    && !Self::is_constant_key(p, key)
+                {
+                    let ref_ = self.generate_temp_ref(p, b"_computedKey");
+                    decorator_key = Self::evaluate_once(p, ref_, key);
+                    key = Self::evaluate_once(p, ref_, key);
+                }
+                self.lower_experimental_decorators(p, class, element, decorator_key);
             }
 
             match (element.decorators_ref, analysis.kind) {
@@ -1087,8 +1131,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         p: &mut P<'a, '_, TYPESCRIPT>,
         class: &mut G::Class,
         element: &Element,
+        key: Expr,
     ) {
-        let (prop, key) = (&element.prop, element.key_no_side_effects);
+        let prop = &element.prop;
         let loc = key.loc;
 
         let mut values = Self::merge_parameter_decorators(p, prop.ts_decorators, args_of(prop));

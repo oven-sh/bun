@@ -30,7 +30,7 @@ use bun_threading::{Guarded, Link, UnboundedQueue};
 use bun_watcher::Watcher;
 
 use crate::event_loop::{ConcurrentTaskItem as ConcurrentTask, EventLoop};
-use crate::import_order::{Held, ImportOrder, JobNumber};
+use crate::import_order::{GraphID, Held, ImportOrder, JobNumber};
 use crate::resolved_source::{ModuleSystem, PrintedAst};
 use crate::resolved_source_tag::ResolvedSourceTag;
 use crate::runtime_transpiler_cache::{ModuleType as CacheModuleType, RuntimeTranspilerCache};
@@ -182,8 +182,14 @@ pub struct RuntimeTranspilerStore {
     pub jobs_completed: Cell<u64>,
     /// JS thread only.
     import_order: RefCell<ImportOrder>,
-    /// For each fetch that has begun, the module with the `import` statement that its job is for. A plugin may begin another one.
-    importers: RefCell<Vec<Option<String>>>,
+    /// The fetches that have begun. A plugin may begin another one.
+    fetches: RefCell<Vec<Fetch>>,
+}
+
+struct Fetch {
+    graph: GraphID,
+    /// The module with the `import` statement that the job of the fetch is for.
+    importer: Option<String>,
 }
 
 pub type Queue = UnboundedQueue<Unique<TranspilerJob>>;
@@ -198,14 +204,17 @@ impl Default for RuntimeTranspilerStore {
             jobs_scheduled: Cell::new(0),
             jobs_completed: Cell::new(0),
             import_order: RefCell::default(),
-            importers: RefCell::default(),
+            fetches: RefCell::default(),
         }
     }
 }
 
 impl RuntimeTranspilerStore {
-    fn take_importer(&self) -> Option<String> {
-        self.importers.borrow_mut().last_mut()?.take()
+    fn take_importer(&self) -> (GraphID, Option<String>) {
+        match self.fetches.borrow_mut().last_mut() {
+            Some(fetch) => (fetch.graph, fetch.importer.take()),
+            None => Default::default(),
+        }
     }
 }
 
@@ -289,6 +298,10 @@ impl RuntimeTranspilerStore {
         self.import_order.borrow().has_held()
     }
 
+    fn may_go_on(&self) -> bool {
+        self.import_order.borrow().may_go_on()
+    }
+
     /// Fulfil every completed job's module promise. This drain is a dispatcher:
     /// each fulfilment is a JS entry of its own, so what one leaves pending is
     /// folded here and the drain goes on; the VM's termination ends it, with
@@ -314,10 +327,11 @@ impl RuntimeTranspilerStore {
                     job.run_from_js_thread(vm)
                 }
             };
-            // if there are more, we need to drain the microtasks from the previous run
+            // if there are more, we need to drain the microtasks from the previous run. The last module asks for what it imports in them.
             let drain = || event_loop.drain_microtasks_with_global(global, jsc_vm);
+            let has_more = || jobs.len() > 0 || self.has_held() || self.may_go_on();
             if fulfilled.is_err_and(|err| report_error_or_terminate(global, err).is_err())
-                || ((jobs.len() > 0 || self.has_held()) && drain().is_err())
+                || (has_more() && drain().is_err())
             {
                 return jobs.for_each(|job| _ = self.queue.push(job));
             }
@@ -325,6 +339,7 @@ impl RuntimeTranspilerStore {
                 self.finish_fetched();
             }
         }
+        self.import_order.borrow_mut().forget_finished();
         // immediately after this is called, the microtasks will be drained again.
     }
 
@@ -346,11 +361,10 @@ impl RuntimeTranspilerStore {
         // The job reads it on another thread, which must not be the one to make it.
         let _ = vm.transpiler.get();
 
-        let importer = self.take_importer();
-        let import = module_loader.is_empty().then(|| {
-            let mut import_order = self.import_order.borrow_mut();
-            import_order.add(input_specifier.clone(), importer)
-        });
+        let is_counted_load = vm.use_isolation_source_provider_cache()
+            && (vm.module_loader.source_files).will_load_on_thread(&input_specifier.to_utf8());
+        let (graph, importer) = self.take_importer();
+        let import = (self.import_order.borrow_mut()).add(graph, input_specifier.clone(), importer);
         let path_text = Box::<[u8]>::from(path.text);
         let promise = JSInternalPromise::create(global_object);
 
@@ -395,6 +409,7 @@ impl RuntimeTranspilerStore {
                 },
                 _keep_alive: JsKeepAlive::active(),
                 import,
+                is_counted_load,
                 resolved_source,
                 generation_number: self.generation_number.load(Ordering::SeqCst),
                 parse_error: None,
@@ -452,8 +467,9 @@ pub struct TranspilerJob {
     pub(crate) ticket: Option<crate::Ticket>,
     pub global_this: BackRef<JSGlobalObject>,
     _keep_alive: JsKeepAlive,
-    /// None in a `Bun.ModuleGraph`.
-    pub(crate) import: Option<JobNumber>,
+    pub(crate) import: JobNumber,
+    /// See `SourceFiles::will_load_on_thread`.
+    is_counted_load: bool,
     pub(crate) generation_number: u32,
     pub(crate) log: bun_ast::Log,
     pub(crate) parse_error: Option<crate::CrateError>,
@@ -527,30 +543,40 @@ unsafe extern "C" {
 
 /// ZigGlobalObject.cpp. The loader is about to fetch a module, for an `import` statement in `importer` if there is one.
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__willFetch(vm: &VirtualMachine, importer: Option<&String>) {
-    (vm.transpiler_store.importers.borrow_mut()).push(importer.cloned());
+pub(crate) extern "C" fn Bun__willFetch(
+    vm: &VirtualMachine,
+    graph: GraphID,
+    importer: Option<&String>,
+) {
+    let importer = importer.cloned();
+    (vm.transpiler_store.fetches.borrow_mut()).push(Fetch { graph, importer });
 }
 
 /// ZigGlobalObject.cpp. The fetch that began last is over, or goes on without the loader.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Bun__didFetch(vm: &VirtualMachine) {
-    vm.transpiler_store.importers.borrow_mut().pop();
+    vm.transpiler_store.fetches.borrow_mut().pop();
 }
 
 /// ZigGlobalObject.cpp. An `import` statement in `importer` asks for the module `key`, which may be on its way already.
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__willImport(vm: &VirtualMachine, key: &String, importer: &String) {
-    (vm.transpiler_store.import_order.borrow_mut()).add_importer(key, importer);
+pub(crate) extern "C" fn Bun__willImport(
+    vm: &VirtualMachine,
+    graph: GraphID,
+    key: &String,
+    importer: &String,
+) {
+    (vm.transpiler_store.import_order.borrow_mut()).add_importer(graph, key, importer);
 }
 
 /// ZigGlobalObject.cpp. The loader has fetched the ES module `key`, without a job.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Bun__didFetchImport(vm: &VirtualMachine, key: &String) {
     let store = &vm.transpiler_store;
-    let Some(importer) = store.take_importer() else {
+    let (graph, Some(importer)) = store.take_importer() else {
         return;
     };
-    if (store.import_order.borrow_mut()).add_fetched(key.clone(), importer) {
+    if (store.import_order.borrow_mut()).add_fetched(graph, key.clone(), importer) {
         RuntimeTranspilerStore::post_run(vm);
     }
 }
@@ -562,10 +588,10 @@ pub(crate) extern "C" fn Bun__waitsForOtherImports(vm: &VirtualMachine, key: &St
     if vm.runs_macros() {
         return false;
     }
-    let Some(importer) = store.take_importer() else {
+    let (graph, Some(importer)) = store.take_importer() else {
         return false;
     };
-    (store.import_order.borrow_mut()).add_file(key.clone(), importer)
+    (store.import_order.borrow_mut()).add_file(graph, key.clone(), importer)
 }
 
 #[unsafe(no_mangle)]
@@ -622,6 +648,8 @@ impl TranspilerJob {
         let promise = self.promise.swap();
         let module_loader = self.module_loader.swap();
         let global_this = self.global_this;
+        let key_of_counted_load =
+            (self.is_counted_load).then(|| self.non_threadsafe_input_specifier.clone());
 
         let referrer = core::mem::take(&mut self.non_threadsafe_referrer);
         let mut log = core::mem::replace(&mut self.log, bun_ast::Log::init());
@@ -644,7 +672,7 @@ impl TranspilerJob {
 
         vm.transpiler_store.put(self);
 
-        fulfill(
+        let fulfilled = fulfill(
             &global_this,
             promise,
             module_loader,
@@ -652,7 +680,11 @@ impl TranspilerJob {
             &specifier,
             &referrer,
             &mut log,
-        )
+        );
+        if let Some(key) = key_of_counted_load {
+            (vm.module_loader.source_files).did_load_on_thread(&key.to_utf8());
+        }
+        fulfilled
     }
 
     fn schedule(mut self: Unique<Self>, vm: &VirtualMachine) {
@@ -873,11 +905,16 @@ impl TranspilerJob {
                 .unwrap_or(false);
 
         if let Some(mut entry) = cache.entry.take() {
+            let system = match entry.metadata.module_type {
+                CacheModuleType::Cjs => ModuleSystem::CommonJs,
+                _ => ModuleSystem::Esm,
+            };
             source_mappings.put_mappings(
                 &parse_result.source,
                 MutableString {
                     list: core::mem::take(&mut entry.sourcemap).into_vec(),
                 },
+                system,
             );
 
             if bun_core::env::DUMP_SOURCE {
@@ -996,6 +1033,7 @@ impl TranspilerJob {
                 source_mappings,
                 debugger: debugger(),
                 cache: &cache,
+                system,
             };
             transpiler.print_with_source_map(
                 // Same per-call `arena` that `transpiler.set_arena(arena)`

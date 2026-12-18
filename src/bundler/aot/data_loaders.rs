@@ -35,6 +35,7 @@ pub(crate) fn parse_data<'s>(
     arena: &'s Arena,
     atoms: &Interner<'s>,
     log: &mut Log,
+    note_file_read: &dyn Fn(&[u8], usize),
 ) -> Result<DataModule<'s>, DataFailure> {
     let source = Source::init_path_string(file.path, file.contents);
     match file.loader {
@@ -77,7 +78,7 @@ pub(crate) fn parse_data<'s>(
         }
         Loader::Bunsh => Ok(create_string_module(b"", arena, atoms)),
         loader if css_modules::is_module(loader, file.path) => Ok(DataModule::Value {
-            default: css_modules::exported_names(context, file, arena, atoms, log)?,
+            default: css_modules::exported_names(context, file, arena, atoms, log, note_file_read)?,
             exports_keys: true,
         }),
         Loader::Css | Loader::LocalCss | Loader::GlobalCss | Loader::Empty => Ok(
@@ -285,7 +286,15 @@ mod tests {
                     contents,
                     loader,
                 };
-                let result = parse_data(context, &embedded, &file, &arena, &atoms, &mut log);
+                let result = parse_data(
+                    context,
+                    &embedded,
+                    &file,
+                    &arena,
+                    &atoms,
+                    &mut log,
+                    &|_, _| {},
+                );
                 check(Outcome {
                     context,
                     atoms: &atoms,

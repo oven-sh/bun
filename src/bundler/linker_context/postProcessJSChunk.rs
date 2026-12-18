@@ -1276,7 +1276,26 @@ pub(crate) fn generate_entry_point_tail_js(
                         }
                     }
 
-                    if default_is_namespace {
+                    if flags.default_export_is_namespace {
+                        // "export { exports_foo as default };", which a "require()" on a cycle can read
+                        let items = arena.alloc_slice_fill_iter([bun_ast::ClauseItem {
+                            name: bun_ast::LocRef {
+                                ref_: ast.exports_ref,
+                                loc: bun_ast::Loc::EMPTY,
+                            },
+                            alias: bun_ast::StoreStr::new(b"default"),
+                            alias_loc: bun_ast::Loc::EMPTY,
+                            ..Default::default()
+                        }]);
+                        stmts.push(Stmt::allocate(
+                            temp_arena,
+                            S::ExportClause {
+                                items: bun_ast::StoreSlice::new_mut(items),
+                                is_single_line: true,
+                            },
+                            bun_ast::Loc::EMPTY,
+                        ));
+                    } else if default_is_namespace {
                         // "export default exports_foo;"
                         stmts.push(Stmt::allocate(
                             temp_arena,

@@ -1018,6 +1018,45 @@ impl Lockfile {
             })
     }
 
+    /// Does the root or a workspace depend on the folder package `id` by its path?
+    fn is_workspace_declared_path(&self, id: PackageID) -> bool {
+        let packages = &self.packages;
+        let buf = self.buffers.string_bytes.as_slice();
+        let folder = packages.items_resolution()[id].folder();
+        let Some(folder) = join_top_level_dir(&[folder.slice(buf)]) else {
+            return false;
+        };
+        let names_folder = |parts: &[&[u8]]| {
+            join_top_level_dir(parts)
+                .is_some_and(|named| Path::relative(&named, &folder).is_empty())
+        };
+        (packages.items_resolution().iter())
+            .zip(packages.items_dependencies())
+            .any(|(resolution, declared)| {
+                let declarer_dir: &[u8] = match resolution.kind() {
+                    ResolutionKind::Root => b"",
+                    ResolutionKind::Workspace(dir) => dir.slice(buf),
+                    _ => return false,
+                };
+                declared.ids().any(|row| {
+                    self.buffers.resolutions[row] == id
+                        && crate::dedupe::effective_version(
+                            self,
+                            row,
+                            &self.buffers.dependencies[row],
+                        )
+                        .is_some_and(|version| match &version.value {
+                            // Relative to the project, or to the declarer if it is not rebased yet.
+                            dependency::Value::Folder(path) => {
+                                let path = bun_paths::from_portable(path.slice(buf));
+                                names_folder(&[&path]) || names_folder(&[declarer_dir, &path])
+                            }
+                            _ => false,
+                        })
+                })
+            })
+    }
+
     /// Compares paths, because bun.lock can bind a dependency that a `file:` override applies to,
     /// to any folder.
     fn is_override_selected_package(&self, id: PackageID) -> bool {
@@ -1074,7 +1113,7 @@ impl Lockfile {
                         && match resolution.tag {
                             ResolutionTag::Root | ResolutionTag::Workspace => true,
                             // One that only an override selects may be resolved too late.
-                            ResolutionTag::Folder => self.is_workspace_declared_package(id),
+                            ResolutionTag::Folder => self.is_workspace_declared_path(id),
                             _ => false,
                         }
                 })

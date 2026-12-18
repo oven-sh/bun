@@ -1104,6 +1104,7 @@ describe("bundler", () => {
         export { A } from './a.js';
         export { B } from './b.js';
       `,
+      "/package.json": JSON.stringify({ name: "app", sideEffects: false }),
       "/a.js": /* js */ `
         export const A = "entry-barrel-a";
       `,

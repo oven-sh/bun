@@ -1427,7 +1427,15 @@ pub mod parse_worker {
                     bump,
                     crate::encoded_file::byte_order_mark(loader),
                 ) {
-                    Ok(entry) => Ok(entry),
+                    Ok(mut entry) => {
+                        if loader == Loader::SqliteEmbedded
+                            && let Some(contents) =
+                                crate::aot::read_database_with_log(file_path.text, entry.contents)
+                        {
+                            entry.contents = bump.alloc_slice_copy(&contents);
+                        }
+                        Ok(entry)
+                    }
                     Err(e) => {
                         let source = Source::init_empty_file(
                             // `file_path.text`

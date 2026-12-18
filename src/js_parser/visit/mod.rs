@@ -83,6 +83,26 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         )
     }
 
+    fn declare_arguments_in_body(&mut self, stmts: &mut ListManaged<'a, Stmt>, loc: bun_ast::Loc) {
+        let arguments = self.new_symbol(SymbolKind::Unbound, ARGUMENTS_STR);
+        let mut decls: ListManaged<'a, G::Decl> = ListManaged::new_in(self.arena);
+        decls.push(G::Decl {
+            binding: self.b(B::Identifier { r#ref: arguments }, loc),
+            value: None,
+        });
+        let variable = self.s(
+            S::Local {
+                kind: LocalKind::KVar,
+                decls: G::DeclList::from_bump_vec(decls),
+                ..Default::default()
+            },
+            loc,
+        );
+        let is_directive = |stmt: &&Stmt| matches!(stmt.data, StmtData::SDirective(_));
+        let directives = stmts.iter().take_while(is_directive).count();
+        stmts.insert(directives, variable);
+    }
+
     pub(crate) fn visit_stmts_and_prepend_temp_refs(
         &mut self,
         stmts: &mut ListManaged<'a, Stmt>,
@@ -209,6 +229,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if let HookCalls::Seen(hook) = &self.react_refresh.hook_calls {
             self.handle_react_refresh_post_visit_function_body(&mut stmts, hook.signature_cb);
+        }
+
+        if self
+            .fn_or_arrow_data_visit
+            .has_block_function_named_arguments
+            && func.arguments_ref.is_valid()
+            && !Self::is_simple_parameter_list(
+                func.args.slice(),
+                func.flags.contains(flags::Function::HasRestArg),
+            )
+        {
+            self.declare_arguments_in_body(&mut stmts, body_loc);
         }
 
         func.body = G::FnBody {
@@ -1452,13 +1484,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         hoisted_start = Some(visited.len());
                                         places_of_functions.push((visited.len(), name));
                                     }
-                                } else if p.fn_or_arrow_data_visit.is_generator_or_async_fn
-                                    && !p.current_scope.contains_direct_eval
-                                    && hoisted_ref
-                                        .is_some_and(|it| p.load_name_from_ref(it) == ARGUMENTS_STR)
-                                    && p.is_arguments_variable_of_function()
+                                } else if hoisted_ref
+                                    .is_some_and(|it| p.load_name_from_ref(it) == ARGUMENTS_STR)
                                 {
-                                    function_named_arguments = Some(name);
+                                    let visit = &mut p.fn_or_arrow_data_visit;
+                                    visit.has_block_function_named_arguments = true;
+                                    if visit.is_generator_or_async_fn
+                                        && !p.current_scope.contains_direct_eval
+                                        && p.is_arguments_variable_of_function()
+                                    {
+                                        function_named_arguments = Some(name);
+                                    }
                                 }
                             }
                         }

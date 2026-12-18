@@ -306,10 +306,14 @@ pub(crate) fn convert_stmts_for_chunk(
                                     },
                                     stmt.loc,
                                 );
+                                let starts_beside = || {
+                                    c.waits_for_importer(other_source_index as u32, source_index)
+                                };
                                 stmts.inside_wrapper_prefix.append_dependency_in_order(
                                     bump,
                                     init_call,
                                     flag.is_async_or_has_async_dependency,
+                                    starts_beside,
                                     c.promise_all_runtime_ref,
                                 );
                             }

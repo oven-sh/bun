@@ -3334,6 +3334,32 @@ async function resolveWithEveryVariant(root: string, paths: string[]) {
 const forEveryVariant = (expected: string[]) =>
   Object.fromEntries(Object.keys(realpathVariants).map(variant => [variant, expected]));
 
+it("realpath finds a file that is being replaced", async () => {
+  using dir = tempDir("realpath", { "file": "" });
+  const root = realpathSync(String(dir));
+  const file = join(root, "file");
+  let ended = false;
+  const replace = async () => {
+    while (!ended) {
+      await promises.writeFile(join(root, "next"), "");
+      await promises.rename(join(root, "next"), file);
+    }
+  };
+  const replaced = replace();
+  const results = new Set<string>();
+  try {
+    for (let i = 0; i < 1000; i++) {
+      for (const realpath of Object.values(realpathVariants)) {
+        results.add(await Promise.try(realpath, file).catch(error => error.code));
+      }
+    }
+  } finally {
+    ended = true;
+    await replaced;
+  }
+  expect([...results]).toEqual([file]);
+});
+
 // FreeBSD's realpath still opens the path.
 it.if(isPosix && !isFreeBSD)("realpath does not open what its path leads to", async () => {
   using dir = tempDir("realpath", { "file": "", "dir/inside": "" });

@@ -6822,10 +6822,15 @@ impl NodeFS {
                 };
 
                 // Linux appends " (deleted)" to the path of a file that has been unlinked. A name can end like that too.
+                // Another file may have the name by now, if this one was replaced by rename().
                 #[cfg(any(target_os = "linux", target_os = "android"))]
-                if buf.ends_with(b" (deleted)") && sys::fstat(fd)?.st_nlink == 0 {
-                    return Err(sys::Error::from_code(E::ENOENT, sys::Tag::realpath));
-                }
+                let is_replaced = buf.ends_with(b" (deleted)") && sys::fstat(fd)?.st_nlink == 0;
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let buf: &[u8] = if is_replaced {
+                    sys::realpath(path, &mut outbuf)?
+                } else {
+                    buf
+                };
                 buf
             };
 

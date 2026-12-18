@@ -41,6 +41,8 @@ struct Layout {
     len_min: u32,
     /// What the kernel needs to know to change it, and how much time it has saved.
     review: [u32; 6],
+    /// How far back the last search has seen an old version, up to where, and how sure it was.
+    trail: [u32; 3],
 }
 
 impl Layout {

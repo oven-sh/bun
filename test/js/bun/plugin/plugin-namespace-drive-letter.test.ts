@@ -4,8 +4,7 @@
 // drive, never a plugin namespace; resolving "C:\\..." with a one-letter
 // namespace registered must still reach the filesystem resolver.
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, substDrive, tempDir } from "harness";
-import { join } from "node:path";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 
 test("single-letter plugin namespace does not capture Windows drive paths", async () => {
   using dir = tempDir("plugin-ns-drive-letter", {
@@ -53,13 +52,14 @@ test("single-letter plugin namespace does not capture Windows drive paths", asyn
   void stderr;
 });
 
-// substDrive() takes Z: if that is free.
+// None of the drives has the file. The plugin loads it nevertheless.
 test.skipIf(!isWindows)("onLoad runs for a file on any drive", async () => {
   using dir = tempDir("plugin-drive", {
     "preload.js": `
       Bun.plugin({
         name: "custom",
         setup(build) {
+          build.onResolve({ filter: /^[a-z]\\.custom$/i }, ({ path }) => ({ path: path[0] + ":\\\\missing.custom" }));
           build.onLoad({ filter: /\\.custom$/ }, ({ path }) => ({
             contents: "export default " + JSON.stringify(path),
             loader: "js",
@@ -67,19 +67,21 @@ test.skipIf(!isWindows)("onLoad runs for a file on any drive", async () => {
         },
       });
     `,
-    "file.custom": "not JavaScript",
-    "entry.js": `import path from "./file.custom"; console.log(path);`,
+    "entry.js": `
+      for (const drive of ["A", "M", "Z", "a", "z"]) {
+        console.log((await import(drive + ".custom")).default);
+      }
+    `,
   });
-  using drive = substDrive(String(dir));
   await using proc = Bun.spawn({
     cmd: [bunExe(), "--preload", "./preload.js", "entry.js"],
     env: bunEnv,
-    cwd: drive.root,
+    cwd: String(dir),
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({
-    stdout: join(drive.root, "file.custom") + "\n",
+    stdout: ["A", "M", "Z", "a", "z"].map(drive => `${drive}:\\missing.custom\n`).join(""),
     stderr: "",
     exitCode: 0,
   });

@@ -210,6 +210,7 @@ bool JSCommonJSExtensions::put(JSC::JSCell* cell, JSC::JSGlobalObject* globalObj
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     onAssign(defaultGlobalObject(globalObject), propertyName, value);
     RETURN_IF_EXCEPTION(scope, false);
+    slot.disableCaching();
     scope.release();
     return Base::put(cell, globalObject, propertyName, value, slot);
 }

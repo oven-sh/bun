@@ -389,6 +389,38 @@ test.concurrent.each([".js", ".json", ".ts", ".mjs", ".mts", ".cts"])(
   },
 );
 
+test.concurrent("a handler that the same statement installs again and again", async () => {
+  using dir = tempDir("extensions-installed-again", {
+    "a.js": "",
+    "b.js": "",
+    "c.js": "",
+    "main.cjs": `
+      const log = [];
+      const original = require.extensions[".js"];
+      const handler = name => (module, filename) => {
+        log.push(name + " " + require("path").basename(filename));
+        original(module, filename);
+      };
+      const setHandler = loader => {
+        require.extensions[".js"] = loader;
+      };
+      for (const [name, file] of [["first", "./a.js"], ["second", "./b.js"]]) {
+        setHandler(handler(name));
+        require(file);
+        setHandler(original);
+      }
+      require("./c.js");
+      console.log(log.join());
+    `,
+  });
+  expect(await bunRun(path.join(String(dir), "main.cjs"))).toEqual({
+    stdout: "first a.js,second b.js",
+    stderr: "",
+    exitCode: 0,
+    signalCode: null,
+  });
+});
+
 // A transpile on the thread pool resolves a macro import, and the resolver then reads the registered extensions. The
 // macro is missing so that it tries all of them, and its call ends a long file so that the list has changed by then.
 test.skipIf(!isASAN)("Module._extensions can change while an import() is transpiled on another thread", async () => {

@@ -172,7 +172,7 @@ pub fn quote_for_cmd(arg: &[u8]) -> Option<Vec<u8>> {
 pub(crate) fn add_verbatim_prefix(full_path: &[u16]) -> Vec<u16> {
     match full_path {
         [_, COLON, ..] => [w!("\\\\?\\"), full_path].concat(),
-        [BACKSLASH, BACKSLASH, _, BACKSLASH, ..] if is_one_of(full_path[2], b"?.") => {
+        [BACKSLASH, BACKSLASH, kind, BACKSLASH, ..] if is_one_of(*kind, b"?.") => {
             full_path.to_vec()
         }
         [BACKSLASH, rest @ ..] => [w!("\\\\?\\UNC"), rest].concat(),
@@ -252,11 +252,15 @@ fn split_paths(mut path_env: &[u16]) -> impl Iterator<Item = &[u16]> {
         let mut split = path_env[quoted_len..].splitn(2, |&unit| unit == u16::from(b';'));
         let mut entry = &path_env[..quoted_len + split.next().map_or(0, <[u16]>::len)];
         path_env = split.next().unwrap_or_default();
-        if entry.first().is_some_and(is_quote) {
-            entry = &entry[1..];
+        if let [first, rest @ ..] = entry
+            && is_quote(first)
+        {
+            entry = rest;
         }
-        if entry.last().is_some_and(is_quote) {
-            entry = &entry[..entry.len() - 1];
+        if let [rest @ .., last] = entry
+            && is_quote(last)
+        {
+            entry = rest;
         }
         Some(entry)
     })

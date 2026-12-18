@@ -171,6 +171,9 @@ pub struct Loader {
     /// only populated with files specified explicitly (e.g. --env-file arg)
     pub(crate) custom_files_loaded: StringSet,
 
+    /// The paths of the files that a value is made of. See `HashTableValue::files`.
+    files_of_values: Vec<Vec<Box<[u8]>>>,
+
     /// Hides the `[Nms] ".env"` line and the `error loading .env file` lines.
     pub quiet: bool,
 
@@ -469,16 +472,14 @@ impl Loader {
                 .get_or_put_without_value(b"CMAKE_CXX_COMPILER_LAUNCHER");
             if !cxx_gop.found_existing {
                 *cxx_gop.key_ptr = Box::<[u8]>::from(&**cxx_gop.key_ptr);
-                *cxx_gop.value_ptr = HashTableValue {
-                    value: ccache_path.clone(),
-                };
+                *cxx_gop.value_ptr = HashTableValue::new(ccache_path.clone());
             }
             let c_gop = self
                 .map
                 .get_or_put_without_value(b"CMAKE_C_COMPILER_LAUNCHER");
             if !c_gop.found_existing {
                 *c_gop.key_ptr = Box::<[u8]>::from(&**c_gop.key_ptr);
-                *c_gop.value_ptr = HashTableValue { value: ccache_path };
+                *c_gop.value_ptr = HashTableValue::new(ccache_path);
             }
         }
     }
@@ -578,6 +579,7 @@ impl Loader {
             map,
             default_files_loaded: EnumSet::empty(),
             custom_files_loaded: StringSet::new(),
+            files_of_values: Vec::new(),
             quiet: false,
             quiet_loaded_files: false,
             did_load_process: false,
@@ -592,6 +594,7 @@ impl Loader {
             map: self.map.clone_with_allocator(),
             default_files_loaded: EnumSet::empty(),
             custom_files_loaded: self.custom_files_loaded.clone(),
+            files_of_values: self.files_of_values.clone(),
             quiet: false,
             quiet_loaded_files: false,
             did_load_process: false,
@@ -607,6 +610,7 @@ impl Loader {
             map: self.map.clone_with_allocator(),
             default_files_loaded: self.default_files_loaded,
             custom_files_loaded: self.custom_files_loaded.clone(),
+            files_of_values: self.files_of_values.clone(),
             quiet: self.quiet,
             quiet_loaded_files: self.quiet_loaded_files,
             did_load_process: self.did_load_process,
@@ -648,7 +652,7 @@ impl Loader {
     // mostly for tests
     pub fn load_from_string<const OVERWRITE: bool, const EXPAND: bool>(&mut self, str: &[u8]) {
         let mut value_buffer: Vec<u8> = Vec::new();
-        Parser::parse_bytes::<OVERWRITE, false, EXPAND>(str, &mut self.map, &mut value_buffer)
+        Parser::parse_bytes::<OVERWRITE, false, EXPAND>(str, &mut self.map, &mut value_buffer);
     }
 
     pub fn load<D: DirEntryProbe + ?Sized>(
@@ -726,6 +730,14 @@ impl Loader {
         zstr!(".env.test"),
         zstr!(".env.test.local"),
     ];
+
+    /// The paths of the env files that the value of the variable is made of: the one that has the variable, and those of the variables that
+    /// its value names.
+    pub fn files_of_variable(&self, name: &[u8]) -> &[Box<[u8]>] {
+        let files = self.map.map.get(name).and_then(|variable| variable.files);
+        let files = files.and_then(|files| self.files_of_values.get(files as usize));
+        files.map_or(&[][..], |files| &files[..])
+    }
 
     fn loaded_count(&self) -> usize {
         self.default_files_loaded.len() + self.custom_files_loaded.count()
@@ -907,7 +919,7 @@ impl Loader {
             ReadEnvFile::Bytes(buf) => {
                 let had_options = self.map.get(b"NODE_OPTIONS").is_some();
                 let had_coverage = self.map.get(b"NODE_V8_COVERAGE").is_some();
-                Parser::parse_bytes::<OVERRIDE, false, true>(&buf, &mut self.map, value_buffer);
+                self.add_variables::<OVERRIDE>(base, &buf, value_buffer);
                 if !had_options && let Some(value) = self.map.get(b"NODE_OPTIONS") {
                     let _ = DOTENV_NODE_OPTIONS.set(value.into());
                 }
@@ -959,12 +971,49 @@ impl Loader {
                 }
             }
             ReadEnvFile::Bytes(buf) => {
-                Parser::parse_bytes::<OVERRIDE, false, true>(&buf, &mut self.map, value_buffer);
+                self.add_variables::<OVERRIDE>(file_path, &buf, value_buffer);
             }
         }
 
         self.custom_files_loaded.insert(file_path);
         Ok(())
+    }
+
+    fn add_variables<const OVERRIDE: bool>(
+        &mut self,
+        file_path: &[u8],
+        contents: &[u8],
+        value_buffer: &mut Vec<u8>,
+    ) {
+        let count_before = self.map.map.count();
+        let reads =
+            Parser::parse_bytes::<OVERRIDE, false, true>(contents, &mut self.map, value_buffer);
+        let variables = self.map.map.values_mut();
+        if variables.len() == count_before {
+            return;
+        }
+        let this_file = self.files_of_values.len() as u32;
+        // `process.chdir()` may change the folder that a relative path starts from.
+        let file_path = Path::resolve(&[bun_core::top_level_dir(), file_path]);
+        self.files_of_values.push(vec![file_path.to_vec().into()]);
+        for variable in &mut variables[count_before..] {
+            variable.files = Some(this_file);
+        }
+        // In the order in which the values were expanded: one that reads another value takes over the files that it is made of by then.
+        for VariableRead { reader, read } in reads {
+            let (Some(own), Some(taken_over)) = (variables[reader].files, variables[read].files)
+            else {
+                continue;
+            };
+            let own = &self.files_of_values[own as usize];
+            let added = self.files_of_values[taken_over as usize].iter();
+            let added: Vec<_> = added.filter(|file| !own.contains(file)).cloned().collect();
+            if !added.is_empty() {
+                let files = [&own[..], &added].concat();
+                variables[reader].files = Some(self.files_of_values.len() as u32);
+                self.files_of_values.push(files);
+            }
+        }
     }
 }
 
@@ -1020,6 +1069,12 @@ fn read_env_file_contents(
             }
         }
     }
+}
+
+/// The value of a variable names another variable. Both are places in the map.
+struct VariableRead {
+    reader: usize,
+    read: usize,
 }
 
 struct Parser<'a> {
@@ -1197,22 +1252,35 @@ impl<'a> Parser<'a> {
         strings::trim(&self.src[start..end], WHITESPACE_CHARS)
     }
 
-    fn expand_value(&mut self, map: &Map, value: &[u8]) -> Option<&[u8]> {
+    /// `read` gets the places of the variables whose values are taken.
+    fn expand_value(&mut self, map: &Map, value: &[u8], read: &mut Vec<usize>) -> Option<&[u8]> {
         if value.len() < 2 {
             return None;
         }
         self.value_buffer.clear();
-        if !Self::expand_into(map, value, self.value_buffer, 0) {
+        if !Self::expand_into(map, value, self.value_buffer, read, 0) {
             return None;
         }
         Some(self.value_buffer.as_slice())
+    }
+
+    fn read_variable<'m>(map: &'m Map, key: &[u8], read: &mut Vec<usize>) -> Option<&'m [u8]> {
+        let place = map.map.get_index(key)?;
+        read.push(place);
+        Some(&map.map.values()[place].value)
     }
 
     /// Left-to-right expansion of `$NAME` / `${NAME}` / `${NAME:-default}`.
     /// `${...}` locates its matching `}` by depth (`${` opens, `}` closes,
     /// `\x` skipped); malformed forms fall through as literal text. The `:-`
     /// default clause is expanded recursively.
-    fn expand_into(map: &Map, value: &[u8], out: &mut Vec<u8>, depth: u8) -> bool {
+    fn expand_into(
+        map: &Map,
+        value: &[u8],
+        out: &mut Vec<u8>,
+        read: &mut Vec<usize>,
+        depth: u8,
+    ) -> bool {
         #[inline]
         fn is_ident(b: u8) -> bool {
             matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_')
@@ -1274,14 +1342,14 @@ impl<'a> Parser<'a> {
                 let key = &inner[..key_end];
                 let rest = &inner[key_end..];
                 if rest.is_empty() {
-                    if let Some(v) = map.get(key) {
+                    if let Some(v) = Self::read_variable(map, key, read) {
                         out.extend_from_slice(v);
                     }
                 } else if let Some(default) = rest.strip_prefix(b":-") {
-                    if let Some(v) = map.get(key) {
+                    if let Some(v) = Self::read_variable(map, key, read) {
                         out.extend_from_slice(v);
                     } else if depth < 200 {
-                        Self::expand_into(map, default, out, depth + 1);
+                        Self::expand_into(map, default, out, read, depth + 1);
                     } else {
                         out.extend_from_slice(default);
                     }
@@ -1298,7 +1366,7 @@ impl<'a> Parser<'a> {
                 while k < value.len() && is_ident(value[k]) {
                     k += 1;
                 }
-                if let Some(v) = map.get(&value[key_start..k]) {
+                if let Some(v) = Self::read_variable(map, &value[key_start..k], read) {
                     out.extend_from_slice(v);
                 }
                 pos = k;
@@ -1313,7 +1381,8 @@ impl<'a> Parser<'a> {
     fn parse<const OVERRIDE: bool, const IS_PROCESS: bool, const EXPAND: bool>(
         &mut self,
         map: &mut Map,
-    ) {
+    ) -> Vec<VariableRead> {
+        let mut reads = Vec::new();
         let mut count = map.map.count();
         while self.pos < self.src.len() {
             let Some(key) = self.parse_key::<true>() else {
@@ -1334,7 +1403,7 @@ impl<'a> Parser<'a> {
                 }
                 // else: previous value freed by Drop on assignment below
             }
-            *entry.value_ptr = HashTableValue { value: value_owned };
+            *entry.value_ptr = HashTableValue::new(value_owned);
         }
         if !IS_PROCESS && EXPAND {
             // borrowck — index-based iteration: clone the value bytes, run
@@ -1343,18 +1412,22 @@ impl<'a> Parser<'a> {
             // is bounded by file size.
             let total = map.map.count();
             let mut idx = count;
+            let mut read = Vec::new();
             while idx < total {
                 let current: Box<[u8]> = Box::from(&*map.map.values()[idx].value);
-                if let Some(expanded) = self.expand_value(map, &current) {
-                    map.map.values_mut()[idx] = HashTableValue {
-                        value: Box::from(expanded),
-                    };
+                if let Some(expanded) = self.expand_value(map, &current, &mut read) {
+                    map.map.values_mut()[idx] = HashTableValue::new(Box::from(expanded));
                 }
+                reads.extend(
+                    read.drain(..)
+                        .map(|read| VariableRead { reader: idx, read }),
+                );
                 idx += 1;
             }
             count = 0;
         }
         let _ = count;
+        reads
     }
 
     /// Builds a [`Parser`] over `src` (minus any UTF-8 BOM) and runs [`Parser::parse`] into `map`.
@@ -1362,7 +1435,7 @@ impl<'a> Parser<'a> {
         src: &[u8],
         map: &mut Map,
         value_buffer: &mut Vec<u8>,
-    ) {
+    ) -> Vec<VariableRead> {
         // Clear the buffer before each parse to ensure no leftover data
         value_buffer.clear();
         let mut parser = Parser {
@@ -1381,6 +1454,14 @@ pub struct HashTableValue {
     // `Box<[u8]>` is owned-by-default, trading some copies for uniform
     // ownership.
     pub value: Box<[u8]>,
+    /// The place in `Loader::files_of_values` of the files that the value is made of. `None`: no file gave it.
+    files: Option<u32>,
+}
+
+impl HashTableValue {
+    pub fn new(value: Box<[u8]>) -> HashTableValue {
+        HashTableValue { value, files: None }
+    }
 }
 
 // On Windows, environment variables are case-insensitive. So we use a case-insensitive hash map.
@@ -1456,12 +1537,7 @@ impl Map {
         {
             debug_assert!(strings::index_of_char(key, b'\x00').is_none());
         }
-        self.map.put(
-            key,
-            HashTableValue {
-                value: Box::from(value),
-            },
-        )
+        self.map.put(key, HashTableValue::new(Box::from(value)))
     }
 
     pub fn ensure_unused_capacity(&mut self, additional_count: usize) {
@@ -1473,20 +1549,14 @@ impl Map {
         {
             debug_assert!(strings::index_of_char(key, b'\x00').is_none());
         }
-        self.map.put_assume_capacity(
-            key,
-            HashTableValue {
-                value: Box::from(value),
-            },
-        );
+        self.map
+            .put_assume_capacity(key, HashTableValue::new(Box::from(value)));
     }
 
     #[inline]
     pub fn put_alloc_key_and_value(&mut self, key: &[u8], value: &[u8]) {
         let gop = self.map.get_or_put(key);
-        *gop.value_ptr = HashTableValue {
-            value: Box::from(value),
-        };
+        *gop.value_ptr = HashTableValue::new(Box::from(value));
         if !gop.found_existing {
             *gop.key_ptr = Box::from(key);
         }
@@ -1515,12 +1585,9 @@ impl Map {
 
     #[inline]
     pub fn put_default(&mut self, key: &[u8], value: &[u8]) {
-        let _ = self.map.get_or_put_value(
-            key,
-            HashTableValue {
-                value: Box::from(value),
-            },
-        );
+        let _ = self
+            .map
+            .get_or_put_value(key, HashTableValue::new(Box::from(value)));
     }
 
     pub fn remove(&mut self, key: &[u8]) {

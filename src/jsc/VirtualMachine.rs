@@ -5479,7 +5479,7 @@ impl VirtualMachine {
             self.transpiler
                 .with_mut(|t| match busts_only_changed_folders {
                     true => t.resolver.bust_dir_cache_if_changed(dir),
-                    false => t.resolver.expire_dir_cache(dir),
+                    false => t.resolver.bust_dir_cache(dir),
                 })
         };
         let result: bun_resolver::Result = loop {

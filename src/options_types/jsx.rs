@@ -64,7 +64,7 @@ bun_core::comptime_string_map! {
 /// `jsxFactory`, …) materialises an `Owned` boxed slice.
 ///
 /// Never empty: the parser reads `factory[0]` without a check.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum MemberList {
     Static(&'static [&'static [u8]]),
     Owned(Box<[Box<[u8]>]>),
@@ -74,6 +74,12 @@ impl From<Box<[Box<[u8]>]>> for MemberList {
     #[inline]
     fn from(v: Box<[Box<[u8]>]>) -> Self {
         MemberList::Owned(v)
+    }
+}
+
+impl PartialEq for MemberList {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
     }
 }
 
@@ -146,7 +152,7 @@ impl Default for ImportSource {
 /// `Clone` perform **zero** heap allocations in the common case. Hot callers
 /// — `RuntimeTranspilerStore` (per transpiled module) and `Resolver`
 /// (per resolve) — clone this struct on every operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Pragma {
     // these need to be arrays
     pub factory: MemberList,

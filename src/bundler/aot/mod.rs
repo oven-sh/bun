@@ -32,10 +32,11 @@ use bun_resolver::package_names::{
 use bun_sema_driver::Libs;
 use bun_sort::SharedSort;
 use core::ptr::NonNull;
+
 pub use database_log::read_database_with_log;
 pub use metafile::{MetafileFiles, MetafileOutput, write_metafile, write_metafile_files};
 pub use options::expand_entry_points;
-use options::{OptionsInput, options_from_bundler};
+use options::{OptionsInput, options_from_bundler, real_file_path};
 pub use paths::FileIdentity;
 pub use services::FileFinder;
 pub use services::FilesForFileSystem;
@@ -101,6 +102,10 @@ pub struct AotBuild {
     pub linked_module_features: bun_removable_features::FeatureSet,
     pub entry_points: Vec<AotEntryPoint>,
     pub root_directory: Vec<u8>,
+    /// The paths of `modules` start here.
+    pub working_directory: Vec<u8>,
+    /// A file is named in `modules` by the path that led to it, not by its real one.
+    pub preserves_symlinks: bool,
     /// The names of packages that lead to entry points. The positions are those in `entry_points`.
     pub package_names: Vec<PackageName>,
     /// "paths" and "baseUrl" of the tsconfig.json files of the program.
@@ -115,6 +120,32 @@ pub struct AotBuildFailure {
     pub stage: Option<Stage>,
     pub is_internal_error: bool,
     pub statistics: Statistics,
+}
+
+/// The bunfig.toml file whose `define` is in effect, and the `.env` files that the value of a variable which the build replaces is made of. By
+/// their paths from the working directory, with their sizes.
+fn list_settings_files(
+    transpiler: &Transpiler<'_>,
+    file_with_defines: Option<&[u8]>,
+) -> Vec<(Vec<u8>, u64)> {
+    let (env, options) = (transpiler.env(), &transpiler.options);
+    let files = options.define.inlined_variables.iter();
+    let files = files.flat_map(|name| env.files_of_variable(name));
+    let mut files: Vec<&[u8]> = files.map(|file| &**file).collect();
+    files.shared_sort();
+    files.dedup();
+    files.extend(file_with_defines);
+    let working_directory = crate::bun_fs::FileSystem::get().top_level_dir();
+    let working_directory = bun_paths::without_trailing_sep(working_directory);
+    let files = files.iter().filter_map(|file| {
+        let path = bun_paths::Path::resolve(&[working_directory, file]).to_vec();
+        let real_path = (!options.preserve_symlinks).then(|| real_file_path(&path));
+        let path = real_path.flatten().unwrap_or(path);
+        let stat = bun_sys::stat(&bun_core::ZBox::from_bytes(&path)).ok()?;
+        let name = bun_paths::Path::relative(working_directory, &path).into_portable();
+        Some((name.to_vec(), stat.st_size as u64))
+    });
+    files.collect()
 }
 
 pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailure> {
@@ -136,6 +167,10 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         typescript_libs,
     } = request;
     let log = transpiler.log();
+    let settings_files = match transpiler.options.metafile {
+        true => list_settings_files(transpiler, aot.file_with_defines.as_deref()),
+        false => Vec::new(),
+    };
 
     if let Some(outfile) = outfile {
         transpiler.resolver.pass_over_outfile(outfile);
@@ -303,6 +338,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             let mut build = output::finish_build(compilation, &names, embedded);
             if let Some(modules) = &mut build.modules {
                 metafile::add_inputs_of_pages(modules, inputs_of_pages);
+                modules.add_files(settings_files);
             }
             build.is_source_replaced = is_source_replaced;
             build.package_names = package_names;
@@ -314,6 +350,8 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             build.loaders_given_to_build.extend(prefixed_forms);
             build.path_aliases = path_aliases;
             build.root_directory = options.paths.root_directory;
+            build.working_directory = options.load.project_root;
+            build.preserves_symlinks = options.code.preserves_symlinks;
             Ok(build)
         }
         Err(BuildFailed {

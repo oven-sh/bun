@@ -1,6 +1,6 @@
 use core::mem::MaybeUninit;
+use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::OnceLock;
 
 use bun_alloc::{AllocError, allocators};
 use bun_core::strings;
@@ -28,6 +28,14 @@ pub fn join_dir_entry(dir: &[u8], name: &[u8]) -> Option<bun_paths::Path> {
     path.push(name);
     // `<=`: the resolver's buffers need no NUL.
     (path.len() <= MAX_PATH_BYTES).then_some(path)
+}
+
+/// `last` if it is a copy of `real_path`, or else a new one.
+pub(crate) fn store_symlink(real_path: &[u8], last: Interned) -> Result<Interned, AllocError> {
+    match last.as_bytes() == real_path {
+        true => Ok(last),
+        false => (filename_store_backing().append(&real_path)).map(Interned::from_static),
+    }
 }
 
 mod preallocate {
@@ -99,6 +107,7 @@ pub trait EntryKindResolver {
         base: &[u8],
         existing_fd: Fd,
         store_fd: bool,
+        last_symlink: Interned,
     ) -> crate::CrateResult<EntryStat>;
 }
 
@@ -118,6 +127,16 @@ pub struct EntryStat {
     pub(crate) kind: EntryKind,
 }
 
+/// A bust makes the entry forget them. The copies stay, for the case that they turn out to be the same.
+#[derive(Default)]
+pub struct EntryPaths {
+    /// The real path.
+    symlink: Interned,
+    abs_path: Interned,
+    has_symlink: bool,
+    has_abs_path: bool,
+}
+
 pub struct Entry {
     pub dir: &'static [u8],
 
@@ -126,19 +145,17 @@ pub struct Entry {
     // Necessary because the hash table uses it as a key
     pub(crate) base_lowercase_: strings::StringOrTinyString,
 
-    /// The real path. Its mutex also serializes the writes to the fields below.
-    symlink: Guarded<Interned>,
+    /// Its mutex also serializes the writes to the fields below.
+    paths: Guarded<EntryPaths>,
     kind: AtomicU8,
     fd: AtomicFd,
     pub need_stat: AtomicBool,
-
-    abs_path: OnceLock<Interned>,
 }
 
 impl Entry {
     #[inline]
-    pub fn lock(&self) -> GuardedLock<'_, Interned, Mutex> {
-        self.symlink.lock()
+    pub fn lock(&self) -> GuardedLock<'_, EntryPaths, Mutex> {
+        self.paths.lock()
     }
 
     #[inline(always)]
@@ -148,13 +165,25 @@ impl Entry {
 
     #[inline(always)]
     pub fn set_fd_locked(&self, fd: Fd) {
-        debug_assert!(self.symlink.is_held_by_current_thread());
+        debug_assert!(self.paths.is_held_by_current_thread());
         self.fd.store(fd.0, Ordering::SeqCst);
     }
 
-    #[inline]
-    pub(crate) fn set_symlink(&self, symlink: Interned) {
-        *self.lock() = symlink;
+    pub(crate) fn set_symlink(&self, real_path: &[u8]) -> crate::CrateResult<&'static [u8]> {
+        let mut paths = self.lock();
+        paths.symlink = store_symlink(real_path, paths.symlink)?;
+        paths.has_symlink = true;
+        Ok(paths.symlink.as_bytes())
+    }
+
+    fn forget_paths(&self) {
+        let mut paths = self.lock();
+        if paths.has_symlink {
+            // A thread that holds the entry already must not take a link for a file.
+            self.need_stat.store(true, Ordering::Release);
+        }
+        (paths.has_symlink, paths.has_abs_path) = (false, false);
+        self.set_fd_locked(Fd::INVALID);
     }
 
     #[inline(always)]
@@ -166,25 +195,6 @@ impl Entry {
             FILE => EntryKind::File,
             _ => EntryKind::Dangling,
         }
-    }
-
-    /// Whether it says what `readdir` says and nothing more, such as where a link leads.
-    fn is_as_listed(&self, name: &[u8], kind: bun_sys::FileKind) -> bool {
-        use bun_sys::FileKind;
-        let symlink = self.lock();
-        // Relaxed: every write happens under the lock, which we hold.
-        let known_kind = (!self.need_stat.load(Ordering::Relaxed)).then(|| self.cached_kind());
-        self.base() == name
-            && symlink.as_bytes().is_empty()
-            && !self.fd().is_valid()
-            // It has the case of the specifier that found it.
-            && self.abs_path.get().is_none()
-            && matches!(
-                (kind, known_kind),
-                (FileKind::Directory, Some(EntryKind::Dir))
-                    | (FileKind::File, Some(EntryKind::File))
-                    | (FileKind::SymLink | FileKind::Unknown, None)
-            )
     }
 
     #[inline]
@@ -209,32 +219,39 @@ impl Entry {
         join_dir_entry(self.dir, self.base())
     }
 
-    /// Returns `Interned::EMPTY` until a fill has been published. Lock-free.
-    #[inline]
-    pub fn abs_path(&self) -> Interned {
-        self.abs_path.get().copied().unwrap_or(Interned::EMPTY)
+    pub fn has_abs_path(&self) -> bool {
+        self.lock().has_abs_path
+    }
+
+    /// What was filled last, also if it was forgotten since. Empty if nothing was.
+    pub fn last_abs_path(&self) -> Interned {
+        self.lock().abs_path
     }
 
     /// Returns `abs_path`, calling `fill` under the lock to compute it the first time.
     /// Nothing else writes `abs_path`, and a failed `fill` doesn't publish anything.
-    pub fn abs_path_or_try_fill<E>(
+    pub fn abs_path_or_try_fill<P: Deref<Target: AsRef<[u8]>>>(
         &self,
-        fill: impl FnOnce() -> Result<Interned, E>,
-    ) -> Result<Interned, E> {
-        if let Some(p) = self.abs_path.get() {
-            return Ok(*p);
+        fill: impl FnOnce() -> Option<P>,
+    ) -> Option<Interned> {
+        let mut paths = self.lock();
+        if !paths.has_abs_path {
+            let filled = fill()?;
+            let path = (*filled).as_ref();
+            if paths.abs_path.as_bytes() != path {
+                let stored = crate::fs::DirnameStore::instance().append(path);
+                paths.abs_path = Interned::from_static(bun_core::handle_oom(stored));
+            }
+            paths.has_abs_path = true;
         }
-        let _guard = self.lock();
-        if let Some(p) = self.abs_path.get() {
-            return Ok(*p);
-        }
-        let p = fill()?;
-        Ok(*self.abs_path.get_or_init(|| p))
+        Some(paths.abs_path)
     }
 
-    pub fn abs_path_or_fill(&self, fill: impl FnOnce() -> Interned) -> Interned {
-        let Ok(p) = self.abs_path_or_try_fill(|| Ok::<_, core::convert::Infallible>(fill()));
-        p
+    pub fn abs_path_or_fill<P: Deref<Target: AsRef<[u8]>>>(
+        &self,
+        fill: impl FnOnce() -> P,
+    ) -> Interned {
+        (self.abs_path_or_try_fill(|| Some(fill()))).expect("the fill does not fail")
     }
 
     /// Stat-on-first-use.
@@ -250,18 +267,18 @@ impl Entry {
 
     /// See [`Entry::kind`].
     pub fn symlink<R: EntryKindResolver>(&self, fs: &R, store_fd: bool) -> &'static [u8] {
-        let mut symlink = self.lock();
-        match self.stat_if_needed(&mut symlink, fs, store_fd) {
-            Ok(()) => symlink.as_bytes(),
-            // This error can happen if the file was deleted between the time the directory
+        let mut paths = self.lock();
+        match self.stat_if_needed(&mut paths, fs, store_fd) {
+            Ok(()) if paths.has_symlink => paths.symlink.as_bytes(),
+            // An error can happen if the file was deleted between the time the directory
             // was scanned and the time it was read
-            Err(_) => b"",
+            _ => b"",
         }
     }
 
     fn stat_if_needed<R: EntryKindResolver>(
         &self,
-        symlink: &mut GuardedLock<'_, Interned, Mutex>,
+        paths: &mut GuardedLock<'_, EntryPaths, Mutex>,
         fs: &R,
         store_fd: bool,
     ) -> crate::CrateResult<()> {
@@ -269,9 +286,12 @@ impl Entry {
         if !self.need_stat.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let result = fs.resolve_kind(self.dir, self.base(), self.fd(), store_fd);
+        let result = fs.resolve_kind(self.dir, self.base(), self.fd(), store_fd, paths.symlink);
         if let Ok(stat) = &result {
-            **symlink = stat.symlink;
+            paths.has_symlink = !stat.symlink.is_empty();
+            if paths.has_symlink {
+                paths.symlink = stat.symlink;
+            }
             self.set_fd_locked(stat.fd);
             self.kind.store(stat.kind as u8, Ordering::SeqCst);
         }
@@ -336,9 +356,9 @@ pub struct DirEntry {
     pub dir: &'static [u8],
     pub fd: Fd,
     pub(crate) generation: Generation,
-    /// See `EntriesMap::expire`.
-    pub(crate) is_expired: bool,
     pub data: dir_entry::EntryMap,
+    /// By name, the entries that have lost their place in `data` to one that differs only in case.
+    shadowed: dir_entry::EntryMap,
 }
 
 impl DirEntry {
@@ -352,37 +372,25 @@ impl DirEntry {
         DirEntry {
             dir,
             data: dir_entry::EntryMap::default(),
+            shadowed: dir_entry::EntryMap::default(),
             generation,
-            is_expired: false,
             fd: Fd::INVALID,
         }
     }
 
-    /// Makes this what a new listing would be, and allocates only the entries that differ.
-    /// `None`: it takes a new listing.
-    #[cold]
-    pub(crate) fn refresh(&mut self) -> Option<()> {
-        if self.generation != 0 || self.fd.is_valid() {
-            return None;
-        }
-        let dir = bun_sys::Dir::open(self.dir).ok()?;
-        let mut iter = bun_sys::iterate_dir(dir.fd());
-        let mut filename_store = FilenameStoreAppender::new();
-        let mut fresh = DirEntry::init(self.dir, 0);
-        fresh.data.reserve(self.data.count());
-        while let Some(found) = iter.next().ok()? {
-            let name = found.name.slice_u8();
-            if let Some(EntryLookup { entry }) = self.get(name)
-                && entry.is_as_listed(name, found.kind())
-            {
-                fresh.data.put_static_key(entry.base_lowercase(), entry);
-            } else {
-                (fresh.add_entry_with_store(None, &found, &mut filename_store)).ok()?;
-            }
-        }
-        self.data = fresh.data;
-        self.is_expired = false;
-        Some(())
+    pub(crate) fn forget_paths(&self) {
+        (self.data.values().chain(self.shadowed.values())).for_each(|entry| entry.forget_paths());
+    }
+
+    /// `dir` is read without the lock, and `newer` has the same.
+    pub(crate) fn replace_with(&mut self, newer: DirEntry) {
+        DirEntry {
+            dir: _,
+            fd: self.fd,
+            generation: self.generation,
+            data: self.data,
+            shadowed: self.shadowed,
+        } = newer;
     }
 
     // Compatibility wrapper for callers outside the `readdir` hot loop —
@@ -391,9 +399,10 @@ impl DirEntry {
     // `add_entry_with_store` directly.
 
     /// Returns the stored entry, or `None` for a kind that is not kept (a device, a socket, ...).
+    /// `previous` is an older listing with the same `dir`.
     pub(crate) fn add_entry_with_store(
         &mut self,
-        prev_map: Option<&mut dir_entry::EntryMap>,
+        previous: Option<&DirEntry>,
         entry: &bun_sys::dir_iterator::IteratorResult<'_>,
         filename_store: &mut FilenameStoreAppender,
     ) -> crate::CrateResult<Option<&Entry>> {
@@ -445,23 +454,28 @@ impl DirEntry {
         let name_hash = self.data.hash_key(name_lc);
 
         let stored: &'static Entry = 'brk: {
-            if let Some(map) = prev_map {
-                // `data` keys are the lowercased basenames, so an exact match on
-                // `name_lc` is the case-insensitive match — and reuses
-                // `name_hash` instead of re-hashing.
-                if let Some(&existing) = map.get_hashed(name_hash, name_lc) {
-                    let _guard = existing.lock();
-                    // `dir` stays: `self` has the `dir` of the `DirEntry` that owns `map`.
-
-                    // Relaxed load: every write happens under the lock, which we hold.
-                    existing.need_stat.store(
-                        existing.need_stat.load(Ordering::Relaxed)
-                            || found_kind.is_none()
-                            || Some(existing.cached_kind()) != found_kind,
-                        Ordering::Release,
-                    );
-                    break 'brk existing;
+            // `data` keys are the lowercased basenames, so an exact match on
+            // `name_lc` is the case-insensitive match — and reuses
+            // `name_hash` instead of re-hashing.
+            let same_name = previous.and_then(|previous| {
+                let &existing = previous.data.get_hashed(name_hash, name_lc)?;
+                match existing.base() == name_slice {
+                    true => Some(existing),
+                    false => previous.shadowed.get(name_slice).copied(),
                 }
+            });
+            if let Some(existing) = same_name {
+                let _guard = existing.lock();
+                // `dir` stays: `self` has the `dir` of `previous`.
+
+                // Relaxed load: every write happens under the lock, which we hold.
+                existing.need_stat.store(
+                    existing.need_stat.load(Ordering::Relaxed)
+                        || found_kind.is_none()
+                        || Some(existing.cached_kind()) != found_kind,
+                    Ordering::Release,
+                );
+                break 'brk existing;
             }
 
             let slot = dir_entry::EntryStore::instance().append_uninit()?;
@@ -482,12 +496,11 @@ impl DirEntry {
                 // contains a directory with over 11,000 entries in it and running "stat"
                 // for each entry was a big performance issue for that package.
                 need_stat: AtomicBool::new(found_kind.is_none()),
-                symlink: Guarded::new(Interned::EMPTY),
+                paths: Guarded::new(EntryPaths::default()),
                 // if found_kind is null, we have set need_stat above, so we
                 // store an arbitrary kind
                 kind: AtomicU8::new(found_kind.unwrap_or(EntryKind::File) as u8),
                 fd: AtomicFd::new(Fd::INVALID.0),
-                abs_path: OnceLock::new(),
             })
         };
 
@@ -501,7 +514,9 @@ impl DirEntry {
         // `stored.base_lowercase()` equals `name_lc` byte-for-byte (a fresh
         // entry interned `name_lc`; a recycled one matched it exactly above), so
         // `name_hash` is its hash too — insert without re-hashing.
-        self.data.put_static_key_hashed(name_hash, key, stored);
+        if let Some(shadowed) = self.data.put_static_key_hashed(name_hash, key, stored) {
+            self.shadowed.put_static_key(shadowed.base(), shadowed);
+        }
 
         Ok(Some(stored))
     }
@@ -696,3 +711,43 @@ pub fn read_file_contents(file: &bun_sys::File) -> crate::CrateResult<Vec<u8>> {
 
 #[path = "fs/stat_hash.rs"]
 pub mod stat_hash;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forgotten_paths_are_computed_again_and_stored_only_if_they_differ() {
+        let name = strings::StringOrTinyString::init_append_if_needed(
+            b"a",
+            &mut FilenameStoreAppender::new(),
+        )
+        .unwrap();
+        let entry = Entry {
+            dir: b"/",
+            base_: name,
+            base_lowercase_: name,
+            paths: Guarded::new(EntryPaths::default()),
+            kind: AtomicU8::new(EntryKind::File as u8),
+            fd: AtomicFd::new(Fd::INVALID.0),
+            need_stat: AtomicBool::new(false),
+        };
+        let fill = |path: &[u8]| {
+            let abs_path = entry.abs_path_or_fill(|| path).as_bytes();
+            [abs_path, entry.set_symlink(path).unwrap()].map(core::ptr::from_ref)
+        };
+        let first = fill(b"/A");
+        assert_eq!(entry.abs_path_or_fill(|| &b"/a"[..]).as_bytes(), b"/A");
+
+        entry.forget_paths();
+        assert!(!entry.has_abs_path() && !entry.lock().has_symlink);
+        assert!(entry.need_stat.load(Ordering::Relaxed));
+        assert_eq!(entry.last_abs_path().as_bytes(), b"/A");
+        assert_eq!(fill(b"/A"), first);
+
+        entry.forget_paths();
+        fill(b"/a");
+        assert_eq!(entry.last_abs_path().as_bytes(), b"/a");
+        assert_eq!(entry.lock().symlink.as_bytes(), b"/a");
+    }
+}

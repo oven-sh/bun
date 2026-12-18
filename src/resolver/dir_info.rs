@@ -55,6 +55,25 @@ pub struct DirInfo {
     pub(crate) flags: Flags,
 }
 
+impl Default for DirInfo {
+    fn default() -> Self {
+        Self {
+            parent: None,
+            parent_browser_scope: None,
+            enclosing_tsconfig_json: None,
+            enclosing_package_json: None,
+            package_json_for_module_type: None,
+            package_json_for_dependencies: None,
+            abs_path: b"",
+            entries: Index::default(),
+            package_json: None,
+            tsconfig_json: None,
+            abs_real_path: b"",
+            flags: Flags::empty(),
+        }
+    }
+}
+
 /// What it points to is compared by address.
 impl PartialEq for DirInfo {
     fn eq(&self, other: &Self) -> bool {
@@ -74,44 +93,25 @@ impl PartialEq for DirInfo {
             tsconfig_json,
             abs_real_path,
             flags,
-        } = self;
-        same(*parent, other.parent)
-            && same(*parent_browser_scope, other.parent_browser_scope)
-            && same(*enclosing_tsconfig_json, other.enclosing_tsconfig_json)
-            && same(*enclosing_package_json, other.enclosing_package_json)
+        } = *self;
+        same(parent, other.parent)
+            && same(parent_browser_scope, other.parent_browser_scope)
+            && same(enclosing_tsconfig_json, other.enclosing_tsconfig_json)
+            && same(enclosing_package_json, other.enclosing_package_json)
             && same(
-                *package_json_for_module_type,
+                package_json_for_module_type,
                 other.package_json_for_module_type,
             )
             && same(
-                *package_json_for_dependencies,
+                package_json_for_dependencies,
                 other.package_json_for_dependencies,
             )
-            && *abs_path == other.abs_path
-            && *entries == other.entries
-            && same(*package_json, other.package_json)
-            && same(*tsconfig_json, other.tsconfig_json)
-            && *abs_real_path == other.abs_real_path
-            && *flags == other.flags
-    }
-}
-
-impl Default for DirInfo {
-    fn default() -> Self {
-        Self {
-            parent: None,
-            parent_browser_scope: None,
-            enclosing_tsconfig_json: None,
-            enclosing_package_json: None,
-            package_json_for_module_type: None,
-            package_json_for_dependencies: None,
-            abs_path: b"",
-            entries: Index::default(),
-            package_json: None,
-            tsconfig_json: None,
-            abs_real_path: b"",
-            flags: Flags::empty(),
-        }
+            && abs_path == other.abs_path
+            && entries == other.entries
+            && same(package_json, other.package_json)
+            && same(tsconfig_json, other.tsconfig_json)
+            && abs_real_path == other.abs_real_path
+            && flags == other.flags
     }
 }
 
@@ -259,6 +259,72 @@ mod tests {
     }
 
     #[test]
+    fn string_list_has_no_last_block() {
+        let list = BSSStringList::<4, 8>::init();
+        assert!((0..=4 + 4096 * 2048).all(|_| list.append(&&b""[..]).is_ok()));
+    }
+
+    #[test]
+    fn dir_info_equals_only_one_that_points_to_the_same() {
+        use super::{DirInfo, Flags};
+        fn leak<T: Default>() -> Option<&'static T> {
+            Some(Box::leak(Box::default()))
+        }
+        let changes: [fn(&mut DirInfo); 12] = [
+            |it| it.parent = leak(),
+            |it| it.parent_browser_scope = leak(),
+            |it| it.enclosing_tsconfig_json = leak(),
+            |it| it.enclosing_package_json = leak(),
+            |it| it.package_json_for_module_type = leak(),
+            |it| it.package_json_for_dependencies = leak(),
+            |it| it.package_json = leak(),
+            |it| it.tsconfig_json = leak(),
+            |it| it.abs_path = Vec::leak([it.abs_path, b"a"].concat()),
+            |it| it.abs_real_path = Vec::leak([it.abs_real_path, b"a"].concat()),
+            // SAFETY: only this test thread reads the index of a key, which nothing has put.
+            |it| it.entries = unsafe { &mut *unused_map() }.get_or_put(b"a").index,
+            |it| it.flags.toggle(Flags::HasNodeModules),
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            let (mut a, mut b) = (DirInfo::default(), DirInfo::default());
+            assert!(a == b);
+            change(&mut a);
+            assert!(a != b);
+            change(&mut b);
+            assert_eq!(a == b, i >= 8);
+        }
+    }
+
+    bun_alloc::bss_map_inner! { unused_map : usize, 4, true }
+
+    #[test]
+    fn once_map_takes_back_an_equal_value() {
+        let map = BSSOnceMap::<usize, 4>::init();
+        let first = map.put(&map.get_or_put(b"a"), 1, false).unwrap();
+        for is_missing_meanwhile in [false, true] {
+            assert!(map.remove(b"a"));
+            if is_missing_meanwhile {
+                map.mark_not_found(&map.get_or_put(b"a"));
+                assert!(map.remove(b"a"));
+            }
+            let result = map.get_or_put(b"a");
+            assert!(!result.has_checked_if_exists());
+            assert_eq!(map.removed_value(&result), Some(&1));
+            assert!(core::ptr::eq(map.put(&result, 1, false).unwrap(), first));
+            assert_eq!(map.removed_value(&result), None);
+            assert_eq!(map.get_or_put(b"a").value(), Some(&1));
+        }
+
+        assert!(map.remove(b"a"));
+        let result = map.get_or_put(b"a");
+        assert!(map.remove(b"a"));
+        let second = map.put(&result, 2, false).unwrap();
+        assert_eq!((first, second), (&1, &2));
+        let again = map.put(&map.get_or_put(b"a"), 2, false).unwrap();
+        assert!(core::ptr::eq(again, second));
+    }
+
+    #[test]
     fn once_map_values_outlive_their_keys() {
         let map = BSSOnceMap::<usize, 4>::init();
         let values: Vec<&usize> = (0..OVERFLOWING)
@@ -277,20 +343,6 @@ mod tests {
         map.mark_not_found(&map.get_or_put(b"a"));
         let not_found = map.get_or_put(b"a");
         assert!(not_found.has_checked_if_exists() && not_found.value().is_none());
-    }
-
-    #[test]
-    fn once_map_reuses_the_slot_of_an_expired_value() {
-        let map = BSSOnceMap::<usize, 4>::init();
-        let put = |value| map.put(&map.get_or_put(b"a"), value, false).unwrap();
-        let first = put(1);
-        assert!(map.expire(b"a") && !map.expire(b"a"));
-        let unknown = map.get_or_put(b"a");
-        assert!(!unknown.has_checked_if_exists());
-        assert_eq!(map.previous(&unknown), Some(&1));
-        assert!(core::ptr::eq(put(1), first));
-        assert!(map.expire(b"a"));
-        assert_eq!((put(2), first), (&2, &1));
     }
 
     #[test]
@@ -316,6 +368,27 @@ mod tests {
         let result = map.get_or_put(b"a");
         let count = core::iter::from_fn(|| map.put(&result, 0, true).ok()).count();
         assert_eq!(count, 4 + 4096 * 2048);
+    }
+
+    bun_alloc::bss_map_inner! { linking_map : usize, 4, true }
+
+    #[test]
+    fn map_links_a_key_to_a_slot_that_it_has_lost() {
+        // SAFETY: no other code uses this singleton.
+        let map = unsafe { &mut *linking_map() };
+        for i in 0..8 {
+            let key = &[i as u8];
+            let mut result = map.get_or_put(key);
+            map.put(&mut result, i).unwrap();
+            let first = result.index;
+            map.put(&mut result, i + 1).unwrap();
+            assert_eq!(map.at_index(first).copied(), Some(i));
+            assert!(map.remove(key));
+            let mut result = map.get_or_put(key);
+            assert_eq!(*map.link(&mut result, first), i);
+            assert!(result.index == first);
+            assert_eq!(map.get(key).copied(), Some(i));
+        }
     }
 
     bun_alloc::bss_map_inner! { overflowing_map : usize, 4, true }

@@ -86,6 +86,8 @@ pub struct Define {
     dots_filter: DotFilter,
     pub(crate) has_non_ascii_dot: bool,
     pub drop_debugger: bool,
+    /// The environment variables whose values are in the table. `user_hash` has them with their values.
+    pub inlined_variables: Vec<Box<[u8]>>,
     /// Only a build has any, so `user_hash` leaves them out.
     pub drop_labels: Box<[Box<[u8]>]>,
     /// What `--loader` maps to data or code. See `Loader::is_ignored_by_re_export_of`.

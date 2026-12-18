@@ -546,8 +546,6 @@ impl bun_watcher::WatcherContext for HotReloader {
                             }
                         }
 
-                        let _ = Resolver::bust_dir_cache_in(rfs, file_path);
-
                         // The watched entrypoint has a per-file inotify watch on its inode.
                         // An atomic rename (`rename(tmp, entrypoint)`) or a rm+recreate over
                         // the entrypoint replaces that inode, so the kernel drops the
@@ -625,7 +623,7 @@ impl bun_watcher::WatcherContext for HotReloader {
                                                     core::sync::atomic::Ordering::Release,
                                                 );
                                             }
-                                            path_string = ent.abs_path();
+                                            path_string = ent.last_abs_path();
                                             file_hash = Watcher::get_hash(path_string.as_bytes());
                                             for (entry_id, hash) in hashes.iter().enumerate() {
                                                 if *hash == file_hash {
@@ -681,6 +679,9 @@ impl bun_watcher::WatcherContext for HotReloader {
                                 }
                             }
                         }
+
+                        // Last: the next listing takes the place of the one that has the deleted names.
+                        let _ = Resolver::bust_dir_cache_in(rfs, file_path);
 
                         if self.verbose {
                             Self::debug(format_args!(

@@ -299,6 +299,14 @@ pub(crate) fn can_store_code_on_disk() -> bool {
     bun_core::env_var::can_store_code_on_disk()
 }
 
+pub(crate) fn private_temp_folder() -> BunString {
+    #[cfg(windows)]
+    if bun_resolver::fs::RealFS::is_tmpdir_closed() {
+        return BunString::clone_utf8(bun_resolver::fs::RealFS::tmpdir_path());
+    }
+    BunString::EMPTY
+}
+
 pub(crate) fn allows_addons() -> bool {
     VirtualMachine::allow_addons(VirtualMachine::get())
 }

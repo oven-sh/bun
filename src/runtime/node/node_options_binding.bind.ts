@@ -33,6 +33,9 @@ export const trustsWorkingDirectory = b.fn({ returns: b.bool });
 /** False if a new file belongs to somebody with fewer privileges than the process. */
 export const canStoreCodeOnDisk = b.fn({ returns: b.bool });
 
+/** Windows only: a temporary folder that no other user can write to. Empty if there is none. */
+export const privateTempFolder = b.fn({ returns: b.string });
+
 export const allowsAddons = b.fn({ returns: b.bool });
 
 export const auditsPermissions = b.fn({ returns: b.bool });

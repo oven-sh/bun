@@ -419,19 +419,17 @@ pub fn enable(
         // "" resolves to cwd, like Node's path.resolve("").
         Some(d) => d,
         None => {
-            // The order of Node's `os.tmpdir()`.
+            // Not from `process.env`: `TemporaryFolder::of` panics if the variables keep changing.
             #[cfg(windows)]
-            let (candidates, fallback) = ([variable!(TEMP), variable!(TMP)], b"C:\\Windows\\Temp");
+            let tmp = platform_tmp_dir();
+            // The order of Node's `os.tmpdir()`.
             #[cfg(not(windows))]
-            let (candidates, fallback) = (
-                [variable!(TMPDIR), variable!(TMP), variable!(TEMP)],
-                b"/tmp",
-            );
-            let tmp = candidates.into_iter().flatten().find(|dir| !dir.is_empty());
-            default_buf = bun_paths::Path::from_parts(&[
-                tmp.as_deref().unwrap_or(fallback),
-                b"node-compile-cache",
-            ]);
+            let candidates = [variable!(TMPDIR), variable!(TMP), variable!(TEMP)];
+            #[cfg(not(windows))]
+            let tmp = (candidates.iter().filter_map(|dir| dir.as_deref()))
+                .find(|dir| !dir.is_empty())
+                .unwrap_or(b"/tmp");
+            default_buf = bun_paths::Path::from_parts(&[tmp, b"node-compile-cache"]);
             &default_buf
         }
     };
@@ -442,6 +440,15 @@ pub fn enable(
         portable.unwrap_or(is_portable),
         read_only.unwrap_or(is_read_only),
     ))
+}
+
+/// Node's order on Windows: TEMP -> TMP -> the folder of Windows. It is used if it belongs to the current user.
+#[cfg(windows)]
+fn platform_tmp_dir() -> &'static [u8] {
+    let preferred = env_var::TEMP::get_not_empty()
+        .or_else(env_var::TMP::get_not_empty)
+        .unwrap_or(b"C:\\Windows\\Temp");
+    bun_sys::windows::private_folder::TemporaryFolder::of(preferred).path()
 }
 
 fn enable_with_dir(dir: &[u8], portable: bool, read_only: bool) -> EnableResult {

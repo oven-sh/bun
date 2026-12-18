@@ -1,7 +1,7 @@
 import { spawn } from "bun";
 import { dlopen } from "bun:ffi";
-import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, gcTick, isDebug, isLinux, isWindows, libcPathForDlopen, tempDir } from "harness";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { bunEnv, bunExe, gcTick, isDebug, isLinux, isMacOS, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { spawn as nodeSpawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
@@ -475,24 +475,27 @@ describe("ipc mode advanced", () => {
   );
 });
 
-// The exit can be noticed before the loop has polled the channel: by the waiter thread, or, on macOS, because a process
-// that is already gone can't be watched.
+const until = `
+  function until(condition) {
+    const deadline = Date.now() + 30_000;
+    while (!condition()) {
+      if (Date.now() > deadline) {
+        console.error("30 seconds have passed without " + condition);
+        process.exit(1);
+      }
+      Bun.sleepSync(1);
+    }
+  }
+`;
+
+// The waiter thread can notice the exit before the loop has polled the channel.
 describe.skipIf(isWindows).each(["advanced", "json"] as const)("a child's last messages (%s)", serialization => {
   async function run(parent: string, env: Record<string, string> = {}) {
     using dir = tempDir("ipc-last-messages", {
       "parent.js": `
         const { existsSync, readFileSync } = require("fs");
         const { getPriority } = require("os");
-        function until(condition) {
-          const deadline = Date.now() + 30_000;
-          while (!condition()) {
-            if (Date.now() > deadline) {
-              console.error("30 seconds have passed without " + condition);
-              process.exit(1);
-            }
-            Bun.sleepSync(1);
-          }
-        }
+        ${until}
         const messages = [];
         const { promise: disconnected, resolve: onDisconnect } = Promise.withResolvers();
         const child = {
@@ -583,6 +586,239 @@ describe.skipIf(isWindows).each(["advanced", "json"] as const)("a child's last m
       });
       const proc = Bun.spawn(child);
     `);
+  });
+});
+
+// EVFILT_PROC refuses a process that is gone. A pidfd takes it, so Linux shows what to expect.
+describe.skipIf(!isMacOS && !isLinux).concurrent("a child that exits before it is watched", () => {
+  async function run(parent: string, flags: string[] = [], env: Record<string, string> = {}) {
+    using dir = tempDir("gone-before-watched", {
+      "parent.js": `
+        const { existsSync, readFileSync, writeFileSync, writeSync } = require("fs");
+        ${until}
+        const log = line => writeSync(1, line + "\\n");
+        const pidOfChild = () => readFileSync("pid", "latin1").trim();
+        function stateOf(pid) {
+          if (process.platform === "linux") return /\\) (\\w) /.exec(readFileSync("/proc/" + pid + "/stat", "latin1"))[1];
+          return Bun.spawnSync(["ps", "-o", "stat=", "-p", pid]).stdout.toString()[0] ?? "reaped";
+        }
+        function spawnZombie(script, options) {
+          const proc = Bun.spawn({
+            cmd: ["sh", "-c", script + "\\necho $$ > pid.tmp; mv pid.tmp pid; exit 3"],
+            // pull() runs inside of Bun.spawn(), after the process has started.
+            stdin: new ReadableStream({
+              type: "direct",
+              pull(controller) {
+                until(() => existsSync("pid"));
+                until(() => stateOf(pidOfChild()) === "Z");
+                controller.close();
+              },
+            }),
+            stdout: "ignore",
+            stderr: "inherit",
+            serialization: "json",
+            ...options,
+          });
+          log("returned " + proc.exitCode);
+          return proc;
+        }
+        ${parent}
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...flags, "parent.js"],
+      env: { ...bunEnv, ...env, BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: undefined },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: stdout.trim().split("\n"), stderr, exitCode };
+  }
+  const printed = (...stdout: string[]) => ({ stdout: ["returned null", ...stdout], stderr: "", exitCode: 0 });
+
+  // Not where onDisconnect comes: a busy macOS can report the end of the socket milliseconds after wait4() has returned.
+  it("has every ipc call, then exited and onExit", async () => {
+    const result = await run(`
+      const proc = spawnZombie("echo 1 >&3; echo 2 >&3", {
+        ipc(message) {
+          log("ipc " + message + " " + proc.exitCode);
+          proc.send("an answer that nobody reads");
+        },
+        onExit: (_, code) => log("onExit " + code),
+      });
+      proc.exited.then(code => log("exited " + code));
+    `);
+    expect(result).toEqual(printed("ipc 1 null", "ipc 2 null", "exited 3", "onExit 3"));
+  });
+
+  it("is connected and running for what awaits its last message", async () => {
+    const result = await run(`
+      const message = Promise.withResolvers();
+      const proc = spawnZombie("echo 1 >&3", { ipc: message.resolve, onExit: (_, code) => log("onExit " + code) });
+      message.promise.then(message => log(message + " " + proc.connected + " " + proc.exitCode));
+    `);
+    expect(result).toEqual(printed("1 true null", "onExit 3"));
+  });
+
+  it("keeps the process alive until it is reported", async () => {
+    expect(await run(`spawnZombie("", { onExit: (_, code) => log("onExit " + code) });`)).toEqual(printed("onExit 3"));
+  });
+
+  it("is reported ahead of a timer that is due", async () => {
+    const result = await run(`
+      const proc = spawnZombie("", { onExit: () => log("onExit") });
+      setTimeout(() => log("timer " + proc.exitCode), 1);
+      Bun.sleepSync(5);
+    `);
+    expect(result).toEqual(printed("onExit", "timer 3"));
+  });
+
+  it("has the status it ended with after a kill()", async () => {
+    const result = await run(`
+      const proc = spawnZombie("echo out", { stdout: "pipe" });
+      proc.kill("SIGKILL");
+      proc.exited.then(async code => log(code + " " + proc.signalCode + " " + (await proc.stdout.text())));
+    `);
+    expect(result).toEqual(printed("3 null out"));
+  });
+
+  it("is reported under --hot after an uncaught error", async () => {
+    const result = await run(
+      `
+        setTimeout(() => {
+          spawnZombie("").exited.then(code => {
+            log("exited " + code);
+            process.exit(0);
+          });
+          throw new Error("uncaught");
+        });
+      `,
+      ["--hot"],
+    );
+    expect(result).toEqual({ ...printed("exited 3"), stderr: expect.stringContaining("error: uncaught") });
+  });
+
+  // On Linux this child is watched, and stays a zombie like any other that outlives its Worker.
+  it.skipIf(!isMacOS)("is reaped by a Worker that ends before its loop turns", async () => {
+    const result = await run(`
+      if (Bun.isMainThread) {
+        new Worker(__filename).addEventListener("close", () => log(stateOf(pidOfChild())));
+      } else {
+        spawnZombie("");
+        process.exit(0);
+      }
+    `);
+    expect(result).toEqual(printed("reaped"));
+  });
+
+  // EVFILT_PROC refuses it from the start of its exit, and wait4() has it at the end. The library holds it in between.
+  const cc = Bun.which("cc") || Bun.which("clang");
+  describe.skipIf(!isMacOS || !cc)("and is not done exiting", () => {
+    let library: ReturnType<typeof tempDir>;
+    beforeAll(async () => {
+      library = tempDir("hold-exit", {
+        "hold.c": `
+          #include <fcntl.h>
+          #include <signal.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <sys/wait.h>
+          #include <unistd.h>
+          static int is_held(pid_t pid) {
+            int held = 0;
+            FILE *file = fopen("pid", "r");
+            if (file) { fscanf(file, "%d", &held); fclose(file); }
+            return pid == held && access("release", F_OK);
+          }
+          static void touch(const char *name) { close(open(name, O_WRONLY | O_CREAT, 0600)); }
+          static pid_t held_wait4(pid_t pid, int *status, int options, struct rusage *usage) {
+            if (is_held(pid)) {
+              if (options & WNOHANG) return 0;
+              touch("waiting");
+              while (is_held(pid)) usleep(1000);
+            }
+            return wait4(pid, status, options, usage);
+          }
+          static int noted_kill(pid_t pid, int signal) {
+            if (is_held(pid)) touch("signalled");
+            return kill(pid, signal);
+          }
+          __attribute__((constructor)) static void not_in_children(void) { unsetenv("DYLD_INSERT_LIBRARIES"); }
+          __attribute__((used, section("__DATA,__interpose"))) static const struct {
+            const void *replacement, *original;
+          } interpose[] = {
+            {(const void *)held_wait4, (const void *)wait4},
+            {(const void *)noted_kill, (const void *)kill},
+          };
+        `,
+      });
+      await Bun.$`${cc} -dynamiclib -o hold.dylib hold.c`.cwd(String(library)).env(bunEnv).quiet();
+    });
+    afterAll(() => library?.[Symbol.dispose]());
+
+    const runHeld = (parent: string) =>
+      run(
+        `
+          function onceWaitedFor(then) {
+            const poll = setInterval(() => existsSync("waiting") && (clearInterval(poll), then()), 1);
+          }
+          ${parent}
+        `,
+        [],
+        { DYLD_INSERT_LIBRARIES: path.join(String(library), "hold.dylib") },
+      );
+
+    it("is reported once it is", async () => {
+      const result = await runHeld(`
+        const proc = spawnZombie("echo 1 >&3", {
+          ipc(message) {
+            log("ipc " + message);
+            onceWaitedFor(() => (log("held " + proc.exitCode), writeFileSync("release", "")));
+          },
+          onExit: (_, code) => log("onExit " + code),
+        });
+      `);
+      expect(result).toEqual(printed("ipc 1", "held null", "onExit 3"));
+    });
+
+    it("gets no signal before the loop has looked at it", async () => {
+      const result = await runHeld(`
+        const proc = spawnZombie("", { onExit: (_, code) => log("onExit " + code) });
+        proc.kill();
+        log("signalled " + existsSync("signalled"));
+        writeFileSync("release", "");
+      `);
+      expect(result).toEqual(printed("signalled false", "onExit 3"));
+    });
+
+    it("does not keep the process alive after unref()", async () => {
+      const result = await runHeld(`
+        spawnZombie("").unref();
+        onceWaitedFor(() => {
+          log("held");
+          setTimeout(() => (log("kept alive"), process.exit(1)), 2000).unref();
+        });
+      `);
+      expect(result).toEqual(printed("held"));
+    });
+
+    it("is reaped after its Worker has ended", async () => {
+      const result = await runHeld(`
+        if (Bun.isMainThread) {
+          new Worker(__filename).addEventListener("close", () => {
+            log("before " + stateOf(pidOfChild()));
+            writeFileSync("release", "");
+            until(() => stateOf(pidOfChild()) === "reaped");
+            log("reaped");
+          });
+        } else {
+          spawnZombie("");
+          process.exit(0);
+        }
+      `);
+      expect(result).toEqual(printed("before Z", "reaped"));
+    });
   });
 });
 

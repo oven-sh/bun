@@ -804,10 +804,9 @@ fn expr_from_blob(
         let owned = output.to_owned_slice();
         // strip the surrounding quotes; copy into the bump arena so the
         // `E.String` data outlives `owned`.
-        let unquoted: &[u8] = if owned.len() >= 2 {
-            &owned[1..owned.len() - 1]
-        } else {
-            &owned[..]
+        let unquoted: &[u8] = match &owned[..] {
+            [_, inner @ .., _] => inner,
+            short => short,
         };
         let data = Str::new(bump.alloc_slice_copy(unquoted));
         return Ok(Expr::init(

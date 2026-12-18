@@ -225,26 +225,6 @@ impl Default for TSConfigJSON {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ImportsNotUsedAsValue {
-    Preserve,
-    Err,
-    Remove,
-    Invalid,
-}
-
-bun_core::comptime_string_map! {
-    pub(crate) static IMPORTS_NOT_USED_AS_VALUE_LIST: ImportsNotUsedAsValue = {
-        b"preserve" => ImportsNotUsedAsValue::Preserve,
-        b"error" => ImportsNotUsedAsValue::Err,
-        b"remove" => ImportsNotUsedAsValue::Remove,
-    };
-}
-
-// Hidden by default, enabled via `BUN_DEBUG_alloc=1`. Tests count `new(TSConfigJSON)` /
-// `destroy(TSConfigJSON)` lines to assert the extends-chain merge frees intermediates.
-bun_core::declare_scope!(alloc, hidden);
-
 impl PartialEq for TSConfigJSON {
     fn eq(&self, other: &Self) -> bool {
         let Self {
@@ -278,6 +258,26 @@ impl PartialEq for TSConfigJSON {
             && *has_compiler_options == other.has_compiler_options
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImportsNotUsedAsValue {
+    Preserve,
+    Err,
+    Remove,
+    Invalid,
+}
+
+bun_core::comptime_string_map! {
+    pub(crate) static IMPORTS_NOT_USED_AS_VALUE_LIST: ImportsNotUsedAsValue = {
+        b"preserve" => ImportsNotUsedAsValue::Preserve,
+        b"error" => ImportsNotUsedAsValue::Err,
+        b"remove" => ImportsNotUsedAsValue::Remove,
+    };
+}
+
+// Hidden by default, enabled via `BUN_DEBUG_alloc=1`. Tests count `new(TSConfigJSON)` /
+// `destroy(TSConfigJSON)` lines to assert the extends-chain merge frees intermediates.
+bun_core::declare_scope!(alloc, hidden);
 
 impl TSConfigJSON {
     #[inline]
@@ -495,10 +495,6 @@ impl TSConfigJSON {
         // emulation of what the TypeScript compiler does (e.g. string escape
         // behavior may also be different).
 
-        // The thread's own store would keep the nodes until it next transpiles a module.
-        let arena = bun_alloc::Arena::new();
-        let mut store = bun_ast::ASTMemoryAllocator::borrowing(&arena);
-        let _scope = store.enter();
         let parsed = json_cache.parse_tsconfig(log, source)?;
         let json: bun_ast::Expr = parsed.root;
 
@@ -912,29 +908,20 @@ impl TSConfigJSON {
         source: &bun_ast::Source,
         loc: bun_ast::Loc,
     ) -> bool {
-        let c0: u8;
-        let c1: u8;
-        let c2: u8;
-        let n = text.len();
-
-        match n {
-            0 => {
+        let (c0, c1, c2) = match *text {
+            [] => {
                 return false;
             }
             // Relative "." or ".."
-            1 => {
-                return text[0] == b'.';
+            [c0] => {
+                return c0 == b'.';
             }
             // "..", ".\", "./"
-            2 => {
-                return text[0] == b'.' && (text[1] == b'.' || text[1] == b'\\' || text[1] == b'/');
+            [c0, c1] => {
+                return c0 == b'.' && (c1 == b'.' || c1 == b'\\' || c1 == b'/');
             }
-            _ => {
-                c0 = text[0];
-                c1 = text[1];
-                c2 = text[2];
-            }
-        }
+            [c0, c1, c2, ..] => (c0, c1, c2),
+        };
 
         // Relative "./" or "../" or ".\\" or "..\\"
         if c0 == b'.' && (portable::is_sep(c1) || (c1 == b'.' && portable::is_sep(c2))) {
@@ -970,4 +957,35 @@ impl TSConfigJSON {
 
     // `Box<TSConfigJSON>` drop handles cleanup: PathsMap has Drop, and Box
     // frees the allocation. No explicit Drop needed.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_field_tells_two_configs_apart() {
+        let changes: [fn(&mut TSConfigJSON); 13] = [
+            |it| it.abs_path = Box::from(*b"a"),
+            |it| it.base_url = Box::from(*b"a"),
+            |it| it.base_url_for_paths = Box::from(*b"a"),
+            |it| it.extends = Box::from(*b"a"),
+            |it| it.paths.put(Box::from(*b"a"), Vec::new()),
+            |it| it.jsx.factory = vec![Box::from(*b"h")].into_boxed_slice().into(),
+            |it| it.jsx_flags = JsxField::Factory.into(),
+            |it| it.jsx_files.push(Default::default()),
+            |it| it.preserve_imports_not_used_as_values = None,
+            |it| it.emit_decorator_metadata = Some(true),
+            |it| it.experimental_decorators = Some(true),
+            |it| it.use_define_for_class_fields = Some(true),
+            |it| it.has_compiler_options = true,
+        ];
+        for change in changes {
+            let (mut a, mut b) = (TSConfigJSON::default(), TSConfigJSON::default());
+            change(&mut a);
+            assert!(a != b);
+            change(&mut b);
+            assert!(a == b);
+        }
+    }
 }

@@ -138,19 +138,6 @@ pub struct PackageJSON {
 
     pub(crate) exports: Option<ExportsMap>,
     pub(crate) imports: Option<ExportsMap>,
-
-    /// Set if it can stand in for a later parse of the same bytes with these options.
-    pub(crate) parsed_with: Option<Box<ParseOptions>>,
-    pub(crate) has_logged: bool,
-}
-
-/// All that [`PackageJSON::parse`] depends on, apart from the file and the package manager.
-#[derive(PartialEq, Eq)]
-pub(crate) struct ParseOptions {
-    pub(crate) includes_dependencies: bool,
-    pub(crate) includes_scripts: bool,
-    pub(crate) main_fields: Box<[Box<[u8]>]>,
-    pub(crate) log_level: bun_ast::Level,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -389,6 +376,43 @@ impl PackageJSON {
         macro_map
     }
 
+    /// The text decides the fields that are not compared. The others also depend on who has parsed it.
+    pub(crate) fn is_same_as(&self, other: &Self) -> bool {
+        let same_map =
+            |a: &StringMap, b: &StringMap| a.keys() == b.keys() && a.values() == b.values();
+        let is_cut_off = |map: &Option<ExportsMap>| map.as_ref().is_some_and(|it| it.is_cut_off);
+        let Self {
+            name: _,
+            source,
+            source_contents,
+            json_tape: _,
+            main_fields,
+            module_type: _,
+            version: _,
+            scripts,
+            config,
+            package_manager_package_id,
+            dependencies,
+            installed_dependency_rows,
+            side_effects: _,
+            browser_map,
+            exports,
+            imports,
+        } = self;
+        source.path.text == other.source.path.text
+            && *source_contents == other.source_contents
+            && same_map(main_fields, &other.main_fields)
+            && scripts.is_some() == other.scripts.is_some()
+            && config.is_some() == other.config.is_some()
+            && *package_manager_package_id == other.package_manager_package_id
+            && dependencies.map.count() == other.dependencies.map.count()
+            && *installed_dependency_rows == other.installed_dependency_rows
+            && same_map(browser_map, &other.browser_map)
+            && is_cut_off(exports) == is_cut_off(&other.exports)
+            && is_cut_off(imports) == is_cut_off(&other.imports)
+    }
+
+    /// `known_path` saves a copy if it is the path of the file.
     #[inline(never)]
     pub fn parse<const INCLUDE_DEPENDENCIES: IncludeDependencies>(
         r: &mut resolver::Resolver<'_>,
@@ -396,6 +420,7 @@ impl PackageJSON {
         dirname_fd: Fd,
         package_id: Option<PackageID>,
         include_scripts_: IncludeScripts,
+        known_path: Option<&'static [u8]>,
     ) -> Option<PackageJSON> {
         bun_removable_features::removable_definition!(
             PackageFiles,
@@ -419,10 +444,7 @@ impl PackageJSON {
             );
             return None;
         }
-        let package_json_path = r_fs
-            .dirname_store
-            .append_once(&package_json_path_)
-            .expect("unreachable");
+        let package_json_path = package_json_path_.as_bytes();
 
         // DirInfo cache is reused globally
         // So we cannot free these
@@ -457,10 +479,6 @@ impl PackageJSON {
             ));
         }
 
-        // `bun_ast::Source.path` is the lightweight `bun_paths::fs::Path<'static>` (no
-        // `pretty`/`is_node_module`); `key_path` is only used for `text`, so init the
-        // source directly from the interned path.
-        //
         // `PackageJSON.source` is a `Source<'static>`, so `json_source`
         // re-borrows `entry_contents` (lifetime-erased) instead of owning it.
         //
@@ -473,6 +491,8 @@ impl PackageJSON {
         // across the move.
         let contents_static: &'static [u8] = unsafe { bun_ptr::detach_lifetime(&entry_contents) };
         let json_source = bun_ast::Source::init_path_string(package_json_path, contents_static);
+        // It tells sources apart by their addresses, which the next one can have.
+        scopeguard::defer! { r_log.line_column_tracker.set(None) }
 
         let parsed_json = r.caches.json.parse_package_json(r_log, &json_source)?;
         let json: js_ast::Expr = parsed_json.root;
@@ -504,11 +524,8 @@ impl PackageJSON {
             side_effects: SideEffects::Unspecified,
             exports: None,
             imports: None,
-            parsed_with: None,
-            has_logged: false,
         };
-        // shadow as `&Source`; the owned value is reconstructed at the bottom
-        // (Source isn't `Clone`).
+        // shadow as `&Source`; the owned value is reconstructed at the bottom.
         let json_source = &json_source;
 
         // Note: we tried rewriting this to be fewer loops over all the properties (asProperty loops over each)
@@ -884,14 +901,11 @@ impl PackageJSON {
         }
         let _ = (include_scripts, package_id);
 
-        // Reshaped for borrowck — assign source last (see struct init above).
-        // `bun_ast::Source` isn't `Clone`; reconstruct from its (all-Copy/Clone) fields.
-        package_json.source = bun_ast::Source {
-            path: json_source.path,
-            contents: std::borrow::Cow::Borrowed(contents_static),
-            identifier_name: json_source.identifier_name.clone(),
-            index: json_source.index,
+        let path = match known_path.filter(|known| *known == package_json_path) {
+            Some(known) => known,
+            None => bun_core::handle_oom(r_fs.dirname_store.append_slice(package_json_path)),
         };
+        package_json.source = bun_ast::Source::init_path_string(path, contents_static);
         // See SAFETY note on `contents_static` above — move ownership of the
         // backing buffer into the returned struct (replaces the prior
         // `mem::forget`, forbidden per docs/PORTING.md §Forbidden patterns).
@@ -903,8 +917,8 @@ impl PackageJSON {
 
 pub struct ExportsMap {
     pub(crate) root: Entry,
-    /// The stack ran out, so another parse of the same bytes can get further.
-    pub(crate) is_cut_short: bool,
+    /// The stack did not have room for all of it.
+    is_cut_off: bool,
 }
 
 impl ExportsMap {
@@ -979,7 +993,7 @@ impl ExportsMap {
             source,
             log,
             stack_check: StackCheck::init(),
-            is_cut_short: false,
+            is_cut_off: false,
         };
 
         let root = visitor.visit(json);
@@ -990,7 +1004,7 @@ impl ExportsMap {
 
         Some(ExportsMap {
             root,
-            is_cut_short: visitor.is_cut_short,
+            is_cut_off: visitor.is_cut_off,
         })
     }
 }
@@ -999,7 +1013,7 @@ pub(crate) struct Visitor<'a> {
     pub(crate) source: &'a bun_ast::Source<'a>,
     pub(crate) log: &'a bun_ast::Log,
     stack_check: StackCheck,
-    is_cut_short: bool,
+    is_cut_off: bool,
 }
 
 impl<'a> Visitor<'a> {
@@ -1178,7 +1192,7 @@ impl<'a> Visitor<'a> {
 
     #[cold]
     fn too_deep(&mut self, first_token: bun_ast::Range) -> Entry {
-        self.is_cut_short = true;
+        self.is_cut_off = true;
         self.log.add_range_warning(
             Some(self.source),
             first_token,
@@ -2258,6 +2272,9 @@ pub fn resolve_in_package_json(
     conditions: &ConditionsMap,
     importer: Importer<'_>,
 ) -> Option<Result<Box<[u8]>, NodeError>> {
+    let arena = bun_alloc::Arena::new();
+    let mut ast_memory = bun_ast::ASTMemoryAllocator::borrowing(&arena);
+    let _ast_scope = ast_memory.enter();
     let is_imports = request.starts_with(b"#");
     let log = bun_ast::Log::default();
     let parsed = r.caches.json.parse_package_json(&log, source)?;
@@ -2283,4 +2300,54 @@ pub fn resolve_in_package_json(
         }
         _ => Err(Refusal::new(&resolution, path, Some(&map), request).to_error(importer)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_same_as_tells_apart_what_the_text_does_not_decide() {
+        fn cut_off() -> Option<ExportsMap> {
+            let mut visitor = Visitor {
+                source: &bun_ast::Source::init_path_string(b"package.json", br#"{"a":null}"#),
+                log: &bun_ast::Log::init(),
+                stack_check: StackCheck::init().with_at_most(0),
+                is_cut_off: false,
+            };
+            let location = json_parser::ValueLocation::Property(bun_ast::Loc { start: 1 });
+            Some(ExportsMap {
+                root: visitor.visit_value(&js_ast::E::JsonValue::Null, location),
+                is_cut_off: visitor.is_cut_off,
+            })
+        }
+        let changes: [fn(&mut PackageJSON); 11] = [
+            |it| it.source = bun_ast::Source::init_path_string(b"/package.json", b""),
+            |it| it.source_contents = Box::from(*b"{}"),
+            |it| it.main_fields.put(b"main", Box::default()),
+            |it| it.browser_map.put(b"a", Box::default()),
+            |it| it.scripts = Some(Box::default()),
+            |it| it.config = Some(Box::default()),
+            |it| it.package_manager_package_id = PackageID::ROOT.into(),
+            |it| {
+                let (name, dependency) = (SemverString::default(), Dependency::default());
+                (it.dependencies.map).put_assume_capacity_context(
+                    name,
+                    dependency,
+                    |_| 0,
+                    |_, _, _| true,
+                )
+            },
+            |it| it.installed_dependency_rows[0] = 0..1,
+            |it| it.exports = cut_off(),
+            |it| it.imports = cut_off(),
+        ];
+        for change in changes {
+            let (mut a, mut b) = (PackageJSON::default(), PackageJSON::default());
+            change(&mut a);
+            assert!(!a.is_same_as(&b) && !b.is_same_as(&a));
+            change(&mut b);
+            assert!(a.is_same_as(&b));
+        }
+    }
 }

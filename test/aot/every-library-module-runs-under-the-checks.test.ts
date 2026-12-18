@@ -40,6 +40,7 @@ const heldByNoExecutable = new Set<string>([
   "internal:test/exposed/timers",
   "internal:test/exposed/worker",
   "internal:test/globals",
+  "internal:test/saved_properties",
   "internal:async_local_storage/async_hooks",
   // The loader of source text asks for them.
   "internal:modules/esm/resolve",

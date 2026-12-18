@@ -1057,6 +1057,62 @@ describe("parse shell", () => {
   });
 });
 
+describe("parse shell braced parameter", () => {
+  // The arguments of `echo <words>`, each as its list of atoms.
+  const words = (source: string) =>
+    JSON.parse(parse({ raw: ["echo " + source] }))
+      .stmts[0].exprs[0].cmd.name_and_args.slice(1)
+      .map((word: any) => word.compound?.atoms ?? [word.simple]);
+  const defaultOf = (skip: number) => ({ default_of: { skip } });
+
+  test("${NAME} and ${0}..${9} are the atoms of $NAME and $0..$9", () => {
+    expect(words("${FOO} a${1}b")).toEqual([[{ Var: "FOO" }], [{ Text: "a" }, { VarArgv: 1 }, { Text: "b" }]]);
+  });
+
+  // The atoms of the word follow the variable in the word that holds the form. `skip` counts them.
+  test.each([
+    ["a${FOO:-b$BAR}d", [{ Text: "a" }, defaultOf(2), { Var: "FOO" }, { Text: "b" }, { Var: "BAR" }, { Text: "d" }]],
+    ["${1:-}", [defaultOf(0), { VarArgv: 1 }]],
+    ['${FOO:-""}', [defaultOf(1), { Var: "FOO" }, { quoted_empty: {} }]],
+    [
+      "${A:-${B:-c}d}e",
+      [defaultOf(4), { Var: "A" }, defaultOf(1), { Var: "B" }, { Text: "c" }, { Text: "d" }, { Text: "e" }],
+    ],
+  ])("%s", (source, atoms) => {
+    expect(words(source)).toEqual([atoms]);
+  });
+
+  test("a command substitution in a word keeps its quoting", () => {
+    const [[, , unquoted], [, , quoted]] = words('${FOO:-$(echo hi)} "${FOO:-$(echo hi)}"');
+    expect([unquoted.cmd_subst.quoted, quoted.cmd_subst.quoted]).toEqual([false, true]);
+  });
+
+  test("an assignment value", () => {
+    expect(JSON.parse(parse({ raw: ["FOO=a${BAR:-d}"] })).stmts[0].exprs[0].assign[0]).toEqual({
+      label: "FOO",
+      value: {
+        compound: {
+          atoms: [{ Text: "a" }, defaultOf(1), { Var: "BAR" }, { Text: "d" }],
+          brace_expansion_hint: false,
+          glob_hint: false,
+        },
+      },
+    });
+  });
+
+  // A `~` is the home directory only when it starts an unquoted word and `/` or the end of the word follows it.
+  test.each([
+    ["${FOO:-~}", [{ tilde: {} }]],
+    ["${FOO:-~/x}", [{ tilde: {} }, { Text: "/x" }]],
+    ["${FOO:-~bob}", [{ Text: "~bob" }]],
+    ["${FOO:-a~}", [{ Text: "a~" }]],
+    ["${FOO:-~$BAR}", [{ Text: "~" }, { Var: "BAR" }]],
+    ['"${FOO:-~}"', [{ Text: "~" }]],
+  ])("tilde in a word: %s", (source, word) => {
+    expect(words(source)).toEqual([[defaultOf(word.length), { Var: "FOO" }, ...word]]);
+  });
+});
+
 describe("parse shell invalid input", () => {
   test("invalid js obj", async () => {
     const file = new Uint8Array(420);

@@ -821,6 +821,176 @@ describe("lex shell", () => {
     expect(JSON.parse(lex({ raw: [source] }))).toEqual(expected);
   });
 
+  describe("braced parameter", () => {
+    const echo = [{ Text: "echo" }, { Delimit: {} }];
+    const open = { ParamDefaultBegin: {} };
+    const close = { ParamEnd: {} };
+    const lexed = (source: string) => JSON.parse(lex({ raw: [source] }));
+
+    test.each([
+      ["${NAME}", "echo ${FOO}", [{ Var: "FOO" }, { Eof: {} }]],
+      [
+        "${NAME} in a word",
+        "echo a${FOO}b c",
+        [{ Text: "a" }, { Var: "FOO" }, { Text: "b" }, { Delimit: {} }, { Text: "c" }, { Delimit: {} }, { Eof: {} }],
+      ],
+      ["${NAME} in double quotes", 'echo "${FOO}"bar', [{ Var: "FOO" }, { Text: "bar" }, { Delimit: {} }, { Eof: {} }]],
+      ["${0}..${9}", "echo ${1}x ${0}", [{ VarArgv: 1 }, { Text: "x" }, { Delimit: {} }, { VarArgv: 0 }, { Eof: {} }]],
+      [
+        "${NAME:-word}",
+        "echo ${FOO:-w} c",
+        [open, { Var: "FOO" }, { Text: "w" }, close, { Delimit: {} }, { Text: "c" }, { Delimit: {} }, { Eof: {} }],
+      ],
+      ["${1:-word}", "echo ${1:-w}", [open, { VarArgv: 1 }, { Text: "w" }, close, { Eof: {} }]],
+      ["an empty word", "echo ${FOO:-}", [open, { Var: "FOO" }, close, { Eof: {} }]],
+      [
+        "a word in double quotes",
+        'echo "${FOO:-a b}"',
+        [open, { Var: "FOO" }, { DoubleQuotedText: "a b" }, close, { Eof: {} }],
+      ],
+      [
+        "a form in a word",
+        "echo ${FOO:-${BAR:-d}}",
+        [open, { Var: "FOO" }, open, { Var: "BAR" }, { Text: "d" }, close, close, { Eof: {} }],
+      ],
+      [
+        "a quoted or escaped `}` does not end the form",
+        "echo ${FOO:-\"a }\"'b }'c\\}}",
+        [
+          open,
+          { Var: "FOO" },
+          { DoubleQuotedText: "a }" },
+          { SingleQuotedText: "b }" },
+          { Text: "c}" },
+          close,
+          { Eof: {} },
+        ],
+      ],
+      [
+        "a `}` between quotes in a quoted form does not end the form",
+        'echo "${FOO:-"a }"}"',
+        [open, { Var: "FOO" }, { DoubleQuotedText: "a }" }, close, { Eof: {} }],
+      ],
+      [
+        "expansions in a word",
+        "echo ${FOO:-$BAR$1$(echo hi)`echo ho`}",
+        [
+          open,
+          { Var: "FOO" },
+          { Var: "BAR" },
+          { VarArgv: 1 },
+          { CmdSubstBegin: {} },
+          ...echo,
+          { Text: "hi" },
+          { Delimit: {} },
+          { CmdSubstEnd: {} },
+          { CmdSubstBegin: {} },
+          ...echo,
+          { Text: "ho" },
+          { Delimit: {} },
+          { CmdSubstEnd: {} },
+          close,
+          { Eof: {} },
+        ],
+      ],
+      [
+        "whitespace and operators in a word are text",
+        "echo ${FOO:-a; b | c > d {e,f * ~ )}",
+        [open, { Var: "FOO" }, { Text: "a; b | c > d {e,f * ~ )" }, close, { Eof: {} }],
+      ],
+      [
+        "a `)` in a word does not end a command substitution",
+        "echo $(echo ${FOO:-a)b})",
+        [
+          { CmdSubstBegin: {} },
+          ...echo,
+          open,
+          { Var: "FOO" },
+          { Text: "a)b" },
+          close,
+          { Delimit: {} },
+          { CmdSubstEnd: {} },
+          { Eof: {} },
+        ],
+      ],
+      ["a non-ASCII word", "echo ${FOO:-héllo}", [open, { Var: "FOO" }, { Text: "héllo" }, close, { Eof: {} }]],
+    ])("%s", (_name, source, expected) => {
+      expect(lexed(source)).toEqual([...echo, ...expected]);
+    });
+
+    // The `$` is text and the rest is ordinary shell syntax, as before these forms were read.
+    const literal = (body: object[]) => [{ Text: "$" }, { BraceBegin: {} }, ...body, { BraceEnd: {} }];
+    test.each([
+      ["${NAME:=word}", "echo ${FOO:=w}", [...literal([{ Text: "FOO:=w" }]), { Eof: {} }]],
+      ["${NAME-word}", "echo ${FOO-w}", [...literal([{ Text: "FOO-w" }]), { Eof: {} }]],
+      ["${#NAME}", "echo ${#FOO}", [...literal([{ Text: "#FOO" }]), { Eof: {} }]],
+      ["${NAME%pattern}", "echo ${FOO%x}", [...literal([{ Text: "FOO%x" }]), { Eof: {} }]],
+      ["${10}", "echo ${10}", [...literal([{ Text: "10" }]), { Eof: {} }]],
+      ["${}", "echo ${}", [...literal([]), { Eof: {} }]],
+      ["a name that is not ASCII", "echo ${É}", [...literal([{ Text: "É" }]), { Eof: {} }]],
+      ["${a,b}", "echo ${a,b}", [...literal([{ Text: "a" }, { Comma: {} }, { Text: "b" }]), { Eof: {} }]],
+      ["an escaped `$`", "echo \\${FOO}", [...literal([{ Text: "FOO" }]), { Eof: {} }]],
+      ["single quotes", "echo '${FOO:-w}'", [{ SingleQuotedText: "${FOO:-w}" }, { Eof: {} }]],
+      ["an escaped `$` in double quotes", 'echo "\\${FOO:-w}"', [{ DoubleQuotedText: "${FOO:-w}" }, { Eof: {} }]],
+      [
+        "a ${NAME:- with no `}`",
+        "echo ${FOO} ${BAR:-w",
+        [
+          { Var: "FOO" },
+          { Delimit: {} },
+          { Text: "$" },
+          { BraceBegin: {} },
+          { Text: "BAR:-w" },
+          { Delimit: {} },
+          { Eof: {} },
+        ],
+      ],
+      [
+        "every ${NAME:- after one with no `}`",
+        "echo ${FOO:-${BAR:-w}; echo ${BAZ:-w}",
+        [
+          { Text: "$" },
+          { BraceBegin: {} },
+          { Text: "FOO:-" },
+          ...literal([{ Text: "BAR:-w" }]),
+          { Semicolon: {} },
+          ...echo,
+          ...literal([{ Text: "BAZ:-w" }]),
+          { Eof: {} },
+        ],
+      ],
+    ])("stays text: %s", (_name, source, expected) => {
+      expect(lexed(source)).toEqual([...echo, ...expected]);
+    });
+
+    test("a form nested past the subshell depth limit is refused", () => {
+      const nested = (depth: number) => "echo " + "${FOO:-".repeat(depth) + "x" + "}".repeat(depth);
+      expect(lexed(nested(100)).at(-1)).toEqual({ Eof: {} });
+      expect(() => lex({ raw: [nested(200)] })).toThrow("SubshellDepthExceeded");
+    });
+
+    // An interpolated value is data. It cannot complete a form that the script text opens.
+    test.each([
+      ["a name after ${", () => lex`echo ${{ raw: "${" }}${"FOO"}}`],
+      ["the rest of a name", () => lex`echo ${{ raw: "${FO" }}${"O"}}`],
+      ["the rest of the operator", () => lex`echo ${{ raw: "${FOO:" }}${"-w"}}`],
+    ])("an interpolated string is not %s", (_name, tokens) => {
+      const tags = JSON.parse(tokens()).map((token: object) => Object.keys(token)[0]);
+      expect(tags).not.toContain("Var");
+      expect(tags).not.toContain("ParamDefaultBegin");
+    });
+    test("an interpolated string in a word is text", () => {
+      expect(JSON.parse(lex`echo ${{ raw: "${FOO:-" }}${"a }; $(b)"}}`)).toEqual([
+        ...echo,
+        open,
+        { Var: "FOO" },
+        { Text: "a }; $(b)" },
+        close,
+        { Eof: {} },
+      ]);
+    });
+  });
+
   describe("errors", async () => {
     // This is disallowed because the js object references get turned into special vars: $__bun_0, $__bun_1, etc.
     // this will break things inside of a quote.

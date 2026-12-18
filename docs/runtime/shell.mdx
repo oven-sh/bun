@@ -327,6 +327,45 @@ const foo = "bar123; rm -rf /tmp";
 await $`FOO=${foo} bun -e 'console.log(process.env.FOO)'`; // bar123; rm -rf /tmp\n
 ```
 
+### Reading variables
+
+Read a variable with `$NAME` or `${NAME}`. Use the braces when text follows the name, because `$FOObaz` reads the variable `FOObaz`:
+
+```sh script.sh icon="file-code"
+FOO=bar
+echo ${FOO}baz
+```
+
+```txt
+barbaz
+```
+
+`${NAME:-word}` gives `word` when the variable is unset or empty:
+
+```sh script.sh icon="file-code"
+echo ${PORT:-3000}
+echo "${GREETING:-hello $USER}"
+```
+
+- `${0}` to `${9}` and `${1:-word}` read the same positional arguments as `$0` to `$9`.
+- The word can hold quotes, `$NAME`, `${...}` and `$(...)`. Bun Shell expands the word only when it uses it, so a command substitution in an unused word does not run.
+- The word is always one argument. Bun Shell does not split it on whitespace, and `*`, `{a,b}` and operators such as `;` and `|` in it are text.
+- Other `${...}` forms, such as `${NAME:=word}`, `${NAME-word}`, `${#NAME}` and `${10}`, are not supported. Bun Shell does not expand them: the `$` is text, and the rest is read as ordinary shell syntax. The same applies to a `${NAME:-` with no closing `}`, and to every `${NAME:-word}` after it.
+
+<Note>
+
+In a `$` template literal, `${...}` is a JavaScript interpolation. Write `$NAME` there, and put it in double quotes when text follows the name:
+
+```js
+import { $ } from "bun";
+
+await $`FOO=bar; echo "$FOO"baz`; // barbaz\n
+```
+
+These forms are for shell source that is not a template literal: a `.sh` file, `bun exec`, and a `package.json` script that `bun run` gives to Bun Shell.
+
+</Note>
+
 ### Changing the environment variables
 
 By default, all commands use `process.env` as their environment variables.

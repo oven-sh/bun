@@ -124,6 +124,36 @@ describe.concurrent("run-shell", () => {
     expect({ ran: existsSync(join(String(dir), marker)), exitCode }).toEqual({ ran: false, exitCode: refusalExitCode });
   });
 
+  // https://github.com/oven-sh/bun/issues/51125
+  test("the Bun shell expands ${NAME} and ${NAME:-word} in a package.json script", async () => {
+    using dir = tempDir("run-shell-braced-param", {
+      "package.json": JSON.stringify({
+        name: "braced-param",
+        scripts: {
+          bare: "echo $PROBE_SET",
+          brace: "echo ${PROBE_SET}",
+          default: "echo ${PROBE_UNSET:-fallback} ${PROBE_SET:-fallback}",
+        },
+      }),
+    });
+    const run = async (script: string) => {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "run", "--silent", "--shell=bun", script],
+        cwd: String(dir),
+        env: { ...bunEnv, PROBE_SET: "given", PROBE_UNSET: undefined },
+        stderr: "pipe",
+        stdout: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    };
+    expect(await Promise.all(["bare", "brace", "default"].map(run))).toEqual([
+      { stdout: "given\n", stderr: "", exitCode: 0 },
+      { stdout: "given\n", stderr: "", exitCode: 0 },
+      { stdout: "fallback given\n", stderr: "", exitCode: 0 },
+    ]);
+  });
+
   // The Bun shell refuses a script that ends inside an open quote, so the quotes that `bun run`
   // puts around a pass-through argument must always pair.
   test("pass-through arguments that contain a quote or end in a backslash reach a Bun shell script", async () => {

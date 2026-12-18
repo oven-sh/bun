@@ -654,6 +654,11 @@ pub mod ast {
         Comma,
         Tilde,
         CmdSubst(CmdSubst<'arena>),
+        /// `${NAME:-word}`. The next atom is the `Var` or `VarArgv`, and the `skip` atoms after it are the word.
+        /// Expansion passes over the word unless the variable is unset or empty.
+        DefaultOf {
+            skip: u32,
+        },
     }
 
     #[derive(Clone)]
@@ -1443,21 +1448,14 @@ impl<'bump> Parser<'bump> {
                         }
                     }
                     Token::CmdSubstBegin => {
-                        let _ = self.expect(TokenTag::CmdSubstBegin);
-                        let is_quoted = self.r#match(TokenTag::CmdSubstQuoted);
-                        let mut subparser = self.make_subparser(SubshellKind::CmdSubst);
-                        let script = match subparser.parse_impl() {
-                            Ok(s) => s,
-                            Err(e) => {
-                                self.continue_from_subparser(&mut subparser);
-                                return Err(e);
-                            }
-                        };
-                        atoms.push(ast::SimpleAtom::CmdSubst(ast::CmdSubst {
-                            script,
-                            quoted: is_quoted,
-                        }));
-                        self.continue_from_subparser(&mut subparser);
+                        atoms.push(self.parse_cmd_subst()?);
+                        if self.delimits(self.peek()) {
+                            let _ = self.r#match(TokenTag::Delimit);
+                            break;
+                        }
+                    }
+                    Token::ParamDefaultBegin => {
+                        self.parse_param_default(&mut atoms)?;
                         if self.delimits(self.peek()) {
                             let _ = self.r#match(TokenTag::Delimit);
                             break;
@@ -1531,6 +1529,7 @@ impl<'bump> Parser<'bump> {
                     | Token::Newline
                     | Token::CmdSubstQuoted
                     | Token::CmdSubstEnd
+                    | Token::ParamEnd
                     | Token::JSObjRef(_)
                     | Token::Delimit
                     | Token::Eof
@@ -1548,6 +1547,94 @@ impl<'bump> Parser<'bump> {
                 glob_hint: has_glob_syntax,
             })),
         })
+    }
+
+    fn parse_cmd_subst(&mut self) -> ParseResult<ast::SimpleAtom<'bump>> {
+        let _ = self.expect(TokenTag::CmdSubstBegin);
+        let quoted = self.r#match(TokenTag::CmdSubstQuoted);
+        let mut subparser = self.make_subparser(SubshellKind::CmdSubst);
+        let script = subparser.parse_impl();
+        self.continue_from_subparser(&mut subparser);
+        Ok(ast::SimpleAtom::CmdSubst(ast::CmdSubst {
+            script: script?,
+            quoted,
+        }))
+    }
+
+    /// Pushes the `DefaultOf` of a `${NAME:-word}`, its variable, and the atoms of the word. The atoms stay
+    /// in the word that holds the form, so a form in a word adds no nesting to the AST.
+    fn parse_param_default(
+        &mut self,
+        atoms: &mut bun_alloc::ArenaVec<'bump, ast::SimpleAtom<'bump>>,
+    ) -> ParseResult<()> {
+        let _ = self.expect(TokenTag::ParamDefaultBegin);
+        let marker = atoms.len();
+        atoms.push(ast::SimpleAtom::DefaultOf { skip: 0 });
+        match self.peek() {
+            Token::Var(range) => atoms.push(ast::SimpleAtom::Var(self.text(range))),
+            Token::VarArgv(int) => atoms.push(ast::SimpleAtom::VarArgv(int)),
+            tok => return Err(self.unexpected_in_param(tok)),
+        }
+        let _ = self.advance();
+        let word_start = atoms.len();
+        loop {
+            let tok = self.peek();
+            match tok {
+                Token::ParamEnd => {
+                    let _ = self.advance();
+                    break;
+                }
+                Token::ParamDefaultBegin => self.parse_param_default(atoms)?,
+                Token::CmdSubstBegin => {
+                    let cmd_subst = self.parse_cmd_subst()?;
+                    atoms.push(cmd_subst);
+                }
+                Token::Var(range) => {
+                    let _ = self.advance();
+                    atoms.push(ast::SimpleAtom::Var(self.text(range)));
+                }
+                Token::VarArgv(int) => {
+                    let _ = self.advance();
+                    atoms.push(ast::SimpleAtom::VarArgv(int));
+                }
+                Token::SingleQuotedText(range)
+                | Token::DoubleQuotedText(range)
+                | Token::Text(range) => {
+                    let _ = self.advance();
+                    let txt = self.text(range);
+                    // A `~` is the home directory only as the whole word or before the first `/` of the word.
+                    let is_tilde_prefix = tok.tag() == TokenTag::Text
+                        && atoms.len() == word_start
+                        && match txt {
+                            [b'~'] => self.check(TokenTag::ParamEnd),
+                            _ => txt.starts_with(b"~/"),
+                        };
+                    if is_tilde_prefix {
+                        atoms.push(ast::SimpleAtom::Tilde);
+                        if txt.len() > 1 {
+                            atoms.push(ast::SimpleAtom::Text(&txt[1..]));
+                        }
+                    } else if txt.is_empty() {
+                        atoms.push(ast::SimpleAtom::QuotedEmpty);
+                    } else {
+                        atoms.push(ast::SimpleAtom::Text(txt));
+                    }
+                }
+                _ => return Err(self.unexpected_in_param(tok)),
+            }
+        }
+        atoms[marker] = ast::SimpleAtom::DefaultOf {
+            skip: u32::try_from(atoms.len() - word_start).expect("int cast"),
+        };
+        Ok(())
+    }
+
+    fn unexpected_in_param(&mut self, tok: Token) -> crate::Error {
+        self.add_error(format_args!(
+            "Unexpected token in a parameter expansion: {}",
+            bstr::BStr::new(tok.as_human_readable(self.strpool))
+        ));
+        ParseError::Unexpected.into()
     }
 
     fn allocate<T>(&self, val: T) -> &'bump mut T {
@@ -1848,6 +1935,8 @@ pub enum TokenTag {
     CloseParen,
     Var,
     VarArgv,
+    ParamDefaultBegin,
+    ParamEnd,
     Text,
     SingleQuotedText,
     DoubleQuotedText,
@@ -1899,6 +1988,9 @@ pub enum Token {
 
     Var(TextRange),
     VarArgv(u8),
+    /// The `${` of a `${NAME:-word}`. The `Var` or `VarArgv` follows, then the tokens of the word, then `ParamEnd`.
+    ParamDefaultBegin,
+    ParamEnd,
     Text(TextRange),
     /// Quotation information is lost from the lexer -> parser stage and it is
     /// helpful to disambiguate from regular text and quoted text
@@ -1912,6 +2004,9 @@ pub enum Token {
     Delimit,
     Eof,
 }
+
+const _: () = assert!(size_of::<Token>() == 12);
+const _: () = assert!(size_of::<ast::SimpleAtom<'_>>() == 24);
 
 #[derive(Clone, Copy)]
 pub struct TextRange {
@@ -1957,6 +2052,8 @@ impl Token {
             Token::CloseParen => b"`)`",
             Token::Var(r) => &strpool[r.start as usize..r.end as usize],
             Token::VarArgv(n) => VARARGV_STRINGS[n as usize],
+            Token::ParamDefaultBegin => b"`${`",
+            Token::ParamEnd => b"`}`",
             Token::Text(r) => &strpool[r.start as usize..r.end as usize],
             Token::SingleQuotedText(r) => &strpool[r.start as usize..r.end as usize],
             Token::DoubleQuotedText(r) => &strpool[r.start as usize..r.end as usize],
@@ -2045,6 +2142,17 @@ enum AddDelimiter {
     AfterWord,
 }
 
+/// Where the lexer is relative to the word of a `${NAME:-word}`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParamWords {
+    /// In no word. A form that starts here and has no `}` is lexed again as text.
+    Outside,
+    /// In a word, or in a `$(...)` in one. The form that is not in a word handles a missing `}`.
+    Inside,
+    /// A form had no `}`. Every later `${NAME:-` is text, so the lexer reads the source at most twice.
+    Unterminated,
+}
+
 #[derive(Clone, Copy)]
 struct BacktrackSnapshot<'src, const ENCODING: StringEncoding> {
     chars: ShellCharIter<'src, ENCODING>,
@@ -2069,6 +2177,7 @@ pub struct Lexer<'bump, 'src, const ENCODING: StringEncoding> {
     pub(crate) delimit_quote: bool,
     pub(crate) in_subshell: Option<SubShellKind>,
     pub(crate) subshell_depth: u32,
+    param_words: ParamWords,
     pub(crate) errors: bun_alloc::ArenaVec<'bump, LexError>,
 
     /// Strpool ranges that hold bytes spliced in from interpolated JS values
@@ -2103,6 +2212,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             delimit_quote: false,
             in_subshell: None,
             subshell_depth: 0,
+            param_words: ParamWords::Outside,
             string_refs: strings_to_escape,
             jsobjs_len,
         }
@@ -2145,6 +2255,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             ),
             in_subshell: Some(kind),
             subshell_depth: self.subshell_depth + 1,
+            param_words: self.param_words,
             word_start: self.word_start,
             j: self.j,
             delimit_quote: false,
@@ -2170,6 +2281,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         self.word_start = sublexer.word_start;
         self.j = sublexer.j;
         self.delimit_quote = sublexer.delimit_quote;
+        self.param_words = sublexer.param_words;
     }
 
     fn make_snapshot(&self) -> BacktrackSnapshot<'src, ENCODING> {
@@ -2542,6 +2654,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             let var_tok = self.eat_var();
 
                             match var_tok.len() {
+                                0 if self.at_braced_param() && self.eat_braced_param()? => {}
                                 0 => {
                                     self.append_char_to_str_pool(u32::from(b'$'));
                                     self.break_word(AddDelimiter::No);
@@ -2859,6 +2972,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                 | TokenTag::Comma
                 | TokenTag::BraceEnd
                 | TokenTag::CmdSubstEnd
+                | TokenTag::ParamEnd
                 | TokenTag::Asterisk => true,
 
                 TokenTag::Pipe
@@ -2873,6 +2987,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                 | TokenTag::CmdSubstQuoted
                 | TokenTag::OpenParen
                 | TokenTag::CloseParen
+                | TokenTag::ParamDefaultBegin
                 | TokenTag::JSObjRef
                 | TokenTag::DoubleBracketOpen
                 | TokenTag::DoubleBracketClose
@@ -3334,6 +3449,195 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         TextRange { start, end: self.j }
     }
 
+    /// After a `$` that no name follows: whether the source can start a `${...}` form.
+    #[inline]
+    fn at_braced_param(&self) -> bool {
+        self.chars.src_bytes_at_cursor().first() == Some(&b'{')
+    }
+
+    /// At the `{` after a `$`: reads `{NAME}`, `{0}`..`{9}` or `{NAME:-word}`. `false`: the source is none of
+    /// them and nothing was read, so the `$` is text.
+    #[cold]
+    #[inline(never)]
+    fn eat_braced_param(&mut self) -> Result<bool, LexerError> {
+        let src = self.chars.src_bytes_at_cursor();
+        let Some((b'{', after_brace)) = src.split_first() else {
+            return Ok(false);
+        };
+        let name_len = param_name_len(after_brace);
+        let (name, after_name) = after_brace.split_at(name_len);
+        let has_word = match after_name {
+            [b'}', ..] if name_len != 0 => false,
+            [b':', b'-', ..] if name_len != 0 => true,
+            _ => return Ok(false),
+        };
+        if !has_word {
+            self.push_param(name);
+            self.eat_ascii(name_len + b"{}".len());
+            self.word_start = self.j;
+            return Ok(true);
+        }
+        if self.param_words == ParamWords::Unterminated {
+            return Ok(false);
+        }
+        if self.subshell_depth >= MAX_SUBSHELL_DEPTH {
+            self.add_error(b"Subshell nesting depth exceeded");
+            return Err(LexerError::SubshellDepthExceeded);
+        }
+
+        let outermost = self.param_words == ParamWords::Outside;
+        let snapshot = self.make_snapshot();
+        let (tokens_len, strpool_len, errors_len, js_string_ranges_len) = (
+            self.tokens.len(),
+            self.strpool.len(),
+            self.errors.len(),
+            self.js_string_ranges.len(),
+        );
+
+        self.tokens.push(Token::ParamDefaultBegin);
+        self.push_param(name);
+        self.eat_ascii(name_len + b"{:-".len());
+        self.word_start = self.j;
+        self.param_words = ParamWords::Inside;
+        self.subshell_depth += 1;
+        let closed = self.lex_param_word()?;
+        self.subshell_depth -= 1;
+        if !outermost {
+            // Without a `}` the source has ended, and the outermost form lexes all of it again.
+            return Ok(true);
+        }
+        if closed {
+            self.param_words = ParamWords::Outside;
+            return Ok(true);
+        }
+        self.tokens.truncate(tokens_len);
+        self.strpool.truncate(strpool_len);
+        self.errors.truncate(errors_len);
+        self.js_string_ranges.truncate(js_string_ranges_len);
+        self.backtrack(&snapshot);
+        self.param_words = ParamWords::Unterminated;
+        Ok(false)
+    }
+
+    /// Lexes the word of a `${NAME:-word}` up to the `}` that ends the form. `false`: the source ended first.
+    ///
+    /// The result is one word: whitespace, operators, `*` and `{a,b}` in it are text. Quotes, `$NAME`, `${...}`,
+    /// `$(...)` and backticks keep their meaning.
+    #[cold]
+    fn lex_param_word(&mut self) -> Result<bool, LexerError> {
+        let base_state = self.chars.state;
+        let quoted = base_state == CharState::Double;
+        // In a quoted form a `"` does not change the state, but a `}` between a pair of them is text.
+        let mut in_inner_quotes = false;
+        loop {
+            let Some(input) = self.eat() else {
+                return Ok(false);
+            };
+            let char = input.char;
+            if char == u32::from(SPECIAL_JS_CHAR) {
+                if self.looks_like_js_string_ref() {
+                    if let Some(bunstr) = self.eat_js_string_ref() {
+                        self.break_word(AddDelimiter::No);
+                        self.handle_js_string_ref(bunstr);
+                        continue;
+                    }
+                } else if self.looks_like_js_obj_ref() {
+                    self.add_error(b"JS object reference not allowed in a parameter expansion");
+                }
+            } else if input.escaped {
+                // A backslash before a newline continues the line.
+                if char == u32::from(b'\n') {
+                    continue;
+                }
+            } else {
+                let state = self.chars.state;
+                match u8::try_from(char).unwrap_or(0) {
+                    b'}' if state == base_state && !in_inner_quotes => {
+                        self.break_word(AddDelimiter::No);
+                        self.tokens.push(Token::ParamEnd);
+                        return Ok(true);
+                    }
+                    b'"' if quoted => {
+                        in_inner_quotes = !in_inner_quotes;
+                        continue;
+                    }
+                    b'"' if state != CharState::Single => {
+                        self.break_word(AddDelimiter::No);
+                        self.chars.state = match state {
+                            CharState::Double => CharState::Normal,
+                            _ => CharState::Double,
+                        };
+                        continue;
+                    }
+                    b'\'' if !quoted && state != CharState::Double => {
+                        self.break_word(AddDelimiter::No);
+                        self.chars.state = match state {
+                            CharState::Single => CharState::Normal,
+                            _ => CharState::Single,
+                        };
+                        continue;
+                    }
+                    // In double quotes a backslash is text before a `}`, but in a word it keeps the `}` in the word.
+                    b'\\' if state == CharState::Double => {
+                        if self.chars.src_bytes_at_cursor().first() == Some(&b'}') {
+                            let _ = self.eat();
+                            self.append_char_to_str_pool(u32::from(b'}'));
+                            continue;
+                        }
+                    }
+                    b'$' if state != CharState::Single => {
+                        self.break_word(AddDelimiter::No);
+                        let src = self.chars.src_bytes_at_cursor();
+                        if src.first() == Some(&b'(') {
+                            self.eat_subshell(SubShellKind::Dollar)?;
+                            continue;
+                        }
+                        let name_len = param_name_len(src);
+                        if name_len != 0 {
+                            self.push_param(&src[..name_len]);
+                            self.eat_ascii(name_len);
+                            self.word_start = self.j;
+                            continue;
+                        }
+                        if self.at_braced_param() && self.eat_braced_param()? {
+                            continue;
+                        }
+                    }
+                    // In a `` `...` `` a backtick cannot start another one.
+                    b'`' if state != CharState::Single
+                        && self.in_subshell != Some(SubShellKind::Backtick) =>
+                    {
+                        self.break_word(AddDelimiter::No);
+                        self.eat_subshell(SubShellKind::Backtick)?;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            self.append_char_to_str_pool(char);
+        }
+    }
+
+    /// Pushes the `Var` or `VarArgv` of a name that `param_name_len` measured.
+    fn push_param(&mut self, name: &[u8]) {
+        if let [digit @ b'0'..=b'9'] = name {
+            self.tokens.push(Token::VarArgv(digit - b'0'));
+            return;
+        }
+        let start = self.j;
+        self.strpool.extend_from_slice(name);
+        self.j += name.len() as u32;
+        self.tokens
+            .push(Token::Var(TextRange { start, end: self.j }));
+    }
+
+    /// Eats `len` ASCII bytes that hold no backslash.
+    fn eat_ascii(&mut self, len: usize) {
+        for _ in 0..len {
+            let _ = self.eat();
+        }
+    }
+
     fn eat(&mut self) -> Option<InputChar> {
         self.chars.eat()
     }
@@ -3657,6 +3961,19 @@ impl<'a, const ENCODING: StringEncoding> ShellCharIter<'a, ENCODING> {
 }
 
 // ───────────────────────────── var-name / eq helpers ─────────────────────────────
+
+/// The length of the parameter name that `src` starts with: one digit, or a variable name. 0: it starts with
+/// neither.
+fn param_name_len(src: &[u8]) -> usize {
+    match src.first() {
+        Some(b'0'..=b'9') => 1,
+        Some(b'a'..=b'z' | b'A'..=b'Z' | b'_') => src
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+            .count(),
+        _ => 0,
+    }
+}
 
 /// Only these characters allowed:
 /// - a-zA-Z

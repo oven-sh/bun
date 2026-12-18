@@ -13,7 +13,32 @@ describe("$ argv", async () => {
       .exitCode(0)
       .stdout(process.argv[i] + "\n")
       .runAsTest(`$${i} should equal process.argv[${i}]`);
+    TestBuilder.command`echo ${{ raw: "${" + i + "}x ${" + i + ":-unset}" }}`
+      .exitCode(0)
+      .stdout(`${process.argv[i]}x ${process.argv[i]}\n`)
+      .runAsTest(`\${${i}} and \${${i}:-word} should equal process.argv[${i}]`);
   }
+  TestBuilder.command`echo ${{ raw: "${9}x ${9:-unset} $9" }}`
+    .exitCode(0)
+    .stdout("x unset\n")
+    .runAsTest("${9} is empty and ${9:-word} is the word when process.argv is shorter");
+});
+
+test("$ argv: standalone: braced", async () => {
+  const script = path.join(import.meta.dir, "fixtures", "positionals3.bun.sh");
+  await using proc = spawn({
+    cmd: [bunExe(), "run", script, "a"],
+    stdout: "pipe",
+    stdin: "ignore",
+    stderr: "pipe",
+    env: bunEnv,
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.split("\n"), stderr, exitCode }).toEqual({
+    stdout: [script, "ab", "a", "unset", "x${10}", ""],
+    stderr: "",
+    exitCode: 0,
+  });
 });
 
 test("$ argv: standalone", async () => {

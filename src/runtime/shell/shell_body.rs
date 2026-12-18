@@ -119,6 +119,8 @@ pub(crate) mod test {
         CloseParen,
         Var(&'a [u8]),
         VarArgv(u8),
+        ParamDefaultBegin,
+        ParamEnd,
         Text(&'a [u8]),
         SingleQuotedText(&'a [u8]),
         DoubleQuotedText(&'a [u8]),
@@ -134,6 +136,8 @@ pub(crate) mod test {
             match the_token {
                 Token::Var(txt) => TestToken::Var(&buf[txt.start as usize..txt.end as usize]),
                 Token::VarArgv(int) => TestToken::VarArgv(int),
+                Token::ParamDefaultBegin => TestToken::ParamDefaultBegin,
+                Token::ParamEnd => TestToken::ParamEnd,
                 Token::Text(txt) => TestToken::Text(&buf[txt.start as usize..txt.end as usize]),
                 Token::SingleQuotedText(txt) => {
                     TestToken::SingleQuotedText(&buf[txt.start as usize..txt.end as usize])
@@ -206,6 +210,8 @@ pub(crate) mod test {
                     w.write_char('}')
                 }
                 T::VarArgv(n) => write!(w, "{{\"VarArgv\":{}}}", n),
+                T::ParamDefaultBegin => unit!("ParamDefaultBegin"),
+                T::ParamEnd => unit!("ParamEnd"),
                 T::Text(s) => {
                     w.write_str("{\"Text\":")?;
                     encode_json_string(w, s)?;
@@ -582,14 +588,21 @@ impl<'a> ShellSrcBuilder<'a> {
         true
     }
 
+    /// Whether `outbuf` ends in an open `$NAME`, `${NAME` or `${NAME:`. Text appended as is would then
+    /// become part of the name or of the `:-` operator.
     fn outbuf_ends_with_var_ref(&self) -> bool {
-        match self
-            .outbuf
+        let out = &self.outbuf[..];
+        let name_end = out.len() - usize::from(out.last() == Some(&b':'));
+        let Some(i) = out[..name_end]
             .iter()
             .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
-        {
-            Some(i) => self.outbuf[i] == b'$',
-            None => false,
+        else {
+            return false;
+        };
+        match out[i] {
+            b'$' => name_end == out.len(),
+            b'{' => i > 0 && out[i - 1] == b'$' && (name_end == out.len() || i + 1 < name_end),
+            _ => false,
         }
     }
 

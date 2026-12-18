@@ -277,6 +277,9 @@ fn write_simple_atom(w: &mut impl Write, s: &SimpleAtom<'_>) -> fmt::Result {
             w.write_str("{\"cmd_subst\":")?;
             write_cmd_subst(w, c)?;
         }
+        SimpleAtom::DefaultOf { skip } => {
+            write!(w, "{{\"default_of\":{{\"skip\":{}}}", skip)?;
+        }
     }
     w.write_char('}')
 }

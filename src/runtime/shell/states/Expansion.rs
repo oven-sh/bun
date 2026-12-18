@@ -68,6 +68,13 @@ pub enum ExpansionState {
     Err(Box<ShellErr>),
 }
 
+/// What [`Expansion::expand_simple_no_io`] leaves for its caller to do.
+enum SimpleExpansion<'s, 'ast> {
+    Done,
+    CmdSubst(&'s ast::CmdSubst<'ast>),
+    DefaultOf { skip: u32 },
+}
+
 #[derive(Default)]
 pub(crate) struct ExpansionOut {
     pub(crate) buf: Vec<u8>,
@@ -156,7 +163,7 @@ impl<'a> Expansion<'a> {
                     ast::Atom::Simple(s) => s,
                     ast::Atom::Compound(c) => &c.atoms[me.word_idx as usize],
                 };
-                let Some(sub) = Self::expand_simple_no_io(
+                let sub = match Self::expand_simple_no_io(
                     &interp.envs[me.base.shell],
                     simple,
                     &mut me.current_out,
@@ -164,9 +171,34 @@ impl<'a> Expansion<'a> {
                     &mut me.has_quoted_empty,
                     true,
                     &mut interp.var_argv,
-                ) else {
-                    me.word_idx += 1;
-                    continue;
+                ) {
+                    SimpleExpansion::Done => {
+                        me.word_idx += 1;
+                        continue;
+                    }
+                    SimpleExpansion::CmdSubst(sub) => sub,
+                    SimpleExpansion::DefaultOf { skip } => {
+                        me.word_idx += 1;
+                        let len_before = me.current_out.len();
+                        if let ast::Atom::Compound(c) = atom
+                            && let Some(var) = c.atoms.get(me.word_idx as usize)
+                        {
+                            let _ = Self::expand_simple_no_io(
+                                &interp.envs[me.base.shell],
+                                var,
+                                &mut me.current_out,
+                                &mut me.meta_offsets,
+                                &mut me.has_quoted_empty,
+                                true,
+                                &mut interp.var_argv,
+                            );
+                            me.word_idx += 1;
+                        }
+                        if me.current_out.len() != len_before {
+                            me.word_idx += skip;
+                        }
+                        continue;
+                    }
                 };
                 // ── Command substitution: spawn a Script with stdout piped
                 //    into a fresh owned buffer.
@@ -411,7 +443,8 @@ impl<'a> Expansion<'a> {
 
     /// Appends the no-IO expansion of
     /// one [`ast::SimpleAtom`] to `out`. Returns a `CmdSubst` so the
-    /// caller spawns a `Script` for it.
+    /// caller spawns a `Script` for it, and a `DefaultOf` so the caller
+    /// expands the variable after it and then decides about the word.
     fn expand_simple_no_io<'s, 'ast>(
         shell: &ShellExecEnv,
         atom: &'s ast::SimpleAtom<'ast>,
@@ -420,7 +453,7 @@ impl<'a> Expansion<'a> {
         has_quoted_empty: &mut bool,
         expand_tilde: bool,
         var_argv: &mut VarArgv,
-    ) -> Option<&'s ast::CmdSubst<'ast>> {
+    ) -> SimpleExpansion<'s, 'ast> {
         match atom {
             ast::SimpleAtom::Text(txt) => out.extend_from_slice(txt),
             ast::SimpleAtom::QuotedEmpty => {
@@ -471,9 +504,12 @@ impl<'a> Expansion<'a> {
                     out.push(b'~');
                 }
             }
-            ast::SimpleAtom::CmdSubst(sub) => return Some(sub),
+            ast::SimpleAtom::CmdSubst(sub) => return SimpleExpansion::CmdSubst(sub),
+            ast::SimpleAtom::DefaultOf { skip } => {
+                return SimpleExpansion::DefaultOf { skip: *skip };
+            }
         }
-        None
+        SimpleExpansion::Done
     }
 
     /// Flush `current_out` into `out`

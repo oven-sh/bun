@@ -1561,6 +1561,123 @@ booga"
     });
   });
 
+  describe("braced parameter expansion", () => {
+    // Runs `script` as shell source, so that `${...}` in it is not a JavaScript interpolation.
+    const run = async (script: string, env: Record<string, string> = {}, cwd?: string) => {
+      let shell = $`${{ raw: script }}`
+        .env({ ...bunEnv, ...env })
+        .quiet()
+        .nothrow();
+      if (cwd) shell = shell.cwd(cwd);
+      const { stdout, stderr, exitCode } = await shell;
+      return { stdout: stdout.toString(), stderr: stderr.toString(), exitCode };
+    };
+    const prints = (stdout: string) => ({ stdout, stderr: "", exitCode: 0 });
+    const env = { FOO: "given", EMPTY: "", BAR: "bee", HOME: "/h", USERPROFILE: "/h" };
+
+    test.each([
+      ["a word of its own", "echo ${FOO}", "given\n"],
+      ["in double quotes", 'echo "${FOO}"', "given\n"],
+      ["before and after text", "echo a${FOO}b ${FOO}bar", "agivenb givenbar\n"],
+      ["an unset variable", "echo a${NOPE}b", "ab\n"],
+      ["after an assignment", "FOO=1; echo ${FOO}", "1\n"],
+      ["in an assignment value", "X=${FOO}x; export Y=${FOO}y; echo $X $Y", "givenx giveny\n"],
+      ["as the command name", "CMD=echo; ${CMD} hi", "hi\n"],
+      ["in a conditional expression", "[[ ${FOO} == given ]] && echo yes", "yes\n"],
+      ["before a brace expansion", "echo ${FOO}{a,b}", "givena givenb\n"],
+      ["in a command substitution", "echo $(echo ${FOO}) `echo ${FOO}`", "given given\n"],
+    ])("${NAME} %s", async (_name, script, stdout) => {
+      expect(await run(script, env)).toEqual(prints(stdout));
+    });
+
+    test("${NAME} before a glob and as a redirect target", async () => {
+      using dir = tempDir("shell-braced-param", { "given.txt": "", "given.md": "" });
+      const script = "echo ${FOO}.*; echo hi > ${OUT}; cat ${OUT:-nope}";
+      const { stdout, ...rest } = await run(script, { ...env, OUT: "out.txt" }, String(dir));
+      expect({ stdout: stdout.trim().split(/\s/).sort(), ...rest }).toEqual({
+        stdout: ["given.md", "given.txt", "hi"],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test.each([
+      ["a set variable", "echo ${FOO:-d}", "given\n"],
+      ["an empty variable", "echo ${EMPTY:-d}", "d\n"],
+      ["an unset variable", "echo ${NOPE:-d}", "d\n"],
+      ["a variable that the script sets", "X=1; echo ${X:-d}; X=; echo ${X:-d}", "1\nd\n"],
+      ["before and after text", "echo a${NOPE:-d}b${FOO:-d}c", "adbgivenc\n"],
+      ["in an assignment value", "X=a${NOPE:-d}; export Y=${NOPE:-e}; echo $X $Y", "ad e\n"],
+      ["in a conditional expression", "[[ ${NOPE:-v} == v ]] && echo yes", "yes\n"],
+      ["a variable in the word", "echo ${NOPE:-$BAR} ${NOPE:-${BAR}} ${NOPE:-a${BAR}c}", "bee bee abeec\n"],
+      ["a form in the word", "echo ${NOPE:-${ALSO:-deep}} ${NOPE:-${FOO:-deep}}", "deep given\n"],
+      ["a command substitution in the word", "echo ${NOPE:-$(echo sub)} ${NOPE:-`echo tick`}", "sub tick\n"],
+      ["the first `}` ends the form", "echo ${NOPE:-a}b}", "ab}\n"],
+      ["a quoted `}` in the word", "echo ${NOPE:-\"q }\"} ${NOPE:-'s }'} ${NOPE:-e\\}}", "q } s } e}\n"],
+      ["a quoted `}` in a quoted form", 'echo "${NOPE:-"q }"}" "${NOPE:-a\\}b}"', "q } a}b\n"],
+      ["an operator in the word is text", "echo ${NOPE:-a; echo second | cat > file}", "a; echo second | cat > file\n"],
+      ["a glob or a brace list in the word is text", "echo ${NOPE:-*} ${NOPE:-a,b} {${NOPE:-x,y},z}", "* a,b x,y z\n"],
+      [
+        "a tilde in the word",
+        'echo ${NOPE:-~} ${NOPE:-~/x} ${NOPE:-~bob} "${NOPE:-~}" a${NOPE:-~}',
+        "/h /h/x ~bob ~ a/h\n",
+      ],
+      ["a backslash before a newline in the word", "echo ${NOPE:-a\\\nb}", "ab\n"],
+    ])("${NAME:-word}: %s", async (_name, script, stdout) => {
+      expect(await run(script, env)).toEqual(prints(stdout));
+    });
+
+    test("${NAME:-word} runs a command substitution in the word only for an unset or empty variable", async () => {
+      using dir = tempDir("shell-braced-param-lazy", {});
+      const script = "echo ${VAR:-$(touch ran; echo d)}; ls";
+      expect(await run(script, { VAR: "set" }, String(dir))).toEqual(prints("set\n"));
+      expect(await run(script, { VAR: "" }, String(dir))).toEqual(prints("d\nran\n"));
+    });
+
+    test("${NAME:-word} gives one argument, as $NAME does", async () => {
+      const argv = `${$.escape(BUN)} -e 'console.log(JSON.stringify(process.argv.slice(1)))'`;
+      // An unquoted word with a space is not split, and an empty expansion gives an argument only for `""`.
+      const args =
+        '${NOPE:-a b} "${NOPE:-c d}" ${SPACED:-x} ${NOPE:-} "${NOPE:-}" ${NOPE:-""} ${NOPE:-$(echo e f)} end';
+      expect(await run(`${argv} ${args}`, { SPACED: "g h" })).toEqual(
+        prints(JSON.stringify(["a b", "c d", "g h", "", "e", "f", "end"]) + "\n"),
+      );
+    });
+
+    // Bun Shell reads these forms as it did before: the `$` is text.
+    test.each([
+      ["single quotes", "echo '${FOO}' '${FOO:-d}'", "${FOO} ${FOO:-d}\n"],
+      ["an escaped `$`", 'echo \\${FOO} "\\${FOO:-d}"', "${FOO} ${FOO:-d}\n"],
+      [
+        "other operators",
+        "echo ${NOPE:=w} ${NOPE-w} ${FOO:+w} ${NOPE:?w}",
+        "${NOPE:=w} ${NOPE-w} ${FOO:+w} ${NOPE:?w}\n",
+      ],
+      ["other forms", 'echo ${#FOO} ${FOO%n} ${10} "${}" ${FOO.bar}', "${#FOO} ${FOO%n} ${10} ${} ${FOO.bar}\n"],
+      ["a ${NAME:- with no `}`", "echo ${FOO} ${NOPE:-d", "given ${NOPE:-d\n"],
+      ["a ${NAME:- with no `}` in a command substitution", "echo $(echo ${NOPE:-d)", "${NOPE:-d\n"],
+    ])("stays text: %s", async (_name, script, stdout) => {
+      expect(await run(script, env)).toEqual(prints(stdout));
+    });
+
+    test("a `)` in the word is text, so a command substitution can be left open", async () => {
+      expect(await run("echo $(echo ${NOPE:-a)b})")).toEqual(prints("a)b\n"));
+      expect(() => $`${{ raw: "echo $(echo ${NOPE:-d) }" }}`).toThrow("Unclosed command substitution");
+    });
+
+    test("an interpolated string is data", async () => {
+      const shell = (tag: ReturnType<typeof $>) => tag.env({ ...bunEnv, ...env }).text();
+      expect(await shell($`echo ${"${FOO}"} ${"${NOPE:-d}"}`)).toBe("${FOO} ${NOPE:-d}\n");
+      // It cannot complete a form that the script text opens.
+      expect(await shell($`echo ${{ raw: "${" }}${"FOO"}}`)).toBe("${FOO}\n");
+      expect(await shell($`echo ${{ raw: "${FO" }}${"O"}}`)).toBe("${FOO}\n");
+      expect(await shell($`echo ${{ raw: "${NOPE:" }}${"-d"}}`)).toBe("${NOPE:-d}\n");
+      // In a word it is text of the word.
+      expect(await shell($`echo ${{ raw: "${NOPE:-" }}${"a }; $FOO $(b)"}}`)).toBe("a }; $FOO $(b)\n");
+      expect(await shell($`echo ${{ raw: "${FOO:-" }}${"a }"}}`)).toBe("given\n");
+    });
+  });
+
   describe("cd & pwd", () => {
     test("cd", async () => {
       const { stdout } = await $`cd ${temp_dir} && ls`;

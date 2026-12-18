@@ -358,11 +358,14 @@ export function runSetupFunction(
     buildId: $bindgen("bundler_plugin.bind.ts", "buildId"),
     pluginDataIndex: $bindgen("bundler_plugin.bind.ts", "pluginDataIndex"),
     placePluginData: $bindgen("bundler_plugin.bind.ts", "placePluginData"),
-    isForDevServer: $bindgen("bundler_plugin.bind.ts", "isForDevServer"),
   });
-  this.loadPluginData ??= id => {
+  this.loadPluginData ??= (id, isLastUse) => {
     const index = bindings.pluginDataIndex(self, id);
-    return $isUndefinedOrNull(index) ? undefined : self.pluginData?.$get(bindings.buildId(self, id)!)?.[index];
+    if ($isUndefinedOrNull(index)) return;
+    const values = self.pluginData?.$get(bindings.buildId(self, id)!);
+    const value = values?.[index];
+    if (values && isLastUse) values[index] = undefined;
+    return value;
   };
   this.storePluginData ??= (id, value) => {
     const buildId = bindings.buildId(self, id);
@@ -721,7 +724,6 @@ export function runOnResolvePlugins(
   kindId: number,
   graph: $Node.BundlerPlugin.Graph,
 ) {
-  const isServerSide = graph !== 0;
   const request: $Node.BundlerPlugin.ResolveRequest = {
     path: specifier,
     importer,
@@ -755,15 +757,12 @@ export function runOnResolvePlugins(
           `onResolve() returned the namespace "${namespace}", but no onLoad() callback handles that namespace`,
         );
       }
-      if (pluginData !== undefined) this.storePluginData(internalID, pluginData);
-      if ((suffix || pluginData !== undefined) && this.bindings.isForDevServer(this, internalID)) {
-        const key = `${isServerSide}:${namespace}:${path}`;
-        if (suffix) {
-          (this.modulesWithSuffix ??= new Set()).$add(key);
-        } else if (namespace === "file" || this.modulesWithSuffix?.$has(key)) {
-          // A file that was saved together with its importer is not loaded again for this import.
-          (this.lastPluginData ??= new Map()).$set(key, pluginData);
-        }
+      if (pluginData !== undefined) {
+        this.storePluginData(internalID, pluginData);
+        (this.dataForOnLoad ??= new Map()).$set(
+          `${namespace}:${path}${suffix}${JSON.stringify(request.with ?? {})}`,
+          pluginData,
+        );
       }
     }
     this.onResolveAsync(internalID, path, namespace, external, !sideEffects, suffix);
@@ -811,20 +810,7 @@ export function runOnLoadPlugins(
       this.lastAttributes?.$delete(moduleKey);
     }
 
-    let pluginData = this.pluginData && this.loadPluginData(internalID);
-    if (this.bindings.isForDevServer(this, internalID)) {
-      const last = (this.lastPluginData ??= new Map());
-      const key = `${isServerSide}:${namespace}:${path}`;
-      if (attributesOfImport) {
-        const hasSuffix = this.modulesWithSuffix?.$has(key);
-        if (pluginData === undefined && hasSuffix) pluginData = last.$get(key);
-        // A plugin can make up new virtual modules for each save.
-        if (namespace === "file" || hasSuffix) last.$set(key, pluginData);
-      } else if (pluginData === undefined) {
-        // A style sheet that the server imports is loaded again for the browser.
-        pluginData = last.$get(last.$has(key) ? key : `${!isServerSide}:${namespace}:${path}`);
-      }
-    }
+    const dataOfImport = attributesOfImport && this.pluginData ? this.loadPluginData(internalID, true) : undefined;
 
     // Imports with and without such a type share this load, and any of them can come first.
     const { type } = attributes;
@@ -855,7 +841,10 @@ export function runOnLoadPlugins(
           defer: generateDefer,
           side: isServerSide ? "server" : "client",
           suffix,
-          pluginData,
+          pluginData:
+            dataOfImport !== undefined
+              ? dataOfImport
+              : this.dataForOnLoad?.$get(moduleKey + JSON.stringify(attributes)),
         } as $Node.BundlerPlugin.OnLoadArgs;
         var result = callback(Object.defineProperty(args, "with", withProperty));
 

@@ -1,14 +1,10 @@
 //! `pluginData` goes from an `onResolve` result to `onLoad`, and from an `onLoad` result to the `onResolve` of each import.
 
-use bun_ast::{Loader, LoaderHashTable};
 use bun_collections::StringHashMap;
 use bun_resolver::PluginData;
-use bun_resolver::fs::PathResolverExt as _;
 use bun_threading::Guarded;
 
-use crate::bundle_v2::api::JSBundler::{
-    Load, LoadOwner, Resolve, ResolveOwner, ResolveValue, With,
-};
+use crate::bundle_v2::api::JSBundler::{Load, LoadOwner, Resolve, ResolveOwner, ResolveValue};
 
 #[derive(Default)]
 pub struct PluginDataSlots {
@@ -17,8 +13,6 @@ pub struct PluginDataSlots {
     /// By what tells modules apart. A module is loaded for the first answer that names it.
     first_answers: Guarded<StringHashMap<PluginData>>,
     /// By path. `--aot` has no parse task to carry the data, and loads each path once.
-    /// The one task of a page can be that of an import with a suffix, which has none.
-    resolved: Guarded<StringHashMap<PluginData>>,
     loaded: Guarded<StringHashMap<PluginData>>,
 }
 
@@ -29,37 +23,28 @@ fn key(namespace: &[u8], path: &[u8]) -> Vec<u8> {
     }
 }
 
-fn append_attributes(key: &mut Vec<u8>, with: &With) {
-    for text in with.iter().flat_map(|(name, value)| [name, value]) {
-        key.push(0);
-        key.extend_from_slice(text);
-    }
-}
-
 impl PluginDataSlots {
     pub fn take_free(&self) -> Option<PluginData> {
         self.free.lock().take()
     }
 
     /// Runs on the plugins' thread, which can be thousands of answers ahead of the bundle thread.
-    pub(crate) fn add_resolve(&self, resolve: &mut Resolve, loaders: &LoaderHashTable) {
+    pub(crate) fn add_resolve(&self, resolve: &mut Resolve) {
         let (Some(data), ResolveValue::Success(answer)) = (resolve.returned_data, &resolve.value)
         else {
             return;
         };
-        let mut key = key(&answer.namespace, &answer.path);
         if !matches!(resolve.owner, ResolveOwner::Bundle) {
-            let unused = match answer.suffix.is_empty() {
-                true => self.resolved.lock().fetch_put(&key, data),
-                false => Some(data),
-            };
-            *self.free.lock() = unused;
+            *self.free.lock() = Some(data);
             return;
         }
 
         let record = &resolve.import_record;
-        append_attributes(&mut key, &record.with);
-        let page_key_len = key.len();
+        let mut key = key(&answer.namespace, &answer.path);
+        for text in record.with.iter().flat_map(|(name, value)| [name, value]) {
+            key.push(0);
+            key.extend_from_slice(text);
+        }
         key.extend_from_slice(&[0, record.original_target as u8, record.kind as u8]);
         key.extend_from_slice(&answer.suffix);
         let mut first_answers = self.first_answers.lock();
@@ -67,11 +52,6 @@ impl PluginDataSlots {
             Some(&first) => *self.free.lock() = resolve.returned_data.replace(first),
             None => {
                 first_answers.put(&key, data);
-                if answer.suffix.is_empty()
-                    && bun_paths::fs::Path::init(&answer.path).loader(loaders) == Some(Loader::Html)
-                {
-                    self.resolved.lock().put(&key[..page_key_len], data);
-                }
             }
         }
     }
@@ -103,17 +83,10 @@ impl Resolve<'_> {
 }
 
 impl Load<'_> {
-    pub fn plugin_data(&self, slots: &PluginDataSlots) -> Option<PluginData> {
-        if let LoadOwner::Bundle(task) = &self.owner
-            && (task.plugin_data.is_some() || self.path_loader != Some(Loader::Html))
-        {
-            return task.plugin_data;
+    pub fn plugin_data(&self) -> Option<PluginData> {
+        match &self.owner {
+            LoadOwner::Bundle(task) => task.plugin_data,
+            LoadOwner::Waiter { .. } => None,
         }
-        let path = self.owner.path();
-        let mut key = key(path.namespace, path.text);
-        if matches!(self.owner, LoadOwner::Bundle(_)) {
-            append_attributes(&mut key, &self.owner.with().unwrap_or_default());
-        }
-        slots.resolved.lock().get(&key[..]).copied()
     }
 }

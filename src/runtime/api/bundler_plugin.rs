@@ -184,7 +184,7 @@ pub(crate) fn suffix(plugin: JsLocal<'_>, id: u64) -> Vec<u8> {
 pub(crate) fn plugin_data_index(plugin: JsLocal<'_>, id: u64) -> Option<u32> {
     let PluginData(index) = with_request(plugin, id, |request| match request {
         Request::Resolve(it) => it.plugin_data(&bv2_ref(it.bv2).plugin_data),
-        Request::Load(it) => it.plugin_data(&bv2_ref(it.bv2).plugin_data),
+        Request::Load(it) => it.plugin_data(),
     })??;
     Some(index)
 }
@@ -200,13 +200,6 @@ pub(crate) fn place_plugin_data(plugin: JsLocal<'_>, id: u64, end: u32) -> u32 {
         data.0
     })
     .unwrap_or(end)
-}
-
-pub(crate) fn is_for_dev_server(plugin: JsLocal<'_>, id: u64) -> bool {
-    with_request(plugin, id, |request| {
-        request.bundle().transpiler.options.has_dev_server
-    })
-    .unwrap_or_default()
 }
 
 /// Bake runs one bundle at a time.

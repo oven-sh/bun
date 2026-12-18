@@ -774,13 +774,11 @@ declare namespace $Node {
     dispose: ((running?: PromiseLike<unknown>[]) => void) | undefined;
     /** By module. The dev server loads a changed file again without an import. */
     lastAttributes: Map<string, Record<string, string>> | undefined;
-    /** As `lastAttributes`, by side and module. Only in the dev server. */
-    lastPluginData: Map<string, unknown> | undefined;
-    /** Keys of `lastPluginData`. An import with a suffix loads the plain module again, which keeps its data. */
-    modulesWithSuffix: Set<string> | undefined;
+    /** The latest `pluginData` by module, for a load that no import brings any to, as after a save. */
+    dataForOnLoad: Map<string, unknown> | undefined;
     bindings: Pick<
       $Bindgen.Exports["bundler_plugin.bind.ts"],
-      "importAttributes" | "suffix" | "buildId" | "pluginDataIndex" | "placePluginData" | "isForDevServer"
+      "importAttributes" | "suffix" | "buildId" | "pluginDataIndex" | "placePluginData"
     >;
     /** By graph: the importer or the loaded file of each request without an answer. */
     pendingRequests: Map<number, string>[];
@@ -788,7 +786,7 @@ declare namespace $Node {
     runRequest(id: number, graph: BundlerPlugin.Graph, file: string, answer: () => Promise<unknown> | void): void;
     /** What the callbacks returned, by build. The bundler carries the index to the request that gets the value. */
     pluginData: Map<number, unknown[]> | undefined;
-    loadPluginData(id: number): unknown;
+    loadPluginData(id: number, isLastUse?: boolean): unknown;
     storePluginData(id: number, value: unknown): void;
     /** Stops at the first callback that sets `resolved` or adds an error to `messages`. */
     runOnResolveCallbacks(request: BundlerPlugin.ResolveRequest): Promise<void>;

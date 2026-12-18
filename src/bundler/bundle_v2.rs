@@ -101,8 +101,6 @@ pub struct BundleV2<'a> {
 
     pub(crate) imports_of_copies: Vec<crate::scanned_imports::ImportOfCopy>,
 
-    /// By source index. A "use client" file is loaded a second time.
-    data_of_on_resolve: bun_hash::FxHashMap<u32, bun_resolver::PluginData>,
     /// By source index.
     data_of_on_load: bun_hash::FxHashMap<u32, bun_resolver::PluginData>,
     pub plugin_data: crate::plugin_data::PluginDataSlots,
@@ -1297,7 +1295,7 @@ pub mod bv2_impl {
             /// Task driving an onLoad plugin invocation for one source file.
             pub struct Load<'a> {
                 pub bv2: *mut BundleV2<'static>,
-                pub(crate) path_loader: Option<Loader>,
+                path_loader: Option<Loader>,
                 pub value: LoadValue,
                 /// As `Resolve::messages`.
                 pub messages: Vec<bun_ast::Msg>,
@@ -2929,7 +2927,6 @@ pub mod bv2_impl {
                 resolve_dirs_from_plugins: ArrayHashMap::new(),
                 globs_at_plugins: Vec::new(),
                 imports_of_copies: Vec::new(),
-                data_of_on_resolve: Default::default(),
                 data_of_on_load: Default::default(),
                 plugin_data: Default::default(),
                 free_list: Vec::new(),
@@ -3811,7 +3808,6 @@ pub mod bv2_impl {
             // back into `input_files`, so dropping `pretty` would surface the
             // absolute path as the dev-server module key).
             let task_path = source.path;
-            let plugin_data = self.data_of_on_resolve.get(&source.index.0).copied();
             let contents: &'a [u8] = match &source.contents {
                 std::borrow::Cow::Borrowed(contents) => contents,
                 std::borrow::Cow::Owned(contents) => self.arena().alloc_slice_copy(contents),
@@ -3830,7 +3826,6 @@ pub mod bv2_impl {
             let task = Box::new(ParseTask {
                 ctx: Some(bun_ptr::ParentRef::from_ref_mut(self)),
                 path: task_path,
-                plugin_data,
                 contents_or_fd: parse_task::ContentsOrFd::Contents(contents),
                 side_effects: bun_ast::SideEffects::HasSideEffects,
                 jsx,
@@ -4515,8 +4510,7 @@ pub mod bv2_impl {
             {
                 resolve.value = jsc_api::JSBundler::ResolveValue::Err(error);
             }
-            self.plugin_data
-                .add_resolve(&mut resolve, &self.transpiler.options.loaders);
+            self.plugin_data.add_resolve(&mut resolve);
             if let jsc_api::JSBundler::ResolveOwner::Waiter(waiter) = resolve.owner {
                 // SAFETY: as in `on_load_async`.
                 unsafe { waiter.as_ref() }
@@ -4579,9 +4573,6 @@ pub mod bv2_impl {
                 unreachable!("`on_load_async` answers a waiter");
             };
             let (source_index, path) = (parse_task.source_index, parse_task.path);
-            if let Some(data) = parse_task.plugin_data {
-                this.data_of_on_resolve.insert(source_index.get(), data);
-            }
             if load.reads_attributes {
                 this.graph.input_files.items_flags_mut()[source_index.get() as usize]
                     .insert(crate::Graph::InputFileFlags::DEPENDS_ON_ATTRIBUTES);

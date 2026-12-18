@@ -1107,7 +1107,7 @@ These modules keep state that all threads share, and don't synchronize all of it
 
 Any thread can call `expect()`, but only the main thread knows which test is running. On another thread, `expect.assertions()`, `onTestFinished()` and snapshot matchers throw, `expect.getState()` has no `currentTestName`, and an `expect()` doesn't count toward `expect.assertions()` or `expect.hasAssertions()`. Get the result with `asyncJoin()`, and check it on the main thread.
 
-While the main thread has fake timers, other threads see the fake `Date`. Their timers, `performance.now()` and `process.hrtime()` stay real.
+While the main thread has fake timers, other threads see the fake `Date`. Their timers, `performance.now()` and `process.hrtime()` stay real. So on those threads `isFakeTimers()` returns `false`, and `vi.waitFor()`, `vi.waitUntil()` and `expect.poll()` don't advance the fake clock.
 
 ### Socket.IO and `ws`
 

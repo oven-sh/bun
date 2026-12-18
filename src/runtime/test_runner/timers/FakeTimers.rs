@@ -1412,11 +1412,13 @@ fn loop_limit_error(global: &JSGlobalObject, limit: u32) -> JsResult<JSValue> {
 
 const NOT_ACTIVE_MESSAGE: core::fmt::Arguments<'static> =
     format_args!("Fake timers are not active. Call useFakeTimers() first.");
+const NOT_ON_MAIN_THREAD_MESSAGE: &str = "Fake timers can only be used on the main thread";
 
 fn error_unless_fake_timers(global: &JSGlobalObject) -> JsResult<()> {
     if is_active() {
         return Ok(());
     }
+    error_if_on_spawned_thread(global)?;
     Err(global.throw(NOT_ACTIVE_MESSAGE))
 }
 
@@ -1459,7 +1461,7 @@ fn error_if_on_spawned_thread(global: &JSGlobalObject) -> JsResult<()> {
     if global.bun_vm().is_js_thread() {
         return Err(bun_jsc::js_threads::throw_concurrent_access_error(
             global,
-            "Fake timers can only be used on the main thread",
+            NOT_ON_MAIN_THREAD_MESSAGE,
         ));
     }
     Ok(())
@@ -1570,7 +1572,6 @@ pub(crate) fn advance_timers_to_next_timer(
     this_value: JsLocal<'_>,
     steps: Option<f64>,
 ) -> JsResult<JSValue> {
-    error_if_on_spawned_thread(cx.global())?;
     let global = cx.global();
     error_unless_fake_timers(global)?;
     let steps = steps_argument(global, steps, "advanceTimersToNextTimer")?;
@@ -1583,7 +1584,6 @@ pub(crate) fn advance_timers_by_time(
     this_value: JsLocal<'_>,
     milliseconds: f64,
 ) -> JsResult<JSValue> {
-    error_if_on_spawned_thread(cx.global())?;
     let global = cx.global();
     error_unless_fake_timers(global)?;
     let ms = milliseconds_argument(global, milliseconds, "advanceTimersByTime")?;
@@ -1624,7 +1624,6 @@ pub(crate) fn advance_timers_to_next_frame(
     cx: &mut JsScope<'_>,
     this_value: JsLocal<'_>,
 ) -> JsResult<JSValue> {
-    error_if_on_spawned_thread(cx.global())?;
     let global = cx.global();
     error_unless_fake_timers(global)?;
     let now_ms = timer_all().fake_timers.now().ms_unsigned();
@@ -1636,21 +1635,18 @@ pub(crate) fn run_only_pending_timers(
     cx: &mut JsScope<'_>,
     this_value: JsLocal<'_>,
 ) -> JsResult<JSValue> {
-    error_if_on_spawned_thread(cx.global())?;
     let global = cx.global();
     error_unless_fake_timers(global)?;
     rethrow(global, this_value, FakeTimers::run_only_pending(global))
 }
 
 pub(crate) fn run_all_timers(cx: &mut JsScope<'_>, this_value: JsLocal<'_>) -> JsResult<JSValue> {
-    error_if_on_spawned_thread(cx.global())?;
     let global = cx.global();
     error_unless_fake_timers(global)?;
     rethrow(global, this_value, FakeTimers::run_all(global))
 }
 
 pub(crate) fn run_all_ticks(cx: &mut JsScope<'_>, this_value: JsLocal<'_>) -> JsResult<JSValue> {
-    error_if_on_spawned_thread(cx.global())?;
     let global = cx.global();
     error_unless_fake_timers(global)?;
     let ran = FakeTimers::run_ticks(global).map(|()| JSValue::ZERO);
@@ -1662,7 +1658,6 @@ pub(crate) fn run_all_immediates(
     cx: &mut JsScope<'_>,
     this_value: JsLocal<'_>,
 ) -> JsResult<JSValue> {
-    error_if_on_spawned_thread(cx.global())?;
     let global = cx.global();
     error_unless_fake_timers(global)?;
     let ran = FakeTimers::run_all_immediates(global).map_err(Stop::Vm);
@@ -1791,6 +1786,9 @@ pub(crate) fn set_timer_tick_mode(
 }
 
 pub(crate) fn get_timer_count<'a>(heap: &JsHeap<'a>) -> bindgen::Result<'a, usize> {
+    if VirtualMachine::get().is_js_thread() {
+        return Err(heap.concurrent_access_error(NOT_ON_MAIN_THREAD_MESSAGE));
+    }
     if !is_active() {
         return Err(heap.error(NOT_ACTIVE_MESSAGE));
     }

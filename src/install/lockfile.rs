@@ -605,39 +605,66 @@ impl Lockfile {
     /// if two names in the lockfile have the same hash.
     pub(crate) fn has_distinct_name_hashes(&self, log: &bun_ast::Log) -> bool {
         let buf = self.buffers.string_bytes.as_slice();
-        let mut names: BunHashMap<PackageNameHash, SemverString, IdentityContext<PackageNameHash>> =
-            BunHashMap::default();
-        let mut is_distinct = |name: SemverString| {
-            let name_hash = Semver::string::Builder::string_hash(name.slice(buf));
-            let first = *names.entry(name_hash).or_insert(name);
-            if first.eql(name, buf, buf) {
-                return true;
+        let names = self.packages.items_name();
+        let is_same = |first: SemverString, name: SemverString| {
+            let is_same = first.eql(name, buf, buf);
+            if !is_same {
+                log.add_error_fmt(
+                    None,
+                    bun_ast::Loc::EMPTY,
+                    format_args!(
+                        "\"{}\" and \"{}\" can't be in the same lockfile, because their names have the same hash",
+                        bun_core::fmt::escape_control_chars(first.slice(buf)),
+                        bun_core::fmt::escape_control_chars(name.slice(buf)),
+                    ),
+                );
             }
-            log.add_error_fmt(
-                None,
-                bun_ast::Loc::EMPTY,
-                format_args!(
-                    "\"{}\" and \"{}\" can't be in the same lockfile, because their names have the same hash",
-                    bun_core::fmt::escape_control_chars(first.slice(buf)),
-                    bun_core::fmt::escape_control_chars(name.slice(buf)),
-                ),
-            );
-            false
+            is_same
         };
-        if !(self.packages.items_name().iter()).all(|&name| is_distinct(name)) {
+        if !self.package_index.values().all(|entry| {
+            let ids = entry.as_slice();
+            (ids.iter().skip(1)).all(|&id| is_same(names[ids[0]], names[id]))
+        }) {
             return false;
         }
+
+        let mut names_without_package: BunHashMap<
+            PackageNameHash,
+            SemverString,
+            IdentityContext<PackageNameHash>,
+        > = BunHashMap::default();
+        let mut is_distinct = |name: SemverString, name_hash: PackageNameHash| {
+            // The packages with this hash all have the same name, as checked above.
+            let first = match self.packages_named(name_hash).first() {
+                Some(&id) => names[id],
+                None => *names_without_package.entry(name_hash).or_insert(name),
+            };
+            is_same(first, name)
+        };
+        let mut has_distinct_names = |dependency: &Dependency, package: OptionalPackageID| {
+            let is_resolved_name = |name: SemverString| {
+                (package.within(names)).is_some_and(|id| names[id].eql(name, buf, buf))
+            };
+            let name = dependency.name;
+            let package_name = match &dependency.version.value {
+                dependency::Value::Npm(npm) => npm.name,
+                dependency::Value::DistTag(dist_tag) => dist_tag.name,
+                _ => name,
+            };
+            // bun.lockb can have the hash of a dependency's name without the name.
+            (is_resolved_name(name) || name.is_empty() || is_distinct(name, dependency.name_hash))
+                && (package_name.eql(name, buf, buf)
+                    || is_resolved_name(package_name)
+                    || is_distinct(
+                        package_name,
+                        Semver::string::Builder::string_hash(package_name.slice(buf)),
+                    ))
+        };
         (self.buffers.dependencies.iter())
-            .chain(self.overrides.values())
-            .all(|dependency| {
-                let package_name = match &dependency.version.value {
-                    dependency::Value::Npm(npm) => npm.name,
-                    dependency::Value::DistTag(dist_tag) => dist_tag.name,
-                    _ => dependency.name,
-                };
-                is_distinct(dependency.name)
-                    && (package_name.eql(dependency.name, buf, buf) || is_distinct(package_name))
-            })
+            .zip(self.buffers.resolutions.iter())
+            .all(|(dependency, &package)| has_distinct_names(dependency, package))
+            && (self.overrides.values())
+                .all(|dependency| has_distinct_names(dependency, OptionalPackageID::NONE))
     }
 
     fn read_from_dir(

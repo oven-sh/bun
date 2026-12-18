@@ -275,30 +275,37 @@ impl WorkAhead {
     }
 }
 
-/// Stores a stream's copy of an input that `can_be_freed_while_pinned`.
+/// A stream's copy of an input that `can_be_freed_while_pinned`, until all of it is read.
+/// `processCallback` resends the view with a growing `in_off`, and by then it can be detached.
 /// Empty when the stream has no copy.
 #[derive(Default)]
 struct InputCopy {
     bytes: Vec<u8>,
-    /// The copied view's address and length.
-    from: (usize, usize),
+    /// Only compared.
+    view: usize,
+    /// The length of the end of `bytes` that is yet to be read. 0 while a write has it.
+    rest: usize,
 }
 
 impl InputCopy {
-    /// `processCallback` resends one view with a growing `in_off`, so all of it is copied, once.
-    fn fill(&mut self, global: &JSGlobalObject, view: &[u8]) -> JsResult<()> {
-        let from = (view.as_ptr().addr(), view.len());
-        if self.from != from {
-            self.from = (0, 0);
-            self.bytes.clear();
-            self.bytes
-                .try_reserve_exact(view.len())
-                .map_err(|_| global.throw_out_of_memory())?;
-            self.bytes.extend_from_slice(view);
-            self.from = from;
-            global.vm().report_extra_memory(self.bytes.len());
-        }
-        Ok(())
+    fn new(global: &JSGlobalObject, view: &ArrayBuffer) -> JsResult<Self> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(view.byte_len)
+            .map_err(|_| global.throw_out_of_memory())?;
+        bytes.extend_from_slice(view.byte_slice());
+        global.vm().report_extra_memory(bytes.len());
+        Ok(Self {
+            bytes,
+            view: view.value.encoded(),
+            rest: 0,
+        })
+    }
+
+    fn has_rest(&self, view: JSValue, range: &Range<usize>) -> bool {
+        self.rest != 0
+            && (self.rest, self.bytes.len()) == (range.len(), range.end)
+            && self.view == view.encoded()
     }
 }
 
@@ -558,10 +565,19 @@ impl PendingBuffers {
                 out,
             });
         }
+        if input_copy.rest != 0 {
+            if input_copy.has_rest(in_js, &in_range) {
+                return Ok(Self {
+                    input: PendingInput::Copied(in_range),
+                    out,
+                });
+            }
+            *input_copy = InputCopy::default();
+        }
         let mut in_buf = pin(in_js)?;
         // The pool thread reads the input later: it gets a copy if the pin can't keep the bytes mapped.
         let input = if in_buf.can_be_freed_while_pinned() {
-            input_copy.fill(global, in_buf.byte_slice())?;
+            *input_copy = InputCopy::new(global, &in_buf)?;
             PendingInput::Copied(in_range)
         } else {
             in_buf.narrow(in_range.start, in_range.len());
@@ -644,9 +660,12 @@ impl<T: CompressionStreamImpl> JobContext for PendingWrite<T> {
         T::pending_input_set_cached(this_value, global, JSValue::ZERO);
         T::pending_output_set_cached(this_value, global, JSValue::ZERO);
 
-        // The copy is only read again if some input is unconsumed, because JS then resends it.
-        if let Ok([_, 0]) = result {
-            stream.input_copy = InputCopy::default();
+        if !stream.input_copy.bytes.is_empty() {
+            // JS resends what is left of the input if the output is full.
+            match result {
+                Ok([0, rest]) if rest != 0 => stream.input_copy.rest = rest,
+                _ => stream.input_copy = InputCopy::default(),
+            }
         }
         this.stream().set(Some(stream));
 
@@ -838,6 +857,14 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
         Ok(stream)
     }
 
+    #[cold]
+    fn has_rest_of_input(&self, view: JSValue, range: &Range<usize>) -> bool {
+        let stream = self.stream().take();
+        let has_rest = (stream.as_ref()).is_some_and(|it| it.input_copy.has_rest(view, range));
+        self.stream().set(stream);
+        has_rest
+    }
+
     fn throw_unless_idle(&self, global_this: &JSGlobalObject) -> JsResult<()> {
         self.borrow_idle_stream(global_this).map(drop)
     }
@@ -904,7 +931,10 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
                     .throw());
             }
             let (in_off, in_len) = (usize_from_js(in_off), usize_from_js(in_len));
-            if in_buf.byte_len < in_off + in_len {
+            if in_len != 0
+                && in_buf.byte_len < in_off + in_len
+                && !self.has_rest_of_input(in_js, &(in_off..in_off + in_len))
+            {
                 return Err(global_this
                     .err(
                         ErrorCode::OUT_OF_RANGE,
@@ -1215,7 +1245,6 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
             );
         };
         let result = stream.context.reset(stream.ahead.unseen());
-        stream.input_copy = InputCopy::default();
         if result.is_ok() {
             stream.forget_writes();
         }

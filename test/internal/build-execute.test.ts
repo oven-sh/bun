@@ -4,7 +4,7 @@
  * notes in `ran` that it started. Commands that have to overlap wait for each other's files, never for time.
  */
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, nodeExeAtLeast, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, nodeExeAtLeast, tempDir } from "harness";
 import {
   appendFileSync,
   existsSync,
@@ -1088,6 +1088,58 @@ describe.concurrent("how commands run", () => {
       exitCode: 143,
     });
   });
+
+  /** A perl that blocks every signal, says "started", and then waits, asleep or not, until `signal` is pending. */
+  const blocksSignals = (signal: string, asleep: boolean, then: string) =>
+    `exec perl -e '${`
+      use POSIX;
+      my ($all, $old, $pending) = map { POSIX::SigSet->new } 1 .. 3;
+      $all->fillset;
+      sigprocmask(SIG_BLOCK, $all, $old);
+      syswrite STDOUT, "started\\n";
+      do { ${asleep ? "select(undef, undef, undef, 0.01);" : ""} sigpending($pending) }
+        until $pending->ismember(${signal}) || !-f "ran";
+      ${then}
+      sigprocmask(SIG_SETMASK, $old);
+      sleep 1 while -f "ran"`.replaceAll("$", () => "$$")}'`;
+
+  // libc blocks every signal around its fork(). A process that is stopped there forks once it goes on: here, once
+  // what continued it has left SIGCONT pending. Like libc, it does not sleep in there.
+  test.skipIf(!isLinux || !Bun.which("perl"))(
+    "a signal reaches the child of a fork() that was stopped with the signal blocked",
+    async () => {
+      const heard = `if (text.includes("started")) signal("SIGTERM");`;
+      expect(await signalled(blocksSignals("SIGCONT", false, "fork;"), heard)).toEqual({
+        said: "[ar] started\nbuild stopped: interrupted by SIGTERM.\nlistening: 0\n",
+        exitCode: 143,
+      });
+    },
+  );
+
+  // It is not in fork(): libc does not sleep in there. It is taken as it is, and takes the signal when it is pending.
+  test.skipIf(!isLinux || !Bun.which("perl"))(
+    "a process that sleeps with the signal blocked is not waited for",
+    async () => {
+      const heard = `if (text.includes("started")) signal("SIGTERM");`;
+      expect(await signalled(blocksSignals("SIGTERM", true, ""), heard)).toEqual({
+        said: "[ar] started\nbuild stopped: interrupted by SIGTERM.\nlistening: 0\n",
+        exitCode: 143,
+      });
+    },
+  );
+
+  // It could be in fork(), so it has the time that any process has to come to its stop. The build's clock, which
+  // stands still in these tests, here moves with each look at it.
+  test.skipIf(!isLinux || !Bun.which("perl"))(
+    "a process that runs on with the signal blocked gets it when its time is up",
+    async () => {
+      const heard = `if (text.includes("started")) { performance.now = () => (now += 500); signal("SIGTERM"); }`;
+      expect(await signalled(blocksSignals("SIGTERM", false, ""), heard)).toEqual({
+        said: "[ar] started\nbuild stopped: interrupted by SIGTERM.\nlistening: 0\n",
+        exitCode: 143,
+      });
+    },
+  );
 
   test.skipIf(isWindows)("SIGINT to the build alone stops a command that ignores it", async () => {
     const heard = `if (text.includes("started")) signal("SIGINT");`;

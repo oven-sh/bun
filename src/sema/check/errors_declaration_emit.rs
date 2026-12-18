@@ -4479,6 +4479,11 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             statement.comments = comments;
             statement.text = self.with_comments((None, hir[s].loc.end), &statement.text);
         }
+        if let StmtKind::Class(c) = kind
+            && self.expando_members.contains_key(&s)
+        {
+            self.expando_class_host(s, hir[c].name, &mut emitted);
+        }
         Some(self.create_full_expando_block(s, emitted))
     }
 
@@ -4522,6 +4527,27 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             host.push(Statement::new(StatementKind::ExportAssignment, text));
         }
         host
+    }
+
+    /// `transformExpandoHost` for a class that's a default export: "emitted as `declare class C {}` followed by
+    /// `export default C;`, like functions are". `host` is what's emitted for the statement `s`, the class last.
+    fn expando_class_host(&mut self, s: StmtId, name: Atom, host: &mut Vec<Statement>) {
+        let Some(class) = host.last_mut() else {
+            return;
+        };
+        if !class.modifiers.contains(&Flags::DEFAULT) {
+            return;
+        }
+        let flags = (class.modifiers.iter()).fold(Flags::AMBIENT, |all, &it| all | it);
+        let flags = flags - (Flags::EXPORT | Flags::DEFAULT);
+        let created = MODIFIERS.iter().filter(|it| flags.contains(it.0));
+        class.modifiers = created.map(|it| it.0).collect();
+        let parent_is_file = self.c.bound(self.file()).parent_of_stmt(s) == Parent::File;
+        self.result_has_external_module_indicator |= parent_is_file;
+        self.result_has_scope_marker = true;
+        let name = self.name(name);
+        let text = [b"export default ", name, b";"].concat();
+        host.push(Statement::new(StatementKind::ExportAssignment, text));
     }
 
     /// `createFullExpandoBlock`: `host`, which is emitted for the statement `s`, and a namespace with its assigned

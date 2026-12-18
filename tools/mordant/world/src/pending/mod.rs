@@ -490,6 +490,10 @@ impl<'r> Solver<'r> {
 
 /// Whether the function writes the variant into what it returns.
 fn returns_new_error(rules: &Rules<'_>, body: &Body) -> bool {
+    let can_hold = |it: Local| {
+        let ty = body.locals[it as usize].ty;
+        rules.world.mentions(ty, &|it| rules.failure(it).is_some())
+    };
     let (mut returned, mut queue) = (FastSet::from_iter([RETURN]), vec![RETURN]);
     while let Some(local) = queue.pop() {
         for (_, data) in body.each_block() {
@@ -503,7 +507,10 @@ fn returns_new_error(rules: &Rules<'_>, body: &Body) -> bool {
                     ) if rules.variants.get(def) == Some(variant) => {
                         return true;
                     }
-                    StmtKind::Assign(_, value) => sources.extend(value.operands()),
+                    StmtKind::Assign(_, value) => {
+                        sources.extend(value.operands().into_iter().filter_map(Operand::place));
+                        sources.extend(value.place());
+                    }
                     _ => {}
                 }
             }
@@ -515,10 +522,10 @@ fn returns_new_error(rules: &Rules<'_>, body: &Body) -> bool {
                     .resolved()
                     .is_some_and(|it| rules.takers.contains(&it))
             {
-                sources.extend(args);
+                sources.extend(args.iter().filter_map(Operand::place));
             }
-            let sources = sources.into_iter().filter_map(|it| Some(it.place()?.local));
-            queue.extend(sources.filter(|&it| returned.insert(it)));
+            let sources = sources.into_iter().map(|it| it.local);
+            queue.extend(sources.filter(|&it| can_hold(it) && returned.insert(it)));
         }
     }
     false

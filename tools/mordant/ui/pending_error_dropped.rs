@@ -77,6 +77,20 @@ fn drops_that(host: &Host, f: Item) -> Result<Item, Fault> {
     host.run(f, f)
 }
 
+fn handles_or_clones(host: &Host, f: Item, slot: &mut Option<Fault>) -> Result<Item, Fault> {
+    let fault = Fault::Raised;
+    if host.has_fault() {
+        return Err(fault.clone());
+    }
+    *slot = host.run(f, f).err();
+    Ok(f)
+}
+
+fn drops_the_clone(host: &Host, f: Item) -> Result<Item, Fault> {
+    let _ = handles_or_clones(host, f, &mut None);
+    host.run(f, f)
+}
+
 fn ping(host: &Host, n: u8) -> bool {
     n > 0 && pong(host, n - 1) && host.is_stopping()
 }
@@ -142,7 +156,7 @@ fn describe(fault: Fault) -> usize {
 
 fn names_the_fault(host: &Host, f: Item, slot: &mut Option<Fault>) -> Result<Item, Fault> {
     *slot = host.run(f, f).err();
-    if describe(Fault::Raised) == f.0 { Err(Fault::NoMemory) } else { Ok(f) }
+    if f.is_plain() { Err(Fault::NoMemory) } else { Ok(Item(describe(Fault::Raised))) }
 }
 
 fn drops_another_fault(host: &Host, f: Item) -> Result<Item, Fault> {

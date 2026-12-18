@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
 import { dirname, join, relative } from "path";
+import { readDeclarationMap } from "./declaration-map";
 
 async function bun(cwd: string, ...args: string[]) {
   await using proc = Bun.spawn({
@@ -723,5 +724,461 @@ export function join(first: string, second: string): string {
     const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out");
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     expect(readdirSync(join(String(dir), "out"))).toEqual(["index.js"]);
+  });
+});
+
+describe.concurrent("bun build --dts with declarationMap", () => {
+  const compilerOptions = { ...JSON.parse(project["tsconfig.json"]).compilerOptions, declarationMap: true };
+  const tsconfig = JSON.stringify({ compilerOptions });
+  const greeter = {
+    "tsconfig.json": tsconfig,
+    "src/index.ts": "export function greet(name: string): string {\n  return `hello ${name}`;\n}\n",
+  };
+  const greeterTypes = "export declare function greet(name: string): string;\n";
+  const filesIn = (folder: string) => readdirSync(folder, { recursive: true }).map(String).sort();
+  /** The declaration file `name` in `out`: its text, and what its map says. */
+  const mapped = (dir: string, name: string) => {
+    const path = join(dir, "out", name);
+    const { map, named, wrong } = readDeclarationMap(path);
+    return { text: readFileSync(path, "utf8"), file: map.file, sources: map.sources, named, wrong };
+  };
+
+  test.each([
+    [[], ["index.aot.ts", "index.d.ts", "index.d.ts.map", "index.js"]],
+    [["--no-bundle"], ["index.d.ts", "index.d.ts.map", "index.js"]],
+    [["--sourcemap=linked"], ["index.aot.ts", "index.d.ts", "index.d.ts.map", "index.js", "index.js.map"]],
+  ])("%j: writes a map beside the declaration file, which names it", async (flags, written) => {
+    using dir = tempDir("build-dts-map", greeter);
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts", ...flags);
+    expect(built.stderr).not.toContain("error");
+    expect(filesIn(join(String(dir), "out"))).toEqual(written);
+    const declarations = join(String(dir), "out/index.d.ts");
+    // As `tsc` writes it: the comment is the last line, and no line break follows.
+    expect(readFileSync(declarations, "utf8")).toBe(`${greeterTypes}//# sourceMappingURL=index.d.ts.map`);
+    const { map, segments, wrong } = readDeclarationMap(declarations);
+    expect(map).toEqual({
+      version: 3,
+      file: "index.d.ts",
+      sourceRoot: "",
+      sources: ["../src/index.ts"],
+      names: [],
+      mappings: expect.any(String),
+    });
+    // Each name has a segment where it starts and one where it ends. What isn't the source's has one without a
+    // source before it, so that it leads nowhere.
+    expect(segments).toEqual([
+      "0:0 -> 0:0",
+      "0:23",
+      "0:24 -> 0:16",
+      "0:29",
+      "0:30 -> 0:22",
+      "0:34",
+      "0:35",
+      "0:36 -> 0:28",
+      "0:42",
+      "0:44",
+      "0:45 -> 0:37",
+      "0:51",
+    ]);
+    expect(wrong).toEqual([]);
+    expect(built.exitCode).toBe(0);
+  });
+
+  test("without declarationMap, or with it turned off, there is no map", async () => {
+    const off = JSON.stringify({ compilerOptions: { ...compilerOptions, declarationMap: false } });
+    for (const options of [project["tsconfig.json"], off]) {
+      using dir = tempDir("build-dts-no-map", { ...greeter, "tsconfig.json": options });
+      const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+      expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      expect(filesIn(join(String(dir), "out"))).toEqual(["index.aot.ts", "index.d.ts", "index.js"]);
+      expect(readFileSync(join(String(dir), "out/index.d.ts"), "utf8")).toBe(greeterTypes);
+    }
+  });
+
+  test("mapRoot and sourceRoot do not fail the build, and the map does not depend on them", async () => {
+    const roots = { ...compilerOptions, sourceMap: true, mapRoot: "maps", sourceRoot: "sources" };
+    using dir = tempDir("build-dts-map-root", {
+      ...greeter,
+      "tsconfig.json": JSON.stringify({ compilerOptions: roots }),
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(filesIn(join(String(dir), "out"))).toEqual(["index.aot.ts", "index.d.ts", "index.d.ts.map", "index.js"]);
+    expect(mapped(String(dir), "index.d.ts")).toEqual({
+      text: `${greeterTypes}//# sourceMappingURL=index.d.ts.map`,
+      file: "index.d.ts",
+      sources: ["../src/index.ts"],
+      named: ["greet 0:24 -> 0:16", "name 0:30 -> 0:22", "string 0:36 -> 0:28", "string 0:45 -> 0:37"],
+      wrong: [],
+    });
+    expect(JSON.parse(readFileSync(join(String(dir), "out/index.d.ts.map"), "utf8")).sourceRoot).toBe("");
+  });
+
+  test("each name leads to where the source has it, after all that the build changes in the file", async () => {
+    using dir = tempDir("build-dts-map-names", {
+      "tsconfig.json": tsconfig,
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      // The build adds a line for the global, drops the import of a value, and writes the specifiers again.
+      "src/index.ts": `import { join } from "./join";
+import type { Shape as Sided } from "./shapes/shape";
+import * as shapes from "./shapes/shape";
+export type { Sided };
+/** Two of them. */
+export function over(first: string): string;
+export function over(first: number): number;
+export function over(first: any): any {
+  return join(first, first);
+}
+export { over as again };
+export interface Merged extends Sided { first: number }
+export namespace Merged {
+  export const first = 1;
+}
+export class First { constructor(readonly width: number) {} size(): Size { return this; } }
+export class Second<in out T> extends First implements Sided { sides = 2; size(): Size { return { width: 2 }; } }
+export type Options = {
+  retries: number, // how often
+  shape?: import("./shapes/shape").Shape
+  url: "http://" | \`\${string}//\${Lowercase<string>}\` // no comment starts in it
+};
+export type Either =
+  | First
+  | (Second<string> & Merged);
+export enum Color { Red, Green = "green" }
+export function make(): shapes.Shape { return { sides: 3 }; }
+make.version = "1";
+export const ünï = "é😀", after: Options = { retries: 1, url: "http://" }, inferred = { retries: 2 };
+export default make;
+`,
+      "src/join.ts": `export function join(first: any, second: any): any {\n  return [first, second];\n}\n`,
+      "src/shapes/shape.ts": `export interface Shape { sides: number }\n`,
+      "src/theme.ts": `declare global {\n  interface Size { width: number }\n}\nexport const theme = 1;\n`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const index = mapped(String(dir), "index.d.ts");
+    expect(index.text).toBe(`/// <reference path="./theme.d.ts" />
+import type { Shape as Sided } from "./shapes/shape.js";
+import * as shapes from "./shapes/shape.js";
+export type { Sided };
+/** Two of them. */
+export declare function over(first: string): string;
+export declare function over(first: number): number;
+export { over as again };
+export interface Merged extends Sided {
+    first: number;
+}
+export declare namespace Merged {
+    const first = 1;
+}
+export declare class First {
+    readonly width: number;
+    constructor(width: number);
+    size(): Size;
+}
+export declare class Second<in out T> extends First implements Sided {
+    sides: number;
+    size(): Size;
+}
+export type Options = {
+    retries: number;
+    shape?: import("./shapes/shape.js").Shape;
+    url: "http://" | \`\${string}//\${Lowercase<string>}\`;
+};
+export type Either = First | (Second<string> & Merged);
+export declare enum Color {
+    Red = 0,
+    Green = "green"
+}
+export declare function make(): shapes.Shape;
+export declare namespace make {
+    var version: string;
+}
+export declare const ünï = "\\u00E9\\uD83D\\uDE00", after: Options, inferred: {
+    retries: number;
+};
+export default make;
+//# sourceMappingURL=index.d.ts.map`);
+    expect(index.wrong).toEqual([]);
+    // \`tsc\` 6.0.2 has each of these but \`version\`, and no other name.
+    expect(index.named).toEqual([
+      // The names that an import and an export declare.
+      "Shape 1:14 -> 1:14",
+      "as 1:20 -> 1:20",
+      "Sided 1:23 -> 1:23",
+      "shapes 2:12 -> 2:12",
+      "Sided 3:14 -> 3:14",
+      // Each overload, and not the first one twice.
+      "over 5:24 -> 5:16",
+      "first 5:29 -> 5:21",
+      "string 5:36 -> 5:28",
+      "string 5:45 -> 5:37",
+      "over 6:24 -> 6:16",
+      "first 6:29 -> 6:21",
+      "number 6:36 -> 6:28",
+      "number 6:45 -> 6:37",
+      "over 7:9 -> 10:9",
+      "as 7:14 -> 10:14",
+      "again 7:17 -> 10:17",
+      // The interface and the namespace of one name, and what the interface extends.
+      "Merged 8:17 -> 11:17",
+      "Sided 8:32 -> 11:32",
+      "first 9:4 -> 11:40",
+      "number 9:11 -> 11:47",
+      "Merged 11:25 -> 12:17",
+      "first 12:10 -> 13:15",
+      // The property that a parameter declares, the constructor, and a member that another class has too.
+      "First 14:21 -> 15:13",
+      "width 15:13 -> 15:42",
+      "number 15:20 -> 15:49",
+      "constructor 16:4 -> 15:21",
+      "width 16:16 -> 15:42",
+      "number 16:23 -> 15:49",
+      "size 17:4 -> 15:60",
+      "Size 17:12 -> 15:68",
+      "Second 19:21 -> 16:13",
+      "in 19:28 -> 16:20",
+      "out 19:31 -> 16:23",
+      "T 19:35 -> 16:27",
+      "First 19:46 -> 16:38",
+      "Sided 19:63 -> 16:55",
+      "sides 20:4 -> 16:63",
+      "size 21:4 -> 16:74",
+      "Size 21:12 -> 16:82",
+      // A type that is printed on other lines, with other separators and another specifier. It has strings with a
+      // \`//\` in them, and a template.
+      "Options 23:12 -> 17:12",
+      "retries 24:4 -> 18:2",
+      "number 24:13 -> 18:11",
+      "shape 25:4 -> 19:2",
+      "import 25:12 -> 19:10",
+      "Shape 25:40 -> 19:35",
+      "url 26:4 -> 20:2",
+      "string 26:24 -> 20:22",
+      "Lowercase 26:35 -> 20:33",
+      "string 26:45 -> 20:43",
+      // A union that has a \`|\` before its first member.
+      "Either 28:12 -> 22:12",
+      "First 28:21 -> 23:4",
+      "Second 28:30 -> 24:5",
+      "string 28:37 -> 24:12",
+      "Merged 28:47 -> 24:22",
+      "Color 29:20 -> 25:12",
+      "Red 30:4 -> 25:20",
+      "Green 31:4 -> 25:25",
+      // A function with a property: the namespace has the function's name, and the property is where it's assigned.
+      "make 33:24 -> 26:16",
+      "shapes 33:32 -> 26:24",
+      "Shape 33:39 -> 26:31",
+      "make 34:25 -> 26:16",
+      "version 35:8 -> 27:5",
+      // Columns count UTF-16 code units. The type that is inferred has no names of the source.
+      "ünï 37:21 -> 28:13",
+      "after 37:49 -> 28:26",
+      "Options 37:56 -> 28:33",
+      "inferred 37:65 -> 28:75",
+      "make 40:15 -> 29:15",
+    ]);
+    // The line that names the source of a global comes before the comment.
+    const theme = mapped(String(dir), "theme.d.ts");
+    expect(theme.text).toEndWith(
+      "\n// Written by bun build for shapes from ../src/theme.ts\n//# sourceMappingURL=theme.d.ts.map",
+    );
+    expect({ sources: theme.sources, named: theme.named, wrong: theme.wrong }).toEqual({
+      sources: ["../src/theme.ts"],
+      named: [
+        "global 0:8 -> 0:8",
+        "Size 1:14 -> 1:12",
+        "width 2:8 -> 1:19",
+        "number 2:15 -> 1:26",
+        "theme 5:21 -> 3:13",
+      ],
+      wrong: [],
+    });
+    const shape = mapped(String(dir), "shapes/shape.d.ts");
+    expect({ file: shape.file, sources: shape.sources, named: shape.named, wrong: shape.wrong }).toEqual({
+      file: "shape.d.ts",
+      sources: ["../../src/shapes/shape.ts"],
+      named: ["Shape 0:17 -> 0:17", "sides 1:4 -> 0:25", "number 1:11 -> 0:32"],
+      wrong: [],
+    });
+  });
+
+  test("JavaScript: what an assignment declares leads to the name that is assigned", async () => {
+    using dir = tempDir("build-dts-map-javascript", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, allowJs: true, checkJs: true } }),
+      "src/lib.js": `/** @typedef {{ retries: number }} Options */
+class Widget {
+  /** @param {number} width */
+  constructor(width) {
+    this.width = width;
+    /** @type {string} */
+    this.label = "w";
+  }
+}
+/** @param {string} name */
+function greet(name) {
+  return name;
+}
+greet.loud = true;
+exports.greet = greet;
+exports.Widget = Widget;
+exports.limit = 3;
+/** @type {Options} */
+exports.options = { retries: 1 };
+exports.Gadget = class Named {};
+`,
+    });
+    const built = await bun(String(dir), "build", "./src/lib.js", "--outdir", "out", "--dts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(mapped(String(dir), "lib.d.ts")).toEqual({
+      text: `export { greet };
+export { Widget };
+export declare var limit: 3;
+export declare var options: Options;
+declare namespace _ns {
+    export class Named {
+    }
+}
+import _Gadget = _ns.Named;
+export { _Gadget as Gadget };
+export type Options = {
+    retries: number;
+};
+/** @typedef {{ retries: number }} Options */
+declare class Widget {
+    width: number;
+    /** @type {string} */
+    label: string;
+    /** @param {number} width */
+    constructor(width: number);
+}
+/** @param {string} name */
+declare function greet(name: string): string;
+declare namespace greet {
+    var loud: boolean;
+}
+//# sourceMappingURL=lib.d.ts.map`,
+      file: "lib.d.ts",
+      sources: ["../src/lib.js"],
+      // A type that a JSDoc comment has leads nowhere, but for the one of a \`@typedef\`.
+      named: [
+        "greet 0:9 -> 14:8",
+        "Widget 1:9 -> 15:8",
+        "limit 2:19 -> 16:8",
+        "options 3:19 -> 18:8",
+        "Named 5:17 -> 19:23",
+        "Gadget 9:20 -> 19:8",
+        "Options 10:12 -> 0:35",
+        "retries 11:4 -> 0:16",
+        "number 11:13 -> 0:25",
+        "Widget 14:14 -> 1:6",
+        "width 15:4 -> 4:9",
+        "label 17:4 -> 6:9",
+        "constructor 19:4 -> 3:2",
+        "width 19:16 -> 3:14",
+        "greet 22:17 -> 10:9",
+        "name 22:23 -> 10:15",
+        "greet 23:18 -> 10:9",
+        "loud 24:8 -> 13:6",
+      ],
+      wrong: [],
+    });
+  });
+
+  test("a file that gets another name or another place has a map of that name, which names the source from there", async () => {
+    using dir = tempDir("build-dts-map-renamed", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, allowJs: true } }),
+      "src/index.ts": `export { inner } from "./types.js";\nexport type { Outer } from "../out/outer";\nexport type { Other } from "../other/module.mjs";\n`,
+      "src/types.js": `export const inner = 1;\n`,
+      "other/module.mts": `export interface Other { size: 1 }\n`,
+      // What an earlier build left there keeps its name, and gets no map.
+      "out/outer.d.ts": `export type { Outer } from "./types";\n`,
+      "out/types.d.ts": `export type Outer = 2;\n`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(mapped(String(dir), "types-2.d.ts")).toEqual({
+      text: "export declare const inner = 1;\n//# sourceMappingURL=types-2.d.ts.map",
+      file: "types-2.d.ts",
+      sources: ["../src/types.js"],
+      named: ["inner 0:21 -> 0:13"],
+      wrong: [],
+    });
+    expect(mapped(String(dir), "_.._/other/module.d.ts")).toEqual({
+      text: "export interface Other {\n    size: 1;\n}\n//# sourceMappingURL=module.d.ts.map",
+      file: "module.d.ts",
+      sources: ["../../../other/module.mts"],
+      named: ["Other 0:17 -> 0:17", "size 1:4 -> 0:25", "1 1:10 -> 0:31"],
+      wrong: [],
+    });
+    expect(mapped(String(dir), "index.d.ts")).toMatchObject({
+      text: `export { inner } from "./types-2.js";\nexport type { Outer } from "./outer.js";\nexport type { Other } from "./_.._/other/module.js";\n//# sourceMappingURL=index.d.ts.map`,
+      named: ["inner 0:9 -> 0:9", "Outer 1:14 -> 1:14", "Other 2:14 -> 2:14"],
+      wrong: [],
+    });
+    expect(filesIn(join(String(dir), "out")).filter(it => it.endsWith(".map"))).toEqual([
+      join("_.._", "other", "module.d.ts.map"),
+      "index.d.ts.map",
+      "types-2.d.ts.map",
+    ]);
+  });
+
+  test("a declaration file that is not emitted for a source has no map", async () => {
+    using dir = tempDir("build-dts-map-none", {
+      "tsconfig.json": tsconfig,
+      "src/index.ts": `import data from "./data.json";\nexport type { Options } from "./options";\nexport const read = (): typeof data & Size => ({ ...data, width: 1 });\n`,
+      "src/options.d.ts": `export interface Options { name: string }\n`,
+      "src/globals.d.ts": `interface Size { width: number }\n`,
+      "src/data.json": `{ "a": 1 }`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    // The types of the data and of the globals are written for this build, and the other file is a copy.
+    const declarations = filesIn(join(String(dir), "out")).filter(it => it.includes(".d."));
+    expect(declarations).toEqual([
+      "data.json.d.cts",
+      "globals.globals.d.ts",
+      "index.d.ts",
+      "index.d.ts.map",
+      "options.d.ts",
+    ]);
+    const read = (name: string) => readFileSync(join(String(dir), "out", name), "utf8");
+    const named = ["data.json.d.cts", "globals.globals.d.ts", "options.d.ts"];
+    expect(named.filter(it => read(it).includes("sourceMappingURL"))).toEqual([]);
+    // The type of `read` is inferred, so it has no names of the source.
+    expect(mapped(String(dir), "index.d.ts")).toMatchObject({
+      named: ["data 0:7 -> 0:7", "Options 1:14 -> 1:14", "read 2:21 -> 2:13"],
+      wrong: [],
+    });
+  });
+
+  test("--library: the package has no map, because it has no sources", async () => {
+    const manifest = JSON.stringify({ name: "greeter", version: "1.0.0", type: "module" });
+    using dir = tempDir("build-dts-map-library", { ...greeter, "package.json": manifest });
+    const built = await bun(String(dir), "build", "--library");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(filesIn(join(String(dir), "dist"))).toEqual(["index.aot.ts", "index.d.ts", "index.js", "package.json"]);
+    expect(readFileSync(join(String(dir), "dist/index.d.ts"), "utf8")).toBe(greeterTypes);
+    const written = JSON.parse(readFileSync(join(String(dir), "dist/package.json"), "utf8"));
+    expect(written.files).toEqual(["index.aot.ts", "index.d.ts", "index.js"]);
+  });
+
+  test("the next build does not take the file that it wrote for a source", async () => {
+    using dir = tempDir("build-dts-map-again", {
+      "tsconfig.json": tsconfig,
+      "src/index.ts": `declare global {\n  const VERSION: string;\n}\nexport const read = (): string => VERSION;\n`,
+    });
+    const build = () => bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+    const first = await build();
+    expect({ stderr: first.stderr, exitCode: first.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const written = () =>
+      ["index.d.ts", "index.d.ts.map"].map(it => readFileSync(join(String(dir), "out", it), "utf8"));
+    const before = written();
+    expect(before[0]).toEndWith("// Written by bun build from ../src/index.ts\n//# sourceMappingURL=index.d.ts.map");
+    // The configuration file includes `out`, where `VERSION` is declared again.
+    const second = await build();
+    expect({ stderr: second.stderr, exitCode: second.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(written()).toEqual(before);
   });
 });

@@ -1,3 +1,4 @@
+mod declaration_map;
 mod declarations;
 mod entry_points;
 mod package_files;

@@ -1680,6 +1680,52 @@ fn content_mapper_baseline(
     out
 }
 
+/// `bun build --dts` emits a declaration file in another way if it writes a map of it: with the places in it that are
+/// copies of the source. Returns what differs: the text from `emitted`, which has no such places, or one of them from
+/// what the source has there. No baseline has that.
+fn check_mapped_declaration_file(
+    checker: &mut bun_sema::check::Checker<'_, '_>,
+    file: bun_sema::program::FileId,
+    emitted: &[u8],
+) -> Option<String> {
+    let Some((mut text, copied)) = checker.emit_declaration_file_mapped(file) else {
+        return Some("no text with the places that are copies of the source".to_owned());
+    };
+    let source = &checker.p.files.hir(file).text[..];
+    let starts = compute_ecma_line_starts(source);
+    for copy in copied.iter().flatten() {
+        let line = starts.get(copy.line as usize).map(|&it| it as usize);
+        let in_source = line.and_then(|line| {
+            let (mut start, mut units) = (line, 0);
+            while units < copy.column {
+                let (bytes, in_utf16) = match *source.get(start)? {
+                    0..0x80 => (1, 1),
+                    0x80..0xE0 => (2, 1),
+                    0xE0..0xF0 => (3, 1),
+                    _ => (4, 2),
+                };
+                (start, units) = (start + bytes, units + in_utf16);
+            }
+            source.get(start..start + copy.len as usize)
+        });
+        let in_text = text.get(copy.at as usize..(copy.at + copy.len) as usize);
+        if in_source.is_none() || in_source != in_text {
+            return Some(format!("not a copy of the source: {copy:?}"));
+        }
+    }
+    text.extend(checker.source_mapping_url(file));
+    if text != emitted {
+        return Some("another text with the places that are copies of the source".to_owned());
+    }
+    let count = copied.map_or(0, |it| it.len());
+    COPIES_OF_THE_SOURCE.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+    None
+}
+
+/// How many [`check_mapped_declaration_file`] has compared.
+static COPIES_OF_THE_SOURCE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Runs one test in one configuration. Returns `None` if typescript-go doesn't run it.
 fn run_one(
     setup: &Setup,
@@ -2026,9 +2072,12 @@ fn run_one(
             .iter()
             .position(|&it| it == file)
             .unwrap_or(order.len());
-        let Some(emitted) = checker.emit_declaration_file(file) else {
+        let Some(mut emitted) = checker.emit_declaration_file(file) else {
             return;
         };
+        if let Some(difference) = check_mapped_declaration_file(checker, file, &emitted) {
+            emitted = difference.into_bytes();
+        }
         let mut text: Vec<u8> = match emit_bom {
             true => "\u{feff}".into(),
             false => Vec::new(),
@@ -3034,6 +3083,10 @@ pub fn run_from_command_line(args: &[&[u8]]) -> bool {
         for (outcome, difference) in differences.take(50) {
             output_line!("FAIL {kind:?} {} {difference}", outcome.name);
         }
+    }
+    if setup.declarations {
+        let copies = COPIES_OF_THE_SOURCE.load(std::sync::atomic::Ordering::Relaxed);
+        output_line!("{copies:>6} places in the declaration files are copies of the source");
     }
     if let Some(path) = flag("report") {
         let lines: Vec<String> = all

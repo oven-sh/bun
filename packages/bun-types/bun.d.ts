@@ -3916,6 +3916,10 @@ declare module "bun" {
      * They are written to `outdir` if there is one.
      * Can't be used with `compile`.
      *
+     * With `"declarationMap": true` in `tsconfig.json` and an `outdir`, each declaration
+     * file that is emitted from a source file also gets a `.d.ts.map` file beside it.
+     * It has `kind: "declaration"` too.
+     *
      * @default false
      *
      * @example

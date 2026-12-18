@@ -17,10 +17,11 @@ use bun_sema::resolve::{
 use bun_sema::util::{FxHashSet, SharedSort};
 use bun_sema_driver::declaration_imports::{
     Declarations, Described, Import, ImportKind, ImportedDefault, Lost, Target, Written,
-    assigns_untyped_import, export_only_the_value, write_imports,
+    assigns_untyped_import, export_only_the_value,
 };
 use bun_sema_driver::host::{package_around, to_native};
 
+use super::declaration_map::{declaration_map, source_mapping_url};
 use super::package_files::find_own_names;
 use crate::cli::check_command::{DeclarationFile, Origin, has_types};
 
@@ -127,8 +128,7 @@ pub(crate) fn add_declaration_files(
         .chain((in_outdir.iter()).map(|(source, (path, _))| (&source[..], &path[..])))
         .collect();
     warn_about_missing_types(&placed, log);
-    let added = placed.iter().map(|Placed { path, file, reason }| {
-        let Declarations { text, imports, .. } = &file.declarations;
+    let added = placed.iter().flat_map(|Placed { path, file, reason }| {
         let module_format = if path.ends_with(b".d.cts")
             || format == Some(Format::Cjs) && !path.ends_with(b".d.mts")
         {
@@ -137,18 +137,31 @@ pub(crate) fn add_declaration_files(
             ModuleFormat::Esm
         };
         let write = |it: &Import| written_import(it, path, &paths);
-        let mut text = write_imports(text, imports, module_format, &write);
+        let mut text = file.declarations.write_imports(module_format, &write);
         if file.declarations.has_export_assignment && assigns_untyped_import(&file.declarations) {
             export_only_the_value(&mut text);
         }
         let is_beside_bundle = bundles_a_script && *reason == Reason::EntryPoint;
         let is_marked = file.declarations.declares_globals || is_beside_bundle;
-        if let Some(outdir) = outdir.filter(|_| is_marked) {
-            let written_at = Path::resolve(&[cwd, outdir, path]);
+        let written_at = outdir.map(|outdir| Path::resolve(&[cwd, outdir, path]));
+        if let Some(written_at) = written_at.as_ref().filter(|_| is_marked) {
             let source = file.source.strip_suffix(b"*").unwrap_or(&file.source);
-            name_source(&mut text, &written_at, source, is_beside_bundle);
+            if let Some(line) = source_name(written_at, source, is_beside_bundle) {
+                text.add(&line);
+            }
         }
-        declaration_output_file(path.clone(), text)
+        let map = (written_at.filter(|_| file.writes_map)).map(|written_at| {
+            text.add(&source_mapping_url(path));
+            let map = declaration_map(&text, &written_at, &file.source);
+            // The loaders of the source map of a bundle.
+            OutputFile {
+                loader: Loader::Json,
+                input_loader: Loader::File,
+                ..declaration_output_file([&path[..], b".map"].concat(), map)
+            }
+        });
+        let declarations = declaration_output_file(path.clone(), text.into_bytes());
+        std::iter::once(declarations).chain(map)
     });
     output_files.extend(added);
     kept.into_iter().collect()
@@ -163,7 +176,7 @@ fn warn_about_missing_types(placed: &[Placed], log: &Log) {
     let mut warned = FxHashSet::default();
     for index in find_reachable(placed, |it| it == Reason::EntryPoint) {
         let Placed { path, file, .. } = &placed[index];
-        let Declarations { text, imports, .. } = &file.declarations;
+        let (text, imports) = (file.declarations.text(), &file.declarations.imports);
         for import in imports {
             let Some((why, location)) = import.untyped() else {
                 continue;
@@ -468,22 +481,31 @@ pub(super) fn name_source(
     source: &[u8],
     is_beside_bundle: bool,
 ) {
+    let Some(line) = source_name(written_at, source, is_beside_bundle) else {
+        return;
+    };
+    if !text.is_empty() && !text.ends_with(b"\n") {
+        text.push(b'\n');
+    }
+    text.extend(line);
+}
+
+/// The line that [`name_source`] adds. `None`: the path would have the names of the folders that are above the
+/// project.
+fn source_name(written_at: &[u8], source: &[u8], is_beside_bundle: bool) -> Option<Vec<u8>> {
     let cwd = bun_resolver::fs::FileSystem::get().top_level_dir();
     let (package_directory, package) = package_around(source).unwrap_or_default();
-    // The path would have the names of the folders that are above the project.
     let is_in_project = [cwd, &Path::resolve(&[cwd, &package_directory])]
         .iter()
         .any(|directory| bun_paths::strip_prefix(written_at, directory).is_some());
     if !is_in_project {
-        return;
+        return None;
     }
     let directory = bun_paths::dirname(written_at).unwrap_or_default();
     let source = Path::relative(directory, source).into_portable();
-    if !text.is_empty() && !text.ends_with(b"\n") {
-        text.push(b'\n');
-    }
-    text.extend(written_by_build(&package, &source, is_beside_bundle));
-    text.push(b'\n');
+    let mut line = written_by_build(&package, &source, is_beside_bundle);
+    line.push(b'\n');
+    Some(line)
 }
 
 /// They can lead to the types of an earlier build, and they're going to lead to those that are published.
@@ -493,7 +515,7 @@ fn keep_own_names(placed: &mut [Placed], names: &[Vec<u8>], root_directory: &[u8
         .map(|it| it.file.source.clone())
         .collect();
     for Placed { file, .. } in placed {
-        let Declarations { text, imports, .. } = &mut file.declarations;
+        let (text, imports) = file.declarations.text_and_imports();
         for import in (imports.iter_mut()).filter(|it| it.kind != ImportKind::Reference) {
             let Some(source) = import.source().filter(|it| earlier.contains(*it)) else {
                 continue;

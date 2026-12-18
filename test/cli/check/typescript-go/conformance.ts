@@ -84,6 +84,17 @@ export function conformance(shard: number, shards: number) {
     10 * 60_000,
   );
 
+  // `bun build --dts` emits a declaration file in another way if it writes a map of it: with the places in it that
+  // are copies of the source. The runner emits each file in both ways. A text that differs, or a place that isn't
+  // what the source has there, is a `FAIL Declarations` of the test above.
+  test.concurrent.skipIf(isSkipped)(
+    "Declarations: the places that a declaration map has are copies of the source",
+    async () => {
+      expect(await run()).toMatch(/^ *[1-9]\d* places in the declaration files are copies of the source$/m);
+    },
+    10 * 60_000,
+  );
+
   // Which file is checked first depends on timing. A task can be discarded, by timing, and its file checked again. Whatever the first
   // visit has shared by then stays.
   // `bun build --compile --aot` lowers a file with the types of the visit that counts, so they are compared too.

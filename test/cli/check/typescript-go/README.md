@@ -23,6 +23,10 @@ The files in `../conformance` run them all and compare byte for byte. CI limits 
 | `<test>.contentmapper` | the files that content mappers produce, and the errors in them                          |
 
 TypeScript also has `.js.map` and `.sourcemap.txt` baselines. They aren't in the bundle.
+So no baseline has what a declaration map says. The runner emits each declaration file a second time, the way
+`bun build --dts` does when it writes a map of it. The text has to be the same, and each place that the map would lead
+to the source from has to be a copy of what the source has there. Otherwise the declaration file has that message
+instead of its text, which no baseline has.
 
 One test is skipped. `deprecatedReferenceInEnumComputedNameNoFlake` expects TS6385, "'oldValue' is deprecated". That's a
 suggestion for editors, which `tsc` doesn't print, and `bun check` makes no suggestions about deprecated declarations.

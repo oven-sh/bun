@@ -1560,6 +1560,11 @@ Point `"types"` in your `package.json` at `index.d.ts`, and the `"aot"` conditio
 - **The CLI needs `--outdir`.** `Bun.build()` without `outdir` writes nothing and returns the files in `outputs`. They have `kind: "declaration"` or `kind: "aot-source"`.
 - **Add `outdir` to `exclude` in `tsconfig.json`.** Otherwise `bun check` and `tsc` see the globals that you publish twice.
 - **`dts` can't be used with `compile`.**
+- **`"declarationMap": true` in `tsconfig.json` adds a `.d.ts.map` file beside each `.d.ts` file,** as `tsc` does. The `.d.ts` file ends with a `//# sourceMappingURL=` comment that names it. With the map, "Go to Definition" in an editor opens your source file and not the `.d.ts` file.
+  - The map leads to your source file from each name that you declare, import or export, and from each type that you wrote. A type that Bun inferred leads nowhere. Neither does a type in a JSDoc comment.
+  - The map names the source file by its path from the map file. So it only helps where that file is: in a workspace, or in a package that also has its sources.
+  - Bun writes no map without `outdir`, none for a `.d.ts` file that it copies or adds, and none with [`bun build --library`](/compiler/libraries).
+  - Bun ignores `mapRoot` and `sourceRoot`.
 - **An import that has no types stays as you wrote it,** like with `tsc`, and your users get `any`. Bun warns if it bundles the code and it's not in `dependencies`. To accept that, put `/** @ts-ignore */` above the import.
 - **A JavaScript entry point gets a `.d.ts` file only.** Bun copies the one that you wrote: the one beside it, or the one that `"types"` names in `package.json`. If there is none, Bun infers it from the code and its JSDoc comments.
 - **A JSON, TOML, YAML or XML entry point gets the type of its value.** To write the types of `data.yaml` yourself, put them in `data.d.yaml.ts` or `data.yaml.d.ts`. A date in TOML is `{}`. With `--no-bundle`, these entry points get no types.

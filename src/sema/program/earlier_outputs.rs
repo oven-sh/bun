@@ -26,8 +26,9 @@ pub struct BuildFiles {
     pub publishes_types: bool,
 }
 
-/// The last line of a TypeScript file that a build writes, if it declares globals. `source` is relative to the
-/// directory of the file, and `package` is the name of the one that has it.
+/// The last line of a TypeScript file that a build writes, if it declares globals. Only the comment that names its
+/// source map can follow. `source` is relative to the directory of the file, and `package` is the name of the one that
+/// has it.
 pub fn written_by_build(package: &[u8], source: &[u8], is_beside_bundle: bool) -> Vec<u8> {
     let written = match is_beside_bundle {
         true => WRITTEN_WITH_BUNDLE,
@@ -155,9 +156,17 @@ impl Files<'_> {
             .any(|directory| contains_path(directory, path, self.case_sensitivity))
     }
 
+    /// Without the comment that names a source map.
     fn last_line(&self, file: FileId) -> &[u8] {
-        let text = strings::trim_right(&self.hir(file).text, b"\r\n");
-        &text[strings::last_index_of_char(text, b'\n').map_or(0, |it| it + 1)..]
+        let last_line =
+            |text: &[u8]| strings::last_index_of_char(text, b'\n').map_or(0, |it| it + 1);
+        let mut text = strings::trim_right(&self.hir(file).text, b"\r\n");
+        let mut start = last_line(text);
+        if text[start..].starts_with(b"//# sourceMappingURL=") {
+            text = strings::trim_right(&text[..start], b"\r\n");
+            start = last_line(text);
+        }
+        &text[start..]
     }
 
     fn source_in_this_project(

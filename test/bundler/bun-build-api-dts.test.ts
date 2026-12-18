@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "fs";
 import { bunEnv, bunExe, normalizeBunSnapshot, tempDir } from "harness";
 import { basename, join } from "path";
+import { readDeclarationMap } from "./declaration-map";
 
 const project = {
   "tsconfig.json": JSON.stringify({
@@ -424,6 +425,83 @@ export { join };
       ],
     });
     expect(await built.outputs.find(it => it.path.endsWith("a.d.ts"))?.text()).toBe(types);
+  });
+
+  describe("with declarationMap in tsconfig.json", () => {
+    const compilerOptions = { ...JSON.parse(project["tsconfig.json"]).compilerOptions, declarationMap: true };
+    const mapped = { ...project, "tsconfig.json": JSON.stringify({ compilerOptions }) };
+
+    test("writes a map beside each declaration file, from the text that the build read", async () => {
+      using dir = tempDir("build-api-dts-map", mapped);
+      const root = String(dir);
+      // Not what the file has: the names are on other lines and in other columns.
+      const inMemory = `\n\nexport   function join(first: string, second: string): string {\n  return first + second;\n}\n`;
+      const built = await Bun.build({
+        entrypoints: [join(root, "src/index.ts")],
+        files: { [join(root, "src/join.ts")]: inMemory },
+        outdir: join(root, "out"),
+        tsconfig: join(root, "tsconfig.json"),
+        dts: true,
+      });
+      expect(built.logs).toEqual([]);
+      expect(described(root, built.outputs)).toEqual([
+        ["/out/index.aot.ts", "aot-source", "ts"],
+        ["/out/index.d.ts", "declaration", "ts"],
+        ["/out/index.d.ts.map", "declaration", "file"],
+        ["/out/index.js", "entry-point", "ts"],
+        ["/out/join.d.ts", "declaration", "ts"],
+        ["/out/join.d.ts.map", "declaration", "file"],
+      ]);
+      for (const output of built.outputs) expect(await output.text()).toBe(readFileSync(output.path, "utf8"));
+      expect(readFileSync(join(root, "out/join.d.ts"), "utf8")).toBe(
+        "export declare function join(first: string, second: string): string;\n//# sourceMappingURL=join.d.ts.map",
+      );
+      const { map, named, wrong } = readDeclarationMap(join(root, "out/join.d.ts"), inMemory);
+      expect({ sources: map.sources, named, wrong }).toEqual({
+        sources: ["../src/join.ts"],
+        named: [
+          "join 0:24 -> 2:18",
+          "first 0:29 -> 2:23",
+          "string 0:36 -> 2:30",
+          "second 0:44 -> 2:38",
+          "string 0:52 -> 2:46",
+          "string 0:61 -> 2:55",
+        ],
+        wrong: [],
+      });
+      const index = readDeclarationMap(join(root, "out/index.d.ts"));
+      expect({ named: index.named, wrong: index.wrong }).toEqual({
+        named: [
+          "join 0:9 -> 0:9",
+          "Options 1:17 -> 1:17",
+          "name 2:4 -> 2:2",
+          "string 2:10 -> 2:8",
+          "times 3:4 -> 3:2",
+          "number 3:11 -> 3:9",
+          "greet 5:24 -> 5:16",
+          "options 5:30 -> 5:22",
+          "Options 5:39 -> 5:31",
+          "string 5:49 -> 5:41",
+          "join 6:9 -> 8:9",
+        ],
+        wrong: [],
+      });
+    });
+
+    test("without outdir there is no map, and no declaration file names one", async () => {
+      using dir = tempDir("build-api-dts-map-memory", mapped);
+      const root = String(dir);
+      const built = await Bun.build({
+        entrypoints: [join(root, "src/index.ts")],
+        tsconfig: join(root, "tsconfig.json"),
+        dts: true,
+      });
+      expect(built.logs).toEqual([]);
+      expect(built.outputs.map(it => basename(it.path)).sort()).toEqual(WRITTEN);
+      const declarations = built.outputs.filter(it => it.kind === "declaration");
+      const texts = await Promise.all(declarations.map(it => it.text()));
+      expect(texts.filter(it => it.includes("sourceMappingURL"))).toEqual([]);
+    });
   });
 
   test("cannot be used with compile", () => {

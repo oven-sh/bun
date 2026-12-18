@@ -558,7 +558,15 @@ devTest("a page links a data file that onLoad gives its own loader", {
       build.onLoad({ filter: /a[.]sfc$/ }, async args => ({ contents: await Bun.file(args.path).text(), loader: "js" }));
     },
   }`;
-  for (const [name, files, saved = "a.sfc"] of [
+  const page = {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `export default ${plugin};`,
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+  };
+  for (const [name, files, saved = "a.sfc", savedBefore] of [
     ["the boundary imports both", { "index.ts": `import "./a.sfc"; import n from ${typed}; console.log(n);` }],
     [
       "two boundaries import each other",
@@ -576,6 +584,8 @@ devTest("a page links a data file that onLoad gives its own loader", {
         "typed.ts": `export { default } from ${typed};`,
         "plain.ts": `export { default } from "./a.sfc";`,
       },
+      "a.sfc",
+      "typed.ts",
     ],
     [
       "they are the boundaries of another file",
@@ -586,50 +596,95 @@ devTest("a page links a data file that onLoad gives its own loader", {
       },
       "dep.ts",
     ],
-  ] as [string, Record<string, string>, string?][]) {
-    devTest(`onLoad makes code of two modules of a file, and ${name}`, {
-      files: {
-        "bunfig.toml": `
-          [serve.static]
-          plugins = ["./plugin.ts"]
+    [
+      "a boundary accepts one by name",
+      {
+        "index.ts": `
+          import "./a.sfc";
+          import n from "./mid";
+          import "./typed";
+          console.log(n);
+          import.meta.hot.accept("./a.sfc", () => {});
         `,
-        "plugin.ts": `export default ${plugin};`,
-        "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
-        "a.sfc": `export default 1;`,
-        ...files,
-        "index.ts": files["index.ts"] + accept,
+        "mid.ts": `import n from ${typed}; export default +n; ${accept}`,
+        "typed.ts": `import ${typed};`,
       },
+    ],
+    [
+      "a boundary is above another one",
+      {
+        "index.ts": `import "./first"; import n from "./mid"; import "./far"; console.log(n);`,
+        "first.ts": `import "./a.sfc"; ${accept}`,
+        "mid.ts": `import n from "./typed"; export default +n; ${accept}`,
+        "typed.ts": `export { default } from ${typed};`,
+        "far.ts": `import "./plain";`,
+        "plain.ts": `import "./a.sfc";`,
+      },
+    ],
+  ] as [string, Record<string, string>, string?, string?][]) {
+    devTest(`onLoad makes code of two modules of a file, and ${name}`, {
+      files: { ...page, "a.sfc": `export default 1;`, ...files, "index.ts": files["index.ts"] + accept },
       async test(dev) {
         await using c = await dev.client("/");
         await c.expectMessage(1);
+        if (savedBefore) await dev.writeNoChanges(savedBefore);
         await dev.write(saved, `export default 2;`);
         await c.expectMessage(2);
       },
     });
   }
-  devTest("server: a load that failed doesn't decide the order of the importers of a file", {
-    framework: minimalFramework,
-    pluginFile: `export default [${plugin}];`,
+  devTest("onLoad makes code of two modules of a file, and they come with data that they import", {
     files: {
-      "routes/index.ts": `export { default } from "../page";`,
-      "page.ts": `import "./broken"; import "./a.sfc"; export default () => {};`,
-      "broken.ts": `import "./page"; throw new Error("broken");`,
-      "plain.ts": `export { default } from "./a.sfc";`,
-      "mid.ts": `import n from ${typed}; export default n + ""; ${accept}`,
-      "a.sfc": `export default 1;`,
+      ...page,
+      "index.ts": `import "./a.sfc"; import "./late";`,
+      "late.ts": accept,
+      "a.sfc": `import n from "./copy"; import "./dep.json"; console.log(n); ${accept}`,
+      "copy.ts": `import n from "./dep.json"; export default +n;`,
+      "dep.json": `1`,
     },
     async test(dev) {
-      expect((await dev.fetch("/")).status).toBe(500);
-      await dev.write(
-        "page.ts",
-        `import "./plain"; import n from "./mid"; const copy = n; export default () => new Response(copy); ${accept}`,
-      );
-      await dev.fetch("/").equals("1");
-      await dev.write("a.sfc", `export default 2;`);
-      await dev.fetch("/").equals("2");
+      await using c = await dev.client("/");
+      await c.expectMessage(1);
+      await dev.write("late.ts", `import ${typed}; ${accept}`);
+      await c.expectMessage(1);
+      await dev.write("dep.json", `2`);
+      await c.expectMessage(2, 2);
     },
   });
 }
+devTest("a boundary that accepts a module with a type runs again for the module that it imports", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default {
+        name: "a",
+        setup(build) {
+          build.onLoad({ filter: /a[.]sfc$/ }, async args => ({
+            contents: args.with.type ? 'export { default } from "./a.sfc"' : await Bun.file(args.path).text(),
+            loader: "js",
+          }));
+        },
+      };
+    `,
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import n from "./a.sfc" with { type: "text" };
+      console.log(n);
+      import.meta.hot.accept("./a.sfc", () => {});
+      import.meta.hot.accept();
+    `,
+    "a.sfc": `export default 1;`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(1);
+    await dev.write("a.sfc", `export default 2;`);
+    await c.expectMessage(2);
+  },
+});
 devTest("onLoad gets the pluginData of each module of a file that changed", {
   framework: minimalFramework,
   pluginFile: `

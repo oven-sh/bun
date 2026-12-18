@@ -464,6 +464,28 @@ devTest("the page has only the text of a file that is also code", {
     await c.expectMessage("2");
   },
 });
+devTest("an import of the text of a file doesn't move a boundary ahead when the code of the file is affected", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import "./a.txt";
+      import copy from "./copy";
+      import "./mid";
+      console.log(copy);
+      import.meta.hot.accept();
+    `,
+    "copy.ts": `import n from "./a.txt" with { type: "js" }; export default +n; import.meta.hot.accept();`,
+    "mid.ts": `import "./a.txt" with { type: "js" };`,
+    "a.txt": `export { default } from "./dep";`,
+    "dep.ts": `export default 1;`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(1);
+    await dev.write("dep.ts", `export default 2;`);
+    await c.expectMessage(2);
+  },
+});
 devTest("a boundary that accepts a file with two modules doesn't run again", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),

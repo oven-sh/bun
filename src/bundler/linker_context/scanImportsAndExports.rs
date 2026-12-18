@@ -80,6 +80,8 @@ pub(crate) fn scan_imports_and_exports(
         let dyn_ref_aliases = meta.dynamic_import_referenced_aliases;
         let entry_point_kinds = this.graph.files.items_entry_point_kind();
         let code_splitting = this.graph.code_splitting;
+        // ES modules in a package such as "react", whose CommonJS files are unwrapped.
+        let mut default_imported_esm = bun_hash::FxHashSet::default();
         let mut required_in_try: Vec<IndexInt> = Vec::new();
 
         // Step 1: Figure out what modules must be CommonJS
@@ -318,8 +320,19 @@ pub(crate) fn scan_imports_and_exports(
                                     &ast.named_exports[other_file],
                                 ))
                         {
-                            ast.exports_kind[other_file] = ExportsKind::Cjs;
-                            meta.flags[other_file].wrap = WrapKind::Cjs;
+                            // A CommonJS wrapper would lose what `export` declares, but a
+                            // file that also uses `module` or `exports` gets them from it.
+                            if ast.commonjs_named_exports[other_file].count() == 0
+                                && ast.named_exports[other_file].contains(b"default")
+                                && !other_flags.intersects(
+                                    AstFlags::USES_MODULE_REF | AstFlags::USES_EXPORTS_REF,
+                                )
+                            {
+                                default_imported_esm.insert(other_file);
+                            } else {
+                                ast.exports_kind[other_file] = ExportsKind::Cjs;
+                                meta.flags[other_file].wrap = WrapKind::Cjs;
+                            }
                         }
                     }
                     ImportKind::Require =>
@@ -458,13 +471,19 @@ pub(crate) fn scan_imports_and_exports(
 
                     // A lifted file's export star was `module.exports = require("./b")`. With no
                     // static exports in "./b", keep the wrapper (see `convert_stmts_for_chunk`).
+                    // An ES module in "react" also needs it to pass on dynamic exports.
                     if has_dynamic_exports
                         && dependency_wrapper.exports_kind[id] != ExportsKind::Cjs
-                        && ast.flags[id].contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+                        && (ast.flags[id].contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+                            || default_imported_esm.contains(&id))
                     {
                         dependency_wrapper.exports_kind[id] = ExportsKind::Cjs;
                         dependency_wrapper.flags[id].wrap = WrapKind::Cjs;
                         dependency_wrapper.wrap(source_index);
+                    }
+                    if has_dynamic_exports && default_imported_esm.contains(&id) {
+                        // Its default import is now the whole exports object.
+                        dyn_ref_aliases[id].merge_all();
                     }
                 }
 

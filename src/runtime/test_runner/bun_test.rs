@@ -958,8 +958,14 @@ impl BunTest {
                 BunTest::run_next_tick(&refdata.buntest_weak, global_this, refdata.phase);
             }
         }
-        // The test can be about to handle a promise that its hook has left.
-        if !jsc::js_threads::enabled() || sequence.is_setting_up_test(this) {
+        if !jsc::js_threads::enabled() {
+            return false;
+        }
+        // What follows can be about to handle an error or to clear a timer that this entry has left.
+        if sequence.is_active_entry_followed(this) {
+            if sequence.active_entry.get() == sequence.test_entry {
+                jsc::js_threads::runner::Bun__JSThreads__keepTurnsOfSenders(global_this.vm());
+            }
             return false;
         }
         let refdata = Self::ref_(this, data);
@@ -1539,6 +1545,11 @@ impl BunTest {
                 | HandleUncaughtExceptionResult::ShowUnhandledErrorInDescribe
         ) {
             self.reporter.jest.unhandled_errors_between_tests.update(|errors| errors + 1);
+            if let Some(group) = self.execution.active_group()
+                && group.sequences(&self.execution).iter().any(|it| it.wait_for_threads.get().is_some())
+            {
+                global_this.bun_vm().set_failure_of_test_run(true);
+            }
             bun_core::pretty_errorln!(
                 "<r>\n<b><d>#<r> <red><b>Unhandled error<r><d> between tests<r>\n<d>-------------------------------<r>\n",
             );

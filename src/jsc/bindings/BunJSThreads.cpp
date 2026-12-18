@@ -188,7 +188,13 @@ class ThreadHost final : public ThreadScheduler::Client {
 
     bool hasErrorsForTestRunner() final { return Bun__JSThreads__hasErrorsForTestRunner(m_group); }
 
-    bool hasJobsForCheckpoint(JSGlobalObject* realm) final { return Bun__hasJobsForCheckpoint(defaultGlobalObject(realm)); }
+    TriState mayJoinHoldUpError(JSGlobalObject* realm) final
+    {
+        auto* globalObject = defaultGlobalObject(realm);
+        if (isBunTest || globalObject->hasRejectedPromisesToReport())
+            return TriState::True;
+        return Bun__hasJobsForCheckpoint(globalObject) ? TriState::Indeterminate : TriState::False;
+    }
 
     void callForWholeRealm(JSGlobalObject* realm, const ScopedLambda<void()>& function) final
     {
@@ -559,6 +565,21 @@ extern "C" void Bun__JSThreads__leaveToTestRunner(JSGlobalObject* globalObject, 
 extern "C" bool Bun__JSThreads__warnOfErrorsOfWorkers(VM* vm)
 {
     return callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::warnOfThoseOfOtherGroups>(*vm);
+}
+
+static bool mayBeReportingForThread(VM& vm)
+{
+    return vm.group()->scheduler().reportedThread() || DeferredErrors::isInReaction(vm);
+}
+
+extern "C" bool Bun__JSThreads__mayBeReportingForThread(VM* vm)
+{
+    return callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, mayBeReportingForThread>(*vm);
+}
+
+extern "C" void Bun__JSThreads__keepTurnsOfSenders(VM* vm)
+{
+    callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::keepTurnsOfSenders>(*vm);
 }
 
 extern "C" void Bun__JSThreads__reportAllFailures(VM* vm)

@@ -344,12 +344,14 @@ impl ExecutionSequence {
         }
     }
 
-    pub(crate) fn is_setting_up_test(&self, buntest: &BunTest) -> bool {
-        let next = |id: &SequenceEntryId| buntest.sequence_entry(*id).next.get();
+    /// By another entry of the sequence, or by the tests that it sets up.
+    pub(crate) fn is_active_entry_followed(&self, buntest: &BunTest) -> bool {
         self.active_entry.get().is_some_and(|active| {
-            buntest.entry_of(active).is_before_all.get()
-                || core::iter::successors(next(&active), next).any(|id| Some(id) == self.test_entry)
-        })
+            let last = if self.maybe_skip.get() { buntest.sequence_entry(active).failure_skip_past.get() } else { Some(active) };
+            last.is_some_and(|id| buntest.sequence_entry(id).next.get().is_some())
+                || buntest.entry_of(active).is_before_all.get()
+                || buntest.entry_of(active).around == Some((Around::All, AroundPhase::SetUp))
+        }) || self.deferred.with_taken(|deferred| deferred.iter().any(|it| it.0 != Deferred::OnTestFailed))
     }
 
     pub(crate) fn has_failed_for_good(&self, buntest: &BunTest) -> bool {
@@ -623,16 +625,6 @@ impl Execution {
                 return Ok(StepResult::Waiting { timeout: Timespec::EPOCH });
             }
         }
-    }
-
-    /// A test waits for Threads, and the hook after it can be about to clear a timer. Concurrent tests need theirs.
-    pub(crate) fn holds_timers(&self, buntest: &BunTest) -> bool {
-        let Some([sequence]) = self.active_group().map(|group| group.sequences(self)) else {
-            return false;
-        };
-        sequence.wait_for_threads.get().is_some()
-            && (sequence.active_entry.get().is_some_and(|id| buntest.sequence_entry(id).next.get().is_some())
-                || sequence.deferred.with_taken(|deferred| !deferred.is_empty()))
     }
 
     pub(crate) fn active_group(&self) -> Option<&ConcurrentGroup> {

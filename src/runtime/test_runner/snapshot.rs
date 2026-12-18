@@ -6,8 +6,8 @@ use bun_core::output as bun_output;
 use bun_core::printer as js_printer;
 use bun_core::{ZStr, strings};
 use bun_js_parser::{self as js_parser, lexer as js_lexer};
-use bun_lint::utils::text::natural_compare;
 use bun_jsc::virtual_machine::VirtualMachine;
+use bun_lint::utils::text::natural_compare;
 use bun_sys::{self};
 
 use super::bun_test::{BunTest, EntryId, Flavor, ScopeId, TestScheduleEntry};
@@ -17,8 +17,8 @@ use super::expect::Expect;
 use super::expect::get_state::full_test_name;
 use super::jest::{File as TestFile, FileId};
 use bun_collections::index_sort;
-use bun_ptr::CellExt as _;
 use bun_paths::Path;
+use bun_ptr::CellExt as _;
 
 bun_core::declare_scope!(inline_snapshot, visible);
 
@@ -32,10 +32,13 @@ pub(crate) enum Format {
 
 impl Format {
     fn of_file(contents: &[u8]) -> Format {
-        let first_line = &contents[..strings::index_of_char_usize(contents, b'\n').unwrap_or(contents.len())];
+        let first_line =
+            &contents[..strings::index_of_char_usize(contents, b'\n').unwrap_or(contents.len())];
         if first_line.starts_with(b"// Vitest Snapshot v") {
             Format::Vitest
-        } else if first_line.starts_with(b"// Jest Snapshot v") && !strings::contains(first_line, b"//bun.sh/") {
+        } else if first_line.starts_with(b"// Jest Snapshot v")
+            && !strings::contains(first_line, b"//bun.sh/")
+        {
             Format::Jest
         } else {
             Format::Bun
@@ -55,7 +58,11 @@ impl Format {
     }
 
     fn hint_separator(self) -> &'static [u8] {
-        if self == Format::Vitest { b" > " } else { b": " }
+        if self == Format::Vitest {
+            b" > "
+        } else {
+            b": "
+        }
     }
 
     pub(crate) fn is_pretty_format(self) -> bool {
@@ -81,7 +88,9 @@ pub(crate) enum Outcome {
     Passed,
     Written,
     /// Not counted yet: the caller bumps `passed` or `failed`.
-    Mismatch { saved: Box<[u8]> },
+    Mismatch {
+        saved: Box<[u8]>,
+    },
 }
 
 pub(crate) enum FileOutcome {
@@ -252,7 +261,12 @@ impl Snapshots {
     }
 
     #[optimize(size)]
-    pub(crate) fn add_count(&mut self, expect: &Expect, format: Format, hint: &[u8]) -> Result<(Vec<u8>, usize), Error> {
+    pub(crate) fn add_count(
+        &mut self,
+        expect: &Expect,
+        format: Format,
+        hint: &[u8],
+    ) -> Result<(Vec<u8>, usize), Error> {
         self.total += 1;
         let snapshot_name = Self::name_of(expect, format, hint)?;
         let count = self.counts.entry_ref(&snapshot_name).or_default();
@@ -261,9 +275,12 @@ impl Snapshots {
         if let Some(parent) = expect.parent.as_ref()
             && let Some(buntest) = parent.bun_test()
             && let Some(sequence) = parent.phase.sequence(&buntest)
-            && (sequence.remaining_retry_count.get() > 0 || sequence.remaining_repeat_count.get() > 0)
+            && (sequence.remaining_retry_count.get() > 0
+                || sequence.remaining_repeat_count.get() > 0)
         {
-            sequence.counted_snapshots.with_taken(|names| names.push(snapshot_name.as_slice().into()));
+            sequence
+                .counted_snapshots
+                .with_taken(|names| names.push(snapshot_name.as_slice().into()));
         }
         Ok((snapshot_name, count))
     }
@@ -272,10 +289,21 @@ impl Snapshots {
     fn name_of(expect: &Expect, format: Format, hint: &[u8]) -> Result<Vec<u8>, Error> {
         let parent = expect.parent.as_ref().ok_or(Error::NoTest)?;
         let buntest = parent.bun_test().ok_or(Error::TestNotActive)?;
-        let active = parent.phase.entry(&buntest).ok_or(Error::SnapshotInConcurrentGroup)?;
-        let test = parent.phase.sequence(&buntest).and_then(|sequence| sequence.test_entry);
+        let active = parent
+            .phase
+            .entry(&buntest)
+            .ok_or(Error::SnapshotInConcurrentGroup)?;
+        let test = parent
+            .phase
+            .sequence(&buntest)
+            .and_then(|sequence| sequence.test_entry);
         let entry = buntest.entry_of(test.filter(|_| format != Format::Bun).unwrap_or(active));
-        let mut name = full_test_name(&buntest, entry, format.name_separator(), format == Format::Jest);
+        let mut name = full_test_name(
+            &buntest,
+            entry,
+            format.name_separator(),
+            format == Format::Jest,
+        );
         // Jest: `name && hint ? name + ": " + hint : name`
         if !hint.is_empty() && !(format == Format::Jest && name.is_empty()) {
             name.extend_from_slice(format.hint_separator());
@@ -289,14 +317,15 @@ impl Snapshots {
         if format != Format::Jest || strings::index_of_any(&name, b"\r\n").is_none() {
             return name;
         }
-        name.iter().fold(Vec::with_capacity(name.len() + 8), |mut escaped, byte| {
-            match byte {
-                b'\r' => escaped.extend_from_slice(b"\\r"),
-                b'\n' => escaped.extend_from_slice(b"\\n"),
-                _ => escaped.push(*byte),
-            }
-            escaped
-        })
+        name.iter()
+            .fold(Vec::with_capacity(name.len() + 8), |mut escaped, byte| {
+                match byte {
+                    b'\r' => escaped.extend_from_slice(b"\\r"),
+                    b'\n' => escaped.extend_from_slice(b"\\n"),
+                    _ => escaped.push(*byte),
+                }
+                escaped
+            })
     }
 
     /// Loads the running test's snapshot file if it isn't the current one. Never creates it.
@@ -304,7 +333,11 @@ impl Snapshots {
     pub(crate) fn format_of(&mut self, expect: &Expect) -> Result<Format, Error> {
         let buntest = expect.bun_test().ok_or(Error::SnapshotFailed)?;
         let test_file = buntest.file;
-        if let Some(file) = self._current_file.as_ref().filter(|file| file.test_file.id == test_file.id) {
+        if let Some(file) = self
+            ._current_file
+            .as_ref()
+            .filter(|file| file.test_file.id == test_file.id)
+        {
             return Ok(file.format);
         }
         self.write_snapshot_file()?;
@@ -337,16 +370,26 @@ impl Snapshots {
             self.file_buf = Vec::new();
         }
         let may_hold_entries_of_bun = format == Format::Bun || !self.keys_are_sorted();
-        self._current_file = Some(File { test_file, format, file: None, dirty: false, may_hold_entries_of_bun });
+        self._current_file = Some(File {
+            test_file,
+            format,
+            file: None,
+            dirty: false,
+            may_hold_entries_of_bun,
+        });
         Ok(format)
     }
 
     fn keys_are_sorted(&self) -> bool {
-        self.values.keys().is_sorted_by(|a, b| natural_compare(a, b).is_le())
+        self.values
+            .keys()
+            .is_sorted_by(|a, b| natural_compare(a, b).is_le())
     }
 
     pub(crate) fn may_hold_entries_of_bun(&self) -> bool {
-        self._current_file.as_ref().is_some_and(|file| file.may_hold_entries_of_bun)
+        self._current_file
+            .as_ref()
+            .is_some_and(|file| file.may_hold_entries_of_bun)
     }
 
     pub(crate) fn match_or_write(
@@ -388,7 +431,9 @@ impl Snapshots {
                 return Ok(Outcome::Passed);
             }
             if !self.update_snapshots {
-                return Ok(Outcome::Mismatch { saved: entry.value.clone() });
+                return Ok(Outcome::Mismatch {
+                    saved: entry.value.clone(),
+                });
             }
             if is_to_be_renamed {
                 self.values.swap_remove(&key_in_file);
@@ -402,11 +447,21 @@ impl Snapshots {
 
         if format == Format::Bun {
             let escape = |text| {
-                strings::format_escapes(text, strings::QuoteEscapeFormatFlags { quote_char: b'`', ..Default::default() })
+                strings::format_escapes(
+                    text,
+                    strings::QuoteEscapeFormatFlags {
+                        quote_char: b'`',
+                        ..Default::default()
+                    },
+                )
             };
-            let text_of = |value| format!("\nexports[`{}`] = `{}`;\n", escape(&key), escape(value)).into_bytes();
+            let text_of = |value| {
+                format!("\nexports[`{}`] = `{}`;\n", escape(&key), escape(value)).into_bytes()
+            };
             let earlier = written_by_earlier_attempt.as_deref().map(text_of);
-            match earlier.and_then(|text| Some((strings::last_index_of(&self.file_buf, &text)?, text.len()))) {
+            match earlier
+                .and_then(|text| Some((strings::last_index_of(&self.file_buf, &text)?, text.len())))
+            {
                 Some((at, len)) => drop(self.file_buf.splice(at..at + len, text_of(received))),
                 None => self.file_buf.extend_from_slice(&text_of(received)),
             }
@@ -421,20 +476,30 @@ impl Snapshots {
         if written_by_earlier_attempt.is_none() {
             self.added += 1;
         }
-        self.values.insert(&key, Entry { value: Box::<[u8]>::from(received), checked: true, stays: false });
+        self.values.insert(
+            &key,
+            Entry {
+                value: Box::<[u8]>::from(received),
+                checked: true,
+                stays: false,
+            },
+        );
         Ok(Outcome::Written)
     }
 
     fn parse_file(&mut self, snapshot_file_path: &[u8]) -> Result<(), Error> {
         let vm = VirtualMachine::get();
-        let mut opts =
-            js_parser::ParserOptions::init(vm.transpiler.get().options.jsx.clone(), bun_ast::Loader::Js);
+        let mut opts = js_parser::ParserOptions::init(
+            vm.transpiler.get().options.jsx.clone(),
+            bun_ast::Loader::Js,
+        );
         opts.features.no_macros = true;
         // Thread a per-call arena — js_parser is bump-allocated.
         let arena = bun_alloc::Arena::new();
         let temp_log = bun_ast::Log::init();
 
-        let source = bun_ast::Source::init_path_string(snapshot_file_path, self.file_buf.as_slice());
+        let source =
+            bun_ast::Source::init_path_string(snapshot_file_path, self.file_buf.as_slice());
 
         let parser = js_parser::Parser::init(
             opts,
@@ -490,7 +555,11 @@ impl Snapshots {
                                                 let value = value_string.slice(&arena);
                                                 self.values.insert(
                                                     key,
-                                                    Entry { value: Box::<[u8]>::from(value), checked: false, stays: false },
+                                                    Entry {
+                                                        value: Box::<[u8]>::from(value),
+                                                        checked: false,
+                                                        stays: false,
+                                                    },
                                                 );
                                             }
                                         }
@@ -510,8 +579,17 @@ impl Snapshots {
 
     /// With `--update-snapshots`, drops the entries no test asked for. Entries of skipped or failed tests stay.
     pub(crate) fn remove_obsolete(&mut self, buntest: &BunTest) {
-        let Some(file) = self._current_file.as_mut().filter(|file| file.test_file.id == buntest.file.id) else { return };
-        if !self.update_snapshots || file.format == Format::Bun || self.values.values().iter().all(|entry| entry.checked) {
+        let Some(file) = self
+            ._current_file
+            .as_mut()
+            .filter(|file| file.test_file.id == buntest.file.id)
+        else {
+            return;
+        };
+        if !self.update_snapshots
+            || file.format == Format::Bun
+            || self.values.values().iter().all(|entry| entry.checked)
+        {
             return;
         }
         let done: Vec<EntryId> = buntest
@@ -519,7 +597,11 @@ impl Snapshots {
             .sequences()
             .iter()
             .filter(|sequence| matches!(sequence.result.get(), TestResult::Pass | TestResult::Todo))
-            .filter_map(|sequence| sequence.test_entry.map(|entry| buntest.sequence_entry(entry).entry))
+            .filter_map(|sequence| {
+                sequence
+                    .test_entry
+                    .map(|entry| buntest.sequence_entry(entry).entry)
+            })
             .collect();
         Self::keep_entries_of_tests(&mut self.values, file.format, buntest, done);
         file.dirty = true;
@@ -543,8 +625,12 @@ impl Snapshots {
                         TestScheduleEntry::Describe(describe) => scopes.push(describe),
                         TestScheduleEntry::TestCallback(test) => {
                             if except.binary_search(&test).is_err() {
-                                let name =
-                                    full_test_name(buntest, buntest.entry(test), format.name_separator(), format == Format::Jest);
+                                let name = full_test_name(
+                                    buntest,
+                                    buntest.entry(test),
+                                    format.name_separator(),
+                                    format == Format::Jest,
+                                );
                                 names.insert(&Self::escape_line_breaks(format, name), ());
                             }
                         }
@@ -557,14 +643,18 @@ impl Snapshots {
         for i in 0..values.len() {
             // Keys look like `<test name>[<separator><hint>] <count>`.
             let key = &values.keys()[i];
-            let Some(end) = strings::last_index_of_char(key, b' ') else { continue };
+            let Some(end) = strings::last_index_of_char(key, b' ') else {
+                continue;
+            };
             if end + 1 == key.len() || !key[end + 1..].iter().all(u8::is_ascii_digit) {
                 continue;
             }
             let name = &key[..end];
             let mut is_of_a_test = names.contains_key(name);
             let mut from = 0;
-            while let Some(at) = strings::index_of(&name[from..], separator).filter(|_| !is_of_a_test) {
+            while let Some(at) =
+                strings::index_of(&name[from..], separator).filter(|_| !is_of_a_test)
+            {
                 is_of_a_test = names.contains_key(&name[..from + at]);
                 from += at + 1;
             }
@@ -591,7 +681,12 @@ impl Snapshots {
         // A test is shared with other machines, and so is what it appends to `__dirname` or to a directory above.
         let test_dir = bun_paths::dirname_or_root(test_file.path);
         let converted = match bun_paths::ancestors(test_dir).find(|dir| path.starts_with(dir)) {
-            Some(dir) => [dir, &strings::replace_char(&path[dir.len()..], b'\\', bun_paths::SEP)].concat().into(),
+            Some(dir) => [
+                dir,
+                &strings::replace_char(&path[dir.len()..], b'\\', bun_paths::SEP),
+            ]
+            .concat()
+            .into(),
             None => bun_paths::from_portable(path),
         };
         let mut resolved = Path::resolve(&[test_dir, &converted]);
@@ -613,7 +708,12 @@ impl Snapshots {
         match saved {
             Some(mut saved) => {
                 if strings::contains(&saved, b"\r\n") && !strings::contains(received, b"\r\n") {
-                    saved = saved.iter().enumerate().filter(|(i, byte)| **byte != b'\r' || saved.get(i + 1) != Some(&b'\n')).map(|(_, byte)| *byte).collect();
+                    saved = saved
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, byte)| **byte != b'\r' || saved.get(i + 1) != Some(&b'\n'))
+                        .map(|(_, byte)| *byte)
+                        .collect();
                 }
                 if saved == received {
                     self.passed += 1;
@@ -621,15 +721,20 @@ impl Snapshots {
                 }
                 if !self.update_snapshots {
                     self.failed += 1;
-                    return FileOutcome::Mismatch { saved: saved.into_boxed_slice() };
+                    return FileOutcome::Mismatch {
+                        saved: saved.into_boxed_slice(),
+                    };
                 }
             }
-            None if bun_core::ci_info::is_ci() && !self.update_snapshots => return FileOutcome::NotAllowedInCI,
+            None if bun_core::ci_info::is_ci() && !self.update_snapshots => {
+                return FileOutcome::NotAllowedInCI;
+            }
             None => {}
         }
 
         let flags = bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC;
-        match bun_sys::File::make_open(path, flags, 0o644).and_then(|file| file.write_all(received)) {
+        match bun_sys::File::make_open(path, flags, 0o644).and_then(|file| file.write_all(received))
+        {
             Ok(()) => {
                 self.added += 1;
                 FileOutcome::Written
@@ -641,7 +746,11 @@ impl Snapshots {
     #[optimize(size)]
     pub(crate) fn write_snapshot_file(&mut self) -> Result<(), Error> {
         if let Some(file) = self._current_file.take() {
-            let result = if file.dirty { self.write_sorted(&file) } else { Ok(()) };
+            let result = if file.dirty {
+                self.write_sorted(&file)
+            } else {
+                Ok(())
+            };
             if let Some(file) = file.file {
                 file.write_all(&self.file_buf)
                     .and_then(|()| bun_sys::ftruncate(file.handle, self.file_buf.len() as i64))
@@ -665,7 +774,9 @@ impl Snapshots {
         let path: &ZStr = &snapshot_file_path(file.test_file);
         if self.values.is_empty() {
             return match bun_sys::unlink(path) {
-                Err(err) if err.get_errno() != bun_sys::Errno::ENOENT => Err(Error::FailedToWriteSnapshotFile),
+                Err(err) if err.get_errno() != bun_sys::Errno::ENOENT => {
+                    Err(Error::FailedToWriteSnapshotFile)
+                }
                 _ => Ok(()),
             };
         }
@@ -674,9 +785,14 @@ impl Snapshots {
         // Insertion sort: `natural_compare` may not be a total order, and `sort_by` can panic on one that isn't.
         let mut order: Vec<usize> = Vec::with_capacity(keys.len());
         // Unchecked entries may be an older Bun's. Stay unsorted so the next run still sets `may_hold_entries_of_bun`.
-        let stays_as_it_is = file.may_hold_entries_of_bun && self.values.values().iter().any(|entry| !entry.checked);
+        let stays_as_it_is =
+            file.may_hold_entries_of_bun && self.values.values().iter().any(|entry| !entry.checked);
         for (i, key) in keys.iter().enumerate() {
-            let at = if stays_as_it_is { i } else { order.partition_point(|other| natural_compare(&keys[*other], key).is_le()) };
+            let at = if stays_as_it_is {
+                i
+            } else {
+                order.partition_point(|other| natural_compare(&keys[*other], key).is_le())
+            };
             order.insert(at, i);
         }
 
@@ -688,9 +804,13 @@ impl Snapshots {
             write_backtick_string(&mut contents, &self.values.values()[i].value);
             contents.extend_from_slice(b";\n");
         }
-        bun_sys::File::make_open(path.as_bytes(), bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC, 0o644)
-            .and_then(|file| file.write_all(&contents))
-            .map_err(|_| Error::FailedToWriteSnapshotFile)
+        bun_sys::File::make_open(
+            path.as_bytes(),
+            bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC,
+            0o644,
+        )
+        .and_then(|file| file.write_all(&contents))
+        .map_err(|_| Error::FailedToWriteSnapshotFile)
     }
 
     pub(crate) fn add_inline_snapshot_to_write(
@@ -700,7 +820,10 @@ impl Snapshots {
     ) {
         self.inline_snapshots_to_write
             .entry(test_file.id)
-            .or_insert_with(|| InlineSnapshotsOfFile { path: test_file.path, snapshots: Vec::new() })
+            .or_insert_with(|| InlineSnapshotsOfFile {
+                path: test_file.path,
+                snapshots: Vec::new(),
+            })
             .snapshots
             .push(value);
     }
@@ -713,10 +836,17 @@ impl Snapshots {
         // The arena is reset() inside the loop, bulk-freeing per-iteration scratch.
         let mut arena = bun_alloc::Arena::new();
 
-        for InlineSnapshotsOfFile { path: test_file_path, snapshots: ils_info } in self.inline_snapshots_to_write.values_mut() {
+        for InlineSnapshotsOfFile {
+            path: test_file_path,
+            snapshots: ils_info,
+        } in self.inline_snapshots_to_write.values_mut()
+        {
             arena.reset();
 
-            let log = ReportedLog { log: bun_ast::Log::init(), success: &success };
+            let log = ReportedLog {
+                log: bun_ast::Log::init(),
+                success: &success,
+            };
 
             // 1. sort ils_info by row, col
             index_sort::sort_slice_by(ils_info, |a, b| {
@@ -996,34 +1126,39 @@ impl Snapshots {
                 };
 
                 let mut re_indented_string: Vec<u8> = Vec::new();
-                let re_indented: &[u8] = if let Some(mut re_indented_source) = ils.value.strip_prefix(b"\n") {
-                    // append starting newline
-                    re_indented_string.extend_from_slice(b"\n");
-                    while let Some(&first) = re_indented_source.first() {
-                        let next_newline =
-                            match strings::index_of_char_usize(re_indented_source, b'\n') {
-                                Some(a) => a + 1,
-                                None => re_indented_source.len(),
-                            };
-                        let segment = &re_indented_source[..next_newline];
-                        // A zero length line has no indent.
-                        if first != b'\n' {
-                            re_indented_string.extend_from_slice(start_indent);
-                            if needs_more_spaces {
-                                let by_tab =
-                                    ils.flavor == Flavor::Vitest && strings::contains_char(start_indent, b'\t');
-                                re_indented_string.extend_from_slice(if by_tab { b"\t" } else { b"  " });
+                let re_indented: &[u8] =
+                    if let Some(mut re_indented_source) = ils.value.strip_prefix(b"\n") {
+                        // append starting newline
+                        re_indented_string.extend_from_slice(b"\n");
+                        while let Some(&first) = re_indented_source.first() {
+                            let next_newline =
+                                match strings::index_of_char_usize(re_indented_source, b'\n') {
+                                    Some(a) => a + 1,
+                                    None => re_indented_source.len(),
+                                };
+                            let segment = &re_indented_source[..next_newline];
+                            // A zero length line has no indent.
+                            if first != b'\n' {
+                                re_indented_string.extend_from_slice(start_indent);
+                                if needs_more_spaces {
+                                    let by_tab = ils.flavor == Flavor::Vitest
+                                        && strings::contains_char(start_indent, b'\t');
+                                    re_indented_string.extend_from_slice(if by_tab {
+                                        b"\t"
+                                    } else {
+                                        b"  "
+                                    });
+                                }
                             }
+                            re_indented_string.extend_from_slice(segment);
+                            re_indented_source = &re_indented_source[next_newline..];
                         }
-                        re_indented_string.extend_from_slice(segment);
-                        re_indented_source = &re_indented_source[next_newline..];
-                    }
-                    // indent before backtick
-                    re_indented_string.extend_from_slice(end_indent);
-                    &re_indented_string
-                } else {
-                    &ils.value
-                };
+                        // indent before backtick
+                        re_indented_string.extend_from_slice(end_indent);
+                        &re_indented_string
+                    } else {
+                        &ils.value
+                    };
 
                 if needs_pre_comma {
                     result_text.extend_from_slice(b", ");
@@ -1099,13 +1234,20 @@ impl Snapshots {
     }
 
     fn try_open_to_append(&mut self) -> bun_sys::Result<()> {
-        let Some(current) = self._current_file.as_mut().filter(|file| file.file.is_none()) else {
+        let Some(current) = self
+            ._current_file
+            .as_mut()
+            .filter(|file| file.file.is_none())
+        else {
             return Ok(());
         };
         let path = snapshot_file_path(current.test_file);
         let dir_path = bun_paths::dirname_or_root(current.test_file.path);
 
-        if !self.snapshot_dir_path.is_some_and(|cached| strings::eql_long(dir_path, cached)) {
+        if !self
+            .snapshot_dir_path
+            .is_some_and(|cached| strings::eql_long(dir_path, cached))
+        {
             match bun_sys::mkdir(&Path::from(bun_paths::dirname_or_root(&path)), 0o777) {
                 Err(err) if err.get_errno() != bun_sys::Errno::EEXIST => return Err(err),
                 _ => self.snapshot_dir_path = Some(dir_path),

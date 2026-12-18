@@ -431,7 +431,7 @@ impl Checker<'_, '_> {
             };
             let modifiers = hir.modifier_list(hir.prop_modifiers(p));
             let is_only_async =
-                modifiers.len() == 1 && modifiers[0].kind == ModifierKind::Keyword(Flags::ASYNC);
+                matches!(modifiers, [only] if only.kind == ModifierKind::Keyword(Flags::ASYNC));
             if !modifiers.is_empty() && !is_only_async {
                 return self.early_grammar_error_at((file, hir[p].start, 0), 1184, &[]);
             }

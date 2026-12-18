@@ -1,2 +1,0 @@
-[bun_aot]
-"tested_then_indexed:src/aot/compile/load_stage.rs" = 1

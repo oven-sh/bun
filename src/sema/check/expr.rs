@@ -6161,7 +6161,10 @@ impl<'p, 's> Checker<'p, 's> {
                 };
                 let mut before = trim_trivia_end(before_name);
                 // Skip the first type parameter's modifiers.
-                while !before.ends_with(b"<") {
+                loop {
+                    if let [rest @ .., b'<'] = before {
+                        break rest;
+                    }
                     let word = before
                         .iter()
                         .rev()
@@ -6172,7 +6175,6 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     before = trim_trivia_end(&before[..before.len() - word]);
                 }
-                &before[..before.len() - 1]
             }
             None => match hir.text.get(..func.anchor as usize) {
                 Some(before) => before,

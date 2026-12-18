@@ -520,10 +520,10 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode libraries.js": {
-          "js": "e6f6bd89803aa473897b822e3e650f8b843085c0fb403b62f9e2c19e267b9917",
+          "js": "e17cf6a59d56dcf79f09212509843d05d3b633e2899dcb45c799ce4cc53e08ef",
           "jsc": {
-            "bytes": 20932488,
-            "sha256": "9cfc1b34a21f1bc67d96b14c9c0abdec7fb5aa6195145b3c1fa8343e5ca96f94",
+            "bytes": 20932896,
+            "sha256": "55f9106cd71a018238a039c10cf5e682d8c8104b2021581017b5e1a876414941",
           },
         },
         "bun build --bytecode lodash/lodash.js": {

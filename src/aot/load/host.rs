@@ -2274,8 +2274,10 @@ impl CodeHost for LoadHost<'_> {
             let what = b"a file that begins with \"// @bun @bun-cjs\" and does not go on with the function that bun build --format=cjs --target=bun writes";
             self.refuse_file(what, path);
         }
+        // A file that is nested too deeply for the stack is read up to there.
         let is_compiled = !is_declaration_file_name(path)
             && parse_failure.is_none()
+            && !hir.ran_out_of_stack
             && syntax_errors_of(&hir).next().is_none();
         let read_differently = is_compiled.then(|| {
             let read = ReadText {

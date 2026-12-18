@@ -8334,8 +8334,10 @@ describe.concurrent("end(data) larger than the send buffer", () => {
   }
 
   // macOS can lose a reset that is sent while data is on its way. One that arrived shows within a few turns of the loop.
-  // Otherwise a byte to the port, which is closed by now, draws another.
+  // Otherwise a byte to the port, which is closed by now, draws another. Any closed connection answers it like that, so there
+  // the tests only show that no FIN was sent.
   async function closeOfResetPeer<T>(peer: Socket<unknown>, closed: Promise<T>) {
+    if (process.platform !== "darwin") return closed;
     let arrived = false;
     closed.then(() => (arrived = true));
     for (let turns = 0; turns < 1000 && !arrived; turns++) await new Promise(resolve => setImmediate(resolve));

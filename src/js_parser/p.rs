@@ -506,8 +506,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) stmt_expr_value: js_ast::ExprData,
     /// The offsets of the last top-level expression statement.
     pub(crate) last_expr_stmt: core::ops::Range<i32>,
-    /// See `keep_last_calls`. Each is the closing parenthesis.
-    pub(crate) last_calls: Vec<bun_ast::Loc>,
+    /// See `keep_last_calls`. Where their closing parentheses are, sorted.
+    pub(crate) last_calls: Vec<u32>,
     pub(crate) derived_constructor: Option<bun_ast::Loc>,
     pub(crate) has_await_binding: bool,
     /// Cached by `is_use_of_variable_named_await`.
@@ -5616,7 +5616,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return false;
         }
         let body = match call.target.data {
-            _ if self.last_calls.contains(&call.close_paren_loc) => return true,
+            _ if self.is_last_call(call) => return true,
             js_ast::ExprData::EDot(_) => return true,
             js_ast::ExprData::EArrow(arrow) => arrow.body.stmts,
             js_ast::ExprData::EFunction(function) => function.func.body.stmts,
@@ -8147,23 +8147,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             .push(ctx.part_index);
                     },
                 );
-            }
-
-            for part in parts.iter() {
-                for &used in part.symbol_uses.keys() {
-                    if !used.is_symbol() || !self.symbols[used.inner_index() as usize].has_link() {
-                        continue;
-                    }
-                    let declared = js_ast::symbol::follow_symbols(&self.symbols, used);
-                    let Some(declaring_parts) = top_level_symbols_to_parts.get(&declared) else {
-                        continue;
-                    };
-                    let mut copy = bun_alloc::AstAlloc::vec();
-                    copy.extend_from_slice(declaring_parts);
-                    top_level_symbols_to_parts
-                        .entry(used)
-                        .or_insert_with(|| copy);
-                }
             }
 
             // Pulling in the exports of this module always pulls in the export part

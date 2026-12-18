@@ -338,6 +338,8 @@ impl Route {
             bundler_options::SourceMapOption::None
         };
         let mut config = JSBundlerConfig::for_html_route(xform.serve_splitting, source_map);
+        // The server keeps the files of every build, and a map is as big as its style sheet.
+        config.output.omit_css_sourcemaps = args.serve_sourcemap.is_none();
         // `Config` owns its fields and
         // drops on early-return.
         config.entry_points.insert(&this.bundle.path);

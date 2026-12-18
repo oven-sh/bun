@@ -224,9 +224,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Don't suggest inserting "async" before anything if "await" is found
         p.fn_or_arrow_data_parse.needs_async_loc = bun_ast::Loc::EMPTY;
 
-        // If "super()" is allowed in the body, it's allowed in the arguments
+        // If "this" or "super()" is allowed in the body, it's allowed in the arguments
         p.fn_or_arrow_data_parse.allow_super_call = opts.allow_super_call;
         p.fn_or_arrow_data_parse.allow_super_property = opts.allow_super_property;
+        p.fn_or_arrow_data_parse.is_this_disallowed = opts.is_this_disallowed;
 
         let mut rest_arg: bool = false;
         let mut arg_has_decorators: bool = false;

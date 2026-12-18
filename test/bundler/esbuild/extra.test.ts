@@ -1839,7 +1839,7 @@ describe("bundler", () => {
     files: {
       "in.js": `require('./foo')`,
       // As in Node.js, where "require" is a parameter. esbuild expects undefined.
-      "foo.js": `var require; if (require === void 0) throw 'fail'`,
+      "foo.js": `var require; if (!(require instanceof Function)) throw 'fail'`,
     },
     run: true,
   });

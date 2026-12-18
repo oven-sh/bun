@@ -241,6 +241,8 @@ pub(crate) struct LoadHost<'a> {
     unreached_files: Guarded<Vec<UnreachedFile>>,
     /// For a metafile.
     value_sources: Guarded<ValueSources>,
+    /// The HTML files that an import loads with another "type", such as "text".
+    html_files_loaded_otherwise: Guarded<FxHashSet<Vec<u8>>>,
     guesses_left_out: Guarded<Option<Option<Vec<u8>>>>,
     resolves_whose_folders_bring_nothing: Guarded<FxHashSet<ResolveWhoseFoldersBringNothing>>,
     found_entry_point_paths: Guarded<Vec<Vec<u8>>>,
@@ -524,6 +526,7 @@ impl<'a> LoadHost<'a> {
             files_read_by_modules: Guarded::new(FilesReadByModules::default()),
             unreached_files: Guarded::new(Vec::new()),
             value_sources: Guarded::new(ValueSources::default()),
+            html_files_loaded_otherwise: Guarded::new(FxHashSet::default()),
             guesses_left_out: Guarded::new(None),
             resolves_whose_folders_bring_nothing: Guarded::new(FxHashSet::default()),
             found_entry_point_paths: Guarded::new(Vec::new()),
@@ -678,10 +681,28 @@ impl<'a> LoadHost<'a> {
             ServedBy::Disk => {
                 !is_bundled(path)
                     && !is_declaration_file_name(path)
-                    && self.default_loader(path) != Loader::Html
+                    && !self.is_only_loaded_as_page(path)
             }
             ServedBy::Declarations(_) | ServedBy::RuntimeTypes => false,
         }
+    }
+
+    /// `SourceProvider::bundle_pages` asks plugins for a page.
+    fn is_only_loaded_as_page(&self, path: &[u8]) -> bool {
+        self.default_loader(path) == Loader::Html
+            && !self.html_files_loaded_otherwise.lock().contains(path)
+    }
+
+    /// The loader that a plugin names for a declaration file which code loads. The file itself still has the types.
+    fn plugin_loader_of_loaded_declaration_file(&self, path: &[u8]) -> Option<Loader> {
+        let may_ask = is_declaration_file_name(path)
+            && !is_bundled(path)
+            && matches!(self.served_by(path), ServedBy::Disk);
+        if !may_ask || !self.plugins.has_load_plugin(path) {
+            return None;
+        }
+        self.plugins.read(path, self.default_loader(path));
+        self.plugin_loader(path)
     }
 
     fn is_entry_point(&self, path: &[u8]) -> bool {
@@ -915,8 +936,11 @@ impl<'a> LoadHost<'a> {
     }
 
     fn loader_in_place_of_typed_file(&self, path: &[u8]) -> Option<Loader> {
-        if is_host_path(path) || is_declaration_file_name(path) {
+        if is_host_path(path) {
             return None;
+        }
+        if is_declaration_file_name(path) {
+            return self.plugin_loader(path);
         }
         let is_javascript = |loader| script_kind_of(loader).map(ScriptKind::is_javascript);
         let loader = self.plugin_loader(path)?;
@@ -1568,6 +1592,14 @@ impl CodeHost for LoadHost<'_> {
     }
 
     fn note_import_attributes(&self, path: &[u8], attributes: Vec<(Vec<u8>, Vec<u8>)>) {
+        let written = attributes.iter().find(|(name, _)| name == b"type");
+        let written = written.and_then(|(_, value)| Loader::from_type_attribute(value));
+        if written.is_some_and(|loader| loader != Loader::Html)
+            && self.default_loader(path) == Loader::Html
+        {
+            let mut loaded_otherwise = self.html_files_loaded_otherwise.lock();
+            loaded_otherwise.insert(path.to_vec());
+        }
         self.plugins
             .import_attributes
             .insert_ref(path.to_vec(), attributes);
@@ -1892,6 +1924,9 @@ impl CodeHost for LoadHost<'_> {
             }
             ServedBy::PluginModule | ServedBy::Disk => {}
         }
+        if let Some(loader) = self.plugin_loader_of_loaded_declaration_file(path) {
+            return to_host_loader_of_attribute(loader);
+        }
         let without_attribute = || {
             let is_linked_by_bundler = request.is_linked_by_bundler;
             let loader = self.default_loader_for(path, request.kind, is_linked_by_bundler);
@@ -1959,7 +1994,9 @@ impl CodeHost for LoadHost<'_> {
             }
             ServedBy::PluginModule | ServedBy::Disk => {}
         }
-        if !self.should_ask_plugins(served_by, path) {
+        let is_declaration_file_of_plugin =
+            is_declaration_file_name(path) && self.plugin_loader(path).is_some();
+        if !is_declaration_file_of_plugin && !self.should_ask_plugins(served_by, path) {
             return CodeRead::Text(self.disk.read_source(path));
         }
         match self.plugins.read(path, self.default_loader(path)) {
@@ -2033,7 +2070,11 @@ impl CodeHost for LoadHost<'_> {
     }
 
     fn loader_of_code_in_place_of_typed_file(&self, path: &[u8]) -> Option<HostLoader> {
-        let loader = to_host_loader(self.loader_in_place_of_typed_file(path)?, path);
+        let loader = self.loader_in_place_of_typed_file(path)?;
+        if is_declaration_file_name(path) {
+            return Some(to_host_loader_of_attribute(loader));
+        }
+        let loader = to_host_loader(loader, path);
         (loader != BY_NAME).then_some(loader)
     }
 
@@ -2063,7 +2104,8 @@ impl CodeHost for LoadHost<'_> {
         let served_by = self.served_by(path);
         let requested_loader = self.requested_loader(request.loader, path);
         let is_background_read = requested_loader == Loader::File && self.is_background_read(path);
-        let plugin_loader = match is_background_read {
+        let is_page = requested_loader == Loader::Html && self.default_loader(path) == Loader::Html;
+        let plugin_loader = match is_background_read || is_page {
             true => None,
             false => self.plugin_loader(path),
         };
@@ -2217,8 +2259,11 @@ impl CodeHost for LoadHost<'_> {
         };
         let compile_options = CompileParseOptions {
             path,
-            script_kind: Some(script_kind)
-                .filter(|kind| kind.differs_from_name(path) || self.runs_despite_its_name(path)),
+            script_kind: Some(script_kind).filter(|kind| {
+                kind.differs_from_name(path)
+                    || self.runs_despite_its_name(path)
+                    || (is_from_plugin && is_declaration_file_name(path))
+            }),
             experimental_decorators: request.options.experimental_decorators
                 && !script_kind.is_javascript(),
             every_file_is_a_module: request.options.module_detection == ModuleDetection::Force,

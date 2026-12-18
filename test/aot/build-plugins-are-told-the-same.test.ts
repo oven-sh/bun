@@ -118,6 +118,50 @@ console.log(text.trim(), (asText as unknown as string).trim(), toml.n, typeof pa
     },
     plugins: [tellEverything],
   },
+  "an HTML file that is imported as text, as a file and as a page": {
+    files: {
+      "main.ts": `import text from "./text.html" with { type: "text" };
+import path from "./file.html" with { type: "file" };
+import page from "./page.html";
+import asText from "./both.html" with { type: "text" };
+import asPage from "./both.html";
+console.log(text, await Bun.file(path as unknown as string).text(), typeof page, asText, typeof asPage);`,
+      "text.html": "<p>text</p>",
+      "file.html": "<p>file</p>",
+      "page.html": "<p>page</p>",
+      "both.html": "<p>both</p>",
+    },
+    plugins: [
+      `build.onLoad({ filter: /.*/ }, async (args: any) => {
+  tell("onLoad", args);
+  const loader = args.path.endsWith("text.html") ? "text" : args.path.endsWith("file.html") ? "file" : undefined;
+  if (loader) return { contents: (await Bun.file(args.path).text()).toUpperCase(), loader };
+});`,
+    ],
+  },
+  "declaration files that code imports, and one that is read for its types": {
+    files: {
+      "main.ts": `import "./effects.d.ts";
+// @ts-ignore
+import { answer } from "./answer.d.ts";
+import "./untouched.d.ts";
+import type { Shape } from "./shape";
+const shape: Shape = { answer };
+console.log(shape.answer);`,
+      "effects.d.ts": `export {};`,
+      "answer.d.ts": `export declare const answer: number;`,
+      "untouched.d.ts": `export type Unused = string;`,
+      "shape.d.ts": `export interface Shape { answer: number }`,
+    },
+    plugins: [
+      `build.onLoad({ filter: /.*/ }, (args: any) => {
+  tell("onLoad", args);
+  if (args.path.endsWith("effects.d.ts")) return { contents: 'console.log("effects");', loader: "js" };
+  if (args.path.endsWith("answer.d.ts")) return { contents: "export const answer: number = 42;", loader: "ts" };
+});`,
+    ],
+    prints: "effects\n42\n",
+  },
   "the importer and the folder of an import from a module in a namespace": {
     files: {
       "main.ts": `// @ts-ignore\nimport { outer } from "virtual:outer"; console.log(outer);`,

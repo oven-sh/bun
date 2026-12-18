@@ -421,106 +421,109 @@ describe.concurrent("a named file uses a member that another file of the project
   });
   const view = "export const view = <p />;\n";
   const box = "export interface Box { weight: number }\n";
-  const addsTo = (name: string) => `declare module "${name}" {\n  interface Box { half: Box["weight"] }\n}\nexport {};\n`;
+  const addsTo = (name: string) =>
+    `declare module "${name}" {\n  interface Box { half: Box["weight"] }\n}\nexport {};\n`;
 
-  const projects: Record<string, { files: Record<string, string>; options?: object; exclude?: string[]; main?: string }> =
-    {
-      "a package that another folder doesn't have": {
-        files: {
-          "src/a.ts": `// @ts-ignore\n${imports}`,
-          "src/inner/z.ts": imports,
-          ...metronome("src/inner/", adds + starts),
-        },
+  const projects: Record<
+    string,
+    { files: Record<string, string>; options?: object; exclude?: string[]; main?: string }
+  > = {
+    "a package that another folder doesn't have": {
+      files: {
+        "src/a.ts": `// @ts-ignore\n${imports}`,
+        "src/inner/z.ts": imports,
+        ...metronome("src/inner/", adds + starts),
       },
-      "a package that another folder has an older copy of": {
-        files: {
-          "src/a/band.ts": imports,
-          "src/z.ts": imports,
-          ...metronome("src/a/", starts),
-          ...metronome("", adds + starts),
-        },
+    },
+    "a package that another folder has an older copy of": {
+      files: {
+        "src/a/band.ts": imports,
+        "src/z.ts": imports,
+        ...metronome("src/a/", starts),
+        ...metronome("", adds + starts),
       },
-      "a package that another file requires": {
-        options: { module: "nodenext", moduleResolution: "nodenext" },
-        main: "src/main.mts",
-        files: {
-          "src/a.cts": `import metronome = require("metronome");\nmetronome.start();\n`,
-          "src/b.mts": imports,
-          ...twoForms,
-        },
+    },
+    "a package that another file requires": {
+      options: { module: "nodenext", moduleResolution: "nodenext" },
+      main: "src/main.mts",
+      files: {
+        "src/a.cts": `import metronome = require("metronome");\nmetronome.start();\n`,
+        "src/b.mts": imports,
+        ...twoForms,
       },
-      "a package that another file imports with resolution-mode": {
-        options: { module: "nodenext", moduleResolution: "nodenext" },
-        main: "src/main.mts",
-        files: {
-          "src/a.mts": `import type { start } from "metronome" with { "resolution-mode": "require" };\nexport type Start = typeof start;\n`,
-          "src/b.mts": imports,
-          ...twoForms,
-        },
+    },
+    "a package that another file imports with resolution-mode": {
+      options: { module: "nodenext", moduleResolution: "nodenext" },
+      main: "src/main.mts",
+      files: {
+        "src/a.mts": `import type { start } from "metronome" with { "resolution-mode": "require" };\nexport type Start = typeof start;\n`,
+        "src/b.mts": imports,
+        ...twoForms,
       },
-      "the package of react-jsx": {
-        options: { jsx: "react-jsx" },
-        files: { "src/view.tsx": view, ...runtime("react") },
+    },
+    "the package of react-jsx": {
+      options: { jsx: "react-jsx" },
+      files: { "src/view.tsx": view, ...runtime("react") },
+    },
+    "the package of react-jsxdev": {
+      options: { jsx: "react-jsxdev" },
+      files: { "src/view.tsx": view, ...runtime("react") },
+    },
+    "the package of jsxImportSource": {
+      options: { jsx: "react-jsx", jsxImportSource: "paint" },
+      files: { "src/view.tsx": view, ...runtime("paint") },
+    },
+    "the package of a comment with @jsxImportSource": {
+      options: { jsx: "react-jsx" },
+      files: { "src/view.tsx": `/** @jsxImportSource paint */\n${view}`, ...runtime("paint") },
+    },
+    "a file with a suffix": {
+      options: { moduleSuffixes: [".ios", ""] },
+      exclude: ["src/adds.ios.ts"],
+      files: { "src/a.ts": `import "./adds";\n`, "src/adds.ts": "export {};\n", "src/adds.ios.ts": adds },
+    },
+    "an excluded file beside a JavaScript file": {
+      options: { allowJs: true },
+      exclude: ["src/adds.ts"],
+      files: { "src/a.ts": `import "./adds.js";\n`, "src/adds.js": "export {};\n", "src/adds.ts": adds },
+    },
+    "an excluded file beside a folder": {
+      exclude: ["src/adds.ts"],
+      files: { "src/a.ts": `import "./adds";\n`, "src/adds/index.ts": "export {};\n", "src/adds.ts": adds },
+    },
+    "a reference with a tab": {
+      files: {
+        "src/a.ts": `/// <reference\tpath="../lib/adds.d.ts" />\nexport const a = 1;\n`,
+        "lib/adds.d.ts": "interface Array<T> { second(): T }\n",
       },
-      "the package of react-jsxdev": {
-        options: { jsx: "react-jsxdev" },
-        files: { "src/view.tsx": view, ...runtime("react") },
+    },
+    "a reference in capitals": {
+      files: {
+        "src/a.ts": `/// <Reference path="../lib/adds.d.ts" />\nexport const a = 1;\n`,
+        "lib/adds.d.ts": "interface Array<T> { second(): T }\n",
       },
-      "the package of jsxImportSource": {
-        options: { jsx: "react-jsx", jsxImportSource: "paint" },
-        files: { "src/view.tsx": view, ...runtime("paint") },
+    },
+    "a file that the named one adds to by a name from paths": {
+      options: { paths: { "@/*": ["./src/*"] } },
+      files: { "src/box.ts": box, "src/main.ts": addsTo("@/box") },
+    },
+    "a file that the named one adds to by a name from imports": {
+      options: { allowImportingTsExtensions: true },
+      files: {
+        "package.json": manifest("me", { imports: { "#box": "./src/box.ts" } }),
+        "src/box.ts": box,
+        "src/main.ts": addsTo("#box"),
       },
-      "the package of a comment with @jsxImportSource": {
-        options: { jsx: "react-jsx" },
-        files: { "src/view.tsx": `/** @jsxImportSource paint */\n${view}`, ...runtime("paint") },
+    },
+    "a file that the named one adds to by the name of its package": {
+      options: { allowImportingTsExtensions: true },
+      files: {
+        "package.json": manifest("me", { exports: { "./box": "./src/box.ts" } }),
+        "src/box.ts": box,
+        "src/main.ts": addsTo("me/box"),
       },
-      "a file with a suffix": {
-        options: { moduleSuffixes: [".ios", ""] },
-        exclude: ["src/adds.ios.ts"],
-        files: { "src/a.ts": `import "./adds";\n`, "src/adds.ts": "export {};\n", "src/adds.ios.ts": adds },
-      },
-      "an excluded file beside a JavaScript file": {
-        options: { allowJs: true },
-        exclude: ["src/adds.ts"],
-        files: { "src/a.ts": `import "./adds.js";\n`, "src/adds.js": "export {};\n", "src/adds.ts": adds },
-      },
-      "an excluded file beside a folder": {
-        exclude: ["src/adds.ts"],
-        files: { "src/a.ts": `import "./adds";\n`, "src/adds/index.ts": "export {};\n", "src/adds.ts": adds },
-      },
-      "a reference with a tab": {
-        files: {
-          "src/a.ts": `/// <reference\tpath="../lib/adds.d.ts" />\nexport const a = 1;\n`,
-          "lib/adds.d.ts": "interface Array<T> { second(): T }\n",
-        },
-      },
-      "a reference in capitals": {
-        files: {
-          "src/a.ts": `/// <Reference path="../lib/adds.d.ts" />\nexport const a = 1;\n`,
-          "lib/adds.d.ts": "interface Array<T> { second(): T }\n",
-        },
-      },
-      "a file that the named one adds to by a name from paths": {
-        options: { paths: { "@/*": ["./src/*"] } },
-        files: { "src/box.ts": box, "src/main.ts": addsTo("@/box") },
-      },
-      "a file that the named one adds to by a name from imports": {
-        options: { allowImportingTsExtensions: true },
-        files: {
-          "package.json": manifest("me", { imports: { "#box": "./src/box.ts" } }),
-          "src/box.ts": box,
-          "src/main.ts": addsTo("#box"),
-        },
-      },
-      "a file that the named one adds to by the name of its package": {
-        options: { allowImportingTsExtensions: true },
-        files: {
-          "package.json": manifest("me", { exports: { "./box": "./src/box.ts" } }),
-          "src/box.ts": box,
-          "src/main.ts": addsTo("me/box"),
-        },
-      },
-    };
+    },
+  };
 
   async function run(files: Record<string, string>, ...named: string[]) {
     using dir = tempDir("check-named-files-adds", files);

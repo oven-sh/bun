@@ -198,7 +198,7 @@ pub struct DirEntryResolveQueueItem {
     pub(crate) result: allocators::OnceResult<DirInfo>,
     /// The directory is the first `path_len` bytes of the input path.
     pub(crate) path_len: usize,
-    /// Empty, or a `DirEntry::dir` from the dirname store.
+    /// Empty, or a `DirEntry::dir` or `DirInfo::abs_path` from the dirname store.
     pub(crate) safe_path: &'static [u8],
     pub(crate) fd: FD,
 }

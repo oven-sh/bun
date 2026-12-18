@@ -13,7 +13,7 @@ use bun_sema::util::FxHashMap;
 use crate::bundle_v2::write_metafile_output;
 use crate::linker_context::metafile_builder::generate_markdown;
 use crate::mal_prelude::*;
-use crate::options::{Loader, OutputKind};
+use crate::options::{Loader, OutputFile, OutputKind};
 use crate::{Chunk, Index, LinkerContext};
 
 pub struct MetafileOutput<'a> {
@@ -142,6 +142,7 @@ fn write_import(json: &mut Vec<u8>, modules: &ModuleList, import: &ModuleImport)
 pub(super) fn list_inputs_of_pages(
     linker: &LinkerContext<'_, '_>,
     chunks: &[Chunk<'_>],
+    output_files: &[OutputFile],
     entry_point: Index,
 ) -> Vec<ModuleInput> {
     let graph = linker.parse_graph();
@@ -214,6 +215,12 @@ pub(super) fn list_inputs_of_pages(
         let source = &sources[file as usize];
         // The bundler gives up the bytes of a file that it copies.
         let byte_count = match source.contents.len() {
+            0 if !source.path.is_file() => {
+                let name = Some(source.path.pretty);
+                let mut copied = output_files.iter();
+                let copied = copied.find(|it| it.plugin_module.as_deref() == name);
+                copied.map_or(0, |it| it.size as u64)
+            }
             0 => {
                 let stat = bun_sys::stat(&bun_core::ZBox::from_bytes(source.path.text));
                 stat.map_or(0, |stat| stat.st_size as u64)

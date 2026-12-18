@@ -220,7 +220,8 @@ mod tests {
     use super::*;
     use crate::diagnostics::Diagnostics;
     use crate::load::source_provider::{
-        DeferredLoad, Failed, LoadRequest, Loaded, Resolution, ResolveRequest, WithoutServices,
+        DeferredLoad, FILE_NAMESPACE, Failed, LoadRequest, Loaded, Resolution, ResolveRequest,
+        WithoutServices,
     };
     use bstr::BStr;
     use bun_ast::Log;
@@ -434,6 +435,7 @@ mod tests {
         let (arena, atoms) = (session.arena(), Interner::new_in(&session));
         let messages = LoadMessages::default();
         let source = SourceFile {
+            namespace: FILE_NAMESPACE,
             path: b"/project/a.toml",
             contents: b"a = 1",
             loader: Loader::Toml,
@@ -461,6 +463,7 @@ mod tests {
         let (arena, atoms) = (session.arena(), Interner::new_in(&session));
         let messages = LoadMessages::default();
         let source = SourceFile {
+            namespace: FILE_NAMESPACE,
             path: b"/project/a.json",
             contents: b"{",
             loader: Loader::Json,
@@ -478,6 +481,7 @@ mod tests {
         let (arena, atoms) = (session.arena(), Interner::new_in(&session));
         let messages = LoadMessages::default();
         let source = SourceFile {
+            namespace: FILE_NAMESPACE,
             path: b"/project/a.wasm",
             contents: b"\0asm",
             loader: Loader::Wasm,
@@ -494,6 +498,7 @@ mod tests {
         let messages = LoadMessages::default();
         let parse = |loader| {
             let source = SourceFile {
+                namespace: FILE_NAMESPACE,
                 path: b"/project/a.wasm",
                 contents: b"\0asm",
                 loader,
@@ -522,6 +527,7 @@ mod tests {
         let messages = LoadMessages::default();
         let parse = |loader| {
             let source = SourceFile {
+                namespace: FILE_NAMESPACE,
                 path: b"/project/a.bin",
                 contents: b"\0asm\x01\0\0\0",
                 loader,
@@ -547,6 +553,7 @@ mod tests {
         let (arena, atoms) = (session.arena(), Interner::new_in(&session));
         let messages = LoadMessages::default();
         let source = SourceFile {
+            namespace: FILE_NAMESPACE,
             path: b"/project/a.wasm",
             contents: b"\0asm\x02\0\0\0",
             loader: Loader::File,
@@ -562,6 +569,7 @@ mod tests {
         let (arena, atoms) = (session.arena(), Interner::new_in(&session));
         let messages = LoadMessages::default();
         let source = SourceFile {
+            namespace: FILE_NAMESPACE,
             path: b"/project/a.json",
             contents: br#"{"a":1}"#,
             loader: Loader::Json,

@@ -2618,7 +2618,7 @@ impl<'a> Resolver<'a> {
     /// The nearest folder around `source_dir` where the disk has the package in `node_modules`.
     /// Package managers install beside a package.json or where a `node_modules` is already, so nothing is asked of the other folders.
     /// An executable reads no package.json, and the program may run in the folder of its user.
-    fn find_folder_with_package<'d>(
+    pub fn find_folder_with_package<'d>(
         &mut self,
         source_dir: &'d [u8],
         name: &[u8],

@@ -26,6 +26,7 @@ use crate::options::TestRunOptions;
 const MODULE: &[u8] = b"bun:test";
 const MODULE_OF_VITEST: &[u8] = b"vitest";
 const MODULE_OF_CHAI: &[u8] = b"chai";
+pub(crate) const NAMES_OF_CHAI: [&[u8]; 2] = [b"assert", b"should"];
 const LOCAL_NAME_PREFIX: &[u8] = b"%test:";
 const NAME_OF_VITEST_PREFIX: &[u8] = b"%vitest:";
 const MODULE_OF_BUN: &[u8] = b"bun";
@@ -479,7 +480,7 @@ impl NamesOfChai {
     fn new(atoms: &Interner<'_>) -> Self {
         Self {
             vitest: atoms.intern(MODULE_OF_VITEST),
-            names: [atoms.intern(b"assert"), atoms.intern(b"should")],
+            names: NAMES_OF_CHAI.map(|name| atoms.intern(name)),
         }
     }
 

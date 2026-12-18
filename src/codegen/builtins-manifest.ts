@@ -20,6 +20,7 @@ import {
 import { readOptions, writeOutputs } from "./generator.ts";
 import { rangesSeenByEveryFile } from "./part-seen-by-every-file.ts";
 import { definesFor, globalsToPrefix, nativeFunctions, nativeGlobals } from "./replacements.ts";
+import { declarationsWithoutComments, withoutCommentText } from "./without-comment-text.ts";
 
 const options = readOptions({
   manifest: "path",
@@ -70,7 +71,11 @@ const engineTexts = new Map(
   engine.files
     .filter(file => file.name.endsWith(".js") || file.name.endsWith(".ts"))
     .sort((a, b) => (a.name < b.name ? -1 : 1))
-    .map((file): [string, string] => ["engine/" + file.name, file.text]),
+    .map((file): [string, string] => ["engine/" + file.name, withoutCommentText(file.name, file.text)]),
+);
+const readCode = (file: string) => withoutCommentText(file, fs.readFileSync(file, "utf8"));
+const ownTexts = new Map(
+  [...sourceFiles, ...functionFiles].map((file): [string, string] => [file, readCode(locate(file))]),
 );
 
 for (const file of [...functionFiles, ...engineTexts.keys()]) {
@@ -140,17 +145,14 @@ function splitListOfModules(text: string): { rest: string; listings: Map<string,
   return { rest: rest.join("\n"), listings };
 }
 
-const listOfModules = splitListOfModules(fs.readFileSync(locate("private.d.ts"), "utf8"));
+const listOfModules = splitListOfModules(readCode(locate("private.d.ts")));
 for (const listing of listOfModules.listings.keys()) {
   lines.push(`declarations\t${listing}`);
 }
 
 // What `declare global` and `declare module "name"` add is seen by files that do not name the file, so every build reads it:
 // the part of the file that these declarations lead to, and the rest once a file that is read names the file.
-for (const [file, text] of [
-  ...[...sourceFiles, ...functionFiles].map((file): [string, string] => [file, fs.readFileSync(locate(file), "utf8")]),
-  ...engineTexts,
-]) {
+for (const [file, text] of [...ownTexts, ...engineTexts]) {
   if (!/^\s*declare\s+(global\b|module\s*["'])/m.test(text)) continue;
   const { seen, asked } = rangesSeenByEveryFile(file, text);
   lines.push(`declares-for-every-file\t${file}\t${seen.join(" ")}\t${asked.join(" ") || "-"}`);
@@ -164,49 +166,6 @@ for (const file of sourceFiles) {
 }
 
 const manifest = lines.join("\n") + "\n";
-
-// A build reads nothing of the comments of a declaration file but the directives behind three slashes. Copyright notices stay.
-function withoutComments(text: string): string {
-  let out = "";
-  let braces = 0;
-  const substitutions: number[] = [];
-  const copyTo = (from: number, end: number) => ((out += text.slice(from, end)), end);
-  const endOfTemplateText = (from: number) => {
-    for (let i = from; i < text.length; i++) {
-      if (text[i] === "\\") i++;
-      else if (text[i] === "`") return i + 1;
-      else if (text[i] === "$" && text[i + 1] === "{") return (substitutions.push(braces), i + 2);
-    }
-    return text.length;
-  };
-  for (let i = 0; i < text.length;) {
-    const [c, next] = [text[i], text[i + 1]];
-    if (c === "/" && next === "*") {
-      const end = text.indexOf("*/", i + 2);
-      const behind = end < 0 ? text.length : end + 2;
-      const comment = text.slice(i, behind);
-      out += /copyright/i.test(comment) ? comment : comment.includes("\n") ? "\n" : " ";
-      i = behind;
-    } else if (c === "/" && next === "/") {
-      const end = text.indexOf("\n", i);
-      const behind = end < 0 ? text.length : end;
-      i = text[i + 2] === "/" ? copyTo(i, behind) : behind;
-    } else if (c === '"' || c === "'") {
-      let end = i + 1;
-      while (end < text.length && text[end] !== c) end += text[end] === "\\" ? 2 : 1;
-      i = copyTo(i, end + 1);
-    } else if (c === "`") {
-      i = copyTo(i, endOfTemplateText(i + 1));
-    } else if (c === "}" && substitutions.at(-1) === braces) {
-      substitutions.pop();
-      i = copyTo(i, endOfTemplateText(i + 1));
-    } else {
-      braces += c === "{" ? 1 : c === "}" ? -1 : 0;
-      i = copyTo(i, i + 1);
-    }
-  }
-  return out.replace(/[ \t]+$/gm, "").replace(/\n{2,}/g, "\n");
-}
 
 // What a build reads in place of `@types/bun` where a project has not installed it.
 function declarationsOfRuntime(): [string, Buffer][] {
@@ -232,7 +191,7 @@ function declarationsOfRuntime(): [string, Buffer][] {
     for (const file of declarations.filter(file => !file.includes("node_modules/"))) {
       files.push([
         `types/${name}/${file}`,
-        Buffer.from(withoutComments(fs.readFileSync(path.join(directory, file), "utf8"))),
+        Buffer.from(declarationsWithoutComments(file, fs.readFileSync(path.join(directory, file), "utf8"))),
       ]);
     }
   }
@@ -254,18 +213,19 @@ async function makeArchive(): Promise<Buffer> {
   const recordLength = 1 + nameLength + 4 + 4 + 4;
   // Every Bun holds the text of a module that `bun run` evaluates, and most of the module is found in it.
   const evaluated = readEvaluatedModules(options.evaluatedModules);
-  const files = [...sourceFiles, ...functionFiles, "builtins.d.ts"].map((file): [string, Buffer] => [
-    file,
-    fs.readFileSync(locate(file)),
-  ]);
+  const files = [...ownTexts].map(([file, text]): [string, Buffer] => [file, Buffer.from(text)]);
+  files.push(["builtins.d.ts", Buffer.from(readCode(locate("builtins.d.ts")))]);
   // For a testing word: what `bun run` evaluates, of each module that has a second text for the compiler.
   const firstTexts = "first-texts/";
   for (const file of [...sourceFiles, ...functionFiles]) {
     const first = locateFirstText(file);
-    if (first !== undefined) files.push([firstTexts + file, fs.readFileSync(first)]);
+    if (first !== undefined) files.push([firstTexts + file, Buffer.from(readCode(first))]);
   }
-  const moduleOf = (name: string) =>
-    sourceFiles.indexOf(name.startsWith(firstTexts) ? name.slice(firstTexts.length) : name);
+  // A first text follows on the second, which repeats most of it.
+  const followsOn = (name: string) =>
+    name.startsWith(firstTexts)
+      ? Buffer.from(ownTexts.get(name.slice(firstTexts.length))!)
+      : evaluated[sourceFiles.indexOf(name)];
   for (const helper of helperModules)
     files.push([helper.path, fs.readFileSync(helper.source ?? options.bundledHelpers)]);
   files.push(["private.d.ts", Buffer.from(listOfModules.rest)]);
@@ -284,7 +244,7 @@ async function makeArchive(): Promise<Buffer> {
     };
     return promisify<Buffer, ZstdOptions, Buffer>(zstdCompress)(text, how);
   };
-  const frames = await Promise.all(files.map(([name, text]) => compress(text, evaluated[moduleOf(name)])));
+  const frames = await Promise.all(files.map(([name, text]) => compress(text, followsOn(name))));
   // The list of the files, compressed, stands behind its length. Its offsets count from where it ends.
   const records = Buffer.alloc(files.length * recordLength);
   let offset = 0;
@@ -296,7 +256,7 @@ async function makeArchive(): Promise<Buffer> {
     records.writeUInt32LE(offset, record + 1 + nameLength);
     records.writeUInt32LE(frames[i].length, record + 1 + nameLength + 4);
     // One more than the id of the module whose evaluated text the file follows on.
-    records.writeUInt32LE(moduleOf(name) + 1, record + 1 + nameLength + 8);
+    records.writeUInt32LE(sourceFiles.indexOf(name) + 1, record + 1 + nameLength + 8);
     offset += frames[i].length;
   }
   const list = await compress(records);

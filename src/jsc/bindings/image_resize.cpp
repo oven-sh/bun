@@ -21,6 +21,7 @@
 // at 2× the lanes of the f32 version it replaced.
 
 // clang-format off
+#include "highway_up_to_avx3_dl.h"
 #undef HWY_TARGET_INCLUDE
 #define HWY_TARGET_INCLUDE "image_resize.cpp"
 #include <hwy/foreach_target.h>

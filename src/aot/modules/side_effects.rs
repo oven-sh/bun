@@ -23,7 +23,9 @@ fn is_pattern(entry: &[u8]) -> bool {
 pub(crate) fn names(directory: &[u8], entry: &[u8], path: &[u8]) -> bool {
     if strings::index_of_any(entry, b"/\\").is_none() {
         return match is_pattern(entry) {
+            // An entry without a slash matches at any depth: `*.css` is `**/*.css`.
             true => names(directory, &[b"**/", entry].concat(), path),
+            // `a.js` needs no glob for that. It matches `lib/a.js`, but not `lib/ba.js`.
             false => path
                 .strip_suffix(entry)
                 .is_some_and(|it| it.ends_with(b"/")),
@@ -33,6 +35,7 @@ pub(crate) fn names(directory: &[u8], entry: &[u8], path: &[u8]) -> bool {
         true => {
             // Hides the escapes from the join, which reads `\` as `/`.
             const ESCAPE: u8 = 1;
+            // Only the entry is a pattern: in `/[client]/pkg`, the brackets are part of a name.
             let mut literal_directory = Vec::with_capacity(directory.len());
             for &byte in directory {
                 if matches!(byte, b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'(' | b')') {

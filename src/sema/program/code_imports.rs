@@ -1111,6 +1111,7 @@ fn add_target<'r>(
         is_name_followed,
         may_import_module_form,
     } = origin;
+    // The resolved file decides: a specifier such as `#alias` does not say what it leads to.
     let type_attribute = type_attribute.filter(|it| {
         !matches!(statement, Some(ModuleStatement::Export))
             || !host.is_ignored_by_re_export(it, file.path)

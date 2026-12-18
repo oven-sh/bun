@@ -897,6 +897,8 @@ pub(crate) fn find_type_attribute(
     let written = hir.import_attribute(attributes, bun_sema::atom::known::r#type);
     let written = written.map(|it| files.atoms.bytes(it));
     let loader = written.and_then(bun_ast::Loader::from_type_attribute)?;
+    // `export { default } from "data:application/json,5" with { type: "json" }` keeps its type:
+    // the URL is loaded at run time, and has no extension that would make it JSON.
     (site.specifier_of_re_export())
         .map(|it| files.atoms.bytes(it))
         .is_none_or(|it| it.starts_with(b"data:") || !loader.is_ignored_by_re_export_of(it))

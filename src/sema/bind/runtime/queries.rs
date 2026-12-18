@@ -406,6 +406,8 @@ impl RuntimeBindings<'_> {
 
     pub fn binding_of_defined_path(&self, path: ExprId) -> Binding {
         let references = self.implicit_references();
+        // The list is sorted by `implicit_reference_order`, which gives a defined path (`LEVEL` with
+        // `--define LEVEL=config.level`) the same kind of key as a JSX element: its expression.
         let order = ImplicitReferenceOrder::Jsx {
             element: path,
             is_fragment: false,

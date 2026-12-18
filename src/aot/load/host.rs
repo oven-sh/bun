@@ -1915,7 +1915,8 @@ impl CodeHost for LoadHost<'_> {
         let file = self.modules_with_queries.file_behind(path);
         Loader::from_type_attribute(type_attribute) == Some(Loader::Json)
             && loader_named_by_path(&options.load.loaders, file).is_some_and(|own| match own {
-                // In `bun run` it is the module of an import without a type, in Node.js of one with it.
+                // In `bun run`, a typed re-export of `a.json` is the module of `import "./a.json"`.
+                // In an executable, as in Node.js, it is that of `import "./a.json" with { type: "json" }`.
                 Loader::Json => options.aot.runs_in_place,
                 // A package.json stays JSONC, so unlike in Node.js it is not the module of an import with the type.
                 _ => own.is_data() || own.is_javascript_like(),

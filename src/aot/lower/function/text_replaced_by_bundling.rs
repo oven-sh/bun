@@ -46,6 +46,7 @@ pub(super) fn find_text_replaced_by_bundling<'s>(
     finder.add_defined_names();
     finder.end_prologues();
     // The printer finds a text by its span, and a defined name can be all of a dead branch.
+    // In `DEV: LEVEL;` the branch, which was added first, wins over the value of `LEVEL`.
     let mut spans = FxHashSet::default();
     (finder.replaced).retain(|it| it.start == it.end || spans.insert((it.start, it.end)));
     finder.replaced
@@ -150,7 +151,7 @@ impl Finder<'_, '_> {
                     self.replace(start, start, declaration.into_boxed_slice());
                     self.leave_out(start, end - 1);
                 }
-                // No test keeps it from running when the text is evaluated.
+                // `if (false) f()` can stay, but `DEV: f()` would run if the text is evaluated.
                 _ if matches!(kind, StmtKind::Labeled { .. }) => {
                     self.replace(start, end, [&declaration[..], b";"].concat().into());
                 }

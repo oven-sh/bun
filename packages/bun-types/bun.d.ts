@@ -7331,6 +7331,7 @@ declare module "bun" {
    * a string or an `Error`. Any other value is logged without text.
    */
   type PluginCallbackResult<Result> = Omit<Result, keyof PluginMessages> & {
+    // `unknown[]` accepts every array. `PluginMessage[]` is there so that editors suggest `text`.
     [Key in keyof PluginMessages]: readonly PluginMessage[] | readonly unknown[] | undefined;
   };
 

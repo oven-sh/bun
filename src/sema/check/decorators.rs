@@ -646,6 +646,8 @@ impl<'p, 's> Checker<'p, 's> {
                     (node, can_have_call) = (obj, false);
                 }
                 ExprKind::Ident(_) => return found,
+                // In TypeScript, `--define TRACE=trace` turns `@TRACE` into a cast of `trace`.
+                // It was written as a name, so it needs no parentheses.
                 _ if hir.is_replaced_by_parser(node) => return found,
                 _ => return Some(whole(node)),
             }

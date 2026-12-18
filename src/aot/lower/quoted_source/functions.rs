@@ -150,6 +150,7 @@ impl<'f> Printer<'f, '_, '_, '_, '_> {
         let start = match hir[branch].kind {
             StmtKind::Block(_) => hir[branch].start + 1,
             _ if hir.text.get(end as usize) == Some(&b';') => hir[branch].start,
+            // In `else true && g`, all but the last byte is left out too, and the branch is live.
             _ => return None,
         };
         if !self.is_left_out(start, end) {
@@ -930,6 +931,8 @@ impl Printer<'_, '_, '_, '_, '_> {
             StmtKind::Labeled { label, body } => {
                 self.name(label);
                 self.text.push(b':');
+                // A dropped body that is no block and has no `;` is replaced whole: `DEV: if (a) { var b }`
+                // is `DEV: var b;`. The others are emptied like the dead branch of an `if`.
                 match self.peek_replaced_text(hir[body].start, hir[body].loc.end) {
                     Some(rest) => {
                         self.skip_replaced_texts(hir[body].start, hir[body].loc.end);

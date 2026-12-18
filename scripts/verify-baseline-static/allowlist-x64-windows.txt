@@ -873,7 +873,7 @@ bun::N_AVX2::BrotliMeasureSlowly   [AVX, AVX2, BMI1, BMI2, LZCNT]
 
 # ----------------------------------------------------------------------------
 # Bun Brotli encoder, lower qualities (src/jsc/bindings/highway_brotli_quick.cpp).
-# Gate: BUN_HWY_DISPATCH (highway_dispatch.h) via hwy::SupportedTargets. (59 symbols)
+# Gate: BUN_HWY_DISPATCH (highway_dispatch.h) via hwy::SupportedTargets. (63 symbols)
 # ----------------------------------------------------------------------------
 bun::N_AVX2::Absorb                          [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::AddWords                        [AVX, AVX2, BMI1, BMI2, LZCNT]
@@ -911,6 +911,7 @@ bun::N_AVX2::IndexSome                       [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::Join                            [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::LongCommand                     [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::LookBack                        [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::N_AVX2::LookUpPrepared                  [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::MakeCode                        [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::Measure                         [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::Missed                          [AVX, AVX2, BMI1, BMI2, LZCNT]
@@ -918,6 +919,9 @@ bun::N_AVX2::OddBytes                        [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::ParseHastily                    [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::Pick<generic-args>              [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::PickAny                         [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::N_AVX2::PreferFavorite                  [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::N_AVX2::PreferPrepared                  [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::N_AVX2::Prepare                         [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::Regroup                         [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::Repeat                          [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::Repeat::<lambda_0>::operator()  [AVX, AVX2, BMI1, BMI2, LZCNT]

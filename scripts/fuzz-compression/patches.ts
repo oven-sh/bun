@@ -34,6 +34,7 @@ export const weak: Patches[] = [
       [/\* factor >> 16\)/g, "* factor >> 16 & 0x9C0Full << 32)"],
       ["near >> (64 - settings.seam_bits)", "$& & 15"],
       ["hash >> (64 - settings.landmark_bits)", "$& & 3"],
+      ["(hash >> 32 >> shift), hash >> shift & above_offsets", "(hash >> 32 >> shift & (63 | 0ull - shift % 2)), 0"],
     ],
     [kernels("brotli")]: [
       [/\(hash << bits\) \+ /g, ""],
@@ -231,8 +232,10 @@ function withGaps(name: string, { members = [] as string[], readInFront = 0 } = 
 const forbids = (gaps: string) => `const auto mark = [&](auto how) { ${gaps}; };
   mark(fuzz_forbid);
   const std::shared_ptr<void> unmark(nullptr, [&](void*) { mark(fuzz_allow); });\n$&`;
-const renews = (vec: string, size: number) =>
-  `for it in [fuzz_allow, fuzz_forget] { it(self.${vec}.as_ptr().cast(), self.${vec}.capacity() * ${size}); } $&`;
+const renews = (vec: string, size: number, kept = "0") =>
+  `for it in [fuzz_allow, fuzz_forget] {
+    it(self.${vec}.as_ptr().wrapping_add(${kept}).cast(), (self.${vec}.capacity() - (${kept})) * ${size});
+  } $&`;
 export const gaps: Patches[] = [
   {
     [kernels("*")]: [declaresMarks, [/^/, "#include <memory>\n"]],
@@ -272,7 +275,10 @@ export const gaps: Patches[] = [
       ],
       ["(1 << bits) + 32", "$& + 64"],
       ["offset += size;", "$& fuzz_forbid(table.wrapping_add(size - 64).cast(), 256);"],
-      ["(self.state.indexed, self.state.table_bits) =", renews("tables", 4)],
+      [
+        "(self.state.indexed, self.state.table_bits) =",
+        renews("tables", 4, "usize::from(self.state.is_prepared) << settings.prepared_bits"),
+      ],
     ],
     [kernels("brotli")]: [
       withGaps("Work"),

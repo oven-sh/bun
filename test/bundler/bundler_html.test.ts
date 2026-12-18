@@ -1,5 +1,5 @@
-import { describe, expect } from "bun:test";
-import { bunEnv, bunExe, isWindows } from "harness";
+import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import path from "node:path";
 import { type BundlerTestBundleAPI, itBundled } from "./expectBundled";
 
@@ -1387,6 +1387,40 @@ body {
         tail: "</body></html>",
       });
     },
+  });
+
+  // The HTML loader puts an end-tag handler on every <html>, <head> and <body>. lol-html used to visit the pending
+  // handler of every open element on each end tag, so N nested <body> cost N^2/2 visits, all of them in native code.
+  // itBundled gives the build 60 s, which that scan meets at this size, so this test spawns the build and gives it 10 s.
+  test("html/many-nested-body-elements", async () => {
+    const N = isDebug || isASAN ? 50_000 : 400_000;
+    const opens = Buffer.alloc(N * "<body>".length, "<body>").toString();
+    const closes = Buffer.alloc(N * "</body>".length, "</body>").toString();
+    using dir = tempDir("html-many-nested-body-elements", {
+      "index.html": `<script type="module" src="./script.js"></script>${opens}${closes}`,
+      "script.js": "console.log('Hello World')",
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "./index.html", "--outdir", "out"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 10_000,
+      killSignal: "SIGKILL",
+    });
+    const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const html = exitCode === 0 ? await Bun.file(path.join(String(dir), "out", "index.html")).text() : "";
+    // Every <body> has a handler, and the innermost one runs first: the script goes in front of the first </body>.
+    const parts = html.trimEnd().split(/<script type="module" crossorigin src="\.\/index-[a-z0-9]+\.js"><\/script>/);
+    expect({
+      parts: parts.length,
+      opens: parts[0] === opens,
+      closes: parts[1] === closes,
+      stderr: /error|panic|assert|abort/i.test(stderr) ? stderr : "",
+      exitCode,
+      signal: proc.signalCode,
+    }).toEqual({ parts: 2, opens: true, closes: true, stderr: "", exitCode: 0, signal: null });
   });
 
   // A script that is CommonJS, or that another script calls `require()` on, is bundled in a function. Nothing on the

@@ -21374,6 +21374,10 @@
     "windows": 36,
     "windows-aarch64": 26
   },
+  "js/node/test/parallel/test-fastutf8stream-full-write-utf8.js": {
+    "default": 30,
+    "asan": 80
+  },
   "js/node/test/parallel/test-fastutf8stream-minlength.js": {
     "default": 23,
     "asan": 52,
@@ -21422,6 +21426,14 @@
     "musl": 13,
     "windows": 16,
     "windows-aarch64": 26
+  },
+  "js/node/test/parallel/test-fastutf8stream-write-arraybufferview.js": {
+    "default": 30,
+    "asan": 80
+  },
+  "js/node/test/parallel/test-fastutf8stream-write-buffer.js": {
+    "default": 30,
+    "asan": 80
   },
   "js/node/test/parallel/test-fastutf8stream-write.js": {
     "default": 33,

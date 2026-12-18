@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { tempDir } from "harness";
+import { isWindows, tempDir } from "harness";
+import { mkfifo } from "mkfifo";
 import { once } from "node:events";
 import fs from "node:fs";
 import { join } from "node:path";
@@ -77,5 +78,141 @@ test.each([true, false])("Utf8Stream writes all characters of more than one byte
   for (const minLength of [0, 5000]) {
     const result = await written({ sync, minLength }, chunks, ways["end()"]);
     expect(result === chunks.join("")).toBe(true);
+  }
+});
+
+test("Utf8Stream.destroy() closes the file when the write that runs is done", async () => {
+  using dir = tempDir("utf8-stream-destroy", {});
+  const dest = join(String(dir), "file");
+  const calls: string[] = [];
+  const write = (
+    fd: number,
+    data: string,
+    encoding: string,
+    callback: (error: Error | null, written: number) => void,
+  ) => {
+    // Two parts: the rest of the first one is still written.
+    fs.write(fd, data.slice(0, 5), null, encoding as BufferEncoding, (error, written) => {
+      calls.push("written");
+      callback(error, written);
+    });
+  };
+  const close = (fd: number, callback: (error?: Error | null) => void) => {
+    calls.push("close");
+    fs.close(fd, callback);
+  };
+  const stream = new Utf8Stream({ dest, sync: false, fs: { write, close } });
+  await once(stream, "ready");
+  stream.write("0123456789");
+  stream.write("never written");
+  stream.destroy();
+  await once(stream, "close");
+  expect(calls).toEqual(["written", "written", "close"]);
+  expect(fs.readFileSync(dest, "utf8")).toBe("0123456789");
+});
+
+test("Utf8Stream.destroy() from a 'write' listener closes the file after the rest of that write", async () => {
+  using dir = tempDir("utf8-stream-listener", {});
+  const dest = join(String(dir), "file");
+  let unfinished = 0;
+  const write = (
+    fd: number,
+    data: string,
+    encoding: string,
+    callback: (error: Error | null, written: number) => void,
+  ) => {
+    unfinished++;
+    fs.write(fd, data.slice(0, 5), null, encoding as BufferEncoding, (error, written) => {
+      unfinished--;
+      callback(error, written);
+    });
+  };
+  const close = (fd: number, callback: (error?: Error | null) => void) => {
+    expect(unfinished).toBe(0);
+    fs.close(fd, callback);
+  };
+  const stream = new Utf8Stream({ dest, sync: false, fs: { write, close } });
+  await once(stream, "ready");
+  stream.once("write", () => stream.destroy());
+  stream.write("0123456789");
+  await once(stream, "close");
+  expect(fs.readFileSync(dest, "utf8")).toBe("0123456789");
+});
+
+test.skipIf(isWindows)("Utf8Stream.destroy() gives up a write that waits for a full pipe", async () => {
+  using dir = tempDir("utf8-stream-pipe", {});
+  const path = join(String(dir), "pipe");
+  mkfifo(path);
+  const { O_RDONLY, O_WRONLY, O_NONBLOCK } = fs.constants;
+  const reader = fs.openSync(path, O_RDONLY | O_NONBLOCK);
+  const fd = fs.openSync(path, O_WRONLY | O_NONBLOCK);
+  for (const size of [4096, 1]) {
+    expect(() => {
+      while (true) fs.writeSync(fd, Buffer.alloc(size));
+    }).toThrow("EAGAIN");
+  }
+  const refused = Promise.withResolvers<void>();
+  let attempts = 0;
+  const write = (...args: any[]) => {
+    attempts++;
+    const callback = args.pop();
+    (fs.write as any)(...args, (error: Error | null, written: number) => {
+      callback(error, written);
+      refused.resolve();
+    });
+  };
+  const stream = new Utf8Stream({ fd, sync: false, fs: { write } });
+  await once(stream, "ready");
+  stream.write("for the pipe");
+  await refused.promise;
+  stream.destroy();
+  await once(stream, "close");
+  // Longer than the stream waits before it tries again.
+  await Bun.sleep(300);
+  fs.closeSync(reader);
+  expect(attempts).toBe(1);
+});
+
+test.each(["utf8", "buffer"] as const)(
+  "Utf8Stream.destroy() after flush() calls its callback, %s",
+  async contentMode => {
+    using dir = tempDir("utf8-stream-flush-destroy", {});
+    const dest = join(String(dir), "file");
+    const data = (text: string) => (contentMode === "buffer" ? Buffer.from(text) : text) as string;
+    const stream = new Utf8Stream({ dest, sync: false, minLength: 100, contentMode });
+    await once(stream, "ready");
+    stream.write(data("0123456789"));
+    const flushed = Promise.withResolvers<Error | null | undefined>();
+    stream.flush(flushed.resolve);
+    stream.destroy();
+    expect(await flushed.promise).toBeFalsy();
+    await once(stream, "close");
+    expect(fs.readFileSync(dest, "utf8")).toBe("0123456789");
+  },
+);
+
+test("Utf8Stream.destroy() gives the callback of flush() an error if the data isn't written", async () => {
+  using dir = tempDir("utf8-stream-flush-given-up", {});
+  const dest = join(String(dir), "file");
+  const refused = Promise.withResolvers<void>();
+  const write = (...args: any[]) => {
+    const callback = args.pop();
+    setImmediate(() => {
+      callback(Object.assign(new Error("busy"), { code: "EAGAIN" }));
+      refused.resolve();
+    });
+  };
+  for (const waits of [true, false]) {
+    const stream = new Utf8Stream({ dest, sync: false, minLength: 100, fs: { write } });
+    await once(stream, "ready");
+    stream.write("0123456789");
+    const errors: any[] = [];
+    stream.flush(error => void errors.push(error));
+    if (waits) await refused.promise;
+    // once() of node:events would reject: the stream emits the error too.
+    const closed = new Promise(resolve => stream.once("close", resolve));
+    stream.destroy();
+    await closed;
+    expect(errors.map(error => error?.code)).toEqual(["ERR_INVALID_STATE"]);
   }
 });

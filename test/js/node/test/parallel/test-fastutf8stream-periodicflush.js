@@ -6,10 +6,8 @@ const assert = require('node:assert');
 const {
   openSync,
   readFile,
-  writeSync,
 } = require('node:fs');
 const { Utf8Stream } = require('node:fs');
-const { join } = require('node:path');
 const { isMainThread } = require('node:worker_threads');
 
 tmpdir.refresh();
@@ -19,13 +17,7 @@ if (isMainThread) {
   process.umask(0o000);
 }
 function getTempFile() {
-  return join(tmpdir.path, `fastutf8stream-${process.pid}-${Date.now()}-${fileCounter++}.log`);
-}
-
-// Bun: upstream leaves this to the thread pool, where it races with the close.
-function write(...args) {
-  const callback = args.pop();
-  setImmediate(callback, null, writeSync(...args));
+  return tmpdir.resolve(`fastutf8stream-${process.pid}-${Date.now()}-${fileCounter++}.log`);
 }
 
 runTests(false);
@@ -67,7 +59,7 @@ function runTests(sync) {
   {
     const dest = getTempFile();
     const fd = openSync(dest, 'w');
-    const stream = new Utf8Stream({ fd, sync, minLength: 5000, fs: { write } });
+    const stream = new Utf8Stream({ fd, sync, minLength: 5000 });
 
     assert.ok(stream.write('hello world\n'));
 
@@ -81,5 +73,56 @@ function runTests(sync) {
     }), 500);
 
     stream.destroy();
+  }
+
+  {
+    const dest = getTempFile();
+    const fd = openSync(dest, 'w');
+    const stream = new Utf8Stream({
+      fd,
+      sync,
+      minLength: 5000,
+      periodicFlush: common.platformTimeout(10),
+    });
+    // Periodic flush timers are unrefed. Keep the event loop alive until the
+    // write completes, and let the test runner enforce the timeout.
+    const keepAlive = setInterval(() => {}, 1000);
+
+    stream.once('drain', common.mustCall(() => {
+      clearInterval(keepAlive);
+      stream.destroy();
+      readFile(dest, 'utf8', common.mustSucceed((data) => {
+        assert.strictEqual(data, 'periodic flush\n');
+      }));
+    }));
+    assert.ok(stream.write('periodic flush\n'));
+  }
+
+  if (!sync) {
+    const dest = getTempFile();
+    const fd = openSync(dest, 'w');
+    let fsyncCalls = 0;
+    const stream = new Utf8Stream({
+      fd,
+      minLength: 5000,
+      periodicFlush: common.platformTimeout(10),
+      fs: {
+        fsync: common.mustCall((_fd, callback) => {
+          fsyncCalls++;
+          if (fsyncCalls === 1) {
+            setTimeout(common.mustCall(() => {
+              assert.strictEqual(fsyncCalls, 1);
+              stream.destroy();
+              callback();
+            }), common.platformTimeout(50));
+          } else {
+            process.nextTick(callback);
+          }
+        }, 2),
+      },
+    });
+
+    stream.on('close', common.mustCall());
+    assert.ok(stream.write('slow fsync\n'));
   }
 }

@@ -27,6 +27,7 @@ const kMaxWrite = 16 * 1024;
 const kContentModeBuffer = "buffer";
 const kContentModeUtf8 = "utf8";
 const kNullPrototype = { __proto__: null };
+const kFlush = Symbol("kFlush");
 
 // A synchronous sleep, used only on the EAGAIN/EBUSY retry paths.
 function sleep(ms) {
@@ -54,6 +55,40 @@ interface StreamFs {
   mkdirSync(path: string, options: { recursive: boolean }): unknown;
 }
 
+// States returned by #beginFlushSync().
+// No write is in flight.
+const kFlushSyncIdle = 0;
+// An EAGAIN/EBUSY retry timer was pending and has been cancelled. Nothing is
+// in flight, so the remainder of #writingBuf can be written synchronously.
+const kFlushSyncRetry = 1;
+// Called from a 'write' listener. The completed write has been released and
+// nothing is in flight, so the remainder of #writingBuf can be written
+// synchronously.
+const kFlushSyncInWriteEvent = 2;
+// An asynchronous fs.write() of #writingBuf is in flight. Only the queued
+// buffers can be written; ordering relative to the in-flight chunk is not
+// guaranteed.
+const kFlushSyncInFlight = 3;
+
+// fsync() error codes meaning the file descriptor cannot be synchronized
+// (e.g. it is a pipe, socket, or TTY) or has already been closed. These are
+// not treated as flush failures.
+function isIgnorableFsyncError(err) {
+  switch (err?.code) {
+    case "EBADF":
+    case "EINVAL":
+    case "ENOTSUP":
+    case "EOPNOTSUPP":
+    case "EROFS":
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Utf8Stream is a port of the original SonicBoom module
+// (https://github.com/pinojs/sonic-boom) that provides a fast and efficient
+// way to write UTF-8 encoded data to a file or stream.
 class Utf8Stream extends EventEmitter {
   #len = 0;
   #fd = -1;
@@ -63,10 +98,16 @@ class Utf8Stream extends EventEmitter {
   #ending = false;
   #reopening = false;
   #asyncDrainScheduled = false;
-  #flushPending = false;
+  #flushPending = 0;
+  #flushInProgress = 0;
+  #emittingFlush = false;
+  #emittingWrite = false;
+  #retryTimer: NodeJS.Timeout | null = null;
   #hwm = 16387; // 16 KB
   #file = null;
   #destroyed = false;
+  #writeInFlight = false;
+  #closeAfterWrite = false;
   #minLength = 0;
   #maxLength = 0;
   #maxWrite = kMaxWrite;
@@ -79,6 +120,8 @@ class Utf8Stream extends EventEmitter {
   #mode;
   #retryEAGAIN: (err: unknown, writeBufferLen: number, remainingBufferLen: number) => boolean = () => true;
   #mkdir = false;
+  #maxWriteRetries = 0;
+  #writeRetries = 0;
   #writingBuf: any = "";
   #write: (data: string | Uint8Array) => boolean;
   #flush: (cb: FlushCallback | null) => void;
@@ -101,6 +144,7 @@ class Utf8Stream extends EventEmitter {
       append = true,
       mkdir,
       retryEAGAIN,
+      maxWriteRetries,
       fsync,
       contentMode = kContentModeUtf8,
       mode,
@@ -134,12 +178,14 @@ class Utf8Stream extends EventEmitter {
     this.#mode = mode;
     this.#retryEAGAIN = retryEAGAIN || (() => true);
     this.#mkdir = mkdir || false;
+    this.#maxWriteRetries = maxWriteRetries || 0;
 
     validateUint32(this.#hwm, "options.hwm");
     validateUint32(this.#minLength, "options.minLength");
     validateUint32(this.#maxLength, "options.maxLength");
     validateUint32(this.#maxWrite, "options.maxWrite");
     validateUint32(this.#periodicFlush, "options.periodicFlush");
+    validateUint32(this.#maxWriteRetries, "options.maxWriteRetries");
     validateBoolean(this.#sync, "options.sync");
     validateBoolean(this.#fsync, "options.fsync");
     validateBoolean(this.#append, "options.append");
@@ -150,7 +196,7 @@ class Utf8Stream extends EventEmitter {
     // Bound methods instead of node's rest/spread arrows: the arrows allocate an
     // arguments array on every write()/flush(), and the per-write inner release
     // callback allocated a fresh closure per fs.write. Bind once here.
-    const boundRelease = this.#release.bind(this) as (err: any, n: any) => void;
+    const boundWriteDone = this.#writeDone.bind(this) as (err: any, n: any) => void;
     if (contentMode === kContentModeBuffer) {
       this.#writingBuf = kEmptyBuffer;
       this.#write = this.#writeBuffer.bind(this);
@@ -161,7 +207,13 @@ class Utf8Stream extends EventEmitter {
         return this.#fs.writeSync(this.#fd, this.#writingBuf);
       }.bind(this);
       this.#fsWrite = function fsWriteBuffer(this: Utf8Stream) {
-        return this.#fs.write(this.#fd, this.#writingBuf, boundRelease);
+        this.#writeInFlight = true;
+        try {
+          this.#fs.write(this.#fd, this.#writingBuf, boundWriteDone);
+        } catch (err) {
+          this.#writeInFlight = false;
+          throw err;
+        }
       }.bind(this);
     } else {
       this.#writingBuf = "";
@@ -173,7 +225,13 @@ class Utf8Stream extends EventEmitter {
         return this.#fs.writeSync(this.#fd, this.#writingBuf, "utf8");
       }.bind(this);
       this.#fsWrite = function fsWriteUtf8(this: Utf8Stream) {
-        return this.#fs.write(this.#fd, this.#writingBuf, "utf8", boundRelease);
+        this.#writeInFlight = true;
+        try {
+          this.#fs.write(this.#fd, this.#writingBuf, "utf8", boundWriteDone);
+        } catch (err) {
+          this.#writeInFlight = false;
+          throw err;
+        }
       }.bind(this);
     }
 
@@ -200,8 +258,12 @@ class Utf8Stream extends EventEmitter {
     });
 
     if (this.#periodicFlush !== 0) {
-      this.#periodicFlushTimer = setInterval(() => this.flush(null), this.#periodicFlush);
-      this.#periodicFlushTimer!.unref();
+      this.#periodicFlushTimer = setInterval(() => {
+        if (this.#flushPending === 0 && this.#flushInProgress === 0) {
+          this.flush();
+        }
+      }, this.#periodicFlush);
+      this.#periodicFlushTimer.unref();
     }
   }
 
@@ -223,7 +285,9 @@ class Utf8Stream extends EventEmitter {
     }
 
     if (this.#opening) {
-      this.once("ready", () => this.reopen(file));
+      this.once("ready", () => {
+        if (!this.#destroyed) this.reopen(file);
+      });
       return;
     }
 
@@ -265,7 +329,7 @@ class Utf8Stream extends EventEmitter {
 
     if (this.#opening) {
       this.once("ready", () => {
-        this.end();
+        if (!this.#destroyed) this.end();
       });
       return;
     }
@@ -283,7 +347,7 @@ class Utf8Stream extends EventEmitter {
     if (this.#len > 0 && this.#fd >= 0) {
       this.#actualWrite();
     } else {
-      this.#actualClose();
+      this.#finishEnding();
     }
   }
 
@@ -291,7 +355,11 @@ class Utf8Stream extends EventEmitter {
     if (this.#destroyed) {
       return;
     }
+    const opening = this.#opening;
     this.#actualClose();
+    if (opening && this.#flushPending > 0) {
+      this.emit("error", $ERR_INVALID_STATE("Utf8Stream is destroyed"));
+    }
   }
 
   get mode() {
@@ -348,14 +416,24 @@ class Utf8Stream extends EventEmitter {
 
   #release(err?, n?) {
     if (err) {
-      if (
-        (err.code === "EAGAIN" || err.code === "EBUSY") &&
+      const isRetryableErr = err.code === "EAGAIN" || err.code === "EBUSY";
+      if (isRetryableErr) {
+        this.#writeRetries++;
+      }
+      const retriesExhausted = this.#maxWriteRetries > 0 && this.#writeRetries > this.#maxWriteRetries;
+
+      if (isRetryableErr && this.#destroyed) {
+        this.#giveUpWrite();
+      } else if (
+        isRetryableErr &&
+        !retriesExhausted &&
         this.#retryEAGAIN(err, this.#writingBuf.length, this.#len - this.#writingBuf.length)
       ) {
         if (this.#sync) {
           // This error code should not happen in sync mode, because it is
-          // not using the underlying operating system asynchronous functions.
+          // not using the underlining operating system asynchronous functions.
           // However it happens, and so we handle it.
+          // Ref: https://github.com/pinojs/pino/issues/783
           try {
             sleep(BUSY_WRITE_TIMEOUT);
             this.#release(undefined, 0);
@@ -364,7 +442,10 @@ class Utf8Stream extends EventEmitter {
           }
         } else {
           // Let's give the destination some time to process the chunk.
-          setTimeout(() => this.#fsWrite(), BUSY_WRITE_TIMEOUT);
+          this.#retryTimer = setTimeout(() => {
+            this.#retryTimer = null;
+            this.#fsWrite();
+          }, BUSY_WRITE_TIMEOUT);
         }
       } else {
         this.#writing = false;
@@ -374,10 +455,26 @@ class Utf8Stream extends EventEmitter {
       return;
     }
 
-    this.emit("write", n);
+    // Reset the retry counter only once real forward progress (n > 0) is
+    // confirmed. Otherwise a stuck destination would never accumulate past
+    // one retry and `maxWriteRetries` could never trigger.
+    if (n > 0) {
+      this.#writeRetries = 0;
+    }
+
     const releasedBufObj = releaseWritingBuf(this.#writingBuf, this.#len, n);
     this.#len = releasedBufObj.len;
     this.#writingBuf = releasedBufObj.writingBuf;
+
+    // Emit 'write' after the written bytes have been released so that a
+    // listener calling flushSync() sees a consistent state with no I/O in
+    // flight. flushSync() may consume the remainder of #writingBuf.
+    this.#emittingWrite = true;
+    try {
+      this.emit("write", n);
+    } finally {
+      this.#emittingWrite = false;
+    }
 
     if (this.#writingBuf.length) {
       if (!this.#sync) {
@@ -398,6 +495,18 @@ class Utf8Stream extends EventEmitter {
       }
     }
 
+    if (this.#destroyed) {
+      this.#writing = false;
+      if (this.#flushPending > 0) {
+        if (this.#len === 0) {
+          this.#scheduleDrain();
+        } else {
+          this.emit("error", $ERR_INVALID_STATE("Utf8Stream is destroyed"));
+        }
+      }
+      return;
+    }
+
     if (this.#fsync) {
       this.#fs.fsyncSync(this.#fd);
     }
@@ -407,25 +516,18 @@ class Utf8Stream extends EventEmitter {
       this.#writing = false;
       this.#reopening = false;
       this.reopen();
-    } else if (len > this.#minLength) {
+    } else if (len > 0 && (len > this.#minLength || this.#flushPending)) {
       this.#actualWrite();
     } else if (this.#ending) {
       if (len > 0) {
         this.#actualWrite();
       } else {
         this.#writing = false;
-        this.#actualClose();
+        this.#finishEnding();
       }
     } else {
       this.#writing = false;
-      if (this.#sync) {
-        if (!this.#asyncDrainScheduled) {
-          this.#asyncDrainScheduled = true;
-          process.nextTick(() => this.#emitDrain());
-        }
-      } else {
-        this.emit("drain");
-      }
+      this.#scheduleDrain();
     }
   }
 
@@ -436,6 +538,7 @@ class Utf8Stream extends EventEmitter {
 
     // NOTE: 'error' and 'ready' events emitted below only relevant when sync === false
     // for sync mode, there is no way to add a listener that will receive these
+
     const fileOpened = (err, fd?) => {
       if (err) {
         this.#reopening = false;
@@ -473,14 +576,12 @@ class Utf8Stream extends EventEmitter {
       }
 
       // start
-      if ((!this.#writing && this.#len > this.#minLength) || this.#flushPending) {
+      if (!this.#writing && (this.#len > this.#minLength || this.#flushPending)) {
         this.#actualWrite();
-      } else if (reopening) {
-        // A 'ready' listener may have started a write; that write's completion
-        // emits 'drain', so don't announce an empty buffer while it is in flight.
-        process.nextTick(() => {
-          if (!this.#writing) this.emit("drain");
-        });
+      } else if (reopening && !this.#writing) {
+        // Do not emit 'drain' if a 'ready' listener started a write:
+        // #release() will emit the real 'drain' when that write completes.
+        process.nextTick(() => this.#emitDrain());
       }
     };
 
@@ -506,16 +607,58 @@ class Utf8Stream extends EventEmitter {
     }
   }
 
+  #scheduleDrain() {
+    if (this.#sync) {
+      if (!this.#asyncDrainScheduled) {
+        this.#asyncDrainScheduled = true;
+        process.nextTick(() => this.#emitDrain());
+      }
+    } else {
+      this.#emitDrain();
+    }
+  }
+
   #emitDrain() {
+    this.#asyncDrainScheduled = false;
+    if (this.#writing) return;
+    this.#emitFlush();
+    if (this.#writing || this.#destroyed) return;
     const hasListeners = this.listenerCount("drain") > 0;
     if (!hasListeners) return;
-    this.#asyncDrainScheduled = false;
     this.emit("drain");
   }
 
+  #finishEnding() {
+    if (!this.#ending || this.#writing || this.#destroyed) return;
+    if (this.#len > 0) {
+      this.#actualWrite();
+      return;
+    }
+    if (this.#flushPending > 0) this.#emitFlush();
+    if (this.#flushPending === 0 && this.#flushInProgress === 0 && !this.#writing && this.#len === 0) {
+      this.#actualClose();
+    }
+  }
+
+  #emitFlush() {
+    if (this.#emittingFlush) return;
+    this.#emittingFlush = true;
+    try {
+      this.emit(kFlush);
+    } finally {
+      this.#emittingFlush = false;
+    }
+  }
+
   #actualClose() {
+    if (this.#destroyed) return;
+
     if (this.#fd === -1) {
-      this.once("ready", () => this.#actualClose());
+      this.#destroyed = true;
+      this.once("ready", () => {
+        this.#destroyed = false;
+        this.#actualClose();
+      });
       return;
     }
 
@@ -527,13 +670,56 @@ class Utf8Stream extends EventEmitter {
     this.#bufs = [];
     this.#lens = [];
 
-    const done = err => {
+    // fs.write() runs on the thread pool, so the fd cannot be closed while
+    // one is in flight: the write would fail with EBADF, or land in whatever
+    // file is opened next and reuses the fd number. #writeDone() closes it
+    // once the write completes.
+    if (this.#writeInFlight) {
+      this.#closeAfterWrite = true;
+      return;
+    }
+
+    // Node.js leaves the timer of a write that waits after EAGAIN running.
+    if (this.#retryTimer !== null) {
+      clearTimeout(this.#retryTimer);
+      this.#retryTimer = null;
+      this.#giveUpWrite();
+    }
+
+    this.#closeFd();
+  }
+
+  #giveUpWrite() {
+    this.#writing = false;
+    if (this.#flushPending > 0) {
+      this.emit("error", $ERR_INVALID_STATE("Utf8Stream is destroyed"));
+    }
+  }
+
+  #writeDone(err, n) {
+    this.#writeInFlight = false;
+    try {
+      this.#release(err, n);
+    } finally {
+      // #release() may have started another write, for the rest of a partial
+      // write or from an 'error' listener that then called destroy(). The
+      // close then waits for that one.
+      if (this.#closeAfterWrite && !this.#writeInFlight) {
+        this.#closeAfterWrite = false;
+        this.#closeFd();
+      }
+    }
+  }
+
+  #closeFd() {
+    const done = (err?) => {
       if (err) {
         this.emit("error", err);
         return;
       }
 
-      if (this.#ending && !this.#writing) {
+      // destroy() may have dropped buffered data or a failed write.
+      if (this.#ending && !this.#writing && this.#len === 0) {
         this.emit("finish");
       }
       this.emit("close");
@@ -544,7 +730,7 @@ class Utf8Stream extends EventEmitter {
       if (this.#fd !== 1 && this.#fd !== 2) {
         this.#fs.close(this.#fd, done);
       } else {
-        done(null);
+        done();
       }
     };
 
@@ -591,7 +777,7 @@ class Utf8Stream extends EventEmitter {
     }
   }
 
-  #flushBufferSync() {
+  #beginFlushSync() {
     if (this.#destroyed) {
       throw $ERR_INVALID_STATE("Utf8Stream is destroyed");
     }
@@ -600,47 +786,108 @@ class Utf8Stream extends EventEmitter {
       throw $ERR_INVALID_STATE("Invalid file descriptor");
     }
 
-    if (!this.#writing && this.#writingBuf.length > 0) {
+    // While reopening, #writing is set but no write is in flight and #fd still
+    // refers to the previous file, which is only closed once the new file is
+    // ready. Flush the buffered data to it.
+    if (!this.#writing || this.#opening) {
+      return kFlushSyncIdle;
+    }
+
+    if (this.#retryTimer !== null) {
+      clearTimeout(this.#retryTimer);
+      this.#retryTimer = null;
+      return kFlushSyncRetry;
+    }
+
+    if (this.#emittingWrite) {
+      return kFlushSyncInWriteEvent;
+    }
+
+    return kFlushSyncInFlight;
+  }
+
+  #endFlushSyncRetry() {
+    this.#writing = false;
+    process.nextTick(() => {
+      if (this.#destroyed || this.#writing) return;
+      if (this.#reopening) {
+        this.#reopening = false;
+        this.reopen();
+      } else if (this.#ending) {
+        this.#finishEnding();
+      } else if (this.#len > 0 && (this.#len > this.#minLength || this.#flushPending)) {
+        this.#actualWrite();
+      } else {
+        this.#emitDrain();
+      }
+    });
+  }
+
+  #flushBufferSync() {
+    const state = this.#beginFlushSync();
+
+    // Unless an fs.write() of #writingBuf is in flight, its unwritten
+    // remainder must be written first to preserve ordering.
+    if (state !== kFlushSyncInFlight && this.#writingBuf.length > 0) {
       this.#bufs.unshift([this.#writingBuf]);
       this.#lens.unshift(this.#writingBuf.length);
       this.#writingBuf = kEmptyBuffer;
     }
 
-    let buf: Buffer = kEmptyBuffer;
-    while (this.#bufs.length || buf.length) {
-      if (buf.length <= 0) {
-        buf = mergeBuf(this.#bufs[0], this.#lens[0]);
-      }
-      try {
-        const n = this.#fs.writeSync(this.#fd, buf);
-        buf = buf.subarray(n);
-        this.#len = Math.max(this.#len - n, 0);
+    try {
+      let buf: Buffer = kEmptyBuffer;
+      while (this.#bufs.length || buf.length) {
         if (buf.length <= 0) {
-          this.#bufs.shift();
-          this.#lens.shift();
+          buf = mergeBuf(this.#bufs[0], this.#lens[0]);
         }
-      } catch (err) {
-        const shouldRetry =
-          (err as NodeJS.ErrnoException).code === "EAGAIN" || (err as NodeJS.ErrnoException).code === "EBUSY";
-        if (shouldRetry && !this.#retryEAGAIN(err, buf.length, this.#len - buf.length)) {
-          throw err;
-        }
+        try {
+          const n = this.#fs.writeSync(this.#fd, buf);
+          this.#writeRetries = 0;
+          buf = buf.subarray(n);
+          this.#len = Math.max(this.#len - n, 0);
+          if (buf.length <= 0) {
+            this.#bufs.shift();
+            this.#lens.shift();
+          }
+        } catch (err) {
+          const { code } = err as NodeJS.ErrnoException;
+          const shouldRetry = code === "EAGAIN" || code === "EBUSY";
+          if (shouldRetry) {
+            this.#writeRetries++;
+          }
+          const retriesExhausted = this.#maxWriteRetries > 0 && this.#writeRetries > this.#maxWriteRetries;
+          if (!shouldRetry || retriesExhausted || !this.#retryEAGAIN(err, buf.length, this.#len - buf.length)) {
+            throw err;
+          }
 
-        sleep(BUSY_WRITE_TIMEOUT);
+          sleep(BUSY_WRITE_TIMEOUT);
+        }
       }
+    } finally {
+      if (state === kFlushSyncRetry) this.#endFlushSyncRetry();
     }
   }
 
   #flushSyncUtf8() {
-    if (this.#destroyed) {
-      throw $ERR_INVALID_STATE("Utf8Stream is destroyed");
+    const state = this.#beginFlushSync();
+
+    try {
+      this.#flushSyncUtf8Bufs(state);
+    } finally {
+      if (state === kFlushSyncRetry) this.#endFlushSyncRetry();
     }
 
-    if (this.#fd < 0) {
-      throw $ERR_INVALID_STATE("Invalid file descriptor");
+    try {
+      this.#fs.fsyncSync(this.#fd);
+    } catch {
+      // Skip the error. The fd might not support fsync.
     }
+  }
 
-    if (!this.#writing && this.#writingBuf.length > 0) {
+  #flushSyncUtf8Bufs(state) {
+    // Unless an fs.write() of #writingBuf is in flight, its unwritten
+    // remainder must be written first to preserve ordering.
+    if (state !== kFlushSyncInFlight && this.#writingBuf.length > 0) {
       this.#bufs.unshift(this.#writingBuf);
       this.#writingBuf = "";
     }
@@ -652,6 +899,7 @@ class Utf8Stream extends EventEmitter {
       }
       try {
         const n = this.#fs.writeSync(this.#fd, buf, "utf8");
+        this.#writeRetries = 0;
         const releasedBufObj = releaseWritingBuf(buf, this.#len, n);
         buf = releasedBufObj.writingBuf;
         this.#len = releasedBufObj.len;
@@ -659,55 +907,75 @@ class Utf8Stream extends EventEmitter {
           this.#bufs.shift();
         }
       } catch (err) {
-        const shouldRetry =
-          (err as NodeJS.ErrnoException).code === "EAGAIN" || (err as NodeJS.ErrnoException).code === "EBUSY";
-        if (shouldRetry && !this.#retryEAGAIN(err, buf.length, this.#len - buf.length)) {
+        const { code } = err as NodeJS.ErrnoException;
+        const shouldRetry = code === "EAGAIN" || code === "EBUSY";
+        if (shouldRetry) {
+          this.#writeRetries++;
+        }
+        const retriesExhausted = this.#maxWriteRetries > 0 && this.#writeRetries > this.#maxWriteRetries;
+        if (!shouldRetry || retriesExhausted || !this.#retryEAGAIN(err, buf.length, this.#len - buf.length)) {
           throw err;
         }
 
         sleep(BUSY_WRITE_TIMEOUT);
       }
     }
-
-    try {
-      this.#fs.fsyncSync(this.#fd);
-    } catch {
-      // Skip the error. The fd might not support fsync.
-    }
   }
 
   #callFlushCallbackOnDrain(cb: FlushCallback) {
-    this.#flushPending = true;
+    this.#flushPending++;
+    let waiting = true;
+    let completed = false;
+    let flushing = false;
+    const stopWaiting = () => {
+      if (!waiting) return false;
+      waiting = false;
+      this.off(kFlush, onDrain);
+      this.off("error", onError);
+      return true;
+    };
+    const complete = (err?: Error | null, finish = true) => {
+      if (completed) return;
+      completed = true;
+      if (flushing) this.#flushInProgress--;
+      try {
+        cb(err);
+      } finally {
+        if (finish) this.#finishEnding();
+      }
+    };
     const onDrain = () => {
-      // Only if fsync is false to avoid double fsync
+      if (!stopWaiting()) return;
+      this.#flushPending--;
+      this.#flushInProgress++;
+      flushing = true;
+      // Only if _fsync is false to avoid double fsync
       if (!this.#fsync && !this.#destroyed) {
         try {
           this.#fs.fsync(this.#fd, err => {
-            this.#flushPending = false;
-            // If the fd is closed, we ignore the error.
-            if (err?.code === "EBADF") {
-              cb();
+            // Ignore errors meaning the fd is closed or cannot be synced
+            // (e.g. stdout/stderr attached to a pipe or TTY). A regular
+            // file, including a redirected stdout/stderr, is still synced.
+            if (isIgnorableFsyncError(err)) {
+              complete();
               return;
             }
-            cb(err);
+            complete(err);
           });
         } catch (err) {
-          this.#flushPending = false;
-          cb(err as Error);
+          complete(err as Error);
         }
       } else {
-        this.#flushPending = false;
-        cb();
+        complete();
       }
-      this.off("error", onError);
     };
-    const onError = (err: Error) => {
-      this.#flushPending = false;
-      cb(err);
-      this.off("drain", onDrain);
+    const onError = err => {
+      if (!stopWaiting()) return;
+      this.#flushPending--;
+      complete(err, false);
     };
 
-    this.once("drain", onDrain);
+    this.once(kFlush, onDrain);
     this.once("error", onError);
   }
 
@@ -724,7 +992,7 @@ class Utf8Stream extends EventEmitter {
       throw error;
     }
 
-    if (this.#minLength <= 0) {
+    if (this.#minLength <= 0 && !this.#writing && this.#len === 0) {
       cb?.();
       return;
     }
@@ -758,7 +1026,7 @@ class Utf8Stream extends EventEmitter {
       throw error;
     }
 
-    if (this.#minLength <= 0) {
+    if (this.#minLength <= 0 && !this.#writing && this.#len === 0) {
       cb?.();
       return;
     }
@@ -783,12 +1051,17 @@ class Utf8Stream extends EventEmitter {
       throw $ERR_INVALID_STATE("Utf8Stream is destroyed");
     }
 
+    if (!ArrayBuffer.isView(data)) {
+      throw $ERR_INVALID_ARG_TYPE("data", ["Buffer", "TypedArray", "DataView"], data);
+    }
     if (!Buffer.isBuffer(data)) {
-      throw $ERR_INVALID_ARG_TYPE("data", "Buffer", data);
+      // Reinterpret the view as a byte-oriented Buffer without copying, so that
+      // `data.length` below (and everywhere else `bufs`/`lens` are consumed)
+      // reflects the byte length rather than the element count.
+      data = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
     }
 
-    const dataLength = data.length;
-    const len = this.#len + dataLength;
+    const len = this.#len + data.length;
     const bufs = this.#bufs;
     const lens = this.#lens;
 
@@ -797,12 +1070,12 @@ class Utf8Stream extends EventEmitter {
       return this.#len < this.#hwm;
     }
 
-    if (bufs.length === 0 || lens[lens.length - 1] + dataLength > this.#maxWrite) {
+    if (bufs.length === 0 || lens[lens.length - 1] + data.length > this.#maxWrite) {
       bufs.push([data]);
-      lens.push(dataLength);
+      lens.push(data.length);
     } else {
-      (bufs[bufs.length - 1] as Uint8Array[]).push(data);
-      lens[lens.length - 1] += dataLength;
+      bufs[bufs.length - 1].push(data);
+      lens[lens.length - 1] += data.length;
     }
 
     this.#len = len;
@@ -820,8 +1093,7 @@ class Utf8Stream extends EventEmitter {
     }
     validateString(data, "data");
 
-    const dataLength = data.length;
-    const len = this.#len + dataLength;
+    const len = this.#len + data.length;
     const bufs = this.#bufs;
 
     if (this.#maxLength && len > this.#maxLength) {
@@ -829,7 +1101,7 @@ class Utf8Stream extends EventEmitter {
       return this.#len < this.#hwm;
     }
 
-    if (bufs.length === 0 || bufs[bufs.length - 1].length + dataLength > this.#maxWrite) {
+    if (bufs.length === 0 || bufs[bufs.length - 1].length + data.length > this.#maxWrite) {
       bufs.push("" + data);
     } else {
       bufs[bufs.length - 1] += data;
@@ -851,19 +1123,23 @@ class Utf8Stream extends EventEmitter {
 function releaseWritingBuf<T extends string | Buffer>(writingBuf: T, len: number, n: number) {
   if (typeof writingBuf === "string") {
     const byteLength = Buffer.byteLength(writingBuf);
-    // `fs.write` counts bytes, `len` counts characters.
+    // `fs.write` returns the number of bytes written, but `len` is tracked in
+    // characters and `writingBuf` is sliced by character index below, so `n`
+    // must be converted from bytes to characters in both cases.
     if (byteLength === n) {
+      // The whole string was written: advance past every character.
       n = writingBuf.length;
     } else {
-      // Since fs.write returns the number of bytes written, we need to find
-      // how many complete characters fit within those n bytes. If a partial
-      // write splits a multi-byte UTF-8 character, we must back up to the
-      // start of that character to avoid data corruption.
+      // A partial write may split a multi-byte UTF-8 character, so we must back
+      // up to the start of that character to avoid data corruption.
       const buf: Buffer = Buffer.from(writingBuf);
+      // Back up from position n to find a valid UTF-8 character boundary.
       // UTF-8 continuation bytes have the pattern 10xxxxxx (0x80-0xBF).
+      // We need to find the start of the character that was split.
       while (n > 0 && (buf[n] & 0xc0) === 0x80) {
         n--;
       }
+      // Decode the properly-aligned bytes to get the character count.
       n = buf.subarray(0, n).toString().length;
     }
   }

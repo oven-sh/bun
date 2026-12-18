@@ -3150,14 +3150,16 @@ describe("classes", () => {
       const notes = [new TestSharedNote(size)];
       for (let i = 0; i < 100; i++) notes.push(notes[0].share());
       Bun.gc(true);
-      expect(heapStats().extraMemorySize).toBeGreaterThanOrEqual(size);
-      expect(heapStats().extraMemorySize).toBeLessThan(2 * size);
+      const withAll = heapStats().extraMemorySize;
+      expect(withAll).toBeGreaterThanOrEqual(size);
+      expect(withAll).toBeLessThan(2 * size);
 
       // The object that reported the payload is not the one that stays.
       notes.splice(0, 100);
       Bun.gc(true);
-      expect(heapStats().extraMemorySize).toBeGreaterThanOrEqual(size);
-      expect(heapStats().extraMemorySize).toBeLessThan(2 * size);
+      const withOne = heapStats().extraMemorySize;
+      expect(withOne).toBeGreaterThanOrEqual(size);
+      expect(withOne).toBeLessThan(2 * size);
       expect(notes.length).toBe(1);
     });
 

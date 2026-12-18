@@ -9989,9 +9989,9 @@
     "windows-aarch64": 4500
   },
   "cli/test/parallel-startup-failure.test.ts": {
-    "default": 100,
-    "asan": 438,
-    "musl": 100,
+    "default": 400,
+    "asan": 8000,
+    "musl": 400,
     "windows": 100,
     "windows-aarch64": 100
   },

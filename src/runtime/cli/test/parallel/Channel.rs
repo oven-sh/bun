@@ -45,6 +45,8 @@ pub(crate) struct Channel {
     /// together with `done`. The coordinator kills
     /// such a worker and reports this rather than the exit status it caused.
     pub(crate) corrupt_frame: Cell<bool>,
+    /// Why no write will reach the peer any more. Set together with `done`.
+    pub(crate) write_error: Cell<Option<bun_sys::Error>>,
     /// A corrupt frame or a failed write that the coordinator has not killed the worker for yet.
     pub(crate) kill_pending: Cell<bool>,
 
@@ -208,12 +210,23 @@ impl Channel {
                 self.out.extend_from_slice(frame_bytes);
                 return;
             }
-            let wrote = self.backend.socket.get().write(frame_bytes);
-            let w = usize::try_from(wrote).unwrap_or(0);
+            let w = self.write(frame_bytes);
             if w < frame_bytes.len() {
                 self.out.extend_from_slice(&frame_bytes[w..]);
             }
         }
+    }
+
+    #[cfg(not(windows))]
+    fn write(&self, bytes: &[u8]) -> usize {
+        let (written, errno) = self.backend.socket.get().write_check_error(bytes);
+        match errno {
+            0 => {}
+            // The peer is gone. `on_close` follows once all that it sent has been read.
+            libc::EPIPE | libc::ECONNRESET | libc::ECONNABORTED | libc::ENOTCONN => {}
+            _ => self.on_write_error(bun_sys::Error::from_code_int(errno, bun_sys::Tag::send)),
+        }
+        usize::try_from(written).unwrap_or(0)
     }
 
     /// True while any encoded bytes are still queued or in flight.
@@ -240,10 +253,7 @@ impl Channel {
                 self.out.set(pending);
                 return;
             }
-            let wrote = self.backend.socket.get().write(&pending[head..]);
-            let w = usize::try_from(wrote)
-                .unwrap_or(0)
-                .min(pending.len() - head);
+            let w = self.write(&pending[head..]).min(pending.len() - head);
             head += w;
             if head == pending.len() {
                 pending.clear();
@@ -256,7 +266,7 @@ impl Channel {
             self.backend.out_head.set(head);
             let queued = self.out.replace(pending);
             self.out.extend_from_slice(&queued);
-            if wrote <= 0 {
+            if w == 0 {
                 return;
             }
         }
@@ -293,6 +303,13 @@ impl Channel {
     fn mark_failed(&self) {
         self.done.set(true);
         self.kill_pending.set(true);
+    }
+
+    fn on_write_error(&self, err: bun_sys::Error) {
+        if !self.done.get() {
+            self.write_error.set(Some(err));
+            self.mark_failed();
+        }
     }
 
     fn mark_corrupt(&self) {
@@ -364,10 +381,8 @@ impl Channel {
 impl WriteHandler for Channel {
     fn on_write(&self, _: usize, _: WriteStatus) {}
 
-    fn on_error(&self, _: bun_sys::Error) {
-        if !self.done.get() {
-            self.mark_failed();
-        }
+    fn on_error(&self, err: bun_sys::Error) {
+        self.on_write_error(err);
     }
 
     fn on_close(&self) {}

@@ -221,15 +221,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// A use of `exports` that is counted and not rewritten looks like one that escapes. See `count_commonjs_use_in_dead_clause`.
-    fn counts_commonjs_uses(&self) -> bool {
-        !self.is_control_flow_dead
-            || (self.is_in_dead_clause
-                && !self.has_es_module_syntax
-                // There an export without a declaration can set `force_esm`
-                && self.options.module_type != js_parser::options::ModuleType::Esm)
-    }
-
     // EDot nodes represent a property access. This function may return an
     // expression to replace the property access with. It assumes that the
     // target of the EDot expression has already been visited.
@@ -407,7 +398,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                     }
 
-                    if id.ref_.eql(p.module_ref) && p.counts_commonjs_uses() {
+                    if !p.is_control_flow_dead && id.ref_.eql(p.module_ref) {
                         // Rewrite "module.require()" to "require()" for Webpack compatibility.
                         // See https://github.com/webpack/webpack/pull/7750 for more info.
                         // This also makes correctness a little easier.
@@ -554,7 +545,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
 
                     if p.should_unwrap_common_js_to_esm() {
-                        if id.ref_.eql(p.exports_ref) && p.counts_commonjs_uses() {
+                        if !p.is_control_flow_dead && id.ref_.eql(p.exports_ref) {
                             if !p.commonjs_named_exports_deoptimized {
                                 if used_as == UsedAs::DeleteTarget
                                     || name == b"__proto__"
@@ -746,7 +737,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 js_ast::ExprData::ESpecial(special) => match special {
                     E::Special::ModuleExports => {
                         if p.should_unwrap_common_js_to_esm() {
-                            if p.counts_commonjs_uses() {
+                            if !p.is_control_flow_dead {
                                 if !p.commonjs_named_exports_deoptimized {
                                     if used_as == UsedAs::DeleteTarget
                                         || name == b"__proto__"

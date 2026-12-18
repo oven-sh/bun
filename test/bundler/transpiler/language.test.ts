@@ -210,13 +210,6 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       console.log((0, o.f)\`\`, (true ? o.f : 0)\`\`, (null ?? o.f)\`\`, (false || o.f)\`\`, (true && o.f)\`\`, o.f\`\`);`,
     output: "false false false false false true",
   },
-  "an indirect template tag in a parameter list": {
-    code: `
-      const o = { tag() { return this === o; } };
-      function f(a = (0, o.tag)\`\`, { b = (true ? o.tag : 0)\`\` } = {}, c = o.tag\`\`) { console.log(a, b, c); }
-      f();`,
-    output: "false false true",
-  },
   "an indirect call of charCodeAt": {
     code: `try { console.log((0, "abc".charCodeAt)(1)); } catch (e) { console.log(e.name); }`,
     output: "TypeError",

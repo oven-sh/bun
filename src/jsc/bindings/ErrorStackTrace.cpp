@@ -271,6 +271,19 @@ static bool isVisibleBuiltinFunction(JSC::ScriptExecutable* executable)
     return executable && !Zig::sourceURL(executable->source()).isEmpty();
 }
 
+static bool isHiddenBuiltin(JSC::CodeBlock* codeBlock)
+{
+    return codeBlock->unlinkedCodeBlock()->isBuiltinFunction() && !isVisibleBuiltinFunction(codeBlock->ownerExecutable());
+}
+
+bool isHiddenBuiltinFrame(const JSC::StackFrame& frame)
+{
+    if (frame.isCompiledFrame())
+        return !frame.representsHostFunction() && frame.isBuiltinFunction();
+    auto* codeBlock = frame.codeBlock();
+    return codeBlock && isHiddenBuiltin(codeBlock);
+}
+
 JSC::FunctionExecutable* suspendedFunctionWithoutCode(const JSC::StackFrame& frame)
 {
     if (!frame.isAsyncFrameWithoutCodeBlock())
@@ -304,8 +317,7 @@ JSCStackFrame::JSCStackFrame(JSC::VM& vm, const JSC::StackFrame& frame)
         m_wasmFunctionIndexOrName = frame.wasmFunctionIndexOrName();
         m_isWasmFrame = true;
     } else if (auto* codeBlock = frame.codeBlock()) {
-        auto* unlinkedCodeBlock = codeBlock->unlinkedCodeBlock();
-        if (!unlinkedCodeBlock->isBuiltinFunction() || isVisibleBuiltinFunction(codeBlock->ownerExecutable())) {
+        if (!isHiddenBuiltin(codeBlock)) {
             m_codeBlock = codeBlock;
             m_executable = codeBlock->ownerExecutable();
             m_bytecodeIndex = frame.bytecodeIndex();

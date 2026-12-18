@@ -2105,11 +2105,13 @@ fn resolve_path(dir: &[u8], rest: &[u8]) -> Vec<u8> {
     path
 }
 
-/// `normalizePathForCJSResolution`: a name that ends in dots can only be a directory.
+/// `normalizePathForCJSResolution`: a name that ends in dots can only be a directory, and so can a root.
 fn normalize_path_for_cjs_resolution(containing_directory: &[u8], module_name: &[u8]) -> Vec<u8> {
     let mut candidate = resolve_path(containing_directory, module_name);
     let last_part = strings::last_index_of_any(module_name, b"/\\").map_or(0, |at| at + 1);
-    if matches!(&module_name[last_part..], b"." | b"..") && !candidate.ends_with(b"/") {
+    let is_directory = matches!(&module_name[last_part..], b"." | b"..")
+        || candidate.len() == root_length(&candidate);
+    if is_directory && !candidate.ends_with(b"/") {
         candidate.push(b'/');
     }
     candidate
@@ -4409,6 +4411,13 @@ impl<'h> Resolver<'h> {
             return named(path.to_vec())
                 .or_else(|| aliased.find_map(named))
                 .or_else(|| extended.find_map(named));
+        }
+        // A root has no `BaseName` and is its own `Directory`: its files are `C:/.ts` and so on.
+        if path.len() > 1 && path.len() == root_length(path) {
+            if look.mode == ModuleFormat::Esm || !self.is_dir(path) {
+                return None;
+            }
+            return self.with_extensions(&[path, b"/"].concat(), b"", look);
         }
         if let Some(found) = self.load_module_from_file_no_implicit_extensions(candidate, look) {
             return Some(found);

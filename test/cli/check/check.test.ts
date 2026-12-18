@@ -23284,6 +23284,36 @@ export class O extends M { f() { return new M(); } }
       expect(exitCode).toBe(1);
     });
 
+    // In Go a root path ends in its separator, so the file of the root `C:` would be `C:/.d.ts`, and the name can only be a
+    // directory. A directory called `C:` cannot exist on Windows.
+    test.skipIf(isWindows)(
+      "a type reference directive that names a drive root is looked up in that directory",
+      async () => {
+        using dir = project({
+          "tsconfig.json": JSON.stringify({
+            compilerOptions: { typeRoots: ["./types"], noEmit: true },
+            files: ["a.ts"],
+          }),
+          "a.ts": `/// <reference types="C:" />
+export const x: string = fromDriveRoot;
+`,
+          "C:/.d.ts": "declare const fromDriveRoot: number;\n",
+          "types/README.md": "The type root.\n",
+        });
+        const { stdout, exitCode } = await check(dir, ["--traceResolution"]);
+        const lines = stdout.replaceAll(realpathSync(String(dir)).replaceAll("\\", "/"), "<dir>").split("\n");
+        expect(lines.map(line => line.replaceAll("<dir>", ""))).toEqual([
+          "======== Resolving type reference directive 'C:', containing file '/a.ts', root directory '/types'. ========",
+          "Resolving with primary search path '/types'.",
+          "File 'C:/.d.ts' exists - use it as a name resolution result.",
+          "Resolving real path for 'C:/.d.ts', result '/C:/.d.ts'.",
+          "======== Type reference directive 'C:' was successfully resolved to '/C:/.d.ts', primary: true. ========",
+          "a.ts(2,14): error TS2322: Type 'number' is not assignable to type 'string'.",
+        ]);
+        expect(exitCode).toBe(1);
+      },
+    );
+
     test("`export default I` uses an imported type, unless the statement is misplaced", async () => {
       using dir = project({
         "types.ts": `export interface I { a: 1 }

@@ -1508,6 +1508,12 @@ impl VirtualMachine {
         self.has_queued_work_excluding_immediates() || self.has_immediates()
     }
 
+    fn count_unhandled_error(&self) {
+        self.unhandled_error_counter.update(|n| n + 1);
+        // The run loop polls once more before it checks `is_event_loop_alive`.
+        self.uws_loop.wakeup();
+    }
+
     pub fn is_event_loop_alive_excluding_immediates(&self) -> bool {
         self.unhandled_error_counter.get() == 0
             && (self.uws_loop.is_active() || self.has_queued_work_excluding_immediates())
@@ -1797,7 +1803,7 @@ impl VirtualMachine {
                     return true;
                 }
             }
-            self.unhandled_error_counter.update(|n| n + 1);
+            self.count_unhandled_error();
             (self.on_unhandled_rejection.get())(self, global_object, err);
             return true;
         }
@@ -1845,7 +1851,7 @@ impl VirtualMachine {
                 panic!("made it past process.exit()");
             }
             // TODO maybe we want a separate code path for uncaught exceptions
-            self.unhandled_error_counter.update(|n| n + 1);
+            self.count_unhandled_error();
             self.exit_handler.exit_code.set(1);
             (self.on_unhandled_rejection.get())(self, global_object, err);
         }
@@ -3919,7 +3925,7 @@ impl VirtualMachine {
                 let _ = self.event_loop().drain_microtasks();
                 return;
             }
-            self.unhandled_error_counter.update(|n| n + 1);
+            self.count_unhandled_error();
             (self.on_unhandled_rejection.get())(self, global_object, reason);
             return;
         }
@@ -4007,7 +4013,7 @@ impl VirtualMachine {
                 }
             }
         }
-        self.unhandled_error_counter.update(|n| n + 1);
+        self.count_unhandled_error();
         (self.on_unhandled_rejection.get())(self, global_object, reason);
     }
 

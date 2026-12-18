@@ -208,6 +208,8 @@ void us_internal_socket_group_link_socket(struct us_socket_group_t *group, struc
     group->head_sockets = s;
     us_internal_group_touched(group);
     us_internal_enable_sweep_timer(group->loop);
+    /* A socket that was connecting or parked brings a timeout that the last sweep left out. */
+    us_internal_loop_arm_sweep(group->loop, s->timeout);
 }
 
 void us_internal_socket_group_unlink_socket(struct us_socket_group_t *group, struct us_socket_t *s) {

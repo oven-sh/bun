@@ -4491,6 +4491,14 @@ impl VirtualMachine {
             return Err(crate::CrateError::ModuleNotFound);
         }
 
+        // `\` separates folders on Windows only.
+        if cfg!(not(windows))
+            && matches!(system, ModuleSystem::CommonJs)
+            && specifier.starts_with(b"\\")
+        {
+            return Err(crate::CrateError::ModuleNotFound);
+        }
+
         let is_special_source = source == MAIN_FILE_NAME || Macro::is_macro_path(source);
         let mut query_string: &[u8] = b"";
         let normalized_specifier = normalize_specifier_for_resolution(specifier, &mut query_string);

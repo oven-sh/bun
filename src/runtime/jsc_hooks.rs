@@ -3834,6 +3834,7 @@ fn transpile_file<const DATA_ONLY: bool>(
     module_loader: JSValue,
 ) -> *mut c_void {
     use bun_jsc::resolved_source::Tag as ResolvedSourceTag;
+    use bun_resolver::data_url::DataURL;
 
     let force_loader_type: Option<Loader> = force_loader_from_api_u8(force_loader);
 
@@ -3867,6 +3868,31 @@ fn transpile_file<const DATA_ONLY: bool>(
         }
     };
     let had_blob = lr.is_blob;
+
+    if is_commonjs_require
+        && lr.path.text.starts_with(b"data:")
+        && type_attribute_str
+            .and_then(Loader::from_type_attribute)
+            .is_none()
+        && !DataURL::parse_without_check(lr.path.text).is_ok_and(|url| url.is_script())
+    {
+        log.add_resolve_error(
+            None,
+            bun_ast::Range::NONE,
+            format_args!("Cannot find module '{specifier}' from '{referrer}'"),
+            _specifier.slice(),
+            ImportKind::Require,
+            bun_ast::Error::ModuleNotFound,
+        );
+        *ret = ErrorableResolvedSource::err(bun_jsc::virtual_machine::process_fetch_log(
+            global,
+            specifier,
+            referrer,
+            &mut log,
+            bun_jsc::CrateError::ModuleNotFound,
+        ));
+        return ptr::null_mut();
+    }
 
     // ── force_loader / require.extensions override ──────────────────────────
     if let Some(loader_type) = force_loader_type {

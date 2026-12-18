@@ -893,31 +893,51 @@ describe.concurrent.skipIf(!isWindows).each([0, 1])("unreadable stdin (overlappe
   });
 });
 
-test.concurrent.skipIf(!isWindows).each([
-  ["process.stdin", `process.stdin.on("end", () => console.log("end")).resume()`],
-  ["Bun.stdin.stream()", `for await (const _ of Bun.stdin.stream()); console.log("end")`],
-  ["Bun.stdin.text()", `console.log((await Bun.stdin.text()) + "end")`],
-])("overlapped NUL as stdin reports EOF to %s", async (_, script) => {
-  await using proc = spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `const k32 = require("bun:ffi").dlopen("kernel32.dll", {
-         CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "i64" },
-       }).symbols;
-       const GENERIC_READ = 0x80000000;
-       const FILE_SHARE_READ = 1;
-       const FILE_SHARE_WRITE = 2;
-       const OPEN_EXISTING = 3;
-       const FILE_FLAG_OVERLAPPED = 0x40000000;
-       const windowsHandle = k32.CreateFileW(Buffer.from("NUL\\0", "utf16le"), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, null);
-       const { fd } = fs.createReadStream(null, { windowsHandle, autoClose: false });
-       process.exitCode = await Bun.spawn([process.execPath, "-e", process.argv[1]], { stdio: [fd, "inherit", "inherit"] }).exited;`,
-      script,
+describe.concurrent.skipIf(!isWindows)("overlapped handle as stdin", () => {
+  async function runWithStdin(file: string, script: string) {
+    await using proc = spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const k32 = require("bun:ffi").dlopen("kernel32.dll", {
+           CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "i64" },
+         }).symbols;
+         const GENERIC_READ = 0x80000000;
+         const FILE_SHARE_READ = 1;
+         const FILE_SHARE_WRITE = 2;
+         const OPEN_EXISTING = 3;
+         const FILE_FLAG_OVERLAPPED = 0x40000000;
+         const [script, file] = process.argv.slice(1);
+         const windowsHandle = k32.CreateFileW(Buffer.from(file + "\\0", "utf16le"), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, null);
+         const { fd } = fs.createReadStream(null, { windowsHandle, autoClose: false });
+         process.exitCode = await Bun.spawn([process.execPath, "-e", script], { stdio: [fd, "inherit", "inherit"] }).exited;`,
+        script,
+        file,
+      ],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  describe.each([
+    [
+      "process.stdin",
+      `let text = ""; for await (const chunk of process.stdin) text += chunk; console.log(text + "end")`,
     ],
-    env: bunEnv,
-    stderr: "pipe",
+    ["Bun.stdin.stream()", `console.log((await new Response(Bun.stdin.stream()).text()) + "end")`],
+    ["Bun.stdin.text()", `console.log((await Bun.stdin.text()) + "end")`],
+  ])("%s", (_, script) => {
+    test("reports the end of NUL", async () => {
+      expect(await runWithStdin("NUL", script)).toEqual({ stdout: "end\n", stderr: "", exitCode: 0 });
+    });
+
+    test("reads a file from its start", async () => {
+      const text = Buffer.alloc(200_000, "0123456789\n").toString();
+      using dir = tempDir("overlapped-stdin", { "input.txt": text });
+      const result = await runWithStdin(path.join(String(dir), "input.txt"), script);
+      expect(result).toEqual({ stdout: text + "end\n", stderr: "", exitCode: 0 });
+    });
   });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "end\n", stderr: "", exitCode: 0 });
 });

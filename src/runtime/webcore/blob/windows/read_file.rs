@@ -107,7 +107,13 @@ impl ReadFile {
     }
 
     fn read_regular_file(&self, file: &JobFile, size: u64) -> sys::Result<Vec<u8>> {
-        let len = size.saturating_sub(self.offset).min(self.max_length) as usize;
+        let is_stdin = file.is_borrowed() && file.fd().stdio_tag() == Some(bun_core::Stdio::StdIn);
+        let offset = match self.offset {
+            // Where the program that had this stdin before has stopped.
+            0 if is_stdin => file.get_pos().unwrap_or(0),
+            offset => offset,
+        };
+        let len = size.saturating_sub(offset).min(self.max_length) as usize;
         if file.is_borrowed() && self.offset > 0 {
             // Leaves the caller's file position at the start of the slice.
             let _ = file.seek_to(self.offset);
@@ -121,7 +127,7 @@ impl ReadFile {
         }
         append_with(&mut bytes, len, |spare| {
             if file.is_borrowed() {
-                return file.pread_all_buf(spare, self.offset);
+                return file.pread_all_buf(spare, offset);
             }
             if self.offset > 0 {
                 file.seek_to(self.offset)?;

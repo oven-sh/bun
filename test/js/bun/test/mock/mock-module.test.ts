@@ -5178,6 +5178,57 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
       );
     });
 
+    test.each([
+      [
+        "import()",
+        "mjs",
+        `import { log } from "./log.mjs"; export const logged = () => log;`,
+        `await import("./db.mjs")`,
+        "",
+      ],
+      [
+        "require()",
+        "cjs",
+        `exports.logged = require("./log.cjs").log;`,
+        `require("./db.cjs")`,
+        `vi.doUnmock("./db.cjs");`,
+      ],
+    ])(
+      "without the mock that a function has cached from %s, if vi.doMock() mocks an import too",
+      async (_, ext, body, db, end) => {
+        const real = `
+        ${api}
+        test("real", async () => {
+          const { users } = await import("./users.${ext}");
+          expect(await users()).toBe("real");
+        });
+      `;
+        const [dbName, usersName] =
+          ext === "mjs" ? ["export const db", "export const users"] : ["exports.db", "exports.users"];
+        await expectFixturesToPass(
+          {
+            [`db.${ext}`]: `${dbName} = () => "real";`,
+            [`log.${ext}`]: ext === "mjs" ? `export const log = 1;` : `exports.log = 1;`,
+            [`users.${ext}`]: `${body} let db; ${usersName} = async () => (db ??= ${db}).db();`,
+            "1.test.ts": `${api} test("loads", () => import("./users.${ext}"));`,
+            "2.test.ts": `
+            ${api}
+            test("mocks", async () => {
+              const { users } = await import("./users.${ext}");
+              vi.doMock("./log.${ext}", () => ({ log: 2 }));
+              vi.doMock("./db.${ext}", () => ({ db: () => "mock" }));
+              expect(await users()).toBe("mock");
+              ${end}
+            });
+          `,
+            "3.test.ts": real,
+            "4.test.ts": real,
+          },
+          4,
+        );
+      },
+    );
+
     test("after a function of it has loaded what a preload mocks, while the test file mocks one of its imports", async () => {
       const once = `
         ${api}

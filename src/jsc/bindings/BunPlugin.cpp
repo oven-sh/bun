@@ -9092,7 +9092,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__clearPendingVitestPatches(Zig::G
     forEachPendingModulePatch(globalObject, [](JSModuleMock* mock) { mock->hasPendingPatch = !mock->isOfVitest(); });
 }
 
-__attribute__((minsize)) static void giveBackPreloadModules(Zig::GlobalObject* globalObject)
+__attribute__((minsize)) static void giveBackPreloadModules(Zig::GlobalObject* globalObject, bool onlyOfPreload = false)
 {
     auto& plugins = globalObject->onLoadPlugins;
 #if ENABLE(AOT)
@@ -9119,10 +9119,14 @@ __attribute__((minsize)) static void giveBackPreloadModules(Zig::GlobalObject* g
 
     dropKeptModulesOfReplacedModules(globalObject);
     HashSet<String> keys;
+    auto add = [&](const String& key) {
+        if (!onlyOfPreload || !plugins.testFileOfKeptModules.contains(key))
+            keys.add(key);
+    };
     for (auto& key : plugins.evictedPreloadModules.keys())
-        keys.add(key);
+        add(key);
     for (auto& key : plugins.evictedPreloadCommonJSModules.keys())
-        keys.add(key);
+        add(key);
     evictModulesAndTheirImporters(globalObject, copyToVector(keys));
     RETURN_IF_EXCEPTION(scope, );
     dropKeptModulesOfReplacedModules(globalObject);
@@ -9433,7 +9437,8 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
     if (scope.exception()) [[unlikely]]
         (void)scope.tryClearException();
 
-    giveBackPreloadModules(globalObject);
+    // The eviction below finds out what else ran under the mocks, and what may keep something of that.
+    giveBackPreloadModules(globalObject, true);
     if (scope.exception()) [[unlikely]]
         (void)scope.tryClearException();
 

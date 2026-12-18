@@ -1198,6 +1198,7 @@ describe("bundler", () => {
 
   for (const minifySyntax of [false, true]) {
     itBundled(`react-compiler/DefineThatIsNotAscii${minifySyntax ? "Minified" : ""}`, {
+      development: true,
       files: {
         "/entry.jsx": /* jsx */ `
           function Title() {

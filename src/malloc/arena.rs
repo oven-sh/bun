@@ -1,8 +1,9 @@
 //! Address space, handed out in slices without a lock. Memory that is already resident goes first.
 
+use core::ops::Range;
 use core::ptr::with_exposed_provenance_mut as at;
 use core::sync::atomic::Ordering::{Relaxed, SeqCst};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize};
 
 use crate::cell::{Link, Plain};
 use crate::class::SLICE;
@@ -18,6 +19,12 @@ pub(crate) const ADDRESS_LIMIT: usize = SLICE << 32;
 pub(crate) const GROUP: usize = 64 * SLICE;
 /// In slices: what a sparse arena maps and unmaps, so that the system has fewer mappings to keep.
 pub(crate) const GRANULE: usize = 4;
+const TRANSPARENT_HUGE_PAGE: usize = 2 << 20;
+/// How much gVisor maps on its host at a time. A smaller discard splits that mapping, and once the host's
+/// `vm.max_map_count` is used up no page fault completes. <https://github.com/oven-sh/bun/issues/50211>
+const MAPPED_BY_GVISOR: usize = 2 << 20;
+/// In what was reached. Earlier splits can stay, so each doubling adds half as many: 49,152 of the 65,530 at 16 GiB.
+const MOST_GROWING_GRANULES: usize = 16384;
 /// JavaScriptCore counts on this size when `arena_reserve` is refused: `askForAddressSpaceToStart`.
 const FALLBACK_SIZE: usize = 128 << 20;
 /// Leaves room to set `LAST_RESORT` aside.
@@ -109,8 +116,11 @@ pub struct Arena {
     is_exclusive: bool,
     /// The domain that it is in, if its free slices are not mapped.
     sparse_in: Option<u8>,
+    /// No group from here on was ever used, unless this is the maximum.
+    reach: AtomicU16,
     next: Link<Arena>,
 }
+const _: () = assert!(size_of::<Arena>() == 64);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Traits {
@@ -287,6 +297,8 @@ pub(crate) static MAP_LOCK: Lock = Lock::new();
 static STRETCHES: AtomicUsize = AtomicUsize::new(0);
 /// Something could not be unmapped. No purge comes by it again.
 static LEFT_MAPPED: AtomicBool = AtomicBool::new(false);
+/// The sum of each `Arena::reach`.
+static REACHED: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn all() -> impl Iterator<Item = &'static Arena> {
     core::iter::successors(FIRST.get(), |arena| arena.next.get())
@@ -385,7 +397,12 @@ impl Arena {
         traits: Traits,
     ) -> Option<&'static Arena> {
         let _guard = GROW_LOCK.lock();
-        Arena::add(start, size, traits)
+        // Granules of free slices count from the start, and those in pages from address zero.
+        let skipped = match size >= 8 * GROUP {
+            true => start.wrapping_neg() % granule_after(|| usize::MAX),
+            false => 0,
+        };
+        Arena::add(start.checked_add(skipped)?, size - skipped, traits)
     }
 
     /// The caller has `GROW_LOCK`.
@@ -410,6 +427,7 @@ impl Arena {
             is_pinned: traits.is_pinned,
             is_exclusive: traits.is_exclusive,
             sparse_in: traits.sparse_in,
+            reach: AtomicU16::new(0),
             next: Link::none(),
         })?;
         all().last().map_or(&FIRST, |it| &it.next).set(Some(arena));
@@ -899,7 +917,17 @@ impl Arena {
             claim.contents.nonzero |= nonzero.unbounded_shl(part.offset as u32);
         }
         stats::COMMITTED.add(clean * SLICE);
+        let reach = u16::try_from((index + slices).div_ceil(64)).unwrap_or(u16::MAX);
+        if reach > self.reach.get() {
+            self.did_reach(reach);
+        }
         Ok(claim)
+    }
+
+    #[cold]
+    fn did_reach(&self, reach: u16) {
+        let before = self.reach.fetch_max(reach, SeqCst);
+        REACHED.fetch_add(reach.saturating_sub(before).into(), SeqCst);
     }
 
     /// The first slice and the number of slices taken.
@@ -934,7 +962,7 @@ impl Arena {
             let dirty = group.dirty.get() & part.mask;
             clean += bits::count(part.mask & !dirty);
             if Opt::PurgeDelay.get() == 0 && !self.is_pinned {
-                self.purge_taken(part.group, group.unpurged() & part.mask);
+                self.purge_granules(part.group, part.mask, slices_in_granule());
                 bitmap::purge();
             } else if self.may_fail() && self.repays(bits::count(part.mask)) {
                 self.purge_taken(part.group, group.unpurged() & part.mask);
@@ -942,10 +970,30 @@ impl Arena {
         }
         stats::COMMITTED.sub(clean * SLICE);
         self.put_back(index, span.slices);
-        if self.sparse_in.is_some() && Opt::PurgeDelay.get() == 0 {
-            match PURGE_LOCK.try_lock() {
-                Some(_guard) => parts(index, span.slices).for_each(|it| self.unmap_idle(it.group)),
-                None => LEFT_MAPPED.set(true),
+        if Opt::PurgeDelay.get() == 0 && !self.is_pinned {
+            self.purge_around(index, span.slices);
+        }
+    }
+
+    /// What these slices, which are free again, complete. If a purge is under way, the next one gets it.
+    #[cold]
+    fn purge_around(&self, index: usize, count: usize) {
+        let (granule, is_sparse) = (slices_in_granule(), self.sparse_in.is_some());
+        if granule == 1 && !is_sparse {
+            return;
+        }
+        let Some(_guard) = PURGE_LOCK.try_lock() else {
+            if is_sparse {
+                LEFT_MAPPED.set(true);
+            }
+            return;
+        };
+        for part in parts(index, count) {
+            if granule > 1 {
+                self.purge_due(part.group, !0, granule);
+            }
+            if is_sparse {
+                self.unmap_idle(part.group);
             }
         }
     }
@@ -994,6 +1042,19 @@ impl Arena {
         }
     }
 
+    /// Purges the whole granules in `taken` that have unpurged slices. The caller took those, and they hold no block.
+    fn purge_granules(&self, index: usize, taken: u64, granule: usize) {
+        let unpurged = self.groups[index].unpurged();
+        let due = bits::whole_groups(taken, granule) & bits::touched_groups(unpurged, granule);
+        // A huge page also makes the slices resident that are not dirty.
+        let committed = !self.uncommitted(Part {
+            group: index,
+            mask: !0,
+            offset: 0,
+        });
+        self.purge_taken(index, due & (unpurged | committed));
+    }
+
     /// Gives the system the page that has the record of a slice, if all of its records are of purged slices.
     fn purge_records(&self, slice: usize) -> Option<()> {
         let (start, records) = map::records_in_system_page(self.start + slice * SLICE)?;
@@ -1008,6 +1069,23 @@ impl Arena {
         })
     }
 
+    /// The caller has `PURGE_LOCK`.
+    fn purge_due(&self, index: usize, aged: u64, granule: usize) {
+        let group = &self.groups[index];
+        let due = group.due(aged, granule);
+        if due != 0 {
+            let taken = due & !group.used.fetch_or(due, SeqCst);
+            self.purge_granules(index, taken, granule);
+            group.used.fetch_and(!taken, SeqCst);
+            self.announce(index);
+            if self.sparse_in.is_some() {
+                self.unmap_idle(index);
+            }
+            self.purge_records(index * 64);
+            self.purge_records(index * 64 + 63);
+        }
+    }
+
     fn purge(&self, everything: bool, granule: usize) {
         let summaries = 0..self.summaries.len();
         for index in summaries.flat_map(|it| self.candidates(it, Want::Dirty)) {
@@ -1016,24 +1094,7 @@ impl Arena {
             let _guard = PURGE_LOCK.lock();
             let group = &self.groups[index];
             let aged = if everything { !0 } else { group.aged.get() };
-            let due = group.due(aged, granule);
-            if due != 0 {
-                let taken = due & !group.used.fetch_or(due, SeqCst);
-                // A huge page also makes the slices resident that are not dirty.
-                let committed = !self.uncommitted(Part {
-                    group: index,
-                    mask: !0,
-                    offset: 0,
-                });
-                self.purge_taken(index, taken & (group.unpurged() | committed));
-                group.used.fetch_and(!taken, SeqCst);
-                self.announce(index);
-                if self.sparse_in.is_some() {
-                    self.unmap_idle(index);
-                }
-                self.purge_records(index * 64);
-                self.purge_records(index * 64 + 63);
-            }
+            self.purge_due(index, aged, granule);
             let left = group.purgeable();
             group.aged.set(left);
             if left == 0 {
@@ -1111,18 +1172,44 @@ fn leaves_room_to_collect(size: usize, may_wait: bool) -> bool {
     is_granted
 }
 
+/// Memory goes back to the system in multiples of this. A power of two, and at least a system page.
+pub(crate) fn purge_granule() -> usize {
+    granule_after(|| REACHED.get())
+}
+
+/// It depends on the groups that were reached if the option is negative.
+fn granule_after(reached: impl FnOnce() -> usize) -> usize {
+    let size = match Opt::MinimalPurgeSize.amount() {
+        0 if Opt::AllowThp.get() == 2 => TRANSPARENT_HUGE_PAGE,
+        0 if Opt::MinimalPurgeSize.get() < 0 => match domain::ENABLED {
+            true => GRANULE * SLICE,
+            false => (reached().saturating_mul(GROUP / MOST_GROWING_GRANULES))
+                .clamp(SLICE, MAPPED_BY_GVISOR),
+        },
+        size => size.min(GROUP),
+    };
+    size.next_power_of_two().max(os::page_size())
+}
+
+/// For free slices, granules count from the start of their arena.
+fn slices_in_granule() -> usize {
+    purge_granule().div_ceil(SLICE)
+}
+
+pub(crate) fn whole_granules(range: Range<usize>) -> Range<usize> {
+    let granule = purge_granule();
+    let start = range.start.next_multiple_of(granule);
+    start..(range.end / granule * granule).max(start)
+}
+
 /// Gives the system the slices that were already free at the last call, or all free ones.
 pub(crate) fn purge(everything: bool) {
     if Opt::PurgeDelay.get() < 0 {
         return;
     }
-    let granule = match Opt::MinimalPurgeSize.amount() {
-        0 if Opt::AllowThp.get() == 2 => 2 << 20,
-        size => size.clamp(SLICE, GROUP).next_power_of_two(),
-    };
     stats::ARENA_PURGES.fetch_add(1, Relaxed);
     for arena in all().filter(|arena| !arena.is_pinned) {
-        arena.purge(everything, granule / SLICE);
+        arena.purge(everything, slices_in_granule());
     }
     if LEFT_MAPPED.get() {
         LEFT_MAPPED.set(false);
@@ -1461,15 +1548,17 @@ pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Option<Claim> {
         return Some(mapped);
     }
     for span in nonzero_spans() {
-        let wanted = (claim.span.start + size).saturating_sub(span.start);
+        let (end, wanted) = (span.start + span.size(), claim.span.start + size);
         // SAFETY: the span is in the claim, which holds no block yet.
         unsafe {
             // A page that `clear` only read faults again when it is written, and that interrupts the other threads.
             let absent = os::absent_tail(span.start, span.slices, SLICE);
-            let (head, tail) = span.split(span.slices - absent);
-            let is_tail_zero = absent != 0 && may_purge && discard(tail.start, tail.size());
-            let rest = if is_tail_zero { head } else { span };
-            os::clear(rest.start, rest.size().min(wanted));
+            let tail = whole_granules(end - absent * SLICE..end);
+            let is_tail_zero = !tail.is_empty() && may_purge && discard(tail.start, tail.len());
+            let zero = if is_tail_zero { tail } else { end..end };
+            for rest in [span.start..zero.start, zero.end..end] {
+                os::clear(rest.start, rest.end.min(wanted).saturating_sub(rest.start));
+            }
         }
     }
     Some(Claim {

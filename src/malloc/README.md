@@ -61,7 +61,14 @@ discarded, and of the rest only the pages that do not read as zeros are cleared.
 Mapping over part of an arena is no substitute: the old pages stay in their VM object, and
 `MADV_FREE_REUSABLE` silently does nothing for an object that two map entries share.
 
-A purge of many slices also discards their bitmaps and page records. They stay mapped, and a stale reference reads
+Purges and sweeps give back whole multiples of `minimal_purge_size`, and code that discards part of a block asks
+`mi_os_minimal_purge_size`. It is a system page, except on gVisor. There a discard of less than 2 MiB splits a mapping on the host for
+as long as its neighbors live. The host has a limit on those, and a process that reaches it hangs or crashes at its next page fault. So
+the option is -1: the size is 64 KiB until the arenas have handed out 1 GiB of addresses, touched or not, and doubles with that up to
+2 MiB. At worst that reaches the limit at 48 GiB. A larger size from the start keeps much more memory. With domains it is 256 KiB. What
+was never committed is left out of a purge. Windows decommits and domains unmap by their own sizes.
+
+A purge of many slices also discards their bitmaps and page records, if that size allows it. They stay mapped, and a stale reference reads
 zeros. The records of heaps and threads are only kept for reuse.
 
 ## Running out of address space

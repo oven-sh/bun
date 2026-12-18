@@ -150,7 +150,7 @@ impl Sweep {
         else {
             return false;
         };
-        let bytes = bits::count(runs.idle_units()) * runs.unit_size();
+        let bytes = bits::count(runs.idle_units(os::page_size())) * runs.unit_size();
         let add =
             |kept: usize| Some(kept + bytes).filter(|&it| it <= self.thread.buffers_to_keep());
         let is_kept = bytes > 0 && BYTES_KEPT.try_update(Relaxed, Relaxed, add).is_ok();

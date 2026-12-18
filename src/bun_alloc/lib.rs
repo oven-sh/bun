@@ -34,7 +34,7 @@ pub mod mimalloc;
 // `bumpalo::Bump`, it supports per-allocation free + realloc, so `ArenaVec`
 // no longer leaks on grow.
 pub use mimalloc_arena::{
-    BlockChunk, CAN_DISCARD_PAGES, FreeInProgress, MimallocArena, discard_whole_pages,
+    BlockChunk, CAN_DISCARD_PAGES, FreeInProgress, MimallocArena, discard_whole_granules,
 };
 pub type Arena = MimallocArena;
 mod baby_vec;

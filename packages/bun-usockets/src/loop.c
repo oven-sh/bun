@@ -93,11 +93,13 @@ void us_internal_loop_scratch_did_grow(struct us_loop_t *loop) {
 
 void us_internal_discard_grown_scratch(char *buffer) {
 #ifdef __linux__
-    const uintptr_t page_mask = (uintptr_t) sysconf(_SC_PAGESIZE) - 1;
+    const uintptr_t mask = (uintptr_t) mi_os_minimal_purge_size() - 1;
     const uintptr_t data = (uintptr_t) buffer + LIBUS_RECV_BUFFER_PADDING;
-    const uintptr_t start = (data + LIBUS_SCRATCH_KEPT_LENGTH + page_mask) & ~page_mask;
-    const uintptr_t end = (data + LIBUS_RECV_BUFFER_LENGTH) & ~page_mask;
-    madvise((void *) start, end - start, MADV_DONTNEED);
+    const uintptr_t start = (data + LIBUS_SCRATCH_KEPT_LENGTH + mask) & ~mask;
+    const uintptr_t end = (data + LIBUS_RECV_BUFFER_LENGTH) & ~mask;
+    if (start < end) {
+        madvise((void *) start, end - start, MADV_DONTNEED);
+    }
 #else
     (void) buffer;
 #endif

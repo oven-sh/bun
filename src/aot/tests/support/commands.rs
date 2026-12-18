@@ -160,11 +160,6 @@ fn find_places(log: &Log, root: &Path) -> Vec<Option<Place>> {
         .collect()
 }
 
-pub fn run_command(command: Command, path: &Path, aot: &AotOptions) -> CommandOutcome {
-    let mut outcomes = run_commands(&[command], &Project::of_file(path), aot);
-    outcomes.pop().expect("one command has one outcome")
-}
-
 pub fn run_commands(
     commands: &[Command],
     project: &Project,

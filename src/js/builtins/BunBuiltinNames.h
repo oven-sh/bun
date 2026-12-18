@@ -30,7 +30,6 @@ using namespace JSC;
     macro(ReadableStreamBYOBRequest) \
     macro(ReadableStreamDefaultController) \
     macro(ReadableStreamDefaultReader) \
-    macro(SQL) \
     macro(TransformStream) \
     macro(TransformStreamDefaultController) \
     macro(WritableStream) \
@@ -141,8 +140,6 @@ using namespace JSC;
     macro(nodeName) \
     macro(nodeType) \
     macro(normalize) \
-    macro(onClose) \
-    macro(onDrain) \
     macro(onEndCallbacks) \
     macro(originalColumn) \
     macro(originalLine) \
@@ -161,7 +158,6 @@ using namespace JSC;
     macro(preventClose) \
     macro(processBindingConstants) \
     macro(pull) \
-    macro(rawHeaders) \
     macro(readable) \
     macro(readableType) \
     macro(redirect) \
@@ -187,8 +183,6 @@ using namespace JSC;
     macro(specifier) \
     macro(start) \
     macro(status) \
-    macro(statusCode) \
-    macro(statusMessage) \
     macro(statusText) \
     macro(storage) \
     macro(stream) \
@@ -252,7 +246,6 @@ public:
     BUN_COMMON_PRIVATE_IDENTIFIERS_EACH_PROPERTY_NAME(BUN_DECLARE_BUILTIN_IDENTIFIER_ACCESSOR)
 #undef BUN_DECLARE_BUILTIN_IDENTIFIER_ACCESSOR
 
-    const JSC::Identifier& publicName(Name name) const { return m_publicNames[static_cast<size_t>(name)]; }
     const JSC::Identifier& privateName(Name name) const { return m_privateNames[static_cast<size_t>(name)]; }
 
     const JSC::Identifier& resolvePublicName() const { return m_vm.propertyNames->resolve;}

@@ -50,7 +50,10 @@ impl Val {
     /// Zero, null, `false`, `None` or minus one: what a C interface returns for a failure.
     pub fn is_sentinel(&self) -> bool {
         match self {
-            Val::Int(bits) => *bits != 1 && bits & bits.wrapping_add(1) == 0,
+            Val::Int(bits) => matches!(
+                (bits.count_ones(), bits.trailing_ones()),
+                (0, 0) | (8, 8) | (16, 16) | (32, 32) | (64, 64) | (128, 128)
+            ),
             Val::Adt(_, 0, items) => items.first().is_none_or(Val::is_sentinel),
             _ => false,
         }

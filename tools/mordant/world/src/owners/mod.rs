@@ -157,12 +157,12 @@ impl<'a> Owners<'a> {
             let mut callers: Vec<Def> = callers.map(|it| it.0).collect();
             callers.sort_unstable();
             callers.dedup();
+            let mut dirty = Vec::new();
             for (def, seeds) in parallel(&callers, |&it| (it, self.seeds(it))) {
-                let entry = self.entries.entry(def).or_default();
-                (entry.seeds, entry.range) = (seeds.unwrap_or_default(), RANGE);
-                entry.slots.clear();
+                self.entries.entry(def).or_default().seeds = seeds.unwrap_or_default();
+                self.widen(def, RANGE, &mut dirty);
             }
-            self.solve(callers.clone());
+            self.solve(dirty);
             let found = parallel(&callers, |&it| self.infer(it, roles).unwrap_or_default());
             let found = (found.into_iter().flatten()).filter(|&it| self.inferred.insert(it));
             new = found.map(|it| it.0).collect();
@@ -247,10 +247,28 @@ impl<'a> Owners<'a> {
                 }
             }
             for (def, range) in further {
-                let entry = self.entries.entry(def).or_default();
-                (entry.range, entry.slots) = (range.max(entry.range), Vec::new());
-                dirty.push(def);
+                self.widen(def, range, &mut dirty);
             }
+        }
+    }
+
+    /// Starts the function over with that range. At the edge of the range it lost what it passed
+    /// on, and a summary only ever gains fates, so those above it start over too.
+    fn widen(&mut self, def: Def, range: u32, dirty: &mut Vec<Def>) {
+        let entry = self.entries.entry(def).or_default();
+        let was_at_edge = entry.range == 1 && range > 1;
+        entry.range = range.max(entry.range);
+        let (mut queue, mut seen) = (vec![def], FastSet::default());
+        while let Some(it) = queue.pop() {
+            let entry = self.entries.entry(it).or_default();
+            entry.slots.clear();
+            dirty.push(it);
+            queue.extend(
+                entry
+                    .users
+                    .iter()
+                    .filter(|&&it| was_at_edge && seen.insert(it)),
+            );
         }
     }
 

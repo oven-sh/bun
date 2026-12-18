@@ -69,6 +69,7 @@ public:
     JSModuleLoader::ModuleReferrer referrer() const;
     const AbstractModuleRecord::ModuleRequest& moduleRequest() const { return m_moduleRequest; }
     JSCell* payload() const { return m_payload.get(); }
+    void setPayload(VM& vm, JSCell* payload) { m_payload.set(vm, this, payload); }
     ModuleRegistryEntry* entry() const { return m_entry.get(); }
     ScriptFetcher* scriptFetcher() const { return m_scriptFetcher.get(); }
     AbstractModuleRecord* module() const { return m_module.get(); }

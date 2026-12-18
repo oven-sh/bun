@@ -1,6 +1,5 @@
 // Bun: upstream runs this in every mode. It expects the second match, the one that RegExp.lastParen, RegExp.$1 and the setter of RegExp.input start for the captures, to run out of stack.
-// A flat program and the code of an image make that match within --maxRegExpStackSize, so nothing throws.
-//@ $skipModes << "regexp-flat-program".to_sym
+// The code of an image makes that match within --maxRegExpStackSize, so nothing throws. So does a flat program, which takes no two groups of one name: upstream's pattern has none.
 //@ $skipModes << "regexp-image-mode".to_sym
 //@ requireOptions("--maxRegExpStackSize=65536")
 
@@ -21,7 +20,8 @@ function shouldThrowRangeError(func) {
 }
 
 const string = "a".repeat(2000) + "c";
-const regExp = new RegExp("(?:(?!(?:a|b)*d)a)*c" + "(x)?".repeat(1600));
+// Bun: upstream's pattern ends behind the repeated (x)?. Where the JIT runs out of stack, the flat program finds the match of that one. It takes no two groups of one name, so this one still runs out.
+const regExp = new RegExp("(?:(?!(?:a|b)*d)a)*c" + "(x)?".repeat(1600) + "(?:(?<n>y)|(?<n>z))?");
 
 if (regExp.test(string)) {
     shouldBe(RegExp.lastMatch, string);

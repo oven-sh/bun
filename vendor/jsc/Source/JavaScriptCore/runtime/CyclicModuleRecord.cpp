@@ -42,9 +42,11 @@
 #include "JSModuleRecord.h"
 #include "JSPromise.h"
 #include "ModuleProgramExecutable.h"
+#include "ModuleRegistryEntry.h"
 #include "SymbolTableInlines.h"
 #if USE(BUN_JSC_ADDITIONS)
 #include "SyntheticModuleRecord.h"
+#include "TopExceptionScope.h"
 #endif
 #include "UnlinkedModuleProgramCodeBlock.h"
 #include "WebAssemblyModuleRecord.h"
@@ -104,6 +106,136 @@ static bool validatePrelinkedResolution(JSGlobalObject* globalObject, PrelinkedM
     }
     return false;
 }
+#endif
+
+#if USE(BUN_JSC_ADDITIONS)
+// initializeEnvironment() binds an import to the slot of the exporting environment, so a lazy export of a SyntheticModuleRecord
+// has to have its value by then. See AbstractModuleRecord::readLazyExports().
+void CyclicModuleRecord::readLazyExportsOfImports(JSGlobalObject* globalObject, std::span<const LinkPreparation::Request> requests, bool mayImportThroughOthers)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    auto* jsModule = dynamicDowncast<JSModuleRecord>(this);
+    if (!jsModule)
+        return;
+
+    // Where the getter of an export loads a module that leads back to the one that the getter is called for, that one is linked
+    // with the export uninitialized: the value is what the getter is about to return.
+    auto readLazyExport = [&](SyntheticModuleRecord* synthetic, const Identifier& name) {
+        size_t numberOfReads = synthetic->numberOfReadsUnderWay(name);
+        if (numberOfReads > 1 || (numberOfReads && LinkPreparation::isPreparedByLinkAround(this))) [[unlikely]] {
+            m_wasLinkedWithoutLazyExport = true;
+            moduleLoader()->didLinkWithoutLazyExport(this, synthetic, name);
+            return;
+        }
+#if ENABLE(AOT)
+        // InnerModuleLinking reads exports of built-in modules alone.
+        if (status() == Status::Linking && synthetic->stateOfLazyExport(name) != LazyExportState::HasValue && !AOT::isReadByBuiltinCodeAlone(globalObject, synthetic->lazyExportsSource(), name)) [[unlikely]] {
+            m_wasLinkedWithoutLazyExport = true;
+            moduleLoader()->didLinkWithoutLazyExport(this, synthetic, name);
+            return;
+        }
+#endif
+        synthetic->materializeLazyExport(globalObject, name);
+    };
+    auto readExport = [&](AbstractModuleRecord* importedModule, const Identifier& importName) {
+        if (auto* synthetic = dynamicDowncast<SyntheticModuleRecord>(importedModule)) {
+            if (synthetic->hasLazyExports())
+                readLazyExport(synthetic, importName);
+            return;
+        }
+        if (!mayImportThroughOthers)
+            return;
+        Resolution resolution = importedModule->resolveExport(globalObject, importName);
+        RETURN_IF_EXCEPTION(scope, void());
+        if (resolution.type != Resolution::Type::Resolved || resolution.localName == vm.propertyNames->starNamespacePrivateName)
+            return;
+        if (auto* synthetic = dynamicDowncast<SyntheticModuleRecord>(resolution.moduleRecord); synthetic && synthetic->hasLazyExports())
+            readLazyExport(synthetic, resolution.localName);
+        RETURN_IF_EXCEPTION(scope, void());
+#if ENABLE(AOT)
+        if (vm.hasCompiledCode()) {
+            if ((AOT::ModuleRecord::isReadingDeferredExport(resolution) && LinkPreparation::isPreparedByLinkAround(this)) || (status() == Status::Linking && AOT::ModuleRecord::isDeferredExportReadByProgram(globalObject, resolution))) [[unlikely]] {
+                m_wasLinkedWithoutLazyExport = true;
+                moduleLoader()->didLinkWithoutLazyExport(this, resolution.moduleRecord, resolution.localName);
+                return;
+            }
+            AOT::ModuleRecord::readDeferredExportForBinding(globalObject, resolution);
+        }
+#endif
+    };
+
+    // The getter of one import may load and link this module. Then every other import has been read too.
+    const bool isLinked = status() != Status::Unlinked;
+    if (isPrelinked()) {
+        using ResolutionKind = PrelinkedModuleGraph::ResolutionKind;
+        PrelinkedModuleGraph& graph = *prelinkedGraph();
+        for (const auto& import : graph.imports(prelinkedModule())) {
+            if (import.isNamespace() || import.resolution() == ResolutionKind::Binding || import.resolution() == ResolutionKind::Namespace)
+                continue;
+            AbstractModuleRecord* importedModule = prelinkedRequestedModule(import.request());
+            RELEASE_ASSERT(importedModule, import.localSid, import.request());
+            readExport(importedModule, graph.identifier(import.importNameSid));
+            RETURN_IF_EXCEPTION(scope, void());
+            if (!isLinked && status() != Status::Unlinked)
+                return;
+        }
+        return;
+    }
+    for (const auto& [key, in] : importEntries()) {
+        if (in.type != ImportEntryType::Single && in.type != ImportEntryType::SingleTypeScript)
+            continue;
+        AbstractModuleRecord* importedModule = nullptr;
+        for (const auto& request : requests) {
+            if (request.specifier == in.moduleRequest.impl() && request.type == in.moduleRequestType)
+                importedModule = request.module;
+        }
+        if (!importedModule) {
+            if (!requests.empty())
+                continue;
+            importedModule = hostResolveImportedModule(globalObject, in.moduleRequest, in.moduleRequestType);
+            RETURN_IF_EXCEPTION(scope, void());
+        }
+        readExport(importedModule, in.importName);
+        RETURN_IF_EXCEPTION(scope, void());
+        if (!isLinked && status() != Status::Unlinked)
+            return;
+    }
+}
+
+#if ASSERT_ENABLED
+// For a module whose body starts.
+bool CyclicModuleRecord::hasLazyExportsOfImports(JSGlobalObject* globalObject)
+{
+    if (m_wasLinkedWithoutLazyExport || isPrelinked())
+        return true;
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+    for (const auto& [key, in] : importEntries()) {
+        if (in.type != ImportEntryType::Single && in.type != ImportEntryType::SingleTypeScript)
+            continue;
+        AbstractModuleRecord* importedModule = hostResolveImportedModule(globalObject, in.moduleRequest, in.moduleRequestType);
+        Resolution resolution = scope.exception() ? Resolution::error() : importedModule->resolveExport(globalObject, in.importName);
+        if (scope.exception()) {
+            if (!scope.clearExceptionExceptTermination())
+                return true;
+            continue;
+        }
+        if (resolution.type != Resolution::Type::Resolved)
+            continue;
+        LazyExportState state = LazyExportState::HasValue;
+        if (auto* synthetic = dynamicDowncast<SyntheticModuleRecord>(resolution.moduleRecord))
+            state = synthetic->stateOfLazyExport(resolution.localName);
+#if ENABLE(AOT)
+        else
+            state = AOT::ModuleRecord::stateOfDeferredExport(resolution.moduleRecord, resolution.localName);
+#endif
+        if (state == LazyExportState::HasNoValue)
+            return false;
+    }
+    return true;
+}
+#endif
 #endif
 
 void CyclicModuleRecord::initializeEnvironment(JSGlobalObject* globalObject, RefPtr<ScriptFetcher> scriptFetcher)
@@ -364,19 +496,9 @@ void CyclicModuleRecord::initializeEnvironment(JSGlobalObject* globalObject, Ref
                 } else {
                     // 7.c.iv.1. Perform CreateImportBinding(env, in.[[LocalName]], resolution.[[Module]], resolution.[[BindingName]]).
                     // (Already handled through lazy resolution.)
-#if USE(BUN_JSC_ADDITIONS)
-                    // Reads of the import binding go straight to the exporting environment's slot, so a lazy export of a
-                    // SyntheticModuleRecord has to be given its value now, while this module is being linked to it.
-                    SyntheticModuleRecord::materializeLazyExport(globalObject, resolution.moduleRecord, resolution.localName);
-                    RETURN_IF_EXCEPTION(scope, void());
-#endif
 #if ENABLE(AOT)
-                    if (vm.hasCompiledCode()) {
-                        if (importedModule->inherits<AOT::ModuleRecord>())
-                            recordLinkedImport(in.localName.impl(), resolution);
-                        AOT::ModuleRecord::readDeferredExportForBinding(globalObject, resolution);
-                        RETURN_IF_EXCEPTION(scope, void());
-                    }
+                    if (vm.hasCompiledCode() && importedModule->inherits<AOT::ModuleRecord>())
+                        recordLinkedImport(in.localName.impl(), resolution);
 #endif
                 }
                 break;
@@ -597,6 +719,19 @@ void CyclicModuleRecord::setEvaluationError(VM& vm, JSValue error)
 #endif
 }
 
+void CyclicModuleRecord::finishLinking([[maybe_unused]] VM& vm, Status status)
+{
+    ASSERT(m_status == Status::Linking);
+    ASSERT(status == Status::Linked || status == Status::Unlinked);
+#if ENABLE(AOT)
+    if (auto* compiled = vm.hasCompiledCode() ? dynamicDowncast<AOT::ModuleRecord>(this) : nullptr) {
+        compiled->finishLinkingWithCycle(status);
+        return;
+    }
+#endif
+    setStatus(status);
+}
+
 void CyclicModuleRecord::link(JSGlobalObject* globalObject, RefPtr<ScriptFetcher> scriptFetcher)
 {
     // Link()
@@ -619,6 +754,9 @@ void CyclicModuleRecord::link(JSGlobalObject* globalObject, RefPtr<ScriptFetcher
 #endif
     // 2. Let stack be a new empty List.
     Vector<CyclicModuleRecord*, 8> stack;
+#if ENABLE(AOT)
+    AOT::LinkScope linkScope(globalObject);
+#endif
     // 3. Let result be Completion(InnerModuleLinking(module, stack, 0)).
     innerModuleLinking(globalObject, stack, 0, WTF::move(scriptFetcher));
     // 4. If result is an abrupt completion, then
@@ -628,7 +766,7 @@ void CyclicModuleRecord::link(JSGlobalObject* globalObject, RefPtr<ScriptFetcher
             // 4.a.i. Assert: m.[[Status]] is LINKING.
             ASSERT(m->status() == Status::Linking);
             // 4.a.ii. Set m.[[Status]] to UNLINKED.
-            m->setStatus(Status::Unlinked);
+            m->finishLinking(vm, Status::Unlinked);
         }
 #if ENABLE(AOT)
         if (globalObject->aotInstance())
@@ -684,6 +822,11 @@ JSPromise* CyclicModuleRecord::evaluate(JSGlobalObject* globalObject)
             ASSERT(m_evaluationError);
         }
     }
+#if USE(BUN_JSC_ADDITIONS)
+    ++m_numberOfEvaluateCalls;
+    module->m_wasRequireRefused = false;
+    module->m_wasEvaluatedByImport |= !!dynamicImportPromise;
+#endif
     // 4. If module.[[TopLevelCapability]] is not EMPTY, then
     if (JSPromise* promise = module->topLevelCapability()) {
         // 4.a. Return module.[[TopLevelCapability]].[[Promise]].
@@ -722,6 +865,11 @@ JSPromise* CyclicModuleRecord::evaluate(JSGlobalObject* globalObject)
             cyclic->setStatus(Status::Evaluated);
             // 9.a.iii. Set m.[[EvaluationError]] to result.
             cyclic->setEvaluationError(vm, exception->value());
+#if USE(BUN_JSC_ADDITIONS)
+            // An import() from a module that require() loaded may wait for m too.
+            if (JSPromise* waiting = cyclic == module ? nullptr : cyclic->topLevelCapability(); waiting && !vm.isTerminationException(exception)) [[unlikely]]
+                waiting->reject(vm, exception->value());
+#endif
 #if ENABLE(AOT)
             if (auto* compiled = vm.hasCompiledCode() ? dynamicDowncast<AOT::ModuleRecord>(cyclic) : nullptr)
                 compiled->didChangeStatus();
@@ -827,7 +975,7 @@ void CyclicModuleRecord::executeAsync(JSGlobalObject* globalObject)
     RELEASE_AND_RETURN(scope, void());
 }
 
-static void gatherAvailableAncestors(CyclicModuleRecord* module, Vector<CyclicModuleRecord*, 8>& execList, size_t firstParent = 0, [[maybe_unused]] bool skipsRefusedRequires = false)
+static void gatherAvailableAncestors(CyclicModuleRecord* module, Vector<CyclicModuleRecord*, 8>& execList, size_t firstParent = 0)
 {
     // GatherAvailableAncestors(module, execList)
     // https://tc39.es/ecma262/#sec-gather-available-ancestors
@@ -847,10 +995,6 @@ static void gatherAvailableAncestors(CyclicModuleRecord* module, Vector<CyclicMo
         // 1. For each Cyclic Module Record m of module.[[AsyncParentModules]], do
         for (const WriteBarrier<AbstractModuleRecord>& barrier : record->asyncParentModules().subspan(std::exchange(firstParent, 0))) {
             auto* m = uncheckedDowncast<CyclicModuleRecord>(barrier.get());
-#if ENABLE(AOT)
-            if (skipsRefusedRequires && AOT::ModuleRecord::wasRequireRefused(m)) [[unlikely]]
-                continue;
-#endif
             // 1.a. If execList does not contain m and m.[[CycleRoot]].[[EvaluationError]] is empty, then
             // (Probable spec bug (https://github.com/tc39/ecma262/issues/3766). We need an additional check here that m.[[CycleRoot]] isn't empty.)
             ASSERT_IMPLIES(!m->cycleRoot(), m->evaluationError());
@@ -885,6 +1029,112 @@ static void gatherAvailableAncestors(CyclicModuleRecord* module, Vector<CyclicMo
     }
     // 2. Return UNUSED.
 }
+
+#if USE(BUN_JSC_ADDITIONS)
+// Modules began to wait for `module` while its body ran. Those that a refused require() has begun to evaluate, and that nobody else waits
+// for, go back to LINKED, so that they run where they are loaded again. The others go on when `module` is done.
+static void resetModulesOfRefusedRequires(JSGlobalObject* globalObject, CyclicModuleRecord* module, size_t firstParent)
+{
+    [[maybe_unused]] VM& vm = globalObject->vm();
+    HashMap<CyclicModuleRecord*, Vector<CyclicModuleRecord*, 1>> dependenciesOf; // of those that wait, among themselves
+    Vector<CyclicModuleRecord*, 8> waiting;
+    auto addParents = [&](auto parents, CyclicModuleRecord* dependency) {
+        for (const WriteBarrier<AbstractModuleRecord>& barrier : parents) {
+            auto* parent = uncheckedDowncast<CyclicModuleRecord>(barrier.get());
+            auto added = dependenciesOf.add(parent, Vector<CyclicModuleRecord*, 1>());
+            if (added.isNewEntry)
+                waiting.append(parent);
+            if (dependency)
+                added.iterator->value.append(dependency);
+        }
+    };
+    addParents(module->asyncParentModules().subspan(firstParent), nullptr);
+    for (size_t i = 0; i < waiting.size(); ++i)
+        addParents(waiting[i]->asyncParentModules().span(), waiting[i]);
+
+    auto wasRequireRefused = [&](CyclicModuleRecord* parent) {
+        if (parent->status() != CyclicModuleRecord::Status::EvaluatingAsync || parent->wasEvaluatedByImport())
+            return false;
+#if ENABLE(AOT)
+        if (vm.hasCompiledCode() && !AOT::compiledModule(vm, parent))
+            return true;
+#endif
+        return parent->wasRequireRefused();
+    };
+    HashSet<CyclicModuleRecord*> wanted;
+    Vector<CyclicModuleRecord*, 8> work;
+    for (CyclicModuleRecord* parent : waiting) {
+        if (!wasRequireRefused(parent) && wanted.add(parent).isNewEntry)
+            work.append(parent);
+    }
+    while (!work.isEmpty()) {
+        for (CyclicModuleRecord* dependency : dependenciesOf.get(work.takeLast())) {
+            if (wanted.add(dependency).isNewEntry)
+                work.append(dependency);
+        }
+    }
+
+    HashMap<CyclicModuleRecord*, int> numberOfDependencies; // of those that go back
+    for (CyclicModuleRecord* parent : waiting) {
+        if (!wanted.contains(parent))
+            numberOfDependencies.add(parent, 0);
+    }
+    if (numberOfDependencies.isEmpty())
+        return;
+    Vector<CyclicModuleRecord*, 8> dependencies;
+    auto countParents = [&](CyclicModuleRecord* dependency, auto parents) {
+        bool isWaitedFor = false;
+        for (const WriteBarrier<AbstractModuleRecord>& barrier : parents) {
+            if (auto parent = numberOfDependencies.find(uncheckedDowncast<CyclicModuleRecord>(barrier.get())); parent != numberOfDependencies.end()) {
+                ++parent->value;
+                isWaitedFor = true;
+            }
+        }
+        if (isWaitedFor)
+            dependencies.append(dependency);
+    };
+    countParents(module, module->asyncParentModules().subspan(firstParent));
+    for (CyclicModuleRecord* dependency : waiting)
+        countParents(dependency, dependency->asyncParentModules().span());
+    auto isEveryDependencyFound = [&] {
+        for (auto& [parent, count] : numberOfDependencies) {
+            if (parent->pendingAsyncDependencies() != count)
+                return false;
+        }
+        return true;
+    };
+    if (!isEveryDependencyFound()) {
+        // They also wait for modules that have nothing to do with `module`, and only those know of it.
+        HashSet<CyclicModuleRecord*> seen { module };
+        for (CyclicModuleRecord* parent : waiting)
+            seen.add(parent);
+        auto look = [&](CyclicModuleRecord* dependency) {
+            if (dependency && dependency->status() == CyclicModuleRecord::Status::EvaluatingAsync && seen.add(dependency).isNewEntry)
+                countParents(dependency, dependency->asyncParentModules().span());
+        };
+        for (auto& entry : module->moduleLoader()->moduleMap().values())
+            look(entry->record() ? dynamicDowncast<CyclicModuleRecord>(entry->record()) : nullptr);
+#if ENABLE(AOT)
+        for (CyclicModuleRecord* record : AOT::ModuleRecord::recordsOfProgram(globalObject))
+            look(record);
+#endif
+        if (!isEveryDependencyFound())
+            return;
+    }
+
+    for (CyclicModuleRecord* dependency : dependencies)
+        dependency->removeAsyncParentModules(numberOfDependencies);
+    for (CyclicModuleRecord* parent : numberOfDependencies.keys()) {
+        parent->resetAsyncEvaluation();
+        parent->setStatus(CyclicModuleRecord::Status::Linked);
+        parent->setWasRequireRefused(false);
+#if ENABLE(AOT)
+        if (auto* compiled = AOT::compiledModule(vm, parent))
+            compiled->didChangeStatus();
+#endif
+    }
+}
+#endif
 
 void CyclicModuleRecord::asyncExecutionRejected(JSGlobalObject* globalObject, JSValue error)
 {
@@ -994,12 +1244,12 @@ void CyclicModuleRecord::asyncExecutionFulfilled(JSGlobalObject* globalObject)
     std::ranges::sort(execList, [](CyclicModuleRecord* left, CyclicModuleRecord* right) {
         return left->asyncEvaluationOrder().order() < right->asyncEvaluationOrder().order();
     });
-#if ENABLE(AOT)
+#if USE(BUN_JSC_ADDITIONS)
     // require(esm) in the body of one element evaluates modules while the list is being executed. One of them may start waiting for a later
     // element whose parents were already gathered, so the parents added since then are gathered after that element has run.
     Vector<size_t, 8> gatheredParents;
     auto noteGatheredParents = [&] {
-        while (vm.hasCompiledCode() && gatheredParents.size() < execList.size())
+        while (gatheredParents.size() < execList.size())
             gatheredParents.append(execList[gatheredParents.size()]->asyncParentModules().size());
     };
     noteGatheredParents();
@@ -1047,11 +1297,12 @@ void CyclicModuleRecord::asyncExecutionFulfilled(JSGlobalObject* globalObject)
                     // 12.c.iii.3.b. Perform ! Call(m.[[TopLevelCapability]].[[Resolve]], undefined, « undefined »).
                     capability->fulfill(vm, jsUndefined());
                 }
-#if ENABLE(AOT)
-                if (vm.hasCompiledCode() && m->asyncParentModules().size() > gatheredParents[index]) [[unlikely]] {
+#if USE(BUN_JSC_ADDITIONS)
+                if (m->asyncParentModules().size() > gatheredParents[index]) [[unlikely]] {
+                    resetModulesOfRefusedRequires(globalObject, m, gatheredParents[index]);
                     // They started after everything in the list, so they sort after it.
                     size_t sorted = execList.size();
-                    gatherAvailableAncestors(m, execList, gatheredParents[index], true);
+                    gatherAvailableAncestors(m, execList, gatheredParents[index]);
                     std::ranges::sort(execList.mutableSpan().subspan(sorted), [](CyclicModuleRecord* left, CyclicModuleRecord* right) {
                         return left->asyncEvaluationOrder().order() < right->asyncEvaluationOrder().order();
                     });

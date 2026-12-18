@@ -15,6 +15,7 @@
 #include "AOTElementAccessEmitter.h"
 #include "AOTElementEmitterAllocation.h"
 #include "AOTOperationContext.h"
+#include "AOTRepresentationRules.h"
 #include "AOTStubsArrays.h"
 #include "AOTThrowEmitter.h"
 #include "AOTTypeTestEmitter.h"
@@ -57,6 +58,7 @@ struct RowLoop {
         Vector<ElementStore, 2> stores;
         Vector<ValueID, 8> impliedTests;
         Vector<ValueID, 4> checkedReads;
+        Vector<std::pair<ValueID, int32_t>, 2> checksOfCounter;
         bool isVector { true };
 
         ValueID numberOf(const Code& code, ValueID value) const
@@ -539,7 +541,22 @@ bool RowLoopFinder::addInnerOperation(Body& body, BlockID block, ValueID value)
     if (operation.opcode == Opcode::CheckProof) {
         if (operation.isLeftToTestBehind())
             return true;
-        if (m_found.sum || !body.stores.isEmpty() || !isInvariant(value) || !isBoxed(operation.valueOperand()))
+        ValueID checked = operation.valueOperand();
+        Representation representation = at(checked).representation;
+        if (m_found.form == RowLoop::Form::Gather && !m_isNest) {
+            bool isStepped = stepsByOne(checked, m_found.innerCounter);
+            if (representation == Representation::Int32 && (isStepped || passed(checked) == m_found.innerCounter)) {
+                body.checksOfCounter.append({ value, isStepped ? 1 : 0 });
+                return true;
+            }
+            ValueID number = body.numberOf(m_code, checked);
+            if (std::ranges::contains(body.reads, number, &ElementRead::access) && m_generator.inputs().types.isSubset(TypeTable::number, operation.checkedType())) {
+                body.checkedReads.append(number);
+                return true;
+            }
+        }
+        bool hasTest = isBoxed(checked) || numberRepresentations.contains(representation) || representation == Representation::Boolean;
+        if (m_found.sum || !body.stores.isEmpty() || !isInvariant(value) || !hasTest)
             return false;
         body.decisions.append({ Step::Kind::Check, block, value, { }, true, 0 });
         return true;
@@ -1344,7 +1361,7 @@ private:
     void leave(const Exit&);
     void emitExits();
     void emitSteps(std::span<const Step>, const Exit&);
-    void emitCheck(BlockID, ValueID check, LBasicBlock fails);
+    void emitCheck(BlockID, ValueID check, LBasicBlock fails, LValue given = nullptr);
     void emitRowElement(const Step&, const Exit&);
     void emitElementStore(const Step&, const Exit&);
     void emitPoll();
@@ -1466,16 +1483,20 @@ LValue RowLoopEmitter::emitRowCell(const RowGuard& guard, LValue storage, LValue
     return row;
 }
 
-void RowLoopEmitter::emitCheck(BlockID block, ValueID check, LBasicBlock fails)
+void RowLoopEmitter::emitCheck(BlockID block, ValueID check, LBasicBlock fails, LValue given)
 {
     const Operation& operation = m_code.at(check);
-    Operand checked { Representation::JSValue, valueOf(operation.valueOperand(), block) };
+    Representation representation = m_code.at(operation.valueOperand()).representation;
+    Operand checked { representation == Representation::Cell ? Representation::JSValue : representation, given ? given : valueOf(operation.valueOperand(), block) };
     ValueContext context = m_generator.contextOf(block, check);
     SetForScope<const OperationContext*> whileChecking(m_generator.m_operation, &context);
     TypeTestEmitter& tests = m_generator.emitter<TypeTestEmitter>();
     LBasicBlock passes = m_out.newBlock();
     ScopeFork fork = m_out.forkScope();
-    tests.emitPerFunctionBranch(checked, tests.planFor(operation.typeWithoutProof(), Representation::JSValue, operation.checkedType()), { normalEdge(passes), unlikelyEdge(fails) });
+    if (representation == Representation::Boolean)
+        m_out.branch(checked.value, normalEdge(passes), unlikelyEdge(fails));
+    else
+        tests.emitPerFunctionBranch(checked, tests.planFor(operation.typeWithoutProof(), checked.representation, operation.checkedType()), { normalEdge(passes), unlikelyEdge(fails) });
     m_out.appendToJoin(passes, fork);
 }
 
@@ -1687,7 +1708,6 @@ Vector<LValue, 6> RowLoopEmitter::emitScalarElements(ArrayStorage kind, std::spa
 
 LValue RowLoopEmitter::emitCountedRows(const RowGuard& guard, LValue needed, LValue array)
 {
-    leaveUnless(m_elements.hasShape(m_elements.indexingMode(CellPointer(array), arrayStorageTestMask), arrayStorageFormOf(ArrayStorage::Contiguous)).value(), m_front);
     LBasicBlock check = m_out.newBlock();
     LBasicBlock begins = m_out.newBlock();
     LBasicBlock fails = m_out.newBlock();
@@ -1699,13 +1719,14 @@ LValue RowLoopEmitter::emitCountedRows(const RowGuard& guard, LValue needed, LVa
     LValue known = m_out.load32(m_generator.rowCountAddress(guard.count));
     if (needed->type() == Machine::Int64)
         needed = m_out.castToInt32(needed);
-    ArrayElements holder = m_elements.elementsOf(CellPointer(array));
     LBasicBlock isKnown = m_out.newBlock();
     m_out.branch(m_out.lessThan(known, needed), normalEdge(begins), normalEdge(isKnown));
     m_out.appendTo(isKnown);
     m_out.upsilon(known, result);
     m_out.jump(normalEdge(done));
     m_out.appendTo(begins);
+    leaveUnless(m_elements.hasShape(m_elements.indexingMode(CellPointer(array), arrayStorageTestMask), arrayStorageFormOf(ArrayStorage::Contiguous)).value(), m_front);
+    ArrayElements holder = m_elements.elementsOf(CellPointer(array));
     LValue length = m_elements.publicLengthAsWord(holder).value();
     LValue end = m_out.select(m_out.below(length, needed), length, needed);
     LBasicBlock hasSome = m_out.newBlock();
@@ -2520,6 +2541,11 @@ void RowLoopEmitter::emitGather()
     m_out.setOrigin(Machine::Origin());
     emitPoll();
     Exit written = exitTo(m_written, counter);
+    for (auto [check, offset] : m_body->checksOfCounter) {
+        LBasicBlock fails = m_out.newBlock();
+        m_exits.append({ fails, written });
+        emitCheck(m_code.blockOf(check), check, fails, offset ? m_out.add(counter, offset) : counter);
+    }
     LValue index = m_out.zeroExt(counter, Machine::Int64);
     LValue cell = emitRowCell(guard, holder, index);
     Vector<LValue, 6> elements;

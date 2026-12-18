@@ -234,8 +234,14 @@ void JSArrayBufferView::finalize(JSCell* cell)
     // to a WastefulTypedArray via slowDownAndWasteMemory(). Hence, it is possible
     // to get to this finalizer and found the mode to be WastefulTypedArray.
     ASSERT(thisObject->m_mode == OversizeTypedArray || thisObject->hasArrayBuffer());
-    if (thisObject->m_mode == OversizeTypedArray)
+    if (thisObject->m_mode == OversizeTypedArray) {
+#if USE(BUN_JSC_ADDITIONS)
+        auto& pinnedViews = thisObject->vm().m_pinnedViewsWithoutArrayBuffer;
+        if (!pinnedViews.isEmpty()) [[unlikely]]
+            pinnedViews.removeAll(thisObject);
+#endif
         Gigacage::free(Gigacage::Primitive, thisObject->vector());
+    }
 }
 
 JSArrayBuffer* JSArrayBufferView::unsharedJSBuffer(JSGlobalObject* globalObject)
@@ -319,6 +325,11 @@ ArrayBuffer* JSArrayBufferView::slowDownAndWasteMemory()
         // allocated when it allocated it, so only the ArrayBuffer itself is new.
         buffer = ArrayBuffer::createAdopted(span());
         bytesAlreadyReported = buffer->byteLength();
+#if USE(BUN_JSC_ADDITIONS)
+        for (unsigned pins = vm.m_pinnedViewsWithoutArrayBuffer.count(this); pins; --pins)
+            buffer->pin();
+        vm.m_pinnedViewsWithoutArrayBuffer.removeAll(this);
+#endif
         break;
     }
 
@@ -346,6 +357,37 @@ ArrayBuffer* JSArrayBufferView::slowDownAndWasteMemory()
 
     return existingBufferInButterfly();
 }
+
+#if USE(BUN_JSC_ADDITIONS)
+bool JSArrayBufferView::pinStorage()
+{
+    if (isDetached())
+        return false;
+    if (m_mode == OversizeTypedArray) {
+        vm().m_pinnedViewsWithoutArrayBuffer.add(this);
+        return true;
+    }
+    ArrayBuffer* buffer = possiblySharedBuffer();
+    if (!buffer)
+        return false;
+    if (!buffer->isShared())
+        buffer->pin();
+    return true;
+}
+
+void JSArrayBufferView::unpinStorage()
+{
+    if (m_mode == OversizeTypedArray) {
+        vm().m_pinnedViewsWithoutArrayBuffer.remove(this);
+        return;
+    }
+    if (!hasArrayBuffer())
+        return;
+    ArrayBuffer* buffer = type() == DataViewType ? static_cast<JSDataView*>(this)->possiblySharedBuffer() : existingBufferInButterfly();
+    if (buffer && !buffer->isShared())
+        buffer->unpin();
+}
+#endif
 
 // Allocates the full-on native buffer and moves data into the C heap if
 // necessary. Note that this never allocates in the GC heap.

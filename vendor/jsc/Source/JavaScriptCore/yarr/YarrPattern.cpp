@@ -3764,7 +3764,7 @@ public:
                 return TriState::False;
             if (characterClass.m_tableInverted || ch >= CharacterClass::tableSize)
                 return TriState::Indeterminate;
-            return characterClass.m_table[ch] ? TriState::True : TriState::False;
+            return characterClass.m_table[ch] & (1 << characterClass.m_tableBit) ? TriState::True : TriState::False;
         }
         bool isLatin1Char = isLatin1(ch);
         const auto& matches = isLatin1Char ? characterClass.m_matches8 : characterClass.m_matches32;

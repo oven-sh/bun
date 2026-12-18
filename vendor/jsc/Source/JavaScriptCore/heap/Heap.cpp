@@ -71,7 +71,9 @@
 #include "JSGenerator.h"
 #include "JSIterator.h"
 #include "JSMicrotaskDispatcher.h"
+#include "JSModuleEnvironment.h"
 #include "JSModuleLoader.h"
+#include "JSModuleRecord.h"
 #include "JSObjectInlines.h"
 #include "JSONCache.h"
 #include "JSPromiseCombinatorsContext.h"
@@ -1254,6 +1256,17 @@ void Heap::deleteAllCodeBlocks(DeleteAllCodeEffort effort, bool keepWhatNeedsPar
 
     completeAllJITPlans();
 
+    HashSet<SymbolTable*> unfinishedModuleScopes;
+    if (!keepWhatNeedsParsing && m_jsModuleRecordSpace) {
+        HeapIterationScope heapIterationScope(*this);
+        m_jsModuleRecordSpace->forEachLiveCell([&] (HeapCell* cell, HeapCell::Kind) {
+            auto* record = static_cast<JSModuleRecord*>(cell);
+            JSModuleEnvironment* environment = record->moduleEnvironmentMayBeNull();
+            if (environment && !record->isTopLevelExecutionFinished() && !(record->evaluationError() && record->status() == CyclicModuleRecord::Status::Evaluated))
+                unfinishedModuleScopes.add(environment->symbolTable());
+        });
+    }
+
     forEachScriptExecutableSpace(
         [&] (auto& spaceAndSet) {
             HeapIterationScope heapIterationScope(*this);
@@ -1261,7 +1274,9 @@ void Heap::deleteAllCodeBlocks(DeleteAllCodeEffort effort, bool keepWhatNeedsPar
             set.forEachLiveCell(
                 [&] (HeapCell* cell, HeapCell::Kind) {
                     ScriptExecutable* executable = static_cast<ScriptExecutable*>(cell);
-                    executable->clearCode(set, keepWhatNeedsParsing ? ScriptExecutable::ClearCode::KeepWhatNeedsParsing : ScriptExecutable::ClearCode::All);
+                    bool isUnfinishedModule = executable->type() == ModuleProgramExecutableType
+                        && unfinishedModuleScopes.contains(static_cast<ModuleProgramExecutable*>(executable)->moduleEnvironmentSymbolTable());
+                    executable->clearCode(set, keepWhatNeedsParsing || isUnfinishedModule ? ScriptExecutable::ClearCode::KeepWhatNeedsParsing : ScriptExecutable::ClearCode::All);
                 });
         });
 

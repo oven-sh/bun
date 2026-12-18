@@ -373,6 +373,7 @@ struct SlotPlanParts {
     BitVector keysWithColumn;
     BitVector keysOfSlotsThatHoldMarks;
     BitVector keysOfAccessors;
+    BitVector keysSpelledByTypesAlone;
 };
 
 struct FieldAccessesOfSets {
@@ -480,6 +481,7 @@ public:
     bool someSlotUnderKeyHoldsMark(PropertyKeyID key) const { return m_parts.keysOfSlotsThatHoldMarks.get(key.index()); }
     bool someLayoutHasAccessor(PropertyKeyID key) const { return m_parts.keysOfAccessors.get(key.index()); }
     const BitVector& keysWithColumn() const { return m_parts.keysWithColumn; }
+    bool isSpelledByTypesAlone(PropertyKeyID key) const { return m_parts.keysSpelledByTypesAlone.get(key.index()); }
     void setModulesThatWriteFields(ModulesThatWriteFields&& modules) { m_modulesThatWriteFields = WTF::move(modules); }
     bool someLayoutHasField(PropertyKeyID key) const
     {

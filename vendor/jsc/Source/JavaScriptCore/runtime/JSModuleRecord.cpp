@@ -282,6 +282,9 @@ JSValue JSModuleRecord::evaluate(JSGlobalObject* globalObject, JSValue sentValue
         }
     }
 
+#if USE(BUN_JSC_ADDITIONS)
+    ASSERT(hasLazyExportsOfImports(globalObject));
+#endif
     JSValue resultOrAwaitedValue = vm.interpreter.executeModuleProgram(this, executable, globalObject, moduleEnvironment(), sentValue, resumeMode);
     if (scope.exception()) [[unlikely]] {
         didFinishWithExecutable(vm);
@@ -593,7 +596,7 @@ static bool hasSameObservableSource(const SourceCode& a, const SourceCode& b)
 ModuleProgramExecutable* JSModuleRecord::getOrMakeExecutable(JSGlobalObject* globalObject)
 {
     ModuleProgramExecutable* executable = m_moduleProgramExecutable.get();
-    if (executable)
+    if (executable && executable->unlinkedCodeBlock())
         return executable;
 
     VM& vm = globalObject->vm();

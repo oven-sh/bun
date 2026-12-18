@@ -85,7 +85,7 @@ public:
     void moveAddress(Yarr::SharedTableID, GPRReg dest) final;
     void moveAddress(const Yarr::ClassTable&, GPRReg dest) final;
     void moveAddressOfData(std::span<const uint8_t>, GPRReg dest) final;
-    MacroAssembler::Jump branchTestBuiltInClassTable(MacroAssembler::ResultCondition, GPRReg character, Yarr::CharacterClass::Table) final;
+    MacroAssembler::Jump branchTestBuiltInClassTable(MacroAssembler::ResultCondition, GPRReg character, uint8_t tableBit) final;
     MacroAssembler::Jump branchTestLatin1Table(MacroAssembler::ResultCondition, GPRReg character, const Yarr::CharacterClass::ByteTable&) final;
     MacroAssembler::Jump branchTestLatin1Set(MacroAssembler::ResultCondition, GPRReg character, const WTF::BitSet<256>&);
     uint8_t moveAddressOfLatin1Set(const WTF::BitSet<256>&, GPRReg dest);

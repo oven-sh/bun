@@ -79,14 +79,33 @@ function hex(x)
     return "0x" + s;
 }
 
+// The case mappings are those of ../ucd, as in generateYarrCanonicalizeUnicode. toUpperCase() follows the version of Unicode that ICU has, which can be a later one.
+// Run in this directory: jsc YarrCanonicalizeUCS2.js > YarrCanonicalizeUCS2.cpp
+function readUCD(name)
+{
+    return readFile("../ucd/" + name).split("\n").map(line => line.split("#")[0].split(";").map(field => field.trim())).filter(fields => fields.length > 1);
+}
+
+const simpleUppercase = new Map;
+for (const fields of readUCD("UnicodeData.txt")) {
+    if (fields[12])
+        simpleUppercase.set(parseInt(fields[0], 16), parseInt(fields[12], 16));
+}
+
+// These have more than one character in the full mapping of their case, which is the one of toUpperCase().
+const hasLongMapping = new Set;
+for (const [code, status] of readUCD("CaseFolding.txt")) {
+    if (status === "F")
+        hasLongMapping.add(parseInt(code, 16));
+}
+
 // See ES 6.0, 21.2.2.8.2 Steps 3
 function canonicalize(ch)
 {
-    var u = String.fromCharCode(ch).toUpperCase();
-    if (u.length > 1)
+    if (hasLongMapping.has(ch))
         return ch;
-    var cu = u.charCodeAt(0);
-    if (ch >= 128 && cu < 128)
+    var cu = simpleUppercase.get(ch) ?? ch;
+    if (cu > MAX_UCS2 || (ch >= 128 && cu < 128))
         return ch;
     return cu;
 }

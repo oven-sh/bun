@@ -45,6 +45,21 @@ public:
     bool hasPlan() const { return !m_plan.empty(); }
     std::span<const uint32_t> modulesThatOnlyBecomeLinked() const LIFETIME_BOUND { return m_modulesThatOnlyBecomeLinked.span(); }
 
+    // Where all modules below the root are compiled, so that no other walk shares them: the modules whose deferred imports are read
+    // ahead of the link, which can run getters of the program's. For other graphs see Modules::listImporters().
+    // A getter may begin a link that takes over a walk that is kept for the link around it, and lists only its own importers then.
+    void willListImporters(const AbstractModuleRecord::LinkPreparation& preparation) const
+    {
+        m_importers.shrink(0);
+        m_preparation = &preparation;
+        m_didReadDeferredExports = false;
+    }
+    bool listsImportersFor(const AbstractModuleRecord::LinkPreparation& preparation) const { return m_preparation == &preparation; }
+    void addImporter(ModuleID module) const { m_importers.append(module); }
+    std::span<const ModuleID> importers() const LIFETIME_BOUND { return m_importers.span(); }
+    void setDidReadDeferredExports() const { m_didReadDeferredExports = true; }
+    bool didReadDeferredExports() const { return m_didReadDeferredExports; }
+
     template<typename ShouldEnterFunctor, typename VisitLeafFunctor, typename DidLeaveFunctor>
     bool replay(ThrowScope&, const ShouldEnterFunctor&, const VisitLeafFunctor&, const DidLeaveFunctor&) const;
 
@@ -88,6 +103,9 @@ private:
     std::span<const LinkPlanStepData> m_plan;
     Vector<Step, 64> m_steps;
     Vector<uint32_t, 64> m_modulesThatOnlyBecomeLinked;
+    mutable Vector<ModuleID, 16> m_importers;
+    mutable const AbstractModuleRecord::LinkPreparation* m_preparation { nullptr };
+    mutable bool m_didReadDeferredExports { false };
 };
 
 template<typename ShouldEnterFunctor, typename VisitLeafFunctor, typename DidLeaveFunctor>

@@ -357,6 +357,11 @@ public:
 
     bool isIteratorProtocolFastAndNonObservable();
 
+#if USE(BUN_JSC_ADDITIONS)
+    JS_EXPORT_PRIVATE bool pinStorage();
+    JS_EXPORT_PRIVATE void unpinStorage();
+#endif
+
 private:
     enum Requester { Mutator, ConcurrentThread };
     template<Requester> ArrayBuffer* possiblySharedBufferImpl();

@@ -55,7 +55,6 @@ inline constexpr std::array allSharedTableIDs {
 inline constexpr size_t sharedTableAlignment = 8;
 
 JS_EXPORT_PRIVATE std::span<const uint8_t> sharedTable(SharedTableID);
-std::optional<uint8_t> builtInClassBitPlane(CharacterClass::Table);
 SharedTableID bmpCanonicalFormsTable(CanonicalMode);
 const std::optional<Vector<CanonicalizationRange>>& rangeHiEntriesAboveBMP();
 

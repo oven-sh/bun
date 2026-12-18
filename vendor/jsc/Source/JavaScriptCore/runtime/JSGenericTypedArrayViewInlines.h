@@ -38,6 +38,7 @@
 #include "TypedArrays.h"
 #include <JavaScriptCore/JSGenericTypedArrayViewConstructor.h>
 #include <wtf/CheckedArithmetic.h>
+#include <wtf/HashFunctions.h>
 #include <wtf/SIMDHelpers.h>
 #include <wtf/text/MakeString.h>
 
@@ -905,7 +906,7 @@ template<typename Adaptor> inline auto JSGenericTypedArrayView<Adaptor>::toAdapt
     return toNativeFromValueWithoutCoercion<Adaptor>(jsValue);
 }
 
-template<typename Adaptor> inline auto JSGenericTypedArrayView<Adaptor>::sort() -> SortResult
+template<typename Adaptor> inline auto JSGenericTypedArrayView<Adaptor>::sort([[maybe_unused]] IsVisibleToScript isVisibleToScript) -> SortResult
 {
     RELEASE_ASSERT(!isDetached());
     IdempotentArrayBufferByteLengthGetter<std::memory_order_seq_cst> getter;
@@ -916,6 +917,12 @@ template<typename Adaptor> inline auto JSGenericTypedArrayView<Adaptor>::sort() 
     size_t length = lengthValue.value();
 
     auto originalSpan = typedSpan();
+
+#if USE(BUN_JSC_ADDITIONS)
+    bool needsSnapshot = isVisibleToScript == IsVisibleToScript::Yes;
+#else
+    bool needsSnapshot = isShared();
+#endif
 
     if constexpr (elementSize == 1) {
         // Measured crossover. Below this, clearing the histograms costs more than std::sort, which
@@ -936,15 +943,28 @@ template<typename Adaptor> inline auto JSGenericTypedArrayView<Adaptor>::sort() 
         }
     }
 
-    auto array = originalSpan.data();
-    Vector<ElementType, 16> forShared;
-    if (isShared()) {
-        if (!forShared.tryGrow(length)) [[unlikely]]
-            return SortResult::OutOfMemory;
-        WTF::copyElements(forShared.mutableSpan(), spanConstCast<const typename Adaptor::Type>(originalSpan.first(length)));
-        array = forShared.mutableSpan().data();
+    auto elements = originalSpan.first(length);
+    auto workingSet = elements;
+    Vector<ElementType, 64> snapshot;
+    if (needsSnapshot) {
+        constexpr size_t maxLengthWithoutSnapshot = 16;
+        constexpr size_t maxUnsharedSnapshotSize = 1 * MB;
+        if (isShared()) {
+            if (!snapshot.tryGrow(length)) [[unlikely]]
+                return SortResult::OutOfMemory;
+        } else if (length <= maxLengthWithoutSnapshot || elements.size_bytes() > maxUnsharedSnapshotSize || !snapshot.tryGrow(length)) {
+            if constexpr (Adaptor::isFloat) {
+                for (auto& element : elements)
+                    element = purifyNaN(element);
+            }
+            introSort(elements, 2 * std::bit_width(length));
+            return SortResult::Success;
+        }
+        workingSet = snapshot.mutableSpan();
+        WTF::copyElements(workingSet, spanConstCast<const ElementType>(elements));
     }
 
+    auto array = workingSet.data();
     switch (Adaptor::typeValue) {
     case TypeFloat16:
         sortFloat<int16_t>(array, array + length);
@@ -960,8 +980,8 @@ template<typename Adaptor> inline auto JSGenericTypedArrayView<Adaptor>::sort() 
         break;
     }
 
-    if (isShared())
-        WTF::copyElements(originalSpan, forShared.span().first(length));
+    if (needsSnapshot)
+        WTF::copyElements(elements, spanConstCast<const ElementType>(workingSet));
 
     return SortResult::Success;
 }
@@ -1210,6 +1230,57 @@ inline bool JSGenericTypedArrayView<Adaptor>::hasFewDistinctValues(std::span<con
 }
 
 template<typename Adaptor>
+NEVER_INLINE void JSGenericTypedArrayView<Adaptor>::introSort(std::span<ElementType> elements, unsigned depthLimit)
+{
+    auto isLess = [](ElementType a, ElementType b) {
+        return sortKey(a) < sortKey(b);
+    };
+
+    auto moveToFront = [](std::span<ElementType> range, auto predicate) {
+        size_t count = 0;
+        for (auto& element : range) {
+            ElementType value = element;
+            element = range[count];
+            range[count] = value;
+            count += predicate(sortKey(value));
+        }
+        return count;
+    };
+
+    constexpr size_t insertionSortThreshold = 16;
+    while (elements.size() > insertionSortThreshold) {
+        if (!depthLimit--) {
+            std::make_heap(elements.begin(), elements.end(), isLess);
+            std::sort_heap(elements.begin(), elements.end(), isLess);
+            return;
+        }
+
+        auto sample = [&](uint64_t ordinal) {
+            return sortKey(elements[WTF::intHash(static_cast<uint64_t>(elements.size()) * 3 + ordinal) % elements.size()]);
+        };
+        SortKeyType a = sample(0);
+        SortKeyType b = sample(1);
+        SortKeyType c = sample(2);
+        SortKeyType pivot = std::max(std::min(a, b), std::min(std::max(a, b), c));
+
+        size_t count = moveToFront(elements, [pivot](SortKeyType key) { return key < pivot; });
+        if (count)
+            introSort(elements.first(count), depthLimit);
+        else
+            count = moveToFront(elements, [pivot](SortKeyType key) { return key == pivot; });
+        elements = elements.subspan(count);
+    }
+
+    for (size_t next = 1; next < elements.size(); ++next) {
+        ElementType value = elements[next];
+        size_t index = next;
+        for (; index && isLess(value, elements[index - 1]); --index)
+            elements[index] = elements[index - 1];
+        elements[index] = value;
+    }
+}
+
+template<typename Adaptor>
 NEVER_INLINE bool JSGenericTypedArrayView<Adaptor>::radixSort(std::span<ElementType> elements)
 {
     static_assert(elementSize > 1);
@@ -1303,6 +1374,12 @@ inline bool JSGenericTypedArrayView<Adaptor>::radixSortWithCounters(std::span<El
         return false;
     auto destination = scratch.mutableSpan();
 
+    auto abandonPass = [&] {
+        if (destination.data() == elements.data())
+            WTF::copyElements(elements, spanConstCast<const ElementType>(source));
+        return false;
+    };
+
     std::array<CounterType, bucketCount> cursors;
     for (unsigned active = 0; active < activeDigitCount; ++active) {
         unsigned digit = activeDigits[active];
@@ -1319,7 +1396,17 @@ inline bool JSGenericTypedArrayView<Adaptor>::radixSortWithCounters(std::span<El
         // preserve the relative order an earlier one established.
         for (size_t cursor = 0; cursor < length; ++cursor) {
             ElementType value = source[cursor];
-            destination[cursors[static_cast<uint8_t>(sortKey(value) >> shift)]++] = value;
+            size_t position = cursors[static_cast<uint8_t>(sortKey(value) >> shift)]++;
+            if (position >= destination.size()) [[unlikely]]
+                return abandonPass();
+            destination[position] = value;
+        }
+
+        CounterType bucketEnd = 0;
+        for (size_t bucket = 0; bucket < bucketCount; ++bucket) {
+            bucketEnd += counts[0][digit][bucket];
+            if (cursors[bucket] != bucketEnd) [[unlikely]]
+                return abandonPass();
         }
 
         std::swap(source, destination);

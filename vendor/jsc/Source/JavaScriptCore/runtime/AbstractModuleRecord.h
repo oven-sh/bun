@@ -28,6 +28,7 @@
 #include "Identifier.h"
 #include "JSGenerator.h"
 #include "JSInternalFieldObjectImpl.h"
+#include "MarkedVector.h"
 #include "ModuleMap.h"
 #include "ModulePhase.h"
 #if USE(BUN_JSC_ADDITIONS)
@@ -36,6 +37,7 @@
 #include "ScriptFetchParameters.h"
 #include "ScriptFetcher.h"
 #include <ranges>
+#include <span>
 #include <wtf/FixedVector.h>
 #include <wtf/Markable.h>
 #include <wtf/OrderedHashMap.h>
@@ -45,6 +47,7 @@
 namespace JSC {
 
 class CyclicModuleRecord;
+class SyntheticModuleRecord;
 class JSModuleEnvironment;
 class JSModuleLoader;
 class JSModuleNamespaceObject;
@@ -250,8 +253,16 @@ public:
     void setPendingAsyncDependencies(std::optional<int> newDependencies) { m_pendingAsyncDependencies = newDependencies; }
 
     void appendAsyncParentModule(VM&, AbstractModuleRecord*);
+#if USE(BUN_JSC_ADDITIONS)
+    void shrinkAsyncParentModules(size_t);
+    void removeAsyncParentModules(const HashMap<CyclicModuleRecord*, int>&);
+    void resetAsyncEvaluation();
+#endif
     void setTopLevelCapability(VM&, JSPromise*);
     void clearTopLevelCapability() { m_topLevelCapability.clear(); }
+#if USE(BUN_JSC_ADDITIONS)
+    void passTopLevelCapabilityTo(VM&, AbstractModuleRecord* cycleRoot);
+#endif
     void setHasTLA(bool);
 
     static size_t estimatedSize(JSCell*, VM&);
@@ -353,7 +364,50 @@ public:
 
     void link(JSGlobalObject*, RefPtr<ScriptFetcher> = nullptr);
 #if USE(BUN_JSC_ADDITIONS)
-    void generateDeferredSyntheticModules(JSGlobalObject*, HashSet<AbstractModuleRecord*>& visited);
+    // What runs code of the program for a link, all of it before InnerModuleLinking: no module is LINKING while such code runs,
+    // so what that code loads and links itself finds every module either linked or not begun.
+    struct LinkPreparation {
+        // For the link that begins with this preparation, inside of which a getter may begin another one.
+        LinkPreparation(JSModuleLoader*);
+        ~LinkPreparation();
+        LinkPreparation(const LinkPreparation&) = delete;
+        LinkPreparation& operator=(const LinkPreparation&) = delete;
+        static bool isPreparedByLinkAround(AbstractModuleRecord*);
+
+        JSModuleLoader* const loader;
+        LinkPreparation* const around;
+        HashSet<AbstractModuleRecord*> visited;
+        // Dependencies first, as InnerModuleLinking finishes them. A getter may take a module out of the graph.
+        MarkedVector<JSValue, 8> modules;
+        // The requests of each module whose imports can end at a lazy export, by where the last of them is: those of modules that
+        // have such exports, and those of modules that hand on names of others.
+        struct Request {
+            UniquedStringImpl* specifier;
+            ScriptFetchParameters::Type type;
+            bool hasLazyExports;
+            AbstractModuleRecord* module;
+        };
+        Vector<Request, 8> requests;
+        Vector<unsigned, 8> endsOfRequests;
+        MarkedVector<JSValue, 8> requestedModules;
+        // For a graph of compiled modules and others: AOT::Modules::listImporters() goes over all of it once and lists them.
+        bool listsImportersOfWholeGraph { false };
+
+        void append(CyclicModuleRecord*, std::span<const Request> = { });
+        void appendWithRequests(CyclicModuleRecord*);
+        void appendCompiledModule(uint32_t number);
+        void clearImporters();
+        CyclicModuleRecord* moduleAt(size_t) const;
+        std::optional<uint32_t> compiledModuleAt(size_t) const;
+        std::span<const Request> requestsAt(size_t) const LIFETIME_BOUND;
+    };
+    void generateDeferredSyntheticModules(JSGlobalObject*, LinkPreparation&);
+    static void readLazyExports(JSGlobalObject*, const LinkPreparation&);
+    void readLazyExportsOfLinkedModules(JSGlobalObject*);
+    enum class LazyExportState : uint8_t { HasValue, IsBeingRead, HasNoValue };
+    bool reexportsNamesOfOtherModules() const;
+    bool mayReexportLazyExports() const { return m_reexportsNames || isPrelinked(); }
+    void setMayReexportLazyExports() { m_reexportsNames = true; }
     static bool importPromiseGatesAsyncDependency(JSPromise* importPromise, CyclicModuleRecord* dependency);
 #endif
     JS_EXPORT_PRIVATE JSValue evaluate(JSGlobalObject*, JSValue sentValue, JSValue resumeMode);
@@ -531,6 +585,7 @@ protected:
 #if USE(BUN_JSC_ADDITIONS)
     bool m_prelinkedEntriesMaterialized { false };
     bool m_hasLiveExports { false };
+    bool m_reexportsNames { false };
     bool m_isCompiledOriginal { false };
     bool m_hasHostModuleSource { false };
     WriteBarrier<JSObject> m_liveExportsSource;

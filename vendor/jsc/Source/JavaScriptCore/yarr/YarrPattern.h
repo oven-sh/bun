@@ -105,7 +105,7 @@ public:
 
     // All CharacterClass instances have to have the full set of matches and ranges,
     // they may have an optional m_table for faster lookups (which must match the
-    // specified matches and ranges)
+    // specified matches and ranges). All of them share one table, in which each has a bit.
     CharacterClass()
         : m_table(nullptr)
         , m_characterWidths(CharacterClassWidths::Unknown)
@@ -113,8 +113,9 @@ public:
     {
     }
 
-    CharacterClass(Table table, bool inverted)
+    CharacterClass(Table table, uint8_t tableBit, bool inverted)
         : m_table(table)
+        , m_tableBit(tableBit)
         , m_characterWidths(CharacterClassWidths::Unknown)
         , m_tableInverted(inverted)
         , m_anyCharacter(false)
@@ -171,11 +172,14 @@ public:
     std::unique_ptr<ByteTable> m_latin1Table;
 
     Table m_table;
+    uint8_t m_tableBit { 0 };
     CharacterClassWidths m_characterWidths;
     bool m_tableInverted : 1;
     bool m_anyCharacter : 1;
     bool m_inCanonicalForm : 1;
 };
+
+CharacterClass::Table builtInClassTable();
 
 // A code point c < limit() is in the class iff bit (c & 63) of words()[wordIndices()[c >> 6]] is set.
 class CharacterClassBitTable final {
@@ -207,8 +211,8 @@ public:
     {
     }
 
-    ClassSet(const char* table, bool inverted)
-        : CharacterClass(table, inverted)
+    ClassSet(const char* table, uint8_t tableBit, bool inverted)
+        : CharacterClass(table, tableBit, inverted)
         , m_inCanonicalForm(true)
     {
     }

@@ -297,6 +297,11 @@ private:
     };
 
     void byteCodeCompileIfNecessary(VM*, BytecodeIsFor = BytecodeIsFor::Interpreter);
+#if ENABLE(YARR_JIT)
+    // For a match that the JIT has given up with JSRegExpResult::ErrorHitLimit, once there is bytecode.
+    int matchBehindMatchLimit(VM&, StringView, unsigned startOffset, int* offsetVector);
+    MatchResult matchBehindMatchLimit(VM&, StringView, unsigned startOffset);
+#endif
 
     void compile(VM*, Yarr::CharSize, std::optional<StringView> sampleString);
     void compileIfNecessary(VM&, Yarr::CharSize, std::optional<StringView> sampleString);

@@ -1960,6 +1960,18 @@ StorageOfLayouts chooseStorageOfLayouts(const Program& program, const Facts& fac
     return result;
 }
 
+static BitVector findKeysSpelledByTypesAlone(const Program& program, const MentionedKeys& mentioned)
+{
+    BitVector keys;
+    for (const Layout& layout : program.layouts) {
+        for (const Field& field : layout.fields) {
+            if (field.key && field.flags.contains(FieldFlags::IsNeverWritten) && !mentioned.isSpelled(field.key))
+                keys.set(field.key.index());
+        }
+    }
+    return keys;
+}
+
 SlotPlanParts computeSlotPlanParts(Program& program, const Facts& facts, BuildContext& build, const StorageOfLayouts& storageOfLayouts, KeyOrders& keyOrders, PromotedEnvironments& promotedEnvironments)
 {
     unsigned numberOfLayouts = static_cast<unsigned>(program.layouts.size());
@@ -1977,6 +1989,8 @@ SlotPlanParts computeSlotPlanParts(Program& program, const Facts& facts, BuildCo
     runLanes(build.parallelLoops(), {
         [&] {
             mentioned = findMentionedKeys(program, facts, build.parallelLoops());
+            if (build.options().obfuscates())
+                parts.keysSpelledByTypesAlone = findKeysSpelledByTypesAlone(program, mentioned);
             numberRowsForSlotPlan(program, places);
             layoutsWithSlotsThatStoresMayEmpty = lookAtFieldsAheadOfPlacesForSlotPlan(program, facts, build.parallelLoops(), storageOfLayouts.layoutsThatRepeatTheirBases, hasTypedSlots, places);
         },

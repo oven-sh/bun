@@ -14861,6 +14861,8 @@ TypeID textsThatNamesOfHolderSayOfKey(Walker& walker, const BodyValue& read, boo
             PropertyKeyID name = fields[field].key;
             if (!name || program.at(name).kind != PropertyKeyKind::Text || !program.at(name).text)
                 return { };
+            if (walker.mustHideNameOfTypes(name))
+                continue;
             if (isCalled && !closuresInField(walker, { layout, field }))
                 continue;
             if (isShared && !holdsPrimitives(walker, { layout, field }))

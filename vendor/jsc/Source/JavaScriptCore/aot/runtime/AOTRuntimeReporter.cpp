@@ -191,6 +191,7 @@ static constexpr ASCIILiteral kindOf(RuntimeCounterID counter)
     case RuntimeCounterID::ModulesScannedForPendingCycles:
     case RuntimeCounterID::RecordsForStatesOfLoads:
     case RuntimeCounterID::ModuleLinkWalksCreated:
+    case RuntimeCounterID::ImportersListedForLinks:
     case RuntimeCounterID::RequestsScannedForRunningFiles:
     case RuntimeCounterID::ThrowStackTracesCaptured:
     case RuntimeCounterID::StackWalksToCompiledFrames:

@@ -38,31 +38,6 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 
 namespace JSC { namespace Yarr {
 
-struct BuiltInClassBitPlanes {
-    std::array<CharacterClass::Table, 2> tables;
-    Vector<uint8_t> bytes;
-};
-
-static_assert(std::tuple_size_v<decltype(BuiltInClassBitPlanes::tables)> <= std::numeric_limits<uint8_t>::digits);
-
-static const BuiltInClassBitPlanes& builtInClassBitPlanes()
-{
-    static LazyNeverDestroyed<BuiltInClassBitPlanes> bitPlanes;
-    static std::once_flag once;
-    std::call_once(once, [] {
-        bitPlanes.construct();
-        bitPlanes->tables = { spacesCreate()->m_table, wordcharCreate()->m_table };
-        bitPlanes->bytes.fill(0, CharacterClass::tableSize);
-        for (unsigned bitPlane = 0; bitPlane < bitPlanes->tables.size(); ++bitPlane) {
-            for (unsigned character = 0; character < CharacterClass::tableSize; ++character) {
-                if (bitPlanes->tables[bitPlane][character])
-                    bitPlanes->bytes[character] |= 1 << bitPlane;
-            }
-        }
-    });
-    return bitPlanes.get();
-}
-
 static std::span<const uint16_t> bmpCanonicalForms(CanonicalMode canonicalMode)
 {
     static LazyNeverDestroyed<std::array<Vector<uint16_t>, 2>> tables;
@@ -104,7 +79,7 @@ std::span<const uint8_t> sharedTable(SharedTableID id)
 {
     switch (id) {
     case SharedTableID::BuiltInClassBitPlanes:
-        return builtInClassBitPlanes().bytes.span();
+        return asBytes(std::span { builtInClassTable(), CharacterClass::tableSize });
     case SharedTableID::Latin1Canonicalization:
         return asBytes(std::span { latin1CanonicalizationTable });
     case SharedTableID::BMPCanonicalFormsUCS2:
@@ -113,15 +88,6 @@ std::span<const uint8_t> sharedTable(SharedTableID id)
         return asBytes(bmpCanonicalForms(CanonicalMode::Unicode));
     }
     RELEASE_ASSERT_NOT_REACHED();
-}
-
-std::optional<uint8_t> builtInClassBitPlane(CharacterClass::Table table)
-{
-    auto& tables = builtInClassBitPlanes().tables;
-    auto position = std::ranges::find(tables, table);
-    if (position == tables.end())
-        return std::nullopt;
-    return static_cast<uint8_t>(position - tables.begin());
 }
 
 SharedTableID bmpCanonicalFormsTable(CanonicalMode canonicalMode)

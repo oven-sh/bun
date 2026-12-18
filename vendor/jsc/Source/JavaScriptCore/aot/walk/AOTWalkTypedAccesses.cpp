@@ -2613,7 +2613,7 @@ static bool findEveryOwnName(Walker& walker, TypeID typeOfObject, Vector<Propert
     if (program.at(layout).kind != LayoutKind::Record || fields.empty() || fields.size() > mostTextsToldApart || link.numberOfAppendedKeysOfPlan(layout) || !walker.plan().slots().layout(layout).appendedKeys.isEmpty())
         return false;
     for (const Field& listed : fields) {
-        if (!listed.key || program.at(listed.key).kind != PropertyKeyKind::Text || !isLookedUpAsNameForTypedAccess(program, listed.key))
+        if (!listed.key || program.at(listed.key).kind != PropertyKeyKind::Text || !isLookedUpAsNameForTypedAccess(program, listed.key) || walker.mustHideNameOfTypes(listed.key))
             return false;
         FieldOfTypedAccess field = describeFieldOfTypedAccess(walker, *receivers, listed.key, { }, true);
         bool slotAnswers = field.coverage == CoverageOfTypedAccess::EveryReceiver && field.liesInOneSlot && field.isMovedOutByNoStore && !field.mayBeListedWithoutStorage

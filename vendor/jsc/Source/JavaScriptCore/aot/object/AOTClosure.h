@@ -72,6 +72,7 @@ public:
     bool holdsStaticFieldUnder(UniquedStringImpl*) const;
     bool valueUnderIsHeardByNobody(UniquedStringImpl*) const;
     bool isBuiltinFunction() const;
+    bool isOfBuiltinModule() const { return kind().isInRuntimeModule; }
     bool hasStaticFieldsLeft() const;
     bool canHoldStaticFieldInVariable(UniquedStringImpl*) const;
     void ensureClassObject(VM&);

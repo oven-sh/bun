@@ -31,6 +31,25 @@ using ModuleLinkingStack = WTF::Vector<CyclicModuleRecord*, 8>;
 using StarExportTargets = WTF::Vector<AbstractModuleRecord*, 8>;
 using VisitedModuleRecords = HashSet<AbstractModuleRecord*>;
 
+// Around each link that has a stack of its own: the modules that wait on the stack of a link around it are not this link's.
+class LinkScope {
+    WTF_MAKE_NONCOPYABLE(LinkScope);
+    WTF_FORBID_HEAP_ALLOCATION;
+public:
+    explicit LinkScope(JSGlobalObject*);
+    ~LinkScope();
+
+private:
+    Modules* m_modules;
+    unsigned m_count { 0 };
+    unsigned m_lowestIndex { 0 };
+    bool m_wasLinking { false };
+    bool m_wasListed { false };
+};
+
+// Whether the member of an object that a built-in module exports is as that module has made it: a value, or a getter of its own.
+bool isReadByBuiltinCodeAlone(JSGlobalObject*, JSObject* source, PropertyName);
+
 class ModuleRecord final : public CyclicModuleRecord {
 public:
     using Base = CyclicModuleRecord;
@@ -79,7 +98,21 @@ public:
     void recordTerminationAfterEvaluation(VM&, Exception*);
     void setEvaluationError(VM&, JSValue);
     void didChangeStatus();
-    void generateDeferredSyntheticModules(JSGlobalObject*, VisitedModuleRecords&);
+    void finishLinkingWithCycle(Status);
+    void generateDeferredSyntheticModules(JSGlobalObject*, LinkPreparation&);
+    void readDeferredExportsOfImports(const LinkPreparation&);
+    static bool linksWithOtherModules(JSGlobalObject*, AbstractModuleRecord* root);
+    bool linksWithOtherModules() const;
+    static bool finishLoadIfAllModulesAreThere(JSGlobalObject*, AbstractModuleRecord* root);
+    static void listImporters(JSGlobalObject*, AbstractModuleRecord* root, LinkPreparation&);
+    static void readDeferredExportsOfImporter(JSGlobalObject*, uint32_t module);
+    static void willLinkListedModules(JSGlobalObject*);
+#if ASSERT_ENABLED
+    static bool isLinkListed(JSGlobalObject*);
+#endif
+    static bool isDeferredExportReadByProgram(JSGlobalObject*, const Resolution&);
+    static bool isReadingDeferredExport(const Resolution&);
+    static LazyExportState stateOfDeferredExport(AbstractModuleRecord*, const Identifier& name);
     void willLoadRequests(ModuleGraphLoadingState&);
     void countLoaderStep();
     void setMomentFetched(uint32_t moment) { m_momentFetched = moment; }
@@ -128,11 +161,10 @@ public:
     bool isLoadedByLoader();
     bool importsEvaluatingCommonJSModule();
     bool takeMainPromiseSplit();
+    bool takeSplitMainPromise();
     JSPromise* evaluateMainModule(JSPromise* evaluation);
     static void didEvaluateModulesInJob(JSGlobalObject*);
-    static bool wasRequireRefused(CyclicModuleRecord*);
-    bool wasRequireRefused() const { return m_wasRequireRefused; }
-    void setWasRequireRefused() { m_wasRequireRefused = true; }
+    static Vector<CyclicModuleRecord*> recordsOfProgram(JSGlobalObject*);
     static void didFailModulesInJob(JSGlobalObject*);
     static void didFailLink(JSGlobalObject*);
     void setExtraLoadSteps(uint32_t steps) { m_extraLoadSteps = steps; }
@@ -239,7 +271,6 @@ private:
     bool m_isRequestedByWalkedModule { false };
     bool m_hasUnresolvableRequest { false };
     bool m_keepsToModule { false };
-    bool m_wasRequireRefused { false };
     bool m_isMadeAndNotStored { false };
     bool m_threwInUnsettledMakeStep { false };
     WriteBarrier<JSCell> m_moduleInstance;

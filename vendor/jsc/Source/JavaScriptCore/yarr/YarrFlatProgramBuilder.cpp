@@ -399,8 +399,9 @@ private:
                 return { boundsInSlots(op.argument, op.argument + 1), 0, true, false };
             case Kind::DotStarEnclosure:
                 // This either ends the search or is a backward step, which always fails.
+                // Of a group that is still open a run in front of the reference reads the start alone.
                 if (static_cast<FlatStepBackward>(op.registerIndex) >= FlatStepBackward::BackReference)
-                    return { boundsInSlots(op.argument, op.argument + 1), 0, false, false };
+                    return { boundsInSlots(op.argument, op.argument + !op.laterFirstSet), 0, false, false };
                 return { 0, 0, false, false };
             case Kind::CaptureStart:
             case Kind::CaptureEnd:

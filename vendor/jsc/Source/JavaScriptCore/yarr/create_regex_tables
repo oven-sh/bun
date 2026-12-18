@@ -38,6 +38,9 @@ types = {
     "nondigits": { "UseTable" : False, "Inverse": "digits", "data": [(0, ord('0') - 1), (ord('9') + 1, 0x10ffff)] }
 }
 entriesPerLine = 50
+tableSize = 65536
+tableBits = { name: bit for bit, name in enumerate(["spaces", "wordchar"]) }
+table = bytearray(tableSize)
 arrays = "";
 functions = "";
 emitTables = (len(sys.argv) < 2 or sys.argv[1] != "--no-tables")
@@ -63,32 +66,9 @@ for name, classes in types.items():
     ranges.sort();
     
     if emitTables and classes["UseTable"] and (not "Inverse" in classes):
-        array = ("static constinit const char _%sData[CharacterClass::tableSize] = {\n" % name);
-        tableSize = 65536
-        i = 0
-        for (min,max) in ranges:
-            while i < min:
-                i = i + 1
-                array += ('0,')
-                if (i % entriesPerLine == 0) and (i != 0):
-                    array += ('\n')
-            while i <= max:
-                i = i + 1
-                if (i == tableSize):
-                    array += ("1")
-                else:
-                    array += ('1,')
-                if (i % entriesPerLine == 0) and (i != 0):
-                    array += ('\n')
-        while i < 0xffff:
-            array += ("0,")
-            i = i + 1;
-            if (i % entriesPerLine == 0) and (i != 0):
-                array += ('\n')
-        if i == 0xffff:
-            array += ("0")
-        array += ("\n};\n\n");
-        arrays += array
+        for (min, max) in ranges:
+            for character in range(min, max + 1):
+                table[character] |= 1 << tableBits[name]
     
     # Generate createFunction:
     function = "";
@@ -96,9 +76,9 @@ for name, classes in types.items():
     function += ("{\n")
     if emitTables and classes["UseTable"]:
         if "Inverse" in classes:
-            function += ("    auto characterClass = makeUnique<CharacterClass>(_%sData, true);\n" % (classes["Inverse"]))
+            function += ("    auto characterClass = makeUnique<CharacterClass>(builtInClassTable(), %d, true);\n" % tableBits[classes["Inverse"]])
         else:
-            function += ("    auto characterClass = makeUnique<CharacterClass>(_%sData, false);\n" % (name))
+            function += ("    auto characterClass = makeUnique<CharacterClass>(builtInClassTable(), %d, false);\n" % tableBits[name])
     else:
         function += ("    auto characterClass = makeUnique<CharacterClass>();\n")
     hasBMPCharacters = False
@@ -122,6 +102,11 @@ for name, classes in types.items():
     function += ("    return characterClass;\n")
     function += ("}\n\n")
     functions += function
+
+if emitTables:
+    lines = [",".join(str(entry) for entry in table[start:start + entriesPerLine]) for start in range(0, tableSize, entriesPerLine)]
+    arrays += "static constinit const char _builtInClassData[CharacterClass::tableSize] = {\n%s\n};\n\n" % ",\n".join(lines)
+    arrays += "CharacterClass::Table builtInClassTable()\n{\n    return _builtInClassData;\n}\n\n"
 
 if (len(sys.argv) > 1):
     path = sys.argv[-1]

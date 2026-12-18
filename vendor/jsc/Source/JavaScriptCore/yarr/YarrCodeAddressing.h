@@ -84,7 +84,7 @@ public:
     virtual void moveAddress(const ClassTable&, GPRReg dest) = 0;
     // The code may embed the address, so the bytes must outlive the code.
     virtual void moveAddressOfData(std::span<const uint8_t>, GPRReg dest) = 0;
-    virtual MacroAssembler::Jump branchTestBuiltInClassTable(MacroAssembler::ResultCondition, GPRReg character, CharacterClass::Table) = 0;
+    virtual MacroAssembler::Jump branchTestBuiltInClassTable(MacroAssembler::ResultCondition, GPRReg character, uint8_t tableBit) = 0;
     virtual MacroAssembler::Jump branchTestLatin1Table(MacroAssembler::ResultCondition, GPRReg character, const CharacterClass::ByteTable&) = 0;
     virtual void canonicalizeLatin1(GPRReg character) = 0;
     virtual bool tryLoadConstant(uint64_t, GPRReg dest) = 0;

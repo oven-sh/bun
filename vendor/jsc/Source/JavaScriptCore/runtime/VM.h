@@ -59,6 +59,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
 #include <wtf/BumpPointerAllocator.h>
 #include <wtf/CheckedArithmetic.h>
 #include <wtf/Compiler.h>
+#include <wtf/HashCountedSet.h>
 #include <wtf/LazyRef.h>
 #include <wtf/LazyUniqueRef.h>
 #include <wtf/Lock.h>
@@ -131,6 +132,7 @@ class HeapAnalyzer;
 class HeapProfiler;
 class IntlCache;
 enum Intrinsic : uint8_t;
+class JSArrayBufferView;
 class JSCellButterfly;
 class JSDestructibleObjectHeapCellType;
 class JSGlobalObject;
@@ -1562,6 +1564,7 @@ private:
     ErrorInfoFunctionJSValue m_onComputeErrorInfoJSValue;
     StackTraceAppenderFunction m_onAppendStackTrace;
     WTF::Function<void(VM&, SourceProvider*, LineColumn&, String&)> m_computeLineColumnWithSourcemap;
+    HashCountedSet<JSArrayBufferView*> m_pinnedViewsWithoutArrayBuffer;
 #endif
     uintptr_t m_currentWeakRefVersion { 0 };
 
@@ -1662,6 +1665,7 @@ private:
     friend class SuspendExceptionScope;
 #if USE(BUN_JSC_ADDITIONS)
     friend class FFI::CallbackEntryScope;
+    friend class JSArrayBufferView;
 #endif
     friend class VMTraps;
     friend class VMEntryScope;

@@ -1148,8 +1148,17 @@ JSPromise* JSModuleLoader::hostLoadImportedModule(JSGlobalObject* globalObject, 
 
     modulePromise->performPromiseThenWithInternalMicrotask(vm, InternalMicrotask::ModuleLoadStep, loadPromise, context);
 
-    if (!deferredPromise || !mapEntry->loadPromise())
+    if (!deferredPromise || !mapEntry->loadPromise()) {
+#if ENABLE(AOT)
+        // Modules that imported the entry point while its graph was loading wait for a promise that only settles as the promise in the entry, see above.
+        JSPromise* replaced = vm.hasCompiledCode() ? mapEntry->loadPromise() : nullptr;
+        if (replaced && replaced->status() == JSPromise::Status::Pending && mapEntry->record()) [[unlikely]] {
+            if (auto* compiled = dynamicDowncast<AOT::ModuleRecord>(mapEntry->record()); compiled && compiled->takeSplitMainPromise())
+                replaced->pipeFrom(vm, loadPromise);
+        }
+#endif
         mapEntry->setLoadPromise(vm, loadPromise);
+    }
 
 #if ENABLE(AOT)
     if (vm.hasCompiledCode()) {
@@ -1173,6 +1182,10 @@ JSPromise* JSModuleLoader::loadModule(JSGlobalObject* globalObject, const Module
     RETURN_IF_EXCEPTION(scope, nullptr);
 
     auto* context = ModuleLoadingContext::create(vm, this, moduleRequest, WTF::move(scriptFetcher), flags);
+#if ENABLE(AOT)
+    if (vm.hasCompiledCode())
+        context->setPayload(vm, payload);
+#endif
     JSPromise* resultPromise = JSPromise::create(vm, globalObject->promiseStructure());
     resultPromise->markAsHandled();
 
@@ -1813,12 +1826,101 @@ void JSModuleLoader::drainSynchronousModuleQueue(JSGlobalObject* globalObject)
     tasks.shrink(0);
 }
 
+void JSModuleLoader::didLinkWithoutLazyExport(AbstractModuleRecord* importer, AbstractModuleRecord* exporter, const Identifier& name)
+{
+    size_t index = m_missingLazyExports.findIf([&](const MissingLazyExport& missing) {
+        return missing.exporter.get() == exporter && missing.name == name;
+    });
+    if (index == notFound) {
+        index = m_missingLazyExports.size();
+        m_missingLazyExports.append({ Weak<AbstractModuleRecord>(exporter), name, { } });
+    }
+    auto& importers = m_missingLazyExports[index].importers;
+    if (importers.size() == importers.capacity()) {
+        HashSet<AbstractModuleRecord*> seen;
+        importers.removeAllMatching([&](const Weak<AbstractModuleRecord>& known) {
+            return !known || !seen.add(known.get()).isNewEntry;
+        });
+    }
+    importers.append(Weak<AbstractModuleRecord>(importer));
+}
+
+// Forgets the exports that have their value by now, and those that no module imports any more.
+bool JSModuleLoader::findMissingLazyExport()
+{
+    using LazyExportState = AbstractModuleRecord::LazyExportState;
+    bool isMissing = false;
+    m_missingLazyExports.removeAllMatching([&](const MissingLazyExport& missing) {
+        AbstractModuleRecord* exporter = missing.exporter.get();
+        if (!exporter || std::ranges::none_of(missing.importers, [](const Weak<AbstractModuleRecord>& importer) { return !!importer; }))
+            return true;
+        LazyExportState state = LazyExportState::HasValue;
+        if (auto* synthetic = dynamicDowncast<SyntheticModuleRecord>(exporter))
+            state = synthetic->stateOfLazyExport(missing.name);
+#if ENABLE(AOT)
+        else
+            state = AOT::ModuleRecord::stateOfDeferredExport(exporter, missing.name);
+#endif
+        isMissing |= state == LazyExportState::HasNoValue;
+        return state == LazyExportState::HasValue;
+    });
+    return isMissing;
+}
+
+// Modules that a require() has begun to evaluate and that it then was refused. What an import() has asked for isn't one of them.
+static void markModulesOfRefusedRequire(VM& vm, AbstractModuleRecord* root, int64_t firstOrder)
+{
+    Vector<AbstractModuleRecord*, 8> work { root };
+    while (!work.isEmpty()) {
+        auto* module = dynamicDowncast<CyclicModuleRecord>(work.takeLast());
+        if (!module || module->wasRequireRefused() || module->wasEvaluatedByImport() || module->status() != CyclicModuleRecord::Status::EvaluatingAsync)
+            continue;
+        auto order = module->asyncEvaluationOrder();
+        if (!order.hasOrder() || order.order() < firstOrder)
+            continue;
+#if ENABLE(AOT)
+        if (AOT::compiledModule(vm, module))
+            continue; // Modules::markRefusedEvaluation()
+#else
+        UNUSED_PARAM(vm);
+#endif
+        module->setWasRequireRefused(true);
+        for (const AbstractModuleRecord::ModuleRequest& request : module->requestedModules()) {
+            if (AbstractModuleRecord* requested = module->prelinkedRequestedModule(request))
+                work.append(requested);
+            else if (auto loaded = module->loadedModules().find(ModuleMapKey { request.m_specifier.impl(), request.type() }); loaded != module->loadedModules().end())
+                work.append(loaded->value.m_module.get());
+        }
+    }
+}
+
 JSPromise* JSModuleLoader::loadModuleSync(JSGlobalObject* globalObject, const Identifier& moduleName, RefPtr<ScriptFetchParameters>&& parameters, RefPtr<ScriptFetcher>&& scriptFetcher)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     VM::SynchronousModuleQueueScope queue(vm);
+
+    int64_t firstOrder = vm.incrementModuleAsyncEvaluationCount();
+    auto rootOfLoad = [&, type = parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript]() -> CyclicModuleRecord* {
+        ModuleRegistryEntry* entry = getRegisteredMayBeNull(moduleName, type);
+        return entry && entry->record() ? dynamicDowncast<CyclicModuleRecord>(entry->record()) : nullptr;
+    };
+    CyclicModuleRecord* rootBefore = rootOfLoad();
+    unsigned evaluateCallsBefore = rootBefore ? rootBefore->numberOfEvaluateCalls() : 0;
+    CyclicModuleRecord* refusedBefore = rootBefore && rootBefore->cycleRoot() && rootBefore->cycleRoot()->wasRequireRefused() ? rootBefore->cycleRoot() : nullptr;
+    // The caller gets an error if the root is still evaluating. Other loads may have asked for the root while this one went on.
+    auto noteRefusal = [&](JSPromise* promise, unsigned numberOfOwnLoads) {
+        CyclicModuleRecord* root = promise->status() == JSPromise::Status::Pending ? rootOfLoad() : nullptr;
+        if (!root || root->status() != CyclicModuleRecord::Status::EvaluatingAsync)
+            return;
+        unsigned evaluateCalls = root->numberOfEvaluateCalls() - (root == rootBefore ? evaluateCallsBefore : 0);
+        if (evaluateCalls > numberOfOwnLoads)
+            return;
+        markModulesOfRefusedRequire(vm, root, firstOrder);
+        if (refusedBefore && !refusedBefore->wasEvaluatedByImport())
+            refusedBefore->setWasRequireRefused(true);
+    };
 
     // The root is linked once the load promise in its entry settles. If another load created that promise and has already made the
     // record, the ModuleLoadStep that settles it is on the normal microtask queue or in the queue of an outer synchronous load.
@@ -1853,16 +1955,19 @@ JSPromise* JSModuleLoader::loadModuleSync(JSGlobalObject* globalObject, const Id
     RETURN_IF_EXCEPTION(scope, result);
     drainSynchronousModuleQueue(globalObject);
     RETURN_IF_EXCEPTION(scope, result);
-    if (result->status() != JSPromise::Status::Pending || !wasLoadAlreadyPending || !isBlockedOnAnotherLoad())
+    if (result->status() != JSPromise::Status::Pending || !wasLoadAlreadyPending || !isBlockedOnAnotherLoad()) {
+        noteRefusal(result, 1);
         return result;
+    }
     // Load the root again. This time the load queues its own steps, starting from the module promise.
     // Otherwise require() throws where it runs between the loader steps of an import() of the same module, or between a mock factory and the loader steps of the import() that called the factory. See Bun's test/aot/parallel-test-runs/a-require-of-a-module-whose-load-an-import-has-begun.
     SetForScope rootBeingReloaded(m_rootBeingReloaded, moduleName.impl());
     result = loadModule(globalObject, moduleName, WTF::move(parameters), WTF::move(scriptFetcher), { ModuleLoadFlag::Evaluate });
     RETURN_IF_EXCEPTION(scope, result);
 
-    scope.release();
     drainSynchronousModuleQueue(globalObject);
+    RETURN_IF_EXCEPTION(scope, result);
+    noteRefusal(result, 2);
     return result;
 }
 

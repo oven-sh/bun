@@ -206,20 +206,23 @@ ALWAYS_INLINE int RegExp::matchInlineOnce(JSGlobalObject* nullOrGlobalObject, VM
                 result = m_regExpJITCode->execute(s.span16(), startOffset, offsetVector, &regExpContext).start;
         }
 
-        if (result == static_cast<int>(Yarr::JSRegExpResult::JITCodeFailure)) {
+        if (result < static_cast<int>(Yarr::JSRegExpResult::ErrorNoMatch)) {
+            const bool hasHitMatchLimit = result == static_cast<int>(Yarr::JSRegExpResult::ErrorHitLimit);
             // Punt to the bytecode interpreter. Only the mutator may compile bytecode; the compiler
             // thread must use the bytecode that already exists, and bails out if there is no
-            // bytecode.
+            // bytecode, or a flat program, which only the mutator runs.
             if constexpr (matchFrom == Yarr::MatchFrom::VMThread) {
                 byteCodeCompileIfNecessary(&vm);
                 if (m_state == ParseError)
                     return throwError();
             }
-            if (!m_regExpBytecode) {
-                ASSERT(matchFrom == Yarr::MatchFrom::CompilerThread);
-                return result;
+            if constexpr (matchFrom == Yarr::MatchFrom::CompilerThread) {
+                if (hasHitMatchLimit || !m_regExpBytecode || m_regExpBytecode->m_flatProgram)
+                    return static_cast<int>(Yarr::JSRegExpResult::JITCodeFailure);
             }
-            {
+            if (hasHitMatchLimit)
+                result = matchBehindMatchLimit(vm, s, startOffset, offsetVector);
+            else {
                 Yarr::MatchingContextHolder regExpContext(vm, this, matchFrom);
                 result = Yarr::interpret(m_regExpBytecode.get(), s, startOffset, reinterpret_cast<unsigned*>(offsetVector));
             }
@@ -372,21 +375,23 @@ ALWAYS_INLINE MatchResult RegExp::matchInlineOnce(JSGlobalObject* nullOrGlobalOb
         if (!result)
             m_rtMatchOnlyFoundCount++;
 #endif
-        if (result.start != static_cast<size_t>(Yarr::JSRegExpResult::JITCodeFailure))
+        if (static_cast<int64_t>(result.start) >= static_cast<int64_t>(Yarr::JSRegExpResult::ErrorNoMatch))
             return result;
 
         // Punt to the bytecode interpreter. Only the mutator may compile bytecode; the compiler
         // thread must use the bytecode that already exists, and bails out if there is no
-        // bytecode.
+        // bytecode, or a flat program, which only the mutator runs.
         if constexpr (matchFrom == Yarr::MatchFrom::VMThread) {
             byteCodeCompileIfNecessary(&vm);
             if (m_state == ParseError)
                 return throwError();
         }
-        if (!m_regExpBytecode) {
-            ASSERT(matchFrom == Yarr::MatchFrom::CompilerThread);
-            return result;
+        if constexpr (matchFrom == Yarr::MatchFrom::CompilerThread) {
+            if (result.start == static_cast<size_t>(Yarr::JSRegExpResult::ErrorHitLimit) || !m_regExpBytecode || m_regExpBytecode->m_flatProgram)
+                return MatchResult(static_cast<size_t>(Yarr::JSRegExpResult::JITCodeFailure), 0);
         }
+        if (result.start == static_cast<size_t>(Yarr::JSRegExpResult::ErrorHitLimit))
+            return matchBehindMatchLimit(vm, s, startOffset);
     }
 #endif
 

@@ -68,8 +68,8 @@ public:
     // Creates a record (reported as a JavaScript module, SourceProviderSourceType::Module) exporting exportValues
     // under exportNames. An empty JSValue in exportValues declares a lazy export: its binding is left uninitialized
     // and is filled in by materializeLazyExport(), which reads the property of the same name off lazyExportsSource.
-    // That happens the first time something binds to the export, i.e. when an importing module links a named import
-    // of it or when it is read off a module namespace object.
+    // That happens the first time something binds to the export, i.e. ahead of the link of a module with a named import
+    // of it (AbstractModuleRecord::readLazyExports()) or when it is read off a module namespace object.
     // LazyExports::Live gives the record live exports (AbstractModuleRecord::hasLiveExports) backed by lazyExportsSource.
     // Its bindings stay uninitialized.
     enum class LazyExports : bool { ReadOnce, Live };
@@ -84,9 +84,15 @@ public:
     void runDeferredGenerator(JSGlobalObject*);
 
     bool hasLazyExports() const { return !!m_lazyExportsSource; }
+    JSObject* lazyExportsSource() const { return m_lazyExportsSource.get(); }
+    bool hasDeferredGenerator() const { return !!m_deferredGenerator; }
+    // How often the getter of the export is running.
+    size_t numberOfReadsUnderWay(PropertyName) const;
+    LazyExportState stateOfLazyExport(PropertyName);
 
     // No-op unless this record has lazy exports and localName is one of them that nobody has materialized (or
     // overridden through JSModuleNamespaceObject::overrideExportValue) yet. May run arbitrary JS and throw.
+    // Where its getter comes back to the export for the second time, the binding stays uninitialized until the getter returns.
     JS_EXPORT_PRIVATE void materializeLazyExport(JSGlobalObject*, PropertyName localName);
 
     // Convenience for code holding a Resolution: materializes the binding if it points into a lazy synthetic module.
@@ -107,6 +113,7 @@ private:
 
 #if USE(BUN_JSC_ADDITIONS)
     WriteBarrier<JSObject> m_lazyExportsSource;
+    Vector<UniquedStringImpl*, 1> m_lazyExportsBeingRead;
     RefPtr<SyntheticSourceProvider> m_deferredGenerator;
     WriteBarrier<Unknown> m_deferredGeneratorError;
 #endif

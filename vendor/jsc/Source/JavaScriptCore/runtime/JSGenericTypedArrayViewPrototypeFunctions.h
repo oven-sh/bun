@@ -1701,13 +1701,13 @@ inline EncodedJSValue genericTypedArrayViewProtoFuncToReversed(VM& vm, JSGlobalO
 }
 
 template<typename ViewClass>
-static inline EncodedJSValue genericTypedArrayViewProtoFuncSortImpl(VM& vm, JSGlobalObject* globalObject, ViewClass* thisObject, JSValue comparatorValue)
+static inline EncodedJSValue genericTypedArrayViewProtoFuncSortImpl(VM& vm, JSGlobalObject* globalObject, ViewClass* thisObject, JSValue comparatorValue, typename ViewClass::IsVisibleToScript isVisibleToScript)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     // https://tc39.es/ecma262/#sec-%typedarray%.prototype.sort
     if (comparatorValue.isUndefined()) {
-        auto sortResult = thisObject->sort();
+        auto sortResult = thisObject->sort(isVisibleToScript);
         if (sortResult != ViewClass::SortResult::Success) [[unlikely]] {
             if (sortResult == ViewClass::SortResult::Failed)
                 return throwVMTypeError(globalObject, scope, typedArrayBufferHasBeenDetachedErrorMessage);
@@ -1805,7 +1805,7 @@ inline EncodedJSValue genericTypedArrayViewProtoFuncSort(VM& vm, JSGlobalObject*
     validateTypedArray(globalObject, thisObject);
     RETURN_IF_EXCEPTION(scope, { });
 
-    RELEASE_AND_RETURN(scope, genericTypedArrayViewProtoFuncSortImpl(vm, globalObject, thisObject, comparatorValue));
+    RELEASE_AND_RETURN(scope, genericTypedArrayViewProtoFuncSortImpl(vm, globalObject, thisObject, comparatorValue, ViewClass::IsVisibleToScript::Yes));
 }
 
 template<typename ViewClass>
@@ -1836,7 +1836,7 @@ inline EncodedJSValue genericTypedArrayViewProtoFuncToSorted(VM& vm, JSGlobalObj
 
     WTF::copyElements(to, originalSpan);
 
-    RELEASE_AND_RETURN(scope, genericTypedArrayViewProtoFuncSortImpl(vm, globalObject, result, comparatorValue));
+    RELEASE_AND_RETURN(scope, genericTypedArrayViewProtoFuncSortImpl(vm, globalObject, result, comparatorValue, ViewClass::IsVisibleToScript::No));
 }
 
 template<typename ViewClass>

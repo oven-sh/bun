@@ -1,10 +1,10 @@
 # Where this fork's tests differ from upstream's, and why
 
-`JSTests/`, `LayoutTests/js` and the PerformanceTests collections are upstream's tests. This fork changes 137 of them and
+`JSTests/`, `LayoutTests/js`, `LayoutTests/fast/regex` and the PerformanceTests collections are upstream's tests. This fork changes 139 of them and
 three runner scripts. Every change is listed here by the reason for it, so that after an upstream sync a failing test can
 be sorted into one of three piles:
 
-1. **The fork behaves differently on purpose.** Update the expectation. Sections A1–A14 list every such behavior, how to
+1. **The fork behaves differently on purpose.** Update the expectation. Sections A1–A15 list every such behavior, how to
    recognize it in a failure, and the fork code that causes it. If a failure matches one of these and the fork code is
    still there, the test is the thing to change.
 2. **The test cannot pass in a mode or build we run.** Skip it in that mode only, with the reason. Section B.
@@ -201,6 +201,15 @@ Rules for an edit to an upstream test:
   object after the body has assigned to its `var arguments`.
 - Files (1): `stress/arrow-functions-as-default-parameter-values.js` (one assertion).
 
+### A15. A match that runs out of steps is made again with a table of failed searches
+
+- Fork code: `interpretBehindMatchLimit()` and `matchRememberingFailedSearches()` in `yarr/YarrInterpreter.cpp`.
+- Why: upstream gives a match up after `Yarr::matchLimit` steps (100,000,000) and reports no match, also where there is one. The
+  fork still does where its flat program has no such table, or where the search reads a back reference over and over.
+- How to recognize it: a pattern that upstream takes a second over and does not match, matches.
+- Files (2): `stress/regexp-fixedcount-zero-length-content-backtrack.js` (one assertion),
+  `LayoutTests/fast/regex/script-tests/slow.js` with `slow-expected.txt` (one assertion).
+
 ---
 
 ## B. The test cannot pass in a mode or build we run: narrowed, not changed
@@ -214,7 +223,7 @@ Rules for an edit to an upstream test:
 | `stress/intl-datetimeformat-language-change-mid-construction.js` | `serial!` | a worker changes the language every millisecond, and the test fails when the formatter that comes out of the cache names one old language for 25 turns of the event loop (1 ms) while a formatter built afresh names the new one. `WTF::overrideUserPreferredLanguages()` stores the new language, lets `languagesLock` go, and only then, in `languageDidChange()`, bumps the epoch by which a VM entry resets the cache. A worker that loses its processor in between leaves the main thread up to 360 such turns (10 ms, a time slice): the reset is late, not dropped, and no larger number of turns would do. 1,000 runs a cell with `main`'s own shell (b83d8a12, `linux-arm64-lto-hardened`): 0 alone, and 0 pinned to 4, to 2 and to 1 processor with nothing beside it; beside one busy loop a processor 2 on 4, 4 on 2 and 23 on 1; 7 with eight of it at once on 4. `serial!`, the runner's own directive, runs it behind the parallel tests |
 | `stress/buffer-accessor-jit-byteoffset.js`, `-fractional-value.js`, `-large.js` | `$skipModes << :lockdown` | they check `numberOfDFGCompiles()`; lockdown runs with the JIT off |
 | `stress/regress-174463162.js` | `$skipModes` for `dfg-eager`, `dfg-eager-no-cjit-validate`, `ftl-eager`, `ftl-eager-no-cjit`, `no-cjit-collect-continuously` | its `$vm` helper scribbles a live cell's header; a collection before the script ends marks a cell with no Structure. Only the `--collectContinuously=true` modes collect that early. Upstream's bots hit it too |
-| `stress/regexp-legacy-static-properties-rematch-failure.js` | `$skipModes` for `regexp-flat-program`, `regexp-image-mode` | after a `test()` that matched, it expects the second match, which `RegExp.lastParen`, `RegExp.$1` and the setter of `RegExp.input` start for the captures, to run out of stack and throw a `RangeError` (upstream 191803bb23). `RegExp.lastMatch`, `leftContext` and `rightContext` start no second match since upstream 3a02a45241, and the test expects their values. A flat program and the code of an image make the second match within `--maxRegExpStackSize=65536`: the properties have their values and `exec()` returns the 1601 entries |
+| `stress/regexp-legacy-static-properties-rematch-failure.js` | `$skipModes` for `regexp-image-mode`; two groups of one name at the end of the pattern | after a `test()` that matched, it expects the second match, which `RegExp.lastParen`, `RegExp.$1` and the setter of `RegExp.input` start for the captures, to run out of stack and throw a `RangeError` (upstream 191803bb23). `RegExp.lastMatch`, `leftContext` and `rightContext` start no second match since upstream 3a02a45241, and the test expects their values. A flat program, which runs the second match in every mode, and the code of an image make it within `--maxRegExpStackSize=65536`: the properties have their values and `exec()` returns the 1601 entries. No flat program takes two groups of one name, so that pattern still runs out of stack |
 | `wasm/regress/298930.js` | `skip if $asan` | ASan's fake stack moves `ConstExprInterpreter`'s `MarkedArgumentBuffer` off the stack the collector scans |
 | `LayoutTests/.../wasm/core/js/simd/simd_f32x4_cmp.wast.js` | `skip if $asan` | `RunLoopGeneric`: the collector thread starts a timer while it is in `fired()` without the lock; `ASSERTION FAILED: !isScheduled()`. Only assertion builds see it, and of our lanes those are the asan ones |
 | `wasm/stress/memory64-overflow.js` | `slow!` | past the 300 s hard timeout under ASan in `wasm-collect-continuously` |
@@ -318,6 +327,14 @@ Not upstream's: a sync neither brings nor changes them. Most are named `stress/b
 | `stress/regexp-greedy-group-with-minimum-can-match-empty.js` | `YarrPattern` drops the minimum of a greedy group that has no maximum and whose body can match the empty string: the results are the same as with the minimum |
 | `stress/regexp-long-source.js` | the limit of 1 MiB on the source of a pattern does not include the text of character classes made only of characters and ranges, up to 4 MiB in all. Everything else is "too large" where it was before |
 | `stress/regexp-lookaround-releases-paren-contexts.js` | YarrJIT frees the state of the groups in a lookaround once the lookaround has matched: a search over a long input finds its match, where it used to run out of stack and report none |
+| `stress/regexp-jit-out-of-stack.js` | where the code of YarrJIT runs out of stack, the flat program or the bytecode that is run in its place finds the match |
+| `stress/regexp-ignore-case-agrees-with-to-upper-case.js` | without the `u` and `v` flags, `i` compares characters by what `toUpperCase()` makes of them (`yarr/YarrCanonicalizeUCS2.cpp`), for every character that `Source/JavaScriptCore/ucd` has. ICU 79 has four pairs of Unicode 18 that `ucd` (17.0) doesn't: `toUpperCase()` maps them, and `i` leaves them apart with and without `u` |
+| `stress/regexp-group-names-are-identifiers.js` | the name of a group is made of the characters that an identifier is made of (`isIdentifierStart()` and `isIdentifierPart()` in `yarr/YarrParser.h`) |
+| `stress/regexp-failed-search-without-back-reference.js` | a search that has failed before it read a back reference is not made again for other captures, and one that has read it is (A15) |
+| `stress/regexp-failed-search-with-same-captured-text.js` | beside references the table of failed searches goes by the captured text and not by its bounds: a search is left out where the same text was captured elsewhere, and is made where another was |
+| `stress/regexp-match-behind-the-match-limit-again.js` | a regular expression that has reached the match limit once goes to the table of failed searches at once from then on (A15) |
+| `stress/regexp-match-behind-the-match-limit.js` | a match that takes the JIT more steps than `Yarr::matchLimit` is made again with a table of failed searches (A15). One pattern spends the limit, which takes half a second, so it runs in one mode |
+| `stress/regexp-table-of-failed-searches.js` | that table, without the JIT, where it comes in after a few steps for each character: the listed searches find their matches |
 | `stress/regexp-many-single-character-alternatives.js` | a long run of neighbouring one-character alternatives becomes several character classes: matches are right at the sizes around each split, and at 50,000 alternatives, where finishing one class was quadratic |
 | `stress/regexp-repeated-group-saves-the-alternative-that-matched.js` | before each iteration of a repeated group YarrJIT saves only the frame slots of the alternative that matched the iteration before: patterns that backtrack into earlier iterations give the listed results |
 | `stress/regexp-repeated-group-with-many-alternatives.js` | a repeated group of up to 16,000 capturing alternatives matches, and only the last iteration's capture is set. Compiling such a group was quadratic |
@@ -340,7 +357,7 @@ Not upstream's: a sync neither brings nor changes them. Most are named `stress/b
 | `stress/regexp-flat-program-alternative-at-input-end.js` | a flat program of a pattern with an alternative that begins with `$` (`\/name\|$`) still searches for where a match can begin and for the text that the other alternatives hold, and tries the end of the subject last: `(?:R)\|$` finds what R finds, or the end |
 | `stress/regexp-flat-program-start-pair.js` | a flat program of a pattern that begins with a text looks through a subject of 64 units or more for two units of the text, a vector at a time, before it asks its start table: it matches where `indexOf` finds the text |
 | `stress/regexp-flat-program-guarded-loops.js` | the flat program takes the characters that a negative lookahead in a loop cannot begin with as a run (`runOfUnguardedCharacters()` in `yarr/YarrFlatProgramBuilder.cpp`): `(?:(?!\*\/).)*`, and the `(?:(?!(?:^\|\/)\.).)*?` of patterns made from globs |
-| `stress/regexp-image-code-hands-long-searches-over.js` | with `--useRegExpImageMode=1`, in a `jsc` that has the ahead-of-time compiler: the code of a pattern stops after nine turns a unit and 65,537, and the match is made again by the flat programs, which give it up where the JIT does. In a `jsc` without the compiler the option changes nothing, and both runs hold the JIT to the same answers |
+| `stress/regexp-image-code-hands-long-searches-over.js` | with `--useRegExpImageMode=1`, in a `jsc` that has the ahead-of-time compiler: the code of a pattern stops after nine turns a unit and 65,537, and the match is made again by the flat programs, which find it. Nothing here takes the JIT to its own limit. In a `jsc` without the compiler the option changes nothing, and both runs hold the JIT to the same answers |
 | `stress/switch-string-substring-of-base-widened-by-atomization.js` | a `switch` over strings that reads the characters of a substring in place, in its base, goes by the width that the base has now: atomizing the base may have put an equal 16-bit string in its place since the substring was made (DFG and FTL) |
 | `stress/bun-weak-map-and-set-shrunk-before-eden-collection.js` | the buffer of a `WeakMap` or `WeakSet` counts in the heap's size as it is behind a collection (`WeakMapImpl::reconcileWeakReferencesAtGCEnd`; upstream counts it as the last visit found it), but an eden collection never leaves that size below what the collection before it left: a buffer that shrank stops counting at the next full collection |
 | `stress/intl-timezone-posix-style.js` | `EST5EDT`, `CST6CDT`, `MST7MDT` and `PST8PDT` stay aliases of their `America/*` zones (tc39/ecma402#1103) on every ICU, including those where CLDR treats them as canonical zones (45 and earlier, 49 and later): accepted, kept as written, not in `supportedValuesOf`, same offsets and names as the primary zone, and resolved to it when they are the host's zone |

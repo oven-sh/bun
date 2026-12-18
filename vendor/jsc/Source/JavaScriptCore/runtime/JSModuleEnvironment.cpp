@@ -31,6 +31,8 @@
 
 #include "AOTModuleRecord.h"
 #include "AbstractModuleRecord.h"
+#include "CyclicModuleRecord.h"
+#include "ExceptionHelpers.h"
 #include "JSCInlines.h"
 #include "JSLexicalEnvironmentInlines.h"
 #include "JSModuleNamespaceObject.h"
@@ -162,6 +164,12 @@ bool JSModuleEnvironment::getOwnPropertySlot(JSObject* cell, JSGlobalObject* glo
             bool isRead = slot.internalMethodType() == PropertySlot::InternalMethodType::Get || slot.internalMethodType() == PropertySlot::InternalMethodType::GetOwnProperty;
             JSValue value = jsUndefined();
             if (isRead) {
+                // This module was linked while the getter of the export runs. There is no value before the getter returns.
+                auto* importer = dynamicDowncast<CyclicModuleRecord>(thisObject->moduleRecord());
+                if (importer && importer->wasLinkedWithoutLazyExport() && AOT::ModuleRecord::isReadingDeferredExport(resolution)) [[unlikely]] {
+                    throwVMError(globalObject, scope, createTDZError(globalObject, StringView(resolution.localName.string())));
+                    return false;
+                }
                 value = resolution.localName == vm.propertyNames->starNamespacePrivateName
                     ? JSValue(compiled->moduleNamespaceObject(globalObject, ModulePhase::Evaluation))
                     : compiled->readExport(globalObject, resolution.localName, resolution.compiledExportIndex);

@@ -13,6 +13,7 @@
 #include "AOTElementAccessEmitter.h"
 #include "AOTGuessedAccessEmitter.h"
 #include "AOTOperationContext.h"
+#include "AOTTypeTestEmitter.h"
 #include "AOTVectorOutput.h"
 #include <algorithm>
 #include <array>
@@ -1321,6 +1322,54 @@ bool SumNestFinder::findNeededSteps()
     }
     for (ValueID read : m_testedReads)
         isComplete &= m_found.columnReads.contains(read) || std::ranges::contains(m_found.sums, read, &SumNest::Sum::firstRead);
+    auto isArrayRead = [&](ValueID value) { return value && opcodeOf(value) == Opcode::GetArrayElement; };
+    bool readsArrays = !m_found.columnReads.isEmpty() || std::ranges::any_of(m_found.reads, isArrayRead) || std::ranges::any_of(m_found.sums, isArrayRead, &SumNest::Sum::firstRead);
+    if (!isComplete || !readsArrays)
+        return isComplete;
+    auto isNarrow = [&](TypeID type) { return !m_generator.inputs().types.isSubset(TypeTable::number, type); };
+    auto mayComeFromElement = [&](auto& self, ValueID value, unsigned depth) -> bool {
+        value = resolved(value);
+        if (isAvailable(value) || integers.find(value))
+            return false;
+        if (isArrayRead(value) || depth == mostDepth)
+            return true;
+        auto comesFrom = [&](ValueID source) { return source && self(self, source, depth + 1); };
+        for (const SumNest::Selection& selection : m_found.selections) {
+            if (std::ranges::contains(selection.parameters, value))
+                return std::ranges::any_of(selection.sides[0].passed, comesFrom) || std::ranges::any_of(selection.sides[1].passed, comesFrom);
+        }
+        return opcodeOf(value) == Opcode::Parameter || std::ranges::any_of(at(value).operands(), comesFrom);
+    };
+    auto isNarrowCheck = [&](ValueID value) {
+        const Operation& check = at(value);
+        return check.opcode == Opcode::CheckProof && !check.isLeftToTestBehind() && isNarrow(check.checkedType()) && m_generator.typeOf(check.valueOperand()).primitives & Primitive::Number && mayComeFromElement(mayComeFromElement, check.valueOperand(), 0);
+    };
+    auto narrowsTerm = [&](ValueID value) { return value && (isArrayRead(value) ? isNarrow(at(value).type) : isNarrowCheck(value)); };
+    bool hasNarrowTerm = std::ranges::any_of(m_found.innerBlocks, [&](BlockID block) { return std::ranges::any_of(m_code.valuesOf(block), narrowsTerm); });
+    for (const SumNest::Sum& sum : m_found.sums)
+        isComplete &= !isNarrow(at(sum.result).type) || (!hasNarrowTerm && !narrowsTerm(sum.firstRead));
+    for (const Step& step : m_found.steps)
+        isComplete &= step.isNeeded || step.kind != Step::Kind::Value || !isNarrowCheck(step.value);
+    auto hasOnlyLinearPositions = [&](ValueID value) {
+        bool takesCell = false;
+        bool takesOtherNumber = false;
+        at(value).forEachChild([&](ValueID operand) {
+            const Type& type = m_generator.typeOf(operand);
+            if (type.hasCells())
+                takesCell = true;
+            else if (type.primitives & Primitive::Number && isInNest(operand) && !integers.find(operand))
+                takesOtherNumber = true;
+        });
+        return !takesCell || !takesOtherNumber;
+    };
+    for (const Step& step : m_found.steps) {
+        if (step.isNeeded && step.kind == Step::Kind::Value && !m_found.stores.contains(step.value))
+            isComplete &= hasOnlyLinearPositions(step.value);
+    }
+    for (const SumNest::Selection& selection : m_found.selections) {
+        for (const SumNest::Selection::Side& side : selection.sides)
+            isComplete &= !m_found.steps[selection.step].isNeeded || std::ranges::all_of(side.values, hasOnlyLinearPositions);
+    }
     return isComplete;
 }
 
@@ -2196,6 +2245,12 @@ void SumNestEmitter::emitColumnRead(ValueID access)
         m_out.clearDeclaredAccesses();
     }
     leaveUnless(m_out.doubleEqual(number, number), m_storedColumn);
+    if (TypeID numbers = m_generator.inputs().types.intersectionOf(m_code.at(access).type, TypeTable::number); numbers != TypeID(TypeTable::number)) {
+        ValueContext context = m_generator.contextOf(m_code.blockOf(access), access);
+        SetForScope<const OperationContext*> whileTesting(m_generator.m_operation, &context);
+        TypeTestEmitter& tests = m_generator.emitter<TypeTestEmitter>();
+        leaveUnless(isNeverType(numbers) ? m_out.int32Zero : tests.emitBoolean(Operand(Representation::Double, number), tests.planFor(TypeTable::number, Representation::Double, numbers)).value(), m_storedColumn);
+    }
     name(access, number);
 }
 

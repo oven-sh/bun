@@ -5962,19 +5962,6 @@ UnlinkedCodeBlock* decodeCodeBlockImpl(VM& vm, const SourceCodeKey& key, Ref<Cac
     return codeBlock;
 }
 
-#if USE(BUN_JSC_ADDITIONS)
-bool cachedBytecodeHeaderMatches(std::span<const uint8_t> payload, const SourceCodeKey& key, size_t entryOffset)
-{
-    using Entry = CacheEntry<UnlinkedProgramCodeBlock>;
-    static_assert(sizeof(Entry) == sizeof(CacheEntry<UnlinkedModuleProgramCodeBlock>));
-    alignas(Entry) std::array<uint8_t, sizeof(Entry)> header;
-    if (payload.size() < entryOffset || payload.size() - entryOffset < header.size() || entryOffset % alignof(Entry))
-        return false;
-    memcpySpan(std::span { header }, payload.subspan(entryOffset, header.size()));
-    return std::bit_cast<const GenericCacheEntry*>(header.data())->headerMatches(payload.size(), key);
-}
-#endif
-
 bool isCachedBytecodeStillValid(VM& vm, Ref<CachedBytecode> cachedBytecode, const SourceCodeKey& key, SourceCodeType type)
 {
     auto* cachedEntry = cacheEntryOf(cachedBytecode.get());

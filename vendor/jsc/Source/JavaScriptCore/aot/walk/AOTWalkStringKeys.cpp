@@ -151,7 +151,7 @@ static PropertyKeyID nameThatAccessGoesByInStringKeys(const Walker& walker, Valu
 PropertyKeyID nameOfTextThatAccessMayGoBy(const Walker& walker, const BodyValue& access, StringID text)
 {
     PropertyKeyID name = nameOfKnownKeyInStringKeys(walker, PrimitiveKnownToFolding::text(text));
-    if (!name || !access.objectOperand())
+    if (!name || !access.objectOperand() || walker.mustHideNameOfTypes(name))
         return { };
     Reference start = walker.referenceBoundTo(access.objectOperand());
     TypeID type = start && start.isRecord() ? walker.typeOf(start) : TypeID();

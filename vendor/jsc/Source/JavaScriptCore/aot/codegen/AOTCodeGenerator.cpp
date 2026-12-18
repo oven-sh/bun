@@ -1544,6 +1544,8 @@ std::optional<CodeGenerator::RowGuard> CodeGenerator::findRowGuardAt(BlockID id,
             case Opcode::CheckProof:
                 if (!isRow(operation.valueOperand()))
                     return std::nullopt;
+                if (!operation.isLeftToTestBehind() && !inputs().types.isSubset(inputs().types.builtinClass(BuiltinClasses::Array), operation.checkedType()))
+                    return std::nullopt;
                 break;
             case Opcode::TypeTest:
                 if (value != test || !isRow(operation.valueOperand()) || !hasKind(inputs().types, operation.testedType(), OperandKind::Array))

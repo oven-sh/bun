@@ -111,10 +111,7 @@ void ScriptExecutable::clearCode(IsoCellSet& clearableCodeSet, ClearCode mode)
             // The environment's symbol table and the function declarations' executables stay
             // (ModuleProgramExecutable::getUnlinkedCodeBlock). What goes is the offer to later records:
             // JSModuleRecord::getOrMakeExecutable does not adopt an executable whose code was deleted.
-            if (executable->m_recordsYetToFinishEvaluation)
-                executable->m_codeBlock.clear();
-            else
-                clearGlobalCode(executable, true);
+            clearGlobalCode(executable, true);
             executable->m_hasReleasedUnlinkedCode = false;
         } else {
             executable->m_codeBlock.clear();

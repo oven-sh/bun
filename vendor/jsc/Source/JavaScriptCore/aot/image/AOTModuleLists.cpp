@@ -366,8 +366,11 @@ void hidePathsOfModules(Typed::Program& program, const Typed::Facts& facts, cons
             read(required.module);
     }
     for (const Typed::ModuleFailure& failure : program.moduleFailures) {
-        read(failure.importer);
-        read(failure.exporter);
+        // The error of an export that is absent names the module that lacks it, and that of an export statement names neither.
+        if (!failure.exporter)
+            read(failure.importer);
+        else if (!failure.exportSpecifier)
+            read(failure.exporter);
         read(failure.failedLoadRoot);
     }
     // The run time finds the forms of a file, such as "x.json?json", by the path of the file, and the file by the path of a form.

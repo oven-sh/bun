@@ -1,3 +1,4 @@
+import { dlopen, ptr } from "bun:ffi";
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import {
@@ -23,7 +24,6 @@ async function run(cwd: string, cmd: string[], env: Record<string, string | unde
 
 /** Returns the exit code. Such a process may only write where Everyone may too. */
 function runWriteRestricted(exe: string, cwd: string, env: Record<string, string | undefined>): number {
-  const { dlopen, ptr } = require("bun:ffi");
   const [handle, pointer, int, uint] = ["u64", "ptr", "i32", "u32"] as const;
   const { symbols: kernel32 } = dlopen("kernel32.dll", {
     GetCurrentProcess: { args: [], returns: handle },

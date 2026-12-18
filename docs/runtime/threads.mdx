@@ -711,7 +711,7 @@ To avoid this, put what the thread needs in a module that doesn't import the ent
 A CommonJS file that calls `require()` on an ES module that imports it forms a cycle. Node.js throws `ERR_REQUIRE_CYCLE_MODULE` for most of these. Bun loads them, and the result depends on which thread enters the cycle, and where:
 
 - If the main thread loads any part of the cycle, later importers of a CommonJS file in it can silently get only the exports that it had when the cycle came back to it, and an error that it throws after that can be lost. This also happens without threads, and on any thread in the test runs described below.
-- If several threads load the cycle at once, one can silently get a member before the rest has finished, or miss its error. A load can also throw `require() async module` or a `ReferenceError`.
+- If several threads load the cycle at once, one can silently get a member before the rest has finished, or miss its error. For example, in a compiled program, if one thread's `require()` of the CommonJS file throws, an `import()` of that file that another thread started in the meantime can resolve with partial exports instead of rejecting. A load can also throw `require() async module` or a `ReferenceError`.
 - If a thread imports a CommonJS file in the cycle while the main thread is loading it, two `import()` calls for that file can give different namespace objects. To avoid this, remove the cycle, or let the main thread finish loading it before you start the threads.
 - If an import of a package fails inside such a cycle, a second import can succeed without the error.
 - A compiled CommonJS file has one set of exports for all of its importers. One that imported it inside the cycle can see them change when the file ends. If the file throws, loading such an importer later can fail with that error, or run the file again.
@@ -729,6 +729,7 @@ In such a run, a `require()` that never runs is enough to make a cycle. When sev
 - If one importer calls `join()` on another before its own import has settled, the other's import can get stuck. It rejects with the `Deadlock` error once every thread is blocked. While any other thread is running or has a timer, it hangs without an error. `asyncJoin()` avoids this. An import of a file from disk, an `import.defer()` or an `import.source()` can get stuck this way even without a cycle.
 - A `require()` can throw `require() async module`, a module can run before one that it imports has finished, a CommonJS file can get two namespace objects, and a package from disk that throws can run twice.
 - An `await import()` of a cycle of ES modules and CommonJS files can stay pending forever.
+- If a thread enters such a cycle through an ES module, the main thread's `import()` of the CommonJS file while it is still running can resolve without waiting, with only the exports assigned so far, even if the file then throws.
 - If the threads start while a test file's own imports are still loading, those can run on another thread, or the run can hang without an error, even with `asyncJoin()`.
 - Once the main thread has imported code from disk, a thread's `import()` can spin forever while the main thread has such an import pending.
 

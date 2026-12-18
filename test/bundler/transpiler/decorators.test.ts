@@ -1,5 +1,5 @@
 // @ts-nocheck
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, normalizeBunSnapshot } from "harness";
 import { join } from "node:path";
 import DecoratedClass from "./decorator-export-default-class-fixture";
@@ -700,6 +700,15 @@ test("decorated fields moving to constructor", () => {
 });
 
 describe("members of a decorated class", () => {
+  // reflect-metadata, which another test file of the same run may load, converts some keys and refuses others.
+  const { decorate, metadata } = Reflect;
+  beforeAll(() => {
+    Object.assign(Reflect, { decorate: undefined, metadata: undefined });
+  });
+  afterAll(() => {
+    Object.assign(Reflect, { decorate, metadata });
+  });
+
   const dec = (...args) => {};
   const replace = Class =>
     class extends Class {

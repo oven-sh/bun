@@ -10,6 +10,7 @@ use bun_collections::index_sort;
 use bun_core::strings;
 use bun_core::{StringBuilder, StringPointer, bytes_of, read_prefix, slice_as_bytes};
 use bun_paths::{Path, path_buffer_pool, to_portable};
+pub(crate) use bun_resolver::compiled_program::is_shared_library_name;
 use bun_resolver::compiled_program::{
     AliasKind, CompiledEntryPoint, CompiledFurtherPackageName, CompiledPackageName,
     CompiledPathAlias, CompiledProgram, FoundForFileSystemAlone, ImageFile, NamesReadLater,
@@ -61,8 +62,6 @@ const IS_HIDDEN_FROM_REQUIRE: u32 = 2;
 const IS_HIDDEN_FROM_IMPORT: u32 = 4;
 const PATH_ALIAS_SIZE: usize = 4 * size_of::<u32>();
 const NO_ENTRY_POINT: u32 = u32::MAX;
-const SHARED_LIBRARY_EXTENSIONS: [&[u8]; 3] = [b".dylib", b".dll", b".so"];
-const VERSIONED_SHARED_LIBRARY_EXTENSION: &[u8] = b".so.";
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -1110,19 +1109,6 @@ fn absolute_key(name: &[u8]) -> Option<Path> {
     key = key.into_portable();
     key.truncate(strings::trim_right(&key, b"/").len());
     Some(key)
-}
-
-fn is_shared_library_name(name: &[u8]) -> bool {
-    let has_extension = |extension: &&[u8]| name.ends_with(extension);
-    if SHARED_LIBRARY_EXTENSIONS.iter().any(has_extension) {
-        return true;
-    }
-    let Some(at) = strings::last_index_of(name, VERSIONED_SHARED_LIBRARY_EXTENSION) else {
-        return false;
-    };
-    let version = &name[at + VERSIONED_SHARED_LIBRARY_EXTENSION.len()..];
-    let is_version_byte = |byte: &u8| byte.is_ascii_digit() || *byte == b'.';
-    !version.is_empty() && version.iter().all(is_version_byte)
 }
 
 #[cfg(unix)]

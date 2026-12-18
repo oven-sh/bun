@@ -45,6 +45,15 @@ describe("@bun pragma", () => {
   });
 });
 
+test("the pragma that does not say @utf8 keeps the hash of its chunk", async () => {
+  using dir = tempDir("pragma-hash", { "h.js": "export const a = 1;" });
+  await $`${bunExe()} build h.js --target=bun --outdir=out --entry-naming=[hash].js`
+    .cwd(String(dir))
+    .env(bunEnv)
+    .quiet();
+  expect(readdirSync(join(String(dir), "out"))).toEqual(["zrby0yzp.js"]);
+});
+
 describe("a tagged template that is not ASCII", () => {
   async function run(...args: string[]) {
     await using process = Bun.spawn({ cmd: [bunExe(), ...args], env: bunEnv, stdout: "pipe", stderr: "pipe" });

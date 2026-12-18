@@ -590,10 +590,13 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
                 b"(function(exports, require, module, __filename, __dirname) {",
             ),
         ];
-        for (_, part) in parts.into_iter().filter(|it| it.0) {
-            j.push_static(part);
-            line_offset.advance(part);
-        }
+        // One piece, because the chunk's hash depends on where the pieces end.
+        let start: Box<[u8]> = (parts.into_iter().filter(|it| it.0))
+            .flat_map(|it| it.1)
+            .copied()
+            .collect();
+        line_offset.advance(&start);
+        j.push_owned(start);
     }
 
     // Add the banner (excluding any hashbang part) for all chunks

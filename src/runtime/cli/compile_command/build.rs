@@ -230,7 +230,11 @@ fn write_product(
         &mut build.output_files,
     )?;
     if let Some(modules) = &mut build.modules {
-        modules.add_files(list_sources(&build.output_files, &build.working_directory));
+        modules.add_files(list_sources(
+            &build.output_files,
+            &build.working_directory,
+            build.preserves_symlinks,
+        ));
     }
     let mut entry_points = pair_entry_points(
         &build.entry_points,
@@ -625,9 +629,15 @@ fn build_program(
 }
 
 /// The files whose bytes the executable holds, by their paths from the working directory, with their sizes.
-fn list_sources(output_files: &[OutputFile], working_directory: &[u8]) -> Vec<(Vec<u8>, u64)> {
+fn list_sources(
+    output_files: &[OutputFile],
+    working_directory: &[u8],
+    preserves_symlinks: bool,
+) -> Vec<(Vec<u8>, u64)> {
     let mut sources = Vec::new();
     let mut add = |path: &[u8], size: Option<usize>| {
+        let real_path = (!preserves_symlinks).then(|| real_path(path)).flatten();
+        let path = real_path.as_deref().unwrap_or(path);
         let stat = bun_sys::stat(&ZBox::from_bytes(path));
         let stated = stat.ok().map(|it| it.st_size as u64);
         if let Some(size) = stated.or_else(|| size.map(|it| it as u64)) {
@@ -642,8 +652,7 @@ fn list_sources(output_files: &[OutputFile], working_directory: &[u8]) -> Vec<(V
         // It may be gone by now. A path that isn't whole may be a name that a plugin gave.
         let size = bun_paths::is_absolute(&file.src_path).then_some(file.size);
         add(&path, size);
-        if file.value.as_slice().starts_with(b"SQLite format 3\0") {
-            // `read_database_with_log`
+        if file.includes_database_log {
             add(&[&path[..], b"-wal"].concat(), None);
         }
     }
@@ -1140,6 +1149,7 @@ fn add_assets_under_root(
             let contents = file.value.as_slice();
             if let Some(contents) = read_database_with_log(&path_on_disk, contents) {
                 file = asset_output_file(file.dest_path.into_vec(), contents);
+                file.includes_database_log = true;
             }
             let source = Path::resolve(&[working_directory.as_bytes(), &path_on_disk]);
             file.src_path = source.to_vec().into();
@@ -1343,9 +1353,12 @@ fn add_assets_in_place(
             if embedded.contains(&written_dest[..]) {
                 continue;
             }
+            file.src_path = [written_path.as_bytes(), path_in_asset].concat().into();
             let at_real_path = (real_path != written_path.as_bytes()).then(|| {
                 let real_dest = graph_path(real_path, path_in_asset);
-                asset_output_file(real_dest, file.value.as_slice().to_vec())
+                let mut copy = asset_output_file(real_dest, file.value.as_slice().to_vec());
+                copy.src_path.clone_from(&file.src_path);
+                copy
             });
             file.dest_path = written_dest.into_boxed_slice();
             for file in at_real_path.into_iter().chain([file]) {

@@ -121,7 +121,7 @@ fn create_embedded_file(
             &spell_folders_above_root(&dest_path),
         ),
     };
-    let output = OutputFile::init(Options {
+    let mut output = OutputFile::init(Options {
         data: OptionsData::Buffer {
             data: file.contents.into(),
         },
@@ -135,6 +135,7 @@ fn create_embedded_file(
         side: Some(Side::Client),
         ..Default::default()
     });
+    output.includes_database_log = with_log.is_some();
     Ok((output, path))
 }
 

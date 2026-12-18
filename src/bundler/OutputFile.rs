@@ -43,6 +43,8 @@ pub struct OutputFile {
     pub bytecode_entry_offset: u32,
     /// Of the JavaScript of an entry point, with `is_library`.
     pub exports: BundleExports,
+    /// Of a SQLite database: `value` has what `read_database_with_log` found in the log beside it.
+    pub includes_database_log: bool,
 }
 
 #[derive(Default)]
@@ -81,6 +83,7 @@ impl OutputFile {
             prelinked_module_index: u32::MAX,
             bytecode_entry_offset: 0,
             exports: BundleExports::default(),
+            includes_database_log: false,
         }
     }
 }
@@ -224,6 +227,7 @@ impl OutputFile {
             prelinked_module_index: u32::MAX,
             bytecode_entry_offset: 0,
             exports: BundleExports::default(),
+            includes_database_log: false,
         }
     }
 

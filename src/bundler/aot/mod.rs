@@ -103,6 +103,8 @@ pub struct AotBuild {
     pub root_directory: Vec<u8>,
     /// The paths of `modules` start here.
     pub working_directory: Vec<u8>,
+    /// A file is named in `modules` by the path that led to it, not by its real one.
+    pub preserves_symlinks: bool,
     /// The names of packages that lead to entry points. The positions are those in `entry_points`.
     pub package_names: Vec<PackageName>,
     /// "paths" and "baseUrl" of the tsconfig.json files of the program.
@@ -119,11 +121,11 @@ pub struct AotBuildFailure {
     pub statistics: Statistics,
 }
 
-/// The bunfig.toml files with a `define` and the `.env` files with a variable that the build replaces by its value, by their paths from the
-/// working directory, with their sizes.
+/// The bunfig.toml file whose `define` is in effect, and the `.env` files that gave a variable which the build replaces by its value. By
+/// their paths from the working directory, with their sizes.
 fn list_settings_files(
     transpiler: &Transpiler<'_>,
-    files_with_defines: &[Box<[u8]>],
+    file_with_defines: Option<&[u8]>,
 ) -> Vec<(Vec<u8>, u64)> {
     let (env, options) = (transpiler.env(), &transpiler.options.env);
     let inlined = env_to_inline(env, options.behavior, &options.prefix);
@@ -133,7 +135,7 @@ fn list_settings_files(
         .collect();
     files.shared_sort();
     files.dedup();
-    files.extend(files_with_defines.iter().map(|file| &**file));
+    files.extend(file_with_defines);
     let working_directory = crate::bun_fs::FileSystem::get().top_level_dir();
     let working_directory = bun_paths::without_trailing_sep(working_directory);
     let files = files.iter().filter_map(|file| {
@@ -165,7 +167,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
     } = request;
     let log = transpiler.log();
     let settings_files = match transpiler.options.metafile {
-        true => list_settings_files(transpiler, &aot.files_with_defines),
+        true => list_settings_files(transpiler, aot.file_with_defines.as_deref()),
         false => Vec::new(),
     };
 
@@ -348,6 +350,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             build.path_aliases = path_aliases;
             build.root_directory = options.paths.root_directory;
             build.working_directory = options.load.project_root;
+            build.preserves_symlinks = options.code.preserves_symlinks;
             Ok(build)
         }
         Err(BuildFailed {

@@ -470,9 +470,7 @@ impl Parser<'_, '_> {
 
         if let Some(expr) = json.get(b"define") {
             self.ctx.args.define = Some(self.parse_define_map(&expr)?);
-            self.ctx
-                .files_with_defines
-                .push(self.source.path.text.into());
+            self.ctx.file_with_defines = Some(self.source.path.text.into());
         }
 
         if let Some(expr) = json.get(b"origin") {

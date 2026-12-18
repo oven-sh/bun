@@ -1254,7 +1254,11 @@ impl LoadHost<'_> {
     ) -> TreeChange {
         let options = &self.input.options.aot;
         let note_file_read = |file: &[u8]| {
-            let file = to_native(&self.disk.realpath(file)).to_vec();
+            // As the paths of modules.
+            let file = match self.input.options.code.preserves_symlinks {
+                true => bun_paths::Path::resolve(&[to_native(file)]).to_vec(),
+                false => to_native(&self.disk.realpath(file)).to_vec(),
+            };
             let mut of_modules = self.files_read_by_modules.lock();
             of_modules.entry(path.to_vec()).or_default().insert(file);
         };

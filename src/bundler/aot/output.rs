@@ -126,6 +126,7 @@ pub(crate) fn finish_build(
         entry_points,
         root_directory: Vec::new(),
         working_directory: Vec::new(),
+        preserves_symlinks: false,
         root_folders_spelled,
         levels_above_root,
         holds_source_paths,

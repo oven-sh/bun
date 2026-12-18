@@ -23,9 +23,12 @@ test.each(["source.txt", "a source.txt"])("$ with a slice of Bun.file: %s", asyn
   expect(await $`${cat} < ${slice}`.env(env).text()).toBe("234");
   expect(await $`echo ${"é"} && cat < ${slice} | cat`.text()).toBe("é\n234");
   expect(await $`echo $(cat < ${slice})`.text()).toBe("234\n");
+  expect(await $`echo $(cat < ${new Response("567")})`.text()).toBe("567\n");
+  expect(await $`(cat<${slice});cat<${slice}&&echo`.text()).toBe("234234\n");
 
   // Everywhere else it is the path, as for a whole file.
   expect(await $`cat ${slice}`.text()).toBe("0123456789");
+  expect(await $`cat < ${Bun.file(path.slice(0, -4)).slice(1)}.txt`.text()).toBe("0123456789");
   expect(await $`echo ${slice} "<${slice}" '<'${slice}`.text()).toBe(`${path} <${path} <${path}\n`);
   await $`echo written > ${slice}`;
   expect(readFileSync(path, "utf8")).toBe("written\n");

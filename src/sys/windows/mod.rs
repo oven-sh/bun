@@ -1372,16 +1372,9 @@ pub fn DeleteFileBun(sub_path_w: &[u16], options: DeleteFileOptions) -> bun_sys:
         windows::FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT // would we ever want to delete the target instead?
     };
 
-    let object_name = if sub_path_w.starts_with(&[b'.' as u16, 0]) {
-        // Windows does not recognize this, but it does work with empty string.
-        &sub_path_w[..0]
-    } else {
-        sub_path_w
-    };
-
     let opened = NtCreateFile(
         options.dir.filter(|_| !bun_paths::is_absolute(sub_path_w)),
-        object_name,
+        sub_path_w,
         NtCreateFileOptions {
             access_mask: windows::SYNCHRONIZE | windows::DELETE,
             disposition: windows::FILE_OPEN,
@@ -2110,6 +2103,7 @@ pub use sync_io::{StatusBlock, write_after_crash};
 pub mod console_title;
 pub mod cpu;
 mod crash_dump;
+pub use crash_dump::query_local_app_data;
 mod network_interfaces;
 pub use network_interfaces::network_interfaces;
 pub mod process_info;

@@ -1,6 +1,6 @@
 import type { Subprocess } from "bun";
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, nodeExe, normalizeBunSnapshot, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, nodeExe, normalizeBunSnapshot, tempDir, tls } from "harness";
 import { rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -19,7 +19,7 @@ async function getServerUrl(proc: Subprocess<"ignore", "pipe", "pipe">) {
   let text = "";
   for await (const chunk of proc.stdout) {
     text += decoder.decode(chunk, { stream: true });
-    const url = text.match(/url: (http:\/\/\S+)/)?.[1];
+    const url = text.match(/url: (https?:\/\/\S+)/)?.[1];
     if (url) return url;
   }
   throw new Error("No server URL in stdout:\n" + text + "\nstderr:\n" + (await proc.stderr.text()));
@@ -85,6 +85,24 @@ test.concurrent("bun bake takes a flag's value as the next argument", async () =
 
   expect(new URL(url).hostname).toBe("localhost");
   expect(await get(url, "/")).toStartWith("200 ");
+});
+
+test.concurrent("bun bake tries the next port when the UDP port of an HTTP/3 export is taken", async () => {
+  const hostname = "127.0.0.1";
+  const udp = await Bun.udpSocket({ hostname, port: 0 });
+  try {
+    using dir = tempDir("bake-command-udp-taken", {
+      "app/server.ts": `export default { tls: ${JSON.stringify(tls)}, http3: true, fetch: () => new Response("x") };`,
+    });
+
+    await using proc = spawnBake(String(dir), ["bake", "--host", hostname, "--port", String(udp.port)]);
+    const url = new URL(await getServerUrl(proc));
+
+    expect(url.hostname).toBe(hostname);
+    expect(Number(url.port)).toBeWithin(udp.port + 1, udp.port + 6);
+  } finally {
+    udp.close();
+  }
 });
 
 test.concurrent("bun bake --check serves a project with no type errors", async () => {
@@ -638,6 +656,27 @@ test.concurrent.each(["hostname", "host"])("bun bake uses Bun.serve options from
 
   expect(new URL(url).hostname).toBe("127.0.0.1");
   expect(await get(url, "/")).toBe("500 from the error option");
+});
+
+test.concurrent("bun bake uses development.allowedHosts from the export", async () => {
+  using dir = tempDir("bake-command-allowed-hosts", {
+    "app/pages/index.html": page,
+    "app/server.ts": `
+      export default {
+        development: { allowedHosts: ["mybox.local"] },
+      };
+    `,
+  });
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+
+  const allowed = await fetch(url, { headers: { Host: "mybox.local" } });
+  expect(await allowed.text()).toContain("<html>");
+  expect(allowed.status).toBe(200);
+  const blocked = await fetch(url, { headers: { Host: "rebound-host.example" } });
+  expect(await blocked.text()).toContain("development.allowedHosts");
+  expect(blocked.status).toBe(403);
 });
 
 test.concurrent("bun bake accepts a frozen export of app/server.ts", async () => {
@@ -1557,6 +1596,78 @@ test.concurrent("an edit to the data function of a page loads the page again", a
     // An edit that the browser sees comes as code, for Fast Refresh.
     await edit(source("second", "h2"), "route 0, with its code");
     // So does one that changes nothing: loading the page again would lose its state.
+    await edit(source("second", "h2") + "// A comment.", "route 0, with its code");
+  } finally {
+    socket.close();
+  }
+});
+
+test.concurrent("a new server-only import loads a page with a virtual module again", async () => {
+  const source = (title: string, tag: string) => `
+    import "virtual:shared";
+    import { title as data } from "../${title}.ts";
+    export const getServerSideProps = async () => ({ props: { title: data } });
+    export default function Home({ title }) { return <${tag}>{title}</${tag}>; }
+  `;
+  using dir = tempDir("bake-command-data-edit", {
+    "app/pages/index.tsx": source("first", "h1"),
+    "app/first.ts": `export const title = "first";`,
+    "app/second.ts": `export const title = "second";`,
+    // A virtual module is bundled again with the page. It is not new code for the browser.
+    "bake.config.ts": `export default {
+      plugins: [{
+        name: "virtual",
+        setup(build) {
+          build.onResolve({ filter: /^virtual:/ }, () => ({ path: "shared", namespace: "virtual" }));
+          build.onLoad({ filter: /.*/, namespace: "virtual" }, () => ({ contents: "globalThis.shared = 1;", loader: "js" }));
+        },
+      }],
+    };`,
+  });
+  linkReact(String(dir));
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+  expect(await (await fetch(url)).text()).toContain("<h1>first</h1>");
+
+  // A hot update starts with "u", then the routes to load again, up to -1. The new code of the browser is last.
+  const updates: string[] = [];
+  let received = Promise.withResolvers<void>();
+  const connected = Promise.withResolvers<void>();
+  const socket = new WebSocket(new URL("/_bun/hmr", url.replace("http", "ws")));
+  socket.binaryType = "arraybuffer";
+  const closed = new Promise<never>((_, reject) => {
+    socket.onclose = event => reject(new Error(`The HMR socket closed: ${event.code} ${event.reason}`));
+  });
+  closed.catch(() => {});
+  socket.onopen = () => {
+    socket.send("sh");
+    socket.send("n/");
+  };
+  socket.onmessage = ({ data }) => {
+    const type = String.fromCharCode(new Uint8Array(data)[0]);
+    if (type === "n") connected.resolve();
+    if (type !== "u") return;
+    const text = new TextDecoder().decode(data);
+    const otherCode = text.includes("bun:hmr") ? ", with other code" : "";
+    const code = text.includes("app/pages/index.tsx") ? ", with its code" : otherCode;
+    updates.push(`route ${new DataView(data).getInt32(1, true)}${code}`);
+    received.resolve();
+    received = Promise.withResolvers();
+  };
+  await Promise.race([connected.promise, closed]);
+
+  const edit = async (contents: string, expected: string) => {
+    updates.length = 0;
+    const first = received.promise;
+    await save(join(String(dir), "app/pages/index.tsx"), contents);
+    await Promise.race([first, closed]);
+    expect(updates[0]).toBe(expected);
+  };
+  try {
+    await edit(source("second", "h1"), "route 0");
+    expect(await (await fetch(url)).text()).toContain("<h1>second</h1>");
+    await edit(source("second", "h2"), "route 0, with its code");
     await edit(source("second", "h2") + "// A comment.", "route 0, with its code");
   } finally {
     socket.close();

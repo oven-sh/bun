@@ -215,6 +215,10 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         debug_assert!(body.kind == js_ast::scope::Kind::FunctionBody);
         body.members = js_ast::scope::Members::Empty;
         body.children.clear();
+        // See `guard_against_hoisting`
+        body.generated.retain(|it| {
+            self.symbols[it.inner_index() as usize].kind != js_ast::symbol::Kind::HoistedFunction
+        });
         if let Some(args) = self.outer_scopes.last_mut() {
             debug_assert!(args.kind == js_ast::scope::Kind::FunctionArgs);
             // Still printed: `arguments`, and `name` when a function expression declares it here.

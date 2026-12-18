@@ -1190,6 +1190,38 @@ describe("bundler", () => {
     run: { stdout: "1, 2, 3" },
   });
 
+  for (const minifySyntax of [false, true]) {
+    itBundled(`react-compiler/DefineThatIsNotAscii${minifySyntax ? "Minified" : ""}`, {
+      files: {
+        "/entry.jsx": /* jsx */ `
+          function Title() {
+            let left = NAME + "é";
+            let right = "😀" + NAME;
+            let joined = \`\${NAME} CLI\`;
+            let start = process.env.PUBLIC_START;
+            let met = start + process.env.PUBLIC_REST;
+            let keyed = { "\\ud83d": 1 };
+            return <div>{[left, right, left.length, right.length, joined.length, escape(met), keyed[LEAD]]}</div>;
+          }
+          console.log(Title().p.children.join());
+        `,
+        // The start and the rest of "é"
+        "/.env": Buffer.from("PUBLIC_START=\xc3\nPUBLIC_REST=\xa9", "latin1"),
+        "/node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (t, p) => ({ t, p });`,
+        "/node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
+        "/node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+      },
+      reactCompiler: true,
+      target: "browser",
+      minifySyntax,
+      backend: "cli",
+      dotenv: "PUBLIC_*",
+      define: { NAME: '"Café"', LEAD: '"\\ud83d"' },
+      onAfterBundle: api => api.expectFile("/out.js").toContain("react.memo_cache_sentinel"),
+      run: { stdout: "Caféé,😀Café,5,6,8,%uFFFD%uFFFD,1" },
+    });
+  }
+
   // `c` is assigned in a scope that lies in the scope of `d`. Only the inner one had it as an output, so a render in which
   // the outer one is not run again gave `undefined`. babel-plugin-react-compiler 1.0.0 does the same.
   itBundled("react-compiler/ReassignedInAScopeInAScope", {
@@ -4868,6 +4900,24 @@ describe("bundler", () => {
     reactCompiler: true,
     backend: "cli",
     run: { stdout: Array(4).fill(`[[0,1,2],2,"6"]`).join("\n") },
+  });
+
+  itBundled("react-compiler/FunctionInCaseKeepsItsName", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        export function Button({ kind }) {
+          switch (kind) { case 1: function handleClick() { return kind; } return <p onClick={handleClick} />; }
+        }
+      `,
+    },
+    external: ["react", "react/*"],
+    format: "cjs",
+    reactCompiler: true,
+    backend: "cli",
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain("react/compiler-runtime");
+      api.expectFile("/out.js").not.toContain("handleClick2");
+    },
   });
 
   // The parser inlines a spread object literal into the props.

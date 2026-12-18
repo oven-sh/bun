@@ -81,6 +81,8 @@ pub struct ParseTask<'a> {
     pub(crate) loader: Option<Loader>,
     /// Of the import that the file is loaded for.
     pub(crate) import_attributes: Option<bun_ast::ImportAttributes<'a>>,
+    /// The `resolveDir` that an onLoad callback returned.
+    pub(crate) resolve_dir: Option<Box<[u8]>>,
     pub(crate) jsx: options::jsx::Pragma,
     pub(crate) source_index: Index,
     pub task: ThreadPoolLib::Task,
@@ -276,6 +278,7 @@ impl<'a> ParseTask<'a> {
             is_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
+            resolve_dir: None,
         }
     }
 
@@ -319,6 +322,7 @@ impl Default for ParseTask<'_> {
             is_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
+            resolve_dir: None,
         }
     }
 }
@@ -616,6 +620,7 @@ pub mod parse_worker {
             is_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
+            resolve_dir: None,
         };
         let source = Source {
             path: bun_paths::fs::Path {
@@ -1169,6 +1174,11 @@ pub mod parse_worker {
                     parseropts.source =
                         bun_css::css_parser::WarningSource::new(source.path.text, source_code);
                     parseropts.filename = source.path.pretty;
+                    // A scan for imports writes no CSS.
+                    if topts.ignore_module_resolution_errors {
+                        parseropts.error_recovery =
+                            bun_css::css_parser::ErrorRecovery::IneffectiveRules;
+                    }
                     parseropts.css_modules =
                         bun_css::CssModuleConfig::for_file(loader, source.path.text);
                     parseropts.keep_comments_for(topts.legal_comments());
@@ -1322,10 +1332,6 @@ pub mod parse_worker {
                     Some(unique_key),
                     topts.compile_mode.is_standalone_html(),
                 );
-                // Standalone HTML also puts this URL into JavaScript strings, unescaped.
-                if topts.minify_syntax && !topts.compile_mode.is_standalone_html() {
-                    ast.shorten_url_for_css(bump, source);
-                }
                 return Ok(ast);
             }
         }
@@ -2121,6 +2127,7 @@ pub mod parse_worker {
         opts.macro_remap = Some(macro_remap);
         opts.package_version = task.package_version.slice();
         opts.import_meta_glob = import_meta_glob;
+        opts.resolve_dir = (task.resolve_dir.as_deref()).map(|dir| &*bump.alloc_slice_copy(dir));
 
         opts.features.allow_runtime = !task.source_index.is_runtime();
         opts.features.unwrap_commonjs_to_esm =

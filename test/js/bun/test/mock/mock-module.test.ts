@@ -4085,6 +4085,63 @@ describe.concurrent("a module that a factory loads while it runs", () => {
   });
 });
 
+// The module registry was searched once for each level of importers. Both mocks evict as many modules, so only the levels differ.
+test("a mock reaches importers through many levels as fast as through one", async () => {
+  const count = isDebug || isASAN ? 100 : 800;
+  const rounds = 3;
+  const files: Record<string, string> = {
+    "deep.mjs": `export const value = "real";`,
+    "wide.mjs": `export const value = "real";`,
+    "wide-all.mjs": Array.from({ length: count }, (_, i) => `export { value as v${i} } from "./wide${i}.mjs";`).join(
+      "\n",
+    ),
+  };
+  for (let i = 0; i < count; i++) {
+    // Every other level is a require().
+    const next = i + 1 === count ? "./deep.mjs" : `./deep${i + 1}.${i % 2 ? "mjs" : "cjs"}`;
+    if (i % 2) files[`deep${i}.cjs`] = `exports.value = require("${next}").value;`;
+    else files[`deep${i}.mjs`] = `export { value } from "${next}";`;
+    files[`wide${i}.mjs`] = `export { value } from "./wide.mjs";`;
+  }
+  for (let round = 0; round < rounds; round++) {
+    files[`${round}-a.test.mjs`] = `
+      import { expect, test } from "bun:test";
+      import { value } from "./deep0.mjs";
+      import { v0, v${count - 1} } from "./wide-all.mjs";
+
+      test("loads the real modules", () => {
+        expect([value, v0, v${count - 1}]).toEqual(["real", "real", "real"]);
+      });
+    `;
+    files[`${round}-b.test.mjs`] = `
+      import { expect, mock, test } from "bun:test";
+
+      test("mocks them", async () => {
+        const times = (globalThis.times ??= { deep: [], wide: [] });
+        for (const name of ["deep", "wide"]) {
+          const start = performance.now();
+          mock.module(\`./\${name}.mjs\`, () => ({ value: "mocked" }));
+          times[name].push(performance.now() - start);
+        }
+        const { value } = await import("./deep0.mjs");
+        const { v0, v${count - 1} } = await import("./wide-all.mjs");
+        expect([value, v0, v${count - 1}]).toEqual(["mocked", "mocked", "mocked"]);
+      });
+    `;
+  }
+  files["z.test.mjs"] = `
+    import { expect, test } from "bun:test";
+
+    test("times", () => {
+      const { deep, wide } = globalThis.times;
+      expect(deep).toHaveLength(${rounds});
+      // About 2.5, and over 30 in a release build that searches for each level.
+      expect(Math.min(...deep) / Math.min(...wide)).toBeLessThan(8);
+    });
+  `;
+  await expectFixturesToPass(files, 2 * rounds + 1);
+});
+
 describe.concurrent("a test file's module mocks are undone when it ends", () => {
   const shared = {
     "mod.ts": `

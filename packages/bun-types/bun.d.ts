@@ -3892,8 +3892,8 @@ declare module "bun" {
            * Each build starts the programs it needs, and they have exited when
            * the returned promise settles.
            *
-           * Without it no program starts, and a project that lists content
-           * mappers fails the check with TS18068. Bun reads it from this object
+           * Without it no program starts, and a file that needs a content
+           * mapper fails the check with TS18068. Bun reads it from this object
            * only: the flags of the running process and `tsconfig.json` do not
            * turn it on.
            *
@@ -7287,6 +7287,10 @@ declare module "bun" {
      *
      * The default namespace is `"file"` and it can be omitted from import
      * specifiers.
+     *
+     * In `Bun.build`, `onResolve` compares this string with the namespace of
+     * the module that has the import. Without a `namespace`, the callback runs
+     * for an import from a module in any namespace.
      */
     namespace?: string;
   }
@@ -7328,6 +7332,16 @@ declare module "bun" {
      * The loader to use for this file
      */
     loader?: Loader;
+    /**
+     * The directory that imports in `contents` resolve from. A relative path is
+     * relative to `process.cwd()`.
+     *
+     * Set it for a module that is not a file on disk. The imports of a file
+     * resolve from the directory of the file by default.
+     *
+     * Only `Bun.build` and the dev server use it. `Bun.plugin` ignores it.
+     */
+    resolveDir?: string | undefined;
     /**
      * Passed to the `onResolve` callbacks for the imports of this module
      */

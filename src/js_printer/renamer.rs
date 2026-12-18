@@ -411,6 +411,9 @@ impl MinifyRenamer {
                     }
                     symbol::SlotNamespace::PrivateName => {
                         name_buf.insert(0, b'#');
+                        // In `class { #a; f() { eval(""); return class { accessor x } } }`, the eval keeps the name
+                        // `#a`. If the storage of `x` got it too, it would hide the outer `#a` in the inner class.
+                        // esbuild has no such check, and its output throws when the inner class reads the outer `#a`.
                         while self.reserved_names.contains_key(name_buf.as_slice()) {
                             name_minifier.number_to_minified_name(&mut name_buf, next_name);
                             next_name += 1;

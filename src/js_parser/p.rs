@@ -637,6 +637,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// the class's own binding, which throws as the immutable binding does.
     pub(crate) decorated_class_names: List<'a, (Ref, Ref)>,
     pub(crate) super_ctor: Option<crate::lower::lower_class::SuperCtor>,
+    /// The last `super` parsed so far. At the end of `#m() { super.x }` it is past the start of that method,
+    /// which is how the method gets `ContainsSuper`. Backtracking restores it, or a later method's would count.
     pub(crate) last_super_loc: bun_ast::Loc,
 
     // When bundling, hoisted top-level local variables declared with "var" in

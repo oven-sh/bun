@@ -1260,6 +1260,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         hint: &[u8],
         fn_ref: Ref,
     ) -> Expr {
+        // A decorator can rebuild `function() {}` with `new Function("return " + fn)`, as with esbuild, tsc and
+        // Bun 1.4.5. `"@#m"() {}` is a syntax error there, so it is only for a `super`, which needs a method.
+        // A direct eval can hide one: `eval("super.x")`.
         let method = if let Some(value) = prop.value
             && let ExprData::EFunction(function) = value.data
             && !function.func.flags.contains(Flags::Function::ContainsSuper)

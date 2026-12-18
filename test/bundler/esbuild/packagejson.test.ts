@@ -864,8 +864,11 @@ describe("bundler", () => {
     ["ScopedBesideFileKey", "@scope/pkg/crypto", { crypto: false, "./crypto.js": "./web.js" }, "web"],
     ["ScopedBesideFileKeyWithoutDot", "@scope/pkg/crypto", { crypto: false, "crypto.js": "./web.js" }, "web"],
     ["BesideKeyOfAnotherFile", "pkg/crypto", { crypto: false, "./crypto.mjs": "./web.js" }, "crypto"],
+    ["BesidePathKey", "pkg/crypto", { crypto: false, "./crypto": "./web.js" }, ""],
+    ["FolderBesidePathKey", "pkg/fs", { fs: false, "./fs": "./web.js" }, ""],
+    ["BesideDisabledPathKey", "pkg/crypto", { crypto: "./web.js", "./crypto": false }, "web"],
     ["BesideEqualPathKey", "pkg/crypto", { crypto: "./web.js", "./crypto": "./web.js" }, "web"],
-    ["BesideIndexKey", "pkg/fs", { fs: false, "./fs": "./fs/index.js", "./fs/index.js": "./web.js" }, "web"],
+    ["BesideIndexKey", "pkg/fs", { fs: false, "./fs/index.js": "./web.js" }, "web"],
     ["BesideDisabledIndex", "pkg/fs", { fs: false, "./fs": "./fs/index.js", "./fs/index.js": false }, ""],
     ["UnlessItsFileIsDisabled", "pkg/crypto", { crypto: "./web.js", "./crypto.js": false }, "web"],
   ] as const) {

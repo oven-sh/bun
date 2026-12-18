@@ -139,14 +139,15 @@ impl Resolver<'_> {
             return Some(remapped);
         }
 
-        let of_path = browser_map.get(&[b"./", path].concat()[..]);
         let of_file = (self.load_as_file(abs_path, self.extension_order))
             .and_then(|file| self.check_browser_map(dir, file.path, BrowserPathKind::AbsolutePath));
         match of_file {
             Some(Remapped::To { .. }) => of_file,
             // What replaces the module stands in for a disabled file.
             Some(Remapped::Disabled) => Some(remapped),
-            None => (of_path == browser_map.get(path)).then_some(remapped),
+            None => browser_map
+                .get(&[b"./", path].concat()[..])
+                .map(|_| remapped),
         }
     }
 }

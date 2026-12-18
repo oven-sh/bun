@@ -1204,7 +1204,9 @@ impl<'a> Transpiler<'a> {
                     return None;
                 }
             };
-            if let Some(opened_file) = this_parse.opened_file
+            // Windows may refuse to put another file in the place of one that is open, and watches by path.
+            if !cfg!(windows)
+                && let Some(opened_file) = this_parse.opened_file
                 && let Some(bun_sys::MaybeOwnedFile::Owned(file)) = entry.file
             {
                 *opened_file = Some(file);

@@ -1863,6 +1863,61 @@ catalogs:
       error: () =>
         `error: "no-deps" is in several dependency groups of "berry-reject": yarn uses "^1.0.0" for all, but yarn.lock version does not satisfy "^2.0.0"`,
     },
+    {
+      // Bun reads a catalog's path from the root, so it cannot keep a folder that is relative to the workspace. A
+      // catalog plugin for Yarn before 4.10 leaves the range with the workspace that uses it.
+      name: "a catalog's file: range that yarn.lock has relative to a workspace",
+      manifest: { workspaces: ["packages/*"] },
+      files: () => ({
+        ".yarnrc.yml": `catalogs:\n  local:\n    my-file: "file:./rules"\n`,
+        "packages/a/package.json": JSON.stringify({ name: "a", dependencies: { "my-file": "catalog:local" } }),
+        "rules/package.json": JSON.stringify({ name: "my-file", version: "1.0.0" }),
+        "packages/a/rules/package.json": JSON.stringify({ name: "my-file", version: "2.0.0" }),
+      }),
+      lock: () =>
+        yarnLock({
+          "a@workspace:packages/a": [
+            `resolution: "a@workspace:packages/a"`,
+            `dependencies:`,
+            `  my-file: "catalog:local"`,
+          ],
+          "berry-reject@workspace:.": [`resolution: "berry-reject@workspace:."`],
+          "my-file@file:./rules::locator=a%40workspace%3Apackages%2Fa": [
+            `version: 2.0.0`,
+            `resolution: "my-file@file:./rules#./rules::hash=941b46&locator=a%40workspace%3Apackages%2Fa"`,
+          ],
+        }),
+      error: () => `error: yarn.lock missing "my-file@catalog:local", a dependency of "a"`,
+    },
+    {
+      // Bun reads `catalog:` in the root and in a workspace only.
+      name: "catalog: in the dependencies of a file: folder",
+      manifest: { dependencies: { folder: "file:./folder" } },
+      files: () => ({
+        ".yarnrc.yml": `catalog:\n  inner: "file:./inner"\n`,
+        "folder/package.json": JSON.stringify({
+          name: "folder",
+          version: "1.0.0",
+          dependencies: { inner: "catalog:" },
+        }),
+        "inner/package.json": JSON.stringify({ name: "inner", version: "1.0.0" }),
+      }),
+      lock: () =>
+        yarnLock({
+          "berry-reject@workspace:.": rootEntry([`  folder: "file:./folder"`]),
+          "folder@file:./folder::locator=berry-reject%40workspace%3A.": [
+            `version: 1.0.0`,
+            `resolution: "folder@file:./folder#./folder::hash=5b8e21&locator=berry-reject%40workspace%3A."`,
+            `dependencies:`,
+            `  inner: "catalog:"`,
+          ],
+          "inner@file:./inner::locator=berry-reject%40workspace%3A.": [
+            `version: 1.0.0`,
+            `resolution: "inner@file:./inner#./inner::hash=7c9d10&locator=berry-reject%40workspace%3A."`,
+          ],
+        }),
+      error: () => `error: yarn.lock missing "inner@catalog:", a dependency of "folder"`,
+    },
   ];
   for (const { name, manifest, files, lock, error } of rejected) {
     test.concurrent(`not migrated: ${name}`, async () => {
@@ -2289,85 +2344,6 @@ catalog:
     expect(exitCode).toBe(0);
 
     await expectFrozenInstall(dir);
-  });
-
-  // Bun reads a catalog's path from the root, so it cannot keep a folder that is relative to the workspace. A
-  // catalog plugin for Yarn before 4.10 leaves the range with the workspace that uses it.
-  test.concurrent("not migrated: a catalog's file: range that yarn.lock has relative to a workspace", async () => {
-    const { packageDir: dir } = await testRegistry.createTestDir({
-      bunfigOpts: { linker: "hoisted" },
-      files: {
-        "package.json": JSON.stringify({ name: "berry-catalog-owner", workspaces: ["packages/*"] }),
-        "packages/a/package.json": JSON.stringify({
-          name: "a",
-          version: "1.0.0",
-          dependencies: { "my-file": "catalog:local" },
-        }),
-        "rules/package.json": JSON.stringify({ name: "my-file", version: "1.0.0" }),
-        "packages/a/rules/package.json": JSON.stringify({ name: "my-file", version: "2.0.0" }),
-        ".yarnrc.yml": `nodeLinker: node-modules\ncatalogs:\n  local:\n    my-file: "file:./rules"\n`,
-        "yarn.lock": yarnLock({
-          "a@workspace:packages/a": [
-            `resolution: "a@workspace:packages/a"`,
-            `dependencies:`,
-            `  my-file: "catalog:local"`,
-          ],
-          "berry-catalog-owner@workspace:.": [`resolution: "berry-catalog-owner@workspace:."`],
-          "my-file@file:./rules::locator=a%40workspace%3Apackages%2Fa": [
-            `version: 2.0.0`,
-            `resolution: "my-file@file:./rules#./rules::hash=941b46&locator=a%40workspace%3Apackages%2Fa"`,
-          ],
-        }),
-      },
-    });
-
-    const { stderr, exitCode } = await run(dir, "pm", "migrate");
-    expect(stderr).toContain(`error: yarn.lock missing "my-file@catalog:local", a dependency of "a"`);
-    expect(stderr).not.toContain("migrated lockfile from yarn.lock");
-    expect(existsSync(join(dir, "bun.lock"))).toBeFalse();
-    expect(exitCode).toBe(1);
-  });
-
-  // Bun reads `catalog:` in the root and in a workspace only, so such a dependency of a folder stays without an entry.
-  test.concurrent("not migrated: catalog: in the dependencies of a file: folder", async () => {
-    const root = "berry-catalog-folder%40workspace%3A.";
-    const manifest = JSON.stringify({ name: "berry-catalog-folder", dependencies: { folder: "file:./folder" } });
-    const { packageDir: dir } = await testRegistry.createTestDir({
-      bunfigOpts: { linker: "hoisted" },
-      files: {
-        "package.json": manifest,
-        "folder/package.json": JSON.stringify({
-          name: "folder",
-          version: "1.0.0",
-          dependencies: { inner: "catalog:" },
-        }),
-        "inner/package.json": JSON.stringify({ name: "inner", version: "1.0.0" }),
-        ".yarnrc.yml": `nodeLinker: node-modules\ncatalog:\n  inner: "file:./inner"\n`,
-        "yarn.lock": yarnLock({
-          "berry-catalog-folder@workspace:.": [
-            `resolution: "berry-catalog-folder@workspace:."`,
-            `dependencies:`,
-            `  folder: "file:./folder"`,
-          ],
-          [`folder@file:./folder::locator=${root}`]: [
-            `version: 1.0.0`,
-            `resolution: "folder@file:./folder#./folder::hash=5b8e21&locator=${root}"`,
-            `dependencies:`,
-            `  inner: "catalog:"`,
-          ],
-          [`inner@file:./inner::locator=${root}`]: [
-            `version: 1.0.0`,
-            `resolution: "inner@file:./inner#./inner::hash=7c9d10&locator=${root}"`,
-          ],
-        }),
-      },
-    });
-
-    const { stderr, exitCode } = await run(dir, "pm", "migrate");
-    expect(stderr).toContain(`error: yarn.lock missing "inner@catalog:", a dependency of "folder"`);
-    expect(await Bun.file(join(dir, "package.json")).text()).toBe(manifest);
-    expect(existsSync(join(dir, "bun.lock"))).toBeFalse();
-    expect(exitCode).toBe(1);
   });
 
   test.concurrent("resolutions: a parent is matched by its locked version, and the first rule wins", async () => {

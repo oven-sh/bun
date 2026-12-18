@@ -571,3 +571,46 @@ test.skipIf(isWindows)("responds to a framework request queued behind the reload
   expect(stdout, stderr).toBe("index\nafter\nafter\n");
   expect(exitCode).toBe(0);
 });
+
+test.concurrent("the pluginData of a route's build is released while other builds wait", async () => {
+  const pages = Array.from({ length: 8 }, (_, i) => `${i}.html`);
+  using dir = tempDir("serve-plugins-overlap", {
+    ...Object.fromEntries(pages.map(page => [page, `<script type="module" src="./page.js"></script>`])),
+    "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]`,
+    "page.js": ``,
+    "plugin.ts": `
+      const returned = [];
+      export default {
+        name: "a",
+        setup(build) {
+          build.onLoad({ filter: /page\\.js$/ }, () => {
+            const pluginData = { count: returned.length + 1 };
+            returned.push(new WeakRef(pluginData));
+            return { contents: 'import "next"', pluginData };
+          });
+          build.onResolve({ filter: /^next$/ }, async ({ pluginData }) => {
+            await new Promise(setImmediate);
+            if (pluginData.count === ${pages.length}) {
+              Bun.gc(true);
+              console.log(returned.filter(it => it.deref()).length < returned.length / 2);
+            }
+            return { external: true };
+          });
+        },
+      };
+    `,
+    "server.ts": `
+      const routes = {};
+      for (const page of ${JSON.stringify(pages)}) routes["/" + page] = (await import("./" + page)).default;
+      using server = Bun.serve({ port: 0, development: { hmr: false }, routes });
+      const responses = await Promise.all(Object.keys(routes).map(path => fetch(new URL(path, server.url))));
+      console.log(responses.every(it => it.ok));
+    `,
+  });
+
+  await using proc = Bun.spawn({ cmd: [bunExe(), "server.ts"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+  expect(stdout, stderr).toBe("true\ntrue\n");
+  expect(exitCode).toBe(0);
+});

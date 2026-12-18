@@ -72,6 +72,7 @@ struct Settings {
     uint32_t table_count;
     uint32_t landmark_bits;
     uint32_t seam_bits;
+    uint32_t prepared_bits;
     uint32_t radius;
     uint32_t few_matches;
     uint32_t repeat_gain;
@@ -101,6 +102,8 @@ struct Input {
 };
 
 struct Memory {
+    // Only has the dictionary, so the stream cannot crowd that out. It stays in place when the others change.
+    uint32_t* prepared;
     uint32_t* landmarks;
     // And then what `Join` keeps in `tried`.
     uint32_t* seams;
@@ -142,7 +145,9 @@ struct State {
     uint8_t is_barren, leniency, had_contexts, repeats_after;
     int32_t literal_cost, settled_bits;
     uint32_t favorite, trust, word_credit, stride, indexed;
-    uint16_t kind, table_bits;
+    // Whether the dictionary has been of little use, so that few positions are looked up in it.
+    uint8_t skims;
+    uint8_t is_prepared, kind, table_bits;
     alignas(16) uint32_t last[4];
     // Before and after `settled`.
     Counts counts[2];
@@ -174,6 +179,10 @@ struct alignas(64) ParseScratch {
                     uint32_t equal_before[kWalkers * kRounds];
                     uint16_t probes[kWalkers * kRounds], reaches[kWalkers * kRounds];
                 };
+                struct {
+                    // The first two start at `kFirstNode`.
+                    int32_t picks[kChunk / 2 + 48], steps[kChunk / 2 + 48], here[kChunk / 2 + 48], there[kChunk / 2 + 48];
+                };
             };
         };
         struct {
@@ -185,10 +194,6 @@ struct alignas(64) ParseScratch {
         };
         struct {
             uint32_t keys[kNodes], results[kMaxWords + 16], around[4 * (kMaxWords + 16)], stops[kMaxWords + 16];
-        };
-        struct {
-            // The first two start at `kFirstNode`.
-            int32_t picks[kChunk / 2 + 48], steps[kChunk / 2 + 48], here[kChunk / 2 + 48], there[kChunk / 2 + 48];
         };
         struct {
             uint32_t inserts[kPath], recent[4 * kPath];
@@ -556,6 +561,19 @@ static HWY_INLINE VU32 ShiftUp(VU32 v, VU32 bits)
 // A dictionary is past the window.
 static HWY_INLINE uint32_t Reach(const Settings& settings, const Input& input) { return input.dictionary_end ? INT32_MAX : settings.max_backward; }
 
+// Whether the stream starts where the dictionary ends, which is until the window moves.
+static HWY_INLINE bool FollowsDictionary(const Input& input) { return input.dictionary_end && !(input.base + input.dictionary_end); }
+
+// Of positions in the stream. After a move, what points into the dictionary is meant for what has been dropped.
+static HWY_INLINE uint32_t PositionReach(const Settings& settings, const Input& input) { return FollowsDictionary(input) ? INT32_MAX : settings.max_backward; }
+
+// Whether the window is full, so that a copy from the dictionary cannot go on in the stream, and its distance cannot be repeated.
+static HWY_INLINE bool IsApart(const Settings& settings, const Input& input, size_t end) { return input.dictionary_end && input.base + end + input.stream_offset > settings.max_backward; }
+
+static HWY_INLINE size_t Repeatable(const Settings& settings, const Input& input, bool is_apart, size_t at) { return is_apart ? std::min<size_t>(settings.max_backward, at - input.dictionary_end) : Reach(settings, input); }
+
+static HWY_INLINE size_t StreamStart(const Input& input) { return std::max(input.origin, input.dictionary_end); }
+
 // Which of the last eight bytes to hash, for three and more.
 constexpr uint32_t kLast[] = { 0x07060705, 0x07060504, 0x07060504, 0x07060504, 0x07060504, 0x07060504 };
 constexpr uint32_t kRest[] = { 0x06070506, 0x06070405, 0x06070503, 0x05070302, 0x03020701, 0x03020100 };
@@ -677,7 +695,7 @@ static HWY_NOINLINE void Index(const Settings& settings, const Memory& memory, c
             for (size_t t = 0; t < kTables; ++t)
                 pairs[t][i - lane + lane % 2 + lane / 4 * 2 + lane / 2 % 2 * (kLanes / 2)] = Spare(settings.table_bits[t]);
         }
-        const auto limit = hn::Set(d, std::min<size_t>(at + done + 1 - kSpan, Reach(settings, input)));
+        const auto limit = hn::Set(d, std::min<size_t>(at + done + 1 - kSpan, PositionReach(settings, input)));
         const auto look_up = [&](size_t i) HWY_ATTR __attribute__((always_inline)) {
             auto best = hn::Zero(d), any = hn::Zero(d);
             for (size_t t = 0; t < kTables; ++t) {
@@ -778,7 +796,7 @@ static HWY_NOINLINE void IndexSome(const Settings& settings, const Memory& memor
         }
     }
     const auto before = hn::Set(d, at - kSpan);
-    const auto max_backward = hn::Set(di, settings.max_backward), dictionary_last = hn::Set(di, input.dictionary_end - 1 - at);
+    const auto max_backward = hn::Set(di, settings.max_backward), dictionary_last = hn::Set(di, FollowsDictionary(input) ? input.dictionary_end - 1 - at : INT32_MIN);
     size_t found = 0;
     for (size_t i = 0; i < count; i += kLanes) {
         const uint32_t* halves = reinterpret_cast<const uint32_t*>(pairs + i);
@@ -860,7 +878,12 @@ struct Walkers {
     size_t rounds[kWalkers];
     State& state;
     ParseScratch& scratch;
+    // Relative to the chunk.
+    ptrdiff_t dictionary_end;
 };
+
+// How many bytes of the dictionary are left from `source` on. A huge number if it is not in there.
+static HWY_INLINE size_t Left(ptrdiff_t dictionary_end, ptrdiff_t source) { return source < dictionary_end ? dictionary_end - source : INT32_MAX; }
 
 // For a long match, or none at all. Returns where it ends.
 static HWY_NOINLINE __attribute__((preserve_most)) size_t GoFar(Walkers& all, size_t walker, size_t round, size_t at)
@@ -870,9 +893,10 @@ static HWY_NOINLINE __attribute__((preserve_most)) size_t GoFar(Walkers& all, si
     if (all.rounds[walker])
         return at + 1;
     if (const size_t distance = at - scratch.found[i]) {
-        at = std::max(at + 1, MatchEnd(all.chunk, at + 1 + kSpan, distance, all.limit));
-        if (distance > kFar && distance != all.state.favorite)
-            Continue(all.chunk, at, all.bounds[walker], all.state.favorite = distance, all.state.trust, scratch);
+        const size_t last = at + Left(all.dictionary_end, scratch.found[i]);
+        at = std::max(at + 1, MatchEnd(all.chunk, at + 1 + kSpan, distance, std::min(all.limit, last)));
+        if (distance > kFar && distance != all.state.favorite && at + kSpan <= last)
+            Continue(all.chunk, at, std::min(all.bounds[walker], last + 1 - kSpan), all.state.favorite = distance, all.state.trust, scratch);
         return at;
     }
     while (Zeros(scratch.valid + at + 1) == kSpan)
@@ -882,21 +906,27 @@ static HWY_NOINLINE __attribute__((preserve_most)) size_t GoFar(Walkers& all, si
     return at + 1;
 }
 
-// Follows a match to its end, takes the candidate that has the first byte after it, and so on.
-static HWY_NOINLINE void Walk(const uint8_t* chunk, size_t first, size_t length, size_t limit, size_t reach, State& state, ParseScratch& scratch, size_t (&rounds)[kWalkers])
+// Pads the candidates, too.
+static HWY_NOINLINE void PreferFavorite(const uint8_t* chunk, size_t first, size_t length, size_t reach, ptrdiff_t dictionary_end, State& state, ParseScratch& scratch)
 {
     for (size_t i = length; i < length + 64; i += kLanes)
         hn::StoreU(hn::Iota(DI32(), i), DI32(), scratch.sources + i);
     memset(scratch.valid + length, 0xFF, 128);
-    Walkers all { chunk, limit, {}, {}, state, scratch };
+    const size_t left = Left(dictionary_end, -ptrdiff_t { state.favorite });
+    for (size_t i = first; state.favorite - 1 < reach && i < length && i + kSpan <= left; i += 256)
+        Continue(chunk, i, std::min({ i + 256, length, left + 1 - kSpan }), state.favorite, state.trust, scratch);
+}
+
+// Follows a match to its end, takes the candidate that has the first byte after it, and so on.
+static HWY_NOINLINE void Walk(const uint8_t* chunk, size_t first, size_t length, size_t limit, ptrdiff_t dictionary_end, State& state, ParseScratch& scratch, size_t (&rounds)[kWalkers])
+{
+    Walkers all { chunk, limit, {}, {}, state, scratch, dictionary_end };
     size_t at[kWalkers];
     HWY_UNROLL(8)
     for (size_t w = 0; w < kWalkers; ++w) {
         at[w] = first + (length - first) * w / kWalkers;
         all.bounds[w] = first + (length - first) * (w + 1) / kWalkers;
     }
-    for (size_t i = first; state.favorite - 1 < reach && i < length; i += 256)
-        Continue(chunk, i, std::min(i + 256, length), state.favorite, state.trust, scratch);
     for (size_t round = 0, busy = kWalkers; busy;) {
         uint16_t *const probes = Opaque(scratch.probes + round), *const reaches = Opaque(scratch.reaches + round);
         int32_t* const found = Opaque(scratch.found + round);
@@ -939,7 +969,7 @@ static HWY_NOINLINE __attribute__((preserve_most)) size_t GoFarInList(Walkers& a
     if (all.rounds[walker])
         return k + 1;
     ParseScratch& scratch = all.scratch;
-    const size_t at = scratch.starts[k], end = std::max(at + 1, MatchEnd(all.chunk, at + 1 + kSpan, at - scratch.sources[k], all.limit));
+    const size_t at = scratch.starts[k], end = std::max(at + 1, MatchEnd(all.chunk, at + 1 + kSpan, at - scratch.sources[k], std::min(all.limit, at + Left(all.dictionary_end, scratch.sources[k]))));
     scratch.reaches[walker * kRounds + round] = end;
     if (at - scratch.sources[k] > kFar && !all.state.trust)
         all.state.favorite = at - scratch.sources[k];
@@ -948,12 +978,12 @@ static HWY_NOINLINE __attribute__((preserve_most)) size_t GoFarInList(Walkers& a
     return k + Below(scratch.starts + k, end);
 }
 
-static HWY_NOINLINE void WalkList(const uint8_t* chunk, size_t first, size_t limit, State& state, ParseScratch& scratch, size_t (&rounds)[kWalkers])
+static HWY_NOINLINE void WalkList(const uint8_t* chunk, size_t first, size_t limit, ptrdiff_t dictionary_end, State& state, ParseScratch& scratch, size_t (&rounds)[kWalkers])
 {
     const int16_t* const positions = scratch.starts;
     const size_t count = scratch.listed;
     std::fill_n(scratch.starts + count, 32, INT16_MAX);
-    Walkers all { chunk, limit, {}, {}, state, scratch };
+    Walkers all { chunk, limit, {}, {}, state, scratch, dictionary_end };
     size_t skipped = 0, at[kWalkers];
     while (static_cast<size_t>(positions[skipped]) < first)
         ++skipped;
@@ -1281,10 +1311,10 @@ static HWY_NOINLINE size_t TryRuns(const uint8_t* chunk, uint32_t base, size_t c
 }
 
 // Keeps those within reach, unless they just go on with the match before.
-static HWY_NOINLINE size_t Filter(const Settings& settings, size_t at, size_t length, uint32_t base, uint32_t gram, size_t count, ParseScratch& scratch)
+static HWY_NOINLINE size_t Filter(const Settings& settings, const Input& input, size_t at, size_t length, uint32_t base, uint32_t gram, size_t count, ParseScratch& scratch)
 {
     const DI32 d;
-    const int32_t reach = std::min(at - kBack, settings.max_backward - kChunk - kSpan);
+    const int32_t reach = std::min(at - kBack, Reach(settings, input) - kChunk - kSpan);
     scratch.picks[kFirstNode - 1] = scratch.steps[kFirstNode - 1] = 0;
     hn::StoreU(hn::Zero(d), d, scratch.steps + kFirstNode + count);
     int32_t* out = Opaque(scratch.here);
@@ -1346,8 +1376,8 @@ static HWY_NOINLINE void Compare(const uint8_t* chunk, size_t count, ParseScratc
 #endif
 }
 
-// Makes matches of them. Returns the index after the last one.
-static HWY_NOINLINE size_t Measure(const uint8_t* chunk, size_t count, size_t limit, ParseScratch& scratch)
+// Makes matches of them. Returns the index after the last one. Long ones do not copy from `sources_end` on.
+static HWY_NOINLINE size_t Measure(const uint8_t* chunk, size_t count, size_t limit, ptrdiff_t sources_end, ParseScratch& scratch)
 {
     Compare(chunk, count, scratch);
     const DI16 d;
@@ -1379,7 +1409,10 @@ static HWY_NOINLINE size_t Measure(const uint8_t* chunk, size_t count, size_t li
             }
             // No byte is compared again and again.
             starts[i] = __builtin_unpredictable(known + 64 < covered) ? covered : starts[i];
-            ends[i] = covered = MatchEnd(chunk, std::max(known + 64, covered), last = distances[i], limit);
+            last = distances[i];
+            const size_t end = MatchEnd(chunk, std::max(known + 64, covered), last, std::min<size_t>(limit, sources_end + last));
+            ends[i] = end;
+            covered = std::max(covered, end);
         }
     }
     return kFirstNode + count;
@@ -1795,14 +1828,16 @@ static HWY_NOINLINE size_t Repeat(const Settings& settings, const Input& input, 
     const uint8_t* const bytes = input.bytes;
     size_t at = state.now.covered, count = kPathStart, tried = to - from, used = 0;
     const auto within_reach = [](Recent any, size_t reach) { return Recent { any.last <= reach ? any.last : 0, any.second <= reach ? any.second : 0 }; };
-    Recent recent = within_reach({ state.last[0], state.last[1] }, std::min<size_t>(Reach(settings, input), at - input.origin));
+    const bool is_apart = IsApart(settings, input, stop);
+    Recent recent = within_reach({ state.last[0], state.last[1] }, std::min<size_t>(Repeatable(settings, input, is_apart, at), at - input.origin));
     const auto fill = [&](size_t end, size_t least) HWY_ATTR {
+        recent = within_reach(recent, Repeatable(settings, input, is_apart, at));
         at = std::max(at, std::min(begin, end + 1) - kSpan);
         tried += (end - at) / 8;
         used -= count;
         used += count = FillGap(input, at, end, least, recent, out, count, state);
     };
-    state.stride = std::min(state.stride, Reach(settings, input));
+    state.stride = std::min(state.stride, is_apart ? settings.max_backward : Reach(settings, input));
     size_t strides = 0;
     for (size_t i = 1; i < 16; i += 2) {
         const uint32_t matches = Matches(input, begin + (stop - begin) * i / 16, state.stride);
@@ -1815,7 +1850,7 @@ static HWY_NOINLINE size_t Repeat(const Settings& settings, const Input& input, 
     for (const size_t first = from; from < to; ++from) {
         size_t start = std::max<size_t>(path.starts[from], at), end = path.ends[from], distance = path.distances[from];
         const uint32_t within = (uint64_t { 1 } << std::min(end - start, kSpan)) - 1;
-        if (has_stride && start >= begin && end - start < 10 && __builtin_popcount(~Matches(input, start - 1, state.stride) >> 1 & within) <= 2) {
+        if (has_stride && start >= begin && end - start < (state.is_prepared && start < input.dictionary_end + distance && distance != recent.last ? 24 : 10) && __builtin_popcount(~Matches(input, start - 1, state.stride) >> 1 & within) <= 2) {
             recent = { state.stride, distance };
             continue;
         }
@@ -1825,6 +1860,7 @@ static HWY_NOINLINE size_t Repeat(const Settings& settings, const Input& input, 
             recent.Add(state.stride);
             recent = within_reach(recent, at - input.origin);
         }
+        recent = within_reach(recent, Repeatable(settings, input, is_apart, at));
         const size_t gap = start - at, last = recent.last, second = recent.second;
         const uint32_t equal = Equal(bytes + at, bytes + at - last), other = Equal(bytes + at, bytes + at - second), inside = (1u << gap) - 1;
         const uint32_t some = equal & inside, more = other & inside & others;
@@ -1866,6 +1902,13 @@ static HWY_NOINLINE size_t Repeat(const Settings& settings, const Input& input, 
     return count;
 }
 
+// How far `match` can be extended.
+static HWY_INLINE size_t Limit(const Input& input, const Match& match, size_t end)
+{
+    const size_t middle = input.dictionary_end + match.distance;
+    return match.start < middle ? std::min(middle, end) : end;
+}
+
 // How many bytes to skip until `distance` matches again.
 static HWY_INLINE size_t Pause(const uint8_t* at, size_t distance)
 {
@@ -1889,7 +1932,7 @@ static HWY_NOINLINE size_t Join(const Settings& settings, const Memory& memory, 
     const auto cost = [&](uint32_t distance, const uint32_t* a, const uint32_t* b) -> int32_t { return distance == *a ? kRepeated : distance == *b ? 36
                                                                                                                                                    : 40 + 4 * Log2(distance | 1); };
     const auto hash = [&](size_t at) { return Read<uint64_t>(bytes + at - 8) * 0x9E3779B97F4A7C15 + Read<uint64_t>(bytes + at) * 0xC2B2AE3D27D4EB4F; };
-    const size_t lowest = std::max<size_t>(state.now.covered, input.origin + kSpan);
+    const size_t origin = StreamStart(input), lowest = std::max<size_t>(state.now.covered, origin + kSpan);
     size_t count = kPathStart, next = from;
     const int32_t toll = std::min<size_t>(settings.join_toll, 2 + (to - from) / (settings.radius ? 144 / (settings.join_toll | 1) + 1 : 24));
     // What it has saved, and an allowance, less the effort. The first time, there is little to find.
@@ -1898,7 +1941,7 @@ static HWY_NOINLINE size_t Join(const Settings& settings, const Memory& memory, 
     out.ends[count - 1] = state.now.covered;
     out.distances[0] = path.distances[from - 2] = state.last[1], out.distances[1] = path.distances[from - 1] = state.last[0];
     if (credit >= 0)
-        path.ends[to - 1] = MatchEnd(bytes, path.ends[to - 1], path.distances[to - 1], stop);
+        path.ends[to - 1] = MatchEnd(bytes, path.ends[to - 1], path.distances[to - 1], std::max<size_t>(path.ends[to - 1], Limit(input, { path.starts[to - 1], path.ends[to - 1], path.distances[to - 1] }, stop)));
     path.distances[to] = 0;
     while (next < to && credit >= 0) {
         out.starts[count] = std::max(path.starts[next], out.ends[count - 1]);
@@ -1916,7 +1959,7 @@ static HWY_NOINLINE size_t Join(const Settings& settings, const Memory& memory, 
             uint32_t moved = distance;
             for (size_t i = kLatest; i < 16 && (std::swap(tried[i], moved), moved != distance); ++i) {
             }
-            const size_t reach = std::min<size_t>(at - input.origin - kSpan, settings.max_backward);
+            const size_t reach = std::min<size_t>(at - origin - kSpan, settings.max_backward);
             const size_t early = std::min(std::max<size_t>(out.starts[count - 1] + 1, at - kSpan), at - 2), late = next < to ? path.ends[next] - 5 : at;
             const auto same = [&](size_t i, size_t other) { return Read<uint32_t>(bytes + i) == Read<uint32_t>(bytes + i - other); };
             uint32_t good = (distance - 1 < reach && Pause(bytes + at, distance) < 8) << kLatest;
@@ -1932,7 +1975,7 @@ static HWY_NOINLINE size_t Join(const Settings& settings, const Memory& memory, 
                 const uint32_t other = tried[__builtin_ctz(good)];
                 if (other == path.distances[next] || !(same(early, other) | same(late, other)))
                     continue;
-                const size_t floor = std::max(lowest, input.origin + other + kSpan);
+                const size_t floor = std::max(lowest, origin + other + kSpan);
                 size_t start = at, before = count, after = next, end = at;
                 int32_t gain = 0;
                 if (other != distance) {
@@ -2333,13 +2376,13 @@ static HWY_NOINLINE void Settle(const Settings& settings, const Memory& memory, 
 
 static HWY_NOINLINE void DropWhatLeftTheWindow(const Settings& settings, const Input& input, size_t at, size_t length, State& state, ParseScratch& scratch)
 {
-    const int32_t end = input.dictionary_end - at, reach = settings.max_backward;
-    for (int32_t i = 0; i < static_cast<int32_t>(length); ++i) {
+    const int32_t end = input.dictionary_end - at, reach = settings.max_backward, count = FollowsDictionary(input) ? length : 0;
+    for (int32_t i = 0; i < count; ++i) {
         const bool has_left = (scratch.sources[i] >= end) & (i - scratch.sources[i] > reach);
         scratch.sources[i] = has_left ? i : scratch.sources[i];
         scratch.valid[i] = has_left ? 0 : scratch.valid[i];
     }
-    if (state.favorite > settings.max_backward && input.dictionary_end + state.favorite < at)
+    if (state.favorite > settings.max_backward && input.dictionary_end + state.favorite <= at)
         state.favorite = state.trust = 0;
 }
 
@@ -2362,18 +2405,11 @@ static HWY_NOINLINE size_t SplitAtDictionaryEnd(const Settings& settings, const 
     return count;
 }
 
-// How far `match` can be extended.
-static HWY_INLINE size_t Limit(const Input& input, const Match& match, size_t end)
-{
-    const size_t middle = input.dictionary_end + match.distance;
-    return match.start < middle ? std::min(middle, end) : end;
-}
-
 // One position in 2048 or so, or more if there are none, which is remembered for much longer than the others.
 static HWY_NOINLINE void FindLandmarks(const Settings& settings, const Memory& memory, const Input& input, size_t at, size_t length, State& state)
 {
     const DU8 d;
-    const size_t reach = std::min<size_t>(at - kSpan, Reach(settings, input));
+    const size_t reach = std::min<size_t>(at - kSpan, PositionReach(settings, input));
     const auto mask = hn::Set(d, 7 >> state.leniency);
     size_t count = 0;
     const auto mixed = [&](size_t i) HWY_ATTR {
@@ -2449,12 +2485,144 @@ static HWY_INLINE void IndexAll(const Settings& settings, const Memory& memory, 
             }
         }
         state.is_plain = count * 5 < length && !is_barren;
-        scratch.listed = Filter(settings, at, length, base, settings.grams[0], state.is_plain ? TryRuns(input.bytes + at, base, count, scratch) : count, scratch);
+        scratch.listed = Filter(settings, input, at, length, base, settings.grams[0], state.is_plain ? TryRuns(input.bytes + at, base, count, scratch) : count, scratch);
         return;
     }
     using Function = decltype(&Index<1>);
     static constexpr Function kDense[] = { Index<1>, Index<2>, Index<3> };
     (is_barren ? IndexSome : kDense[settings.table_count - 1])(settings, memory, input, at, length, state, scratch);
+}
+
+struct Prepared {
+    static constexpr uint32_t kGram = 8;
+    static constexpr int32_t kShortest = 12;
+
+    const uint8_t* bytes;
+    uint32_t* table;
+    uint32_t shift, above_offsets;
+
+    HWY_INLINE Prepared(const Settings& settings, const Memory& memory, const Input& input)
+        : bytes(input.bytes)
+        , table(memory.prepared)
+        , shift(32 - settings.prepared_bits)
+        , above_offsets(~1u << Log2(input.dictionary_end))
+    {
+    }
+
+    // For the bytes at `position`. The tag tells them from others with the same slot.
+    HWY_INLINE std::pair<uint32_t*, uint32_t> SlotAndTag(uint32_t position) const
+    {
+        const uint64_t hash = Read<uint64_t>(bytes + position) * Factor(kGram);
+        return { table + (hash >> 32 >> shift), hash >> shift & above_offsets };
+    }
+};
+
+static HWY_NOINLINE void Prepare(const Settings& settings, const Memory& memory, const Input& input, size_t at, size_t length, ParseScratch& scratch)
+{
+    const Prepared prepared(settings, memory, input);
+    const size_t count = Pick<1>(input.bytes + at, at, length, scratch);
+    for (size_t i = kFirstNode; i < kFirstNode + count; ++i) {
+        const uint32_t position = scratch.picks[i];
+        const auto [slot, tag] = prepared.SlotAndTag(position);
+        *slot = tag | position;
+    }
+}
+
+// Finds matches in the dictionary. Returns the index after the last one.
+static HWY_NOINLINE size_t LookUpPrepared(const Settings& settings, const Memory& memory, const Input& input, size_t at, size_t length, size_t limit, bool skims, ParseScratch& scratch)
+{
+    const Prepared prepared(settings, memory, input);
+    const uint32_t base = at, dictionary_end = input.dictionary_end;
+    const size_t picked = (skims ? Pick<7> : Pick<1>)(input.bytes + at, base, length, scratch);
+    std::fill_n(scratch.picks + kFirstNode + picked, 8, base);
+    for (size_t i = kFirstNode; i < kFirstNode + picked; ++i) {
+        const uint32_t position = scratch.picks[i];
+        const auto [slot, tag] = prepared.SlotAndTag(position);
+        const uint32_t source = *slot ^ tag;
+        scratch.steps[i] = __builtin_unpredictable(source < dictionary_end) ? source - position : 0;
+    }
+    const int32_t sources_end = dictionary_end - base;
+    const size_t count = Measure(input.bytes + at, Filter(settings, input, at, length, base, Prepared::kGram, picked, scratch), limit, sources_end, scratch);
+    size_t kept = kFirstNode;
+    for (size_t i = kFirstNode; i < count; ++i) {
+        const int32_t start = scratch.starts[i], end = std::min<int32_t>(scratch.ends[i], sources_end + scratch.distances[i]);
+        scratch.starts[kept] = start;
+        scratch.ends[kept] = end;
+        scratch.distances[kept] = scratch.distances[i];
+        kept += end - start >= Prepared::kShortest;
+    }
+    return kept;
+}
+
+// How many bytes of the chunk they have.
+static HWY_INLINE int32_t Covered(size_t count, const ParseScratch& scratch)
+{
+    int32_t sum = 0, last = 0;
+    for (size_t i = kFirstNode; i < count; last = std::max<int32_t>(last, scratch.ends[i++]))
+        sum += std::max(scratch.ends[i] - std::max<int32_t>(scratch.starts[i], last), 0);
+    return sum;
+}
+
+// As in `Choose`.
+static HWY_INLINE int32_t CostOf(size_t distance) { return 33 + 4 * Log2(distance | 1); }
+
+// About what `Walk` and `Choose` spend on the bytes from `start` to `end`. It stops counting above `most`.
+static HWY_INLINE int32_t CostOfWalk(const uint8_t* chunk, ptrdiff_t start, ptrdiff_t end, ptrdiff_t length, size_t stop, ptrdiff_t dictionary_end, int32_t literal_cost, int32_t most, const ParseScratch& scratch)
+{
+    int32_t cost = 0;
+    ptrdiff_t at = start;
+    for (const ptrdiff_t last = std::min(end, length) - 1; at <= last && cost <= most;) {
+        const ptrdiff_t probe = std::min<ptrdiff_t>(at + Zeros(scratch.valid + at), last), source = scratch.sources[probe];
+        ptrdiff_t from = probe + 1, to = from;
+        if (scratch.valid[probe] && source != probe) {
+            from -= LeadingZeros(~Equal(chunk + from - kSpan, chunk + source + 1 - kSpan));
+            to = std::max<size_t>(to, MatchEnd(chunk, to, probe - source, std::min({ stop, static_cast<size_t>(end + 4), probe + Left(dictionary_end, source) })));
+        }
+        if (to < from + 3) {
+            cost += (probe + 1 - at) * literal_cost;
+            at = probe + 1;
+            continue;
+        }
+        cost = from <= start ? 0 : cost + std::max<ptrdiff_t>(from - at, 0) * literal_cost;
+        // Unless the bytes before or after need it anyway.
+        cost += from + 4 > start && to < end + 4 ? CostOf(probe - source) : 0;
+        at = to;
+    }
+    return cost > most ? cost : cost + std::clamp<ptrdiff_t>((end - at) * literal_cost, 0, most);
+}
+
+// Takes those that are clearly cheaper than what the other tables have. Returns whether that saves little.
+static HWY_NOINLINE bool PreferPrepared(const Settings& settings, const Memory& memory, const Input& input, size_t at, size_t length, size_t limit, size_t stop, int32_t literal_cost, bool skims, ParseScratch& scratch)
+{
+    const DI32 d;
+    const hn::Rebind<int8_t, DI32> d8;
+    const size_t count = LookUpPrepared(settings, memory, input, at, length, limit, skims, scratch);
+    const ptrdiff_t dictionary_end = input.dictionary_end - at;
+    size_t saved = 0;
+    ptrdiff_t covered = 0, credit = 8;
+    for (size_t k = kFirstNode; k < count; ++k) {
+        const ptrdiff_t start = scratch.starts[k], known = scratch.ends[k], end = std::min<ptrdiff_t>(known, length), distance = scratch.distances[k], within = distance + kSpan - at;
+        const ptrdiff_t from = std::max({ start, covered, within }), first = std::max<ptrdiff_t>(from, start + settings.grams[0] - 1);
+        const bool is_long = known - start >= static_cast<ptrdiff_t>(kAhead);
+        // If few are, it is enough to look at long ones, and where something is missing.
+        if (first >= end || (credit < 0 && !is_long && !(EqualTwice(scratch.valid + first, reinterpret_cast<const uint8_t*>(kNone.commands)) << (64 - (end - first)))))
+            continue;
+        const size_t whole = known < static_cast<ptrdiff_t>(limit) ? known : MatchEnd(input.bytes + at, limit, distance, std::min<size_t>(stop, dictionary_end + distance));
+        const int32_t most = CostOf(distance) + 32, cost = CostOfWalk(input.bytes + at, from, whole, length, stop, dictionary_end, literal_cost, most, scratch);
+        const bool is_cheaper = cost > most;
+        credit += is_cheaper ? 2 : -1;
+        covered = is_cheaper || is_long ? end : covered;
+        if (!is_cheaper)
+            continue;
+        saved += is_long ? 4 * (end - from) : cost - CostOf(distance);
+        for (ptrdiff_t i = first; i < end; i += kLanes) {
+            int8_t* const valid = reinterpret_cast<int8_t*>(scratch.valid + i);
+            const auto ours = hn::Iota(d, i) < hn::Set(d, end);
+            hn::StoreU(hn::IfThenElse(ours, hn::Iota(d, i - distance), hn::LoadU(d, scratch.sources + i)), d, scratch.sources + i);
+            hn::StoreU(hn::DemoteTo(d8, hn::VecFromMask(d, ours)) | hn::LoadU(d8, valid), d8, valid);
+        }
+    }
+    return saved * (skims ? 8 : 4) < length;
 }
 
 static HWY_INLINE Settings Adapt(Settings settings, const State& state)
@@ -2467,8 +2635,14 @@ static HWY_INLINE Settings Adapt(Settings settings, const State& state)
 
 static void BrotliQuickIndex(const Settings& settings, const Memory& memory, const Input& input, size_t at, size_t end, State& state, Scratch& scratch)
 {
-    for (; at < end && settings.shortcuts != 2; at += kChunk)
+    const bool prepares = settings.prepared_bits && !std::exchange(state.is_prepared, true);
+    if (prepares)
+        memset(memory.prepared, 0, 4 << settings.prepared_bits);
+    for (; at < end && settings.shortcuts != 2; at += kChunk) {
         IndexAll(Adapt(settings, state), memory, input, at, std::min(end - at, kChunk), false, state, scratch.parse);
+        if (prepares && at < input.dictionary_end)
+            Prepare(settings, memory, input, at, std::min({ end - at, input.dictionary_end - at, kChunk }), scratch.parse);
+    }
 }
 
 static HWY_INLINE size_t Matched(const Path& path, size_t from, size_t to)
@@ -2488,9 +2662,9 @@ static HWY_INLINE void EmitAll(const Settings& settings, const Memory& memory, c
         path.distances[from] = path.distances[from + 1];
     }
     for (size_t i = from, at = state.now.covered; input.dictionary_end && i < to; at = path.ends[i++]) {
-        const size_t position = std::max<size_t>(path.starts[i], at) - input.dictionary_end;
+        const size_t start = std::max<size_t>(path.starts[i], at), position = start - input.dictionary_end;
         if (path.distances[i] < kWord && path.distances[i] > position)
-            path.distances[i] += std::min<size_t>(position + input.stream_offset, settings.max_backward) - position;
+            path.distances[i] += std::min<uint64_t>(input.base + start + input.stream_offset, settings.max_backward) - position;
     }
     if (!state.now.commands && from < to)
         state.has_items = settings.shortcuts && (settings.max_trees == 1 || (settings.min_insert && path.ends[to - 1] - state.now.covered < Matched(path, from, to) + settings.min_insert * (to - from)));
@@ -2677,7 +2851,7 @@ static HWY_NOINLINE size_t ParseHastily(const Settings& settings, const Memory& 
             const bool tries = !thin && !runs_after && (narrow_for || state.is_binary) && picked * 7 < length * 2;
             if (tries)
                 picked = TryRuns(bytes + at, base, picked, scratch);
-            const size_t count = Measure(bytes + at, Filter(settings, at, length, base, gram, picked, scratch), limit, scratch);
+            const size_t count = Measure(bytes + at, Filter(settings, input, at, length, base, gram, picked, scratch), limit, limit, scratch);
             to = Cover(at, at - input.origin, count, covered - at, limit, state.literal_cost ? state.literal_cost : 20, path, to, scratch);
             if (runs_after)
                 --runs_after;
@@ -2760,7 +2934,7 @@ static size_t BrotliQuickParse(const Settings& given, const Memory& memory, cons
                 state.literal_cost = (state.is_binary ? 24 : 20 + state.kind * (state.indexed < 8192 ? 1 : 3)) + 2048 / (end - at + 128);
         }
         // What a flush cut off may go on.
-        if (const uint32_t last = state.last[0]; !now.commands && now.covered == at && !input.dictionary_end && last - 1 < std::min<size_t>(at - input.origin, settings.max_backward) && end - at >= kSpan && !~Equal(input.bytes + at, input.bytes + at - last))
+        if (const uint32_t last = state.last[0]; !now.commands && now.covered == at && !FollowsDictionary(input) && last - 1 < std::min<size_t>(at - StreamStart(input), settings.max_backward) && end - at >= kSpan && !~Equal(input.bytes + at, input.bytes + at - last))
             held = { now.covered, now.covered + 2, last };
         // It may be all one match.
         const uint32_t period = !state.indexed && now.covered <= at && !held.distance && end - at >= 64 ? Period(input.bytes + at, end - at >= 512 ? 128 : 16) : 0;
@@ -2780,26 +2954,32 @@ static size_t BrotliQuickParse(const Settings& given, const Memory& memory, cons
             first = state.now.covered - at;
         }
         const size_t length = period > 16 && !held.distance ? period + 64 : std::min(end - at, kChunk), limit = std::min(end - at, length + kSpan);
+        const bool is_prepared = state.is_prepared && input.dictionary_end;
+        if (state.is_barren && is_prepared && Covered(LookUpPrepared(settings, memory, input, at, length, limit, true, scratch), scratch) > 100)
+            state.is_barren = state.checks_after = state.skims = 0;
         IndexAll(settings, memory, input, at, length, state.is_barren, state, scratch);
         const bool is_sparse = IsSparse(settings, state);
         if (state.is_barren && scratch.listed >= 16 && !is_sparse)
             IndexAll(settings, memory, input, at, length, state.is_barren = state.checks_after = 0, state, scratch);
-        // Whether the distances into the dictionary are not what they are here.
-        const bool is_apart = input.dictionary_end && (input.stream_offset || at + limit > input.dictionary_end + settings.max_backward);
+        const ptrdiff_t dictionary_end = is_prepared ? input.dictionary_end - at : INT32_MIN;
         const int32_t bits = BitsInUse(input.bytes + at, length), literal_cost = std::min(state.literal_cost, bits ? 4 * bits + 1 : 32);
         const bool competes = held.distance && held.start + kMaxHeld > at && !is_sparse;
         const ptrdiff_t lowest = std::max<ptrdiff_t>((held.distance && !competes ? held.end : state.now.covered) - at, -1024);
         size_t count = kFirstNode;
         if (is_sparse) {
-            count = Measure(input.bytes + at, scratch.listed, limit, scratch);
+            count = Measure(input.bytes + at, scratch.listed, limit, limit, scratch);
         } else {
             size_t rounds[kWalkers];
             if (state.is_barren) {
-                WalkList(input.bytes + at, first, limit, state, scratch, rounds);
+                WalkList(input.bytes + at, first, limit, dictionary_end, state, scratch, rounds);
             } else {
-                if (is_apart)
+                if (IsApart(settings, input, at + limit))
                     DropWhatLeftTheWindow(settings, input, at, length, state, scratch);
-                Walk(input.bytes + at, std::min(first, length), length, limit, std::min<size_t>(at + 1 - kSpan, Reach(settings, input)), state, scratch, rounds);
+                const size_t stop = std::min(end - at, 4 * kChunk);
+                PreferFavorite(input.bytes + at, std::min(first, length), length, std::min<size_t>(at + 1 - kSpan, Reach(settings, input)), dictionary_end, state, scratch);
+                if (const bool skims = state.skims && length >= kChunk / 4; is_prepared && !(state.skims = PreferPrepared(settings, memory, input, at, length, limit, stop, literal_cost, skims, scratch)) && skims)
+                    PreferPrepared(settings, memory, input, at, length, limit, stop, literal_cost, false, scratch);
+                Walk(input.bytes + at, std::min(first, length), length, limit, dictionary_end, state, scratch, rounds);
             }
             std::fill_n(scratch.ends, kFirstNode, INT16_MIN);
             std::fill_n(scratch.distances, kFirstNode, 0);
@@ -2845,7 +3025,7 @@ static size_t BrotliQuickParse(const Settings& given, const Memory& memory, cons
             }
         }
         held.distance = 0;
-        if (settings.seam_bits && from < to && (to - from) * (10 + settings.join_toll) < matched && matched * 10 >= length * 8 && length >= 1024 && !input.dictionary_end) {
+        if (settings.seam_bits && from < to && (to - from) * (10 + settings.join_toll) < matched && matched * 10 >= length * 8 && length >= 1024 && !FollowsDictionary(input)) {
             to = Join(settings, memory, input, at + limit, std::min(end, at + 16 * kChunk), literal_cost, *path, from, to, *spare, state);
             from = kPathStart;
             std::swap(path, spare);
@@ -2854,7 +3034,7 @@ static size_t BrotliQuickParse(const Settings& given, const Memory& memory, cons
         state.repeats_after -= state.repeats_after != 0;
         if (length == kChunk && (state.is_binary || state.is_barren))
             repeats |= 32 * FindStride(input, at, settings.repeat_gain ? 3 : 4, settings.max_backward, state) > std::min<size_t>(matched + 1024, to - from > 400 ? 3000 : kChunk);
-        if (repeats && literal_cost >= 12 && !is_apart) {
+        if (repeats && literal_cost >= 12 && (settings.repeat_gain || !input.dictionary_end || !(input.stream_offset || IsApart(settings, input, at + limit)))) {
             to = Repeat(settings, input, at, at + length, *path, from, to, *spare, scratch, state);
             from = kPathStart;
             std::swap(path, spare);

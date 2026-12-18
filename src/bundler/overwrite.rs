@@ -23,6 +23,10 @@ fn identity(path: &[u8]) -> Option<FileIdentity> {
     ))
 }
 
+pub(crate) fn is_same_file(a: &[u8], b: &[u8]) -> bool {
+    identity(a).is_some_and(|a| Some(a) == identity(b))
+}
+
 fn hash_of_name(path: &[u8]) -> u64 {
     bun_wyhash::hash_ascii_lowercase(0, bun_paths::basename(path))
 }
@@ -32,6 +36,7 @@ fn hash_of_name(path: &[u8]) -> u64 {
 struct Outputs<'a> {
     unchecked: Vec<&'a [u8]>,
     existing: bun_hash::FxHashSet<FileIdentity>,
+    is_any_in_package: bool,
 }
 
 impl Outputs<'_> {
@@ -60,19 +65,21 @@ pub(crate) fn check<'a>(
 
     let cwd = bun_paths::fs::FileSystem::instance().top_level_dir();
     let output_dir = Path::resolve(&[cwd, output_dir]);
+    let is_in_package = |path: &[u8]| strings::contains(path, b"node_modules");
+    let is_dir_in_package = is_in_package(&output_dir);
     let mut by_name = bun_hash::FxHashMap::<u64, Outputs>::default();
     for output in outputs {
         let same_name = by_name.entry(hash_of_name(output)).or_default();
         same_name.unchecked.push(output);
+        same_name.is_any_in_package |= is_dir_in_package || is_in_package(output);
     }
 
-    let is_in_package = |path: &[u8]| strings::contains(path, b"node_modules");
     let mut overwritten = Vec::new();
     let mut result = Ok(());
     for input in inputs {
         if let Some(outputs) = by_name.get_mut(&hash_of_name(input.path))
             // Saves a `stat` of every "index.js".
-            && (!is_in_package(bun_paths::dirname_or_root(input.path)) || is_in_package(&output_dir))
+            && (!is_in_package(bun_paths::dirname_or_root(input.path)) || outputs.is_any_in_package)
             && outputs.overwrite(&output_dir, input.path)
             // One file can be several modules.
             && !overwritten.contains(&input)

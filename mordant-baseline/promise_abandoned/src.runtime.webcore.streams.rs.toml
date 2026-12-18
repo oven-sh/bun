@@ -1,0 +1,2 @@
+[bun_runtime]
+"promise_abandoned:src/runtime/webcore/streams.rs" = 1

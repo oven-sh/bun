@@ -12,7 +12,7 @@ type Callback<Results extends unknown[] = []> = (error: Error | null, ...results
 interface Options {
   encoding: string | null | undefined;
   bufferSize: number | undefined;
-  /** As the caller wrote it, neither checked nor converted: each read gives it to the binding. */
+  /** As the caller wrote it, neither checked nor converted here: each read gives it to the binding, which refuses what is neither `undefined` nor a boolean. */
   recursive: unknown;
 }
 

@@ -48,6 +48,28 @@ describe("fs.opendir", () => {
     expect(open({ encoding: "bogus" })).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" }));
     expect(open({ bufferSize: -1 })).toThrow(expect.objectContaining({ code: "ENOENT", syscall: "opendir" }));
   });
+
+  // `recursive` is checked as `fs.readdir` checks it, and when the Dir is read. Node takes what is truthy:
+  // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/fs/dir.js#L135
+  it.each([1, 0, "yes", "", null, {}])("refuses a `recursive` of %p at each read, not at the open", async recursive => {
+    using root = tempDir("opendir-recursive-type", { "top.txt": "", sub: { "inner.txt": "" } });
+    const options = { recursive } as unknown as fs.OpenDirOptions;
+    const refused = expect.objectContaining({
+      name: "TypeError",
+      code: "ERR_INVALID_ARG_TYPE",
+      message: `The "recursive" property must be of type boolean, got ${typeof recursive}`,
+    });
+    using dir = fs.opendirSync(String(root), options);
+    expect(() => dir.readSync()).toThrow(refused);
+    await expect(dir.read()).rejects.toEqual(refused);
+    const { promise, resolve } = Promise.withResolvers<unknown>();
+    dir.read(resolve);
+    expect(await promise).toEqual(refused);
+    // The handle has what each refused read took from it: this is not ERR_DIR_CONCURRENT_OPERATION.
+    expect(() => dir.readSync()).toThrow(refused);
+    await using iterated = await fs.promises.opendir(String(root), options);
+    await expect(Array.fromAsync(iterated)).rejects.toEqual(refused);
+  });
 });
 
 describe("fs.Dir", () => {

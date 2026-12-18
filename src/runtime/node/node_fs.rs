@@ -3598,7 +3598,13 @@ pub(crate) mod args {
                 }
                 _ => None,
             };
-            let recursive = arguments.next_eat().is_some_and(JSValue::to_boolean);
+            // The option of `opendir`, refused as `readdir` refuses it. Node takes what is truthy: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/fs/dir.js#L135
+            let recursive = match arguments.next_eat() {
+                Some(value) if !value.is_undefined() => value.get_boolean().ok_or_else(|| {
+                    ctx.throw_invalid_property_type("recursive", "boolean", value)
+                })?,
+                _ => false,
+            };
             Ok(DirRead {
                 dir,
                 encoding,

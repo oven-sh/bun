@@ -13,7 +13,7 @@ test("what PowerShell scripts remove or move is named by variables that they set
   );
   expect(scripts).toContain("src/runtime/cli/uninstall.ps1");
 
-  const setByPowerShell = ["PSScriptRoot", "_"];
+  const setByPowerShell = ["PSScriptRoot", "_", "true", "false", "null"];
   const violations = scripts.flatMap(script => {
     const lines = readFileSync(path.join(root, script), "utf8")
       .split(/\r?\n/)
@@ -25,7 +25,7 @@ test("what PowerShell scripts remove or move is named by variables that they set
         source,
       );
     return lines
-      .filter(line => /\b(Remove|Move)-Item\b/i.test(line))
+      .filter(line => /\b(Remove|Move)-Item\b|\]::(Delete|Move)\(/i.test(line))
       .flatMap(line => Array.from(line.matchAll(/\$\{?(?:script:)?(\w+)\b(?!:)/gi), ([, name]) => ({ line, name })))
       .filter(({ name }) => !setByPowerShell.includes(name) && !isSet(name))
       .map(({ line, name }) => `${script} never sets $${name}: ${line.trim()}`);

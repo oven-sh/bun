@@ -647,6 +647,25 @@ test.skipIf(isWindows).each(["utf8", "buffer"])(
   },
 );
 
+test.each([true, false])(
+  "Utf8Stream closes after flush() and end() in a write from a callback of flush(), sync: %p",
+  async sync => {
+    using dir = tempDir("utf8-stream-nested-flush-end", {});
+    const dest = join(String(dir), "file");
+    const stream = new Utf8Stream({ dest, sync, minLength: 1, fsync: true });
+    const flushed = Promise.withResolvers<unknown>();
+    const closed = new Promise(resolve => stream.once("close", resolve));
+    stream.once("write", () => {
+      stream.flush(flushed.resolve);
+      stream.end();
+    });
+    stream.flush(() => stream.write("text"));
+    expect(await flushed.promise).toBeFalsy();
+    await closed;
+    expect(fs.readFileSync(dest, "utf8")).toBe("text");
+  },
+);
+
 test("Utf8Stream calls the callback of flush() if destroy() follows flushSync()", async () => {
   using dir = tempDir("utf8-stream-flush-sync-destroy", {});
   const dest = join(String(dir), "file");

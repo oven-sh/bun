@@ -711,6 +711,8 @@ class Utf8Stream extends EventEmitter {
     } finally {
       this.#emittingFlush = false;
     }
+    // If a callback led to flush() and end(), both have waited for the loop above.
+    this.#finishEnding();
   }
 
   #actualClose() {

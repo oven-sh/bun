@@ -1065,7 +1065,7 @@ JSC::JSObject* startInspectorCPUProfile(JSC::JSGlobalObject* globalObject, uint3
         auto& vm = JSC::getVM(globalObject);
         return JSC::JSValue::encode(JSC::jsString(vm, stopCPUProfileAsJSON(vm, WTF::move(*profile))));
     });
-    // A function that is sampled may lead to the session.
+    // A function that is sampled may lead to the session. The collection that finds `stop` dead clears the pointer and the samples.
     (*profile)->setOwner(stop);
     return functions;
 }

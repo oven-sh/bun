@@ -748,6 +748,32 @@ describe("node:inspector", () => {
       });
     });
 
+    test("the other functions in it may outlive stop()", async () => {
+      const result = await run(`
+        function take() {
+          const sessions = [new Session(), new Session()];
+          for (const each of sessions) each.connect(), each.post("Profiler.enable"), each.post("Profiler.start");
+          const found = new Set();
+          Object.defineProperty(Function.prototype, "getter", { enumerable: true, configurable: true, get() { found.add(this); } });
+          Bun.deepMatch(...sessions);
+          delete Function.prototype.getter;
+          new Function("busy", "(function sampled() { busy(3); })()")(busy);
+          const { stop, isRunning, discard } = Object.groupBy(found, each => each.name);
+          return { stops: stop.map(each => new WeakRef(each)), others: [...isRunning, ...discard] };
+        }
+        const taken = Array.from({ length: 10 }, take);
+        const alive = () => taken.flatMap(each => each.stops).filter(each => each.deref()).length;
+        const before = alive();
+        for (const end = performance.now() + 3000; alive() && performance.now() < end; Bun.gc(true)) await sleep(1);
+        const after = alive();
+        // These take the cells of the dead ones.
+        for (let i = 0; i < 5; i++) take(), Bun.gc(true);
+        for (const { others } of taken) for (const each of others) each();
+        console.log(JSON.stringify({ before, after }));
+      `);
+      expect(result).toEqual({ before: 20, after: 0 });
+    });
+
     const endedByTheSession = [
       ["Profiler.stop", `session.post("Profiler.start"); during(); await stop();`],
       ["Profiler.disable", `session.post("Profiler.start"); during(); session.post("Profiler.disable");`],

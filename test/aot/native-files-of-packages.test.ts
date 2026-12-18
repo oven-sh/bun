@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir } from "harness";
-import { chmodSync, cpSync, mkdirSync, readdirSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { cCompiler, without } from "./harness/capabilities";
 import { bothWays, run, warnings } from "./harness/embedded-files";
@@ -121,6 +121,39 @@ describe.skipIf(isWindows)("native files of packages", () => {
       const { plain, compiled } = await bothWays(String(dir), `./${entryPoint}`, ...flags);
       expect(plain).toEqual({ stdout: "42\n", stderr: "", exitCode: 0 });
       expect(compiled).toEqual(plain);
+    },
+    120_000,
+  );
+
+  test.skipIf(!!without("C compiler") || !isLinux)(
+    "with --aot-allow-code-from-disk, an addon has its library in another folder of the installed package",
+    async () => {
+      using dir = tempDir("aot-installed-addon", {
+        ...loaders,
+        "library.c": "int number_of_library(void) { return 2; }\n",
+        "app/main.mjs": `import numbers from "numbers";\nconsole.log(numbers.add(40, 2));\n`,
+        "app/node_modules/numbers/package.json": manifest("numbers"),
+        "app/node_modules/numbers/lib/index.js": `module.exports = require("finds-by-list")("numbers.node", __filename);\n`,
+      });
+      const [app, installed] = ["app", "installed"].map(it => join(String(dir), it));
+      const folder = join(app, "node_modules/numbers");
+      const [library, addon] = ["deps/lib/libnumber.so.1", "build/Release/numbers.node"].map(it => join(folder, it));
+      for (const file of [library, addon]) mkdirSync(dirname(file), { recursive: true });
+      await compileC(String(dir), library, "-Wl,-soname,libnumber.so.1", "library.c");
+      const link = ["-Wl,--no-as-needed", library, "-Wl,-rpath,$ORIGIN/../../deps/lib"];
+      await compileC(String(dir), addon, addonSource, ...link);
+      const flags = ["--compile", "--aot", "--aot-allow-code-from-disk", "--outfile", "./program"];
+      const built = await run(app, [bunExe(), "build", "./main.mjs", ...flags]);
+      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+        stderr: "",
+        exitCode: 0,
+      });
+      cpSync(app, installed, { recursive: true });
+      // The addon in the folder of the build can't be loaded any more.
+      rmSync(library);
+      const said = { stdout: "42\n", stderr: "", exitCode: 0 };
+      expect(await run(installed, [bunExe(), "run", "./main.mjs"])).toEqual(said);
+      expect(await run(String(dir), [join(installed, "program")])).toEqual(said);
     },
     120_000,
   );

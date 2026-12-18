@@ -4618,6 +4618,7 @@ impl<'a> Resolver<'a> {
         self.remap_file_in(dir_info, abs_path, kind, global_cache)
     }
 
+    /// Like `remap_file`, but with the "browser" map that `dir_info` is in, not the one nearest to the file.
     fn remap_file_in(
         &mut self,
         dir_info: DirInfoRef,

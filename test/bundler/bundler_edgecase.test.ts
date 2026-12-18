@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/commands";
@@ -94,6 +94,197 @@ describe("bundler", () => {
       `,
     },
     run: { stdout: "1\n3\n4" },
+  });
+  for (const count of [2, 30]) {
+    const times = (line: (i: number) => string) => Array.from({ length: count }, (_, i) => line(i)).join("\n");
+    const last = `KEEP${count - 1}`;
+    const exporter = /* js */ `
+      ${times(i => `var used = "KEEP${i}";`)}
+      ${times(() => `var unused = "REMOVE";`)}
+      export { used, unused };
+    `;
+    itBundled(`edgecase/VarDeclaredManyTimes/TreeShaking/${count}`, {
+      files: {
+        "/entry.js": /* js */ `
+          const seen = [];
+          ${times(i => `var read = "KEEP${i}"; seen.push(read);`)}
+          ${times(i => `var readInBlock = "KEEP${i}"; { seen.push(readInBlock); var readInBlock; }`)}
+          ${times(i => `var readByFunction = "KEEP${i}";`)}
+          function live() { return readByFunction; }
+          ${times(i => `var exported = "KEEP${i}";`)}
+          export { exported };
+          ${times(() => `var unused = "REMOVE";`)}
+          ${times(() => `var readByDeadFunction = "REMOVE";`)}
+          function dead() { return readByDeadFunction; }
+          ${times(() => `var besideSideEffect = "REMOVE";`)}
+          var besideSideEffect = seen.push("KEEP");
+          ${times(() => `var besideUsed = "REMOVE";`)}
+          var [besideUsed, used] = ["KEEP", "KEEP"];
+          console.log(seen.join(), live(), used);
+        `,
+      },
+      dce: true,
+      run: { stdout: `${times(i => `KEEP${i}`)}\n${times(i => `KEEP${i}`)}\nKEEP ${last} KEEP`.replaceAll("\n", ",") },
+    });
+    for (const splitting of [false, true]) {
+      itBundled(`edgecase/VarDeclaredManyTimes/Imported${splitting ? "Splitting" : ""}/${count}`, {
+        files: {
+          "/a.js": /* js */ `
+            import { used as named } from "./named.js";
+            import * as star from "./star.js";
+            import { member, used as reExported } from "./barrel.js";
+            import { used as neverRead } from "./never-read.js";
+            console.log(named, star.used, member.used, reExported);
+            import("./dynamic.js").then(({ used }) => console.log(used));
+          `,
+          "/b.js": `import "./a.js";`,
+          "/barrel.js": `export * as member from "./member.js"; export * from "./re-exported.js";`,
+          "/named.js": exporter,
+          "/star.js": exporter,
+          "/member.js": exporter,
+          "/re-exported.js": exporter,
+          "/dynamic.js": exporter,
+          "/never-read.js": exporter.replaceAll("KEEP", "REMOVE"),
+        },
+        entryPoints: splitting ? ["/a.js", "/b.js"] : ["/b.js"],
+        outdir: "/out",
+        splitting,
+        dce: true,
+        dceKeepMarkerCount: false,
+        onAfterBundle(api) {
+          const code = readdirSync(api.outdir).map(name => api.readFile(`/out/${name}`));
+          expect(code.join().match(/KEEP/g)).toHaveLength(5 * count);
+        },
+        run: { file: "/out/b.js", stdout: `${last} ${last} ${last} ${last}\n${last}` },
+      });
+    }
+    itBundled(`edgecase/VarDeclaredManyTimes/Wrapped/${count}`, {
+      files: {
+        "/entry.js": `console.log(require("./esm.js").value, require("./cjs.cjs").value);`,
+        // The last value cannot move out of the wrapper, ahead of the calls.
+        "/esm.js": `${times(i => (i < count - 1 ? `var value = String(${i});` : `var value = "last";`))} export { value };`,
+        "/cjs.cjs": times(i => `var exports = module.exports; exports.value = ${i};`),
+      },
+      run: { stdout: `last ${count - 1}` },
+    });
+  }
+  // Nothing in these files has to wait for a call, so they get no wrapper. They have more parts than the runtime.
+  for (const minify of [false, true]) {
+    const constants = Array.from({ length: 200 }, (_, i) => `export var e${i} = ${i};`).join("\n");
+    itBundled(`edgecase/WrappedFileWithoutWrapper${minify ? "Minified" : ""}`, {
+      files: {
+        "/entry.js": /* js */ `
+          console.log(require("./few.js").a, require("./required.js").e199, require("./barrel.js").read());
+          import("./imported.js").then(ns => console.log(Object.keys(ns).length));
+        `,
+        "/barrel.js": /* js */ `
+          import { ns } from "./star.js";
+          export function read() { return ns.e198; }
+        `,
+        "/star.js": `export * as ns from "./member.js";`,
+        "/few.js": `export var a = 1;`,
+        "/required.js": constants,
+        "/imported.js": constants,
+        "/member.js": constants,
+      },
+      minifyIdentifiers: minify,
+      minifySyntax: minify,
+      onAfterBundle(api) {
+        const code = api.readFile("/out.js");
+        expect(code).not.toMatch(/init_(few|required|imported|member)\b/);
+        const helpers = [...code.matchAll(/^(?:var|function) (__\w+)/gm)].map(match => match[1]);
+        expect(helpers.filter(name => code.split(name).length < 3)).toEqual([]);
+      },
+      run: { stdout: "1 199 198\n200" },
+    });
+  }
+  // The output is the same either way, so only the time shows it. The yardstick has each line in a function of its own.
+  // Serial, so that both builds of a case get the same share of the cores.
+  type Lines = (line: string) => string;
+  const loop = "for (var a = 0; a < 1; a++) f(a);";
+  test.serial.each<{ name: string; files: (lines: Lines) => Record<string, string>; flags?: string[]; type?: string }>([
+    { name: "for", files: lines => ({ "entry.js": lines(loop) }) },
+    { name: "block", files: lines => ({ "entry.js": lines("{ var a = 1; f(a) }") }) },
+    { name: "if", files: lines => ({ "entry.js": lines("if (f()) { var a }") }), type: "undefined" },
+    { name: "try", files: lines => ({ "entry.js": lines("try { var a = f() } catch (e) {}") }) },
+    {
+      name: "function in a block",
+      files: lines => ({ "entry.js": lines("{ function a() {} } f();") }),
+      type: "function",
+    },
+    { name: "top level", files: lines => ({ "entry.js": lines("var a = 1; f(a);") }) },
+    {
+      name: "parameter of the same name",
+      files: lines => ({ "entry.js": lines("for (var a = 0; a < 1; a++) f(function (a) { return a; });") }),
+    },
+    {
+      name: "class field",
+      files: lines => ({ "entry.js": lines("{ var a = 1; f(class { b = a }, function (a) { return a; }) }") }),
+    },
+    { name: "enum", files: lines => ({ "entry.ts": lines("enum a {} f(a);") }), type: "object" },
+    {
+      name: "named import",
+      files: lines => ({
+        "entry.js": `import { a } from "./lib.js"; ${lines("f(a);")}`,
+        "lib.js": `export var a; ${lines("var a = 1;")}`,
+      }),
+    },
+    {
+      name: "namespace member",
+      files: lines => ({
+        "entry.js": `import { ns } from "./barrel.js"; var a = 1; ${lines("f(ns.a);")}`,
+        "barrel.js": `export * as ns from "./lib.js";`,
+        "lib.js": `export var a; ${lines("var a = 1;")}`,
+      }),
+    },
+    {
+      name: "wrapped ES module",
+      files: lines => ({
+        "entry.js": `var { a } = require("./lib.js");`,
+        // Whether the value of `last` moves out of the wrapper depends on what the code in front of it uses.
+        "lib.js": `export var a; ${lines("var a = f(a), a = +a;")} var last = 1; f.last = last;`,
+      }),
+    },
+    {
+      name: "import cycle in a shared chunk",
+      files: lines => ({
+        "entry.js": `import { a } from "./x.js";`,
+        "other.js": `import "./y.js";`,
+        "x.js": `import "./y.js"; export var a; ${lines("var a = 1;")}`,
+        "y.js": `import { a } from "./x.js"; ${lines("f(a);")}`,
+      }),
+      flags: ["other.js", "--splitting", "--format=esm", "--entry-naming=[name].mjs", "--chunk-naming=[hash].mjs"],
+    },
+  ])("edgecase/VarDeclaredManyTimes/Time/$name", async ({ files, flags, type = "number" }) => {
+    const count = isDebug ? 2_500 : isASAN ? 5_000 : 10_000;
+    const between = (open: string, close: string) => {
+      const all = files(line => Buffer.alloc(count * (open + line + close).length, open + line + close).toString());
+      const [entry] = Object.keys(all);
+      return { ...all, [entry]: all[entry] + `console.log(calls, typeof a);` };
+    };
+    using dir = tempDir("var-declared-many-times", {
+      topLevel: between("", "\n"),
+      inFunctions: between("(function () {", "})();\n"),
+    });
+    const run = async (cwd: string, ...cmd: string[]) => {
+      await using proc = Bun.spawn({ cmd, cwd: join(String(dir), cwd), env: bunEnv, stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      return { stdout, cpuTime: Number(proc.resourceUsage()!.cpuTime.total) };
+    };
+    const build = [
+      bunExe(),
+      "build",
+      Object.keys(files(String))[0],
+      "--outdir=out",
+      "--banner=globalThis.calls ??= 0; globalThis.f = () => ++calls;",
+      ...(flags ?? ["--format=cjs", "--entry-naming=[name].cjs"]),
+    ];
+    const [topLevel, inFunctions] = await Promise.all([run("topLevel", ...build), run("inFunctions", ...build)]);
+    const { stdout } = await run("topLevel", bunExe(), flags ? "out/entry.mjs" : "out/entry.cjs");
+    expect(stdout).toBe(`${count} ${type}\n`);
+    const clockTicks = 50_000;
+    expect(topLevel.cpuTime).toBeLessThan(inFunctions.cpuTime * 2 + clockTicks);
   });
   for (const format of ["esm", "cjs", "iife"] as const) {
     itBundled(`edgecase/FunctionInSwitch/${format}`, {
@@ -1527,7 +1718,7 @@ describe("bundler", () => {
     snapshotSourceMap: {
       "entry.js.map": {
         files: ["../node_modules/react/index.js", "../entry.js"],
-        mappingsExactMatch: "inBACA,WAAW,IAAQ,CAAC,CAAC,ICDrB,IAAAA,SACA,QAAQ,IAAIA,CAAK",
+        mappingsExactMatch: "2lBAAA,sBACA,WAAW,IAAQ,CAAC,CAAC,ICDrB,IAAAA,SACA,QAAQ,IAAIA,CAAK",
       },
     },
   });
@@ -3702,6 +3893,25 @@ describe("bundler", () => {
       stdout: `["T2","T",["local","parsed"],["inner","dep"],["inner","T"],["local","cjs"],["local","parsed"],"dep","dep","arg"]`,
     },
   });
+  // The field moves into the constructor, which comes behind the body of the inner class.
+  itBundled("identifiers/NestedBindingRenamedBehindClassInField", {
+    files: {
+      "/entry.ts": /* ts */ `
+        function dec(target: unknown, key?: unknown) {}
+        var value = "outer";
+        class Outer {
+          @dec prop = value;
+          @dec inner = class { prop = value; };
+          constructor(value: string) { this.arg = value; }
+          arg: string;
+        }
+        const it = new Outer("arg");
+        console.log(it.prop, new it.inner().prop, it.arg);
+      `,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
+    },
+    run: { stdout: "outer outer arg" },
+  });
   // References that print under a name owned by an enclosing scope even
   // though the symbol is declared beside the reference: imports inside a
   // CommonJS-wrapped module (linked to another file's top-level symbol, or
@@ -4408,6 +4618,34 @@ describe("bundler", () => {
       run: { stdout: "false false true undefined false,false,false,2" },
     });
   }
+  // The "use strict" of the entry point covers the whole bundle.
+  for (const format of ["cjs", "iife"] as const) {
+    for (const minify of [false, true]) {
+      itBundled(`edgecase/DeleteDeclaredVariableBelowUseStrict${format.toUpperCase()}${minify ? "Minify" : ""}`, {
+        files: {
+          "/entry.js": /* js */ `
+            "use strict";
+            const sloppy = require("./sloppy.cjs");
+            console.log(sloppy, (function () { return this; })());
+          `,
+          "/sloppy.cjs": /* js */ `
+            const a = 0;
+            let b = { c: 1 };
+            function d(e) {
+              return [delete e, delete d, delete arguments, e];
+            }
+            module.exports = [delete a, delete (b), delete b.c, b.c, d(2)].join();
+          `,
+        },
+        format,
+        outfile: "/out.cjs",
+        minifySyntax: minify,
+        minifyWhitespace: minify,
+        minifyIdentifiers: minify,
+        run: { stdout: "false,false,true,,false,false,false,2 undefined" },
+      });
+    }
+  }
   // Sloppy code can still delete a variable that `eval` declares.
   itBundled("edgecase/DeleteDeclaredVariableInCommonJSOutput", {
     files: {
@@ -4417,12 +4655,17 @@ describe("bundler", () => {
           eval("var a = 2");
           return [delete a, a];
         }
-        console.log(delete a, b().join());
+        function c() {
+          const d = () => delete a;
+          eval("var a = 2");
+          return [d(), a];
+        }
+        console.log(delete a, b().join(), c().join());
       `,
     },
     format: "cjs",
     outfile: "/out.cjs",
-    run: { stdout: "false true,1" },
+    run: { stdout: "false true,1 true,1" },
   });
   // The bundler rewrites bare `require`/`require.main`/`require.resolve` to an
   // ERequireCallTarget / ERequireMain / ERequireResolveCallTarget that prints

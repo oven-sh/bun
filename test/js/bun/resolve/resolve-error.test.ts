@@ -663,6 +663,69 @@ it.each(["fixture.cjs", "no/such/folder/file.cjs"])(
   },
 );
 
+it("paths that are missing from an installed package that stays as it is", async () => {
+  using dir = tempDir("resolve-error-package-at-rest", {
+    "package.json": "{}",
+    "node_modules/small/package.json": `{ "name": "small" }`,
+    "node_modules/large/package.json": `{ "name": "large" }`,
+    "node_modules/soon/package.json": `{ "name": "soon" }`,
+    "node_modules/late/package.json": `{ "name": "late" }`,
+    "store/linked/package.json": `{ "name": "linked" }`,
+    "fixture.cjs": `
+      const fs = require("node:fs");
+      const modules = __dirname + "/node_modules/";
+      // As package managers link a package: on Windows with a junction.
+      fs.symlinkSync(__dirname + "/store/linked", modules + "linked", "junction");
+      for (let i = 0; i < 10_000; i++) fs.writeFileSync(modules + "large/icon-" + i + ".js", "");
+      const ask = path => {
+        try {
+          return require(path);
+        } catch (error) {
+          return error.code;
+        }
+      };
+      const write = path => fs.writeFileSync(path, "module.exports = 'found';");
+
+      // The time of a folder tells nothing until it's older than what a file system tells apart.
+      Bun.sleepSync(4000);
+      const before = ["small", "large", "soon", "linked", "late"].map(name => ask(name + "/file"));
+
+      let names = 0;
+      const timeOfFailures = name => {
+        const start = performance.now();
+        for (let i = 0; i < 20; i++) ask(name + "/missing-" + names++);
+        return performance.now() - start;
+      };
+      const times = { small: Infinity, large: Infinity };
+      for (let i = 0; i < 10; i++) {
+        for (const name in times) times[name] = Math.min(times[name], timeOfFailures(name));
+      }
+
+      write(modules + "soon/file.js");
+      write(__dirname + "/store/linked/file.js");
+      const after = [ask("soon/file"), ask("linked/file")];
+      Bun.sleepSync(4000);
+      write(modules + "late/file.js");
+      after.push(ask("late/file"));
+      console.log(JSON.stringify({ before, after, times }));
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "fixture.cjs"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  const { before, after, times } = JSON.parse(stdout);
+  expect(before).toEqual(Array(5).fill("MODULE_NOT_FOUND"));
+  expect(after).toEqual(["found", "found", "found"]);
+  // The folder with 10,000 files took more than 50 times as long when each failure listed it.
+  expect(times.large).toBeLessThan(times.small * 10);
+  expect(exitCode).toBe(0);
+});
+
 it("a file of an installed package is found after it was moved away and back", async () => {
   using dir = tempDir("resolve-error-moved-back", {
     "package.json": "{}",

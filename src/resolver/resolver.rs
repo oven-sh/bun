@@ -525,10 +525,11 @@ impl FolderVersion {
     fn read_settled(path: &[u8]) -> Option<Self> {
         /// More than the resolution of the times of any file system.
         const SETTLING_TIME: std::time::Duration = std::time::Duration::from_secs(3);
-        if cfg!(windows) {
-            return None;
-        }
-        let stat = bun_sys::stat(&bun_core::ZBox::from_bytes(path)).ok()?;
+        let path = bun_core::ZBox::from_bytes(path);
+        #[cfg(windows)]
+        let stat = bun_sys::windows::stat_folder_with_exact_times(&path)?;
+        #[cfg(not(windows))]
+        let stat = bun_sys::stat(&path).ok()?;
         let stat = bun_sys::PosixStat::init(&stat);
         let changed = stat.ctime();
         let settled_at = std::time::Duration::from_secs(u64::try_from(changed.sec).ok()?)

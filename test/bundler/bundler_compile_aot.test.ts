@@ -4,12 +4,14 @@ import { join } from "path";
 import { run as runCommand } from "../aot/harness/run";
 import { BundlerTestInput, itBundled } from "./expectBundled";
 
+const imageLine = /\[aot\] image: \d+ bytes, \d+ of code at 0x[0-9a-f]+/;
+
 const usesImage = (stdout: string) =>
   ({
     env: { BUN_AOT_VERBOSE: "1" },
     validate({ stdout: actual, stderr }) {
       expect(actual).toBe(stdout);
-      expect(stderr).toMatch(/\[aot\] image: \d+ bytes, \d+ of code at 0x[0-9a-f]+/);
+      expect(stderr).toMatch(imageLine);
       expect(stderr).toContain("[aot] module: ");
     },
   }) satisfies BundlerTestInput["run"];
@@ -80,18 +82,17 @@ describe("bundler", () => {
         console.log(result.success, before === work(), before === after, own, callsItsOwnFunction(2), mutable, newRealmIsMutable());
       `,
     });
-    const { stdout, exitCode } = await runCommand([bunExe(), "build.ts"], String(dir));
-    expect(stdout).toBe("true true true true true true true\n");
-    expect(exitCode).toBe(0);
+    expect(await runCommand([bunExe(), "build.ts"], String(dir))).toEqual({
+      stdout: "true true true true true true true\n",
+      stderr: "",
+      exitCode: 0,
+    });
 
-    const {
-      stdout: appStdout,
-      stderr: appStderr,
-      exitCode: appExitCode,
-    } = await runCommand([join(String(dir), "app")], undefined, { ...bunEnv, BUN_AOT_VERBOSE: "1" });
-    expect(appStdout).toBe("from the executable\n");
-    expect(appStderr).toContain("[aot] image: ");
-    expect(appExitCode).toBe(0);
+    expect(await runCommand([join(String(dir), "app")], undefined, { ...bunEnv, BUN_AOT_VERBOSE: "1" })).toEqual({
+      stdout: "from the executable\n",
+      stderr: expect.stringMatching(imageLine),
+      exitCode: 0,
+    });
   });
 });
 
@@ -123,22 +124,24 @@ test.concurrent("compile.aot: concurrent builds from several threads", async () 
       console.log(JSON.stringify(await Promise.all([...here, ...inWorkers])));
     `,
   });
-  const { stdout, exitCode } = await runCommand([bunExe(), "build.ts"], String(dir));
-  expect(stdout).toBe(JSON.stringify(Array(4).fill(true)) + "\n");
-  expect(exitCode).toBe(0);
+  expect(await runCommand([bunExe(), "build.ts"], String(dir))).toEqual({
+    stdout: JSON.stringify(Array(4).fill(true)) + "\n",
+    stderr: "",
+    exitCode: 0,
+  });
 
   const outputs = await Promise.all(
     ["main", "worker"].flatMap(kind =>
-      apps.map(async n => {
-        const { stdout, stderr } = await runCommand([join(String(dir), kind + n)], undefined, {
-          ...bunEnv,
-          BUN_AOT_VERBOSE: "1",
-        });
-        return { stdout: stdout.trim(), usesImage: stderr.includes("[aot] image: ") };
-      }),
+      apps.map(n => runCommand([join(String(dir), kind + n)], undefined, { ...bunEnv, BUN_AOT_VERBOSE: "1" })),
     ),
   );
-  expect(outputs).toEqual(["1 89", "2 144", "1 89", "2 144"].map(stdout => ({ stdout, usesImage: true })));
+  expect(outputs).toEqual(
+    ["1 89\n", "2 144\n", "1 89\n", "2 144\n"].map(stdout => ({
+      stdout,
+      stderr: expect.stringMatching(imageLine),
+      exitCode: 0,
+    })),
+  );
 });
 
 const otherTarget = process.platform === "linux" ? "bun-darwin-x64" : "bun-linux-x64";
@@ -174,7 +177,11 @@ test.concurrent("--format has no effect with --aot", async () => {
     stderr: "note: --format has no effect with --aot: each file keeps the module format it is written in\n",
     exitCode: 0,
   });
-  expect(await runCommand([join(String(dir), "out")], String(dir))).toMatchObject({ stdout: "1\n", exitCode: 0 });
+  expect(await runCommand([join(String(dir), "out")], String(dir))).toEqual({
+    stdout: "1\n",
+    stderr: "",
+    exitCode: 0,
+  });
 });
 
 test.concurrent("Bun.ModuleGraph refuses a module that is compiled into the executable", async () => {
@@ -187,14 +194,11 @@ test.concurrent("Bun.ModuleGraph refuses a module that is compiled into the exec
     `,
     "app.ts": `export const name: string = "app";`,
   });
-  await using build = Bun.spawn({
-    cmd: [bunExe(), "build", "--compile", "--aot", "entry.ts", "app.ts", "--outfile", "out"],
-    env: bunEnv,
-    cwd: String(dir),
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  expect([await build.stderr.text(), await build.exited]).toEqual([expect.not.stringContaining("error"), 0]);
+  const built = await runCommand(
+    [bunExe(), "build", "--compile", "--aot", "entry.ts", "app.ts", "--outfile", "out"],
+    String(dir),
+  );
+  expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
   const { stdout, stderr, exitCode } = await runCommand([join(String(dir), "out")]);
   expect({ stdout: stdout.split("\n"), stderr, exitCode }).toEqual({
     stdout: [
@@ -1608,20 +1612,20 @@ test.concurrent("builds that run at once, and one by a Bun without a JIT, write 
     }),
   );
   expect(new Set(hashes).size).toBe(1);
-  expect(await runCommand([join(String(dir), "0", "out.exe")])).toMatchObject({
+  expect(await runCommand([join(String(dir), "0", "out.exe")])).toEqual({
     stdout: "3,6,9,12 123,foo\n",
+    stderr: "",
     exitCode: 0,
   });
 });
 
 test.concurrent("--aot requires --compile", async () => {
   using dir = tempDir("compile-aot-requires-compile", { "entry.ts": `console.log(1);` });
-  const { stderr, exitCode } = await runCommand(
-    [bunExe(), "build", "--aot", "entry.ts", "--outdir", "out"],
-    String(dir),
-  );
-  expect(stderr).toContain("--aot requires --compile");
-  expect(exitCode).not.toBe(0);
+  expect(await runCommand([bunExe(), "build", "--aot", "entry.ts", "--outdir", "out"], String(dir))).toEqual({
+    stdout: "",
+    stderr: "error: --aot requires --compile\n",
+    exitCode: 1,
+  });
 });
 
 describe("--aot across threads", () => {

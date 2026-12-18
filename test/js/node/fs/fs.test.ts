@@ -3405,7 +3405,8 @@ async function resolveWithEveryVariant(root: string, paths: string[]) {
 const forEveryVariant = (expected: string[]) =>
   Object.fromEntries(Object.keys(realpathVariants).map(variant => [variant, expected]));
 
-it("realpath finds a file that is being replaced", async () => {
+// Windows doesn't let rename() replace a file that realpath() has open.
+it.skipIf(isWindows)("realpath finds a file that is being replaced", async () => {
   using dir = tempDir("realpath", { "file": "" });
   const root = realpathSync(String(dir));
   const file = join(root, "file");

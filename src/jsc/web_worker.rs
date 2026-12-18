@@ -959,8 +959,15 @@ impl WebWorker {
             if self.has_requested_terminate() {
                 break;
             }
-            if let EntryOutcome::Stop = observe_entry(vm) {
-                stopped_by_entry = true;
+            stopped_by_entry = matches!(observe_entry(vm), EntryOutcome::Stop);
+            if !stopped_by_entry && !vm.is_event_loop_alive() {
+                // A turn runs its timers and immediates last, and no turn follows this one. What they rejected is
+                // reported before 'beforeExit', and an 'unhandledRejection' listener may start more work.
+                let _ = vm.global().handle_rejected_promises();
+                if self.has_requested_terminate() {
+                    break;
+                }
+                stopped_by_entry = matches!(observe_entry(vm), EntryOutcome::Stop);
             }
         }
 
@@ -980,6 +987,7 @@ impl WebWorker {
             // Only emit 'beforeExit' on a natural drain, not on terminate().
             // TODO: is this able to allow the event loop to continue?
             vm.on_before_exit();
+            let _ = vm.global().handle_rejected_promises();
             // Drained with the entry still pending: an unsettled top-level await,
             // Node's exit 13 (unless the user chose a nonzero exit code).
             if promise.status() == jsc::js_promise::Status::Pending

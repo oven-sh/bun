@@ -258,7 +258,7 @@ impl<'a> Transpiler<'a> {
     fn _resolve_entry_point<'e>(
         &mut self,
         entry_point: &'e [u8],
-        dot_slash: &'e OnceCell<Vec<u8>>,
+        dot_slash: Option<&'e OnceCell<Vec<u8>>>,
     ) -> crate::Result<resolver::Result<'e>> {
         let top_level_dir = Fs::FileSystem::get().top_level_dir();
         let first = match self.resolver.resolve_with_framework(
@@ -278,7 +278,8 @@ impl<'a> Transpiler<'a> {
 
         // Relative entry points that were not resolved to a node_modules package are
         // interpreted as relative to the current working directory.
-        if !bun_paths::is_absolute(entry_point)
+        if let Some(dot_slash) = dot_slash
+            && !bun_paths::is_absolute(entry_point)
             && bun_paths::without_leading_dot_slash(entry_point) == entry_point
         {
             let prefixed = dot_slash.get_or_init(|| [b"./", entry_point].concat());
@@ -305,8 +306,19 @@ impl<'a> Transpiler<'a> {
         entry_point: &'e [u8],
         dot_slash: &'e OnceCell<Vec<u8>>,
     ) -> crate::Result<resolver::Result<'e>> {
+        self.resolve_entry_point_as(entry_point, entry_point, Some(dot_slash))
+    }
+
+    /// [`Self::resolve_entry_point`] that names the entry point in the log as it was `typed`.
+    /// Without `dot_slash` it does not try the `./` spelling, and the result borrows `entry_point` only.
+    fn resolve_entry_point_as<'e>(
+        &mut self,
+        entry_point: &'e [u8],
+        typed: &[u8],
+        dot_slash: Option<&'e OnceCell<Vec<u8>>>,
+    ) -> crate::Result<resolver::Result<'e>> {
         match self._resolve_entry_point(entry_point, dot_slash) {
-            Ok(r) => self.reject_unbundleable_entry_point(r, entry_point),
+            Ok(r) => self.reject_unbundleable_entry_point(r, typed),
             Err(err) => {
                 // Bust directory cache and try again
                 let top_level_dir = Fs::FileSystem::get().top_level_dir();
@@ -325,7 +337,7 @@ impl<'a> Transpiler<'a> {
                 // Only re-query if we previously had something cached.
                 if busted {
                     if let Ok(result) = self._resolve_entry_point(entry_point, dot_slash) {
-                        return self.reject_unbundleable_entry_point(result, entry_point);
+                        return self.reject_unbundleable_entry_point(result, typed);
                     }
                     // ignore this error, we will print the original error
                 }
@@ -333,7 +345,13 @@ impl<'a> Transpiler<'a> {
                 self.log().add_error_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
-                    format_args!("{}", EntryPointFailure { err, entry_point }),
+                    format_args!(
+                        "{}",
+                        EntryPointFailure {
+                            err,
+                            entry_point: typed,
+                        }
+                    ),
                 );
                 Err(err)
             }
@@ -2242,7 +2260,6 @@ impl<'a> Transpiler<'a> {
         // snapshot entry points so the `&mut self` resolver call
         // does not conflict with the `&self.options` borrow.
         let entries: Vec<Box<[u8]>> = self.options.entry_points.to_vec();
-        let top_level_dir = Fs::FileSystem::get().top_level_dir();
 
         self.resolve_queue.reserve(entries.len());
         for _entry in entries.iter() {
@@ -2250,31 +2267,10 @@ impl<'a> Transpiler<'a> {
 
             let _reset = bun_ast::StoreResetGuard::new();
 
-            let result = match self.resolver.resolve(
-                top_level_dir,
-                entry,
-                bun_ast::ImportKind::EntryPointBuild,
-            ) {
-                Ok(r) => r,
-                Err(err) => {
-                    bun_core::pretty_error!(
-                        "{}\n",
-                        EntryPointFailure {
-                            err: err.into(),
-                            entry_point: entry,
-                        },
-                    );
-                    continue;
-                }
-            };
-
-            if result.path_const().is_none() {
-                bun_core::pretty_error!(
-                    "Cannot use \"{}\" as an entry point: the \"browser\" field in package.json disables it\n",
-                    bstr::BStr::new(entry),
-                );
+            // `normalize_entry_point_path` has chosen the spelling, and the queue cannot borrow a cell.
+            let Ok(result) = self.resolve_entry_point_as(entry, _entry, None) else {
                 continue;
-            }
+            };
 
             if crate::linker::Linker::enqueue_resolve_result(
                 &mut self.resolve_results,
@@ -2474,10 +2470,6 @@ impl<'a> Transpiler<'a> {
         import_path_format: options::ImportPathFormat,
         others: &mut no_bundle::OtherOutputs,
     ) -> crate::Result<Option<options::OutputFile>> {
-        if resolve_result.flags.is_external() {
-            return Ok(None);
-        }
-
         let Some(file_path_ref) = resolve_result.path_const() else {
             return Ok(None);
         };
@@ -2561,7 +2553,15 @@ impl<'a> Transpiler<'a> {
                     allow_bytecode_cache: false,
                 };
 
+                let errors_before = self.log().errors.get();
                 let Some(mut result) = self.parse(parse_opts, None) else {
+                    // The TOML, YAML and JSON5 parsers log nothing for a file that is nested too deep.
+                    if self.log().errors.get() == errors_before {
+                        self.log_parse_error(&bun_paths::Path::relative(
+                            top_level_dir,
+                            file_path_text,
+                        ));
+                    }
                     return Ok(None);
                 };
 
@@ -2695,6 +2695,15 @@ impl<'a> Transpiler<'a> {
                 bstr::BStr::new(file_path_pretty),
                 bun_core::coreutils_error_map::Described(error_name),
             ),
+        );
+    }
+
+    #[cold]
+    fn log_parse_error(&self, file_path_pretty: &[u8]) {
+        self.log().add_error_fmt(
+            None,
+            bun_ast::Loc::EMPTY,
+            format_args!("Could not parse \"{}\"", bstr::BStr::new(file_path_pretty)),
         );
     }
 

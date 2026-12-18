@@ -5112,8 +5112,20 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             let Some(members) = self.c.members(holder) else {
                 continue;
             };
-            let (infos, mapper) = (self.c.structured(members).index_infos(), members.mapper);
-            for &info in infos {
+            let (infos, mapper) = match side {
+                ClassSide::Static => {
+                    let infos = self.c.structured(members).index_infos().to_vec();
+                    (infos, members.mapper)
+                }
+                // `getIndexInfosOfIndexSymbol(instanceIndexSymbol, siblingSymbols)` of `container.Symbol()`, which
+                // `getMergedSymbol` isn't applied to.
+                ClassSide::Instance => {
+                    let symbol = self.c.bound(file).class_symbol[c.idx()];
+                    let infos = self.c.late_bound_index_infos(Sym { file, id: symbol });
+                    (infos, MapperId::IDENTITY)
+                }
+            };
+            for &info in &infos {
                 if info.declaration.is_some() {
                     continue;
                 }
@@ -5121,14 +5133,6 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 // `anyBaseTypeIndexInfo`: "inherited, but looks like a late-bound signature because it has no
                 // declarations"
                 if components.is_empty() {
-                    continue;
-                }
-                // `getIndexInfosOfIndexSymbol(instanceIndexSymbol, ..)`: only the class's own.
-                let is_own = |component: &IndexComponent| {
-                    matches!(*component, IndexComponent::Member(of, m)
-                        if of == file && self.c.bound(of).member_owner[m.idx()] == MemberOwner::Class(c))
-                };
-                if side == ClassSide::Instance && !components.iter().all(is_own) {
                     continue;
                 }
                 let modifiers: &[u8] = match (side, info.readonly) {

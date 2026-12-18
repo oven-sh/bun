@@ -2985,6 +2985,39 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// `getIndexInfosOfIndexSymbol(getIndexSymbol(symbol), getMembersOfSymbol(symbol))` without the declared index
+    /// signatures, for the class `symbol` as the binder made it: `mergeSymbol` gives the declarations of other files
+    /// to a clone. The infos are as declared, not those of a type.
+    pub(super) fn late_bound_index_infos(&mut self, symbol: Sym) -> Vec<IndexInfo> {
+        let (file, hir) = (symbol.file, self.hir(symbol.file));
+        let (side, binding) = (ClassSide::Instance, MemberBinding::Late);
+        let declarations = self.files().symbol(symbol).decls;
+        // `lateBindIndexSignature` is only for an instance member with a dynamic name.
+        let is_candidate = |m: MemberId| {
+            !hir[m].flags.contains(Flags::STATIC)
+                && matches!(hir[m].key, PropKey::Computed(e) if is_dynamic_name(hir, e))
+        };
+        let lists = declarations.iter();
+        let lists = lists.filter_map(|it| it.members_of_class_or_interface(hir));
+        if !lists.flat_map(|members| members.iter()).any(is_candidate) {
+            return Vec::new();
+        }
+        self.late_bound_members(self.files().canonical(symbol), side);
+        let mut b = Builder::new_in(self.arena);
+        for &declaration in declarations {
+            let Some(members) = declaration.members_of_class_or_interface(hir) else {
+                continue;
+            };
+            self.add_members(&mut b, file, members, side, binding);
+            if let Decl::Class(class) = declaration {
+                self.add_this_properties(&mut b, file, class, side);
+            }
+        }
+        self.add_index_signatures_of_computed_names(&mut b);
+        let infos = b.shape.index.iter().copied();
+        infos.filter(|info| info.declaration.is_none()).collect()
+    }
+
     /// `getIndexInfosOfIndexSymbol`, for the declarations that `lateBindIndexSignature` has added
     /// to the index symbol: `[k] = v` with a `k` of type string, number or symbol implies an index
     /// signature for that key type, together with the sibling members whose names match that key

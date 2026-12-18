@@ -3220,6 +3220,49 @@ describe("bundler", () => {
     run: { stdout: "1\n1\n1\noff=false\ntrue\nÉa" },
   });
 
+  // https://github.com/oven-sh/bun/issues/49675
+  itMinified("minify/ConstantPathOfMissingPackageIsLeftToRunTime", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import { load } from "./esm.mjs";
+        import { loads } from "./commonjs.cjs";
+        for (const it of [load, ...loads]) {
+          try { await it(); } catch (error) { console.log(error.code); }
+        }
+        console.log((await loads[0](true)).default);
+      `,
+      "/esm.mjs": /* js */ `
+        const PACKAGE = "optional-package";
+        export const load = () => import(/* webpackIgnore: true */ PACKAGE);
+      `,
+      "/commonjs.cjs": /* js */ `
+        const PACKAGE = "optional-package";
+        const FILE = "./there.cjs";
+        exports.loads = [
+          there => import(there ? FILE : PACKAGE),
+          () => require(PACKAGE),
+          () => require.resolve(PACKAGE),
+        ];
+      `,
+      "/there.cjs": `module.exports = "there";`,
+    },
+    runtimeFiles: {
+      "/node_modules/other/index.js": ``,
+    },
+    target: "bun",
+    run: {
+      stdout: "ERR_MODULE_NOT_FOUND\nERR_MODULE_NOT_FOUND\nMODULE_NOT_FOUND\nMODULE_NOT_FOUND\nthere",
+    },
+  });
+  itBundled("minify/WrittenPathOfMissingPackageIsAnError", {
+    files: {
+      "/entry.mjs": `export const load = () => import("missing-package");`,
+    },
+    target: "bun",
+    minifySyntax: true,
+    bundleErrors: { "/entry.mjs": [`Could not resolve: "missing-package". Maybe you need to "bun install"?`] },
+  });
+
   itMinified("minify/HiddenImportPathIsNotBundled", {
     files: {
       "/entry.js": /* js */ `

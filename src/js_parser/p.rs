@@ -1400,6 +1400,12 @@ impl<'a> P<'a, '_> {
         })
     }
 
+    /// Whether `path`, the argument of the call at `call`, was written as a constant. An inlined value has the position of the
+    /// constant's declaration. Without minifying, such a path is for run time, so it's no error here if nothing has that name.
+    fn is_inlined_path(&self, path: &Expr, call: bun_ast::Loc) -> bool {
+        self.options.features.inlining && (0..call.start).contains(&path.loc.start)
+    }
+
     pub(crate) fn transpose_import(&mut self, arg: Expr, state: &TransposeState) -> Expr {
         // The argument must be a string
         if let Some(mut str_) = arg.data.as_e_string() {
@@ -1410,6 +1416,7 @@ impl<'a> P<'a, '_> {
                 return self.new_expr(E::Null {}, arg.loc);
             }
 
+            let is_for_run_time = self.is_inlined_path(&arg, state.loc);
             let import_record_index =
                 self.add_import_record(ImportKind::Dynamic, arg.loc, str_.slice(self.arena));
 
@@ -1428,7 +1435,7 @@ impl<'a> P<'a, '_> {
                         Consumer::Await => self.fn_or_arrow_data_visit.try_body_count != 0,
                         Consumer::CatchChain => true,
                         Consumer::Declaration | Consumer::Other => false,
-                    },
+                    } || is_for_run_time,
                 );
             self.import_records_for_current_part
                 .push(import_record_index);
@@ -1611,6 +1618,7 @@ impl<'a> P<'a, '_> {
             return self.new_expr(E::Null {}, arg.loc);
         }
 
+        let is_for_run_time = self.is_inlined_path(&arg, loc);
         let import_record_index = self.add_import_record(
             ImportKind::RequireResolve,
             arg.loc,
@@ -1623,7 +1631,7 @@ impl<'a> P<'a, '_> {
             .flags
             .set(
                 bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
-                self.fn_or_arrow_data_visit.try_body_count != 0,
+                self.fn_or_arrow_data_visit.try_body_count != 0 || is_for_run_time,
             );
         self.import_records_for_current_part
             .push(import_record_index);
@@ -1742,6 +1750,8 @@ impl<'a> P<'a, '_> {
                     );
                 }
 
+                let is_for_run_time =
+                    state.was_aliased_require || self.is_inlined_path(&arg, state.loc);
                 let import_record_index = self.add_import_record_by_range_and_path(
                     ImportKind::Require,
                     self.source.range_of_string(arg.loc),
@@ -1751,13 +1761,13 @@ impl<'a> P<'a, '_> {
                     .flags
                     .set(
                         bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
-                        handles_import_errors,
+                        handles_import_errors || is_for_run_time,
                     );
                 self.import_records.items_mut()[import_record_index as usize]
                     .flags
                     .set(
                         bun_ast::ImportRecordFlags::WAS_ALIASED_REQUIRE,
-                        state.was_aliased_require,
+                        is_for_run_time,
                     );
                 self.import_records_for_current_part
                     .push(import_record_index);

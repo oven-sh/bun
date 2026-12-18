@@ -452,6 +452,34 @@ fn annex_b_replaces_the_arguments_object() {
 }
 
 #[test]
+fn annex_b_leaves_the_arguments_object_that_parameters_see() {
+    for text in [
+        "function g(x = () => arguments) { { function arguments() {} } return arguments; }",
+        "function* g(x = () => arguments) { if (x) function arguments() {} yield arguments; }",
+        "function g(x = () => arguments) { switch (x) { case 1: function arguments() {} } arguments; }",
+        "const o = { g(x = () => arguments) { { function arguments() {} } return arguments; } };",
+    ] {
+        analyzed_hoist(text, |s, hoist| {
+            let function = s.function("g");
+            let copy = ParameterVarCopy {
+                function,
+                parameter: SymbolId::NONE,
+                variable: hoist.var_symbol,
+            };
+            assert_eq!(hoist.arguments_of, None, "{text}");
+            assert_eq!(s.bound.runtime.parameter_var_copies(), [copy], "{text}");
+            let seen_by_parameters = Arguments(CodeUnit::Function(function));
+            assert_eq!(s.binding("arguments", 0), seen_by_parameters, "{text}");
+            assert_eq!(
+                s.binding("arguments", 1),
+                Symbol(hoist.var_symbol),
+                "{text}"
+            );
+        });
+    }
+}
+
+#[test]
 fn parameter_scopes() {
     analyzed("a.cjs", "function f(a = () => b) { var b; }", |s| {
         assert_eq!(s.binding("b", 0), Free);

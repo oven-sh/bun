@@ -3,8 +3,8 @@ use core::mem::{offset_of, size_of};
 use bun_core::slice_to_nul;
 
 use crate::elf::{
-    EM_AARCH64, EM_X86_64, Elf64_Ehdr, Elf64_Shdr, SHF_EXECINSTR, SHN_LORESERVE, SHT_PROGBITS,
-    SHT_STRTAB, SHT_SYMTAB, STT_FUNC, read_ehdr, validate_elf64_le,
+    CODE_SECTION_NAME, EM_AARCH64, EM_X86_64, Elf64_Ehdr, Elf64_Shdr, SHF_EXECINSTR, SHN_LORESERVE,
+    SHT_PROGBITS, SHT_STRTAB, SHT_SYMTAB, STT_FUNC, read_ehdr, validate_elf64_le,
 };
 use crate::image::KnownSection;
 use crate::{align_up, read_struct, write_struct};
@@ -133,6 +133,7 @@ struct SectionTable {
     names_index: usize,
     bun_index: u16,
     bun_address: u64,
+    code_index: Option<u16>,
     symbols_index: Option<usize>,
 }
 
@@ -191,6 +192,7 @@ fn read_section_table(
     }
     let bun_name = KnownSection::Payload.names().elf;
     let mut bun: Option<(u16, u64)> = None;
+    let mut code_index: Option<u16> = None;
     let mut symbols_index: Option<usize> = None;
     for index in 0..shnum {
         let shdr = read_section_header(&headers, index);
@@ -200,6 +202,8 @@ fn read_section_table(
         let name = names.get(shdr.sh_name as usize..).map(slice_to_nul);
         if name == Some(bun_name) {
             bun = Some((index as u16, shdr.sh_addr));
+        } else if name == Some(CODE_SECTION_NAME) && shdr.sh_type == SHT_PROGBITS {
+            code_index = Some(index as u16);
         }
     }
     let (bun_index, bun_address) = bun?;
@@ -209,6 +213,7 @@ fn read_section_table(
         names_index,
         bun_index,
         bun_address,
+        code_index,
         symbols_index,
     })
 }
@@ -283,12 +288,12 @@ fn append_symbol_table(
     sh_name: u32,
     strtab_index: u32,
     symbols: &SymbolTable<'_>,
-    bun_index: u16,
+    code_index: u16,
     code: u64,
 ) -> Option<Elf64_Shdr> {
     let symtab_offset = tail.next_aligned_offset();
     tail.bytes.extend_from_slice(&[0u8; SYMBOL_ENTRY_SIZE]);
-    append_symbol_entries(&mut tail.bytes, symbols, 1, bun_index, code)?;
+    append_symbol_entries(&mut tail.bytes, symbols, 1, code_index, code)?;
     let entry_count = symbols.len() as u64 + 1;
     Some(Elf64_Shdr {
         sh_name,
@@ -308,13 +313,13 @@ fn append_symbol_entries(
     bytes: &mut Vec<u8>,
     symbols: &SymbolTable<'_>,
     names_offset: u32,
-    bun_index: u16,
+    code_index: u16,
     code: u64,
 ) -> Option<()> {
     for symbol in symbols.iter() {
         bytes.extend_from_slice(&symbol.name_offset.checked_add(names_offset)?.to_le_bytes());
         bytes.extend_from_slice(&[STT_FUNC, 0]);
-        bytes.extend_from_slice(&bun_index.to_le_bytes());
+        bytes.extend_from_slice(&code_index.to_le_bytes());
         bytes.extend_from_slice(&code.checked_add(symbol.offset as u64)?.to_le_bytes());
         bytes.extend_from_slice(&(symbol.size as u64).to_le_bytes());
     }
@@ -327,7 +332,7 @@ fn merge_symbol_table(
     headers: &mut [u8],
     own: &OwnSymbols,
     symbols: &SymbolTable<'_>,
-    bun_index: u16,
+    code_index: u16,
     code: u64,
 ) -> Option<()> {
     let mut strings_section = read_section_header(headers, own.strings_index);
@@ -344,7 +349,7 @@ fn merge_symbol_table(
     table_section.sh_size = (own.entries.len() + symbols.len() * SYMBOL_ENTRY_SIZE) as u64;
     table_section.sh_info = u32::try_from(own.first_global + symbols.len()).ok()?;
     tail.bytes.extend_from_slice(locals);
-    append_symbol_entries(&mut tail.bytes, symbols, names_offset, bun_index, code)?;
+    append_symbol_entries(&mut tail.bytes, symbols, names_offset, code_index, code)?;
     tail.bytes.extend_from_slice(globals);
     write_section_header(headers, own.index, &table_section);
     Some(())
@@ -434,6 +439,7 @@ pub fn symbols_tail(
         names_index,
         bun_index,
         bun_address,
+        code_index,
         symbols_index: _,
     } = sections;
     let shnum = ehdr.e_shnum as usize;
@@ -462,16 +468,17 @@ pub fn symbols_tail(
     names_section.sh_size = names.len() as u64;
     tail.bytes.extend_from_slice(&names);
     write_section_header(&mut headers, names_index, &names_section);
-    let mut bun_section = read_section_header(&headers, bun_index as usize);
-    bun_section.sh_flags |= SHF_EXECINSTR;
-    write_section_header(&mut headers, bun_index as usize, &bun_section);
+    let code_index = code_index.unwrap_or(bun_index);
+    let mut code_section = read_section_header(&headers, code_index as usize);
+    code_section.sh_flags |= SHF_EXECINSTR;
+    write_section_header(&mut headers, code_index as usize, &code_section);
 
     let strtab_name = first_new_name + STRTAB_NAME;
     let strtab_index = shnum as u32;
     let frame_name = first_new_name + DEBUG_FRAME_NAME;
     let mut new_sections: Vec<Elf64_Shdr> = Vec::with_capacity(MAX_NEW_SECTIONS);
     match &own_symbols {
-        Some(own) => merge_symbol_table(&mut tail, &mut headers, own, &symbols, bun_index, code)?,
+        Some(own) => merge_symbol_table(&mut tail, &mut headers, own, &symbols, code_index, code)?,
         None => {
             new_sections.push(append_string_table(&mut tail, strtab_name, symbol_names));
             new_sections.push(append_symbol_table(
@@ -479,7 +486,7 @@ pub fn symbols_tail(
                 first_new_name,
                 strtab_index,
                 &symbols,
-                bun_index,
+                code_index,
                 code,
             )?);
         }

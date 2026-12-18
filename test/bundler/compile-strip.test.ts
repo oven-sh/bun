@@ -19,14 +19,19 @@ async function run(...cmd: string[]) {
   return { stdout, stderr, exitCode };
 }
 
-describe.skipIf(commands.length === 0)("a compiled executable keeps its program", () => {
+describe.skipIf(commands.length === 0).each([
+  ["bun build --compile", []],
+  ["bun build --compile --aot", ["--aot"]],
+  ["bun build --compile --aot --aot-symbols", ["--aot", "--aot-symbols"]],
+])("an executable of %s keeps its program", (_, flags) => {
   let dir: ReturnType<typeof tempDir>;
   let app: string;
 
   beforeAll(async () => {
     dir = tempDir("compile-strip", { "main.ts": `console.log("program", process.argv.slice(2).join());` });
     app = join(String(dir), "app");
-    const built = await run(bunExe(), "build", "--compile", join(String(dir), "main.ts"), "--outfile", app);
+    const main = join(String(dir), "main.ts");
+    const built = await run(bunExe(), "build", "--compile", ...flags, main, "--outfile", app);
     expect(built).toMatchObject({ exitCode: 0 });
   });
   afterAll(() => dir[Symbol.dispose]());

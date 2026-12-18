@@ -86,7 +86,7 @@ spawn(path.join(import.meta.dir, "bin/tool"), ["--version"]);
 
 ### Files that packages read
 
-When a package in `node_modules` reads one of its own files, such as a font or its `package.json`, the build embeds the file if it can see the read. `--explain` lists these files. The same goes for its native addons, the shared libraries beside them, and the programs that it starts. Workspace packages, linked packages, dotfiles, lockfiles and symlinks always need `--asset`.
+When a package in `node_modules` reads one of its own files, such as a font or its `package.json`, the build embeds the file if it can see the read. `--explain` lists these files. The same goes for its native addons, the shared libraries that they need, and the programs that it starts. Workspace packages, linked packages, dotfiles, lockfiles and symlinks always need `--asset`.
 
 To read your own `package.json`, `import` it or pass `--asset package.json`.
 
@@ -451,6 +451,7 @@ A warning doesn't stop the build, but the line it points at may fail at runtime.
 | `TS100098`, `TS100172`             | Code reads a file that isn't embedded, or passes its path along                                      | Embed it with `--asset`                                                                                                                      |
 | `TS100099`                         | `Bun.resolve()`, `Bun.resolveSync()` or `import.meta.resolveSync()` names a file that isn't included | Pass the file as another entry point                                                                                                         |
 | `TS100165`                         | Code reads a symlink inside an `--asset` folder                                                      | Pass the symlink to `--asset` as well                                                                                                        |
+| `TS100170`                         | An addon needs a library that isn't embedded                                                         | Embed it with `--asset`                                                                                                                      |
 | `TS100173`                         | Code needs the file on disk                                                                          | [Ship it next to the executable](#files-for-other-programs). For `fork()`, see [Start a copy of your program](#start-a-copy-of-your-program) |
 | `TS100174`                         | A package searches for a `package.json` that isn't embedded                                          | Embed it with `--asset`                                                                                                                      |
 | `TS100175`                         | A package may use a folder that is only partly embedded                                              | Embed the folder with `--asset`                                                                                                              |

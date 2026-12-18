@@ -2285,6 +2285,7 @@ impl js_printer::RequireOrImportMetaSource for LinkerContext<'_, '_> {
         }
     }
 
+    /// The namespace export part is the code that creates the object for `export * as M`.
     fn is_namespace_object_live(&self, source_index: crate::IndexInt) -> bool {
         self.graph.parts_live[source_index as usize]
             .is_set(bun_ast::NAMESPACE_EXPORT_PART_INDEX as usize)

@@ -1626,6 +1626,7 @@ pub trait RequireOrImportMetaSource {
         was_unwrapped_require: bool,
     ) -> RequireOrImportMeta;
 
+    /// Whether tree shaking kept the namespace object of file `id`. `Object.keys(M)` needs it, and `M.User` does not.
     fn is_namespace_object_live(&self, id: u32) -> bool;
 }
 
@@ -7190,7 +7191,9 @@ pub(crate) mod __gated_printer {
             debug_assert!(level.lt(Level::Conditional));
             self.print_whitespacer(ws!(b"(() => { try { return "));
             if self.may_be_schema(type_of.value, e.no) {
-                // class-transformer throws on a schema that has the name of its type, but type-graphql needs an enum.
+                // With `export const User = z.object()` and `export type User`, the type `M.User` is recorded as `Object`,
+                // as in tsc: the schema is not a function, so this gives null to the `?? Object` below.
+                // A class held in a `const` is a function, and keeps its value.
                 self.print(br#"(v=>typeof v=="function"?v:null)("#);
                 self.print_expr(e.no, Level::Comma, ExprFlag::none());
                 self.print(b")");
@@ -7202,7 +7205,9 @@ pub(crate) mod __gated_printer {
             true
         }
 
-        /// Not if the bundle has the object of `namespace`: there, programs rely on getting any value.
+        /// Whether `M.User` needs a run-time check for a value, such as a zod schema, that only shares the type's name.
+        /// Not for a class or an enum, which is known at build time to be the type itself.
+        /// Not if the namespace object `M` is in the bundle: Bun 1.4.5 gave the real value there, and programs rely on it.
         fn may_be_schema(&self, namespace: Expr, dotted_type: Expr) -> bool {
             use js_ast::symbol::Kind;
             let follow = |it| Some(self.symbols().follow(self.import_ref(it)?));

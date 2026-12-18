@@ -16,6 +16,7 @@ use bun_js_printer as js_printer;
 
 use crate::ParseTask;
 use crate::options::{BundleOptions, Format, Loader};
+use crate::parse_task::RuntimeExtent;
 use crate::transpiler::ParseResult;
 
 /// The declarations of some helpers and of what they use.
@@ -87,7 +88,8 @@ fn print_helpers(
     options: &BundleOptions,
     names: &[&[u8]],
 ) -> crate::Result<Helpers> {
-    let source = ParseTask::get_runtime_source(options.target, Format::Iife).source;
+    let source =
+        ParseTask::get_runtime_source(options.target, Format::Iife, RuntimeExtent::Whole).source;
     let (log, define) = (bun_ast::Log::init(), bun_js_parser::Define::default());
     let mut parser_options = bun_js_parser::ParserOptions::init(Default::default(), Loader::Js);
     parser_options.bundle = true;

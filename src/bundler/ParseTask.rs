@@ -290,8 +290,9 @@ impl<'a> ParseTask<'a> {
     pub(crate) fn get_runtime_source(
         target: options::Target,
         format: options::Format,
+        extent: RuntimeExtent,
     ) -> RuntimeSource<'a> {
-        parse_worker::get_runtime_source(target, format)
+        parse_worker::get_runtime_source(target, format, extent)
     }
 }
 
@@ -365,6 +366,42 @@ unsafe fn task_callback(task: *mut ThreadPoolLib::Task) {
 // ───────────────────────────────────────────────────────────────────────────
 // RuntimeSource
 // ───────────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuntimeExtent {
+    /// What the linker can ask for
+    WithoutLoweredSyntax,
+    Whole,
+}
+
+/// The text of `runtime.js`, and whether it is in one of the regions for lowered syntax.
+fn runtime_regions() -> impl Iterator<Item = (&'static [u8], bool)> {
+    // Every build reads it.
+    #[cfg_attr(mordant, allow(compressible_embed))]
+    const RUNTIME: &str = include_str!("../runtime.js");
+    let mut parts = strings::split(RUNTIME.as_bytes(), b"// #region lowered syntax");
+    let start = parts.next().map(|text| (text, false));
+    start.into_iter().chain(parts.flat_map(|part| {
+        let (region, rest) = strings::split_once(part, b"// #endregion").unwrap_or((part, b""));
+        [(region, true), (rest, false)]
+    }))
+}
+
+/// Whether `RuntimeExtent::WithoutLoweredSyntax` leaves out the helper `name`.
+pub(crate) fn is_helper_of_lowered_syntax(name: &[u8]) -> bool {
+    static NAMES: bun_core::Once<Vec<Box<[u8]>>> = bun_core::Once::new();
+    let names = NAMES.get_or_init(|| {
+        let import_source = crate::source_phase_imports::runtime_helper();
+        let rest = [RUNTIME_USING_OTHER.as_bytes(), import_source.as_bytes()];
+        let regions = runtime_regions().filter(|it| it.1).map(|it| it.0);
+        (regions.chain(rest))
+            .flat_map(|text| strings::split(text, b"\n"))
+            .filter_map(|line| strings::split(line.strip_prefix(b"export var ")?, b" ").next())
+            .map(Box::from)
+            .collect()
+    });
+    names.iter().any(|it| **it == *name)
+}
 
 pub(crate) struct RuntimeSource<'a> {
     pub(crate) parse_task: ParseTask<'a>,
@@ -539,10 +576,30 @@ pub mod parse_worker {
         }
     }
 
-    pub(crate) fn get_runtime_source<'a>(
+    /// A declaration for each one that `text` has at the top level. The name of a chunk depends on the numbers of the
+    /// parts in it, so what follows has to keep its number.
+    fn add_placeholders(code: &mut Vec<u8>, text: &[u8], count: &mut usize) {
+        use std::io::Write;
+        for line in strings::split(text, b"\n") {
+            let line = line.strip_prefix(b"export ").unwrap_or(line);
+            let (before, after) = if line.starts_with(b"var ") {
+                ("var", "")
+            } else if line.starts_with(b"function ") {
+                ("function", "(){}")
+            } else {
+                continue;
+            };
+            writeln!(code, "{before} __leftOut{count}{after};")
+                .expect("infallible: in-memory write");
+            *count += 1;
+        }
+    }
+
+    fn runtime_code(
         target: options::Target,
         format: options::Format,
-    ) -> RuntimeSource<'a> {
+        extent: RuntimeExtent,
+    ) -> &'static [u8] {
         // The runtime module is the shared `runtime.js` body plus a per-target
         // `__require`/`__using` tail. Concatenating at compile time would embed
         // four copies of the 13 KB body, so each variant is assembled once on
@@ -561,16 +618,9 @@ pub mod parse_worker {
             options::Target::Node if format != options::Format::Iife => Variant::Node,
             _ => Variant::Other,
         };
-        // Every build reads it.
-        #[cfg_attr(mordant, allow(compressible_embed))]
-        const RUNTIME: &str = include_str!("../runtime.js");
-        static SOURCES: [bun_core::Once<Box<[u8]>>; 4] = [
-            bun_core::Once::new(),
-            bun_core::Once::new(),
-            bun_core::Once::new(),
-            bun_core::Once::new(),
-        ];
-        let runtime_code: &'static [u8] = SOURCES[variant as usize].get_or_init(|| {
+        static SOURCES: [[bun_core::Once<Box<[u8]>>; 2]; 4] =
+            [const { [const { bun_core::Once::new() }; 2] }; 4];
+        SOURCES[variant as usize][extent as usize].get_or_init(|| {
             let (require, using, preload): (&str, &str, &str) = match variant {
                 Variant::Bun => (RUNTIME_REQUIRE_BUN, RUNTIME_USING_BUN, ""),
                 Variant::BunMacro => (RUNTIME_REQUIRE_BUN, RUNTIME_USING_OTHER, ""),
@@ -581,14 +631,35 @@ pub mod parse_worker {
                     RUNTIME_PRELOAD_BROWSER,
                 ),
             };
+            let is_whole = extent == RuntimeExtent::Whole;
+            let mut code = Vec::new();
+            let mut left_out = 0;
+            let mut add = |text: &[u8], is_for_lowered_syntax: bool| {
+                if is_whole || !is_for_lowered_syntax {
+                    code.extend_from_slice(text);
+                } else {
+                    add_placeholders(&mut code, text, &mut left_out);
+                }
+            };
+            runtime_regions().for_each(|(text, is_lowered)| add(text, is_lowered));
+            add(require.as_bytes(), false);
+            add(using.as_bytes(), true);
+            add(preload.as_bytes(), false);
             // A server bundle shares its runtime with its pages.
-            let import_source = crate::source_phase_imports::runtime_helper();
-            [RUNTIME, require, using, preload, &import_source]
-                .concat()
-                .into_bytes()
-                .into_boxed_slice()
-        });
+            add(
+                crate::source_phase_imports::runtime_helper().as_bytes(),
+                true,
+            );
+            code.into_boxed_slice()
+        })
+    }
 
+    pub(crate) fn get_runtime_source<'a>(
+        target: options::Target,
+        format: options::Format,
+        extent: RuntimeExtent,
+    ) -> RuntimeSource<'a> {
+        let runtime_code = runtime_code(target, format, extent);
         let parse_task = ParseTask {
             ctx: None,
             path: Fs::Path::init_with_namespace(b"runtime", b"bun:runtime"),
@@ -2565,3 +2636,81 @@ pub mod parse_worker {
 } // end mod parse_worker
 
 pub use parse_worker::on_complete;
+
+#[cfg(test)]
+mod tests {
+    use bun_ast::Ref;
+    use bun_ast::symbol::Kind;
+
+    use super::*;
+    use crate::options::{Format, Target};
+
+    struct Names {
+        exports: Vec<Vec<u8>>,
+        /// Each with the number of the part that declares it.
+        declared: Vec<(Vec<u8>, usize)>,
+        undeclared: Vec<Vec<u8>>,
+    }
+
+    fn names_of_runtime(target: Target, extent: RuntimeExtent) -> Names {
+        let arena = Bump::new();
+        let mut store = bun_ast::ASTMemoryAllocator::borrowing(&arena);
+        let _scope = store.enter();
+        let source = ParseTask::get_runtime_source(target, Format::Esm, extent).source;
+        let (log, define) = (Log::init(), js_parser::Define::default());
+        let mut options = ParserOptions::init(Default::default(), Loader::Js);
+        options.bundle = true;
+        options.tree_shaking = true;
+        options.features.allow_runtime = false;
+        let parser = js_parser::Parser::init(options, &log, &source, &define, &arena)
+            .unwrap_or_else(|_| panic!("a parser"));
+        let Ok(js_parser::Result::Ast(ast)) = parser.parse() else {
+            panic!("the runtime parses");
+        };
+        let name = |it: &Ref| (ast.symbols[it.inner_index() as usize].original_name).to_vec();
+        let mut declared = Vec::new();
+        for (number, part) in ast.parts.iter().enumerate() {
+            let names = part.declared_symbols.refs().iter().map(name);
+            declared.extend(names.map(|it| (it, number)));
+        }
+        Names {
+            exports: ast
+                .named_exports
+                .keys()
+                .iter()
+                .map(|it| it.to_vec())
+                .collect(),
+            declared,
+            undeclared: (ast.symbols.iter())
+                .filter(|it| it.kind == Kind::Unbound)
+                .map(|it| it.original_name.to_vec())
+                .collect(),
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn rest_of_runtime_works_without_helpers_of_lowered_syntax() {
+        for target in [Target::Bun, Target::BunMacro, Target::Node, Target::Browser] {
+            let whole = names_of_runtime(target, RuntimeExtent::Whole);
+            let mut rest = names_of_runtime(target, RuntimeExtent::WithoutLoweredSyntax);
+            assert!(rest.exports.len() < whole.exports.len());
+            for name in &whole.exports {
+                assert_ne!(
+                    rest.exports.contains(name),
+                    is_helper_of_lowered_syntax(name)
+                );
+            }
+            let is_declared = |name: &Vec<u8>| whole.declared.iter().any(|it| it.0 == *name);
+            rest.undeclared.retain(is_declared);
+            assert_eq!(rest.undeclared, Vec::<Vec<u8>>::new());
+            rest.declared.retain(|it| is_declared(&it.0));
+            assert!(rest.declared.iter().all(|it| whole.declared.contains(it)));
+            assert!(
+                rest.exports
+                    .iter()
+                    .all(|name| rest.declared.iter().any(|it| it.0 == *name))
+            );
+        }
+    }
+}

@@ -188,6 +188,8 @@ export var __exportDefault = (target, value) => {
   });
 };
 
+// A build leaves out what is in a region like this one until a file asks for it. No other helper may use it.
+// #region lowered syntax
 function __hasAnyProps(obj) {
   for (let key in obj) return true;
   return false;
@@ -345,6 +347,7 @@ export var __decorateElement = (array, flags, name, decorators, target, extra) =
     p ? (k ^ 4 ? extra : desc) : target
   );
 };
+// #endregion
 
 // A module whose evaluation threw throws the same error on every later import.
 export var __esm = (fn, res, err) => () => {
@@ -558,6 +561,7 @@ export var __toBinary = base64 => {
   return bytes;
 };
 
+// #region lowered syntax
 // ASCII-only output escapes the non-ASCII text of a template literal, which is right for `strings` and wrong for
 // `strings.raw`. `strings` is the engine's template object of the escaped text: one for each place in the source.
 var __rawTemplates;
@@ -573,6 +577,7 @@ export var __rawTemplate = raw => strings => {
 // React Compiler memo-cache slot sentinels.
 export var __MEMO_CACHE_SENTINEL = /* @__PURE__ */ Symbol.for("react.memo_cache_sentinel");
 export var __EARLY_RETURN_SENTINEL = /* @__PURE__ */ Symbol.for("react.early_return_sentinel");
+// #endregion
 
 // The namespace of a CommonJS module whose `exports.x = ...` were lifted to
 // bindings stands in for `module.exports`: a write through it assigns the

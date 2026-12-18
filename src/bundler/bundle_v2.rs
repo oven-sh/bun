@@ -36,6 +36,7 @@ use crate::PathToSourceIndexMap::{ModuleMap, PathToSourceIndexMap};
 use crate::barrel_imports::RequestedExports;
 use crate::cache::ExternalFreeFunction;
 use crate::options::{self, Target};
+use crate::parse_task::RuntimeExtent;
 use crate::transpiler::Transpiler;
 
 // ── re-exports so callers can reference these via `bundle_v2::…` ──
@@ -120,6 +121,8 @@ pub struct BundleV2<'a> {
 
     /// If false we can skip TLA validation and propagation.
     pub(crate) has_any_top_level_await_modules: bool,
+
+    pub(crate) runtime_extent: RuntimeExtent,
 
     /// Barrel optimization: tracks which exports have been requested from each
     /// module encountered during barrel BFS. Keys are source indices. Values
@@ -1429,7 +1432,9 @@ pub mod bv2_impl {
         generate_compile_results, post_process_css_chunks,
     };
     use crate::options::{self, Loader, Target};
-    use crate::parse_task::{self, ParseTask};
+    use crate::parse_task::{
+        self, ParseTask, RuntimeExtent, RuntimeSource, is_helper_of_lowered_syntax,
+    };
     use crate::thread_pool::ThreadPool;
 
     bun_core::declare_scope!(Bundle, visible);
@@ -2936,6 +2941,7 @@ pub mod bv2_impl {
                 finalizers: Vec::new(),
                 drain_defer_task: DeferredBatchTask::default(),
                 has_any_top_level_await_modules: false,
+                runtime_extent: RuntimeExtent::WithoutLoweredSyntax,
                 requested_exports: Vec::new(),
             });
             if let Some(bo) = bake_options {
@@ -3486,11 +3492,11 @@ pub mod bv2_impl {
 
         /// Common prelude shared by all enqueue_entry_points_* variants: add the runtime task.
         fn enqueue_entry_points_common(&mut self) -> Result<(), Error> {
+            if self.dev_server.is_some() {
+                self.runtime_extent = RuntimeExtent::Whole;
+            }
             // Add the runtime
-            let rt = ParseTask::get_runtime_source(
-                self.transpiler.options.target,
-                self.transpiler.options.output_format,
-            );
+            let rt = self.runtime_source();
             self.graph.input_files.append(crate::Graph::InputFile {
                 source: rt.source,
                 loader: Loader::Js,
@@ -3502,12 +3508,48 @@ pub mod bv2_impl {
             let _ = self.graph.ast.append(JSAst::empty_in(self.graph.heap)); // OOM/capacity: fire-and-forget
             self.path_to_source_index_map(self.transpiler.options.target)
                 .put(&b"bun:wrap"[..], Index::RUNTIME.get());
-            let mut runtime_parse_task = Box::new(rt.parse_task);
+            self.schedule_runtime_parse(rt.parse_task);
+            Ok(())
+        }
+
+        fn runtime_source(&self) -> RuntimeSource<'a> {
+            ParseTask::get_runtime_source(
+                self.transpiler.options.target,
+                self.transpiler.options.output_format,
+                self.runtime_extent,
+            )
+        }
+
+        fn schedule_runtime_parse(&mut self, task: ParseTask<'a>) {
+            let mut runtime_parse_task = Box::new(task);
             runtime_parse_task.ctx = Some(bun_ptr::ParentRef::from_ref_mut(self));
             runtime_parse_task.loader = Some(Loader::Js);
             self.increment_scan_counter();
             self.graph.pool().schedule(runtime_parse_task);
-            Ok(())
+        }
+
+        /// The first file that uses lowered syntax has the runtime parsed again, with the helpers for that.
+        fn parse_whole_runtime_if_needed(&mut self, ast: &JSAst<'a>) {
+            if self.runtime_extent == RuntimeExtent::Whole {
+                return;
+            }
+            let is_needed = ast.named_imports.values().iter().any(|import| {
+                let record = &ast.import_records[import.import_record_index as usize];
+                record.source_index == Index::RUNTIME
+                    && (import.alias_is_star
+                        || (import.alias).is_some_and(|it| is_helper_of_lowered_syntax(it.slice())))
+            });
+            if is_needed {
+                self.runtime_extent = RuntimeExtent::Whole;
+                let task = self.runtime_source().parse_task;
+                self.schedule_runtime_parse(task);
+            }
+        }
+
+        /// `parse_whole_runtime_if_needed` has the runtime parsed again, and the first parse may end last.
+        fn is_outdated_runtime(&self, source: &bun_ast::Source) -> bool {
+            source.index.0 == Index::RUNTIME.get()
+                && source.contents.len() != self.runtime_source().source.contents.len()
         }
 
         pub(crate) fn create_linker_graph(&mut self) -> Result<LinkerGraph<'a>, Error> {
@@ -7416,6 +7458,8 @@ pub mod bv2_impl {
                         );
                     }
                 }
+                parse_task::ResultValue::Success(result)
+                    if this.is_outdated_runtime(&result.source) => {}
                 parse_task::ResultValue::Success(mut result) => {
                     result.log.append_to(this.transpiler.log());
 
@@ -7557,6 +7601,7 @@ pub mod bv2_impl {
                         }
                     }
                     result.ast.import_records = import_records;
+                    this.parse_whole_runtime_if_needed(&result.ast);
 
                     // `result.ast` is moved into `graph.ast` and `result.source` was
                     // swapped earlier, so snapshot the data the use-directive block

@@ -265,6 +265,14 @@ pub(crate) static ASYNC_HTTP_ID_MONOTONIC: AtomicU64 = AtomicU64::new(0);
 /// Set once at startup from `--experimental-http2-fetch` (before the HTTP
 /// thread spawns) and then only read on that thread.
 pub static EXPERIMENTAL_HTTP2_CLIENT_FROM_CLI: AtomicBool = AtomicBool::new(false);
+
+/// Whether a request over TLS offers HTTP/2 without asking for it with `protocol`.
+fn offers_h2_by_default() -> bool {
+    EXPERIMENTAL_HTTP2_CLIENT_FROM_CLI.load(Ordering::Relaxed)
+        || bun_core::env_var::feature_flag::BUN_FEATURE_FLAG_EXPERIMENTAL_HTTP2_CLIENT
+            .get()
+            .unwrap_or(false)
+}
 /// Set once at startup from `--experimental-http3-fetch`. Same threading
 /// rules as the http2 flag.
 pub static EXPERIMENTAL_HTTP3_CLIENT_FROM_CLI: AtomicBool = AtomicBool::new(false);
@@ -1884,11 +1892,7 @@ impl<'a> HTTPClient<'a> {
         ) {
             return false;
         }
-        self.flags.forced_protocol == Some(Protocol::Http2)
-            || EXPERIMENTAL_HTTP2_CLIENT_FROM_CLI.load(Ordering::Relaxed)
-            || bun_core::env_var::feature_flag::BUN_FEATURE_FLAG_EXPERIMENTAL_HTTP2_CLIENT
-                .get()
-                .unwrap_or(false)
+        self.flags.forced_protocol == Some(Protocol::Http2) || offers_h2_by_default()
     }
 
     pub(crate) fn alpn_offer(&self) -> AlpnOffer {

@@ -2047,9 +2047,6 @@ impl FetchTasklet {
 
         // This task gets queued on the HTTP thread.
         let url = ZigURL::parse(&tasklet.url_proxy_buffer[..fetch_options.url_len]);
-        // `url` is moved into `AsyncHTTP::init`; capture the one
-        // post-move query (`is_http()`, debug-assert only) up front.
-        let url_is_http = url.is_http();
 
         let mut http = AsyncHTTP::init(
             fetch_options.method,
@@ -2108,7 +2105,6 @@ impl FetchTasklet {
         signal_store.header_progress.store(true, Ordering::Relaxed);
 
         if let Some(sendfile) = sendfile {
-            debug_assert!(url_is_http);
             debug_assert!(!matches!(fetch_options.proxy, ProxyPolicy::Explicit { .. }));
             http.request_body = http::HTTPRequestBody::Sendfile(sendfile);
         }

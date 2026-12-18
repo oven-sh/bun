@@ -1159,6 +1159,61 @@ describe.concurrent("Bun.file", () => {
       expect(await response.json()).toEqual({ length: bytes.length - 1000, digest: expected });
     });
 
+    it("arrives whole in a Request and its clone", async () => {
+      const path = join(tmpdirSync(), "body");
+      const bytes = crypto.getRandomValues(new Uint8Array(65_536)).toHex();
+      await Bun.write(path, bytes);
+      using server = digestServer();
+      const request = new Request(server.url, { method: "PUT", body: Bun.file(path) });
+      const responses = [request.clone(), request].map(request => fetch(request, { tls: { ca: tls.cert } }));
+      const expected = { length: bytes.length, digest: new Bun.CryptoHasher("sha1").update(bytes).digest("hex") };
+      expect(await Promise.all(responses.map(async response => (await response).json()))).toEqual([expected, expected]);
+    });
+
+    it("arrives whole through a proxy of the environment", async () => {
+      const path = join(tmpdirSync(), "body");
+      const bytes = new Uint8Array(4 * 1024 * 1024);
+      for (let i = 0; i < bytes.length; i += 65_536) crypto.getRandomValues(bytes.subarray(i, i + 65_536));
+      await Bun.write(path, bytes);
+      using server = digestServer();
+      const tunnels: string[] = [];
+      const proxy = net.createServer(client => {
+        client.on("error", () => {});
+        client.once("data", head => {
+          tunnels.push(head.toString().split("\r\n", 1)[0]);
+          const origin = net.connect(server.port!, "127.0.0.1", () => {
+            client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+            client.pipe(origin).pipe(client);
+          });
+          origin.on("error", () => client.destroy());
+        });
+      });
+      await once(proxy.listen(0, "127.0.0.1"), "listening");
+      try {
+        const url = `https://example.com:${server.port}/`;
+        const script = `
+          const response = await fetch(${JSON.stringify(url)}, {
+            method: "PUT",
+            body: Bun.file(${JSON.stringify(path)}),
+            tls: { rejectUnauthorized: false },
+          });
+          console.log(await response.text());
+        `;
+        const HTTPS_PROXY = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "-e", script],
+          env: { ...bunEnv, HTTPS_PROXY, https_proxy: undefined, NO_PROXY: undefined, no_proxy: undefined },
+          stderr: "inherit",
+        });
+        const digest = new Bun.CryptoHasher("sha1").update(bytes).digest("hex");
+        expect(await proc.stdout.json()).toEqual({ length: bytes.length, digest });
+        expect(tunnels).toEqual([`CONNECT example.com:${server.port} HTTP/1.1`]);
+        expect(await proc.exited).toBe(0);
+      } finally {
+        proxy.close();
+      }
+    });
+
     // Windows reads it into memory.
     it.skipIf(isWindows)("is not read into memory", async () => {
       const length = 512 * 1024 * 1024;

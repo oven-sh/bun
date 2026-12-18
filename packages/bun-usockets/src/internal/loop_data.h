@@ -54,6 +54,14 @@ struct us_internal_loop_data_t {
     uint64_t sweep_time_ms;
     /* The time that all listeners have spent in their accept loops. */
     uint64_t accept_batches_ns;
+    /* us_internal_monotonic_ns() less the above, at the last us_loop_accept_backlogs or at the end of a sleep. 0 until the first listen. */
+    uint64_t work_start_ns;
+    /* The slowest iteration that accept batches get time for. Behind one stall among quick iterations the loop is back at once, so a long batch gains nothing. */
+    uint64_t expected_work_ns;
+    /* Above 0 only inside of us_loop_accept_backlogs. Ahead of it, what the batches in the poll have used up. */
+    int64_t accept_time_ns;
+    /* Listeners whose queue has outlasted a batch in the poll, and has not been found empty since. */
+    struct us_listen_socket_t *backlogged_head;
     struct us_internal_async *wakeup_async;
     struct us_socket_group_t *head;
     /* QUIC engines on this loop. us_quic_loop_process walks the list from

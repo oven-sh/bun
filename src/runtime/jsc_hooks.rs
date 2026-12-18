@@ -832,6 +832,7 @@ fn auto_tick(vm: &VirtualMachine) {
     // ── addons' uv_check_t (libuv runs them right after its poll) ────────
     state.uv_loop.after_poll(vm);
     state.timer.drain_timers(vm);
+    loop_.accept_backlogs();
 
     vm.on_after_event_loop();
     // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
@@ -908,6 +909,7 @@ fn auto_tick_active(vm: &VirtualMachine) {
 
     state.uv_loop.after_poll(vm);
     state.timer.drain_timers(vm);
+    loop_.accept_backlogs();
 
     vm.on_after_event_loop();
 }

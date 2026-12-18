@@ -365,6 +365,11 @@ static void us_internal_init_listen_socket(struct us_listen_socket_t *ls,
     ls->deferred_accept = 0;
     ls->accept_paused = (options & LIBUS_SOCKET_OPEN_PAUSED) && !ssl_ctx;
     ls->shared = 0;
+    ls->is_backlogged = 0;
+
+    if (!group->loop->data.work_start_ns) {
+        group->loop->data.work_start_ns = us_internal_monotonic_ns();
+    }
 
     /* Link into the group so close_all() / test-isolation can find it. */
     ls->next = group->head_listen_sockets;
@@ -406,7 +411,7 @@ struct us_listen_socket_t *us_socket_group_listen_fd(struct us_socket_group_t *g
     }
     /* Validate with listen(2) before touching the descriptor's flags: on failure the caller keeps
      * the fd (it may be its stdio), and a non-socket must come back untouched. */
-    if (listen(fd, backlog > 0 ? backlog : 512)) {
+    if (listen(fd, backlog > 0 ? backlog : LIBUS_LISTEN_BACKLOG)) {
         int listen_err = LIBUS_ERR;
         /* Windows rejects listen() on a duplicate of an already-listening socket, where POSIX
          * no-ops it; cluster workers each listen on their own dup of one shared fd. */
@@ -476,6 +481,9 @@ void us_listen_socket_close(struct us_listen_socket_t *ls) {
             if (*pp == ls) { *pp = ls->next; break; }
         }
         ls->next = NULL;
+        for (struct us_listen_socket_t **pp = &loop->data.backlogged_head; *pp; pp = &(*pp)->next_backlogged) {
+            if (*pp == ls) { *pp = ls->next_backlogged; break; }
+        }
         us_internal_group_maybe_unlink(group);
 
         /* Link this socket to the close-list and let it be deleted after this iteration */

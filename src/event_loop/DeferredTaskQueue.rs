@@ -111,14 +111,29 @@ impl DeferredTaskQueue {
         self.posted_since_run.get() && !unsafe { &*self.map.get() }.is_empty()
     }
 
-    /// How often `run` was called. It changes once the script that is running has returned.
+    /// How often a pass began, also one without a task. It changes once the script that is running has returned.
     pub fn passes(&self) -> u32 {
         self.passes.get()
     }
 
     pub fn run(&self) {
+        if self.begin_pass() {
+            self.run_pass();
+        }
+    }
+
+    /// Whether there is a task for [`run_pass`](Self::run_pass), which has to come next then.
+    #[must_use]
+    #[inline(always)]
+    pub fn begin_pass(&self) -> bool {
         self.passes.update(|passes| passes.wrapping_add(1));
         self.posted_since_run.set(false);
+        // SAFETY: a read of the length.
+        !unsafe { &*self.map.get() }.is_empty()
+    }
+
+    /// The rest of [`run`](Self::run), after [`begin_pass`](Self::begin_pass).
+    pub fn run_pass(&self) {
         let outer_cursor = self.cursor.get();
         // Callbacks may re-entrantly mutate `self.map` (see the re-entrancy
         // note in the file doc), so re-read `len()` every iteration and

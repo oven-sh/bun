@@ -316,6 +316,7 @@ public:
     void dropAsyncContextAtEventLoop();
 
     void handleRejectedPromises();
+    void handleRejectedPromisesSlow();
     bool hasRejectedPromisesToReport();
     size_t holdRejectedPromises();
     void releaseRejectedPromises(size_t mark);

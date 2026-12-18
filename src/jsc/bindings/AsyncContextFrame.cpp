@@ -36,15 +36,8 @@ JSC::Structure* AsyncContextFrame::createStructure(JSC::VM& vm, JSC::JSGlobalObj
     return Structure::create(vm, globalObject, jsNull(), TypeInfo(ObjectType, StructureFlags), info());
 }
 
-JSValue AsyncContextFrame::withAsyncContextIfNeeded(JSGlobalObject* globalObject, JSValue callback)
+static NEVER_INLINE JSValue withAsyncContext(JSGlobalObject* globalObject, JSValue callback, JSValue context)
 {
-    JSValue context = globalObject->asyncContextData()->getInternalField(0);
-
-    // If there is no async context, do not snapshot the callback.
-    if (context.isUndefined()) {
-        return callback;
-    }
-
     // If already wrapped in an AsyncContextFrame, return as-is to avoid double-wrapping.
     if (dynamicDowncast<AsyncContextFrame>(callback)) {
         return callback;
@@ -57,6 +50,17 @@ JSValue AsyncContextFrame::withAsyncContextIfNeeded(JSGlobalObject* globalObject
         uncheckedDowncast<Zig::GlobalObject>(globalObject)->AsyncContextFrameStructure(),
         callback,
         context);
+}
+
+JSValue AsyncContextFrame::withAsyncContextIfNeeded(JSGlobalObject* globalObject, JSValue callback)
+{
+    JSValue context = globalObject->asyncContextData()->getInternalField(0);
+
+    // If there is no async context, do not snapshot the callback.
+    if (context.isUndefined()) [[likely]] {
+        return callback;
+    }
+    return withAsyncContext(globalObject, callback, context);
 }
 
 JSValue AsyncContextFrame::withGraphContextIfNeeded(JSGlobalObject* globalObject, JSValue callback)

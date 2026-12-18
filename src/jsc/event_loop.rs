@@ -446,7 +446,7 @@ impl EventLoop {
     ) -> Result<(), Stopped> {
         // Hoist the VM backref once. LLVM can't CSE the field
         // load across the FFI calls below (`release_weak_refs`, `JSC__JSGlobalObject__drainMicrotasks`,
-        // `deferred_tasks.run`), so each `self.vm_ref()` re-loaded
+        // `deferred_tasks.run_pass`), so each `self.vm_ref()` re-loaded
         // `self.virtual_machine` from memory (5× per call, ~2×/request).
         let vm = self.vm_ref();
 
@@ -487,9 +487,9 @@ impl EventLoop {
             _ => unreachable!(),
         }
 
-        {
+        if self.deferred_tasks.begin_pass() {
             let _inside = vm.is_inside_deferred_task_queue.raise_for_scope();
-            self.deferred_tasks.run();
+            self.deferred_tasks.run_pass();
         }
 
         // Drain again, or the microtasks that JS queued wait for the next event and are lost if the loop exits first.

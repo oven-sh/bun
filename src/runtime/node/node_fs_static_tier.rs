@@ -37,6 +37,7 @@ struct Reply {
     add_text: extern "C" fn(*mut c_void, &BunString),
     add_bytes: extern "C" fn(*mut c_void, *const u8, usize),
     adopt_bytes: extern "C" fn(*mut c_void, *mut u8, usize, unsafe extern "C" fn(*mut u8)),
+    adopt_descriptor: extern "C" fn(*mut c_void, i32),
 }
 unsafe extern "C" fn release(bytes: *mut u8) {
     // SAFETY: `Reply::either` has taken them from a `Box` that is not empty.
@@ -45,6 +46,10 @@ unsafe extern "C" fn release(bytes: *mut u8) {
 impl Reply {
     fn number(&self, x: f64) {
         (self.add_number)(self.list, x);
+    }
+    /// The program closes it.
+    fn adopt_descriptor(&self, fd: Fd) {
+        (self.adopt_descriptor)(self.list, fd.native());
     }
     /// As text if a double would round it.
     fn integer(&self, x: u64) {
@@ -183,7 +188,7 @@ fn run(request: &mut Request, reply: &Reply) -> Maybe<()> {
             reply.text(&first);
         },
         b"mkdtemp" => reply.either(fs.mkdtemp(&args::MkdirTemp { prefix: path, encoding: encoding() }, SYNC)?),
-        b"open" => reply.number(fs.open(&args::Open { path, path_with_drive: None, flags, mode }, SYNC)?.into_raw().native().into()),
+        b"open" => reply.adopt_descriptor(fs.open(&args::Open { path, path_with_drive: None, flags, mode }, SYNC)?.into_raw()),
         b"readdir" => reply.entries(fs.readdir(&args::Readdir { path, encoding: encoding(), recursive: a != 0.0, with_file_types: b != 0.0 }, SYNC)?),
         b"readFile" => {
             let args = args::ReadFile { path: file(path), encoding: encoding(), flag: flags, limit_size_for_javascript: true, ..Default::default() };

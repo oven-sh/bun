@@ -214,8 +214,9 @@ pub trait Host: Sync {
         None
     }
     /// True if the extensions of `contentMappers` are registered, as they always are in `tsc`. Without
-    /// `content_mapper_processes` a mapped file is then loaded as an empty file. False for a caller that can't be
-    /// given `--runExternalCode`, like `bun lint`: a `.vue` file keeps the types of `declare module "*.vue"`.
+    /// `content_mapper_processes` a mapped file is then loaded as an empty file. False for a caller that never runs
+    /// one, like `bun lint` and `bun compile`. It ignores `contentMappers`, so a `.vue` file keeps the types of
+    /// `declare module "*.vue"`.
     fn registers_content_mappers(&self) -> bool {
         false
     }
@@ -1877,8 +1878,8 @@ pub(crate) fn get_path_components(path: &[u8]) -> SmallVec<[&[u8]; 8]> {
     components
 }
 
-/// `nativepath.IsNetworkPath`, for a path in TypeScript's format.
-fn is_network_path(path: &[u8]) -> bool {
+/// `nativepath.IsNetworkPath`, for a native path or one in TypeScript's format.
+pub fn is_network_path(path: &[u8]) -> bool {
     let is_separator = |c: &u8| matches!(c, b'/' | b'\\');
     match path {
         [first, second, ..] if is_separator(first) && is_separator(second) => true,
@@ -1900,7 +1901,7 @@ pub fn is_refused_network_path(path: &[u8], base: &[u8]) -> bool {
 }
 
 /// The `server` of `//server/share`. `//?/` and `//./` begin a device path, which can lead to any server.
-fn unc_server(path: &[u8]) -> Option<&[u8]> {
+pub fn unc_server(path: &[u8]) -> Option<&[u8]> {
     match &path[..unc_root_length(path)] {
         [_, _, server @ ..] if !matches!(server, b"" | b"?" | b".") => Some(server),
         _ => None,

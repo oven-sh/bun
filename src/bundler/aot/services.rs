@@ -30,7 +30,9 @@ use bun_sema::fold::FoldOptions;
 use bun_sema::hir_from_data::DataModule;
 use bun_sema::resolve::{AOT_CONDITION, CodeFailure, CodeImportKind, FileSearch, FoundCode, Host};
 use bun_sema::util::FxHashSet;
-use bun_sema_driver::host::{from_native, is_below_backslash, is_regular_file, to_native};
+use bun_sema_driver::host::{
+    allow_server_named_in, from_native, is_below_backslash, is_regular_file, to_native,
+};
 use bun_sort::SharedSort;
 use bun_threading::Guarded;
 use core::ptr::NonNull;
@@ -768,6 +770,9 @@ impl SourceProvider for BundlerServices {
 
     fn find_file(&self, _host: &dyn Host, search: &FileSearch<'_>) -> FoundCode {
         let found = self.with_file_finder(|finder| finder.find(search));
+        if let FoundCode::File { path, .. } = &found {
+            allow_server_named_in(path);
+        }
         if let FoundCode::NotFound(failure) = found
             && failure.is_refusal_of_package_json()
             && search.kind != CodeImportKind::EntryPoint

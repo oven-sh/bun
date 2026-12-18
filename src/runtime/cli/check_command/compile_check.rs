@@ -36,6 +36,9 @@ pub(super) fn reject_flags_requiring_aot(options: &Options) {
 }
 
 pub(super) fn check_arguments(command_line: &CommandLine) {
+    if let Some(error) = command_line.errors.first() {
+        usage_error(format_args!("{}", BStr::new(&error.text)));
+    }
     if command_line.build {
         usage_error(format_args!("--aot does not support --build"));
     }
@@ -58,6 +61,9 @@ pub(super) fn check_arguments(command_line: &CommandLine) {
 
 #[inline(never)]
 pub(super) fn exec(ctx: &mut ContextData, options: &Options) -> ! {
+    if options.runs_external_code {
+        bun_core::note!("--runExternalCode has no effect with --aot: content mappers do not run");
+    }
     let cwd = working_directory();
     set_compile_context(ctx, options, &cwd);
     match compile_command::compile_from_context(ctx, CompileProduct::ReportsOnly) {
@@ -103,6 +109,7 @@ fn set_compile_context(ctx: &mut ContextData, options: &Options, cwd: &[u8]) {
     ctx.args.tsconfig_override = command_line.project.as_deref().map(Box::from);
     ctx.args.target = Some(api::Target::Bun);
     ctx.args.define = define;
+
     let bundler_options = &mut ctx.bundler_options;
     bundler_options.compile = true;
     bundler_options.inline_entrypoint_import_meta_main = true;

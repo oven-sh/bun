@@ -18,10 +18,10 @@ pub use bun_sema::json::Json;
 use bun_sema::program::BuildFiles;
 use bun_sema::resolve::{
     CachedConfig, CaseSensitivity, FileStamp, Host, ModuleDetection, ParseOptions, Paths,
-    ScriptKind, ancestors, basename, case_insensitive_hash, inside, is_declaration_file_name,
-    is_javascript, is_plainly_normalized, is_same_path, join, output_declaration_file_name,
-    parent_directory, remove_file_extension, root_length, to_file_name_lower_case, to_path,
-    typescript_path,
+    ScriptKind, ancestors, basename, case_insensitive_hash, contains_path, inside,
+    is_declaration_file_name, is_javascript, is_network_path, is_plainly_normalized, is_same_path,
+    join, output_declaration_file_name, parent_directory, remove_file_extension, root_length,
+    to_file_name_lower_case, to_path, typescript_path, unc_server,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
@@ -60,11 +60,76 @@ pub fn to_native(path: &[u8]) -> &[u8] {
 
 /// `to_native`, for a system call. Returns `None` if the system can't represent the path, so nothing exists there.
 /// Either it's too long, since an import can spell a path with any number of segments, or it contains a NUL, which a
-/// configuration file can contain and which would make the system use only the part before it.
-fn to_syscall_path(path: &[u8]) -> Option<&[u8]> {
+/// configuration file can contain and which would make the system use only the part before it. Also `None` for a path
+/// that `is_refused`, so every path has to go through this before the system sees it.
+pub(crate) fn to_syscall_path(path: &[u8]) -> Option<&[u8]> {
     let native = to_native(path);
     let is_representable = native.len() < bun_paths::MAX_PATH_BYTES && !contains_char(native, 0);
-    is_representable.then_some(native)
+    (is_representable && !is_refused(native)).then_some(native)
+}
+
+/// The servers that the checker may read from. The whole process shares them, as it does its connections.
+static ALLOWED_SERVERS: bun_threading::Guarded<Vec<Vec<u8>>> =
+    bun_threading::Guarded::new(Vec::new());
+
+/// `allow_server_of` that follows no links. Also for a server that the process has been to already, where refusing
+/// protects nothing: the target of a link, or a file that the bundler has found.
+pub fn allow_server_named_in(path: &[u8]) {
+    if let Some(server) = unc_server(to_native(path)) {
+        let mut servers = ALLOWED_SERVERS.lock();
+        if !servers.iter().any(|it| it.eq_ignore_ascii_case(server)) {
+            servers.push(server.to_vec());
+        }
+    }
+}
+
+/// Lets the checker read from the server that `path` is on, if it's on one. Only for a path from someone who can run
+/// code anyway: the working directory, an argument, the configuration of `bun lint`. Never for one from a source file,
+/// a `tsconfig.json`, a `package.json` or a response file.
+pub(crate) fn allow_server_of(path: &[u8]) {
+    allow_server_named_in(path);
+    if cfg!(windows) {
+        // A mapped drive or a link can lead to a server too.
+        let mut buffer = path_buffer_pool::get();
+        let real = ancestors(path).find_map(|it| {
+            let real = bun_sys::realpath(&Path::from(to_syscall_path(it)?), &mut buffer);
+            real.ok().map(from_native)
+        });
+        if let Some(real) = real {
+            allow_server_named_in(&real);
+        }
+    }
+}
+
+/// `allow_server_of`, for the arguments `paths` that lead out of the working directory `cwd`.
+pub fn allow_servers_of_arguments(cwd: &[u8], paths: &mut dyn Iterator<Item = &[u8]>) {
+    for path in paths.map(|it| from_argument(cwd, it)) {
+        if !contains_path(cwd, &path, CaseSensitivity::Sensitive)
+            || is_network_path(to_native(&path))
+        {
+            allow_server_of(&path);
+        }
+    }
+}
+
+/// `bun_sys` normalizes a path without a drive, and opens `\??\..` and `\Device\..` as NT objects. Both have names for
+/// servers.
+fn is_nt_object_name(native: &[u8]) -> bool {
+    matches!(native, [b'/' | b'\\', ..])
+        && (bun_core::strings::tokenize(&Path::resolve(&[native]), b"/\\").next())
+            .is_some_and(|first| first == b"??" || first.eq_ignore_ascii_case(b"Device"))
+}
+
+/// True if the system must not be asked about the path `native`. Windows logs in to a server just to tell whether a file
+/// exists there, so `import "//server/share/a"` would send the user's credentials to `server`. `osvfs` refuses every
+/// network path. Here the servers of `allow_server_of` are the exception.
+pub(crate) fn is_refused(native: &[u8]) -> bool {
+    if !is_network_path(native) {
+        return cfg!(windows) && is_nt_object_name(native);
+    }
+    let servers = ALLOWED_SERVERS.lock();
+    !unc_server(native)
+        .is_some_and(|server| servers.iter().any(|it| it.eq_ignore_ascii_case(server)))
 }
 
 pub(crate) fn stat(path: &[u8]) -> Option<bun_sys::Stat> {
@@ -288,7 +353,12 @@ pub fn types_named_for(
 /// Converts a command-line path, which is relative to `cwd`. Where `/` is the file system root, a path that begins with
 /// it is a native path.
 pub fn from_argument(cwd: &[u8], path: &[u8]) -> Vec<u8> {
-    match !cfg!(windows) && path.starts_with(b"/") {
+    let is_native = match cfg!(windows) {
+        // `\\?\C:\a` is `C:\a`.
+        true => path.starts_with(br"\\?\"),
+        false => path.starts_with(b"/"),
+    };
+    match is_native {
         true => from_native_with_separators(path),
         false => join(cwd, path),
     }
@@ -745,6 +815,7 @@ impl Disk {
 
     /// `cwd`: the working directory, in the checker's path format.
     pub fn started_in(mut self, cwd: &[u8]) -> Self {
+        allow_server_of(cwd);
         self.working_directory = cwd.to_vec();
         self
     }
@@ -772,8 +843,9 @@ impl Disk {
         }
     }
 
-    /// `project`: a path in the project, in the checker's path format.
+    /// `project`: a path in the project, in the checker's path format. See `allow_server_of`.
     pub fn with_already_read(threads: usize, already_read: AlreadyRead, project: &[u8]) -> Self {
+        allow_server_of(project);
         let case_sensitivity = file_system_case_sensitivity(project);
         Disk {
             threads,
@@ -1004,8 +1076,10 @@ impl Disk {
             return path.to_vec();
         };
         let mut real = path_buffer_pool::get();
-        bun_sys::realpath(&Path::from(native), &mut real)
-            .map_or_else(|_| path.to_vec(), from_native)
+        let real = bun_sys::realpath(&Path::from(native), &mut real)
+            .map_or_else(|_| path.to_vec(), from_native);
+        allow_server_named_in(&real);
+        real
     }
 
     /// Returns `path` with every name in it spelled the way its directory lists it. Links aren't followed.
@@ -1651,8 +1725,9 @@ pub(crate) struct UncachedDisk<'k> {
 }
 
 impl UncachedDisk<'_> {
-    /// `project`: a path in the project, in the checker's path format.
+    /// `project`: a path in the project, in the checker's path format. See `allow_server_of`.
     pub(crate) fn new(project: &[u8]) -> UncachedDisk<'static> {
+        allow_server_of(project);
         UncachedDisk {
             extended: None,
             case_sensitivity: file_system_case_sensitivity(project),
@@ -1771,10 +1846,10 @@ impl Host for Disk {
             let (libs, name) = self.bundled(path)?;
             return (libs.read)(name);
         }
+        to_syscall_path(path)?;
         if let Some(before_read) = &self.before_read {
             before_read(path);
         }
-        to_syscall_path(path)?;
         let Split { parent, name } = split(path);
         // Config files and `package.json` are read as JSON, so they never keep the mark.
         let keeps_mark = self.keeps_byte_order_marks && ScriptKind::from_file_name(path).is_some();
@@ -1872,8 +1947,10 @@ impl Host for Disk {
         self.case_sensitivity
     }
     fn scripts_of_page(&self, page: &[u8]) -> Vec<Vec<u8>> {
-        let scripts = self.scripts_of_page.as_ref().map(|of| of(page));
-        scripts.unwrap_or_default()
+        match (&self.scripts_of_page, to_syscall_path(page)) {
+            (Some(of), Some(_)) => of(page),
+            _ => Vec::new(),
+        }
     }
     fn extra_file_extensions(&self) -> &[(Vec<u8>, ScriptKind)] {
         &self.script_kinds_by_extension

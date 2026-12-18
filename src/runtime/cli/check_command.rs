@@ -234,7 +234,13 @@ fn parse(args: &[&ZStr]) -> Options {
     let after_dashes =
         (args.iter().position(|arg| arg.as_bytes() == b"--")).map_or(0, |at| args.len() - at - 1);
     let (flags, paths) = positionals.split_at(positionals.len().saturating_sub(after_dashes));
-    let mut command_line = bun_sema_driver::parse_command_line(flags, &working_directory());
+    let cwd = working_directory();
+    // A response file may name the servers that these do.
+    bun_sema_driver::host::allow_servers_of_arguments(
+        &bun_sema_driver::host::from_native(&cwd),
+        &mut (positionals.iter().copied()).chain(parsed.option(b"--project")),
+    );
+    let mut command_line = bun_sema_driver::parse_command_line(flags, &cwd);
     if let Some(rejected) = command_line.rejected.first() {
         reject(rejected);
     }
@@ -839,12 +845,13 @@ pub(crate) fn watching(vm: &bun_jsc::virtual_machine::VirtualMachine) -> Option<
 /// may start with a byte order mark.
 fn already_read(cwd: &[u8], sources: &mut dyn Iterator<Item = (&[u8], &[u8])>) -> AlreadyRead {
     use bun_core::strings::without_utf8_bom;
-    use bun_sema_driver::host::{from_native, is_below_backslash};
+    use bun_sema_driver::host::{allow_server_named_in, from_native, is_below_backslash};
     sources
         .map(|(path, text)| (Path::resolve(&[cwd, path]), text))
         // The checker would take `a\b/c.ts` for `a/b/c.ts`.
         .filter(|(path, _)| !is_below_backslash(path) || !bun_sys::exists_z(path))
         .map(|(path, text)| (from_native(&path), without_utf8_bom(text).to_vec()))
+        .inspect(|(path, _)| allow_server_named_in(path))
         .collect()
 }
 
@@ -1093,10 +1100,20 @@ fn imports_of_page(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
     let records = bun_bundler::html_scanner::scan_import_records(&log, &source);
     let directory = bun_paths::dirname_or_root(&page);
     let is_url = |path: &[u8]| path.starts_with(b"//") || bun_core::strings::contains(path, b"://");
+    // `\\server\share\a.ts` is as remote as `//server/share/a.ts`.
+    let is_remote = |path: &[u8]| {
+        use bun_sema::resolve::{displayed_path, is_refused_network_path};
+        use bun_sema_driver::host::from_native;
+        let [path, page, cwd] = [path, &page, cwd].map(from_native);
+        let is_refused =
+            |base: &[u8]| is_refused_network_path(&displayed_path(&path), &displayed_path(base));
+        is_refused(&page) && is_refused(&cwd)
+    };
     (records.unwrap_or_default().iter())
         .map(|record| record.path.text())
         .filter(|path| !is_url(path))
         .map(|path| Path::resolve(&[directory, path]).to_vec())
+        .filter(|path| !is_remote(path))
         .collect()
 }
 

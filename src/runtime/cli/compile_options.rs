@@ -1386,6 +1386,9 @@ pub(crate) fn note_options_without_effect(ctx: &Context<'_>) {
             "--format has no effect with --aot: each file keeps the module format it is written in"
         );
     }
+    if ctx.runs_external_code {
+        bun_core::note!("--runExternalCode has no effect with --aot: content mappers do not run");
+    }
 }
 
 /// In its place, `command::start` has taken it out of the command line.

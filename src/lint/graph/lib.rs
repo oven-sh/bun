@@ -43,7 +43,7 @@ use bun_sema::resolve::{
 };
 use bun_sema::session::Session;
 use bun_sema::util::{FxHashMap, ShardedMap};
-use bun_sema_driver::host::{AlreadyRead, Disk, from_argument, from_native};
+use bun_sema_driver::host::{AlreadyRead, Disk, allow_server_named_in, from_argument, from_native};
 use bun_sort::SortByNumber;
 use bun_threading::{Condvar, Guarded};
 use smallvec::SmallVec;
@@ -482,6 +482,9 @@ impl<'h> Graph<'h> {
                 }
             }
         }
+        for path in &named {
+            allow_server_named_in(path);
+        }
         // `tryFile`
         let try_file = |path: Vec<u8>| match disk.is_file(&path) {
             true => Some(path),
@@ -658,6 +661,7 @@ impl<'h> Graph<'h> {
         };
         let paths = configured_paths.iter().map(|it| (join(cwd, it), *it));
         let paths: SmallVec<[Vec<u8>; 2]> = (paths
+            .inspect(|it| allow_server_named_in(&it.0))
             .take_while(|it| terminates(&it.0, it.1))
             .map(|it| it.0))
         .collect();

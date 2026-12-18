@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { bunExe, isLinux, isWindows, tempDir } from "harness";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { unsupported } from "../../aot/harness/commands";
 import { endChildren, longLimit, spawn } from "../children";
 import { env as plainOutput } from "./differential";
 import { isRunning } from "./process-name.js";
@@ -1458,6 +1459,72 @@ child.on("exit", code => console.log("the child exited with", code));
     await Promise.all([read(proc.stdout), read(proc.stderr)]);
     expect(output).toContain(expected);
     expect(namesOf(dir)).toHaveLength(mappers);
+  });
+});
+
+describe.concurrent("a command that never runs a mapper ignores contentMappers", () => {
+  const files = {
+    "main.ts": `import type App from "./App.vue";\nexport const use = (app: typeof App) => { app.load(); };\n`,
+    "shim.d.ts": `declare module "*.vue" {\n  const app: { load(): Promise<void> };\n  export default app;\n}\n`,
+    ".oxlintrc.json": `{ "options": { "typeAware": true }, "rules": { "typescript/no-floating-promises": "error" } }`,
+  };
+
+  describe.each([
+    ["a mapper that's installed", {}],
+    ["a mapper that isn't installed", { contentMappers: [{ package: "missing", extensions: [".vue"] }] }],
+    ["the extensions of the package", { contentMappers: [{ package: "m", outputExtensions: { ".vue": ".vue" } }] }],
+    ["a mapped file in `files`", { files: ["App.vue"] }],
+  ])("with %s", (_, config) => {
+    async function run(cmd: string[], more: Record<string, string> = {}) {
+      using dir = project({
+        mapper: `${recordsName} serve();`,
+        manifest: { extensions: [".vue"] },
+        config,
+        files: { ...files, ...more },
+      });
+      await using proc = spawn({
+        cmd: [bunExe(), ...cmd],
+        cwd: String(dir),
+        env,
+        timeout: longLimit,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(namesOf(dir)).toEqual([]);
+      return { stdout, stderr, exitCode };
+    }
+
+    test("bun lint", async () => {
+      const { stdout, exitCode } = await run(["lint", "main.ts"]);
+      expect(stdout.match(/error: [^,.]*/g)).toEqual(["error: Promises must be awaited"]);
+      expect(exitCode).toBe(1);
+    });
+
+    test.skipIf(!!unsupported)("bun check --aot", async () => {
+      const { stdout, stderr, exitCode } = await run(["check", "--aot", "main.ts"]);
+      expect(stdout).toBe("");
+      expect(stderr).toMatch(/^\S+ No type errors/);
+      expect(exitCode).toBe(0);
+    });
+
+    test.skipIf(!!unsupported).each(["check --aot", "compile --check"])(
+      "bun %s --runExternalCode says so",
+      async command => {
+        const wrong = { "main.ts": `export const wrong: string = 1;\n` };
+        const { stdout, stderr, exitCode } = await run([...command.split(" "), "--runExternalCode", "main.ts"], wrong);
+        expect(stderr).toContain("note: --runExternalCode has no effect with --aot");
+        expect((stdout + stderr).match(/TS\d+/g)).toEqual(["TS2322"]);
+        expect(exitCode).toBe(1);
+      },
+    );
+  });
+
+  test.skipIf(!!unsupported)("bun check --aot, if tsconfig.json includes nothing but mapped files", async () => {
+    using dir = project({ mapper: "", config: { include: ["*.vue"] }, files: { "main.ts": "" } });
+    const { stdout, exitCode } = await check(dir, ["--aot", "main.ts"]);
+    expect(stdout).toBe("");
+    expect(exitCode).toBe(0);
   });
 });
 

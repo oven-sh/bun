@@ -314,10 +314,21 @@ fn cost_of_cookies(cookies: &[WTFString]) -> usize {
     size_of_val(cookies) + cookies.iter().map(|it| it.byte_length()).sum::<usize>()
 }
 
+/// The bytes of `string` if something else holds it too. Whoever made it has told the GC of them.
+#[inline]
+fn shared_bytes(string: &WTFString) -> usize {
+    if string.ref_count() == 1 {
+        0
+    } else {
+        string.byte_length()
+    }
+}
+
 /// A value of the list, and where to count what replaces it.
 struct Slot<'c> {
     value: &'c mut WTFString,
     grown: &'c mut usize,
+    shared: &'c mut usize,
 }
 
 impl Slot<'_> {
@@ -327,6 +338,7 @@ impl Slot<'_> {
         let grown =
             (self.grown.wrapping_add(value.byte_length())).wrapping_sub(self.value.byte_length());
         *self.grown = grown;
+        *self.shared += shared_bytes(&value);
         core::mem::replace(self.value, value)
     }
 }
@@ -338,6 +350,8 @@ struct Change<'l> {
     cost: &'l AtomicU32,
     /// In bytes, modulo 2^64.
     grown: usize,
+    /// How many of the bytes that were added are [`shared_bytes`].
+    shared: usize,
 }
 
 impl core::ops::Deref for Change<'_> {
@@ -378,14 +392,24 @@ impl Change<'_> {
     /// `None` for `Set-Cookie`.
     #[inline]
     fn value_mut(&mut self, name: &Name) -> Option<Slot<'_>> {
-        let Self { list, grown, .. } = self;
-        (list.value_mut(name)).map(|value| Slot { value, grown })
+        let Self {
+            list,
+            grown,
+            shared,
+            ..
+        } = self;
+        (list.value_mut(name)).map(|value| Slot {
+            value,
+            grown,
+            shared,
+        })
     }
 
     #[inline]
     fn push(&mut self, name: Name, value: WTFString) {
         let list = &mut *self.list;
         let bytes = value.byte_length();
+        self.shared += shared_bytes(&value) + name.other().map_or(0, shared_bytes);
         self.grown = self.grown.wrapping_add(match name {
             Name::Known(HTTPHeaderName::SetCookie) => {
                 list.cookies.push(value);
@@ -411,9 +435,13 @@ impl Change<'_> {
 
     #[inline]
     fn try_push_cookie(&mut self, value: WTFString) -> core::result::Result<(), WTFString> {
-        let bytes = value.byte_length() + size_of::<WTFString>();
+        let (bytes, shared) = (
+            value.byte_length() + size_of::<WTFString>(),
+            shared_bytes(&value),
+        );
         webidl::try_push(&mut self.list.cookies, value)?;
         self.gain(bytes);
+        self.shared += shared;
         Ok(())
     }
 
@@ -421,6 +449,7 @@ impl Change<'_> {
     #[inline]
     fn set_cookie(&mut self, value: WTFString) -> BabyVec<WTFString> {
         self.gain(value.byte_length() + size_of::<WTFString>());
+        self.shared += shared_bytes(&value);
         let old = core::mem::replace(&mut self.list.cookies, BabyVec::from(Box::from([value])));
         self.lose(cost_of_cookies(&old));
         old
@@ -691,6 +720,7 @@ impl FetchHeaders {
             list: self.list.borrow_mut(),
             cost: &self.cost,
             grown: 0,
+            shared: 0,
         }
     }
 
@@ -730,13 +760,13 @@ impl FetchHeaders {
         }
     }
 
-    /// It releases strings.
+    /// It releases strings. Returns how many of the bytes that it added are [`shared_bytes`].
     #[inline]
     fn append(
         &self,
         known: Option<HTTPHeaderName>,
         (name, mut value): Pair,
-    ) -> core::result::Result<(), Refused> {
+    ) -> core::result::Result<usize, Refused> {
         let given = normalize(&mut value)?;
         let ((name, _spelling), _given) = (Name::new(known, name), given);
         self.will_store(&name);
@@ -749,33 +779,40 @@ impl FetchHeaders {
             Err(reason)
         } else if let Name::Known(HTTPHeaderName::SetCookie) = name {
             let result = list.try_push_cookie(value);
+            let shared = list.shared;
             drop(list);
-            return result.map_err(|_| AllocError.into());
+            return result.map(|()| shared).map_err(|_| AllocError.into());
         } else {
             list.push(name, value);
-            return Ok(());
+            return Ok(list.shared);
         };
         drop(list);
+        // The joined value is a new string.
         result
-            .map(drop)
+            .map(|_replaced| 0)
             .map_err(|reason| Refused::new(name, reason))
     }
 
-    /// It releases strings.
+    /// It releases strings. Returns how many of the bytes that it added are [`shared_bytes`].
     #[inline]
-    fn set_valid(&self, name: Name, value: WTFString) {
+    fn set_valid(&self, name: Name, value: WTFString) -> usize {
         self.will_store(&name);
         let mut list = self.change();
         if let Name::Known(HTTPHeaderName::SetCookie) = name {
             let old = list.set_cookie(value);
+            let shared = list.shared;
             drop(list);
             drop(old);
+            shared
         } else if let Some(old) = list.value_mut(&name) {
             let old = old.replace(value);
+            let shared = list.shared;
             drop(list);
             drop(old);
+            shared
         } else {
             list.push(name, value);
+            list.shared
         }
     }
 
@@ -792,7 +829,7 @@ impl FetchHeaders {
             let error = Refused::new(name, reason).into_error(heap);
             return Err(error.into_js_error(global));
         }
-        heap.unless_thrown(|| self.set_valid(name, value))
+        (heap.unless_thrown(|| self.set_valid(name, value))).map(drop)
     }
 
     pub fn put_default(
@@ -1113,7 +1150,8 @@ pub struct Headers {
     /// Whether this is the object that reports the list to the GC. A marking thread reads it. `Relaxed`: a mark
     /// that reads it as it changes counts the list for its owner and for this, or for neither, that once.
     reports: AtomicBool,
-    /// The most that the list has cost when the GC was told of it.
+    /// How many of the bytes of the list the GC has been told of as allocated, by this or by whoever made a string
+    /// that the list shares.
     announced: Cell<u32>,
 }
 
@@ -1158,16 +1196,24 @@ impl Headers {
         }
     }
 
-    /// Tells the GC what the list has grown by since it was last told, once that is more than it ignores. This can
-    /// collect, so the list is not borrowed.
+    /// Tells the GC what the list has allocated since it was last told, once that is more than it ignores. `shared`
+    /// of the bytes that were just added are [`shared_bytes`]. This can collect, so the list is not borrowed.
     #[inline]
-    fn report_growth<'a>(&self, heap: &JsHeap<'a>, this_value: JsWrapper<'a, Self>) {
+    fn report_growth<'a>(&self, heap: &JsHeap<'a>, this_value: JsWrapper<'a, Self>, shared: usize) {
         let cost = self.list.cost.load(Ordering::Relaxed);
-        let grown = cost.saturating_sub(self.announced.get()) as usize;
+        let shared = u32::try_from(shared).unwrap_or(u32::MAX);
+        let announced = (self.announced.get().saturating_add(shared)).min(cost);
+        let grown = (cost - announced) as usize;
         if grown > VM::MIN_EXTRA_MEMORY && self.reports.load(Ordering::Relaxed) {
             self.announced.set(cost);
             heap.report_extra_memory(this_value.as_value(), grown);
+        } else {
+            self.announced.set(announced);
         }
+    }
+
+    fn shared(stored: &core::result::Result<usize, Refused>) -> usize {
+        stored.as_ref().map_or(0, |it| *it)
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
@@ -1218,8 +1264,8 @@ impl Headers {
     ) -> Result<'a, ()> {
         let known = HTTPHeaderName::find(name.to_encoded_slice());
         let result = heap.unless_thrown(|| self.list.append(known, (name, value)));
-        self.report_growth(heap, this_value);
-        result?.map_err(|it| it.into_error(heap))
+        self.report_growth(heap, this_value, result.as_ref().map_or(0, Self::shared));
+        result?.map(drop).map_err(|it| it.into_error(heap))
     }
 
     pub(crate) fn set<'a>(
@@ -1236,11 +1282,10 @@ impl Headers {
             if let Err(reason) = validate(name.other(), &value) {
                 return Err(Refused::new(spelling.map_or(name, Name::Other), reason));
             }
-            self.list.set_valid(name, value);
-            Ok(())
+            Ok(self.list.set_valid(name, value))
         });
-        self.report_growth(heap, this_value);
-        result?.map_err(|it| it.into_error(heap))
+        self.report_growth(heap, this_value, result.as_ref().map_or(0, Self::shared));
+        result?.map(drop).map_err(|it| it.into_error(heap))
     }
 
     pub(crate) fn delete<'a>(&self, heap: &JsHeap<'a>, name: Text<'a>) -> Result<'a, ()> {

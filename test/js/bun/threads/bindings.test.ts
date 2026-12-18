@@ -21,8 +21,8 @@ async function run(cmd: string[]) {
 
 function testEachCase(names: string[], command: () => string[]) {
   for (const name of names) {
-    // Windows has no SIGUSR2, and cc() cannot use Node-API there or under ASAN.
-    const skip = (isWindows && name.includes("signal")) || ((isWindows || isASAN) && name.includes("Node-API"));
+    // Windows has no SIGUSR2 or FIFOs, and cc() cannot use Node-API there or under ASAN.
+    const skip = (isWindows && /signal|FIFO/.test(name)) || ((isWindows || isASAN) && name.includes("Node-API"));
     // Only on Linux does the master side have the settings.
     test.concurrent.skipIf(skip || (!isLinux && name.endsWith(" pty")))(name, async () => {
       expect(await run([...command(), name])).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });

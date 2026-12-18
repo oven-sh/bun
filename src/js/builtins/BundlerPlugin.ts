@@ -381,17 +381,24 @@ export function runSetupFunction(
     if (values && isLastUse) values[index] = undefined;
     return value;
   };
-  function storePluginData(id: number, value: unknown) {
-    const buildId = bindings.buildId(self, id);
-    if ($isUndefinedOrNull(buildId)) return;
-    const builds = (self.pluginData ??= new Map());
+  function pluginDataOf(buildId: number): unknown[] {
+    const builds = (self.pluginData ??= new $Map());
     let values = builds.$get(buildId);
     if (!values) builds.$set(buildId, (values = []));
-    $putByValDirect(values, bindings.placePluginData(self, id, values.length), value);
+    return values;
   }
-  this.storePluginData ??= USES_THREADS
-    ? (id, value) => require("internal/threads").exclusively(() => storePluginData(id, value))
-    : storePluginData;
+  this.storePluginData ??= (id, value) => {
+    const buildId = bindings.buildId(self, id);
+    if ($isUndefinedOrNull(buildId)) return;
+    const values = USES_THREADS
+      ? require("internal/threads").exclusively(() => pluginDataOf(buildId))
+      : pluginDataOf(buildId);
+    // The bindings wait for the file I/O of another thread's resolve(), so they must not run under the lock.
+    const end = USES_THREADS
+      ? require("internal/threads").exclusively(() => ($arrayPush(values, undefined), values.length - 1))
+      : values.length;
+    $putByValDirect(values, bindings.placePluginData(self, id, end), value);
+  };
   this.pendingRequests ??= [new Map(), new Map(), new Map()];
   this.requestsByFile ??= [undefined, undefined, undefined];
   $newCppFunction("NodeAsyncHooks.cpp", "jsSetAsyncHooksEnabled", 1)(true);
@@ -528,7 +535,7 @@ export function runSetupFunction(
   }
 
   function indexRequest(graph: number, id: number, file: string) {
-    const byFile = (self.requestsByFile[graph] ??= new Map());
+    const byFile = (self.requestsByFile[graph] ??= new $Map());
     const list = byFile.$get(file);
     if (list) $arrayPush(list, id);
     else byFile.$set(file, [id]);
@@ -561,10 +568,11 @@ export function runSetupFunction(
 
     // Called from a queue or an event listener: one request of each graph that the call can be for.
     const ids: number[] = [];
-    for (let graph = 0; graph < pendingRequests.length; graph++) {
-      if (USES_THREADS) require("internal/threads").exclusively(() => pushNewestRequest(ids, graph, importer));
-      else pushNewestRequest(ids, graph, importer);
-    }
+    const scan = () => {
+      for (let graph = 0; graph < pendingRequests.length; graph++) pushNewestRequest(ids, graph, importer);
+    };
+    if (USES_THREADS) require("internal/threads").exclusively(scan);
+    else scan();
     if (ids.length > 0) return ids;
     if (importer) return requestsToResolveFor("");
     throw $ERR_INVALID_STATE("resolve() can only be called while an onResolve() or onLoad() callback is running");
@@ -811,8 +819,9 @@ export function runOnResolvePlugins(
       }
       if (pluginData !== undefined) {
         this.storePluginData(internalID, pluginData);
-        if (USES_THREADS) require("internal/threads").exclusively(() => (this.dataForOnLoad ??= new Map()));
-        (this.dataForOnLoad ??= new Map()).$set(
+        if (USES_THREADS && !this.dataForOnLoad)
+          require("internal/threads").exclusively(() => (this.dataForOnLoad ??= new $Map()));
+        (this.dataForOnLoad ??= new $Map()).$set(
           `${namespace}:${path}${suffix}${JSON.stringify(request.with ?? {})}`,
           pluginData,
         );

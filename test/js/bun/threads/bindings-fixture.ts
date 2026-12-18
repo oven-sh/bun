@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createCipheriv, createHash, createHmac } from "node:crypto";
 import { subscribe } from "node:diagnostics_channel";
-import { openSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -639,6 +639,76 @@ const cases: Record<string, () => unknown> = {
       });
       assert.deepEqual(paths, Array(THREADS).fill("found.js"));
     }
+  },
+
+  async "a thread's resolve() finds a request while those for the server and the browser take turns"() {
+    writeFileSync("found.js", "");
+    writeFileSync("server.js", `import page from "./index.html"; import "part-server"; console.log(page);`);
+    writeFileSync("index.html", `<script type="module" src="./client.js"></script>`);
+    writeFileSync("client.js", `import "part-client";`);
+    const state = { left: STEPS * 8 };
+    const results = new Set<string>();
+    const setup: Bun.BunPlugin["setup"] = build => {
+      const outsideCallback = AsyncLocalStorage.snapshot();
+      async function keepResolving() {
+        const options = { resolveDir: resolve(), kind: "import-statement" } as const;
+        do results.add(await build.resolve("./found", options).then(it => it.path.slice(-8), String));
+        while (Atomics.load(state, "left") > 0);
+      }
+      let threads: Promise<void>[] | undefined;
+      let answerPrevious = () => {};
+      build.onResolve({ filter: /^part/ }, ({ path }) => ({ path, namespace: "parts" }));
+      // Each returns only once the next has started, so one is always running.
+      build.onLoad({ filter: /./, namespace: "parts" }, async () => {
+        threads ??= [0, 1].map(() => new Thread(() => outsideCallback(keepResolving)).asyncJoin());
+        const left = Atomics.sub(state, "left", 1) - 1;
+        if (left <= 0) await Promise.all(threads);
+        answerPrevious();
+        if (left <= 0) return { contents: "" };
+        await new Promise<void>(resolve => (answerPrevious = resolve));
+        return { contents: `import "part${left}";` };
+      });
+    };
+    const { success } = await buildWith("", setup, { entrypoints: ["./server.js"], target: "bun" });
+    assert.deepEqual([success, [...results]], [true, ["found.js"]]);
+  },
+
+  async "pluginData holds up no other thread while a resolve() reads a FIFO"() {
+    mkdirSync("slow");
+    writeFileSync("slow/found.js", "");
+    writeFileSync("slow/tsconfig.json", `{ "extends": "./base.json" }`);
+    assert(Bun.spawnSync(["mkfifo", "slow/base.json"]).success);
+    const state = { step: 0 };
+    const reach = (step: number) => void Atomics.store(state, "step", step);
+    const waitFor = (step: number) => {
+      for (const end = Date.now() + 60_000; Atomics.load(state, "step") < step; Bun.sleepSync(1))
+        if (Date.now() > end) (console.error(`step ${step} was not reached`), process.exit(1));
+    };
+    const writer = new Thread(() => {
+      // The first round is so that nothing in the second has to stop the threads that are blocked by then.
+      for (const path of ["first.json", "slow/base.json"]) {
+        const fd = openSync(path, "w");
+        if (path !== "first.json") (reach(2), waitFor(3));
+        for (let i = 0; i < 20; i++) (subscribe(path + i, String), Bun.sleepSync(1));
+        writeFileSync(fd, "{}");
+        closeSync(fd);
+        if (path === "first.json") (Bun.gc(true), reach(1));
+      }
+    });
+    let found: Promise<{ path: string }>;
+    const { success } = await buildWith("", build => {
+      const find = (dir: string) => build.resolve("./found", { resolveDir: resolve(dir), kind: "import-statement" });
+      build.onLoad({ filter: /entry/ }, async () => {
+        await find(".");
+        waitFor(1);
+        found = new Thread(find, "slow").asyncJoin();
+        waitFor(2);
+        reach(3);
+        return { contents: "", pluginData: 1 };
+      });
+    });
+    writer.join();
+    assert.deepEqual([success, (await found!).path], [true, resolve("slow/found.js")]);
   },
 
   async "a bundler plugin's onDispose() runs on the thread of the build"() {

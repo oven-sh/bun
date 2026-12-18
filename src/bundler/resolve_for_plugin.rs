@@ -6,7 +6,7 @@ use bun_resolver::{ExternalKind, Resolver};
 use crate::bundle_v2::BundleV2;
 use crate::bundle_v2::api::JSBundler::ResolveSuccess;
 use crate::options::Target;
-use crate::resolve_import::{can_ignore_suffix, split_file_url, split_suffix};
+use crate::resolve_import::{DISABLED_URL, can_ignore_suffix, split_file_url, split_suffix};
 use crate::transpiler::resolver_bundle_options_subset;
 
 impl BundleV2<'_> {
@@ -75,8 +75,9 @@ impl BundleV2<'_> {
 /// What an `onResolve` callback returns to get the same module.
 fn to_answer(result: &bun_resolver::Result, specifier: &[u8]) -> ResolveSuccess {
     let (path, namespace): (&[u8], &[u8]) = match result.path_const() {
-        // Disabled by the "browser" field.
-        None => (b"data:text/javascript,", b"dataurl"),
+        // Disabled by the "browser" field. esbuild gives the path of the file, so a callback
+        // that passes the answer on bundles the code that the field keeps out.
+        None => (DISABLED_URL, b"dataurl"),
         Some(path) if result.flags.external_kind() == ExternalKind::ExternalRewritePath => {
             (path.text, b"")
         }

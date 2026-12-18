@@ -187,6 +187,23 @@ console.log(favicon);
     },
   });
 
+  itBundled("html-import/asset-of-several-modules", {
+    files: {
+      "/server.js": `
+        import url from "./logo.png";
+        import html from "./index.html";
+        console.log(typeof url, html.files.filter(it => it.loader === "file").map(it => it.input).sort().join());`,
+      "/index.html": `<script type="module" src="./client.js"></script>`,
+      "/client.js": `import { user } from "./icons.js"; import logo from "./logo.png"; console.log(user, logo);`,
+      "/icons.js": `export { default as home } from "./sprite.svg#home"; export { default as user } from "./sprite.svg#user";`,
+      "/logo.png": `png`,
+      "/sprite.svg": `<svg />`,
+    },
+    outdir: "out/",
+    target: "bun",
+    run: { stdout: "string logo.png,sprite.svg" },
+  });
+
   // Test that non-JS/CSS assets referenced directly in HTML (favicon, images)
   // are included in the manifest files array (regression test for #27820)
   itBundled("html-import/html-referenced-assets-in-manifest", {

@@ -537,6 +537,37 @@ const scenarios = {
     release();
   },
 
+  "finalizers throw while the process exits"() {
+    const state = { calls: 0, turnsOfNeighbor: 0 };
+    const isReady = new Latch();
+    let objects;
+    new Thread(() => {
+      objects = Array.from({ length: 50 }, () => ({}));
+      const registries = objects.map(object => {
+        const registry = new FinalizationRegistry(() => (Atomics.add(state, "calls", 1), fail()));
+        registry.register(object);
+        return registry;
+      });
+      setTimeout(() => registries, 1e8);
+      isReady.open();
+    });
+    isReady.wait();
+    new Thread(() => {
+      for (; ; Bun.sleepSync(1)) Atomics.add(state, "turnsOfNeighbor", 1);
+    });
+    while (!Atomics.load(state, "turnsOfNeighbor")) Bun.sleepSync(1);
+    process.on("exit", () => {
+      objects.fill();
+      Bun.gc(true);
+      while (!Atomics.load(state, "calls")) Bun.sleepSync(1);
+      // The thread that has failed and its neighbor take turns on one native thread.
+      for (const last = Atomics.load(state, "turnsOfNeighbor") + 50; Atomics.load(state, "turnsOfNeighbor") < last;)
+        Bun.sleepSync(1);
+      console.log(Atomics.load(state, "calls"));
+    });
+    process.exit(0);
+  },
+
   "mapped kilobytes"() {
     new Thread(() => Bun.gc(true)).join();
     console.log(/VmData:\s*(\d+)/.exec(readFileSync("/proc/self/status", "utf8"))[1]);

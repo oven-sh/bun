@@ -1573,10 +1573,17 @@ impl Run<'_> {
         if vm.unhandled_error_counter.get() > 0 {
             vm.exit_handler.requested.set(true);
         }
+        let had_unhandled = ANY_UNHANDLED.load(Ordering::Relaxed);
+        if had_unhandled {
+            vm.exit_handler.exit_code.set(1);
+        }
         vm.on_exit();
 
         if ANY_UNHANDLED.load(Ordering::Relaxed) {
-            print_unhandled_version_note(vm);
+            if !had_unhandled {
+                vm.exit_handler.exit_code.set(1);
+            }
+            print_unhandled_version_note();
         }
 
         // These create undefined references to externally-defined C symbols
@@ -1730,8 +1737,7 @@ fn exit_with_unhandled_note(vm: &VirtualMachine) -> ! {
     vm.exit_handler.requested.set(true);
     vm.on_exit();
     if ANY_UNHANDLED.load(Ordering::Relaxed) {
-        bun_sourcemap::SavedSourceMap::MissingSourceMapNoteInfo::print();
-        pretty_errorln!("<r>\n<d>{}<r>", Global::unhandled_error_bun_version_string,);
+        print_unhandled_version_note();
     }
     vm.global_exit();
 }
@@ -1758,15 +1764,14 @@ fn entry_point_load_failed(vm: &VirtualMachine, err: &crate::Error) -> ! {
 }
 
 /// Cold tail of `Run::start` when `ANY_UNHANDLED` tripped on an otherwise-clean
-/// exit: bump the exit code and print the sourcemap note + version string.
+/// exit: print the sourcemap note + version string.
 #[cold]
 #[inline(never)]
 #[cfg_attr(
     any(target_os = "linux", target_os = "android"),
     unsafe(link_section = ".text.unlikely.print_unhandled_version_note")
 )]
-fn print_unhandled_version_note(vm: &VirtualMachine) {
-    vm.exit_handler.exit_code.set(1);
+fn print_unhandled_version_note() {
     bun_sourcemap::SavedSourceMap::MissingSourceMapNoteInfo::print();
     pretty_errorln!("<r>\n<d>{}<r>", Global::unhandled_error_bun_version_string,);
 }

@@ -1024,6 +1024,50 @@ describe("process.exitCode", () => {
     expect(exitCode).toBe(42);
     expect(stdout.toString().trim()).toBe("PASS");
   });
+
+  describe.concurrent("after an unhandled error", () => {
+    const listener = `process.on("exit", code => console.log(code, process.exitCode));`;
+    const errors = {
+      "a rejection": `Promise.reject(new Error("unhandled"));`,
+      "a rejection in a timer": `setTimeout(() => Promise.reject(new Error("unhandled")), 1);`,
+      "a rejection after process.exitCode = 3": `process.exitCode = 3; Promise.reject(new Error("unhandled"));`,
+      "a throw in a timer": `setTimeout(() => { throw new Error("unhandled"); }, 1);`,
+    };
+    for (const [name, error] of Object.entries(errors)) {
+      it.each([
+        ["'exit' listeners are given 1", listener, "1 1", 1],
+        ["an 'exit' listener can change it", `process.on("exit", () => { process.exitCode = 5; });`, "", 5],
+        ["process.exit() in an 'exit' listener keeps it", `process.on("exit", () => process.exit());`, "", 1],
+      ])(`${name}: %s`, async (_, onExit, expectedStdout, expectedCode) => {
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "-e", onExit + error],
+          env: bunEnv,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect(stderr).toContain("error: unhandled");
+        expect({ stdout: stdout.trim(), exitCode }).toEqual({ stdout: expectedStdout, exitCode: expectedCode });
+      });
+    }
+
+    it("'exit' listeners of a worker are given 1 after a rejection", async () => {
+      // In a process of its own: `bun test` fails for an unhandled error of a worker.
+      const main = `
+        const { Worker } = require("node:worker_threads");
+        const worker = new Worker(${JSON.stringify(listener + errors["a rejection"])}, { eval: true });
+        worker.on("error", error => console.log(error.message));
+        worker.on("exit", code => console.log("worker", code));
+      `;
+      await using proc = Bun.spawn({ cmd: [bunExe(), "-e", main], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: stdout.trim().split("\n").sort(), stderr, exitCode }).toEqual({
+        stdout: ["1 1", "unhandled", "worker 1"],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+  });
 });
 
 it("process exitCode range (#6284)", () => {

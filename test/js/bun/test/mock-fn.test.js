@@ -4141,7 +4141,7 @@ if (isBun) {
           });
           const expected = name => ({
             inspect: `[class ${name}]`,
-            "util.inspect": `[Function: ${name}] [Mock]`,
+            "util.inspect": `[Function: ${name}]`,
             string: `function ${name}() { [native code] }`,
             instance: `${name} {}`,
             "constructor of an instance": name,
@@ -5158,6 +5158,14 @@ if (isBun) {
           { type: "rejected", value: "last" },
         ]);
       });
+    });
+
+    // What lodash's isFunction() goes by.
+    test("Object.prototype.toString() of a mock says Function", () => {
+      const spy = jest.spyOn({ method() {} }, "method");
+      for (const mocked of [jest.fn(), jest.fn(x => x), spy]) {
+        expect(Object.prototype.toString.call(mocked)).toBe("[object Function]");
+      }
     });
 
     test("mock.lastCall when the last call is a getter that throws", () => {

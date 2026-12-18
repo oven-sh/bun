@@ -164,6 +164,51 @@ devTest("importing a file before it is created", {
     await c.expectMessage("value: 456");
   },
 });
+for (const [name, load] of Object.entries({
+  "a built-in module": `try { require("worker_threads"); } catch {}`,
+  "a package that Bun replaces": `import("ws").catch(() => {});`,
+  "a package for the server": `try { require("for-node"); } catch {}`,
+  "a package for import": `try { require("for-import"); } catch {}`,
+})) {
+  devTest(`a file with an optional import of ${name} is not part of the update of another file`, {
+    files: {
+      "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),
+      "index.ts": `import "optional"; import "./accepts";`,
+      "accepts.ts": `console.log("one"); import.meta.hot.accept();`,
+      "node_modules/optional/index.js": `${load} console.log("optional");`,
+      "node_modules/for-node/package.json": `{ "name": "for-node", "exports": { "node": "./index.js" } }`,
+      "node_modules/for-node/index.js": "",
+      "node_modules/for-import/package.json": `{ "name": "for-import", "exports": { "import": "./index.js" } }`,
+      "node_modules/for-import/index.js": "",
+    },
+    async test(dev) {
+      await using c = await dev.client("/", { storeHotChunks: true });
+      await c.expectMessage("optional", "one");
+      await dev.patch("accepts.ts", { find: "one", replace: "two" });
+      expect(await c.getMostRecentHmrChunk()).not.toContain("node_modules/optional");
+      await c.expectMessage("two");
+    },
+  });
+}
+devTest("a package for the browser is found once it is installed", {
+  files: {
+    "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),
+    "index.ts": `import "for-browser";`,
+    "node_modules/.keep": "",
+    "staged/package.json": `{ "name": "for-browser", "exports": { "browser": "./index.js" } }`,
+    "staged/index.js": `console.log("installed");`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/", {
+      errors: [`index.ts:1:8: error: Could not resolve: "for-browser". Maybe you need to "bun install"?`],
+    });
+    await c.expectReload(async () => {
+      await using _batch = await dev.batchChanges();
+      fs.renameSync(dev.join("staged"), dev.join("node_modules/for-browser"));
+    });
+    await c.expectMessage("installed");
+  },
+});
 devTest("a linked package gets its first dependency", {
   files: {
     "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),

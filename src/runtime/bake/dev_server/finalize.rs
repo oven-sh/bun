@@ -75,6 +75,10 @@ pub(super) fn finalize_bundle_cleanup(dev: &mut DevServer, had_sent_hmr_event: b
     // Held to the end: a stopped server frees `dev` with its last request.
     let (script_requests, _pending_request) = match &mut dev.current_bundle {
         Some(current_bundle) => {
+            if let Some(plugins) = &dev.plugins {
+                use crate::api::bundler_plugin::{BAKE_BUILD_ID, release_plugin_data};
+                release_plugin_data(plugins.as_non_null(), BAKE_BUILD_ID);
+            }
             drain_current_bundle_requests(current_bundle);
             (
                 ::core::mem::take(&mut current_bundle.script_requests),

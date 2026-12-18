@@ -316,7 +316,7 @@ pub(crate) fn load(
         ..Default::default()
     };
     let list = module.mappings.clone();
-    (vm.source_mappings).put_mappings(&source, MutableString { list });
+    (vm.source_mappings).put_mappings(&source, MutableString { list }, module.printed.system);
     Some(ResolvedSource {
         source_url: specifier.create_if_different(path.text),
         tag,

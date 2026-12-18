@@ -106,8 +106,10 @@ bun_core::declare_scope!(cache, visible);
 /// Version 67: A string from a define, a macro, a path or a regular expression is folded by its UTF-16 code units,
 /// and bytes that are not UTF-8 are printed as U+FFFD.
 /// Version 68: Fixes to the parser of version 61.
-/// Version 69: A tagged template that is not ASCII is printed as it is written, and the output is stored as UTF-8.
-const EXPECTED_VERSION: u32 = 69;
+/// Version 69: The computed key of a member with an experimental decorator is evaluated once.
+/// `var arguments` is printed in a function with a block function of that name beside parameters that are not simple.
+/// Version 70: A tagged template that is not ASCII is printed as it is written, and the output is stored as UTF-8.
+const EXPECTED_VERSION: u32 = 70;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

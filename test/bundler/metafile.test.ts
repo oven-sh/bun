@@ -223,8 +223,7 @@ describe("bundler metafile", () => {
 
     // Find the main output
     const mainOutput = outputs[outputKeys[0]];
-    expect(mainOutput.exports).toBeDefined();
-    expect(Array.isArray(mainOutput.exports)).toBe(true);
+    expect(mainOutput.exports).toEqual(["bar", "default", "foo"]);
   });
 
   test("metafile includes entryPoint for entry chunks", async () => {
@@ -358,8 +357,11 @@ describe("bundler metafile", () => {
     const outputs = (result.metafile as Metafile).outputs as Record<string, MetafileOutput>;
     const outputKeys = Object.keys(outputs);
 
-    // With splitting, we should have more outputs (shared chunk)
-    expect(outputKeys.length).toBeGreaterThanOrEqual(2);
+    expect(outputKeys.sort()).toEqual(["./a.js", "./b.js", expect.stringMatching(/^\.\/chunk-\w+\.js$/)]);
+    const [a, b, shared] = outputKeys;
+    expect(outputs[a].imports).toEqual([{ path: shared, kind: "import-statement" }]);
+    expect(outputs[b].imports).toEqual([{ path: shared, kind: "import-statement" }]);
+    expect(Object.keys(outputs[shared].inputs)).toEqual([expect.stringMatching(/shared\.js$/)]);
   });
 
   test("metafile includes with clause for JSON imports", async () => {

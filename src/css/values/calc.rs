@@ -1037,8 +1037,8 @@ impl<V: CalcValue> Calc<V> {
     }
 
     pub(crate) fn parse_hypot(args: &mut [Self]) -> Option<Self> {
-        if args.len() == 1 {
-            let v = core::mem::replace(&mut args[0], Calc::Number(0.0));
+        if let [only] = args {
+            let v = core::mem::replace(only, Calc::Number(0.0));
             return Some(Self::single_argument(v));
         }
 

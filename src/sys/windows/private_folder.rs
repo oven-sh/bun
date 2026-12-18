@@ -505,7 +505,9 @@ fn choose(preferred: &[u8]) -> Option<TemporaryFolder> {
         && user.alone_can_replace_parents_of(folder)
     {
         // Only a link makes a difference. The spelling stays.
-        let is_same = folder.path.eq_ignore_ascii_case(preferred);
+        let is_same = folder.path.eq_ignore_ascii_case(preferred)
+            || expand_short_names(preferred)
+                .is_some_and(|long| folder.path.eq_ignore_ascii_case(&long));
         return Some(TemporaryFolder {
             path: match is_same {
                 true => preferred.to_vec(),
@@ -576,6 +578,13 @@ fn query_temporary_folder() -> Option<Vec<u8>> {
     let len = get_folder(buf.len() as DWORD, buf.as_mut_ptr()) as usize;
     let path = buf.get(..len).filter(|path| !path.is_empty())?;
     Some(bun_core::strings::to_utf8_alloc(path))
+}
+
+/// `C:\Program Files` for `C:\PROGRA~1`.
+fn expand_short_names(path: &[u8]) -> Option<Vec<u8>> {
+    let long = super::get_long_path_name(&crate::long_path(path, Tag::open).ok()?).ok()?;
+    let long = long.strip_prefix(bun_core::w!("\\\\?\\")).unwrap_or(&long);
+    Some(bun_core::strings::to_utf8_alloc(long))
 }
 
 fn is_token_restricted() -> bool {

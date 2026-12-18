@@ -689,6 +689,13 @@ impl Bound<'_> {
         *self.runtime.redeclared_own_require.get_or_init(find)
     }
 
+    pub fn redeclared_own_module(
+        &self,
+        find: impl FnOnce() -> Option<SymbolId>,
+    ) -> Option<SymbolId> {
+        *self.runtime.redeclared_own_module.get_or_init(find)
+    }
+
     pub fn stores(&self) -> &[SymbolStore] {
         &self.runtime.references.stores[..]
     }

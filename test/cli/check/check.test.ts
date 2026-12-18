@@ -3031,7 +3031,7 @@ ${[...notRelative, ...twoStars].join(",\n")} } }, "files": ["a.ts"] }`,
 
   // The number counts the classes with private names in the files after this one, which other threads check and free.
   // `tsc --singleThreaded` 7.1 prints these. For a private method that returns itself, whose name 7.0 printed, it
-  // prints `...`.
+  // prints `...`. `check` turns the backslash of `\uFFFD` into a slash.
   test("prints the same number in the symbol name of a private member on 1 and 8 threads", async () => {
     const count = 48;
     const name = (i: number) => `f${String(i).padStart(2, "0")}`;
@@ -3040,13 +3040,27 @@ ${[...notRelative, ...twoStars].join(",\n")} } }, "files": ["a.ts"] }`,
     const expected = Array.from(
       { length: count },
       (_, i) =>
-        `${name(i)}.ts(1,71): error TS2322: Type 'typeof import("${name(i)}").C.\ufffd#${count - i}@#s' is not assignable to type 'number'.`,
+        `${name(i)}.ts(1,71): error TS2322: Type 'typeof import("${name(i)}").C["/uFFFD#${count - i}@#s"]' is not assignable to type 'number'.`,
     ).join("\n");
     const threads = [1, 8, 8];
     for (const { stdout, exitCode } of await Promise.all(threads.map(n => check(dir, ["--threads", String(n)])))) {
       expect(stdout.replace(/import\("[^"]*\//g, 'import("')).toBe(expected);
       expect(exitCode).toBe(1);
     }
+  });
+
+  test("prints a static member by the value of its computed name, in brackets unless that's an identifier", async () => {
+    using dir = project({
+      "a.ts": `declare const names: { readonly plain: "s"; readonly spaced: "a b" };
+declare class C { static readonly [names.plain]: unique symbol; static readonly [names.spaced]: unique symbol; }
+const plain: number = C.s;
+const spaced: number = C["a b"];
+`,
+    });
+    const { stdout, exitCode } = await check(dir);
+    expect(stdout).toBe(`a.ts(3,7): error TS2322: Type 'typeof C.s' is not assignable to type 'number'.
+a.ts(4,7): error TS2322: Type '(typeof C)["a b"]' is not assignable to type 'number'.`);
+    expect(exitCode).toBe(1);
   });
 
   test("counts a file that was freed in the symbol name of a private member", async () => {
@@ -3057,7 +3071,7 @@ ${[...notRelative, ...twoStars].join(",\n")} } }, "files": ["a.ts"] }`,
     });
     const { stdout, exitCode } = await check(dir, ["--threads", "1", "--skipLibCheck"]);
     expect(stdout.replace(/import\("[^"]*\//g, 'import("')).toBe(
-      `c.ts(2,14): error TS2322: Type 'typeof import("a").C.\ufffd#2@#s' is not assignable to type 'number'.`,
+      `c.ts(2,14): error TS2322: Type 'typeof import("a").C["/uFFFD#2@#s"]' is not assignable to type 'number'.`,
     );
     expect(exitCode).toBe(1);
   });
@@ -4036,6 +4050,34 @@ export const a: number[] = [file, one, two];
   });
 
   describe("project references", () => {
+    test.each([
+      ["only the referenced project has", false, true, ""],
+      [
+        "only the referencing project has",
+        true,
+        false,
+        `b.ts(1,22): error TS6504: File './a/x.js' is a JavaScript file. Did you mean to enable the 'allowJs' option?`,
+      ],
+    ])("`/// <reference path>` to a JavaScript source, if %s allowJs", async (_, own, referenced, errors) => {
+      const compilerOptions = JSON.parse(tsconfig).compilerOptions;
+      using dir = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...compilerOptions, allowJs: own },
+          files: ["b.ts"],
+          references: [{ path: "./a" }],
+        }),
+        "a/tsconfig.json": JSON.stringify({
+          compilerOptions: { ...compilerOptions, noEmit: false, composite: true, outDir: "dist", allowJs: referenced },
+          files: ["x.js"],
+        }),
+        "a/x.js": `var x = 1;\n`,
+        "b.ts": `/// <reference path="./a/x.js" />\n`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toBe(errors);
+      expect(exitCode).toBe(errors ? 1 : 0);
+    });
+
     test("a type parameter that shadows another keeps its name in the declaration file", async () => {
       const compilerOptions = JSON.parse(tsconfig).compilerOptions;
       using dir = project({

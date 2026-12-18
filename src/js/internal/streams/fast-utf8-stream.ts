@@ -19,6 +19,10 @@ function lazyFs() {
   return (_fs ??= require("node:fs"));
 }
 
+const startWrite = $bindgen("node_fs_binding.bind.ts", "startWrite");
+const settleWrite = $bindgen("node_fs_binding.bind.ts", "settleWrite");
+let ownWrite: $BunModules["node:fs"]["write"];
+
 const BUSY_WRITE_TIMEOUT = 100;
 const kEmptyBuffer = Buffer.allocUnsafe(0);
 
@@ -57,16 +61,18 @@ interface StreamFs {
 // States returned by #beginFlushSync().
 // No write is in flight.
 const kFlushSyncIdle = 0;
-// An EAGAIN/EBUSY retry timer was pending and has been cancelled. Nothing is
-// in flight, so the remainder of #writingBuf can be written synchronously.
+// An EAGAIN/EBUSY retry timer was pending and has been cancelled, or a write
+// was in flight and has been settled. Nothing is in flight, so the remainder of
+// #writingBuf can be written synchronously.
 const kFlushSyncRetry = 1;
 // Called from a 'write' listener. The completed write has been released and
 // nothing is in flight, so the remainder of #writingBuf can be written
 // synchronously.
 const kFlushSyncInWriteEvent = 2;
-// An asynchronous fs.write() of #writingBuf is in flight. Only the queued
-// buffers can be written; ordering relative to the in-flight chunk is not
-// guaranteed.
+// An asynchronous write of #writingBuf is in flight: one to a pipe or the like
+// with no buffers queued, or one by a write function of the program's own. Then
+// the queued buffers can be written, but ordering relative to the in-flight
+// chunk is not guaranteed.
 const kFlushSyncInFlight = 3;
 
 // fsync() error codes meaning the file descriptor cannot be synchronized
@@ -109,6 +115,10 @@ class Utf8Stream extends EventEmitter {
   #file = null;
   #destroyed = false;
   #writeInFlight = false;
+  // The number that startWrite() returned. 0 if a write function of the program's own is in flight.
+  #startedWrite = 0;
+  // What a write wrote that flushSync() waited for. Its 'write' event is still to come.
+  #bytesOfSettledWrite = 0;
   // How many calls of #writeDone() are running. A listener that they call can come before the rest of a partial write.
   #writesBeingDone = 0;
   #closeAfterWrite = false;
@@ -208,6 +218,7 @@ class Utf8Stream extends EventEmitter {
     // arguments array on every write()/flush(), and the per-write inner release
     // callback allocated a fresh closure per fs.write. Bind once here.
     const boundWriteDone = this.#writeDone.bind(this) as (err: any, n: any) => void;
+    const isSettleable = this.#fs.write === ownWrite;
     if (contentMode === kContentModeBuffer) {
       this.#writingBuf = kEmptyBuffer;
       this.#write = this.#writeBuffer.bind(this);
@@ -220,7 +231,11 @@ class Utf8Stream extends EventEmitter {
       this.#fsWrite = function fsWriteBuffer(this: Utf8Stream) {
         this.#writeInFlight = true;
         try {
-          this.#fs.write(this.#fd, this.#writingBuf, boundWriteDone);
+          if (isSettleable) {
+            this.#startedWrite = startWrite(boundWriteDone, this.#fd, this.#writingBuf);
+          } else {
+            this.#fs.write(this.#fd, this.#writingBuf, boundWriteDone);
+          }
         } catch (err) {
           this.#writeInFlight = false;
           throw err;
@@ -238,10 +253,16 @@ class Utf8Stream extends EventEmitter {
       this.#fsWrite = function fsWriteUtf8(this: Utf8Stream) {
         this.#writeInFlight = true;
         try {
-          if (this.#writtenOfCharacter > 0) {
-            this.#fs.write(this.#fd, Buffer.from(this.#writingBuf).subarray(this.#writtenOfCharacter), boundWriteDone);
+          const rest =
+            this.#writtenOfCharacter > 0
+              ? Buffer.from(this.#writingBuf).subarray(this.#writtenOfCharacter)
+              : this.#writingBuf;
+          if (isSettleable) {
+            this.#startedWrite = startWrite(boundWriteDone, this.#fd, rest);
+          } else if (typeof rest === "string") {
+            this.#fs.write(this.#fd, rest, "utf8", boundWriteDone);
           } else {
-            this.#fs.write(this.#fd, this.#writingBuf, "utf8", boundWriteDone);
+            this.#fs.write(this.#fd, rest, boundWriteDone);
           }
         } catch (err) {
           this.#writeInFlight = false;
@@ -855,12 +876,44 @@ class Utf8Stream extends EventEmitter {
       return kFlushSyncInWriteEvent;
     }
 
+    if (this.#writeInFlight && this.#startedWrite !== 0) {
+      // A write to a pipe may wait until this thread reads from it.
+      if (this.#bufs.length === 0 && !this.#isRegularFile()) {
+        return kFlushSyncInFlight;
+      }
+      this.#settleStartedWrite();
+      return kFlushSyncRetry;
+    }
+
     return kFlushSyncInFlight;
+  }
+
+  #isRegularFile() {
+    try {
+      return lazyFs().fstatSync(this.#fd).isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  // If the write failed, flushSync() writes the data again and throws what that gives.
+  #settleStartedWrite() {
+    const written = settleWrite(this.#startedWrite);
+    this.#startedWrite = 0;
+    this.#writeInFlight = false;
+    if (written > 0) {
+      this.#writeRetries = 0;
+      this.#releaseWritten(written);
+      this.#bytesOfSettledWrite = written;
+    }
   }
 
   #endFlushSyncRetry() {
     this.#writing = false;
+    const settled = this.#bytesOfSettledWrite;
+    this.#bytesOfSettledWrite = 0;
     process.nextTick(() => {
+      if (settled > 0 && !this.#destroyed) this.emit("write", settled);
       if (this.#destroyed) {
         this.#settleFlushOfDestroyed();
         return;
@@ -1218,4 +1271,8 @@ function mergeBuf(bufs, len) {
   return Buffer.concat(bufs, len);
 }
 
-export default Utf8Stream;
+// node:fs calls it once, with the write function that a program may replace on its exports later.
+export default function createUtf8Stream(write: $BunModules["node:fs"]["write"]) {
+  ownWrite = write;
+  return Utf8Stream;
+}

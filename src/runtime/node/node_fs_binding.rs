@@ -11,6 +11,7 @@ use crate::node::fs::{
     self, AsyncCpTask, AsyncReaddirRecursiveTask, Flavor, FsArgument, FsReturn, NodeFS,
     NodeFSDispatch, NodeFSFunctionEnum, Op, args, async_, move_waiting_descriptors, ret,
 };
+use crate::node::settleable_write;
 
 // The (`args::*`, `ret::*`, `NodeFS::<method>`, `async_::*`) quadruples are
 // spelled out once in `node_fs.rs` (the `NodeFS::dispatch` table +
@@ -478,6 +479,25 @@ pub(crate) fn rm_options_for_testing(
         recursive: parsed.recursive,
         force: parsed.force,
     })
+}
+
+/// `(callback, fd, data)`, parsed as `fs.write` parses them.
+pub(crate) fn start_write(cx: &mut JsScope<'_>, args: &[JsLocal<'_>]) -> JsResult<u32> {
+    let cx = cx.js_thread();
+    let global = cx.global();
+    let (callback, arguments) = split_callback(global, args, AsyncArm::Callback)?;
+    let callback = callback.expect("the callback arm has a callback");
+    match parse_async_args::<args::Write<'static>>(global, arguments)? {
+        ParsedAsyncArgs::Args(args) => {
+            move_waiting_descriptors_of_process();
+            Ok(settleable_write::start(&cx, args, callback))
+        }
+        ParsedAsyncArgs::Rejected(error) => Err(global.throw_value(error)),
+    }
+}
+
+pub(crate) fn settle_write(_: &mut JsScope<'_>, write: u32) -> f64 {
+    settleable_write::settle(write) as f64
 }
 
 /// Wraps a raw Win32 `HANDLE` in a CRT fd that takes ownership of it. On error

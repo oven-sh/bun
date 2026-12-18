@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -395,6 +395,78 @@ describe.each(["utf8", "buffer"])("Utf8Stream.flush() with nothing to write, con
   });
 });
 
+describe.each(["utf8", "buffer"])("Utf8Stream.flushSync() while a write runs, contentMode: %p", contentMode => {
+  test("writes the data in order", async () => {
+    using dir = tempDir("utf8-stream-flush-sync-order", {});
+    const streams = Array.from({ length: 20 }, (_, i) => {
+      const dest = join(String(dir), `file-${i}`);
+      return { dest, text: "", stream: new Utf8Stream({ dest, sync: false, contentMode }) };
+    });
+    await Promise.all(streams.map(({ stream }) => once(stream, "ready")));
+    for (let line = 0; line < 100; line++) {
+      for (const [i, each] of streams.entries()) {
+        const text = `${line} ${"é".repeat((line * 7 + i) % 60)}\n`;
+        each.text += text;
+        each.stream.write(contentMode === "buffer" ? Buffer.from(text) : text);
+        if ((line + i) % 7 === 0) {
+          each.stream.flushSync();
+          expect(fs.readFileSync(each.dest, "utf8")).toBe(each.text);
+        }
+      }
+      if (line % 10 === 0) await new Promise(resolve => setImmediate(resolve));
+    }
+    await Promise.all(
+      streams.map(({ stream }) => {
+        const close = once(stream, "close");
+        stream.end();
+        return close;
+      }),
+    );
+    for (const { dest, text } of streams) expect(fs.readFileSync(dest, "utf8")).toBe(text);
+  });
+
+  test("emits 'write' once for each write that was begun", async () => {
+    using dir = tempDir("utf8-stream-flush-sync-event", {});
+    const dest = join(String(dir), "file");
+    const stream = new Utf8Stream({ dest, sync: false, contentMode });
+    await once(stream, "ready");
+    const sizes: number[] = [];
+    stream.on("write", (size: number) => sizes.push(size));
+    stream.write(contentMode === "buffer" ? Buffer.from("text") : "text");
+    stream.flushSync();
+    expect(sizes).toEqual([]);
+    const close = once(stream, "close");
+    stream.end();
+    await close;
+    // flushSync() took the write back, or waited for it.
+    expect([[], [4]]).toContainEqual(sizes);
+    expect(fs.readFileSync(dest, "utf8")).toBe("text");
+  });
+
+  test("calls a write function that the program has put on node:fs", async () => {
+    using dir = tempDir("utf8-stream-replaced-write", {});
+    const dest = join(String(dir), "file");
+    const { write } = fs;
+    let calls = 0;
+    let stream;
+    try {
+      (fs as any).write = (...args: any[]) => {
+        calls++;
+        return (write as any)(...args);
+      };
+      stream = new Utf8Stream({ dest, sync: false, contentMode });
+    } finally {
+      (fs as any).write = write;
+    }
+    await once(stream, "ready");
+    stream.write(contentMode === "buffer" ? Buffer.from("text") : "text");
+    stream.end();
+    await once(stream, "close");
+    expect(calls).toBe(1);
+    expect(fs.readFileSync(dest, "utf8")).toBe("text");
+  });
+});
+
 test.each([0, 10])("Utf8Stream.flush() can be called many times at once, minLength: %d", async minLength => {
   using dir = tempDir("utf8-stream-many-flushes", {});
   const dest = join(String(dir), "file");
@@ -531,6 +603,47 @@ test.each(["utf8", "buffer"])(
     expect(() => stream.flushSync()).toThrow(busy);
     await close;
     expect(calls).toEqual(["writeSync", "fsync", "close"]);
+  },
+);
+
+// In a process of its own, because a wait for the write would never end.
+test.skipIf(isWindows).each(["utf8", "buffer"])(
+  "Utf8Stream.flushSync() doesn't wait for a write to a pipe that this process reads, contentMode: %p",
+  async contentMode => {
+    using dir = tempDir("utf8-stream-flush-sync-own-pipe", {
+      "index.js": `
+        const fs = require("node:fs");
+        const fd = fs.openSync("pipe", "r+");
+        const contentMode = process.argv[2];
+        const stream = new fs.Utf8Stream({ fd, sync: false, contentMode });
+        const text = Buffer.alloc(1024 * 1024, "x").toString();
+        stream.write(contentMode === "buffer" ? Buffer.from(text) : text);
+        stream.flushSync();
+        const chunk = Buffer.alloc(64 * 1024);
+        let read = 0;
+        (function next() {
+          fs.read(fd, chunk, 0, chunk.length, null, (err, count) => {
+            if (err) throw err;
+            read += count;
+            if (read < text.length) return next();
+            console.log(read);
+            process.exit();
+          });
+        })();
+      `,
+    });
+    mkfifo(join(String(dir), "pipe"));
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "index.js", contentMode],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 10_000,
+      killSignal: "SIGKILL",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: `${1024 * 1024}\n`, stderr: "", exitCode: 0 });
   },
 );
 

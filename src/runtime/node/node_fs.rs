@@ -2528,7 +2528,8 @@ mod _async_tasks {
     }
 } // mod _async_tasks
 pub(crate) use _async_tasks::{
-    AsyncCpTask, AsyncReaddirRecursiveTask, CpOwner, FsArgument, FsReturn, ShellAsyncCpTask, async_,
+    AsyncCpTask, AsyncReaddirRecursiveTask, CpOwner, FsArgument, FsCompletion, FsReturn,
+    ShellAsyncCpTask, async_,
 };
 
 // ──────────────────────────────────────────────────────────────────────────

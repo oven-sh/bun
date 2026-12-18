@@ -23,6 +23,12 @@ bench("blob.slice()", function () {
   return small.slice();
 });
 
+// slice() shares the bytes of its source. Only what the new Blob tells the GC can differ from the small case.
+var large = new Blob([new Uint8Array(8 * 1024 * 1024)]);
+bench("blob.slice() (8 MiB blob)", function () {
+  return large.slice();
+});
+
 if ((await small.text()) !== JSON.stringify("hello world ")) {
   throw new Error("blob.text() failed");
 }

@@ -4,12 +4,10 @@
 //! operations like writing `Store::File` to another `Store::File` knows to use a
 //! basic file copy instead of a naive read write loop.
 
-use core::cell::Cell;
 use core::ffi::c_void;
 #[cfg(unix)]
 use core::ptr::NonNull;
 
-use bun_jsc::JsCell;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper};
 
 use crate::webcore::jsc::{
@@ -331,8 +329,6 @@ pub(crate) trait BlobExt {
     ) -> JsResult<Blob>
     where
         Self: Sized;
-    fn calculate_estimated_byte_size(&self);
-    fn estimated_size(&self) -> usize;
     /// A new JS `Blob` (an `S3File` over an S3 store) that owns `self`. `JsClass::to_js` makes no `S3File` and reports no size to the GC.
     fn into_js(self, global_object: &JSGlobalObject) -> JSValue;
     fn find_or_create_file_from_path(
@@ -1601,7 +1597,6 @@ impl BlobExt for Blob {
             }
         }
 
-        blob.calculate_estimated_byte_size();
         Ok(Blob::new(blob))
     }
 
@@ -1987,31 +1982,12 @@ impl BlobExt for Blob {
                     if !fail_if_top_value_is_not_typed_array_like {
                         if let Some(blob) = top_value.as_class_ref::<Blob>() {
                             if source == JsSource::Move {
-                                // Move the store without bumping its refcount, but take
-                                // independent ownership of name/content_type so the
-                                // source's eventual finalize() doesn't double-free them.
-                                // *Take* the RefPtr<Store> out of `blob`
-                                // (no clone, no into_raw leak) and field-copy the
-                                // rest, deep-owning `name`/`content_type` — net 0 on
-                                // the store refcount.
-                                let _blob = Blob {
-                                    reported_estimated_size: Cell::new(
-                                        blob.reported_estimated_size.get(),
-                                    ),
-                                    size: Cell::new(blob.size.get()),
-                                    offset: Cell::new(blob.offset.get()),
-                                    store: JsCell::new(blob.take_store()), // ← the move
-                                    content_type: JsCell::new(blob.content_type.get().clone()),
-                                    content_type_was_set: Cell::new(
-                                        blob.content_type_was_set.get(),
-                                    ),
-                                    charset: Cell::new(blob.charset.get()),
-                                    interface: Cell::new(blob.interface.get()),
-                                    body_facts: Cell::new(blob.body_facts.get()),
-                                    last_modified: Cell::new(blob.last_modified.get()),
-                                    name: blob.name.clone(),
-                                };
-                                return Ok(_blob);
+                                // Move the store without bumping its refcount. The rest is a
+                                // copy: the source still owns its name and type.
+                                let store = blob.take_store();
+                                let moved = blob.dupe();
+                                moved.store.set(store);
+                                return Ok(moved);
                             } else {
                                 return Ok(blob.dupe());
                             }
@@ -2222,40 +2198,7 @@ impl BlobExt for Blob {
 
     // is_detached: defined once above; duplicate removed to fix E0034.
 
-    fn calculate_estimated_byte_size(&self) {
-        // in-memory size. not the size on disk.
-        let mut size: usize = 0;
-
-        if let Some(store) = self.store.get() {
-            size += core::mem::size_of::<Store>();
-            match &store.data {
-                store::Data::Bytes(bytes) => {
-                    size += bytes.stored_name.len();
-                    size += if self.size.get() != MAX_SIZE {
-                        self.size.get() as usize
-                    } else {
-                        bytes.len() as usize
-                    };
-                }
-                store::Data::File(file) => size += file.pathlike.estimated_size(),
-                store::Data::S3(s3) => size += s3.estimated_size(),
-            }
-        }
-
-        let ct = self.content_type.get();
-        self.reported_estimated_size.set(
-            size + (ct.as_slice().len() * (ct.is_owned() as usize))
-                + self.name.get().byte_slice().len(),
-        );
-    }
-
-    fn estimated_size(&self) -> usize {
-        self.reported_estimated_size.get()
-    }
-
     fn into_js(self, global_object: &JSGlobalObject) -> JSValue {
-        self.calculate_estimated_byte_size();
-
         let is_s3 = self.is_s3();
         let this = Blob::new(self);
         if is_s3 {
@@ -2610,7 +2553,7 @@ pub(crate) fn on_structured_clone_deserialize(
                 let name_len = read_number::<u32>(reader)?;
                 let name = read_slice(reader, name_len as usize)?;
 
-                let store = blob.store.as_mut().as_mut().and_then(Store::get_mut);
+                let store = blob.store.data_mut();
                 if let Some(store::Data::Bytes(bytes_store)) = store {
                     bytes_store.stored_name = name.into_boxed_slice();
                 }
@@ -3978,17 +3921,13 @@ pub(crate) fn jsdom_file_construct(
         blob.content_type_was_set.set(false);
     }
 
-    blob.calculate_estimated_byte_size();
     blob.interface.set(BlobInterface::File);
     Ok(Blob::new(blob))
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// estimatedSize / constructBunFile / findOrCreateFileFromPath
+// constructBunFile / findOrCreateFileFromPath
 // ──────────────────────────────────────────────────────────────────────────
-
-// `calculate_estimated_byte_size` / `estimated_size`: canonical impls live
-// later in this file (near `dupe`/`into_js`). Duplicates removed here.
 
 impl<'a> BlobOrBuildArtifact<'a> {
     pub(crate) fn blob(self) -> &'a Blob {
@@ -4275,12 +4214,11 @@ pub(crate) extern "C" fn Blob__sharedView(
     BlobBytes::InMemory
 }
 
-fn from_bytes(bytes: &[u8]) -> bun_ptr::RefPtr<crate::webcore::blob::RefCountedBlob> {
+fn from_bytes(bytes: &[u8]) -> Blob {
     if bytes.is_empty() {
-        return Blob::new(Blob::default());
+        return Blob::default();
     }
-    let store = Store::init(bytes.to_vec());
-    Blob::new(Blob::init_with_store(store))
+    Blob::init_with_store(Store::init(bytes.to_vec()))
 }
 
 /// Same as [`from_bytes`] but stamps content_type with a copy of `mime`.
@@ -4295,7 +4233,7 @@ pub(crate) fn from_bytes_with_type(
         blob.content_type.set(BlobContentType::owned(mime_slice));
         blob.content_type_was_set.set(true);
     }
-    blob
+    Blob::new(blob)
 }
 
 /// Adopts an mmap'd region — no copy. The Blob's store unmaps it when dropped.
@@ -4659,7 +4597,7 @@ impl Any {
         let Any::Blob(blob) = self else {
             return;
         };
-        let data = blob.store.as_mut().as_mut().and_then(Store::get_mut);
+        let data = blob.store.data_mut();
         let Some(store::Data::Bytes(bytes)) = data else {
             return;
         };

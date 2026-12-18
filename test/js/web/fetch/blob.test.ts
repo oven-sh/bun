@@ -1,7 +1,7 @@
-import { estimateShallowMemoryUsageOf } from "bun:jsc";
+import { estimateShallowMemoryUsageOf, heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, expectRssDeltaBelow, gcTick, isASAN, tempDir } from "harness";
-import type { BlobPropertyBag } from "node:buffer";
+import { resolveObjectURL, type BlobPropertyBag } from "node:buffer";
 import type { BinaryLike } from "node:crypto";
 import { openAsBlob } from "node:fs";
 import path from "node:path";
@@ -866,6 +866,124 @@ test.skipIf(!isASAN).each(["Blob", "File"] as const)(
     });
   },
 );
+
+// N Blobs can share one store: slice(), new Blob([blob]), response.blob(). Each of them told the GC that it had
+// allocated the bytes it views, so a loop of slices collected every few iterations, and the heap looked N times larger.
+describe("Blobs that share a store report its bytes to the GC once", () => {
+  const MB = 1024 * 1024;
+  // More than a Blob without bytes reports, and far less than the store.
+  const withoutBytes = 8 * 1024;
+
+  test.each<[string, (source: Blob) => Blob | Promise<Blob>]>([
+    ["slice()", source => source.slice(0, MB)],
+    ["a slice of a slice", source => source.slice(0, MB).slice(0, 10)],
+    ["new Blob([blob])", source => new Blob([source])],
+    ["new Blob([blob], { type })", source => new Blob([source], { type: "text/plain" })],
+    ["new File([blob], name)", source => new File([source], "a.bin")],
+    ["new Response(blob).blob()", source => new Response(source).blob()],
+    ["new Request(url, { body: blob }).blob()", source => new Request("http://a/", { method: "POST", body: source }).blob()], // prettier-ignore
+    ["Bun.readableStreamToBlob(blob.stream())", source => Bun.readableStreamToBlob(source.stream())],
+    [
+      "formData.get()",
+      source => {
+        const formData = new FormData();
+        // With a filename, get() makes a new File.
+        formData.append("a", source, "a.bin");
+        return formData.get("a") as File;
+      },
+    ],
+    [
+      "resolveObjectURL()",
+      source => {
+        const url = URL.createObjectURL(source);
+        try {
+          return resolveObjectURL(url)!;
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+      },
+    ],
+  ])("%s reports no bytes while its source reports them", async (_, view) => {
+    const source = new Blob([new Uint8Array(3 * MB)]);
+    const shared = await view(source);
+    expect({
+      shared: estimateShallowMemoryUsageOf(shared) < withoutBytes,
+      source: estimateShallowMemoryUsageOf(source) >= 3 * MB,
+    }).toEqual({ shared: true, source: true });
+  });
+
+  test("100 live slices add less than their Blob to the extra memory of the heap", () => {
+    const source = new Blob([new Uint8Array(3 * MB)]);
+    // extraMemorySize is summed while marking, so a full collection comes before each sample.
+    Bun.gc(true);
+    const before = heapStats().extraMemorySize;
+    const slices = Array.from({ length: 100 }, () => source.slice(0, MB));
+    Bun.gc(true);
+    const added = heapStats().extraMemorySize - before;
+    expect(slices.length + source.size).toBe(100 + 3 * MB);
+    expect(added).toBeLessThan(MB);
+  });
+
+  test("a Blob that has a store alone reports the bytes", () => {
+    expect(estimateShallowMemoryUsageOf(new Blob([new Uint8Array(100_000)]))).toBeGreaterThanOrEqual(100_000);
+    // A copy, not a share.
+    expect(estimateShallowMemoryUsageOf(structuredClone(new Blob([new Uint8Array(100_000)])))).toBeGreaterThanOrEqual(
+      100_000,
+    );
+  });
+
+  // A process of its own: garbage of the other tests, freed between the two samples, would lower the sum.
+  test("a Blob takes over the report once the one that reported is collected", async () => {
+    const script = /* js */ `
+      import { estimateShallowMemoryUsageOf, heapStats } from "bun:jsc";
+      const MB = 1024 * 1024;
+      const count = 16;
+      const sample = () => (Bun.gc(true), heapStats().extraMemorySize);
+      const sum = blobs => blobs.reduce((n, blob) => n + estimateShallowMemoryUsageOf(blob), 0);
+      const source = () => new Blob([new Uint8Array(MB)]);
+      const orders = {
+        // The Blob that made the store is collected, and a 10 byte view of it lives on.
+        "slice()": () => source().slice(0, 10),
+        "new File([blob])": () => new File([source()], "a.bin"),
+        "new Response(blob).blob()": () => new Response(source()).blob(),
+        "Bun.readableStreamToBlob(blob.stream())": () => Bun.readableStreamToBlob(source().stream()),
+      };
+      const result = {};
+      // Nothing that a sample counted is freed before the next sample.
+      const kept = [];
+      for (const [name, make] of Object.entries(orders)) {
+        const before = sample();
+        const blobs = [];
+        kept.push(blobs);
+        for (let i = 0; i < count; i++) blobs.push(await make());
+        // The first collection destroys the Blobs that reported. From the second on, the others are marked
+        // without them.
+        sample();
+        sample();
+        const added = sample() - before;
+        result[name] = {
+          heap: [added >= count * MB, added < (count + 1) * MB],
+          blobs: [sum(blobs) >= count * MB, sum(blobs) < (count + 1) * MB],
+        };
+      }
+      console.log(JSON.stringify({ ...result, kept: kept.length }));
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const counted = { heap: [true, true], blobs: [true, true] };
+    expect({ result: stdout && JSON.parse(stdout), stderr, exitCode }).toEqual({
+      result: {
+        "slice()": counted,
+        "new File([blob])": counted,
+        "new Response(blob).blob()": counted,
+        "Bun.readableStreamToBlob(blob.stream())": counted,
+        kept: 4,
+      },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
 
 // File-backed twin of "slice bounds are respected when streaming and serving"
 // above: the File arm of resolve_size()/resolved_size() must not widen a

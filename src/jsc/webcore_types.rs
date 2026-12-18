@@ -16,6 +16,9 @@
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::mem::ManuallyDrop;
+use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::Ordering::{Relaxed, SeqCst};
+use std::sync::Arc;
 
 use bun_core::strings::AsciiStatus;
 use bun_http_types::Encoding::Encoding;
@@ -203,10 +206,11 @@ pub enum BlobInterface {
 /// `#[repr(transparent)]`, so `#[repr(C)]` field layout is unchanged.
 #[repr(C)]
 pub struct Blob {
-    pub reported_estimated_size: Cell<usize>,
+    /// What [`Blob::new`] counted for a JS object, without the bytes of a bytes store: see [`Blob::estimated_size`].
+    reported_estimated_size: Cell<usize>,
     pub size: Cell<SizeType>,
     pub offset: Cell<SizeType>,
-    pub store: JsCell<Option<RefPtr<Store>>>,
+    pub store: StoreSlot,
     pub content_type: JsCell<BlobContentType>,
     pub content_type_was_set: Cell<bool>,
     /// Cached encoding probe of `shared_view()`.
@@ -226,7 +230,7 @@ impl Default for Blob {
             reported_estimated_size: Cell::new(0),
             size: Cell::new(0),
             offset: Cell::new(0),
-            store: JsCell::new(None),
+            store: StoreSlot::new(None),
             content_type: JsCell::new(BlobContentType::default()),
             content_type_was_set: Cell::new(false),
             charset: Cell::new(AsciiStatus::Unknown),
@@ -287,13 +291,58 @@ const _: () = {
 };
 
 impl Blob {
-    /// Heap-promote.
+    /// Heap-promote, for a JS object. It reports [`Self::estimated_size`] to the GC.
     #[inline]
     pub fn new(blob: Blob) -> RefPtr<RefCountedBlob> {
+        blob.reported_estimated_size.set(blob.cost_without_bytes());
+        blob.store.join();
+        Self::new_unreported(blob)
+    }
+
+    /// Heap-promote, for a holder that is not a JS object. The GC does not hear of it.
+    #[inline]
+    pub fn new_unreported(blob: Blob) -> RefPtr<RefCountedBlob> {
         RefPtr::new(RefCountedBlob {
             blob,
             ref_count: RefCount::init(),
         })
+    }
+
+    /// What the JS object reports to the GC, when it is created and each time it is marked. A marking thread
+    /// calls it while JavaScript runs: it reads what [`Self::new`] wrote, and atomics.
+    #[inline]
+    pub fn estimated_size(&self) -> usize {
+        self.reported_estimated_size.get() + self.store.reported_bytes()
+    }
+
+    /// The in-memory size of this view, for a holder that is not a JS `Blob`. It counts the viewed bytes
+    /// whoever else has the store. Not the size on disk.
+    pub fn memory_cost(&self) -> usize {
+        let viewed = match self.store().map(|store| &store.data) {
+            Some(store::Data::Bytes(bytes)) => {
+                let viewed = if self.size.get() != MAX_SIZE {
+                    self.size.get()
+                } else {
+                    bytes.len()
+                };
+                size_of::<Store>() + bytes.stored_name.len() + viewed as usize
+            }
+            _ => 0,
+        };
+        self.cost_without_bytes() + viewed
+    }
+
+    /// The type and name this `Blob` owns, and a file or S3 store. A bytes store is counted apart.
+    fn cost_without_bytes(&self) -> usize {
+        let content_type = self.content_type.get();
+        let store = match self.store().map(|store| &store.data) {
+            None | Some(store::Data::Bytes(_)) => 0,
+            Some(store::Data::File(file)) => size_of::<Store>() + file.pathlike.estimated_size(),
+            Some(store::Data::S3(s3)) => size_of::<Store>() + s3.estimated_size(),
+        };
+        store
+            + content_type.as_slice().len() * usize::from(content_type.is_owned())
+            + self.name.get().byte_slice().len()
     }
 
     #[inline]
@@ -363,10 +412,10 @@ impl Blob {
     #[inline]
     pub fn dupe(&self) -> Blob {
         Blob {
-            reported_estimated_size: Cell::new(self.reported_estimated_size.get()),
+            reported_estimated_size: Cell::new(0),
             size: Cell::new(self.size.get()),
             offset: Cell::new(self.offset.get()),
-            store: JsCell::new(self.store.get().clone()),
+            store: StoreSlot::new(self.store.get().clone()),
             content_type: JsCell::new(self.content_type.get().clone()),
             content_type_was_set: Cell::new(self.content_type_was_set.get()),
             charset: Cell::new(self.charset.get()),
@@ -454,6 +503,254 @@ impl Blob {
     }
 }
 
+// ──────────────────────────────────────────────────────────────────────────
+// StoreSlot
+// ──────────────────────────────────────────────────────────────────────────
+
+use store::GcAccount;
+
+/// A `Blob`'s ref on its store, and its part in reporting the bytes of a bytes store to the GC.
+///
+/// N JS `Blob`s can share a store (`slice()`, `new Blob([blob])`, `response.blob()`), and the bytes are there once.
+/// One of them reports the bytes and the others report 0. It is the first that [`Blob::new`] saw. Once that one no
+/// longer has the store, it is the first of the others that is marked: an object that was not marked again since
+/// the last full collection is not counted, so the next full collection is the first to count the store again.
+/// Until then [`report_orphans`] has the bytes counted.
+///
+/// A `Blob` that is not a JS object's reports nothing, and its `share` is 0.
+pub struct StoreSlot {
+    store: JsCell<Option<RefPtr<Store>>>,
+    /// Written by [`Self::join`], before the JS object exists. A marking thread reads it.
+    /// - `bytes << 2 | FIRST`: this `Blob` claimed the store, and reports `bytes`.
+    /// - an `Arc<GcAccount>` pointer: the store was claimed, and this `Blob` reports once it is the `reporter`.
+    /// - the pointer `| LEFT`: the same, and `store` is no longer that store.
+    ///
+    /// The pointer is a ref, which `drop` releases: a marking thread reads through it.
+    share: AtomicUsize,
+}
+
+impl StoreSlot {
+    const FIRST: usize = 0b01;
+    const LEFT: usize = 0b10;
+    const TAG: usize = 0b11;
+
+    #[inline]
+    pub const fn new(store: Option<RefPtr<Store>>) -> Self {
+        Self {
+            store: JsCell::new(store),
+            share: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&self) -> &Option<RefPtr<Store>> {
+        self.store.get()
+    }
+
+    #[inline]
+    pub fn set(&self, store: Option<RefPtr<Store>>) {
+        drop(self.replace(store));
+    }
+
+    /// A JS `Blob` reports nothing for the store it is given here.
+    #[inline]
+    pub fn replace(&self, store: Option<RefPtr<Store>>) -> Option<RefPtr<Store>> {
+        let old = self.store.replace(store);
+        if let Some(old) = &old {
+            self.leave(old, false);
+        }
+        old
+    }
+
+    /// The data of the store, if this is the only ref on it. As [`Store::get_mut`].
+    #[inline]
+    pub fn data_mut(&mut self) -> Option<&mut store::Data> {
+        self.store.as_mut().as_mut().and_then(Store::get_mut)
+    }
+
+    /// The address is the same for as long as a JS object has the `Blob`.
+    #[inline(always)]
+    fn id(&self) -> usize {
+        core::ptr::from_ref(self).addr()
+    }
+
+    fn join(&self) {
+        debug_assert_eq!(self.share.load(Relaxed), 0);
+        let Some(store) = self.store.get() else {
+            return;
+        };
+        let Some(bytes) = store.bytes_for_gc() else {
+            return;
+        };
+        let share = match store.gc_report.join(store, bytes) {
+            None => bytes << 2 | Self::FIRST,
+            Some(account) => {
+                report_orphans();
+                Arc::into_raw(account).expose_provenance()
+            }
+        };
+        // Relaxed: no other thread has this `Blob` before it is a JS object's.
+        self.share.store(share, Relaxed);
+    }
+
+    /// On any thread.
+    #[inline]
+    fn reported_bytes(&self) -> usize {
+        let share = self.share.load(SeqCst);
+        if share & Self::TAG == Self::FIRST {
+            return share >> 2;
+        }
+        if share == 0 || share & Self::TAG == Self::LEFT {
+            return 0;
+        }
+        // SAFETY: `share` is a ref on the account, which `drop` releases, and the JS object is alive.
+        let account = unsafe { &*core::ptr::with_exposed_provenance::<GcAccount>(share) };
+        let reporter = account.reporter.load(SeqCst);
+        if reporter == self.id() {
+            return account.bytes.load(SeqCst);
+        }
+        if reporter != GcAccount::OPEN {
+            return 0;
+        }
+        self.take_over(account, share)
+    }
+
+    #[cold]
+    fn take_over(&self, account: &GcAccount, share: usize) -> usize {
+        let id = self.id();
+        match account
+            .reporter
+            .compare_exchange(GcAccount::OPEN, id, SeqCst, SeqCst)
+        {
+            Ok(_) => {}
+            // The JS thread and a marking thread can both ask.
+            Err(now) if now == id => {}
+            Err(_) => return 0,
+        }
+        // `leave` wrote `LEFT` and then gave up the report. If that came before the exchange, it gave up nothing.
+        if self.share.load(SeqCst) != share {
+            let _ = account
+                .reporter
+                .compare_exchange(id, GcAccount::OPEN, SeqCst, SeqCst);
+            return 0;
+        }
+        account.bytes.load(SeqCst)
+    }
+
+    /// This `Blob` no longer has `store`. On the thread of the `Blob`.
+    fn leave(&self, store: &Store, dropped: bool) {
+        // Relaxed: only this thread writes it.
+        let share = self.share.load(Relaxed);
+        if share == 0 || share & Self::TAG == Self::LEFT {
+            return;
+        }
+        if share & Self::TAG == Self::FIRST {
+            if dropped {
+                // The store goes with the last ref.
+                if store.has_one_ref() {
+                    return;
+                }
+            } else {
+                // Relaxed: a marking thread that reads the old value reports the bytes once more.
+                self.share.store(0, Relaxed);
+            }
+            let Some(account) = store.gc_report.leave() else {
+                return;
+            };
+            if account
+                .reporter
+                .compare_exchange(GcAccount::FIRST, GcAccount::OPEN, SeqCst, SeqCst)
+                .is_ok()
+            {
+                orphaned(account, 2);
+            }
+            return;
+        }
+        if !dropped {
+            self.share.store(share | Self::LEFT, SeqCst);
+        }
+        // SAFETY: as in `reported_bytes`.
+        let account = unsafe { &*core::ptr::with_exposed_provenance::<GcAccount>(share) };
+        if account
+            .reporter
+            .compare_exchange(self.id(), GcAccount::OPEN, SeqCst, SeqCst)
+            .is_ok()
+        {
+            // SAFETY: `share` is a ref on the account.
+            let account = unsafe {
+                Arc::increment_strong_count(account);
+                Arc::from_raw(account)
+            };
+            orphaned(account, 3);
+        }
+    }
+}
+
+impl Drop for StoreSlot {
+    fn drop(&mut self) {
+        let share = *self.share.get_mut();
+        if share == 0 {
+            return;
+        }
+        if let Some(store) = self.store.get() {
+            self.leave(store, true);
+        }
+        if share & Self::TAG != Self::FIRST {
+            // SAFETY: the ref that `join` stored. No marking thread reads it: the JS object is dead.
+            drop(unsafe {
+                Arc::from_raw(core::ptr::with_exposed_provenance::<GcAccount>(
+                    share & !Self::TAG,
+                ))
+            });
+        }
+    }
+}
+
+/// The `Blob` that reported the store of `account` no longer has it. `held` is the refs that the store and the
+/// caller have on `account`: any more is another JS `Blob`, which reports once it is marked. Its object can be
+/// dead and not yet swept, and the sweep that runs this destroys it next. So the report waits for
+/// [`report_orphans`].
+fn orphaned(account: Arc<GcAccount>, held: usize) {
+    if Arc::strong_count(&account) <= held {
+        return;
+    }
+    let Some(vm) = crate::virtual_machine::VirtualMachine::get_or_null() else {
+        return;
+    };
+    if vm.is_shutting_down() {
+        return;
+    }
+    vm.orphaned_blob_stores.with_mut(|list| list.push(account));
+}
+
+/// Has the GC count the stores whose reporter is gone while another JS `Blob` has them, until the next full
+/// collection marks that one. Otherwise an old object keeps the store, the heap looks small, and no full collection
+/// comes to free it. It runs when a JS `Blob` is made for a store that has one: no store is orphaned without that.
+fn report_orphans() {
+    let Some(vm) = crate::virtual_machine::VirtualMachine::get_or_null() else {
+        return;
+    };
+    if vm.orphaned_blob_stores.get().is_empty() {
+        return;
+    }
+    // Taken out first: the report can collect, and a sweep adds to the list.
+    let orphans = vm.orphaned_blob_stores.replace(Vec::new());
+    let mut bytes: usize = 0;
+    for account in orphans {
+        let size = account.bytes.load(SeqCst);
+        // One ref is this one, one is the store's (`size` is 0 without it), and the rest are JS `Blob`s.
+        if size != 0
+            && account.reporter.load(SeqCst) == GcAccount::OPEN
+            && Arc::strong_count(&account) > 2
+        {
+            bytes = bytes.saturating_add(size);
+        }
+    }
+    if bytes != 0 {
+        vm.jsc_vm().report_extra_memory(bytes);
+    }
+}
+
 /// The pointee of a `JSBlob` and of an `IDLBlobRef`. `Blob::from_js` reads the pointer as `&Blob`.
 #[repr(C)]
 #[derive(bun_ptr::RefCounted)]
@@ -501,6 +798,113 @@ pub mod store {
         pub mime_type: MimeType,
         ref_count: bun_ptr::ThreadSafeRefCount<Store>,
         pub is_all_ascii: IsAllAscii,
+        pub(super) gc_report: GcReport,
+    }
+
+    /// Which JS `Blob` reports the bytes of a [`Store`] to the GC: see [`StoreSlot`].
+    pub(super) struct GcReport(AtomicUsize);
+
+    /// What the JS `Blob`s of a store share, once there is a second one. The store has a ref, and so has each of
+    /// them but the first.
+    pub(crate) struct GcAccount {
+        /// [`Self::OPEN`], [`Self::FIRST`], or the [`StoreSlot::id`] of the one that reports.
+        pub(super) reporter: AtomicUsize,
+        /// 0 once the store is freed.
+        pub(super) bytes: AtomicUsize,
+    }
+
+    impl GcAccount {
+        /// The one that reported no longer has the store. The first that is marked takes over.
+        pub(super) const OPEN: usize = 0;
+        /// The `Blob` that claimed the store reports, from its own `share`.
+        pub(super) const FIRST: usize = 1;
+    }
+
+    impl GcReport {
+        const UNCLAIMED: usize = 0;
+        /// One JS `Blob` reports the store, and there is no [`GcAccount`].
+        const CLAIMED: usize = 1;
+        // Otherwise an `Arc<GcAccount>` pointer, which is a ref, until the store is dropped.
+
+        /// For a `Blob` of `store` that a JS object is about to have. `None`: it is the first, and reports `bytes`.
+        pub(super) fn join(&self, store: &Store, bytes: usize) -> Option<Arc<GcAccount>> {
+            let mut state = self.0.load(SeqCst);
+            loop {
+                match state {
+                    Self::UNCLAIMED => {
+                        if store.has_one_ref() {
+                            // Relaxed: the caller has the only ref, so no other thread has the store.
+                            self.0.store(Self::CLAIMED, Relaxed);
+                            return None;
+                        }
+                        match self
+                            .0
+                            .compare_exchange(state, Self::CLAIMED, SeqCst, SeqCst)
+                        {
+                            Ok(_) => return None,
+                            Err(now) => state = now,
+                        }
+                    }
+                    Self::CLAIMED => {
+                        let account = Arc::new(GcAccount {
+                            reporter: AtomicUsize::new(GcAccount::FIRST),
+                            bytes: AtomicUsize::new(bytes),
+                        });
+                        let new = Arc::into_raw(account.clone());
+                        match self.0.compare_exchange(
+                            state,
+                            new.expose_provenance(),
+                            SeqCst,
+                            SeqCst,
+                        ) {
+                            Ok(_) => return Some(account),
+                            Err(now) => {
+                                // SAFETY: the ref that `into_raw` made.
+                                drop(unsafe { Arc::from_raw(new) });
+                                state = now;
+                            }
+                        }
+                    }
+                    _ => return Some(Self::account(state)),
+                }
+            }
+        }
+
+        /// The `Blob` that [`Self::join`] gave `None` no longer has the store. The account, if there are others.
+        pub(super) fn leave(&self) -> Option<Arc<GcAccount>> {
+            match self
+                .0
+                .compare_exchange(Self::CLAIMED, Self::UNCLAIMED, SeqCst, SeqCst)
+            {
+                Ok(_) => None,
+                Err(state) => {
+                    debug_assert_ne!(state, Self::UNCLAIMED);
+                    Some(Self::account(state))
+                }
+            }
+        }
+
+        fn account(state: usize) -> Arc<GcAccount> {
+            let account = core::ptr::with_exposed_provenance::<GcAccount>(state);
+            // SAFETY: the store has a ref on the account until it is dropped, and the caller has the store.
+            unsafe {
+                Arc::increment_strong_count(account);
+                Arc::from_raw(account)
+            }
+        }
+    }
+
+    impl Drop for GcReport {
+        fn drop(&mut self) {
+            let state = *self.0.get_mut();
+            if state > Self::CLAIMED {
+                // SAFETY: the ref of the store.
+                let account = unsafe {
+                    Arc::from_raw(core::ptr::with_exposed_provenance::<GcAccount>(state))
+                };
+                account.bytes.store(0, SeqCst);
+            }
+        }
     }
 
     /// Tri-state "are the bytes all ASCII", learned lazily by whichever
@@ -832,6 +1236,7 @@ pub mod store {
                 mime_type,
                 ref_count: bun_ptr::ThreadSafeRefCount::init(),
                 is_all_ascii: IsAllAscii::default(),
+                gc_report: GcReport(AtomicUsize::new(GcReport::UNCLAIMED)),
             }
         }
 
@@ -898,8 +1303,20 @@ pub mod store {
         }
 
         #[inline]
-        fn has_one_ref(&self) -> bool {
+        pub(super) fn has_one_ref(&self) -> bool {
             self.ref_count.has_one_ref()
+        }
+
+        /// What the JS `Blob` that reports a bytes store counts for it. Bytes in the executable are not allocated.
+        pub(super) fn bytes_for_gc(&self) -> Option<usize> {
+            let Data::Bytes(bytes) = &self.data else {
+                return None;
+            };
+            let allocated = match &bytes.storage {
+                Storage::Static(_) => 0,
+                _ => bytes.slice().len(),
+            };
+            Some(size_of::<Self>() + bytes.stored_name.len() + allocated)
         }
 
         /// As `Arc::get_mut`.

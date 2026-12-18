@@ -336,6 +336,9 @@ pub struct VirtualMachine {
     pub dev_server_bundles: Cell<u32>,
 
     pub rare_data: OnceCell<Box<RareData>>,
+    /// See `report_orphans` in `webcore_types.rs`.
+    pub(crate) orphaned_blob_stores:
+        JsCell<Vec<std::sync::Arc<crate::webcore_types::store::GcAccount>>>,
     pub proxy_env_storage: crate::rare_data::ProxyEnvStorage,
     pending_internal_promise: crate::strong::Optional,
     pub pending_internal_promise_reported_at: Cell<u32>,
@@ -2871,6 +2874,7 @@ impl VirtualMachine {
             active_tasks: Cell::new(0),
             dev_server_bundles: Cell::new(0),
             rare_data: OnceCell::new(),
+            orphaned_blob_stores: JsCell::new(Vec::new()),
             proxy_env_storage: Default::default(),
             pending_internal_promise: Default::default(),
             // Not `hot_reload_counter`'s 0, or a reload that races the first load drops its error.

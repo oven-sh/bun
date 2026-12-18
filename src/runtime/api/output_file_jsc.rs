@@ -6,9 +6,7 @@
 //! and `node::types::{PathLike, PathOrFileDescriptor}` — all `bun_runtime`
 //! types. `bun_runtime` already depends on `bun_bundler`, so there is no cycle.
 
-use core::cell::Cell;
-
-use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsClass as _};
+use bun_jsc::{JSGlobalObject, JSValue, JsClass as _};
 
 use bun_bundler::options_impl::LoaderExt as _;
 use bun_bundler::output_file::{OutputFile, Value as OutputFileValue};
@@ -24,15 +22,14 @@ use crate::webcore::blob::{BlobContentType, SizeType as BlobSizeType, Store as B
 
 #[inline]
 fn init_blob_with_mime(bytes: Box<[u8]>, mime: MimeType) -> Blob {
-    Blob {
-        size: Cell::new(bytes.len() as BlobSizeType),
-        content_type: JsCell::new(BlobContentType::from_mime(&mime)),
-        store: JsCell::new((!bytes.is_empty()).then(|| {
-            let data = Data::Bytes(Bytes::init(bytes.into_vec()));
-            RefPtr::new(BlobStore::new(data, mime))
-        })),
-        ..Blob::default()
-    }
+    let blob = Blob::default();
+    blob.size.set(bytes.len() as BlobSizeType);
+    blob.content_type.set(BlobContentType::from_mime(&mime));
+    blob.store.set((!bytes.is_empty()).then(|| {
+        let data = Data::Bytes(Bytes::init(bytes.into_vec()));
+        RefPtr::new(BlobStore::new(data, mime))
+    }));
+    blob
 }
 
 /// Extension trait wiring `to_js` / `to_blob` onto `OutputFile` from the

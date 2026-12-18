@@ -322,10 +322,10 @@ If only one side has a `package.json`, or Bun can't parse one, or a field nests 
 Bun compares JavaScript, TypeScript, JSON and CSS by what the code means. It shows JavaScript and TypeScript lines as they are written, and JSON and CSS reformatted, marked `normalized`:
 
 - A file with only reformatting, equivalent spellings (`'a'` and `"a"`, `1 + 1` and `2`) or a local renamed everywhere reads `formatting only`. In a file with other changes too, its header counts those lines as `folded`.
-- Comments, type annotations and changes to control flow are changes.
+- In a file that isn't minified, comments, type annotations and changes to control flow are changes.
 - An unchanged line whose meaning changed, such as code that became unreachable, is marked `~`.
-- Minified files are printed one statement per line, so a `.min.js` diff shows only the lines that changed. After the code, Bun lists the JavaScript comments that changed. It shows an inline source map at the end of the file as its size and hash.
-- A file that Bun can't parse, or that reads differently as a script and as a module, is marked `not parsed` and compared as text. The summary names such JavaScript and TypeScript files.
+- Minified files are printed one statement per line, so a `.min.js` diff shows only the lines that changed. After the code, Bun lists the JavaScript comments whose text changed, but not those that only moved. It shows an inline source map at the end of the file as its size. This view drops TypeScript types and CSS comments, so use `--raw` to see those.
+- A file that Bun can't parse, or whose tokens depend on whether it runs as a script or as a module, is marked `not parsed` and compared as text. The summary names such JavaScript and TypeScript files.
 - Escape sequences, control characters and invisible characters in a package are drawn as symbols such as `␛` and `‹U+202E›`, so a package can't take over your terminal.
 
 `--raw` compares the bytes as written. `-w` only hides spacing that can't change what runs, such as in a `.md` or `.d.ts` file: spacing in a Python, YAML or shell script is still shown. With `--raw`, `-w` hides spacing in every file.

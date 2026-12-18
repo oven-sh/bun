@@ -1065,9 +1065,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             p.lexer.next()?;
-            if p.fn_or_arrow_data_parse.is_top_level {
-                p.check_ambiguous_await();
-            }
+            p.check_ambiguous_await();
 
             let raw2 = p.lexer.raw();
             let mut value = if p.lexer.token == T::TIdentifier && raw2 == b"using" {
@@ -1489,20 +1487,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(G::DeclList::from_arena_slice(&decls))
     }
 
-    /// At the token after a top-level `await`.
+    /// At the token after an `await` that is read as the keyword.
     pub(crate) fn check_ambiguous_await(&mut self) {
-        if !self.options.purpose.is_compare() {
+        if !self.options.purpose.rejects_ambiguity() {
             return;
         }
-        let is_ambiguous = match self.lexer.token {
-            // An operator, or the start of a regular expression or of JSX.
-            T::TSlash | T::TSlashEquals | T::TLessThan => true,
-            // Postfix or prefix, which decides what a `/` after it is.
-            T::TPlusPlus | T::TMinusMinus => true,
-            // A statement or an expression, which decides what a `/` after its end is.
-            T::TOpenBrace | T::TFunction | T::TClass | T::TAt => self.lexer.has_newline_before,
-            _ => self.lexer.has_newline_before && self.lexer.is_contextual_keyword(b"async"),
-        };
+        let data = &self.fn_or_arrow_data_parse;
+        let is_ambiguous = data.is_field_initializer
+            || data.is_top_level
+                && !self.is_module_so_far()
+                // After a name these end the statement or are an operator, which decides what a later `/` is.
+                && (self.lexer.has_newline_before
+                    || matches!(
+                        self.lexer.token,
+                        T::TSlash
+                            | T::TSlashEquals
+                            | T::TLessThan
+                            | T::TPlusPlus
+                            | T::TMinusMinus
+                    ));
         if is_ambiguous {
             self.log().add_range_error(
                 Some(self.source),
@@ -1510,6 +1513,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 b"This has another meaning where \"await\" is a name",
             );
         }
+    }
+
+    /// What follows an ambiguous token does not count: it can be in a string or a comment.
+    fn is_module_so_far(&self) -> bool {
+        let path = self.source.path.text;
+        path.ends_with(b".mjs")
+            || path.ends_with(b".mts")
+            || if TYPESCRIPT {
+                self.has_esm_statement_that_is_not_erased
+            } else {
+                self.esm_import_keyword.len > 0 || self.esm_export_keyword.len > 0
+            }
     }
 
     pub(crate) fn parse_path(&mut self) -> Result<ParsedPath<'a>, Error> {
@@ -1679,7 +1694,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         loop {
             for comment in p.lexer.comments_to_preserve_before.iter() {
-                let loc = p.lexer.loc();
+                let loc = if p.options.purpose.locates_comments() {
+                    comment.loc
+                } else {
+                    p.lexer.loc()
+                };
                 let text = p.comment_text(comment.loc, comment.text.slice()).into();
                 stmts.push(p.s(S::Comment { text }, loc));
             }
@@ -1691,6 +1710,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             let mut current_opts = opts;
             let mut stmt = p.parse_stmt(&mut current_opts)?;
+
+            if TYPESCRIPT && eend == T::TEndOfFile {
+                use js_ast::StmtData::*;
+                p.has_esm_statement_that_is_not_erased |= matches!(
+                    stmt.data,
+                    SImport(_)
+                        | SExportClause(_)
+                        | SExportDefault(_)
+                        | SExportFrom(_)
+                        | SExportStar(_)
+                );
+            }
 
             // Skip TypeScript types entirely
             if Self::IS_TYPESCRIPT_ENABLED {

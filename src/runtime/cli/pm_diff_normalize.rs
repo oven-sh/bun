@@ -5,14 +5,14 @@ use super::pm_diff_command::Threads;
 use super::pm_diff_relayout::relayout;
 use bun_alloc::Arena;
 use bun_ast::Symbol;
-use bun_js_parser::Purpose;
+use bun_js_parser::{Ambiguity, Purpose};
 use bun_sort::{SharedSort, SortByNumber};
 use core::cell::Cell;
 use core::cmp::Ordering;
 use core::ops::Range;
 use enum_map::{Enum, EnumMap};
 use std::collections::BTreeSet;
-use std::sync::{OnceLock, mpsc};
+use std::sync::mpsc;
 
 /// One source-map point: printed (line, col) came from original (line, col); all 0-based.
 #[derive(Clone, Copy)]
@@ -31,7 +31,7 @@ pub(crate) struct Normalized {
     pub imports: Vec<Vec<u8>>,
     /// The original had so few newlines relative to its size that original line numbers are meaningless.
     pub was_minified: bool,
-    /// Where they are in the original. Only with `Options::relayout` and `source_map`.
+    /// Where they are in the original. Only with `Options::comments`.
     pub comments: Vec<bun_ast::Range>,
 }
 
@@ -80,6 +80,9 @@ pub(crate) struct Options {
     pub relayout: bool,
     /// Fill `Normalized::map` (JS only).
     pub source_map: bool,
+    /// Fill `Normalized::comments` (JS only).
+    pub comments: bool,
+    pub ambiguity: Ambiguity,
 }
 
 impl Options {
@@ -89,11 +92,21 @@ impl Options {
         dce: true,
         relayout: false,
         source_map: true,
+        comments: false,
+        ambiguity: Ambiguity::Reject,
     };
+
+    const fn guessing(self) -> Options {
+        Options {
+            ambiguity: Ambiguity::Guess,
+            ..self
+        }
+    }
 
     pub(crate) const fn without_source_map(self) -> Options {
         Options {
             source_map: false,
+            comments: false,
             ..self
         }
     }
@@ -107,7 +120,7 @@ pub(crate) fn normalize(path: &[u8], bytes: &[u8], options: Options) -> Option<N
         Kind::Js(loader) => {
             let printed = {
                 let _store = StoreScope::enter();
-                let (arena, comments) = (Arena::new(), Comments::new());
+                let (arena, comments) = (Arena::new(), Comments::default());
                 let source = bun_ast::Source::init_path_string(path, bytes);
                 let mut ast = parse_js(&arena, &source, loader, options, &comments)?;
                 let symbols = take_symbols(&mut ast);
@@ -129,7 +142,7 @@ pub(crate) fn parse_only(path: &[u8], bytes: &[u8], options: Options) -> Option<
         return normalize(path, bytes, options);
     };
     let _store = StoreScope::enter();
-    let (arena, comments) = (Arena::new(), Comments::new());
+    let (arena, comments) = (Arena::new(), Comments::default());
     let source = bun_ast::Source::init_path_string(path, bytes);
     parse_js(&arena, &source, loader, options, &comments).map(|_| Normalized {
         text: Vec::new(),
@@ -138,6 +151,18 @@ pub(crate) fn parse_only(path: &[u8], bytes: &[u8], options: Options) -> Option<
         was_minified: false,
         comments: Vec::new(),
     })
+}
+
+/// For the notes on a file that is too ambiguous to compare.
+pub(crate) fn normalize_guessing(
+    path: &[u8],
+    bytes: &[u8],
+    options: Options,
+) -> Option<Normalized> {
+    use bun_core::strings::contains;
+    // A name can be escaped.
+    (contains(bytes, b"await") || contains(bytes, b"\\u") || contains(bytes, b"<!--"))
+        .then(|| normalize(path, bytes, options.without_source_map().guessing()))?
 }
 
 /// Also if it is too ambiguous to compare.
@@ -378,7 +403,7 @@ impl<'t> Input<'t> {
     fn new(path: &'t [u8], bytes: &'t [u8]) -> Self {
         Input {
             arena: Arena::new(),
-            comments: Comments::new(),
+            comments: Comments::default(),
             source: bun_ast::Source::init_path_string(path, bytes),
         }
     }
@@ -434,7 +459,8 @@ fn same_key(
     options: Options,
     threads: Option<Threads>,
 ) -> bool {
-    let options = [options.without_source_map(), options];
+    // `shown` is made of, or printed from, files that were not rejected.
+    let options = [options.without_source_map(), options].map(Options::guessing);
     let (all_names, otherwise) = (true, Otherwise::GiveUp);
     let Pair::Renamed {
         old,
@@ -497,7 +523,7 @@ fn same_key(
 /// Returns true if `shown`, which is displayed in place of a file, still parses as that file.
 /// `print` is what `normalize` returns for the file with `options`.
 pub(crate) fn stands_for(path: &[u8], print: &Normalized, shown: &[u8], options: Options) -> bool {
-    normalize(path, shown, options.without_source_map())
+    normalize(path, shown, options.without_source_map().guessing())
         .is_some_and(|again| again.text == print.text)
 }
 
@@ -546,7 +572,7 @@ impl Drop for StoreScope {
     }
 }
 
-type Comments = OnceLock<Vec<bun_ast::Range>>;
+type Comments = Cell<Vec<bun_ast::Range>>;
 
 fn parse_js<'a>(
     arena: &'a Arena,
@@ -555,8 +581,11 @@ fn parse_js<'a>(
     options: Options,
     comments: &'a Comments,
 ) -> Option<Box<bun_ast::Ast<'a>>> {
-    let comments = (options.relayout && options.source_map).then_some(comments);
-    let purpose = Purpose::Compare { comments };
+    let purpose = Purpose::Compare {
+        comments: options.comments.then_some(comments),
+        locates_comments: options.relayout,
+        ambiguity: options.ambiguity,
+    };
     parse_for(purpose, arena, source, loader, options)
 }
 
@@ -700,7 +729,7 @@ fn print_js<'a>(
         map: chunk.into_inner(),
         imports,
         hashbang: ast.hashbang.slice().to_vec(),
-        comments: (comments.get().filter(|_| options.source_map).cloned()).unwrap_or_default(),
+        comments: comments.take(),
     })
 }
 
@@ -817,17 +846,30 @@ struct Locals<'a> {
     members: Vec<u32>,
     /// 0 if the module's scope is the only one.
     nesting: u32,
-    /// Exports, which are the module's interface.
+    /// Exports and the variables of the CommonJS wrapper, which are the module's interface.
     pinned: Vec<u32>,
+    /// `a` in `import { a as b }`. A local of that name is printed without `as`.
+    imported: Vec<&'a [u8]>,
 }
 
 impl<'a> Locals<'a> {
     fn take_from(ast: &mut bun_ast::Ast<'a>) -> Option<Self> {
         let (scopes, members, nesting) = flatten(&ast.module_scope);
         let exports = ast.named_exports.values().iter();
-        let pinned = exports.map(|export| export.ref_.inner_index()).collect();
+        // A `var` without a value keeps the one that CommonJS passes in.
+        let names: [&[u8]; 4] = [b"require", b"__dirname", b"__filename", b"arguments"];
+        let wrapper_variables = (names.into_iter())
+            .filter_map(|name| ast.module_scope.members.get(name).map(|it| it.ref_));
+        let pinned = (exports.map(|export| export.ref_))
+            .chain([ast.module_ref, ast.exports_ref])
+            .chain(wrapper_variables)
+            .filter(|it| it.is_symbol())
+            .map(|it| it.inner_index())
+            .collect();
+        let imports = ast.named_imports.values().iter();
         Some(Locals {
             pinned,
+            imported: imports.filter_map(|it| Some(it.alias?.slice())).collect(),
             profiles: super::pm_diff_profile::profiles(ast, ast.symbols.len())?,
             symbols: take_symbols(ast),
             scopes,
@@ -879,6 +921,9 @@ impl<'r: 'o + 'n, 'o, 'n> Namer<'r, 'o, 'n> {
             })
             .map(|sym| sym.original_name)
             .collect();
+        if all_names {
+            taken.extend(sides.iter().flat_map(|side| &side.imported));
+        }
         taken.shared_sort();
         taken.dedup();
         Namer {
@@ -974,7 +1019,7 @@ impl<'r: 'o + 'n, 'o, 'n> Namer<'r, 'o, 'n> {
             let _ = std::io::Write::write_fmt(out, format_args!("{depth}"));
         }
         // Keep suffixing until the name is free: `a` taken → `a_`, and `a_` may be taken too.
-        while matches!(out.as_slice(), b"do" | b"if" | b"in" | b"of")
+        while matches!(out.as_slice(), b"do" | b"if" | b"in" | b"of" | b"NaN")
             || self.taken.binary_search(out).is_ok()
         {
             out.push(b'_');

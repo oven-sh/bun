@@ -549,6 +549,19 @@ console.log(go());
   });
 });
 
+test("a byte that is not UTF-8 does not take the newline after it", async () => {
+  using dir = tempDir("sourcemap-latin1", {
+    "in.js": Buffer.from(
+      "// caf\xE9\n// \xF0\n\nconsole.log(new Error().stack.match(/in\\.js:(\\d+)/)[1]);\n",
+      "latin1",
+    ),
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "in.js"], env: bunEnv, cwd: String(dir), stderr: "inherit" });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("4\n");
+  expect(exitCode).toBe(0);
+});
+
 // LineOffsetTable::generate builds the per-line column table directly from the
 // raw source bytes, so it must tolerate a truncated trailing multi-byte UTF-8
 // sequence: a lead byte that declares more bytes than the file has left.

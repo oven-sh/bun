@@ -1083,7 +1083,7 @@ struct FileChange<'a> {
     not_normalized: Option<&'static str>,
     /// New `import`/`require` specifiers and risky-API counts vs the old side, filled when both sides parsed.
     new_imports: Vec<Vec<u8>>,
-    /// `new_imports` and `signal_deltas` are empty because the new side is not parsed.
+    /// `new_imports` and `signal_deltas` are a guess at best, because the new side is not parsed.
     unchecked: bool,
     signal_deltas: Vec<(&'static str, usize)>,
     old: Option<&'a [u8]>,
@@ -1622,15 +1622,19 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         && !flags.unminify
         && !old.is_some_and(normalize::looks_minified)
         && !new.is_some_and(normalize::looks_minified);
+    let has_both = old.is_some() && new.is_some();
     let nopts = normalize::Options {
         minify_syntax: flags.minify,
         dce: false,
         relayout: true,
-        source_map: style.is_pretty() && (style.hunks || (old.is_some() && new.is_some())),
+        source_map: style.is_pretty() && (style.hunks || has_both),
+        comments: style.is_pretty() && (style.hunks || has_both),
+        ambiguity: Default::default(),
     };
     let popts = if readable_js {
         normalize::Options {
-            source_map: style.is_pretty() && old.is_some() && new.is_some(),
+            source_map: style.is_pretty() && has_both,
+            comments: style.is_pretty() && has_both,
             ..normalize::Options::KEY
         }
     } else {
@@ -1676,7 +1680,15 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         }
     }
     change.unchecked = is_parsed && js_family && new.is_some() && norm_new.is_none();
-    if let Some(n) = &norm_new {
+    let guess_new = (new.filter(|_| change.unchecked))
+        .and_then(|new| normalize::normalize_guessing(path, new, popts));
+    // What a guess finds in the old side may never have run, so it takes no note from a file that is parsed.
+    let guess_old = (old.filter(|_| guess_new.is_some() && norm_old.is_none())).and_then(|old| {
+        normalize::normalize(path, old, popts.without_source_map())
+            .or_else(|| normalize::normalize_guessing(path, old, popts))
+    });
+    if let Some(n) = norm_new.as_ref().or(guess_new.as_ref()) {
+        let norm_old = norm_old.as_ref().or(guess_old.as_ref());
         let mut seen: BTreeSet<&Vec<u8>> = BTreeSet::new();
         seen.extend(norm_old.iter().flat_map(|o| &o.imports));
         for imp in &n.imports {
@@ -1684,11 +1696,9 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                 change.new_imports.push(imp.clone());
             }
         }
-        let before = norm_old
-            .as_ref()
-            .map_or([0; normalize::SIGNALS.len()], |o| {
-                normalize::count_signals(&o.text)
-            });
+        let before = norm_old.map_or([0; normalize::SIGNALS.len()], |o| {
+            normalize::count_signals(&o.text)
+        });
         let after = normalize::count_signals(&n.text);
         for (i, (_, label)) in normalize::SIGNALS.iter().enumerate() {
             if after[i] > before[i] {
@@ -1733,14 +1743,12 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                 let options = normalize::Options::KEY;
                 normalize::normalize_key_pair(path, o, n, options, Otherwise::GiveUp, threads)
             });
-            let mut banner_folded = false;
-            match keys {
-                // A re-print that does not parse as the same file is not shown in the file's
-                // place. The raw text is diffed instead.
-                _ if !faithful => {
-                    change.semantic = Semantic::Text;
-                    unified_hunks(o, n, flags.context, style, change);
-                }
+            let views = [&shown_o.text, &shown_n.text].map(|it| view_bytes(it, style));
+            let unfolded = || Some(semantic::line_ops(&views[0], &views[1]));
+            // `None` if only the raw text can show the change.
+            let ops = match keys {
+                // A re-print that does not parse as the same file is not shown in the file's place.
+                _ if !faithful => None,
                 Some(Pair::Renamed {
                     old: mut ko,
                     new: mut kn,
@@ -1748,64 +1756,34 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                 }) if !ko.map.is_empty() && !kn.map.is_empty() => {
                     rebase_key_onto(&mut ko, &shown_o, disp_o);
                     rebase_key_onto(&mut kn, &shown_n, disp_n);
-                    let (projection, unfolded) =
+                    let (projection, _) =
                         semantic::project(&shown_o.text, &shown_n.text, &ko, &kn, threads);
-                    let folds_banner = {
-                        let [shown, all] = [&projection.ops, &unfolded].map(|ops| {
-                            (ops.iter())
-                                .filter(|op| match op.kind {
-                                    Operation::Equal => false,
-                                    Operation::Delete => op.old_no <= shown_o.banner as usize,
-                                    Operation::Insert => op.new_no <= shown_n.banner as usize,
-                                })
-                                .count()
-                        });
-                        shown != all
-                    };
                     let same_key = ko.text == kn.text;
                     if !same_key && shown_o.text == shown_n.text {
-                        // The code differs but the re-prints are identical, so only the raw
-                        // text can show the change.
-                        change.semantic = Semantic::Text;
-                        unified_hunks(o, n, flags.context, style, change);
+                        None
                     } else if !projection.holds(path, &shown_o.text, &shown_n.text, same_key) {
-                        change.origin = Some([shown_o.origin, shown_n.origin]);
-                        unified_hunks(&shown_o.text, &shown_n.text, flags.context, style, change);
-                    } else if projection
-                        .ops
-                        .iter()
-                        .any(|op| op.kind != Operation::Equal || op.affected)
-                    {
-                        banner_folded = folds_banner;
-                        change.hidden = projection.hidden;
-                        change.origin = Some([shown_o.origin, shown_n.origin]);
-                        render_ops(
-                            &projection.ops,
-                            flags.context,
-                            style,
-                            change,
-                            (false, false),
-                        );
+                        unfolded()
                     } else {
-                        banner_folded = folds_banner;
                         change.hidden = projection.hidden;
-                        change.semantic = Semantic::FormattingOnly;
-                        change.formatting_only = true;
+                        Some(projection.ops)
                     }
                 }
-                _ if shown_o.text == shown_n.text => {
-                    change.semantic = Semantic::FormattingOnly;
-                    change.formatting_only = true;
-                }
-                _ => {
-                    change.origin = Some([shown_o.origin, shown_n.origin]);
-                    unified_hunks(&shown_o.text, &shown_n.text, flags.context, style, change);
-                }
+                _ if shown_o.text == shown_n.text => Some(Vec::new()),
+                _ => unfolded(),
+            };
+            let Some(ops) = ops else {
+                change.semantic = Semantic::Text;
+                return unified_hunks(o, n, flags.context, style, change);
+            };
+            if (ops.iter()).any(|op| op.kind != Operation::Equal || op.affected) {
+                change.origin = Some([shown_o.origin, shown_n.origin]);
+                render_ops(&ops, flags.context, style, change, (false, false));
+            } else {
+                change.semantic = Semantic::FormattingOnly;
+                change.formatting_only = true;
             }
-            if change.semantic != Semantic::Text {
-                let sides = [Some((o, disp_o)), Some((n, disp_n))];
-                show_comments(sides, banner_folded, flags.context, style, change);
-            }
+            let sides = [Some((o, disp_o)), Some((n, disp_n))];
+            show_comments(sides, &mut ops.into_iter(), flags.context, style, change);
             if change.semantic == Semantic::FormattingOnly {
                 change.hidden = 0;
             }
@@ -1821,8 +1799,9 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                         .iter()
                         .any(|op| op.kind != Operation::Equal || op.affected);
                     if !projection.holds(path, &old_v, &new_v, ko.text == kn.text) {
-                        render_ops(&unfolded, flags.context, style, change, (false, false));
-                    } else if shown {
+                        return render_ops(&unfolded, flags.context, style, change, (false, false));
+                    }
+                    if shown {
                         change.semantic = Semantic::Projected;
                         change.hidden = projection.hidden;
                         render_ops(
@@ -1836,6 +1815,12 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                         change.semantic = Semantic::FormattingOnly;
                         change.formatting_only = true;
                     }
+                    let sides = [(o, ko), (n, kn)].map(|(raw, key)| Comments {
+                        raw,
+                        places: &key.comments,
+                        map: None,
+                    });
+                    show_folded_comments(&sides, &unfolded, &projection, style, change);
                 }
                 _ => unified_hunks(o, n, flags.context, style, change),
             }
@@ -1918,7 +1903,10 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
             if op == Operation::Delete {
                 sides.reverse();
             }
-            show_comments(sides, false, flags.context, style, change);
+            let mut shown = (1..)
+                .zip(Lines(body))
+                .map(|(no, text)| changed_line(op, no, text));
+            show_comments(sides, &mut shown, flags.context, style, change);
         }
     }
 }
@@ -2913,7 +2901,10 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
         b"prepare",
         b"postprepare",
         b"prepublish",
+        b"prepack",
+        b"postpack",
         b"preuninstall",
+        b"uninstall",
         b"postuninstall",
     ];
     for key in SCRIPT_KEYS {
@@ -3772,46 +3763,41 @@ impl<'a> Comments<'a> {
         Comments { raw, places, map }
     }
 
-    fn texts(self) -> impl Iterator<Item = &'a [u8]> {
-        (self.places.iter()).map(move |it| &self.raw[it.loc.start as usize..it.end_i()])
+    fn text(self, place: bun_ast::Range) -> &'a [u8] {
+        &self.raw[place.loc.start as usize..place.end_i()]
     }
 
-    fn map_text(self) -> Option<&'a [u8]> {
-        self.texts().nth(self.map?.0)
+    fn map_place(self) -> Option<bun_ast::Range> {
+        self.places.get(self.map?.0).copied()
     }
-}
 
-/// The comments of a file and, apart so that no comment can pass for it, its inline source map.
-fn comments_at(Comments { raw, places, map }: Comments<'_>, same_map: bool) -> [Placed; 2] {
-    let map = map.filter(|(_, url)| same_map || is_inline_source_map(url));
-    let (mut comments, mut maps) = (Placed::default(), Placed::default());
-    let (mut at, mut line, mut column) = (0, 1, 1);
-    for (index, place) in places.iter().enumerate() {
-        let start = place.loc.start as usize;
-        let mut between = raw.get(at..start).unwrap_or_default();
-        if let Some(last) = strings::last_index_of_char(between, b'\n') {
-            line += strings::count_char(between, b'\n') as u32;
-            (between, column) = (&between[last + 1..], 1);
-        }
-        // Like the columns of a source map.
-        column += strings::element_length_utf8_into_utf16(between) as u32;
-        at = start;
-        let text = &raw[start..place.end_i()];
-        if map.is_some_and(|it| it.0 == index) {
-            if !same_map {
-                maps.1.push((line, column));
-                let (len, hash) = (text.len(), sha256_hex(text));
-                let _ = writeln!(maps.0, "{len} bytes, sha256 {hash:.32}");
+    fn others(self) -> impl DoubleEndedIterator<Item = bun_ast::Range> {
+        let (before, rest) = (self.places).split_at(self.map.map_or(0, |it| it.0));
+        before
+            .iter()
+            .chain(&rest[usize::from(self.map.is_some())..])
+            .copied()
+    }
+
+    /// Each with its `line:col`.
+    fn located(
+        self,
+        places: impl Iterator<Item = bun_ast::Range>,
+    ) -> impl Iterator<Item = (bun_ast::Range, (u32, u32))> {
+        let (mut at, mut line, mut column) = (0, 1, 1);
+        places.map(move |place| {
+            let start = place.loc.start as usize;
+            let mut between = self.raw.get(at..start).unwrap_or_default();
+            if let Some(last) = strings::last_index_of_char(between, b'\n') {
+                line += strings::count_char(between, b'\n') as u32;
+                (between, column) = (&between[last + 1..], 1);
             }
-            continue;
-        }
-        for (below, part) in Lines(text).enumerate() {
-            (comments.1).push((line + below as u32, if below == 0 { column } else { 1 }));
-            comments.0.extend_from_slice(part);
-            comments.0.push(b'\n');
-        }
+            // Like the columns of a source map.
+            column += strings::element_length_utf8_into_utf16(between) as u32;
+            at = start;
+            (place, (line, column))
+        })
     }
-    [comments, maps]
 }
 
 fn source_map_url(comment: &[u8]) -> Option<&[u8]> {
@@ -3838,46 +3824,226 @@ fn is_inline_source_map(url: &[u8]) -> bool {
         .is_some_and(|json| normalize::is_source_map(&json))
 }
 
-/// The un-minified view drops them.
-fn show_comments(
-    sides: [Option<(&[u8], &normalize::Normalized)>; 2],
-    banner_folded: bool,
+/// The lines of comments that the un-minified view of one side shows as changed.
+#[derive(Default)]
+struct ShownComments<'a> {
+    /// By line number, since a line of the banner can have several comments.
+    banner: BTreeSet<u32>,
+    /// By where the comment starts and the trimmed line, since the printer indents them anew. How many times.
+    legal: BTreeMap<((u32, u32), &'a [u8]), usize>,
+}
+
+impl<'a> ShownComments<'a> {
+    fn find(
+        ops: &mut dyn Iterator<Item = Op<'a>>,
+        banner_lines: [usize; 2],
+        origin: Option<&[Vec<(u32, u32)>; 2]>,
+    ) -> [Self; 2] {
+        let mut found = [Self::default(), Self::default()];
+        let mut in_block = [false; 2];
+        for op in ops {
+            let text = op.text.trim_ascii();
+            let sides = [
+                (Operation::Delete, Operation::Insert, op.old_no),
+                (Operation::Insert, Operation::Delete, op.new_no),
+            ];
+            for (side, (changed, other, no)) in sides.into_iter().enumerate() {
+                if op.kind == other {
+                    continue;
+                }
+                let is_block = in_block[side] || text.starts_with(b"/*");
+                in_block[side] = is_block && !strings::contains(text, b"*/");
+                if op.kind != changed {
+                    continue;
+                }
+                if no <= banner_lines[side] {
+                    found[side].banner.insert(no as u32);
+                } else if (is_block || text.starts_with(b"//"))
+                    && let Some(&start) = origin.and_then(|it| it[side].get(no - 1))
+                {
+                    *found[side].legal.entry((start, text)).or_default() += 1;
+                }
+            }
+        }
+        found
+    }
+
+    fn is_empty(&self) -> bool {
+        self.banner.is_empty() && self.legal.is_empty()
+    }
+
+    fn take(&mut self, start: (u32, u32), line: u32, text: &'a [u8]) -> bool {
+        if self.banner.contains(&line) {
+            return true;
+        }
+        match self.legal.get_mut(&(start, text.trim_ascii())) {
+            Some(left @ 1..) => {
+                *left -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The un-minified view drops most of them. `shown` is what it shows.
+fn show_comments<'a>(
+    sides: [Option<(&'a [u8], &'a normalize::Normalized)>; 2],
+    shown: &mut dyn Iterator<Item = Op<'a>>,
     context: usize,
     style: Style,
     change: &mut FileChange<'_>,
 ) {
-    let [old, new] = sides.map(|side| {
-        let (raw, places) = side.map_or((&b""[..], &[][..]), |it| (it.0, &it.1.comments));
-        let banner = banner_of(raw).len();
-        (
-            raw,
-            places,
-            places.partition_point(|it| it.end_i() <= banner),
-        )
+    let mut sides = sides.map(|side| match side {
+        Some((raw, print)) => Comments::new(raw, &print.comments),
+        None => Comments::new(b"", &[]),
     });
-    // A comment that moves into or out of the banner has to be on both lists.
-    let skips_banner = (old.2 == new.2 && !banner_folded) || sides.iter().any(Option::is_none);
-    let [old, new] = [old, new].map(|(raw, places, in_banner)| {
-        Comments::new(raw, &places[if skips_banner { in_banner } else { 0 }..])
+    let [old_map, new_map] = sides.map(|it| it.map_place().map(|place| it.text(place)));
+    let same_map = old_map == new_map;
+    if !same_map {
+        for side in &mut sides {
+            side.map = side.map.filter(|(_, url)| is_inline_source_map(url));
+        }
+    }
+    let [old, new] = sides;
+    let [old_len, new_len] = sides.map(|it| it.places.len() - usize::from(it.map.is_some()));
+    let is_same = |&(a, b): &(_, _)| old.text(a) == new.text(b);
+    let head = old.others().zip(new.others()).take_while(is_same).count();
+    let comments = (head != old_len || head != new_len).then(|| {
+        let banner_lines = sides.map(|it| count_lines(banner_of(it.raw)));
+        let shown = ShownComments::find(shown, banner_lines, change.origin.as_ref());
+        // Without those that are shown, the rest can pair up in another way.
+        let [head, tail] = if shown.iter().all(ShownComments::is_empty) {
+            let tail = (old.others().rev().zip(new.others().rev()))
+                .take(old_len.min(new_len) - head)
+                .take_while(is_same)
+                .count();
+            [head, tail].map(|same| same.saturating_sub(context))
+        } else {
+            [0, 0]
+        };
+        let [shown_old, shown_new] = shown;
+        [(old, old_len, shown_old), (new, new_len, shown_new)].map(|(side, len, mut shown)| {
+            let mut out = Placed::default();
+            let places = side.others().skip(head).take(len - head - tail);
+            for (place, start) in side.located(places) {
+                for (line, text) in (start.0..).zip(Lines(side.text(place))) {
+                    if shown.take(start, line, text) {
+                        continue;
+                    }
+                    out.0.extend_from_slice(text.trim_ascii());
+                    out.0.push(b'\n');
+                    out.1.push(if line == start.0 { start } else { (line, 1) });
+                }
+            }
+            out
+        })
     });
-    if old.map == new.map && old.texts().eq(new.texts()) {
+    if let Some([old, new]) = comments.filter(|[old, new]| old.0 != new.0) {
+        change.semantic = Semantic::Normalized;
+        let ops = semantic::line_ops(&old.0, &new.0);
+        render_section("comments", &ops, [old.1, new.1], context, style, change);
+    }
+    if !same_map && sides.iter().any(|it| it.map.is_some()) {
+        // Apart, so that no comment can pass for it.
+        let sizes = sides.map(|it| Some(format!("{} bytes", it.text(it.map_place()?).len())));
+        let ops: Vec<_> = (sizes.iter().zip([Operation::Delete, Operation::Insert]))
+            .filter_map(|(size, kind)| Some(changed_line(kind, 1, size.as_ref()?.as_bytes())))
+            .collect();
+        let origin = sides.map(|side| {
+            let located = side.located(side.map_place().into_iter());
+            located.map(|it| it.1).collect()
+        });
+        change.semantic = Semantic::Normalized;
+        render_section("inline source map", &ops, origin, context, style, change);
+    }
+}
+
+fn changed_line(kind: Operation, line: usize, text: &[u8]) -> Op<'_> {
+    Op {
+        kind,
+        old_no: line,
+        new_no: line,
+        text,
+        affected: false,
+        came_along: false,
+    }
+}
+
+/// After the code of a file.
+fn render_section(
+    title: &str,
+    ops: &[Op<'_>],
+    origin: [Vec<(u32, u32)>; 2],
+    context: usize,
+    style: Style,
+    change: &mut FileChange<'_>,
+) {
+    change.formatting_only = false;
+    change.origin = Some(origin);
+    change.highlight = false;
+    if style.hunks {
+        let _ = writeln!(change.hunks, "\x1b[2m    ⋮ {title}\x1b[0m");
+    }
+    render_ops(ops, context, style, change, (false, false));
+}
+
+/// A line that is folded for its code can have a comment too.
+fn show_folded_comments(
+    sides: &[Comments<'_>; 2],
+    unfolded: &[Op<'_>],
+    projection: &semantic::Projection<'_>,
+    style: Style,
+    change: &mut FileChange<'_>,
+) {
+    let mut folded = [BTreeSet::new(), BTreeSet::new()];
+    let changed = |op: &Op<'_>| match op.kind {
+        Operation::Equal => None,
+        Operation::Delete => Some((0, op.old_no as u32)),
+        Operation::Insert => Some((1, op.new_no as u32)),
+    };
+    let mut shown = projection
+        .ops
+        .iter()
+        .filter_map(changed)
+        .collect::<Vec<_>>();
+    shown.sort_numbers();
+    for (side, line) in unfolded.iter().filter_map(changed) {
+        if shown.binary_search(&(side, line)).is_err() {
+            folded[side as usize].insert(line);
+        }
+    }
+    let [old, new] = [0, 1].map(|side| {
+        let (mut keys, mut written) = (Placed::default(), Vec::new());
+        if folded[side].is_empty() {
+            return (keys, written);
+        }
+        for (place, start) in sides[side].located(sides[side].others()) {
+            for (line, text) in (start.0..).zip(Lines(sides[side].text(place))) {
+                if folded[side].contains(&line) && !text.trim_ascii().is_empty() {
+                    (keys.0).extend(text.iter().filter(|it| !it.is_ascii_whitespace()));
+                    keys.0.push(b'\n');
+                    keys.1.push(if line == start.0 { start } else { (line, 1) });
+                    written.push(text);
+                }
+            }
+        }
+        (keys, written)
+    });
+    if old.0.0 == new.0.0 {
         return;
     }
-    let same_map = old.map.is_some() && old.map_text() == new.map_text();
-    let [old, new] = [old, new].map(|it| comments_at(it, same_map));
-    for ((old, new), what) in (old.into_iter().zip(new)).zip(["comments", "inline source map"]) {
-        if view_bytes(&old.0, style) == view_bytes(&new.0, style) {
-            continue;
-        }
-        change.semantic = Semantic::Normalized;
-        change.formatting_only = false;
-        change.origin = Some([old.1, new.1]);
-        change.highlight = false;
-        if style.hunks {
-            let _ = writeln!(change.hunks, "\x1b[2m    ⋮ {what}\x1b[0m");
-        }
-        unified_hunks(&old.0, &new.0, context, style, change);
+    let mut ops = semantic::line_ops(&old.0.0, &new.0.0);
+    for op in &mut ops {
+        op.text = match op.kind {
+            Operation::Delete => old.1[op.old_no - 1],
+            Operation::Insert | Operation::Equal => new.1[op.new_no - 1],
+        };
     }
+    change.semantic = Semantic::Projected;
+    change.hidden = projection.hidden;
+    let origin = [old.0.1, new.0.1];
+    render_section("comments on folded lines", &ops, origin, 0, style, change);
 }
 
 fn banner_of(raw: &[u8]) -> &[u8] {

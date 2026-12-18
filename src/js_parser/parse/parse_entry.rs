@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use core::cell::Cell;
 
 use bun_alloc::ArenaVecExt as _;
 use bun_collections::VecExt;
@@ -130,14 +130,25 @@ pub enum Purpose<'a> {
     Run,
     /// - Keeps every directive in its original position and with its original text, and keeps
     ///   `"use asm"`. The string that starts a block is kept the same way.
-    /// - In a script `await` is a name. It is an error if what follows a top-level `await` has
-    ///   other tokens there than in a module, or if the file uses the name at the top level.
-    /// - `<!--` is an error, since only a script has such a comment.
-    /// - Neither checks import attributes nor takes an import for a macro because of them.
+    /// - Does not check import attributes, and lists an `import("a")` that is printed as written.
+    /// - Keeps macro imports, `bun:bundle`, `import.meta.hot` and `require.main === module`.
     Compare {
         /// Gets where the comments are.
-        comments: Option<&'a OnceLock<Vec<bun_ast::Range>>>,
+        comments: Option<&'a Cell<Vec<bun_ast::Range>>>,
+        /// An `S::Comment` has its own location, and not that of the next token.
+        locates_comments: bool,
+        ambiguity: Ambiguity,
     },
+}
+
+/// In a script `await` is a name and `<!--` starts a comment, so a file can have other tokens
+/// there than in a module.
+#[derive(Clone, Copy, Default)]
+pub enum Ambiguity {
+    #[default]
+    Reject,
+    /// Read the file like `Purpose::Run`.
+    Guess,
 }
 
 impl Purpose<'_> {
@@ -146,7 +157,33 @@ impl Purpose<'_> {
     }
 
     pub(crate) fn wants_comments(self) -> bool {
-        matches!(self, Purpose::Compare { comments: Some(_) })
+        matches!(
+            self,
+            Purpose::Compare {
+                comments: Some(_),
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn locates_comments(self) -> bool {
+        matches!(
+            self,
+            Purpose::Compare {
+                locates_comments: true,
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn rejects_ambiguity(self) -> bool {
+        matches!(
+            self,
+            Purpose::Compare {
+                ambiguity: Ambiguity::Reject,
+                ..
+            }
+        )
     }
 }
 
@@ -2799,9 +2836,10 @@ impl<'a, 'log> Parser<'a, 'log> {
         let ast = p.to_ast(&mut parts, exports_kind, wrap_mode, hashbang, directives)?;
         if let Purpose::Compare {
             comments: Some(comments),
+            ..
         } = p.options.purpose
         {
-            let _ = comments.set(core::mem::take(&mut p.lexer.all_comments));
+            comments.set(core::mem::take(&mut p.lexer.all_comments));
         }
 
         if reject_import_statements {

@@ -4021,7 +4021,11 @@ static void dropKeptModulesOfReplacedModules(Zig::GlobalObject* globalObject)
 {
     auto& plugins = globalObject->onLoadPlugins;
     auto isCurrent = [&](const String& key, JSC::JSCell* instance) {
-        return Bun::isBuiltinModule(key) || instanceWithKeptModules(globalObject, key) == instance;
+        if (instanceWithKeptModules(globalObject, key) == instance)
+            return true;
+        // Nothing replaces a built-in module, but a preload's mock of one goes once the test file has mocked it too.
+        auto* record = dynamicDowncast<JSC::AbstractModuleRecord>(instance);
+        return Bun::isBuiltinModule(key) && !(record && record->hasLiveExports());
     };
     auto usesReplacedModule = [&](const String& key) {
         if (auto* record = dynamicDowncast<JSC::CyclicModuleRecord>(plugins.evictedPreloadModules.get(key).get())) {
@@ -4656,6 +4660,10 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
             for (auto& module : modules)
                 module.wasReset = true;
         }
+        for (auto& key : copyToVector(plugins.testFileOfKeptModules.keys())) {
+            if (!(evict.exceptPackages && isInNodeModules(key)))
+                dropKeptModule(globalObject, key);
+        }
     }
 
     bool isTestFileRunning = Bun::isBunTest && !JSMock__isInPreload(globalObject);
@@ -4755,7 +4763,7 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
             bool isCommonJSModule = !record || (!record->hasLiveExports() && !record->inherits<JSC::CyclicModuleRecord>());
             // What a mock of a preload gave to require(), and the test file may have patched with its own.
             auto* ownMock = plugins.testFileOfModule.get(key) ? registeredModuleMock(globalObject, key) : nullptr;
-            if (isTestFileRunning && isCommonJSModule && isKept(key) && (!ownMock || ownMock->originalCommonJSExports)) {
+            if (isTestFileRunning && isCommonJSModule && isKept(key) && (!ownMock || ownMock->originalCommonJSExports || evict.reloadsHeldModules)) {
                 JSValue commonJSModule = requireMap->get(globalObject, keyString);
                 RETURN_IF_EXCEPTION(scope, );
                 if (unsigned testFile = commonJSModule.isCell() ? plugins.testFileOfModule.get(key) : 0)

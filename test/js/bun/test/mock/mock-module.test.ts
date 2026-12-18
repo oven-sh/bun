@@ -4358,6 +4358,87 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
     });
 
     test.each([
+      ["node:path", `import { basename } from "node:path"; export const name = () => basename("/a/real");`],
+      ["./file", `import { basename } from "./file"; export const name = () => basename();`],
+    ])("but not with the file's mock of %s if a preload mocks it too", async (mocked, dep) => {
+      const next = `${api} import { name } from "./app"; test("next", () => expect(name()).toBe("preload"));`;
+      await expectFixturesToPass(
+        {
+          "preload.ts": `${api} mock.module("${mocked}", () => ({ basename: () => "preload" }));`,
+          "dep.ts": dep,
+          "file.ts": `export const basename = () => "real";`,
+          "app.ts": `import { name as nameOfDep } from "./dep"; export const name = () => nameOfDep();`,
+          "1.test.ts": `
+            ${api}
+            import { name } from "./app";
+            test("mocks", () => {
+              expect(name()).toBe("preload");
+              mock.module("${mocked}", () => ({ basename: () => "file" }));
+              expect(name()).toBe("file");
+            });
+          `,
+          "2.test.ts": next,
+          "3.test.ts": next,
+        },
+        3,
+        ["--preload", "./preload.ts"],
+      );
+    });
+
+    test.each(["vi.doMock", "vi.mock", "jest.mock", "mock.module"])(
+      "also for the next require() of a CommonJS module that %s() mocked",
+      async mockModule => {
+        const next = `
+          ${api}
+          import { name } from "./app";
+          test("next", () => expect([name(), require("./dep.cjs")()]).toEqual(["real", "real"]));
+        `;
+        await expectFixturesToPass(
+          {
+            "dep.cjs": `module.exports = () => "real";`,
+            "app.ts": `import dep from "./dep.cjs"; export const name = () => dep();`,
+            "1.test.ts": next,
+            "2.test.ts": `
+              ${api}
+              ${mockModule}("./dep.cjs", () => ({ default: () => "mock" }));
+              test("mocks", async () => expect((await import("./app")).name()).toBe("mock"));
+            `,
+            "3.test.ts": next,
+          },
+          3,
+        );
+      },
+    );
+
+    test("unless the file resets the modules after the mock", async () => {
+      const mocks = (value: string) => `
+        ${api}
+        test("mocks", async () => {
+          const { name } = await import("./app");
+          expect([name(), globalThis.runs]).toEqual(["real", ${value === "first" ? 1 : 2}]);
+          jest.doMock("node:path", () => ({ basename: () => "${value}" }));
+          expect(name()).toBe("${value}");
+          vi.doUnmock("node:path");
+          vi.resetModules();
+          await vi.importActual("node:path");
+        });
+      `;
+      await expectFixturesToPass(
+        {
+          "barrel.ts": `export * from "node:path";`,
+          "app.ts": `
+            import { basename } from "./barrel";
+            globalThis.runs = (globalThis.runs ?? 0) + 1;
+            export const name = () => basename("/a/real");
+          `,
+          "1.test.ts": mocks("first"),
+          "2.test.ts": mocks("second"),
+        },
+        2,
+      );
+    });
+
+    test.each([
       `jest.doMock("./dep", () => ({ dep: () => "mock" }));`,
       `vi.mock("./dep", () => ({ dep: () => "mock" }));`,
       `await mock.module("./dep", async () => ({ dep: () => "mock" }));`,

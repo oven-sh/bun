@@ -12,6 +12,8 @@ pub struct SendFile {
     pub remain: usize,
     pub offset: usize,
     pub content_size: usize,
+    /// Whether the last turn ended while the connection had room left.
+    pub has_room: bool,
 }
 
 /// A receiver that takes everything at once would keep the HTTP thread here, and every other request waiting, until the end of the file.
@@ -36,6 +38,7 @@ impl SendFile {
     pub(crate) fn rewind(&mut self) {
         self.offset -= self.content_size - self.remain;
         self.remain = self.content_size;
+        self.has_room = false;
     }
 
     /// The head promised `content_size` bytes, and the file can have become shorter since it was measured.
@@ -56,10 +59,14 @@ impl SendFile {
         let buf = unsafe { &mut *COPY_BUFFER.get() }
             .get_or_insert_with(|| vec![0; 256 * 1024].into_boxed_slice());
         // Start small and double. A writable event can mean very little room.
-        let mut chunk: usize = 16 * 1024;
+        let mut chunk = match core::mem::take(&mut self.has_room) {
+            true => buf.len(),
+            false => 16 * 1024,
+        };
         let mut copied = 0;
         loop {
             if copied >= MAX_COPIED_IN_ONE_TURN && self.remain > 0 {
+                self.has_room = true;
                 return Status::NextTurn;
             }
             let want = chunk.min(self.remain);

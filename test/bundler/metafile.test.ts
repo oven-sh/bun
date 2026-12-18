@@ -57,6 +57,16 @@ describe("bundler metafile", () => {
     expect(typeof metafile.outputs).toBe("object");
   });
 
+  test("a module that the browser field disables is an input", async () => {
+    using dir = tempDir("metafile-disabled", {
+      "package.json": `{ "browser": { "ws": false } }`,
+      "index.js": `import { a } from "ws"; console.log(a);`,
+    });
+    const { inputs } = (await Bun.build({ entrypoints: [`${dir}/index.js`], metafile: true })).metafile as Metafile;
+    expect(Object.values(inputs).flatMap(input => input.imports.map(it => it.path))).toEqual(["(disabled):ws"]);
+    expect(inputs["(disabled):ws"]).toMatchObject({ bytes: 0, imports: [] });
+  });
+
   test("metafile inputs contain file metadata", async () => {
     using dir = tempDir("metafile-inputs-test", {
       "entry.js": `import { helper } from "./helper.js"; helper();`,
@@ -863,6 +873,17 @@ describe.concurrent("metafile outputs", () => {
       expect(Object.values(files).flatMap(file => file.imports)).toMatchObject([{ path: chunk }]);
     }
     expect(Object.keys(metafile!.outputs)).toContain(chunk);
+  });
+
+  test("a copied entry point has an entryPoint", async () => {
+    const files = { "a.png": "a", "b.png": "b", "c.js": `import "./b.png"` };
+    const { outputs } = await build(files, "a.png", "c.js", "--loader=.png:copy");
+    expect([outputs["./a.png"].entryPoint, outputs["./b.png"].entryPoint]).toEqual(["a.png", undefined]);
+  });
+
+  test("a CSS module entry point exports its class names", async () => {
+    const { outputs } = await build({ "a.module.css": `.x { top: 0 } .y { left: 0 }` }, "a.module.css");
+    expect(outputs["./a.module.css"].exports).toEqual(["default", "x", "y"]);
   });
 
   test("absPaths", async () => {
@@ -1691,18 +1712,21 @@ describe("bun build --metafile", () => {
 
   // Bun.spawn replaces a lone surrogate in a JS string with U+FFFD before it reaches argv,
   // so the raw bytes have to come from the shell. Windows argv is UTF-16 and cannot carry them.
-  test.skipIf(isWindows)("escapes a lone surrogate and an invalid byte in an output path", async () => {
+  // "\355\240\200" is U+D800 in WTF-8, "\377" is not valid UTF-8 at all, "\342\202" is cut off.
+  test.skipIf(isWindows).each([
+    ["a lone surrogate and an invalid byte", "\\355\\240\\200\\377", "\uD800\uFFFD"],
+    ["a sequence that is cut off", "\\342\\202", "\uFFFD"],
+  ])("escapes %s in an output path", async (_, octal, expected) => {
     using dir = tempDir("metafile-wtf8", {
       "index.js": `console.log(1);`,
     });
 
-    // "\355\240\200" is U+D800 in WTF-8, "\377" is not valid UTF-8 at all.
     // No --outdir: the bundle goes to stdout and only the metafile is written.
     await using proc = Bun.spawn({
       cmd: [
         "sh",
         "-c",
-        `"$1" build index.js --metafile=meta.json --entry-naming "x$(printf '\\355\\240\\200\\377')-[name].[ext]"`,
+        `"$1" build index.js --metafile=meta.json --entry-naming "x$(printf '${octal}')-[name].[ext]"`,
         "sh",
         bunExe(),
       ],
@@ -1721,7 +1745,7 @@ describe("bun build --metafile", () => {
     // Throws on invalid UTF-8.
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     const metafile = JSON.parse(text) as Metafile;
-    expect(Object.keys(metafile.outputs)).toEqual(["./x\uD800\uFFFD-index.js"]);
+    expect(Object.keys(metafile.outputs)).toEqual([`./x${expected}-index.js`]);
   });
 });
 

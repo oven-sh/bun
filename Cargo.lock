@@ -548,7 +548,6 @@ dependencies = [
  "bun_sort",
  "bun_wyhash",
  "strum",
- "thiserror",
 ]
 
 [[package]]
@@ -2247,6 +2246,7 @@ dependencies = [
 name = "bun_valkey"
 version = "0.0.0"
 dependencies = [
+ "bun_alloc",
  "bun_collections",
  "bun_core",
  "strum",

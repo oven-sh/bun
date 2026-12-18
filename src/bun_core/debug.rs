@@ -725,7 +725,7 @@ pub fn capture_from_context(
             let rf = unsafe {
                 ntdll::RtlLookupFunctionEntry(control_pc, &mut image_base, core::ptr::null_mut())
             };
-            // The one row that compiled code has passes over its frames without a frame record.
+            // The rows that compiled code has pass over its frames without a frame record.
             let compiled_frame = if rf.is_null()
                 || HOLDS_COMPILED_CODE.load(core::sync::atomic::Ordering::Relaxed)
             {

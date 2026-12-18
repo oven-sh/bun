@@ -113,7 +113,14 @@ fn get_argv0(
     };
 
     let actual_argv0: ZBox = if path_to_use.is_empty() {
-        ZBox::from_bytes(argv0_to_use)
+        match crate::jsc_hooks::write_embedded_program(argv0_to_use) {
+            Ok(Some(written)) => ZBox::from_bytes(written.as_bytes()),
+            Ok(None) => ZBox::from_bytes(argv0_to_use),
+            Err(err) => {
+                let described = crate::jsc_hooks::describe_unwritten_program(&err);
+                return Err(global_this.throw_value(described.to_error_instance(global_this)));
+            }
+        }
     } else {
         let Some(resolved) = bun_which::which_for_spawn(path_to_use, cwd, argv0_to_use) else {
             return Err(throw_command_not_found(global_this, argv0_to_use));
@@ -1345,7 +1352,7 @@ fn spawn_maybe_sync(
             Subprocess::js::terminal_set_cached(out, cx.global(), terminal_js_value);
         }
 
-        match subprocess.process.watch() {
+        match subprocess.process.watch_even_if_gone() {
             sys::Result::Ok(()) => {}
             sys::Result::Err(_) => {
                 send_exit_notification = true;

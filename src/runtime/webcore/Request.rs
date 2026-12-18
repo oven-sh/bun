@@ -776,17 +776,27 @@ fn is_canonical_host(host: &[u8], default_port: u16) -> bool {
 }
 
 fn is_canonical_ipv4_address(name: &[u8]) -> bool {
-    let mut count = 0;
-    let is_canonical_part = |part: &[u8]| {
-        count += 1;
-        matches!(part, [b'0'..=b'9'] | [b'1'..=b'9', b'0'..=b'9'])
-            || matches!(part, [b'1', b'0'..=b'9', b'0'..=b'9'])
-            || matches!(
-                part,
-                [b'2', b'0'..=b'4', b'0'..=b'9'] | [b'2', b'5', b'0'..=b'5']
-            )
-    };
-    strings::split(name, b".").all(is_canonical_part) && count == 4
+    let (mut dots, mut digits, mut number) = (0, 0, 0);
+    for &byte in name {
+        if byte == b'.' {
+            if digits == 0 {
+                return false;
+            }
+            dots += 1;
+            (digits, number) = (0, 0);
+            continue;
+        }
+        let has_leading_zero = digits != 0 && number == 0;
+        if !byte.is_ascii_digit() || has_leading_zero {
+            return false;
+        }
+        digits += 1;
+        number = number * 10 + u32::from(byte - b'0');
+        if number > 255 {
+            return false;
+        }
+    }
+    dots == 3 && digits != 0
 }
 
 /// Whether the URL parser is known to leave `target`, which begins with a `/`, as it is.

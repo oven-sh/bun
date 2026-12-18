@@ -177,9 +177,8 @@ fn with_semicolons_after_each(text: &[u8]) -> Cow<'_, [u8]> {
                 }
                 end + 1
             }
-            b'/' if rest.starts_with(b"/*") => {
-                at +=
-                    bun_core::strings::index_of(&rest[2..], b"*/").map_or(rest.len(), |it| it + 4);
+            b'/' if let [b'/', b'*', comment @ ..] = rest => {
+                at += bun_core::strings::index_of(comment, b"*/").map_or(rest.len(), |it| it + 4);
                 continue;
             }
             b'/' if rest.starts_with(b"//") && last != b':' => {

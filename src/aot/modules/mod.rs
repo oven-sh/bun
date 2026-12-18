@@ -62,7 +62,7 @@ pub use plan::{KnownMarker, Member, ModuleRef, Shape, Site, View};
 pub use reexport_paths::{PathStep, ReexportPath};
 pub use referents::{Library, LinkedProject, find_name_stored_as_module_exports};
 pub use requests::Spelling;
-pub(crate) use requests::find_type_attribute;
+pub(crate) use requests::{find_type_attribute, is_jsx_site};
 pub(crate) use spelled_files::{directory_of, find_files_that_unknown_names_may_require};
 pub(crate) use test_replacements::asks_for_original_beside_mock;
 pub use unlinked_files::UnlinkedFiles;
@@ -83,7 +83,7 @@ use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::hir::{ExprId, RequireOrigin, StmtId};
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier};
 use bun_sema::program::{FileId, Files, Sym};
-use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sema::util::{FxHashMap, FxHashSet, SharedSort, find_by_key};
 use commonjs_exports::{CommonJsInput, scan_commonjs_modules};
 use core::cmp::Ordering;
 use evicted::{EvictedModules, find_evicted_modules, find_files_that_run_again};
@@ -92,7 +92,7 @@ use exports::{
     finish_exports, resolve_begun_exports,
 };
 use failures::{PendingFailure, number_failures};
-use graph::{FileRow, StarNamesLeftOut, find};
+use graph::{FileRow, StarNamesLeftOut};
 use imports::{
     FileImports, bind_imports, find_mocked_modules, finish_bindings, finish_named_members,
 };
@@ -777,7 +777,7 @@ fn bind_scanned_modules(
             has_no_side_effects: is_code_of_program
                 && !input.ignores_declared_side_effects
                 && !is_library[file.idx()]
-                && find(&load_failures, file).is_none()
+                && find_by_key(&load_failures, file).is_none()
                 && is_declared_free_of_side_effects(
                     files.declared_side_effects(file),
                     files.module(file).file_name(),

@@ -48,6 +48,25 @@ describe("compile --target=browser", () => {
     expect(html).not.toContain('href="');
   });
 
+  test.each([undefined, "dist"])("inlines copied files that have the same name, with outdir %p", async outdir => {
+    using dir = tempDir("compile-browser-copies", {
+      "index.html": `<img src="./a/logo.png"><img src="./b/logo.png">`,
+      "a/logo.png": "first",
+      "b/logo.png": "second",
+    });
+    const { outputs } = await Bun.build({
+      entrypoints: [`${dir}/index.html`],
+      outdir: outdir && `${dir}/${outdir}`,
+      compile: true,
+      target: "browser",
+      loader: { ".png": "copy" },
+      naming: { asset: "[name].[ext]" },
+    });
+    expect(outputs.map(it => it.loader)).toEqual(["html"]);
+    const images = (await outputs[0].text()).matchAll(/src="data:image\/png;base64,([^"]*)"/g);
+    expect(Array.from(images, it => atob(it[1]))).toEqual(["first", "second"]);
+  });
+
   test("the data URL of an asset keeps the fragment of its import, but not the query", async () => {
     using dir = tempDir("compile-browser-suffix", {
       "index.html": `<script src="./app.js"></script>`,
@@ -637,6 +656,44 @@ console.log(greet("world"));`,
       expect(exitCode).toBe(0);
       return stdout;
     }
+
+    test("the sources of an inline map do not depend on the directory for chunks", async () => {
+      using dir = tempDir("compile-browser-sourcemap-sources", fixture);
+      const { outputs } = await Bun.build({
+        entrypoints: [`${dir}/index.html`],
+        outdir: `${dir}/dist`,
+        compile: true,
+        target: "browser",
+        sourcemap: "inline",
+        naming: { chunk: "assets/js/[name]-[hash].[ext]" },
+      });
+      const [, map] = (await outputs[0].text()).match(/sourceMappingURL=data:application\/json;base64,(\S+)/)!;
+      expect(JSON.parse(atob(map)).sources).toEqual(["../index.ts"]);
+    });
+
+    test.each(["[name]-[hash].[ext]", "[dir]/[name]-[hash].[ext]", "assets/js/[name]-[hash].[ext]"])(
+      "the sources of an inline map are relative to its page, with chunks named %s",
+      async chunk => {
+        using dir = tempDir("compile-browser-sourcemap-pages", {
+          ...fixture,
+          "pages/about.html": `<script src="./about.ts"></script>`,
+          "pages/about.ts": `console.log("about");`,
+        });
+        await Bun.build({
+          entrypoints: [`${dir}/index.html`, `${dir}/pages/about.html`],
+          outdir: `${dir}/dist`,
+          compile: true,
+          target: "browser",
+          sourcemap: "inline",
+          naming: { chunk },
+        });
+        const sources = ["index.html", "pages/about.html"].map(async page => {
+          const html = await Bun.file(`${dir}/dist/${page}`).text();
+          return JSON.parse(atob(html.match(/sourceMappingURL=data:application\/json;base64,(\S+)/)![1])).sources;
+        });
+        expect(await Promise.all(sources)).toEqual([["../index.ts"], ["../../pages/about.ts"]]);
+      },
+    );
 
     test("CLI --sourcemap=linked writes a .map file and links it from the inline script", async () => {
       using dir = tempDir("compile-browser-sourcemap-linked", fixture);

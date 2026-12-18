@@ -258,7 +258,7 @@ pub(crate) fn list_objects(
         Err(sign_err) => {
             drop(search_params);
 
-            let error_code_and_message = Error::get_sign_error_code_and_message(sign_err.into());
+            let error_code_and_message = error_jsc::sign_error_code_and_message(sign_err.into());
             return callback(S3ListObjectsResult::Failure(Error::S3Error {
                 code: error_code_and_message.code,
                 message: error_code_and_message.message,
@@ -327,8 +327,15 @@ pub(crate) fn writable_stream(
     content_encoding: Option<&[u8]>,
     storage_class: Option<StorageClass>,
     request_payer: bool,
-) -> JSValue {
+) -> JsResult<JSValue> {
     bun_removable_features::removable_definition!(S3Client, writable_stream);
+    if credentials.endpoint_is_refused() {
+        // A writer loses a failure that comes while nothing waits for it, so this one is thrown now.
+        return Err(throw_sign_error(
+            bun_s3_signing::Error::EndpointHasNoHost,
+            cx.global(),
+        ));
+    }
     let target = Target {
         credentials,
         path: path.into(),
@@ -341,7 +348,11 @@ pub(crate) fn writable_stream(
         request_payer,
     };
     let sink = NetworkSink::new(cx, target, options, Owed::Nothing);
-    JSSink::<NetworkSink>::create_object(cx.global(), sink, None)
+    Ok(JSSink::<NetworkSink>::create_object(
+        cx.global(),
+        sink,
+        None,
+    ))
 }
 
 pub(crate) fn on_resolve_upload_stream(
@@ -542,7 +553,7 @@ fn download_stream(
         Ok(r) => r,
         Err(sign_err) => {
             drop(range);
-            let error_code_and_message = Error::get_sign_error_code_and_message(sign_err.into());
+            let error_code_and_message = error_jsc::sign_error_code_and_message(sign_err.into());
             return wrapper.on_error(&Error::S3Error {
                 code: error_code_and_message.code,
                 message: error_code_and_message.message,

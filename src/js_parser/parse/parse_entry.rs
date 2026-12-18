@@ -159,6 +159,9 @@ pub struct Options<'a, 'log> {
     /// Used for inlining the state of import.meta.main during visiting
     pub import_meta_main_value: Option<bool>,
     pub lower_import_meta_main_for_node_js: bool,
+    /// The output has no `import.meta.require`, so "var __require = import.meta.require" of an earlier `bun build --target=bun` takes
+    /// the `require` of this bundle.
+    pub replaces_require_of_bun_output: bool,
 
     /// When using react fast refresh or server components, the framework is
     /// able to customize what import sources are used.
@@ -265,6 +268,7 @@ impl Options<'_, '_> {
             resolve_dir: None,
             import_meta_main_value: self.import_meta_main_value,
             lower_import_meta_main_for_node_js: self.lower_import_meta_main_for_node_js,
+            replaces_require_of_bun_output: self.replaces_require_of_bun_output,
             framework: self.framework,
             repl_mode: self.repl_mode,
             lower_toml_datetimes: self.lower_toml_datetimes,
@@ -348,6 +352,7 @@ impl Options<'_, '_> {
             resolve_dir: None,
             import_meta_main_value: None,
             lower_import_meta_main_for_node_js: false,
+            replaces_require_of_bun_output: false,
             framework: None,
             repl_mode: false,
             lower_toml_datetimes: loader == options::Loader::Toml,
@@ -2842,7 +2847,7 @@ impl<'a, 'log> Parser<'a, 'log> {
     // because `_parse` consumes `self` by value and destructures it before this
     // call site; the source contents are passed explicitly.
     // called from gated `_parse` body above
-    fn has_bun_pragma(contents: &[u8], has_hashbang: bool) -> Option<crate::AlreadyBundled> {
+    pub fn has_bun_pragma(contents: &[u8], has_hashbang: bool) -> Option<crate::AlreadyBundled> {
         const BUN_PRAGMA: &[u8] = b"// @bun";
         let end = contents.len();
 

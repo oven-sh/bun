@@ -638,6 +638,15 @@ impl<'a> P<'a, '_> {
                     }
                 }
                 js_ast::ExprData::EImportMeta(_) => {
+                    if name == b"require"
+                        && used_as == UsedAs::Initializer
+                        && p.options.replaces_require_of_bun_output
+                    {
+                        p.forget_import_meta(target.loc);
+                        p.record_usage_of_runtime_require();
+                        return Some(p.value_for_require(loc));
+                    }
+
                     let is_assigned = used_as.is_assigned();
                     p.note_property_of_import_meta(target.loc, name, is_assigned);
 

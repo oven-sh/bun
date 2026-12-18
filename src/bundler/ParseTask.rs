@@ -2383,6 +2383,14 @@ pub mod parse_worker {
             opts.lower_import_meta_main_for_node_js = true;
         }
 
+        let is_for_node = target == options::Target::Node && topts.target == options::Target::Node;
+        opts.replaces_require_of_bun_output = match output_format {
+            options::Format::Cjs => true,
+            options::Format::Esm | options::Format::Iife => is_for_node,
+            options::Format::InternalBakeDev => false,
+        } && !task.source_index.is_runtime()
+            && js_parser::Parser::has_bun_pragma(contents, contents.starts_with(b"#!")).is_some();
+
         opts.tree_shaking = if task.source_index.is_runtime() {
             true
         } else {

@@ -3838,10 +3838,10 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     member.modifiers.insert(0, Flags::EXPORT);
                 }
             }
-            // TypeScript exports `_a` too, which no JavaScript has.
-            let is_hidden = added.len() > 1 && !files.options.build_files.inputs.is_empty();
+            // "A renamed local is only exposed through its `export { local as name }` alias, so it must stay private"
+            let is_renamed = added.len() > 1;
             if had_export
-                && !is_hidden
+                && !is_renamed
                 && let Some(first) = added.first_mut().filter(|it| !is_export(it))
             {
                 first.modifiers.push(Flags::EXPORT);

@@ -50,7 +50,8 @@ function checkOptions(options) {
 /** The options of a Dir, checked and copied: what the caller does to its object afterwards does not reach the Dir. */
 function copyOptions(options): Options {
   const copy = checkOptions(options);
-  if (copy.bufferSize !== undefined) validateInteger(copy.bufferSize, "options.bufferSize", 1);
+  const { bufferSize } = copy;
+  if (bufferSize !== undefined) validateInteger(bufferSize, "options.bufferSize", 1);
   return copy;
 }
 

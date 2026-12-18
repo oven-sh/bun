@@ -1184,6 +1184,18 @@ pub enum FlowTarget {
     Expr(ExprId),
 }
 
+/// The flags of a condition node.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ConditionKind {
+    /// `FlowFlagsTrueCondition`
+    True,
+    /// `FlowFlagsFalseCondition`
+    False,
+    /// `FlowFlagsFalseCondition | FlowFlagsNonNullish`: the expression is the left operand of a `??` or `??=` that is
+    /// falsy but not nullish.
+    FalsyNonNullish,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub enum Flow {
     Unreachable,
@@ -1220,7 +1232,7 @@ pub enum Flow {
     Cond {
         before: FlowId,
         expr: ExprId,
-        sense: bool,
+        kind: ConditionKind,
     },
     /// The `switch` was entered at clause `from` (see `entered_clauses`), or at none if that's `NO_CLAUSE`.
     Switch {

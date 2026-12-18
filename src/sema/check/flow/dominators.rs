@@ -375,12 +375,13 @@ impl Checker<'_, '_> {
             match node {
                 Flow::Call { .. } => index.calls.push((start, i)),
                 Flow::Switch { .. } | Flow::Reduce { .. } => index.about_anything.push((start, i)),
-                Flow::Cond { expr, .. } => {
+                Flow::Cond { expr, kind, .. } => {
                     let mut about = TestRoots {
                         roots: SmallVec::new(),
                         concerns_anything: false,
                     };
-                    self.note_test(file, expr, 0, &mut about);
+                    let non_nullish = kind == ConditionKind::FalsyNonNullish;
+                    self.note_condition(file, expr, non_nullish, &mut about);
                     (index.tests).extend(about.roots.iter().map(|&(root, _)| (root, start, i)));
                     (index.tests_by_property).extend(
                         about

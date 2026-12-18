@@ -23390,6 +23390,58 @@ export function duplicate(d: D) {
       expect(exitCode).toBe(1);
     });
 
+    // Since microsoft/TypeScript#65409 the false branch of `a ?? b` has a path on which `a` is falsy and not nullish, and `b`
+    // is not evaluated. A logical left operand takes that path with any falsy outcome.
+    test("a left operand of `??` that is falsy but not nullish ends the expression as falsy", async () => {
+      using dir = project({
+        "a.ts": `declare function c(): boolean;
+declare function u(x: undefined): boolean;
+function f14(x: boolean, z: 0 | undefined) {
+    let y: 0 | 1 | undefined;
+    (x || (y = z)) ?? (y = 1);
+    const p: never = y;
+}
+function f14b(x: boolean, z: 0 | undefined) {
+    let y: 0 | 1 | 2 | undefined = 2;
+    (x || (y = z)) ?? (y = 1);
+    const p: never = y;
+}
+function f13(a: "" | undefined, b: "" | undefined) {
+    if (a ?? b ?? u(a)) {
+        const p: never = a;
+    }
+    else {
+        const p: never = a;
+        const q: never = b;
+    }
+}
+function f15(a: "" | undefined, b: true, d: boolean) {
+    if ((a ?? b) || d) {}
+    else {
+        const p: never = a;
+    }
+}
+export {};
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(6,11): error TS2322: Type '0 | 1 | undefined' is not assignable to type 'never'.
+          Type 'undefined' is not assignable to type 'never'.
+        a.ts(11,11): error TS2322: Type '0 | 1 | 2 | undefined' is not assignable to type 'never'.
+          Type 'undefined' is not assignable to type 'never'.
+        a.ts(15,15): error TS2322: Type '"" | undefined' is not assignable to type 'never'.
+          Type 'undefined' is not assignable to type 'never'.
+        a.ts(18,15): error TS2322: Type '"" | undefined' is not assignable to type 'never'.
+          Type 'undefined' is not assignable to type 'never'.
+        a.ts(19,15): error TS2322: Type '"" | undefined' is not assignable to type 'never'.
+          Type 'undefined' is not assignable to type 'never'.
+        a.ts(25,15): error TS2322: Type '"" | undefined' is not assignable to type 'never'.
+          Type 'undefined' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("`export default I` uses an imported type, unless the statement is misplaced", async () => {
       using dir = project({
         "types.ts": `export interface I { a: 1 }

@@ -28,6 +28,12 @@ pub(crate) fn is_same_file(a: &[u8], b: &[u8]) -> bool {
     identity(a).is_some_and(|a| Some(a) == identity(b))
 }
 
+pub(crate) fn has_contents(path: &Path, contents: &[u8]) -> bool {
+    bun_sys::stat(path)
+        .is_ok_and(|it| bun_sys::S::ISREG(it.st_mode as _) && it.st_size as usize == contents.len())
+        && bun_sys::File::read_from(bun_sys::Fd::cwd(), path).is_ok_and(|it| it == contents)
+}
+
 /// Where the OS will find `dir`, which may not exist yet. Except on Windows, ".." leaves the target of a link.
 pub(crate) fn resolve_output_dir(dir: &[u8]) -> Path {
     if cfg!(windows) || !strings::contains(dir, b"..") {

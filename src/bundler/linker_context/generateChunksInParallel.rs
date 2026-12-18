@@ -1520,13 +1520,15 @@ fn check_overwritten_inputs(
         c.parse_graph().input_files.items_flags()[index as usize]
             .contains(crate::Graph::InputFileFlags::IS_LOADED_BY_PLUGIN)
     };
-    // A copy that lands on its own path is written back unchanged, unless a plugin gave its contents.
+    // A copy that lands on its own path is written back unchanged, unless a plugin changed it.
     let copies = (c.graph.additional_output_files.iter())
         .filter(|file| file.loader == Loader::Copy && !is_inlined)
         .filter(|file| {
             let dest = bun_paths::Path::resolve(&[resolved_dir, &file.dest_path]);
-            (file.source_index.unwrap()).is_some_and(|index| is_loaded_by_plugin(index.get()))
-                || !crate::overwrite::is_same_file(&dest, &file.src_path)
+            !crate::overwrite::is_same_file(&dest, &file.src_path)
+                || ((file.source_index.unwrap())
+                    .is_some_and(|index| is_loaded_by_plugin(index.get()))
+                    && !crate::overwrite::has_contents(&dest, file.value.as_slice()))
         })
         .map(|file| &*file.dest_path);
     let outputs = &mut chunks.chain(copies);

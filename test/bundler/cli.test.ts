@@ -858,17 +858,29 @@ describe.concurrent("output files", () => {
     expect(Object.keys(inputs).map(read)).toEqual(Object.values(inputs));
   });
 
-  test("a copy that a plugin loads warns when it lands on its own path", async () => {
-    using dir = tempDir("output-files", { "e.js": `import "./x.svg";`, "x.svg": "original" });
+  test.each([
+    ["new", false, "Overwriting", "new"],
+    ["longer", false, "Overwriting", "longer"],
+    ["new", true, "Refusing to overwrite", "old"],
+    ["old", false, null, "old"],
+    ["old", true, null, "old"],
+  ])("a plugin's copy with %s contents lands on its own path (also text: %p)", async (contents, isText, log, after) => {
+    using dir = tempDir("output-files", {
+      "e.js": `import "./x.svg"; ${isText ? `import text from "./x.svg" with { type: "text" }; f(text);` : ""}`,
+      "x.svg": "old",
+    });
+    const load: Bun.OnLoadCallback = args => (args.with.type === "text" ? undefined : { contents, loader: "copy" });
     const { logs } = await Bun.build({
       entrypoints: [join(String(dir), "e.js")],
       outdir: String(dir),
       naming: { entry: "out.js", asset: "[name].[ext]" },
-      plugins: [
-        { name: "svg", setup: b => void b.onLoad({ filter: /\.svg$/ }, () => ({ contents: "new", loader: "copy" })) },
-      ],
+      throw: false,
+      plugins: [{ name: "svg", setup: b => void b.onLoad({ filter: /\.svg$/ }, load) }],
     });
-    expect(logs.map(it => it.message)).toEqual([expect.stringMatching(/^Overwriting input file ".*x\.svg"/)]);
+    expect(logs.map(it => it.message)).toEqual(
+      log ? expect.arrayContaining([expect.stringMatching(new RegExp(`^${log} input file ".*x\\.svg"`))]) : [],
+    );
+    expect(fs.readFileSync(join(String(dir), "x.svg"), "utf8")).toBe(after);
   });
 
   test("--no-bundle names the inputs of the outputs that share a path", async () => {

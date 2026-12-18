@@ -4453,11 +4453,12 @@ pub(crate) fn part_of_stream(blob: &Blob) -> SizeType {
     part_of_pipe(blob).min(blob.asked_size.get())
 }
 
-/// How much of `blob` is read if its file is a pipe by now, whose end may never come: no more than the file had when somebody asked.
+/// How much of `blob` is read if its file is a pipe by now, whose end may never come: no more than the file had when somebody asked. Of a
+/// slice it's its own end.
 pub(crate) fn part_of_pipe(blob: &Blob) -> SizeType {
     let was_regular =
         (blob.store()).is_some_and(|store| bun_sys::is_regular_file(store.data.as_file().mode()));
-    match was_regular {
+    match was_regular || is_slice_of_its_own(blob) {
         true => blob.size.get(),
         false => part_of_file(blob).1,
     }

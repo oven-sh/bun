@@ -130,9 +130,11 @@ JSC_DEFINE_HOST_FUNCTION(jsCallOnThreadOf, (JSGlobalObject * globalObject, CallF
     VM& vm = globalObject->vm();
     auto* arrival = JSPromise::create(vm, globalObject->promiseStructure());
     arrival->performPromiseThenWithContext(vm, globalObject, callFrame->argument(1), jsUndefined(), JSPromise::create(vm, globalObject->promiseStructure()), jsUndefined());
-    arrival->leaveReactionsToSettler();
-    if (JSPromise* awaited = JSPromise::ofResolveFunction(callFrame->argument(1)))
-        awaited->leaveReactionsToSettler();
+    if (threadsEnabled()) {
+        arrival->leaveReactionsToSettler();
+        if (JSPromise* awaited = JSPromise::ofResolveFunction(callFrame->argument(1)))
+            awaited->leaveReactionsToSettler();
+    }
     JSObject* object = callFrame->argument(0).getObject();
     postToThreadOf(object ? object : arrival, [arrival = Strong<JSPromise>(vm, arrival)] {
         arrival.get()->fulfill(arrival->vm(), jsUndefined());

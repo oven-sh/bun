@@ -20,6 +20,7 @@ use crate::load::fold_inputs::{
     ProgramFacts, create_application_fold_inputs, create_runtime_fold_inputs,
 };
 use crate::load::host::{LoadHost, LoadHostInput, create_disk};
+use crate::load::loaders::gives_data;
 use crate::load::module_paths::{count_folders, spell_with_other_levels};
 use crate::load::plugin_modules::{first_error_of, warn_instead_of_errors};
 use crate::load::runtime_host::RuntimeHost;
@@ -36,6 +37,7 @@ use crate::load::{PerProject, ProjectId, Sources};
 use crate::module_keys::is_url_with_text;
 use crate::modules::asks_for_original_beside_mock;
 use crate::statistics::{Stage, StepClock};
+use bun_ast::Loader;
 use bun_builtin_sources::{Archive, Manifest, VIRTUAL_ROOT};
 use bun_options_types::aot_options::DependencyTypeErrors;
 use bun_options_types::aot_options::ExplainSet;
@@ -50,7 +52,8 @@ use bun_sema::import_sites::{
 use bun_sema::node::NodeData;
 use bun_sema::program::Run;
 use bun_sema::program::{
-    CodeAnswer, CodeView, EntryPointsFound, FileId, Files, has_unread_options,
+    CodeAnswer, CodeView, ComputedTargets, EntryPointsFound, FileId, Files,
+    asks_for_type_at_run_time, has_unread_options, is_import_of_unread_type,
     may_name_type_at_run_time,
 };
 use bun_sema::resolve::{CodeHost, CodeOptions};
@@ -301,16 +304,53 @@ fn warn_of_names_unread_at_loads_found_late(
     }
 }
 
-fn warn_of_types_unread_at_loads(diagnostics: &mut Diagnostics, view: ProgramView<'_, '_>) {
+const LOADED_BY_EXTENSION: &[u8] = b"this require() loads the file according to its extension";
+const SOURCE_TEXT_OF_ONE: &[u8] =
+    b"the executable contains the source text of the file that this loads";
+const SOURCE_TEXT_OF_ANY: &[u8] =
+    b"the executable contains the source text of the files that this may load";
+const REQUIRE_WITH_TYPE: &[u8] = b"require(\"./a.json\", { type: \"file\" })";
+const IMPORT_WITH_TYPE: &[u8] = b"import(\"./a.json\", { with: { type: \"file\" } })";
+
+fn warn_of_types_unread_at_loads(
+    diagnostics: &mut Diagnostics,
+    view: ProgramView<'_, '_>,
+    host: &LoadHost<'_>,
+) {
     let files = view.files();
     for &file in files.compiled_files() {
         let (analysis, hir) = (files.analysis(file), files.hir(file));
-        for site in analysis.import_sites {
-            let code = if let ImportSpecifier::Constant(name) = site.specifier
-                && !is_url_with_text(files.atoms.bytes(name))
-                && may_name_type_at_run_time(hir, files.bound(file), &analysis.decisions, site)
+        let (answers, implied) = files.answers(file).unwrap_or_default();
+        for (site, answer) in analysis.import_sites.iter().zip(answers) {
+            let may_name_type =
+                || may_name_type_at_run_time(hir, files.bound(file), &analysis.decisions, site);
+            let (is_constant, is_text_in_name) = match site.specifier {
+                ImportSpecifier::Constant(name) => {
+                    (true, is_url_with_text(files.atoms.bytes(name)))
+                }
+                _ => (false, false),
+            };
+            let is_import = is_import_of_unread_type(hir, site);
+            let mut arguments: &[&[u8]] = &[];
+            let chooses_form = || {
+                matches!(*answer, CodeAnswer::File(found) if gives_data(view.sources.loader(found)))
+                    && asks_for_type_at_run_time(hir, files.bound(file), &analysis.decisions, site)
+            };
+            let code = if is_constant && !is_text_in_name && may_name_type() && !chooses_form() {
+                arguments = &[LOADED_BY_EXTENSION, REQUIRE_WITH_TYPE];
+                Code::TypeOfLoadIsNotRead
+            } else if !is_text_in_name
+                // No file comes in as text for a name of which the build knows only the start and the end.
+                && !matches!(site.specifier, ImportSpecifier::Pattern { .. })
+                && (is_import || may_name_type())
+                && embeds_code_as_text(view, host, answer, implied)
             {
-                Code::RequiredTypeIsNotRead
+                arguments = match (is_import, is_constant) {
+                    (true, true) => &[SOURCE_TEXT_OF_ONE, IMPORT_WITH_TYPE],
+                    (true, false) => &[SOURCE_TEXT_OF_ANY, IMPORT_WITH_TYPE],
+                    (false, _) => &[SOURCE_TEXT_OF_ANY, REQUIRE_WITH_TYPE],
+                };
+                Code::TypeOfLoadIsNotRead
             } else if let Some(phase) = site.kind.phase_of_written_module(hir)
                 && match site.specifier {
                     ImportSpecifier::Unknown => false,
@@ -326,8 +366,35 @@ fn warn_of_types_unread_at_loads(diagnostics: &mut Diagnostics, view: ProgramVie
                 continue;
             };
             let span = Span::of_node(hir, file, NodeData::Expr(site.specifier_node));
-            diagnostics.add(Some(view), Diagnostic::new(code, Some(span), &[]));
+            diagnostics.add(Some(view), Diagnostic::new(code, Some(span), arguments));
         }
+    }
+}
+
+/// Whether one of the files that a load may name is code, which is in the executable as text where the build can't read the type.
+fn embeds_code_as_text(
+    view: ProgramView<'_, '_>,
+    host: &LoadHost<'_>,
+    answer: &CodeAnswer<'_>,
+    implied: &[CodeAnswer<'_>],
+) -> bool {
+    let path = |file: FileId| view.files().module(file).file_name();
+    let is_embedded = |file: FileId| {
+        let path = path(file);
+        host.is_code_by_extension(path)
+            && !host.types_asked_where_options_are_unread(path).is_empty()
+    };
+    match answer {
+        &CodeAnswer::File(file) => is_embedded(file),
+        CodeAnswer::Computed(ComputedTargets::Modules { files: found, .. }) => {
+            found.iter().any(|&file| is_embedded(file))
+        }
+        // It names no files, but the module brings those that callers name.
+        CodeAnswer::Computed(ComputedTargets::All { .. }) => implied.iter().any(|answer| {
+            matches!(*answer, CodeAnswer::File(file)
+                if view.sources.loader(file) == Loader::Text && host.is_code_by_extension(path(file)))
+        }),
+        _ => false,
     }
 }
 
@@ -1084,7 +1151,7 @@ impl<'a> Build<'a> {
             warn_of_files_left_out_by_patterns(&mut self.diagnostics, view, host);
             warn_about_typed_files(&mut self.diagnostics, view, host);
             warn_of_guesses_left_out(&mut self.diagnostics, view, host);
-            warn_of_types_unread_at_loads(&mut self.diagnostics, view);
+            warn_of_types_unread_at_loads(&mut self.diagnostics, view, host);
             if !options.aot.loads_code_from_disk {
                 warn_of_names_unread_at_loads_found_late(&mut self.diagnostics, view);
                 warn_of_folders_unread_at_resolves(&mut self.diagnostics, view, host);

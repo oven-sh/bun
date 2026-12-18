@@ -13,7 +13,9 @@ use bun_core::strings;
 use bun_sema::atom::Atom;
 use bun_sema::hir::FnId;
 use bun_sema::import_sites::{ImportSiteKind, is_linked_by_bundler};
-use bun_sema::program::{CodeAnswer, FileId, FileRole};
+use bun_sema::program::{
+    CodeAnswer, FileId, FileRole, asks_for_type_at_run_time, is_import_of_unread_type,
+};
 use bun_sema::resolve::ExternalKind;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 
@@ -468,13 +470,19 @@ fn answer_require_with_what_the_loader_holds(
     let mut is_any_required = is_any_imported || input.hands_on_any_module;
     let mut is_imported = vec![false; interops.len()];
     let mut is_required = vec![false; interops.len()];
+    let mut is_any_loaded_under_a_type = is_any_imported;
+    let mut is_loaded_under_any_type = vec![false; interops.len()];
     for &importer in compiled_files {
         let scan = scans.of(importer);
         for &(_, file) in &scan.left_to_loader {
             is_imported[file.idx()] = true;
         }
-        let sites = input.files.analysis(importer).import_sites.iter();
-        for (site, scanned) in sites.zip(&scan.sites) {
+        let (hir, bound) = (input.files.hir(importer), input.files.bound(importer));
+        let analysis = input.files.analysis(importer);
+        for (site, scanned) in analysis.import_sites.iter().zip(&scan.sites) {
+            let may_have_any_type = is_import_of_unread_type(hir, site)
+                || (matches!(scanned, ScannedSite::Module(_))
+                    && asks_for_type_at_run_time(hir, bound, &analysis.decisions, site));
             let (is_named, is_any_named) = match site.kind {
                 ImportSiteKind::Import(_)
                 | ImportSiteKind::ExportFrom(_)
@@ -497,12 +505,17 @@ fn answer_require_with_what_the_loader_holds(
             let mut name = |module: ModuleRef| {
                 if let ModuleRef::File(file) = module {
                     is_named[file.idx()] = true;
+                    is_loaded_under_any_type[file.idx()] |= may_have_any_type;
                 }
             };
             match scanned {
                 &ScannedSite::Module(module) => name(module),
                 ScannedSite::Candidates(range) => scan.modules_spelled_in(range).for_each(name),
-                ScannedSite::AllModules => *is_any_named = true,
+                ScannedSite::AllModules => {
+                    *is_any_named = true;
+                    is_any_loaded_under_a_type |=
+                        may_have_any_type || site.attributes.some().is_some();
+                }
                 ScannedSite::Unresolved | ScannedSite::Erased => {}
             }
         }
@@ -539,7 +552,14 @@ fn answer_require_with_what_the_loader_holds(
     let mut checked_first: Vec<(FileId, FileId)> = Vec::new();
     let mut code_checked_first: Vec<(FileId, FileId)> = Vec::new();
     let mut keeps_entries = None;
-    for &(file, form) in forms {
+    // The build also makes forms for a require() whose file and type only a caller knows. Only that call loads them, so no other require() looks for them.
+    let may_be_held = |&(file, form): &(FileId, FileId)| {
+        is_any_loaded_under_a_type
+            || is_imported[form.idx()]
+            || is_required[form.idx()]
+            || is_loaded_under_any_type[file.idx()]
+    };
+    for &(file, form) in forms.iter().filter(|it| may_be_held(it)) {
         let Some(interop) = interops[file.idx()].filter(|it| it.kind == ModuleKind::Data) else {
             if interops[file.idx()].is_none() {
                 continue;
@@ -590,7 +610,8 @@ fn answer_require_with_what_the_loader_holds(
         }
     }
     checked_first.extend(code_checked_first);
-    checked_first.extend(find_module_forms(input, compiled_files, interops));
+    let module_forms = find_module_forms(input, compiled_files, interops);
+    checked_first.extend(module_forms.into_iter().filter(|it| may_be_held(it)));
     let is_read_as_json =
         |form: FileId| parsed_source(input.files, form).is_some_and(|it| it.loader == Loader::Json);
     checked_first.shared_sort_unstable_by_key(|&(file, form)| {

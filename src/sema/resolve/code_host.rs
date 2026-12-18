@@ -98,6 +98,11 @@ pub trait CodeHost: Host {
         true
     }
 
+    /// True if a load that names no type runs the file.
+    fn is_code_by_extension(&self, _path: &[u8]) -> bool {
+        true
+    }
+
     fn is_data_file(
         &self,
         _path: &[u8],

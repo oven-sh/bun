@@ -19,7 +19,7 @@ use bun_sema::fold::Decisions;
 use bun_sema::hir::{self, CallId, ExprId, ExprKind, File, NodeData, StmtId, StmtKind};
 use bun_sema::hir_from_data::{DataValue, FOLDER_OF_DATABASE, HostValue};
 use bun_sema::module_format::ModuleFormat;
-use bun_sema::program::{HostLoader, HostModuleId};
+use bun_sema::program::{HostLoader, HostModuleId, TYPES_ASKED_AT_RUN_TIME};
 use bun_sema::resolve::{
     CaseSensitivity, CodeHost, CodeImportForm, CodeImportKind, CodeParseRequest, CodeRead,
     CodeRequest, CodeResolution, ComputedCodeRequest, EarlyTransformRequest, ExternalKind,
@@ -1563,6 +1563,10 @@ impl CodeHost for LoadHost<'_> {
         Alias::bun_prefixed_builtin(specifier).is_some()
     }
 
+    fn is_code_by_extension(&self, path: &[u8]) -> bool {
+        script_kind_of(self.default_loader(path)).is_some()
+    }
+
     fn is_code(&self, path: &[u8]) -> bool {
         if let Some(&is_code) = self.files_asked_whether_code.lock().get(path) {
             return is_code;
@@ -1828,13 +1832,13 @@ impl CodeHost for LoadHost<'_> {
     }
 
     fn types_asked_where_options_are_unread(&self, path: &[u8]) -> &'static [&'static [u8]] {
-        const ALL: &[&[u8]] = &[
-            b"json", b"jsonc", b"json5", b"toml", b"yaml", b"xml", b"text", b"file",
-        ];
         let options = &self.input.options.aot;
         let hides_source = !options.embeds_function_source || options.hides_names();
-        let is_code = script_kind_of(self.default_loader(path)).is_some();
-        if hides_source && is_code { &[] } else { ALL }
+        if hides_source && self.is_code_by_extension(path) {
+            &[]
+        } else {
+            TYPES_ASKED_AT_RUN_TIME
+        }
     }
 
     fn add_module_with_query(

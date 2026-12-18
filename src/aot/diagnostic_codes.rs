@@ -106,7 +106,7 @@ diagnostic_codes! {
         FolderListedInPart = 100175, Warning, "This passes \"{0}\" on to code that may list or read its contents, but the executable contains only some of its files. Once the executable is moved, the others are missing. Embed the folder with --asset {0}";
         NamedFilesEmbedded = 100176, Note, "The executable embeds the files that this path refers to: {0}";
         TextOfCodeEmbedded = 100178, Note, "The executable embeds the text of \"{0}\" ({1} bytes) because this reads it";
-        RequiredTypeIsNotRead = 100177, Warning, "The build can't work out the type that these options specify, so this require() loads the file according to its extension. Write the type as a literal, as in require(\"./a.json\", { type: \"file\" })";
+        TypeOfLoadIsNotRead = 100177, Warning, "The build can't work out the type that these options specify, so {0}. Write the type as a literal, as in {1}";
         FileBehindAssetSymlink = 100165, Warning, "This reads \"{0}\", but the executable has no file at that path: --asset doesn't follow symlinks inside a folder. Embed it with --asset {1}";
         LibraryOfAddonNotEmbedded = 100170, Warning, "The addon \"{0}\" needs the library \"{1}\", which isn't in the executable, so loading the addon can fail. Embed it with --asset {1}";
     }

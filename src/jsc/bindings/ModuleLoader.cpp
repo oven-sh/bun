@@ -926,7 +926,7 @@ JSValue fetchCommonJSModule(
     if (Bun::hasCompiledModules() && !target->moduleGraph()) [[unlikely]] {
         String requesterPath = Bun::requesterForRequire(target, referrer ? referrer->toWTFString(BunString::ZeroCopy) : String());
         JSC::AOT::ModuleRequesterScope requesterScope(globalObject, requesterPath);
-        bool hasRun = requireCompiledModule(globalObject, target, specifierWtfString, !!typeAttribute);
+        bool hasRun = requireCompiledModule(globalObject, target, specifierWtfString, typeAttribute ? typeAttribute->toWTFString(BunString::ZeroCopy) : String());
         RETURN_IF_EXCEPTION(scope, {});
         if (hasRun)
             RELEASE_AND_RETURN(scope, target);

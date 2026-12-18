@@ -4,9 +4,9 @@ use super::*;
 use crate::file_analysis::FileAnalysis;
 use crate::fold::Decisions;
 use crate::import_sites::{
-    ImportSite, ImportSiteKind, ImportSpecifier, ResolvedFrom, find_names_folded_by_transpiler,
-    find_require_call, find_written_arms, is_linked_by_bundler, is_name_read_by_transpiler,
-    is_name_written_out, is_site_of_handed_url,
+    ImportSite, ImportSiteKind, ImportSpecifier, RequireCallForm, ResolvedFrom,
+    find_names_folded_by_transpiler, find_require_call, find_written_arms, is_linked_by_bundler,
+    is_name_read_by_transpiler, is_name_written_out, is_site_of_handed_url,
 };
 use crate::resolve::{
     CodeFailure, CodeFile, CodeImportForm, CodeImportKind, CodeRequest, CodeResolution,
@@ -320,14 +320,22 @@ impl<'s, 'r> LoadedCode<'s, 'r> {
             }
         }
         let sites = self.analyzed.analysis.import_sites.iter();
+        let decisions = &self.analyzed.analysis.decisions;
         let asked_under_unread_types: Vec<CodeFile<'r>> = sites
             .zip(&self.resolutions)
-            .filter(|(site, _)| {
-                has_unread_options(hir, site)
-                    && site.kind.phase_of_written_module(hir).is_none()
-                    && !matches!(site.specifier, ImportSpecifier::Pattern { .. })
+            .filter_map(|(site, &resolution)| {
+                let is_import = is_import_of_unread_type(hir, site);
+                let is_require = || asks_for_type_at_run_time(hir, bound, decisions, site);
+                let is_constant = matches!(site.specifier, ImportSpecifier::Constant(_));
+                let is_asked = !matches!(site.specifier, ImportSpecifier::Pattern { .. })
+                    && (is_import || is_require());
+                // A require() of a constant name runs a file of code, whatever the type.
+                is_asked.then_some((resolution, is_constant && !is_import))
             })
-            .flat_map(|(_, &resolution)| files_of(resolution))
+            .flat_map(|(resolution, is_only_data)| {
+                files_of(resolution)
+                    .filter(move |file| !is_only_data || !host.is_code_by_extension(file.path))
+            })
             .collect();
         for file in asked_under_unread_types {
             for &type_attribute in host.types_asked_where_options_are_unread(file.path) {
@@ -914,6 +922,11 @@ fn may_have_unread_type(hir: &hir::File<'_>, site: &ImportSite) -> bool {
     has_options && type_attribute(hir, site).is_none()
 }
 
+/// The types that a file is put into the program under where the build can't read the type that a load asks for.
+pub const TYPES_ASKED_AT_RUN_TIME: &[&[u8]] = &[
+    b"json", b"jsonc", b"json5", b"toml", b"yaml", b"xml", b"text", b"file",
+];
+
 /// Whether a `require()` has options that may name a type that the build doesn't know.
 pub fn may_name_type_at_run_time(
     hir: &hir::File<'_>,
@@ -921,24 +934,45 @@ pub fn may_name_type_at_run_time(
     decisions: &Decisions<'_>,
     site: &ImportSite,
 ) -> bool {
+    form_of_require_with_unread_type(hir, bound, decisions, site).is_some()
+}
+
+/// Whether such a call can read the type when it runs. `require.call()` and `require.apply()` load a file according to its extension.
+pub fn asks_for_type_at_run_time(
+    hir: &hir::File<'_>,
+    bound: &Bound<'_>,
+    decisions: &Decisions<'_>,
+    site: &ImportSite,
+) -> bool {
+    matches!(
+        form_of_require_with_unread_type(hir, bound, decisions, site),
+        Some(RequireCallForm::Direct)
+    )
+}
+
+fn form_of_require_with_unread_type(
+    hir: &hir::File<'_>,
+    bound: &Bound<'_>,
+    decisions: &Decisions<'_>,
+    site: &ImportSite,
+) -> Option<RequireCallForm> {
     let (ImportSiteKind::Require(call) | ImportSiteKind::ImportMetaRequire(call)) = site.kind
     else {
-        return false;
+        return None;
     };
     let ExprKind::Call(call) = hir[call].kind else {
-        return false;
+        return None;
     };
     let Call { callee, args, .. } = hir[call];
     let found = find_require_call(hir, bound, Some(decisions), callee, args);
     let arguments = found.map_or(args, |found| found.args);
-    let Some(options) = hir.ids(arguments).nth(1) else {
-        return false;
-    };
+    let options = hir.ids(arguments).nth(1)?;
     let names_type = !matches!(
         written_member(hir, options, known::r#type),
         WrittenMember::Absent
     );
-    names_type && type_attribute(hir, site).is_none()
+    (names_type && type_attribute(hir, site).is_none())
+        .then(|| found.map_or(RequireCallForm::Direct, |found| found.form))
 }
 
 enum WrittenMember {
@@ -948,8 +982,15 @@ enum WrittenMember {
 }
 
 fn written_member(hir: &hir::File<'_>, object: ExprId, name: Atom) -> WrittenMember {
-    let ExprKind::Object(props) = hir[hir.skip_type_assertions(object)].kind else {
-        return WrittenMember::Unread;
+    let props = match hir[hir.skip_type_assertions(object)].kind {
+        ExprKind::Object(props) => props,
+        ExprKind::Null
+        | ExprKind::True
+        | ExprKind::False
+        | ExprKind::Number(_)
+        | ExprKind::String(_)
+        | ExprKind::BigInt(_) => return WrittenMember::Absent,
+        _ => return WrittenMember::Unread,
     };
     let mut found = WrittenMember::Absent;
     for prop in props.iter().map(|prop| &hir[prop]) {
@@ -990,6 +1031,11 @@ pub fn writes_out_options_without_type(hir: &hir::File<'_>, site: &ImportSite) -
 
 pub fn has_unread_options(hir: &hir::File<'_>, site: &ImportSite) -> bool {
     may_have_unread_type(hir, site) && !writes_out_options_without_type(hir, site)
+}
+
+/// Whether an `import()` has options that may name a type that the build doesn't know. A load in a phase isn't one.
+pub fn is_import_of_unread_type(hir: &hir::File<'_>, site: &ImportSite) -> bool {
+    has_unread_options(hir, site) && site.kind.phase_of_written_module(hir).is_none()
 }
 
 fn embed_attribute(hir: &hir::File<'_>, site: &ImportSite) -> Option<Atom> {

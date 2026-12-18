@@ -607,9 +607,8 @@ static String typeAttributeOf(const ScriptFetchParameters& attributes)
 enum class FormWithoutAttributes : bool { MayAnswer,
     IsAnotherModule };
 
-static std::optional<AOT::ModuleID> findFormOfModule(JSGlobalObject* globalObject, const String& path, const ScriptFetchParameters& attributes, FormWithoutAttributes formWithoutAttributes)
+static std::optional<AOT::ModuleID> findFormOfModule(JSGlobalObject* globalObject, const String& path, const String& type, FormWithoutAttributes formWithoutAttributes, AOT::LoadKind way = AOT::LoadKind::Import)
 {
-    String type = typeAttributeOf(attributes);
     if (type.isNull())
         return std::nullopt;
     BunString pathArgument = Bun::toString(path);
@@ -622,14 +621,14 @@ static std::optional<AOT::ModuleID> findFormOfModule(JSGlobalObject* globalObjec
     // The files of an executable are not on disk, so the form compiled without the attribute is used. In place, the loader reads the file with its type, as another module.
     if (!module && isFormWithoutAttributes && formWithoutAttributes == FormWithoutAttributes::MayAnswer && !Bun__compiledProgramRunsInPlace())
         module = compiledModuleForPath(path);
-    if (module && (rejectsRequester(globalObject, *module, AOT::LoadKind::Import) || AOT::delegatesModuleToHost(globalObject, *module)))
+    if (module && (rejectsRequester(globalObject, *module, way) || AOT::delegatesModuleToHost(globalObject, *module)))
         return std::nullopt;
     return module;
 }
 
 static std::optional<AOT::ModuleID> findModuleWithAttributes(JSGlobalObject* globalObject, const String& path, const ScriptFetchParameters& attributes)
 {
-    return findFormOfModule(globalObject, path, attributes, FormWithoutAttributes::MayAnswer);
+    return findFormOfModule(globalObject, path, typeAttributeOf(attributes), FormWithoutAttributes::MayAnswer);
 }
 
 BUN_DECLARE_HOST_FUNCTION(jsFunctionCompiledSourceAfterFactory);
@@ -766,7 +765,7 @@ JSPromise* compiledModuleSource(Zig::GlobalObject* globalObject, const String& k
             return source;
         }
     }
-    auto module = attributes ? findFormOfModule(globalObject, key, *attributes, FormWithoutAttributes::IsAnotherModule) : compiledModuleForRequest(globalObject, key, false, AOT::LoadKind::Import);
+    auto module = attributes ? findFormOfModule(globalObject, key, typeAttributeOf(*attributes), FormWithoutAttributes::IsAnotherModule) : compiledModuleForRequest(globalObject, key, false, AOT::LoadKind::Import);
     if (scope.exception()) [[unlikely]]
         return rejected();
     if (!module)
@@ -977,18 +976,56 @@ static bool tryAdoptModuleObject(Zig::GlobalObject* globalObject, JSCommonJSModu
     return true;
 }
 
-bool requireCompiledModule(Zig::GlobalObject* globalObject, JSCommonJSModule* target, const String& path, bool hasImportAttributes)
+// An executable has no text of a file to read. It has the data modules that the build made of the file, one for each type.
+static std::optional<AOT::ModuleID> findDataForTypedRequire(JSGlobalObject* globalObject, const String& path, const String& type)
 {
-    auto module = compiledModuleForRequest(globalObject, path, hasImportAttributes, AOT::LoadKind::Require);
+    if (Bun__compiledProgramRunsInPlace() || hasMatchingLoadPlugin(globalObject, path))
+        return std::nullopt;
+    auto module = findFormOfModule(globalObject, path, type, FormWithoutAttributes::MayAnswer, AOT::LoadKind::Require);
+    return module && AOT::isDataFile(*module) ? module : std::nullopt;
+}
+
+bool hasDataForTypedRequire(JSGlobalObject* globalObject, const String& path, JSValue options)
+{
+    if (!options || !options.isObject() || Bun__compiledProgramRunsInPlace())
+        return false;
+    auto& vm = getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue type = options.getObject()->getIfPropertyExists(globalObject, vm.propertyNames->type);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (!type || !type.isString())
+        return false;
+    String name = type.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, false);
+    RELEASE_AND_RETURN(scope, findDataForTypedRequire(globalObject, path, name).has_value());
+}
+
+static bool requireCompiledData(Zig::GlobalObject* globalObject, JSCommonJSModule* target, const String& path, const String& type)
+{
+    auto module = findDataForTypedRequire(globalObject, path, type);
+    if (!module)
+        return false;
+    auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
+    requireInto(globalObject, target, *module);
+    RETURN_IF_EXCEPTION(scope, false);
+    target->hasEvaluated = true;
+    target->holdsDataOfTypedRequire = true;
+    return true;
+}
+
+bool requireCompiledModule(Zig::GlobalObject* globalObject, JSCommonJSModule* target, const String& path, const String& typeAttribute)
+{
+    if (!typeAttribute.isNull())
+        return requireCompiledData(globalObject, target, path, typeAttribute);
+    auto module = compiledModuleForRequest(globalObject, path, false, AOT::LoadKind::Require);
     if (module && isReadAsCodeByRequire(globalObject, *module, path))
-        module = compiledModuleForRequest(globalObject, makeString(path, "?ts"_s), hasImportAttributes, AOT::LoadKind::Require);
+        module = compiledModuleForRequest(globalObject, makeString(path, "?ts"_s), false, AOT::LoadKind::Require);
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (!module) {
         // For a data file that failed to parse, the executable has the error message instead of a module.
         BunString pathOfForm = Bun::toString(path);
-        JSValue refused = hasImportAttributes ? JSValue() : JSValue::decode(Bun__compiledProgramErrorOfRefusedData(globalObject, &pathOfForm));
-        if (refused)
+        if (JSValue refused = JSValue::decode(Bun__compiledProgramErrorOfRefusedData(globalObject, &pathOfForm)))
             throwException(globalObject, scope, refused);
         return false;
     }

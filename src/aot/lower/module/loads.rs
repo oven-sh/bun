@@ -19,7 +19,9 @@ use bun_sema::import_sites::{
     may_call_have_made_base_of_require, may_call_have_made_path, may_require_get_members,
     may_still_be_undefined,
 };
-use bun_sema::program::{FileId, Files, has_unread_options};
+use bun_sema::program::{
+    FileId, Files, TYPES_ASKED_AT_RUN_TIME, asks_for_type_at_run_time, has_unread_options,
+};
 use bun_sema::resolve::ExternalKind;
 use bun_sema::util::{FxHashMap, FxHashSet};
 use bun_sema_driver::host::to_native;
@@ -43,6 +45,7 @@ use crate::lower::context::CreatedRequire;
 use crate::lower::expression::Tail;
 use crate::lower::member::PropertyName;
 use crate::lower::{FileLowering, FunctionLowering, commonjs};
+use crate::module_keys::type_attribute_of;
 use crate::modules::{
     Candidates, ImportBinding, ModuleFailureId, ModuleKind, ModuleRef, Site, SiteAnswer,
     SpelledModule,
@@ -133,6 +136,36 @@ struct AnsweredSite<'g> {
     resolved_from: Option<FileId>,
     form: SiteCall,
     maker_of_asked_require: Option<FileId>,
+    unread_type: UnreadType,
+    /// `require` itself answers for the names that led to no file.
+    leaves_names_to_require: bool,
+}
+
+/// What a `require` does about a type in its options that the build can't read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnreadType {
+    IsIgnored,
+    /// The call chooses among the forms of one data file.
+    ChoosesForm,
+    /// `require` itself loads the file if the options name a type.
+    IsHandedToRequire,
+}
+
+/// The names of a `require` with options that `require` itself answers: those that the build found no file for.
+fn names_without_file<'a>(
+    names: &'a [ImportSpecifier],
+    answer: SiteAnswer<'a>,
+) -> impl Iterator<Item = Atom> {
+    let candidates = match answer {
+        SiteAnswer::Computed(candidates) => candidates.spelled_modules(),
+        _ => &[],
+    };
+    names.iter().filter_map(move |name| match *name {
+        ImportSpecifier::Constant(name) if candidates.iter().all(|it| it.spelling != name) => {
+            Some(name)
+        }
+        _ => None,
+    })
 }
 
 impl AnsweredSite<'_> {
@@ -794,7 +827,23 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         );
         let names = analysis.alternatives_of(&site.specifier);
         let is_type_settled = has_settled_type(hir, &site, names, given, answer);
-        let operation = find_operation(&site, answer, given.len(), is_type_settled)?;
+        let unread_type = if hands_type_to_require(hir, bound, self.file.decisions(), &site, answer)
+        {
+            UnreadType::IsHandedToRequire
+        } else if let SiteAnswer::Module(module @ ModuleRef::File(_)) = answer
+            && modules.interop(module).kind == ModuleKind::Data
+            && matches!(site.specifier, ImportSpecifier::Constant(_))
+            && asks_for_type_at_run_time(hir, bound, self.file.decisions(), &site)
+        {
+            UnreadType::ChoosesForm
+        } else {
+            UnreadType::IsIgnored
+        };
+        let is_answered_by_candidates =
+            is_type_settled || unread_type == UnreadType::IsHandedToRequire;
+        let operation = find_operation(&site, answer, given.len(), is_answered_by_candidates)?;
+        let leaves_names_to_require = leaves_names_to_require(names, given.len(), answer);
+        let may_call_require = unread_type != UnreadType::IsIgnored || leaves_names_to_require;
         let is_left_to_loader = matches!(answer, SiteAnswer::Module(ModuleRef::External { .. }));
         if matches!(
             path_to_resolve_from,
@@ -846,6 +895,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 SiteCall::AsWritten
             },
             maker_of_asked_require,
+            unread_type,
+            leaves_names_to_require,
         };
         let is_seen = match site.plan {
             Some(plan) => plan.records,
@@ -906,12 +957,15 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                             &site,
                         ));
                     }
-                    if !may_still_be_undefined(hir, bound, callee) {
+                    if may_call_require {
+                        CalleeTest::IsTruthy
+                    } else if !may_still_be_undefined(hir, bound, callee) {
                         let require = self.lower_expression(callee);
                         self.did_lower_callee_of_site(require);
                         return Some(self.lower_untested_call(call, arguments, operation, &site));
+                    } else {
+                        CalleeTest::IsFilled
                     }
-                    CalleeTest::IsFilled
                 }
                 CalleeKnowledge::Unresolved => {
                     match find_own_require(hir, bound, decisions, callee)? {
@@ -923,6 +977,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                         OwnRequire::MadeForChoice => CalleeTest::IsMadeIn(self.file.file),
                     }
                 }
+                CalleeKnowledge::Bound if may_call_require => CalleeTest::IsTruthy,
                 CalleeKnowledge::Bound => {
                     if self.file.builtins.of_pure_expr(written).is_none() {
                         self.lower_expression_for_effect(callee);
@@ -1439,6 +1494,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             resolved_from: None,
             form: SiteCall::AsWritten,
             maker_of_asked_require: None,
+            unread_type: UnreadType::IsIgnored,
+            leaves_names_to_require: false,
         };
         let operation = ModuleOperation::Require;
         if !is_made_require || may_still_be_undefined(hir, self.file.bound, hir[id].callee) {
@@ -1484,6 +1541,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             resolved_from: None,
             form: SiteCall::SkipsCache,
             maker_of_asked_require: None,
+            unread_type: UnreadType::IsIgnored,
+            leaves_names_to_require: false,
         };
         let test = match self.file.classify_callee(hir[id].callee) {
             CalleeKnowledge::Expected(expected) => CalleeTest::Expected(expected),
@@ -1523,6 +1582,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             resolved_from: None,
             form: SiteCall::ReadByTranspiler,
             maker_of_asked_require: None,
+            unread_type: UnreadType::IsIgnored,
+            leaves_names_to_require: false,
         };
         let written = match (site.answer, site.specifier) {
             (SiteAnswer::Computed(_), ImportSpecifier::Constant(written)) => {
@@ -3175,6 +3236,119 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.emit_operation(operation, site, specifier)
     }
 
+    /// Loads the form of a data file that the options of a `require` name. `require` itself answers for a type that the build has no form for, which is an error in the file. Goes on behind it if they name no type, or the file's own.
+    fn emit_load_of_named_form(
+        &mut self,
+        call: ExprId,
+        callee: Callee,
+        values: &[ValueId],
+        site: &AnsweredSite<'_>,
+        result: LocalVariable,
+        done: BlockId,
+    ) {
+        let (
+            SiteAnswer::Module(module @ ModuleRef::File(file)),
+            ImportSpecifier::Constant(written),
+        ) = (site.answer, site.specifier)
+        else {
+            unreachable!("only a constant name leads to the forms of one file");
+        };
+        let (modules, sources) = (self.file.inputs.modules, self.file.inputs.sources);
+        let own_type = type_attribute_of(sources.loader(file)).as_bytes();
+        let forms = modules.forms_require_checks_first(module).iter();
+        let forms = forms.filter(|it| it.0 != it.1 && !modules.is_left_out(ModuleRef::File(it.1)));
+        let forms: SmallVec<[(FileId, &[u8]); 8]> = forms
+            .map(|it| (it.1, type_attribute_of(sources.loader(it.1)).as_bytes()))
+            .collect();
+        let specifier = self.file.intern_atom(written);
+        let was_call_in_tail_position =
+            std::mem::replace(&mut self.is_call_in_tail_position, false);
+        let unnamed = self.create_block();
+        let asked = self.emit_type_in_options(values[1], unnamed);
+        for &name in TYPES_ASKED_AT_RUN_TIME {
+            if name == own_type {
+                continue;
+            }
+            let form = forms.iter().find(|form| form.1 == name);
+            let name = self.emit_text(name);
+            let is_named = self.builder.strict_eq(asked, name);
+            let (named, next) = (self.create_block(), self.create_block());
+            self.builder
+                .branch(is_named, Edge::to(named), Edge::to(next));
+
+            self.continue_in(named);
+            match form {
+                Some(&(form, _)) => {
+                    let loaded = self.emit_require_module(ModuleRef::File(form), specifier);
+                    self.builder.write_variable(result, loaded);
+                    self.jump(done);
+                }
+                None => self.emit_call_for_result(call, callee, values, result, done),
+            }
+
+            self.continue_in(next);
+        }
+        self.jump(unnamed);
+
+        self.continue_in(unnamed);
+        self.is_call_in_tail_position = was_call_in_tail_position;
+    }
+
+    fn emit_type_in_options(&mut self, options: ValueId, unnamed: BlockId) -> ValueId {
+        let options = self.branch_if_nullish(options, unnamed);
+        let name = PropertyName::Constant(self.file.atom_key(known::r#type));
+        self.emit_get(options, name)
+    }
+
+    /// Goes to `named` if the options of a `require` name a type that the program may have the file under.
+    fn branch_on_type_in_options(&mut self, options: ValueId, named: BlockId, unnamed: BlockId) {
+        let asked = self.emit_type_in_options(options, unnamed);
+        for &name in TYPES_ASKED_AT_RUN_TIME {
+            let name = self.emit_text(name);
+            let is_named = self.builder.strict_eq(asked, name);
+            let next = self.create_block();
+            self.builder
+                .branch(is_named, Edge::to(named), Edge::to(next));
+            self.continue_in(next);
+        }
+        self.jump(unnamed);
+    }
+
+    fn branch_on_names_without_file(
+        &mut self,
+        site: &AnsweredSite<'_>,
+        specifier: ValueId,
+        without_file: BlockId,
+        with_file: BlockId,
+    ) {
+        let compiled = self.file.compiled;
+        let names = compiled.analysis.alternatives_of(&site.specifier);
+        for name in names_without_file(names, site.answer) {
+            let name = self.file.queries.atom_bytes(name).to_vec();
+            let name = self.emit_text(&name);
+            let is_named = self.builder.strict_eq(specifier, name);
+            let next = self.create_block();
+            self.builder
+                .branch(is_named, Edge::to(without_file), Edge::to(next));
+            self.continue_in(next);
+        }
+        self.jump(with_file);
+    }
+
+    fn emit_call_for_result(
+        &mut self,
+        call: ExprId,
+        callee: Callee,
+        values: &[ValueId],
+        result: LocalVariable,
+        done: BlockId,
+    ) {
+        let arguments = Arguments::Values(values.into());
+        let returned = self.emit_call_expression(call, callee, arguments, Tail::No);
+        self.builder.write_variable(result, returned);
+        self.jump(done);
+    }
+
     fn lower_name_as_transpiler_prints_it(&mut self, name: ExprId, joins_texts: bool) -> ValueId {
         let printed = self.builder.create_variable(None);
         let done = self.create_block();
@@ -3251,7 +3425,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 }
 
-/// Returns true if the options of a `require` say nothing that its candidates don't hold already: every name is known, so each candidate is the form under the type that the front end read, and nothing at run time can change that type. Without a candidate, every name is of something outside of the program, which `require` itself reads with the options.
+/// Returns true if the options of a `require` say nothing that its candidates don't hold already: every name is known, so each candidate is the form under the type that the front end read, and nothing at run time can change that type. Without a candidate, `require` itself reads the options.
 pub(crate) fn has_settled_type(
     hir: &hir::File<'_>,
     site: &ImportSite,
@@ -3260,25 +3434,70 @@ pub(crate) fn has_settled_type(
     answer: SiteAnswer<'_>,
 ) -> bool {
     let is_known = |name: &ImportSpecifier| matches!(name, ImportSpecifier::Constant(_));
-    let has_no_candidate = matches!(answer, SiteAnswer::Computed(Candidates::Modules([])));
-    !has_no_candidate
+    matches!(answer, SiteAnswer::Computed(Candidates::Modules(candidates)) if !candidates.is_empty())
         && given.len() == 2
         && hir.ids(given).nth(1) == site.attributes.some()
         && names.iter().all(is_known)
         && hir.is_import_attribute_settled(site.attributes, known::r#type)
 }
 
+/// Returns true if the code for a call with options may also call `require` itself.
+pub(crate) fn may_call_require_itself(
+    hir: &hir::File<'_>,
+    bound: &Bound<'_>,
+    decisions: &Decisions<'_>,
+    site: &ImportSite,
+    names: &[ImportSpecifier],
+    argument_count: usize,
+    answer: SiteAnswer<'_>,
+) -> bool {
+    let may_choose_form = || {
+        matches!(answer, SiteAnswer::Module(ModuleRef::File(_)))
+            && asks_for_type_at_run_time(hir, bound, decisions, site)
+    };
+    leaves_names_to_require(names, argument_count, answer)
+        || hands_type_to_require(hir, bound, decisions, site, answer)
+        || may_choose_form()
+}
+
+/// Returns true if `require` itself answers for some names of a call with options, like a `data:` URL, and the build for the others.
+fn leaves_names_to_require(
+    names: &[ImportSpecifier],
+    argument_count: usize,
+    answer: SiteAnswer<'_>,
+) -> bool {
+    matches!(answer, SiteAnswer::Computed(_))
+        && argument_count > 1
+        && names_without_file(names, answer).next().is_some()
+}
+
+/// Returns true if a `require` that chooses among several files reads the type in its options first, and `require` itself answers if they name one.
+fn hands_type_to_require(
+    hir: &hir::File<'_>,
+    bound: &Bound<'_>,
+    decisions: &Decisions<'_>,
+    site: &ImportSite,
+    answer: SiteAnswer<'_>,
+) -> bool {
+    matches!(answer, SiteAnswer::Computed(Candidates::Modules(candidates)) if !candidates.is_empty())
+        && !matches!(
+            site.specifier,
+            ImportSpecifier::Constant(_) | ImportSpecifier::Pattern { .. }
+        )
+        && asks_for_type_at_run_time(hir, bound, decisions, site)
+}
+
 fn find_operation(
     site: &ImportSite,
     answer: SiteAnswer<'_>,
     argument_count: usize,
-    is_type_settled: bool,
+    is_answered_by_candidates: bool,
 ) -> Option<ModuleOperation> {
     match site.kind {
         ImportSiteKind::Require(_) | ImportSiteKind::ImportMetaRequire(_) => match answer {
             // `require` itself reads the options for what isn't in the program, like a `data:` URL.
             SiteAnswer::Module(ModuleRef::External { .. }) if argument_count > 1 => None,
-            SiteAnswer::Computed(_) if argument_count > 1 && !is_type_settled => None,
+            SiteAnswer::Computed(_) if argument_count > 1 && !is_answered_by_candidates => None,
             _ => Some(ModuleOperation::Require),
         },
         ImportSiteKind::GetBuiltinModule(_) => match answer {
@@ -3441,6 +3660,21 @@ fn lower_tested_call(
             .branch(is_noted, Edge::to(other), Edge::to(made_for_own_folder));
         lowering.continue_in(made_for_own_folder);
     }
+    match site.unread_type {
+        UnreadType::IsIgnored => {}
+        UnreadType::ChoosesForm => {
+            lowering.emit_load_of_named_form(call, callee, &values, site, result, done);
+        }
+        UnreadType::IsHandedToRequire => {
+            let (named, unnamed) = (lowering.create_block(), lowering.create_block());
+            lowering.branch_on_type_in_options(values[1], named, unnamed);
+
+            lowering.continue_in(named);
+            lowering.emit_call_for_result(call, callee, &values, result, done);
+
+            lowering.continue_in(unnamed);
+        }
+    }
     let (is_other_arm_read, specifier) = match test {
         CalleeTest::Expected(_)
         | CalleeTest::IsRequireOf(_)
@@ -3465,16 +3699,24 @@ fn lower_tested_call(
             },
         ),
     };
+    if let Some(specifier) = specifier
+        && site.leaves_names_to_require
+    {
+        let (without_file, with_file) = (lowering.create_block(), lowering.create_block());
+        lowering.branch_on_names_without_file(site, specifier, without_file, with_file);
+
+        lowering.continue_in(without_file);
+        lowering.emit_call_for_result(call, callee, &values, result, done);
+
+        lowering.continue_in(with_file);
+    }
     let site = site.in_one_arm(is_other_arm_read);
     let loaded = lowering.emit_operation(operation, &site, specifier);
     lowering.builder.write_variable(result, loaded);
     lowering.jump(done);
 
     lowering.continue_in(other);
-    let arguments = Arguments::Values(values);
-    let returned = lowering.emit_call_expression(call, other_callee, arguments, Tail::No);
-    lowering.builder.write_variable(result, returned);
-    lowering.jump(done);
+    lowering.emit_call_for_result(call, other_callee, &values, result, done);
 
     lowering.continue_in(done);
     lowering.builder.read_variable(result)

@@ -200,7 +200,8 @@ impl BroadcastChannel {
         mut message: Arc<Message>,
     ) -> core::result::Result<(), Stopped> {
         let object = self.this_value.try_get();
-        let Some(object) = object.and_then(|it| JsLocal::new(&cx.heap, it).as_wrapper()) else {
+        let object = object.and_then(|it| JsLocal::new(&cx.heap, it).as_wrapper());
+        let Some(object): Option<Object<'_>> = object else {
             return Ok(());
         };
         let data = match Arc::get_mut(&mut message) {
@@ -209,7 +210,8 @@ impl BroadcastChannel {
         };
         drop(message);
         let event = event_for(cx, data)?;
-        EventTarget::fire(object, cx, event)
+        let stores = js::async_context(object, &cx.heap);
+        cx.with_async_context(stores, |cx| EventTarget::fire(object.base(), cx, event))
     }
 
     pub(crate) fn do_close(&self) {
@@ -261,6 +263,9 @@ impl BroadcastChannel {
         let this = structure.create(heap, (target, BroadcastChannelRef(channel)));
         this.set_js_ref_weak();
         js::set_name(this, heap, name);
+        if let Some(stores) = heap.async_local_stores() {
+            js::set_async_context(this, heap, stores);
+        }
         Ok(this)
     }
 

@@ -229,9 +229,7 @@ impl<'a> CondExpr<'a> {
         is_wanted: fn(bun_sys::Mode) -> bool,
     ) -> Yield {
         let me = interp.as_condexpr(this);
-        // Empty expansion or empty path → exit 1 (bash always
-        // gives 1; Windows `stat("")` can succeed and return cwd's
-        // stat, so the empty-path check must be explicit).
+        // `stat_embedded_shell_operand` would take an empty path for the cwd.
         let Some(path) = me.args.first().filter(|path| !path.is_empty()) else {
             let parent = me.base.parent;
             return interp.child_done(parent, this, 1);

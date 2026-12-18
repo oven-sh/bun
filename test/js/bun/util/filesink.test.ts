@@ -225,6 +225,21 @@ it("write result is not cumulative", async () => {
   await util.promisify(fs.close)(fd);
 });
 
+// https://github.com/oven-sh/bun/issues/47817
+it.each<[string, string | Buffer]>([
+  ["bytes", Buffer.alloc(40000, "b")],
+  ["an ASCII string", Buffer.alloc(40000, "b").toString()],
+  ["a latin1 string", Buffer.alloc(20000, 0xe9).toString("latin1")],
+  ["a UTF-16 string", Buffer.alloc(40000, "\u{1F600}").toString()],
+])("write result is not cumulative when %s flushes what was buffered", async (_, chunk) => {
+  using dir = tempDir("filesink-flush-through", {});
+  const file = join(String(dir), "file");
+  const writer = Bun.file(file).writer();
+  const results = [writer.write("buffered"), writer.write(chunk)];
+  await writer.end();
+  expect({ results, size: fs.statSync(file).size }).toEqual({ results: [8, 40000], size: 40008 });
+});
+
 // A backpressured write buffers everything `write(2)` would not take, so the
 // Promise it returns has to resolve with the chunk's own byte count. It used to
 // resolve with the partial `write(2)` return instead.
@@ -668,7 +683,7 @@ it.concurrent.skipIf(!isLinux).each([
     stderr: "inherit",
   });
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(stdout).toBe(`closed\nwrote ${4096 + length}\nread ${4096 + length}\n`);
+  expect(stdout).toBe(`closed\nwrote ${length}\nread ${4096 + length}\n`);
   expect(exitCode).toBe(0);
 });
 
@@ -1526,6 +1541,29 @@ it("end() reports the error if a write() could not flush what was buffered", asy
       "EBADF",
       "EBADF",
     ]);
+  } finally {
+    fs.closeSync(fd);
+  }
+});
+
+it.each<[string, string, string | Buffer]>([
+  ["bytes", "buffered", Buffer.alloc(40000, "b")],
+  ["a latin1 string", "buffered", Buffer.alloc(20000, 0xe9).toString("latin1")],
+  ["a latin1 string", "", Buffer.alloc(20000, 0xe9).toString("latin1")],
+  ["a UTF-16 string", "buffered", Buffer.alloc(40000, "\u{1F600}").toString()],
+  ["a UTF-16 string", "", Buffer.alloc(40000, "\u{1F600}").toString()],
+])("a rejected write() of %s after %j is not sent later", async (_, buffered, chunk) => {
+  using dir = tempDir("filesink-rejected-write", { "read-only": "" });
+  const target = join(String(dir), "target");
+  const fd = fs.openSync(join(String(dir), "read-only"), "r");
+  try {
+    const writer = Bun.file(fd).writer();
+    writer.write(buffered);
+    const rejected = writer.write(chunk);
+    writer.start({ path: target } as any);
+    await expect(rejected).rejects.toMatchObject({ code: "EBADF" });
+    await writer.end();
+    expect(fs.readFileSync(target, "utf8")).toBe(buffered);
   } finally {
     fs.closeSync(fd);
   }

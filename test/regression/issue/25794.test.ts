@@ -22,7 +22,7 @@ test("CSS logical properties should not be stripped when nested rules are presen
   });
 
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "build", "input.css", "--outdir", "out"],
+    cmd: [bunExe(), "build", "input.css", "--css-target=chrome80,safari14", "--outdir", "out"],
     env: bunEnv,
     cwd: dir,
     stdout: "pipe",

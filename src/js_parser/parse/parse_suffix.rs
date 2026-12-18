@@ -303,6 +303,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             );
         }
         // p.markSyntaxFeature(compat.TemplateLiteral, p.lexer.Range());
+        p.save_loc_of_called_function(left);
         let head = E::Str::new(p.lexer.raw_template_contents());
         p.lexer.next()?;
 
@@ -334,6 +335,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             );
         }
         // p.markSyntaxFeature(compat.TemplateLiteral, p.lexer.Range());
+        p.save_loc_of_called_function(left);
         let head = E::Str::new(p.lexer.raw_template_contents());
         let (parts, _tail_loc) = p.parse_template_parts(true)?;
         let tag = *left;
@@ -407,6 +409,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         p.note_call_of(left);
+        p.save_loc_of_called_function(left);
         let list_loc = p.parse_call_args()?;
         let loc = left.loc;
         let target = *left;

@@ -3,7 +3,7 @@ use crate::react::{is_create_element_call, is_jsx};
 use crate::util_ast::name_of_key;
 use crate::util_is_create_element::is_create_element;
 use crate::util_pragma::get_from_context;
-use crate::util_prop_types::is_in_object_prototype;
+use bun_core::lexer_tables::is_in_object_prototype;
 use bun_core::strings;
 use bun_lint::language::Parser;
 use bun_lint::prelude::*;

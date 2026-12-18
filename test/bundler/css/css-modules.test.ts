@@ -82,9 +82,64 @@ describe("css", () => {
     run: ["foo", "bar"].map(name => ({ file: `/out/${name}-entry.js`, stdout: `{\n  baz: "baz_I7o34g",\n}` })),
     onAfterBundle(api) {
       const scripts = readdirSync(api.outdir).filter(name => name.endsWith(".js"));
-      expect(scripts.filter(name => api.readFile(`/out/${name}`).includes("baz_I7o34g"))).toHaveLength(1);
+      expect(scripts.sort()).toEqual(["bar-entry.js", "foo-entry.js"]);
     },
   });
+
+  for (const minifyIdentifiers of [false, true]) {
+    const suffix = minifyIdentifiers ? "Minified" : "";
+    itBundled(`css-module/SharedModuleKeepsTheOrderOfSideEffects${suffix}`, {
+      files: {
+        "/a.js": `import "./setup.js"; import "./widget.js";`,
+        "/b.js": `import "./setup.js"; import "./widget.js";`,
+        "/c.js": `import "./widget.js";`,
+        "/setup.js": `import styles from "./common.module.css"; console.log("setup", styles.baz);`,
+        "/widget.js": `import { baz } from "./common.module.css"; console.log("widget", baz);`,
+        "/common.module.css": `.baz { color: red }`,
+      },
+      entryPoints: ["/a.js", "/b.js", "/c.js"],
+      splitting: true,
+      minifyIdentifiers,
+      outdir: "/out",
+      run: { file: "/out/a.js", stdout: "setup baz_I7o34g\nwidget baz_I7o34g" },
+    });
+
+    itBundled(`css-module/SharedModuleStaysOutOfTheEntryChunk${suffix}`, {
+      files: {
+        "/entry.js": `import { show } from "./lib.js"; import("./a.js").then(() => import("./b.js")); show("entry");`,
+        "/lib.js": `export const show = console.log; globalThis.padding = "${Buffer.alloc(4096, "x")}";`,
+        "/a.js": `import { show } from "./lib.js"; import styles from "./common.module.css"; show(styles.baz);`,
+        "/b.js": `import { show } from "./lib.js"; import styles from "./common.module.css"; show(styles.baz);`,
+        "/common.module.css": `.baz { color: red }`,
+      },
+      splitting: true,
+      minifyIdentifiers,
+      minChunkSize: 16384,
+      outdir: "/out",
+      run: { file: "/out/entry.js", stdout: "entry\nbaz_I7o34g\nbaz_I7o34g" },
+      onAfterBundle(api) {
+        const scripts = readdirSync(api.outdir).filter(name => name.endsWith(".js"));
+        const withNames = scripts.filter(name => api.readFile(`/out/${name}`).includes("baz_I7o34g"));
+        expect(withNames.map(name => name.split("-")[0]).sort()).toEqual(["a", "b"]);
+      },
+    });
+
+    itBundled(`css-module/SharedModuleExportedByAnImportedEntryPoint${suffix}`, {
+      files: {
+        "/a.js": `export { default as styles } from "./common.module.css"; console.log("a");`,
+        "/b.js": `import { styles } from "./a.js"; console.log(styles.baz);`,
+        "/common.module.css": `.baz { color: red }`,
+      },
+      runtimeFiles: {
+        "/test.js": `import { styles } from "./out/a.js"; import "./out/b.js"; console.log(styles.baz);`,
+      },
+      entryPoints: ["/a.js", "/b.js"],
+      splitting: true,
+      minifyIdentifiers,
+      outdir: "/out",
+      run: { file: "/test.js", stdout: "a\nbaz_I7o34g\nbaz_I7o34g" },
+    });
+  }
 
   for (const [mode, options] of Object.entries({
     "": {},
@@ -1009,6 +1064,18 @@ describe("css modules", () => {
         ::view-transition-new(hero) { opacity: 1 }`,
       out: `::view-transition-old(root) { opacity: 0; } ::view-transition-group(*.card) { top: 0; } ::view-transition-new(hero_H) { opacity: 1; }`,
       styles: {},
+    },
+    {
+      name: "a view transition name after a bare :global matches its declaration",
+      css: `:global .g { view-transition-name: hero } :global .h::view-transition-old(hero) { top: 0 } :global ::view-transition-new(root) { top: 1px }`,
+      out: `.g { view-transition-name: hero_H; } .h::view-transition-old(hero_H) { top: 0; } ::view-transition-new(root) { top: 1px; }`,
+      styles: {},
+    },
+    {
+      name: "the name in env() is global",
+      css: `.a { top: env(titlebar-area-height) }`,
+      out: `.a_H { top: env(titlebar-area-height); }`,
+      styles: { a: "a_H" },
     },
     {
       name: "a container name is global in the declaration and in the query",

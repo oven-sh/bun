@@ -28,6 +28,37 @@ for (let backend of ["api", "cli"] as const) {
         },
       });
 
+    if (backend === "cli")
+      itBundled("env/inline a name with a dot", {
+        env: { "PUBLIC_api.url": "a" },
+        backend,
+        dotenv: "PUBLIC_*",
+        files: { "/a.js": `console.log(process.env.PUBLIC_api.url);` },
+        run: { stdout: "a" },
+      });
+
+    if (backend === "cli")
+      itBundled("env/a define keeps a name with a dot out", {
+        env: { "PUBLIC_api.url": "a" },
+        backend,
+        dotenv: "PUBLIC_*",
+        production: true,
+        define: { "process.env.PUBLIC_api.url": '"b"' },
+        files: { "/a.js": `console.log(process.env.PUBLIC_api.url);` },
+        run: { stdout: "b" },
+      });
+
+    if (backend === "cli")
+      itBundled("env/a define in brackets keeps a name with a dot out", {
+        env: { "PUBLIC_api.url": "from-the-environment" },
+        backend,
+        dotenv: "PUBLIC_*",
+        production: true,
+        define: { 'process.env["PUBLIC_api.url"]': '"b"' },
+        files: { "/a.js": `console.log(process.env.PUBLIC_api.url);` },
+        onAfterBundle: api => api.expectFile("/out.js").not.toContain("from-the-environment"),
+      });
+
     // A variable from the process environment (not a .env file) is inlined at build time. It has to be one this
     // process started with (the api backend builds in-process), spelled as the environment spells it (on Windows the
     // inlined name is case-sensitive even though process.env is not: `Path`, not `PATH`).
@@ -154,6 +185,54 @@ for (const mode of ["production", "development"]) {
     files: { "/a.js": `console.log(process.env.NODE_ENV);` },
     run: { stdout: mode },
   });
+}
+
+itBundled("env/a value that is not ASCII is counted in code units", {
+  backend: "cli",
+  dotenv: "PUBLIC_*",
+  minifySyntax: true,
+  env: { PUBLIC_NAME: "Café", PUBLIC_E: "éa" },
+  files: {
+    "/a.js": /* js */ `
+      console.log(\`\${process.env.PUBLIC_NAME} CLI\`.length, process.env.PUBLIC_E.charCodeAt(2));
+      console.log((process.env.PUBLIC_BYTES + "x").length, process.env.PUBLIC_BYTES.length);
+    `,
+    // "é" and a byte that is not UTF-8
+    "/.env": Buffer.from("PUBLIC_BYTES=\xc3\xa9\x80", "latin1"),
+  },
+  run: { stdout: "8 NaN\n3 2" },
+});
+
+for (const target of ["browser", "bun"] as const) {
+  for (const minifyRestructure of [false, true]) {
+    itBundled(
+      `env/a value that is not UTF-8 is what process.env has, ${target}${minifyRestructure ? " minified" : ""}`,
+      {
+        backend: "cli",
+        dotenv: "PUBLIC_*",
+        bundling: false,
+        target,
+        minifyRestructure,
+        files: {
+          "/a.js": /* js */ `
+          console.log(escape([
+            process.env.PUBLIC_LATIN1,
+            process.env.PUBLIC_LATIN1 + " CLI",
+            process.env.PUBLIC_START + process.env.PUBLIC_REST,
+            (process.env.PUBLIC_START + "x").length,
+            process.env.PUBLIC_START.charCodeAt(0),
+            process.env.PUBLIC_START === process.env.PUBLIC_REST,
+            process.env.PUBLIC_START === "\\ufffd",
+            { "\\ufffd": 1, __proto__: null }[process.env.PUBLIC_START],
+          ].join()));
+        `,
+          // The last two are the start and the rest of "€"
+          "/.env": Buffer.from("PUBLIC_LATIN1=Caf\xe9\nPUBLIC_START=\xe2\x82\nPUBLIC_REST=\xac", "latin1"),
+        },
+        run: { stdout: escape("Caf\ufffd,Caf\ufffd CLI,\ufffd\ufffd,2,65533,true,true,1") },
+      },
+    );
+  }
 }
 
 itBundled("env/--production --no-bundle keeps jsx under a development define", {

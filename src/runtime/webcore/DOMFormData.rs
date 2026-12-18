@@ -10,7 +10,7 @@ use bun_jsc::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Resu
 use bun_jsc::webcore::webidl::{self, IterationKind, StringType};
 use bun_jsc::webcore_types::BlobInterface;
 use bun_jsc::{JSArray, JSObject, JSString, JsResult, PreparedString};
-use bun_ptr::{CellExt as _, CellRefCounted, RefPtr};
+use bun_ptr::{CellExt as _, RefCount, RefCounted, RefPtr};
 
 use super::blob::{Blob, BlobExt as _, RefCountedBlob};
 use crate::generated_bindgen::blob::js_Blob;
@@ -18,16 +18,16 @@ use crate::generated_bindgen::form_data::js_FormDataIterator;
 
 type Text<'a> = JsLocal<'a, JSString>;
 
-#[derive(CellRefCounted)]
+#[derive(RefCounted)]
 pub(crate) struct File {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     pub(crate) blob: RefPtr<RefCountedBlob>,
     pub(crate) name: WTFString,
     /// The entry is the same object for as long as JavaScript has it.
     object: Cell<Option<WeakObject>>,
 }
 
-const _: () = assert!(size_of::<File>() == 32);
+const _: () = assert!(size_of::<File>() == if cfg!(debug_assertions) { 40 } else { 32 });
 
 impl File {
     fn new(
@@ -36,7 +36,7 @@ impl File {
         object: Option<WeakObject>,
     ) -> RefPtr<Self> {
         RefPtr::new(Self {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             blob,
             name,
             object: Cell::new(object),

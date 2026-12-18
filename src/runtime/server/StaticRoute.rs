@@ -7,7 +7,7 @@ use core::mem::size_of;
 use bun_core::LosslessFrom;
 use bun_http::headers::append_etag;
 use bun_http::{Headers, Method};
-use bun_ptr::RefPtr;
+use bun_ptr::{RefCount, RefPtr};
 
 use bun_http_types::MimeType::MimeType;
 use bun_jsc::HTTPHeaderName;
@@ -21,9 +21,9 @@ use crate::webcore::body::Value as BodyValue;
 use crate::webcore::headers_ref::any_blob_content_type;
 use crate::webcore::{AnyBlob, Blob, FetchHeaders, InternalBlob, Response};
 
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub(crate) struct StaticRoute {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     // TODO: Remove optional. StaticRoute requires a server object or else it will
     // not ensure it is alive while sending a large blob.
     pub(crate) server: Cell<Option<AnyServer>>,
@@ -58,7 +58,7 @@ impl StaticRoute {
         status_code: u16,
     ) -> StaticRoute {
         StaticRoute {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             cached_blob_size: blob.size(),
             blob,
             headers,
@@ -136,7 +136,7 @@ impl StaticRoute {
         self.blob = AnyBlob::Blob(blob);
 
         RefPtr::new(StaticRoute {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             blob: AnyBlob::Blob(duped),
             cached_blob_size: self.cached_blob_size,
             headers: self.headers.clone(),

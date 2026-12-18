@@ -4,7 +4,7 @@ use core::mem::size_of;
 use std::collections::VecDeque;
 
 use bun_jsc::JsCell;
-use bun_ptr::{Attached, CellExt as _, Detach, OptionCellExt as _, RefPtr};
+use bun_ptr::{Attached, CellExt as _, Detach, OptionCellExt as _, RefCount, RefPtr};
 #[cfg(not(windows))]
 use bun_uws_sys::thunk::ExtSlot;
 
@@ -888,9 +888,9 @@ enum ContinueSendReason {
 /// The transport returns the number of bytes written as an `i32`.
 const MAX_WRITE_LEN: usize = i32::MAX as usize;
 
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub(crate) struct SendQueue {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     root: Cell<Option<core::ptr::NonNull<SendQueue>>>,
     pub(crate) queue: JsCell<VecDeque<SendHandle>>,
     pub(crate) waiting_for_ack: Cell<Option<SendHandle>>,
@@ -1017,7 +1017,7 @@ impl SendQueue {
     pub(crate) fn new(mode: Mode, owner: Option<SendQueueOwner>) -> Attached<SendQueue> {
         log!("SendQueue#init");
         let this = RefPtr::new(Self {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             root: Cell::new(None),
             queue: JsCell::new(VecDeque::new()),
             waiting_for_ack: Cell::new(None),
@@ -1170,7 +1170,8 @@ impl SendQueue {
         if self.deferred_scheduled.replace(true) {
             return;
         }
-        // SAFETY: the root of the live allocation that holds `self`.
+        // SAFETY: only `new` makes a value, inside `RefPtr::new`, and sets `root` to that allocation. `Drop` sets
+        // `close_event_sent` first, so the close that it starts does not call this.
         let queue = unsafe { RefPtr::init_ref(self.root_ptr()) };
         self.get_global_this()
             .bun_vm()

@@ -670,8 +670,10 @@ impl WTFStringImplStruct {
     ///
     /// Hot path is at most one `lock xadd`; only the last-ref branch crosses FFI
     /// to `StringImpl::destroy`. `Release` matches WebKit's `fetch_sub(s_refCountIncrement, std::memory_order_release)`, which `setMutableFlags()` and `destroy()` acquire.
+    ///
+    /// SAFETY: the caller owns one reference, which this releases.
     #[inline]
-    pub fn deref(&self) {
+    pub unsafe fn deref(&self) {
         let count = self.m_ref_count.load(Ordering::Relaxed);
         if count & Self::S_REF_COUNT_FLAG_IS_STATIC_STRING != 0 {
             return;

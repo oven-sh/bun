@@ -676,6 +676,60 @@ describe.concurrent("re-entering a session from its Duplex transport's _write", 
     expect(result).toEqual({ stdout: "exiting", stderr: "", exitCode: 0 });
   });
 
+  test.each([
+    [
+      "destroy() and Bun.gc()",
+      /* js */ `
+      const graph = new Bun.ModuleGraph();
+      const session = graph.run(() => http2.connect("https://localhost", { createConnection: () => socket }));
+      graph.dispose();
+      const write = () => session.setLocalWindowSize(1 << 20);
+      const reenter = () => session.destroy();`,
+    ],
+    [
+      "Bun.gc()",
+      /* js */ `
+      let { session } = await connect();
+      let parser = session[Symbol.for("::bunhttp2native::")];
+      session.destroy();
+      session = undefined;
+      const write = () => {
+        parser.setNativeSocket(socket._handle);
+        parser.setLocalWindowSize(1 << 20);
+        parser = undefined;
+      };
+      const reenter = () => {};`,
+    ],
+  ])(
+    "a Worker exits with code 0 when the transport calls %s during the last flush of a session",
+    async (_, setup) => {
+      const worker = /* js */ `${prelude}
+      (async () => {
+        const tls = require("node:tls");
+        const duplex = transport({}, chunk => setImmediate(() => peer.push(chunk)));
+        const peer = transport({}, chunk => setImmediate(() => duplex.push(chunk)));
+        new tls.TLSSocket(peer, { ...${JSON.stringify(tlsCert)}, isServer: true, ALPNProtocols: ["h2"] }).resume();
+        const socket = tls.connect({ socket: duplex, ALPNProtocols: ["h2"], rejectUnauthorized: false });
+        ${setup}
+        process.on("exit", () => {
+          write();
+          duplex.inNextWrite = () => {
+            reenter();
+            Bun.gc(true);
+            require("node:fs").writeSync(1, "written\\n");
+          };
+        });
+      })();`;
+      const main = /* js */ `
+      const { Worker } = require("node:worker_threads");
+      new Worker(${JSON.stringify(worker)}, { eval: true }).on("exit", console.log);`;
+      await using proc = Bun.spawn({ cmd: [bunExe(), "-e", main], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "written\n0\n", stderr: "", exitCode: 0 });
+    },
+    10_000 * ASAN_MULTIPLIER,
+  );
+
   // Sessions share one cork buffer. b has a frame in it when a starts to write.
   describe("b's _write runs because a takes the cork buffer", () => {
     test.each([

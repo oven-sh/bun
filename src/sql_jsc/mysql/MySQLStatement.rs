@@ -6,7 +6,7 @@ use crate::shared::CachedStructure;
 use crate::shared::cached_structure::{column_name_to_js, describe_statement};
 use crate::shared::sql_data_cell::{Flags as DataCellFlags, dedupe_columns};
 
-use bun_ptr::RefPtr;
+use bun_ptr::{RefCount, RefPtr};
 use bun_sql::mysql::mysql_types::FieldType;
 use bun_sql::mysql::protocol::column_definition41::ColumnDefinition41;
 use bun_sql::mysql::protocol::prepared_statement::ExecuteParam;
@@ -14,9 +14,9 @@ use bun_sql::mysql::session::Statement;
 
 bun_core::declare_scope!(MySQLStatement, hidden);
 
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub struct MySQLStatement {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     pub(crate) wire: JsCell<Statement>,
     /// Made from `wire.columns` at the first row, like `fields_flags`.
     cached_structure: JsCell<CachedStructure>,
@@ -41,7 +41,7 @@ impl MySQLStatement {
 
     fn new(parameter_types: Box<[Cell<Option<ParameterType>>]>) -> Self {
         Self {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             wire: JsCell::default(),
             cached_structure: JsCell::default(),
             fields_flags: Cell::default(),

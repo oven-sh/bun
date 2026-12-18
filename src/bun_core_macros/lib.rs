@@ -203,26 +203,14 @@ pub fn comptime_string_set_impl(input: TokenStream) -> TokenStream {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// #[derive(CellRefCounted)] / #[derive(ThreadSafeRefCounted)]
+// #[derive(RefCounted)] / #[derive(ThreadSafeRefCounted)]
 // ──────────────────────────────────────────────────────────────────────────
-//
-// Locates the intrusive refcount field and emits the trait impl, the
-// `AnyRefCounted` bridge (so `RefPtr` accepts the type), and inherent
-// `ref_()`/`deref()` forwarders so call sites don't need the trait in scope.
 //
 // Field selection (first match wins):
 //   1. a field annotated `#[ref_count]`
 //   2. a field literally named `ref_count`
 //
-// There is no type-based fallback. An earlier draft fell back on "the unique
-// field whose type's last path segment is `Cell`", but that matched any
-// `Cell<_>` (e.g. `Cell<bool>`), turning the helpful "no ref_count field
-// found" diagnostic into a buried type-mismatch inside generated code.
-// Rules 1+2 are sufficient and exhaustive.
-//
-// Custom destructor: `#[ref_count(destroy = Self::deinit)]` on the struct
-// routes the trait's `destroy` to that path instead of the default
-// `drop(Box::from_raw(this))`. `destroy_box = path` hands `path` that box, as an `AliasableBox<Self>`.
+// `#[ref_count(destroy_box = path)]` on the struct hands `path` the `AliasableBox<Self>` that would be dropped.
 
 /// Locate the refcount field per the rules above.
 fn find_ref_count_field(fields: &Fields) -> Result<&syn::Ident, syn::Error> {
@@ -236,7 +224,7 @@ fn find_ref_count_field(fields: &Fields) -> Result<&syn::Ident, syn::Error> {
         }
     };
 
-    // 1. explicit #[ref_count] attr (bare, not the struct-level destroy form)
+    // 1. explicit #[ref_count] attr (bare, not the struct-level `destroy_box` form)
     for f in named {
         if f.attrs
             .iter()
@@ -259,184 +247,87 @@ fn find_ref_count_field(fields: &Fields) -> Result<&syn::Ident, syn::Error> {
     ))
 }
 
-/// The `destroy` that `destroy_box = path` stands for.
-fn destroy_box(path: &syn::Expr) -> syn::Expr {
-    syn::parse_quote! {
-        |this| {
-            let destroy: fn(::bun_ptr::AliasableBox<Self>) = #path;
-            destroy(::bun_ptr::AliasableBox::from_non_null(::core::ptr::NonNull::new_unchecked(this)))
-        }
-    }
-}
-
-/// Parse the optional struct-level `#[ref_count(destroy = path)]` or `destroy_box` attribute.
-fn find_destroy_path(attrs: &[syn::Attribute]) -> Result<Option<syn::Expr>, syn::Error> {
-    for a in attrs {
-        if !a.path().is_ident("ref_count") {
-            continue;
-        }
-        // Only the list form carries `destroy = …`; a bare `#[ref_count]` on
-        // the struct is meaningless but tolerated.
-        if let Meta::List(_) = &a.meta {
-            let mut out = None;
-            a.parse_nested_meta(|meta| {
-                if meta.path.is_ident("destroy") {
-                    let value: syn::Expr = meta.value()?.parse()?;
-                    out = Some(value);
-                    Ok(())
-                } else if meta.path.is_ident("destroy_box") {
-                    out = Some(destroy_box(&meta.value()?.parse()?));
-                    Ok(())
-                } else {
-                    Err(meta.error("unknown ref_count attribute key"))
-                }
-            })?;
-            return Ok(out);
-        }
-    }
-    Ok(None)
-}
-
-/// `#[derive(CellRefCounted)]` — see module comment above.
-#[proc_macro_derive(CellRefCounted, attributes(ref_count))]
-pub fn derive_cell_ref_counted(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
+/// `unsafe impl #trait_name`, over a field of type `#count_type<Self>`.
+fn impl_ref_counted(
+    input: &DeriveInput,
+    trait_name: &str,
+    count_type: &str,
+) -> Result<proc_macro2::TokenStream, syn::Error> {
     let name = &input.ident;
     let (impl_g, ty_g, where_g) = input.generics.split_for_impl();
-
-    let fields = match &input.data {
-        Data::Struct(s) => &s.fields,
-        _ => {
-            return syn::Error::new_spanned(name, "CellRefCounted: only structs are supported")
-                .to_compile_error()
-                .into();
-        }
+    let Data::Struct(data) = &input.data else {
+        return Err(syn::Error::new_spanned(
+            name,
+            "ref-count derive: only structs are supported",
+        ));
     };
+    let field = find_ref_count_field(&data.fields)?;
+    let trait_name = syn::Ident::new(trait_name, Span::call_site());
+    let count_type = syn::Ident::new(count_type, Span::call_site());
 
-    let field = match find_ref_count_field(fields) {
-        Ok(f) => f,
-        Err(e) => return e.to_compile_error().into(),
-    };
-    let destroy = match find_destroy_path(&input.attrs) {
-        Ok(d) => d,
-        Err(e) => return e.to_compile_error().into(),
-    };
+    let mut destroy_box = None;
+    for a in &input.attrs {
+        if a.path().is_ident("ref_count") && matches!(a.meta, Meta::List(_)) {
+            a.parse_nested_meta(|meta| {
+                if !meta.path.is_ident("destroy_box") {
+                    return Err(meta.error("unknown ref_count attribute key"));
+                }
+                let path: syn::Expr = meta.value()?.parse()?;
+                destroy_box = Some(quote! {
+                    #[inline]
+                    fn destroy_box(this: ::bun_ptr::AliasableBox<Self>) {
+                        (#path)(this)
+                    }
+                });
+                Ok(())
+            })?;
+        }
+    }
 
-    let destroy_impl = destroy.map(|path| {
-        quote! {
+    Ok(quote! {
+        unsafe impl #impl_g ::bun_ptr::#trait_name for #name #ty_g #where_g {
             #[inline]
-            unsafe fn destroy(this: *mut Self) {
-                // SAFETY: trait contract — refcount hit zero, `this` is the
-                // sole live owner of its allocation.
-                #[allow(unused_unsafe)]
-                unsafe { (#path)(this) }
+            unsafe fn get_ref_count(this: *mut Self) -> *mut ::bun_ptr::#count_type<Self> {
+                // Rejects a packed struct.
+                let _ = |this: &Self| { let _ = &this.#field; };
+                // SAFETY: caller contract — `this` is in-bounds; project the field.
+                unsafe { &raw mut (*this).#field }
             }
+            #destroy_box
         }
-    });
-
-    let expanded = quote! {
-        unsafe impl #impl_g ::bun_ptr::CellRefCounted for #name #ty_g #where_g {
-            #[inline]
-            fn ref_count(&self) -> &::core::cell::Cell<u32> { &self.#field }
-            #[inline]
-            unsafe fn ref_count_raw<'a>(this: *const Self) -> &'a ::core::cell::Cell<u32> {
-                // SAFETY: caller contract — `this` is live. Project to the
-                // `Cell<u32>` field only; never form `&Self` (callers may hold
-                // a live `&mut` on a sibling field — Stacked Borrows).
-                unsafe { &*::core::ptr::addr_of!((*this).#field) }
-            }
-            #destroy_impl
-        }
-        impl #impl_g ::bun_ptr::AnyRefCounted for #name #ty_g #where_g {
-            #[inline]
-            unsafe fn rc_ref(this: *mut Self) {
-                // SAFETY: caller contract — `this` is live. Raw field
-                // projection; no `&Self` is formed (see `ref_count_raw`).
-                let rc = unsafe { &*::core::ptr::addr_of!((*this).#field) };
-                debug_assert!(rc.get() > 0);
-                rc.set(rc.get() + 1);
-            }
-            #[inline]
-            unsafe fn rc_deref(this: *mut Self) {
-                // SAFETY: caller contract — `this` is live.
-                unsafe { <Self as ::bun_ptr::CellRefCounted>::deref(this) }
-            }
-            #[inline]
-            unsafe fn rc_has_one_ref(this: *const Self) -> bool {
-                // SAFETY: caller contract — `this` is live. Raw field projection.
-                unsafe { &*::core::ptr::addr_of!((*this).#field) }.get() == 1
-            }
-        }
-        // Inherent forwarders so callers don't need the trait in scope.
-        impl #impl_g #name #ty_g #where_g {
-            #[inline]
-            pub fn ref_(&self) {
-                <Self as ::bun_ptr::CellRefCounted>::ref_(self)
-            }
-            /// # Safety
-            /// `this` must point to a live `Self` and the caller must own one
-            /// ref. After this call `this` may be dangling.
-            #[inline]
-            pub unsafe fn deref(this: *mut Self) {
-                // SAFETY: forwarded caller contract.
-                unsafe { <Self as ::bun_ptr::CellRefCounted>::deref(this) }
-            }
-        }
-    };
-    expanded.into()
+    })
 }
 
-/// `#[derive(ThreadSafeRefCounted)]` — locates the embedded
-/// `ThreadSafeRefCount<Self>` field and emits the trait impl plus the
-/// `AnyRefCounted` bridge. Custom destructor via `#[ref_count(destroy = …)]`.
+/// `#[derive(RefCounted)]`. `bun_ptr` has a blanket `impl<T: RefCounted> AnyRefCounted for T`.
+#[proc_macro_derive(RefCounted, attributes(ref_count))]
+pub fn derive_ref_counted(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    impl_ref_counted(&input, "RefCounted", "RefCount")
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// `#[derive(ThreadSafeRefCounted)]`, with the `AnyRefCounted` bridge.
 #[proc_macro_derive(ThreadSafeRefCounted, attributes(ref_count))]
 pub fn derive_thread_safe_ref_counted(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let name = &input.ident;
     let (impl_g, ty_g, where_g) = input.generics.split_for_impl();
+    let trait_impl = impl_ref_counted(&input, "ThreadSafeRefCounted", "ThreadSafeRefCount")
+        .unwrap_or_else(|e| e.to_compile_error());
 
-    let fields = match &input.data {
-        Data::Struct(s) => &s.fields,
-        _ => {
-            return syn::Error::new_spanned(
-                name,
-                "ThreadSafeRefCounted: only structs are supported",
-            )
-            .to_compile_error()
-            .into();
-        }
-    };
-
-    let field = match find_ref_count_field(fields) {
-        Ok(f) => f,
-        Err(e) => return e.to_compile_error().into(),
-    };
-    let destroy = match find_destroy_path(&input.attrs) {
-        Ok(d) => d,
-        Err(e) => return e.to_compile_error().into(),
-    };
-
-    let destroy_impl = destroy.map(|path| {
-        quote! {
+    quote! {
+        #trait_impl
+        unsafe impl #impl_g ::bun_ptr::AnyRefCounted for #name #ty_g #where_g {
             #[inline]
-            unsafe fn destructor(this: *mut Self) {
-                // SAFETY: trait contract — refcount hit zero.
-                #[allow(unused_unsafe)]
-                unsafe { (#path)(this) }
+            unsafe fn rc_reset(this: *mut Self) {
+                // SAFETY: caller contract — `this` points to a live Self.
+                unsafe {
+                    let count = <Self as ::bun_ptr::ThreadSafeRefCounted>::get_ref_count(this);
+                    debug_assert!((*count).get() <= 1);
+                    count.write(::bun_ptr::ThreadSafeRefCount::init())
+                }
             }
-        }
-    });
-
-    let expanded = quote! {
-        impl #impl_g ::bun_ptr::ThreadSafeRefCounted for #name #ty_g #where_g {
-            #[inline]
-            unsafe fn get_ref_count(this: *mut Self) -> *mut ::bun_ptr::ThreadSafeRefCount<Self> {
-                // SAFETY: caller contract — `this` is live; project the field.
-                unsafe { &raw mut (*this).#field }
-            }
-            #destroy_impl
-        }
-        impl #impl_g ::bun_ptr::AnyRefCounted for #name #ty_g #where_g {
             #[inline]
             unsafe fn rc_ref(this: *mut Self) {
                 // SAFETY: caller contract — `this` points to a live Self.
@@ -462,105 +353,6 @@ pub fn derive_thread_safe_ref_counted(input: TokenStream) -> TokenStream {
                     (*<Self as ::bun_ptr::ThreadSafeRefCounted>::get_ref_count(this.cast_mut()))
                         .assert_valid()
                 }
-            }
-        }
-    };
-    expanded.into()
-}
-
-// ──────────────────────────────────────────────────────────────────────────
-// #[derive(RefCounted)]  — intrusive single-thread `RefCount<Self>` mixin
-// ──────────────────────────────────────────────────────────────────────────
-//
-// Third sibling of CellRefCounted / ThreadSafeRefCounted.
-//
-// Struct-level attribute:
-//   #[ref_count(destroy = <path>)]      — `unsafe fn(*mut Self)`; default is
-//                                         `drop(::bun_core::heap::take(this))`
-//   #[ref_count(destroy_box = <path>)]  — `fn(AliasableBox<Self>)`
-//
-// Field selection follows the shared `find_ref_count_field` rules (a
-// `#[ref_count]`-annotated field, else a field literally named `ref_count`).
-//
-// Unlike `CellRefCounted` this emits **no** inherent `ref_()`/`deref()`
-// forwarders and **no** `AnyRefCounted` impl: `bun_ptr::ref_count` already
-// provides a blanket `impl<T: RefCounted> AnyRefCounted for T`, and several
-// migrated structs keep their own bespoke `ref_`/`r#ref`/`deref` thin
-// wrappers — emitting inherent fns here would collide.
-
-/// Parse the struct-level `#[ref_count(destroy = …)]` attribute, or `destroy_box` for `destroy`.
-fn parse_ref_count_attrs(attrs: &[syn::Attribute]) -> Result<Option<syn::Expr>, syn::Error> {
-    let mut destroy = None;
-    for a in attrs {
-        if !a.path().is_ident("ref_count") {
-            continue;
-        }
-        if let Meta::List(_) = &a.meta {
-            a.parse_nested_meta(|meta| {
-                if meta.path.is_ident("destroy") {
-                    destroy = Some(meta.value()?.parse::<syn::Expr>()?);
-                    Ok(())
-                } else if meta.path.is_ident("destroy_box") {
-                    destroy = Some(destroy_box(&meta.value()?.parse()?));
-                    Ok(())
-                } else {
-                    Err(meta.error("unknown ref_count attribute key"))
-                }
-            })?;
-        }
-    }
-    Ok(destroy)
-}
-
-/// `#[derive(RefCounted)]` — see module comment above.
-#[proc_macro_derive(RefCounted, attributes(ref_count))]
-pub fn derive_ref_counted(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    let name = &input.ident;
-    let (impl_g, ty_g, where_g) = input.generics.split_for_impl();
-
-    let fields = match &input.data {
-        Data::Struct(s) => &s.fields,
-        _ => {
-            return syn::Error::new_spanned(name, "RefCounted: only structs are supported")
-                .to_compile_error()
-                .into();
-        }
-    };
-
-    let field = match find_ref_count_field(fields) {
-        Ok(f) => f,
-        Err(e) => return e.to_compile_error().into(),
-    };
-    let destroy = match parse_ref_count_attrs(&input.attrs) {
-        Ok(v) => v,
-        Err(e) => return e.to_compile_error().into(),
-    };
-
-    let destructor_body = match destroy {
-        Some(path) => quote! {
-            // SAFETY: trait contract — refcount hit zero, `this` is the
-            // sole live owner of its allocation.
-            #[allow(unused_unsafe)]
-            unsafe { (#path)(this) }
-        },
-        None => quote! {
-            // SAFETY: trait contract — refcount hit zero; allocated via
-            // `heap::alloc`/`Box::into_raw`. `Drop` runs on the boxed value.
-            drop(unsafe { ::bun_core::heap::take(this) });
-        },
-    };
-
-    quote! {
-        impl #impl_g ::bun_ptr::RefCounted for #name #ty_g #where_g {
-            #[inline]
-            unsafe fn get_ref_count(this: *mut Self) -> *mut ::bun_ptr::RefCount<Self> {
-                // SAFETY: caller contract — `this` points to a live Self.
-                unsafe { &raw mut (*this).#field }
-            }
-            #[inline]
-            unsafe fn destructor(this: *mut Self) {
-                #destructor_body
             }
         }
     }

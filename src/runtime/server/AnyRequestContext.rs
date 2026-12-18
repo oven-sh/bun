@@ -4,6 +4,7 @@
 use core::cell::Cell;
 use core::ffi::c_uint;
 
+use bun_ptr::RefPtr;
 use bun_uws as uws;
 
 use crate::server::jsc::JSGlobalObject;
@@ -26,7 +27,7 @@ type HttpsMuxCtx = RequestContext<true, true>;
 // `bun_ptr` for these four types.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum CtxTag {
+enum CtxTag {
     None = 0,
     Http,
     Https,
@@ -36,8 +37,8 @@ pub enum CtxTag {
 
 #[derive(Copy, Clone)]
 pub struct AnyRequestContext {
-    pub(crate) tag: CtxTag,
-    pub ptr: *mut (),
+    tag: CtxTag,
+    ptr: *mut (),
 }
 
 impl AnyRequestContext {
@@ -50,12 +51,6 @@ impl AnyRequestContext {
 /// A ref on the context.
 pub(crate) struct AnyRequestContextRef(AnyRequestContext);
 
-/// Internal: maps each `RequestContext` monomorphization to its tag so
-/// `AnyRequestContext::init` is generic over the four types without `TypeList`.
-pub trait CtxKind {
-    const TAG: CtxTag;
-}
-
 const fn ctx_tag_for(ssl: bool, mux: bool) -> CtxTag {
     match (ssl, mux) {
         (false, false) => CtxTag::Http,
@@ -65,15 +60,12 @@ const fn ctx_tag_for(ssl: bool, mux: bool) -> CtxTag {
     }
 }
 
-// One impl over the const parameters, so that no caller spells the four concrete types.
-impl<const SSL: bool, const MUX: bool> CtxKind for RequestContext<SSL, MUX> {
-    const TAG: CtxTag = ctx_tag_for(SSL, MUX);
-}
-
 impl AnyRequestContext {
-    pub(crate) fn init<T: CtxKind>(request_ctx: *const T) -> Self {
+    pub(crate) fn init<const SSL: bool, const MUX: bool>(
+        request_ctx: *const RequestContext<SSL, MUX>,
+    ) -> Self {
         Self {
-            tag: T::TAG,
+            tag: const { ctx_tag_for(SSL, MUX) },
             ptr: request_ctx as *mut (),
         }
     }
@@ -127,12 +119,15 @@ macro_rules! dispatch {
     }};
 }
 
-impl AnyRequestContextRef {
-    pub(super) fn new(ctx: AnyRequestContext) -> Self {
-        dispatch!(ctx, (), |ctx| ctx.ref_());
-        Self(ctx)
+impl<const SSL: bool, const MUX: bool> From<RefPtr<RequestContext<SSL, MUX>>>
+    for AnyRequestContextRef
+{
+    fn from(ctx: RefPtr<RequestContext<SSL, MUX>>) -> Self {
+        Self(AnyRequestContext::init(ctx.into_raw()))
     }
+}
 
+impl AnyRequestContextRef {
     #[inline(never)]
     pub(crate) fn do_render_with_body(self, value: &mut body::Value) {
         bun_removable_features::removable_definition!(Serve, Self::do_render_with_body);
@@ -149,7 +144,8 @@ impl core::ops::Deref for AnyRequestContextRef {
 
 impl Drop for AnyRequestContextRef {
     fn drop(&mut self) {
-        dispatch!(self.0, (), |ctx| ctx.deref())
+        // SAFETY: `self` owns the ref that `from` was given.
+        unsafe { dispatch!(self.0, (), ptr | T, ptr | drop(RefPtr::<T>::from_raw(ptr))) }
     }
 }
 
@@ -168,9 +164,11 @@ impl AnyRequestContext {
         dispatch!(self, 0, |ctx| ctx.memory_cost())
     }
 
-    pub fn get<T: CtxKind>(self) -> Option<*mut T> {
-        if self.tag == T::TAG {
-            Some(self.ptr.cast::<T>())
+    pub(crate) fn get<const SSL: bool, const MUX: bool>(
+        self,
+    ) -> Option<*mut RequestContext<SSL, MUX>> {
+        if self.tag == const { ctx_tag_for(SSL, MUX) } {
+            Some(self.ptr.cast())
         } else {
             None
         }

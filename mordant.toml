@@ -137,8 +137,8 @@ reentry-points = [
     "!bun_http::**", "!bun_event_loop::MiniEventLoop::**",
     # These share a `dyn` field or a dispatch table with callers that do run script.
     "!bun_format::**", "!bun_install::git_runner::**", "!Region::work_off", "!TemplateDisplay::fmt",
-    # The last release can come from a finalizer, so a destructor must not run script.
-    "!RefCount::deref*", "!ThreadSafeRefCount::deref*", "!CellRefCounted::deref*",
+    # The last release can come from a finalizer, so these must not run script.
+    "!RefCounted::destroy_box", "!H2FrameParser::destroy", "!ThreadSafeRefCount::deref*",
     # A task is released unrun only once its VM has stopped running script.
     "!EventLoop::release_task_unrun",
     # It makes the renderer that it runs.
@@ -168,7 +168,7 @@ acquire-fns = [
 # What closes a descriptor, gives a reference back, or hands it to a value with a destructor.
 release-fns = [
     "FdExt::close*", "posix_impl::close", "windows_impl::close", "Closer::close", "CloseHandle", "NtClose", "closesocket",
-    "safe_libc::close", "RefCount::deref", "ThreadSafeRefCount::deref", "CellRefCounted::deref", "AnyRefCounted::rc_deref",
+    "safe_libc::close", "RefCount::deref", "ThreadSafeRefCount::deref", "AnyRefCounted::rc_deref",
     "RefPtr::from_raw",
 ]
 # System calls, but for the ones that keep a pointer for later.

@@ -6,7 +6,7 @@ use crate::webcore::jsc::bindgen::{JsLocal, JsScope, JsWrapper};
 use crate::webcore::jsc::{self as jsc, JSGlobalObject, JSValue, JsResult};
 // `bun_jsc` not yet a dep; alias to local shim so `bun_jsc::Strong` etc. resolve.
 use crate::webcore::jsc as bun_jsc;
-use bun_ptr::{BackRef, RefPtr};
+use bun_ptr::{BackRef, RefCount, RefPtr};
 use bun_sys as syscall;
 
 use crate::webcore::blob::BodyFacts;
@@ -830,12 +830,12 @@ pub trait SourceContext: Sized {
     }
 }
 
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub struct NewSource<C: SourceContext> {
     pub context: C,
     pub cancelled: Cell<bool>,
     /// The JS wrapper owns one ref. Every other ref is a [`NativeRef`].
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     /// Upstream producer to notify on cancel/drain/consumer-attach. Replaces
     /// the per-signal fn-ptr + ctx-ptr pairs with one typed handle.
     pub producer: Cell<streams::SourceHandle>,
@@ -879,7 +879,7 @@ impl<C: SourceContext> NewSource<C> {
         RefPtr::new(Self {
             context,
             cancelled: Cell::new(false),
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             producer: Cell::new(streams::SourceHandle::None),
             global_this: Cell::new(global.into()),
             this_jsvalue: jsc::JsRef::empty(),

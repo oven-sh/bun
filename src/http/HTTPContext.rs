@@ -16,7 +16,7 @@ use bun_boringssl::ssl_ctx_setup;
 use bun_boringssl_sys::OwnedSslCtx;
 use bun_collections::{HiveArray, TaggedPtrUnion};
 use bun_core::{Timespec, strings};
-use bun_ptr::{AliasableBox, RefPtr};
+use bun_ptr::{AliasableBox, RefCount, RefPtr};
 use bun_uws as uws;
 use bun_uws::vtable::SocketWithExt;
 
@@ -28,8 +28,8 @@ pub(crate) const MAX_KEEPALIVE_HOSTNAME: usize = 128;
 
 /// The const-generic `SSL` is load-bearing for monomorphization (gates hot
 /// inner-loop branches); do not demote to a runtime bool.
-#[derive(bun_ptr::CellRefCounted)]
-#[ref_count(destroy = Self::destroy_between_ticks)]
+#[derive(bun_ptr::RefCounted)]
+#[ref_count(destroy_box = Self::destroy_between_ticks)]
 pub struct HTTPContext<const SSL: bool> {
     /// Heap-allocated custom-SSL contexts only. The cache entry in
     /// custom_ssl_context_map holds 1; each in-flight HTTPClient that set
@@ -38,23 +38,23 @@ pub struct HTTPContext<const SSL: bool> {
     /// so deinit() never runs while a request is mid-flight. The last deref
     /// does not run it in place either, see `destroy_between_ticks`. The global
     /// http_context/https_context start at 1 and are never deref'd.
-    pub(crate) ref_count: Cell<u32>,
-    pub(crate) pending_sockets: LazyPool<SSL, POOL_SIZE>,
-    pub(crate) pending_unix_sockets: LazyPool<SSL, UNIX_POOL_SIZE>,
+    ref_count: RefCount<Self>,
+    pending_sockets: LazyPool<SSL, POOL_SIZE>,
+    pending_unix_sockets: LazyPool<SSL, UNIX_POOL_SIZE>,
     /// Incremented per park; the lowest value in a full pool is evicted.
-    pub(crate) park_seq: u64,
+    park_seq: u64,
     /// Embedded sweep/iteration list-head for every socket this context
     /// owns (active clients + pooled keepalive). Address-stable: this
     /// struct is either a `http_thread.{http,https}_context` static or a
     /// `bun.default_allocator.create()` for custom-SSL entries.
-    pub(crate) group: uws::SocketGroup,
+    group: uws::SocketGroup,
     /// Built from this context's SSLConfig (or the default `request_cert=1`
     /// opts). Only meaningful when `SSL`.
     pub(crate) secure: Option<OwnedSslCtx>,
     /// HTTP/2 sessions with at least one active stream or an unanswered
     /// liveness PING, available for concurrent attachment if `hasHeadroom()`.
     /// Each entry holds a ref.
-    pub(crate) active_h2_sessions: Vec<RefPtr<h2::ClientSession>>,
+    active_h2_sessions: Vec<RefPtr<h2::ClientSession>>,
     /// HTTPClients whose fresh TLS connect is in flight and whose request
     /// is h2-capable. Subsequent h2-capable requests to the same origin
     /// coalesce onto the first one's session once ALPN resolves rather
@@ -69,12 +69,10 @@ pub struct HTTPContext<const SSL: bool> {
 }
 
 /// Keep-alive pool storage, allocated on the first park.
-pub(crate) struct LazyPool<const SSL: bool, const N: usize>(
-    Option<Box<HiveArray<PooledSocket<SSL>, N>>>,
-);
+struct LazyPool<const SSL: bool, const N: usize>(Option<Box<HiveArray<PooledSocket<SSL>, N>>>);
 
 impl<const SSL: bool, const N: usize> LazyPool<SSL, N> {
-    pub(crate) const fn new() -> Self {
+    const fn new() -> Self {
         Self(None)
     }
 
@@ -305,6 +303,20 @@ impl<const SSL: bool> HTTPContext<SSL> {
     } else {
         uws::SocketKind::HttpClient
     };
+
+    pub(crate) fn new() -> Self {
+        Self {
+            ref_count: RefCount::init(),
+            pending_sockets: LazyPool::new(),
+            pending_unix_sockets: LazyPool::new(),
+            park_seq: 0,
+            group: uws::SocketGroup::default(),
+            secure: None,
+            active_h2_sessions: Vec::new(),
+            pending_h2_connects: Vec::new(),
+            session_cache: crate::session_cache::SessionCache::new(),
+        }
+    }
 
     fn mark_tagged_socket_as_dead(socket: HTTPSocket<SSL>, tagged: ActiveSocket<SSL>) {
         if let Some(pooled) = tagged.get::<PooledSocket<SSL>>() {
@@ -1194,11 +1206,10 @@ impl<const SSL: bool> HTTPContext<SSL> {
     /// and uSockets reads `s->group` (the `group` field here) again when such
     /// a callback returns. So the HTTP thread frees the context between two
     /// loop ticks, whoever held the last ref.
-    fn destroy_between_ticks(this: *mut Self) {
-        // The two global contexts are never deref'd.
-        debug_assert!(SSL);
-        let this =
-            NonNull::new(this.cast::<HTTPContext<true>>()).expect("deref passes a live context");
+    fn destroy_between_ticks(this: AliasableBox<Self>) {
+        const { assert!(SSL) };
+        // SAFETY: the same allocation, and `Self` is `HTTPContext<true>`.
+        let this = unsafe { AliasableBox::from_non_null(this.into_non_null().cast()) };
         crate::http_thread().dead_ssl_contexts.push(this);
     }
 }

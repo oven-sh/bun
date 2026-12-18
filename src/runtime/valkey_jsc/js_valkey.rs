@@ -265,7 +265,7 @@ pub(crate) struct JSValkeyClient {
 
     pub(crate) timer: RefCountedTimer<RefPtr<JSValkeyClient>>,
     pub(crate) reconnect_timer: RefCountedTimer<Hold>,
-    pub(crate) ref_count: bun_ptr::RefCount<JSValkeyClient>,
+    ref_count: bun_ptr::RefCount<JSValkeyClient>,
     /// The context whose script created the client: every dial, the retries
     /// its own timer starts included, joins that context's sockets.
     context: bun_jsc::ContextId,

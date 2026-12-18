@@ -8,7 +8,8 @@ use bun_http_types::Method::Method;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{JsCell, JsClass as _, WrapperGuard};
 use bun_ptr::{
-    AliasableBox, AnyRefCounted, CellExt as _, OptionCellExt as _, RefPtr, VecCellExt as _,
+    AliasableBox, AnyRefCounted, CellExt as _, OptionCellExt as _, RefCount, RefCounted, RefPtr,
+    RefPtrCellExt as _, VecCellExt as _,
 };
 use bun_uws::{self as uws, WebSocketUpgradeContext};
 
@@ -103,10 +104,11 @@ pub(crate) struct RequestContext<const SSL_ENABLED: bool, const MUX: bool> {
     /// Roots the Response of `handle_resolve`, and any whose file or streaming body is sent after the handler returns.
     pub(crate) response_root: bun_jsc::strong::Optional,
     root: Cell<*mut Self>,
-    pub(crate) ref_count: Cell<u8>,
-    pub(crate) pin_count: Cell<u8>,
-    /// The [`Dispatch`]es on the stack.
-    dispatch_count: Cell<u8>,
+    ref_count: RefCount<Self>,
+    /// The [`RequestContextRef`]s on the stack. uWS does not re-enter a handler, so they nest a few deep.
+    pin_count: Cell<u8>,
+    /// The [`DispatchGuard`]s on the stack. Each handler of a request runs once, so they nest a few deep.
+    dispatch_depth: Cell<u8>,
 
     /// Weak: for plain Blob/InternalBlob bodies the Response JSValue is
     /// not protected (hot path), so GC may finalize it while we're parked
@@ -177,7 +179,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
     #[inline]
     pub(crate) fn is_async(&self) -> bool {
-        self.dispatch_count.get() == 0
+        self.dispatch_depth.get() == 0
+    }
+
+    #[inline]
+    fn has_no_refs(&self) -> bool {
+        self.ref_count.get() == 0
     }
 
     /// The context of the script that made the server, for what answering the request starts.
@@ -209,7 +216,7 @@ use std::io::Write as _;
 
 /// A ref on a [`RequestContext`] for the frame of a callback.
 ///
-/// Every uWS handler that can reach a `deref()` constructs one of these from its raw entry
+/// A uWS handler that uses the context after it releases a ref constructs one of these from its raw entry
 /// pointer as the first statement: the guard's ref keeps the pooled context
 /// alive for the whole frame even if the body drops the base ref, and the
 /// actual pool release happens here at drop.
@@ -240,14 +247,14 @@ impl<const SSL: bool, const MUX: bool> Drop for RequestContextRef<SSL, MUX> {
     }
 }
 
-/// A handler's frame. A context that completes under it keeps its pool slot until this drops.
-pub(crate) struct Dispatch<const SSL: bool, const MUX: bool>(
+/// The frame of a handler or of `destroy`. The pool slot is not released before this drops.
+pub(crate) struct DispatchGuard<const SSL: bool, const MUX: bool>(
     bun_ptr::BackRef<RequestContext<SSL, MUX>>,
 );
 
-impl<const SSL: bool, const MUX: bool> Dispatch<SSL, MUX> {
-    pub(crate) fn new(ctx: &RequestContext<SSL, MUX>) -> Self {
-        ctx.dispatch_count.update(|count| count + 1);
+impl<const SSL: bool, const MUX: bool> DispatchGuard<SSL, MUX> {
+    pub(super) fn new(ctx: &RequestContext<SSL, MUX>) -> Self {
+        ctx.dispatch_depth.update(|depth| depth + 1);
         Self(bun_ptr::BackRef::new(ctx))
     }
 
@@ -256,7 +263,7 @@ impl<const SSL: bool, const MUX: bool> Dispatch<SSL, MUX> {
     }
 }
 
-impl<const SSL: bool, const MUX: bool> core::ops::Deref for Dispatch<SSL, MUX> {
+impl<const SSL: bool, const MUX: bool> core::ops::Deref for DispatchGuard<SSL, MUX> {
     type Target = RequestContext<SSL, MUX>;
 
     fn deref(&self) -> &Self::Target {
@@ -264,27 +271,29 @@ impl<const SSL: bool, const MUX: bool> core::ops::Deref for Dispatch<SSL, MUX> {
     }
 }
 
-impl<const SSL: bool, const MUX: bool> Drop for Dispatch<SSL, MUX> {
+impl<const SSL: bool, const MUX: bool> Drop for DispatchGuard<SSL, MUX> {
     fn drop(&mut self) {
-        self.dispatch_count.update(|count| count - 1);
-        if self.flags.has_marked_complete() {
-            self.deinit();
+        if self.has_no_refs() {
+            self.end_request_streaming_and_drain();
+            if self.dispatch_depth.get() == 1 {
+                // SAFETY: no ref and no other `DispatchGuard` is left.
+                return unsafe { self.deinit() };
+            }
         }
+        self.dispatch_depth.update(|depth| depth - 1);
     }
 }
 
-impl<const SSL: bool, const MUX: bool> AnyRefCounted for RequestContext<SSL, MUX> {
-    unsafe fn rc_ref(this: *mut Self) {
+// SAFETY: `get_ref_count` projects to one field. Only `create` makes a value, in a slot that `deinit` releases.
+unsafe impl<const SSL: bool, const MUX: bool> RefCounted for RequestContext<SSL, MUX> {
+    unsafe fn get_ref_count(this: *mut Self) -> *mut RefCount<Self> {
         // SAFETY: caller contract.
-        unsafe { (*this).ref_() }
+        unsafe { &raw mut (*this).ref_count }
     }
-    unsafe fn rc_deref(this: *mut Self) {
+    unsafe fn destroy(this: *mut Self) {
         // SAFETY: caller contract.
-        unsafe { (*this).deref() }
-    }
-    unsafe fn rc_has_one_ref(this: *const Self) -> bool {
-        // SAFETY: caller contract.
-        unsafe { (*this).ref_count.get() == 1 }
+        let dispatch = DispatchGuard::new(unsafe { &*this });
+        dispatch.finalize_without_deinit();
     }
 }
 
@@ -585,17 +594,17 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             Self::discard_response_body(global_this, result);
             return;
         };
-        let resp_held = self.resp.get().is_some();
         match promise.status() {
             // Only while `resp` is held: the `on_abort` that follows then reclaims the cell.
-            jsc::PromiseStatus::Pending if resp_held => {
-                let cell = self.create_promise_cell(global_this);
-                result.then_with_value(global_this, cell, Self::ON_RESOLVE, Self::ON_REJECT);
+            jsc::PromiseStatus::Pending => {
+                self.then_with_promise_cell(result, global_this, Self::ON_RESOLVE, Self::ON_REJECT);
             }
             // A subscribed promise that rejects later is dropped. Drop this one the same way.
-            jsc::PromiseStatus::Rejected if resp_held => promise.set_handled(global_this.vm()),
+            jsc::PromiseStatus::Rejected if self.resp.get().is_some() => {
+                promise.set_handled(global_this.vm());
+            }
             // Nothing subscribes, so a rejection stays unhandled and reaches `unhandledRejection`.
-            jsc::PromiseStatus::Pending | jsc::PromiseStatus::Rejected => {}
+            jsc::PromiseStatus::Rejected => {}
             jsc::PromiseStatus::Fulfilled => {
                 Self::discard_response_body(global_this, promise.result(global_this.vm()));
             }
@@ -668,8 +677,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     }
 
     #[inline]
-    fn unpinned_ref_count(&self) -> u8 {
-        self.ref_count.get() - self.pin_count.get()
+    fn unpinned_ref_count(&self) -> u32 {
+        self.ref_count.get() - u32::from(self.pin_count.get())
     }
 
     fn should_render_missing(&self) -> bool {
@@ -677,13 +686,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // To allow this all the conditions above should be true:
         // 1 - still has a response (not detached, socket still open)
         // 2 - not aborted
-        // 3 - not marked completed
         // 4 - not marked pending
         // 5 - is the only reference of the context
         // 6 - is not waiting for request body
         // 7 - did not call sendfile
         ctx_log!(
-            "RequestContext(0x{:x}).shouldRenderMissing {} {} {} {} {} {} {}",
+            "RequestContext(0x{:x}).shouldRenderMissing {} {} {} {} {} {}",
             std::ptr::from_ref(self) as usize,
             if self.resp.get().is_some() {
                 "has response"
@@ -694,11 +702,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 "aborted"
             } else {
                 "not aborted"
-            },
-            if self.flags.has_marked_complete() {
-                "marked complete"
-            } else {
-                "not marked complete"
             },
             if self.flags.has_marked_pending() {
                 "marked pending"
@@ -723,7 +726,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         );
         self.resp.get().is_some_and(|resp| !resp.is_closed())
             && !self.flags.aborted()
-            && !self.flags.has_marked_complete()
             && !self.flags.has_marked_pending()
             && self.unpinned_ref_count() == 1
             && !self.flags.is_waiting_for_request_body()
@@ -745,18 +747,10 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         true
     }
 
-    fn deinit(&self) {
-        ctx_log!("deinit");
+    /// SAFETY: no ref is left, and the caller is the drop of the last `DispatchGuard`.
+    unsafe fn deinit(&self) {
         debug_assert!(self.resp.get().is_none());
         debug_assert_eq!(self.ref_count.get(), 0);
-        self.end_request_streaming_and_drain();
-        self.flags.set_has_marked_complete(true);
-
-        if !self.is_async() {
-            ctx_log!("deferred deinit <d> ({:p})<r>", self);
-            return;
-        }
-
         ctx_log!("deinit<d> ({:p})<r>", self);
         debug_assert!(self.flags.has_finalized());
 
@@ -771,47 +765,40 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
         // Taken out to drop last: it can free the dev server, which `deferred_request` points into.
         if let Some(server) = self.server.take() {
-            server.release_request_context(self.as_ctx_ptr());
+            // SAFETY: the slot of `create`; fn contract.
+            unsafe { server.release_request_context(self.as_ctx_ptr()) };
         }
     }
 
-    pub(crate) fn deref(&self) {
-        let ref_count = self.ref_count.get();
-        stream_log!("deref {} -> {}", ref_count, ref_count - 1);
-        debug_assert!(ref_count > 0);
-        self.ref_count.set(ref_count - 1);
-        if ref_count == 1 {
-            self.finalize_without_deinit();
-            self.deinit();
-        }
-    }
-
-    pub(crate) fn ref_(&self) {
-        let ref_count = self.ref_count.get();
-        stream_log!("ref {} -> {}", ref_count, ref_count + 1);
-        self.ref_count.set(ref_count + 1);
-    }
-
-    pub(super) fn ref_guard(&self) -> RefPtr<Self> {
-        // SAFETY: `self` is the live pool slot.
-        unsafe { RefPtr::init_ref(self.as_ctx_ptr()) }
+    /// `None` once the response is detached.
+    pub(super) fn try_ref_guard(&self) -> Option<RefPtr<Self>> {
+        self.resp.base_ref.cloned()
     }
 
     /// Takes one ref as the cell's claim on this context and remembers the
     /// cell in `promise_cell`. The settle reactions (`take()` + a field
     /// clear), `on_abort`, or the cell's destructor release the claim.
-    fn create_promise_cell(&self, global: &JSGlobalObject) -> JSValue {
+    /// Does nothing once the response is detached.
+    fn then_with_promise_cell(
+        &self,
+        promise: JSValue,
+        global: &JSGlobalObject,
+        resolve: bun_jsc::JSHostFn,
+        reject: bun_jsc::JSHostFn,
+    ) {
+        let Some(claim) = self.try_ref_guard() else {
+            return;
+        };
         debug_assert!(self.promise_cell.get().is_empty());
-        let claim = self.ref_guard();
         // `server.upgrade()` reclaims the cell while the handler is still running. If the handler
         // rejects after that, `on_reject` reports the error through this.
         let held = match self.upgrade_context.get() {
             UpgradeState::Pending(_) => self.server_js_for_error_handler(),
             UpgradeState::None | UpgradeState::Upgraded => JSValue::ZERO,
         };
-        let cell = native_promise_context::create(global, claim, held);
+        let cell = native_promise_context::create(global, claim.into(), held);
         self.promise_cell.set(cell);
-        cell
+        promise.then_with_value(global, cell, resolve, reject); // TODO: properly propagate exception upwards
     }
 
     /// Called from the cell's destructor (GC sweep) when the claim was never
@@ -833,8 +820,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         if cell.is_empty() {
             return;
         }
-        // SAFETY: from `create_promise_cell`; the field is cleared when the cell is collected.
-        let claim = unsafe { native_promise_context::take::<Self>(cell) };
+        // SAFETY: from `then_with_promise_cell`; the field is cleared when the cell is collected.
+        let claim = unsafe { native_promise_context::take::<SSL_ENABLED, MUX>(cell) };
         if claim.is_some() && !self.did_upgrade_web_socket() {
             native_promise_context::take_held(cell);
         }
@@ -923,9 +910,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         }
 
         if !has_responded {
-            let _dispatch = Dispatch::new(self);
+            let _dispatch = DispatchGuard::new(self);
             self.run_error_handler(value);
-            if self.flags.has_marked_complete() {
+            if self.has_no_refs() {
                 return;
             }
         }
@@ -1228,12 +1215,10 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         req: uws::AnyRequest<'_>,
         resp: uws::AnyResponse,
         method: Method,
-    ) -> Dispatch<SSL_ENABLED, MUX> {
+    ) -> DispatchGuard<SSL_ENABLED, MUX> {
         let range = RangeRequest::raw_from_request(&req);
         let if_range = RangeRequest::if_range_from_request(&req, range);
         let root = slot.addr().as_ptr();
-        // SAFETY: adopts the initial ref of the value written below. `from_raw` does not read the slot.
-        let base_ref = unsafe { RefPtr::from_raw(root) };
         let flags = Flags::default();
         flags.set_is_development(server.development.is_development());
         // SAFETY: unchecked invariant of this type: code that ends, aborts or upgrades the response must clear the
@@ -1244,7 +1229,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             root: Cell::new(root),
             resp: AttachedResponse {
                 resp: uws::ResponseCell::new(resp),
-                base_ref: Cell::new(Some(base_ref)),
+                base_ref: Cell::new(None),
             },
             req: Cell::new(match req {
                 uws::AnyRequest::H1(req) => Some(req.into()),
@@ -1260,9 +1245,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             flags,
             upgrade_context: Cell::new(UpgradeState::None),
             response_root: Default::default(),
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             pin_count: Cell::new(0),
-            dispatch_count: Cell::new(1),
+            dispatch_depth: Cell::new(1),
             response_weakref: response::WeakRef::EMPTY,
             blob: JsCell::new(AnyBlob::Blob(Blob::default())),
             sendfile: Cell::new(SendfileContext::default()),
@@ -1281,8 +1266,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         });
 
         ctx_log!("create<d> ({:p})<r>", this.as_ptr());
-        // SAFETY: `this` was just initialized. `deinit` does not release its slot while `dispatch_count` is nonzero.
-        Dispatch(unsafe { bun_ptr::BackRef::from_raw(this.as_ptr()) })
+        // SAFETY: `this` was just initialized, with one ref and a `dispatch_depth` that counts this guard.
+        unsafe {
+            let base_ref = RefPtr::from_raw(this.as_ptr());
+            this.as_ref().resp.base_ref.set(Some(base_ref));
+            DispatchGuard(bun_ptr::BackRef::from_raw(this.as_ptr()))
+        }
     }
 
     fn on_close(this: *mut Self, resp: uws::AnyResponse) {
@@ -1830,6 +1819,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
     /// Sends the head after the pending microtasks ran, so a body that ends in them keeps `Content-Length`.
     fn defer_head_commit(&self) {
+        let Some(task_ref) = self.try_ref_guard() else {
+            return;
+        };
         let ctx = NonNull::new(self.as_ctx_ptr().cast::<c_void>());
         let already_posted = self
             .server()
@@ -1839,7 +1831,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             .post_task(ctx, Self::on_deferred_head_commit);
         if !already_posted {
             // Released by the task.
-            self.ref_();
+            let _ = task_ref.into_raw();
         }
     }
 
@@ -2013,13 +2005,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                             readable: readable_stream::Strong::init(*stream, global_this),
                             ..Body::PendingValue::new(global_this)
                         });
-                        let cell = this.create_promise_cell(global_this);
-                        effective_result.then_with_value(
+                        this.then_with_promise_cell(
+                            effective_result,
                             global_this,
-                            cell,
                             Self::ON_RESOLVE_STREAM,
                             Self::ON_REJECT_STREAM,
-                        ); // TODO: properly propagate exception upwards
+                        );
                         // the response_stream should be GC'd
                     }
                     jsc::PromiseResult::Fulfilled(_) => {
@@ -2315,13 +2306,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
     /// Ends `dispatch` with what the handler returned. `Some`: the request goes on asynchronously.
     pub(crate) fn respond(
-        dispatch: Dispatch<SSL_ENABLED, MUX>,
+        dispatch: DispatchGuard<SSL_ENABLED, MUX>,
         server: &NewServer<SSL_ENABLED>,
         request_value: JSValue,
         response_value: JSValue,
     ) -> Option<bun_ptr::BackRef<Self>> {
         dispatch.on_response(server, request_value, response_value);
-        if dispatch.flags.has_marked_complete() {
+        if dispatch.has_no_refs() {
             return None;
         }
         let ctx = dispatch.0;
@@ -2415,13 +2406,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             // If we immediately have the value available, we can skip the extra event loop tick
             match promise.unwrap(vm.global().vm(), jsc::PromiseUnwrapMode::MarkHandled) {
                 jsc::PromiseResult::Pending => {
-                    let cell = ctx.create_promise_cell(this.global_this());
-                    response_value.then_with_value(
+                    ctx.then_with_promise_cell(
+                        response_value,
                         this.global_this(),
-                        cell,
                         Self::ON_RESOLVE,
                         Self::ON_REJECT,
-                    ); // TODO: properly propagate exception upwards
+                    );
                     return;
                 }
                 jsc::PromiseResult::Fulfilled(fulfilled_value) => {
@@ -2495,11 +2485,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 {
                     stream_log!("handleResolveStream: waiting for pending flush");
                     debug_assert!(self.server.is_some());
-                    let global_this = self.server().global_this();
-                    let cell = self.create_promise_cell(global_this);
-                    flush.then_with_value(
-                        global_this,
-                        cell,
+                    self.then_with_promise_cell(
+                        flush,
+                        self.server().global_this(),
                         Self::ON_RESOLVE_STREAM,
                         Self::ON_REJECT_STREAM,
                     );
@@ -2898,10 +2886,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 }
 
                 // No stream and no other consumer: wait for `Value::resolve`.
+                let Some(ctx) = this.try_ref_guard() else {
+                    return;
+                };
                 this.flags.set_has_marked_pending(true);
-                let ctx = AnyRequestContextRef::new(AnyRequestContext::init(this.as_ctx_ptr()));
                 lock.set_on_receive_value(Body::OnReceiveValue::RenderResponse(
-                    ctx,
+                    ctx.into(),
                     AnyRequestContextRef::do_render_with_body,
                 ));
 
@@ -3336,13 +3326,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             jsc::PromiseResult::Pending => {
                 let error = bun_jsc::strong::Optional::create(value, server.global_this());
                 ctx.deferred_error.set(Some((error, status)));
-                let cell = ctx.create_promise_cell(server.global_this());
-                promise_js.then_with_value(
+                ctx.then_with_promise_cell(
+                    promise_js,
                     server.global_this(),
-                    cell,
                     Self::ON_RESOLVE,
                     Self::ON_REJECT,
-                ); // TODO: properly propagate exception upwards
+                );
             }
             jsc::PromiseResult::Fulfilled(fulfilled_value) => {
                 let Some(response) = Response::from_js(&fulfilled_value) else {
@@ -3609,7 +3598,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         debug_assert!(this.resp.get().is_some());
 
         this.flags.set_is_waiting_for_request_body(!last);
-        if this.is_aborted_or_ended() || this.flags.has_marked_complete() {
+        if this.is_aborted_or_ended() {
             return;
         }
         if !last && chunk.is_empty() {
@@ -4071,7 +4060,6 @@ pub(crate) struct SendfileContext {
 bitflags::bitflags! {
     #[derive(Default, Clone, Copy)]
     struct FlagsBits: u32 {
-        const HAS_MARKED_COMPLETE         = 1 << 0;
         const HAS_MARKED_PENDING          = 1 << 1;
         const HAS_ABORT_HANDLER           = 1 << 2;
         const HAS_SENDFILE_CTX            = 1 << 4;
@@ -4116,11 +4104,6 @@ macro_rules! flag_accessor {
 }
 
 impl Flags {
-    flag_accessor!(
-        has_marked_complete,
-        set_has_marked_complete,
-        HAS_MARKED_COMPLETE
-    );
     flag_accessor!(
         has_marked_pending,
         set_has_marked_pending,

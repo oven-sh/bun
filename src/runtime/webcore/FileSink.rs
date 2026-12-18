@@ -7,7 +7,7 @@ use bun_io::{
 };
 use bun_jsc::JsCell;
 use bun_jsc::bindgen::{JsLocal, JsScope};
-use bun_ptr::{OptionCellExt as _, RefPtr};
+use bun_ptr::{OptionCellExt as _, RefCount, RefPtr};
 use bun_sys::{self as sys, Fd};
 
 use crate::api::bun::process::Status as SpawnStatus;
@@ -27,9 +27,9 @@ bun_core::declare_scope!(FileSink, visible);
 // ───────────────────────────────────────────────────────────────────────────
 
 // Shared borrows only. A method may release every ref but the one its caller borrows from.
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub(crate) struct FileSink {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     pub(crate) writer: StreamingWriter,
     /// Held while a write is in flight.
     #[cfg(windows)]
@@ -78,7 +78,7 @@ pub(crate) struct FileSink {
 }
 
 // `bun.ptr.RefCount(FileSink, "ref_count", deinit, .{})` — intrusive single-thread
-// refcount derived via #[derive(CellRefCounted)] above. `*FileSink` crosses FFI
+// refcount derived via #[derive(RefCounted)] above. `*FileSink` crosses FFI
 // (JSSink wrapper, `@fieldParentPtr`, `b.promisePtr`), so this stays intrusive
 // rather than `Rc<T>`.
 
@@ -488,7 +488,8 @@ impl FileSink {
     }
 
     pub(crate) fn ref_guard(&self) -> RefPtr<FileSink> {
-        // SAFETY: the writer's owner is the allocation that holds `self`.
+        // SAFETY: only `init` makes a value, inside `RefPtr::new`, and sets the writer's owner to that allocation.
+        // `Drop` does not call this.
         unsafe { RefPtr::init_ref(self.writer.owner().ptr().cast()) }
     }
 
@@ -1262,7 +1263,7 @@ impl FileSink {
     fn new(event_loop_handle: EventLoopHandle, fd: Fd) -> FileSink {
         LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
         FileSink {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             writer: StreamingWriter::default(),
             #[cfg(windows)]
             inflight_write_ref: Cell::new(None),

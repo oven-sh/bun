@@ -1,5 +1,5 @@
 use bun_collections::StringHashMap;
-use bun_ptr::{AnyRefCounted, CellRefCounted, RefPtr};
+use bun_ptr::{AnyRefCounted, RefPtr};
 
 /// By query text. A text has one statement for each set of parameter types it ran with.
 pub(crate) struct StatementCache<S: AnyRefCounted> {
@@ -19,7 +19,7 @@ impl<S: AnyRefCounted> Default for StatementCache<S> {
     }
 }
 
-impl<S: AnyRefCounted + CellRefCounted> StatementCache<S> {
+impl<S: AnyRefCounted> StatementCache<S> {
     pub(crate) fn find(&mut self, query: &[u8], accepts: impl Fn(&S) -> bool) -> Option<RefPtr<S>> {
         let (statement, last_used) = self
             .statements
@@ -64,7 +64,7 @@ impl<S: AnyRefCounted + CellRefCounted> StatementCache<S> {
             .statements
             .values()
             .flatten()
-            .filter(|(statement, _)| statement.ref_count().get() == 1)
+            .filter(|(statement, _)| statement.has_one_ref())
             .min_by_key(|(_, last_used)| *last_used)?;
         let oldest = oldest.clone();
         self.remove(&oldest)

@@ -4,7 +4,7 @@ use core::fmt;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use bun_collections::{BoundedArray, MultiArrayList};
+use bun_collections::{BoundedArray, HashMap, IdentityContext, MultiArrayList};
 use bun_core::{feature_flags, output as Output, strings, zstr};
 use bun_errno::SystemErrno;
 use bun_sys::{self as sys, CloseOnDrop, File};
@@ -100,6 +100,8 @@ impl Drop for OwnedWatcher {
 
 pub(crate) struct State {
     pub(crate) watchlist: WatchList,
+    /// Where `watchlist` has the item with a hash.
+    indices: HashMap<HashType, WatchItemIndex, IdentityContext<HashType>>,
     evictions: Evictions,
     /// `Some` until `thread_main` takes it.
     thread: Option<Box<WatcherThread>>,
@@ -217,18 +219,22 @@ impl Watcher {
         }
         // An idle bundler worker can hold the last `Arc`.
         if !self.running.load() {
-            self.state.lock().watchlist.drop_elements();
+            self.state.lock().clear();
         }
 
         Output::flush();
     }
 
     fn flush_evictions(&self, state: &mut State) {
-        let evictions = &mut state.evictions;
+        let State {
+            watchlist,
+            indices,
+            evictions,
+            ..
+        } = state;
         if evictions.is_empty() {
             return;
         }
-        let watchlist = &mut state.watchlist;
 
         // swapRemove messes up the order
         // But, it only messes up the order if any elements in the list appear after the item being removed
@@ -241,7 +247,12 @@ impl Watcher {
             if item == last_item || watchlist.len() <= item as usize {
                 continue;
             }
-            drop(watchlist.swap_remove(item as usize));
+            let removed = watchlist.swap_remove(item as usize);
+            indices.remove(&removed.hash);
+            drop(removed);
+            if let Some(&moved) = watchlist.items_hash().get(item as usize) {
+                indices.insert(moved, item);
+            }
 
             // swapRemove put a different entry at `item`, but its kqueue registration still
             // carries its old `udata` (= pre-swap index). Rewrite it so subsequent kevents
@@ -299,7 +310,7 @@ impl Watcher {
 
     fn append_file_assume_capacity<'a>(
         &self,
-        watchlist: &mut WatchList,
+        state: &mut State,
         file: Option<CloseOnDrop>,
         file_path: &'a [u8],
         to_static: fn(&'a [u8]) -> Cow<'static, [u8]>,
@@ -321,14 +332,14 @@ impl Watcher {
 
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         if let Some(file) = &file {
-            self.add_file_descriptor_to_kqueue_without_checks(file, watchlist.len());
+            self.add_file_descriptor_to_kqueue_without_checks(file, state.watchlist.len());
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let eventlist_index = self
             .platform
             .watch_path(&bun_paths::Path::from(file_path))?;
 
-        watchlist.append_assume_capacity(WatchItem {
+        state.append_assume_capacity(WatchItem {
             file_path: to_static(file_path),
             file,
             hash,
@@ -342,7 +353,7 @@ impl Watcher {
 
     fn append_directory_assume_capacity<'a>(
         &self,
-        watchlist: &mut WatchList,
+        state: &mut State,
         file_path: &'a [u8],
         to_static: fn(&'a [u8]) -> Cow<'static, [u8]>,
         hash: HashType,
@@ -369,7 +380,7 @@ impl Watcher {
             Self::get_hash(bun_paths::fs::PathName::init(file_path).dir_with_trailing_slash());
 
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-        self.add_file_descriptor_to_kqueue_without_checks(&dir, watchlist.len());
+        self.add_file_descriptor_to_kqueue_without_checks(&dir, state.watchlist.len());
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let eventlist_index = {
             let trimmed = if file_path.len() > 1 {
@@ -382,7 +393,7 @@ impl Watcher {
                 .map_err(|e| e.with_path(file_path))?
         };
 
-        watchlist.append_assume_capacity(WatchItem {
+        state.append_assume_capacity(WatchItem {
             file_path: to_static(file_path),
             file: Some(dir),
             hash,
@@ -391,14 +402,14 @@ impl Watcher {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             eventlist_index,
         });
-        Ok((watchlist.len() - 1) as WatchItemIndex)
+        Ok((state.watchlist.len() - 1) as WatchItemIndex)
     }
 
     // Below is platform-independent
 
     fn append_file<'a>(
         &self,
-        watchlist: &mut WatchList,
+        state: &mut State,
         file: Option<CloseOnDrop>,
         file_path: &'a [u8],
         to_static: fn(&'a [u8]) -> Cow<'static, [u8]>,
@@ -412,34 +423,22 @@ impl Watcher {
 
         let append_parent_dir = feature_flags::WATCH_DIRECTORIES
             && self.is_eligible_directory(parent_dir)
-            && index_of(watchlist, parent_dir_hash).is_none();
+            && state.index_of(parent_dir_hash).is_none();
         // Abort on OOM:
         // `MultiArrayList::ensure_unused_capacity` returns `Err(AllocError)` on
         // allocation failure (does NOT abort), so discarding it would let the
         // following `append_assume_capacity` write past capacity.
-        watchlist
+        (state.watchlist)
             .ensure_unused_capacity(1 + usize::from(append_parent_dir))
             .unwrap_or_else(|_| bun_core::out_of_memory());
 
         if append_parent_dir {
-            self.append_directory_assume_capacity(
-                watchlist,
-                parent_dir,
-                to_static,
-                parent_dir_hash,
-            )
-            .map_err(|err| err.with_path(parent_dir))?;
+            self.append_directory_assume_capacity(state, parent_dir, to_static, parent_dir_hash)
+                .map_err(|err| err.with_path(parent_dir))?;
         }
 
-        self.append_file_assume_capacity(
-            watchlist,
-            file,
-            file_path,
-            to_static,
-            hash,
-            parent_dir_hash,
-        )
-        .map_err(|err| err.with_path(file_path))?;
+        self.append_file_assume_capacity(state, file, file_path, to_static, hash, parent_dir_hash)
+            .map_err(|err| err.with_path(file_path))?;
 
         let cwd_len_with_slash = if self.cwd[self.cwd.len() - 1] == b'/' {
             self.cwd.len()
@@ -480,14 +479,14 @@ impl Watcher {
         to_static: fn(&'a [u8]) -> Cow<'static, [u8]>,
         hash: HashType,
     ) -> sys::Result<WatchItemIndex> {
-        let watchlist = &mut self.state.lock().watchlist;
-        if let Some(idx) = index_of(watchlist, hash) {
-            return Ok(idx as WatchItemIndex);
+        let state = &mut *self.state.lock();
+        if let Some(index) = state.index_of(hash) {
+            return Ok(index);
         }
-        watchlist
+        (state.watchlist)
             .ensure_unused_capacity(1)
             .unwrap_or_else(|_| bun_core::out_of_memory());
-        self.append_directory_assume_capacity(watchlist, file_path, to_static, hash)
+        self.append_directory_assume_capacity(state, file_path, to_static, hash)
     }
 
     /// Lazily watch a file by path (slow path).
@@ -510,7 +509,7 @@ impl Watcher {
         // Only open fd if we might need it
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         let file = {
-            if index_of(&self.state.lock().watchlist, hash).is_some() {
+            if self.state.lock().index_of(hash).is_some() {
                 return true;
             }
             match File::open(&bun_paths::Path::from(file_path), WATCH_OPEN_FLAGS, 0) {
@@ -554,15 +553,15 @@ impl Watcher {
         // Windows may refuse to put another file in the place of one that is open.
         let file = file.filter(|_| !WATCHES_BY_PATH);
         let file = file.map(CloseOnDrop::from);
-        let watchlist = &mut self.state.lock().watchlist;
+        let state = &mut *self.state.lock();
 
-        if let Some(index) = index_of(watchlist, hash) {
+        if let Some(index) = state.index_of(hash) {
             if feature_flags::ATOMIC_FILE_WATCHER {
                 // Upgrade a path-only entry (`add_file_by_path_slow` inserts
                 // fd-less, e.g. the `--hot` entrypoint) so `hot_reloader`'s
                 // directory-event recovery sees a valid fd. A valid stored fd
                 // is never replaced.
-                let stored = &mut watchlist.items_file_mut()[index];
+                let stored = &mut state.watchlist.items_file_mut()[index as usize];
                 if stored.is_none() {
                     *stored = file;
                 }
@@ -570,7 +569,7 @@ impl Watcher {
             return Ok(());
         }
 
-        self.append_file(watchlist, file, file_path, to_static, hash)
+        self.append_file(state, file, file_path, to_static, hash)
     }
 
     /// Queues `index` for the next `flush_evictions`.
@@ -596,9 +595,26 @@ impl State {
     fn new(thread: Box<WatcherThread>) -> Self {
         Self {
             watchlist: WatchList::default(),
+            indices: HashMap::new(),
             evictions: Evictions::new(),
             thread: Some(thread),
         }
+    }
+
+    fn index_of(&self, hash: HashType) -> Option<WatchItemIndex> {
+        self.indices.get(&hash).copied()
+    }
+
+    fn append_assume_capacity(&mut self, item: WatchItem) {
+        let index = self.watchlist.len() as WatchItemIndex;
+        self.indices.insert(item.hash, index);
+        self.watchlist.append_assume_capacity(item);
+        debug_assert_eq!(self.indices.len(), self.watchlist.len());
+    }
+
+    fn clear(&mut self) {
+        self.watchlist.drop_elements();
+        self.indices.clear();
     }
 }
 
@@ -614,11 +630,6 @@ fn watch_loop(this: &Watcher, thread: &mut WatcherThread) -> sys::Result<()> {
         platform::watch_loop_cycle(this, thread)?;
     }
     Ok(())
-}
-
-fn index_of(watchlist: &WatchList, hash: HashType) -> Option<usize> {
-    // From the end: a file is looked up again right after it was put on the list.
-    watchlist.items_hash().iter().rposition(|it| *it == hash)
 }
 
 fn copy_path(path: &[u8]) -> Cow<'static, [u8]> {

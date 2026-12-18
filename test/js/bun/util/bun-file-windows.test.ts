@@ -71,17 +71,18 @@ describe.skipIf(!isWindows)("Bun.file() reads", () => {
     using file = openFile(join(String(dir), "file"), "r");
     expect(readThreeBytes(file.fd)).toBe("012");
     expect(await Bun.file(file.fd).text()).toBe("0123456789");
+    expect(Buffer.concat(await Array.fromAsync(Bun.file(file.fd).stream())).toString()).toBe("0123456789");
     expect(await Bun.file(file.fd).slice(0, 4).text()).toBe("0123");
     expect(readThreeBytes(file.fd)).toBe("345");
   });
 
-  test("leaves the file position of an fd at the start of a slice", async () => {
+  test("preserves the file position of an fd when it reads a slice", async () => {
     using dir = tempDir("bun-file-slice-position", { file: "0123456789" });
     using file = openFile(join(String(dir), "file"), "r");
     expect(await Bun.file(file.fd).slice(5, 7).text()).toBe("56");
-    expect(readThreeBytes(file.fd)).toBe("567");
+    expect(readThreeBytes(file.fd)).toBe("012");
     expect(await Bun.file(file.fd).slice(50).text()).toBe("");
-    expect(readThreeBytes(file.fd)).toBe("");
+    expect(readThreeBytes(file.fd)).toBe("345");
   });
 
   test("read errors report code, syscall and path", async () => {

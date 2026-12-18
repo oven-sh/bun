@@ -1805,12 +1805,26 @@ describe("a stdin that stands in the middle of a file is read from there", () =>
       try {
         if (position > 0) readSync(fd, Buffer.alloc(position));
         await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdin: fd, stderr: "inherit" });
-        return await proc.stdout.text();
+        // The position is behind what was read, for whoever reads next.
+        return [await proc.stdout.text(), readSync(fd, Buffer.alloc(1))];
       } finally {
         closeSync(fd);
       }
     };
     const positions = [0, "first line\n".length, file.length];
-    expect(await Promise.all(positions.map(read))).toEqual(positions.map(position => file.slice(position)));
+    expect(await Promise.all(positions.map(read))).toEqual(positions.map(position => [file.slice(position), 0]));
+  });
+
+  test.skipIf(isWindows)("between two other programs in the shell", async () => {
+    using dir = tempDir("stdin-position", { "input.txt": file });
+    const script = `let size = 0; process.stdin.on("data", data => (size += data.length)).on("end", () => console.log(size))`;
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", `{ read line; "$0" -e '${script}'; wc -c; } < input.txt`, bunExe()],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "inherit",
+    });
+    const sizes = (await proc.stdout.text()).trim().split(/\s+/);
+    expect(sizes).toEqual([String(file.length - "first line\n".length), "0"]);
   });
 });

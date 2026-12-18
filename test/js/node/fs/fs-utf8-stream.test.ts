@@ -216,3 +216,55 @@ test("Utf8Stream.destroy() gives the callback of flush() an error if the data is
     expect(errors.map(error => error?.code)).toEqual(["ERR_INVALID_STATE"]);
   }
 });
+
+test.skipIf(isWindows).each([true, false])(
+  "Utf8Stream writes a character once if a full pipe takes a part of it, sync: %p",
+  async sync => {
+    using dir = tempDir("utf8-stream-cut", {});
+    const path = join(String(dir), "pipe");
+    mkfifo(path);
+    const { O_RDONLY, O_WRONLY, O_NONBLOCK } = fs.constants;
+    const reader = fs.openSync(path, O_RDONLY | O_NONBLOCK);
+    const fd = fs.openSync(path, O_WRONLY | O_NONBLOCK);
+    const received: Buffer[] = [];
+    const read = () => {
+      const chunk = Buffer.alloc(1 << 20);
+      try {
+        const size = fs.readSync(reader, chunk);
+        received.push(chunk.subarray(0, size));
+      } catch (error: any) {
+        if (error.code !== "EAGAIN") throw error;
+      }
+    };
+    // Reads when the pipe is full.
+    const retryEAGAIN = () => (read(), true);
+    const stream = new Utf8Stream({ fd, sync, retryEAGAIN });
+    await once(stream, "ready");
+    let given = "";
+    for (let i = 0; i < 8; i++) {
+      const text = "\u6f22".repeat(5000 + i) + i;
+      given += text;
+      stream.write(text);
+    }
+    stream.end();
+    await once(stream, "close");
+    read();
+    fs.closeSync(reader);
+    expect(Buffer.concat(received).equals(Buffer.from(given))).toBe(true);
+  },
+);
+
+test("Utf8Stream.reopen() with a flush() that waits and nothing to write, buffer", async () => {
+  using dir = tempDir("utf8-stream-reopen", {});
+  const dest = join(String(dir), "file");
+  const stream = new Utf8Stream({ dest, sync: true, minLength: 4096, contentMode: "buffer" });
+  (stream as any).write(Buffer.from("0123456789"));
+  const flushed = [Promise.withResolvers<unknown>(), Promise.withResolvers<unknown>()];
+  for (const { resolve } of flushed) stream.flush(resolve);
+  stream.reopen();
+  const closed = once(stream, "close");
+  stream.end();
+  await closed;
+  for (const { promise } of flushed) expect(await promise).toBeFalsy();
+  expect(fs.readFileSync(dest, "utf8")).toBe("0123456789");
+});

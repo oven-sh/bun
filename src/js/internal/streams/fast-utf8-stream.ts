@@ -123,6 +123,10 @@ class Utf8Stream extends EventEmitter {
   #maxWriteRetries = 0;
   #writeRetries = 0;
   #writingBuf: any = "";
+  // The bytes of the first character of `#writingBuf` and of `#bufs[0]` that a partial write has written already.
+  // Node.js hands a write function of `options.fs` the whole character again, so these stay 0 with one.
+  #writtenOfCharacter = 0;
+  #writtenOfQueuedCharacter = 0;
   #write: (data: string | Uint8Array) => boolean;
   #flush: (cb: FlushCallback | null) => void;
   #flushSync: () => void;
@@ -130,6 +134,7 @@ class Utf8Stream extends EventEmitter {
   #fsWriteSync: () => number;
   #fsWrite: () => void;
   #fs: StreamFs;
+  #hasOwnWrite: boolean;
 
   constructor(options = kNullPrototype) {
     validateObject(options, "options");
@@ -158,6 +163,7 @@ class Utf8Stream extends EventEmitter {
 
     validateObject(overrideFs, "options.fs");
     this.#fs = { ...lazyFs(), ...overrideFs };
+    this.#hasOwnWrite = overrideFs.write !== undefined || overrideFs.writeSync !== undefined;
     validateFunction(this.#fs.write, "options.fs.write");
     validateFunction(this.#fs.writeSync, "options.fs.writeSync");
     validateFunction(this.#fs.fsync, "options.fs.fsync");
@@ -222,12 +228,16 @@ class Utf8Stream extends EventEmitter {
       this.#flushSync = this.#flushSyncUtf8.bind(this);
       this.#actualWrite = this.#actualWriteUtf8.bind(this);
       this.#fsWriteSync = function fsWriteSyncUtf8(this: Utf8Stream) {
-        return this.#fs.writeSync(this.#fd, this.#writingBuf, "utf8");
+        return this.#writeTextSync(this.#writingBuf, this.#writtenOfCharacter);
       }.bind(this);
       this.#fsWrite = function fsWriteUtf8(this: Utf8Stream) {
         this.#writeInFlight = true;
         try {
-          this.#fs.write(this.#fd, this.#writingBuf, "utf8", boundWriteDone);
+          if (this.#writtenOfCharacter > 0) {
+            this.#fs.write(this.#fd, Buffer.from(this.#writingBuf).subarray(this.#writtenOfCharacter), boundWriteDone);
+          } else {
+            this.#fs.write(this.#fd, this.#writingBuf, "utf8", boundWriteDone);
+          }
         } catch (err) {
           this.#writeInFlight = false;
           throw err;
@@ -462,9 +472,7 @@ class Utf8Stream extends EventEmitter {
       this.#writeRetries = 0;
     }
 
-    const releasedBufObj = releaseWritingBuf(this.#writingBuf, this.#len, n);
-    this.#len = releasedBufObj.len;
-    this.#writingBuf = releasedBufObj.writingBuf;
+    this.#releaseWritten(n);
 
     // Emit 'write' after the written bytes have been released so that a
     // listener calling flushSync() sees a consistent state with no I/O in
@@ -484,10 +492,7 @@ class Utf8Stream extends EventEmitter {
 
       try {
         do {
-          const n = this.#fsWriteSync();
-          const releasedBufObj = releaseWritingBuf(this.#writingBuf, this.#len, n);
-          this.#len = releasedBufObj.len;
-          this.#writingBuf = releasedBufObj.writingBuf;
+          this.#releaseWritten(this.#fsWriteSync());
         } while (this.#writingBuf.length);
       } catch (err) {
         this.#release(err);
@@ -529,6 +534,19 @@ class Utf8Stream extends EventEmitter {
       this.#writing = false;
       this.#scheduleDrain();
     }
+  }
+
+  #releaseWritten(n: number) {
+    const released = releaseWritingBuf(this.#writingBuf, this.#len, n, this.#writtenOfCharacter);
+    this.#len = released.len;
+    this.#writingBuf = released.writingBuf;
+    this.#writtenOfCharacter = this.#hasOwnWrite ? 0 : released.writtenOfCharacter;
+  }
+
+  #writeTextSync(text: string, writtenOfCharacter: number) {
+    return writtenOfCharacter > 0
+      ? this.#fs.writeSync(this.#fd, Buffer.from(text).subarray(writtenOfCharacter))
+      : this.#fs.writeSync(this.#fd, text, "utf8");
   }
 
   #openFile(file) {
@@ -669,6 +687,7 @@ class Utf8Stream extends EventEmitter {
     this.#destroyed = true;
     this.#bufs = [];
     this.#lens = [];
+    this.#writtenOfQueuedCharacter = 0;
 
     // fs.write() runs on the thread pool, so the fd cannot be closed while
     // one is in flight: the write would fail with EBADF, or land in whatever
@@ -763,11 +782,15 @@ class Utf8Stream extends EventEmitter {
 
   #actualWriteUtf8() {
     this.#writing = true;
-    this.#writingBuf ||= this.#bufs.shift() || "";
+    if (!this.#writingBuf) {
+      this.#writingBuf = this.#bufs.shift() || "";
+      this.#writtenOfCharacter = this.#writtenOfQueuedCharacter;
+      this.#writtenOfQueuedCharacter = 0;
+    }
 
     if (this.#sync) {
       try {
-        const written = this.#fs.writeSync(this.#fd, this.#writingBuf, "utf8");
+        const written = this.#fsWriteSync();
         this.#release(null, written);
       } catch (err) {
         this.#release(err);
@@ -889,21 +912,22 @@ class Utf8Stream extends EventEmitter {
     // remainder must be written first to preserve ordering.
     if (state !== kFlushSyncInFlight && this.#writingBuf.length > 0) {
       this.#bufs.unshift(this.#writingBuf);
+      this.#writtenOfQueuedCharacter = this.#writtenOfCharacter;
       this.#writingBuf = "";
+      this.#writtenOfCharacter = 0;
     }
 
-    let buf = "";
-    while (this.#bufs.length || buf) {
-      if (buf.length <= 0) {
-        buf = this.#bufs[0];
-      }
+    while (this.#bufs.length) {
+      const buf: string = this.#bufs[0];
       try {
-        const n = this.#fs.writeSync(this.#fd, buf, "utf8");
+        const n = this.#writeTextSync(buf, this.#writtenOfQueuedCharacter);
         this.#writeRetries = 0;
-        const releasedBufObj = releaseWritingBuf(buf, this.#len, n);
-        buf = releasedBufObj.writingBuf;
-        this.#len = releasedBufObj.len;
-        if (buf.length <= 0) {
+        const released = releaseWritingBuf(buf, this.#len, n, this.#writtenOfQueuedCharacter);
+        this.#len = released.len;
+        this.#writtenOfQueuedCharacter = this.#hasOwnWrite ? 0 : released.writtenOfCharacter;
+        if (released.writingBuf.length > 0) {
+          this.#bufs[0] = released.writingBuf;
+        } else {
           this.#bufs.shift();
         }
       } catch (err) {
@@ -1121,36 +1145,36 @@ class Utf8Stream extends EventEmitter {
 /**
  * Release the writingBuf after fs.write n bytes data
  */
-function releaseWritingBuf<T extends string | Buffer>(writingBuf: T, len: number, n: number) {
+function releaseWritingBuf<T extends string | Buffer>(writingBuf: T, len: number, n: number, writtenOfCharacter = 0) {
   if (typeof writingBuf === "string") {
-    const byteLength = Buffer.byteLength(writingBuf);
     // `fs.write` returns the number of bytes written, but `len` is tracked in
     // characters and `writingBuf` is sliced by character index below, so `n`
-    // must be converted from bytes to characters in both cases.
-    if (byteLength === n) {
-      // The whole string was written: advance past every character.
+    // must be converted from bytes to characters.
+    const end = writtenOfCharacter + n;
+    writtenOfCharacter = 0;
+    // A write function of `options.fs` may return nothing.
+    if (n === undefined || Buffer.byteLength(writingBuf) === end) {
       n = writingBuf.length;
     } else {
-      // A partial write may split a multi-byte UTF-8 character, so we must back
-      // up to the start of that character to avoid data corruption.
+      // A partial write may split a multi-byte UTF-8 character. The character then
+      // stays in `writingBuf`, and the caller keeps how many of its bytes are written.
       const buf: Buffer = Buffer.from(writingBuf);
-      // Back up from position n to find a valid UTF-8 character boundary.
+      let start = end;
       // UTF-8 continuation bytes have the pattern 10xxxxxx (0x80-0xBF).
-      // We need to find the start of the character that was split.
-      while (n > 0 && (buf[n] & 0xc0) === 0x80) {
-        n--;
+      while (start > 0 && (buf[start] & 0xc0) === 0x80) {
+        start--;
       }
-      // Decode the properly-aligned bytes to get the character count.
-      n = buf.subarray(0, n).toString().length;
+      writtenOfCharacter = end - start;
+      n = buf.subarray(0, start).toString().length;
     }
   }
   len = Math.max(len - n, 0);
   writingBuf = writingBuf.slice(n) as T;
-  return { writingBuf, len };
+  return { writingBuf, len, writtenOfCharacter };
 }
 
 function mergeBuf(bufs, len) {
-  if (bufs.length === 0) {
+  if (bufs === undefined || bufs.length === 0) {
     return kEmptyBuffer;
   }
 

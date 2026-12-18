@@ -4032,6 +4032,35 @@ describe.concurrent("options", () => {
     expect(ci.exitCode).toBe(1);
   });
 
+  test("in CI, the only option decides if a call is rejected", async () => {
+    const inCI = async (source: string) => {
+      const { log, errors, exitCode } = await runTests({ "a.test.js": source }, [], { CI: "true" });
+      return { log, errors, exitCode };
+    };
+    const rejected = {
+      log: [],
+      errors: [
+        "error: .only is disabled in CI environments to prevent accidentally skipping tests. To override, set the environment variable CI=false.",
+      ],
+      exitCode: 1,
+    };
+    const other = `test("other", () => console.log("other"));`;
+    const [testOption, describeOption, undone, ignoredByBunTest] = await Promise.all([
+      inCI(`import { test } from "vitest"; test("only", { only: true }, () => {});`),
+      inCI(`import { describe } from "vitest"; describe("block", { only: true }, () => { console.log("block"); });`),
+      inCI(
+        `import { test } from "vitest"; test.only("undone", { only: false }, () => console.log("undone")); ${other}`,
+      ),
+      inCI(`import { test } from "bun:test"; test.only("only", { only: false }, () => {}); ${other}`),
+    ]);
+    expect({ testOption, describeOption, undone, ignoredByBunTest }).toEqual({
+      testOption: rejected,
+      describeOption: rejected,
+      undone: { log: ["undone", "other"], errors: [], exitCode: 0 },
+      ignoredByBunTest: rejected,
+    });
+  });
+
   test("describe() options are the defaults for the tests inside", async () => {
     const { log, results, exitCode } = await runTests({
       "a.test.js": `

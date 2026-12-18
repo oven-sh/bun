@@ -6006,7 +6006,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `findMixins`: the construct signatures of each member of an intersection, and which members
     /// are mixin constructors whose signatures are dropped.
-    fn find_mixins(
+    pub(super) fn find_mixins(
         &mut self,
         parts: &[TypeId],
     ) -> (SmallVec<[List<'p, SigId>; 4]>, SmallVec<[bool; 8]>) {

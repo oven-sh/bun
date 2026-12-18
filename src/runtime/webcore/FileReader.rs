@@ -647,8 +647,8 @@ impl FileReader {
             let buffered = self.buffered.replace(Vec::new());
             let result = if buffered.is_empty() {
                 streams::Result::Done
-            } else if pending_buf.len() >= buffered.len() {
-                pending_buf[..buffered.len()].copy_from_slice(&buffered);
+            } else if let Some(dest) = pending_buf.get_mut(..buffered.len()) {
+                dest.copy_from_slice(&buffered);
                 streams::Result::IntoArrayAndDone(streams::IntoArray {
                     value: self.pending_value.get().unwrap_or_default(),
                     len: buffered.len() as u64,
@@ -658,8 +658,8 @@ impl FileReader {
             };
             (result, false)
         } else {
-            let result = if pending_buf.len() >= chunk.len() {
-                pending_buf[..chunk.len()].copy_from_slice(&chunk);
+            let result = if let Some(dest) = pending_buf.get_mut(..chunk.len()) {
+                dest.copy_from_slice(&chunk);
                 let into = streams::IntoArray {
                     value: self.pending_value.get().unwrap_or_default(),
                     len: chunk.len() as u64,

@@ -299,11 +299,8 @@ impl<'a> Cmd<'a> {
                     {
                         let n = interp.as_cmd(this).node;
                         if new_idx == 1
-                            && n.name_and_args.len() == 1
-                            && matches!(
-                                n.name_and_args[0],
-                                ast::Atom::Simple(ast::SimpleAtom::CmdSubst(_))
-                            )
+                            && let [ast::Atom::Simple(ast::SimpleAtom::CmdSubst(_))] =
+                                n.name_and_args
                         {
                             interp.as_cmd_mut(this).exit_code = Some(out.out_exit_code);
                         }
@@ -909,13 +906,11 @@ fn is_assignment_word(atom: &ast::Atom) -> bool {
         return false;
     };
     let name = &text[..eq];
-    let Some(&head) = name.first() else {
+    let Some((&head, tail)) = name.split_first() else {
         return false;
     };
     (head.is_ascii_alphabetic() || head == b'_')
-        && name[1..]
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+        && tail.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 fn set_stdio_from_redirect(stdio: &mut [Stdio; 3], flags: ast::RedirectFlags, fd: bun_sys::Fd) {

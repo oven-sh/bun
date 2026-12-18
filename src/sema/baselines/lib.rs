@@ -1286,12 +1286,13 @@ fn sanitize_trace(lines: &[Vec<u8>], case_sensitivity: CaseSensitivity) -> Vec<u
     let mut is_new =
         |file: &[u8]| package_json_cache.insert(to_path(file, case_sensitivity).into_owned());
     let file_of = |line: &[u8]| line.strip_prefix(b"File '").unwrap_or(line).to_vec();
+    let version = [b"'", bun_sema::resolve::VERSION_C.to_bytes(), b"'"].concat();
     let mut trace = Vec::new();
     for line in lines {
         let is_missing = |file: &[u8]| [b"File '", file, b"' does not exist."].concat();
         let is_found = |file: &[u8]| [b"Found 'package.json' at '", file, b"'."].concat();
-        let sanitized = if strings::contains(line, b"'7.1.2'") {
-            line.replacen("'7.1.2'", "'FakeTSVersion'", 1)
+        let sanitized = if strings::contains(line, &version) {
+            line.replacen(&version, "'FakeTSVersion'", 1)
         } else if let Some(start) =
             line.strip_suffix(b"' does not exist according to earlier cached lookups.")
         {

@@ -5750,15 +5750,15 @@ pub fn mangle_scoped(name: &[u8]) -> Vec<u8> {
 /// `typeScriptVersion`: `semver.MustParse(core.Version())`
 const TYPESCRIPT_VERSION: Version<'static> = Version {
     major: 7,
-    minor: 1,
-    patch: 2,
-    prerelease: b"",
+    minor: 2,
+    patch: 0,
+    prerelease: b"dev.20261217.1",
 };
 /// `core.Version`
-pub const VERSION_C: &core::ffi::CStr = c"7.1.2";
+pub const VERSION_C: &core::ffi::CStr = c"7.2.0-dev.20261217.1";
 const VERSION: &[u8] = VERSION_C.to_bytes();
 /// `core.VersionMajorMinor`
-const VERSION_MAJOR_MINOR: &[u8] = b"7.1";
+const VERSION_MAJOR_MINOR: &[u8] = b"7.2";
 
 /// `IsApplicableVersionedTypesKey`
 fn names_condition(target: &Json, condition: &[u8]) -> bool {

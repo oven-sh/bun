@@ -5027,6 +5027,8 @@ impl NodeFS {
 
             // https://manpages.debian.org/testing/manpages-dev/ioctl_ficlone.2.en.html
             if args.mode.is_force_clone() {
+                // First, as a clone may not end inside a file. The destination is gone anyway if it fails.
+                cut_to_source(dest_fd, stat_.st_size)?;
                 if let Some(err) = Maybe::<ret::CopyFile>::errno_sys_p(
                     sys::linux::ioctl_ficlone(dest_fd, src_fd),
                     sys::Tag::ioctl_ficlone,
@@ -5045,6 +5047,7 @@ impl NodeFS {
             if sys::S::ISREG(stat_.st_mode as u32) && sys::copy_file::can_use_ioctl_ficlone() {
                 let rc = sys::linux::ioctl_ficlone(dest_fd, src_fd);
                 if rc == 0 {
+                    cut_to_source(dest_fd, stat_.st_size)?;
                     let _ = sys::fchmod(dest_fd, stat_.st_mode as u32);
                     return Ok(());
                 }
@@ -7629,6 +7632,7 @@ impl NodeFS {
             if sys::S::ISREG(stat_.st_mode as u32) && sys::copy_file::can_use_ioctl_ficlone() {
                 let rc = sys::linux::ioctl_ficlone(dest_fd, src_fd);
                 if rc == 0 {
+                    cut_to_source(dest_fd, stat_.st_size)?;
                     let _ = sys::fchmod(dest_fd, stat_.st_mode as u32);
                     return Ok(());
                 }
@@ -8424,6 +8428,15 @@ fn dt_delete_file(parent: &sys::Dir, name: &ZStr) -> Result<(), E> {
 #[inline]
 fn dt_delete_dir(parent: &sys::Dir, name: &ZStr) -> Result<(), E> {
     sys::rmdirat(parent.fd, name).map_err(|err| err.get_errno())
+}
+
+/// `FICLONE` leaves what a longer destination has behind the end of the source. An empty source changes nothing at all.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn cut_to_source(dest: FD, source_size: i64) -> Maybe<()> {
+    if sys::fstat(dest)?.st_size > source_size {
+        sys::ftruncate(dest, source_size)?;
+    }
+    Ok(())
 }
 
 /// A copy's destination, opened without `O_TRUNC`: cut to what was written however the copy ends.

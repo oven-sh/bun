@@ -4515,8 +4515,11 @@ describe("idle timeout with a forced sweep", () => {
       return Object.assign(batches, { port: server.port!, [Symbol.dispose]: () => void server.stop(true) });
     }
     // `clients` at a time, each connects again once it has its answer.
-    const requests = (port: number, clients: number, each: number) => `
-      const open = socket => void socket.write("GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n");
+    // The first `notWaitedFor` requests ask for the close themselves, so the server does not wait for their FIN.
+    const requests = (port: number, clients: number, each: number, notWaitedFor = 0) => `
+      let sent = 0;
+      const header = () => (sent++ < ${notWaitedFor} ? "Connection: close\\r\\n" : "");
+      const open = socket => void socket.write("GET / HTTP/1.1\\r\\nHost: x\\r\\n" + header() + "\\r\\n");
       await Promise.all(Array.from({ length: ${clients} }, async () => {
         for (let i = 0; i < ${each}; i++) {
           const { promise, resolve: close } = Promise.withResolvers();
@@ -4532,6 +4535,17 @@ describe("idle timeout with a forced sweep", () => {
       });
       expect(await bunRun(["-e", requests(batches.port, 16, 20)])).toSpawn("");
       expect(batches.most).toBeLessThanOrEqual(32 + 16);
+    });
+
+    it("is not followed past one full queue when they come late in a batch", async () => {
+      // Slower than the clients, so that the queue is never empty.
+      using batches = serveClosing(() => Bun.sleepSync(batches.current === 1 ? 20 : 1));
+      const fullQueue = 512 + 1;
+      // Clients that lose the CPU let the queue run dry, which ends the batch early.
+      for (let attempt = 0; attempt < 20 && batches.most < fullQueue; attempt++) {
+        expect(await bunRun(["-e", requests(batches.port, 300, 2, 470)])).toSpawn("");
+      }
+      expect(batches.most).toBe(fullQueue);
     });
 
     it("is not cut short by a slow handler", async () => {

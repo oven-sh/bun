@@ -1,6 +1,6 @@
 import { connect, listen, SocketHandler, TCPSocketListener } from "bun";
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, isLinux } from "harness";
 import { join } from "node:path";
 
 type Resolve = (value?: unknown) => void;
@@ -378,5 +378,43 @@ describe("a long accept queue", () => {
     let taken = 0;
     for (let attempt = 0; attempt < 10 && taken < count; attempt++) taken = await firstBatch(slowHandler);
     expect(taken).toBe(count);
+  });
+
+  it("lets the event loop go on when its peers keep filling it again", async () => {
+    const fullQueue = 512 + 1;
+    const total = fullQueue + 32;
+    let accepted = 0;
+    let batch = 0;
+    let largestBatch = 0;
+    const allAccepted = Promise.withResolvers<void>();
+    const clients: Promise<Bun.Socket | void>[] = [];
+    using server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        open(socket) {
+          socket.close();
+          if (++batch === 1) setImmediate(() => (batch = 0));
+          largestBatch = Math.max(largestBatch, batch);
+          if (clients.length < total) addClient();
+          if (++accepted === total) allAccepted.resolve();
+        },
+        data() {},
+      },
+    });
+    function addClient() {
+      clients.push(
+        Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } }).catch(allAccepted.reject),
+      );
+    }
+    try {
+      for (let i = 0; i < 16; i++) addClient();
+      await allAccepted.promise;
+    } finally {
+      for (const client of await Promise.all(clients)) client?.terminate();
+    }
+    // Only Linux has queued a loopback connection by the time connect(2) returns. Elsewhere the queue can run dry first.
+    if (isLinux) expect(largestBatch).toBe(fullQueue);
+    else expect(largestBatch).toBeLessThanOrEqual(fullQueue);
   });
 });

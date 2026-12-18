@@ -213,6 +213,8 @@ int bsd_addr_get_ip_length(struct bsd_addr_t *addr);
 
 int bsd_addr_get_port(struct bsd_addr_t *addr);
 
+#define LIBUS_LISTEN_BACKLOG 512
+
 // called by dispatch_ready_poll. shared: another process can accept on fd too.
 LIBUS_SOCKET_DESCRIPTOR bsd_accept_socket(LIBUS_SOCKET_DESCRIPTOR fd, struct bsd_addr_t *addr, int shared);
 

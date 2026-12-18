@@ -19,7 +19,6 @@
 #include "internal/internal.h"
 #include "quic.h"
 #include <errno.h>
-#include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -782,7 +781,8 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
 #endif
 #endif
                 } else {
-                    int64_t accepted = 0, lingering = 0, last = INT64_MAX;
+                    /* Handlers run inside this loop, so it goes back to the poll after one full queue (the backlog plus one on Linux). */
+                    int accepted = 0, lingering = 0, last = LIBUS_LISTEN_BACKLOG;
                     do {
                         struct us_poll_t *accepted_p = us_create_poll(loop, sizeof(struct us_socket_t) - sizeof(struct us_poll_t) + listen_socket->socket_ext_size);
                         us_poll_init(accepted_p, client_fd, POLL_TYPE_SOCKET);
@@ -836,7 +836,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                         /* Only the poll gives these descriptors back, so they pile up if the peers that were just answered fill the queue again. */
                         if (s && s->lingering && ++lingering == LINGERING_ACCEPTS_TO_END_BATCH) {
                             const int queued = bsd_accept_queue_length(us_poll_fd(p));
-                            if (queued >= 0) last = accepted + queued;
+                            if (queued >= 0 && accepted + queued < last) last = accepted + queued;
                         }
 
                     } while (++accepted <= last &&

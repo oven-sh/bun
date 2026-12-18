@@ -405,7 +405,7 @@ struct us_listen_socket_t *us_socket_group_listen_fd(struct us_socket_group_t *g
     }
     /* Validate with listen(2) before touching the descriptor's flags: on failure the caller keeps
      * the fd (it may be its stdio), and a non-socket must come back untouched. */
-    if (listen(fd, backlog > 0 ? backlog : 512)) {
+    if (listen(fd, backlog > 0 ? backlog : LIBUS_LISTEN_BACKLOG)) {
         int listen_err = LIBUS_ERR;
         /* Windows rejects listen() on a duplicate of an already-listening socket, where POSIX
          * no-ops it; cluster workers each listen on their own dup of one shared fd. */

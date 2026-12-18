@@ -5,7 +5,7 @@ use std::io::Write as _;
 use bun_collections::ArrayHashMap;
 use bun_core::string_joiner::StringJoiner;
 use bun_core::{FeatureFlags, MutableString, strings};
-use bun_js_printer::{Encoding, write_pre_quoted_string_inner};
+use bun_js_printer::{Encoding, NotUtf8, write_pre_quoted_string_inner};
 use bun_paths::Path;
 use bun_sourcemap::input_source_map::{InputSourceMap, SourceLocation};
 use bun_sourcemap::{
@@ -239,7 +239,12 @@ pub(crate) fn escape_contents(
                 let end = strings::index_of_char_usize(text, b'\n').unwrap_or(text.len());
                 let (line, rest) = text.split_at(end);
                 write_pre_quoted_string_inner::<_, { Encoding::Utf8 }>(
-                    line, out, b'"', /* ascii_only */ false, /* json */ true,
+                    line,
+                    out,
+                    b'"',
+                    /* ascii_only */ false,
+                    /* json */ true,
+                    NotUtf8::Replace,
                 )?;
                 text = rest;
                 continue;
@@ -332,36 +337,44 @@ pub(crate) enum CommentSyntax {
 /// Appends the comments that lead from an output file to `source_map`. Returns the contents of the
 /// `.map` file, if there is one.
 pub(crate) fn link_source_map(
-    comments: &mut Vec<u8>,
+    code: &mut Vec<u8>,
     source_map: Box<[u8]>,
     option: SourceMapOption,
     link: &SidecarLink,
     debug_id: Option<u64>,
     syntax: CommentSyntax,
 ) -> Option<Box<[u8]>> {
+    let mut before = Vec::new();
+    let (mut inlined, mut after): (&[u8], &[u8]) = (b"", b"");
+
     // This comment must go before the sourceMappingURL comment
     if let Some(id) = debug_id {
-        let _ = write!(comments, "\n//# debugId={}\n", DebugIDFormatter { id });
+        let _ = write!(before, "\n//# debugId={}\n", DebugIDFormatter { id });
     }
 
     if matches!(option, SourceMapOption::Linked | SourceMapOption::Inline) {
-        comments.extend_from_slice(match syntax {
+        before.extend_from_slice(match syntax {
             CommentSyntax::Js => b"//",
             CommentSyntax::Css => b"/*",
         });
-        comments.extend_from_slice(b"# sourceMappingURL=");
+        before.extend_from_slice(b"# sourceMappingURL=");
         if option == SourceMapOption::Linked {
-            comments.extend_from_slice(link.url());
-            comments.extend_from_slice(b".map");
+            before.extend_from_slice(link.url());
+            before.extend_from_slice(b".map");
         } else {
-            comments.extend_from_slice(b"data:application/json;base64,");
-            bun_base64::encode_append(comments, &source_map);
+            before.extend_from_slice(b"data:application/json;base64,");
+            inlined = &source_map;
         }
-        comments.extend_from_slice(match syntax {
+        after = match syntax {
             CommentSyntax::Js => b"\n",
             CommentSyntax::Css => b" */\n",
-        });
+        };
     }
+
+    code.reserve_exact(before.len() + bun_base64::encode_len(inlined) + after.len());
+    code.extend_from_slice(&before);
+    bun_base64::encode_append(code, inlined);
+    code.extend_from_slice(after);
 
     option.has_external_files().then_some(source_map)
 }
@@ -405,10 +418,14 @@ impl crate::chunk::ChunkOutput<'_, '_> {
             &self.external_legal_comments,
             link,
         );
+        let mut buffer = core::mem::take(&mut code.buffer).into_vec();
+        buffer.reserve_exact(comments.len());
+        buffer.append(&mut comments);
+
         let source_map = match chunk.content.sourcemap(&c.options) {
             SourceMapOption::None => None,
             option => link_source_map(
-                &mut comments,
+                &mut buffer,
                 self.source_map.finalize(&code.shifts),
                 option,
                 link,
@@ -420,9 +437,6 @@ impl crate::chunk::ChunkOutput<'_, '_> {
             ),
         };
 
-        let mut buffer = core::mem::take(&mut code.buffer).into_vec();
-        buffer.reserve_exact(comments.len());
-        buffer.append(&mut comments);
         code.buffer = buffer.into_boxed_slice();
         source_map
     }

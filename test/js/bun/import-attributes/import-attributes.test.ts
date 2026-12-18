@@ -427,6 +427,28 @@ describe.concurrent.each(["run", "test --isolate", "bundle"])("%s", mode => {
     ).toEqual(["<svg/>", ".svg", "a = 1", { a: 1 }, ".yml"]);
   });
 
+  test("a re-export whose type changes nothing does not get the text of the file", async () => {
+    expect(
+      await run({
+        "entry.js": `import text from "./a.css" with { type: "text" }; import { styles } from "./middle.js";
+          console.log(JSON.stringify([text, styles]));`,
+        "middle.js": `export { default as styles } from "./a.css" with { type: "css" };`,
+        "a.css": ".a { color: red }",
+      }),
+    ).toEqual([".a { color: red }", {}]);
+  });
+
+  test("a re-export of code with its type does not run it again", async () => {
+    expect(
+      await run({
+        "entry.js": `import { state as plain } from "./code"; import { state } from "./middle.js";
+          console.log(JSON.stringify([state === plain]));`,
+        "middle.js": `export { state } from "./code" with { type: "js" };`,
+        "code.js": "export const state = {};",
+      }),
+    ).toEqual([true]);
+  });
+
   test(`type: "bytes"`, async () => {
     expect(
       await run({

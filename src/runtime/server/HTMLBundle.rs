@@ -341,6 +341,8 @@ impl Route {
             bundler_options::SourceMapOption::None
         };
         let mut config = JSBundlerConfig::for_html_route(xform.serve_splitting, source_map);
+        // The server keeps the files of every build, and a map is as big as its style sheet.
+        config.output.omit_css_sourcemaps = args.serve_sourcemap.is_none();
         // `Config` owns its fields and
         // drops on early-return.
         config.entry_points.insert(&this.bundle.path);
@@ -369,6 +371,8 @@ impl Route {
                     .append_slice(xform.serve_env_prefix.as_deref().unwrap_or(b""));
             }
         }
+
+        config.css_target = crate::cli::arguments::css_target(&args.serve_css_target);
 
         if let Some(minify_identifiers) = args.serve_minify_identifiers {
             config.minify.identifiers = minify_identifiers;
@@ -411,6 +415,16 @@ impl Route {
                     config.define.put(k, v);
                 }
             }
+        }
+
+        // `--tsconfig-override` wins over these on the server, and a page doesn't read it.
+        if let Some(jsx) = &args.jsx
+            && args.tsconfig_override.is_none()
+        {
+            config.jsx = bun_options_types::schema::api::Jsx {
+                side_effects: config.jsx.side_effects,
+                ..jsx.clone()
+            };
         }
 
         if !is_development {

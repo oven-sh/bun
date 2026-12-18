@@ -4747,6 +4747,7 @@ pub mod darwin {
         pub const WRITE: i16 = libc::EVFILT_WRITE;
         pub const PROC: i16 = libc::EVFILT_PROC;
         pub const MACHPORT: i16 = libc::EVFILT_MACHPORT;
+        pub const USER: i16 = libc::EVFILT_USER;
         /// xnu-private filter used by libdispatch's `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`.
         /// Not in `<sys/event.h>` (only `<sys/event_private.h>`), so hard-code the value.
         pub const MEMORYSTATUS: i16 = -14;
@@ -4764,6 +4765,7 @@ pub mod darwin {
     /// kqueue fflags (Darwin).
     pub mod NOTE {
         pub const EXIT: u32 = libc::NOTE_EXIT;
+        pub const TRIGGER: u32 = libc::NOTE_TRIGGER;
         /// `EVFILT_MEMORYSTATUS` fflags (xnu `<sys/event_private.h>`). Values are
         /// ABI-stable; libdispatch depends on them for `DISPATCH_MEMORYPRESSURE_*`.
         pub const MEMORYSTATUS_PRESSURE_WARN: u32 = 0x00000002;
@@ -5387,7 +5389,18 @@ fn nt_clamp_prefix_len(nt: &[u16], vol_rel: &[u16]) -> Option<(usize, bool)> {
 /// `\??\C:\…`, dirfd-relative inputs resolve to absolute `\Device\…` names.
 #[cfg(windows)]
 pub fn normalize_path_windows(dir_fd: Fd, path: &[u16]) -> Maybe<bun_paths::OSPath> {
+    reject_empty_nt_name(path, Tag::open)?;
     normalize_path_windows_opts(dir_fd, path, NormalizePathWindowsOpts::default())
+}
+
+/// To NT an empty name is `RootDirectory` itself. To POSIX and Win32 it names nothing.
+#[cfg(windows)]
+#[inline]
+fn reject_empty_nt_name<C>(path: &[C], syscall: Tag) -> Maybe<()> {
+    if path.is_empty() {
+        return Err(Error::from_code(E::ENOENT, syscall));
+    }
+    Ok(())
 }
 
 /// Whether the `..` in `path` lead above where it starts. Nothing in it is a drive or a share.
@@ -5762,6 +5775,7 @@ pub fn long_path<C: bun_paths::PathUnit>(path: &[C], syscall: Tag) -> Maybe<bun_
 /// `path` for ntdll. A relative one stays relative.
 #[cfg(windows)]
 pub fn nt_path<C: bun_paths::PathUnit>(path: &[C], syscall: Tag) -> Maybe<bun_paths::OSPath> {
+    reject_empty_nt_name(path, syscall)?;
     os_path_with(path, syscall, bun_paths::OSPath::make_nt_path)
 }
 

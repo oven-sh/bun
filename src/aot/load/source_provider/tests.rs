@@ -37,6 +37,7 @@ fn load_returns_file_contents() {
         contents,
         loader,
         origin,
+        ..
     } = load(&|| Some(Cow::Borrowed(b"let a".as_slice())))
     else {
         panic!("expected Loaded::Source");
@@ -66,6 +67,8 @@ fn has_no_plugins_or_defines() {
         attributes: &[],
         specifier: b"./b",
         importer: PROGRAM_FILE,
+        is_importer_from_plugin: false,
+        resolve_dir: None,
         kind: ImportKind::Stmt,
     };
     let resolution = WithoutServices.resolve(&request, &mut log).unwrap();
@@ -81,6 +84,7 @@ fn json_loaders_parse_values() {
     let atoms = Interner::new_in(&session);
     for loader in [Loader::Json, Loader::Jsonc] {
         let file = SourceFile {
+            namespace: FILE_NAMESPACE,
             path: b"/project/a.json",
             contents: br#"{"a":[1,-2,null]}"#,
             loader,
@@ -115,6 +119,7 @@ fn text_loader_returns_string_and_replaces_ill_formed_bytes() {
     ];
     for (contents, text) in texts {
         let file = SourceFile {
+            namespace: FILE_NAMESPACE,
             path: b"/project/a.txt",
             contents,
             loader: Loader::Text,
@@ -137,6 +142,7 @@ fn invalid_json_fails() {
     let session = Session::new();
     let atoms = Interner::new_in(&session);
     let file = SourceFile {
+        namespace: FILE_NAMESPACE,
         path: b"/project/broken.json",
         contents: br#"{"a":"#,
         loader: Loader::Json,
@@ -164,6 +170,7 @@ fn other_loaders_are_unsupported() {
     ];
     for (loader, feature) in loaders {
         let file = SourceFile {
+            namespace: FILE_NAMESPACE,
             path: b"/project/a",
             contents: b"a = 1",
             loader,

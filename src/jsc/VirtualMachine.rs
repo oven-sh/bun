@@ -25,6 +25,7 @@ use crate::lazy_transpiler::LazyTranspiler;
 use crate::module_loader::{self as ModuleLoader, FetchFlags};
 use crate::rare_data::RareData;
 use crate::resolved_source::ModuleSystem;
+use crate::resolver_jsc::path_without_query;
 use crate::runtime_transpiler_cache::RuntimeTranspilerCache;
 use crate::saved_source_map::SavedSourceMap;
 use crate::webcore::DomContext;
@@ -334,6 +335,8 @@ pub struct VirtualMachine {
     >,
 
     pub(crate) active_tasks: Cell<usize>,
+    /// The bundles of dev servers that other threads are working on. They don't keep the process alive.
+    pub dev_server_bundles: Cell<u32>,
 
     pub rare_data: OnceCell<Box<RareData>>,
     pub proxy_env_storage: crate::rare_data::ProxyEnvStorage,
@@ -1503,6 +1506,12 @@ impl VirtualMachine {
         self.has_queued_work_excluding_immediates() || self.has_immediates()
     }
 
+    fn count_unhandled_error(&self) {
+        self.unhandled_error_counter.update(|n| n + 1);
+        // The run loop polls once more before it checks `is_event_loop_alive`.
+        self.uws_loop.wakeup();
+    }
+
     pub fn is_event_loop_alive_excluding_immediates(&self) -> bool {
         self.unhandled_error_counter.get() == 0
             && (self.uws_loop.is_active() || self.has_queued_work_excluding_immediates())
@@ -1539,9 +1548,11 @@ impl VirtualMachine {
             || crate::cpp::Bun__hasDeferredWorkNotKeepingEventLoopAlive(self.global())
     }
 
-    /// Handles that wake the loop from their own thread: a `Worker`, `fs.watch()`, a napi threadsafe function.
+    /// Handles that wake the loop from their own thread: a `Worker`, `fs.watch()`, a napi threadsafe function, the bundle of
+    /// a dev server.
     fn has_handles_off_the_loop(&self) -> bool {
         !self.child_workers.get().is_empty()
+            || self.dev_server_bundles.get() > 0
             || !self.root_context.owns_nothing_that_runs_script()
             || (self.graph_contexts.get().values().iter())
                 .any(|context| !context.owns_nothing_that_runs_script())
@@ -1790,7 +1801,7 @@ impl VirtualMachine {
                     return true;
                 }
             }
-            self.unhandled_error_counter.update(|n| n + 1);
+            self.count_unhandled_error();
             (self.on_unhandled_rejection.get())(self, global_object, err);
             return true;
         }
@@ -1838,7 +1849,7 @@ impl VirtualMachine {
                 panic!("made it past process.exit()");
             }
             // TODO maybe we want a separate code path for uncaught exceptions
-            self.unhandled_error_counter.update(|n| n + 1);
+            self.count_unhandled_error();
             self.exit_handler.exit_code.set(1);
             (self.on_unhandled_rejection.get())(self, global_object, err);
         }
@@ -1852,7 +1863,8 @@ impl VirtualMachine {
         Some(self.rare_data().hot_map())
     }
 
-    pub fn on_before_exit(&self) {
+    /// Emits 'beforeExit' once, without running the work that it starts. Returns `false` if an error rules it out.
+    pub fn emit_before_exit(&self) -> bool {
         // Node only emits 'beforeExit' on a natural drain; a fatal uncaught
         // exception that brought us here is an implicit process.exit(1). Arm
         // the hard-exit flag ourselves since we're skipping the dispatch that
@@ -1860,9 +1872,16 @@ impl VirtualMachine {
         // subsequent listeners.
         if self.unhandled_error_counter.get() > 0 || self.hot_run_failed.get() {
             self.exit_on_uncaught_exception.set(true);
-            return;
+            return false;
         }
         ExitHandler::dispatch_on_before_exit(self);
+        true
+    }
+
+    pub fn on_before_exit(&self) {
+        if !self.emit_before_exit() {
+            return;
+        }
         let mut dispatch = false;
         loop {
             while self.is_event_loop_alive() {
@@ -2841,6 +2860,7 @@ impl VirtualMachine {
             event_loop,
             ref_strings: JsCell::default(),
             active_tasks: Cell::new(0),
+            dev_server_bundles: Cell::new(0),
             rare_data: OnceCell::new(),
             proxy_env_storage: Default::default(),
             pending_internal_promise: Default::default(),
@@ -3214,7 +3234,7 @@ impl VirtualMachine {
     }
 
     /// `loadEntryPoint(entry_path)` — `reload_entry_point` + spin until the
-    /// returned promise settles.
+    /// returned promise settles, or until nothing is left that could settle it.
     pub fn load_entry_point(
         &self,
         entry_path: Option<&[u8]>,
@@ -3242,7 +3262,8 @@ impl VirtualMachine {
             if promise.status() == crate::js_promise::Status::Rejected {
                 return Ok(promise);
             }
-            let _ = self.wait_for_promise(jsc::AnyPromise(promise));
+            // With nothing left it stays pending, for `report_unsettled_entry_point` after 'beforeExit'.
+            let _ = (self.event_loop()).wait_for_entry_point(jsc::AnyPromise(promise));
         }
 
         Ok(self.pending_internal_promise().unwrap_or(promise))
@@ -3892,7 +3913,7 @@ impl VirtualMachine {
                 let _ = self.event_loop().drain_microtasks();
                 return;
             }
-            self.unhandled_error_counter.update(|n| n + 1);
+            self.count_unhandled_error();
             (self.on_unhandled_rejection.get())(self, global_object, reason);
             return;
         }
@@ -3980,7 +4001,7 @@ impl VirtualMachine {
                 }
             }
         }
-        self.unhandled_error_counter.update(|n| n + 1);
+        self.count_unhandled_error();
         (self.on_unhandled_rejection.get())(self, global_object, reason);
     }
 
@@ -4440,7 +4461,8 @@ impl VirtualMachine {
         let top_level_dir = self.top_level_dir();
         let source_to_use: &[u8] = if !is_special_source {
             if is_a_file_path {
-                bun_resolver::fs::PathName::init(source).dir_with_trailing_slash()
+                bun_resolver::fs::PathName::init(path_without_query(source))
+                    .dir_with_trailing_slash()
             } else {
                 source
             }
@@ -4466,8 +4488,18 @@ impl VirtualMachine {
         // returning the resolver result; `retry_on_not_found` is consumed on
         // the first miss.
         let mut retry_on_not_found = bun_paths::is_absolute(source_to_use);
-        let bust_dir_cache =
-            |dir: &[u8]| self.transpiler.with_mut(|t| t.resolver.bust_dir_cache(dir));
+        // An executable often asks for packages that nobody installs: optional ones, in a `try`.
+        // A name with `#` is looked up in package.json, whose folder stays the same when it is edited.
+        let busts_only_changed_folders =
+            bun_options_types::standalone_path::is_bun_standalone_file_path(source_to_use)
+                && !normalized_specifier.starts_with(b"#");
+        let bust_dir_cache = |dir: &[u8]| {
+            self.transpiler
+                .with_mut(|t| match busts_only_changed_folders {
+                    true => t.resolver.bust_dir_cache_if_changed(dir),
+                    false => t.resolver.bust_dir_cache(dir),
+                })
+        };
         let result: bun_resolver::Result = loop {
             let import_kind = match system {
                 ModuleSystem::Esm => bun_ast::ImportKind::Stmt,
@@ -4538,8 +4570,22 @@ impl VirtualMachine {
                             }
                             _ => None,
                         };
-                        bust_parent_from(folder_on_disk.as_deref().unwrap_or(source_to_use))
-                            || busted_working_directory
+                        let folder = folder_on_disk.as_deref().unwrap_or(source_to_use);
+                        let has_new_package_around = |folder: &[u8]| {
+                            self.transpiler.with_mut(|t| {
+                                t.resolver.bust_dir_cache_of_new_package(
+                                    folder,
+                                    normalized_specifier,
+                                    import_kind,
+                                )
+                            })
+                        };
+                        let has_new_package = has_new_package_around(folder)
+                            || is_in_executable
+                                && !bun_paths::ancestors(folder)
+                                    .any(|it| it == bun_paths::without_trailing_sep(top_level_dir))
+                                && has_new_package_around(top_level_dir);
+                        bust_parent_from(folder) || busted_working_directory || has_new_package
                     };
 
                     // Only re-query if we previously had something cached.
@@ -4882,7 +4928,8 @@ impl VirtualMachine {
             // The message is that of `bun run`, which finds the file beside the importer. What helps here is another thing.
             let importer = normalize_source(source);
             let folder = match is_a_file_path {
-                true => bun_resolver::fs::PathName::init(importer).dir_with_trailing_slash(),
+                true => bun_resolver::fs::PathName::init(path_without_query(importer))
+                    .dir_with_trailing_slash(),
                 false => importer,
             };
             let resolver = &jsc_vm.transpiler.get().resolver;
@@ -5724,6 +5771,7 @@ impl VirtualMachine {
             source_code,
             &mut enable_source_code_preview,
         );
+        exception.stack.leave_out_repeated_frames();
 
         #[cfg(debug_assertions)]
         {

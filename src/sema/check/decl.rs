@@ -4990,7 +4990,7 @@ impl<'p, 's> Checker<'p, 's> {
         names: &[Atom],
         e: ExprId,
     ) -> TypeId {
-        let Some(&first) = names.first() else {
+        let Some((&first, rest)) = names.split_first() else {
             return TypeId::UNRESOLVED;
         };
         let mut ty = if first == known::this && e.is_some() {
@@ -5009,7 +5009,7 @@ impl<'p, 's> Checker<'p, 's> {
                 None => return TypeId::UNRESOLVED,
             }
         };
-        for &name in &names[1..] {
+        for &name in rest {
             ty = self
                 .type_of_property(ty, name)
                 .unwrap_or(TypeId::UNRESOLVED);

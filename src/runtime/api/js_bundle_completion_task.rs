@@ -980,6 +980,7 @@ impl JSBundleCompletionTask {
             config.deprecated_namespace_object_setters;
         transpiler.options.tree_shaking_override = config.tree_shaking;
         transpiler.options.css_chunking = config.css_chunking;
+        transpiler.options.css_target = config.css_target;
         transpiler.options.min_chunk_size = config.min_chunk_size;
         transpiler.options.fold_chunks = config.fold_chunks;
         transpiler.options.module_preload = config.module_preload;
@@ -1063,6 +1064,15 @@ impl JSBundleCompletionTask {
 
         transpiler.configure_from_tsconfig();
         transpiler.configure_defines()?;
+        if !config.jsx.development {
+            transpiler.options.force_node_env = options::ForceNodeEnv::Unspecified;
+            transpiler.options.jsx.development = false;
+        }
+        if config.react_fast_refresh && transpiler.options.production {
+            let message = &b"reactFastRefresh requires development: true"[..];
+            (transpiler.log()).add_error(None, bun_ast::Loc::EMPTY, message);
+            return Err(bun_bundler::Error::BuildFailed);
+        }
 
         // After configure_defines(): downloading the target reads proxy/TLS settings from the loaded env.
         transpiler.options.compile_target_builtins = match &config.compile {

@@ -88,6 +88,7 @@ pub mod script_execution_status;
 pub mod sizes;
 #[path = "SourceProvider.rs"]
 pub mod source_provider;
+mod unsettled_top_level_await;
 #[path = "WebAssembly.rs"]
 pub mod web_assembly;
 #[path = "WTF.rs"]
@@ -1216,6 +1217,8 @@ pub type ErrorableString = Errorable<bun_core::String>;
 
 #[path = "hot_reloader.rs"]
 pub mod hot_reloader;
+
+mod import_order;
 
 #[path = "RuntimeTranspilerCache.rs"]
 pub mod runtime_transpiler_cache;

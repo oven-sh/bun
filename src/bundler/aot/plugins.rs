@@ -1,5 +1,6 @@
 use bun_aot::load::source_provider::{
-    Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest, SourceOrigin,
+    FILE_NAMESPACE, Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
+    SourceOrigin,
 };
 use bun_ast::{Kind, Loader, Log, Msg, Range};
 use bun_ptr::detach_lifetime;
@@ -13,13 +14,11 @@ use crate::BundleV2;
 use crate::DeferredBatchTask::DeferredBatch;
 use crate::bun_fs as Fs;
 use crate::bundle_v2::api::JSBundler::{
-    Load, LoadOwner, LoadValue, MiniImportRecord, Plugin, PluginHook, Resolve, ResolveOwner,
-    ResolveValue,
+    Load, LoadOwner, LoadValue, MiniImportRecord, Plugin, Resolve, ResolveOwner, ResolveValue,
+    importer_namespace_for_plugins,
 };
 use crate::bundle_v2::dispatch::CompletionHandle;
 use crate::options::Target;
-
-const FILE_NAMESPACE: &[u8] = b"file";
 
 #[derive(Default)]
 enum Pending {
@@ -268,7 +267,7 @@ impl PluginRequests {
         request: &ResolveRequest<'_>,
         log: &mut Log,
     ) -> Result<Resolution, Failed> {
-        if !self.has_resolve_plugin(request.specifier) {
+        if !self.has_resolve_plugin(request) {
             return Ok(Resolution::NotHandled);
         }
 
@@ -299,7 +298,7 @@ impl PluginRequests {
     ) -> Vec<(Result<Resolution, Failed>, Log)> {
         let places = 0..requests.len();
         let asked: Vec<usize> = places
-            .filter(|&it| self.has_resolve_plugin(requests[it].specifier))
+            .filter(|&it| self.has_resolve_plugin(&requests[it]))
             .collect();
         let mut resolutions: Vec<(Result<Resolution, Failed>, Log)> = (requests.iter())
             .map(|_| (Ok(Resolution::NotHandled), Log::init()))
@@ -350,12 +349,17 @@ impl PluginRequests {
     }
 
     // The filters are matched one thread at a time.
-    fn has_resolve_plugin(&self, specifier: &[u8]) -> bool {
+    fn has_resolve_plugin(&self, request: &ResolveRequest<'_>) -> bool {
+        let specifier = request.specifier;
+        let importer_namespace = importer_namespace(request);
+        // `specifiers_matched` is for the importers that are files. Elsewhere a filter with a namespace can match.
+        if importer_namespace != FILE_NAMESPACE {
+            return (self.plugins()).has_resolve_matches(importer_namespace, specifier);
+        }
         if let Some(&is_matched) = self.specifiers_matched.get_ref(specifier) {
             return is_matched;
         }
-        let path = Fs::Path::init_with_namespace(specifier, FILE_NAMESPACE);
-        let is_matched = self.plugins().has_any_matches(&path, PluginHook::OnResolve);
+        let is_matched = (self.plugins()).has_resolve_matches(FILE_NAMESPACE, specifier);
         *self
             .specifiers_matched
             .insert_ref(specifier.to_vec(), is_matched)
@@ -376,12 +380,12 @@ impl PluginRequests {
         let told_path = self.told_path(module);
         let path = Fs::Path::init_with_namespace(&told_path, module.namespace);
         if module.namespace != FILE_NAMESPACE {
-            return self.plugins().has_any_matches(&path, PluginHook::OnLoad);
+            return self.plugins().has_load_matches(&path);
         }
         if let Some(&is_matched) = self.files_matched.get_ref(module.path) {
             return is_matched;
         }
-        let is_matched = self.plugins().has_any_matches(&path, PluginHook::OnLoad);
+        let is_matched = self.plugins().has_load_matches(&path);
         *self
             .files_matched
             .insert_ref(module.path.to_vec(), is_matched)
@@ -519,6 +523,10 @@ impl PluginRequests {
     }
 }
 
+fn importer_namespace<'a>(request: &ResolveRequest<'a>) -> &'a [u8] {
+    importer_namespace_for_plugins(request.importer.namespace, request.is_importer_from_plugin)
+}
+
 /// # Safety
 /// The request is answered before `request` and `told_path` go.
 unsafe fn create_record(
@@ -526,19 +534,20 @@ unsafe fn create_record(
     told_path: &[u8],
 ) -> MiniImportRecord<'static> {
     // SAFETY: by the caller.
-    let (source_file, importer_namespace, specifier) = unsafe {
+    let (source_file, resolve_dir, importer_namespace, specifier) = unsafe {
         (
             detach_lifetime(told_path),
-            detach_lifetime(request.importer.namespace),
+            detach_lifetime(request.resolve_dir.unwrap_or_default()),
+            detach_lifetime(importer_namespace(request)),
             detach_lifetime(request.specifier),
         )
     };
     MiniImportRecord {
         kind: request.kind,
         source_file,
+        resolve_dir,
         importer_namespace,
         importer_suffix: b"",
-        namespace: FILE_NAMESPACE,
         specifier,
         with: request.attributes.to_vec(),
         importer_source_index: u32::MAX,
@@ -593,6 +602,7 @@ fn loaded_from_value(
             contents: Cow::Owned(success.source_code.into_vec()),
             loader: success.loader,
             origin: SourceOrigin::Plugin,
+            resolve_dir: (!success.resolve_dir.is_empty()).then_some(success.resolve_dir),
         }),
         LoadValue::NoMatch => Ok(Loaded::from_file(read_file(), default_loader)),
         LoadValue::Err(message) => {
@@ -654,7 +664,7 @@ mod tests {
     fn is_file_source(loaded: &Result<Loaded, Failed>) -> bool {
         matches!(
             loaded,
-            Ok(Loaded::Source { contents, loader: Loader::Ts, origin: SourceOrigin::File })
+            Ok(Loaded::Source { contents, loader: Loader::Ts, origin: SourceOrigin::File, .. })
                 if &**contents == b"from file"
         )
     }
@@ -798,6 +808,7 @@ mod tests {
         let value = LoadValue::Success(LoadSuccess {
             source_code: Box::from(&b"from plugin"[..]),
             loader: Loader::Json,
+            resolve_dir: Box::default(),
         });
         let loaded = loaded_from_value(
             value,
@@ -807,7 +818,7 @@ mod tests {
         );
         assert!(matches!(
             loaded,
-            Ok(Loaded::Source { contents, loader: Loader::Json, origin: SourceOrigin::Plugin })
+            Ok(Loaded::Source { contents, loader: Loader::Json, origin: SourceOrigin::Plugin, .. })
                 if &*contents == b"from plugin"
         ));
     }

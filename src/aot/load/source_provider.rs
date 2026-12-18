@@ -38,6 +38,9 @@ impl From<Failed> for DataFailure {
     }
 }
 
+/// Of the modules that are files on disk.
+pub const FILE_NAMESPACE: &[u8] = b"file";
+
 #[derive(Copy, Clone)]
 pub struct ModuleName<'a> {
     pub namespace: &'a [u8],
@@ -47,6 +50,10 @@ pub struct ModuleName<'a> {
 pub struct ResolveRequest<'a> {
     pub specifier: &'a [u8],
     pub importer: ModuleName<'a>,
+    /// Whether an onLoad plugin gave the contents of the importer.
+    pub is_importer_from_plugin: bool,
+    /// The `resolveDir` that an onLoad plugin gave the importer.
+    pub resolve_dir: Option<&'a [u8]>,
     pub kind: ImportKind,
     pub attributes: &'a [(Vec<u8>, Vec<u8>)],
 }
@@ -75,6 +82,8 @@ pub enum Loaded {
         contents: Cow<'static, [u8]>,
         loader: Loader,
         origin: SourceOrigin,
+        /// Where its imports resolve from, if an onLoad plugin named a directory.
+        resolve_dir: Option<Box<[u8]>>,
     },
     Deferred,
     NotFound,
@@ -87,6 +96,7 @@ impl Loaded {
                 contents,
                 loader: default_loader,
                 origin: SourceOrigin::File,
+                resolve_dir: None,
             },
             None => Loaded::NotFound,
         }
@@ -100,6 +110,7 @@ pub struct DeferredLoad {
 }
 
 pub struct SourceFile<'a> {
+    pub namespace: &'a [u8],
     pub path: &'a [u8],
     pub contents: &'a [u8],
     pub loader: Loader,
@@ -107,6 +118,8 @@ pub struct SourceFile<'a> {
 
 pub struct ComponentFile<'a> {
     pub module: ModuleName<'a>,
+    /// For `import.meta.glob`.
+    pub resolve_dir: Option<&'a [u8]>,
     pub contents: &'a [u8],
     pub loader: Loader,
     pub mode: ReactCompilerMode,
@@ -265,10 +278,6 @@ pub trait SourceProvider: Sync {
         false
     }
 
-    fn list_files_embedded_implicitly(&self) -> Vec<Vec<u8>> {
-        Vec::new()
-    }
-
     /// The folder of the installed package that `module_path` is a file of.
     fn find_package_folder(&self, _module_path: &[u8]) -> Option<Vec<u8>> {
         None
@@ -279,7 +288,7 @@ pub trait SourceProvider: Sync {
         false
     }
 
-    /// Embeds `source_path`, which `module_path` reads through a path known at build time, and returns true. Only a file inside `node_modules` and the `package.json` nearest above `entry_path` qualify. Everything else of the application needs `--asset`.
+    /// Embeds `source_path`, which `module_path` reads through a path known at build time, and returns true. Only a file inside `node_modules`, the `package.json` nearest above `entry_path` and WebAssembly qualify. Everything else of the application needs `--asset`.
     fn embed_file_implicitly(
         &self,
         _entry_path: &[u8],
@@ -294,13 +303,23 @@ pub trait SourceProvider: Sync {
         None
     }
 
-    /// Embeds `source_path`, which `module_path` names, if it lies in an installed package and may be read as a file. A `package.json` is embedded only if the build sees the read.
+    /// Embeds `source_path`, which `module_path` names, if it lies in an installed package or is WebAssembly, and may be read as a file. A `package.json` is embedded only if the build sees the read.
     fn embed_named_file(&self, _module_path: &[u8], _source_path: &[u8]) -> bool {
         false
     }
 
     /// The files in `folder` that `embed_file_implicitly` may embed, because it lies in an installed package. With `reaches_below` those below it too, but none for the folder of a whole package.
     fn list_files_to_embed(&self, _folder: &[u8], _reaches_below: bool) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
+    /// The native addons of the installed package in `folder` that this machine can load.
+    fn list_addons_of_package(&self, _folder: &[u8]) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
+    /// The shared libraries in the folder of `addon`, a file of an installed package, that this machine can load.
+    fn list_libraries_beside_addon(&self, _addon: &[u8]) -> Vec<Vec<u8>> {
         Vec::new()
     }
 
@@ -430,6 +449,7 @@ fn parse_without_bundler(
     options.is_entry_point = file.is_entry_point;
     options.import_meta_main_value = (!file.is_entry_point).then_some(false);
     options.import_meta_glob = import_meta_glob;
+    options.resolve_dir = file.resolve_dir;
     let features = &mut options.features;
     features.react_compiler = file.mode;
     features.auto_import_jsx = true;

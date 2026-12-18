@@ -4247,6 +4247,12 @@ extern "C" void Bun__didFetch(void* bunVM);
 extern "C" void Bun__didFetchImport(void* bunVM, const BunString* key);
 extern "C" void Bun__willImport(void* bunVM, const BunString* key, const BunString* importer);
 
+// The files that `bun test --aot` and `bun run --aot` compile are on disk, where each can change.
+static bool isInExecutable(const WTF::String& path)
+{
+    return Bun::isFileInExecutable(path) || (!Bun::runsCompiledModules() && Bun::isCompiledModule(path));
+}
+
 WTF::String GlobalObject::pathInKeyOfFileURL(const WTF::String& key) const
 {
     if (m_keysOfFileURLsWithQuery.isEmpty() || key.isNull()) [[likely]]
@@ -4357,7 +4363,7 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
             resolved = makeString(resolved, query);
             if (!globalObject->m_keysOfFileURLsWithQuery.isEmpty() && !isInRegistry()) [[unlikely]]
                 globalObject->m_keysOfFileURLsWithQuery.remove(resolved);
-        } else if (!queryOfFileURL.isNull() && isAbsolutePath(resolved)) {
+        } else if (!queryOfFileURL.isNull() && isAbsolutePath(resolved) && !isInExecutable(resolved)) {
             unsigned pathLength = resolved.length();
             resolved = makeString(resolved, queryOfFileURL);
             if (!isInRegistry())

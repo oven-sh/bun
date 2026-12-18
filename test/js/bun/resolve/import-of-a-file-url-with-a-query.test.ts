@@ -14,13 +14,20 @@ const files = {
   "data.json": `{ "name": "data" }`,
 };
 
-async function run(main: string, { compile = false, ...more }: { compile?: boolean; [path: string]: unknown } = {}) {
+async function run(
+  main: string,
+  {
+    compile = false,
+    buildArguments = [],
+    ...more
+  }: { compile?: boolean; buildArguments?: string[]; [path: string]: unknown } = {},
+) {
   using dir = tempDir("file-url-with-a-query", { ...files, ...(more as Record<string, string>), "main.mjs": main });
   const cwd = realpathSync(String(dir));
   let cmd = [bunExe(), "main.mjs"];
   if (compile) {
     const outfile = join(cwd, isWindows ? "main.exe" : "main");
-    const build = [bunExe(), "build", "--compile", "main.mjs", "--outfile", outfile];
+    const build = [bunExe(), "build", "--compile", "main.mjs", ...buildArguments, "--outfile", outfile];
     await using proc = Bun.spawn({ cmd: build, cwd, env: bunEnv, stdout: "ignore", stderr: "pipe" });
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
     expect({ stderr, exitCode }).toEqual({ stderr: expect.any(String), exitCode: 0 });
@@ -47,6 +54,83 @@ describe.concurrent("import of a file URL with a query", () => {
     `;
     const expected = [true, false, 2, 1, "<root>/module.mjs?1", "<root>/module.mjs?2"];
     expect(await run(main, { compile })).toEqual(expected);
+  });
+
+  describe.each([
+    ["--compile", []],
+    ["--compile --aot", ["--aot"]],
+  ])("%s", (_, flags) => {
+    test("a file in the executable is one module, whatever the query", async () => {
+      const main = `
+        const url = file => new URL(file, import.meta.url);
+        const load = async (file, query) => [
+          await import(url(file).href),
+          await import(url(file + query)),
+          await import(url(file + "?2").href),
+        ];
+        const modules = await load("./module.mjs", "?1");
+        const files = (await load("./file.cjs", "?1")).map(file => file.default);
+        const names = [];
+        for (const file of ["./é.mjs", "./日.mjs"]) names.push(new Set(await load(file, "?1")).size);
+        const worker = new Worker(url("./worker.mjs?1"));
+        const answer = await new Promise((resolve, reject) => {
+          worker.onmessage = ({ data }) => resolve(data);
+          worker.onerror = reject;
+        });
+        worker.terminate();
+        console.log(JSON.stringify({
+          counts: modules.map(module => module.increment()),
+          urls: new Set(modules.map(module => module.url)).size,
+          runs: files.map(file => file.runs),
+          names,
+          answer,
+        }));
+      `;
+      const found = await run(main, {
+        compile: true,
+        buildArguments: [...flags, "./module.mjs", "./file.cjs", "./worker.mjs", "./é.mjs", "./日.mjs"],
+        "file.cjs": `globalThis.runs = (globalThis.runs ?? 0) + 1; module.exports = { runs: globalThis.runs };`,
+        "worker.mjs": `postMessage("started");`,
+        "é.mjs": `export default "Latin-1";`,
+        "日.mjs": `export default "not Latin-1";`,
+      });
+      expect(found).toEqual({ counts: [1, 2, 3], urls: 1, runs: [1, 1, 1], names: [1, 1], answer: "started" });
+    });
+  });
+
+  test("an executable of --aot that loads code from disk", async () => {
+    const main = `
+      const load = async query => (await import(process.env.ROOT + "/module.mjs" + query)).increment();
+      console.log(JSON.stringify([await load("?1"), await load("?2"), await load("?1")]));
+    `;
+    const buildArguments = ["--aot", "--aot-allow-code-from-disk"];
+    expect(await run(main, { compile: true, buildArguments })).toEqual([1, 1, 2]);
+  });
+
+  test.each([[[]], [["--aot"]]])("each query makes a module of its own in `bun test` %j", async flags => {
+    using dir = tempDir("file-url-with-a-query-test-run", {
+      ...files,
+      "query.test.mjs": `
+        import { expect, test } from "bun:test";
+        import * as whole from "./module.mjs";
+        test("queries", async () => {
+          const load = query => import(new URL("./module.mjs" + query, import.meta.url).href);
+          const [none, first, second, again] = [await load(""), await load("?1"), await load("?2"), await load("?1")];
+          expect([none === whole, first === whole, first === second, first === again]).toEqual([true, false, false, true]);
+          expect([first.url, second.url].map(url => url.split("/").pop())).toEqual(["module.mjs?1", "module.mjs?2"]);
+        });
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", ...flags, "query.test.mjs"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(" 1 pass");
+    expect(exitCode).toBe(0);
   });
 
   test("a file that has changed is loaded again", async () => {

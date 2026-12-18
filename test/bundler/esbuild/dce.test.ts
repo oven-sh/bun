@@ -1407,6 +1407,7 @@ describe("bundler", () => {
     });
   }
   itBundled("dce/TreeShakingReactElements", {
+    development: true,
     files: {
       "/entry.jsx": /* jsx */ `
         function Foo() {}

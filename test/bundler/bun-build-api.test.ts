@@ -2806,18 +2806,20 @@ describe("jsx option", () => {
     const fromPackage = (source: string) =>
       `import { jsxDEV } from "${source}/jsx-dev-runtime"; console.log(/* @__PURE__ */ jsxDEV("div", {}, undefined, false, undefined, this));`;
     process.chdir(dir);
-    const build = async (jsx: NonNullable<Bun.BuildConfig["jsx"]>) => {
-      const built = await Bun.build({ entrypoints: ["./m.jsx"], external: ["*"], jsx });
+    const build = async (jsx: NonNullable<Bun.BuildConfig["jsx"]>, mode: {} = { development: true }) => {
+      const built = await Bun.build({ entrypoints: ["./m.jsx"], external: ["*"], ...mode, jsx });
       return (await built.outputs[0].text()).trim().split("\n").slice(1).join(" ");
     };
     expect({
       classic: await build({ runtime: "classic", factory: "stated" }),
       importSource: await build({ importSource: "stated" }),
+      byDefault: await build({ importSource: "stated" }, {}),
       // tsconfig.json still decides what `jsx` does not state.
       factoryAlone: await build({ factory: "stated" }),
     }).toEqual({
       classic: `console.log(/* @__PURE__ */ stated("div", null));`,
       importSource: fromPackage("stated"),
+      byDefault: `import { jsx } from "stated/jsx-runtime"; console.log(/* @__PURE__ */ jsx("div", {}));`,
       factoryAlone: fromPackage("from-tsconfig"),
     });
   });

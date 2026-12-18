@@ -529,6 +529,7 @@ export default b.declarations(
       "selectServerName",
     ),
   ),
+  extendAll(["Tls", "X509"], ...nativeBindings("NewCppFunction", "NodeTLS.cpp", "x509CertificateFromDER")),
 
   // reload() changes none of these: the server stays what its first options made it.
   extendAll(

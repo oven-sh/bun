@@ -393,4 +393,13 @@ export default b.declarations(
       implementation: b.hostCall,
     },
   ]),
+  b.static(cpp("NodeTLS.cpp", "x509CertificateFromDER"), {
+    args: { der: b.any.optional },
+    returns: b.object,
+    capability: "heap",
+    throws: true,
+    uses: { der: [b.readsContents()] },
+    reads: ["TypedArrayStorage", "TypedArrayElements"],
+    implementation: b.hostCall,
+  }),
 );

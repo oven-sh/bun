@@ -1911,6 +1911,7 @@ impl<'a> LinkerContext<'_, 'a> {
             print_dce_annotations: self.options.emit_dce_annotations,
             has_run_symbol_renamer: true,
             inline_script: ast.target == Target::Browser,
+            prints_raw_strings_as_written: true,
 
             to_esm_ref,
             to_commonjs_ref,

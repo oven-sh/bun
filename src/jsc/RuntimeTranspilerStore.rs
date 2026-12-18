@@ -883,7 +883,7 @@ impl TranspilerJob {
             );
 
             if bun_core::env::DUMP_SOURCE {
-                dump_source_string(source_mappings, specifier, entry.output_code.byte_slice());
+                dump_source_string(source_mappings, specifier, &entry.output_code.to_utf8());
             }
 
             let module_info = if use_isolation_source_provider_cache
@@ -911,10 +911,11 @@ impl TranspilerJob {
         if !matches!(parse_result.already_bundled, AlreadyBundled::None) {
             let already_bundled = core::mem::take(&mut parse_result.already_bundled);
             let is_commonjs_module = already_bundled.is_common_js();
+            let is_utf8 = already_bundled.is_utf8();
             let bytecode_cache =
                 crate::resolved_source::Bytecode::owned(already_bundled.into_bytecode());
             this.resolved_source = ResolvedSource {
-                source_code: String::clone_latin1(&parse_result.source.contents),
+                source_code: String::clone_printed_code(&parse_result.source.contents, is_utf8),
                 already_bundled: true,
                 bytecode_cache,
                 is_commonjs_module,
@@ -1024,7 +1025,7 @@ impl TranspilerJob {
         let source_code = 'brk: {
             let written = source_code_printer.ctx.get_written();
 
-            let result = String::clone_latin1(written);
+            let result = String::clone_printed_code(written, source_code_printer.ctx.is_utf8);
 
             // SAFETY: leaf scalar field read on `*vm`; see `vm` note above.
             if written.len() > 1024 * 1024 * 2 || unsafe { (*vm).smol } {

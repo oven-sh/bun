@@ -5,7 +5,7 @@ use super::{
     StmtKind, Storage, Strictness, VarDeclId, has_body, is_nested_namespace,
 };
 use crate::atom::{Atom, known};
-use bun_core::strings;
+use bun_core::lexer::BunPragma;
 use std::ops::Range;
 
 impl<S: Storage> FileIn<S> {
@@ -329,36 +329,12 @@ pub fn find_super_call_statement(hir: &File, constructor: FnId) -> Option<(StmtI
     })
 }
 
-const TRANSPILED_MARK: &[u8] = b"// @bun";
-
 pub fn find_transpiled_mark(text: &[u8]) -> Option<Range<usize>> {
-    let end_of_line = |start: usize| {
-        let length = strings::index_of_char_usize(&text[start..], b'\n')?;
-        Some(start + length + 1)
-    };
-    let start = match text.starts_with(b"#!") {
-        true => end_of_line(0)?,
-        false => 0,
-    };
-    text[start..]
-        .starts_with(TRANSPILED_MARK)
-        .then(|| start..end_of_line(start).unwrap_or(text.len()))
+    BunPragma::find(text).map(|(line, _)| line)
 }
 
 pub fn is_marked_as_commonjs(mark: &[u8]) -> bool {
-    let mut rest = &mark[TRANSPILED_MARK.len()..];
-    while let Some(at) = strings::index_of_char_usize(rest, b'@') {
-        let word = &rest[at + 1..];
-        if word.starts_with(b"bun-cjs") {
-            return true;
-        }
-        let passed = match word.starts_with(b"bytecode") {
-            true => b"bytecode".len() + 1,
-            false => 1,
-        };
-        rest = word.get(passed..).unwrap_or_default();
-    }
-    false
+    BunPragma::find(mark).is_some_and(|(_, pragma)| pragma.is_commonjs)
 }
 
 pub fn may_name_lexical_binding(name: Atom) -> bool {

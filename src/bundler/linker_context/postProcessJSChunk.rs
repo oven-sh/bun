@@ -563,22 +563,36 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
     let is_bun = c.graph.ast.items_target()[chunk.entry_point.source_index() as usize].is_bun();
     let has_bun_pragma = has_bun_pragma(c, chunk.entry_point.source_index());
     if has_bun_pragma {
-        if c.options.generate_bytecode_cache && output_format == options::OutputFormat::Cjs {
-            const INPUT: &[u8] =
-                b"// @bun @bytecode @bun-cjs\n(function(exports, require, module, __filename, __dirname) {";
-            j.push_static(INPUT);
-            line_offset.advance(INPUT);
-        } else if c.options.generate_bytecode_cache {
-            j.push_static(b"// @bun @bytecode\n");
-            line_offset.advance(b"// @bun @bytecode\n");
-        } else if output_format == options::OutputFormat::Cjs {
-            const INPUT: &[u8] =
-                b"// @bun @bun-cjs\n(function(exports, require, module, __filename, __dirname) {";
-            j.push_static(INPUT);
-            line_offset.advance(INPUT);
-        } else {
-            j.push_static(b"// @bun\n");
-            line_offset.advance(b"// @bun\n");
+        let is_utf8 = output.compile_results.iter().any(|it| match it {
+            CompileResult::Javascript {
+                result: PrintResult::Result(printed),
+                source_index,
+                ..
+            } => {
+                printed.is_utf8
+                    // A hashbang gives only its own file the target.
+                    || (!c.graph.ast.items_target()[*source_index as usize].is_bun()
+                        && !strings::is_all_ascii(&printed.code))
+            }
+            _ => false,
+        });
+        let is_cjs = output_format == options::OutputFormat::Cjs;
+        let parts: [(bool, &[u8]); 7] = [
+            (is_utf8 && !is_cjs, bun_core::lexer::UTF8_BUN_PRAGMA),
+            (!is_utf8 || is_cjs, b"// @bun"),
+            (c.options.generate_bytecode_cache, b" @bytecode"),
+            (is_cjs, b" @bun-cjs"),
+            // A Bun that does not see the pragma does not call the wrapper.
+            (is_utf8 && is_cjs, b" @utf8"),
+            (true, b"\n"),
+            (
+                is_cjs,
+                b"(function(exports, require, module, __filename, __dirname) {",
+            ),
+        ];
+        for (_, part) in parts.into_iter().filter(|it| it.0) {
+            j.push_static(part);
+            line_offset.advance(part);
         }
     }
 

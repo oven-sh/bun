@@ -2038,6 +2038,7 @@ impl<'a> Repl<'a> {
             symbols_map,
             &source,
             bun_js_printer::Options {
+                prints_raw_strings_as_written: true,
                 mangled_props: None,
                 ..Default::default()
             },

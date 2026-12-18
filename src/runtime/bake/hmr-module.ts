@@ -19,7 +19,6 @@ import {
   __name,
   __privateAdd,
   __privateGet,
-  __rawTemplate,
   __runInitializers,
   __using,
 } from "../../runtime.bun";
@@ -1496,7 +1495,6 @@ registerSynthetic("bun:wrap", {
   __privateGet,
   __using,
   __callDispose,
-  __rawTemplate,
   __MEMO_CACHE_SENTINEL,
   __EARLY_RETURN_SENTINEL,
 });

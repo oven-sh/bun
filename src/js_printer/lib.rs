@@ -1392,7 +1392,7 @@ pub trait OnSourceMapChunk {
         &self,
         chunk: SourceMap::Chunk,
         source: &bun_ast::Source,
-        output: &mut MutableString,
+        output: &mut BufferWriter,
         module_info: Option<&analyze_transpiled_module::ModuleInfo>,
     ) -> crate::Result<()>;
 
@@ -1407,7 +1407,7 @@ impl OnSourceMapChunk for core::cell::Cell<Option<SourceMap::Chunk>> {
         &self,
         chunk: SourceMap::Chunk,
         _: &bun_ast::Source,
-        _: &mut MutableString,
+        _: &mut BufferWriter,
         _: Option<&analyze_transpiled_module::ModuleInfo>,
     ) -> crate::Result<()> {
         self.set(Some(chunk));
@@ -1473,6 +1473,8 @@ pub struct Options<'a> {
     pub normalize: bool,
     /// Never print `</script`, so that the code can be put in an HTML file.
     pub inline_script: bool,
+    /// Also for Bun. Otherwise a tag gets escapes in `strings.raw`, and the code is ASCII.
+    pub prints_raw_strings_as_written: bool,
     /// Marks the braces of object literals in the source map, see `mark_object_brace`.
     pub code_coverage: bool,
 
@@ -1564,6 +1566,7 @@ impl<'a> Default for Options<'a> {
             print_dce_annotations: true,
             normalize: false,
             inline_script: false,
+            prints_raw_strings_as_written: false,
             code_coverage: false,
             inline_require_and_import_errors: true,
             has_run_symbol_renamer: false,
@@ -1658,6 +1661,8 @@ pub struct PrintResultSuccess {
     /// `keep_names`: the statements that name the top-level functions of `code`.
     pub function_names: Box<[u8]>,
     pub source_map: Option<SourceMap::Chunk>,
+    /// See `BufferWriter::is_utf8`.
+    pub is_utf8: bool,
 }
 
 // do not make this a packed struct
@@ -1792,6 +1797,8 @@ pub(crate) mod __gated_printer {
 
         pub(crate) stack_check: bun_core::StackCheck,
         pub(crate) stack_overflowed: bool,
+        /// See `BufferWriter::is_utf8`.
+        pub(crate) is_utf8: bool,
         pub(crate) assignment_to_macro_result: Option<bun_ast::Loc>,
         /// For the anonymous function or class that is printed next. See `keep_names.rs`.
         pub(crate) name_to_keep: Option<&'a [u8]>,
@@ -3624,6 +3631,17 @@ pub(crate) mod __gated_printer {
         fn print_raw_template_literal(&mut self, bytes: &[u8]) {
             if self.dialect != Dialect::BunJs {
                 self.print(bytes);
+                return;
+            }
+
+            if self.options.prints_raw_strings_as_written {
+                self.is_utf8 |= !strings::is_all_ascii(bytes);
+                for chunk in bytes.utf8_chunks() {
+                    self.print(chunk.valid().as_bytes());
+                    if !chunk.invalid().is_empty() {
+                        self.print("\u{FFFD}".as_bytes());
+                    }
+                }
                 return;
             }
 
@@ -7453,6 +7471,7 @@ pub(crate) mod __gated_printer {
                 binary_expression_stack: Vec::new(),
                 stack_check: bun_core::StackCheck::init(),
                 stack_overflowed: false,
+                is_utf8: false,
                 assignment_to_macro_result: None,
                 name_to_keep: None,
                 shadows_naming_global: false,
@@ -7909,6 +7928,8 @@ pub struct BufferWriter {
     /// `to_vec().into_boxed_slice()` copy the previous port did on every `done()`.
     pub(crate) written_len: usize,
     pub append_newline: bool,
+    /// A tagged template is not ASCII. No escape can stand in for that, so the code cannot be read as Latin-1.
+    pub is_utf8: bool,
 }
 
 impl BufferWriter {
@@ -7930,6 +7951,7 @@ impl BufferWriter {
             buffer: MutableString::init_empty(),
             written_len: 0,
             append_newline: false,
+            is_utf8: false,
         }
     }
 
@@ -7943,6 +7965,7 @@ impl BufferWriter {
             buffer: MutableString::init(capacity),
             written_len: 0,
             append_newline: false,
+            is_utf8: false,
         }
     }
 
@@ -7985,6 +8008,7 @@ impl BufferWriter {
     pub fn reset(&mut self) {
         self.buffer.reset();
         self.written_len = 0;
+        self.is_utf8 = false;
     }
 
     pub fn written_without_trailing_zero(&self) -> &[u8] {
@@ -8335,6 +8359,7 @@ pub fn print_ast<'a>(
         }
     }
     printer.check_stack_overflow()?;
+    printer.writer.ctx.is_utf8 = printer.is_utf8;
 
     if let Some(module_info) = &mut printer.module_info {
         module_info.finalize();
@@ -8349,7 +8374,7 @@ pub fn print_ast<'a>(
             handler.on_source_map_chunk(
                 chunk,
                 source,
-                &mut printer.writer.ctx.buffer,
+                &mut printer.writer.ctx,
                 printer.module_info.as_deref(),
             )?;
         }
@@ -8549,6 +8574,7 @@ pub fn print_with_writer<'a, W: WriterTrait>(
         function_names: code.split_off(code_len).into(),
         code: code.into(),
         source_map,
+        is_utf8: printer.is_utf8,
     })
 }
 

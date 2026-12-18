@@ -105,7 +105,8 @@ bun_core::declare_scope!(cache, visible);
 /// Version 66: A field or an accessor that moves into the constructor does not read the constructor's variables.
 /// Version 67: A string from a define, a macro, a path or a regular expression is folded by its UTF-16 code units,
 /// and bytes that are not UTF-8 are printed as U+FFFD.
-const EXPECTED_VERSION: u32 = 67;
+/// Version 68: A tagged template that is not ASCII is printed as it is written, and the output is stored as UTF-8.
+const EXPECTED_VERSION: u32 = 68;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a
@@ -456,7 +457,7 @@ impl Entry {
                     } else {
                         // Rare path: real multi-byte UTF-8. Transcode into a
                         // fresh WTF string; the Latin-1 scratch drops.
-                        BunString::clone_utf8(bytes)
+                        BunString::clone_printed_code(bytes, true)
                     }
                 }
                 Encoding::LATIN1 => {
@@ -761,7 +762,7 @@ impl RuntimeTranspilerCache {
 
     pub fn put(
         &self,
-        output_code: &[u8],
+        output: &bun_js_printer::BufferWriter,
         sourcemap: &[u8],
         module_info: Option<&ModuleInfo>,
     ) -> bun_js_printer::Result<()> {
@@ -792,7 +793,10 @@ impl RuntimeTranspilerCache {
             },
             sourcemap,
             &esm_record,
-            &StringView::ascii(output_code),
+            &*match output.is_utf8 {
+                true => StringView::borrow_utf8(output.get_written()),
+                false => StringView::ascii(output.get_written()),
+            },
             parsed.exports_kind,
         );
         if let Err(err) = result {

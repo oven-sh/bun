@@ -3370,11 +3370,10 @@ impl bun_js_printer::OnSourceMapChunk for RuntimeSourceMapHandler<'_> {
         &self,
         chunk: bun_sourcemap::Chunk,
         source: &bun_ast::Source,
-        output: &mut bun_core::MutableString,
+        output: &mut bun_js_printer::BufferWriter,
         module_info: Option<&bun_js_printer::analyze_transpiled_module::ModuleInfo>,
     ) -> bun_js_printer::Result<()> {
-        self.cache
-            .put(&output.list, &chunk.buffer.list, module_info)?;
+        self.cache.put(output, &chunk.buffer.list, module_info)?;
 
         // Take the inline-sourcemap path only when a
         // debugger is present AND it is *not* in `.connect` mode — `.connect`
@@ -3388,7 +3387,7 @@ impl bun_js_printer::OnSourceMapChunk for RuntimeSourceMapHandler<'_> {
             self.source_mappings.put_mappings(source, chunk.buffer);
             return Ok(());
         }
-        self.append_inline_source_map(chunk, source, output)
+        self.append_inline_source_map(chunk, source, &mut output.buffer)
     }
 }
 
@@ -4377,10 +4376,11 @@ impl VirtualMachine {
     pub fn ref_counted_resolved_source(
         &self,
         ast: crate::resolved_source::PrintedAst,
-        code: &[u8],
+        printed: &bun_js_printer::BufferWriter,
         specifier: &bun_core::String,
         source_url: &[u8],
     ) -> Result<ResolvedSource, StringTooLong> {
+        let code = printed.get_written();
         // refCountedString will panic if the code is empty
         if code.is_empty() {
             return Ok(ResolvedSource {
@@ -4388,7 +4388,12 @@ impl VirtualMachine {
                 ..ResolvedSource::printed(ast, Default::default())
             });
         }
-        let source = bun_core::String::adopt_wtf_impl(self.ref_counted_string(code)?.into_raw());
+        let source = match printed.is_utf8 {
+            true => Some(bun_core::String::clone_printed_code(code, true))
+                .filter(|it| !it.is_dead() && it.length() <= bun_core::String::max_length())
+                .ok_or(StringTooLong)?,
+            false => bun_core::String::adopt_wtf_impl(self.ref_counted_string(code)?.into_raw()),
+        };
         Ok(ResolvedSource {
             source_url: specifier.create_if_different(source_url),
             ..ResolvedSource::printed(ast, source)

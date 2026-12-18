@@ -196,6 +196,25 @@ describe("bundler", () => {
     },
   });
 
+  itBundled("react-compiler/TaggedTemplateWithNonAsciiText", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        function useText() {
+          "use memo";
+          return () => String.raw\`é\`;
+        }
+        console.log(useText()(), new Function("return " + useText())()());
+      `,
+      "/node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
+    },
+    reactCompiler: true,
+    target: "bun",
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain("function _temp() {");
+    },
+    run: { stdout: "é é" },
+  });
+
   // https://github.com/oven-sh/bun/issues/37022
   // A full-stack build (--target=bun with an HTML import) bundles the browser
   // graph through a separate client transpiler. That transpiler must run the

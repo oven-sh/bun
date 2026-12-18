@@ -6233,6 +6233,41 @@ const Layout = () => {
   });
 });
 
+describe.concurrent("a chain of unused import aliases takes linear time", () => {
+  const length = isDebug ? 6_000 : 20_000;
+  const alias = (i, step) => `import a${i} = a${i + step}.b;`;
+
+  let seed = 1;
+  const shuffled = Array.from({ length }, (_, i) => i);
+  for (let i = length - 1; i > 0; i--) {
+    const j = (seed = (seed * 48271) % 2147483647) % (i + 1);
+    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+  }
+
+  async function timeOfBuild(line, step, flags) {
+    using dir = tempDir("import-aliases", { "entry.ts": Array.from({ length }, (_, i) => line(i, step)).join("\n") });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "build", ...flags, "entry.ts"], env: bunEnv, cwd: String(dir) });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect({ keepsAlias: stdout.includes(".b"), exitCode }).toEqual({ keepsAlias: false, exitCode: 0 });
+    // Windows counts in ticks of 15.6 ms.
+    return Number(proc.resourceUsage().cpuTime.total) + 15_600;
+  }
+
+  it.each([
+    ["forwards", alias, ["--minify"]],
+    ["backwards", (i, step) => alias(length - i, step), ["--no-bundle", "--minify"]],
+    [
+      "in pairs that change direction",
+      (i, step) => alias((length - 1 - i) ^ 1, step) + (i % 2 ? `var s${i};` : ""),
+      ["--no-bundle", "--minify-syntax"],
+    ],
+    ["shuffled", (i, step) => alias(shuffled[i], step), []],
+  ])("%s", async (_, line, flags) => {
+    const [chain, unrelated] = await Promise.all([1, 1e6].map(step => timeOfBuild(line, step, flags)));
+    expect(chain / unrelated).toBeLessThan(5);
+  });
+});
+
 describe("syntax", () => {
   const print = (code, options) =>
     new Bun.Transpiler({ loader: "js", deadCodeElimination: false, ...options })

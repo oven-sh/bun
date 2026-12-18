@@ -1355,7 +1355,7 @@ describe("bundler", () => {
         "/types.ts": `export interface Type {} export const unused = "REMOVE";`,
         "/services.ts": /* ts */ `
           export { Type } from "./types";
-          export class Users { static id = "users"; static Inner = { id: "inner" } }
+          export class Users { static id = "users"; static Inner = class { static id = "inner" } }
           export const unused = "REMOVE";
         `,
         "/dynamic.ts": `export * from "./router.cjs";`,
@@ -1379,6 +1379,59 @@ describe("bundler", () => {
         export const dec = () => {};
       `,
       "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+    });
+
+    for (const minify of [false, true]) {
+      itBundled(`decorator_metadata/DottedTypeWithNameOfSchema${minify ? "Minified" : ""}`, {
+        files: {
+          ...entry(`
+            import { Models, Kept } from "./lib";
+            Object.keys(Kept).forEach(dec);
+            class A {
+              @dec schemas(a: Models.User, b: Models.Inner.User, c: Models.Point) {}
+              @dec others(a: Models.Service, b: Models.Role, c: Kept.User) {}
+            }
+          `),
+          "/lib.ts": `export * as Models from "./models"; export * as Kept from "./kept";`,
+          "/models.ts": /* ts */ `
+            export const User = { name: "schema", parse() {} };
+            export interface User { id: number }
+            export namespace Inner { export const User = { name: "schema", shape: {} }; export interface User { id: number } }
+            export const Service = class { static name = "class"; static options = {} };
+            export type Service = InstanceType<typeof Service>;
+            export enum Role { name = "enum", Admin = 1 }
+            export namespace Role { export function parse() {} }
+            export const Point = { name: "origin", x: 0 };
+            export interface Point { x: number }
+          `,
+          "/kept.ts": `export const User = { name: "kept", parse() {} }; export interface User { id: number }`,
+        },
+        minifySyntax: minify,
+        minifyWhitespace: minify,
+        minifyIdentifiers: minify,
+        run: { stdout: "Object,Object,Object\nclass,enum,kept" },
+      });
+    }
+
+    itBundled("decorator_metadata/DottedTypeDoesNotLookIntoValue", {
+      files: {
+        ...entry(`
+          import { Models } from "./lib";
+          class A { @dec method(a: Models.Config, b: Models.Lazy) {} }
+          Models.env.url = "late";
+          console.log(Models.Config.url);
+        `),
+        "/lib.ts": `export * as Models from "./models";`,
+        "/models.ts": /* ts */ `
+          export const env = { url: "early" };
+          let cached: string;
+          export const Config = { get url() { return (cached ??= env.url) } };
+          export interface Config { url: string }
+          export const Lazy = new Proxy({}, { ownKeys() { console.log("ownKeys"); return [] } });
+          export interface Lazy { id: number }
+        `,
+      },
+      run: { stdout: "Object,Object\nlate" },
     });
 
     itBundled("decorator_metadata/DottedTypeOfImportStarWithDynamicExports", {

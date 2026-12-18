@@ -1636,6 +1636,9 @@ pub trait RequireOrImportMetaSource {
         id: u32,
         was_unwrapped_require: bool,
     ) -> RequireOrImportMeta;
+
+    /// Whether tree shaking kept the namespace object of file `id`. `Object.keys(M)` needs it, and `M.User` does not.
+    fn is_namespace_object_live(&self, id: u32) -> bool;
 }
 
 fn is_identifier_or_numeric_constant_or_property_access(expr: &js_ast::Expr) -> bool {
@@ -7255,10 +7258,37 @@ pub(crate) mod __gated_printer {
             // In an import cycle the export may not be initialized yet, and then `typeof` throws too.
             debug_assert!(level.lt(Level::Conditional));
             self.print_whitespacer(ws!(b"(() => { try { return "));
-            self.print_expr(e.no, Level::Lowest, ExprFlag::none());
+            if self.may_be_schema(type_of.value, e.no) {
+                // With `export const User = z.object()` and `export type User`, the type `M.User` is recorded as `Object`,
+                // as in tsc: the schema is not a function, so this gives null to the `?? Object` below.
+                // A class held in a `const` is a function, and keeps its value.
+                self.print(br#"(v=>typeof v=="function"?v:null)("#);
+                self.print_expr(e.no, Level::Comma, ExprFlag::none());
+                self.print(b")");
+            } else {
+                self.print_expr(e.no, Level::Lowest, ExprFlag::none());
+            }
             self.print_whitespacer(ws!(b" } catch {} })() ?? "));
             self.print_expr(e.yes, Level::NullishCoalescing, ExprFlag::none());
             true
+        }
+
+        /// Whether `M.User` needs a run-time check for a value, such as a zod schema, that only shares the type's name.
+        /// Not for a class or an enum, which is known at build time to be the type itself.
+        /// Not if the namespace object `M` is in the bundle: Bun 1.4.5 gave the real value there, and programs rely on it.
+        fn may_be_schema(&self, namespace: Expr, dotted_type: Expr) -> bool {
+            use js_ast::symbol::Kind;
+            let follow = |it| Some(self.symbols().follow(self.import_ref(it)?));
+            let is_class_or_enum = (dotted_type.data.e_dot())
+                .and_then(|it| follow(self.import_member_binding(it.target, &it.name)?))
+                .and_then(|it| self.symbols().get_const(it))
+                .is_some_and(|it| matches!(it.kind, Kind::Class | Kind::TsEnum));
+            !is_class_or_enum
+                && (self
+                    .options
+                    .require_or_import_meta_source
+                    .zip(follow(namespace)))
+                .is_some_and(|(linker, it)| !linker.is_namespace_object_live(it.source_index()))
         }
 
         #[cold]

@@ -1030,6 +1030,93 @@ describe("bundler", () => {
       console.log(JSON.stringify(ns));
     `,
   };
+  // https://github.com/oven-sh/bun/issues/46926
+  // The default export is the real `module.exports`, so the file stays in its wrapper.
+  const react = {
+    "/node_modules/react/index.js": /* js */ `
+      "use strict";
+      if (process.env.NODE_ENV === "production") {
+        module.exports = require("./cjs/react.production.js");
+      } else {
+        module.exports = require("./cjs/react.development.js");
+      }
+    `,
+    "/node_modules/react/cjs/react.production.js": /* js */ `
+      "use strict";
+      exports.version = "19";
+      exports.useState = "state";
+      exports["x-y"] = "dash";
+    `,
+    "/node_modules/react/cjs/react.development.js": `exports.development = true;`,
+    "/node_modules/react-dom/index.js": `exports.dom = require("react").version;`,
+  };
+  for (const splitting of [false, true]) {
+    for (const minified of [false, true]) {
+      itBundled(
+        `cjs2esm/ExportStarBesideDefaultKeepsNames${splitting ? "-splitting" : ""}${minified ? "-minified" : ""}`,
+        {
+          files: {
+            "/entry.js": `export * from "react"; export { default } from "react";`,
+            "/other.js": `export * from "react-dom"; export { default } from "react-dom";`,
+            ...react,
+          },
+          entryPoints: ["/entry.js", "/other.js"],
+          outdir: "/out",
+          define: { "process.env.NODE_ENV": '"production"' },
+          format: "esm",
+          splitting,
+          minifySyntax: true,
+          minifyIdentifiers: minified,
+          minifyWhitespace: minified,
+          runtimeFiles: {
+            "/test.js": /* js */ `
+              import * as react from "./out/entry.js";
+              import { useState } from "./out/entry.js";
+              import * as dom from "./out/other.js";
+              console.log(useState, JSON.stringify([react, dom]));
+            `,
+          },
+          run: {
+            file: "/test.js",
+            stdout:
+              'state [{"default":{"version":"19","useState":"state","x-y":"dash"},"useState":"state","version":"19","x-y":"dash"},{"default":{"dom":"19"},"dom":"19"}]',
+          },
+        },
+      );
+    }
+  }
+  itBundled("cjs2esm/ExportStarOfWrappedFileYieldsToOtherExports", {
+    files: {
+      "/entry.js": /* js */ `
+        import lib from "./lib.cjs";
+        export * from "./lib.cjs";
+        export * from "./barrel.js";
+        export const own = "entry";
+        export const export_x = "user";
+        export const isFrozen = Object.isFrozen(Object.freeze(lib));
+      `,
+      "/lib.cjs": /* js */ `
+        exports.own = "lib";
+        exports.x = "lib";
+      `,
+      "/barrel.js": `export * from "./deep.cjs"; export { default } from "./deep.cjs";`,
+      "/deep.cjs": /* js */ `
+        exports.__esModule = true;
+        exports.y = "deep";
+      `,
+    },
+    format: "esm",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        import * as ns from "./out.js";
+        console.log(Object.keys(ns).join(), ns.own, ns.x, ns.export_x, ns.y, ns.isFrozen);
+      `,
+    },
+    run: {
+      file: "/test.js",
+      stdout: "export_x,isFrozen,own,x,y entry lib user deep true",
+    },
+  });
   itBundled("cjs2esm/ReExportCJSCopyKeepsUserBinding", {
     files: {
       "/entry.js": /* js */ `

@@ -114,7 +114,9 @@ pub(crate) fn exports_of_bundle(
     let index = entry_point as usize;
     let (flags, ast) = (c.graph.meta.items_flags()[index], c.graph.ast.get(index));
     let aliases = &c.graph.meta.items_sorted_and_filtered_export_aliases()[index];
-    let mut names: Vec<Box<[u8]>> = aliases.iter().map(|it| it[..].into()).collect();
+    let runtime_aliases = &c.graph.meta.items_runtime_export_aliases()[index];
+    let aliases = aliases.iter().chain(runtime_aliases.iter());
+    let mut names: Vec<Box<[u8]>> = aliases.map(|it| it[..].into()).collect();
     let is_commonjs = ast.exports_kind == js_ast::ExportsKind::Cjs;
     if is_commonjs || flags.needs_synthetic_default_export {
         names.push(b"default"[..].into());
@@ -937,6 +939,33 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
     Ok(())
 }
 
+/// "var export_foo = value;"
+fn declare_export_copy(temp_arena: &Arena, copy: Ref, value: Expr) -> Stmt {
+    let loc = bun_ast::Loc::EMPTY;
+    let declaration = G::Decl {
+        binding: Binding::alloc(temp_arena, B::Identifier { r#ref: copy }, loc),
+        value: Some(value),
+    };
+    let local = S::Local {
+        decls: G::DeclList::from_slice(&[declaration]),
+        ..Default::default()
+    };
+    Stmt::alloc(local, loc)
+}
+
+/// "export_foo as foo"
+fn export_copy_as(copy: Ref, alias: &[u8]) -> bun_ast::ClauseItem {
+    bun_ast::ClauseItem {
+        name: bun_ast::LocRef {
+            ref_: copy,
+            loc: bun_ast::Loc::EMPTY,
+        },
+        alias: bun_ast::StoreStr::new(alias),
+        alias_loc: bun_ast::Loc::EMPTY,
+        ..Default::default()
+    }
+}
+
 pub(crate) fn generate_entry_point_tail_js(
     c: &LinkerContext,
     to_common_js_ref: Ref,
@@ -993,7 +1022,11 @@ pub(crate) fn generate_entry_point_tail_js(
                     let default_is_namespace =
                         LinkerContext::chunk_default_export_is_namespace(flags, ast.flags);
 
+                    let runtime_export_aliases =
+                        &c.graph.meta.items_runtime_export_aliases()[source_index as usize];
+
                     if !sorted_and_filtered_export_aliases.is_empty()
+                        || !runtime_export_aliases.is_empty()
                         || !cross_chunk_exports.is_empty()
                     {
                         let resolved_exports: &ResolvedExports =
@@ -1080,36 +1113,15 @@ pub(crate) fn generate_entry_point_tail_js(
                                 //     export_foo as foo
                                 //   };
                                 //
-                                stmts.push(Stmt::alloc(
-                                    S::Local {
-                                        decls: G::DeclList::from_slice(&[G::Decl {
-                                            binding: Binding::alloc(
-                                                temp_arena,
-                                                B::Identifier { r#ref: temp_ref },
-                                                bun_ast::Loc::EMPTY,
-                                            ),
-                                            value: Some(Expr::init(
-                                                E::ImportIdentifier {
-                                                    ref_: resolved_export_data.import_ref,
-                                                    ..Default::default()
-                                                },
-                                                bun_ast::Loc::EMPTY,
-                                            )),
-                                        }]),
+                                let value = Expr::init(
+                                    E::ImportIdentifier {
+                                        ref_: resolved_export_data.import_ref,
                                         ..Default::default()
                                     },
                                     bun_ast::Loc::EMPTY,
-                                ));
-
-                                items.push(bun_ast::ClauseItem {
-                                    name: bun_ast::LocRef {
-                                        ref_: temp_ref,
-                                        loc: bun_ast::Loc::EMPTY,
-                                    },
-                                    alias: bun_ast::StoreStr::new(alias),
-                                    alias_loc: bun_ast::Loc::EMPTY,
-                                    ..Default::default()
-                                });
+                                );
+                                stmts.push(declare_export_copy(temp_arena, temp_ref, value));
+                                items.push(export_copy_as(temp_ref, alias));
                             } else {
                                 // Local identifiers can be exported using an export clause. This is done
                                 // this way instead of leaving the "export" keyword on the local declaration
@@ -1144,6 +1156,20 @@ pub(crate) fn generate_entry_point_tail_js(
                                     ..Default::default()
                                 });
                             }
+                        }
+
+                        // "var export_foo = exports_entry_point.foo;"
+                        let copies = &cjs_export_copies[sorted_and_filtered_export_aliases.len()..];
+                        for (alias, &copy) in runtime_export_aliases.iter().zip(copies) {
+                            let property = E::Dot {
+                                target: Expr::init_identifier(ast.exports_ref, loc),
+                                name: alias[..].into(),
+                                name_loc: loc,
+                                ..Default::default()
+                            };
+                            let value = Expr::init(property, loc);
+                            stmts.push(declare_export_copy(temp_arena, copy, value));
+                            items.push(export_copy_as(copy, alias));
                         }
 
                         let own_len = items.len();

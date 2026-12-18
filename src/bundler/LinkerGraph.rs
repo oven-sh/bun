@@ -177,6 +177,9 @@ pub mod js_meta {
         pub resolved_exports: ResolvedExports,
         pub resolved_export_star: ExportData,
         pub sorted_and_filtered_export_aliases: SortedAndFilteredExportAliases,
+        /// Of an entry point: the names of the wrapped CommonJS files below its `export *`. Nothing binds to them. The entry point
+        /// reads them from its exports object, after `__reExport()` has put them there.
+        pub runtime_export_aliases: SortedAndFilteredExportAliases,
         pub top_level_symbol_to_parts_overlay: TopLevelSymbolToParts,
         pub cjs_export_copies: CjsExportCopies,
         pub wrapper_part_index: Index,
@@ -195,6 +198,7 @@ pub mod js_meta {
                 resolved_exports: ResolvedExports::default(),
                 resolved_export_star: ExportData::default(),
                 sorted_and_filtered_export_aliases: AstAlloc::vec(),
+                runtime_export_aliases: AstAlloc::vec(),
                 top_level_symbol_to_parts_overlay: TopLevelSymbolToParts::default(),
                 cjs_export_copies: AstAlloc::vec(),
                 wrapper_part_index: Index::default(),
@@ -212,6 +216,7 @@ pub mod js_meta {
             resolved_exports: ResolvedExports,
             resolved_export_star: ExportData,
             sorted_and_filtered_export_aliases: SortedAndFilteredExportAliases,
+            runtime_export_aliases: SortedAndFilteredExportAliases,
             top_level_symbol_to_parts_overlay: TopLevelSymbolToParts,
             cjs_export_copies: CjsExportCopies,
             wrapper_part_index: Index,

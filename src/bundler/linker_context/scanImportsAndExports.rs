@@ -1,7 +1,7 @@
 use crate::mal_prelude::*;
 use bun_ast::Source;
 use bun_ast::{ImportKind, ImportRecord, ImportRecordFlags, import_record};
-use bun_collections::{HashMap, VecExt};
+use bun_collections::{ArrayHashMap, HashMap, VecExt};
 use bun_core::{FeatureFlags, strings};
 use bun_js_parser::lexer::is_identifier;
 use bun_resolver::package_json::Package;
@@ -772,6 +772,7 @@ pub(crate) fn scan_imports_and_exports(
 
             let is_entry_point = entry_point_kinds[id].is_entry_point();
             let aliases = &meta.sorted_and_filtered_export_aliases[id];
+            let runtime_aliases = &meta.runtime_export_aliases[id];
             let flag = meta.flags[id];
             let wrap = flag.wrap;
             let export_kind = ast.exports_kind[id];
@@ -794,7 +795,7 @@ pub(crate) fn scan_imports_and_exports(
             let string_buffer_len: usize = 'brk: {
                 let mut count: usize = 0;
                 if is_entry_point && output_format == Format::Esm {
-                    for alias in aliases.iter() {
+                    for alias in aliases.iter().chain(runtime_aliases.iter()) {
                         count += bun_core::fmt::count(format_args!(
                             "export_{}",
                             bun_core::fmt::fmt_identifier(alias)
@@ -825,12 +826,13 @@ pub(crate) fn scan_imports_and_exports(
             // are necessary later. This is done now because the symbols map cannot be
             // mutated later due to parallelism.
             if is_entry_point && output_format == Format::Esm {
+                let copied = aliases.iter().chain(runtime_aliases.iter());
+                let count = aliases.len() + runtime_aliases.len();
                 let mut copies: bun_alloc::AstVec<Ref> =
-                    bun_alloc::AstAlloc::vec_with_capacity(aliases.len());
-                copies.resize(aliases.len(), Ref::NONE);
+                    bun_alloc::AstAlloc::vec_with_capacity(count);
+                copies.resize(count, Ref::NONE);
 
-                debug_assert_eq!(aliases.len(), copies.len());
-                for (alias, copy) in aliases.iter().zip(copies.iter_mut()) {
+                for (alias, copy) in copied.zip(copies.iter_mut()) {
                     let len = bun_core::fmt::buf_print_len(
                         remaining,
                         format_args!("export_{}", bun_core::fmt::fmt_identifier(alias)),
@@ -984,6 +986,7 @@ pub(crate) fn scan_imports_and_exports(
             if is_entry_point {
                 let force_include_exports = flag.force_include_exports_for_entry_point;
                 let include_namespace = force_include_exports
+                    || !meta.runtime_export_aliases[id].is_empty()
                     || LinkerContext::chunk_default_export_is_namespace(flag, uses.ast_flags[id]);
                 let add_wrapper = wrap != WrapKind::None;
 
@@ -1836,6 +1839,10 @@ impl ExportStarContext {
         let ast_flags = graph.ast.items_flags();
         let meta = graph.meta.split_mut();
         let resolved_exports = &mut meta.resolved_exports[source_index as usize];
+        let runtime_export_aliases = &mut meta.runtime_export_aliases[source_index as usize];
+        let is_user_entry_point = graph.files.items_entry_point_kind()[source_index as usize]
+            == EntryPoint::Kind::UserSpecified;
+        let mut wrapped_commonjs: Vec<IndexInt> = Vec::new();
 
         let mut initialized_by: Option<Dependency> = None;
 
@@ -1878,6 +1885,9 @@ impl ExportStarContext {
             // doing this we'd also have to rewrite any imports of these export star
             // re-exports as property accesses off of a generated require() call.
             if exports_kind[other_id] == ExportsKind::Cjs {
+                if is_user_entry_point {
+                    wrapped_commonjs.push(other_source_index);
+                }
                 continue;
             }
 
@@ -1955,6 +1965,33 @@ impl ExportStarContext {
                 self.push(other_source_index);
             }
         }
+
+        // The parser knows the names of a lifted file, also if it is wrapped again. Its export star was `module.exports = require()`.
+        let mut names: ArrayHashMap<&[u8], ()> = ArrayHashMap::new();
+        let mut next = 0;
+        while let Some(&file) = wrapped_commonjs.get(next) {
+            next += 1;
+            for alias in named_exports[file as usize].keys() {
+                let alias: &[u8] = alias.as_ref();
+                if !matches!(alias, b"default" | b"__esModule") && !resolved_exports.contains(alias)
+                {
+                    names.put(alias, ());
+                }
+            }
+            for &star in export_star_records[file as usize].iter() {
+                let record = &import_records_list[file as usize].as_slice()[star as usize];
+                if record.source_index.is_valid()
+                    && (record.source_index.get() as usize) < named_exports.len()
+                    && !wrapped_commonjs.contains(&record.source_index.get())
+                {
+                    wrapped_commonjs.push(record.source_index.get());
+                }
+            }
+        }
+        let names = names.keys().iter();
+        *runtime_export_aliases = bun_alloc::AstAlloc::vec_from_iter(
+            names.map(|it| bun_alloc::AstAlloc::vec_from_slice(*it).into_boxed_slice()),
+        );
     }
 
     fn push(&mut self, source_index: IndexInt) {

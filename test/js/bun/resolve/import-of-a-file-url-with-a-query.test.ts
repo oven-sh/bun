@@ -3,6 +3,7 @@ import { realpathSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { pathToFileURL } from "url";
+import { isHardened } from "../../../aot/hardened";
 
 const files = {
   "module.mjs": `
@@ -41,6 +42,9 @@ async function run(
   const root = pathToFileURL(cwd).href;
   return JSON.parse(stdout.replaceAll(root, "<root>"));
 }
+
+// A Bun built with --hardened=on only runs compiled code that is part of an executable, and no code from disk beside it.
+const flagsOfTestRuns: string[][] = isHardened ? [[]] : [[], ["--aot"]];
 
 describe.concurrent("import of a file URL with a query", () => {
   test.each([false, true])("each query makes a module of its own (executable: %p)", async compile => {
@@ -98,7 +102,7 @@ describe.concurrent("import of a file URL with a query", () => {
     });
   });
 
-  test("an executable of --aot that loads code from disk", async () => {
+  test.skipIf(isHardened)("an executable of --aot that loads code from disk", async () => {
     const main = `
       const load = async query => (await import(process.env.ROOT + "/module.mjs" + query)).increment();
       console.log(JSON.stringify([await load("?1"), await load("?2"), await load("?1")]));
@@ -107,10 +111,12 @@ describe.concurrent("import of a file URL with a query", () => {
     expect(await run(main, { compile: true, buildArguments })).toEqual([1, 1, 2]);
   });
 
-  test.each([[[]], [["--aot"]]])("each query makes a module of its own in `bun test` %j", async flags => {
-    using dir = tempDir("file-url-with-a-query-test-run", {
-      ...files,
-      "query.test.mjs": `
+  test.each(flagsOfTestRuns.map(flags => [flags]))(
+    "each query makes a module of its own in `bun test` %j",
+    async flags => {
+      using dir = tempDir("file-url-with-a-query-test-run", {
+        ...files,
+        "query.test.mjs": `
         import { expect, test } from "bun:test";
         import * as whole from "./module.mjs";
         test("queries", async () => {
@@ -120,18 +126,19 @@ describe.concurrent("import of a file URL with a query", () => {
           expect([first.url, second.url].map(url => url.split("/").pop())).toEqual(["module.mjs?1", "module.mjs?2"]);
         });
       `,
-    });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "test", ...flags, "query.test.mjs"],
-      cwd: String(dir),
-      env: bunEnv,
-      stdout: "ignore",
-      stderr: "pipe",
-    });
-    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-    expect(stderr).toContain(" 1 pass");
-    expect(exitCode).toBe(0);
-  });
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "test", ...flags, "query.test.mjs"],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr).toContain(" 1 pass");
+      expect(exitCode).toBe(0);
+    },
+  );
 
   test("a file that has changed is loaded again", async () => {
     const main = `
@@ -284,7 +291,7 @@ describe.concurrent("import of a file URL with a query", () => {
     },
   );
 
-  test.each(["import(url), import(path)", "import(path), import(url)"])(
+  test.skipIf(isHardened).each(["import(url), import(path)", "import(path), import(url)"])(
     "a CommonJS file that `bun test --aot` compiles, imported by its URL and by its path at once: %s",
     async imports => {
       using dir = tempDir("file-url-with-a-query-compiled-at-once", {
@@ -337,7 +344,7 @@ describe.concurrent("import of a file URL with a query", () => {
     });
   });
 
-  test.each([[], ["--aot"]])("mock.module() of a file answers for each of its queries %p", async (...flags) => {
+  test.each(flagsOfTestRuns)("mock.module() of a file answers for each of its queries %p", async (...flags) => {
     using dir = tempDir("file-url-with-a-query-mock-of-a-path", {
       ...files,
       "mock.test.mjs": `
@@ -376,7 +383,7 @@ describe.concurrent("import of a file URL with a query", () => {
   });
 
   // On Windows join() writes "\\" between the names, and the resolver does too.
-  test.each([[], ["--aot"]])("mock.module() of a path answers for each spelling of it %p", async (...flags) => {
+  test.each(flagsOfTestRuns)("mock.module() of a path answers for each spelling of it %p", async (...flags) => {
     using dir = tempDir("file-url-with-a-query-mock-of-a-spelling", {
       ...files,
       "mock.test.mjs": `

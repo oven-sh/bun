@@ -770,18 +770,24 @@ describe("bundler", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "in resolveDir only there\n", stderr: "", exitCode: 0 });
   });
-  test.concurrent.skipIf(!!unsupported)("an in-memory file with a relative key gets its pluginData (aot)", async () => {
+  test.concurrent.skipIf(!!unsupported).each([
+    ["a relative key", `"src/a.ts"`, `resolve(key)`],
+    ["an absolute key that is not normalized", `process.cwd() + "/src/../src/a.ts"`, `resolve(key)`],
+    ["a key that onResolve returns as written", `process.cwd() + "/./src/a.ts"`, `key`],
+  ])("an in-memory file with %s gets its pluginData (aot)", async (_, key, answer) => {
     using dir = tempDir("plugin-data-files", {
       "entry.js": `import "alias";`,
       "build.js": `
+        import { resolve } from "node:path";
+        const key = ${key};
         await Bun.build({
           entrypoints: ["./entry.js"],
-          files: { "src/a.ts": "" },
+          files: { [key]: "" },
           compile: { outfile: "./app", aot: true },
           plugins: [{
             name: "alias",
             setup(build) {
-              build.onResolve({ filter: /^alias$/ }, () => ({ path: require("path").resolve("src/a.ts"), pluginData: "data" }));
+              build.onResolve({ filter: /^alias$/ }, () => ({ path: ${answer}, pluginData: "data" }));
               build.onLoad({ filter: /a\\.ts$/ }, args => void console.log(args.pluginData));
             },
           }],

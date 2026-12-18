@@ -798,6 +798,7 @@ pub mod bv2_impl {
                     this: &Plugin,
                     namespace_string: &mut BunString,
                     path: &mut BunString,
+                    absolute_path: &mut BunString,
                     request: Box<Load<'_>>,
                     default_loader: u8,
                     graph: u8,
@@ -922,12 +923,21 @@ pub mod bv2_impl {
                         namespace => BunString::clone_utf8(namespace),
                     };
                     let mut path_string = BunString::clone_utf8(path.text);
+                    let mut absolute_path_string = match &load.owner {
+                        LoadOwner::Waiter { absolute_path, .. }
+                            if path.is_file() && **absolute_path != *path.text =>
+                        {
+                            BunString::clone_utf8(absolute_path)
+                        }
+                        _ => BunString::EMPTY,
+                    };
                     let default_loader = load.path_loader.unwrap_or(Loader::Js);
                     let graph = load.owner.target().bake_graph();
                     JSBundlerPlugin__matchOnLoad(
                         self,
                         &mut namespace_string,
                         &mut path_string,
+                        &mut absolute_path_string,
                         load,
                         default_loader as u8,
                         graph as u8,

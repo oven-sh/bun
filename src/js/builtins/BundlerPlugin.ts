@@ -816,6 +816,7 @@ export function runOnLoadPlugins(
   internalID: number,
   path: string,
   namespace: string,
+  absolutePath: string,
   defaultLoaderId: number,
   graph: $Node.BundlerPlugin.Graph,
 ) {
@@ -845,13 +846,6 @@ export function runOnLoadPlugins(
       this.lastAttributes?.$delete(moduleKey);
     }
 
-    // With `aot` and `files: { "src/a.ts": ... }`, `path` is "src/a.ts", but onResolve() returned "/app/src/a.ts".
-    // path.resolve() would name another file after a process.chdir().
-    let dataKey = moduleKey;
-    if (this.dataForOnLoad && namespace === "file" && !require("node:path").isAbsolute(path)) {
-      const absolutePath = $bindgen("bundler_plugin.bind.ts", "absolutePath")(this, internalID);
-      if (absolutePath) dataKey = `file:${absolutePath}`;
-    }
     const dataOfImport = attributesOfImport && this.pluginData ? this.loadPluginData(internalID, true) : undefined;
 
     // Imports with and without such a type share this load, and any of them can come first.
@@ -876,6 +870,13 @@ export function runOnLoadPlugins(
       const { 0: filter, 1: callback } = results[i];
       if (filter.global || filter.sticky) filter.lastIndex = 0;
       if (filter.test(path)) {
+        let pluginData = dataOfImport;
+        if (pluginData === undefined) pluginData = this.dataForOnLoad?.$get(moduleKey + JSON.stringify(attributes));
+        // With `aot`, `path` can be a key of `files` as written, such as "src/a.ts" or "/app/./src/a.ts", while
+        // onResolve() returned "/app/src/a.ts". `absolutePath` is empty for every other load.
+        if (pluginData === undefined && absolutePath) {
+          pluginData = this.dataForOnLoad?.$get(`file:${absolutePath}${JSON.stringify(attributes)}`);
+        }
         const args = {
           path,
           namespace,
@@ -883,8 +884,7 @@ export function runOnLoadPlugins(
           defer: generateDefer,
           side: isServerSide ? "server" : "client",
           suffix,
-          pluginData:
-            dataOfImport !== undefined ? dataOfImport : this.dataForOnLoad?.$get(dataKey + JSON.stringify(attributes)),
+          pluginData,
         } as $Node.BundlerPlugin.OnLoadArgs;
         var result = callback(Object.defineProperty(args, "with", withProperty));
 

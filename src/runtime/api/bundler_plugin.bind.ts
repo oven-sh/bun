@@ -46,7 +46,6 @@ export const isRedundantType = b.fn({ feature, args: { ...request, value: b.stri
 export const hasFrameworkCode = b.fn({ feature, args: { ...request, path: b.string.utf8 }, returns: b.bool });
 export const noteAttributesAreRead = b.fn({ feature, args: request });
 export const suffix = b.fn({ feature, args: request, returns: b.string.utf8 });
-export const absolutePath = b.fn({ feature, args: request, returns: b.string.utf8.optional });
 export const pluginDataIndex = b.fn({ feature, args: request, returns: b.u32.optional });
 export const placePluginData = b.fn({ feature, args: { ...request, end: b.u32 }, returns: b.u32 });
 export const buildId = b.fn({ feature, args: request, returns: b.u32.optional });

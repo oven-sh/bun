@@ -23,7 +23,7 @@ function lazyGlob() {
 
 const { guardCallback, kCustomPromisifyArgsSymbol } = require("internal/shared");
 // Loaded with node:fs, not at the first use: `fs.Dir` is a data property, as in node.
-const { Dir, checkOptions, copyOptions } = require("internal/fs/dir");
+const { Dir, checkOptions, copyOptions, openDir } = require("internal/fs/dir");
 
 // Captured at load: a process.nextTick that user code replaces later (fake timers) must not hold back fs callbacks.
 const nextTick = process.nextTick;
@@ -627,9 +627,7 @@ var access = function access(path, mode, callback?) {
     }
     validateFunction(callback, "callback");
     // Unlike node, an invalid `bufferSize` throws here and not when the directory has been opened.
-    options = copyOptions(options);
-    callback = wrapFsCallback(callback);
-    fs.opendirCb((err, handle) => (err ? callback(err) : callback(null, new Dir(handle, path, options))), path);
+    openDir(path, copyOptions(options), wrapFsCallback(callback));
   };
 
 var kCustomPromisifiedSymbol = Symbol.for("nodejs.util.promisify.custom");

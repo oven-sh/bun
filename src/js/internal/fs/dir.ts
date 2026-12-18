@@ -55,6 +55,39 @@ function copyOptions(options): Options {
   return copy;
 }
 
+// A program that opens a folder for each entry it is handed (`copy` of fs-extra) asks for every folder of a level of
+// its tree at once. The thread pool would open them all before it reads the first one, and each one that is open holds
+// a descriptor. So the pool has no more than this many opens at a time, and the reads that end a folder run between them.
+const maxOpening = 64;
+let opening = 0;
+type Waiting = [path: string, options: Options, callback: Callback<[Dir]>];
+let waiting: { push(open: Waiting): void; shift(): Waiting | undefined } | undefined;
+
+/** `fs.opendir`, once the options are copied and the callback is guarded: the thread pool opens `path`, and `callback` gets the Dir of what it opened. */
+function openDir(path: PathLike, options: Options, callback: Callback<[Dir]>) {
+  // Only a string without a NUL waits for its turn: nothing changes it meanwhile, and the binding throws for no other string.
+  if (opening >= maxOpening && typeof path === "string" && path.indexOf("\u0000") === -1) {
+    (waiting ??= new (require("internal/fifo"))()).push([path, options, callback]);
+    return;
+  }
+  fs.opendirCb(onOpened.bind(undefined, path, options, callback), path);
+  opening++;
+}
+
+function onOpened(path: PathLike, options: Options, callback: Callback<[Dir]>, err: Error | null, handle) {
+  opening--;
+  const next = waiting?.shift();
+  if (next !== undefined) {
+    try {
+      openDir(next[0], next[1], next[2]);
+    } catch (error) {
+      nextTick(next[2], error);
+    }
+  }
+  if (err) callback(err);
+  else callback(null, new Dir(handle, path, options));
+}
+
 const noEntries: (Entry | null)[] = [];
 
 class Dir {
@@ -220,4 +253,4 @@ class Dir {
   }
 }
 
-export default { Dir, checkOptions, copyOptions };
+export default { Dir, checkOptions, copyOptions, openDir };

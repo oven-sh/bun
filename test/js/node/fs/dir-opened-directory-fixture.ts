@@ -152,6 +152,61 @@ const cases: Record<string, () => Promise<unknown>> = {
     };
   },
 
+  // Run with --expose-internals. `root` has 300 folders, and all of them are opened at once.
+  async "opens-at-once"() {
+    const binding = require("internal/fs/binding");
+    const opendirCb = binding.opendirCb;
+    let withThePool = 0;
+    let most = 0;
+    binding.opendirCb = function (this: unknown, callback: (...results: unknown[]) => unknown, ...args: unknown[]) {
+      const result = opendirCb.call(
+        this,
+        function (this: unknown, ...results: unknown[]) {
+          withThePool--;
+          return callback.apply(this, results);
+        },
+        ...args,
+      );
+      most = Math.max(most, ++withThePool);
+      return result;
+    };
+    const folders = fs.readdirSync(root).map(name => path.join(root, name));
+    const opened = await Promise.all(folders.map(folder => fs.promises.opendir(folder)));
+    const mostAtOnce = most;
+    for (const dir of opened) dir.closeSync();
+
+    // With more asked for than the pool takes at once, a path that is refused still throws at the call, and a
+    // path that can change does not wait.
+    const again = folders.slice(0, 100).map(folder => fs.promises.opendir(folder));
+    let refused: string | undefined;
+    try {
+      fs.opendir(folders[0] + "\0", () => {});
+    } catch (err: any) {
+      refused = err.code;
+    }
+    const before = withThePool;
+    const fromBuffer = fs.promises.opendir(Buffer.from(folders[0]));
+    const withABuffer = withThePool - before;
+    for (const dir of await Promise.all([...again, fromBuffer])) dir.closeSync();
+    return { opened: opened.length, mostAtOnce, refused, withABuffer };
+  },
+
+  // `root` is a tree of folders, 12 wide and 3 deep. Each folder is opened when its entry is read and nothing waits
+  // for it, as in `copy` of fs-extra.
+  async "fan-out"() {
+    let folders = 0;
+    async function walk(folder: string): Promise<void> {
+      const below: Promise<void>[] = [];
+      for await (const entry of await fs.promises.opendir(folder)) {
+        folders++;
+        below.push(walk(path.join(folder, entry.name)));
+      }
+      await Promise.all(below);
+    }
+    await walk(root);
+    return folders;
+  },
+
   async "collected-while-open"() {
     const warnings: string[] = [];
     process.on("warning", warning => warnings.push(`${warning.name}: ${warning.message}`));

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/fs.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ef83fac6fb1efdbd4b06a44bcca49d2bf24212e13e57e2605901a359796316bf.
+// Written against that file with the SHA-256 1bb96d32ea52fcb7ccc412719710f050b4c5aefd2c194ccdf0dd17947e3e2be7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:fs"
@@ -33,7 +33,7 @@ const constants = $processBindingConstants.fs;
 
 const { guardCallback, kCustomPromisifyArgsSymbol } = require("internal/shared");
 // Loaded with node:fs, not at the first use: `fs.Dir` is a data property, as in node.
-const { Dir, checkOptions, copyOptions } = require("internal/fs/dir");
+const { Dir, checkOptions, copyOptions, openDir } = require("internal/fs/dir");
 
 // Captured at load: a process.nextTick that user code replaces later (fake timers) must not hold back fs callbacks.
 const nextTick = process.nextTick;
@@ -687,9 +687,7 @@ var access = function access(path: PathLike, mode?: number | Callback, callback?
     }
     validateFunction(callback, "callback");
     // Unlike node, an invalid `bufferSize` throws here and not when the directory has been opened.
-    options = copyOptions(options);
-    callback = wrapFsCallback(callback);
-    fs.opendirCb((err, handle) => (err ? callback(err) : callback(null, new Dir(handle, path, options))), path);
+    openDir(path, copyOptions(options), wrapFsCallback(callback));
   };
 
 var kCustomPromisifiedSymbol = Symbol.for("nodejs.util.promisify.custom");

@@ -5147,6 +5147,74 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
       );
     });
 
+    test.each([
+      ["mocks something else that it requires", `mock.module("./log.cjs", () => ({ log: 2 }));`],
+      ["mocks it with vi.doMock()", `vi.doMock("./users.cjs", () => ({ users: () => "mocked users" }));`],
+    ])("without the mock that a function of a CommonJS module has cached, if the file %s too", async (_, other) => {
+      const real = `${api} test("real", () => expect(require("./users.cjs").users()).toBe("real"));`;
+      await expectFixturesToPass(
+        {
+          "db.cjs": `exports.db = () => "real";`,
+          "log.cjs": `exports.log = 1;`,
+          "users.cjs": `
+            require("./log.cjs");
+            let db;
+            exports.users = () => (db ??= require("./db.cjs")).db();
+          `,
+          "1.test.ts": `${api} test("loads", () => expect(typeof require("./users.cjs").users).toBe("function"));`,
+          "2.test.ts": `
+            ${api}
+            test("mocks", () => {
+              const { users } = require("./users.cjs");
+              ${other}
+              mock.module("./db.cjs", () => ({ db: () => "mock" }));
+              expect(users()).toBe("mock");
+            });
+          `,
+          "3.test.ts": real,
+          "4.test.ts": real,
+        },
+        4,
+      );
+    });
+
+    test("after a function of it has loaded what a preload mocks, while the test file mocks one of its imports", async () => {
+      const once = `
+        ${api}
+        test("ran once", async () => {
+          const { users } = await import("./users.mjs");
+          expect(await users()).toBe("preload");
+          expect(globalThis.usersRuns).toBe(1);
+        });
+      `;
+      await expectFixturesToPass(
+        {
+          "bunfig.toml": `[test]\npreload = ["./preload.ts"]`,
+          "preload.ts": `import { mock } from "bun:test"; mock.module("./db.mjs", () => ({ db: () => "preload" }));`,
+          "db.mjs": `export const db = () => "real";`,
+          "log.mjs": `export const log = 1;`,
+          "users.mjs": `
+            import { log } from "./log.mjs";
+            globalThis.usersRuns = (globalThis.usersRuns ?? 0) + 1;
+            export const logged = () => log;
+            export const users = async () => (await import("./db.mjs")).db();
+          `,
+          "1.test.ts": `${api} import { users } from "./users.mjs"; test("loads", () => expect(typeof users).toBe("function"));`,
+          "2.test.ts": `
+            ${api}
+            import { users } from "./users.mjs";
+            test("mocks one of its imports", async () => {
+              mock.module("./log.mjs", () => ({ log: 2 }));
+              expect(await users()).toBe("preload");
+            });
+          `,
+          "3.test.ts": once,
+          "4.test.ts": once,
+        },
+        4,
+      );
+    });
+
     test("with one copy of what a file that loads after the mock requires", async () => {
       const one = `
         ${api}

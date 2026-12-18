@@ -121,9 +121,7 @@ pub(crate) enum Source {
 // Image-specific (pins typed-array storage for the off-thread pipeline); no `bun_jsc` wrapper.
 unsafe extern "C" {
     /// 0 = detached/null, 1 = FastTypedArray (≤~1 KB, GC-movable — dupe),
-    /// 2 = pinned an existing ArrayBuffer (caller must unpin). 3 = held a
-    /// bufferless OversizeTypedArray: valid for the op, nothing to unpin (the
-    /// caller roots the value as it does for 2).
+    /// 2 = pinned (caller must unpin).
     safe fn JSC__JSValue__borrowBytesForOffThread(
         v: JSValue,
         out_ptr: &mut *const u8,
@@ -713,22 +711,16 @@ impl Image {
                             Ok((Input::Copied(copied), Pin::NONE))
                         }
                     }
-                    // 2: Wasteful/DataView/JSArrayBuffer, pinned by the helper (unpin when done).
-                    // 3: OversizeTypedArray held without adopting an ArrayBuffer; nothing to unpin.
-                    kind @ (2 | 3) => {
+                    // Pinned by the helper (unpin when done).
+                    2 => {
                         if len == 0 {
-                            if kind == 2 {
-                                v.unpin_array_buffer();
-                            }
+                            v.unpin_array_buffer();
                             Err(PinError::Detached)
                         } else {
                             // SAFETY: pinned until the returned `Pin` drops (with the job's
                             // Js side, or the sync caller's scope).
                             let bytes = unsafe { bun_core::ffi::slice(ptr, len) };
-                            Ok((
-                                Input::Borrowed(bun_ptr::RawSlice::new(bytes)),
-                                if kind == 2 { Pin(v) } else { Pin::NONE },
-                            ))
+                            Ok((Input::Borrowed(bun_ptr::RawSlice::new(bytes)), Pin(v)))
                         }
                     }
                     _ => unreachable!(),

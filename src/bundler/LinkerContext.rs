@@ -2568,13 +2568,16 @@ impl LinkerContext<'_, '_> {
                 && self.graph.entry_points.len() > 1
                 && !self.file_has_no_side_effects(source_index)
                 && !self.graph.ast.items_import_records()[source_index as usize].is_empty()
-                && (part.dependencies.iter()).any(|it| {
-                    it.source_index.get() != source_index
-                        || match it.target {
-                            bun_ast::DependencyTarget::Part(other) => other as usize != part_index,
-                            bun_ast::DependencyTarget::Symbol(_) => true,
-                        }
-                })
+                && (!part.import_record_indices.is_empty()
+                    || (part.dependencies.iter()).any(|it| {
+                        it.source_index.get() != source_index
+                            || match it.target {
+                                bun_ast::DependencyTarget::Part(other) => {
+                                    other as usize != part_index
+                                }
+                                bun_ast::DependencyTarget::Symbol(_) => true,
+                            }
+                    }))
             {
                 can_be_removed_if_unused = false;
             }

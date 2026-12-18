@@ -2053,6 +2053,16 @@ describe("bundler", () => {
     });
   }
 
+  itBundled("splitting/UnusedRequireBesideSymbolKeyInOneChunk", {
+    files: {
+      "/entry.js": `const REMOVE = { [Symbol.toStringTag]: () => require("./lib.cjs") }; console.log(1)`,
+      "/lib.cjs": `exports.REMOVE = 1`,
+    },
+    splitting: true,
+    outdir: "/out",
+    onAfterBundle: api => api.expectFile("/out/entry.js").not.toContain("REMOVE"),
+  });
+
   itBundled("splitting/LastCallIsKeptRestructured", {
     files: { "/entry.js": `function identity(x) { return x } identity("result")` },
     splitting: true,

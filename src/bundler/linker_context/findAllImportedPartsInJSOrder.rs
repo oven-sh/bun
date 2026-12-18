@@ -1028,7 +1028,9 @@ fn edge_of_record(
     let other = record.source_index.get();
     if !c.is_external_dynamic_import(record, source_index) {
         Edge::Import(other)
-    } else if record.kind == ImportKind::Require && !part_has_no_side_effects(part) {
+    } else if record.kind == ImportKind::Require
+        && (part.keeps_chunk_order || !part_has_no_side_effects(part))
+    {
         Edge::LoadNow(other)
     } else {
         Edge::LoadLater(other)

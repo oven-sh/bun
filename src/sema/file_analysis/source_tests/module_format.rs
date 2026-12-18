@@ -15,7 +15,7 @@ const FORMATS: &[(&str, &str, ModuleFormat)] = &[
     ("a.js", r#"function f(module) { module; }"#, Esm),
     ("a.js", r#"function f() { return; }"#, Esm),
     ("a.js", r#"if (false) return;"#, Esm),
-    ("a.js", r#"return;"#, Esm),
+    ("a.js", r#"return;"#, CommonJs),
     ("a.js", r#"module.exports = 1;"#, CommonJs),
     ("a.ts", r#"export = 1;"#, CommonJs),
     ("a.ts", r#"namespace N { export = 1; }"#, CommonJs),
@@ -26,7 +26,7 @@ const FORMATS: &[(&str, &str, ModuleFormat)] = &[
     ),
     ("a.ts", r#"declare namespace N { export = 1; }"#, Esm),
     ("a.ts", r#"class A { @(this) b() {} }"#, CommonJs),
-    ("a.ts", r#"class A { b(@(this) c) {} }"#, Esm),
+    ("a.ts", r#"class A { b(@(this) c) {} }"#, CommonJs),
     ("a.js", r#"exports.a = 1;"#, CommonJs),
     ("a.js", r#"console.log(typeof module);"#, CommonJs),
     ("a.js", r#"with (a) b;"#, CommonJs),
@@ -57,6 +57,26 @@ const FORMATS: &[(&str, &str, ModuleFormat)] = &[
     ("a.mjs", r#""use strict";"#, Esm),
     ("a.mjs", r#"module.require("a");"#, Esm),
     ("a.js", r#"import "m";"#, Esm),
+    ("a.js", r#"import "m"; typeof module;"#, Esm),
+    ("a.mjs", r#"import a from "m"; a; typeof exports;"#, Esm),
+    ("a.ts", r#"import { a } from "m"; a(); typeof module;"#, Esm),
+    (
+        "a.ts",
+        r#"import { a } from "m"; console.log(typeof module);"#,
+        CommonJs,
+    ),
+    (
+        "a.js",
+        r#"import "m"; typeof module === "object" && (module.exports = 1);"#,
+        Esm,
+    ),
+    (
+        "a.js",
+        r#"import "m"; function f() { module.exports = 1; }"#,
+        Esm,
+    ),
+    ("a.js", r#"import "m"; module.exports.a = 1;"#, CommonJs),
+    ("a.js", r#"import "m"; a = exports.b = 1;"#, CommonJs),
     ("a.js", r#"import { a } from "m"; require("x");"#, Esm),
     ("a.ts", r#"import { T } from "m"; require("x");"#, Esm),
     ("a.js", r#""#, Esm),
@@ -66,7 +86,7 @@ const FORMATS: &[(&str, &str, ModuleFormat)] = &[
     ("a.js", r#"function f() { "use strict"; }"#, Esm),
     ("a.js", r#"if (false) require("a");"#, Esm),
     ("a.js", r#"function f(require) { require("a"); }"#, Esm),
-    ("a.js", r#"module.require("a");"#, Esm),
+    ("a.js", r#"module.require("a");"#, CommonJs),
     ("a.js", r#"require("a");"#, CommonJs),
     ("a.js", r#"__dirname;"#, CommonJs),
     ("a.js", r#"__filename;"#, CommonJs),
@@ -236,8 +256,13 @@ const FORMATS: &[(&str, &str, ModuleFormat)] = &[
     ),
     (
         "a.js",
-        r#"if (typeof require === "undefined") { function f() {} class A {} }"#,
+        r#"if (typeof require === "undefined") { class A {} }"#,
         Esm,
+    ),
+    (
+        "a.js",
+        r#"if (typeof require === "undefined") { function f() {} class A {} }"#,
+        CommonJs,
     ),
     (
         "a.js",
@@ -683,7 +708,7 @@ const FORMATS_WITH_BUILD_FACTS: &[(&str, &str, ModuleFormat)] = &[
         r#"if (process.platform === "win32") require("a");"#,
         CommonJs,
     ),
-    ("a.js", r#"if (!Bun) module.require("a");"#, Esm),
+    ("a.js", r#"if (!Bun) module.require("a");"#, CommonJs),
     ("a.js", r#"if (!Bun) { if (false) require("a"); }"#, Esm),
     ("a.js", r#"if (Bun && false) require("a");"#, Esm),
     ("a.js", r#"if (false && Bun) require("a");"#, Esm),
@@ -804,6 +829,7 @@ const COMMONJS_EVIDENCE: &[(&str, CommonJsEvidence)] = &[
     ("module.exports = 1;", CommonJsEvidence::MODULE),
     ("exports.a = 1;", CommonJsEvidence::EXPORTS),
     ("with (a) b;", CommonJsEvidence::WITH_STATEMENT),
+    ("if (a) return;", CommonJsEvidence::TOP_LEVEL_RETURN),
     (
         "module.exports = exports;",
         CommonJsEvidence::MODULE.union(CommonJsEvidence::EXPORTS),
@@ -817,7 +843,12 @@ const NO_FORMAT_ERROR: &[(&str, &str)] = &[
         r#"import { run } from "./run"; if (require.main === module) run();"#,
     ),
     ("a.ts", r#"import { type A } from "m"; module.exports = 1;"#),
-    ("a.js", r#"import a from "m"; a; return;"#),
+    ("a.js", r#"import a from "m"; a; if (false) return;"#),
+    ("a.cjs", r#"import "m"; typeof module;"#),
+    (
+        "a.mjs",
+        r#"import "m"; if (typeof module === "object") module.exports = 1;"#,
+    ),
     (
         "a.js",
         r#"import a from "m"; export default a; module.exports = 1;"#,
@@ -1447,7 +1478,7 @@ fn main_module_comparisons() {
 }
 
 #[test]
-fn module_require_is_site_without_evidence() {
+fn module_require_is_site() {
     for path in ["a.js", "a.mjs"] {
         assert_eq!(site_count(path, r#"module.require("a");"#), 1, "{path}");
     }

@@ -19,6 +19,8 @@
 // diff-match-patch is Copyright 2018 The diff-match-patch Authors,
 // licensed under the Apache License, Version 2.0.
 
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 mod bit_rows;
 mod bits;
 mod lines;
@@ -33,6 +35,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use bits::{Bits, Level, Pass, STRIP};
+use bun_core::bytes_at;
 use bun_core::strings::{
     count_char, index_of, index_of_char_usize as index_of_char, last_index_of_char,
 };
@@ -198,8 +201,7 @@ impl Elem for u8 {
             i += 64;
         }
         while i + 8 <= n {
-            let x = u64::from_le_bytes(a[i..i + 8].try_into().unwrap())
-                ^ u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+            let x = u64::from_le_bytes(bytes_at(a, i)) ^ u64::from_le_bytes(bytes_at(b, i));
             if x != 0 {
                 return i + (x.trailing_zeros() / 8) as usize;
             }
@@ -219,8 +221,8 @@ impl Elem for u8 {
             i += 64;
         }
         while i + 8 <= n {
-            let x = u64::from_le_bytes(a[n - i - 8..n - i].try_into().unwrap())
-                ^ u64::from_le_bytes(b[n - i - 8..n - i].try_into().unwrap());
+            let x = u64::from_le_bytes(bytes_at(a, n - i - 8))
+                ^ u64::from_le_bytes(bytes_at(b, n - i - 8));
             if x != 0 {
                 return i + (x.leading_zeros() / 8) as usize;
             }
@@ -2401,12 +2403,10 @@ fn cleanup_semantic_lossless(hunks: &mut Vec<Hunk>, a: &[u8], b: &[u8]) {
 
 /// Scores how good a boundary between `one` and `two` is; 6 (best) to 0.
 fn semantic_score(one: &[u8], two: &[u8]) -> u32 {
-    if one.is_empty() || two.is_empty() {
+    let (Some(&char1), Some(&char2)) = (one.last(), two.first()) else {
         // Edges are the best.
         return 6;
-    }
-    let char1 = one[one.len() - 1];
-    let char2 = two[0];
+    };
     let non_alphanumeric1 = !char1.is_ascii_alphanumeric();
     let non_alphanumeric2 = !char2.is_ascii_alphanumeric();
     let whitespace1 = non_alphanumeric1 && char1.is_ascii_whitespace();

@@ -9,6 +9,7 @@ use bstr::ByteSlice;
 use bun_boringssl::c as boring;
 use bun_collections::{HashMap, IdentityContext};
 use bun_core::String as BunString;
+use bun_core::bytes_at;
 use bun_core::{Mutex, ZStr, env_var};
 use bun_options_types::Format;
 use bun_paths::{MAX_PATH_BYTES, SEP};
@@ -75,9 +76,6 @@ enum Backing {
     /// mapping.
     Map(sys::Mmap),
 }
-
-// SAFETY: the buffer is plain bytes; ownership is unique to the entry map.
-unsafe impl Send for AlignedBlob {}
 
 /// Blobs displaced by an entry refresh. JSC providers hold raw spans into accepted blobs past the
 /// initial compile, so displaced blobs are retired (leaked), never freed — freeing is a UAF across
@@ -196,7 +194,7 @@ fn cache_key(filename: &[u8], system: ModuleSystem) -> u64 {
         boring::SHA256_Update(ctx.as_mut_ptr(), filename.as_ptr().cast(), filename.len());
         boring::SHA256_Final(out.as_mut_ptr(), ctx.as_mut_ptr());
     }
-    u64::from_le_bytes(out[..8].try_into().expect("8 bytes"))
+    u64::from_le_bytes(bytes_at(&out, 0))
 }
 
 /// Digest rendering for NODE_DEBUG_NATIVE=COMPILE_CACHE lines.
@@ -339,26 +337,22 @@ pub fn enable(explicit_dir: Option<&[u8]>, portable: Option<bool>) -> EnableResu
     enable_with_dir(dir, portable.unwrap_or_else(portable_from_env))
 }
 
-/// Node's `os.tmpdir()` order: TEMP -> TMP on Windows, TMPDIR -> TMP ->
-/// TEMP -> /tmp on POSIX.
+/// Node's `os.tmpdir()` order on POSIX: TMPDIR -> TMP -> TEMP -> /tmp.
+#[cfg(not(windows))]
 fn platform_tmp_dir() -> &'static [u8] {
-    #[cfg(windows)]
-    let candidate = env_var::TEMP::get_not_empty().or_else(env_var::TMP::get_not_empty);
-    #[cfg(not(windows))]
-    let candidate = env_var::TMPDIR::get_not_empty()
+    env_var::TMPDIR::get_not_empty()
         .or_else(env_var::TMP::get_not_empty)
-        .or_else(env_var::TEMP::get_not_empty);
-    if let Some(dir) = candidate {
-        return dir;
-    }
-    #[cfg(windows)]
-    {
-        b"C:\\Windows\\Temp"
-    }
-    #[cfg(not(windows))]
-    {
-        b"/tmp"
-    }
+        .or_else(env_var::TEMP::get_not_empty)
+        .unwrap_or(b"/tmp")
+}
+
+/// Node's order on Windows: TEMP -> TMP -> the folder of Windows. It is used if it belongs to the current user.
+#[cfg(windows)]
+fn platform_tmp_dir() -> &'static [u8] {
+    let preferred = env_var::TEMP::get_not_empty()
+        .or_else(env_var::TMP::get_not_empty)
+        .unwrap_or(b"C:\\Windows\\Temp");
+    bun_sys::windows::private_folder::TemporaryFolder::of(preferred).path()
 }
 
 fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
@@ -606,7 +600,7 @@ fn read_cache_file(state: &CacheState, key: u64, entry: &mut Entry, code: Option
             "[compile cache] reading cache from {}{}{} for {} {}...",
             state.dir.as_bstr(),
             SEP as char,
-            core::str::from_utf8(&basename).expect("hex"),
+            basename.as_bstr(),
             type_name(entry.system),
             display_name(&entry.filename, entry.system)
         );
@@ -672,9 +666,9 @@ fn read_cache_file(state: &CacheState, key: u64, entry: &mut Entry, code: Option
         }
     };
 
-    let magic = u32::from_le_bytes(bytes[0..4].try_into().expect("4 bytes"));
-    let code_size = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
-    let cache_size = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
+    let magic = u32::from_le_bytes(bytes_at(bytes, 0));
+    let code_size = u32::from_le_bytes(bytes_at(bytes, 4));
+    let cache_size = u32::from_le_bytes(bytes_at(bytes, 8));
     let code_hash: &[u8; HASH_SIZE] = bytes[12..12 + HASH_SIZE].try_into().expect("32 bytes");
     let cache_hash: &[u8; HASH_SIZE] = bytes[12 + HASH_SIZE..HEADER_SIZE]
         .try_into()
@@ -984,7 +978,7 @@ fn write_persist_job_locked(
             "{}{}{}",
             state.dir.as_bstr(),
             SEP as char,
-            core::str::from_utf8(&basename).expect("hex")
+            basename.as_bstr()
         )
     } else {
         String::new()

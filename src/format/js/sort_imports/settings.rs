@@ -1,5 +1,6 @@
 //! The options as they appear in a configuration file.
 
+use super::generator::AttributesKeyword;
 use super::ianvs::{self, Matcher};
 use super::organize::{self, TypeOrder};
 use super::trivago::{self, ByLength, Exclude, Group};
@@ -200,9 +201,9 @@ impl Settings {
             },
             side_effects: self.boolean(b"importOrderSideEffects", true)?,
             attributes_keyword: match self.get(b"importOrderImportAttributesKeyword") {
-                None | Some(b"with") => b"with",
-                Some(b"assert") => b"assert",
-                Some(b"with-legacy") => b"with-legacy",
+                None | Some(b"with") => AttributesKeyword::With,
+                Some(b"assert") => AttributesKeyword::Assert,
+                Some(b"with-legacy") => AttributesKeyword::WithLegacy,
                 Some(value) => return Err(invalid(b"importOrderImportAttributesKeyword", value)),
             },
             exclude: (self
@@ -227,10 +228,10 @@ impl Settings {
                 b"^[.]".to_vec(),
             ]
         });
-        if order.is_empty() {
+        let Some(first) = order.first() else {
             return Ok(None);
-        }
-        let at = usize::from(is_separator(&order[0]));
+        };
+        let at = usize::from(is_separator(first));
         for word in [ianvs::THIRD_PARTY_MODULES, ianvs::BUILTIN_MODULES] {
             if !order.iter().any(|group| group == word) {
                 order.insert(at, word.to_vec());
@@ -361,7 +362,7 @@ fn semver(version: &[u8]) -> Option<((u64, u64, u64), bool)> {
     let mut parts = strings::split(numbers, b".").map(|part| {
         let is_number = !part.is_empty()
             && part.iter().all(u8::is_ascii_digit)
-            && (part.len() == 1 || part[0] != b'0');
+            && !matches!(part, [b'0', _, ..]);
         std::str::from_utf8(part)
             .ok()
             .filter(|_| is_number)?

@@ -190,7 +190,7 @@ impl us_socket_t {
             c::us_socket_write_check_error(
                 self,
                 data.as_ptr().cast(),
-                i32::try_from(data.len().min(MAX_I32)).expect("int cast"),
+                i32::try_from(data.len()).unwrap_or(i32::MAX),
                 &raw mut fatal,
             )
         };
@@ -213,34 +213,34 @@ impl us_socket_t {
 
     /// Returned slice is a view into `buf`.
     pub(crate) fn local_address<'a>(&self, buf: &'a mut [u8]) -> Result<&'a [u8], crate::Error> {
-        let mut length: i32 = i32::try_from(buf.len().min(MAX_I32)).expect("int cast");
+        let mut length: i32 = i32::try_from(buf.len()).unwrap_or(i32::MAX);
         unsafe {
             // SAFETY: buf.as_mut_ptr() valid for `length` bytes; length is in/out
             c::us_socket_local_address(self, buf.as_mut_ptr(), &raw mut length);
         }
-        if length < 0 {
+        let Ok(length) = usize::try_from(length) else {
             return Err(crate::Error::Sys(bun_errno::SystemErrno::from_raw(
                 bun_errno::last_error() as u16,
             )));
-        }
-        debug_assert!(buf.len() >= length as usize);
-        Ok(&buf[..usize::try_from(length).expect("int cast")])
+        };
+        debug_assert!(buf.len() >= length);
+        Ok(&buf[..length])
     }
 
     /// Returned slice is a view into `buf`. On error, `errno` should be set.
     pub(crate) fn remote_address<'a>(&self, buf: &'a mut [u8]) -> Result<&'a [u8], crate::Error> {
-        let mut length: i32 = i32::try_from(buf.len().min(MAX_I32)).expect("int cast");
+        let mut length: i32 = i32::try_from(buf.len()).unwrap_or(i32::MAX);
         unsafe {
             // SAFETY: buf.as_mut_ptr() valid for `length` bytes; length is in/out
             c::us_socket_remote_address(self, buf.as_mut_ptr(), &raw mut length);
         }
-        if length < 0 {
+        let Ok(length) = usize::try_from(length) else {
             return Err(crate::Error::Sys(bun_errno::SystemErrno::from_raw(
                 bun_errno::last_error() as u16,
             )));
-        }
-        debug_assert!(buf.len() >= length as usize);
-        Ok(&buf[..usize::try_from(length).expect("int cast")])
+        };
+        debug_assert!(buf.len() >= length);
+        Ok(&buf[..length])
     }
 
     /// One `getsockname()`. `None` when it fails or the address is no IP address.
@@ -374,7 +374,7 @@ impl us_socket_t {
             c::us_socket_write(
                 self,
                 data.as_ptr(),
-                i32::try_from(data.len().min(MAX_I32)).expect("int cast"),
+                i32::try_from(data.len()).unwrap_or(i32::MAX),
             )
         };
         bun_core::scoped_log!(uws, "us_socket_write({:p}, {}) = {}", self, data.len(), rc);
@@ -402,7 +402,7 @@ impl us_socket_t {
             c::us_socket_ipc_write_fd(
                 self,
                 data.as_ptr(),
-                i32::try_from(data.len().min(MAX_I32)).expect("int cast"),
+                i32::try_from(data.len()).unwrap_or(i32::MAX),
                 file_descriptor.native(),
             )
         };
@@ -441,7 +441,7 @@ impl us_socket_t {
             c::us_socket_raw_write(
                 self,
                 data.as_ptr(),
-                i32::try_from(data.len().min(MAX_I32)).expect("int cast"),
+                i32::try_from(data.len()).unwrap_or(i32::MAX),
             )
         }
     }
@@ -493,6 +493,10 @@ impl us_socket_t {
 
     pub(crate) fn ssl_spill_pending(&self) -> u32 {
         c::us_socket_ssl_spill_pending(self)
+    }
+
+    pub(crate) fn close_would_drop_output(&self) -> bool {
+        c::us_socket_close_would_drop_output(self) != 0
     }
 
     pub(crate) fn queued_input(&self) -> QueuedInput {
@@ -626,6 +630,7 @@ pub(crate) mod c {
         pub(super) safe fn us_internal_socket_reject_send(s: &us_socket_t, error: c_int);
         pub(super) safe fn us_socket_rejected_send_error(s: &us_socket_t) -> c_int;
         pub(super) safe fn us_socket_queued_input(s: &us_socket_t) -> c_int;
+        pub(super) safe fn us_socket_close_would_drop_output(s: &us_socket_t) -> c_int;
         pub(super) safe fn us_socket_ssl_spill_pending(s: &us_socket_t) -> c_uint;
 
         pub(crate) fn us_socket_adopt(

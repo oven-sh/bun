@@ -11,8 +11,8 @@ use crate::resolve::{
     displayed_path, equate_string_case_insensitive, extra_supported_extensions,
     file_extension_is_one_of, get_base_file_name, get_path_components,
     get_relative_path_from_directory, is_refused_network_path, is_rooted_disk_path, is_same_path,
-    join, known_extension, parent_directory, remove_file_extension, root_length,
-    supported_extensions, to_path, typescript_path,
+    join, known_extension, output_declaration_file_name, parent_directory, remove_file_extension,
+    root_length, supported_extensions, to_path, typescript_path,
 };
 use crate::session::Session;
 use crate::util::{FxHashSet, SharedSort};
@@ -137,6 +137,8 @@ pub struct Project {
     /// `ProjectReferences() != nil`: `references` is an array, whatever it contains.
     pub has_references: bool,
     pub errors: Vec<ConfigError>,
+    /// The `errors` about `contentMappers` and their packages, if they leave a mapper unusable.
+    pub content_mapper_errors: Vec<ConfigError>,
     /// The merged `compilerOptions` of all the files that were read, which `options` is built from. `paths` is omitted,
     /// because there can be thousands and `options.paths` has them.
     pub raw_compiler_options: Vec<(Vec<u8>, Json)>,
@@ -232,6 +234,44 @@ impl Project {
             mapper_files: self.options.content_mapper_file_matcher.clone(),
             case_sensitivity,
         }
+    }
+
+    /// The output directory of the declaration files, and the source directory it mirrors. `None`: they're next to the
+    /// sources.
+    pub fn declaration_output_dir_and_root_dir(&self) -> Option<(&[u8], &[u8])> {
+        let options = &self.options;
+        let output_dir = [&options.declaration_dir, &options.out_dir]
+            .into_iter()
+            .find(|dir| !dir.is_empty())?;
+        let root_dir = match options.root_dir.as_slice() {
+            b"" => parent_directory(&self.config_path),
+            root_dir => root_dir,
+        };
+        Some((output_dir, root_dir))
+    }
+
+    /// `getOutputDeclarationAndSourceFileNames`: the `OutputDts` of `source`, which is one of `files`.
+    pub fn output_dts(&self, host: &dyn Host, source: &[u8]) -> Option<Vec<u8>> {
+        let (options, case_sensitivity) = (&self.options, self.options.case_sensitivity);
+        let dirs = self.declaration_output_dir_and_root_dir();
+        let has_language =
+            !known_extension(source).is_empty() || host.script_kind(source).is_some();
+        if has_language && !options.is_content_mapped(source) {
+            let output =
+                dirs.map(|(output_dir, root_dir)| (output_dir, root_dir, case_sensitivity));
+            return output_declaration_file_name(source, output);
+        }
+        let moved = dirs.map(|(output_dir, root_dir)| {
+            let relative = get_relative_path_from_directory(root_dir, source, case_sensitivity);
+            join(output_dir, &relative)
+        });
+        let output = moved.as_deref().unwrap_or(source);
+        Some(crate::program::change_to_declaration_extension_for_source(
+            options,
+            output,
+            source,
+            case_sensitivity,
+        ))
     }
 
     /// `GetBuildInfoFileName` under `tsc -b` (`options.Build`), where every project has one, incremental or not.
@@ -1058,14 +1098,30 @@ fn invalid_dot_dot_after_recursive_wildcard(s: &[u8]) -> bool {
     last_dot.is_some_and(|dot| dot > wildcard)
 }
 
+/// The list of a configuration file that a spec is written in.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SpecList {
+    Include,
+    Exclude,
+}
+
+impl SpecList {
+    fn key(self) -> &'static [u8] {
+        match self {
+            SpecList::Include => b"include",
+            SpecList::Exclude => b"exclude",
+        }
+    }
+}
+
 /// `specToDiagnostic`: the code of the error in `spec`, which is relative to `base`.
-fn spec_to_diagnostic(spec: &[u8], disallows_trailing_recursion: bool, base: &[u8]) -> Option<u32> {
+fn spec_to_diagnostic(spec: &[u8], list: SpecList, base: &[u8]) -> Option<u32> {
     // `?` is a wildcard in a spec, so `/??/` isn't a network path here.
     let path = join(base, spec);
     let path = displayed_path(&path);
     if path.starts_with(b"//") && is_refused_network_path(&path, &displayed_path(base)) {
         Some(5116)
-    } else if disallows_trailing_recursion && invalid_trailing_recursion(spec) {
+    } else if list == SpecList::Include && invalid_trailing_recursion(spec) {
         Some(5010)
     } else if invalid_dot_dot_after_recursive_wildcard(spec) {
         Some(5065)
@@ -1077,20 +1133,20 @@ fn spec_to_diagnostic(spec: &[u8], disallows_trailing_recursion: bool, base: &[u
 /// `validateSpecs`
 fn validate_specs(
     specs: Vec<Vec<u8>>,
-    key: &'static [u8],
+    list: SpecList,
     base: &[u8],
     problems: &mut Vec<Problem>,
 ) -> Vec<Vec<u8>> {
     specs
         .into_iter()
         .filter(|spec| {
-            let Some(code) = spec_to_diagnostic(spec, key == b"include", base) else {
+            let Some(code) = spec_to_diagnostic(spec, list, base) else {
                 return true;
             };
             problems.push(Problem::new(
                 code,
                 &[spec],
-                ConfigLocation::TopElement(key, spec.clone()),
+                ConfigLocation::TopElement(list.key(), spec.clone()),
             ));
             false
         })
@@ -1274,7 +1330,12 @@ fn project_from_raw(
             .map(|spec| substitute_if_template(&spec, base).unwrap_or(spec))
             .collect()
     };
-    let validated_include = validate_specs(raw.include.strings(), b"include", base, &mut problems);
+    let validated_include = validate_specs(
+        raw.include.strings(),
+        SpecList::Include,
+        base,
+        &mut problems,
+    );
     let include = substitute_all(validated_include.clone());
     options.include_specs = validated_include
         .into_iter()
@@ -1282,7 +1343,7 @@ fn project_from_raw(
         .collect();
     let exclude = substitute_all(validate_specs(
         raw.exclude.strings(),
-        b"exclude",
+        SpecList::Exclude,
         base,
         &mut problems,
     ));
@@ -1321,11 +1382,16 @@ fn project_from_raw(
         b"" => config_path,
         declaring => declaring,
     };
-    let about_mappers = ConfigError::from_problems(host, session, source_file, &problems);
-    errors.extend(about_mappers.into_iter().map(|error| ConfigError {
-        kind: ConfigErrorKind::Parsing,
-        ..error
-    }));
+    let mut content_mapper_errors =
+        ConfigError::from_problems(host, session, source_file, &problems);
+    for error in &mut content_mapper_errors {
+        error.kind = ConfigErrorKind::Parsing;
+    }
+    errors.extend_from_slice(&content_mapper_errors);
+    let usable = (options.content_mappers.iter()).filter(|it| !it.extensions.is_empty());
+    if usable.count() == raw.content_mappers.items.as_ref().map_or(0, Vec::len) {
+        content_mapper_errors.clear();
+    }
     if !options.content_mappers.is_empty() {
         let (mappers, case_sensitivity) = (&options.content_mappers, host.case_sensitivity());
         options.content_mapper_extension_rewrites =
@@ -1374,6 +1440,7 @@ fn project_from_raw(
         has_references: references.is_some(),
         references: references.unwrap_or_default(),
         errors,
+        content_mapper_errors,
         written: VerbatimSpecs {
             files: raw.files.verbatim_strings(),
             include: raw.include.verbatim_strings(),
@@ -1458,8 +1525,7 @@ fn content_mappers(
     problems: &mut Vec<Problem>,
 ) -> Vec<Mapper> {
     let case_sensitivity = host.case_sensitivity();
-    // Without permission to run the mappers, no package is looked up.
-    let runs_external_code = host.content_mapper_processes().is_some();
+    let is_registered = host.registers_content_mappers();
     // `rawMapper.Has`
     let writes = |index: usize, property: &[u8]| {
         let element = list.items.iter().flatten().nth(index);
@@ -1472,7 +1538,7 @@ fn content_mappers(
             continue;
         };
         let at_package = ConfigLocation::ContentMapper(index, b"package");
-        if runs_external_code {
+        if is_registered {
             let package = &mapper.package;
             match resolve_content_mapper_manifest(host, session, containing_file, package) {
                 // The mapper stays without a name, and isn't used.
@@ -1502,7 +1568,7 @@ fn content_mappers(
         }
         // A spec with an error stays in the list.
         for spec in mapper.include.iter_mut().flatten() {
-            if let Some(code) = spec_to_diagnostic(spec, true, base) {
+            if let Some(code) = spec_to_diagnostic(spec, SpecList::Include, base) {
                 let at = ConfigLocation::ContentMapper(index, b"include");
                 problems.push(Problem::new(code, &[spec], at));
             }
@@ -1570,8 +1636,7 @@ fn content_mappers(
     if mappers.is_empty() {
         return Vec::new();
     }
-    // Without permission to run them, their extensions aren't registered and their files are unknown files.
-    if !runs_external_code {
+    if !is_registered {
         problems.push(Problem::new(18068, &[], ConfigLocation::ContentMappersKey));
         return Vec::new();
     }
@@ -1679,6 +1744,10 @@ fn resolve_content_mapper_manifest(
     package: &[u8],
 ) -> Result<Manifest, Box<Problem>> {
     let error = |code: u32| Box::new(Problem::new(code, &[package], ConfigLocation::Nowhere));
+    // The original's file system refuses it. On Windows, looking for it would send the user's credentials to the server.
+    if is_network_path_value(package, parent_directory(containing_file)) {
+        return Err(error(18075));
+    }
     let directory =
         crate::resolve::resolve_package_directory(host, session, package, containing_file);
     let directory = directory.ok_or_else(|| error(18075))?;
@@ -1971,9 +2040,8 @@ fn file_names_from_specs_noting(
                     .any(|p| p.matches_path(typescript_path(&file)))
                 {
                     let key = key(&file);
-                    if !literal_files.contains_key(&key) && !wildcard_json_files.contains_key(&key)
-                    {
-                        wildcard_json_files.insert(key, file);
+                    if !literal_files.contains_key(&key) {
+                        wildcard_json_files.entry(key).or_insert(file);
                     }
                 }
                 continue;

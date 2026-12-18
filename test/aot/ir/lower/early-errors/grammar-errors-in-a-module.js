@@ -19,11 +19,12 @@ var public = 1;
 class static {}
 const arrow = package => 1;
 const shorthand = ({ public }) => {};
-yield;
-yield: 1;
+package;
+package: 1;
 for ({ yield } of [{}]);
 var variable; delete ((variable));
 class AwaitVariable { static { var { await } = {}; } }
 class AwaitFunction { static { function await() {} } }
 async function asyncFunction() { function await() {} }
 for (let in {}) {}
+export {};

@@ -44,7 +44,7 @@ mod publish;
 
 use commonjs::{can_transform_cjs_require_to_import, is_cjs_require_importable_binding};
 
-pub use publish::{DeclaredImport, ExportKind, Linkage, NamedGlobal};
+pub use publish::{DeclaredImport, ExportKind, Linkage, NamedGlobal, Untyped, names_declared_by};
 
 /// `endOfChain` of `getSymbolChain`
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -406,7 +406,7 @@ fn should_write_comment(comment: &[u8]) -> bool {
 
 /// `IsPinnedComment`
 fn is_pinned_comment(comment: &[u8]) -> bool {
-    comment.starts_with(b"/*") && comment.len() > 5 && comment[2] == b'!'
+    matches!(comment, [b'/', b'*', b'!', _, _, _, ..])
 }
 
 /// `CommentRange.HasTrailingNewLine` for a comment that ends at `end`.
@@ -426,7 +426,7 @@ fn nested_module_declaration(hir: &File, m: ModuleId) -> Option<StmtId> {
 
 /// `PositionsAreOnSameLine`
 fn positions_are_on_same_line(text: &[u8], pos1: usize, pos2: usize) -> bool {
-    (pos1.min(pos2)..pos1.max(pos2)).all(|at| super::spans::line_break_len(text, at) == 0)
+    (pos1.min(pos2)..pos1.max(pos2)).all(|at| !super::spans::is_line_break_at(text, at))
 }
 
 /// An element of a list. `range` is `Pos()` and `End()` of the node it's emitted for, which locate its comments.
@@ -1064,17 +1064,27 @@ impl<'p, 's> Checker<'p, 's> {
         at: Enclosing,
         fake_locals: Vec<(Atom, SymFlags, Option<Sym>)>,
     ) -> (bool, Vec<Sym>) {
-        // A nested query has its own locals.
-        let outer = std::mem::replace(&mut self.emit_resolver_links.fake_locals, fake_locals);
-        let mut chain =
-            self.symbol_chain_ex(symbol, at, meaning, yield_module_symbol, EndOfChain::Yes);
-        self.emit_resolver_links.fake_locals = outer;
+        let mut chain = self.with_fake_locals(fake_locals, |c| {
+            c.symbol_chain_ex(symbol, at, meaning, yield_module_symbol, EndOfChain::Yes)
+        });
         let starts_with_global_this =
             chain.len() > 1 && chain[0] == self.files().global_this_symbol;
         if starts_with_global_this {
             chain.remove(0);
         }
         (starts_with_global_this, chain)
+    }
+
+    pub(super) fn with_fake_locals<T>(
+        &mut self,
+        fake_locals: Vec<(Atom, SymFlags, Option<Sym>)>,
+        query: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        // A nested query has its own locals.
+        let outer = std::mem::replace(&mut self.emit_resolver_links.fake_locals, fake_locals);
+        let result = query(self);
+        self.emit_resolver_links.fake_locals = outer;
+        result
     }
 
     /// `IsTypeSymbolAccessible`
@@ -1453,6 +1463,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return !hir[export].has_module_specifier
                     && self.is_container_visible(file, bound.parent_of_stmt(statement));
             }
+            Decl::Member(m) => return self.is_member_visible(file, m),
             _ => return false,
         };
         let is_module = self.files().module(file).is_module();
@@ -1477,31 +1488,31 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `isDeclarationVisible` for a function-like node. A type node is assumed to be in a visible position.
     fn is_function_visible(&mut self, file: FileId, f: FnId) -> bool {
-        let (hir, bound) = (self.hir(file), self.bound(file));
-        match bound.fns[f.idx()].owner {
+        match self.bound(file).fns[f.idx()].owner {
             FnOwner::Stmt(_) => self.is_declaration_visible(file, Decl::Fn(f)),
-            FnOwner::Member(m) => {
-                let is_signature = matches!(
-                    hir[m].kind,
-                    MemberKind::Constructor
-                        | MemberKind::CallSignature
-                        | MemberKind::ConstructSignature
-                        | MemberKind::IndexSignature
-                );
-                if !is_signature && hir[m].flags.intersects(Flags::PRIVATE | Flags::PROTECTED) {
-                    return false;
-                }
-                match bound.member_owner[m.idx()] {
-                    MemberOwner::Class(c) => self.is_declaration_visible(file, Decl::Class(c)),
-                    MemberOwner::Interface(i) => {
-                        self.is_declaration_visible(file, Decl::Interface(i))
-                    }
-                    MemberOwner::TypeLiteral(_) => true,
-                    MemberOwner::None => false,
-                }
-            }
+            FnOwner::Member(m) => self.is_member_visible(file, m),
             FnOwner::Type(_) => true,
             FnOwner::Expr(_) | FnOwner::None => false,
+        }
+    }
+
+    fn is_member_visible(&mut self, file: FileId, m: MemberId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let is_signature = matches!(
+            hir[m].kind,
+            MemberKind::Constructor
+                | MemberKind::CallSignature
+                | MemberKind::ConstructSignature
+                | MemberKind::IndexSignature
+        );
+        if !is_signature && hir[m].flags.intersects(Flags::PRIVATE | Flags::PROTECTED) {
+            return false;
+        }
+        match bound.member_owner[m.idx()] {
+            MemberOwner::Class(c) => self.is_declaration_visible(file, Decl::Class(c)),
+            MemberOwner::Interface(i) => self.is_declaration_visible(file, Decl::Interface(i)),
+            MemberOwner::TypeLiteral(_) => true,
+            MemberOwner::None => false,
         }
     }
 
@@ -1967,7 +1978,12 @@ impl<'p, 's> Checker<'p, 's> {
         {
             candidates.push(vec![symbol]);
         }
+        // "A qualified type name can only reference exports with identifier names; values can use element access"
+        let needs_identifier = ignores_qualification && !meaning.flags().contains(SymFlags::VALUE);
         for alias in self.aliases_to_try(table, at, ignores_qualification) {
+            if needs_identifier && !self.is_identifier_export_name(self.name_of(alias)) {
+                continue;
+            }
             // While a message is printed, `resolveAlias` reports the errors of an alias that isn't checked.
             if self.serialization_level != 0 {
                 self.note_alias_looked_up(alias);
@@ -2244,6 +2260,12 @@ impl<'p, 's> Checker<'p, 's> {
         false
     }
 
+    /// `isIdentifierExportName`: true if `name` can follow the dot of `import("a").b`. That of `export { x as "a b" }`
+    /// can't.
+    fn is_identifier_export_name(&self, name: Atom) -> bool {
+        crate::verify::is_identifier_text(self.atoms().bytes(name))
+    }
+
     /// `getAliasForSymbolInContainer`
     fn alias_for_symbol_in_container(&mut self, container: Sym, symbol: Sym) -> Option<Sym> {
         if Some(container) == self.parent_of_symbol(symbol) {
@@ -2259,14 +2281,15 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let name = self.name_of(symbol);
         if let Some(quick) = self.export_of_symbol(container, name)
+            && self.is_identifier_export_name(name)
             && self.is_same_reference(quick, symbol)
         {
             return Some(quick);
         }
         let exports = self.exports_of_symbol(container);
         let mut same = Vec::new();
-        for &(_, exported) in exports.iter() {
-            if self.is_same_reference(exported, symbol) {
+        for &(name, exported) in exports.iter() {
+            if self.is_identifier_export_name(name) && self.is_same_reference(exported, symbol) {
                 same.push(exported);
             }
         }
@@ -2463,8 +2486,13 @@ impl<'p, 's> Checker<'p, 's> {
         let module = files.file_symbol(file);
         let equals = files.export(module, known::export_equals);
         let exports = self.exports_of_symbol(module);
-        for exported in equals.into_iter().chain(exports.iter().map(|it| it.1)) {
-            if let AliasTarget::Symbol(target) = self.merged_resolved_symbol(exported) {
+        let named = exports
+            .iter()
+            .map(|&(name, exported)| (Some(name), exported));
+        for (name, exported) in equals.map(|it| (None, it)).into_iter().chain(named) {
+            if name.is_none_or(|name| self.is_identifier_export_name(name))
+                && let AliasTarget::Symbol(target) = self.merged_resolved_symbol(exported)
+            {
                 let positions = index.by_target.entry(target).or_default();
                 if positions.last() != Some(&position) {
                     positions.push(position);
@@ -3088,9 +3116,8 @@ impl<'p> SymbolTracker<'p> for SymbolTrackerImpl {
 
     /// `ReportTruncationError`, which isn't deferred.
     fn report_truncation_error(&mut self, c: &mut Checker<'p, '_>) {
-        if self.error_location().is_some() {
-            let location =
-                c.get_error_range_for_node(self.current_source_file, self.error_location());
+        if let Some(node) = self.error_location().some() {
+            let location = c.get_error_range_for_node(self.current_source_file, node);
             self.add_diagnostic(location, 7056, Vec::new());
         }
     }

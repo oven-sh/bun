@@ -439,12 +439,12 @@ impl<'src> HtmlRenderer<'src> {
     fn ensure_newline(&mut self) {
         if self.heading_tracker.in_heading() {
             let items = self.heading_buf.as_slice();
-            if !items.is_empty() && items[items.len() - 1] != b'\n' {
+            if items.last().is_some_and(|&it| it != b'\n') {
                 try_push(&mut self.out.oom, &mut self.heading_buf, b'\n');
             }
         } else {
             let items = self.out.list.as_slice();
-            if !items.is_empty() && items[items.len() - 1] != b'\n' {
+            if items.last().is_some_and(|&it| it != b'\n') {
                 self.out.write_byte(b'\n');
             }
         }
@@ -631,10 +631,10 @@ impl RendererImpl for HtmlRenderer<'_> {
 /// Disallowed tags have their leading `<` replaced with `&lt;`.
 fn is_disallowed_tag(content: &[u8]) -> bool {
     // Must start with '<', optionally followed by '/'
-    if content.len() < 2 || content[0] != b'<' {
+    let [b'<', second, ..] = *content else {
         return false;
-    }
-    let after_lt: usize = if content[1] == b'/' { 2 } else { 1 };
+    };
+    let after_lt: usize = if second == b'/' { 2 } else { 1 };
     if after_lt >= content.len() {
         return false;
     }

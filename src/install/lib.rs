@@ -289,6 +289,7 @@ pub use package_manager::{
     GetJsonOptions, GetJsonResult, WorkspaceFilter, WorkspacePackageJsonCacheEntry,
 };
 pub use repository::{Repository, RepositoryExt};
+pub use resolution::Kind as ResolutionKind;
 pub use resolution::Tag as ResolutionTag;
 
 // Real types — previously shadowed by inline ZST stubs in this file.
@@ -363,6 +364,34 @@ pub mod ShellCompletions {
 // ──────────────────────────────────────────────────────────────────────────
 pub struct RunCommand;
 
+/// A copy of a file under a name of its own. The name goes when this is dropped, and links to the copy stay.
+#[cfg(windows)]
+struct TemporaryCopy {
+    nt_path: bun_paths::OSPath,
+}
+
+#[cfg(windows)]
+impl TemporaryCopy {
+    fn make(file: &bun_core::WStr, dir: &[u16]) -> Option<TemporaryCopy> {
+        let mut path = bun_paths::OSPath::from(dir);
+        path.push(format!("{:x}.tmp", bun_core::fast_random()).as_bytes());
+        let long_path = bun_sys::long_path(&path, bun_sys::Tag::copyfile).ok()?;
+        let nt_path = bun_sys::nt_path(&path, bun_sys::Tag::copyfile).ok()?;
+        bun_sys::windows::CopyFileW(file, &long_path, true).ok()?;
+        Some(TemporaryCopy { nt_path })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TemporaryCopy {
+    fn drop(&mut self) {
+        let _ = bun_sys::windows::DeleteFileBun(
+            &self.nt_path,
+            bun_sys::windows::DeleteFileOptions::default(),
+        );
+    }
+}
+
 /// Canonical `PRETEND_TO_BE_NODE` flag.
 /// Set once during single-threaded startup by `Command::which()`
 /// in `bun_runtime::cli` when argv[0] basename == "node"; read by both the
@@ -406,9 +435,17 @@ impl RunCommand {
         })
     }
 
-    /// Under `%TEMP%`, or beside bun.exe when that is another drive, which no hard link reaches.
+    /// Under `%TEMP%`, or beside bun.exe when that is another drive, which no hard link reaches. Beside it other users may not
+    /// be able to make files, unless they can replace bun.exe too. If they are, it's under `%TEMP%` too, with links to a copy of
+    /// bun.exe.
     #[cfg(windows)]
-    pub fn windows_node_shim_dir() -> Option<bun_paths::OSPath> {
+    pub fn windows_node_shim_dir() -> Option<&'static bun_paths::OSPath> {
+        static DIR: std::sync::OnceLock<Option<bun_paths::OSPath>> = std::sync::OnceLock::new();
+        DIR.get_or_init(Self::choose_windows_node_shim_dir).as_ref()
+    }
+
+    #[cfg(windows)]
+    fn choose_windows_node_shim_dir() -> Option<bun_paths::OSPath> {
         use bun_sys::windows as win;
 
         const TEMP_DIR_NAME: &str = if bun_core::env::IS_DEBUG {
@@ -429,11 +466,22 @@ impl RunCommand {
         }
 
         let image_path = win::exe_path_w().as_slice();
+        let is_on_drive_of_exe =
+            |folder: &[u16]| drive(folder).is_some_and(|it| Some(it) == drive(image_path));
         let mut temp_buf = bun_paths::w_path_buffer_pool::get();
-        let (parent, name) = if let Ok(temp_len) = win::GetTempPathW(&mut temp_buf[..])
-            && drive(&temp_buf[..temp_len]).is_some_and(|temp| Some(temp) == drive(image_path))
-        {
-            (&temp_buf[..temp_len], TEMP_DIR_NAME)
+        let is_temp_on_drive_of_exe = win::GetTempPathW(&mut temp_buf[..])
+            .is_ok_and(|len| is_on_drive_of_exe(&temp_buf[..len]));
+        let choose_temp_dir =
+            || bun_paths::OSPath::from(bun_resolver::fs::RealFS::platform_temp_dir());
+        let temp_dir = is_temp_on_drive_of_exe
+            .then(choose_temp_dir)
+            .filter(|temp_dir| is_on_drive_of_exe(temp_dir))
+            .or_else(|| {
+                let exe = bun_core::strings::to_utf8_alloc(image_path);
+                (!win::private_folder::is_folder_as_closed_as(&exe)).then(choose_temp_dir)
+            });
+        let (parent, name) = if let Some(temp_dir) = &temp_dir {
+            (&temp_dir[..], TEMP_DIR_NAME)
         } else {
             let exe_dir = bun_paths::dirname(image_path)?;
             // In a nested `bun run` the process is the `bun.exe` link, which is in the directory.
@@ -628,7 +676,7 @@ impl RunCommand {
             let Some(dir) = Self::windows_node_shim_dir() else {
                 return Ok(());
             };
-            let Ok(nt_dir) = bun_sys::nt_path(&dir, bun_sys::Tag::link) else {
+            let Ok(nt_dir) = bun_sys::nt_path(dir, bun_sys::Tag::link) else {
                 return Ok(());
             };
 
@@ -642,31 +690,50 @@ impl RunCommand {
             )
             .and_then(|image| image.stat())
             .ok();
+            // As in the POSIX EEXIST branch: a rebuilt bun is a different file.
+            let leads_to_image = |link_path: &bun_paths::OSPath, image: &bun_sys::Stat| {
+                bun_sys::openat_windows(
+                    bun_sys::Fd::cwd(),
+                    link_path,
+                    bun_sys::O::RDONLY | bun_sys::O::NOFOLLOW,
+                    0,
+                )
+                .map(bun_sys::File::from_fd)
+                .and_then(|link| link.stat())
+                .is_ok_and(|link| {
+                    let is_same = link.st_dev == image.st_dev && link.st_ino == image.st_ino;
+                    // A copy has the size and the time of the original.
+                    let of_content =
+                        |it: &bun_sys::Stat| (it.st_size, it.st_mtime, it.st_mtime_nsec);
+                    is_same || of_content(&link) == of_content(image)
+                })
+            };
+            let is_in_lasting_temp_dir = || {
+                bun_resolver::fs::RealFS::lasting_platform_temp_dir().is_some_and(|temp_dir| {
+                    dir.dirname() == Some(&bun_paths::OSPath::from(temp_dir)[..])
+                })
+            };
+            // On another volume than bun.exe, or if this user may not write to bun.exe, the two are links to a copy of it.
+            let mut copy: Option<TemporaryCopy> = None;
+            let mut tried_to_copy = false;
 
             for name in [strings::w!("node.exe"), strings::w!("bun.exe")] {
                 let link_path = bun_paths::OSPath::from_parts(&[&nt_dir, name]);
                 let mut made_dir = false;
                 let mut replaced = false;
                 loop {
-                    let Err(err) = win::CreateHardLinkW(&link_path, image_path) else {
+                    let target: &bun_core::WStr = match &copy {
+                        Some(copy) => &copy.nt_path,
+                        None => image_path,
+                    };
+                    let Err(err) = win::CreateHardLinkW(&link_path, target) else {
                         break;
                     };
                     match err {
                         win::Win32Error::ALREADY_EXISTS => {
-                            // As in the POSIX EEXIST branch: a rebuilt bun is a different file.
-                            let keep = image_stat.as_ref().is_none_or(|image| {
-                                bun_sys::openat_windows(
-                                    bun_sys::Fd::cwd(),
-                                    &link_path,
-                                    bun_sys::O::RDONLY | bun_sys::O::NOFOLLOW,
-                                    0,
-                                )
-                                .map(bun_sys::File::from_fd)
-                                .and_then(|link| link.stat())
-                                .is_ok_and(|link| {
-                                    link.st_dev == image.st_dev && link.st_ino == image.st_ino
-                                })
-                            });
+                            let keep = image_stat
+                                .as_ref()
+                                .is_none_or(|image| leads_to_image(&link_path, image));
                             if keep || replaced {
                                 break;
                             }
@@ -678,11 +745,22 @@ impl RunCommand {
                             let _ = bun_sys::mkdir_w(&nt_dir);
                             made_dir = true;
                         }
+                        win::Win32Error::NOT_SAME_DEVICE | win::Win32Error::ACCESS_DENIED
+                            if !tried_to_copy && is_in_lasting_temp_dir() =>
+                        {
+                            if (image_stat.as_ref())
+                                .is_some_and(|image| leads_to_image(&link_path, image))
+                            {
+                                break;
+                            }
+                            copy = TemporaryCopy::make(image_path, dir);
+                            tried_to_copy = true;
+                        }
                         _ => {
                             bun_core::run_once! {{
                                 bun_core::warn!(
                                     "failed to create <b>node<r> alias in {}, scripts that run <b>node<r> will not find it",
-                                    bun_core::fmt::fmt_os_path(&dir, Default::default()),
+                                    bun_core::fmt::fmt_os_path(dir, Default::default()),
                                 );
                             }}
                             return Ok(());
@@ -701,7 +779,7 @@ impl RunCommand {
             // The reason for the extra delim is because we are going to append the system PATH
             // later on. this is done by the caller, and explains why we are adding bun_node_dir
             // to the end of the path slice rather than the start.
-            strings::to_utf8_append_to_list(path, &dir);
+            strings::to_utf8_append_to_list(path, dir);
             path.push(bun_paths::DELIMITER);
             let _ = optional_bun_path;
             Ok(())
@@ -717,13 +795,13 @@ impl RunCommand {
         // loader snapshots `environ` before flag parsing runs, so the
         // `setenv()` in `enable()` isn't reflected here.
         if bun_io::parent_death_watchdog::is_enabled() {
-            let _ = env_loader.map.put(b"BUN_FEATURE_FLAG_NO_ORPHANS", b"1");
+            env_loader.map.put(b"BUN_FEATURE_FLAG_NO_ORPHANS", b"1");
         }
 
         // we have no way of knowing what version they're expecting without
         // running the node executable; running the node executable is too
         // slow, so we will just hardcode it to LTS
-        let _ = env_loader.map.put_default(
+        env_loader.map.put_default(
             b"npm_config_user_agent",
             // the use of npm/? is copying yarn
             // e.g.
@@ -744,7 +822,7 @@ impl RunCommand {
         if env_loader.get(b"npm_execpath").is_none() {
             // we don't care if this fails
             if let Ok(self_exe) = bun_core::self_exe_path() {
-                let _ = env_loader
+                env_loader
                     .map
                     .put_default(b"npm_execpath", self_exe.as_bytes());
             }
@@ -785,60 +863,49 @@ pub(crate) fn initialize_store() {
 /// That adds up in multi-threaded scenarios.
 /// ASTMemoryAllocator uses a smaller fixed buffer allocator
 pub(crate) fn initialize_mini_store() {
-    use bun_alloc::Arena;
+    use bun_ptr::{AliasableBox, CellExt as _};
+    use core::mem::ManuallyDrop;
 
-    struct MiniStore {
-        heap: Arena,
-        memory_store: bun_ast::ASTMemoryAllocator,
-    }
-
+    type MiniStore = AliasableBox<bun_ast::ASTMemoryAllocator<'static>>;
     thread_local! {
-        static INSTANCE: Cell<Option<*mut MiniStore>> = const { Cell::new(None) };
+        /// The allocator is never popped, so it must not be dropped at thread exit.
+        static INSTANCE: ManuallyDrop<Cell<Option<MiniStore>>> =
+            const { ManuallyDrop::new(Cell::new(None)) };
     }
 
     INSTANCE.with(|instance| {
-        let Some(mini_store) = instance.get() else {
-            let heap = Arena::new();
-            let memory_store = bun_ast::ASTMemoryAllocator::new(&heap);
-            let mini_store = bun_core::heap::into_raw(Box::new(MiniStore { heap, memory_store }));
-            // SAFETY: just allocated, non-null, thread-local exclusive access
-            unsafe {
-                (*mini_store).memory_store.reset();
-                (*mini_store).memory_store.push();
-            }
-            instance.set(Some(mini_store));
-            return;
-        };
-        // SAFETY: pointer was heap-allocated on this thread in the branch above and is
-        // never freed; INSTANCE is thread-local and `Cell::get` copies the raw pointer
-        // out (no borrow of the Cell is held), so this `&mut` is the sole live reference
-        // to the allocation for its entire scope — no aliasing.
-        let mini_store = unsafe { &mut *mini_store };
-        // `ASTMemoryAllocator` collapses SFA+fallback into a single bumpalo arena,
-        // so there is no stack-buffer watermark to inspect — `reset()` already
-        // releases all bump allocations. The size gate is
-        // `reset_retain_with_limit` — only pay `mi_heap_destroy + mi_heap_new`
-        // once accumulated bytes exceed 8 MiB. The `AstAlloc` state stays
-        // installed across the re-arm (`push()` without `pop()`), so
-        // `reset_retain_with_limit` resets it in place when it recycles.
-        let _ = &mini_store.heap;
-        mini_store
-            .memory_store
-            .reset_retain_with_limit(8 * 1024 * 1024);
-        mini_store.memory_store.push();
+        let mut memory_store = instance
+            .take()
+            .unwrap_or_else(|| MiniStore::new(Default::default()));
+        // The `AstAlloc` state stays installed, so this resets it in place when it recycles the heap.
+        memory_store.reset_retain_with_limit(8 * 1024 * 1024);
+        memory_store.push();
+        instance.put_back(Some(memory_store));
     });
 }
 
-// MOVE_DOWN: identity/sentinel scalar aliases live in `bun_install_types::resolver_hooks`
-// (single canonical definition shared with `bun_resolver`). Re-exported here so existing
-// `bun_install::PackageID` / `INVALID_PACKAGE_ID` / etc. paths continue to resolve.
+// They live in `bun_install_types::resolver_hooks`, which `bun_resolver` shares.
 pub use bun_install_types::{
-    DependencyID, INVALID_DEPENDENCY_ID, INVALID_PACKAGE_ID, PackageID, PackageNameHash,
+    DependencyID, OptionalDependencyID, OptionalPackageID, PackageID, PackageNameHash,
     TruncatedPackageNameHash,
 };
-// Phase-A drafts use the field-style lowercase names; alias both spellings.
-pub(crate) const invalid_package_id: PackageID = INVALID_PACKAGE_ID;
-pub(crate) const invalid_dependency_id: DependencyID = INVALID_DEPENDENCY_ID;
+
+/// An index into a list that has no id type. It is never zero inside, so an `Option` of it takes
+/// four bytes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Position(core::num::NonZero<u32>);
+
+impl Position {
+    #[inline(always)]
+    pub(crate) const fn new(index: usize) -> Self {
+        Self(core::num::NonZero::<u32>::MIN.saturating_add(index as u32))
+    }
+    #[inline(always)]
+    pub(crate) const fn index(self) -> usize {
+        self.0.get() as usize - 1
+    }
+}
+
 pub(crate) const bun_hash_tag: &[u8] = BUN_HASH_TAG;
 
 pub(crate) type PackageNameAndVersionHash = u64;
@@ -897,7 +964,7 @@ pub enum Origin {
 // `bun_install_types::resolver_hooks` so `Behavior::is_enabled` (also moved
 // down) can name a single shared `Features` without a `bun_install` upward
 // edge. Re-exported here for existing `crate::Features` callers.
-pub use bun_install_types::resolver_hooks::{Features, PackageKind, PreinstallState};
+pub use bun_install_types::resolver_hooks::{Features, PreinstallState};
 
 #[derive(Default)]
 pub struct ExtractDataJson {

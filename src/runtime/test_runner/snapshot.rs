@@ -255,18 +255,9 @@ impl Snapshots {
     pub(crate) fn add_count(&mut self, expect: &Expect, format: Format, hint: &[u8]) -> Result<(Vec<u8>, usize), Error> {
         self.total += 1;
         let snapshot_name = Self::name_of(expect, format, hint)?;
-        // bun_collections::StringHashMap::get_or_put can't hand out `key_ptr`, so return the
-        // owned `snapshot_name` (same bytes as the interned key) instead.
-        let gop = self
-            .counts
-            .get_or_put(&snapshot_name)
-            .map_err(Error::from)?;
-        if gop.found_existing {
-            *gop.value_ptr += 1;
-        } else {
-            *gop.value_ptr = 1;
-        }
-        let count = *gop.value_ptr;
+        let count = self.counts.entry_ref(&snapshot_name).or_default();
+        *count += 1;
+        let count = *count;
         if let Some(parent) = expect.parent.as_ref()
             && let Some(buntest) = parent.bun_test()
             && let Some(sequence) = parent.phase.sequence(&buntest)
@@ -706,13 +697,12 @@ impl Snapshots {
         &mut self,
         test_file: TestFile,
         value: InlineSnapshotToWrite,
-    ) -> Result<(), Error> {
+    ) {
         self.inline_snapshots_to_write
             .entry(test_file.id)
             .or_insert_with(|| InlineSnapshotsOfFile { path: test_file.path, snapshots: Vec::new() })
             .snapshots
             .push(value);
-        Ok(())
     }
 
     #[optimize(size)]
@@ -782,9 +772,7 @@ impl Snapshots {
                     if !strings::eql(&ils.value, last_value) {
                         log.add_error_fmt(
                             &source,
-                            bun_ast::Loc {
-                                start: i32::try_from(uncommitted_segment_end).unwrap(),
-                            },
+                            bun_ast::usize2loc(uncommitted_segment_end),
                             format_args!(
                                 "Failed to update inline snapshot: Multiple inline snapshots on the same line must all have the same value:\n{}",
                                 DiffFormatter::from_strings(&ils.value, last_value, false),
@@ -807,9 +795,7 @@ impl Snapshots {
                     bun_core::scoped_log!(inline_snapshot, "-> Could not find byte");
                     log.add_error_fmt(
                         &source,
-                        bun_ast::Loc {
-                            start: i32::try_from(uncommitted_segment_end).unwrap(),
-                        },
+                        bun_ast::usize2loc(uncommitted_segment_end),
                         format_args!(
                             "Failed to update inline snapshot: Ln {}, Col {} not found",
                             ils.line, ils.col
@@ -832,9 +818,7 @@ impl Snapshots {
                     if !strings::starts_with(&file_text[next_start..], fn_name) {
                         log.add_error_fmt(
                             &source,
-                            bun_ast::Loc {
-                                start: i32::try_from(next_start).unwrap(),
-                            },
+                            bun_ast::usize2loc(next_start),
                             format_args!(
                                 "Failed to update inline snapshot: Could not find '{}' here",
                                 bstr::BStr::new(fn_name)
@@ -1012,10 +996,9 @@ impl Snapshots {
                 };
 
                 let mut re_indented_string: Vec<u8> = Vec::new();
-                let re_indented: &[u8] = if !ils.value.is_empty() && ils.value[0] == b'\n' {
+                let re_indented: &[u8] = if let Some(mut re_indented_source) = ils.value.strip_prefix(b"\n") {
                     // append starting newline
                     re_indented_string.extend_from_slice(b"\n");
-                    let mut re_indented_source = &ils.value[1..];
                     while let Some(&first) = re_indented_source.first() {
                         let next_newline =
                             match strings::index_of_char_usize(re_indented_source, b'\n') {

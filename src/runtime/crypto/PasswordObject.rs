@@ -1,6 +1,5 @@
 use core::fmt;
 use core::fmt::Write as _;
-use std::io::Write as _;
 
 use bun_core::EncodedSlice;
 use bun_jsc::EncodedSliceJsc as _;
@@ -142,10 +141,10 @@ fn cost<'a>(heap: &JsHeap<'a>, value: JsLocal<'a>, name: &str) -> bindgen::Resul
     if value.is_undefined_or_null() || (value.is_string() && !value.to_boolean()) {
         return Ok(None);
     }
-    if !value.is_number() {
+    let Some(number) = value.get_number() else {
         return Err(invalid_argument_type(heap, "hash", name, "number"));
-    }
-    Ok(Some(value.as_number()))
+    };
+    Ok(Some(number))
 }
 
 impl Algorithm {
@@ -438,15 +437,13 @@ impl PasswordOp for VerifyOp {
 /// Build the JS `Error` instance for a failed hash/verify, with `code` set
 /// to `PASSWORD_<SCREAMING_SNAKE_ERROR_NAME>`.
 fn password_error_instance(err: &HashError, verb: &str, g: &JSGlobalObject) -> JSValue {
-    let mut error_code: Vec<u8> = Vec::new();
-    write!(
-        &mut error_code,
+    let error_code = format!(
         "PASSWORD{}",
         PascalToUpperUnderscoreCaseFormatter {
             input: err.name().as_bytes()
         }
     )
-    .expect("unreachable"); // bun.handleOom
+    .into_bytes();
     let instance = g.create_error_instance(format_args!(
         "Password {verb} failed with error \"{}\"",
         err.name()

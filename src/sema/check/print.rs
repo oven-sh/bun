@@ -63,13 +63,16 @@ const NO_TRUNCATION_MAXIMUM_TRUNCATION_LENGTH: usize = 1_000_000;
 const ELIDED: &[u8] = b"/*elided*/ any";
 
 /// `ast.TypePrecedence`
-const CONDITIONAL: u8 = 0;
-const FUNCTION: u8 = 2;
-const UNION: u8 = 3;
-const INTERSECTION: u8 = 4;
-const TYPE_OPERATOR: u8 = 5;
-const POSTFIX: u8 = 6;
-const NON_ARRAY: u8 = 7;
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum TypePrecedence {
+    Conditional,
+    Function,
+    Union,
+    Intersection,
+    TypeOperator,
+    Postfix,
+    NonArray,
+}
 
 impl Checker<'_, '_> {
     /// `DeclarationNameToString(GetNonAssignedNameOfDeclaration(e))` for an assignment or a call
@@ -783,7 +786,7 @@ fn call_with_printer<'p>(
 struct Node {
     text: Vec<u8>,
     /// `GetTypeNodePrecedence`
-    precedence: u8,
+    precedence: TypePrecedence,
     /// `isIdentifierTypeReference`: the name of a type reference whose name is a single identifier.
     reference: Option<Vec<u8>>,
     /// `UnionTypeNode.Types`, each as it is emitted.
@@ -823,7 +826,7 @@ impl Node {
         self
     }
 
-    fn new(text: impl Into<Vec<u8>>, precedence: u8) -> Node {
+    fn new(text: impl Into<Vec<u8>>, precedence: TypePrecedence) -> Node {
         Node {
             text: text.into(),
             precedence,
@@ -837,8 +840,9 @@ impl Node {
     fn function(head: &[u8], returned: Node) -> Node {
         // `emitReturnType`, `emitTypeNode`: in the `extends` clause of a conditional type, a
         // conditional type and an `infer` type with a constraint are parenthesized.
-        let in_extends = if returned.precedence == CONDITIONAL
-            || returned.precedence == FUNCTION && returned.text.starts_with(b"infer ")
+        let in_extends = if returned.precedence == TypePrecedence::Conditional
+            || returned.precedence == TypePrecedence::Function
+                && returned.text.starts_with(b"infer ")
         {
             Some(cat!(head, b"(", returned.text, b")"))
         } else {
@@ -846,7 +850,7 @@ impl Node {
         };
         Node {
             in_extends,
-            ..Node::new(cat!(head, returned.text), FUNCTION)
+            ..Node::new(cat!(head, returned.text), TypePrecedence::Function)
         }
     }
 
@@ -854,21 +858,21 @@ impl Node {
     fn union(types: Vec<Node>) -> Node {
         let types: Vec<Vec<u8>> = types
             .into_iter()
-            .map(|node| node.emit(TYPE_OPERATOR))
+            .map(|node| node.emit(TypePrecedence::TypeOperator))
             .collect();
         let text = types.join(&b" | "[..]);
         Node {
             types,
-            ..Node::new(text, UNION)
+            ..Node::new(text, TypePrecedence::Union)
         }
     }
 
     fn simple(text: impl Into<Vec<u8>>) -> Node {
-        Node::new(text, NON_ARRAY)
+        Node::new(text, TypePrecedence::NonArray)
     }
 
     /// `emitTypeNode(node, precedence)`
-    fn emit(self, at_least: u8) -> Vec<u8> {
+    fn emit(self, at_least: TypePrecedence) -> Vec<u8> {
         if self.precedence < at_least {
             cat!(b"(", self.text, b")")
         } else {
@@ -881,11 +885,11 @@ impl Node {
         if let Some(text) = self.in_extends.take() {
             self.text = text;
         }
-        self.emit(FUNCTION)
+        self.emit(TypePrecedence::Function)
     }
 }
 
-fn join_nodes(nodes: Vec<Node>, separator: &[u8], at_least: u8) -> Vec<u8> {
+fn join_nodes(nodes: Vec<Node>, separator: &[u8], at_least: TypePrecedence) -> Vec<u8> {
     let parts: Vec<Vec<u8>> = nodes.into_iter().map(|node| node.emit(at_least)).collect();
     parts.join(separator)
 }
@@ -895,7 +899,11 @@ fn type_arguments_text(nodes: Vec<Node>) -> Vec<u8> {
     if nodes.is_empty() {
         Vec::new()
     } else {
-        cat!(b"<", join_nodes(nodes, b", ", CONDITIONAL), b">")
+        cat!(
+            b"<",
+            join_nodes(nodes, b", ", TypePrecedence::Conditional),
+            b">"
+        )
     }
 }
 
@@ -1099,9 +1107,47 @@ pub(super) enum YieldModuleSymbol {
 /// The node that `createAccessFromSymbolChain` creates, as printed.
 struct Access {
     text: Vec<u8>,
-    /// For an `IndexedAccessTypeNode`: where in `text` the `ObjectType` of
-    /// `getTopmostIndexedAccessType(node)` ends, and where that node ends. `None` for an entity name.
-    topmost_indexed_access: Option<(usize, usize)>,
+    /// For an `IndexedAccessTypeNode`: the `ObjectType` that `text` starts with. `None` for an entity name.
+    object_type: Option<LeftmostObjectType>,
+}
+
+/// The `A.B` of `A.B["c"]["d"]`, or the `(typeof A.B)` of `(typeof A.B)["c"]["d"]`.
+struct LeftmostObjectType {
+    /// `A.B`
+    name: Vec<u8>,
+    /// `Value` if it has the `typeof`.
+    meaning: SymbolMeaning,
+    /// Its length in `Access::text`.
+    len: usize,
+}
+
+impl Access {
+    /// Appends `[index_type]`. An entity name is taken for a value.
+    fn index_value(self, index_type: &[u8]) -> Access {
+        self.index(SymbolMeaning::Value, b"", index_type)
+    }
+
+    /// Appends `[index_type]`. An entity name first becomes the object type that has `meaning`.
+    fn index(self, meaning: SymbolMeaning, type_arguments: &[u8], index_type: &[u8]) -> Access {
+        if self.object_type.is_some() {
+            return Access {
+                text: cat!(self.text, b"[", index_type, b"]"),
+                ..self
+            };
+        }
+        let object_type = match meaning {
+            SymbolMeaning::Value => cat!(b"(typeof ", self.text, b")"),
+            SymbolMeaning::Type => cat!(self.text, type_arguments),
+        };
+        Access {
+            text: cat!(object_type, b"[", index_type, b"]"),
+            object_type: Some(LeftmostObjectType {
+                name: self.text,
+                meaning,
+                len: object_type.len(),
+            }),
+        }
+    }
 }
 
 /// A parameter symbol of a signature.
@@ -1859,7 +1905,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                     self.report(Report::InaccessibleUniqueSymbol);
                 }
                 self.approximate_length += 13;
-                return Node::new(b"unique symbol", TYPE_OPERATOR);
+                return Node::new(b"unique symbol", TypePrecedence::TypeOperator);
             }
             TypeData::ThisParam(_) => {
                 if self.flags & IN_OBJECT_TYPE_LITERAL != 0 {
@@ -1945,7 +1991,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             TypeData::Keyof(of) => {
                 self.approximate_length += 6;
                 let of = self.type_to_node(*of);
-                Node::new(cat!(b"keyof ", of.emit(TYPE_OPERATOR)), TYPE_OPERATOR)
+                Node::new(
+                    cat!(b"keyof ", of.emit(TypePrecedence::TypeOperator)),
+                    TypePrecedence::TypeOperator,
+                )
             }
             TypeData::Template { texts, types } => self.template_to_node(texts, types),
             TypeData::StringMapping { kind, ty: of } => {
@@ -1971,7 +2020,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 let object = self.type_to_node(*obj);
                 let index = self.type_to_node(*index);
                 self.approximate_length += 2;
-                Node::new(cat!(object.emit(POSTFIX), b"[", index.text, b"]"), POSTFIX)
+                Node::new(
+                    cat!(object.emit(TypePrecedence::Postfix), b"[", index.text, b"]"),
+                    TypePrecedence::Postfix,
+                )
             }
             TypeData::Cond { file, node, .. } => {
                 let (file, node) = (*file, *node);
@@ -2295,12 +2347,12 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         if parent_name.text.starts_with(b"import(") {
             Node::new(
                 cat!(b"typeof ", parent_name.text, b"[", literal, b"]"),
-                POSTFIX,
+                TypePrecedence::Postfix,
             )
         } else {
             Node::new(
                 cat!(b"(typeof ", parent_name.text, b")[", literal, b"]"),
-                POSTFIX,
+                TypePrecedence::Postfix,
             )
         }
     }
@@ -2582,6 +2634,13 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         {
             return found;
         }
+        let locals = self.fake_locals();
+        self.c
+            .lookup_symbol_chain_at(symbol, meaning, yield_module_symbol, at, locals)
+    }
+
+    /// The locals of the synthetic blocks that `enterNewScope` has created.
+    fn fake_locals(&self) -> Vec<(Atom, SymFlags, Option<Sym>)> {
         let mut locals: Vec<(Atom, SymFlags, Option<Sym>)> = Vec::new();
         // The type parameters' block is nested in the parameters' block. In each, a later entry shadows an earlier one.
         for (name, parameter) in self.fake_scope_type_parameters.iter().rev() {
@@ -2607,8 +2666,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 locals.push((name, SymFlags::FUNCTION_SCOPED_VARIABLE, parameter.symbol()));
             }
         }
-        self.c
-            .lookup_symbol_chain_at(symbol, meaning, yield_module_symbol, at, locals)
+        locals
     }
 
     fn is_name_of_fake_local(&self, symbol: Sym) -> bool {
@@ -2789,9 +2847,12 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             let rewritten = self.rewrite_content_mapped_module_specifier(&specifier);
             let specifier = rewritten.unwrap_or(specifier);
             self.approximate_length += specifier.len() + 10;
-            let query: &[u8] = match mask {
-                SymbolMeaning::Value => b"typeof ",
-                SymbolMeaning::Type => b"",
+            let object_type = non_root_parts
+                .as_ref()
+                .and_then(|it| it.object_type.as_ref());
+            let query: &[u8] = match (mask, object_type.map(|it| it.meaning)) {
+                (SymbolMeaning::Value, _) | (_, Some(SymbolMeaning::Value)) => b"typeof ",
+                (SymbolMeaning::Type, _) => b"",
             };
             let specifier = self.string_literal(&specifier, b'"');
             let import = cat!(query, b"import(", specifier, attributes, b")");
@@ -2799,28 +2860,25 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 None => Node::simple(cat!(import, type_arguments)),
                 Some(Access {
                     text: qualifier,
-                    topmost_indexed_access: None,
+                    object_type: None,
                 }) => Node::simple(cat!(import, b".", qualifier, type_arguments)),
                 Some(Access {
                     text,
-                    topmost_indexed_access: Some((object_type_end, end)),
-                }) => {
-                    let (qualifier, index) = text[..end].split_at(object_type_end);
-                    Node::new(
-                        cat!(import, b".", qualifier, type_arguments, index),
-                        POSTFIX,
-                    )
-                }
+                    object_type: Some(LeftmostObjectType { name, len, .. }),
+                }) => Node::new(
+                    cat!(import, b".", name, type_arguments, text[len..]),
+                    TypePrecedence::Postfix,
+                ),
             };
         }
         let entity_name = self.create_access_from_symbol_chain(chain, last, 0);
         // "Indexed accesses can never be `typeof`"
-        if entity_name.topmost_indexed_access.is_some() {
-            return Node::new(entity_name.text, POSTFIX);
+        if entity_name.object_type.is_some() {
+            return Node::new(entity_name.text, TypePrecedence::Postfix);
         }
         if mask == SymbolMeaning::Value {
             let text = cat!(b"typeof ", entity_name.text, type_arguments);
-            return Node::new(text, TYPE_OPERATOR);
+            return Node::new(text, TypePrecedence::TypeOperator);
         }
         let text = cat!(entity_name.text, type_arguments);
         Node {
@@ -2879,6 +2937,14 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         {
             return self.text_of_symbol_table_key(own, symbol);
         }
+        // The exports of a class include its late-bound static members.
+        if own == known::computed
+            && let Some(&(file, Decl::Member(m))) = self.c.files().decls_of(symbol).first()
+            && self.c.hir(file)[m].flags.contains(Flags::STATIC)
+            && let Some(name) = self.string_name_of_symbol(symbol)
+        {
+            return name;
+        }
         let exports = self.c.exports_of_symbol(parent);
         let mut results = Vec::new();
         for &(name, exported) in exports.iter() {
@@ -2892,16 +2958,32 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         })
     }
 
+    /// `symbol.Name`, which is the late-bound name if it's computed. `None` for an anonymous symbol, and for a member
+    /// whose key is a symbol: that name ends with an id that only typescript-go has.
+    fn string_name_of_symbol(&mut self, symbol: Sym) -> Option<Vec<u8>> {
+        let mut name = self.c.files().symbol(symbol).name;
+        if name == known::computed {
+            let (file, key) = self.key_of_first_declaration(symbol)?;
+            name = self.c.declared_member_name(file, key)?;
+        }
+        (name.is_some() && !self.c.atoms().is_symbol_name(name))
+            .then(|| self.text_of_symbol_table_key(name, symbol))
+    }
+
+    fn key_of_first_declaration(&self, symbol: Sym) -> Option<(FileId, PropKey)> {
+        let &(file, first) = self.c.files().decls_of(symbol).first()?;
+        let hir = self.c.hir(file);
+        match first {
+            Decl::Member(m) => Some((file, hir[m].key)),
+            Decl::Property(p) => Some((file, hir[p].key)),
+            _ => None,
+        }
+    }
+
     /// Returns `k` if the name in the first declaration of `symbol` is `[k]`.
     fn computed_entity_name(&self, symbol: Sym) -> Option<Vec<u8>> {
-        let declarations = self.c.files().decls_of(symbol);
-        let &(file, first) = declarations.first()?;
+        let (file, key) = self.key_of_first_declaration(symbol)?;
         let hir = self.c.hir(file);
-        let key = match first {
-            Decl::Member(m) => hir[m].key,
-            Decl::Property(p) => hir[p].key,
-            _ => return None,
-        };
         match key {
             PropKey::Computed(e) if !is_parenthesized(hir, e) => match hir[e].kind {
                 ExprKind::Ident(name) => Some(self.text(name)),
@@ -2934,20 +3016,16 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             }
             Some(parent) => self.name_among_exports(parent, symbol),
         };
-        if symbol_name.is_empty() {
+        let has_export_name = !symbol_name.is_empty();
+        if !has_export_name {
             if index > 0
                 && let Some(expression) = self.computed_entity_name(symbol)
             {
                 let lhs = self.create_access_from_symbol_chain(chain, index - 1, stopper);
-                if lhs.topmost_indexed_access.is_some() {
+                if lhs.object_type.is_some() {
                     return lhs;
                 }
-                let object_type = cat!(b"(typeof ", lhs.text, b")");
-                let text = cat!(object_type, b"[typeof ", expression, b"]");
-                return Access {
-                    topmost_indexed_access: Some((object_type.len(), text.len())),
-                    text,
-                };
+                return lhs.index_value(&cat!(b"typeof ", expression));
             }
             symbol_name = self.name_of_symbol_as_written(symbol, false);
         }
@@ -2959,20 +3037,20 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             && self.c.is_same_reference(member, symbol)
         {
             let lhs = self.create_access_from_symbol_chain(chain, index - 1, stopper);
-            let index_type = cat!(b"[", self.string_literal(&symbol_name, b'"'), b"]");
-            let object_type = match lhs.topmost_indexed_access {
-                Some(_) => lhs.text,
-                None => cat!(lhs.text, type_parameter_nodes),
-            };
-            let text = cat!(object_type, index_type);
-            return Access {
-                topmost_indexed_access: (lhs.topmost_indexed_access)
-                    .or(Some((object_type.len(), text.len()))),
-                text,
-            };
+            let index_type = self.string_literal(&symbol_name, b'"');
+            return lhs.index(SymbolMeaning::Type, &type_parameter_nodes, &index_type);
         }
         if index > stopper {
             let lhs = self.create_access_from_symbol_chain(chain, index - 1, stopper);
+            let own = match has_export_name {
+                true => None,
+                false => self.string_name_of_symbol(symbol),
+            };
+            let export_name = own.as_ref().unwrap_or(&symbol_name);
+            // "Type names can't reference exports with string literal names, so these chains reach a value"
+            if lhs.object_type.is_some() || !is_identifier_text(export_name) {
+                return lhs.index_value(&self.string_literal(export_name, b'"'));
+            }
             return Access {
                 text: cat!(lhs.text, b".", symbol_name),
                 ..lhs
@@ -2980,7 +3058,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         }
         Access {
             text: symbol_name,
-            topmost_indexed_access: None,
+            object_type: None,
         }
     }
 
@@ -3305,11 +3383,11 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             };
             return Node::simple(cat!(name, type_arguments_text(vec![element])));
         }
-        let array = cat!(element.emit(POSTFIX), b"[]");
+        let array = cat!(element.emit(TypePrecedence::Postfix), b"[]");
         if is_readonly {
-            Node::new(cat!(b"readonly ", array), TYPE_OPERATOR)
+            Node::new(cat!(b"readonly ", array), TypePrecedence::TypeOperator)
         } else {
-            Node::new(array, POSTFIX)
+            Node::new(array, TypePrecedence::Postfix)
         }
     }
 
@@ -3406,7 +3484,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         for (i, node) in nodes.into_iter().enumerate() {
             let flag = flags.get(i).copied().unwrap_or(ElemFlags::REQUIRED);
             // `NewNamedTupleMember`
-            if flag.label().is_some() {
+            if let Some(label) = flag.label().some() {
                 let dots: &[u8] = if flag.intersects(ElemFlags::REST | ElemFlags::VARIADIC) {
                     b"..."
                 } else {
@@ -3418,26 +3496,26 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                     b""
                 };
                 let ty = if flag.contains(ElemFlags::REST) {
-                    cat!(node.emit(POSTFIX), b"[]")
+                    cat!(node.emit(TypePrecedence::Postfix), b"[]")
                 } else {
                     node.text
                 };
-                parts.push(cat!(dots, self.text(flag.label()), question, b": ", ty));
+                parts.push(cat!(dots, self.text(label), question, b": ", ty));
                 continue;
             }
             parts.push(if flag.contains(ElemFlags::REST) {
-                cat!(b"...", node.emit(POSTFIX), b"[]")
+                cat!(b"...", node.emit(TypePrecedence::Postfix), b"[]")
             } else if flag.contains(ElemFlags::VARIADIC) {
                 cat!(b"...", node.text)
             } else if flag.contains(ElemFlags::OPTIONAL) {
-                cat!(node.emit(POSTFIX), b"?")
+                cat!(node.emit(TypePrecedence::Postfix), b"?")
             } else {
                 node.text
             });
         }
         let tuple = cat!(b"[", parts.join(&b", "[..]), b"]");
         if readonly {
-            Node::new(cat!(b"readonly ", tuple), TYPE_OPERATOR)
+            Node::new(cat!(b"readonly ", tuple), TypePrecedence::TypeOperator)
         } else {
             Node::simple(tuple)
         }
@@ -3640,6 +3718,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                                 let declared = self.c.type_of_pat(file, pat);
                                 !self.c.types().object_flags(declared).intersects(
                                     ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES
+                                        | ObjectFlags::HAS_OTHER_INSTANTIATION
                                         | ObjectFlags::HAS_REVERSE_MAPPED,
                                 )
                             };
@@ -3739,11 +3818,11 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 let constraint = self.type_to_node(constraint);
                 return Node::new(
                     cat!(b"infer ", name, b" extends ", constraint.emit_in_extends()),
-                    FUNCTION,
+                    TypePrecedence::Function,
                 );
             }
         }
-        Node::new(cat!(b"infer ", name), TYPE_OPERATOR)
+        Node::new(cat!(b"infer ", name), TypePrecedence::TypeOperator)
     }
 
     /// The constraint of `parameter` in its declaration. `typeToTypeNodeHelperWithPossibleReusableTypeNode`
@@ -3822,7 +3901,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             UnionOrigin::Keyof(of) => {
                 self.approximate_length += 6;
                 let of = self.type_to_node(*of);
-                return Node::new(cat!(b"keyof ", of.emit(TYPE_OPERATOR)), TYPE_OPERATOR);
+                return Node::new(
+                    cat!(b"keyof ", of.emit(TypePrecedence::TypeOperator)),
+                    TypePrecedence::TypeOperator,
+                );
             }
             UnionOrigin::Intersection(origin) => return self.intersection_to_node(origin),
             UnionOrigin::Union(_) | UnionOrigin::None => {}
@@ -3840,7 +3922,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             return self.type_to_node(only);
         }
         let nodes = self.map_to_type_nodes(members, true);
-        Node::new(join_nodes(nodes, b" & ", TYPE_OPERATOR), INTERSECTION)
+        Node::new(
+            join_nodes(nodes, b" & ", TypePrecedence::TypeOperator),
+            TypePrecedence::Intersection,
+        )
     }
 
     /// True if this prints a type for a message, and `Checker::names_members_as_met`.
@@ -4263,7 +4348,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             return to_node(self, 0);
         }
         let nodes = self.map_to_nodes(count, true, to_node).0;
-        Node::new(join_nodes(nodes, b" & ", TYPE_OPERATOR), INTERSECTION)
+        Node::new(
+            join_nodes(nodes, b" & ", TypePrecedence::TypeOperator),
+            TypePrecedence::Intersection,
+        )
     }
 
     /// `propertySymbol.Flags&SymbolFlagsPrototype != 0` for a property of `owner`.
@@ -5768,7 +5856,13 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 let inner = *inner;
                 return self.signature_parameters(inner);
             }
-            SigData::Synth(SynthSig { params, .. }) => {
+            SigData::Synth(SynthSig { params, of, .. }) => {
+                // `cloneSignature` shares the parameter symbols.
+                if let [original] = of[..]
+                    && self.c.sig_params(original)[..] == params[..]
+                {
+                    return self.signature_parameters(original);
+                }
                 let mut list = Vec::with_capacity(params.len());
                 for (i, parameter) in params.iter().enumerate() {
                     let name = if parameter.name.is_some() {
@@ -5847,8 +5941,8 @@ impl<'p, 's> Printer<'_, 'p, 's> {
 
     /// `getTupleElementLabel` for element `index` of the tuple type of the rest parameter `rest`.
     fn tuple_element_label(&self, rest: &Parameter, index: usize, flags: ElemFlags) -> Vec<u8> {
-        if flags.label().is_some() {
-            return self.text(flags.label());
+        if let Some(label) = flags.label().some() {
+            return self.text(label);
         }
         let Some((file, parameter)) = rest.declaration else {
             return cat!(rest.name, b"_", itoa(&mut ItoaBuf::new(), index));
@@ -6216,7 +6310,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             (None, Some((declared, true))) => {
                 let of = self.c.instantiate(declared, mapper);
                 let of = self.type_to_node(of);
-                cat!(b"keyof ", of.emit(TYPE_OPERATOR))
+                cat!(b"keyof ", of.emit(TypePrecedence::TypeOperator))
             }
             _ => {
                 let keys = self.c.mapped_keys(ty);
@@ -6281,15 +6375,18 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             let modifiers = self.type_to_node(modifiers);
             (
                 check,
-                cat!(b" extends keyof ", modifiers.emit(TYPE_OPERATOR)),
+                cat!(
+                    b" extends keyof ",
+                    modifiers.emit(TypePrecedence::TypeOperator)
+                ),
             )
         };
         Node::new(
             cat! {
-                check.emit(UNION), b" extends infer ", new_name, infer_constraint, b" ? ", result,
-                b" : never"
+                check.emit(TypePrecedence::Union), b" extends infer ", new_name, infer_constraint,
+                b" ? ", result, b" : never"
             },
-            CONDITIONAL,
+            TypePrecedence::Conditional,
         )
     }
 
@@ -6360,15 +6457,18 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             // type, and the third is the test.
             Some(t) => {
                 let constraint = check.clone().emit_in_extends();
-                let check = check.emit(UNION);
+                let check = check.emit(TypePrecedence::Union);
                 cat! {
                     check, b" extends infer ", t, b" ? ", t, b" extends ", constraint, b" ? ", t,
                     b" extends ", extends, b" ? ", yes, b" : ", no, b" : never : never"
                 }
             }
-            None => cat! { check.emit(UNION), b" extends ", extends, b" ? ", yes, b" : ", no },
+            None => {
+                let check = check.emit(TypePrecedence::Union);
+                cat!(check, b" extends ", extends, b" ? ", yes, b" : ", no)
+            }
         };
-        Node::new(text, CONDITIONAL)
+        Node::new(text, TypePrecedence::Conditional)
     }
 
     // ───────────────────────────── type nodes ─────────────────────────────

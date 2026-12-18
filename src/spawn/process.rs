@@ -22,6 +22,8 @@ use bun_io::ParentDeathWatchdog;
 use bun_io::{FilePoll, KeepAlive, OwnedFilePoll};
 #[cfg(windows)]
 use bun_iocp::{LoopRef, Request};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use bun_ptr::CellExt as _;
 use bun_ptr::{JsCell, RefPtr};
 #[cfg(windows)]
 use bun_sys::windows as w;
@@ -104,7 +106,7 @@ impl PendingExit {
 pub struct Process {
     pub pid: PidT,
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pidfd: JsCell<Option<bun_sys::File>>,
+    pidfd: Cell<Option<bun_sys::File>>,
     /// Empty while it runs.
     status: OnceCell<Status>,
     #[cfg(unix)]
@@ -133,6 +135,15 @@ pub enum OwnerLoop {
         poster: bun_event_loop::JsPoster,
     },
     Mini(&'static bun_event_loop::MiniEventLoop::MiniEventLoop),
+}
+
+#[cfg(unix)]
+impl OwnerLoop {
+    fn add_awaited_exits(&self, delta: i32) {
+        if let Self::Js { owner, .. } = self {
+            owner.add_awaited_exits(delta);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -191,6 +202,13 @@ impl ProcessHandle {
 
 impl Drop for ProcessHandle {
     fn drop(&mut self) {
+        // The poll that would have reaped it goes with the handle.
+        #[cfg(target_os = "macos")]
+        if self.was_gone_when_watched()
+            && posix_spawn::wait4(self.pid, libc::WNOHANG, None).is_ok_and(|it| it.pid != self.pid)
+        {
+            let _ = self.reap_on_thread();
+        }
         self.detach();
     }
 }
@@ -261,7 +279,7 @@ impl Process {
     pub fn wait_posix(&self, sync_: bool, rusage: &mut Rusage) -> Option<PendingExit> {
         let waitpid_result = posix_spawn::wait4(
             self.pid,
-            if sync_ { 0 } else { libc::WNOHANG as u32 },
+            if sync_ { 0 } else { libc::WNOHANG },
             Some(rusage),
         );
         self.on_wait_pid(&waitpid_result)
@@ -293,16 +311,23 @@ impl Process {
         if self.has_exited() {
             return None;
         }
+        #[cfg(target_os = "macos")]
+        let is_unrefed = self.was_gone_when_watched()
+            && self.with_poll(|poll| poll.has_flag(bun_io::PollFlag::KeepsEventLoopAlive))
+                == Some(false);
         let err_ = self.rewatch_posix().err()?;
         #[cfg(target_os = "macos")]
         if err_.get_errno() == bun_sys::E::ESRCH {
             // ESRCH with nothing to reap: the child has started to exit (`proc_find` fails from then on)
             // but isn't a zombie yet. That can last: see `reap_on_thread`.
             if self.reap_on_thread().is_ok() {
+                if is_unrefed {
+                    self.disable_keeping_event_loop_alive();
+                }
                 return None;
             }
             // No thread could start. Try once more, then report the error rather than block the loop.
-            let retry = posix_spawn::wait4(self.pid, libc::WNOHANG as u32, Some(rusage));
+            let retry = posix_spawn::wait4(self.pid, libc::WNOHANG, Some(rusage));
             let status = Status::from(self.pid, &retry).unwrap_or(Status::Err(err_));
             return Some(self.on_exit(status));
         }
@@ -320,7 +345,9 @@ impl Process {
             return Ok(());
         }
         self.leave_to_waiter_thread();
-        waiter_thread_posix::reap_on_thread(self.clone()).inspect_err(|_| self.detach_poller())
+        waiter_thread_posix::reap_on_thread(self.clone())
+            .inspect(|_| self.event_loop.add_awaited_exits(1))
+            .inspect_err(|_| self.detach_poller())
     }
 
     /// As [`Self::watch_or_reap`], with its error as the exit.
@@ -372,7 +399,10 @@ impl Process {
             }
 
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            let Some(watchfd) = self.pidfd.get().as_ref().map(|file| file.fd().native()) else {
+            let Some(watchfd) = self
+                .pidfd
+                .read(|file| file.as_ref().map(|file| file.fd().native()))
+            else {
                 debug_assert!(self.has_exited());
                 return Err(bun_sys::Error::from_code(
                     bun_sys::E::ESRCH,
@@ -399,6 +429,27 @@ impl Process {
             self.poller.set(Poller::Fd(poll));
             registered
         }
+    }
+
+    /// As [`Self::watch`], but the next poll also reports a child that is gone already, behind the polls that are ready by now.
+    pub fn watch_even_if_gone(self: &RefPtr<Self>) -> bun_sys::Result<()> {
+        let watched = self.watch();
+        #[cfg(target_os = "macos")]
+        if matches!(&watched, Err(err) if err.get_errno() == bun_sys::E::ESRCH) {
+            let registered = self.with_poll(|poll| {
+                poll.enable_keeping_process_alive();
+                poll.register(bun_io::PollKind::GoneProcess, true)
+            });
+            if let Some(Ok(())) = registered {
+                return Ok(());
+            }
+        }
+        watched
+    }
+
+    #[cfg(target_os = "macos")]
+    fn was_gone_when_watched(&self) -> bool {
+        self.with_poll(|poll| poll.has_flag(bun_io::PollFlag::PollGoneProcess)) == Some(true)
     }
 
     #[cfg(unix)]
@@ -497,7 +548,7 @@ impl Process {
         #[cfg(target_os = "macos")]
         let Some(status) = Status::from(
             self.pid,
-            &posix_spawn::wait4(self.pid, libc::WNOHANG as u32, Some(rusage)),
+            &posix_spawn::wait4(self.pid, libc::WNOHANG, Some(rusage)),
         ) else {
             let _ = self.reap_on_thread();
             return None;
@@ -512,6 +563,11 @@ impl Process {
     }
 
     pub fn kill(&self, signal: u8) -> Maybe<()> {
+        // It takes no signal anymore, and something else may have reaped it.
+        #[cfg(target_os = "macos")]
+        if self.was_gone_when_watched() {
+            return Ok(());
+        }
         #[cfg(unix)]
         {
             // The pid of a child that is not watched may be another process's by now.
@@ -815,15 +871,12 @@ pub mod waiter_thread_posix {
 
     pub struct NewQueue<T: ProcessLike> {
         pub(crate) queue: ConcurrentQueue<T>,
-        /// Entries in `queue` plus the waiter thread's `active`. Decremented only after the entry's exit is posted.
-        pub(crate) watched: AtomicU32,
     }
 
     impl<T: ProcessLike> NewQueue<T> {
         pub(crate) const fn new() -> Self {
             Self {
                 queue: ConcurrentQueue::new(),
-                watched: AtomicU32::new(0),
             }
         }
     }
@@ -912,6 +965,7 @@ pub mod waiter_thread_posix {
             result: &bun_sys::Result<WaitPidResult>,
             rusage: &mut Rusage,
         ) {
+            self.event_loop.add_awaited_exits(-1);
             if self.is_on_waiter_thread() {
                 self.detach_poller();
             }
@@ -924,7 +978,6 @@ pub mod waiter_thread_posix {
 
     impl<T: ProcessLike> NewQueue<T> {
         pub(crate) fn append(&self, process: RefPtr<T>) {
-            self.watched.fetch_add(1, Ordering::SeqCst);
             self.queue.push(Box::new(TaskQueueEntry {
                 process: SendPtr(process),
                 next: bun_threading::Link::new(),
@@ -944,14 +997,13 @@ pub mod waiter_thread_posix {
                     let _ = active.remove(i).into_raw();
                 } else {
                     let mut rusage = rusage_zeroed();
-                    let result = posix_spawn::wait4(pid, libc::WNOHANG as u32, Some(&mut rusage));
+                    let result = posix_spawn::wait4(pid, libc::WNOHANG, Some(&mut rusage));
                     if matches!(&result, Ok(r) if r.pid != pid) {
                         i += 1;
                         continue;
                     }
                     post_wait_result(active.remove(i), result, &rusage);
                 }
-                self.watched.fetch_sub(1, Ordering::SeqCst);
             }
         }
     }
@@ -1033,11 +1085,6 @@ pub mod waiter_thread_posix {
             bun_spawn_sys::waiter_thread_flag::get()
         }
 
-        /// True while any thread's child has an exit still to post. After `false`, the caller must still check its task queue.
-        pub fn is_watching() -> bool {
-            INSTANCE.js_process.watched.load(Ordering::SeqCst) > 0
-        }
-
         #[cfg(any(target_os = "linux", target_os = "android"))]
         fn eventfd(&self) -> Fd {
             Fd::from_native(self.eventfd.load(Ordering::Relaxed))
@@ -1077,6 +1124,7 @@ pub mod waiter_thread_posix {
 
         /// Only call this after `start()` returns `Ok`.
         pub(crate) fn append(process: RefPtr<Process>) {
+            process.event_loop.add_awaited_exits(1);
             // `js_process.queue` is an MPSC lock-free queue; `append` is the producer half.
             INSTANCE.js_process.append(process);
 
@@ -1184,7 +1232,7 @@ impl SpawnResultExt for SpawnResult {
             ref_count: bun_ptr::ThreadSafeRefCount::init(),
             pid: self.pid,
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            pidfd: JsCell::new(self.pidfd),
+            pidfd: Cell::new(self.pidfd),
             #[cfg(unix)]
             event_loop: event_loop.into(),
             #[cfg(windows)]
@@ -1875,7 +1923,7 @@ mod spawn_process_body {
                         // One last reap for anything we adopted as subreaper before
                         // the disarm defer above drops it (LIFO: this runs first).
                         loop {
-                            match posix_spawn::wait4(-1, libc::WNOHANG as u32, None) {
+                            match posix_spawn::wait4(-1, libc::WNOHANG, None) {
                                 Err(_) => break,
                                 Ok(w) => {
                                     if w.pid <= 0 {
@@ -2081,11 +2129,11 @@ mod spawn_process_body {
                 };
                 *len += 1;
             };
-            if ppid > 1 {
+            if let Ok(ident @ 2..) = usize::try_from(ppid) {
                 add(
                     &mut changes_buf,
                     &mut changes_len,
-                    usize::try_from(ppid).expect("int cast"),
+                    ident,
                     libc::EVFILT_PROC,
                     libc::NOTE_EXIT,
                     TAG_PPID,
@@ -2225,11 +2273,7 @@ mod spawn_process_body {
                         // SIGCHLD: probe for a stop. May also observe the exit
                         // (racing NOTE_EXIT in this batch) — stash the status so
                         // `reapChild` below doesn't block on an already-reaped pid.
-                        let r = posix_spawn::wait4(
-                            child,
-                            (libc::WNOHANG | libc::WUNTRACED) as u32,
-                            None,
-                        );
+                        let r = posix_spawn::wait4(child, libc::WNOHANG | libc::WUNTRACED, None);
                         if let Ok(ref w) = r {
                             if w.pid == child {
                                 if libc::WIFSTOPPED(w.status as i32) {
@@ -2399,8 +2443,7 @@ mod spawn_process_body {
                 //
                 // WUNTRACED only on a TTY: bridges Ctrl-Z via `JobControl`.
                 // Non-TTY callers never see stops, matching plain `bun run`.
-                let wopts: u32 =
-                    (libc::WNOHANG | if jc.is_active() { libc::WUNTRACED } else { 0 }) as u32;
+                let wopts = libc::WNOHANG | if jc.is_active() { libc::WUNTRACED } else { 0 };
                 let wait_target: libc::pid_t = if drain_orphans { -1 } else { child };
                 let mut child_status: Option<Status> = None;
                 loop {

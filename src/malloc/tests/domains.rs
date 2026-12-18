@@ -109,6 +109,20 @@ fn limit_address_space(bytes: usize) {
     unsafe { libc::setrlimit(libc::RLIMIT_AS, &raw const limit) };
 }
 
+/// Returns the limit that there was.
+fn limit_open_files(count: libc::rlim_t) -> libc::rlim_t {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the pointer outlives the call.
+    unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
+    let before = core::mem::replace(&mut limit.rlim_cur, count);
+    // SAFETY: the pointer outlives the call.
+    unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
+    before
+}
+
 fn mapped_bytes() -> usize {
     let text = std::fs::read_to_string("/proc/self/statm").unwrap();
     let pages: usize = text.split(' ').next().unwrap().parse().unwrap();
@@ -488,12 +502,7 @@ fn a_full_domain_leaves_room_for_the_others() {
             let left = in_child(|| {
                 limit_address_space(mapped_bytes() + gib * GIB);
                 if !can_read_proc {
-                    let none = libc::rlimit {
-                        rlim_cur: 0,
-                        rlim_max: 0,
-                    };
-                    // SAFETY: the pointer outlives the call.
-                    unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const none) };
+                    limit_open_files(0);
                     assert!(std::fs::File::open("/proc/self/statm").is_err());
                 }
                 let buffers = mi_heap_new_in_domain(full).unwrap();
@@ -730,6 +739,77 @@ fn holes_do_not_use_up_the_mappings_that_the_system_allows() {
     );
 }
 
+/// Frees every other block until the allocator may make no more holes. Returns the blocks between the holes, and 1000
+/// that follow them.
+fn make_all_the_holes_allowed() -> (&'static Heap, Vec<*mut c_void>, Vec<*mut c_void>) {
+    // An allocator that cannot read `vm.max_map_count` takes 65,530, whatever this machine has.
+    let files = limit_open_files(0);
+    let heap = mi_heap_new_in_domain(OF_HOLES).unwrap();
+    let allocate = |_| {
+        let block = mi_heap_malloc(heap, 600 * KIB);
+        assert!(!block.is_null());
+        // SAFETY: the block is live.
+        unsafe { block.write_bytes(1, 1) };
+        block
+    };
+    let mut blocks: Vec<_> = (0..50_000).map(allocate).collect();
+    limit_open_files(files);
+    blocks.sort_unstable();
+    let last = blocks.split_off(49_000);
+    blocks.iter().copied().step_by(2).for_each(free);
+    mi_heap_collect(heap, true);
+    let stretches = mappings_in(OF_HOLES).len();
+    assert!(stretches.abs_diff(65_530 / 4) < 100, "{stretches}");
+    (heap, blocks.into_iter().skip(1).step_by(2).collect(), last)
+}
+
+#[test]
+fn with_all_the_holes_allowed_what_needs_no_other_is_unmapped() {
+    alone(
+        "with_all_the_holes_allowed_what_needs_no_other_is_unmapped",
+        || {
+            let (heap, scattered, last) = make_all_the_holes_allowed();
+            let with_holes = bytes_in(OF_HOLES) / MIB;
+            let mapped_without = |blocks: Vec<_>| {
+                blocks.into_iter().for_each(free);
+                mi_heap_collect(heap, true);
+                bytes_in(OF_HOLES) / MIB
+            };
+            // Mapping has no cap: the first block of another domain makes one stretch too many.
+            assert!(mappings_in(ORDINARY[0]).is_empty());
+            assert!(!mi_heap_malloc(mi_heap_new_in_domain(ORDINARY[0]).unwrap(), 8).is_null());
+            // These have a live block below them, so their stretch can only shrink from its end.
+            let without_last = mapped_without(last);
+            let without_any = mapped_without(scattered);
+            assert!(
+                without_last + 550 < with_holes && without_any < 16,
+                "{with_holes}, {without_last}, {without_any} MiB"
+            );
+        },
+    );
+}
+
+#[test]
+fn with_all_the_holes_allowed_purging_comes_to_rest() {
+    alone("with_all_the_holes_allowed_purging_comes_to_rest", || {
+        // This leaves free slices that no purge takes.
+        Opt::MinimalPurgeSize.set(256);
+        make_all_the_holes_allowed();
+        let purges = || {
+            // Purges if one is due and there is no scavenger.
+            mi_collect(false);
+            let table = mi_stats().to_string();
+            let (_, rest) = table.split_once("arena_purges").unwrap();
+            rest.split_ascii_whitespace().next().unwrap().to_owned()
+        };
+        assert!((0..20).any(|_| {
+            let before = purges();
+            thread::sleep(core::time::Duration::from_millis(200));
+            purges() == before
+        }));
+    });
+}
+
 #[test]
 fn freed_cells_are_found_again_by_every_thread() {
     let heap = mi_heap_new_typed(OF_CYCLES).unwrap();
@@ -833,5 +913,69 @@ fn a_growing_block_leaves_room_for_small_ones() {
             (0..10_000).all(|_| !mi_heap_malloc(heap, 100).is_null())
         });
         assert_eq!(left, 0);
+    });
+}
+
+#[test]
+fn plots_share_a_group_and_have_a_gap_behind() {
+    alone("plots_share_a_group_and_have_a_gap_behind", || {
+        let heap = mi_heap_new_typed(TYPED[0]).unwrap();
+        // A page of the first size has four slices.
+        let sizes = [32 * KIB, 64, 128, 256, 512, KIB, 2 * KIB, 4 * KIB];
+        let firsts = sizes.map(|size| mi_heap_malloc(heap, size).addr());
+        assert_eq!(firsts.map(|it| it / (4 * MIB)), [firsts[0] / (4 * MIB); 8]);
+        for size in sizes {
+            assert!((0..MIB / size).all(|_| !mi_heap_malloc(heap, size).is_null()));
+        }
+        let mappings = mappings_in(TYPED[0]);
+        for first in firsts {
+            let own = mappings.iter().find(|it| it.contains(&first)).unwrap();
+            assert_eq!(own.len(), 256 * KIB);
+        }
+    });
+}
+
+#[test]
+fn plots_of_two_heaps_share_no_group() {
+    alone("plots_of_two_heaps_share_no_group", || {
+        let heaps = [(); 2].map(|()| mi_heap_new_typed(TYPED[0]).unwrap());
+        let mut owners = BTreeMap::new();
+        for size in (4..=15).map(|it| 1 << it) {
+            for (index, heap) in heaps.into_iter().enumerate() {
+                let group = mi_heap_malloc(heap, size).addr() / (4 * MIB);
+                assert_eq!(*owners.entry(group).or_insert(index), index, "{size}");
+            }
+        }
+        assert_eq!(owners.len(), 4);
+    });
+}
+
+#[test]
+fn a_strangers_mapping_among_plots_is_passed_over() {
+    alone("a_strangers_mapping_among_plots_is_passed_over", || {
+        let heap = mi_heap_new_typed(OF_STRANGERS).unwrap();
+        let group = mi_heap_malloc(heap, 16).addr() & !(4 * MIB - 1);
+        let taken = group + 512 * KIB..group + 4 * MIB;
+        let at = ptr::without_provenance_mut(taken.start);
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED_NOREPLACE;
+        // SAFETY: nothing is mapped there yet.
+        assert_eq!(unsafe { libc::mmap(at, taken.len(), 3, flags, -1, 0) }, at);
+        for size in (6..=15).map(|it| 1 << it) {
+            let block = mi_heap_malloc(heap, size);
+            assert!(!block.is_null() && !taken.contains(&block.addr()), "{size}");
+        }
+    });
+}
+
+#[test]
+fn a_full_typed_heap_has_room_for_new_sizes() {
+    alone("a_full_typed_heap_has_room_for_new_sizes", || {
+        let status = in_child(|| {
+            limit_address_space(mapped_bytes() + GIB);
+            let heap = mi_heap_new_typed(OF_LIMITS).unwrap();
+            while !mi_heap_malloc(heap, 8 * KIB).is_null() {}
+            (4..=12).all(|it| !mi_heap_malloc(heap, 1 << it).is_null())
+        });
+        assert_eq!(status, 0);
     });
 }

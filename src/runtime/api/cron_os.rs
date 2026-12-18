@@ -39,6 +39,12 @@ pub(crate) fn register(
     let invalid = |message: &str| global.throw_invalid_arguments(format_args!("{message}"));
     let title = parse_title(global, title)?;
     let schedule = super::cron::parse_expression(global, schedule)?;
+    // The job runs `self_exe_path()`, and an executable starts its own program, whatever its arguments are.
+    if super::bun_object::is_standalone_executable(global) {
+        return Err(global.throw(format_args!(
+            "Bun.cron(path, schedule, title) can't run a script from a standalone executable: use Bun.cron(schedule, handler) in this process, or register the script with `bun`"
+        )));
+    }
     let script = match path {
         CronPath::Text(text) if text.starts_with(b"file://") => {
             let href = bun_core::String::clone_utf8(text);
@@ -191,7 +197,7 @@ impl OsJobs {
 #[derive(bun_ptr::CellRefCounted)]
 pub(crate) struct OsJob {
     ref_count: Cell<u32>,
-    promise: JsCell<JSPromiseStrong>,
+    promise: Cell<JSPromiseStrong>,
     global: GlobalRef,
     _keep_alive: JsKeepAlive,
     /// Taken once the job has its turn.
@@ -214,9 +220,11 @@ bun_spawn::link_impl_ProcessExit! {
 
 impl OsJob {
     fn start(global: &JSGlobalObject, first: Result<Command, Failure>) -> JSValue {
+        let promise = JSPromiseStrong::init(global);
+        let promise_value = promise.value();
         let job = RefPtr::new(OsJob {
             ref_count: Cell::new(1),
-            promise: JsCell::new(JSPromiseStrong::init(global)),
+            promise: Cell::new(promise),
             global: GlobalRef::from(global),
             _keep_alive: JsKeepAlive::active(),
             first: Cell::new(Some(first)),
@@ -227,7 +235,6 @@ impl OsJob {
         let owner = Owner::new(PollTag::Cron, job.as_ptr().cast());
         // SAFETY: `owner` points to the heap allocation that holds this reader.
         unsafe { job.output.set_owner(owner) };
-        let promise = job.promise.get().value();
         let has_turn = (runtime_state().cron_os_jobs.0).with_mut(|jobs| {
             jobs.push(job.clone());
             jobs.len() == 1 || !backend::EDITS_ONE_TABLE
@@ -235,7 +242,7 @@ impl OsJob {
         if has_turn {
             job.run_first();
         }
-        promise
+        promise_value
     }
 
     fn run_first(self: &RefPtr<Self>) {
@@ -370,14 +377,15 @@ impl OsJob {
             return;
         };
         let global = job.global;
-        let _ = job.promise.with_mut(|promise| match result {
+        let mut promise = job.promise.take();
+        let _ = match result {
             Ok(()) => promise.resolve(&global, JSValue::UNDEFINED),
             Err(failure) => {
                 let message = failure.to_string();
                 let error = EncodedSlice::utf8(message.as_bytes()).to_error_instance(&global);
                 promise.reject_with_async_stack(&global, Ok(error))
             }
-        });
+        };
         if backend::EDITS_ONE_TABLE
             && let Some(next) = (runtime_state().cron_os_jobs.0.get().first()).cloned()
         {

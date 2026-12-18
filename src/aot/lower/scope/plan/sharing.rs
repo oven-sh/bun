@@ -2,7 +2,7 @@ use bun_sema::bind::{CodeUnit, InitialState, ScopeId, ScopeKind, SymbolId};
 use bun_sema::check::aot::ClassRef;
 use bun_sema::hir::{ExprId, FnKind};
 use bun_sema::program::Sym;
-use bun_sema::util::SharedSort;
+use bun_sema::util::{SharedSort, find_by_key};
 use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
@@ -12,7 +12,7 @@ use super::{BindingSharing, Context, NormalizedUses};
 use crate::ir::{ClassSlot, VariableKey};
 use crate::lower::captures::{CapturedBinding, is_initialized_before};
 use crate::lower::class;
-use crate::lower::scope::analysis::{find_by_key, sort_unique};
+use crate::lower::scope::analysis::sort_unique;
 use crate::lower::scope::dead_zone::find_constant_initializer;
 use crate::lower::scope::{
     BindingForm, BindingRef, Initialization, ScopeSlot, WalkedFunctionId, order_by_number,
@@ -331,9 +331,11 @@ pub(super) fn is_immutable(context: &Context<'_, '_>, binding: BindingRef) -> bo
             slot @ (ClassSlot::ClassObject
             | ClassSlot::ClassToken
             | ClassSlot::ComputedKey(_)
-            | ClassSlot::PrivateMethod(_)),
+            | ClassSlot::PrivateMethod(_)
+            | ClassSlot::TokenOfMorePrivateNames(_)),
         ) => !class::is_filled_by_decorators(context.input.hir, slot),
-        ScopeSlot::Class(ClassSlot::StaticField(_) | ClassSlot::DecoratorState) => false,
+        ScopeSlot::Class(ClassSlot::StaticField(_) | ClassSlot::DecoratorState)
+        | ScopeSlot::TemplateObject(_) => false,
         _ => true,
     }
 }
@@ -400,7 +402,8 @@ fn create_variable_key(context: &Context<'_, '_>, binding: BindingRef) -> Option
             | ScopeSlot::WithObject
             | ScopeSlot::EvalVariables
             | ScopeSlot::ParameterEvalVariables
-            | ScopeSlot::ModuleInstance,
+            | ScopeSlot::ModuleInstance
+            | ScopeSlot::TemplateObject(_),
         ) => None,
     }
 }
@@ -426,7 +429,8 @@ fn find_initialization(context: &Context<'_, '_>, binding: BindingRef) -> Option
             ClassSlot::ClassObject
             | ClassSlot::ClassToken
             | ClassSlot::ComputedKey(_)
-            | ClassSlot::PrivateMethod(_),
+            | ClassSlot::PrivateMethod(_)
+            | ClassSlot::TokenOfMorePrivateNames(_),
         ) => {
             let time = find_by_key(&walk.slot_initializations, (scope, slot))?;
             Some(Initialization {

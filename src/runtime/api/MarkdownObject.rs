@@ -150,10 +150,7 @@ fn pin(global: &JSGlobalObject, input: &StringOrBuffer) -> JsResult<Option<Pinne
     let StringOrBuffer::Buffer(buffer) = input else {
         return Ok(None);
     };
-    let value = buffer.buffer.value;
-    // A view without an `ArrayBuffer` has nothing to pin.
-    if value.materialize_array_buffer_view_buffer()
-        && let Some(mut pinned) = PinnedArrayBuffer::pin(global, value)
+    if let Some(mut pinned) = PinnedArrayBuffer::pin(global, buffer.value)
         && pinned.copy_for_call_if_freeable_while_pinned()
     {
         return Ok(Some(pinned));
@@ -245,10 +242,7 @@ pub(crate) fn render<'a>(
     let options = parser_options!(options);
 
     // Create JS callback renderer
-    let mut js_renderer = match JsCallbackRenderer::init(global_this, input, options.heading_ids) {
-        Ok(r) => r,
-        Err(_) => return Err(global_this.throw_out_of_memory()),
-    };
+    let mut js_renderer = JsCallbackRenderer::init(global_this, input, options.heading_ids);
 
     if let Some(callbacks) = callbacks {
         js_renderer.extract_callbacks(callbacks);
@@ -569,10 +563,16 @@ impl<'a> ParseRenderer<'a> {
     }
 
     fn get_result(&self) -> JSValue {
-        if self.stack.is_empty() {
-            return JSValue::UNDEFINED;
+        (self.stack.first()).map_or(JSValue::UNDEFINED, |first| first.children)
+    }
+
+    /// Never pops the root.
+    #[inline]
+    fn pop_entry(&mut self) -> Option<ParseStackEntry> {
+        if self.stack.len() <= 1 {
+            return None;
         }
-        self.stack[0].children
+        self.stack.pop()
     }
 
     /// Creates an element node. In React mode, uses the C++ fast path with
@@ -632,10 +632,9 @@ impl<'a> ParseRenderer<'a> {
             return Ok(());
         }
 
-        if self.stack.len() <= 1 {
+        let Some(entry) = self.pop_entry() else {
             return Ok(());
-        }
-        let entry = self.stack.pop().unwrap();
+        };
         let g = self.global_object;
 
         // Determine HTML tag index for cached string
@@ -671,7 +670,7 @@ impl<'a> ParseRenderer<'a> {
             }
             md::BlockType::Code => {
                 if entry.flags & md::BLOCK_FENCED_CODE != 0 {
-                    let lang = extract_language(self.src_text, entry.data);
+                    let lang = md::helpers::extract_language(self.src_text, entry.data);
                     if !lang.is_empty() {
                         props_count += 1;
                     }
@@ -719,7 +718,7 @@ impl<'a> ParseRenderer<'a> {
             }
             md::BlockType::Code => {
                 if entry.flags & md::BLOCK_FENCED_CODE != 0 {
-                    let lang = extract_language(self.src_text, entry.data);
+                    let lang = md::helpers::extract_language(self.src_text, entry.data);
                     if !lang.is_empty() {
                         props.put(g, b"language", bun_string_jsc::create_utf8_for_js(g, lang)?);
                     }
@@ -777,10 +776,9 @@ impl<'a> ParseRenderer<'a> {
             return Err(self.global_object.throw_stack_overflow());
         }
 
-        if self.stack.len() <= 1 {
+        let Some(entry) = self.pop_entry() else {
             return Ok(());
-        }
-        let entry = self.stack.pop().unwrap();
+        };
         let g = self.global_object;
 
         let tag_index = get_span_type_tag(span_type);
@@ -1058,7 +1056,7 @@ impl<'a> JsCallbackRenderer<'a> {
         global_object: &'a JSGlobalObject,
         src_text: &'a [u8],
         heading_ids: bool,
-    ) -> Result<JsCallbackRenderer<'a>, bun_alloc::AllocError> {
+    ) -> JsCallbackRenderer<'a> {
         let mut self_ = JsCallbackRenderer {
             global_object,
             src_text,
@@ -1070,7 +1068,7 @@ impl<'a> JsCallbackRenderer<'a> {
             stack_check: StackCheck::init(),
         };
         self_.push_entry(CallbackStackEntry::default(), true);
-        Ok(self_)
+        self_
     }
 
     fn extract_callbacks(&mut self, callbacks: &RenderCallbacks<'_>) {
@@ -1141,11 +1139,10 @@ impl<'a> JsCallbackRenderer<'a> {
         Some(entry)
     }
 
-    fn append_output(&mut self, data: &[u8]) -> Result<(), bun_alloc::AllocError> {
+    fn append_output(&mut self, data: &[u8]) {
         if let Some(&i) = self.collecting.last() {
             self.stack[i].buffer.extend_from_slice(data);
         }
-        Ok(())
     }
 
     fn pop_and_callback(&mut self, callback: JSValue, meta: Option<JSValue>) -> JsResult<()> {
@@ -1154,7 +1151,7 @@ impl<'a> JsCallbackRenderer<'a> {
         };
         if callback.is_empty() {
             // Empty unless the parser's enter/leave events were unbalanced (#39496).
-            self.append_output(&entry.buffer)?;
+            self.append_output(&entry.buffer);
             return Ok(());
         }
 
@@ -1177,7 +1174,7 @@ impl<'a> JsCallbackRenderer<'a> {
             return Ok(()); // callback returned null/undefined → omit element
         }
         let slice = result.to_utf8(self.global_object)?;
-        self.append_output(slice.slice())?;
+        self.append_output(slice.slice());
         Ok(())
     }
 
@@ -1309,15 +1306,15 @@ impl<'a> JsCallbackRenderer<'a> {
         self.heading_tracker.track_text(text_type, content);
 
         match text_type {
-            md::TextType::NullChar => self.append_output(b"\xEF\xBF\xBD")?,
-            md::TextType::Br => self.append_output(b"\n")?,
-            md::TextType::Softbr => self.append_output(b"\n")?,
+            md::TextType::NullChar => self.append_output(b"\xEF\xBF\xBD"),
+            md::TextType::Br => self.append_output(b"\n"),
+            md::TextType::Softbr => self.append_output(b"\n"),
             md::TextType::Entity => self.decode_and_append_entity(content)?,
             _ => {
                 if !self.callbacks.text.is_empty() {
                     self.call_text_callback(content)?;
                 } else {
-                    self.append_output(content)?;
+                    self.append_output(content);
                 }
             }
         }
@@ -1339,7 +1336,7 @@ impl<'a> JsCallbackRenderer<'a> {
                 .call(self.global_object, JSValue::UNDEFINED, &[text_js])?;
         if !result.is_undefined_or_null() {
             let slice = result.to_utf8(self.global_object)?;
-            self.append_output(slice.slice())?;
+            self.append_output(slice.slice());
         }
         Ok(())
     }
@@ -1359,7 +1356,7 @@ impl<'a> JsCallbackRenderer<'a> {
         if !self.callbacks.text.is_empty() {
             self.call_text_callback(content)
         } else {
-            self.append_output(content)?;
+            self.append_output(content);
             Ok(())
         }
     }
@@ -1456,7 +1453,7 @@ impl<'a> JsCallbackRenderer<'a> {
             }
             md::BlockType::Code => {
                 if flags & md::BLOCK_FENCED_CODE != 0 {
-                    let lang = extract_language(self.src_text, data);
+                    let lang = md::helpers::extract_language(self.src_text, data);
                     if !lang.is_empty() {
                         let obj = JSValue::create_empty_object(g, 1);
                         obj.put(g, b"language", bun_string_jsc::create_utf8_for_js(g, lang)?);
@@ -1545,22 +1542,6 @@ impl<'a> JsCallbackRenderer<'a> {
             _ => Ok(None),
         }
     }
-}
-
-/// Slice the language token out of a fenced-code info string.
-fn extract_language(src_text: &[u8], info_beg: u32) -> &[u8] {
-    let mut lang_end = info_beg;
-    while (lang_end as usize) < src_text.len() {
-        let c = src_text[lang_end as usize];
-        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
-            break;
-        }
-        lang_end += 1;
-    }
-    if lang_end > info_beg {
-        return &src_text[info_beg as usize..lang_end as usize];
-    }
-    b""
 }
 
 /// Cached tag string indices — must match `BunMarkdownTagStrings.h`.

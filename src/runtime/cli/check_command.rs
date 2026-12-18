@@ -19,7 +19,9 @@ use bun_options_types::schema::api::TransformOptions;
 use bun_paths::Path;
 use bun_sema::resolve::CaseSensitivity;
 use bun_sema_driver::format::{self, Layout, Style};
-use bun_sema_driver::host::{AlreadyRead, BeforeRead, Provided, Transport, check_entry_point_dirs};
+use bun_sema_driver::host::{
+    AlreadyRead, BeforeRead, ContentMappers, Provided, check_entry_point_dirs,
+};
 use bun_sema_driver::{
     Category, CommandLine, CompilerOption, Diagnostic, FlagError, PlanOptions, Progress,
     RejectedFlag, Report, Request, ScriptKind,
@@ -67,6 +69,14 @@ struct Options {
     code_generation_flag: Option<&'static [u8]>,
     defines: Vec<&'static [u8]>,
     trim: bool,
+    mode: Mode,
+}
+
+#[derive(Default, PartialEq)]
+enum Mode {
+    #[default]
+    Production,
+    Development,
 }
 
 fn usage_error(args: core::fmt::Arguments<'_>) -> ! {
@@ -114,6 +124,9 @@ const OTHERS: &[clap::Param<clap::Help>] = &[
     ),
     clap::param!(
         "--define <k=v>...  With --aot: substitute k with v while parsing, like <b>bun compile --define<r>"
+    ),
+    clap::param!(
+        "--development      With --aot: check a development build, like <b>bun compile --development<r>"
     ),
     clap::param!("--disallow-code-generation-from-strings <level>?"),
     clap::param!("--trim"),
@@ -163,7 +176,7 @@ fn parse(args: &[&ZStr]) -> Options {
     let parsed = match parsed {
         Ok(parsed) => parsed,
         Err(err) => {
-            let _ = diagnostic.report(Output::error_writer(), err);
+            diagnostic.report(Output::error_writer(), err);
             bun_core::note!("run 'bun check --help' for more information");
             Global::exit(1);
         }
@@ -194,6 +207,10 @@ fn parse(args: &[&ZStr]) -> Options {
         code_generation_flag: parsed.option(b"--disallow-code-generation-from-strings"),
         defines: parsed.options(b"--define").to_vec(),
         trim: parsed.flag(b"--trim"),
+        mode: match parsed.flag(b"--development") {
+            true => Mode::Development,
+            false => Mode::Production,
+        },
         ..Default::default()
     };
     if !options.aot {
@@ -287,15 +304,18 @@ pub(crate) fn command_runs_external_code() -> bool {
     COMMAND_RUNS_EXTERNAL_CODE.load(Ordering::Relaxed)
 }
 
-/// `Provided::content_mapper_transport`. A check starts the programs it needs, and all of them have exited when it ends.
+/// `Provided::content_mappers`. A check starts the programs it needs, and all of them have exited when it ends.
 /// `None`: it isn't allowed to run them.
-fn content_mapper_transport(stopped_by: Option<KillSwitch>) -> Option<Box<dyn Transport>> {
-    stopped_by.map(|switch| Box::new(Programs::stopped_by(switch)) as Box<dyn Transport>)
+fn provided_content_mappers(stopped_by: Option<KillSwitch>) -> ContentMappers {
+    match stopped_by {
+        Some(switch) => ContentMappers::Allowed(Box::new(Programs::stopped_by(switch))),
+        None => ContentMappers::NotAllowed,
+    }
 }
 
-/// `content_mapper_transport` for a command, which nothing stops but the end of the process.
-fn content_mapper_transport_of_command(runs_external_code: bool) -> Option<Box<dyn Transport>> {
-    content_mapper_transport(runs_external_code.then(KillSwitch::default))
+/// `provided_content_mappers` for a command, which nothing stops but the end of the process.
+fn content_mappers_of_command(runs_external_code: bool) -> ContentMappers {
+    provided_content_mappers(runs_external_code.then(KillSwitch::default))
 }
 
 fn reject(rejected: &RejectedFlag) -> ! {
@@ -346,7 +366,7 @@ fn show_progress(
         if draws && began.elapsed() >= initial_delay {
             let mut line = Vec::new();
             format::write_progress(&mut line, progress, style, tick);
-            let _ = Output::error_writer().write_all(&line);
+            Output::error_writer().write_all(&line);
             Output::flush();
             first_frame.set();
             tick += 1;
@@ -357,7 +377,7 @@ fn show_progress(
         std::thread::park_timeout(BETWEEN);
     }
     if tick > 0 {
-        let _ = Output::error_writer().write_all(format::ERASE_LINE);
+        Output::error_writer().write_all(format::ERASE_LINE);
         Output::flush();
     }
 }
@@ -487,10 +507,14 @@ fn request<'a>(
                 paths: &command_line.paths,
                 ..Default::default()
             };
+            // Neither tsconfig.json nor `--build` makes a check incremental.
+            let is_incremental =
+                bun_sema_driver::tristate(&command_line.compiler_options, b"incremental");
             let plan_options = PlanOptions {
                 reports_only_requested_paths: options.only_named_files,
                 times_files: options.timing,
                 incremental: match options.force {
+                    _ if is_incremental != Some(true) => bun_sema_driver::Incremental::Never,
                     true => bun_sema_driver::Incremental::Afresh,
                     false => bun_sema_driver::Incremental::AsConfigured,
                 },
@@ -612,7 +636,19 @@ impl CheckCommand {
 
     fn exec_with(ctx: &mut ContextData, options: &Options) -> ! {
         if options.aot {
-            compile_check::exec(ctx, options)
+            // Nothing else that checks types needs the compiler. With `Throw` the trim table doesn't keep it for `Bun.build({ check: true })`.
+            bun_removable_features::call_removable_or!(
+                AotCompiler,
+                Throw,
+                {
+                    usage_error(format_args!(
+                        "--aot needs the ahead-of-time compiler, which this executable doesn't include"
+                    ))
+                },
+                compile_check::exec,
+                ctx,
+                options
+            )
         }
         bun_threading::thread_pool::exit_without_any_thread();
         short_run::expect_many_threads();
@@ -627,9 +663,7 @@ impl CheckCommand {
             Provided {
                 // Only set here, because this function never returns.
                 ends_the_process: true,
-                content_mapper_transport: content_mapper_transport_of_command(
-                    options.runs_external_code,
-                ),
+                content_mappers: content_mappers_of_command(options.runs_external_code),
                 ..Default::default()
             },
             |report| (print_report(&report, options, &cwd), report),
@@ -729,7 +763,7 @@ pub(crate) fn check_before(
     let cwd = working_directory();
     // `--loader`, `--conditions`
     let loaders = loaders_from_transform_options(args.loaders.as_ref(), bun_ast::Target::Bun);
-    let by_extension = script_kinds_by_extension(&loaders.unwrap_or_default());
+    let by_extension = script_kinds_by_extension(&loaders);
     let Some((paths, script_kinds)) = paths_to_check(&cwd, entry_points, &by_extension) else {
         return true;
     };
@@ -742,7 +776,7 @@ pub(crate) fn check_before(
     let provided = Provided {
         already_read: already_read(&cwd, &mut in_memory),
         before_read,
-        content_mapper_transport: content_mapper_transport_of_command(command_runs_external_code()),
+        content_mappers: content_mappers_of_command(command_runs_external_code()),
         ..Default::default()
     };
     let entries = Entries {
@@ -851,7 +885,7 @@ pub(crate) fn check_for_bun_build_with_external_code(
 
 struct Build {
     shows_progress: bool,
-    /// See `content_mapper_transport`.
+    /// See `provided_content_mappers`.
     content_mappers: Option<KillSwitch>,
 }
 
@@ -903,7 +937,7 @@ fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, build: Build) -> bo
     let provided = Provided {
         already_read: already_read(cwd, &mut sources.iter().copied()),
         build_files,
-        content_mapper_transport: content_mapper_transport(build.content_mappers),
+        content_mappers: provided_content_mappers(build.content_mappers),
         ..Default::default()
     };
     let paths = Paths::EntryPoints(Entries {
@@ -1021,9 +1055,9 @@ fn pages_of(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
     let mut pages = Vec::new();
     if !bun_core::strings::contains_any(page, b"*{") {
         pages.push(page.to_vec());
-    } else if let Ok(Ok(mut walker)) =
+    } else {
         // `scanSync`'s defaults: files only.
-        BunGlobWalker::init_with_cwd(
+        let mut walker = BunGlobWalker::init_with_cwd(
             page,
             cwd,
             walk::Options {
@@ -1031,8 +1065,7 @@ fn pages_of(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
                 ..Default::default()
             },
             None,
-        )
-    {
+        );
         let mut matches = walk::Iterator::new(&mut walker);
         if matches!(matches.init(), Ok(Ok(()))) {
             while let Ok(Ok(Some(path))) = matches.next() {
@@ -1081,7 +1114,7 @@ pub(crate) fn check_project_before(
     bun_removable_features::removable_definition!(Check, check_project_before);
     let provided = Provided {
         before_read,
-        content_mapper_transport: content_mapper_transport_of_command(command_runs_external_code()),
+        content_mappers: content_mappers_of_command(command_runs_external_code()),
         ..Default::default()
     };
     can_check(&working_directory(), &[])
@@ -1116,7 +1149,7 @@ fn check_and_report(args: &TransformOptions, paths: &Paths, provided: Provided) 
     if !report.is_ok() {
         format::write_summary(&mut out, &report, &style);
     }
-    let _ = Output::error_writer().write_all(&out);
+    Output::error_writer().write_all(&out);
     Output::flush();
     report.is_ok()
 }

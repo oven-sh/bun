@@ -5,7 +5,7 @@ use crate::language::Parser;
 use crate::span::Span;
 use crate::tokens::skip_trivia;
 use bun_sema::atom::Atom;
-use bun_sema::hir::{self, BinOp, Chain, ExprTag, UnOp};
+use bun_sema::hir::{self, BinOp, Chain, ExprTag, ImportPhase, UnOp};
 use smallvec::SmallVec;
 
 handle! {
@@ -1138,13 +1138,13 @@ impl<'a> Expr<'a> {
     /// `import.defer(..)`, as opposed to `import(..)`.
     #[inline]
     pub fn is_deferred_import_call(self) -> bool {
-        self.import_call_phase() == Some("defer")
+        self.import_call_phase() == Some(ImportPhase::Defer)
     }
 
-    /// `"defer"` for `import.defer(..)`, `"source"` for `import.source(..)`.
-    pub fn import_call_phase(self) -> Option<&'static str> {
+    /// The phase of `import(..)`, `import.defer(..)` or `import.source(..)`.
+    pub fn import_call_phase(self) -> Option<ImportPhase> {
         match self.try_raw()?.kind {
-            hir::ExprKind::ImportCall { phase, .. } => phase_name(phase),
+            hir::ExprKind::ImportCall { phase, .. } => Some(phase),
             _ => None,
         }
     }
@@ -1182,12 +1182,12 @@ impl<'a> File<'a> {
     }
 }
 
-/// ESTree's `phase`.
-pub(super) fn phase_name(phase: hir::ImportPhase) -> Option<&'static str> {
+/// The word after `import`, which is ESTree's `phase`.
+pub fn import_phase_text(phase: ImportPhase) -> Option<&'static str> {
     match phase {
-        hir::ImportPhase::Evaluation => None,
-        hir::ImportPhase::Defer => Some("defer"),
-        hir::ImportPhase::Source => Some("source"),
+        ImportPhase::Evaluation => None,
+        ImportPhase::Defer => Some("defer"),
+        ImportPhase::Source => Some("source"),
     }
 }
 

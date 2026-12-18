@@ -216,15 +216,15 @@ fn utf8_bytes_to_js(bytes: &[u8], global: &JSGlobalObject) -> Result<JSValue, To
     if bytes.is_empty() {
         return Ok(JSValue::js_empty_string(global));
     }
-    if let Some(utf16) = strings::wtf8_to_utf16_alloc(bytes) {
-        let (out, chars) = BunString::create_uninitialized_utf16(utf16.len());
-        chars.copy_from_slice(&utf16);
-        out.into_js(global).map_err(js_err)
-    } else {
-        let (out, chars) = BunString::create_uninitialized_latin1(bytes.len());
-        chars.copy_from_slice(bytes);
-        out.into_js(global).map_err(js_err)
-    }
+    let out = match strings::wtf8_to_utf16_alloc(bytes) {
+        // A sequence that is cut off has got one for each of its bytes.
+        Some(utf16) if utf16.contains(&0xFFFD) => {
+            BunString::clone_utf16(&Vec::from_iter(strings::wtf8_decoded_units(bytes)))
+        }
+        Some(utf16) => BunString::clone_utf16(&utf16),
+        None => BunString::clone_latin1(bytes),
+    };
+    out.into_js(global).map_err(js_err)
 }
 
 /// `E.String` → JS string conversion.
@@ -237,33 +237,16 @@ fn utf8_bytes_to_js(bytes: &[u8], global: &JSGlobalObject) -> Result<JSValue, To
 macro_rules! impl_string_to_js {
     ($name:ident, $ty:ty) => {
         pub fn $name(s: &$ty, global: &JSGlobalObject) -> Result<JSValue, ToJSError> {
-            // Callers here only have `&s` and no bump arena, so flatten the
-            // rope into a temporary heap buffer and serialize from that
-            // instead. Ropes are only ever built from UTF-8 parts
-            // (`resolve_rope_if_needed` is a no-op for UTF-16).
-            if s.next.is_some() && s.is_utf8() {
-                let mut bytes: Vec<u8> = Vec::with_capacity(s.rope_len as usize);
-                bytes.extend_from_slice(s.slice8());
-                let mut next = s.next;
-                while let Some(part) = next {
-                    let part = part.get();
-                    bytes.extend_from_slice(&part.data);
-                    next = part.next;
-                }
-                return utf8_bytes_to_js(&bytes, global);
-            }
-
             if !s.is_present() {
                 return Ok(JSValue::js_empty_string(global));
             }
 
-            if s.is_utf8() {
+            if s.is_utf8() && s.next.is_none() {
                 utf8_bytes_to_js(s.slice8(), global)
             } else {
-                let utf16 = s.slice16();
-                let (out, chars) = BunString::create_uninitialized_utf16(utf16.len());
-                chars.copy_from_slice(utf16);
-                out.into_js(global).map_err(js_err)
+                BunString::clone_utf16(&s.code_units())
+                    .into_js(global)
+                    .map_err(js_err)
             }
         }
     };

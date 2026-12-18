@@ -9,6 +9,7 @@ use bun_sort::{SharedSort, SortByNumber};
 use core::cell::Cell;
 use core::cmp::Ordering;
 use core::ops::Range;
+use enum_map::{Enum, EnumMap};
 use std::collections::BTreeSet;
 use std::sync::mpsc;
 
@@ -630,6 +631,7 @@ fn print_js<'a>(
     let mut printer = bun_js_printer::BufferPrinter::init(bun_js_printer::BufferWriter::init());
     let symbols = bun_ast::symbol::Map::init_with_one_list(symbols);
     let print_opts = bun_js_printer::Options {
+        normalize: true,
         minify_syntax: options.minify_syntax,
         require_ref: Some(ast.require_ref),
         import_meta_ref: ast.import_meta_ref,
@@ -732,7 +734,7 @@ struct Namer<'r, 'o, 'n> {
     old: Locals<'o>,
     new: Locals<'n>,
     /// Per side, per symbol: `candidates` has returned it, so no other scope names it too.
-    listed: [Vec<bool>; 2],
+    listed: EnumMap<Side, Vec<bool>>,
     /// Every name that is not renamed, such as a global or a long local, sorted. A renamed local is
     /// never given one of these names.
     taken: Vec<Vec<u8>>,
@@ -741,6 +743,12 @@ struct Namer<'r, 'o, 'n> {
     scratch: Vec<u8>,
     /// Rename every local (the comparison key), not only mangled-looking ones (the un-minified display).
     all_names: bool,
+}
+
+#[derive(Clone, Copy, Enum)]
+enum Side {
+    Old,
+    New,
 }
 
 /// `Namer::plan` recurses once per level, so locals are not renamed in files that nest deeper.
@@ -756,8 +764,7 @@ struct Locals<'a> {
     members: Vec<u32>,
     /// 0 if the module's scope is the only one.
     nesting: u32,
-    /// Exports, which are the module's interface, and what direct eval reads by name. The parser only sees to that in
-    /// nested scopes.
+    /// Exports, which are the module's interface.
     pinned: Vec<u32>,
 }
 
@@ -765,10 +772,7 @@ impl<'a> Locals<'a> {
     fn take_from(ast: &mut bun_ast::Ast<'a>) -> Option<Self> {
         let (scopes, members, nesting) = flatten(&ast.module_scope);
         let exports = ast.named_exports.values().iter();
-        let mut pinned: Vec<u32> = exports.map(|export| export.ref_.inner_index()).collect();
-        if ast.module_scope.contains_direct_eval {
-            pinned.extend((ast.module_scope.members.values()).map(|it| it.ref_.inner_index()));
-        }
+        let pinned = exports.map(|export| export.ref_.inner_index()).collect();
         Some(Locals {
             pinned,
             profiles: super::pm_diff_profile::profiles(ast, ast.symbols.len())?,
@@ -827,7 +831,10 @@ impl<'r: 'o + 'n, 'o, 'n> Namer<'r, 'o, 'n> {
         Namer {
             names,
             all_names,
-            listed: sides.map(|side| vec![false; side.symbols.len()]),
+            listed: EnumMap::from_fn(|side| match side {
+                Side::Old => vec![false; old.symbols.len()],
+                Side::New => vec![false; new.symbols.len()],
+            }),
             taken: taken.into_iter().map(<[u8]>::to_vec).collect(),
             old,
             new,
@@ -848,14 +855,17 @@ impl<'r: 'o + 'n, 'o, 'n> Namer<'r, 'o, 'n> {
     }
 
     /// Members of `scope` on `side` that should get positional names, in source order.
-    fn candidates(&mut self, side: usize, scope: u32) -> Vec<Candidate> {
+    fn candidates(&mut self, side: Side, scope: u32) -> Vec<Candidate> {
         let Locals {
             symbols,
             profiles,
             scopes,
             members,
             ..
-        } = [&self.old, &self.new][side];
+        } = match side {
+            Side::Old => &self.old,
+            Side::New => &self.new,
+        };
         let Range { start, end } = scopes[scope as usize].members;
         let members = &members[start as usize..end as usize];
         let mut out = Vec::with_capacity(members.len());
@@ -864,6 +874,8 @@ impl<'r: 'o + 'n, 'o, 'n> Namer<'r, 'o, 'n> {
             let sym = &symbols[i];
             if self.listed[side][i]
                 || (!self.all_names && sym.original_name.len() > 2)
+                // The printer spells these values differently in a file that declares the name.
+                || matches!(sym.original_name, b"NaN" | b"undefined")
                 || sym.slot_namespace() != bun_ast::symbol::SlotNamespace::Default
             {
                 continue;
@@ -881,14 +893,14 @@ impl<'r: 'o + 'n, 'o, 'n> Namer<'r, 'o, 'n> {
         out
     }
 
-    fn assign(&mut self, side: usize, symbol: usize, index: usize, depth: usize) {
+    fn assign(&mut self, side: Side, symbol: usize, index: usize, depth: usize) {
         let name = match self.given.get(depth).and_then(|names| names.get(index)) {
             Some(&name) => name,
             None => self.new_name(index, depth),
         };
         match side {
-            0 => self.old.symbols[symbol].original_name = name,
-            _ => self.new.symbols[symbol].original_name = name,
+            Side::Old => self.old.symbols[symbol].original_name = name,
+            Side::New => self.new.symbols[symbol].original_name = name,
         }
     }
 
@@ -924,8 +936,8 @@ impl<'r: 'o + 'n, 'o, 'n> Namer<'r, 'o, 'n> {
 
     /// `depth` is the naming digit (only scopes that named something bump it).
     fn plan(&mut self, old: Option<u32>, new: Option<u32>, depth: usize) {
-        let co = old.map_or(Vec::new(), |s| self.candidates(0, s));
-        let cn = new.map_or(Vec::new(), |s| self.candidates(1, s));
+        let co = old.map_or(Vec::new(), |s| self.candidates(Side::Old, s));
+        let cn = new.map_or(Vec::new(), |s| self.candidates(Side::New, s));
         let mut index = 0;
         // Strongest evidence first: identical use-site profile (+kind), then kind + use bucket, then kind alone. The
         // spelling only ever breaks a tie between candidates the structure cannot tell apart.
@@ -943,10 +955,10 @@ impl<'r: 'o + 'n, 'o, 'n> Namer<'r, 'o, 'n> {
         rematch_runs(&mut aligned, &co, &cn, |c| c.kind);
         for pair in aligned {
             if let (Some(i), _) = pair {
-                self.assign(0, co[i].symbol, index, depth);
+                self.assign(Side::Old, co[i].symbol, index, depth);
             }
             if let (_, Some(j)) = pair {
-                self.assign(1, cn[j].symbol, index, depth);
+                self.assign(Side::New, cn[j].symbol, index, depth);
             }
             index += 1;
         }

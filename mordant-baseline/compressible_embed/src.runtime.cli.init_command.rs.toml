@@ -1,0 +1,2 @@
+[bun_runtime]
+"compressible_embed:src/runtime/cli/init_command.rs" = 52

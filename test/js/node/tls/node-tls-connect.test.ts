@@ -193,6 +193,44 @@ it("reports ECONNRESET when the peer closes during the handshake with a write pe
   // As in Node.
   expect(events).toEqual(["end", "error ECONNRESET", "write ECANCELED"]);
 });
+describe("the message of a canceled write", () => {
+  // As in Node.
+  it("says that TLS was the reason when the handshake has not finished", async () => {
+    await using server = net.createServer(c => void c.on("error", () => {}).resume());
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const socket = tls.connect({ port: (server.address() as AddressInfo).port, host: "127.0.0.1" });
+    const messages: (string | undefined)[] = [];
+    const closed = once(socket, "close");
+    socket.write("one", err => messages.push(err?.message));
+    socket.write("two", err => messages.push(err?.message));
+    await once(socket, "connect");
+    socket.destroy();
+    await closed;
+    expect(messages).toEqual([
+      "write ECANCELED Canceled because of SSL destruction",
+      "write ECANCELED Canceled because of SSL destruction",
+    ]);
+  });
+
+  it("does not when the connection is secure", async () => {
+    const accepted = Promise.withResolvers<TLSSocket>();
+    await using server = tls.createServer(COMMON_CERT_, c => accepted.resolve(c.on("error", () => {}).pause()));
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const port = (server.address() as AddressInfo).port;
+    const socket = tls.connect({ port, host: "127.0.0.1", rejectUnauthorized: false });
+    await once(socket, "secureConnect");
+    const peer = await accepted.promise;
+    const messages: (string | undefined)[] = [];
+    const closed = once(socket, "close");
+    // More than the kernel takes from a client whose peer doesn't read.
+    socket.write(Buffer.alloc(32 * 1024 * 1024), err => messages.push(err?.message));
+    socket.write("two", err => messages.push(err?.message));
+    socket.destroy();
+    await closed;
+    peer.destroy();
+    expect(messages).toEqual(["write ECANCELED", "write ECANCELED"]);
+  });
+});
 it.each(["socket", "port"])(
   "write() and end() made before secureConnect call back when the connection is reset ({ %s })",
   async form => {
@@ -836,38 +874,32 @@ for (const { name, connect } of tests) {
       10_000,
     ); // 10 seconds because uWS sometimes is not that precise with timeouts
 
-    itNetwork("should be able to transfer data", done => {
-      const socket = connect(
-        {
-          port: 443,
-          host: "bun.com",
-          servername: "bun.com",
-        },
-        () => {
-          let data = "";
-          socket.on("data", chunk => {
-            data += chunk.toString();
-          });
-          socket.on("end", () => {
-            if (data.indexOf("HTTP/1.1 200 OK") !== -1) {
-              done();
-            } else {
-              done(new Error(`missing expected HTTP response, got: ${data.slice(0, 200)}`));
-            }
-          });
-          socket.write("GET / HTTP/1.1\r\n");
-          socket.write("Host: bun.com\r\n");
-          socket.write("User-Agent: Bun/1.0\r\n");
-          socket.write("Accept: */*\r\n");
-          socket.write("Accept-Encoding: identity\r\n");
-          socket.write("Connection: close\r\n");
-          socket.write("\r\n");
-        },
-      );
-      socket.on("error", err => {
-        socket.end();
-        done(err);
+    it("should be able to transfer data", async () => {
+      const body = Buffer.alloc(256 * 1024, "0123456789abcdef!").toString();
+      await using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: COMMON_CERT,
+        fetch: () => new Response(body),
       });
+      const socket = connect({ port: server.port!, host: "127.0.0.1", servername: "localhost", ca: COMMON_CERT.cert });
+      try {
+        await once(socket, "secureConnect");
+        let data = "";
+        socket.on("data", chunk => (data += chunk));
+        socket.write("GET / HTTP/1.1\r\n");
+        socket.write("Host: localhost\r\n");
+        socket.write("User-Agent: Bun/1.0\r\n");
+        socket.write("Accept: */*\r\n");
+        socket.write("Accept-Encoding: identity\r\n");
+        socket.write("Connection: close\r\n");
+        socket.write("\r\n");
+        await once(socket, "end");
+        expect(data).toStartWith("HTTP/1.1 200 OK\r\n");
+        expect(data.endsWith("\r\n\r\n" + body)).toBe(true);
+      } finally {
+        socket.destroy();
+      }
     });
   });
 }
@@ -6503,6 +6535,8 @@ describe("tls.connect() attaches onConnectEnd to 'end' exactly once", () => {
         port: portOf(server),
         rejectUnauthorized: false,
         autoSelectFamily: true,
+        // The refusal ends the first attempt, however late it is.
+        autoSelectFamilyAttemptTimeout: 2 ** 31 - 1,
         lookup: lookupIPv6LoopbackFirst,
       } as tls.ConnectionOptions);
       try {

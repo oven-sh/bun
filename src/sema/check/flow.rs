@@ -13,6 +13,7 @@ use crate::bind::{
 };
 use crate::check::relate::RelationSide;
 use crate::check::services::SignatureKind;
+use crate::program::TransientKind;
 use crate::util::{FxHashSet, SharedSort};
 use bun_sort::{SortByNumber, number_of_pair};
 use smallvec::{SmallVec, smallvec};
@@ -20,6 +21,15 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
 mod dominators;
+
+/// What `getExplicitTypeOfSymbol` is called with.
+#[derive(Copy, Clone)]
+pub(super) enum SymbolInDottedName<'p> {
+    Declared(Sym),
+    /// With the mapper of the type that has it. Each instantiation of a member is another symbol.
+    Property(&'p Prop<'p>, MapperId),
+    ThisParameter(FileId, FnId),
+}
 
 /// See `Checker::access_key`.
 #[derive(Copy, Clone)]
@@ -1684,17 +1694,6 @@ fn branch_label_edges(bound: &Bound, flow: FlowId, reduced: &[(FlowId, FlowId)])
         Flow::Label { start, len } => (start, len),
         _ => (0, 0),
     }
-}
-
-#[inline]
-fn is_shared(bound: &Bound, flow: FlowId) -> bool {
-    let word = bound.flow_shared.get(flow.idx() / 64);
-    word.is_some_and(|word| word >> (flow.idx() % 64) & 1 != 0)
-}
-
-#[inline]
-fn edges_of<'b>(bound: &'b Bound, start: u32, len: u32) -> &'b [FlowId] {
-    &bound.flow_edges[start as usize..(start + len) as usize]
 }
 
 #[derive(Copy, Clone)]
@@ -8960,7 +8959,7 @@ impl<'p, 's> Checker<'p, 's> {
                 flow = arrived_at;
                 continue;
             }
-            if is_shared(bound, flow) {
+            if bound.is_shared(flow) {
                 above_shared_node = pending.len();
                 if let Some((known, invocations)) = walk.shared_flows.get(flow) {
                     if !walk.is_exact {
@@ -9176,7 +9175,7 @@ impl<'p, 's> Checker<'p, 's> {
                         false => walk.instead_of.get(&flow).copied().unwrap_or(flow),
                     };
                     let (first_edge, len) = branch_label_edges(bound, instead, &[]);
-                    let antecedents = edges_of(bound, first_edge, len);
+                    let antecedents = bound.edges(first_edge, len);
                     if let [only] = *antecedents {
                         flow = only;
                         continue;
@@ -9262,16 +9261,15 @@ impl<'p, 's> Checker<'p, 's> {
                     break FlowType::new(self.union_or_evolving(&types, walk), incomplete).ty;
                 }
                 Flow::Loop { start, len } => {
-                    let edges = bound.edges(start, len);
-                    match *edges {
+                    let (entry_edge, back_edges) = match *bound.edges(start, len) {
                         // A loop label without antecedents: it follows `while (true) {}`.
                         [] => break self.convert_auto_to_any(walk.declared),
                         [only] => {
                             flow = only;
                             continue;
                         }
-                        _ => {}
-                    }
+                        [ref first, ref others @ ..] => (first, others),
+                    };
                     walk.has_passed_join = true;
                     // `getTypeAtFlowLoopLabel`: a reference without a key has its declared type at
                     // a loop label.
@@ -9327,7 +9325,7 @@ impl<'p, 's> Checker<'p, 's> {
                             break FlowType::new(so_far, true).ty;
                         }
                     }
-                    let entry = self.flow_type(walk, edges[0]);
+                    let entry = self.flow_type(walk, *entry_edge);
                     // The result is incomplete only if the first antecedent is.
                     incomplete = entry.incomplete;
                     let entry = entry.ty;
@@ -9352,7 +9350,7 @@ impl<'p, 's> Checker<'p, 's> {
                             self.stack.len(),
                         ));
                         let mut restarted = None;
-                        for &edge in &edges[1..] {
+                        for &edge in back_edges {
                             let cache = FlowTypeCache::empty(self.stack.len());
                             let cache = std::mem::replace(&mut self.flow_type_cache, cache);
                             let t = self.flow_type(walk, edge).ty;
@@ -9434,7 +9432,7 @@ impl<'p, 's> Checker<'p, 's> {
             && self.reads_types_alone
             && !walk.is_exact
             && steps > LONG_WALK
-            && !is_shared(bound, start)
+            && !bound.is_shared(start)
             && !self.is_automatic_type(walk.declared);
         let record = |c: &mut Self, node: FlowId, at: usize, ty, unmade, steps_before| {
             let passes_shared_node = at < above_shared_node || records_start && node == start;
@@ -10433,12 +10431,72 @@ impl<'p, 's> Checker<'p, 's> {
         diagnostic: Option<&mut Reported>,
     ) -> Option<TypeId> {
         let (prop, mapper) = self.get_property_of_type(obj, name)?;
+        // `createDefaultPropertyWrapperForModule` makes it an alias of the module.
+        if name == known::default
+            && let TypeData::Anon { origin, .. } = *self.data(obj)
+            && let Origin::Namespace {
+                module,
+                default: SyntheticDefault::Overrides | SyntheticDefault::Only,
+                ..
+            } = origin
+        {
+            return self.explicit_type_of_symbol(module, diagnostic);
+        }
         if let PropSource::Symbol(sym) = prop.source
             && let Some(listed) = self.members_that_narrow_of_any(sym)
         {
             return Some(listed);
         }
-        (self.has_explicit_type(prop, diagnostic)).then(|| self.type_of_prop(prop, mapper))
+        self.explicit_type_of_prop(prop, mapper, diagnostic)
+    }
+
+    /// `getExplicitTypeOfSymbol` for a property of a type whose members have `mapper`.
+    fn explicit_type_of_prop(
+        &mut self,
+        prop: &'p Prop<'p>,
+        mapper: MapperId,
+        diagnostic: Option<&mut Reported>,
+    ) -> Option<TypeId> {
+        self.resolve_explicit_type(SymbolInDottedName::Property(prop, mapper), |c| {
+            (c.has_explicit_type(prop, diagnostic)).then(|| c.type_of_prop(prop, mapper))
+        })
+    }
+
+    /// `resolvingExplicitTypeOfSymbol`: `symbol` has no explicit type while `resolve` runs, and that isn't an error.
+    #[inline]
+    fn resolve_explicit_type(
+        &mut self,
+        symbol: SymbolInDottedName<'p>,
+        resolve: impl FnOnce(&mut Self) -> Option<TypeId>,
+    ) -> Option<TypeId> {
+        if !self.explicit_types_in_progress.is_empty() && self.is_resolving_explicit_type(symbol) {
+            return None;
+        }
+        (self.explicit_types_in_progress).push((symbol, self.stack.len()));
+        let ty = resolve(self);
+        self.explicit_types_in_progress.pop();
+        ty
+    }
+
+    #[inline(never)]
+    fn is_resolving_explicit_type(&mut self, symbol: SymbolInDottedName<'p>) -> bool {
+        use SymbolInDottedName::{Declared, Property, ThisParameter};
+        for i in 0..self.explicit_types_in_progress.len() {
+            let (resolving, height) = self.explicit_types_in_progress[i];
+            let is_same = match (resolving, symbol) {
+                (Declared(a), Declared(b)) => a == b,
+                (Property(a, of_a), Property(b, of_b)) => {
+                    a.name == b.name && self.is_same_property_symbol((a, of_a), (b, of_b))
+                }
+                (ThisParameter(of_a, a), ThisParameter(of_b, b)) => (of_a, a) == (of_b, b),
+                _ => false,
+            };
+            if is_same {
+                self.close_cycle_above(height);
+                return true;
+            }
+        }
+        false
     }
 
     /// `Options::declarations_of_last_resort` has `any` for a variable. `any & { .. }` is `any` too, and what stands behind
@@ -10522,8 +10580,9 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let is_annotated = match &prop.source {
             // `Arg::Prop` prints the name of a member.
-            PropSource::Symbol(sym) if diagnostic.is_some() && self.is_member_symbol(*sym) => {
-                self.explicit_type_of_symbol(*sym, None).is_some()
+            PropSource::Symbol(sym) if self.is_member_symbol(*sym) => {
+                let sym = self.files().canonical(*sym);
+                self.explicit_type_of_resolved_symbol(sym, None).is_some()
             }
             PropSource::Symbol(sym) => {
                 return self.explicit_type_of_symbol(*sym, diagnostic).is_some();
@@ -10533,7 +10592,9 @@ impl<'p, 's> Checker<'p, 's> {
             // No `ValueDeclaration`.
             PropSource::Mapped(mapped_type, ..) => {
                 let origin = self.synthetic_origin(*mapped_type, prop);
-                return origin.is_some_and(|origin| self.has_explicit_type(origin, diagnostic));
+                return origin.is_some_and(|(origin, mapper)| {
+                    (self.explicit_type_of_prop(origin, mapper, diagnostic)).is_some()
+                });
             }
             // It has the first one's `ValueDeclaration` and flags.
             PropSource::Copy(_, copied, true) => {
@@ -10599,24 +10660,41 @@ impl<'p, 's> Checker<'p, 's> {
         sym: Sym,
         diagnostic: Option<&mut Reported>,
     ) -> Option<TypeId> {
-        // `for (var a of b) for (var b of a)`
+        // `for (var b of a); for (var c of b); ..`
         if self.is_stack_low() {
             return None;
         }
-        // `resolveSymbol`
-        let sym = match self.files().is_non_local_alias(sym) {
-            true => match self.files().resolve_alias_if_needed(sym) {
-                Some(target) => target,
-                // A target that isn't in the symbol tables is a property.
-                None => {
-                    let AliasTarget::Property(obj, name, _) = self.resolve_alias(sym) else {
-                        return None;
-                    };
-                    return self.explicit_type_of_property(obj, name, diagnostic);
-                }
-            },
-            false => self.files().canonical(sym),
+        let sym = match self.resolve_symbol(sym) {
+            AliasTarget::Symbol(target) => self.files().canonical(target),
+            // `cloneTypeAsModuleType` of a property has that property's flags and declaration.
+            AliasTarget::Property(TypeId::NEVER, _, Some(ty))
+                if let TypeData::Anon { origin, .. } = *self.data(ty)
+                    && let Origin::Namespace { module, .. } = origin =>
+            {
+                return self.explicit_type_of_symbol(module, diagnostic).map(|_| ty);
+            }
+            AliasTarget::Property(obj, name, _) => {
+                return self.explicit_type_of_property(obj, name, diagnostic);
+            }
+            AliasTarget::Unknown => return None,
         };
+        // `combineValueAndTypeSymbols`: the value is a property.
+        if let Some((alias, TransientKind::Combined)) = self.files().alias_of_transient_symbol(sym)
+            && let Some((obj, name)) = self.symbol_from_variable(alias)
+        {
+            return self.explicit_type_of_property(obj, name, diagnostic);
+        }
+        self.resolve_explicit_type(SymbolInDottedName::Declared(sym), |c| {
+            c.explicit_type_of_resolved_symbol(sym, diagnostic)
+        })
+    }
+
+    /// The rest of `getExplicitTypeOfSymbol`, for `sym` or an instantiation of it.
+    fn explicit_type_of_resolved_symbol(
+        &mut self,
+        sym: Sym,
+        diagnostic: Option<&mut Reported>,
+    ) -> Option<TypeId> {
         if let Some(listed) = self.members_that_narrow_of_any(sym) {
             return Some(listed);
         }
@@ -10677,7 +10755,10 @@ impl<'p, 's> Checker<'p, 's> {
             Ok(func) => {
                 let this_ty = self.hir(file)[func].this_ty(self.hir(file));
                 if this_ty.is_some() {
-                    return Some(self.type_from_node(file, this_ty));
+                    let this = SymbolInDottedName::ThisParameter(file, func);
+                    return self.resolve_explicit_type(this, |c| {
+                        Some(c.type_of_this_parameter(file, func))
+                    });
                 }
                 // `getExplicitTypeOfSymbol(signature.thisParameter)`: a `this` parameter without a
                 // type annotation has no explicit type, and the class isn't consulted.
@@ -11311,7 +11392,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         for at in (0..nodes.len()).rev() {
-            nodes[at].next_shared = if is_shared(bound, FlowId(nodes[at].flow)) {
+            nodes[at].next_shared = if bound.is_shared(FlowId(nodes[at].flow)) {
                 at as u32
             } else {
                 match nodes.get(at + 1) {
@@ -11589,7 +11670,7 @@ impl<'p, 's> Checker<'p, 's> {
             if (file, flow) == (self.last_flow_node.0, self.last_flow_node.1) {
                 break self.last_flow_node.2;
             }
-            let is_in_row = !is_shared(bound, flow)
+            let is_in_row = !bound.is_shared(flow)
                 && match bound.flow[flow.idx()] {
                     Flow::Assign { .. } | Flow::Cond { .. } | Flow::ArrayMutation { .. } => true,
                     Flow::Call { .. } => self.flow_memo.is_idle_call(file, flow),
@@ -11611,7 +11692,7 @@ impl<'p, 's> Checker<'p, 's> {
                 row_len += 1;
             }
             // With a label reduced, the answer isn't the one for the node by itself.
-            if flow.0 < first_label || is_shared(bound, flow) && reduced.is_empty() {
+            if flow.0 < first_label || bound.is_shared(flow) && reduced.is_empty() {
                 if let Some(cached_reachable) =
                     self.p.flow_node_reachable.get(&self.task, &(file, flow))
                 {

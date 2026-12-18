@@ -632,6 +632,11 @@ type FdBacking = i32;
 #[cfg(windows)]
 type FdBacking = u64;
 
+#[cfg(not(windows))]
+pub type AtomicFd = core::sync::atomic::AtomicI32;
+#[cfg(windows)]
+pub type AtomicFd = core::sync::atomic::AtomicU64;
+
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Fd(pub FdBacking);
@@ -697,31 +702,6 @@ impl Fd {
             DecodeWindows::Windows(handle) => handle,
             DecodeWindows::Crt(file_number) => fd::_get_osfhandle(file_number),
         }
-    }
-    /// Borrow this `Fd` as a [`std::os::fd::BorrowedFd`] for handing to APIs
-    /// (e.g. `rustix`) that speak the std I/O-safety types.
-    ///
-    /// The returned borrow is tied to `&self`'s lifetime. `Fd` is a plain
-    /// `Copy` integer wrapper, so this does *not* by itself prevent the
-    /// underlying descriptor from being closed elsewhere — it encodes the
-    /// same "caller keeps the fd open for the duration of the call" contract
-    /// every `bun_sys` syscall wrapper already relies on when accepting `Fd`
-    /// by value.
-    #[cfg(unix)]
-    #[inline]
-    pub fn as_borrowed_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        let raw = self.native();
-        // `BorrowedFd`'s niche is `-1`; constructing one with that value is
-        // immediate UB regardless of later use. `Fd::INVALID` (i32::MIN) and
-        // `Fd::cwd()` (AT_FDCWD, -100) are both ≠ -1, so the only way to hit
-        // this is a caller explicitly wrapping a raw `-1`.
-        assert!(raw != -1, "Fd::as_borrowed_fd on raw fd -1");
-        // SAFETY: `raw != -1` (asserted above, satisfying `BorrowedFd`'s
-        // niche). The "remains open for the borrow's lifetime" invariant is
-        // the `Fd` type's contract — every API taking `Fd` requires the
-        // caller to keep the descriptor open for the call, and the returned
-        // borrow cannot outlive `&self`.
-        unsafe { std::os::fd::BorrowedFd::borrow_raw(raw) }
     }
     /// The inverse of `from_crt`. Panics on a Windows `HANDLE`; convert it with `make_crt_owned()` first.
     #[cfg(not(windows))]
@@ -1246,14 +1226,14 @@ pub mod io {
     }
 
     impl Writer {
-        pub fn write_all(&self, bytes: &[u8]) -> crate::CrateResult<()> {
+        pub fn write_all(&self, bytes: &[u8]) {
             let mut spare = &self.buf[self.pos.get()..];
             if bytes.len() > spare.len() {
-                self.flush()?;
+                self.flush();
                 // Large writes bypass the buffer so the next small write still coalesces.
                 if bytes.len() >= self.buf.len() {
                     let _ = crate::__bun_sys_write_all_to_stdio(self.fd.get(), bytes);
-                    return Ok(());
+                    return;
                 }
                 spare = &self.buf;
             }
@@ -1261,9 +1241,8 @@ pub mod io {
                 slot.set(byte);
             }
             self.pos.set(self.pos.get() + bytes.len());
-            Ok(())
         }
-        pub fn flush(&self) -> crate::CrateResult<()> {
+        pub fn flush(&self) {
             let pos = self.pos.get();
             if pos > 0 {
                 // SAFETY: `write_all` keeps `pos` within `buf`. `Self` is not `Sync` and the callee
@@ -1273,23 +1252,22 @@ pub mod io {
                 let _ = crate::__bun_sys_write_all_to_stdio(self.fd.get(), buffered);
                 self.pos.set(0);
             }
-            Ok(())
         }
         /// Alias for `print` so `write!(w, ...)` works.
         #[inline]
-        pub fn write_fmt(&self, args: core::fmt::Arguments<'_>) -> crate::CrateResult<()> {
+        pub fn write_fmt(&self, args: core::fmt::Arguments<'_>) {
             self.print(args)
         }
         #[inline]
-        pub fn print(&self, args: core::fmt::Arguments<'_>) -> crate::CrateResult<()> {
+        pub fn print(&self, args: core::fmt::Arguments<'_>) {
             let _ = fmt::Write::write_fmt(&mut &*self, args);
-            Ok(())
         }
     }
 
     impl fmt::Write for &Writer {
         fn write_str(&mut self, s: &str) -> fmt::Result {
-            Writer::write_all(self, s.as_bytes()).map_err(|_| fmt::Error)
+            Writer::write_all(self, s.as_bytes());
+            Ok(())
         }
     }
 
@@ -1470,11 +1448,13 @@ pub mod io {
     impl Write for &Writer {
         #[inline]
         fn write_all(&mut self, buf: &[u8]) -> crate::CrateResult<()> {
-            Writer::write_all(self, buf)
+            Writer::write_all(self, buf);
+            Ok(())
         }
         #[inline]
         fn flush(&mut self) -> crate::CrateResult<()> {
-            Writer::flush(self)
+            Writer::flush(self);
+            Ok(())
         }
     }
 
@@ -1918,10 +1898,15 @@ impl Ordinal {
         debug_assert!(int >= 0);
         Self(int)
     }
+    /// `None` if `int` is negative.
     #[inline]
-    pub const fn from_one_based(int: core::ffi::c_int) -> Self {
-        debug_assert!(int > 0);
-        Self(int - 1)
+    pub const fn try_from_zero_based(int: core::ffi::c_int) -> Option<Self> {
+        if int >= 0 { Some(Self(int)) } else { None }
+    }
+    /// `None` if `int` is zero or negative.
+    #[inline]
+    pub const fn try_from_one_based(int: core::ffi::c_int) -> Option<Self> {
+        if int > 0 { Some(Self(int - 1)) } else { None }
     }
     #[inline]
     pub const fn zero_based(self) -> core::ffi::c_int {
@@ -2166,13 +2151,14 @@ pub fn poll_once(fds: &mut [libc::pollfd], timeout_ms: core::ffi::c_int) -> core
     unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) }
 }
 
-/// Non-blocking poll for readability. POSIX-only.
+/// `label` names `event` in the debug log.
 #[cfg(not(windows))]
-pub fn is_readable(fd: Fd) -> Pollable {
+#[inline(always)]
+fn poll_without_blocking(fd: Fd, event: core::ffi::c_short, label: &str) -> Pollable {
     debug_assert!(fd.is_valid());
     let mut polls = [libc::pollfd {
         fd: fd.native(),
-        events: libc::POLLIN | libc::POLLERR | libc::POLLHUP,
+        events: event | libc::POLLERR | libc::POLLHUP,
         revents: 0,
     }];
     let n = poll_once(&mut polls, 0);
@@ -2186,8 +2172,9 @@ pub fn is_readable(fd: Fd) -> Pollable {
     };
     crate::scoped_log!(
         SYS,
-        "poll({}, .readable): {} ({}{})",
+        "poll({}, .{}): {} ({}{})",
         fd,
+        label,
         result,
         rc.tag_name(),
         if polls[0].revents & libc::POLLERR != 0 {
@@ -2197,6 +2184,12 @@ pub fn is_readable(fd: Fd) -> Pollable {
         },
     );
     rc
+}
+
+/// Non-blocking poll for readability. POSIX-only.
+#[cfg(not(windows))]
+pub fn is_readable(fd: Fd) -> Pollable {
+    poll_without_blocking(fd, libc::POLLIN, "readable")
 }
 #[cfg(windows)]
 pub fn is_readable(_fd: Fd) -> Pollable {
@@ -2207,34 +2200,7 @@ pub fn is_readable(_fd: Fd) -> Pollable {
 /// Non-blocking `poll(fd, POLLOUT)`; reports writability.
 #[cfg(not(windows))]
 pub fn is_writable(fd: Fd) -> Pollable {
-    debug_assert!(fd.is_valid());
-    let mut polls = [libc::pollfd {
-        fd: fd.native(),
-        events: libc::POLLOUT | libc::POLLERR | libc::POLLHUP,
-        revents: 0,
-    }];
-    let n = poll_once(&mut polls, 0);
-    let result = n > 0;
-    let rc = if result && (polls[0].revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
-        Pollable::Hup
-    } else if result {
-        Pollable::Ready
-    } else {
-        Pollable::NotReady
-    };
-    crate::scoped_log!(
-        SYS,
-        "poll({}, .writable): {} ({}{})",
-        fd,
-        result,
-        rc.tag_name(),
-        if polls[0].revents & libc::POLLERR != 0 {
-            " ERR "
-        } else {
-            ""
-        },
-    );
-    rc
+    poll_without_blocking(fd, libc::POLLOUT, "writable")
 }
 
 // ── os_entropy ────────────────────────────────────────────────────────────
@@ -2694,17 +2660,17 @@ impl<H: core::hash::Hasher> Hasher for H {
 
 // ─── plain-old-data casts ─────────────────────────────────────────────────────
 pub use bun_pod::{
-    AnyBitPattern, NoUninit, Pod, Unaligned, bytes_of, bytes_of_mut, cast_slice, cast_slice_mut,
-    impl_any_bit_pattern, impl_no_uninit, impl_pod, impl_zeroable, read_prefix, slice_as_bytes,
-    slice_as_bytes_mut, try_cast_slice, try_cast_slice_mut, vec_from_bytes,
+    AnyBitPattern, NoUninit, Pod, Unaligned, bytes_at, bytes_of, bytes_of_mut, cast_slice,
+    cast_slice_mut, impl_any_bit_pattern, impl_no_uninit, impl_pod, impl_zeroable, read_prefix,
+    slice_as_bytes, slice_as_bytes_mut, try_cast_slice, try_cast_slice_mut, vec_from_bytes,
 };
 
 // ─── extern_union_accessors! ──────────────────────────────────────────────────
 // Wraps each bare-union field read in a tag-asserted `unsafe` accessor so call
 // sites stay safe.
 //
-// Emits, per arm, `pub fn $field(&self) -> &$Ty` and optionally
-// `pub fn $field_mut(&mut self) -> &mut $Ty`, each guarded by
+// Emits, per arm, `$vis fn $field(&self) -> &$Ty` and optionally
+// `$vis fn $field_mut(&mut self) -> &mut $Ty`, each guarded by
 // `debug_assert!(self.$tag_field == $TagTy::$Variant)`.
 //
 // Projection uses `addr_of!`/`addr_of_mut!` so no intermediate `&Union` is
@@ -2713,8 +2679,8 @@ pub use bun_pod::{
 // Syntax:
 //   extern_union_accessors! {
 //       tag: <tag_field> as <TagTy>, value: <union_field>;
-//       Variant => accessor: Ty;                          // ro, accessor==union field
-//       Variant => accessor: Ty, mut accessor_mut;        // ro+rw
+//       Variant => pub accessor: Ty;                       // ro, accessor==union field
+//       Variant => pub accessor: Ty, pub mut accessor_mut; // ro+rw
 //   }
 #[macro_export]
 macro_rules! extern_union_accessors {
@@ -2727,35 +2693,35 @@ macro_rules! extern_union_accessors {
 
     // arm: ro only
     (@arms [$tf:ident, $TT:ident, $vf:ident]
-        $Variant:ident => $field:ident: $Ty:ty;
+        $Variant:ident => $vis:vis $field:ident: $Ty:ty;
         $($rest:tt)*
     ) => {
-        $crate::extern_union_accessors!(@emit_ro [$tf, $TT, $vf] $Variant, $field, $Ty);
+        $crate::extern_union_accessors!(@emit_ro [$tf, $TT, $vf] $Variant, $vis $field, $Ty);
         $crate::extern_union_accessors!(@arms [$tf, $TT, $vf] $($rest)*);
     };
     // arm: ro + rw
     (@arms [$tf:ident, $TT:ident, $vf:ident]
-        $Variant:ident => $field:ident: $Ty:ty, mut $field_mut:ident;
+        $Variant:ident => $vis:vis $field:ident: $Ty:ty, $vis_mut:vis mut $field_mut:ident;
         $($rest:tt)*
     ) => {
-        $crate::extern_union_accessors!(@emit_ro [$tf, $TT, $vf] $Variant, $field, $Ty);
-        $crate::extern_union_accessors!(@emit_rw [$tf, $TT, $vf] $Variant, $field, $field_mut, $Ty);
+        $crate::extern_union_accessors!(@emit_ro [$tf, $TT, $vf] $Variant, $vis $field, $Ty);
+        $crate::extern_union_accessors!(@emit_rw [$tf, $TT, $vf] $Variant, $field, $vis_mut $field_mut, $Ty);
         $crate::extern_union_accessors!(@arms [$tf, $TT, $vf] $($rest)*);
     };
     (@arms [$tf:ident, $TT:ident, $vf:ident]) => {};
 
-    (@emit_ro [$tf:ident, $TT:ident, $vf:ident] $Variant:ident, $field:ident, $Ty:ty) => {
+    (@emit_ro [$tf:ident, $TT:ident, $vf:ident] $Variant:ident, $vis:vis $field:ident, $Ty:ty) => {
         #[inline]
-        pub fn $field(&self) -> &$Ty {
+        $vis fn $field(&self) -> &$Ty {
             debug_assert!(self.$tf == $TT::$Variant);
             // SAFETY: tag-guarded; `addr_of!` projects without forming an
             // intermediate `&Union`.
             unsafe { &*::core::ptr::addr_of!(self.$vf.$field) }
         }
     };
-    (@emit_rw [$tf:ident, $TT:ident, $vf:ident] $Variant:ident, $field:ident, $field_mut:ident, $Ty:ty) => {
+    (@emit_rw [$tf:ident, $TT:ident, $vf:ident] $Variant:ident, $field:ident, $vis:vis $field_mut:ident, $Ty:ty) => {
         #[inline]
-        pub fn $field_mut(&mut self) -> &mut $Ty {
+        $vis fn $field_mut(&mut self) -> &mut $Ty {
             debug_assert!(self.$tf == $TT::$Variant);
             // SAFETY: tag-guarded; `&mut self` exclusive over union storage.
             unsafe { &mut *::core::ptr::addr_of_mut!(self.$vf.$field) }
@@ -2937,6 +2903,23 @@ macro_rules! impl_integer {
     )* };
 }
 impl_integer!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+/// The `From` conversions that hold because `usize` has 64 bits on every target.
+pub trait LosslessFrom<T> {
+    fn lossless_from(value: T) -> Self;
+}
+const _: () = assert!(usize::BITS == u64::BITS);
+macro_rules! impl_lossless_from {
+    ($($from:ty => $to:ty),*) => { $(
+        impl LosslessFrom<$from> for $to {
+            #[inline(always)]
+            fn lossless_from(value: $from) -> Self {
+                value as Self
+            }
+        }
+    )* };
+}
+impl_lossless_from!(u32 => usize, u64 => usize, usize => u64);
 
 /// Primitive integers transcodable as native-endian raw bytes.
 ///
@@ -4680,9 +4663,10 @@ impl core::fmt::Display for f16 {
 // callsites (audited r5) are bundler/parser hot paths where Linux ftrace is
 // the profiling target. Windows/other platforms are no-ops.
 pub mod perf {
+    use crate::{AtomicTriState, TriState};
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use core::sync::atomic::AtomicBool;
-    use core::sync::atomic::{AtomicU8, Ordering};
+    use core::sync::atomic::Ordering;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use std::sync::Once;
 
@@ -4717,10 +4701,7 @@ pub mod perf {
     // on every `trace()` call across the bundler/parser hot paths). The flag
     // is write-once-at-init so Relaxed is sufficient; a benign init race just
     // re-runs the env probe.
-    const UNSET: u8 = 0;
-    const DISABLED: u8 = 1;
-    const ENABLED: u8 = 2;
-    static IS_ENABLED: AtomicU8 = AtomicU8::new(UNSET);
+    static IS_ENABLED: AtomicTriState = AtomicTriState::unknown();
 
     #[cold]
     fn is_enabled_init() -> bool {
@@ -4736,16 +4717,19 @@ pub mod perf {
         // only need Linux ftrace. T0 therefore reports disabled on macOS.
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let on = false;
-        IS_ENABLED.store(if on { ENABLED } else { DISABLED }, Ordering::Relaxed);
+        IS_ENABLED.store(
+            if on { TriState::Yes } else { TriState::No },
+            Ordering::Relaxed,
+        );
         on
     }
 
     #[inline]
     pub(crate) fn is_enabled() -> bool {
         match IS_ENABLED.load(Ordering::Relaxed) {
-            DISABLED => false,
-            ENABLED => true,
-            _ => is_enabled_init(),
+            TriState::No => false,
+            TriState::Yes => true,
+            TriState::Unknown => is_enabled_init(),
         }
     }
 

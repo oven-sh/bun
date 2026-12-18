@@ -3,6 +3,7 @@ import * as internalForTesting from "bun:internal-for-testing";
 import { heapStats } from "bun:jsc";
 import { constants, Database, SQLiteError } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { once } from "events";
 import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "fs";
 import {
   bunEnv,
@@ -964,6 +965,26 @@ it("Database.deserialize accepts an ArrayBuffer", () => {
 
   const db2 = Database.deserialize(arrayBuffer);
   expect(db2.prepare("SELECT * FROM test").all()).toEqual([{ id: 1, name: "Hello" }]);
+});
+
+it("Database.deserialize opens a database in WAL mode", () => {
+  using dir = tempDir("sqlite-deserialize-wal", {});
+  const file = path.join(String(dir), "wal.db");
+  using db = new Database(file);
+  db.run("PRAGMA journal_mode = WAL");
+  db.run("CREATE TABLE test (name TEXT)");
+  db.run("INSERT INTO test VALUES ('Hello')");
+  const serialized = db.serialize();
+  db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+  const contents = readFileSync(file);
+  const before = Buffer.from(contents);
+
+  using deserialized = Database.deserialize(serialized);
+  deserialized.run("INSERT INTO test VALUES ('World')");
+  expect(deserialized.query("SELECT name FROM test").values()).toEqual([["Hello"], ["World"]]);
+  using opened = new Database(contents, { readonly: true });
+  expect(opened.query("SELECT name FROM test").values()).toEqual([["Hello"]]);
+  expect(contents.equals(before)).toBe(true);
 });
 
 it("Database.deserialize should support strict mode", () => {
@@ -6626,6 +6647,31 @@ describe("an exception that is raised behind a step ends a statement that writes
   `;
   const count = (db, from) => db.query(`SELECT count(*) AS n FROM ${from}`).get().n;
 
+  // All timeouts come from one thread, in order. This has the file locked until one that it set later has come.
+  const started = new Int32Array(new SharedArrayBuffer(4));
+  const start = () => (Atomics.store(started, 0, 1), Atomics.notify(started, 0));
+  let holder;
+  beforeAll(() => {
+    holder = new Worker(
+      `
+        const { parentPort, workerData: started } = require("node:worker_threads");
+        parentPort.on("message", ({ file, timeout }) => {
+          const db = new (require("bun:sqlite").Database)(file);
+          db.run("BEGIN IMMEDIATE");
+          parentPort.postMessage("locked");
+          Atomics.wait(started, 0, 0);
+          try {
+            require("node:vm").runInThisContext("for (;;);", { timeout });
+          } catch {}
+          db.close();
+          parentPort.postMessage("closed");
+        });
+      `,
+      { eval: true, workerData: started },
+    );
+  });
+  afterAll(() => holder.terminate());
+
   describe.each(tables)("a timeout of node:vm, in the load of %s", (_, schema, table) => {
     it.each([
       ["all()", load => load.all()],
@@ -6633,25 +6679,30 @@ describe("an exception that is raised behind a step ends a statement that writes
       ["get()", load => load.get()],
       ["run()", load => load.run()],
       ["iterate()", load => load.iterate().next()],
-    ])("by %s: all of it is in the file, and nothing is locked", (_, read) => {
+    ])("by %s: all of it is in the file, and nothing is locked", async (_, read) => {
       using dir = tempDir("sqlite-timeout-in-a-load", {});
       const file = path.join(String(dir), "db.sqlite");
       using db = new Database(file);
       db.run(schema);
+      db.run("PRAGMA busy_timeout = 60000");
       using other = new Database(file);
       const load = db.prepare(insert(table, 5000));
-      const context = vm.createContext({ read: () => void read(load) });
+      const context = vm.createContext({ read: () => void (start(), read(load)) });
 
-      // A timeout that comes before the step ends a call that has done nothing. The step takes longer than all that comes
-      // before it, so one of these falls into it.
+      // A timeout that comes before the step ends a call that has done nothing. None comes after it.
       let code;
       for (let timeout = 1; !count(db, table); timeout *= 2) {
         code = "did not throw";
+        Atomics.store(started, 0, 0);
+        holder.postMessage({ file, timeout });
+        await once(holder, "message");
         try {
           vm.runInContext("read()", context, { timeout });
         } catch (error) {
           code = error.code;
         }
+        start();
+        await once(holder, "message");
       }
       let write = "did not throw";
       try {

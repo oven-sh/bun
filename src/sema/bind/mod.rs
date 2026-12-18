@@ -20,11 +20,13 @@ pub use runtime::{
     ImplicitReferenceKind, InitialState, ParameterVarCopy, PrivateMembers, PrivateName,
     PrivateNameId, RuntimeBindOptions, RuntimeBindings, RuntimeBindingsIn, RuntimeTablesIn,
     StoreKind, SymbolStore, has_mapped_arguments, has_simple_parameter_list, is_among_parameters,
+    is_condition_or_unused,
 };
 pub use static_referent::{
     LinkedBinding, LoadedValue, MemberStores, NamespaceReferent, ReferentCertainty,
-    ReferentContext, ResolvedReferent, StaticReferent, UnknownReferent, export_referent,
-    index_member_stores, static_referent, symbol_referent,
+    ReferentContext, ResolvedReferent, StaticReferent, UnknownReferent,
+    collect_exports_stored_by_calls, export_referent, index_member_stores, static_referent,
+    symbol_referent,
 };
 
 use crate::atom::{Atom, known};
@@ -1657,6 +1659,7 @@ pub struct BoundIn<S: Storage> {
     pub ran_out_of_stack: bool,
     pub extent: BindExtent,
     /// A name in front of a function's body resolves to a declaration in it: `function f(): typeof a { const a = 1; }`.
+    /// Or a local of a constructor keeps a name in a property from resolving (`property_with_invalid_initializer`).
     pub has_signature_that_names_a_local: bool,
     pub symbols: S::Symbols,
     pub scopes: S::List<Scope>,

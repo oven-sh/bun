@@ -854,6 +854,15 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             {
                 return left;
             }
+            if self.options.compiles
+                && matches!(token, T::LessThan | T::LessThanLessThan)
+                && self.has_type_arguments_behind_operand(left)
+            {
+                self.error_at_token(1005, &[b";"]);
+                if self.has_failed() {
+                    return left;
+                }
+            }
             match token {
                 T::In if self.has_context(ctx::DISALLOW_IN) => return left,
                 T::As | T::Satisfies => {
@@ -891,27 +900,24 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     }
                     let options = self.options;
                     // `bun run` doesn't look at what's left when the assertion is erased: it reads `(a + b) * c`, as
-                    // TypeScript 6 does, and `(-a) ** b`.
-                    let checks_erasure = !self.is_flow() && !options.compiles;
-                    // Before TypeScript 7.1, only a higher precedence counted, and `-a as T ** b` was no error.
-                    let is_before_7_1 =
-                        options.dialect.is_typescript_5() || options.is_before_typescript_7_1;
+                    // TypeScript 6 and so the tools that `bun fmt` and `bun lint` follow do, and `(-a) ** b`.
+                    let checks_erasure = !self.is_flow()
+                        && !options.compiles
+                        && !options.dialect.is_typescript_5()
+                        && !options.is_before_typescript_7_1;
                     // "Unary expressions cannot be exposed on the left of '**', but update expressions can."
                     if self.token() == T::AsteriskAsterisk
                         && let Some((operator, at)) = last_unary
                         && checks_erasure
-                        && !is_before_7_1
                     {
                         self.report_invalid_exponentiation_left_operand(operator, at);
                     }
                     // "Stop if the next operator would bind before the last operator when the
                     // assertion is erased": `a + b as T * c`, `a ** b as T ** c`. typescript-go then
                     // reports the operator.
-                    let binds_before = match is_before_7_1 {
-                        true => self.token().binary_precedence() > last_precedence,
-                        false => should_consume_binary_operator(self.token(), last_precedence),
-                    };
-                    if binds_before && checks_erasure {
+                    if checks_erasure
+                        && should_consume_binary_operator(self.token(), last_precedence)
+                    {
                         return left;
                     }
                 }
@@ -961,6 +967,25 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 }
             }
         }
+    }
+
+    /// At a `<` behind `left`. True if `left` ends with a type or with `++` or `--`, and type arguments begin at the `<`.
+    /// `bun run` reads them as such behind every operand, and TypeScript compares there.
+    #[cold]
+    #[inline(never)]
+    fn has_type_arguments_behind_operand(&mut self, left: ExprId) -> bool {
+        let before = self.lx.src.get(..self.prev_end() as usize);
+        let before = before.unwrap_or_default();
+        let is_read_differently = before.ends_with(b"++")
+            || before.ends_with(b"--")
+            || matches!(
+                self.f.exprs.get(left.idx()).map(|it| it.kind),
+                Some(ExprKind::As { .. } | ExprKind::AsConst(_) | ExprKind::Satisfies { .. })
+            );
+        let less_than = self.pos();
+        is_read_differently
+            && self.has_type_arguments_in_expressions()
+            && self.look_ahead_parsing(|p| p.type_arguments_in_expression(less_than).is_some())
     }
 
     /// True if `e` is an unparenthesized `a || b` or `a && b`, which can't be an operand of `??`.
@@ -2301,6 +2326,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 self.import_expression()
             }
             _ if self.is_identifier() => {
+                if self.options.compiles && matches!(self.token(), T::Await | T::Yield) {
+                    self.refuse_name_of_operator();
+                }
                 if self.token() == T::Await {
                     self.note_await_as_a_name();
                 }
@@ -2852,7 +2880,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             self.next();
             let value = self.assignment_expression();
             let pos = self.first_operand_pos(value);
-            return self.s.props.push(Prop {
+            return self.push_property(Prop {
                 kind: PropKind::Spread,
                 key: PropKey::None,
                 name_kind: NameKind::Identifier,
@@ -3015,6 +3043,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if self.options.language.is_javascript() && is_function {
             self.check_js_object_method(&prop, modifiers);
         }
+        self.push_property(prop);
+    }
+
+    #[inline(always)]
+    fn push_property(&mut self, prop: Prop) {
         let prop = match self.reads_jsdoc() {
             true => self.property_jsdoc(prop),
             false => prop,

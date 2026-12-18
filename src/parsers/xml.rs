@@ -393,6 +393,11 @@ pub fn is_xml_char(cp: u32) -> bool {
     matches!(cp, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
 }
 
+/// `S` (§2.3 [3]) for any code point.
+pub fn is_whitespace(cp: u32) -> bool {
+    cp < 0x80 && is_ws(cp as u8)
+}
+
 /// `NameStartChar` (§2.3 [4]) for any code point; used by `XML.stringify`
 /// to refuse names the parser would reject.
 pub fn is_name_start_char(cp: u32) -> bool {
@@ -439,30 +444,6 @@ fn is_pubid_char(c: u8) -> bool {
                 | b'_'
                 | b'%'
         )
-}
-
-/// `text` with `S` trimmed from both ends.
-#[inline]
-fn trim_ws<U: Unit>(text: &[U]) -> &[U] {
-    trim_ws_end(trim_ws_start(text))
-}
-
-#[inline]
-fn trim_ws_start<U: Unit>(text: &[U]) -> &[U] {
-    let mut a = 0;
-    while a < text.len() && is_ws(text[a].low()) {
-        a += 1;
-    }
-    &text[a..]
-}
-
-#[inline]
-fn trim_ws_end<U: Unit>(text: &[U]) -> &[U] {
-    let mut b = text.len();
-    while b > 0 && is_ws(text[b - 1].low()) {
-        b -= 1;
-    }
-    &text[..b]
 }
 
 /// `a == b` for the short slices names are, without a `memcmp` call.
@@ -1273,10 +1254,10 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                 self.saw_utf8_bom = true;
             } else if matches!(self.encoding, InputEncoding::Text | InputEncoding::Latin1) {
                 // A JS string is characters, not bytes: nothing to detect.
-            } else if bytes.starts_with(b"\xFE\xFF") {
-                self.transcode_utf16(&bytes[2..], ByteOrder::BigEndian)?;
-            } else if bytes.starts_with(b"\xFF\xFE") {
-                self.transcode_utf16(&bytes[2..], ByteOrder::LittleEndian)?;
+            } else if let [0xFE, 0xFF, rest @ ..] = bytes {
+                self.transcode_utf16(rest, ByteOrder::BigEndian)?;
+            } else if let [0xFF, 0xFE, rest @ ..] = bytes {
+                self.transcode_utf16(rest, ByteOrder::LittleEndian)?;
             } else if bytes.starts_with(b"\x00<") {
                 self.transcode_utf16(bytes, ByteOrder::BigEndian)?;
                 self.needs_utf16_declaration = true;
@@ -3997,7 +3978,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
         let empty = self.parse_attributes(name, attlists)?;
         if empty {
             self.sink.end_element();
-        } else if !self.leaf_fast(name, frame)? {
+        } else if !self.leaf_fast(name, frame) {
             self.open.push((name, frame));
         }
         Ok(())
@@ -4008,10 +3989,11 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
     /// that is what followed (and it is consumed), `false` (cursor unmoved)
     /// for the loop to take over.
     #[inline]
-    fn leaf_fast(&mut self, name: &'a [U], frame: u32) -> PResult<bool> {
+    #[must_use]
+    fn leaf_fast(&mut self, name: &'a [U], frame: u32) -> bool {
         let sc = &mut self.scanner;
         if !sc.in_document() || sc.idx.is_none() || sc.frame_id != frame {
-            return Ok(false);
+            return false;
         }
         let src = sc.src;
         let start = sc.pos;
@@ -4028,9 +4010,9 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             sc.tag_degraded = false;
             let loc = sc.loc(start);
             self.sink.end_leaf(&src[start..stop], loc);
-            return Ok(true);
+            return true;
         }
-        Ok(false)
+        false
     }
 
     /// The checks on an end tag `</end_name` at `pos` for the open element
@@ -4235,11 +4217,18 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
 }
 
 /// The extra normalization for attributes declared with a tokenized or
-/// enumerated type (§3.3.3): leading and trailing spaces removed, runs of
-/// spaces collapsed. All whitespace in `value` is already #x20.
+/// enumerated type (§3.3.3): leading and trailing #x20 removed, runs of
+/// #x20 collapsed.
 fn collapse_spaces<'a, U: Unit>(bump: &'a Bump, value: &'a [U]) -> &'a [U] {
-    // All whitespace in `value` is already #x20, so `trim_ws` trims spaces.
-    let trimmed = trim_ws(value);
+    let mut a = 0;
+    while a < value.len() && value[a].low() == b' ' {
+        a += 1;
+    }
+    let mut b = value.len();
+    while b > a && value[b - 1].low() == b' ' {
+        b -= 1;
+    }
+    let trimmed = &value[a..b];
     if find_ascii(trimmed, b"  ").is_none() {
         return trimmed;
     }

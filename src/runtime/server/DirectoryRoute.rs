@@ -144,7 +144,7 @@ impl DirectoryRoute {
             }
         };
 
-        let size: u64 = u64::try_from(stat.st_size.max(0)).expect("int cast");
+        let size = u64::try_from(stat.st_size).unwrap_or(0);
 
         let (last_modified_ms, lm_buf, lm_len) = route.stat_cache_lookup(rel, &stat);
         let last_modified = (lm_len > 0).then(|| &lm_buf[..lm_len]);
@@ -355,7 +355,7 @@ fn path_and_query(url: &[u8]) -> (&[u8], &[u8]) {
         Some(i) => (&url[..i as usize], &url[i as usize..]),
         None => (url, &b""[..]),
     };
-    let path = if !path.is_empty() && path[0] != b'/' {
+    let path = if path.first().is_some_and(|&first| first != b'/') {
         let skip = if strings::has_prefix_case_insensitive(path, b"http://") {
             7
         } else if strings::has_prefix_case_insensitive(path, b"https://") {
@@ -410,8 +410,8 @@ fn is_url_path_literal(b: u8) -> bool {
 /// Writes into `out`; returns `(len, had_trailing_slash)`.
 fn resolve_subpath(url: &[u8], url_prefix: &[u8], out: &mut [u8]) -> Option<(usize, bool)> {
     let (path, _query) = path_and_query(url);
-    let after_prefix = if strings::starts_with(path, url_prefix) {
-        &path[url_prefix.len()..]
+    let after_prefix = if let Some(rest) = path.strip_prefix(url_prefix) {
+        rest
     } else if path.len() + 1 == url_prefix.len() && path == &url_prefix[..url_prefix.len() - 1] {
         b""
     } else {

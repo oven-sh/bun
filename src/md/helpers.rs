@@ -1,3 +1,5 @@
+use bun_collections::string_hash_map::EntryRef;
+
 use super::entity as entity_mod;
 use super::types::{OFF, TextType};
 
@@ -62,8 +64,8 @@ pub(crate) fn is_unicode_whitespace(codepoint: u32) -> bool {
 
 /// Check if a Unicode codepoint is punctuation per CommonMark spec.
 pub fn is_unicode_punctuation(codepoint: u32) -> bool {
-    if codepoint < 128 {
-        return is_ascii_punctuation(u8::try_from(codepoint).expect("int cast"));
+    if let Ok(ascii @ ..=0x7F) = u8::try_from(codepoint) {
+        return is_ascii_punctuation(ascii);
     }
     // Unicode categories Pc, Pd, Pe, Pf, Pi, Po, Ps, Sc, Sk, Sm, So
     is_unicode_punctuation_extended(codepoint)
@@ -411,22 +413,13 @@ pub(crate) fn parse_entity_codepoint(entity_text: &[u8]) -> Option<u32> {
 /// Decode an HTML entity to raw UTF-8 bytes.
 /// Returns decoded bytes as a slice of `out`, or null for unknown entities.
 pub fn decode_entity_to_utf8<'a>(entity_text: &[u8], out: &'a mut [u8; 8]) -> Option<&'a [u8]> {
+    let [first @ .., _, _, _, _] = out;
     if let Some(cp) = parse_entity_codepoint(entity_text) {
-        let len = encode_utf8(
-            cp,
-            (&mut out[0..4])
-                .try_into()
-                .expect("infallible: size matches"),
-        );
+        let len = encode_utf8(cp, first);
         return Some(&out[..len as usize]);
     }
     if let Some(codepoints) = entity_mod::lookup(entity_text) {
-        let len1 = encode_utf8(
-            codepoints[0],
-            (&mut out[0..4])
-                .try_into()
-                .expect("infallible: size matches"),
-        ) as usize;
+        let len1 = encode_utf8(codepoints[0], first) as usize;
         if codepoints[1] != 0 {
             let mut tmp: [u8; 4] = [0; 4];
             let len2 = encode_utf8(codepoints[1], &mut tmp) as usize;
@@ -436,6 +429,23 @@ pub fn decode_entity_to_utf8<'a>(entity_text: &[u8], out: &'a mut [u8; 8]) -> Op
         return Some(&out[..len1]);
     }
     None
+}
+
+/// Slice the language token out of a fenced-code info string.
+#[inline]
+pub fn extract_language(src_text: &[u8], info_beg: u32) -> &[u8] {
+    let mut lang_end: u32 = info_beg;
+    while (lang_end as usize) < src_text.len() {
+        let c = src_text[lang_end as usize];
+        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+            break;
+        }
+        lang_end += 1;
+    }
+    if lang_end > info_beg {
+        return &src_text[info_beg as usize..lang_end as usize];
+    }
+    b""
 }
 
 /// Generate a GitHub-compatible slug from text content.
@@ -474,19 +484,18 @@ pub(crate) fn generate_slug<'a>(
         out_len -= 1;
     }
 
-    // Deduplicate via slug_counts. `StringHashMap::get_or_put` probes
-    // once (the map owns its keys, value starts at 0 on miss).
-    let Ok(gop) = slug_counts.get_or_put(&text_buf[..out_len]) else {
-        return &text_buf[..out_len];
+    // Deduplicate via slug_counts.
+    let seen = match slug_counts.entry_ref(&text_buf[..out_len]) {
+        EntryRef::Occupied(seen) => seen,
+        EntryRef::Vacant(first) => {
+            first.insert(0);
+            return &text_buf[..out_len];
+        }
     };
-    if !gop.found_existing {
-        // First occurrence — value initialised to 0 by `get_or_put`.
-        return &text_buf[..out_len];
-    }
 
     // Already seen — append -N suffix
-    let count = *gop.value_ptr + 1;
-    *gop.value_ptr = count;
+    let count = *seen + 1;
+    *seen = count;
     text_buf.truncate(out_len);
     text_buf.push(b'-');
 

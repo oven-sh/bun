@@ -526,7 +526,7 @@ impl PEFile {
             return Err(Error::SectionExists);
         }
         let (first_header, count) = (payload.start, payload.len());
-        crate::pe_unwind::remove_row(&mut self.data, address)?;
+        crate::pe_unwind::remove_rows(&mut self.data, address)?;
         self.data.truncate(raw_start as usize);
         let header_start = self.section_headers_offset + size_of::<SectionHeader>() * first_header;
         self.data[header_start..][..size_of::<SectionHeader>() * count].fill(0);
@@ -572,7 +572,7 @@ impl PEFile {
 
     /// Adds the payload, behind its length, as the last section. `code`: where it holds compiled code. The pages that do
     /// are a section of their own then, and executable; in a file whose table of sections has no room for that, the one
-    /// section is. On x64 the code gets unwind information too.
+    /// section is. The code gets unwind information too.
     pub fn add_bun_section(
         &mut self,
         data_to_embed: &[u8],
@@ -588,11 +588,8 @@ impl PEFile {
         // 3. A template that is itself a compiled executable gives up its payload
         self.remove_bun_section()?;
 
-        // Check for overflow before adding 8
-        if data_to_embed.len() > (u32::MAX - 8) as usize {
-            return Err(Error::Overflow);
-        }
-        let payload_len = u32::try_from(data_to_embed.len() + 8).expect("int cast"); // 8 for LE length prefix
+        // 8 for LE length prefix
+        let payload_len = u32::try_from(data_to_embed.len() + 8).map_err(|_| Error::Overflow)?;
 
         // 4. Choose the sections and make room for their headers
         let mut payload_sections = vec![PayloadSection::whole(payload_len, code.is_some())];
@@ -601,31 +598,38 @@ impl PEFile {
             let pages = pages.start as u32..pages.end as u32;
             // A payload begins with data: its length.
             if pages.start > 0 && !pages.is_empty() {
-                payload_sections = PayloadSection::split_at_code(payload_len, pages);
+                let split = PayloadSection::split_at_code(payload_len, pages);
+                let section_count = self.num_sections as usize + split.len();
+                if section_count <= crate::pe_ranges::MAX_SECTIONS_FOR_DETOURS {
+                    payload_sections = split;
+                }
             }
         }
         let new_size_of_headers = match self.make_room_for_section_headers(payload_sections.len()) {
-            Err(Error::InsufficientHeaderSpace | Error::TooManySections)
-                if payload_sections.len() > 1 =>
-            {
+            Err(Error::InsufficientHeaderSpace) if payload_sections.len() > 1 => {
                 payload_sections = vec![PayloadSection::whole(payload_len, true)];
                 self.make_room_for_section_headers(1)?
             }
             result => result?,
         };
-        let code = code.filter(|code| !code.is_empty() && code.end <= data_to_embed.len() as u64);
-        if code.is_some() {
-            crate::pe_unwind::make_room_for_row(self, payload_sections.len())?;
-        }
-        let row = match code {
-            Some(code) => crate::pe_unwind::NewRow::plan(&self.data)?.zip(Some(code)),
+        let code = code
+            .filter(|code| !code.is_empty() && code.end <= data_to_embed.len() as u64)
+            .map(|code| code.start as u32..code.end as u32);
+        let rows = match code {
+            Some(code) => {
+                let size = code.end - code.start;
+                crate::pe_unwind::make_room_for_rows(self, size, payload_sections.len())?;
+                crate::pe_unwind::NewRows::plan(&self.data, size)?.zip(Some(code.start))
+            }
             None => None,
         };
         let record_offset = align_up_u32(payload_len, 4)?;
         let mut size = payload_len;
-        if let Some((row, _)) = &row {
-            let row_size = u32::try_from(row.size()).map_err(|_| Error::Overflow)?;
-            size = record_offset.checked_add(row_size).ok_or(Error::Overflow)?;
+        if let Some((rows, _)) = &rows {
+            let rows_size = u32::try_from(rows.size()).map_err(|_| Error::Overflow)?;
+            size = record_offset
+                .checked_add(rows_size)
+                .ok_or(Error::Overflow)?;
             if let Some(last) = payload_sections.last_mut() {
                 last.range.end = size;
             }
@@ -691,12 +695,10 @@ impl PEFile {
         // 9. Update headers
         self.get_pe_header_mut()?.number_of_sections = self.num_sections;
 
-        if let Some((row, code)) = row {
-            let address_of = |offset: u64| new_va + 8 + offset as u32;
-            let code = address_of(code.start)..address_of(code.end);
+        if let Some((rows, code_offset)) = rows {
             let end = new_va + record_offset;
             let end_in_file = new_raw_usize + record_offset as usize;
-            row.write(&mut self.data, code, end, end_in_file)?;
+            rows.write(&mut self.data, new_va + 8 + code_offset, end, end_in_file)?;
         }
 
         let opt_after = self.get_optional_header_mut()?;
@@ -715,8 +717,11 @@ impl PEFile {
     }
 
     /// Returns whether the file has changed.
-    pub fn write_payload_row(&mut self, row: &crate::pe_unwind::PayloadRow) -> Result<bool, Error> {
-        let has_changed = row.write(&mut self.data)?;
+    pub fn write_payload_rows(
+        &mut self,
+        rows: &crate::pe_unwind::PayloadRows,
+    ) -> Result<bool, Error> {
+        let has_changed = rows.write(&mut self.data)?;
         if has_changed {
             self.recompute_pe_checksum()?;
         }
@@ -738,6 +743,16 @@ impl PEFile {
     pub fn len(&self) -> usize {
         self.data.len()
     }
+}
+
+/// For a template that is cut before it gets another payload. A cut ends the table of functions behind its last row. Where that is
+/// the row of the payload and begins a page, the table is a page short of the next section once the row is out.
+pub fn remove_payload(pe: &mut Vec<u8>) -> Result<(), Error> {
+    let layout = PEFile::layout_of(pe)?;
+    let mut file = PEFile::from_layout(core::mem::take(pe), layout);
+    let result = (file.strip_authenticode()).and_then(|()| file.remove_bun_section());
+    *pe = file.data;
+    result
 }
 
 // External C interface declarations - these are implemented in C++ bindings

@@ -69,7 +69,7 @@ const SUPPORTED_VIRTUAL_EXTENSIONS: [&[u8]; 9] = [
 
 /// `IsValidExtension`
 pub(crate) fn is_valid_extension(extension: &[u8]) -> bool {
-    extension.len() > 1 && extension[0] == b'.' && !contains_path_separator(extension)
+    matches!(extension, [b'.', _, ..]) && !contains_path_separator(extension)
 }
 
 pub(crate) fn contains_path_separator(extension: &[u8]) -> bool {
@@ -80,8 +80,8 @@ pub(crate) fn contains_path_separator(extension: &[u8]) -> bool {
 pub(crate) fn has_reserved_source_extension(extension: &[u8]) -> bool {
     const NATIVE: [&[u8]; 9] = SUPPORTED_VIRTUAL_EXTENSIONS;
     NATIVE.iter().any(|native| {
-        extension.len() >= native.len()
-            && extension[extension.len() - native.len()..].eq_ignore_ascii_case(native)
+        (extension.len().checked_sub(native.len()))
+            .is_some_and(|start| extension[start..].eq_ignore_ascii_case(native))
     })
 }
 
@@ -95,8 +95,10 @@ pub(crate) fn longest_extension<'p, 'e>(
     let path = strings::without_trailing_slash(path);
     let mut longest: &[u8] = b"";
     for extension in extensions {
-        if extension.len() > longest.len() && path.len() >= extension.len() {
-            let end = &path[path.len() - extension.len()..];
+        if extension.len() > longest.len()
+            && let Some(start) = path.len().checked_sub(extension.len())
+        {
+            let end = &path[start..];
             if equal(end, extension, case_sensitivity) {
                 longest = end;
             }
@@ -351,8 +353,19 @@ pub(crate) fn should_rewrite_extension(
 
 impl crate::resolve::Options {
     /// `GetContentMapperForFileName(..) != nil`: true if a content mapper reads the file at `path`.
-    pub(crate) fn is_content_mapped(&self, path: &[u8]) -> bool {
+    pub fn is_content_mapped(&self, path: &[u8]) -> bool {
         (self.content_mapper_file_matcher.mapper_for_file_name(path)).is_some()
+    }
+
+    /// `Program.ContentMapperExtensionForFileName`. The mappers of a referenced project decide for its sources.
+    pub(crate) fn content_mapper_extension_for_file_name<'p>(&self, path: &'p [u8]) -> &'p [u8] {
+        (self.config_for_source(path).content_mapper_file_matcher).extension_for_file_name(path)
+    }
+
+    /// `allContentMapperExtensions`: the extensions that this project and the ones it references register.
+    pub fn all_content_mapper_extensions(&self) -> impl Iterator<Item = &[u8]> {
+        let projects = std::iter::once(self).chain(&self.referenced_options);
+        projects.flat_map(|project| extensions_of(&project.content_mappers))
     }
 
     /// `RewritesForImport`: returns the rewrites that apply to `specifier` in the file at `importing_file`. A relative
@@ -368,7 +381,7 @@ impl crate::resolve::Options {
             return rewrites;
         }
         let path = join(parent_directory(importing_file), specifier);
-        let extension = (self.content_mapper_file_matcher).extension_for_file_name(&path);
+        let extension = self.content_mapper_extension_for_file_name(&path);
         filter_extension_rewrites(rewrites, extension, self.case_sensitivity)
     }
 
@@ -667,14 +680,41 @@ const INITIALIZE_TIMEOUT_SECONDS: u32 = 5;
 /// `maxContentMapperFailures`: after this many failed transforms in a program, a mapper isn't used anymore.
 const MAX_CONTENT_MAPPER_FAILURES: u32 = 5;
 
+#[derive(Copy, Clone)]
+pub enum Method {
+    Initialize,
+    OpenProject,
+    Transform,
+    CloseProject,
+}
+
+impl Method {
+    fn name(self) -> &'static [u8] {
+        match self {
+            Method::Initialize => b"initialize",
+            Method::OpenProject => b"openProject",
+            Method::Transform => b"transform",
+            Method::CloseProject => b"closeProject",
+        }
+    }
+
+    /// How long to wait for the response. `None`: until the process answers or exits.
+    pub fn timeout_seconds(self) -> Option<u32> {
+        match self {
+            Method::Initialize => Some(INITIALIZE_TIMEOUT_SECONDS),
+            Method::OpenProject | Method::Transform => None,
+            // Nothing depends on the answer. The original waits for it, after it has printed the errors, and never
+            // exits if the mapper doesn't answer.
+            Method::CloseProject => Some(0),
+        }
+    }
+}
+
 /// A request to a mapper's process.
 pub struct Call<'a> {
     pub mapper: &'a Mapper,
-    /// `initialize`, `openProject`, `transform` or `closeProject`
-    pub method: &'static str,
+    pub method: Method,
     pub params: Json,
-    /// How long to wait for the response. `None`: until the process answers or exits.
-    pub timeout_seconds: Option<u32>,
 }
 
 /// Why a [`Call`] has no result.
@@ -866,7 +906,7 @@ pub struct Connection {
 
 impl Connection {
     /// The first half of `Call`.
-    pub fn begin(&self, method: &str, params: &Json) -> Result<BegunCall, CallError> {
+    pub fn begin(&self, method: Method, params: &Json) -> Result<BegunCall, CallError> {
         let id = {
             let mut state = self.state.lock();
             if let Some(terminal) = &state.terminal {
@@ -881,7 +921,7 @@ impl Connection {
             b"{\"jsonrpc\":\"2.0\",\"id\":\"api",
             &number(id)[..],
             b"\",\"method\":\"",
-            method.as_bytes(),
+            method.name(),
             b"\",\"params\":",
         ]
         .concat();
@@ -1097,6 +1137,12 @@ pub enum TransformError {
 
 fn number(value: impl std::fmt::Display) -> Vec<u8> {
     value.to_string().into_bytes()
+}
+
+/// True if the error `code` says that a mapper produced no text for a file: it may not run, it didn't start, or it
+/// failed to transform the file.
+pub fn is_failure(code: u32) -> bool {
+    matches!(code, 18068..=18073 | 18081..=18083 | 18099)
 }
 
 impl InitializeError {
@@ -1328,12 +1374,11 @@ impl Processes {
         let encodings = [&b"utf-8"[..], b"utf-16"].map(|it| Json::String(it.to_vec()));
         let response = self.transport.call(&Call {
             mapper,
-            method: "initialize",
+            method: Method::Initialize,
             params: Json::Object(vec![(
                 b"positionEncodings".to_vec(),
                 Json::Array(encodings.into()),
             )]),
-            timeout_seconds: Some(INITIALIZE_TIMEOUT_SECONDS),
         });
         let response = response.map_err(|error| match error {
             CallError::NotStarted { detail } => InitializeError::ProcessStart {
@@ -1402,15 +1447,14 @@ enum ProjectState {
 struct Failures {
     /// `contentMapperFailures`
     count: u32,
-    /// `contentMapperInitFailed`
-    has_failed_to_initialize: bool,
+    /// `contentMapperUnavailableSet`
+    is_unavailable: bool,
 }
 
 /// The errors of a [`Project`] that aren't about a source file.
 #[derive(Default)]
 pub struct Closed {
-    /// `contentMapperDiagnostics`: the mappers that couldn't be started, or that were given up on. They have no
-    /// location.
+    /// `contentMapperDiagnostics`: the mappers that may not run, that couldn't be started, or that were given up on.
     pub diagnostics: Vec<Problem>,
     /// `Project.Diagnostics`
     pub option_diagnostics: Vec<OptionDiagnostic>,
@@ -1427,7 +1471,8 @@ pub enum Outcome {
 
 /// `contentmapper.Project` for one program, with the failure accounting of `fileLoader`.
 pub struct Project<'a> {
-    processes: &'a Processes,
+    /// `None`: the mappers may not run (`ErrProjectUnavailable`).
+    processes: Option<&'a Processes>,
     mappers: &'a [Mapper],
     /// `ProjectSpec.ConfigFileName`. Empty if there's no configuration file.
     config_file_name: &'a [u8],
@@ -1442,7 +1487,7 @@ pub struct Project<'a> {
 
 impl<'a> Project<'a> {
     pub fn new(
-        processes: &'a Processes,
+        processes: Option<&'a Processes>,
         mappers: &'a [Mapper],
         config_file_name: &'a [u8],
         compiler_options: &'a Json,
@@ -1470,11 +1515,15 @@ impl<'a> Project<'a> {
         let label = &self.mappers[mapper].name[..];
         {
             let failures = &self.failures.lock()[mapper];
-            if failures.has_failed_to_initialize || failures.count >= MAX_CONTENT_MAPPER_FAILURES {
+            if failures.is_unavailable || failures.count >= MAX_CONTENT_MAPPER_FAILURES {
                 return Outcome::Failed { error: None };
             }
         }
-        let transformed = self.request_transform(mapper, file_name, content);
+        let Some(processes) = self.processes else {
+            let not_allowed = Problem::new(18068, &[], ConfigLocation::ContentMappersKey);
+            return self.record_unavailable(mapper, not_allowed);
+        };
+        let transformed = self.request_transform(processes, mapper, file_name, content);
         let transformed = transformed.and_then(|transformed| {
             // `CheckSupplementalFileNameCollisions`
             let outputs = transformed.supplemental.iter().enumerate();
@@ -1490,15 +1539,11 @@ impl<'a> Project<'a> {
             Ok(transformed) => return Outcome::Transformed(Box::new(transformed)),
             Err(error) => error,
         };
-        let failures = &mut self.failures.lock()[mapper];
         if let TransformError::Initialize(error) = &error {
-            // `recordContentMapperInitializationFailure`
-            if !std::mem::replace(&mut failures.has_failed_to_initialize, true) {
-                self.diagnostics.lock().push(error.problem(label));
-            }
-            return Outcome::Failed { error: None };
+            return self.record_unavailable(mapper, error.problem(label));
         }
         // `recordContentMapperFailure`
+        let failures = &mut self.failures.lock()[mapper];
         if failures.count >= MAX_CONTENT_MAPPER_FAILURES {
             return Outcome::Failed { error: None };
         }
@@ -1513,15 +1558,24 @@ impl<'a> Project<'a> {
         }
     }
 
+    /// `recordContentMapperUnavailable`
+    fn record_unavailable(&self, mapper: usize, problem: Problem) -> Outcome {
+        if !std::mem::replace(&mut self.failures.lock()[mapper].is_unavailable, true) {
+            self.diagnostics.lock().push(problem);
+        }
+        Outcome::Failed { error: None }
+    }
+
     /// `TransformAndParse`, up to the parsing.
     fn request_transform(
         &self,
+        processes: &Processes,
         mapper_index: usize,
         file_name: &[u8],
         content: &[u8],
     ) -> Result<Transformed, TransformError> {
         let mapper = &self.mappers[mapper_index];
-        let opened = self.open(mapper_index);
+        let opened = self.open(processes, mapper_index);
         // `project.Identity` opens the project of a mapper with `dynamicConfig`, and whatever fails there counts as a
         // project error.
         let OpenProject {
@@ -1533,15 +1587,14 @@ impl<'a> Project<'a> {
             }
             error => error,
         })?;
-        let response = self.processes.transport.call(&Call {
+        let response = processes.transport.call(&Call {
             mapper,
-            method: "transform",
+            method: Method::Transform,
             params: Json::Object(vec![
                 (b"fileName".to_vec(), path_value(file_name)),
                 (b"content".to_vec(), Json::String(content.to_vec())),
                 (b"projectHandle".to_vec(), Json::String(handle)),
             ]),
-            timeout_seconds: None,
         });
         let response = response.map_err(|_| TransformError::Request)?;
         let response = response.ok_or(TransformError::Response)?;
@@ -1549,10 +1602,14 @@ impl<'a> Project<'a> {
     }
 
     /// `openProjectLocked`: sends `openProject` unless the project is open.
-    fn open(&self, mapper_index: usize) -> Result<OpenProject, TransformError> {
+    fn open(
+        &self,
+        processes: &Processes,
+        mapper_index: usize,
+    ) -> Result<OpenProject, TransformError> {
         let mapper = &self.mappers[mapper_index];
         let mut entry = self.entries[mapper_index].lock();
-        let initialized = self.processes.connection_for(mapper);
+        let initialized = processes.connection_for(mapper);
         let initialized = initialized.map_err(TransformError::Initialize)?;
         if let ProjectState::Open { .. } = entry.state {
             return Ok(OpenProject {
@@ -1561,7 +1618,7 @@ impl<'a> Project<'a> {
             });
         }
         if entry.handle.is_empty() {
-            let id = self.processes.next_project.fetch_add(1, Ordering::Relaxed);
+            let id = processes.next_project.fetch_add(1, Ordering::Relaxed);
             entry.handle = [&mapper.identity()[..], b":", &number(id)].concat();
         }
         let mut params = vec![
@@ -1576,11 +1633,10 @@ impl<'a> Project<'a> {
         ];
         params.extend(mapper.options.clone().map(|it| (b"options".to_vec(), it)));
         params.push((b"compilerOptions".to_vec(), self.compiler_options.clone()));
-        let response = self.processes.transport.call(&Call {
+        let response = processes.transport.call(&Call {
             mapper,
-            method: "openProject",
+            method: Method::OpenProject,
             params: Json::Object(params),
-            timeout_seconds: None,
         });
         let response = response.map_err(|_| TransformError::Project(ProjectError::Failed))?;
         let response = response.ok_or(TransformError::Project(ProjectError::MalformedResponse))?;
@@ -1599,6 +1655,9 @@ impl<'a> Project<'a> {
     pub fn close(self) -> Closed {
         let mut option_diagnostics = Vec::new();
         for (mapper, entry) in self.mappers.iter().zip(&self.entries) {
+            let Some(processes) = self.processes else {
+                break;
+            };
             let mut entry = entry.lock();
             match &mut entry.state {
                 ProjectState::Closed => continue,
@@ -1607,13 +1666,10 @@ impl<'a> Project<'a> {
                 } => option_diagnostics.append(of_project),
             }
             let handle = Json::String(std::mem::take(&mut entry.handle));
-            // Nothing depends on the answer, so this doesn't wait for it. The original does, after it has printed
-            // the errors, and never exits if the mapper doesn't answer.
-            let _ = self.processes.transport.call(&Call {
+            let _ = processes.transport.call(&Call {
                 mapper,
-                method: "closeProject",
+                method: Method::CloseProject,
                 params: Json::Object(vec![(b"projectHandle".to_vec(), handle)]),
-                timeout_seconds: Some(0),
             });
         }
         Closed {

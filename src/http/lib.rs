@@ -368,6 +368,9 @@ const PREALLOCATE_MAX: usize = 1024 * 1024 * 256;
 /// bounded for long-lived streaming responses.
 pub const DECODED_BODY_RETAIN_CAP: usize = 512 * 1024;
 
+/// A chunk at least this long of a body that is read as it arrives is handed on with its allocation. Any other chunk is copied, and its buffer is used again.
+pub const MIN_MOVED_BODY_LEN: usize = 16 * 1024;
+
 /// Whether the experimental Alt-Svc-driven HTTP/3 upgrade is enabled at all
 /// (CLI flag or env var). Used on its own to gate `H3.AltSvc.record` — a
 /// response that arrived over a request shape h3 can't serve (proxy, sendfile,
@@ -472,13 +475,9 @@ pub enum BodySize {
 #[derive(Default)]
 pub struct HTTPClientResult<'a> {
     pub body: &'a [u8],
-    /// Populated only on the terminal (`!has_more`) progress callback:
-    /// `InFlightRequest::finish` moves the whole `decoded_body.list` here so
-    /// one-shot consumers (`send_sync`, `NetworkTask` manifest, S3 simple,
-    /// `send_all_sync`) can `mem::take` it instead of
-    /// `extend_from_slice`ing the borrowed `body`. Streaming consumers read
-    /// `body` on non-terminal callbacks and treat this as just the final
-    /// chunk's bytes.
+    /// In place of `body`, on the terminal (`!has_more`) callback and for a chunk that
+    /// `MIN_MOVED_BODY_LEN` is about: `decoded_body.list` itself, which a consumer can
+    /// `mem::take` instead of `extend_from_slice`ing the borrowed `body`.
     pub body_owned: Vec<u8>,
     pub has_more: bool,
     pub redirected: bool,
@@ -577,7 +576,7 @@ impl<'a> HTTPClientResult<'a> {
     }
 
     /// Returns this callback's body bytes as a slice regardless of which
-    /// field carries them (`body` on non-terminal, `body_owned` on terminal).
+    /// field carries them.
     #[inline]
     pub fn body_bytes(&self) -> &[u8] {
         if self.body.is_empty() {
@@ -587,8 +586,8 @@ impl<'a> HTTPClientResult<'a> {
         }
     }
 
-    /// Moves this callback's body bytes into `dest`. On a terminal callback
-    /// with `dest` empty this is a `Vec` move; otherwise it appends.
+    /// Moves this callback's body bytes into `dest`. If they are `body_owned`
+    /// and `dest` is empty, this is a `Vec` move; otherwise it appends.
     #[inline]
     pub fn body_into(&mut self, dest: &mut Vec<u8>) {
         bun_core::handle_oom(self.try_body_into(dest));
@@ -1345,10 +1344,9 @@ fn write_to_socket<const IS_SSL: bool>(
         if send_error != 0 && !IS_SSL {
             stop_sending(socket, send_error);
         }
-        if amount < 0 {
+        let Ok(wrote) = usize::try_from(amount) else {
             return Err(crate::Error::WriteFailed);
-        }
-        let wrote = usize::try_from(amount).expect("int cast");
+        };
         total_written += wrote;
         remaining = &remaining[wrote..];
         if wrote == 0 {
@@ -3935,7 +3933,13 @@ impl<'a> HTTPClient<'a> {
         self.hold_slot(self.needs_slot());
         let mut result = self.to_result();
         let mut decoded_body = core::mem::take(&mut self.state.decoded_body);
-        result.body = decoded_body.list.as_slice();
+        let is_moved =
+            decoded_body.list.len() >= MIN_MOVED_BODY_LEN && !self.signals.wants_whole_body();
+        if is_moved {
+            result.body_owned = core::mem::take(&mut decoded_body.list);
+        } else {
+            result.body = decoded_body.list.as_slice();
+        }
         result.fail = None;
         result.has_more = true;
         self.owner.reborrow().on_progress(result);
@@ -4187,7 +4191,7 @@ impl<'a> HTTPClient<'a> {
             } else {
                 self.state
                     .get_body_buffer()
-                    .append_slice_exact(incoming_data)?;
+                    .append_slice_exact(incoming_data);
             }
         }
 
@@ -4219,7 +4223,7 @@ impl<'a> HTTPClient<'a> {
             let _ = buffer.list.try_reserve_exact(incoming_data.len());
         }
         buffer.grow_if_needed(remainder.len())?;
-        let _ = buffer.write(remainder)?;
+        let _ = buffer.write(remainder);
 
         self.state.total_body_received += remainder.len();
         bun_core::scoped_log!(
@@ -4326,9 +4330,10 @@ impl<'a> HTTPClient<'a> {
         }
         let mut location: &[u8] = b"";
         let mut pretend_304 = false;
-        let mut content_codings: u32 = 0;
+        let mut has_content_coding = false;
         let mut has_keep_alive_token = false;
         let mut has_transfer_encoding = false;
+        let mut names_h3: Option<bool> = None;
         for header in response.headers.iter() {
             match KNOWN_HEADERS.get_ascii_case_insensitive(header.name()) {
                 Some(KnownHeader::ContentLength) => {
@@ -4361,18 +4366,15 @@ impl<'a> HTTPClient<'a> {
                 Some(KnownHeader::ContentEncoding) => {
                     if !self.flags.disable_decompression {
                         for token in HeaderValueIterator::init(header.value()) {
-                            match Encoding::from_token(token) {
-                                Some(Encoding::Identity) => {}
-                                Some(coding) if coding.is_compressed() && content_codings == 0 => {
-                                    self.state.encoding = coding;
-                                    content_codings = 1;
+                            self.state.encoding = match Encoding::from_token(token) {
+                                Some(Encoding::Identity) => continue,
+                                Some(coding) if coding.is_compressed() && !has_content_coding => {
+                                    coding
                                 }
                                 // Stacked or unknown codings: we can only strip one layer, so pass through raw.
-                                _ => {
-                                    self.state.encoding = Encoding::Identity;
-                                    content_codings = u32::MAX;
-                                }
-                            }
+                                _ => Encoding::Identity,
+                            };
+                            has_content_coding = true;
                         }
                     }
                 }
@@ -4423,15 +4425,22 @@ impl<'a> HTTPClient<'a> {
                         && !is_connect_reply
                         && h3_alt_svc_enabled()
                     {
-                        h3::alt_svc::record(
+                        let is_h3 = h3::alt_svc::record(
                             self.url.get().hostname,
                             self.url.get().get_port_auto(),
                             header.value(),
                         );
+                        // Without an alt-value, the field is malformed, so it replaces nothing.
+                        if is_h3 || strings::contains_char(header.value(), b'=') {
+                            names_h3 = Some(is_h3 || names_h3 == Some(true));
+                        }
                     }
                 }
                 _ => {}
             }
+        }
+        if names_h3 == Some(false) {
+            h3::alt_svc::forget(self.url.get().hostname, self.url.get().get_port_auto());
         }
 
         if self.verbose != HTTPVerboseLevel::None {

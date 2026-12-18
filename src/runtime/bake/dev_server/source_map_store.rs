@@ -6,7 +6,7 @@
 //! a browser tab if it has a callback to a previously loaded chunk; so DevServer
 //! should be aware of it.
 
-use bun_collections::{ArrayHashMap, LinearFifo, linear_fifo::StaticBuffer};
+use bun_collections::{ArrayHashMap, LinearFifo, MapEntry, linear_fifo::StaticBuffer};
 use bun_core::string_joiner::StringJoiner;
 use bun_core::{Timespec, TimespecMockMode};
 use bun_sourcemap::{self as source_map, SourceMapState};
@@ -83,11 +83,11 @@ pub(crate) struct Entry {
 
 impl Entry {
     /// `SourceMapStore.Entry.renderMappings`.
-    pub(crate) fn render_mappings(&self, kind: ChunkKind) -> crate::Result<Vec<u8>> {
+    pub(crate) fn render_mappings(&self, kind: ChunkKind) -> Vec<u8> {
         let mut j = StringJoiner::default();
         j.push_static(b"AAAA");
-        self.join_vlq(kind, &mut j, Side::Client)?;
-        Ok(j.done()?.into_vec())
+        self.join_vlq(kind, &mut j, Side::Client);
+        j.done().into_vec()
     }
 
     /// `SourceMapStore.Entry.renderJSON`.
@@ -124,10 +124,9 @@ impl Entry {
 
                 if cfg!(windows) && !is_windows_drive_path {
                     // UNC namespace -> file://server/share/path.ext
-                    let unc_path = if path.len() > 2 && path[0] == b'/' && path[1] == b'/' {
-                        &path[2..]
-                    } else {
-                        path // invalid but must not crash
+                    let unc_path = match path {
+                        [b'/', b'/', rest @ ..] if !rest.is_empty() => rest,
+                        _ => path, // invalid but must not crash
                     };
                     Self::encode_source_map_path(side, unc_path, &mut source_map_strings)?;
                 } else {
@@ -140,6 +139,10 @@ impl Entry {
                 source_map_strings.extend_from_slice(b"\"");
             } else {
                 source_map_strings.extend_from_slice(b"\"bun://");
+                // As a host, "namespace:path" has an invalid port.
+                if bun_core::strings::contains_char(path, b':') {
+                    source_map_strings.push(b'/');
+                }
                 bun_core::percent_encode_write(path, &mut source_map_strings);
                 source_map_strings.extend_from_slice(b"\"");
             }
@@ -169,15 +172,15 @@ impl Entry {
             // reading from disk, as well as ensuring that remaps to
             // this exact sourcemap can print the previous state of
             // the code when it was modified.
-            debug_assert_eq!(quoted_slice[0], b'"');
-            debug_assert_eq!(quoted_slice[quoted_slice.len() - 1], b'"');
+            debug_assert_eq!(quoted_slice.first(), Some(&b'"'));
+            debug_assert_eq!(quoted_slice.last(), Some(&b'"'));
             j.push_static(quoted_slice);
         }
         // This first mapping makes the bytes from line 0 column 0 to the next mapping
         j.push_static(br#"],"names":[],"mappings":"AAAA"#);
-        self.join_vlq(kind, &mut j, side)?;
+        self.join_vlq(kind, &mut j, side);
 
-        let json_bytes = j.done_with_end(b"\"}")?.into_vec();
+        let json_bytes = j.done_with_end(b"\"}").into_vec();
         // errdefer @compileError("last try should be the final alloc") — no further fallible ops below.
 
         Ok(json_bytes)
@@ -203,12 +206,7 @@ impl Entry {
         .map_err(|_| EncodeSourceMapPathError::OutOfMemory)
     }
 
-    fn join_vlq<'a>(
-        &'a self,
-        kind: ChunkKind,
-        j: &mut StringJoiner<'a>,
-        side: Side,
-    ) -> crate::Result<()> {
+    fn join_vlq<'a>(&'a self, kind: ChunkKind, j: &mut StringJoiner<'a>, side: Side) {
         let _ = side;
         let map_files = self.files.as_slice();
 
@@ -236,10 +234,10 @@ impl Entry {
         for (i, file) in map_files.iter().enumerate() {
             match file {
                 packed_map::Shared::Some(source_map) => {
-                    let source_index = i + 1;
+                    let source_index = i32::try_from(i + 1).expect("int cast");
                     let content: &packed_map::PackedMap = source_map.as_ref();
                     let start_state = SourceMapState {
-                        source_index: i32::try_from(source_index).expect("int cast"),
+                        source_index,
                         generated_line: i32::try_from(lines_between).expect("int cast"),
                         generated_column: 0,
                         original_line: 0,
@@ -252,10 +250,10 @@ impl Entry {
                         prev_end_state,
                         start_state,
                         content.vlq(),
-                    )?;
+                    );
 
                     prev_end_state = SourceMapState {
-                        source_index: i32::try_from(source_index).expect("int cast"),
+                        source_index,
                         generated_line: 0,
                         generated_column: 0,
                         original_line: content.end_state.original_line,
@@ -281,7 +279,6 @@ impl Entry {
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -391,21 +388,23 @@ impl SourceMapStore {
         &mut self,
         script_id: Key,
         ref_count: u32,
-    ) -> Result<PutOrIncrementRefCount<'_>, bun_alloc::AllocError> {
-        let gop = self.entries.get_or_put(script_id)?;
-        if !gop.found_existing {
-            debug_assert!(ref_count > 0); // invalid state
-            *gop.value_ptr = Entry {
-                ref_count,
-                // Caller fills these.
-                overlapping_memory_cost: 0,
-                paths: Box::default(),
-                files: Vec::new(),
-            };
-            Ok(PutOrIncrementRefCount::Uninitialized(gop.value_ptr))
-        } else {
-            gop.value_ptr.ref_count += ref_count;
-            Ok(PutOrIncrementRefCount::Shared(gop.value_ptr))
+    ) -> PutOrIncrementRefCount<'_> {
+        match self.entries.entry(script_id) {
+            MapEntry::Vacant(entry) => {
+                debug_assert!(ref_count > 0); // invalid state
+                PutOrIncrementRefCount::Uninitialized(entry.insert(Entry {
+                    ref_count,
+                    // Caller fills these.
+                    overlapping_memory_cost: 0,
+                    paths: Box::default(),
+                    files: Vec::new(),
+                }))
+            }
+            MapEntry::Occupied(entry) => {
+                let entry = entry.into_mut();
+                entry.ref_count += ref_count;
+                PutOrIncrementRefCount::Shared(entry)
+            }
         }
     }
 
@@ -578,10 +577,7 @@ impl SourceMapStore {
         let entry = &self.entries.values()[index];
 
         let script_id_decoded = SourceId(script_id.get());
-        // bun.handleOom(expr) — Rust aborts on OOM by default; just unwrap the inner Result.
-        let vlq_bytes = entry
-            .render_mappings(script_id_decoded.kind())
-            .expect("OOM");
+        let vlq_bytes = entry.render_mappings(script_id_decoded.kind());
         // PERF: `render_mappings` returns `Vec<u8>` (global alloc); could
         // use an arena.
 

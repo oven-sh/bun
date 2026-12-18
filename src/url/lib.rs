@@ -596,6 +596,10 @@ impl<'a> URL<'a> {
         };
         // `whatwg::URL::hostname` is the host with its port.
         let mut host_with_path = url.hostname().to_owned_slice();
+        if host_with_path.is_empty() {
+            // `file://localhost`, `s3://<space>`: a host as written, none as `new URL()` reads it.
+            return None;
+        }
         let pathname = url.pathname();
         let path = pathname.to_utf8();
         host_with_path.extend_from_slice(strings::without_suffix_comptime(path.slice(), b"/"));
@@ -1102,9 +1106,7 @@ impl<'a> QueryStringMap<'a> {
         &self.slice[ptr.offset as usize..ptr.offset as usize + ptr.length as usize]
     }
 
-    pub fn init_with_scanner(
-        mut scanner: CombinedScanner<'_>,
-    ) -> Result<Option<Self>, bun_alloc::AllocError> {
+    pub fn init_with_scanner(mut scanner: CombinedScanner<'_>) -> Option<Self> {
         let mut list = ParamList::default();
 
         let mut estimated_str_len: usize = 0;
@@ -1134,7 +1136,7 @@ impl<'a> QueryStringMap<'a> {
         }
 
         if count == 0 {
-            return Ok(None);
+            return None;
         }
 
         list.reserve(count.min(MAX_QUERY_STRING_PARAMS));
@@ -1156,7 +1158,7 @@ impl<'a> QueryStringMap<'a> {
             name.length = u32::try_from(name_slice.len()).unwrap();
             name.offset = buf_writer_pos;
             buf.extend_from_slice(name_slice);
-            buf_writer_pos += u32::try_from(name_slice.len()).unwrap();
+            buf_writer_pos += name.length;
 
             let name_hash: u64 = wyhash(name_slice);
 
@@ -1250,13 +1252,13 @@ impl<'a> QueryStringMap<'a> {
         }
 
         let _ = nothing_needs_decoding;
-        Ok(Some(QueryStringMap {
+        Some(QueryStringMap {
             list,
             slice: Cow::Owned(buf),
-        }))
+        })
     }
 
-    pub fn init(query_string: &'a [u8]) -> Result<Option<Self>, bun_alloc::AllocError> {
+    pub fn init(query_string: &'a [u8]) -> Option<Self> {
         let mut list = ParamList::default();
 
         let mut scanner = Scanner::init(query_string);
@@ -1276,7 +1278,7 @@ impl<'a> QueryStringMap<'a> {
         }
 
         if count == 0 {
-            return Ok(None);
+            return None;
         }
 
         scanner = Scanner::init(query_string);
@@ -1301,10 +1303,10 @@ impl<'a> QueryStringMap<'a> {
                 });
             }
 
-            return Ok(Some(QueryStringMap {
+            return Some(QueryStringMap {
                 list,
                 slice: Cow::Borrowed(query_string),
-            }));
+            });
         }
 
         let mut buf: Vec<u8> = Vec::with_capacity(estimated_str_len);
@@ -1372,10 +1374,10 @@ impl<'a> QueryStringMap<'a> {
             });
         }
 
-        Ok(Some(QueryStringMap {
+        Some(QueryStringMap {
             list,
             slice: Cow::Owned(buf),
-        }))
+        })
     }
 }
 
@@ -1721,7 +1723,7 @@ pub struct Scanner<'a> {
 
 impl<'a> Scanner<'a> {
     pub(crate) fn init(query_string: &'a [u8]) -> Scanner<'a> {
-        if !query_string.is_empty() && query_string[0] == b'?' {
+        if query_string.first() == Some(&b'?') {
             return Scanner {
                 query_string,
                 i: 1,

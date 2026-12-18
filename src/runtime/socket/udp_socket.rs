@@ -76,7 +76,7 @@ extern "C" fn on_close(socket: &uws::udp::WithUser<UDPSocket>) {
     let this = socket.user();
     this.abort_handle.leave();
     this.poll_ref.disable();
-    this.this_value.with_mut(|r| r.downgrade());
+    this.this_value.downgrade();
     let _ = this.open.take().map(|open| open.socket.into_raw());
 }
 
@@ -113,7 +113,7 @@ extern "C" fn on_recv_error(
 extern "C" fn on_drain(socket: &uws::udp::WithUser<UDPSocket>) {
     let this = socket.user();
     let _context = this.enter_owners_context();
-    let Some(this_value) = this.this_value.get().try_get() else {
+    let Some(this_value) = this.this_value.try_get() else {
         return;
     };
     let Some(callback) = js::on_drain_get_cached(this_value) else {
@@ -156,7 +156,7 @@ fn scoped_address(address: &[u8], scope_id: u32) -> BunString {
 fn on_data(socket: &uws::udp::WithUser<UDPSocket>, packets: uws::udp::Packets<'_>) {
     let udp_socket = socket.user();
     let _context = udp_socket.enter_owners_context();
-    let Some(this_value) = udp_socket.this_value.get().try_get() else {
+    let Some(this_value) = udp_socket.this_value.try_get() else {
         return;
     };
     let Some(callback) = js::on_data_get_cached(this_value) else {
@@ -285,11 +285,11 @@ impl UDPSocketConfig {
         options: JSValue,
         this_value: JSValue,
     ) -> JsResult<Self> {
-        if options.is_empty_or_undefined_or_null() || !options.is_object() {
+        let Some(object) = options.get_object() else {
             return Err(global_this.throw_invalid_arguments(format_args!(
                 "Bun.udpSocket() expects an options object"
             )));
-        }
+        };
 
         let port: u16 = 'brk: {
             if let Some(value) = options.get_truthy(global_this, "port")? {
@@ -341,7 +341,7 @@ impl UDPSocketConfig {
             }
         };
 
-        let shared_fd = options
+        let shared_fd = object
             .fast_get(global_this, bun_jsc::BuiltinName::sharedFd)?
             .is_some_and(|v| v.to_boolean());
 
@@ -458,7 +458,7 @@ pub(crate) struct UDPSocket {
     // Read-only back-reference to the owning JS global; the VM/global strictly
     // outlives every socket it creates.
     pub global_this: BackRef<JSGlobalObject>,
-    pub this_value: JsCell<JsRef>,
+    pub this_value: JsRef,
 
     pub poll_ref: JsKeepAlive,
     connect_info: Cell<Option<ConnectInfo>>,
@@ -496,7 +496,7 @@ impl UDPSocket {
             open: JsCell::new(None),
             config: JsCell::new(UDPSocketConfig::default()),
             global_this: BackRef::new(cx.global()),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             poll_ref: JsKeepAlive::default(),
             connect_info: Cell::new(None),
             abort_handle: bun_jsc::AbortHandle::for_owner::<UDPSocket>(),
@@ -509,8 +509,6 @@ impl UDPSocket {
 
         this.config
             .set(UDPSocketConfig::from_js(cx.global(), options, js_value)?);
-
-        let mut err: c_int = 0;
 
         let config = this.config.get();
         let hostname_z = config.hostname.to_owned_slice_z();
@@ -573,49 +571,64 @@ impl UDPSocket {
                 on_close,
                 on_recv_error,
                 host_or_fd,
-                &mut err,
                 this_ptr,
             )
         };
-        drop(hostname_z);
-        let Some(socket) = created else {
-            if err == 0 && config.fd.is_some() {
-                err = libc::EINVAL;
-            }
-            if err != 0 {
-                let code: &'static str = SystemErrno::init(err as i64)
-                    .map(Into::into)
-                    .unwrap_or("UNKNOWN");
-                // Adopting a descriptor has no meaningful address: Node throws a
-                // bare `open <code>` ErrnoException there, and `bind <code> <host>`
-                // with `.address` for hostname binds.
-                let is_fd = config.fd.is_some();
-                let syscall: &'static str = if is_fd { "open" } else { "bind" };
-                let message = if is_fd {
-                    BunString::create_format(format_args!("{} {}", syscall, code))
-                } else {
-                    BunString::create_format(format_args!(
-                        "{} {} {}",
-                        syscall, code, config.hostname
-                    ))
-                };
-                let sys_err = SystemError {
-                    errno: if is_fd { -err } else { err },
-                    code: BunString::static_(code),
-                    message,
-                    syscall: BunString::static_(syscall),
-                    ..Default::default()
-                };
-                let error_value = sys_err.to_error_instance(cx.global());
-                if !is_fd {
-                    error_value.put(cx.global(), b"address", config.hostname.to_js(cx.global())?);
+        let socket = match created {
+            Ok(socket) => socket,
+            Err(failure) => {
+                if let Some(dns_error) = crate::dns_jsc::answer_jsc::getaddrinfo_error(
+                    failure.dns_error,
+                    hostname_z.as_bytes(),
+                ) {
+                    return Err(cx
+                        .global()
+                        .throw_value(dns_error.to_error_instance(cx.global())));
+                }
+                let mut err = failure.error;
+                if err == 0 && config.fd.is_some() {
+                    err = libc::EINVAL;
+                }
+                if err != 0 {
+                    let code: &'static str = SystemErrno::init(err as i64)
+                        .map(Into::into)
+                        .unwrap_or("UNKNOWN");
+                    // Adopting a descriptor has no meaningful address: Node throws a
+                    // bare `open <code>` ErrnoException there, and `bind <code> <host>`
+                    // with `.address` for hostname binds.
+                    let is_fd = config.fd.is_some();
+                    let syscall: &'static str = if is_fd { "open" } else { "bind" };
+                    let message = if is_fd {
+                        BunString::create_format(format_args!("{} {}", syscall, code))
+                    } else {
+                        BunString::create_format(format_args!(
+                            "{} {} {}",
+                            syscall, code, config.hostname
+                        ))
+                    };
+                    let sys_err = SystemError {
+                        errno: if is_fd { -err } else { err },
+                        code: BunString::static_(code),
+                        message,
+                        syscall: BunString::static_(syscall),
+                        ..Default::default()
+                    };
+                    let error_value = sys_err.to_error_instance(cx.global());
+                    if !is_fd {
+                        error_value.put(
+                            cx.global(),
+                            b"address",
+                            config.hostname.to_js(cx.global())?,
+                        );
+                    }
+
+                    return Err(cx.global().throw_value(error_value));
                 }
 
-                return Err(cx.global().throw_value(error_value));
+                return Err(cx.global().throw(format_args!("Failed to bind socket")));
             }
-
-            return Err(cx.global().throw(format_args!("Failed to bind socket")));
         };
+        drop(hostname_z);
 
         // Register this socket's live descriptor (adopted or freshly created)
         // so a later adoption of the same number fails with EEXIST; a wrap
@@ -667,7 +680,7 @@ impl UDPSocket {
 
     pub(crate) fn call_error_handler(&self, this_value_: JSValue, err: JSValue) {
         let this_value = if this_value_.is_empty() {
-            match self.this_value.get().try_get() {
+            match self.this_value.try_get() {
                 Some(v) => v,
                 None => return,
             }
@@ -1519,7 +1532,7 @@ pub(crate) fn connect(
     }
     this.connect_info.set(Some(ConnectInfo { port }));
 
-    if let Some(this_value) = this.this_value.get().try_get() {
+    if let Some(this_value) = this.this_value.try_get() {
         js::address_set_cached(this_value, global_this, JSValue::ZERO);
         js::remote_address_set_cached(this_value, global_this, JSValue::ZERO);
     }

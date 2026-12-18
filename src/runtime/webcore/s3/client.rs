@@ -1,7 +1,6 @@
-use std::io::Write as _;
-
-use bun_collections::{ByteVecExt, VecExt};
+use bun_collections::VecExt;
 use bun_core::MutableString;
+use bun_core::fmt::PushFmt as _;
 use bun_jsc::{GlobalRef, JSValue, JsResult};
 use bun_ptr::RefPtr;
 
@@ -43,7 +42,7 @@ use crate::webcore::ByteStream;
 use crate::webcore::ReadableStream;
 use crate::webcore::readable_stream::Source as ReadableStreamSource;
 use crate::webcore::readable_stream::Strong as ReadableStreamStrong;
-use crate::webcore::s3::multipart::{NetworkSink, NetworkSinkWrapperRef, Owed, Target};
+use crate::webcore::s3::multipart::{NetworkSink, Owed, Target};
 use crate::webcore::sink::{JSSink, ReadableSinkController};
 use crate::webcore::streams::{SourceHandle, StreamResult, Writable};
 use bun_jsc::bindgen::{JsLocal, JsScope};
@@ -111,16 +110,12 @@ pub(crate) fn download_slice(
             if size_ > 0 {
                 end -= 1;
             }
-            let mut v = Vec::new();
-            write!(&mut v, "bytes={}-{}", offset, end).expect("infallible: in-memory write");
-            break 'brk Some(v);
+            break 'brk Some(format!("bytes={}-{}", offset, end).into_bytes());
         }
         if offset == 0 {
             break 'brk None;
         }
-        let mut v = Vec::new();
-        write!(&mut v, "bytes={}-", offset).expect("infallible: in-memory write");
-        Some(v)
+        Some(format!("bytes={}-", offset).into_bytes())
     };
 
     s3_simple_request::execute_simple_s3_request(
@@ -161,6 +156,14 @@ pub(crate) fn delete(
     )
 }
 
+fn encode_query_value(value: &[u8]) -> Vec<u8> {
+    let mut buffer = vec![0u8; value.len() * 3];
+    let encoded = encode_uri_component::<true>(value, &mut buffer);
+    let len = encoded.expect("a byte takes at most three").len();
+    buffer.truncate(len);
+    buffer
+}
+
 #[inline(never)]
 pub(crate) fn list_objects(
     this: &S3Credentials,
@@ -174,26 +177,20 @@ pub(crate) fn list_objects(
     let _ = search_params.append_slice(b"?"); // OOM/capacity: fire-and-forget
 
     if let Some(continuation_token) = list_options.continuation_token.as_ref().map(|s| s.slice()) {
-        let mut buff = vec![0u8; continuation_token.len() * 3];
-        let encoded =
-            encode_uri_component::<true>(continuation_token, &mut buff).expect("unreachable");
-        // OOM/capacity: fire-and-forget
-        let _ = search_params.append_fmt(format_args!(
+        let encoded = &encode_query_value(continuation_token);
+        search_params.push_fmt(format_args!(
             "continuation-token={}",
             bstr::BStr::new(encoded)
         ));
     }
 
     if let Some(delimiter) = list_options.delimiter.as_ref().map(|s| s.slice()) {
-        let mut buff = vec![0u8; delimiter.len() * 3];
-        let encoded = encode_uri_component::<true>(delimiter, &mut buff).expect("unreachable");
+        let encoded = &encode_query_value(delimiter);
 
         if list_options.continuation_token.is_some() {
-            let _ =
-                search_params.append_fmt(format_args!("&delimiter={}", bstr::BStr::new(encoded))); // OOM/capacity: fire-and-forget
+            search_params.push_fmt(format_args!("&delimiter={}", bstr::BStr::new(encoded)));
         } else {
-            let _ =
-                search_params.append_fmt(format_args!("delimiter={}", bstr::BStr::new(encoded))); // OOM/capacity: fire-and-forget
+            search_params.push_fmt(format_args!("delimiter={}", bstr::BStr::new(encoded)));
         }
     }
 
@@ -210,9 +207,9 @@ pub(crate) fn list_objects(
             || list_options.delimiter.is_some()
             || list_options.encoding_type.is_some()
         {
-            let _ = search_params.append_fmt(format_args!("&fetch-owner={}", fetch_owner)); // OOM/capacity: fire-and-forget
+            search_params.push_fmt(format_args!("&fetch-owner={}", fetch_owner));
         } else {
-            let _ = search_params.append_fmt(format_args!("fetch-owner={}", fetch_owner)); // OOM/capacity: fire-and-forget
+            search_params.push_fmt(format_args!("fetch-owner={}", fetch_owner));
         }
     }
 
@@ -227,19 +224,17 @@ pub(crate) fn list_objects(
     }
 
     if let Some(max_keys) = list_options.max_keys {
-        let _ = search_params.append_fmt(format_args!("&max-keys={}", max_keys)); // OOM/capacity: fire-and-forget
+        search_params.push_fmt(format_args!("&max-keys={}", max_keys));
     }
 
     if let Some(prefix) = list_options.prefix.as_ref().map(|s| s.slice()) {
-        let mut buff = vec![0u8; prefix.len() * 3];
-        let encoded = encode_uri_component::<true>(prefix, &mut buff).expect("unreachable");
-        let _ = search_params.append_fmt(format_args!("&prefix={}", bstr::BStr::new(encoded))); // OOM/capacity: fire-and-forget
+        let encoded = &encode_query_value(prefix);
+        search_params.push_fmt(format_args!("&prefix={}", bstr::BStr::new(encoded)));
     }
 
     if let Some(start_after) = list_options.start_after.as_ref().map(|s| s.slice()) {
-        let mut buff = vec![0u8; start_after.len() * 3];
-        let encoded = encode_uri_component::<true>(start_after, &mut buff).expect("unreachable");
-        let _ = search_params.append_fmt(format_args!("&start-after={}", bstr::BStr::new(encoded))); // OOM/capacity: fire-and-forget
+        let encoded = &encode_query_value(start_after);
+        search_params.push_fmt(format_args!("&start-after={}", bstr::BStr::new(encoded)));
     }
 
     let result = match this.sign_request::<true>(
@@ -262,7 +257,7 @@ pub(crate) fn list_objects(
         Err(sign_err) => {
             drop(search_params);
 
-            let error_code_and_message = Error::get_sign_error_code_and_message(sign_err.into());
+            let error_code_and_message = error_jsc::sign_error_code_and_message(sign_err.into());
             return callback(S3ListObjectsResult::Failure(Error::S3Error {
                 code: error_code_and_message.code,
                 message: error_code_and_message.message,
@@ -333,6 +328,13 @@ pub(crate) fn writable_stream(
     request_payer: bool,
 ) -> JsResult<JSValue> {
     bun_removable_features::removable_definition!(S3Client, writable_stream);
+    if credentials.endpoint_is_refused() {
+        // A writer loses a failure that comes while nothing waits for it, so this one is thrown now.
+        return Err(throw_sign_error(
+            bun_s3_signing::Error::EndpointHasNoHost,
+            cx.global(),
+        ));
+    }
     let target = Target {
         credentials,
         path: path.into(),
@@ -344,7 +346,7 @@ pub(crate) fn writable_stream(
         storage_class,
         request_payer,
     };
-    let sink = NetworkSinkWrapperRef(NetworkSink::new(cx, target, options, Owed::Nothing));
+    let sink = NetworkSink::new(cx, target, options, Owed::Nothing);
     Ok(JSSink::<NetworkSink>::create_object(
         cx.global(),
         sink,
@@ -388,21 +390,21 @@ pub(crate) fn upload_stream(
     proxy: Option<&[u8]>,
     request_payer: bool,
     callback: Option<Box<dyn FnOnce(S3UploadResult<'_>)>>,
-) -> JsResult<JSValue> {
+) -> JSValue {
     bun_removable_features::removable_definition!(S3Client, upload_stream);
     if readable_stream.is_disturbed(cx.global()) {
-        return Ok(bun_jsc::JSPromise::rejected_promise(
+        return bun_jsc::JSPromise::rejected_promise(
             cx.global(),
             cx.global()
                 .create_error_instance(format_args!("ReadableStream is already disturbed")),
         )
-        .to_js());
+        .to_js();
     }
     if let ReadableStreamSource::Bytes(stream) = readable_stream.source().get()
         && let Some(err) = stream.take_pending_error()
     {
         let js_err = err.to_js(cx.global());
-        return Ok(bun_jsc::JSPromise::rejected_promise(cx.global(), js_err).to_js());
+        return bun_jsc::JSPromise::rejected_promise(cx.global(), js_err).to_js();
     }
 
     let target = Target {
@@ -441,7 +443,7 @@ pub(crate) fn upload_stream(
             if let Some(err) = byte_stream.take_pending_error() {
                 byte_stream.detach_sink(Some(&err));
                 sink.on_pump_rejected(err.to_js(cx.global()));
-                return Ok(end_promise_value);
+                return end_promise_value;
             }
 
             let buffered = StreamResult::Owned(byte_stream.take_buffer());
@@ -458,20 +460,23 @@ pub(crate) fn upload_stream(
                 // Wake the producer after the older bytes are in the sink.
                 byte_stream.signal_drained();
             }
-            return Ok(end_promise_value);
+            return end_promise_value;
         }
         // sink already attached: fall through to the JS pump.
     }
 
-    // The controller cell is installed into `sink.source` by `assign_to_stream`.
+    // SAFETY: the ref in `sink` lives until the pump settles, and `self_ref` until the upload finishes.
+    // Both events detach `source`.
+    let controller = unsafe { ReadableSinkController::create(cx.global(), sink.as_non_null()) };
     let pump = ReadableSinkController::assign_to_stream(
         cx.global(),
         readable_stream.value(),
-        sink.as_non_null(),
+        controller,
+        &sink.source,
     );
     if let Some(err) = pump.to_error() {
         sink.on_pump_rejected(err);
-        return Ok(end_promise_value);
+        return end_promise_value;
     }
     let Some(promise) = pump.as_any_promise() else {
         if pump.is_termination_exception() {
@@ -481,7 +486,7 @@ pub(crate) fn upload_stream(
             sink.finish_input();
             sink.on_pump_done();
         }
-        return Ok(end_promise_value);
+        return end_promise_value;
     };
     match promise.status() {
         // The ref rides a cell the reaction owns: a pump that never settles releases it when the promise is collected.
@@ -497,7 +502,7 @@ pub(crate) fn upload_stream(
             sink.on_pump_rejected(promise.result(cx.global().vm()));
         }
     }
-    Ok(end_promise_value)
+    end_promise_value
 }
 
 /// download a file from s3 chunk by chunk aka streaming (used on readableStream)
@@ -520,16 +525,12 @@ fn download_stream(
             if size_ > 0 {
                 end -= 1;
             }
-            let mut v = Vec::new();
-            write!(&mut v, "bytes={}-{}", offset, end).expect("infallible: in-memory write");
-            break 'brk Some(v);
+            break 'brk Some(format!("bytes={}-{}", offset, end).into_bytes());
         }
         if offset == 0 {
             break 'brk None;
         }
-        let mut v = Vec::new();
-        write!(&mut v, "bytes={}-", offset).expect("infallible: in-memory write");
-        Some(v)
+        Some(format!("bytes={}-", offset).into_bytes())
     };
 
     let result = match this.sign_request::<false>(
@@ -551,7 +552,7 @@ fn download_stream(
         Ok(r) => r,
         Err(sign_err) => {
             drop(range);
-            let error_code_and_message = Error::get_sign_error_code_and_message(sign_err.into());
+            let error_code_and_message = error_jsc::sign_error_code_and_message(sign_err.into());
             return wrapper.on_error(&Error::S3Error {
                 code: error_code_and_message.code,
                 message: error_code_and_message.message,

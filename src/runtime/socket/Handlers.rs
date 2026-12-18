@@ -271,10 +271,8 @@ impl Handlers {
             if matches!(listener.listener.get(), ListenerType::None) {
                 listener.abort_handle.leave();
                 listener.poll_ref.unref(bun_io::js_vm_ctx());
-                listener.this_value.with_mut(|r| r.downgrade());
-                listener
-                    .strong_data
-                    .with_mut(|s| s.clear_without_deallocation());
+                listener.this_value.downgrade();
+                listener.strong_data.clear_without_deallocation();
             }
         }
         false
@@ -608,11 +606,10 @@ impl SocketConfig {
         } else if let Some(unix) = generated.unix_ {
             result.hostname_or_unix = unix.into_utf8();
             let slice = result.hostname_or_unix.slice();
-            if slice.starts_with(b"file://")
-                || slice.starts_with(b"unix://")
-                || slice.starts_with(b"sock://")
+            if let Some((b"file://" | b"unix://" | b"sock://", rest)) =
+                slice.split_first_chunk::<7>()
             {
-                let without_prefix = slice[7..].to_vec();
+                let without_prefix = rest.to_vec();
                 result.hostname_or_unix = Utf8Bytes::Owned(without_prefix);
             }
         } else if let Some(hostname) = generated.hostname {

@@ -101,6 +101,6 @@ describe.concurrent("BUN_JSC_useAOTPerfMap", () => {
   test.if(isLinux)("without it no map is written and the code stays file-backed", async () => {
     const { path, maps } = await ran({});
     expect(() => readFileSync(path)).toThrow();
-    expect(maps.split("\n").filter(line => / r-xp \S+ \S+ 0\s*$/.test(line))).toEqual([]);
+    expect(maps.split("\n").filter(line => / r-xp \S+ \S+ 0\s*$| r-xs .*\/dev\/zero/.test(line))).toEqual([]);
   });
 });

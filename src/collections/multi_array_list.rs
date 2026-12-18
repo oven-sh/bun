@@ -74,7 +74,19 @@ macro_rules! multi_array_columns {
         }
     ) => {
         $crate::multi_array_columns! {
-            @emit $vis $trait [] [] $elem { $( $field : $ty, )* }
+            @emit $vis $trait [] [] $elem { $( $field : $ty, [$ty], ::core::convert::identity, ::core::convert::identity; )* }
+        }
+    };
+    // Non-generic form, whose columns are indexed by an `Id`.
+    (
+        $vis:vis trait $trait:ident for $elem:ty, by $id:ty {
+            $( $field:ident : $ty:ty ),* $(,)?
+        }
+    ) => {
+        $crate::multi_array_columns! {
+            @emit $vis $trait [] [] $elem {
+                $( $field : $ty, $crate::IdSlice<$id, $ty>, $crate::IdSlice::new, $crate::IdSlice::new_mut; )*
+            }
         }
     };
     // Lifetime-only generic form: `['a]` / `['a, 'b]`.
@@ -84,21 +96,23 @@ macro_rules! multi_array_columns {
         }
     ) => {
         $crate::multi_array_columns! {
-            @emit $vis $trait [$($lt),+] [$($lt),+] $elem { $( $field : $ty, )* }
+            @emit $vis $trait [$($lt),+] [$($lt),+] $elem { $( $field : $ty, [$ty], ::core::convert::identity, ::core::convert::identity; )* }
         }
     };
-    // Single bounded type-parameter form: `[T: Bound + ...]`.
+    // Single bounded type-parameter form, whose columns are indexed by an `Id`.
     (
-        $vis:vis trait $trait:ident [ $param:ident : $($bound:tt)+ ] for $elem:ty {
+        $vis:vis trait $trait:ident [ $param:ident : $($bound:tt)+ ] for $elem:ty, by $id:ty {
             $( $field:ident : $ty:ty ),* $(,)?
         }
     ) => {
         $crate::multi_array_columns! {
-            @emit $vis $trait [$param: $($bound)+] [$param] $elem { $( $field : $ty, )* }
+            @emit $vis $trait [$param: $($bound)+] [$param] $elem {
+                $( $field : $ty, $crate::IdSlice<$id, $ty>, $crate::IdSlice::new, $crate::IdSlice::new_mut; )*
+            }
         }
     };
     (@emit $vis:vis $trait:ident [$($decl:tt)*] [$($use:tt)*] $elem:ty {
-        $( $field:ident : $ty:ty, )*
+        $( $field:ident : $ty:ty, $column:ty, $view:path, $view_mut:path; )*
     }) => {
         $crate::__mal_paste! {
             /// Simultaneous `&mut` view of every column. Returned by
@@ -110,47 +124,21 @@ macro_rules! multi_array_columns {
             /// per-site `unsafe { &mut * }` pattern.
             #[allow(non_snake_case)]
             $vis struct [<$trait Mut>] <'__mal, $($decl)*> {
-                $( pub $field: &'__mal mut [$ty], )*
+                $( pub $field: &'__mal mut $column, )*
                 #[doc(hidden)]
                 pub __mal: ::core::marker::PhantomData<&'__mal mut $elem>,
             }
 
-            /// Raw `*mut [T]` view of every column. Returned by
-            /// [`split_raw`]($trait::split_raw). Unlike [`split_mut`], the
-            /// pointers are derived directly from the SoA buffer's raw `bytes`
-            /// base (root/SharedRW provenance) with **no `&mut` intermediate**,
-            /// so they remain valid under Stacked Borrows even when interleaved
-            /// with other column accessors on the same list — the use case
-            /// `split_mut` cannot serve. Dereferencing is the caller's
-            /// responsibility (per-site `unsafe`); columns are physically
-            /// disjoint by `COLUMN_OFFSET_PER_CAP`, so distinct-column derefs
-            /// never alias. Invalidated by any reallocation of the list.
-            #[allow(non_snake_case)]
-            $vis struct [<$trait Raw>] <$($decl)*> {
-                $( pub $field: *mut [$ty], )*
-                #[doc(hidden)]
-                pub __mal: ::core::marker::PhantomData<*mut $elem>,
-            }
-            #[allow(non_snake_case)]
-            impl <$($decl)*> ::core::marker::Copy for [<$trait Raw>] <$($use)*> {}
-            #[allow(non_snake_case)]
-            impl <$($decl)*> ::core::clone::Clone for [<$trait Raw>] <$($use)*> {
-                #[inline] fn clone(&self) -> Self { *self }
-            }
-
             #[allow(non_snake_case)]
             $vis trait $trait <$($decl)*> {
-                $( $crate::__mal_column_sig!($field : $ty); )*
+                $( $crate::__mal_column_sig!($field : $column); )*
                 /// Split-borrow every column at once.
                 fn split_mut(&mut self) -> [<$trait Mut>]<'_, $($use)*>;
-                /// Raw column pointers (root provenance, no `&mut` intermediate).
-                fn split_raw(&self) -> [<$trait Raw>]<$($use)*>;
             }
             #[allow(non_snake_case)]
             impl <$($decl)*> $trait <$($use)*> for $crate::MultiArrayList<$elem> {
-                $( $crate::__mal_column_impl!($elem, $field : $ty); )*
-                $crate::__mal_split_mut_impl!([<$trait Mut>] [$($use)*] { $( $field : $ty, )* });
-                $crate::__mal_split_raw_impl!([<$trait Raw>] [$($use)*] { $( $field : $ty, )* });
+                $( $crate::__mal_column_impl!($elem, $field : $ty, $column, $view, $view_mut); )*
+                $crate::__mal_split_mut_impl!([<$trait Mut>] [$($use)*] { $( $field : $ty, $view_mut; )* });
             }
         }
     };
@@ -159,10 +147,10 @@ macro_rules! multi_array_columns {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __mal_column_sig {
-    ($field:ident : $ty:ty) => {
+    ($field:ident : $column:ty) => {
         $crate::__mal_paste! {
-            fn [<items_ $field>](&self) -> &[$ty];
-            fn [<items_ $field _mut>](&mut self) -> &mut [$ty];
+            fn [<items_ $field>](&self) -> &$column;
+            fn [<items_ $field _mut>](&mut self) -> &mut $column;
         }
     };
 }
@@ -170,7 +158,7 @@ macro_rules! __mal_column_sig {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __mal_split_mut_impl {
-    ($struct:ident [$($use:tt)*] { $( $field:ident : $ty:ty, )* }) => {
+    ($struct:ident [$($use:tt)*] { $( $field:ident : $ty:ty, $view_mut:path; )* }) => {
         #[inline]
         fn split_mut(&mut self) -> $struct<'_, $($use)*> {
             let __len = self.len();
@@ -181,10 +169,10 @@ macro_rules! __mal_split_mut_impl {
             // one `&mut [F]` per column simultaneously cannot alias.
             unsafe {
                 $struct {
-                    $( $field: ::core::slice::from_raw_parts_mut(
+                    $( $field: $view_mut(::core::slice::from_raw_parts_mut(
                         self.items_raw::<{ ::core::stringify!($field) }, $ty>(),
                         __len,
-                    ), )*
+                    )), )*
                     __mal: ::core::marker::PhantomData,
                 }
             }
@@ -194,36 +182,18 @@ macro_rules! __mal_split_mut_impl {
 
 #[doc(hidden)]
 #[macro_export]
-macro_rules! __mal_split_raw_impl {
-    ($struct:ident [$($use:tt)*] { $( $field:ident : $ty:ty, )* }) => {
-        #[inline]
-        fn split_raw(&self) -> $struct<$($use)*> {
-            let __len = self.len();
-            $struct {
-                $( $field: ::core::ptr::slice_from_raw_parts_mut(
-                    self.items_raw::<{ ::core::stringify!($field) }, $ty>(),
-                    __len,
-                ), )*
-                __mal: ::core::marker::PhantomData,
-            }
-        }
-    };
-}
-
-#[doc(hidden)]
-#[macro_export]
 macro_rules! __mal_column_impl {
-    ($elem:ty, $field:ident : $ty:ty) => {
+    ($elem:ty, $field:ident : $ty:ty, $column:ty, $view:path, $view_mut:path) => {
         $crate::__mal_paste! {
             #[inline]
-            fn [<items_ $field>](&self) -> &[$ty] {
+            fn [<items_ $field>](&self) -> &$column {
                 // `dead_code` cannot follow a column found by name; this use of `$field` it can.
                 let _ = ::core::mem::offset_of!($elem, $field);
-                self.items::<{ ::core::stringify!($field) }, $ty>()
+                $view(self.items::<{ ::core::stringify!($field) }, $ty>())
             }
             #[inline]
-            fn [<items_ $field _mut>](&mut self) -> &mut [$ty] {
-                self.items_mut::<{ ::core::stringify!($field) }, $ty>()
+            fn [<items_ $field _mut>](&mut self) -> &mut $column {
+                $view_mut(self.items_mut::<{ ::core::stringify!($field) }, $ty>())
             }
         }
     };

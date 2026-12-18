@@ -65,7 +65,7 @@ mod connection {
 }
 
 // R-2 (host-fn re-entrancy): every JS-exposed method takes `&self`; per-field
-// interior mutability via `Cell` (Copy) / `JsCell` (non-Copy).
+// interior mutability via `Cell` / `JsCell`.
 /// `NodeHTTPResponse`, declared in `NodeHTTPResponse.bind.ts`.
 #[derive(bun_ptr::RefCounted)]
 pub(crate) struct NodeHTTPResponse {
@@ -89,7 +89,7 @@ pub(crate) struct NodeHTTPResponse {
     /// body. Moved off the connection's single per-parse buffer the moment the
     /// body finishes (still inside the parser), because a pipelined request's
     /// parse would otherwise overwrite it before this request's JS reads it.
-    pub(crate) request_trailers: JsCell<Vec<u8>>,
+    pub(crate) request_trailers: Cell<Vec<u8>>,
     /// The JS wrapper. The server socket roots it for as long as `get_this_value()` returns it.
     this_value: Cell<JSValue>,
     /// node:http: this request's header section captured at dispatch as
@@ -97,7 +97,7 @@ pub(crate) struct NodeHTTPResponse {
     /// req.headers materialize lazily instead of paying 2N JSStrings + a
     /// JSArray on every request. headersObject reads it and leaves it in
     /// place; takeRawHeaders empties it.
-    raw_request_headers: JsCell<CapturedHeaders>,
+    raw_request_headers: Cell<CapturedHeaders>,
     pub(crate) bytes_written: Cell<usize>,
 
     /// Number of bytes at the end of `pending_pinned_write_owner` that the socket has not accepted yet.
@@ -106,7 +106,7 @@ pub(crate) struct NodeHTTPResponse {
     /// `Utf8WithString` (holds the WTFStringImpl ref) or a `Buffer`
     /// view. The cached `pendingWriteBuffer` slot GC-roots the JS cell; for
     /// buffers the underlying ArrayBuffer is additionally `pin()`ed.
-    pending_pinned_write_owner: JsCell<crate::node::StringOrBuffer<'static>>,
+    pending_pinned_write_owner: Cell<crate::node::StringOrBuffer<'static>>,
 
     /// Held while the deferred flush is registered.
     auto_flush_ref: Cell<Option<RefPtr<Self>>>,
@@ -1041,20 +1041,9 @@ impl NodeHTTPResponse {
             return None;
         };
         let (status_code, auto_header_bits, keep_alive_timeout_secs) = (
-            status_code.to_js(),
-            auto_header_bits.to_js(),
-            keep_alive_timeout_secs.to_js(),
-        );
-        if !status_code.is_int32()
-            || !auto_header_bits.is_int32()
-            || !keep_alive_timeout_secs.is_int32()
-        {
-            return None;
-        }
-        let (status_code, auto_header_bits, keep_alive_timeout_secs) = (
-            status_code.as_int32(),
-            auto_header_bits.as_int32(),
-            keep_alive_timeout_secs.as_int32(),
+            status_code.as_int32()?,
+            auto_header_bits.as_int32()?,
+            keep_alive_timeout_secs.as_int32()?,
         );
         if !(100..=999).contains(&status_code)
             || auto_header_bits < 0
@@ -1154,7 +1143,7 @@ fn strict_content_length_as_given(length: JsLocal<'_>) -> Option<Option<f64>> {
     if length.is_undefined() {
         Some(None)
     } else {
-        length.is_number().then(|| Some(length.as_number()))
+        length.get_number().map(Some)
     }
 }
 
@@ -2040,7 +2029,7 @@ impl NodeHTTPResponse {
         if self.pending_pinned_write_len.take() > 0 {
             let owner = (self.pending_pinned_write_owner).replace(StringOrBuffer::EMPTY);
             if let StringOrBuffer::Buffer(bytes) = &owner {
-                bytes.buffer.unpin();
+                bytes.unpin();
             }
             drop(owner);
             let this_value = if js_this.is_empty() {
@@ -2323,10 +2312,6 @@ impl NodeHTTPResponse {
     ) -> JsResult<JSValue> {
         let len = chunk.len();
         let bytes = match chunk.buffer_value {
-            // A view without an ArrayBuffer has nothing to pin, so `transfer()` would take the bytes.
-            Some(buffer) if !buffer.materialize_array_buffer_view_buffer() => {
-                return Err(global_object.throw_out_of_memory());
-            }
             Some(buffer) => StringOrBuffer::buffer_from_js(global_object, buffer, Flavor::Async)?,
             None => chunk.bytes,
         };
@@ -2438,7 +2423,7 @@ impl NodeHTTPResponse {
                 let remaining = tail.len() as c_uint;
                 debug_assert!(!is_pinned || matches!(string_or_buffer, StringOrBuffer::Buffer(_)));
                 if let StringOrBuffer::Buffer(bytes) = &mut string_or_buffer {
-                    bytes.buffer.pinned = is_pinned;
+                    bytes.pinned = is_pinned;
                 }
                 // `string_or_buffer` owns the bytes (WTFStringImpl ref /
                 // borrowed ArrayBuffer / encoded Vec); move it so it
@@ -2702,7 +2687,7 @@ impl NodeHTTPResponse {
         cx: &mut JsScope<'a>,
         headers: JsLocal<'a>,
     ) -> bun_jsc::bindgen::Result<'a, JsLocal<'a>> {
-        let captured = self.raw_request_headers.replace(CapturedHeaders::default());
+        let captured = self.raw_request_headers.take();
         if captured.is_empty() {
             return Ok(JsLocal::UNDEFINED);
         }
@@ -2715,7 +2700,7 @@ impl NodeHTTPResponse {
         &self,
         cx: &mut JsScope<'a>,
     ) -> bun_jsc::bindgen::Result<'a, JsLocal<'a>> {
-        let captured = self.raw_request_headers.replace(CapturedHeaders::default());
+        let captured = self.raw_request_headers.take();
         if captured.is_empty() {
             return Ok(JsLocal::UNDEFINED);
         }
@@ -2830,11 +2815,8 @@ fn expects_continue(value: &[u8]) -> bool {
 /// The bytes for `raw_request_headers`, and what the dispatcher asks of them.
 fn capture_headers(request: &bun_http1::request::Request<'_>) -> (CapturedHeaders, Dispatch) {
     let mut bits = Dispatch::empty();
-    if request.has_in_connection_or_proxy_connection(b"close") || request.ends_connection() {
+    if request.asks_to_close() || request.ends_connection() {
         bits |= Dispatch::CONNECTION_CLOSE;
-    }
-    if request.has_in_connection_or_proxy_connection(b"upgrade") {
-        bits |= Dispatch::CONNECTION_UPGRADE;
     }
     let mut captured = CapturedHeaders::with_room_for(request.fields());
     for Field { name, value } in request.fields() {
@@ -2854,6 +2836,12 @@ fn capture_headers(request: &bun_http1::request::Request<'_>) -> (CapturedHeader
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
             bits |= Dispatch::HAS_TRANSFER_ENCODING;
         }
+    }
+    // Only read together with HAS_UPGRADE.
+    if bits.contains(Dispatch::HAS_UPGRADE)
+        && request.has_in_connection_or_proxy_connection(b"upgrade")
+    {
+        bits |= Dispatch::CONNECTION_UPGRADE;
     }
     (captured, bits)
 }
@@ -2917,12 +2905,12 @@ pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
         body_read_ref: jsc::Ref::default(),
         pending_ref: Cell::new(None),
         promise: Cell::new(None),
-        request_trailers: JsCell::new(Vec::new()),
+        request_trailers: Cell::new(Vec::new()),
         this_value: Cell::new(JSValue::ZERO),
-        raw_request_headers: JsCell::new(raw_request_headers),
+        raw_request_headers: Cell::new(raw_request_headers),
         bytes_written: Cell::new(0),
         pending_pinned_write_len: Cell::new(0),
-        pending_pinned_write_owner: JsCell::new(crate::node::StringOrBuffer::EMPTY),
+        pending_pinned_write_owner: Cell::new(crate::node::StringOrBuffer::EMPTY),
         auto_flush_ref: Cell::new(None),
         held: JsCell::new(None),
     });

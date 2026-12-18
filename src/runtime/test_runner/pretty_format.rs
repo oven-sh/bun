@@ -217,12 +217,10 @@ impl JestPrettyFormat {
                     }
 
                     fmt.format::<W, true>(tag, writer, this_value, global)?;
-                    if fmt.remaining_values.is_empty() {
+                    let Some(&next_value) = fmt.remaining_values.split_off_first() else {
                         break;
-                    }
-
-                    this_value = fmt.remaining_values[0];
-                    fmt.remaining_values = &fmt.remaining_values[1..];
+                    };
+                    this_value = next_value;
                 }
                 if level == MessageLevel::Error {
                     let _ = writer.write_all(pretty_fmt_const!(true, "<r>").as_bytes());
@@ -239,12 +237,10 @@ impl JestPrettyFormat {
                     }
 
                     fmt.format::<W, false>(tag, writer, this_value, global)?;
-                    if fmt.remaining_values.is_empty() {
+                    let Some(&next_value) = fmt.remaining_values.split_off_first() else {
                         break;
-                    }
-
-                    this_value = fmt.remaining_values[0];
-                    fmt.remaining_values = &fmt.remaining_values[1..];
+                    };
+                    this_value = next_value;
                 }
             }
 
@@ -273,7 +269,7 @@ pub(crate) mod visited {
     // `HashMap<JSValue, ()>` is a foreign type, so we cannot impl the foreign
     // `ObjectPoolType` trait on it directly (orphan rule). A `#[repr(transparent)]`
     // newtype with `Deref`/`DerefMut` keeps every call site (`.clear()`,
-    // `.get_or_put()`, `.remove()`, `mem::take`) unchanged.
+    // `.insert()`, `.remove()`, `mem::take`) unchanged.
     #[repr(transparent)]
     #[derive(Default)]
     pub(crate) struct Map(pub(crate) HashMap<JSValue, ()>);
@@ -1124,8 +1120,7 @@ impl<'a> Formatter<'a> {
                 self.map_node = ManuallyDrop::new(Some(node));
             }
 
-            let entry = self.map.get_or_put(value).expect("unreachable");
-            if entry.found_existing {
+            if self.map.insert(value, ()).is_some() {
                 writer.write_all(
                     pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r><cyan>[Circular]<r>").as_bytes(),
                 );
@@ -1846,9 +1841,11 @@ impl<'a> Formatter<'a> {
                                 Err(_) => b"",
                             }
                         };
-                        if out_buf.len() > 2 {
+                        if let [_, inner @ .., _] = out_buf
+                            && !inner.is_empty()
+                        {
                             // trim the quotes
-                            out_buf = &out_buf[1..out_buf.len() - 1];
+                            out_buf = inner;
                         }
 
                         writer.print(format_args!(
@@ -2078,10 +2075,7 @@ impl<'a> Formatter<'a> {
                             if let Some(children) = children_prop {
                                 let tag = Tag::get(children, this.global_this)?;
 
-                                let print_children =
-                                    matches!(tag.tag, Tag::String | Tag::JSX | Tag::Array);
-
-                                if print_children {
+                                'children: {
                                     'print_children: {
                                         match tag.tag {
                                             Tag::String => {
@@ -2171,7 +2165,7 @@ impl<'a> Formatter<'a> {
                                                 this.write_indent(writer.ctx)
                                                     .expect("unreachable");
                                             }
-                                            _ => unreachable!(),
+                                            _ => break 'children,
                                         }
 
                                         writer.write_all(b"</");
@@ -3706,10 +3700,9 @@ impl Formatter<'_> {
         let start = out.len();
         if value.is_empty_or_undefined_or_null() {
             out.extend_from_slice(if value.is_null() { b"null" } else { b"undefined" });
-        } else if value.is_boolean() {
-            out.extend_from_slice(if value.to_boolean() { b"true" } else { b"false" });
-        } else if value.is_number() {
-            let number = value.as_number();
+        } else if let Some(boolean) = value.get_boolean() {
+            out.extend_from_slice(if boolean { b"true" } else { b"false" });
+        } else if let Some(number) = value.get_number() {
             if number == 0.0 && number.is_sign_negative() {
                 out.push(b'-');
             }
@@ -4007,7 +4000,7 @@ impl Formatter<'_> {
         let function = member(global, collection, method)?;
         let max_width = self.max_width;
         let rest = if has_size && self.snapshot_format == SnapshotFormat::Vitest {
-            Some(member(global, collection, "size")?).filter(|size| size.is_number()).map(|size| size.as_number() - f64::from(max_width))
+            member(global, collection, "size")?.get_number().map(|size| size - f64::from(max_width))
         } else {
             None
         };
@@ -4092,7 +4085,7 @@ impl Formatter<'_> {
         let calls = member(global, member(global, mock_function, "mock")?, "calls")?;
         let length = member(global, calls, "length")?;
         // Vitest: `length !== 0`. Jest: `length > 0`.
-        let has_calls = if is_vitest { !length.is_number() || length.as_number() != 0.0 } else { to_number(global, length)? > 0.0 };
+        let has_calls = if is_vitest { length.get_number() != Some(0.0) } else { to_number(global, length)? > 0.0 };
         if !has_calls {
             return Ok(());
         }
@@ -4598,25 +4591,13 @@ impl JestPrettyFormat {
         if is_same_file || !utils.serializers_of_file.get().contains(&true) {
             return Ok(Some(serializers));
         }
-
-        let of_file = utils.serializers_of_file.replace(Vec::new());
-        let kept = JSValue::create_empty_array(global, 0)?;
-        let mut count = 0;
-        let mut iter = serializers.array_iterator(global)?;
-        for is_of_file in of_file {
-            let Some(serializer) = iter.next()? else { break };
-            if !is_of_file {
-                kept.put_index(global, count, serializer)?;
-                count += 1;
-            }
-        }
-        utils.serializers_of_file.set(vec![false; count as usize]);
-        if count == 0 {
-            js_ExpectMatcherUtils::snapshot_serializers_set_cached(utils_value, global, JSValue::ZERO);
-            return Ok(None);
-        }
-        js_ExpectMatcherUtils::snapshot_serializers_set_cached(utils_value, global, kept);
-        Ok(Some(kept))
+        expect::Expect::drop_registered_by_file(
+            global,
+            utils_value,
+            serializers,
+            &utils.serializers_of_file,
+            js_ExpectMatcherUtils::snapshot_serializers_set_cached,
+        )
     }
 
     pub(crate) fn printer(

@@ -14,7 +14,7 @@ use core::mem;
 use crate::webcore::Blob;
 use crate::webcore::BlobExt as _;
 use crate::webcore::blob::store as blob_store;
-use crate::webcore::blob::{ReadBytesHandler, ReadBytesResult};
+use crate::webcore::blob::{ReadBytesHandler, ReadBytesResult, part_of_file};
 use crate::webcore::node_types::PathOrFileDescriptor;
 use bun_core::ZBox;
 use bun_core::base64;
@@ -70,7 +70,7 @@ pub(crate) struct Image {
     /// Strong→wrapper→sourceJS-slot chain is what keeps the borrowed ArrayBuffer
     /// alive across the WorkPool roundtrip; switching to weak when idle lets GC
     /// collect the wrapper.
-    pub(crate) this_ref: JsCell<JsRef>,
+    pub(crate) this_ref: JsRef,
     pending_tasks: Cell<u32>,
 }
 
@@ -83,7 +83,7 @@ impl Default for Image {
             auto_orient: true,
             last_width: Cell::new(-1),
             last_height: Cell::new(-1),
-            this_ref: JsCell::new(JsRef::empty()),
+            this_ref: JsRef::empty(),
             pending_tasks: Cell::new(0),
         }
     }
@@ -120,10 +120,8 @@ pub(crate) enum Source {
 
 // Image-specific (pins typed-array storage for the off-thread pipeline); no `bun_jsc` wrapper.
 unsafe extern "C" {
-    /// 0 = detached/null, 1 = FastTypedArray (≤~1 KB, GC-movable — dupe),
-    /// 2 = pinned an existing ArrayBuffer (caller must unpin). 3 = held a
-    /// bufferless OversizeTypedArray: valid for the op, nothing to unpin (the
-    /// caller roots the value as it does for 2).
+    /// 0 = detached/null, 1 = small, or a view of a `WebAssembly.Memory` — dupe,
+    /// 2 = pinned (caller must unpin).
     safe fn JSC__JSValue__borrowBytesForOffThread(
         v: JSValue,
         out_ptr: &mut *const u8,
@@ -304,8 +302,8 @@ fn apply_options(img: &mut Image, global: &JSGlobalObject, opt: JSValue) -> JsRe
         return Ok(());
     }
     if let Some(v) = opt.get(global, "maxPixels")? {
-        if v.is_number() {
-            img.max_pixels = coerce_int!(u64, v.as_number(), 0.0, 1e15);
+        if let Some(v) = v.get_number() {
+            img.max_pixels = coerce_int!(u64, v, 0.0, 1e15);
         }
     }
     if let Some(v) = opt.get(global, "autoOrient")? {
@@ -410,19 +408,19 @@ impl Image {
     ) -> JsResult<JsWrapper<'a, Self>> {
         let global = cx.global();
         let (width, height, opt) = (width.to_js(), height.to_js(), options.to_js());
-        if !width.is_number() {
+        let Some(width) = width.get_number() else {
             return Err(
                 global.throw_invalid_arguments(format_args!("image.resize() expects a width in pixels as its first argument: resize(width, height?, options?)"))
             );
-        }
+        };
         // 0x3FFF² is the max_pixels default; capping each side at 0x3FFFF (≈262k)
         // keeps every downstream u32 product in range without a per-stage check.
         let mut r = Resize {
-            w: coerce_int!(u32, width.as_number(), 1.0, 0x3FFFF as f64),
+            w: coerce_int!(u32, width, 1.0, 0x3FFFF as f64),
             // 0 height = preserve aspect ratio (resolved at execute time once the
             // source dimensions are known).
-            h: if height.is_number() {
-                coerce_int!(u32, height.as_number(), 0.0, 0x3FFFF as f64)
+            h: if let Some(height) = height.get_number() {
+                coerce_int!(u32, height, 0.0, 0x3FFFF as f64)
             } else {
                 0
             },
@@ -451,20 +449,19 @@ impl Image {
     ) -> JsResult<JsWrapper<'a, Self>> {
         let global = cx.global();
         let degrees = degrees.to_js();
-        if !degrees.is_number() {
+        let Some(degrees) = degrees.get_number() else {
             return Err(global
                 .throw_invalid_arguments(format_args!("rotate(degrees) expects 90, 180 or 270")));
-        }
+        };
         // coerce_int for the same NaN/Inf/huge-finite reasons as everywhere else;
         // ±1e15 is plenty of headroom for "any multiple of 90 a user might pass".
-        let raw: i64 = coerce_int!(i64, degrees.as_number(), -1e15, 1e15);
-        let deg: u32 = u32::try_from(raw.rem_euclid(360)).unwrap();
-        if deg != 0 && deg != 90 && deg != 180 && deg != 270 {
+        let raw: i64 = coerce_int!(i64, degrees, -1e15, 1e15);
+        let Ok(deg @ (0 | 90 | 180 | 270)) = u16::try_from(raw.rem_euclid(360)) else {
             return Err(global.throw_invalid_arguments(format_args!(
                 "rotate: only multiples of 90 are supported"
             )));
-        }
-        self.update_pipeline(|p| p.rotate = u16::try_from(deg).expect("int cast"));
+        };
+        self.update_pipeline(|p| p.rotate = deg);
         Ok(this_value)
     }
 
@@ -491,8 +488,7 @@ impl Image {
             // Clamp finite + bounded so Infinity doesn't reach ModulateImpl as
             // f32 +Inf (0×Inf = NaN → static_cast<u8>(NaN) is UB).
             if let Some(v) = options.get(global, "brightness")? {
-                if v.is_number() {
-                    let x = v.as_number();
+                if let Some(x) = v.get_number() {
                     m.brightness = if x.is_finite() {
                         x.clamp(0.0, 1e4) as f32
                     } else {
@@ -501,8 +497,7 @@ impl Image {
                 }
             }
             if let Some(v) = options.get(global, "saturation")? {
-                if v.is_number() {
-                    let x = v.as_number();
+                if let Some(x) = v.get_number() {
                     m.saturation = if x.is_finite() {
                         x.clamp(0.0, 1e4) as f32
                     } else {
@@ -536,24 +531,24 @@ impl Image {
         enc.max_bytes = None;
         if options.is_object() {
             if let Some(q) = options.get(global, "quality")? {
-                if q.is_number() {
-                    enc.quality = coerce_int!(u8, q.as_number(), 1.0, 100.0);
+                if let Some(q) = q.get_number() {
+                    enc.quality = coerce_int!(u8, q, 1.0, 100.0);
                 }
             }
             if let Some(l) = options.get(global, "lossless")? {
                 enc.lossless = l.to_boolean();
             }
             if let Some(c) = options.get(global, "compressionLevel")? {
-                if c.is_number() {
-                    enc.compression_level = coerce_int!(i8, c.as_number(), 0.0, 9.0);
+                if let Some(c) = c.get_number() {
+                    enc.compression_level = coerce_int!(i8, c, 0.0, 9.0);
                 }
             }
             if let Some(p) = options.get(global, "palette")? {
                 enc.palette = p.to_boolean();
             }
             if let Some(c) = options.get(global, "colors")? {
-                if c.is_number() {
-                    enc.colors = coerce_int!(u16, c.as_number(), 2.0, 256.0);
+                if let Some(c) = c.get_number() {
+                    enc.colors = coerce_int!(u16, c, 2.0, 256.0);
                 }
             }
             if let Some(d) = options.get(global, "dither")? {
@@ -565,12 +560,12 @@ impl Image {
             if fmt == codecs::Format::Jpeg
                 && let Some(m) = options.get(global, "maxBytes")?
             {
-                if !(m.is_number() && m.as_number() >= 0.0) {
+                let Some(m) = m.get_number().filter(|&m| m >= 0.0) else {
                     return Err(global.throw_invalid_arguments(format_args!(
                         "jpeg(): options.maxBytes must be a number >= 0"
                     )));
-                }
-                enc.max_bytes = Some(coerce_int!(u64, m.as_number(), 0.0, 1e15));
+                };
+                enc.max_bytes = Some(coerce_int!(u64, m, 0.0, 1e15));
             }
         }
         self.update_pipeline(|p| p.output = Some(enc));
@@ -705,7 +700,8 @@ impl Image {
                     0 => Err(PinError::Detached),
                     // FastTypedArray (≤ fastSizeLimit elements, GC-movable): tiny
                     // by definition — dupe instead of forcing JSC to copy via
-                    // tryCreate(span()) + allocate a butterfly.
+                    // tryCreate(span()) + allocate a butterfly. Or a view of a
+                    // WebAssembly.Memory.
                     1 => {
                         if len == 0 {
                             Err(PinError::Detached)
@@ -716,22 +712,16 @@ impl Image {
                             Ok((Input::Copied(copied), Pin::NONE))
                         }
                     }
-                    // 2: Wasteful/DataView/JSArrayBuffer, pinned by the helper (unpin when done).
-                    // 3: OversizeTypedArray held without adopting an ArrayBuffer; nothing to unpin.
-                    kind @ (2 | 3) => {
+                    // Pinned by the helper (unpin when done).
+                    2 => {
                         if len == 0 {
-                            if kind == 2 {
-                                v.unpin_array_buffer();
-                            }
+                            v.unpin_array_buffer();
                             Err(PinError::Detached)
                         } else {
                             // SAFETY: pinned until the returned `Pin` drops (with the job's
                             // Js side, or the sync caller's scope).
                             let bytes = unsafe { bun_core::ffi::slice(ptr, len) };
-                            Ok((
-                                Input::Borrowed(bun_ptr::RawSlice::new(bytes)),
-                                if kind == 2 { Pin(v) } else { Pin::NONE },
-                            ))
+                            Ok((Input::Borrowed(bun_ptr::RawSlice::new(bytes)), Pin(v)))
                         }
                     }
                     _ => unreachable!(),
@@ -1076,7 +1066,7 @@ impl Image {
         if let Source::Blob(blob) = self.source.get() {
             return BlobReadChain::start(blob.get(), cx, pending, kind, deliver);
         }
-        Self::schedule_pipeline(cx, pending, kind, deliver)
+        Ok(Self::schedule_pipeline(cx, pending, kind, deliver))
     }
 
     fn schedule_pipeline(
@@ -1084,13 +1074,13 @@ impl Image {
         pending: PendingTask,
         kind: Kind,
         deliver: Deliver,
-    ) -> JsResult<JSValue> {
+    ) -> JSValue {
         let this = pending.image(cx);
-        let (input, pin) = match this.pin_for_task(this.this_ref.get().get(), cx.global()) {
+        let (input, pin) = match this.pin_for_task(this.this_ref.get_or_undefined(), cx.global()) {
             Ok(i) => i,
             Err(PinError::Detached) => {
                 drop(deliver);
-                return Ok(JSPromise::rejected_promise(
+                return JSPromise::rejected_promise(
                     cx.global(),
                     error_with_code(
                         cx.global(),
@@ -1098,7 +1088,7 @@ impl Image {
                         zstr!("Image: source ArrayBuffer was detached"),
                     ),
                 )
-                .as_value(cx.global()));
+                .as_value(cx.global());
             }
         };
         let work = PipelineTask {
@@ -1121,7 +1111,7 @@ impl Image {
                 image: pending,
             },
         );
-        Ok(promise_value)
+        promise_value
     }
 
     /// Run the full pipeline on the *current* thread. Used when an `Image` is
@@ -1246,8 +1236,10 @@ impl BlobReadChain {
         };
         let (is_file, blob) = (blob.needs_to_read_file(), blob.dupe());
         if is_file {
-            // One byte more than the cap tells that the file is over it.
-            blob.size.set(blob.size.get().min(MAX_INPUT_FILE_BYTES + 1));
+            // One byte more than the cap tells that the file is over it. Only a slice limits what is read.
+            blob.size
+                .set(part_of_file(&blob).1.min(MAX_INPUT_FILE_BYTES + 1));
+            blob.is_file_slice.set(true);
         }
 
         let chain = Box::new(BlobReadChain {
@@ -1297,7 +1289,7 @@ impl BlobReadChain {
                     drop(bytes);
                 }
                 let inner = Image::schedule_pipeline(&cx, self.image, kind, deliver);
-                outer.settle(global, inner)
+                outer.resolve(global, inner)
             }
             ReadBytesResult::Err(e) => {
                 drop(deliver);
@@ -1328,7 +1320,6 @@ pub(crate) struct PipelineTask {
 unsafe impl Send for PipelineTask {}
 
 /// The JS-thread half of a scheduled `PipelineTask`.
-#[derive(bun_jsc::JsAffine)]
 pub(crate) struct PipelineJs {
     promise: jsc::JSPromiseStrong,
     deliver: Deliver,
@@ -1339,8 +1330,6 @@ pub(crate) struct PipelineJs {
 /// An ArrayBuffer pinned by `JSC__JSValue__borrowBytesForOffThread` (mode 2)
 /// so user code cannot transfer/detach it while the pool reads; unpinned on drop.
 pub(crate) struct Pin(JSValue);
-// SAFETY: a pin on a heap cell; gone with the heap.
-unsafe impl bun_jsc::job::JsAffine for Pin {}
 impl Pin {
     const NONE: Pin = Pin(JSValue::ZERO);
 }
@@ -1355,15 +1344,13 @@ impl Drop for Pin {
 /// One pending operation's hold on its `Image`: keeps the wrapper Strong while
 /// any are pending, and lets the completion reach the `Image` (JS thread).
 pub(crate) struct PendingTask(jsc::JsPtr<Image>);
-// SAFETY: the Image is stored inline in its wrapper, which the Strong we hold keeps alive.
-unsafe impl bun_jsc::job::JsAffine for PendingTask {}
 impl PendingTask {
     fn new(image: &Image, this_value: JsWrapper<'_, Image>, global: &JSGlobalObject) -> Self {
         if image.pending_tasks.get() == 0 {
             this_value.set_js_ref_strong(global);
         }
         image.pending_tasks.set(image.pending_tasks.get() + 1);
-        // SAFETY: see the JsAffine note.
+        // SAFETY: `image` is stored inline in its wrapper, which `this_ref` roots while `pending_tasks > 0`.
         Self(unsafe { jsc::JsPtr::new(core::ptr::NonNull::from(image)) })
     }
     fn image<'s>(&'s self, _cx: &jsc::JsThread<'_>) -> &'s Image {
@@ -1379,7 +1366,7 @@ impl Drop for PendingTask {
         let image = unsafe { &*self.0.as_ptr() };
         image.pending_tasks.set(image.pending_tasks.get() - 1);
         if image.pending_tasks.get() == 0 {
-            image.this_ref.with_mut(|r| r.downgrade());
+            image.this_ref.downgrade();
         }
     }
 }
@@ -1408,7 +1395,6 @@ pub(crate) enum Input {
     Copied(Vec<u8>),
 }
 
-#[derive(bun_jsc::JsAffine)]
 pub(crate) enum Deliver {
     Uint8Array,
     Buffer,
@@ -1503,7 +1489,7 @@ impl PipelineTask {
                 });
                 return;
             }
-            if u64::try_from(st.st_size.max(0)).expect("int cast") > MAX_INPUT_FILE_BYTES {
+            if u64::try_from(st.st_size).is_ok_and(|size| size > MAX_INPUT_FILE_BYTES) {
                 self.result = TaskResult::Err(codecs::Error::TooManyPixels);
                 return;
             }
@@ -1700,7 +1686,7 @@ impl PipelineTask {
                         promise.settle(global, JSValue::create_buffer(global, out))?
                     }
                     Deliver::Blob => {
-                        let blob = Blob::init(out, global);
+                        let blob = Blob::init(out);
                         blob.content_type
                             .set(crate::webcore::blob::BlobContentType::Static(
                                 format.mime().as_bytes(),
@@ -1796,7 +1782,7 @@ impl PipelineTask {
     fn apply_pipeline(&self, d: &mut codecs::Decoded) -> Result<(), codecs::Error> {
         let p = &self.pipeline;
         if p.rotate != 0 {
-            let next = codecs::rotate(&d.rgba, d.width, d.height, u32::from(p.rotate))?;
+            let next = codecs::rotate(&d.rgba, d.width, d.height, p.rotate)?;
             // Assignment drops
             // the old `Vec<u8>`/owned buffer.
             d.rgba = next.rgba;
@@ -1886,12 +1872,14 @@ fn resolve_resize(r: Resize, sw: u32, sh: u32) -> (u32, u32) {
     // Widen before multiplying — `r.w` is user-controlled and `sh` is
     // bounded only by `max_pixels`, so the u32 product can wrap; and the
     // quotient can exceed u32 for tall-thin sources (1×5M with .resize(1k)
-    // → 5e9), so clamp to the same per-side cap `resize` uses before the
-    // narrowing cast. The maxPixels guard then rejects the product.
+    // → 5e9), so clamp to the same per-side cap `resize` uses. The
+    // maxPixels guard then rejects the product.
     let mut h: u32 = if r.h != 0 {
         r.h
     } else {
-        u32::try_from((0x3FFFFu64).min(1u64.max((r.w as u64) * (sh as u64) / (sw as u64)))).unwrap()
+        u32::try_from((r.w as u64) * (sh as u64) / (sw as u64))
+            .unwrap_or(u32::MAX)
+            .clamp(1, 0x3FFFF)
     };
     if r.fit == Fit::Inside {
         // Shrink the box so the source's aspect ratio is preserved and
@@ -1920,7 +1908,7 @@ fn apply_orientation(
     if t.rotate != 0 {
         // Swap pixel slots only — `next` carries no ICC profile, and the
         // one on `d` (set by decode) must survive EXIF auto-orient.
-        let next = codecs::rotate(&d.rgba, d.width, d.height, u32::from(t.rotate))?;
+        let next = codecs::rotate(&d.rgba, d.width, d.height, t.rotate)?;
         d.rgba = next.rgba;
         d.width = next.width;
         d.height = next.height;

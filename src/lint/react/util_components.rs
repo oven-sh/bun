@@ -22,7 +22,7 @@ use crate::util_component_util::{
     Pragmas, get_parent_es5_component, get_parent_es6_component, is_es5_component,
     is_es6_component, is_explicit_component_function, may_have_explicit_components,
 };
-use crate::util_components_list::{At, Component, ComponentId, ComponentList, Queue};
+use crate::util_components_list::{At, Component, ComponentId, ComponentList, Confidence, Queue};
 use crate::util_components_related::Related;
 use crate::util_is_create_element::is_member_called;
 use crate::util_is_destructured_from_pragma_import::is_destructured_from_pragma_import;
@@ -456,11 +456,11 @@ impl<'a> Components<'a> {
                     if self.is_pragma_component_wrapper(node)
                         && call.args().first().is_some_and(|it| it.as_fn().is_some())
                     {
-                        self.add(node, 2);
+                        self.add(node, Confidence::Certain);
                     }
                 }
                 ExprKind::Object(_) => {
-                    self.add(node, 2);
+                    self.add(node, Confidence::Certain);
                 }
                 // The `this` that upstream bans here is never looked up, so only the search runs.
                 // It can call `list()`, which has side effects.
@@ -472,15 +472,15 @@ impl<'a> Components<'a> {
                 }
             },
             Node::Func(func) if func.is_async() && func.is_generator() => {
-                self.add(node, 0);
+                self.add(node, Confidence::Banned);
             }
             Node::Func(_) => {
                 if let Some(component) = self.get_stateless_component(node) {
-                    self.add(component, 2);
+                    self.add(component, Confidence::Certain);
                 }
             }
             _ => {
-                self.add(node, 2);
+                self.add(node, Confidence::Certain);
             }
         }
     }
@@ -527,9 +527,9 @@ impl<'a> Components<'a> {
 
     // ───────────────────────────── components ─────────────────────────────
 
-    pub(crate) fn add(&mut self, node: Node<'a>, confidence: u8) -> ComponentId {
+    pub(crate) fn add(&mut self, node: Node<'a>, confidence: Confidence) -> ComponentId {
         let id = self.list.add(node, confidence);
-        if confidence >= 2
+        if confidence == Confidence::Certain
             && let Some(name) = name_of_detected_component(normalize(node))
         {
             let detected = self.detected.entry(name).or_default();
@@ -652,7 +652,7 @@ impl<'a> Components<'a> {
             .and_then(|it| self.detected.get(&it))
             .is_some_and(|detected| {
                 let mut detected = detected.iter().map(|&id| self.list.component(id));
-                detected.any(|it| it.confidence >= 2)
+                detected.any(|it| it.confidence == Confidence::Certain)
             })
     }
 
@@ -893,7 +893,7 @@ impl<'a> Components<'a> {
     /// `getRelatedComponent`, for a `MemberExpression`. Adds what it finds to the list.
     pub(crate) fn get_related_component(&mut self, member: Expr<'a>) -> Option<ComponentId> {
         let component_node = self.related.component_node(member)?;
-        Some(self.add(component_node, 1))
+        Some(self.add(component_node, Confidence::Maybe))
     }
 
     /// `isParentComponentNotStatelessComponent`. `parent` is `node`'s parent.

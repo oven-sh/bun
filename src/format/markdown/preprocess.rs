@@ -189,8 +189,8 @@ fn blockquote_marker_len(line: &[u8]) -> Option<usize> {
     let rest = &line[leading_whitespace..];
     let reference = |rest: &[u8]| -> Option<usize> {
         let number = rest.strip_prefix(b"&#")?;
-        let (digits, wanted, prefix): (&[u8], &[u8], usize) = match number.first()? {
-            b'x' | b'X' => (&number[1..], b"3e", 3),
+        let (digits, wanted, prefix): (&[u8], &[u8], usize) = match number.split_first()? {
+            (b'x' | b'X', hex) => (hex, b"3e", 3),
             _ => (number, b"62", 2),
         };
         let zeros = digits.iter().take_while(|&&byte| byte == b'0').count();
@@ -228,8 +228,8 @@ fn count_newline_references(line: &[u8]) -> usize {
         let rest = &line[start + 1..];
         let is_newline = rest.starts_with(b"NewLine;")
             || rest.strip_prefix(b"#").is_some_and(|number| {
-                let (digits, wanted): (&[u8], &[u8]) = match number.first() {
-                    Some(b'x' | b'X') => (&number[1..], b"a;"),
+                let (digits, wanted): (&[u8], &[u8]) = match number {
+                    [b'x' | b'X', hex @ ..] => (hex, b"a;"),
                     _ => (number, b"10;"),
                 };
                 let zeros = digits.iter().take_while(|&&byte| byte == b'0').count();
@@ -467,17 +467,18 @@ impl Preprocessor<'_> {
                     node.kind = Kind::Jsx;
                 }
             }
-            // Prettier's `transformIndentedCodeblockAndMarkItsParentList`: `hasIndentedCodeblock` is `checked` here.
+            // Prettier's `transformIndentedCodeblockAndMarkItsParentList`
             Kind::Code
                 if self.syntax == Syntax::Mdx && is_indented_code(self.original, self.tree, id) =>
             {
                 let mut parent = node.parent;
                 while let Some(ancestor) = self.tree.get_mut(parent) {
                     if ancestor.kind == Kind::List {
-                        if ancestor.checked != 0 {
+                        if ancestor.is_aligned {
+                            // So are the lists around it.
                             break;
                         }
-                        ancestor.checked = 1;
+                        ancestor.is_aligned = true;
                     }
                     parent = ancestor.parent;
                 }
@@ -525,7 +526,7 @@ impl Preprocessor<'_> {
             // line break.
             let start = match child.start.checked_sub(1) {
                 Some(before)
-                    if item.checked != 0
+                    if item.checkbox.is_some()
                         && self.syntax != Syntax::WithDirectives
                         && self.original.get(before as usize) == Some(&b'\n') =>
                 {

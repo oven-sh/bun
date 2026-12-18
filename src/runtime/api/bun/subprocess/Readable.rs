@@ -1,5 +1,4 @@
 use core::mem;
-use core::ptr::NonNull;
 
 use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsResult, event_loop::EventLoop};
 use bun_sys::{self, Fd};
@@ -9,7 +8,7 @@ use crate::node::types::FdJsc as _;
 use crate::api::bun_spawn::stdio::Stdio;
 use crate::webcore::ReadableStream;
 use bun_io::max_buf;
-use bun_ptr::{Attached, RefPtr};
+use bun_ptr::{Attached, ParentRef, RefPtr};
 
 use super::subprocess_pipe_reader::PipeReader;
 use super::{StdioResult, Subprocess};
@@ -63,7 +62,7 @@ impl Readable {
     pub(crate) fn init(
         stdio: &Stdio,
         event_loop: &EventLoop,
-        process: NonNull<Subprocess<'static>>,
+        process: ParentRef<Subprocess>,
         result: StdioResult,
         max_size: Option<&max_buf::OwnerRef>,
     ) -> Readable {
@@ -77,6 +76,9 @@ impl Readable {
             Stdio::Fd(fd) => Readable::Fd(*fd),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Stdio::Memfd(_) => unreachable!("Memfd at stdout/stderr"),
+            Stdio::FileSlice(_) | Stdio::OwnedFd(_) => {
+                unreachable!("a slice of a file at stdout/stderr")
+            }
             Stdio::Dup2(_) => panic!("TODO: implement dup2 support in Stdio readable"),
             Stdio::Pipe => {
                 Readable::Pipe(PipeReader::create(event_loop, process, result, max_size))

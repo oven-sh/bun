@@ -844,7 +844,11 @@ impl FileScanner<'_, '_> {
 
     fn collect_requests(&self, sites: &[ScannedSite]) -> Vec<RequestDraft> {
         let mut requests = RequestList::default();
-        for (site, answer) in self.compiled.analysis.import_sites.iter().zip(sites) {
+        let answered = self.compiled.analysis.import_sites.iter().zip(sites);
+        // A source is bound when the file is linked: a module in a cycle with the file may read it.
+        let of_phases =
+            (answered.clone()).filter(|it| it.0.kind.phase_of_written_module(self.hir).is_some());
+        for (site, answer) in of_phases.chain(answered) {
             let target = match answer {
                 ScannedSite::Module(target) => *target,
                 _ => continue,
@@ -892,7 +896,10 @@ pub(crate) fn find_type_attribute(
     };
     let written = hir.import_attribute(attributes, bun_sema::atom::known::r#type);
     let written = written.map(|it| files.atoms.bytes(it));
-    written.and_then(bun_ast::Loader::from_string)
+    let loader = written.and_then(bun_ast::Loader::from_type_attribute)?;
+    (site.specifier_of_re_export())
+        .is_none_or(|it| !loader.is_ignored_by_re_export_of(files.atoms.bytes(it)))
+        .then_some(loader)
 }
 
 pub(super) fn is_replaced_by_object(target: ModuleRef) -> bool {
@@ -939,7 +946,7 @@ pub(super) fn site_form(site: ImportSiteKind) -> SiteForm {
     }
 }
 
-pub(super) fn is_jsx_site(site: ImportSiteKind) -> bool {
+pub(crate) fn is_jsx_site(site: ImportSiteKind) -> bool {
     matches!(
         site,
         ImportSiteKind::JsxRuntime | ImportSiteKind::JsxPackage
@@ -970,8 +977,8 @@ fn diagnostic_node(hir: &hir::File<'_>, site: &ImportSite) -> NodeData {
 
 pub(super) fn import_phase(hir: &hir::File<'_>, import: ImportId) -> ImportPhase {
     match hir[import].phase {
-        hir::ImportPhase::Evaluation => ImportPhase::Evaluation,
-        hir::ImportPhase::Defer | hir::ImportPhase::Source => ImportPhase::Defer,
+        hir::ImportPhase::Evaluation | hir::ImportPhase::Source => ImportPhase::Evaluation,
+        hir::ImportPhase::Defer => ImportPhase::Defer,
     }
 }
 

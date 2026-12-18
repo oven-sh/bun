@@ -181,12 +181,12 @@ impl<'a> ProcessHandle<'a> {
             // Copy to owned — `original_path` borrows env.map which is
             // mutated by put() below.
             let original_path: Box<[u8]> = env.map.get(b"PATH").unwrap_or(b"").into();
-            let _ = env.map.put(b"PATH", &handle.output.config.PATH);
+            env.map.put(b"PATH", &handle.output.config.PATH);
             // Restores PATH unconditionally at block exit (success OR error).
             // Keep the guard armed for the whole block so `?` early-returns also
             // restore.
             let mut env = scopeguard::guard(env, |env| {
-                let _ = env.map.put(b"PATH", &original_path);
+                env.map.put(b"PATH", &original_path);
             });
             let envp = crate::cli::script_or_command::with_package_script(
                 &mut env,
@@ -457,8 +457,8 @@ impl<'a> State<'a> {
                 elided_count: 0,
             };
         }
-        if data[data.len() - 1] == b'\n' {
-            data = &data[0..data.len() - 1];
+        if let [rest @ .., b'\n'] = data {
+            data = rest;
         }
         let Some(max_lines_val) = max_lines else {
             return ElideResult {
@@ -760,10 +760,10 @@ pub(crate) fn run_scripts_with_filter(
     // Never returns normally; Result<Infallible, _> keeps `?` support.
     // Own the slice — `ctx` is reborrowed `&mut` for
     // `configure_env_for_run` below while `script_name` is still live.
-    let script_name_owned: Box<[u8]> = if ctx.positionals.len() > 1 {
-        ctx.positionals[1].clone()
-    } else if ctx.positionals.len() > 0 {
-        ctx.positionals[0].clone()
+    let script_name_owned: Box<[u8]> = if let Some(second) = ctx.positionals.get(1) {
+        second.clone()
+    } else if let Some(first) = ctx.positionals.first() {
+        first.clone()
     } else {
         bun_core::pretty_errorln!("<r><red>error<r>: No script name provided");
         Global::exit(1);
@@ -777,7 +777,7 @@ pub(crate) fn run_scripts_with_filter(
     post_script_name[0..4].copy_from_slice(b"post");
     post_script_name[4..].copy_from_slice(script_name);
 
-    let _ = bun_resolver::fs::FileSystem::init(None)?;
+    bun_resolver::fs::FileSystem::init(None)?;
     let fsinstance = bun_resolver::fs::FileSystem::get();
 
     let mut transpiler_slot = None;
@@ -830,13 +830,13 @@ pub(crate) fn run_scripts_with_filter(
             // we leak this
             let mut copy_script: Vec<u8> = Vec::with_capacity(copy_script_capacity);
 
-            RunCommand::replace_package_manager_run(&mut copy_script, original_content)?;
+            RunCommand::replace_package_manager_run(&mut copy_script, original_content);
             let len_command_only = copy_script.len();
 
             for part in &ctx.passthrough {
                 copy_script.push(b' ');
                 if crate::shell::needs_escape_utf8_ascii_latin1(part) {
-                    crate::shell::escape_8bit::<true, false>(part, &mut copy_script)?;
+                    crate::shell::escape_8bit::<true, false>(part, &mut copy_script);
                 } else {
                     copy_script.extend_from_slice(part);
                 }
@@ -881,12 +881,7 @@ pub(crate) fn run_scripts_with_filter(
         selected.error_script_not_found(&*ctx, &quoted);
     }
 
-    // SAFETY: Transpiler::init always sets `env` to the process-lifetime singleton.
-    let env_ptr: *mut bun_dotenv::Loader = this_transpiler.env;
-    let event_loop = MiniEventLoopMod::init_global(
-        // SAFETY: see above; `&'static mut` reborrow of the singleton for first-init only.
-        Some(unsafe { &mut *env_ptr }),
-    );
+    let event_loop = MiniEventLoopMod::init_global();
     // Windows: recursive kill-on-close Job so cmd.exe/.cmd-shim grandchildren
     // (which escape the spawn's SILENT_BREAKAWAY job) die with us. POSIX: no-op.
     bun_io::ParentDeathWatchdog::ensure_kill_on_close_job();
@@ -895,8 +890,7 @@ pub(crate) fn run_scripts_with_filter(
     // already covered by prctl in enable() + linux_pdeathsig on each spawn.
     bun_io::ParentDeathWatchdog::install_on_event_loop(event_loop.as_event_loop_ctx());
     let shell_bin: Option<&'static ZStr> = if cfg!(unix) {
-        // SAFETY: env_ptr is the live process-lifetime DotEnv loader.
-        let path = unsafe { (*env_ptr).get(b"PATH") }.unwrap_or(b"");
+        let path = this_transpiler.env().get(b"PATH").unwrap_or(b"");
         let top_level_dir = fsinstance.top_level_dir();
         Some(RunCommand::find_shell(path, top_level_dir).ok_or(crate::Error::MissingShell)?)
     } else {
@@ -958,10 +952,10 @@ pub(crate) fn run_scripts_with_filter(
         last_lines_written: 0,
         shell_bin,
         aborted: false,
-        env: env_ptr,
+        env: this_transpiler.env,
     };
     for (i, script) in scripts.iter().enumerate() {
-        map.get_or_put(&script.package_name)?.value_ptr.push(i);
+        map.entry_ref(&script.package_name).or_default().push(i);
     }
     // compute dependencies (TODO: maybe we should do this only in a workspace?)
     for (i, script) in scripts.iter().enumerate() {

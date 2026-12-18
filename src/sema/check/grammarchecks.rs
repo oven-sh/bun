@@ -6,7 +6,7 @@
 //! found in the source text next to a node.
 
 use super::related::FileSpan;
-use super::spans::line_break_len;
+use super::spans::is_line_break_at;
 use super::*;
 use crate::bind::{FnOwner, MemberOwner};
 use crate::check::spans::LanguageVariant;
@@ -324,7 +324,7 @@ impl Checker<'_, '_> {
         if last_byte_of_token_before(text, blanks).is_some() && text.first() != Some(&b'#') {
             return false;
         }
-        (skip_trivia_back(text, arrow)..arrow).any(|at| line_break_len(text, at) != 0)
+        (skip_trivia_back(text, arrow)..arrow).any(|at| is_line_break_at(text, at))
             && self.early_grammar_error_at((file, f.anchor, f.anchor + 2), 1200, &[])
     }
 
@@ -431,7 +431,7 @@ impl Checker<'_, '_> {
             };
             let modifiers = hir.modifier_list(hir.prop_modifiers(p));
             let is_only_async =
-                modifiers.len() == 1 && modifiers[0].kind == ModifierKind::Keyword(Flags::ASYNC);
+                matches!(modifiers, [only] if only.kind == ModifierKind::Keyword(Flags::ASYNC));
             if !modifiers.is_empty() && !is_only_async {
                 return self.early_grammar_error_at((file, hir[p].start, 0), 1184, &[]);
             }

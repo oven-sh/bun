@@ -15,7 +15,7 @@ use crate::ir::{BlockId, LocalVariable, TypeTable, ValueId, VariableKey};
 use crate::lower::call::emit_call;
 use crate::lower::member::PropertyName;
 use crate::lower::object::finish_object;
-use crate::lower::{FileLowering, FunctionLowering, scope};
+use crate::lower::{FileLowering, FunctionLowering, SourceKind, scope};
 use crate::modules::{CopiedExports, ShownNames};
 
 impl FileLowering<'_, '_, '_, '_> {
@@ -108,8 +108,13 @@ impl FileLowering<'_, '_, '_, '_> {
         Some((behind, row))
     }
 
-    /// `bun run` prints `const made = () => {}; return made;` as `return () => {};`, where the function gets no name.
-    fn is_only_returned(&mut self, first: VarDeclId, behind: IdList<StmtId>) -> bool {
+    /// A bundle made with --minify-syntax prints `const made = () => {}; return made;` as `return () => {};`, where the function gets no name.
+    fn loses_name_at_return(&mut self, first: VarDeclId, behind: IdList<StmtId>) -> bool {
+        if self.source != SourceKind::Program
+            || !self.inputs.options.removable.leaves_out_unread_names()
+        {
+            return false;
+        }
         let initializer = self.skip_type_syntax(self.hir[first].init);
         !matches!(self.hir[initializer].kind, ExprKind::Ident(_))
             && !self.is_class_named_by_its_declaration(initializer)
@@ -178,7 +183,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             PatKind::Ident(name) => {
                 if target.is_none()
                     && !self.drops_returned_value()
-                    && self.file.is_only_returned(declaration, behind)
+                    && self.file.loses_name_at_return(declaration, behind)
                 {
                     self.lower_expression(initializer)
                 } else {
@@ -575,7 +580,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         };
         let copy = copies[index];
         let value = self.get_binding(Binding::Symbol(copy.block_symbol), name);
-        scope::set_binding(self, Binding::Symbol(copy.var_symbol), name, value);
+        let target = match copy.arguments_of {
+            Some(owner) => Binding::Arguments(owner),
+            None => Binding::Symbol(copy.var_symbol),
+        };
+        scope::set_binding(self, target, name, value);
     }
 
     pub(super) fn lower_class_statement(&mut self, statement: StmtId, class: ClassId) {

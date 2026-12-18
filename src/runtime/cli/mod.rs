@@ -341,7 +341,7 @@ impl colon_list_type::ColonListValue for &'static [u8] {
 
 #[cold]
 fn invalid_target(diag: &mut bun_clap::Diagnostic, _target: &[u8]) -> ! {
-    let _ = diag.report(Output::error_writer(), bun_clap::Error::InvalidArgument);
+    diag.report(Output::error_writer(), bun_clap::Error::InvalidArgument);
     Global::exit(1);
 }
 
@@ -378,7 +378,9 @@ pub(crate) mod cli {
     }
 
     fn dispatch(log: &'static bun_ast::Log) -> ! {
-        let slot = &mut core::mem::MaybeUninit::uninit();
+        // Not on the stack, where the GC takes a freed pointer left in its padding for a reference.
+        let slot = Box::leak(Box::<Command::ContextData>::new_zeroed());
+        bun_core::asan::ignore_object(slot.as_ptr().cast());
         if let Err(err) = Command::start(Command::UninitContext { slot, log }) {
             // Print accumulated diagnostics BEFORE the
             // generic `handle_root_error` "An internal error occurred (..)"
@@ -404,7 +406,7 @@ pub(crate) mod help_command {
     }
 
     #[cold]
-    pub(crate) fn exec() -> crate::Result<()> {
+    pub(crate) fn exec() {
         exec_with_reason(Reason::Explicit)
     }
 
@@ -500,7 +502,7 @@ pub(crate) mod help_command {
     #[inline(never)]
     pub(crate) fn print_with_reason(reason: Reason, show_all_flags: bool) {
         let mut rand = bun_core::rand::DefaultPrng::init(
-            u64::try_from(bun_core::time::milli_timestamp().max(0)).expect("int cast"),
+            bun_core::time::milli_timestamp().max(0).unsigned_abs(),
         );
         // xoshiro256++ next_u64() % len is close
         // enough for filler-word selection (no rejection sampling needed here).
@@ -571,13 +573,13 @@ pub(crate) mod reserved_command {
     use super::*;
 
     #[cold]
-    pub(crate) fn exec() -> crate::Result<()> {
+    pub(crate) fn exec() {
         let mut command_name: &[u8] = b"";
         for (i, arg) in bun::argv().iter().enumerate() {
             if i == 0 {
                 continue;
             }
-            if arg.len() > 1 && arg[0] == b'-' {
+            if matches!(arg, [b'-', _, ..]) {
                 continue;
             }
             command_name = arg;
@@ -598,6 +600,7 @@ pub(crate) use reserved_command as ReservedCommand;
 
 // ─── Command (Tag + which() + dispatch skeleton) ─────────────────────────────
 pub(crate) mod command {
+    use super::script_or_command::FormerScript;
     use super::*;
 
     #[inline]
@@ -609,7 +612,7 @@ pub(crate) mod command {
     pub(crate) use bun_options_types::command_tag::{LOADS_CONFIG, USES_GLOBAL_OPTIONS};
     pub(crate) use bun_options_types::context::{Context, ContextData, HotReload};
 
-    /// `slot` is in the stack frame of `Cli::dispatch`, which never returns.
+    /// `slot` is leaked by `Cli::dispatch`.
     pub(crate) struct UninitContext<'a> {
         pub(crate) slot: &'a mut core::mem::MaybeUninit<ContextData>,
         pub(crate) log: &'static bun_ast::Log,
@@ -659,7 +662,7 @@ pub(crate) mod command {
     /// ambiguous (bare name like `run`/`x`, a leading `-flag`, a `node`/`bunx`
     /// shim, no args at all) falls through to `which()` unchanged.
     #[inline]
-    fn looks_like_run_entrypoint(arg: &[u8]) -> bool {
+    pub(crate) fn looks_like_run_entrypoint(arg: &[u8]) -> bool {
         // Empty or option-like: let `which()`'s leading-flag skip loop handle it.
         let Some(&first) = arg.first() else {
             return false;
@@ -724,7 +727,7 @@ pub(crate) mod command {
         };
         while !first_arg_name.is_empty()
             && first_arg_name[0] == b'-'
-            && !(first_arg_name.len() > 1 && first_arg_name[1] == b'e')
+            && first_arg_name.get(1) != Some(&b'e')
         {
             // `--interactive` stays on AutoCommand: Arguments.rs parses it and the no-target check
             // routes to RunCommand::exec_node_repl. An early ReplCommand return here would bypass
@@ -735,24 +738,39 @@ pub(crate) mod command {
             }
         }
 
-        // `bun --cwd <dir> lint`: `<dir>` is the value of a flag.
         let starts_with_flag = argv.get(1).is_some_and(|it| it.starts_with(b"-"));
-        if starts_with_flag && let Some(it) = super::script_or_command::command_after_flags() {
-            first_arg_name = it;
+        if starts_with_flag {
+            use super::script_or_command::{NAME_AFTER_FLAGS, command_after_flags};
+            match command_after_flags(first_arg_name) {
+                Some(it) => first_arg_name = NAME_AFTER_FLAGS.get_or_init(|| it),
+                None => return Tag::AutoCommand,
+            }
         }
 
+        match command_named(first_arg_name) {
+            Tag::BuildCommand if starts_with_flag => {
+                super::script_or_command::command_that_reads_like_build()
+            }
+            tag if FormerScript::of(tag)
+                .is_some_and(super::script_or_command::is_of_the_project) =>
+            {
+                Tag::AutoCommand
+            }
+            tag => tag,
+        }
+    }
+
+    /// The command that `name` spells, or `AutoCommand`.
+    pub(crate) fn command_named(name: &[u8]) -> Tag {
         type RootCommandMatcher = strings::ExactSizeMatcher<12>;
-        let x = RootCommandMatcher::r#match(first_arg_name);
+        let x = RootCommandMatcher::r#match(name);
         // PERF: `if x == const` is a chain of compares rather than a jump
         // table on the packed u96 — profile if it shows up on a hot path.
         if x == RootCommandMatcher::case(b"init") {
             return Tag::InitCommand;
         }
         if x == RootCommandMatcher::case(b"build") || x == RootCommandMatcher::case(b"bun") {
-            return match starts_with_flag {
-                true => super::script_or_command::command_that_reads_like_build(),
-                false => Tag::BuildCommand,
-            };
+            return Tag::BuildCommand;
         }
         if x == RootCommandMatcher::case(b"discord") {
             return Tag::DiscordCommand;
@@ -779,7 +797,7 @@ pub(crate) mod command {
             return Tag::ReplCommand;
         }
         if x == RootCommandMatcher::case(b"i") || x == RootCommandMatcher::case(b"install") {
-            for arg in argv.iter() {
+            for arg in bun::argv().iter() {
                 if arg == b"-g" || arg == b"--global" {
                     return Tag::AddCommand;
                 }
@@ -836,28 +854,16 @@ pub(crate) mod command {
             return Tag::AuditCommand;
         }
         if x == RootCommandMatcher::case(b"compile") {
-            return match super::script_or_command::is_of_the_project(b"compile") {
-                true => Tag::AutoCommand,
-                false => Tag::CompileCommand,
-            };
+            return Tag::CompileCommand;
         }
         if x == RootCommandMatcher::case(b"check") {
-            return match super::script_or_command::is_of_the_project(b"check") {
-                true => Tag::AutoCommand,
-                false => Tag::CheckCommand,
-            };
+            return Tag::CheckCommand;
         }
         if x == RootCommandMatcher::case(b"lint") {
-            return match super::script_or_command::is_of_the_project(b"lint") {
-                true => Tag::AutoCommand,
-                false => Tag::LintCommand,
-            };
+            return Tag::LintCommand;
         }
         if x == RootCommandMatcher::case(b"fmt") {
-            return match super::script_or_command::is_of_the_project(b"fmt") {
-                true => Tag::AutoCommand,
-                false => Tag::FormatCommand,
-            };
+            return Tag::FormatCommand;
         }
         if x == RootCommandMatcher::case(b"info") {
             return Tag::InfoCommand;
@@ -992,12 +998,9 @@ pub(crate) mod command {
             }
         }
 
-        #[cfg(not(bun_locked_environment))]
-        if let Some(first) = bun::argv().get(1 + bun::bun_options_argc())
-            && first
-                .as_bytes()
-                .starts_with(run_compiled::PROGRAM_FILE_FLAG)
-            && let Some(graph) = run_compiled::load_program_file()?
+        // Whatever argv[0] is: fork() passes the flag along with the `argv0` of its caller.
+        if run_compiled::has_program_file_flag()
+            && let Some(graph) = call_removable!(Tools, Abort, run_compiled::load_program_file)
         {
             return boot_standalone(graph, uninit);
         }
@@ -1056,7 +1059,8 @@ pub(crate) mod command {
                 };
                 if empty_eval {
                     Output::flush();
-                    return HelpCommand::exec();
+                    HelpCommand::exec();
+                    return Ok(());
                 }
 
                 // `bun <path>` / `bun .` — the dominant run shape. argv[1] is
@@ -1097,8 +1101,14 @@ pub(crate) mod command {
             Tag::AutoCommand | Tag::RunCommand => {
                 call_removable!(Tools, Abort, exec_auto_or_run, tag, uninit)
             }
-            Tag::HelpCommand => HelpCommand::exec(),
-            Tag::ReservedCommand => ReservedCommand::exec(),
+            Tag::HelpCommand => {
+                HelpCommand::exec();
+                Ok(())
+            }
+            Tag::ReservedCommand => {
+                ReservedCommand::exec();
+                Ok(())
+            }
             Tag::DiscordCommand => {
                 call_removable!(Tools, Abort, super::discord_command::DiscordCommand::exec)
             }
@@ -1344,7 +1354,8 @@ pub(crate) mod command {
 
         if tag == Tag::AutoCommand {
             Output::flush();
-            return HelpCommand::exec();
+            HelpCommand::exec();
+            return Ok(());
         }
         Ok(())
     }
@@ -1524,6 +1535,20 @@ pub(crate) mod command {
         Err(crate::Error::UnrecognizedCommand)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn exec_test(uninit: UninitContext<'_>) -> CmdResult {
+        unsafe extern "C" {
+            safe fn Bun__zeroStackForTestCommand();
+        }
+
+        let ctx = init(Tag::TestCommand, uninit)?;
+        // `init` leaves freed pointers in slots that `exec` never writes and every GC scans.
+        Bun__zeroStackForTestCommand();
+        // A tail call would put its frame above what was zeroed.
+        core::hint::black_box(super::test_command::TestCommand::exec(ctx))
+    }
+
     /// Stamps out `#[cold] #[inline(never)] fn $name(log) { init($tag)?; $exec(ctx) }`
     /// for the trivial `init + exec` arms.
     macro_rules! cold_exec {
@@ -1554,7 +1579,6 @@ pub(crate) mod command {
         exec_remove             => (RemoveCommand,         super::remove_command::RemoveCommand::exec),
         exec_link               => (LinkCommand,           super::link_command::LinkCommand::exec),
         exec_unlink             => (UnlinkCommand,         super::unlink_command::UnlinkCommand::exec),
-        exec_test               => (TestCommand,           super::test_command::TestCommand::exec),
         exec_upgrade            => (UpgradeCommand,        super::upgrade_command::UpgradeCommand::exec),
     }
 
@@ -1624,30 +1648,30 @@ pub(crate) mod command {
                 ctx,
                 Some(DEFAULT_COMPLETIONS_LIST),
                 REJECT_LIST,
-            )?;
+            );
         } else if filter[0] == b"s" {
-            completions = RunCommand::completions::<{ Filter::Script }>(ctx, None, REJECT_LIST)?;
+            completions = RunCommand::completions::<{ Filter::Script }>(ctx, None, REJECT_LIST);
         } else if filter[0] == b"i" {
             completions = RunCommand::completions::<{ Filter::ScriptExclude }>(
                 ctx,
                 Some(DEFAULT_COMPLETIONS_LIST),
                 REJECT_LIST,
-            )?;
+            );
         } else if filter[0] == b"b" {
-            completions = RunCommand::completions::<{ Filter::Bin }>(ctx, None, REJECT_LIST)?;
+            completions = RunCommand::completions::<{ Filter::Bin }>(ctx, None, REJECT_LIST);
         } else if filter[0] == b"r" {
-            completions = RunCommand::completions::<{ Filter::All }>(ctx, None, REJECT_LIST)?;
+            completions = RunCommand::completions::<{ Filter::All }>(ctx, None, REJECT_LIST);
         } else if filter[0] == b"g" {
             completions =
-                RunCommand::completions::<{ Filter::AllPlusBunJs }>(ctx, None, REJECT_LIST)?;
+                RunCommand::completions::<{ Filter::AllPlusBunJs }>(ctx, None, REJECT_LIST);
         } else if filter[0] == b"j" {
-            completions = RunCommand::completions::<{ Filter::BunJs }>(ctx, None, REJECT_LIST)?;
+            completions = RunCommand::completions::<{ Filter::BunJs }>(ctx, None, REJECT_LIST);
         } else if filter[0] == b"z" {
             completions = RunCommand::completions::<{ Filter::ScriptAndDescriptions }>(
                 ctx,
                 None,
                 REJECT_LIST,
-            )?;
+            );
         } else if filter[0] == b"a" {
             use add_completions::FirstLetter;
             'outer: {
@@ -1825,7 +1849,7 @@ To create a project with the official Next.js scaffolding tool, run
             // `ZBox` in a `OnceLock` so the `&'static ZStr` borrow is sound
             // without leaking (PORTING.md §Forbidden patterns).
             static CREATE_PREFIX: std::sync::OnceLock<bun_core::ZBox> = std::sync::OnceLock::new();
-            let prefixed = BunxCommand::add_create_prefix(template_name)?;
+            let prefixed = BunxCommand::add_create_prefix(template_name);
             bunx_args.push(CREATE_PREFIX.get_or_init(|| prefixed).as_zstr());
             for src in &args[template_name_start..] {
                 bunx_args.push(*src);
@@ -1859,9 +1883,8 @@ To create a project with the official Next.js scaffolding tool, run
                         Global::crash();
                     }
                 };
-                return super::package_manager_command::PackageManagerCommand::print_hash(
-                    log, &file,
-                );
+                super::package_manager_command::PackageManagerCommand::print_hash(log, &file);
+                return Ok(());
             }
         }
 
@@ -1905,9 +1928,10 @@ To create a project with the official Next.js scaffolding tool, run
     }
 
     /// Printed at the end of `bun <command> --help` if the project has a script with the same name.
-    fn print_note_about_script(command: &str) {
+    fn print_note_about_script(command: FormerScript) {
         use crate::cli::script_or_command::{Runs, runs};
-        if matches!(runs(command.as_bytes()), Ok(Runs::Script)) {
+        if matches!(runs(command), Ok(Runs::Script)) {
+            let command = bstr::BStr::new(command.name());
             pretty!(
                 "\n<blue>note<r><d>:<r> package.json has a \"{}\" script, so <b>bun {}<r> runs that script\n  Change the script to <b>\"bun {}\"<r> to use the built-in command, or pass <b>--no-script<r>\n",
                 command,
@@ -2048,7 +2072,7 @@ A full list of flags is available at <magenta>https://bun.com/docs/bundler<r>
 Full documentation is available at <magenta>https://bun.com/docs/compiler/aot<r>
 "
                 );
-                print_note_about_script("compile");
+                print_note_about_script(FormerScript::Compile);
                 Output::flush();
             }
             Tag::TestCommand => {
@@ -2238,7 +2262,7 @@ Execute a shell script directly from Bun.
 Full documentation is available at <magenta>https://bun.com/docs/runtime/check<r>
 "
                 );
-                print_note_about_script("check");
+                print_note_about_script(FormerScript::Check);
                 Output::flush();
             }
             Tag::FormatCommand => {
@@ -2262,7 +2286,7 @@ Full documentation is available at <magenta>https://bun.com/docs/format<r>
                 if !show_all_flags {
                     pretty!("See every flag with <b><green>bun fmt<r> <cyan>--help --all<r>\n");
                 }
-                print_note_about_script("fmt");
+                print_note_about_script(FormerScript::Fmt);
                 Output::flush();
             }
             Tag::LintCommand => {
@@ -2286,7 +2310,7 @@ Full documentation is available at <magenta>https://bun.com/docs/lint<r>
                 if !show_all_flags {
                     pretty!("See every flag with <b><green>bun lint<r> <cyan>--help --all<r>\n");
                 }
-                print_note_about_script("lint");
+                print_note_about_script(FormerScript::Lint);
                 Output::flush();
             }
             Tag::DedupeCommand => {
@@ -2359,7 +2383,7 @@ pub(crate) use command as Command;
 pub(crate) fn print_version_and_exit() -> ! {
     // One `write_all` (the `\n` is baked into the constant) → one syscall.
     let w = Output::writer();
-    let _ = w.write_all(Global::package_json_version_nl.as_bytes());
+    w.write_all(Global::package_json_version_nl.as_bytes());
     Output::flush();
     Global::exit(0);
 }
@@ -2367,8 +2391,8 @@ pub(crate) fn print_version_and_exit() -> ! {
 #[cold]
 pub(crate) fn print_revision_and_exit() -> ! {
     let w = Output::writer();
-    let _ = w.write_all(Global::package_json_version_with_revision.as_bytes());
-    let _ = w.write_all(b"\n");
+    w.write_all(Global::package_json_version_with_revision.as_bytes());
+    w.write_all(b"\n");
     Output::flush();
     Global::exit(0);
 }

@@ -13,7 +13,7 @@ use bun_http_types::h2::frame::{
 use bun_http_types::h2::header_block::{HeaderBlockAssembler, HeaderBlockError};
 use bun_http_types::h2::settings::{Entries, SettingId, Settings};
 use bun_http_types::h2::stream::{self, State};
-use bun_ptr::JsCell;
+use bun_ptr::{JsCell, VecCellExt as _};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -289,7 +289,7 @@ pub(crate) struct Connection {
     glitch_limit: Cell<RateLimit>,
 
     /// The streams whose receive window got half used since `replenish_windows` last ran, so it doesn't have to walk the table.
-    half_used_windows: JsCell<Vec<u32>>,
+    half_used_windows: Cell<Vec<u32>>,
 
     preface_received: Cell<usize>,
     /// The id the next stream we open follows: the highest we have opened, or that a server has accepted.
@@ -336,7 +336,7 @@ impl Default for Connection {
             sent_reset_limit: Cell::new(reset_limit),
             reset_flood: Cell::new(false),
             glitch_limit: Cell::new(RateLimit::new(GLITCH_BURST, GLITCH_RATE)),
-            half_used_windows: JsCell::new(Vec::new()),
+            half_used_windows: Cell::new(Vec::new()),
             preface_received: Cell::new(0),
             last_stream_id: Cell::new(0),
             last_peer_id: Cell::new(0),
@@ -651,17 +651,15 @@ impl Connection {
             }
         }
         // Keeps the capacity, unless a write above queued something.
-        self.half_used_windows.with_mut(|queued| {
-            if queued.is_empty() {
-                *queued = ids;
-            }
-        });
+        if self.half_used_windows.is_empty() {
+            self.half_used_windows.set(ids);
+        }
     }
 
     /// Call it after anything that uses up or shrinks the receive window of `s`, and when its reader resumes inside a batch.
     pub(crate) fn queue_replenish(&self, s: &Stream) {
         if s.recv_window.get().needs_update() && !s.replenish_queued.replace(true) {
-            self.half_used_windows.with_mut(|queued| queued.push(s.id));
+            self.half_used_windows.extend_from_slice(&[s.id]);
         }
     }
 
@@ -1539,15 +1537,13 @@ impl Connection {
         if self.role.get() == Role::Server {
             return self.note_glitch(sink);
         }
-        if payload.len() < 2 {
+        let [hi, lo, rest @ ..] = payload else {
             return false; // malformed ALTSVC is ignored (§4)
-        }
-        let origin_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
-        if 2 + origin_len > payload.len() {
+        };
+        let origin_len = u16::from_be_bytes([*hi, *lo]) as usize;
+        let Some((origin, value)) = rest.split_at_checked(origin_len) else {
             return false;
-        }
-        let origin = &payload[2..2 + origin_len];
-        let value = &payload[2 + origin_len..];
+        };
         // RFC 7838 §4: the origin must be present on stream 0 and empty on a request stream.
         if (hdr.stream_id == 0 && origin.is_empty()) || (hdr.stream_id != 0 && !origin.is_empty()) {
             return false;

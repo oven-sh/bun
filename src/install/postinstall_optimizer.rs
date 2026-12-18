@@ -1,6 +1,6 @@
 use std::sync::LazyLock;
 
-use bun_collections::{ArrayHashMap, ArrayIdentityContextU64};
+use bun_collections::{ArrayHashMap, ArrayIdentityContextU64, IdSlice};
 // `Expr` here is the T2 `bun_ast::Expr` (re-exported via
 // `crate::bun_json`), not the T4 `bun_ast::Expr`. The sole caller
 // (`lockfile::Package::parse_with_json`) holds a JSON-parsed `bun_json::Expr`,
@@ -10,7 +10,7 @@ use bun_semver as semver;
 
 use crate::lockfile::package::Meta;
 use crate::npm;
-use crate::{PackageID, PackageNameHash};
+use crate::{OptionalPackageID, PackageID, PackageNameHash};
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum PostinstallOptimizer {
@@ -42,14 +42,15 @@ static DEFAULT_IGNORE: LazyLock<[DefaultIgnore; 1]> = LazyLock::new(|| {
 });
 
 impl PostinstallOptimizer {
+    #[must_use]
     fn from_string_array_group(
         list: &mut List,
         expr: &js_ast::Expr,
         value: PostinstallOptimizer,
-    ) -> Result<bool, bun_alloc::AllocError> {
+    ) -> bool {
         // `as_array` returns `None` for `[]`, but an empty list still replaces the built-in list.
         let Some(mut array) = expr.as_array() else {
-            return Ok(expr.is_array());
+            return expr.is_array();
         };
 
         while let Some(entry) = array.next() {
@@ -63,36 +64,32 @@ impl PostinstallOptimizer {
                 continue;
             }
             list.dynamic
-                .put(semver::string::Builder::string_hash(str), value)?;
+                .put(semver::string::Builder::string_hash(str), value);
         }
 
-        Ok(true)
+        true
     }
 
-    pub(crate) fn from_package_json(
-        list: &mut List,
-        expr: &js_ast::Expr,
-    ) -> Result<(), bun_alloc::AllocError> {
+    pub(crate) fn from_package_json(list: &mut List, expr: &js_ast::Expr) {
         if let Some(native_deps_expr) = expr.get(b"nativeDependencies") {
             list.disable_default_native_binlinks = Self::from_string_array_group(
                 list,
                 &native_deps_expr,
                 PostinstallOptimizer::NativeBinlink,
-            )?;
+            );
         }
         if let Some(ignored_scripts_expr) = expr.get(b"ignoreScripts") {
             list.disable_default_ignore = Self::from_string_array_group(
                 list,
                 &ignored_scripts_expr,
                 PostinstallOptimizer::Ignore,
-            )?;
+            );
         }
-        Ok(())
     }
 
     pub(crate) fn get_native_binlink_replacement_package_id(
-        resolutions: &[PackageID],
-        metas: &[Meta],
+        resolutions: &[OptionalPackageID],
+        metas: &IdSlice<PackageID, Meta>,
         target_cpu: npm::Architecture,
         target_os: npm::OperatingSystem,
         target_libc: npm::Libc,
@@ -101,10 +98,10 @@ impl PostinstallOptimizer {
         // Find a matching target-specific dependency.
         // Unlike `Libc::for_dependency`, libc is checked for every kind of dependency.
         for &resolution in resolutions {
-            if (resolution as usize) >= metas.len() {
+            let Some(resolution) = resolution.within(metas) else {
                 continue;
-            }
-            let meta: &Meta = &metas[resolution as usize];
+            };
+            let meta: &Meta = &metas[resolution];
             if meta.arch == npm::Architecture::ALL || meta.os == npm::OperatingSystem::ALL {
                 continue;
             }
@@ -155,11 +152,11 @@ impl List {
     /// project whose package.json is `root`.
     pub fn is_native_dependency(root: &js_ast::Expr, name: &[u8]) -> bool {
         let mut list = List::default();
-        PostinstallOptimizer::from_package_json(&mut list, root).is_ok()
-            && list.get(&PkgInfo {
-                name_hash: semver::string::Builder::string_hash(name),
-                ..Default::default()
-            }) == Some(PostinstallOptimizer::NativeBinlink)
+        PostinstallOptimizer::from_package_json(&mut list, root);
+        list.get(&PkgInfo {
+            name_hash: semver::string::Builder::string_hash(name),
+            ..Default::default()
+        }) == Some(PostinstallOptimizer::NativeBinlink)
     }
 
     pub(crate) fn is_native_binlink_enabled(&self) -> bool {
@@ -179,8 +176,8 @@ impl List {
     pub(crate) fn should_ignore_lifecycle_scripts(
         &self,
         pkg_info: &PkgInfo<'_>,
-        resolutions: &[PackageID],
-        metas: &[Meta],
+        resolutions: &[OptionalPackageID],
+        metas: &IdSlice<PackageID, Meta>,
         target_cpu: npm::Architecture,
         target_os: npm::OperatingSystem,
         target_libc: npm::Libc,

@@ -178,8 +178,6 @@ impl FileRoute {
                 }
 
                 let blob = body_value.use_();
-
-                blob.set_global_this(global);
                 *body_value = BodyValue::Blob(blob.dupe());
                 let headers = headers_from(global, response.get_init_headers(), &blob)?;
                 let status_code = response.status_code();
@@ -195,7 +193,6 @@ impl FileRoute {
         if let Some(blob) = argument.as_class_ref::<Blob>() {
             if blob.needs_to_read_file() {
                 let b = blob.dupe();
-                b.set_global_this(global);
                 let headers = headers_from(global, None, &b)?;
                 return Ok(Some(RefPtr::new(FileRoute::new(b, headers, None, 200))));
             }
@@ -278,9 +275,10 @@ impl FileRoute {
                 Err(_) => break 'brk (false, 0, 0, FileType::File),
             };
 
-            let stat_size: u64 = u64::try_from(stat.st_size.max(0)).expect("int cast");
-            let offset: u64 = self.blob.offset.get().min(stat_size);
-            let size: u64 = self.blob.size.get().min(stat_size - offset);
+            let stat_size = u64::try_from(stat.st_size).unwrap_or(0);
+            let (offset, size) = crate::webcore::blob::part_of_file(&self.blob);
+            let offset: u64 = offset.min(stat_size);
+            let size: u64 = size.min(stat_size - offset);
 
             let mode = stat.st_mode as bun_sys::Mode;
             if bun_sys::S::ISDIR(mode) {

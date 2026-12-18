@@ -649,9 +649,17 @@ DEFINE_NATIVE_MODULE(NodeConstants)
         { "O_EXCL", static_cast<double>(O_EXCL) },
 #endif
 #if OS(WINDOWS)
-        { "UV_FS_O_FILEMAP", static_cast<double>(536870912) },
+        { "UV_FS_O_FILEMAP", static_cast<double>(UV_FS_O_FILEMAP) },
+        { "UV_FS_O_TEMPORARY", static_cast<double>(UV_FS_O_TEMPORARY) },
+        { "UV_FS_O_SHORT_LIVED", static_cast<double>(UV_FS_O_SHORT_LIVED) },
+        { "UV_FS_O_SEQUENTIAL", static_cast<double>(UV_FS_O_SEQUENTIAL) },
+        { "UV_FS_O_RANDOM", static_cast<double>(UV_FS_O_RANDOM) },
 #else
         { "UV_FS_O_FILEMAP", static_cast<double>(0) },
+        { "UV_FS_O_TEMPORARY", static_cast<double>(0) },
+        { "UV_FS_O_SHORT_LIVED", static_cast<double>(0) },
+        { "UV_FS_O_SEQUENTIAL", static_cast<double>(0) },
+        { "UV_FS_O_RANDOM", static_cast<double>(0) },
 #endif
 #ifdef O_NOCTTY
         { "O_NOCTTY", static_cast<double>(O_NOCTTY) },

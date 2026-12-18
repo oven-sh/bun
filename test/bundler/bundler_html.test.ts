@@ -1417,7 +1417,7 @@ body {
       parts: parts.length,
       opens: parts[0] === opens,
       closes: parts[1] === closes,
-      stderr: /error|panic|assert|abort/i.test(stderr) ? stderr : "",
+      stderr,
       exitCode,
       signal: proc.signalCode,
     }).toEqual({ parts: 2, opens: true, closes: true, stderr: "", exitCode: 0, signal: null });

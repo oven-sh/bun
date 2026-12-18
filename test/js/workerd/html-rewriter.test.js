@@ -4221,18 +4221,23 @@ describe("end tag handler dispatch", () => {
        console.log(JSON.stringify({ calls, ok: out === "<ul>" + Buffer.alloc(n * 12, "<li><a>y</a>").toString() + "</ul>" }));`,
       { calls: n, ok: true },
     ],
-    // </ul> closes every <li>, and each of their handlers awaits, so the rewriter suspends and resumes n times on
-    // that one end tag. Before that, every </a> is dispatched while the <li> handlers are pending.
+    // </ul> closes every <li>. One of their handlers in eight waits for a turn of the event loop, so the rewriter
+    // suspends and resumes on that one end tag with the other handlers queued behind. Before that, every </a> is
+    // dispatched while the <li> handlers are pending.
     "handlers that await on one end tag": [
       `const doc = "<ul>" + Buffer.alloc(n * 12, "<li><a>x</a>").toString() + "</ul>";
-       let calls = 0, started = 0, done = 0;
+       let calls = 0, started = 0, waited = 0, done = 0;
+       const onItemEnd = async () => {
+         if (started++ % 8 === 0) { waited++; await new Promise(setImmediate); }
+         done++;
+       };
        const res = new HTMLRewriter()
          .on("a", { element(el) { el.onEndTag(() => { calls++; }); } })
-         .on("li", { element(el) { el.onEndTag(async () => { started++; await new Promise(setImmediate); done++; }); } })
+         .on("li", { element(el) { el.onEndTag(onItemEnd); } })
          .transform(new Response(doc));
        const ok = (await res.text()) === doc;
-       console.log(JSON.stringify({ calls, started, done, ok }));`,
-      { calls: n, started: n, done: n, ok: true },
+       console.log(JSON.stringify({ calls, started, waited, done, ok }));`,
+      { calls: n, started: n, waited: n / 8, done: n, ok: true },
     ],
   };
   for (const [name, [fixture, expected]] of Object.entries(costGuards)) {
@@ -4246,12 +4251,12 @@ describe("end tag handler dispatch", () => {
         killSignal: "SIGKILL",
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({
-        stdout: stdout.trim(),
-        stderr: /error|panic|assert|abort/i.test(stderr) ? stderr : "",
-        exitCode,
-        signal: proc.signalCode,
-      }).toEqual({ stdout: JSON.stringify(expected), stderr: "", exitCode: 0, signal: null });
+      expect({ stdout: stdout.trim(), stderr, exitCode, signal: proc.signalCode }).toEqual({
+        stdout: JSON.stringify(expected),
+        stderr: "",
+        exitCode: 0,
+        signal: null,
+      });
     });
   }
 });

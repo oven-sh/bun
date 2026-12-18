@@ -1969,14 +1969,12 @@ impl BlobExt for Blob {
         let mut fail_if_top_value_is_not_typed_array_like = false;
         match current.js_type_loose() {
             jsc::JSType::Array | jsc::JSType::DerivedArray => {
-                let mut top_iter = jsc::JSArrayIterator::init(current, global)?;
-                might_only_be_one_thing = top_iter.len == 1;
-                if top_iter.len <= 1 {
-                    let Some(only) = top_iter.next()? else {
-                        return Ok(Blob::default());
-                    };
-                    top_value = only;
+                let (len, only) = jsc::JSArrayIterator::sole_element(current, global)?;
+                if len == 0 {
+                    return Ok(Blob::default());
                 }
+                might_only_be_one_thing = only.is_some();
+                top_value = only.unwrap_or(current);
             }
             _ => {
                 might_only_be_one_thing = true;

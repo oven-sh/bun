@@ -466,7 +466,15 @@ bool hasRunAsCommonJS(Zig::GlobalObject* globalObject, JSModuleLoader* loader, c
 {
     if (!hasCommonJSExtension(key.string())) [[likely]]
         return false;
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    // Another thread may be running the file, or be about to.
+    if (threadsEnabled()) [[unlikely]] {
+        ModuleClaim::waitFor(vm, pathToClaim(globalObject, moduleGraphOfLoader(globalObject, loader), key).impl());
+        RETURN_IF_EXCEPTION(scope, false);
+    }
     auto* module = findInRequireMap(globalObject, loader, key);
+    RETURN_IF_EXCEPTION(scope, false);
     return module && module->hasBegunToRun;
 }
 

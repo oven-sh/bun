@@ -1596,3 +1596,41 @@ describe("a file that is required as a path and imported", () => {
     [true, true],
   );
 });
+
+describe("the main thread's import of a .cjs file without exports waits for a thread that", () => {
+  const cases = [
+    ["requires it", `require("./file.cjs")`, "", 1],
+    ["imports it", `import("./file.cjs")`, "", 1],
+    ["is about to run it", `require("./hook.cjs")`, "", 1],
+    ["fails to require it", `caught(() => require("./file.cjs"))`, `throw new Error();`, 2],
+  ] as const;
+  for (const [name, load, end, runs] of cases) {
+    prints(
+      name,
+      {
+        "main.mjs": `
+          globalThis.state = { hasBegun: false, imported: 0, hasEnded: false };
+          globalThis.pause = () => {
+            Atomics.store(state, "hasBegun", true);
+            // Nothing shows that the import is waiting, so this gives it time to return too early.
+            Atomics.wait(state, "imported", 0, 250);
+          };
+          const thread = new Thread(async () => { try { await ${load}; } finally { Atomics.store(state, "hasBegun", true); } });
+          // A wait could run the thread on this VM.
+          while (!Atomics.load(state, "hasBegun"));
+          await import("./file.cjs");
+          const { hasEnded } = state;
+          Atomics.store(state, "imported", 1);
+          Atomics.notify(state, "imported");
+          await thread.join();
+          print([hasEnded, runs]);`,
+        "file.cjs": `ran("file"); if (runs.file === 1) { pause(); state.hasEnded = true; ${end} }`,
+        "hook.cjs": `
+          const load = require.extensions[".js"];
+          require.extensions[".cjs"] = (module, path) => (pause(), load(module, path));
+          require("./file.cjs");`,
+      },
+      [true, { file: runs }],
+    );
+  }
+});

@@ -280,16 +280,16 @@ describe.if(isPosix)("terminal signal reflects the crash cause", () => {
 // Bun.spawn() reports the low byte of an exit code on Windows.
 test.if(isWindows).each([
   ["abort", 0xc0000409, "abort() called"],
-  ["fastfail", 0xc0000409, ""],
+  ["fastfail", 0xc0000409, undefined],
   ["panic", 3, "invoked crashByPanic() handler"],
-] as const)("%s ends the process with exit code %d", async (approach, expectedCode, expectedMessage) => {
+] as const)("%s ends the process with exit code %d", async (approach, expectedCode, reportedReason) => {
   await using proc = Bun.spawn({
     cmd: [bunExe(), path.join(import.meta.dir, "fixture-crash.js"), approach, "--debug-crash-handler-use-trace-string"],
     env: noReportEnv,
     stdio: ["ignore", "ignore", "pipe"],
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-  expect(stderr).toContain(expectedMessage);
+  expect(/^panic.*?: (.*)$/m.exec(stderr)?.[1]).toBe(reportedReason);
   expect(exitCode).toBe(expectedCode & 0xff);
 });
 

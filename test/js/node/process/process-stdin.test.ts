@@ -22,6 +22,29 @@ test.concurrent("pipe does the right thing", async () => {
   expect(await result.exited).toBe(0);
 });
 
+test.concurrent("a 'data' listener can hand over to a 'readable' listener", async () => {
+  const script = `
+    process.stdin.once("data", chunk => {
+      process.stdin.pause();
+      process.stdin.on("readable", () => {
+        for (let chunk; (chunk = process.stdin.read()) !== null; ) console.log("readable", String(chunk));
+      });
+      console.log("data", String(chunk));
+    });
+    process.stdin.on("end", () => console.log("end"));
+  `;
+  const child = spawn(bunExe(), ["-e", script], { env: bunEnv, stdio: ["pipe", "pipe", "inherit"] });
+  let output = "";
+  const closed = once(child, "close");
+  child.stdout.on("data", chunk => {
+    if (output === "") child.stdin.end("world");
+    output += chunk;
+  });
+  child.stdin.write("hello");
+  expect(await closed).toEqual([0, null]);
+  expect(output).toBe("data hello\nreadable world\nend\n");
+});
+
 test.concurrent("file does the right thing", async () => {
   const result = Bun.spawn({
     cmd: [bunExe(), "-e", "console.log(typeof process.stdin.ref)"],

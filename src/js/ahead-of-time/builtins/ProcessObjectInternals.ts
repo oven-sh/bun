@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 fbedec28f199e60f6012ae473a5ece336a7eb37871465023788d721fb0af42bd.
+// Written against that file with the SHA-256 f7ca8141abb45bb0ba729f879a11cfe2424b718744d519a7dba2f4f8c35c718e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -335,8 +335,8 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   stream.on("pause", () => {
     const wasHeldByAnotherReader = !reader && native.locked;
     process.nextTick(() => {
-      // Only disown if the stream is still paused (not resumed in the meantime)
-      if (!stream.readableFlowing) {
+      // Only disown if the stream is still paused (not resumed in the meantime). A 'readable' listener goes on reading.
+      if (!stream.readableFlowing && stream.listenerCount("readable") === 0) {
         stream._readableState.reading = false;
         disown(wasHeldByAnotherReader);
       }

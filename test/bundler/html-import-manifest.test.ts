@@ -204,6 +204,28 @@ console.log(favicon);
     run: { stdout: "string logo.png,sprite.svg" },
   });
 
+  for (const target of ["bun", "node"] as const) {
+    itBundled(`html-import/splitting-lazy-files-of-server-and-page-${target}`, {
+      files: {
+        "/server.js": `
+          import html from "./index.html";
+          import { routes } from "./routes.js";
+          console.log(typeof html.index, (await routes[0]()).default);`,
+        "/index.html": `<script type="module" src="./client.js"></script>`,
+        "/client.js": `import { routes } from "./routes.js"; console.log(routes);`,
+        "/routes.js": `export const routes = [() => import("./a.js"), () => import("./b.js")];`,
+        "/a.js": `import "./a.css"; export default "a";`,
+        "/b.js": `import "./b.css"; export default "b";`,
+        "/a.css": `.a { top: 0 }`,
+        "/b.css": `.b { top: 0 }`,
+      },
+      outdir: "out/",
+      target,
+      splitting: true,
+      run: { stdout: "string a" },
+    });
+  }
+
   // Test that non-JS/CSS assets referenced directly in HTML (favicon, images)
   // are included in the manifest files array (regression test for #27820)
   itBundled("html-import/html-referenced-assets-in-manifest", {

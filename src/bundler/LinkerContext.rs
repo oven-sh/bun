@@ -2142,12 +2142,20 @@ impl<'a> LinkerContext<'_, 'a> {
             *chunks_with_hash.entry(own).or_default() += 1;
         }
         for (chunk, own) in chunks.iter().zip(&mut own) {
-            if self.framework.is_none()
-                && matches!(chunk.content, crate::chunk::Content::Css(_))
-                && chunks_with_hash.get(own) > Some(&1)
-            {
+            if self.framework.is_some() || chunks_with_hash.get(own) <= Some(&1) {
+                continue;
+            }
+            if matches!(chunk.content, crate::chunk::Content::Css(_)) {
                 let entry_point = self.get_source(chunk.entry_point.source_index());
                 *own = bun_wyhash::hash_with_seed(*own, entry_point.path.pretty);
+            }
+            // The server and a page each have a chunk of a file that both of them load lazily.
+            if !matches!(chunk.content, crate::chunk::Content::Html)
+                && chunk
+                    .flags
+                    .contains(crate::chunk::Flags::IS_BROWSER_CHUNK_FROM_SERVER_BUILD)
+            {
+                *own = bun_wyhash::hash_with_seed(*own, b"browser");
             }
         }
 

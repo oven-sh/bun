@@ -71,7 +71,7 @@ struct Root {
     module: ModuleIndex,
     /// Each module on the way to where it stops. It begins anew if a module that a way has left behind asks for more.
     way: Vec<Step>,
-    /// The modules that it has come to. The number is the step where each one stands, or the first one that it leads back to.
+    /// The modules that it has come to, numbered in that order.
     reached: HashMap<ModuleIndex, usize>,
     /// Those that it has left behind and that lead back to a module on the way: they are through together with that one.
     open: Vec<ModuleIndex>,
@@ -79,9 +79,11 @@ struct Root {
 
 struct Step {
     module: ModuleIndex,
+    /// Its number in `reached`.
+    number: usize,
     /// Which of its imports is next.
     place: usize,
-    /// The first step that something below it leads back to, or its own.
+    /// The lowest number that something below it leads back to, or its own.
     leads_back_to: usize,
     /// Where the modules below it begin in `open`.
     open: usize,
@@ -434,8 +436,8 @@ impl ImportOrder {
                 if self.modules[next.0].is_through {
                     continue;
                 }
-                if let Some(&reached) = root.reached.get(&next) {
-                    step.leads_back_to = step.leads_back_to.min(reached);
+                if let Some(&number) = root.reached.get(&next) {
+                    step.leads_back_to = step.leads_back_to.min(number);
                 } else {
                     root.go_to(next, 0);
                 }
@@ -443,13 +445,12 @@ impl ImportOrder {
             }
             module.is_left = true;
             let (index, leads_back_to, open) = (step.module, step.leads_back_to, step.open);
+            let leads_back = leads_back_to < step.number;
             root.way.pop();
-            let place = root.way.len();
             if let Some(importer) = root.way.last_mut()
-                && leads_back_to < place
+                && leads_back
             {
                 importer.leads_back_to = importer.leads_back_to.min(leads_back_to);
-                root.reached.put(index, leads_back_to);
                 root.open.push(index);
                 continue;
             }
@@ -465,12 +466,13 @@ impl ImportOrder {
 
 impl Root {
     fn go_to(&mut self, module: ModuleIndex, place: usize) {
-        let step = self.way.len();
-        self.reached.put(module, step);
+        let number = self.reached.len();
+        self.reached.put(module, number);
         self.way.push(Step {
             module,
+            number,
             place,
-            leads_back_to: step,
+            leads_back_to: number,
             open: self.open.len(),
         });
     }

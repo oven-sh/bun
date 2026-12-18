@@ -206,6 +206,21 @@ let let = ;`,
     "polyfill library",
   ],
   [
+    "behind a cycle that two import() calls lead to",
+    {
+      "main.mjs": `await Promise.all([import("./first.mjs"), import("./later.mjs")]);`,
+      "later.mjs": `await new Promise(resolve => setTimeout(resolve, 5)); await import("./second.mjs");`,
+      "first.mjs": `import "./b.mjs"; import "./d.mjs"; import "./e.cjs";`,
+      "b.mjs": `import "./c.mjs"; import "./first.mjs";`,
+      "c.mjs": `import "./b.mjs";`,
+      "d.mjs": `import "./c.mjs";`,
+      "second.mjs": `import "./d.mjs"; import "./f.cjs";`,
+      "e.cjs": says("e") + long + long,
+      "f.cjs": says("f"),
+    },
+    "e f",
+  ],
+  [
     "that require() others",
     {
       "main.mjs": `import "./a.cjs"; import "./b.cjs";`,

@@ -383,7 +383,9 @@ impl Checker<'_, '_> {
             return self.check_destructuring_assignment(file, property.value, rest);
         }
         if !matches!(property.kind, PropKind::Init | PropKind::Shorthand) {
+            let from = self.reported.len();
             self.early_error_on_node(file, p, 1136, &[]);
+            self.keep_reported_by_check_of(from, file, self.start_of(file, node));
             // Nothing in it is checked, unless `checkObjectLiteral` reaches the pattern, for the right side's
             // contextual type. That defers every method and accessor.
             if self.task.file == Some(file) && !self.is_deferred_node.contains(&property.value) {

@@ -55382,5 +55382,9 @@
   "aot/parallel/two-places-of-one-unit-each/patterns-made-by-the-generator-from-seed-12.cjs": {
     "default": 12000,
     "asan": 119000
+  },
+  "js/node/net/node-net-reset-behind-end.test.ts": {
+    "default": 1000,
+    "asan": 6000
   }
 }

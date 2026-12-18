@@ -21,6 +21,7 @@ use bun_ptr::VecCellExt as _;
 use bun_uws as uws;
 
 use crate::js_promise::Status as PromiseStatus;
+use crate::js_threads::OwnerId;
 use crate::spawn_sync_event_loop::SuppressMicrotaskDrain;
 use crate::virtual_machine::VirtualMachine;
 use crate::{self as jsc, JSGlobalObject, JSValue, JsResult};
@@ -35,6 +36,7 @@ pub use bun_event_loop::ConcurrentTask::{
 pub use bun_event_loop::DeferredTaskQueue::{self, DeferredRepeatingTask};
 pub use bun_event_loop::MiniEventLoop;
 pub use bun_event_loop::Task;
+use bun_event_loop::Taskable;
 pub use bun_event_loop::any_event_loop::{EventLoopHandle, EventLoopTask};
 pub use bun_threading::work_pool::{Task as WorkPoolTask, WorkPool};
 
@@ -893,6 +895,19 @@ impl EventLoop {
         }
         // SAFETY: `write_item` only allocates.
         let _ = unsafe { &mut *self.tasks.get() }.write_item(task);
+    }
+
+    /// A finalizer runs on whichever Thread has the VM, which may never run its event loop. The task goes to the owner of
+    /// the object, unless that has ended: no Thread is started to free something.
+    pub fn enqueue_task_of_finalizer<T: Taskable>(&self, owner: OwnerId, task: T::Payload) {
+        let vm = self.vm_ref();
+        if let Some(owner) = owner.with_event_loop(vm)
+            && vm.is_js_thread()
+            && !self.is_closed_for_tasks()
+        {
+            return owner.post::<T>(task);
+        }
+        self.enqueue_task(Task::new::<T>(task));
     }
 
     /// Teardown phase C is next. What a finalizer enqueues from here on is

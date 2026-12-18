@@ -570,6 +570,45 @@ const cases = {
     }
   },
 
+  async "an upload is aborted when its writer is collected"() {
+    const aborted = Promise.withResolvers();
+    using server = Bun.serve({
+      port: 0,
+      async fetch({ method }) {
+        if (method === "POST")
+          return new Response("<InitiateMultipartUploadResult><UploadId>a</UploadId></InitiateMultipartUploadResult>");
+        if (method === "DELETE") aborted.resolve();
+        return new Response(null, { headers: { etag: "a" } });
+      },
+    });
+    const options = {
+      accessKeyId: "a",
+      secretAccessKey: "a",
+      bucket: "a",
+      endpoint: server.url.href,
+      partSize: 5 << 20,
+    };
+    const upload = async () => {
+      const writer = new Bun.S3Client(options).file("a").writer();
+      writer.write(new Uint8Array(6 << 20));
+      await writer.flush();
+      writer.write("a");
+    };
+    const state = { hasSent: 0, isOver: 0 };
+    // The upload keeps it alive.
+    const thread = onThread(() => void upload().then(() => Atomics.store(state, "hasSent", 1)));
+    while (!Atomics.load(state, "hasSent")) await Bun.sleep(1);
+    const collector = new Thread(() => {
+      for (let i = 0; i < 3; i++) Bun.gc(true);
+      Atomics.wait(state, "isOver", 0);
+    });
+    await aborted.promise;
+    await thread;
+    Atomics.store(state, "isOver", 1);
+    Atomics.notify(state, "isOver");
+    collector.join();
+  },
+
   async "a download is aborted when its Thread ends"() {
     const start = controller => controller.enqueue(new Uint8Array(4e6));
     using server = Bun.serve({ port: 0, fetch: () => new Response(new ReadableStream({ start })) });

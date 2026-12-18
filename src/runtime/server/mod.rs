@@ -18,6 +18,7 @@ use bun_uws_sys::app::{Address, AppBuilder};
 use bun_uws_sys::router::{Router, Routes, clear_routes, with_router};
 
 use bun_jsc::bindgen::{JsHeap, JsLocal};
+use bun_jsc::js_threads::OwnerId;
 use bun_jsc::virtual_machine::ErrorOrigin;
 use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsResult};
 use bun_ptr::AsCtxPtr;
@@ -314,6 +315,7 @@ pub(crate) struct NewServer<const SSL: bool> {
 
     pub(crate) inspector_server_id: core::cell::Cell<jsc::DebuggerId>,
 
+    pub(crate) owner: OwnerId,
     /// Only with threads. Set before there is a wrapper.
     shared_location: OnceCell<Box<server_body::Location>>,
 
@@ -1197,8 +1199,9 @@ impl<const SSL: bool> NewServer<SSL> {
         }
 
         // The task frees the server, outside the finalizer that can drop the last ref.
-        let vm = server.vm;
-        vm.enqueue_task(bun_event_loop::Task::new::<Self>(server));
+        let (vm, owner) = (server.vm, server.owner);
+        vm.event_loop()
+            .enqueue_task_of_finalizer::<Self>(owner, server);
     }
 
     fn on_listen(&self, listened: Result<uws_sys::OwnedListenSocket, uws_sys::app::ListenError>) {
@@ -1335,6 +1338,7 @@ impl<const SSL: bool> NewServer<SSL> {
             on_clienterror: core::cell::Cell::new(JSValue::ZERO),
             node_socket_config: JsCell::new(None),
             inspector_server_id: core::cell::Cell::new(jsc::DebuggerId::init(0)),
+            owner: OwnerId::of_current_thread(),
             shared_location: OnceCell::new(),
             ws_package_handler: OnceCell::new(),
             _pin: core::marker::PhantomPinned,

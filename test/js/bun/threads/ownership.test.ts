@@ -33,6 +33,7 @@ const cases = [
   "an HTTP server takes the connections of any thread while it does not listen",
   "a read of a body whose owner joins the reader is rejected",
   "a rewrite goes on as its Thread after that has ended",
+  "an upload is aborted when its writer is collected",
   "a download is aborted when its Thread ends",
   "the listener of a Thread that has ended waits for a stack",
   "Threads that have used a signal leave nothing behind",
@@ -42,6 +43,7 @@ const cases = [
 const envOfCase: Record<string, object> = {
   "SQLite tells each thread its own changes and rowid": { BUN_JSC_jsThreadsPreemptAtPolls: "37" },
   "the listener of a Thread that has ended waits for a stack": { BUN_JSC_jsThreadStacksBeforeFailure: "4" },
+  "an upload is aborted when its writer is collected": { HTTP_PROXY: "", http_proxy: "" },
   "VMs are destroyed while their Threads have timers": { BUN_DESTRUCT_VM_ON_EXIT: "1" },
 };
 

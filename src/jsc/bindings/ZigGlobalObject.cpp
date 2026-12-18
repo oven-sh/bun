@@ -1478,6 +1478,10 @@ static JSC::JSPromise* finishLoadOfModule(Zig::GlobalObject* globalObject, JSC::
     auto* module = dynamicDowncast<JSC::CyclicModuleRecord>(record);
     if (!module || Bun::isRecordOfCompiledModule(module) || (module->status() != Status::New && module->status() != Status::Unlinked && module->status() != Status::Linked))
         return nullptr;
+    // Other threads would change the graph after it is checked, so then the caller loads directly. Loading and linking can start the first one.
+    auto hasThreads = [&] { return JSC::threadsEnabled() && vm.group()->hasThreads(); };
+    if (hasThreads()) [[unlikely]]
+        return nullptr;
     // What stands before the module in its graph has not run yet.
     bool leadsBack = leadsToRunningCommonJSFile(globalObject, loader, module->moduleKey(), module->moduleType());
     RETURN_IF_EXCEPTION(scope, nullptr);
@@ -1491,7 +1495,7 @@ static JSC::JSPromise* finishLoadOfModule(Zig::GlobalObject* globalObject, JSC::
     RETURN_IF_EXCEPTION(scope, nullptr);
     if (loading->status() == JSC::JSPromise::Status::Rejected)
         return loading;
-    if (loading->status() == JSC::JSPromise::Status::Pending)
+    if (loading->status() == JSC::JSPromise::Status::Pending || hasThreads())
         return nullptr;
     bool canEvaluate = canEvaluateGraphSynchronously(globalObject, loader, record);
     RETURN_IF_EXCEPTION(scope, nullptr);
@@ -1500,7 +1504,7 @@ static JSC::JSPromise* finishLoadOfModule(Zig::GlobalObject* globalObject, JSC::
 
     record->link(globalObject, nullptr);
     RETURN_IF_EXCEPTION(scope, nullptr);
-    JSC::JSPromise* evaluating = record->evaluate(globalObject);
+    JSC::JSPromise* evaluating = hasThreads() ? nullptr : record->evaluate(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
     JSC::JSModuleLoader::drainSynchronousModuleQueue(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);

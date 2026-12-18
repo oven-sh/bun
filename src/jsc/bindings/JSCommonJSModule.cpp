@@ -462,19 +462,29 @@ static JSCommonJSModule* findInRequireMap(Zig::GlobalObject* globalObject, JSMod
     return dynamicDowncast<JSCommonJSModule>(entry);
 }
 
+// A run on another thread counts only once it has ended. Until then it can throw, or be waiting for this thread.
+static NEVER_INLINE bool hasRunAsCommonJSWithThreads(Zig::GlobalObject* globalObject, JSModuleLoader* loader, const Identifier& key)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* module = findInRequireMap(globalObject, loader, key);
+    RETURN_IF_EXCEPTION(scope, false);
+    // module._compile() runs a file without a claim.
+    if (!module || !module->hasBegunToRun || (module->isRunning && vm.group()->hasThreads()))
+        return false;
+    if (ModuleClaim::isOwnedByOtherThread(vm, pathToClaim(globalObject, moduleGraphOfLoader(globalObject, loader), key).impl()))
+        return false;
+    // One that has thrown meanwhile has left the map.
+    RELEASE_AND_RETURN(scope, findInRequireMap(globalObject, loader, key) == module);
+}
+
 bool hasRunAsCommonJS(Zig::GlobalObject* globalObject, JSModuleLoader* loader, const Identifier& key)
 {
     if (!hasCommonJSExtension(key.string())) [[likely]]
         return false;
-    auto& vm = JSC::getVM(globalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    // Another thread may be running the file, or be about to.
-    if (threadsEnabled()) [[unlikely]] {
-        ModuleClaim::waitFor(vm, pathToClaim(globalObject, moduleGraphOfLoader(globalObject, loader), key).impl());
-        RETURN_IF_EXCEPTION(scope, false);
-    }
+    if (threadsEnabled()) [[unlikely]]
+        return hasRunAsCommonJSWithThreads(globalObject, loader, key);
     auto* module = findInRequireMap(globalObject, loader, key);
-    RETURN_IF_EXCEPTION(scope, false);
     return module && module->hasBegunToRun;
 }
 

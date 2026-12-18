@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tty.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a7359ac396f9409593cf1ee7a6da87edea9b4876fa394d36a6bf3932d5a73fa5.
+// Written against that file with the SHA-256 eccb0f8c3f369564cb95bc60c932febcc2094d7b10945c3db6b7cc33176efe13.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 // Hardcoded module "node:tty"
 

@@ -542,7 +542,7 @@ impl BlobExt for Blob {
                 // Version 4: a file-backed slice's window end. A whole file
                 // is MAX_SIZE (unknown) on the wire, whatever its size was
                 // here, and the receiver stats it locally, like v3.
-                writer.write_int_le::<u64>(match self.is_file_slice.get() {
+                writer.write_int_le::<u64>(match is_slice_of_its_own(self) {
                     true => self.size.get(),
                     false => MAX_SIZE,
                 })?;
@@ -1305,6 +1305,9 @@ impl BlobExt for Blob {
         {
             // Without a start and an end that matters it is the whole file.
             (slice.is_file_slice).set(slice.offset.get() > 0 || slice.size.get() != MAX_SIZE);
+        } else if let Some(slice) = blob.as_class_ref::<Blob>() {
+            // It ends where this one does.
+            (slice.ends_like_stream).set(self.ends_like_stream.get());
         }
         Ok(blob)
     }

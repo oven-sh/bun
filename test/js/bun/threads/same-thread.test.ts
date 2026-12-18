@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir } from "harness";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 
@@ -7,6 +7,8 @@ const fixture = join(import.meta.dir, "same-thread-fixture.js");
 const ok = { stdout: "ok", stderr: "", exitCode: 0 };
 
 async function run(cmd: string[], env = {}) {
+  // On macOS, the watch for the parent's exit counts as work that could still settle a promise.
+  if (isMacOS) env = { BUN_FEATURE_FLAG_NO_ORPHANS: undefined, ...env };
   await using proc = Bun.spawn({ cmd, env: { ...bunEnv, PLAIN_BUN: bunExe(), ...env }, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout: stdout.trim(), stderr, exitCode };

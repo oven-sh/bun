@@ -101,6 +101,8 @@ describe("the event loop of a thread", () => {
         const open = async socket => {
           socket.pause(), listener.stop(), socket.write("a");
           await sent.promise;
+          // Loopback is asynchronous on macOS, and a paused socket cannot tell that its input has arrived.
+          if (${isMacOS}) await Bun.sleep(100);
           const written = socket.write(Buffer.alloc(1 << 20));
           socket.close(), closed.resolve(written);
         };

@@ -835,8 +835,12 @@ describe.concurrent("an error that is put off for a Thread that computes", () =>
   });
 
   test.each(["() => {}", "() => Bun.sleep(1)"])("does not fail the next test after afterEach(%s)", async hook => {
-    const source = `afterEach(${hook});
-      test("own", () => ${onThread(`() => { ${late} fail(); }`)});
+    const source = `
+      // The wait after the hook does not cover a Thread that has already failed, so it must fail later.
+      const release = () => void setImmediate(setImmediate, open, stop);
+      afterEach(() => (${hook})()?.then(release) ?? release());
+      test("own", () => ${onThread(`() => { done(); compute(); fail(); }`)});
+      // Long enough to get the blame if the runner does not wait.
       test("next", () => Bun.sleep(200));`;
     expect(await runTests(source, noDeadline)).toEqual({
       failed: expect.not.arrayContaining(["next"]),

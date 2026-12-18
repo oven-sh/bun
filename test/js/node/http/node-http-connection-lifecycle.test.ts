@@ -133,7 +133,7 @@ test("server.closeAllConnections() cuts off a request without an answer", async 
   await once(server, "close");
 });
 
-test("a server can listen again on the port that another one has just closed", async () => {
+async function listenOnPortJustClosed(attempts = 5): Promise<{ second: http.Server; port: number }> {
   const first = http.createServer((req, res) => res.end("first"));
   using _ = closing(first);
   const port = await listen(first);
@@ -142,8 +142,21 @@ test("a server can listen again on the port that another one has just closed", a
   first.closeAllConnections();
   await once(first, "close");
 
-  await using second = http.createServer((req, res) => res.end("second"));
-  expect(await listen(second, port)).toBe(port);
+  const second = http.createServer((req, res) => res.end("second"));
+  try {
+    await listen(second, port);
+  } catch (error: any) {
+    // Another process on the host can take the port in between.
+    if (error.code === "EADDRINUSE" && attempts > 1) return listenOnPortJustClosed(attempts - 1);
+    throw error;
+  }
+  return { second, port };
+}
+
+test("a server can listen again on the port that another one has just closed", async () => {
+  const { second, port } = await listenOnPortJustClosed();
+  await using _ = second;
+  expect((second.address() as AddressInfo).port).toBe(port);
   expect(await (await fetch(`http://${host}:${port}`)).text()).toBe("second");
 
   const third = http.createServer();

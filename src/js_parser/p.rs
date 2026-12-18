@@ -8161,23 +8161,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 );
             }
 
-            for part in parts.iter() {
-                for &used in part.symbol_uses.keys() {
-                    if !used.is_symbol() || !self.symbols[used.inner_index() as usize].has_link() {
-                        continue;
-                    }
-                    let declared = js_ast::symbol::follow_symbols(&self.symbols, used);
-                    let Some(declaring_parts) = top_level_symbols_to_parts.get(&declared) else {
-                        continue;
-                    };
-                    let mut copy = bun_alloc::AstAlloc::vec();
-                    copy.extend_from_slice(declaring_parts);
-                    top_level_symbols_to_parts
-                        .entry(used)
-                        .or_insert_with(|| copy);
-                }
-            }
-
             // Pulling in the exports of this module always pulls in the export part
             top_level_symbols_to_parts
                 .entry(self.exports_ref)

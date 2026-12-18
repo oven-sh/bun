@@ -3,7 +3,8 @@
 use crate::diagnostics::{CompilerError, CompilerErrorDetail, ErrorCategory, cold_todo};
 use crate::hir::*;
 use bun_ast::expr::Data;
-use bun_ast::{self as ast, Expr, G, OpCode, OptionalChain, Ref};
+use bun_ast::{self as ast, E, Expr, G, OpCode, OptionalChain, Ref};
+use std::borrow::Cow;
 
 use crate::lowering::hir_builder::{HirBuilder, convert_loc};
 
@@ -13,6 +14,13 @@ use super::lower_expression;
 #[inline]
 pub(super) fn arena_str(bytes: &[u8]) -> StoreStr {
     StoreStr::new(AstAlloc::vec_from_slice(bytes).leak())
+}
+
+pub(super) fn estring_to_store_str(s: &E::EString) -> StoreStr {
+    match s.wtf8() {
+        Cow::Borrowed(bytes) => StoreStr::new(bytes),
+        Cow::Owned(bytes) => arena_str(&bytes),
+    }
 }
 
 struct WriteBytes<'a>(&'a mut HirVec<u8>);
@@ -1156,11 +1164,7 @@ pub(super) fn lower_object_property_key(
         // A rope, as in `{ ["a" + "b"]: x }`, is lowered like any other computed key.
         // So is `["__proto__"]`, which would set the prototype without its brackets.
         Data::EString(s) if s.next.is_none() && !(computed && s.eql_comptime(b"__proto__")) => {
-            let name = if s.is_utf16() {
-                arena_str(&bun_core::strings::to_utf8_alloc(s.slice16()))
-            } else {
-                StoreStr::new(s.slice8())
-            };
+            let name = estring_to_store_str(s);
             Ok(Some(ObjectPropertyKey::String { name }))
         }
         Data::ENumber(n) if !computed => {

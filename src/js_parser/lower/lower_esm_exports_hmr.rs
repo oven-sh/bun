@@ -940,10 +940,10 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             // Note: `declared_symbols` already cleared via `mem::take` above.
             part.tag = bun_ast::PartTag::DeadDueToInlining;
             part.dependencies.clear_retaining_capacity();
-            part.dependencies.push(bun_ast::Dependency {
-                part_index: u32::try_from(last_idx).expect("int cast"),
-                source_index: p.source.index,
-            });
+            part.dependencies.push(bun_ast::Dependency::on_part(
+                p.source.index,
+                u32::try_from(last_idx).expect("int cast"),
+            ));
         }
 
         self.last_part

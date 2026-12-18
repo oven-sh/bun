@@ -1175,7 +1175,40 @@ impl DeclaredSymbol {
 #[derive(Copy, Clone)]
 pub struct Dependency {
     pub source_index: Index,
-    pub part_index: u32, // Index.Int
+    pub target: DependencyTarget,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+pub enum DependencyTarget {
+    Part(u32),
+    /// By inner index: each part that declares it. M uses of N declarations are M dependencies, not M * N.
+    Symbol(u32),
+}
+
+impl Dependency {
+    pub fn on_part(source_index: Index, part_index: u32) -> Dependency {
+        Dependency {
+            source_index,
+            target: DependencyTarget::Part(part_index),
+        }
+    }
+
+    pub fn on_symbol(
+        source_index: u32,
+        symbol: Ref,
+        declaring_parts: &[u32],
+    ) -> Option<Dependency> {
+        let target = match *declaring_parts {
+            [] => return None,
+            [part_index] => DependencyTarget::Part(part_index),
+            _ => DependencyTarget::Symbol(symbol.inner_index()),
+        };
+        debug_assert!(symbol.is_symbol() && symbol.source_index() == source_index);
+        Some(Dependency {
+            source_index: Index(source_index),
+            target,
+        })
+    }
 }
 
 pub type DependencyList = bun_alloc::AstVec<Dependency>;

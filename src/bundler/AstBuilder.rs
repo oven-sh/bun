@@ -406,10 +406,10 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             // Head-part bookkeeping (only `parts[0]`, which is the empty
             // namespace-export part): mark dead and depend on `parts[1]`.
             parts[0].tag = bun_ast::PartTag::DeadDueToInlining;
-            parts[0].dependencies.push(bun_ast::Dependency {
-                part_index: 1,
-                source_index: bun_ast::Index(self.source_index),
-            });
+            parts[0].dependencies.push(bun_ast::Dependency::on_part(
+                bun_ast::Index(self.source_index),
+                1,
+            ));
 
             let stmts_in_bump: &mut [Stmt] = self.bump.alloc_slice_copy(hmr_stmts.as_slice());
             parts[1].stmts = bun_ast::StoreSlice::new_mut(stmts_in_bump);

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use bstr::BStr;
+use bstr::{BStr, ByteSlice};
 use bun_alloc::{Arena, AstArena};
 use bun_aot::diagnostic_codes::Code;
 use bun_aot::diagnostics::log_diagnostic;
@@ -51,7 +51,7 @@ pub(crate) fn parse_data<'s>(
         )),
         Loader::Md => match bun_md::root::render_to_html(file.contents) {
             Ok(html) => Ok(create_string_module(
-                &decode_utf8_lossy(&html),
+                html.to_str_lossy().as_bytes(),
                 arena,
                 atoms,
             )),
@@ -126,7 +126,7 @@ fn decode_utf8_lossy(contents: &[u8]) -> Cow<'_, [u8]> {
     let mut decoded = Vec::with_capacity(contents.len() + REPLACEMENT_CHARACTER.len());
     for chunk in contents.utf8_chunks() {
         decoded.extend_from_slice(chunk.valid().as_bytes());
-        // The bundler puts the character in the place of each byte, of a sequence that is cut off too.
+        // `--compile` puts the character in the place of each byte, of a sequence that is cut off too.
         for _ in chunk.invalid() {
             decoded.extend_from_slice(REPLACEMENT_CHARACTER);
         }

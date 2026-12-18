@@ -718,8 +718,13 @@ fn find_adjacent_web_assembly(
     found
 }
 
-/// An addon of a package loads the libraries beside it. One that the package finds when the program runs is looked for in the folder that holds the `package.json`.
-fn embed_files_for_addons(files: &Files<'_>, provider: &dyn SourceProvider) {
+/// An addon of a package loads the libraries beside it, and those that it names in other folders. One that the package finds when the program runs is looked for in the folder that holds the `package.json`.
+fn embed_files_for_addons(
+    diagnostics: &mut Diagnostics,
+    files: &Files<'_>,
+    project_root: &[u8],
+    provider: &dyn SourceProvider,
+) {
     let path_of = |file: FileId| to_native(files.module(file).file_name());
     let Some(entry) = files.entry_points().first().map(|&file| path_of(file)) else {
         return;
@@ -729,6 +734,16 @@ fn embed_files_for_addons(files: &Files<'_>, provider: &dyn SourceProvider) {
         let module = path_of(addon);
         for library in provider.list_libraries_beside_addon(module) {
             provider.embed_file_implicitly(entry, module, &library);
+        }
+        for library in provider.find_libraries_of_addon(module) {
+            if !provider.embed_file_implicitly(entry, module, &library)
+                && !provider.is_in_asset(&library)
+            {
+                let [addon, library] =
+                    [module, &library[..]].map(|it| compute_display_path(project_root, it));
+                let code = Code::LibraryOfAddonNotEmbedded;
+                diagnostics.add(None, Diagnostic::new(code, None, &[&addon, &library]));
+            }
         }
         if files.entry_points().contains(&addon)
             && let Some(package) = provider.find_package_folder(module)
@@ -2090,7 +2105,12 @@ impl Build<'_> {
                     keep_where_parsers_refused_data(view, &left_out, self.provider);
                     if !self.options.load.runs_tests() {
                         self.describe_guesses(view, &graph, &left_out, contents);
-                        embed_files_for_addons(view.files(), self.provider);
+                        embed_files_for_addons(
+                            &mut self.diagnostics,
+                            view.files(),
+                            &self.options.load.project_root,
+                            self.provider,
+                        );
                         embed_files_resolved(view, &left_out, self.provider);
                         warn_about_unembedded_reads(
                             &mut self.diagnostics,

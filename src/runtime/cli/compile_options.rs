@@ -864,8 +864,8 @@ pub(crate) fn apply_developer_word<'a>(
         "testing" if text == b"FirstTexts" => options.takes_first_texts = true,
         "testing" if text == b"DiscardsFirstVisits" => options.discards_first_visits = true,
         "testing" if text == b"LowersInParts" => options.lowers_small_files_in_parts = true,
-        "testing" if text.starts_with(b"CheckOrder=") => {
-            let order = strings::parse_int::<u32>(&text[b"CheckOrder=".len()..], 10);
+        "testing" if let Some(digits) = text.strip_prefix(b"CheckOrder=") => {
+            let order = strings::parse_int::<u32>(digits, 10);
             let is_permutation = |order: &u32| order % 2 == 1;
             let invalid = OptionError::DeveloperWord {
                 key,

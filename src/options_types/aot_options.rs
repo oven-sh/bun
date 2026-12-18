@@ -151,6 +151,8 @@ pub struct AotOptions {
     pub architecture: Option<TargetArchitecture>,
     /// What `--define` or bunfig.toml names, without what the build defines by itself. `bun run` replaces these too.
     pub user_defined_names: Vec<Box<[u8]>>,
+    /// The bunfig.toml file that names them.
+    pub file_with_defines: Option<Box<[u8]>>,
     pub option_words: Vec<Box<[u8]>>,
     pub hardening_names: Vec<Box<[u8]>>,
     /// Option words that only `hardening_names` ask for.
@@ -325,6 +327,7 @@ impl Default for AotOptions {
             platform: None,
             architecture: None,
             user_defined_names: Vec::new(),
+            file_with_defines: None,
             option_words: Vec::new(),
             hardening_names: Vec::new(),
             hardening_words: Vec::new(),
@@ -456,6 +459,7 @@ mod tests {
             platform,
             architecture,
             user_defined_names,
+            file_with_defines,
             option_words,
             hardening_names,
             hardening_words,
@@ -519,6 +523,7 @@ mod tests {
         assert!(preload.is_none());
         assert!(thread_count.is_none());
         assert!(user_defined_names.is_empty());
+        assert!(file_with_defines.is_none());
         assert!(option_words.is_empty());
         assert!(hardening_names.is_empty());
         assert!(hardening_words.is_empty());

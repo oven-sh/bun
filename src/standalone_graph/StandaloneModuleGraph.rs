@@ -25,6 +25,7 @@ use bun_options_types::bundle_enums::{Format, WindowsOptions};
 pub use bun_options_types::standalone_path::is_bun_standalone_file_path;
 use bun_paths::{self as path, fs as bun_fs};
 use bun_resolver::LINKED_BYTECODE_REGION_COUNT;
+use bun_resolver::StandaloneModuleGraph as _;
 use bun_resolver::compiled_program::{
     CompiledEntryPoint, CompiledProgram, ImageFile, compare_source_paths, public_path_from_root,
 };
@@ -206,6 +207,15 @@ impl StandaloneModuleGraph {
         }
         self.find_embedded_file(name)
             .filter(|file| !self.is_file_of_compiled_entry_point(file))
+    }
+
+    /// Where an addon that the program finds at run time is installed with the executable, if the program loads code from disk. There it has its libraries and its data around it. It comes before the embedded one, also in another version.
+    pub fn find_installed_addon(&self, name: &[u8]) -> Option<Vec<u8>> {
+        let addon = self.entry_point_by_name(self.find_library(name)?.name)?;
+        let root = self.root_on_disk()?;
+        let paths = self.directories_of_importer(addon.module_path, &root);
+        let installed = paths.into_iter().next()?;
+        bun_sys::exists(&installed).then_some(installed)
     }
 
     pub fn contains_file(&self, name: &[u8]) -> bool {

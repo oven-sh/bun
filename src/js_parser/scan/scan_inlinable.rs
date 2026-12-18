@@ -175,7 +175,8 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                     pending.extend([e.left, e.right])
                 }
                 ExprData::ECall(call) => {
-                    self.last_calls.push(call.close_paren_loc);
+                    self.last_calls
+                        .push(call.close_paren_loc.start.cast_unsigned());
                     if let Some(name) = callee_of(&call).map(|it| self.load_name_from_ref(it))
                         && let Some(&member) = self.module_scope().members.get(name)
                     {
@@ -187,10 +188,15 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         }
     }
 
+    pub(crate) fn is_last_call(&self, call: &E::Call) -> bool {
+        let close_paren = call.close_paren_loc.start.cast_unsigned();
+        self.last_calls.binary_search(&close_paren).is_ok()
+    }
+
     pub(crate) fn record_symbol_call_use(&mut self, call: &E::Call) {
         let Some(ref_) = callee_of(call) else { return };
         // "id?.(a?.b).c" is not "a?.b.c"
-        if call.optional_chain.is_some() || self.last_calls.contains(&call.close_paren_loc) {
+        if call.optional_chain.is_some() || self.is_last_call(call) {
             return self.keep_call(call);
         }
         let may_be_inlined = (self.symbols.get(ref_.inner_index() as usize)).is_some_and(|it| {

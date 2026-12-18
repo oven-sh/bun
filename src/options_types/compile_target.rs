@@ -317,8 +317,10 @@ impl CompileTarget {
                 this.baseline = true;
                 _found_baseline = true;
                 continue;
-            } else if strings::has_prefix(token, b"v1.") || strings::has_prefix(token, b"v0.") {
-                let version = Version::parse(SlicedString::init(&token[1..], &token[1..]));
+            } else if let [b'v', number @ ..] = token
+                && let [b'1' | b'0', b'.', ..] = number
+            {
+                let version = Version::parse(SlicedString::init(number, number));
                 if version.is_valid() {
                     let (Some(major), Some(minor), Some(patch)) = (
                         version.version.major,

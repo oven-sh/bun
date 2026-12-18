@@ -1,7 +1,6 @@
 use rustc_hash::FxBuildHasher;
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::BuildHasher;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -90,7 +89,7 @@ use crate::load::plugin_modules::{
 use crate::load::react_compiler::{self, ReactCompiler};
 use crate::load::runtime_modules::{RuntimeModules, RuntimeResolution};
 use crate::load::runtime_types;
-use crate::load::source_provider::{SourceFile, SourceProvider, is_short_blank_text};
+use crate::load::source_provider::{ModuleName, SourceFile, SourceProvider, is_short_blank_text};
 use crate::load::sources::{
     FileWithQuery, JSON_PARSE_ERROR_FOR_BLANK_TEXT, ParsedSource, PluginModuleName, SourceKind,
     parsed_source_mut,
@@ -207,6 +206,24 @@ impl FileTakenByType {
     }
 }
 
+/// The paths of files with the sizes that they had then, by the path of the module.
+pub(crate) type FilesReadByModules = FxHashMap<Vec<u8>, BTreeMap<Vec<u8>, u64>>;
+
+/// By the path of a file: the paths of the files that it has values from. See `CodeHost::note_value_source`.
+pub(crate) type ValueSources = FxHashMap<Vec<u8>, Vec<Vec<u8>>>;
+
+/// See `CodeHost::note_unreached_file`.
+#[derive(Clone)]
+pub(crate) struct UnreachedFile {
+    pub path: Vec<u8>,
+    pub display_path: Vec<u8>,
+    pub kind: SourceKind,
+    pub loader: Loader,
+    pub byte_count: usize,
+    pub loads: Vec<Vec<u8>>,
+    pub asked_for_by: Vec<Vec<u8>>,
+}
+
 pub(crate) struct LoadHost<'a> {
     disk: &'a Disk,
     input: LoadHostInput<'a>,
@@ -219,8 +236,12 @@ pub(crate) struct LoadHost<'a> {
     files_left_out_by_patterns: Guarded<FxHashSet<FileLeftOutByPattern>>,
     files_taken_by_types: Guarded<FxHashSet<FileTakenByType>>,
     sizes_of_embedded_texts: Guarded<FxHashMap<Vec<u8>, usize>>,
-    /// For a metafile: `ParsedSource::sources_of_texts` of each module. One that is parsed again doesn't read all of them again.
-    sources_of_texts: Guarded<FxHashMap<Vec<u8>, Vec<Vec<u8>>>>,
+    /// For a metafile: the files that the build has read to evaluate code of a module.
+    files_read_by_modules: Guarded<FilesReadByModules>,
+    /// For a metafile.
+    unreached_files: Guarded<Vec<UnreachedFile>>,
+    /// For a metafile.
+    value_sources: Guarded<ValueSources>,
     guesses_left_out: Guarded<Option<Option<Vec<u8>>>>,
     resolves_whose_folders_bring_nothing: Guarded<FxHashSet<ResolveWhoseFoldersBringNothing>>,
     found_entry_point_paths: Guarded<Vec<Vec<u8>>>,
@@ -501,7 +522,9 @@ impl<'a> LoadHost<'a> {
             files_left_out_by_patterns: Guarded::new(FxHashSet::default()),
             files_taken_by_types: Guarded::new(FxHashSet::default()),
             sizes_of_embedded_texts: Guarded::new(FxHashMap::default()),
-            sources_of_texts: Guarded::new(FxHashMap::default()),
+            files_read_by_modules: Guarded::new(FilesReadByModules::default()),
+            unreached_files: Guarded::new(Vec::new()),
+            value_sources: Guarded::new(ValueSources::default()),
             guesses_left_out: Guarded::new(None),
             resolves_whose_folders_bring_nothing: Guarded::new(FxHashSet::default()),
             found_entry_point_paths: Guarded::new(Vec::new()),
@@ -559,6 +582,29 @@ impl<'a> LoadHost<'a> {
         let mut files: Vec<FileLeftOutByPattern> = files.iter().cloned().collect();
         files.shared_sort_unstable();
         files
+    }
+
+    pub(crate) fn files_read_by_modules(&self) -> FilesReadByModules {
+        self.files_read_by_modules.lock().clone()
+    }
+
+    pub(crate) fn unreached_files(&self) -> Vec<UnreachedFile> {
+        self.unreached_files.lock().clone()
+    }
+
+    pub(crate) fn value_sources(&self) -> ValueSources {
+        self.value_sources.lock().clone()
+    }
+
+    fn note_file_read(&self, module: &[u8], file: &[u8], size: usize) {
+        // As the paths of modules.
+        let file = match self.input.options.code.preserves_symlinks {
+            true => bun_paths::Path::resolve(&[to_native(file)]).to_vec(),
+            false => to_native(&self.disk.realpath(file)).to_vec(),
+        };
+        let mut of_modules = self.files_read_by_modules.lock();
+        let of_module = of_modules.entry(module.to_vec()).or_default();
+        of_module.insert(file, size as u64);
     }
 
     pub(crate) fn files_taken_by_types(&self) -> Vec<FileTakenByType> {
@@ -940,8 +986,10 @@ impl<'a> LoadHost<'a> {
         if let Some(loader) = plugin_loader.filter(|&loader| loader != Loader::File) {
             return self.refuse_plugin_answer_for_asset(path, Some(loader));
         }
+        let ModuleName { namespace, path } = self.plugins.module_name(path);
         let source = SourceFile {
-            path: self.plugins.provider_path(path),
+            namespace,
+            path,
             contents: &contents,
             loader: Loader::File,
         };
@@ -1227,19 +1275,13 @@ impl LoadHost<'_> {
         arena: &'s Arena,
         atoms: &Interner<'s>,
         (path, hir): (&[u8], &mut File<'s>),
-        source: &mut ParsedSource,
+        source: &ParsedSource,
         is_module: bool,
     ) -> TreeChange {
         let options = &self.input.options.aot;
-        let sources_of_texts = RefCell::new(Vec::new());
-        let note_file_read = |file: &[u8]| {
-            let file = self.disk.realpath(file);
-            sources_of_texts
-                .borrow_mut()
-                .push(to_native(&file).to_vec());
-        };
+        let note_file_read = |file: &[u8], size: usize| self.note_file_read(path, file, size);
         // A coverage report has no lines for what a string holds.
-        let change = match source.kind == SourceKind::Program
+        match source.kind == SourceKind::Program
             && options.code_generation_from_strings == CodeGenerationFromStrings::Allowed
             && !options.counts_executions
         {
@@ -1259,18 +1301,7 @@ impl LoadHost<'_> {
                 known_evaluations::write_known_evaluations(arena, atoms, hir, is_module, &beside)
             }
             false => TreeChange::Unchanged,
-        };
-        if self.input.options.lists_modules {
-            let read = sources_of_texts.into_inner();
-            let mut of_modules = self.sources_of_texts.lock();
-            if !read.is_empty() {
-                of_modules.entry(path.to_vec()).or_default().extend(read);
-            }
-            if let Some(of_module) = of_modules.get(path) {
-                source.sources_of_texts.clone_from(of_module);
-            }
         }
-        change
     }
 
     /// A coverage report counts the lines of a factory.
@@ -1570,6 +1601,44 @@ impl CodeHost for LoadHost<'_> {
     fn note_guesses_left_out(&self, file_whose_loader_decides_its_kind: Option<&[u8]>) {
         let file = file_whose_loader_decides_its_kind.map(<[u8]>::to_vec);
         self.guesses_left_out.lock().get_or_insert(file);
+    }
+
+    fn notes_unreached_files(&self) -> bool {
+        self.input.options.lists_modules
+    }
+
+    fn note_unreached_file(
+        &self,
+        path: &[u8],
+        payload: Option<&HostPayload>,
+        loads: &mut dyn Iterator<Item = &[u8]>,
+        asked_for_by: &mut dyn Iterator<Item = &[u8]>,
+    ) {
+        let source = payload.and_then(|it| it.downcast_ref::<ParsedSource>());
+        let Some(source) = source else {
+            return;
+        };
+        let display_path = match &source.plugin_module {
+            Some(name) => [&name.namespace[..], b":", &name.path[..]].concat(),
+            None => self.display_path_of(path).into_vec(),
+        };
+        self.unreached_files.lock().push(UnreachedFile {
+            path: path.to_vec(),
+            display_path,
+            kind: source.kind,
+            loader: source.loader,
+            byte_count: source.byte_count,
+            loads: loads.map(<[u8]>::to_vec).collect(),
+            asked_for_by: asked_for_by.map(<[u8]>::to_vec).collect(),
+        });
+    }
+
+    fn note_value_source(&self, user: &[u8], source: &[u8]) {
+        let mut sources = self.value_sources.lock();
+        sources
+            .entry(user.to_vec())
+            .or_default()
+            .push(source.to_vec());
     }
 
     fn note_file_left_out(
@@ -2025,8 +2094,10 @@ impl CodeHost for LoadHost<'_> {
             let bytes = is_decoded
                 .then(|| self.plugins.read_file(file, loader))
                 .flatten();
+            let name = self.plugins.module_name(path);
             let source = SourceFile {
-                path: self.plugins.provider_path(path),
+                namespace: name.namespace,
+                path: name.path,
                 contents: bytes.as_deref().unwrap_or(text),
                 loader,
             };
@@ -2037,7 +2108,13 @@ impl CodeHost for LoadHost<'_> {
             }
             let said_of_text = LoadMessages::default();
             let (provider, messages) = (self.input.provider, &said_of_text);
-            let parsed = parse_data_module(provider, messages, &source, arena, atoms);
+            let note_file_read = |file: &[u8], size: usize| {
+                if self.input.options.lists_modules {
+                    self.note_file_read(path, &from_native(file), size);
+                }
+            };
+            let parsed =
+                parse_data_module(provider, messages, &source, arena, atoms, &note_file_read);
             let is_refused_under_type =
                 parsed.failure.is_some() && !is_from_plugin && loader != self.default_loader(path);
             if !is_refused_under_type && (!is_named_as_code || parsed.failure.is_none()) {

@@ -1198,7 +1198,6 @@ describe("bundler", () => {
 
   for (const minifySyntax of [false, true]) {
     itBundled(`react-compiler/DefineThatIsNotAscii${minifySyntax ? "Minified" : ""}`, {
-      development: true,
       files: {
         "/entry.jsx": /* jsx */ `
           function Title() {
@@ -1214,9 +1213,10 @@ describe("bundler", () => {
         `,
         // The start and the rest of "é"
         "/.env": Buffer.from("PUBLIC_START=\xc3\nPUBLIC_REST=\xa9", "latin1"),
-        "/node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (t, p) => ({ t, p });`,
+        "/node_modules/react/jsx-runtime.js": `exports.jsx = exports.jsxs = (t, p) => ({ t, p });`,
         "/node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
         "/node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+        "/node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (t, p) => ({ t, p });`,
       },
       reactCompiler: true,
       target: "browser",

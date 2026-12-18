@@ -2154,6 +2154,15 @@ describe("bundler", () => {
     treeShaking: true,
     bundling: false,
   });
+  itMinified("dce/VarInConstantIfWithoutBraces", {
+    files: {
+      "/entry.js": `if (ON) var unused = "REMOVE"; console.log(require("./lib.js").get())`,
+      "/lib.js": `if (ON) var a = [1]; if (Date) if (ON) var b = 2; export function get() { return a + b }`,
+    },
+    define: { ON: "true" },
+    dce: true,
+    run: { stdout: "12" },
+  });
   itBundled("dce/NoBundleKeepsWhatAnUnusedClassRuns", {
     files: {
       "/entry.js": /* js */ `

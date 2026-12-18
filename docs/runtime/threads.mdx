@@ -373,6 +373,8 @@ Other threads can still see a temporary value, and it can stay for good, in thes
 
 An uncaught error that has no `stack` of its own and inherits from another error waits if a thread is running `Error.prepareStackTrace` for that one. Bun can't collect garbage during that wait, so a formatter that allocates a lot can stall or use a lot of memory.
 
+In a `ShadowRealm` that a thread has created, other threads on the same native thread skip `Error.prepareStackTrace` while a call to it is waiting.
+
 ### Loops over a shared array
 
 Give the array its final length first, and give each thread its own range of it. Pushing to an array while other threads loop over it can cancel the speedup. Loops that do little more than store new objects stop getting faster at about 8 threads.

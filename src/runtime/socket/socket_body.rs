@@ -3624,13 +3624,19 @@ bitflags::bitflags! {
         /// C++ points at this socket for a node:http connection, or for the `ws` WebSocket made of it, until `Bun__NodeHTTPSocket__onClose`. The ext of the `us_socket_t` is uWS's.
         const HELD_BY_SERVER       = 1 << 19;
         /// TLS over a JS stream. Its engine can still point at this socket after `close()` detached it.
-        const OVER_STREAM          = 1 << 21;
+        const OVER_STREAM          = 1 << 29;
         /// TCP_NODELAY is known to be on, so asking for it again costs no syscall. node:net asks for each connection of an http.Server, and the accept has set it.
         const NO_DELAY = 1 << 30;
         /// The `ws` package's WebSocket on this connection has closed, and the kernel had taken everything it queued.
         const CLOSED_WITH_ALL_DATA_SENT = 1 << 31;
     }
 }
+
+// Two branches can each take the next free bit and merge without a conflict.
+const _: () = assert!(
+    Flags::all().bits().count_ones() as usize == <Flags as bitflags::Flags>::FLAGS.len(),
+    "two flags have the same bit"
+);
 
 impl Flags {
     fn initial(reject_unauthorized: bool) -> Flags {

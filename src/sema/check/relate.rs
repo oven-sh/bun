@@ -9384,26 +9384,6 @@ impl<'p, 's> Checker<'p, 's> {
         self.has_any_flag(ret) || ret == TypeId::UNKNOWN
     }
 
-    /// `getCanonicalSignature`
-    fn canonical_sig(&mut self, sig: SigId) -> SigId {
-        let params = self.sig_type_params(sig);
-        if params.is_empty() {
-            return sig;
-        }
-        let mut type_arguments: SmallVec<[TypeId; 8]> = SmallVec::from_slice(&params);
-        for argument in &mut type_arguments {
-            if let TypeData::TypeParam(file, tp, outer_mapper) = *self.data(*argument)
-                && outer_mapper != MapperId::IDENTITY
-            {
-                let declared = self.type_param(file, tp);
-                if self.constraint_of_type_param(declared).is_none() {
-                    *argument = declared;
-                }
-            }
-        }
-        self.with_own_type_params(sig, &params, &type_arguments)
-    }
-
     /// `isInstantiatedGenericParameter`. `target` caches `Signature.target` of `sig` once it's known.
     fn is_instantiated_generic_parameter(
         &mut self,
@@ -9421,8 +9401,8 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `Signature.target`: the signature that `sig` was instantiated from, one step back. A
     /// signature is stored as a declaration with a single mapper. Type arguments for its own type
-    /// parameters are the last step, because `getErasedSignature`, `getCanonicalSignature` and
-    /// `getSignatureInstantiation` apply them to a signature that already has its outer mapping.
+    /// parameters are the last step, because `getErasedSignature` and `getSignatureInstantiation` apply them to a
+    /// signature that already has its outer mapping.
     fn sig_target(&mut self, sig: SigId) -> Option<SigId> {
         match *self.types().sig(sig) {
             // `cloneSignature` preserves the target.
@@ -9770,7 +9750,7 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(result) = self.compare_identical_or_top_signatures(source, target, check_mode) {
             return result;
         }
-        let (mut source, mut target) = (source, target);
+        let mut source = source;
         let mut tp = self.sig_params_for_comparison(target);
         let target_count = self.parameter_count(&tp);
         let mut sp = self.sig_params_for_comparison(source);
@@ -9798,12 +9778,6 @@ impl<'p, 's> Checker<'p, 's> {
                 || self.function_with_type_parameters_cloned_for_it(source)
                     != self.function_with_type_parameters_cloned_for_it(target))
         {
-            let canonical = self.canonical_sig(target);
-            if canonical != target {
-                signature_targets.1 = Some(Some(target));
-                target = canonical;
-                tp = self.sig_params_early(target);
-            }
             signature_targets.0 = Some(Some(source));
             source = self.instantiate_sig_in_context(source, target, true, &mut |c, s, t| {
                 c.compare_types_related::<false>(r, s, t, state) != Ternary::FALSE

@@ -7,7 +7,8 @@ import { run } from "../../aot/harness/run";
 const get = "<T, K extends keyof T>(object: T, key: K): T[K]";
 const getter = (name: string, heritage = "") => `interface ${name} ${heritage}{ ${get} }\n`;
 
-// What TypeScript 7.0.2 reports.
+// What TypeScript 7.2 reports. Until TypeScript 7.1 the generic interfaces had TS2322 at 4,14: `getCanonicalSignature` put the declared
+// type parameters into the signature of `B<1>`, and its constraint still named their copies (microsoft/TypeScript#65777).
 test.concurrent.each([
   ["a function", `${getter("Get")}function get${get} { return object[key]; }\nexport const same: Get = get;\n`, []],
   [
@@ -34,7 +35,7 @@ test.concurrent.each([
   [
     "generic interfaces",
     `interface A<X> { ${get}; x?: X }\ninterface B<X> { ${get}; x?: X }\ndeclare const a: A<1>;\nexport const b: B<1> = a;\n`,
-    ["4,14 TS2322"],
+    [],
   ],
 ] as [string, string, string[]][])("a generic call signature in an interface: %s", async (_, source, expected) => {
   using dir = tempDir("check-generic-signature-in-interface", {

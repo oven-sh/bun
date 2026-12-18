@@ -340,11 +340,13 @@ test.skipIf(!isLinux).each([
     "index.html": `<!DOCTYPE html><script type="module" src="./index.ts"></script>`,
     "index.ts": `import "./not-a-directory/a";`,
     "fixture.ts": `
-      import { readdirSync, readlinkSync } from "node:fs";
+      import { openSync, readdirSync, readlinkSync } from "node:fs";
       import html from "./index.html";
 
       using server = Bun.serve({ port: 0, development: true, routes: { "/": html } });
       console.log((await fetch(server.url)).status);
+      // Shows that an open file is found.
+      openSync("index.ts");
       const open = readdirSync("/proc/self/fd").map(fd => {
         try {
           return readlinkSync("/proc/self/fd/" + fd);
@@ -369,7 +371,7 @@ test.skipIf(!isLinux).each([
   expect(exitCode).toBe(0);
 });
 
-// /proc/self/fd is Linux-only.
+// /proc/self/fdinfo is Linux-only.
 test.skipIf(!isLinux || !isASAN)("the watcher of a stopped dev server releases what it watched", async () => {
   using dir = tempDir("bake-stopped-watcher", {
     "index.html": `<!DOCTYPE html><script type="module" src="./index.ts"></script>`,
@@ -378,14 +380,17 @@ test.skipIf(!isLinux || !isASAN)("the watcher of a stopped dev server releases w
     "b/.keep": "",
     "c/.keep": "",
     "fixture.ts": `
-      import { readdirSync, readlinkSync } from "node:fs";
+      import { readdirSync, readFileSync } from "node:fs";
       import html from "./index.html";
 
+      // An inotify descriptor has a line for each file or folder that it watches.
       const watched = () =>
-        readdirSync("/proc/self/fd").filter(fd => {
+        readdirSync("/proc/self/fdinfo").flatMap(fd => {
           try {
-            return readlinkSync("/proc/self/fd/" + fd).startsWith(import.meta.dir);
-          } catch {}
+            return readFileSync("/proc/self/fdinfo/" + fd, "utf8").match(/^inotify wd:/gm) ?? [];
+          } catch {
+            return [];
+          }
         }).length;
       await (async () => {
         using server = Bun.serve({ port: 0, development: true, routes: { "/": html } });

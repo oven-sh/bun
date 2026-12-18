@@ -1022,6 +1022,7 @@ impl<'a, 's> FileScan<'a, 's> {
         let mut modifiers = hir.modifiers.iter();
         let has_decorators = modifiers.any(|it| matches!(it.kind, ModifierKind::Decorator(_)));
         let removable = Removable::new(self.input.files, self.file, self.input.removable);
+        let removable = removable.filter(|_| !hir.is_counted());
         let removable = removable.map(|it| it.with_modules(self.input.graph, self.file));
         let removable = removable.as_ref();
         self.collect_units_among_statements(hir.body, removable, has_decorators);

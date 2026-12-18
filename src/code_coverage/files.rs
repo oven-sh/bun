@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use bun_ast::coverage::PlacedInText;
 use bun_collections::StringArrayHashMap;
 use bun_core::strings::{BOM, contains_char};
 use bun_paths::Path;
@@ -21,7 +22,7 @@ pub(crate) struct Text {
     pub(crate) origin: Origin,
     pub(crate) syntax: Syntax,
     pub(crate) bytes: Box<[u8]>,
-    /// A hash of what JavaScriptCore gets for it: the code and the places of the counters.
+    /// A hash of what is compiled for it: the code and the places of the counters.
     pub(crate) runs_as: u64,
 }
 
@@ -36,8 +37,14 @@ impl Text {
         }
     }
 
+    pub(crate) fn run_as(self, code: &[u8], placed: &PlacedInText) -> Text {
+        let places = bun_core::slice_as_bytes(&placed.places);
+        let runs_as = bun_wyhash::hash_with_seed(bun_wyhash::hash(code), places);
+        Text { runs_as, ..self }
+    }
+
     pub(crate) fn is_same(&self, other: &Text) -> bool {
-        self.syntax == other.syntax && self.bytes == other.bytes
+        core::ptr::eq(self, other) || (self.syntax == other.syntax && self.bytes == other.bytes)
     }
 }
 

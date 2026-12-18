@@ -1692,6 +1692,7 @@ function getPlatformsOfBuild({ buildPlatforms = [], testPlatforms = [], changedF
       "cli/crash-if-interpreter-is-used.test.ts",
       "cli/run/run-aot.test.ts",
       "cli/test/bun-jest-takes-its-path-alone.test.ts",
+      "cli/test/test-aot-coverage.test.ts",
       "cli/test/test-aot-deep-equality.test.ts",
       "cli/test/test-aot.test.ts",
       // --trim leaves more of this build in an executable than these allow.

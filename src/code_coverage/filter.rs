@@ -19,6 +19,8 @@ pub struct Project {
     pub loaders: LoaderHashTable,
     pub suffixes_of_test_files: &'static [&'static [u8]],
     pub preloads: Vec<Box<[u8]>>,
+    /// `bun test --aot`
+    pub is_compiled: bool,
     /// The module for this query does not have the code of the file.
     pub is_generated_for: fn(query: &[u8], by_extension: Loader) -> bool,
 }

@@ -20,6 +20,7 @@
 #include "GeneratedDomContext.h"
 #include "WebCoreJSBuiltins.h"
 #include "ZigGlobalObject.h"
+#include "ZigSourceProvider.h"
 #if ENABLE(AOT)
 #include "RemovableFeatures.h"
 
@@ -195,6 +196,7 @@ extern "C" JSC::EncodedJSValue Bun__compiledProgramErrorOfRefusedData(JSC::JSGlo
 extern "C" bool Bun__AOT__isWorkerTextRefusedByTrimming(JSC::JSGlobalObject*, const BunString* path);
 extern "C" bool Bun__AOT__isMainModule(JSC::JSGlobalObject*, const BunString* path);
 extern "C" bool Bun__AOT__isLoadedSynchronously(JSC::JSGlobalObject*, const BunString* path);
+extern "C" bun_CountedText* BunTest__countCompiledFile(void* bunVM, const BunString* description);
 extern "C" bool Bun__AOT__isBetweenLoadOfTestFileAndItsCallbacks(JSC::JSGlobalObject*);
 extern "C" bool Bun__AOT__runsTestFilesAgain();
 extern "C" bool Bun__AOT__hasImmediatesYetToRun(JSC::JSGlobalObject*);
@@ -2424,6 +2426,25 @@ static const AOT::MockOperations* mockOperations()
     BUN_END_REMOVABLE_ENTRY_POINT
 }
 
+static std::span<uint64_t> coverageCounts(JSGlobalObject* globalObject, AOT::ModuleID module, const ScopedLambda<String()>& describe)
+{
+    BUN_BEGIN_REMOVABLE_ENTRY_POINT(Test, ReturnDefault, std::span<uint64_t>)
+    auto& files = WebCore::clientData(globalObject->vm())->countedCompiledFiles;
+    if (files.size() <= module.index())
+        files.grow(module.index() + 1);
+    auto& text = files[module.index()];
+    if (text)
+        text->start();
+    else {
+        String description = describe();
+        RELEASE_ASSERT(description.is8Bit());
+        BunString descriptionArgument = Bun::toString(description);
+        text = makeUnique<CountedText>(std::unique_ptr<bun_CountedText> { BunTest__countCompiledFile(bunVM(globalObject), &descriptionArgument) });
+    }
+    return text->counters().counts;
+    BUN_END_REMOVABLE_ENTRY_POINT
+}
+
 static uint64_t computeFileStamp(std::span<const char> path)
 {
     return Bun__AOT__computeFileStamp(path.data(), path.size());
@@ -2501,9 +2522,10 @@ const AOT::ModuleHost compiledModuleHost = {
     &isESModuleInNode,
     &didEvictImporter,
     &mayFactoryRequestModules,
+    &coverageCounts,
 };
 // A member missing from the initializer is null, which tells the engine that the host does not support it.
-static_assert(sizeof(AOT::ModuleHost) == 71 * sizeof(void*));
+static_assert(sizeof(AOT::ModuleHost) == 72 * sizeof(void*));
 
 void recordRefusedLoad(JSGlobalObject*, const String& path);
 bool recordAddonLoadedFromDisk(JSGlobalObject*, const String& path);

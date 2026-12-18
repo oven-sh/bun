@@ -422,6 +422,11 @@ extern "C" CountersOfText Bun__CountedText__start(bun_CountedText*);
 CountedText::CountedText(std::unique_ptr<bun_CountedText>&& text)
     : m_text(WTF::move(text))
 {
+    start();
+}
+
+void CountedText::start()
+{
     using Event = JSC::CoverageCounters::Event;
     static_assert(sizeof(JSC::CoverageCounters::Place) == 8 && offsetof(JSC::CoverageCounters::Place, counterAndEvent) == 4 && JSC::CoverageCounters::Place::eventShift == 30, "Place is mirrored in src/ast/coverage.rs");
     static_assert(!static_cast<uint8_t>(Event::Reached) && static_cast<uint8_t>(Event::Skipped) == 1, "Event is mirrored in src/ast/coverage.rs");

@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isWindows, tempDir } from "harness";
-import { existsSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { raiseDefaultTimeout } from "./harness/default-timeout";
 import { run } from "./harness/run";
@@ -316,7 +316,7 @@ describe("bun test --aot", () => {
     "a.test.ts": `import { expect, test } from "bun:test";\ntest("a", () => { expect(() => { (Promise.prototype as any).constructor = () => {}; }).toThrow(TypeError); });`,
     "b.test.ts": `import { expect, test } from "bun:test";\ntest("b", () => { expect(() => { (Array.prototype as any)[Symbol.iterator] = () => 0; }).toThrow(TypeError); });`,
   };
-  test.concurrent.each([["--isolate"], ["--parallel=2"], ["--rerun-each=2"]])(
+  test.concurrent.each([["--isolate"], ["--parallel=2"], ["--rerun-each=2"], ["--coverage"]])(
     "%s works, and the built-ins are read-only in every file",
     async flag => {
       using dir = tempDir("aot-flag-runs-from-source", locked);
@@ -326,69 +326,6 @@ describe("bun test --aot", () => {
       expect(exitCode).toBe(0);
     },
   );
-  const refusal = `error: --aot does not support code coverage (--coverage, --coverage-reporter, --coverage-include, "coverage" in bunfig.toml)
-note: Pass --no-coverage, and measure coverage in a run without --aot
-`;
-  const covered = { ...locked, "bunfig.toml": "[test]\ncoverage = true\n" };
-  test.concurrent.each<[string, Record<string, string>, Record<string, string>]>([
-    ["--aot --coverage", {}, locked],
-    ["--aot --coverage --parallel=2", {}, locked],
-    ["--aot --coverage-reporter=lcov", {}, locked],
-    ["--aot --coverage-include=.", {}, locked],
-    ["--debug-aot --coverage", {}, locked],
-    ["--aot", { BUN_OPTIONS: "--coverage" }, locked],
-    ["--coverage", { BUN_OPTIONS: "--aot" }, locked],
-    ["--aot", {}, covered],
-  ])("coverage is refused: %s %j", async (flags, env, files) => {
-    using dir = tempDir("aot-flag-runs-from-source", files);
-    expect(await spawned([bunExe(), "test", ...flags.split(" ")], String(dir), env)).toEqual({
-      stdout: "",
-      stderr: refusal,
-      exitCode: 1,
-    });
-  });
-  test.skipIf(isWindows)("coverage is refused if only the process that runs the compiled code is asked", async () => {
-    using dir = tempDir("aot-flag-runs-from-source", locked);
-    const command = `echo BUN_OPTIONS=--coverage | "$0" test --aot --env-file=/dev/stdin`;
-    const { stderr, exitCode } = await spawned(["sh", "-c", command, bunExe()], String(dir));
-    expect(stderr).toEndWith(refusal);
-    expect(exitCode).toBe(1);
-  });
-  test.concurrent.each([
-    ["--aot", "--coverage"],
-    ["--coverage", "--aot"],
-  ])("%s holds where .env gives the workers %s", async (flag, options) => {
-    using dir = tempDir("aot-flag-runs-from-source", {
-      ".env": `BUN_OPTIONS=${options}`,
-      "a.test.js": `test("a", () => {});`,
-      "b.test.js": `test("b", () => {});`,
-    });
-    const { stdout, stderr, exitCode } = await bun(String(dir), "test", "--parallel=2", flag);
-    expect(passed(stdout + stderr)).toEqual(["a", "b"]);
-    expect(stderr.includes("All files")).toBe(flag === "--coverage");
-    expect(exitCode).toBe(0);
-  });
-  test.concurrent.each(["--coverage", "--parallel=2"])("%s --no-coverage is not refused", async flag => {
-    using dir = tempDir("aot-flag-runs-from-source", covered);
-    const { stdout, stderr, exitCode } = await bun(String(dir), "test", "--aot", flag, "--no-coverage");
-    expect(passed(stdout + stderr)).toEqual(["a", "b"]);
-    expect(exitCode).toBe(0);
-  });
-  test("settings for coverage that do not turn it on are not refused", async () => {
-    using dir = tempDir("aot-flag-runs-from-source", {
-      ...locked,
-      "bunfig.toml": `[test]\ncoverageThreshold = 1\ncoverageReporter = "lcov"\ncoverageInclude = "."\n`,
-    });
-    const { stderr, exitCode } = await bun(String(dir), "test", "--aot", "--coverage-dir=out");
-    expect(passed(stderr)).toEqual(["a", "b"]);
-    expect(existsSync(join(String(dir), "out"))).toBe(false);
-    expect(exitCode).toBe(0);
-  });
-  test.concurrent.each(["--aot", "--debug-aot"])("bun run %s is not refused for the coverage of tests", async flag => {
-    using dir = tempDir("aot-flag-runs-from-source", { ...covered, "main.js": `console.log("ran");` });
-    const { stdout, exitCode } = await bun(String(dir), "run", flag, "main.js");
-    expect({ stdout, exitCode }).toEqual({ stdout: "ran\n", exitCode: 0 });
-  });
   test("the version is printed once", async () => {
     using dir = tempDir("aot-flag-runs-from-source", locked);
     const { stdout, stderr } = await bun(String(dir), "test", "--aot");

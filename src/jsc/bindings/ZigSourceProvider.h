@@ -27,6 +27,7 @@ class CountedText {
 
 public:
     explicit CountedText(std::unique_ptr<bun_CountedText>&&);
+    void start();
     const JSC::CoverageCounters& counters() const LIFETIME_BOUND { return m_counters; }
 
 private:

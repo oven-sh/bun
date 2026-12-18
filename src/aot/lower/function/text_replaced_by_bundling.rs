@@ -19,6 +19,7 @@ pub(super) fn find_text_replaced_by_bundling<'s>(
     decisions: &Decisions<'s>,
     atoms: &Interner<'s>,
     values_first_in_text: Vec<(ExprId, u8)>,
+    counts_executions: bool,
     may_hide_undefined: bool,
 ) -> Vec<ReplacedText> {
     let mut finder = Finder {
@@ -34,7 +35,10 @@ pub(super) fn find_text_replaced_by_bundling<'s>(
         may_hide_undefined,
     };
     finder.add_branches_of_statements();
-    let folded = finder.find_operators_printed_as_one_operand();
+    let folded = match counts_executions {
+        true => Vec::new(),
+        false => finder.find_operators_printed_as_one_operand(),
+    };
     finder.add_parentheses_at_heads(&folded);
     for &expression in &folded {
         finder.add_operator_printed_as_one_operand(expression);

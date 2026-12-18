@@ -457,6 +457,18 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         source: ExprId,
         position: u32,
     ) {
+        let counted = self.enter_counted_expression(source);
+        self.lower_counted_spread(object, dictionary, source, position);
+        self.leave_counted_expression(counted);
+    }
+
+    fn lower_counted_spread(
+        &mut self,
+        object: &mut ObjectBuilder,
+        dictionary: Option<Dictionary>,
+        source: ExprId,
+        position: u32,
+    ) {
         let hir = self.file.hir;
         if let Some(names) = self.file.find_names_of_namespace_spread(source) {
             for (name, variable) in names {

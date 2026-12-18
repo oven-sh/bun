@@ -1570,7 +1570,9 @@ const rowsOf = (stderr: string) =>
     .split("\n")
     .filter(line => / (\d+\.\d\d|-) \|/.test(line))
     .map(line => line.replaceAll(" ", "").replaceAll("\\", "/"));
-const messagesOf = (stderr: string) => stderr.split("\n").filter(line => /^(error|warn|note): /.test(line));
+/** But for those of the type checker and about `Bun.plugin`, which come where this file is run with `--aot`. */
+const messagesOf = (stderr: string) =>
+  stderr.split("\n").filter(line => /^(error|warn|note): (?!TS\d{4}:|TS100079:)/.test(line));
 
 // The check needs threads at the exit, and waits for them.
 const withoutLeakCheck = {
@@ -1671,6 +1673,9 @@ describe.concurrent("what is counted", () => {
       Object.entries(programs).map(([name, text]) => [`${kind}/${name}`, text.slice(1)]),
     ),
   );
+  // `--aot` does not compile these, with or without coverage.
+  if (process.env.AOT_CHILDREN_STARTED)
+    for (const name of ["punned.tsx", "punned.jsx", "anonymous.ts"]) delete corpus[`branches/${name}`];
   const javascript = Object.fromEntries(Object.entries(corpus).filter(([name]) => name.endsWith(".js")));
   const each = (programs: object, load: (specifier: string) => string) =>
     Object.keys(programs)
@@ -2028,11 +2033,11 @@ describe.concurrent("what is counted", () => {
     return check(programs, { "a.test.ts": `await import("./statements/moved.js").catch(() => {});` });
   });
 
-  test("code that is left out without coverage, and says what kind of module the file is", () => {
-    const programs = {
-      "branches/mentions.js": `«1»«0»if (typeof module === "object") {}\n1 ? «1»typeof module : «0»0;`,
-      "branches/members.ts": `enum E { A = 1, B = A ? «1»2 : «0»3 }\n«1»if (E.B === 2) {} else «0»module.exports = 1;`,
-    };
+  test.each([
+    ["mentions.js", `«1»«0»if (typeof module === "object") {}\n1 ? «1»typeof module : «0»0;`],
+    ["members.ts", `enum E { A = 1, B = A ? «1»2 : «0»3 }\n«1»if (E.B === 2) {} else «0»module.exports = 1;`],
+  ])("code that is left out without coverage, and says what kind of module the file is: %s", (name, text) => {
+    const programs = { [`branches/${name}`]: text };
     return check(programs, { "a.test.ts": imports(programs) });
   });
 
@@ -3590,7 +3595,7 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
       return [name, String(show(reports[path.join(String(dir), name, "a.svelte")], lines))];
     });
     expect(shown).toEqual(rows.map(it => [it.name, it.expected]));
-    expect(stderr.replace(/ ".*"/g, "").match(/(?<=^warn: ).*/gm) ?? []).toEqual(messages);
+    expect(stderr.replace(/ ".*"/g, "").match(/(?<=^warn: )(?!TS100079:).*/gm) ?? []).toEqual(messages);
     expect(exitCode).toBe(0);
   }
 

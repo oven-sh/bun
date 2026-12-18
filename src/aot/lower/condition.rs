@@ -42,6 +42,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return;
         }
         self.set_position(position);
+        let counted = self.enter_counted_expression(expression);
         if self.file.decisions().is_truthy_without_effects(expression) {
             self.lower_member_reads(expression);
             let value = self.builder.boolean(true);
@@ -51,6 +52,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         } else {
             self.lower_condition_by_kind(expression, if_true, if_false);
         }
+        self.leave_counted_expression(counted);
         self.leave_nesting();
     }
 

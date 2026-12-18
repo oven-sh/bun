@@ -138,7 +138,7 @@ pub(crate) fn report<'a>(
     }
     let counts = counts.map(|(it, versions)| it.of_all_alike(versions));
     let counts = found.map(|it| it.number_places()).zip(counts.as_deref());
-    // It has too many, or the thread that loaded it as it is written ran out of stack.
+    // It has too many, a thread ran out of stack in `find_places`, or `--aot` reads it as other code.
     if (counts.as_ref()).is_some_and(|it| it.0.counters() as usize != it.1.len()) {
         return Err(NoReport::IsNotMeasured(Warning::CannotBeParsed));
     }

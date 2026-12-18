@@ -3,6 +3,7 @@ use bun_sema::hir::{ExprId, ExprKind, FnBody, FnId};
 use crate::builtins::SourceDialect;
 use crate::ir::FunctionId;
 use crate::ir::generated::RuntimeErrorKind;
+use crate::lower::counted_places::CountedNode;
 use crate::lower::module::{self, LibraryFunctionForm};
 use crate::lower::{FileLowering, FunctionLowering};
 
@@ -47,6 +48,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(crate) fn lower_function_body(&mut self, source: FnId) {
         match self.file.hir[source].body {
             FnBody::Block(statements) => {
+                self.count(CountedNode::Body(source));
                 self.give_list_to_scope(self.file.bound.fns[source.idx()].scope, statements);
                 self.lower_statements(statements);
                 self.emit_empty_return();

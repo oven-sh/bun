@@ -33,7 +33,7 @@ impl Numbered {
 
 /// In a file as it is written. The counters are numbered in the order of their places.
 #[derive(Default)]
-pub(crate) struct PlacesInFile(Numbered);
+pub struct PlacesInFile(Numbered);
 
 impl PlacesInFile {
     pub(crate) fn new(length: usize, places: impl Iterator<Item = (u32, Event)>) -> PlacesInFile {
@@ -41,12 +41,12 @@ impl PlacesInFile {
         PlacesInFile(Numbered::new(length * 2 + 1, places))
     }
 
-    pub(crate) fn counters(&self) -> u32 {
+    pub fn counters(&self) -> u32 {
         self.0.count
     }
 
     #[inline]
-    pub(crate) fn counter_at(&self, offset: u32, event: Event) -> Option<u32> {
+    pub fn counter_at(&self, offset: u32, event: Event) -> Option<u32> {
         (self.0.number_of(offset as usize * 2 + event as usize)).ok()
     }
 

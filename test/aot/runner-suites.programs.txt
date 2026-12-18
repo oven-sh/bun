@@ -4,7 +4,7 @@
 #   a query string in an import path (?raw ?url, ?worker in a require(), import.meta.glob's `query`) . code that a path computed at run time names . plugins of the run time . a fixture in TypeScript with a type error
 #   (one such fixture stands behind the 110 lines of "ES decorators lowering matrix > .ts") . the words of a syntax error or of a failed resolution, which are the checker's.
 #   Such a fixture too: `catch (e) { e.name }` in a .ts file: TS18046 (two of css-loader.test.ts, one of import-meta-glob.test.ts).
-# The faults among them: CSS modules . hoisted mocks with import.meta.glob . `.cjs` for `.cts` inside node_modules . import.meta.glob as a value (plain's --compile too).
+# The faults among them: CSS modules . hoisted mocks and coverage with import.meta.glob . `.cjs` for `.cts` inside node_modules . import.meta.glob as a value (plain's --compile too).
 test/js/bun/css/css-loader.test.ts: css module exports > :local and :global
 test/js/bun/css/css-loader.test.ts: css module exports > CSS the bundler only warns about doesn't throw
 test/js/bun/css/css-loader.test.ts: css module exports > a file that was deleted after it was resolved
@@ -450,5 +450,3 @@ test/js/bun/resolve/resolve.test.ts: a self-reference has the "exports" of a pac
 test/js/bun/resolve/resolve.test.ts: finds a worker in a directory that is created later and written with a separator at the end
 test/js/bun/resolve/resolve.test.ts: finds a worker that is created later and written with /./
 test/js/bun/resolve/resolve.test.ts: finds a worker that is created later and written with //
-# --aot refuses --coverage, as docs/compiler/debugging.mdx says.
-test/js/bun/resolve/import-meta-glob.test.ts: import.meta.glob > defining the function doesn't shift source positions or appear in coverage

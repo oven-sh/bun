@@ -81,10 +81,15 @@ const v = Object();
 Object(«1»undefined || «1»v, «1»void v || «1»v, «1»1 && «1»v, «1»1n && «1»v, «1»"a" && «1»v, «1»/a/ && «1»v);
 Object(«1»{} && «1»v, «1»function () {} && «1»v, «1»class {} && «1»v, «1»new Object() && «1»v, «1»<a /> && «1»v);
 Object(<T,>(a: T) => «0»a || «0»v, Object<string>(«1»v || «0»v));
-<a {v} {Object(«1»v || «0»1).w} />;
 `,
   "directive.ts": `
 new (class { constructor(public a?: 1) { type T = 1; "use strict"; } })();
+`,
+  "punned.tsx": `
+/** @jsxRuntime classic */
+/** @jsx Object */
+const v = Object();
+<a {v} {Object(«1»v || «0»1).w} />;
 `,
   "punned.jsx": `
 /** @jsxRuntime classic */
@@ -102,9 +107,16 @@ function f(v: any, g: any) {
   r = v ? «1»(r)-- : «1»(r)!;
   r = v ? «1»(r) satisfies any : «1»(1) as const;
   r = v ? «1»(g)<any> : «1»(g)\`\`;
+  r = [v, («2»v || «1»g) as any];
+}
+f(1, Object);
+f(null, Object);
+`,
+  "anonymous.ts": `
+function f(v: any, g: any) {
+  let r;
   r = v ? «1»@g class {} : «1»r;
   r = () => @g class { static a = «0»v || «0»r; };
-  r = [v, («2»v || «1»g) as any];
 }
 f(1, Object);
 f(null, Object);

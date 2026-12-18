@@ -219,6 +219,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 decisions,
                 atoms,
                 values_first_in_text,
+                self.counts_executions(),
                 self.may_hide_constant(known::undefined),
             ));
         }

@@ -702,6 +702,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let is_plain = update.is_none()
             && site.chain == Chain::No
             && site.args.is_empty()
+            && self.file.counted_places.is_none()
             && !self.file.decisions().is_dead_stmt(body)
             && ![test, done, stepped, stepping]
                 .into_iter()

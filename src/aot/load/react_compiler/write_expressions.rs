@@ -1,5 +1,6 @@
 use super::module_items::ModuleItems;
 use super::writer::{NodeShape, TreeWriter, UnsupportedNode, Written};
+use crate::load::counted_places::CountedNode;
 use bun_ast::op::{Level, TABLE};
 use bun_ast::{E, Expr, ExprData, ExprTag, G, Loc, LocRef, OpCode, OptionalChain, Ref, flags};
 use bun_core::identifier::is_identifier;
@@ -109,8 +110,8 @@ impl TreeWriter<'_, '_> {
             ExprData::EBinary(binary) => self.write_binary(binary)?,
             ExprData::EIf(conditional) => {
                 let test = self.write_operand(&conditional.test, Level::Conditional)?;
-                let yes = self.write_operand(&conditional.yes, Level::Yield)?;
-                let no = self.write_operand(&conditional.no, Level::Yield)?;
+                let yes = self.write_counted(&conditional.yes, Level::Yield)?;
+                let no = self.write_counted(&conditional.no, Level::Yield)?;
                 let branches = self.file.store_branches(Branches { yes, no });
                 ExprKind::Cond { test, branches }
             }
@@ -187,6 +188,11 @@ impl TreeWriter<'_, '_> {
             ExprData::ERequireMain => {
                 return Ok(self.write_member_of_global(known::require, b"main", range));
             }
+            ExprData::ESpecial(E::Special::Count(counter)) => {
+                let written = self.write_number_literal(0.0, range);
+                (self.counters).push((CountedNode::Expression(written), *counter));
+                return Ok(written);
+            }
             ExprData::ESpecial(E::Special::ModuleExports) => {
                 return Ok(self.write_member_of_global(known::module, b"exports", range));
             }
@@ -229,6 +235,18 @@ impl TreeWriter<'_, '_> {
         let written = self.write_expression(operand)?;
         if outer.gte(precedence(operand)) {
             self.parenthesize(written);
+        }
+        Ok(written)
+    }
+
+    /// For where a file as it is written can have a counter. Anywhere else it is the `0` of `(0, value)`.
+    pub(super) fn write_counted(&mut self, operand: &Expr, outer: Level) -> Written<ExprId> {
+        let written = self.write_operand(&operand.without_counters(), outer)?;
+        let mut operand = *operand;
+        while let Some(counted) = operand.as_counted() {
+            let counter = counted.left.as_count();
+            (self.counters).extend(counter.map(|it| (CountedNode::Expression(written), it)));
+            operand = counted.right;
         }
         Ok(written)
     }
@@ -667,8 +685,15 @@ impl TreeWriter<'_, '_> {
 
     fn write_binary(&mut self, binary: &E::Binary) -> Written<ExprKind> {
         let (left_level, right_level) = operand_levels(binary);
-        let left = self.write_operand(&binary.left, left_level)?;
-        let right = self.write_operand(&binary.right, right_level)?;
+        let first = binary.left.without_counters().data.e_binary();
+        let left = match is_logical(binary.op) && !first.is_some_and(|it| is_logical(it.op)) {
+            true => self.write_counted(&binary.left, left_level)?,
+            false => self.write_operand(&binary.left, left_level)?,
+        };
+        let right = match is_logical(binary.op) {
+            true => self.write_counted(&binary.right, right_level)?,
+            false => self.write_operand(&binary.right, right_level)?,
+        };
         match operator_of(binary.op) {
             Operator::Binary(op) => Ok(ExprKind::Binary { op, left, right }),
             Operator::Assignment(op) => {
@@ -821,9 +846,16 @@ fn operand_levels(binary: &E::Binary) -> (Level, Level) {
 
 fn is_logical_and_or_or(expression: &Expr) -> bool {
     matches!(
-        &expression.data,
+        &expression.without_counters().data,
         ExprData::EBinary(binary)
             if matches!(binary.op, OpCode::BinLogicalAnd | OpCode::BinLogicalOr)
+    )
+}
+
+fn is_logical(code: OpCode) -> bool {
+    matches!(
+        operator_of(code),
+        Operator::Binary(BinOp::And | BinOp::Or | BinOp::Nullish)
     )
 }
 

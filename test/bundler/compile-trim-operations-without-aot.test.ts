@@ -8,6 +8,12 @@ import { canTrim, model } from "./compile-trim-features";
 const families = model.features.filter(each => each.enteredFrom === "compiled-code").map(each => each.name as string);
 
 const programs: Record<string, string> = {
+  "SelfCheckOperations.cjs": String.raw`
+    const { hot } = require("./hot.cjs");
+    {
+      hot("a function that is only counted", 100000, function (i) { return i & 7; });
+    }
+  `,
   "ProxyOperations.cjs": String.raw`
     const { hot } = require("./hot.cjs");
     {

@@ -126,7 +126,7 @@ math.test.ts:
 
 `bun test --aot` compiles your test files, preloads and everything they import the way `bun compile` does, then runs the compiled code. Most [differences from `bun run`](/compiler/compatibility) show up in your tests as they would in the executable.
 
-`--isolate`, `--parallel`, `--rerun-each` and snapshots work as in `bun test`. `--isolate=modules` runs like `--isolate`. `--watch`, `--hot` and `--inspect` exit with an error. So does [code coverage](/test/code-coverage), whether a flag or `coverage = true` in `bunfig.toml` turns it on. `--no-coverage` turns it off.
+`--isolate`, `--parallel`, `--rerun-each`, `--coverage` and snapshots work as in `bun test`. `--isolate=modules` runs like `--isolate`, and `coverageIgnoreSourcemaps` doesn't report transpiled code. `--watch`, `--hot` and `--inspect` exit with an error.
 
 `--shard=i/n` groups test files that import the same code, so it can split them differently from `bun test`. Every machine needs the same checkout, and the same `--timings` file if you pass one.
 
@@ -145,6 +145,9 @@ A test run relaxes a few rules so that tests can work.
 | `process.env.NODE_ENV`, `process.platform`, `process.arch` | Read at runtime, so tests can change them                    | Constants                                                                                |
 | `process.versions`, `process.release`, `process.isBun`     | Tests can change them                                        | Read-only                                                                                |
 | Errors                                                     | Print a source excerpt                                       | [No source excerpt](#stack-traces)                                                       |
+| Unused code                                                | Compiled and counted with `--coverage`                       | Removed                                                                                  |
+
+With `--coverage`, two kinds of unused code still don't run: files under `"sideEffects": false` that nothing uses, and top-level statements that only read `module`, `exports` or `this`.
 
 Some build errors, like a macro call (`TS100053`), stop the whole run before the first test.
 

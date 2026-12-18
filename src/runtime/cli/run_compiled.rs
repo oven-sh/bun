@@ -150,6 +150,8 @@ pub(crate) fn files_in_memory() -> Option<&'static FileMap> {
 pub(crate) struct FoundTestFiles {
     pub(crate) paths: Vec<Box<[u8]>>,
     pub(crate) search_count: usize,
+    /// The process that runs them reads its options anew, and a pipe can tell it others.
+    pub(crate) has_coverage: bool,
 }
 
 pub(crate) fn test_files_found_before_build() -> Option<&'static FoundTestFiles> {
@@ -562,6 +564,7 @@ fn write_check_result(
     }
     result.push(0);
     result.extend_from_slice(&(found_test_files.search_count as u32).to_ne_bytes());
+    result.push(found_test_files.has_coverage.into());
     for path in &found_test_files.paths {
         result.extend_from_slice(path);
         result.push(0);
@@ -1418,11 +1421,13 @@ fn remember_check_result(result: &[u8]) {
     let pairs = (pairs.iter()).map(|[file, importer]| (file.to_vec(), importer.to_vec()));
     let _ = IMPORTERS.set(pairs.collect());
     if let Some(search_count) = take_number(&mut rest) {
+        let has_coverage = rest.split_off_first() == Some(&1);
         let paths: Vec<Box<[u8]>> = take_paths(&mut rest).into_iter().map(Box::from).collect();
         if !paths.is_empty() {
             let _ = TEST_FILES_FOUND_BEFORE_BUILD.set(FoundTestFiles {
                 paths,
                 search_count: search_count as usize,
+                has_coverage,
             });
         }
     }

@@ -5,6 +5,7 @@ pub(crate) mod bundled_commonjs;
 pub(crate) mod compiler_declarations;
 pub(crate) mod contents;
 mod copied_factories;
+pub(crate) mod counted_places;
 pub(crate) mod data_modules;
 mod defined_paths;
 pub(crate) mod disk_delegation;

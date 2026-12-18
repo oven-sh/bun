@@ -103,7 +103,7 @@ Methods and arrow functions have names like `Cart.total`. Istanbul calls them `(
 - Code that runs in a subprocess
 - Code that runs in a [macro](/bundler/macros)
 
-Code that runs in a `Worker` is measured. [`bun test --aot`](/compiler/debugging#run-your-tests-compiled) doesn't support coverage and exits with an error.
+Code that runs in a `Worker` is measured, and so is code that [`bun test --aot`](/compiler/debugging#run-your-tests-compiled) has compiled.
 
 ### Files That Are Not Measured
 
@@ -365,7 +365,7 @@ plugin({
 
 ### Transpiled Code
 
-To report the output of Bun's transpiler instead, set `coverageIgnoreSourcemaps` to `true`. You rarely want this outside of debugging.
+To report the output of Bun's transpiler instead, set `coverageIgnoreSourcemaps` to `true`. You rarely want this outside of debugging. With `--aot`, it only turns off the source maps of plugins.
 
 ```toml title="bunfig.toml" icon="settings"
 [test]

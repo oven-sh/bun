@@ -15,9 +15,10 @@ mod report;
 mod tree;
 mod walk;
 
-pub use collector::{Collector, CountedText, Loading, Transpiling};
+pub use collector::{Collector, Compiling, CountedText, Loading, Transpiling};
 pub use files::Origin;
 pub use filter::Project;
+pub use places::PlacesInFile;
 
 use bun_ast::Loader;
 use bun_ast::coverage::{MAX_COUNTERS, Written};
@@ -25,7 +26,6 @@ use bun_js_parser::parse::spans::parse_as_written;
 use bun_options_types::tsconfig::TSConfig;
 use bun_removable_features::removable_definition;
 
-use crate::places::PlacesInFile;
 use crate::tree::Tree;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,7 +104,7 @@ fn find_places(syntax: Syntax, text: &[u8]) -> Option<PlacesInFile> {
 }
 
 #[inline(never)]
-fn add_counters(written: Written<'_>) -> Option<u32> {
+pub fn add_counters(written: Written<'_>) -> Option<u32> {
     removable_definition!(TestCommand, add_counters);
     walk::add_counters(&Tree::new(written))
 }

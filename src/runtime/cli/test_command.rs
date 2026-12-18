@@ -1,4 +1,5 @@
 use core::cell::{Cell, OnceCell, RefCell};
+use std::sync::Arc;
 
 use bun_io::Write as _;
 
@@ -19,12 +20,12 @@ use bun_dotenv as DotEnv;
 use bun_jsc::event_loop::TopLevelWaitError;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue};
-use bun_options_types::aot_options::ReplacedByTests;
+use bun_options_types::aot_options::{CoveredFiles, ReplacedByTests};
 use bun_options_types::context::{JunitSuites, ReactCompilerScope, TestEnvironment, TestGlobals};
 use bun_paths as bun_path;
 use bun_paths::{Path, dirname_or_root, without_trailing_sep};
 use bun_ptr::{CellExt as _, Interned};
-use bun_removable_features::removable_body;
+use bun_removable_features::{removable_body, removable_definition};
 use bun_resolver::fs::FileSystem;
 use bun_sys::{self, Fd, File};
 
@@ -2255,6 +2256,7 @@ fn project_for_coverage(vm: &VirtualMachine, preloads: &[Box<[u8]>]) -> bun_code
         loaders: vm.transpiler.get().options.loaders.clone(),
         suffixes_of_test_files: &scanner::TEST_NAME_SUFFIXES,
         preloads: find_files_of_preloads(vm, preloads),
+        is_compiled: run_compiled::runs_compiled_code(),
         // Other queries (a plugin's `./a.vue?x`) are user code.
         is_generated_for: |query, by_extension| {
             ImportSuffix::find(query, Some(by_extension)).is_some()
@@ -2299,6 +2301,17 @@ extern "C" fn BunTest__codeCoverageForFile(
     })
 }
 
+/// `bun test --aot`
+#[inline(never)]
+#[unsafe(no_mangle)]
+extern "C" fn BunTest__countCompiledFile(
+    vm: &VirtualMachine,
+    description: &bun_core::String,
+) -> Box<CountedText> {
+    removable_definition!(CodeCoverage, BunTest__countCompiledFile);
+    CountedText::of_compiled_file(vm.coverage.get(), description.latin1())
+}
+
 /// For builds with assertions, which report `node:fs` and the like.
 #[unsafe(no_mangle)]
 extern "C" fn BunTest__countInternalModule(
@@ -2327,16 +2340,8 @@ impl TestCommand {
             core::sync::atomic::Ordering::Relaxed,
         );
 
-        // `BUN_OPTIONS` in an env file reaches the second process, and the workers, which neither compile nor report.
-        if ctx.test_options.coverage.enabled
-            && !ctx.test_options.test_worker
-            && (run_compiled::is_requested(ctx) || run_compiled::runs_compiled_code())
-        {
-            bun_core::err_generic!(
-                "--aot does not support code coverage (--coverage, --coverage-reporter, --coverage-include, \"coverage\" in bunfig.toml)"
-            );
-            bun_core::note!("Pass --no-coverage, and measure coverage in a run without --aot");
-            Global::exit(1);
+        if let Some(found) = run_compiled::test_files_found_before_build() {
+            ctx.test_options.coverage.enabled = found.has_coverage;
         }
 
         if !ctx.test_options.test_worker && !run_compiled::is_second_process() {
@@ -2700,6 +2705,7 @@ impl TestCommand {
             run_compiled::FoundTestFiles {
                 paths: paths.collect(),
                 search_count,
+                has_coverage: ctx.test_options.coverage.enabled,
             }
         });
 
@@ -2850,6 +2856,12 @@ impl TestCommand {
             }
             let preloads = find_files_of_preloads(vm, &ctx.preloads);
             if let Some(aot) = (ctx.bundler_options.aot.as_mut()).filter(|aot| !aot.checks_only) {
+                aot.covered_files = vm.coverage.get().map(|it| {
+                    CoveredFiles(Arc::new(|path, loader| {
+                        let syntax = (loader, Default::default());
+                        it.will_load(path, syntax, Origin::Disk).is_covered
+                    }))
+                });
                 aot.replaced_by_tests = find_what_tests_replace(has_window);
                 aot.replaced_by_tests.test_files =
                     test_files.iter().map(|path| (**path).to_vec()).collect();

@@ -108,7 +108,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     /// `_createClass(..)`, `_callSuper(..)` where the helper is a declaration inside a function that nothing reads as a value.
     pub(in crate::lower) fn try_lower_certain_helper(&mut self, call: ExprId) -> Option<ValueId> {
         let inputs = self.file.inputs;
-        if !inputs.known_helpers.has_bindings() {
+        if !inputs.known_helpers.has_bindings() || inputs.options.counts_executions {
             return None;
         }
         let ExprKind::Call(id) = self.file.hir[call].kind else {
@@ -171,6 +171,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         site: Call,
         state: PrivateStateSite,
     ) -> Option<ValueId> {
+        if self.file.counts_executions() {
+            return None;
+        }
         match state.role {
             PrivateStateRole::Definition => self.lower_private_state_definition(call, site, state),
             PrivateStateRole::Test => self.lower_private_state_test(call, site, state),
@@ -195,7 +198,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return None;
         };
         let state = self.find_private_state_site(call)?;
-        if state.role != PrivateStateRole::Update {
+        if state.role != PrivateStateRole::Update || self.file.counts_executions() {
             return None;
         }
         let helper_call =
@@ -318,8 +321,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if !is_lowered(self.file, callee.file) || self.may_be_never_made(&callee) {
             return None;
         }
-        let helper = callee.helper(helpers)?;
-        match helper {
+        match callee.helper(helpers)? {
             Helper::ExportStar => self.lower_export_star(call, site, &callee),
             Helper::CreateClass => {
                 self.lower_create_class(call, site, &callee, ClassHelper::MayBeGuarded)
@@ -2054,6 +2056,7 @@ var __exportStar = (this && this.__exportStar) || function(m, exports) {
             minifies_whitespace: false,
             obfuscates: false,
             lists_names_in_map: false,
+            counts_executions: false,
             runs_tests: false,
             divides_small_files: false,
         };

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bstr::BStr;
 use bun_ast::{Loader, Loc, Log};
+use bun_code_coverage::Compiling;
 use bun_core::CodeGenerationFromStrings;
 use bun_core::strings::{contains_char, is_all_whitespace, split_once_char};
 use bun_paths::fs::PathName;
@@ -57,6 +58,7 @@ use crate::load::contents::worker_entries::{
 };
 use crate::load::contents::{ScanInput, scan_file};
 use crate::load::copied_factories;
+use crate::load::counted_places::CountedFile;
 use crate::load::data_modules::parse_data_module;
 use crate::load::disk_delegation::{
     delegate_host_services_to_disk, delegate_runtime_config_parsers_to_disk,
@@ -88,7 +90,9 @@ use crate::load::plugin_modules::{
 use crate::load::react_compiler::{self, ReactCompiler};
 use crate::load::runtime_modules::{RuntimeModules, RuntimeResolution};
 use crate::load::runtime_types;
-use crate::load::source_provider::{ModuleName, SourceFile, SourceProvider, is_short_blank_text};
+use crate::load::source_provider::{
+    ModuleName, SourceFile, SourceProvider, is_short_blank_text, ts_config_of,
+};
 use crate::load::sources::{
     FileWithQuery, JSON_PARSE_ERROR_FOR_BLANK_TEXT, ParsedSource, PluginModuleName, SourceKind,
     parsed_source_mut,
@@ -1037,6 +1041,14 @@ impl<'a> LoadHost<'a> {
         })
     }
 
+    fn name_in_coverage_report(&self, path: &[u8], loader: Loader) -> Option<Vec<u8>> {
+        let is_covered = &self.input.options.aot.covered_files.as_ref()?.0;
+        let modules = &self.modules_with_queries;
+        let is_file = !is_host_path(path) && modules.text_in_place_of_file(path).is_none();
+        let name = bun_paths::to_native(to_native(modules.file_behind(path)));
+        (is_file && is_covered(&name, loader)).then(|| name.to_vec())
+    }
+
     fn requested_loader(&self, loader: HostLoader, path: &[u8]) -> Loader {
         match host_loader_kind(loader) {
             Some(HostLoaderKind::Loader(loader)) => return loader,
@@ -1279,8 +1291,10 @@ impl LoadHost<'_> {
     ) -> TreeChange {
         let options = &self.input.options.aot;
         let note_file_read = |file: &[u8], size: usize| self.note_file_read(path, file, size);
+        // A coverage report has no lines for what a string holds.
         match source.kind == SourceKind::Program
             && options.code_generation_from_strings == CodeGenerationFromStrings::Allowed
+            && options.covered_files.is_none()
         {
             true => {
                 let beside = CodeBeside {
@@ -1299,6 +1313,11 @@ impl LoadHost<'_> {
             }
             false => TreeChange::Unchanged,
         }
+    }
+
+    /// A coverage report counts the lines of a factory.
+    fn may_copy_factories(&self, source: &ParsedSource) -> bool {
+        source.kind == SourceKind::Program && self.input.options.aot.covered_files.is_none()
     }
 
     /// The contents of a file that the executable holds where the module at `path` reads it: one of its own package, or an
@@ -2276,6 +2295,10 @@ impl CodeHost for LoadHost<'_> {
             import_phases::name_helpers(&mut hir, atoms);
             hir.check_directive = Some(false);
         }
+        let counted = self.name_in_coverage_report(path, loader).map(|name| {
+            let syntax = (loader, ts_config_of(request.settings));
+            CountedFile::new(Compiling::new(&name, syntax, text), &mut hir)
+        });
         ParsedCode {
             hir,
             host_values: &[],
@@ -2285,6 +2308,7 @@ impl CodeHost for LoadHost<'_> {
                 parse_failure,
                 is_language_assumed,
                 byte_count: text.len(),
+                counted,
                 ..ParsedSource::new(SourceKind::Program, loader)
             })),
         }
@@ -2393,7 +2417,7 @@ impl CodeHost for LoadHost<'_> {
         bound: &Bound<'s>,
         payload: &mut Option<HostPayload>,
     ) -> TreeChange {
-        match parsed_source_mut(payload).kind == SourceKind::Program {
+        match self.may_copy_factories(parsed_source_mut(payload)) {
             true => declare_constants(hir, bound),
             false => TreeChange::Unchanged,
         }
@@ -2408,7 +2432,7 @@ impl CodeHost for LoadHost<'_> {
         decisions: &Decisions<'s>,
         payload: &mut Option<HostPayload>,
     ) -> TreeChange {
-        if parsed_source_mut(payload).kind != SourceKind::Program {
+        if !self.may_copy_factories(parsed_source_mut(payload)) {
             return TreeChange::Unchanged;
         }
         let runs_tests = self.input.options.load.runs_tests();

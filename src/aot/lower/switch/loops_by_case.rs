@@ -272,6 +272,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(in crate::lower) fn try_lower_loop_by_case(&mut self, statement: StmtId) -> bool {
         if !is_loop(self.file.hir[statement].kind)
             || self.known_case.is_some()
+            || self.file.counts_executions()
             || self.builder.is_unreachable()
         {
             return false;

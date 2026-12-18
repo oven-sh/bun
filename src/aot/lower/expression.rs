@@ -136,6 +136,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return;
         }
         self.set_position(position);
+        let counted = self.enter_counted_expression(expression);
         match self.file.decisions().decision(expression) {
             Decision::Constant(_) | Decision::Data(_) | Decision::DeferredData => {}
             Decision::GlobalPath(_) => {
@@ -149,6 +150,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
             Decision::Unknown => self.lower_for_effect_by_kind(expression, usage),
         }
+        self.leave_counted_expression(counted);
         self.leave_nesting();
     }
 
@@ -311,6 +313,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return self.builder.undefined();
         }
         self.set_position(position);
+        let counted = self.enter_counted_expression(expression);
         let value = self.lower_by_decision(expression, evaluation);
         let is_read = matches!(
             self.file.hir[expression].kind,
@@ -324,6 +327,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             true => self.state_int32_of_read(expression, value),
             false => value,
         };
+        self.leave_counted_expression(counted);
         self.leave_nesting();
         value
     }
@@ -781,7 +785,7 @@ impl FileLowering<'_, '_, '_, '_> {
         names_below_top_level: bool,
         is_below_void: bool,
     ) -> bool {
-        if self.is_in_known_evaluation(expression) {
+        if self.counts_executions() || self.is_in_known_evaluation(expression) {
             return false;
         }
         let hir = self.hir;
@@ -937,7 +941,15 @@ pub(in crate::lower) fn find_constant(
     expression: ExprId,
 ) -> Option<Constant> {
     let inner = file.skip_type_syntax(expression);
-    match file.decisions().constant(file.hir, inner) {
+    find_constant_of_evaluated(file, expression).filter(|_| !file.hir.holds_counter(inner))
+}
+
+pub(in crate::lower) fn find_constant_of_evaluated(
+    file: &FileLowering<'_, '_, '_, '_>,
+    expression: ExprId,
+) -> Option<Constant> {
+    let inner = file.skip_type_syntax(expression);
+    match file.decisions().constant_of_evaluated(file.hir, inner) {
         FoldedValue::Constant(constant) => file
             .passes_every_assertion(expression, constant)
             .then_some(constant),

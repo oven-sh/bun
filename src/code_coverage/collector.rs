@@ -4,7 +4,7 @@ use std::sync::Arc;
 use bun_ast::Loader;
 use bun_ast::coverage::{AddCounters, Place, PlacedInText};
 use bun_collections::{StringArrayHashMap, StringSet};
-use bun_core::StackCheck;
+use bun_core::{StackCheck, strings};
 use bun_options_types::code_coverage_options::CodeCoverageOptions;
 use bun_options_types::tsconfig::TSConfig;
 use bun_paths::Path;
@@ -14,12 +14,13 @@ use bun_threading::thread_pool::{Config, ThreadPool};
 
 use crate::files::{Counts, Files, Origin, Text};
 use crate::filter::{Filter, Project, absolute_path};
-use crate::{Syntax, add_counters, find_places};
+use crate::{PlacesInFile, Syntax, add_counters, find_places};
 
 /// The coverage of this process.
 pub struct Collector {
     pub(crate) options: CodeCoverageOptions,
     pub(crate) filter: Filter,
+    counts_printed_code: bool,
     thread_of_tests: u64,
     /// By the path of the module, in the order of the last loads by the tests.
     running: Guarded<StringArrayHashMap<Vec<Running>>>,
@@ -35,6 +36,10 @@ struct Running {
     counts: Vec<(u64, Arc<[AtomicU64]>)>,
 }
 
+fn new_counts(counters: u32) -> Arc<[AtomicU64]> {
+    (0..=counters).map(|_| AtomicU64::new(0)).collect()
+}
+
 impl Running {
     fn counts_for_this_thread(&mut self, counters: u32) -> Arc<[AtomicU64]> {
         let thread = bun_threading::current_thread_id();
@@ -45,7 +50,7 @@ impl Running {
             *found.0 = thread;
             return Arc::clone(found.1);
         }
-        let counts: Arc<[AtomicU64]> = (0..=counters).map(|_| AtomicU64::new(0)).collect();
+        let counts = new_counts(counters);
         self.counts.push((thread, Arc::clone(&counts)));
         counts
     }
@@ -71,10 +76,43 @@ impl Running {
 
 /// For the `JSC::SourceProvider` of a module.
 pub struct CountedText {
-    collector: &'static Collector,
+    /// Compiled code counts wherever it runs, in macros too.
+    collector: Option<&'static Collector>,
     text: Arc<Text>,
     placed: PlacedInText,
     counts: Option<Arc<[AtomicU64]>>,
+}
+
+impl CountedText {
+    fn new(
+        collector: Option<&'static Collector>,
+        text: Text,
+        placed: PlacedInText,
+    ) -> Box<CountedText> {
+        Box::new(CountedText {
+            collector,
+            text: Arc::new(text),
+            placed,
+            counts: None,
+        })
+    }
+
+    /// `description`: the characters of what `Compiling::describe` returned.
+    pub fn of_compiled_file(
+        collector: Option<&'static Collector>,
+        description: &[u8],
+    ) -> Box<CountedText> {
+        let Counts { text, counts, .. } = Counts::decode(description).expect("the build wrote it");
+        let mut text = Arc::into_inner(text).expect("it is new");
+        if let Some(collector) = collector {
+            text.path = (collector.filter.by_way_of_root(&text.path).as_bytes()).into();
+        }
+        let placed = PlacedInText {
+            counters: counts.len() as u32,
+            places: Vec::new(),
+        };
+        CountedText::new(collector, text, placed)
+    }
 }
 
 /// A module whose text is about to be read.
@@ -88,7 +126,7 @@ pub struct Loading {
 
 impl Loading {
     pub fn add_counters(&self) -> AddCounters {
-        match self.collector.ignores_source_maps() {
+        match self.collector.counts_printed_code {
             true => |_| None,
             false => add_counters,
         }
@@ -146,9 +184,44 @@ impl Transpiling {
     }
 }
 
+/// A file of a program that is compiled ahead of time.
+pub struct Compiling<'a> {
+    path: &'a [u8],
+    syntax: Syntax,
+    code: &'a [u8],
+    pub places: PlacesInFile,
+}
+
+impl<'a> Compiling<'a> {
+    pub fn new(path: &'a [u8], (loader, ts_config): (Loader, TSConfig), code: &'a [u8]) -> Self {
+        let syntax = Syntax::new(loader, Some(ts_config));
+        Compiling {
+            path,
+            syntax,
+            code,
+            places: find_places(syntax, code).unwrap_or_default(),
+        }
+    }
+
+    /// A string, in UTF-8, for the program to hold.
+    pub fn describe(&self) -> Vec<u8> {
+        let text = Text::new(self.path, Origin::Disk, self.syntax, self.code);
+        let counts = Counts {
+            text: Arc::new(text.run_as(self.code, &self.places.as_written())),
+            counts: vec![0; self.places.counters() as usize],
+            age: 0,
+        };
+        let mut encoded = Vec::new();
+        counts.encode(&mut encoded);
+        strings::allocate_latin1_into_utf8(&encoded)
+    }
+}
+
 impl Collector {
     pub fn new(options: CodeCoverageOptions, project: Project) -> Collector {
         Collector {
+            // Compiled code is not printed, and a file can run in both ways.
+            counts_printed_code: options.ignore_sourcemap && !project.is_compiled,
             filter: Filter::new(&options, project),
             options,
             thread_of_tests: bun_threading::current_thread_id(),
@@ -207,9 +280,9 @@ impl Collector {
         placed: PlacedInText,
         printed: &[u8],
     ) -> Box<CountedText> {
-        match self.ignores_source_maps() {
+        match self.counts_printed_code {
             true => self.count_as_written(&text.path, Origin::Memory, printed),
-            false => self.count(text, placed, printed),
+            false => CountedText::new(Some(self), text.run_as(printed, &placed), placed),
         }
     }
 
@@ -220,23 +293,32 @@ impl Collector {
         code: &[u8],
     ) -> Box<CountedText> {
         let syntax = Syntax::new(Loader::Js, None);
-        let placed = find_places(syntax, code).unwrap_or_default();
-        self.count(
-            Text::new(path, origin, syntax, code),
-            placed.as_written(),
-            code,
-        )
+        let placed = find_places(syntax, code).unwrap_or_default().as_written();
+        let text = Text::new(path, origin, syntax, code).run_as(code, &placed);
+        CountedText::new(Some(self), text, placed)
     }
 
-    fn count(&'static self, text: Text, placed: PlacedInText, code: &[u8]) -> Box<CountedText> {
-        let places = bun_core::slice_as_bytes(&placed.places);
-        let runs_as = bun_wyhash::hash_with_seed(bun_wyhash::hash(code), places);
-        Box::new(CountedText {
-            collector: self,
-            text: Arc::new(Text { runs_as, ..text }),
-            placed,
-            counts: None,
-        })
+    fn start(&self, this: &mut CountedText) {
+        let mut running = self.running.lock();
+        let versions = running.get_or_put(&this.text.path).value_ptr;
+        let is_same = |it: &Running| {
+            it.text.is_same(&this.text) && it.counts[0].1.len() == this.placed.counters as usize + 1
+        };
+        let index = versions.iter().position(is_same).unwrap_or_else(|| {
+            versions.push(Running {
+                text: Arc::clone(&this.text),
+                is_loaded_by_tests: false,
+                counts: Vec::new(),
+            });
+            versions.len() - 1
+        });
+        this.text = Arc::clone(&versions[index].text);
+        (this.counts)
+            .get_or_insert_with(|| versions[index].counts_for_this_thread(this.placed.counters));
+        if bun_threading::current_thread_id() == self.thread_of_tests {
+            versions[index].is_loaded_by_tests = true;
+            versions[index..].rotate_left(1);
+        }
     }
 
     pub(crate) fn files(&self) -> Files {
@@ -293,25 +375,10 @@ struct Counters {
 #[unsafe(no_mangle)]
 extern "C" fn Bun__CountedText__start(this: &mut CountedText) -> Counters {
     removable_definition!(CodeCoverage, Bun__CountedText__start);
-    let mut running = this.collector.running.lock();
-    let versions = running.get_or_put(&this.text.path).value_ptr;
-    let is_same = |it: &Running| {
-        it.text.is_same(&this.text) && it.counts[0].1.len() == this.placed.counters as usize + 1
-    };
-    let index = versions.iter().position(is_same).unwrap_or_else(|| {
-        versions.push(Running {
-            text: Arc::clone(&this.text),
-            is_loaded_by_tests: false,
-            counts: Vec::new(),
-        });
-        versions.len() - 1
-    });
-    this.text = Arc::clone(&versions[index].text);
-    let counts = (this.counts).insert(versions[index].counts_for_this_thread(this.placed.counters));
-    if bun_threading::current_thread_id() == this.collector.thread_of_tests {
-        versions[index].is_loaded_by_tests = true;
-        versions[index..].rotate_left(1);
+    if let Some(collector) = this.collector {
+        collector.start(this);
     }
+    let counts = (this.counts).get_or_insert_with(|| new_counts(this.placed.counters));
     Counters {
         places: this.placed.places.as_ptr(),
         place_count: this.placed.places.len(),

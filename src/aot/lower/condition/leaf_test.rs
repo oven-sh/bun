@@ -187,6 +187,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         operands: &[ExprId],
     ) -> SmallVec<[Option<SymbolId>; 8]> {
         let mut found: SmallVec<[Option<SymbolId>; 8]> = SmallVec::from_elem(None, operands.len());
+        if self.file.counted_places.is_some() {
+            return found;
+        }
         let mut objects: FxHashSet<SymbolId> = FxHashSet::default();
         for (at, &operand) in operands.iter().enumerate().rev() {
             match self.find_local_test(op, operand) {

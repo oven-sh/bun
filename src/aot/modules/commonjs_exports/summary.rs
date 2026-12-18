@@ -425,7 +425,7 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
 
     fn constant(&self, expression: ExprId) -> Option<Constant> {
         let expression = self.hir.skip_type_assertions(expression);
-        match self.decisions().constant(self.hir, expression) {
+        match self.decisions().constant_of_evaluated(self.hir, expression) {
             FoldedValue::Constant(constant) => Some(constant),
             FoldedValue::ConstantOutsideDeadZone(_) | FoldedValue::Unknown => None,
         }

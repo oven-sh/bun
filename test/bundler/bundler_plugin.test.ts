@@ -2104,6 +2104,60 @@ describe("bundler", () => {
       expect(result.code).toBe(`import"a-loaded";import"b-loaded";`);
     });
 
+    test.each(["onStart", "onEnd"] as const)("%s calls the own then() of a promise", async hook => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      promise.then = (...args) => (resolve(), Promise.prototype.then.apply(promise, args) as Promise<never>);
+      expect(await build({ "entry.js": `` }, build => build[hook](() => promise))).toMatchObject({ success: true });
+    });
+
+    test("callbacks run when the global Object is wrapped", async () => {
+      using dir = tempDir("plugin-wrapped-object", {
+        "entry.js": ``,
+        "build.js": `
+          globalThis.Object = new Proxy(Object, {});
+          const setup = build => void build.onLoad({ filter: /entry/ }, () => console.log("loaded"));
+          await Bun.build({ entrypoints: ["./entry.js"], plugins: [{ name: "a", setup }] });
+        `,
+      });
+      expect(await bunRun(join(String(dir), "build.js"))).toSpawn("loaded");
+    });
+
+    test("an imported and required file without an extension is one module", async () => {
+      let loads = 0;
+      const files = { "entry.js": `import "alias"; require("alias")`, "node_modules/pkg/cli": `module.exports = {}` };
+      await build(files, (build, root) => {
+        build.onResolve({ filter: /^alias$/ }, () => ({ path: join(root, "node_modules/pkg/cli") }));
+        build.onLoad({ filter: /cli$/ }, () => (loads++, { contents: `module.exports = {}`, loader: "js" }));
+      });
+      expect(loads).toBe(1);
+    });
+
+    test("a file that is also imported by its path gets the pluginData of its alias", async () => {
+      const files = { "entry.js": `import "alias"; import "./config.js"`, "config.js": `` };
+      const { code } = await build(files, (build, root) => {
+        build.onResolve({ filter: /^alias$/ }, () => ({ path: join(root, "config.js"), pluginData: "data" }));
+        build.onLoad({ filter: /config\.js$/ }, args => ({ contents: `f("${args.pluginData}")` }));
+      });
+      expect(code).toBe(`f("data");`);
+    });
+
+    test.skipIf(!!unsupported)("a page gets its pluginData (aot)", async () => {
+      using dir = tempDir("plugin-data-page", {
+        "entry.js": `import page from "alias"; console.log(page.index);`,
+        "home.html": `<h1>home</h1>`,
+        "build.js": `
+          const seen = new Set();
+          function setup(build) {
+            build.onResolve({ filter: /^alias$/ }, () => ({ path: require("path").resolve("home.html"), pluginData: "data" }));
+            build.onLoad({ filter: /home\\.html$/ }, args => void seen.add(args.pluginData));
+          }
+          await Bun.build({ entrypoints: ["./entry.js"], compile: { outfile: "./app", aot: true }, plugins: [{ name: "a", setup }] });
+          console.log(...seen);
+        `,
+      });
+      expect(await bunRun(join(String(dir), "build.js"))).toSpawn("data");
+    });
+
     test("the pluginData of an import is not kept when its module exists", async () => {
       const count = 50;
       const returned: WeakRef<object>[] = [];
@@ -2347,6 +2401,30 @@ describe("bundler", () => {
           server: [error, error, "shared.js", "server.js"],
           client: [error, error, "shared.js", "browser.js"],
         });
+      });
+
+      test("a callback that starts after a queued call is not its caller", async () => {
+        const [routesStarted, queued, called, clientStarted] = [0, 1, 2, 3].map(() => Promise.withResolvers<void>());
+        let answer: Promise<string>;
+        const setup = (build: Bun.PluginBuilder, resolveDir: string) => {
+          answer = queued.promise.then(async () =>
+            path.basename((await build.resolve("pkg", { kind, resolveDir })).path),
+          );
+          build.onLoad({ filter: /api\.js$/ }, () => routesStarted.promise);
+          build.onResolve({ filter: /^alias$/ }, async () => (queued.resolve(), await answer, { external: true }));
+          build.onResolve({ filter: /^pkg$/ }, () => (called.resolve(), clientStarted.promise));
+          build.onLoad({ filter: /routes\.js$/ }, () => (routesStarted.resolve(), called.promise));
+          build.onLoad({ filter: /client\.js$/ }, async () => void (clientStarted.resolve(), await answer));
+        };
+        const app = {
+          "entry.js": `import "./api.js"; import "./routes.js"`,
+          "api.js": `import "alias"`,
+          "routes.js": `import page from "./index.html"; console.log(page)`,
+          "index.html": `<script src="./client.js"></script>`,
+          "client.js": ``,
+        };
+        await build({ ...files, ...app }, setup, { target: "bun" });
+        expect(await answer!).toBe("other.js");
       });
 
       test("runs the callbacks of a namespace in the order they were added", async () => {

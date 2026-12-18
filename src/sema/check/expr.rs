@@ -5279,8 +5279,11 @@ impl<'p, 's> Checker<'p, 's> {
                         )
                     })
                 });
-                #[cfg(feature = "baselines")]
-                let instantiated = instantiated.map(|it| self.cloned_for_signature_help(it, e));
+                // `assignContextualParameterTypes` assigns nothing to a function with type parameters of its own.
+                let instantiated = instantiated.map(|it| match f.type_params.is_empty() {
+                    true => self.with_type_parameters_cloned_for(it, file, e),
+                    false => it,
+                });
                 assigned = (
                     Some(instantiated.unwrap_or(contextual)),
                     instantiated.is_some(),
@@ -5544,11 +5547,52 @@ impl<'p, 's> Checker<'p, 's> {
         self.assigned_signature(file, func).map(|it| it.0)
     }
 
+    /// `instantiateSignatureEx`, `freshTypeParameters`: `sig` is `instantiateSignature(contextualSignature, mapper)` for
+    /// the function expression `function` of `file`, and every such call clones the type parameters. Here a clone is
+    /// identified by its declaration and its mapper, so these get an entry for the function in their mapper, which
+    /// tells them apart from the clones in the parameter type instantiated the same way. Unlike a
+    /// `renamed_type_param`, they keep their symbol.
+    fn with_type_parameters_cloned_for(
+        &mut self,
+        sig: SigId,
+        file: FileId,
+        function: ExprId,
+    ) -> SigId {
+        // Only the type parameters that a signature declares are entries of its mapper.
+        let SigData::Decl { file: of, func, .. } = *self.types().sig(sig) else {
+            return sig;
+        };
+        if self.hir(of)[func].type_params.is_empty() {
+            return sig;
+        }
+        let own = self.sig_type_params(sig);
+        if own.is_empty() {
+            return sig;
+        }
+        let serial = (((file.0 as usize) << 32) | function.0 as usize) as f64;
+        let entry = (
+            self.number_literal(serial, false),
+            self.number_literal(serial, true),
+        );
+        let clone = |&it: &TypeId| {
+            let TypeData::TypeParam(declared_in, tp, enclosing_mapper) = *self.data(it) else {
+                return None;
+            };
+            let mut pairs = self.types().mapping(enclosing_mapper).to_vec();
+            pairs.push(entry);
+            Some(self.cloned_type_param(declared_in, tp, self.types().mapper(pairs)))
+        };
+        match own.iter().map(clone).collect::<Option<Vec<TypeId>>>() {
+            Some(clones) => self.with_own_type_params(sig, &own, &clones),
+            None => sig,
+        }
+    }
+
     /// Returns `sig`'s function if its type parameters are a contextual signature's, cloned for it
     /// by `instantiateSignature(contextualSignature,
-    /// inferenceContext.mapper)`. In tsgo no other signature has that list (`core.Same`). Here a
-    /// clone is identified by its declaration and the mapper, so the list equals the one in the
-    /// parameter type instantiated the same way.
+    /// inferenceContext.mapper)`. In tsgo no other signature has that list (`core.Same`). Here that
+    /// only holds for the clones of `with_type_parameters_cloned_for`: the type parameters of any
+    /// other contextual signature are those in the parameter type instantiated the same way.
     pub(super) fn function_with_type_parameters_cloned_for_it(
         &mut self,
         sig: SigId,

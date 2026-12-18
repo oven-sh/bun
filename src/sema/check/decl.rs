@@ -2436,11 +2436,13 @@ impl<'p, 's> Checker<'p, 's> {
         let (hir, list) = (self.hir(file), self.type_params_declared_with(file, tp));
         let mapping = self.types().mapping(enclosing_mapper);
         // The entries of a renamed clone: its new name, and the serial that distinguishes its
-        // clones (`renamed_type_param`, `unique_type_params`).
+        // clones (`renamed_type_param`, `unique_type_params`). The entry for the function that a
+        // contextual signature's type parameters were cloned for isn't one of them: its key isn't
+        // fresh, and the siblings have it too (`with_type_parameters_cloned_for`).
         let is_new_name = |pair: &(TypeId, TypeId)| {
             matches!(
                 self.data(pair.0),
-                TypeData::StringLit { .. } | TypeData::NumberLit { .. }
+                TypeData::StringLit { .. } | TypeData::NumberLit { fresh: true, .. }
             )
         };
         let before_renaming = if mapping.iter().any(is_new_name) {

@@ -23714,6 +23714,37 @@ interface Seq<K, V> extends Collection<K, V> {
       expect(exitCode).toBe(1);
     });
 
+    // TypeScript clones the type parameters of a generic contextual signature each time it instantiates the signature for a
+    // function expression. So they are other types than those in the parameter type of the call.
+    test("a function expression has clones of the type parameters of its contextual signature of its own", async () => {
+      using dir = project({
+        "a.ts": `// The arrow function has clones of T of its own. The parameter \`cb\` of the call has other clones.
+declare function constrained<I>(i: I, cb: <T extends { a: I }>(x: T) => (y: T) => T): void;
+constrained(1, x => y => x);
+declare function tuple<I>(i: I, cb: <T>(x: T, y: I) => [T, string]): void;
+tuple(1, (x, y) => [x, y]);
+// The type of \`bind\` is not instantiated, and the arrow function still has clones of A and B.
+interface Monad<A> { Array: A[] }
+declare const setBind: <I>(identifier: I, bind: <A, B>(g: (a: A) => Monad<B>["Array"]) => (fa: Monad<A>["Array"]) => Monad<B>["Array"]) => void;
+setBind("Array", g => fa => fa.flatMap(g));
+export {};
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(3,26): error TS2719: Type 'T' is not assignable to type 'T'. Two different types with this name exist, but they are unrelated.
+          'T' is assignable to the constraint of type 'T', but 'T' could be instantiated with a different subtype of constraint '{ a: number; }'.
+        a.ts(5,21): error TS2719: Type 'T' is not assignable to type 'T'. Two different types with this name exist, but they are unrelated.
+          'T' could be instantiated with an arbitrary type which could be unrelated to 'T'.
+        a.ts(5,24): error TS2322: Type 'number' is not assignable to type 'string'.
+        a.ts(9,40): error TS2345: Argument of type '(a: A) => B[]' is not assignable to parameter of type '(this: undefined, value: A, index: number, array: A[]) => B | readonly B[]'.
+          Types of parameters 'a' and 'value' are incompatible.
+            Type 'A' is not assignable to type 'A'. Two different types with this name exist, but they are unrelated.
+              'A' could be instantiated with an arbitrary type which could be unrelated to 'A'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("`export default I` uses an imported type, unless the statement is misplaced", async () => {
       using dir = project({
         "types.ts": `export interface I { a: 1 }

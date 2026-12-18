@@ -744,13 +744,17 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
       const { on } = Readable.prototype;
       // Termination is deferred here, so nothing shows when the time is up.
       Readable.prototype.on = function (...args) {
-        if (Atomics.wait(state, "step", 0, 600) === "timed-out") go(1), until(2), console.log("waited");
+        if (Atomics.wait(state, "step", 0, 100) === "timed-out") go(1), until(2), console.log("waited");
         return on.apply(this, args);
       };
       function run() {
-        const context = vm.createContext({ read: () => process.stdin });
-        try { new vm.Script("read(); for (;;);").runInContext(context, { timeout: 500 }); }
-        catch ({ code }) { return go(3), code; }
+        let didRead = false;
+        const context = vm.createContext({ read: () => (didRead = !!process.stdin) });
+        // The time can be up before read() is called.
+        for (;;) {
+          try { vm.runInContext("read(); for (;;);", context, { timeout: 50 }); }
+          catch ({ code }) { if (state.step || didRead || code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") return go(3), code; }
+        }
       }
       console.log(...(await all(run, () => (until(1), go(2), "unharmed"))));`);
     expect(result).toEqual(prints("waited\nERR_SCRIPT_EXECUTION_TIMEOUT unharmed\n"));

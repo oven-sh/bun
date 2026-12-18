@@ -12,6 +12,7 @@
 #include "headers-handwritten.h"
 #include <JavaScriptCore/AOTInstance.h>
 #include <JavaScriptCore/ErrorInstanceInlines.h>
+#include <JavaScriptCore/FrameTracers.h>
 #include <JavaScriptCore/JSNativeStdFunction.h>
 #include <JavaScriptCore/JSThread.h>
 #include <JavaScriptCore/ModuleThreads.h>
@@ -355,12 +356,36 @@ class ThreadHost final : public ThreadScheduler::Client {
             stateOfThisThread->rejectedPromises.append(vm, stateOfThisThread->ownerOfRejectedPromises, promise, owner, asyncContext);
     }
 
+    // The first Thread to unwind clears the VM's termination. The engine only fires the trap again, which a DeferTermination does not go by.
+    class TerminationSetAside {
+    public:
+        explicit TerminationSetAside(VM& vm)
+            : m_vm(vm)
+            , m_needsRequest(vm.hasPendingTerminationException() || vm.hasTerminationRequest())
+        {
+            if (vm.hasPendingTerminationException())
+                m_exception.emplace(vm);
+        }
+
+        ~TerminationSetAside()
+        {
+            if (m_needsRequest)
+                m_vm.setHasTerminationRequest();
+        }
+
+    private:
+        VM& m_vm;
+        bool m_needsRequest;
+        std::optional<SuspendExceptionScope> m_exception;
+    };
+
     // A thread-local variable or a member of the VM that is set around a call to script belongs here.
     static void setCallsAside(VM& vm, const ScopedLambda<void()>& function)
     {
         SetForScope isPreparingStackTrace { BindingsOfThread::of(vm).isInsideErrorPrepareStackTraceCallback, false };
         SetForScope isResolvingImport { Zig::BunPlugin::OnResolve::isResolvingImportStatement, false };
         auto rest = [&] {
+            TerminationSetAside termination { vm };
             setChainHandlersAside(vm, vm.aotState().instances.span(), [&] {
                 setEntriesWithoutTrackingAside(vm, [&] {
                     setLoadsOfThreadAside([&] { Bun__JSThreads__setThreadAside(&function); });

@@ -6396,6 +6396,8 @@ pub mod bv2_impl {
                                                 path_on_disk,
                                                 import_record.kind,
                                             ),
+                                            import_record.kind,
+                                            bake_graph,
                                             ctx.target.bake_graph(), // use the source file target not the altered one
                                             loader,
                                         )

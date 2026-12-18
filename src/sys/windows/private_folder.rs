@@ -522,7 +522,8 @@ fn join(parent: &[u8], name: &str) -> Vec<u8> {
     bun_paths::Path::from_parts(&[parent, name.as_bytes()]).to_vec()
 }
 
-/// Whether nothing below the folder at `path` is open, and no program from there runs.
+/// Whether nothing below the folder at `path` is open, and no program from there runs. A file that has another name too, as the
+/// `node.exe` of `bun run` has, isn't asked: it stays under that name, and looking would keep others from opening it.
 fn is_content_unused(path: &[u8]) -> bool {
     let mut folders = vec![path.to_vec()];
     while let Some(folder) = folders.pop() {
@@ -537,17 +538,27 @@ fn is_content_unused(path: &[u8]) -> bool {
                 Err(_) => return false,
             };
             let path = bun_paths::Path::from_parts(&[&folder, &name]).to_vec();
-            let options = crate::NtCreateFileOptions {
-                access_mask: win32::DELETE | win32::FILE_READ_ATTRIBUTES | win32::SYNCHRONIZE,
-                disposition: win32::FILE_OPEN,
-                options: win32::FILE_OPEN_REPARSE_POINT | win32::FILE_SYNCHRONOUS_IO_NONALERT,
-                attributes: 0,
-                // This fails if it is open already.
-                sharing_mode: 0,
+            let Ok(nt_path) = crate::nt_path(&path, Tag::unlink) else {
+                return false;
             };
-            let opened = (crate::nt_path(&path, Tag::unlink).ok())
-                .and_then(|path| super::NtCreateFile(None, &path, options).ok());
-            let Some(handle) = opened else {
+            let open = |access, sharing_mode| {
+                let options = crate::NtCreateFileOptions {
+                    access_mask: access | win32::FILE_READ_ATTRIBUTES | win32::SYNCHRONIZE,
+                    disposition: win32::FILE_OPEN,
+                    options: win32::FILE_OPEN_REPARSE_POINT | win32::FILE_SYNCHRONOUS_IO_NONALERT,
+                    attributes: 0,
+                    sharing_mode,
+                };
+                super::NtCreateFile(None, &nt_path, options).ok()
+            };
+            let has_other_name = open(0, SHARE_ALL_BUT_DELETION | win32::FILE_SHARE_DELETE)
+                .and_then(|handle| super::GetFileInformationByHandle(handle.as_raw_handle()).ok())
+                .is_some_and(|found| found.nNumberOfLinks > 1);
+            if has_other_name {
+                continue;
+            }
+            // This fails if it is open already.
+            let Some(handle) = open(win32::DELETE, 0) else {
                 return false;
             };
             if is_plain_folder(&handle) {
@@ -1045,6 +1056,41 @@ mod tests {
 
         drop((second, shared));
         std::fs::remove_dir(&path).unwrap();
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn a_program_can_be_opened_while_folders_with_links_to_it_are_replaced() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let (parent, shared) = create_parent("folders-with-links");
+        let program = std::env::current_exe().unwrap();
+        let make = || {
+            let folder = User::current().unwrap().make_new_in(&shared).unwrap();
+            std::fs::hard_link(&program, path_of(&folder).join("node.exe")).unwrap();
+            folder
+        };
+        // As Windows opens a program that it starts.
+        let open_program = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(win32::FILE_SHARE_READ | win32::FILE_SHARE_DELETE)
+                .open(&program)
+        };
+
+        let path = path_of(&make());
+        let open = open_program().unwrap();
+        assert_eq!(path_of(&make()), path);
+        drop(open);
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| (0..200).for_each(|_| drop(make())));
+                scope.spawn(|| (0..2000).for_each(|_| drop(open_program().unwrap())));
+            }
+        });
+
+        drop(shared);
         std::fs::remove_dir_all(&parent).unwrap();
     }
 

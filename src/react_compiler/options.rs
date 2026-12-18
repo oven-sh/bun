@@ -7,8 +7,6 @@ use crate::hir::environment_config::{EnvironmentConfig, ExternalFunctionConfig};
 /// only the fields the Bun integration actually consumes are kept.
 #[derive(Debug, Clone, Default)]
 pub struct ReactCompilerOptions {
-    pub enabled: bool,
-    pub is_dev: bool,
     pub filename: Option<String>,
     /// `"infer"` / `"annotation"` / `"syntax"` / `"all"`. Defaults to `"infer"`.
     pub compilation_mode: Option<String>,

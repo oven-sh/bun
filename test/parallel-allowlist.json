@@ -957,6 +957,7 @@
     "aot/cli/admitted-code.test.ts",
     "aot/cli/carrier-identity.test.ts",
     "aot/cli/image-rejection.test.ts",
+    "aot/cli/metafile-paths.test.ts",
     "aot/cli/metafile.test.ts",
     "aot/cli/obfuscate.test.ts",
     "aot/cli/option-words.test.ts",

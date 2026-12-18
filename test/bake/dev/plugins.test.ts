@@ -60,6 +60,164 @@ devTest("resolve() finds a new file", {
     await dev.fetch("/").equals("new");
   },
 });
+devTest("a file that is saved with its importer gets the new pluginData", {
+  framework: minimalFramework,
+  pluginFile: `
+    const path = require('node:path').join(import.meta.dir, 'file.ts');
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          build.onResolve({ filter: /^alias-/ }, args => ({ path, pluginData: args.path }));
+          build.onLoad({ filter: /file\\.ts$/ }, args => ({ contents: args.pluginData, loader: 'text' }));
+        },
+      }
+    ];
+  `,
+  files: {
+    "file.ts": `0`,
+    "routes/index.ts": `
+      import value from 'alias-old';
+      export default () => new Response(value);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("alias-old");
+    {
+      await using _ = await dev.batchChanges();
+      await dev.patch("routes/index.ts", { find: "alias-old", replace: "alias-new" });
+      await dev.write("file.ts", "1");
+    }
+    await dev.write("file.ts", "2");
+    await dev.fetch("/").equals("alias-new");
+  },
+});
+for (const plainData of [undefined, "plain"]) {
+  devTest(`the pluginData of an import with a suffix does not replace ${plainData}`, {
+    framework: minimalFramework,
+    pluginFile: `
+      const path = require('node:path').join(import.meta.dir, 'file.ts');
+      export default [
+        {
+          name: 'a',
+          setup(build) {
+            build.onResolve({ filter: /^alias$/ }, () => ({ path, pluginData: ${JSON.stringify(plainData)} }));
+            build.onResolve({ filter: /\\?raw$/ }, () => ({ path, suffix: '?raw', pluginData: 'raw' }));
+            build.onLoad({ filter: /file\\.ts$/ }, args => ({ contents: String(args.pluginData), loader: 'text' }));
+          },
+        }
+      ];
+    `,
+    files: {
+      "file.ts": `0`,
+      "other.ts": `export {};`,
+      "routes/index.ts": `
+        import value from 'alias';
+        import '../other';
+        export default () => new Response(value);
+      `,
+    },
+    async test(dev) {
+      await dev.fetch("/").equals(String(plainData));
+      await dev.write("other.ts", `import 'alias?raw';`);
+      await dev.fetch("/").equals(String(plainData));
+      await dev.write("file.ts", "1");
+      await dev.fetch("/").equals(String(plainData));
+    },
+  });
+}
+devTest("a virtual module keeps its pluginData when it is also imported with a suffix", {
+  framework: minimalFramework,
+  pluginFile: `
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          build.onResolve({ filter: /^virtual/ }, ({ path }) => ({ path: 'a', namespace: 'v', suffix: path.slice(7), pluginData: path }));
+          build.onLoad({ filter: /./, namespace: 'v' }, args => ({ contents: String(args.pluginData), loader: 'text' }));
+        },
+      }
+    ];
+  `,
+  files: {
+    "other.ts": `export {};`,
+    "routes/index.ts": `
+      import 'virtual?first';
+      import value from 'virtual';
+      import '../other';
+      export default () => new Response(value);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("virtual");
+    await dev.write("other.ts", `import 'virtual?later';`);
+    await dev.fetch("/").equals("virtual");
+  },
+});
+devTest('both loads of a "use client" module get its attributes and pluginData', {
+  framework: minimalFramework,
+  pluginFile: `
+    globalThis.loads = [];
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          build.onResolve({ filter: /^virtual$/ }, () => ({ path: 'a.js', namespace: 'v', pluginData: 'data' }));
+          build.onLoad({ filter: /./, namespace: 'v' }, args => {
+            loads.push([args.side, args.with.size, args.pluginData].join());
+            return { contents: '"use client"; export const a = 1' };
+          });
+        },
+      }
+    ];
+  `,
+  files: {
+    "routes/index.ts": `
+      import 'virtual' with { size: '32' };
+      export default () => Response.json(loads);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals(["server,32,data", "client,32,data"]);
+  },
+});
+devTest("the pluginData from onLoad does not outlast its bundle", {
+  framework: minimalFramework,
+  pluginFile: `
+    globalThis.returned = [];
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          build.onLoad({ filter: /file\\.ts$/ }, async args => {
+            const text = (await Bun.file(args.path).text()).trim();
+            return { contents: 'export { default } from "virtual-' + text + '"', pluginData: text === '0' ? 'first' : undefined };
+          });
+          build.onResolve({ filter: /^virtual-/ }, args => {
+            return { path: args.path, namespace: 'v', pluginData: args.path + ' ' + args.pluginData };
+          });
+          build.onLoad({ filter: /./, namespace: 'v' }, args => {
+            const pluginData = {};
+            returned.push(new WeakRef(pluginData));
+            return { contents: args.pluginData, loader: 'text', pluginData };
+          });
+        },
+      }
+    ];
+  `,
+  files: {
+    "file.ts": `0`,
+    "routes/index.ts": `
+      import value from '../file';
+      export default () => (Bun.gc(true), Response.json([value, returned.filter(it => it.deref()).length <= 2]));
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals(["virtual-0 first", true]);
+    for (const text of "1234") await dev.write("file.ts", text);
+    await dev.fetch("/").equals(["virtual-4 undefined", true]);
+  },
+});
 devTest("resolve(), import attributes and messages", {
   framework: minimalFramework,
   pluginFile: `
@@ -98,6 +256,191 @@ devTest("resolve(), import attributes and messages", {
     await dev.fetch("/").equals("two,mint,data,98");
   },
 });
+devTest("a virtual style sheet keeps its pluginData when a file that it imports is saved", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "index.html": emptyHtmlFile({ scripts: ["./app.js"] }),
+    "app.js": ``,
+    "theme.css": `h1 { color: red }`,
+    "plugin.ts": `
+      export default {
+        name: 'a',
+        setup(build) {
+          build.onLoad({ filter: /app\\.js$/ }, () => ({ contents: 'import "sfc:app.css"', pluginData: { css: '@import "./theme.css";' } }));
+          build.onResolve({ filter: /^sfc:/ }, ({ path, pluginData }) => ({ path: path.slice(4), namespace: 'sfc', pluginData }));
+          build.onLoad({ filter: /./, namespace: 'sfc' }, args => ({ contents: args.pluginData.css, loader: 'css', resolveDir: import.meta.dir }));
+        },
+      };
+    `,
+  },
+  async test(dev) {
+    await using client = await dev.client("/");
+    await client.style("h1").color.expect.toBe("red");
+    await dev.write("theme.css", `h1 { color: green }`);
+    await client.style("h1").color.expect.toBe("green");
+  },
+});
+devTest("a saved file gets the pluginData that goes with its attributes", {
+  framework: minimalFramework,
+  pluginFile: `
+    const path = require('node:path').join(import.meta.dir, 'file.ts');
+    const loaded = Promise.withResolvers();
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          build.onLoad({ filter: /other\\.ts$/ }, () => loaded.promise);
+          build.onResolve({ filter: /^alias$/ }, args => ({ path, pluginData: args.with.size ?? 'default' }));
+          build.onLoad({ filter: /file\\.ts$/ }, args => (loaded.resolve(), { contents: args.pluginData, loader: 'text' }));
+        },
+      }
+    ];
+  `,
+  files: {
+    "file.ts": `0`,
+    "other.ts": `import 'alias' with { size: '32' };`,
+    "routes/index.ts": `
+      import value from 'alias';
+      import '../other';
+      export default () => new Response(value);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("default");
+    await dev.write("file.ts", "1");
+    await dev.fetch("/").equals("default");
+  },
+});
+devTest("resolve() finds a package in a node_modules folder that is new", {
+  framework: minimalFramework,
+  pluginFile: `
+    const fs = require('node:fs');
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          build.onResolve({ filter: /^alias$/ }, async ({ kind, resolveDir }) => {
+            await build.resolve('dep', { kind, resolveDir });
+            fs.mkdirSync(resolveDir + '/node_modules/dep', { recursive: true });
+            fs.writeFileSync(resolveDir + '/node_modules/dep/index.js', 'export default "dep"');
+            return build.resolve('dep', { kind, resolveDir });
+          });
+        },
+      }
+    ];
+  `,
+  files: {
+    "utils/package.json": `{ "name": "utils" }`,
+    "utils/index.js": `export { default } from 'alias';`,
+    "routes/index.ts": `
+      import value from '../utils/index.js';
+      export default () => new Response(value);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("dep");
+  },
+});
+devTest("resolve() finds the files that the plugin has just written", {
+  framework: minimalFramework,
+  pluginFile: `
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          build.onResolve({ filter: /^generated-/ }, async ({ path, kind }) => {
+            const resolve = () => build.resolve('./out/' + path, { kind, resolveDir: import.meta.dir });
+            await resolve();
+            require('node:fs').writeFileSync(import.meta.dir + '/out/' + path + '.js', 'export default "' + path + '"');
+            return resolve();
+          });
+        },
+      }
+    ];
+  `,
+  files: {
+    "out/.keep": ``,
+    "routes/index.ts": `
+      import a from 'generated-a';
+      import b from 'generated-b';
+      export default () => Response.json([a, b]);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals(["generated-a", "generated-b"]);
+  },
+});
+devTest("resolve() reads a package.json that the plugin has just rewritten", {
+  framework: minimalFramework,
+  pluginFile: `
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          build.onResolve({ filter: /^generated$/ }, async ({ kind }) => {
+            const resolve = () => build.resolve('./out', { kind, resolveDir: import.meta.dir });
+            await resolve();
+            require('node:fs').writeFileSync(import.meta.dir + '/out/package.json', '{ "main": "new.js" }');
+            return resolve();
+          });
+        },
+      }
+    ];
+  `,
+  files: {
+    "out/package.json": `{ "main": "old.js" }`,
+    "out/new.js": `export default "new";`,
+    "routes/index.ts": `
+      import value from 'generated';
+      export default () => new Response(value);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("new");
+  },
+});
+devTest("resolve() notices an entry that changes under the same name", {
+  framework: minimalFramework,
+  pluginFile: `
+    import fs from 'node:fs';
+    const out = name => require('node:path').join(import.meta.dir, 'out', name);
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          let result;
+          const finds = async name => !!(await build.resolve(out(name), { kind: 'import-statement' })).path;
+          const probe = async () => {
+            fs.mkdirSync(out('dir.js'));
+            fs.symlinkSync(out('other/target.js'), out('link.js'), 'file');
+            const found = [await finds('link.js')];
+            fs.writeFileSync(out('other/target.js'), '');
+            found.push(await finds('link.js'), await finds('dir.js'));
+            fs.rmdirSync(out('dir.js'));
+            fs.writeFileSync(out('dir.js'), '');
+            found.push(await finds('dir.js'));
+            return { contents: 'export default ' + JSON.stringify(found) };
+          };
+          build.onLoad({ filter: /probe\\.ts$/ }, () => (result ??= probe()));
+        },
+      }
+    ];
+  `,
+  files: {
+    "out/other/.keep": ``,
+    "probe.ts": ``,
+    "routes/index.ts": `
+      import found from '../probe';
+      export default () => Response.json(found);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals([false, true, false, true]);
+  },
+});
 devTest("onResolve that declines an html page's script keeps the page loading", {
   files: {
     "bunfig.toml": `
@@ -123,6 +466,33 @@ devTest("onResolve that declines an html page's script keeps the page loading", 
   async test(dev) {
     await using c = await dev.client("/");
     await c.expectMessage("hello");
+  },
+});
+devTest("onLoad errors without a line reach the overlay", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default {
+        name: "errors",
+        setup(build) {
+          build.onLoad({ filter: /script\\.ts$/ }, async ({ path }) => {
+            if ((await Bun.file(path).text()).includes("bad")) return { errors: [{ text: "first" }, { text: "second" }] };
+          });
+        },
+      };
+    `,
+    "index.html": emptyHtmlFile({ scripts: ["./script.ts"] }),
+    "script.ts": `console.log("one"); import.meta.hot.accept();`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("one");
+    await dev.write("script.ts", "bad", { errors: ["script.ts: error: first", "script.ts: error: second"] });
+    await dev.write("script.ts", `console.log("two");`);
+    await c.expectMessage("two");
   },
 });
 devTest("onResolve that declines the built-in react refresh runtime keeps the page building", {

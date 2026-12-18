@@ -80,8 +80,8 @@ pub(crate) fn contains_path_separator(extension: &[u8]) -> bool {
 pub(crate) fn has_reserved_source_extension(extension: &[u8]) -> bool {
     const NATIVE: [&[u8]; 9] = SUPPORTED_VIRTUAL_EXTENSIONS;
     NATIVE.iter().any(|native| {
-        extension.len() >= native.len()
-            && extension[extension.len() - native.len()..].eq_ignore_ascii_case(native)
+        (extension.len().checked_sub(native.len()))
+            .is_some_and(|start| extension[start..].eq_ignore_ascii_case(native))
     })
 }
 
@@ -95,8 +95,10 @@ pub(crate) fn longest_extension<'p, 'e>(
     let path = strings::without_trailing_slash(path);
     let mut longest: &[u8] = b"";
     for extension in extensions {
-        if extension.len() > longest.len() && path.len() >= extension.len() {
-            let end = &path[path.len() - extension.len()..];
+        if extension.len() > longest.len()
+            && let Some(start) = path.len().checked_sub(extension.len())
+        {
+            let end = &path[start..];
             if equal(end, extension, case_sensitivity) {
                 longest = end;
             }

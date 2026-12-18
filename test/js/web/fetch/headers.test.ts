@@ -1785,14 +1785,15 @@ describe("the memory of a header list", () => {
         }
 
         {
-          // The list takes the string of JavaScript as it is. The GC was told of it when it was made.
+          // The list takes the string of JavaScript as it is. The GC was told of it when it was made. So the list
+          // holds the string three times, and tells the GC of none of them.
           const shared = Buffer.alloc(size, "c").toString("latin1");
           const list = new Headers();
           const before = collect();
           list.set("x-shared", shared);
           list.append("set-cookie", shared);
           list.append("x-other", shared);
-          results["shared"] = [units(extra() - before), list.get("x-other") === shared];
+          results["shared"] = { told: units(extra() - before), holds: units(shallow(list)) };
           keep.push(list, shared);
         }
 
@@ -1822,7 +1823,7 @@ describe("the memory of a header list", () => {
       // In units of the size of the one header value: what `heapStats().extraMemorySize` has grown by, before and
       // after a collection.
       "Headers": { set: [1, 1], append: [2, 2], small: true, copy: 4, delete: 2, owner: 0 },
-      "shared": [0, true],
+      "shared": { told: 0, holds: 3 },
       "uncollected copies": 1,
       "collected Responses": true,
       "uncollected clones": 1,

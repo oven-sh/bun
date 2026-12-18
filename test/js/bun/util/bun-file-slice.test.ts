@@ -318,6 +318,44 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
     });
   });
 
+  it.each<[string, (file: Bun.BunFile) => Promise<string>, number]>([
+    ["new Response(file)", file => new Response(file).text(), 0],
+    ["Response.body", file => new Response(new Response(file).body).text(), 0],
+    ["Response.body of a slice", file => new Response(new Response(file.slice(1)).body).text(), 1],
+    [
+      "Response.body of a slice behind the old end",
+      file => new Response(new Response(file.slice(5000)).body).text(),
+      5000,
+    ],
+    ["Response.clone()", file => new Response(new Response(file).clone().body).text(), 0],
+    ["Response.textStream()", async file => (await Array.fromAsync(new Response(file).textStream())).join(""), 0],
+    ["HTMLRewriter", file => new HTMLRewriter().on("b", {}).transform(new Response(file)).text(), 0],
+  ])("a file that is kept is sent whole each time: %s", async (_, read, start) => {
+    using dir = tempDir("bun-file-kept", {});
+    const path = join(String(dir), "page.html");
+    writeFileSync(path, "");
+    const file = Bun.file(path);
+    const lengths: number[] = [];
+    const sizes = [3000, 9000, 6000, 12000];
+    for (const size of sizes) {
+      writeFileSync(path, Buffer.alloc(size, "a"));
+      lengths.push((await read(file)).length);
+    }
+    expect(lengths).toEqual(sizes.map(size => Math.max(size - start, 0)));
+  });
+
+  it("a server sends all of a page that has grown through HTMLRewriter", async () => {
+    using dir = tempDir("bun-file-page", { "page.html": "<p>short</p>" });
+    const path = join(String(dir), "page.html");
+    const page = Bun.file(path);
+    const rewriter = new HTMLRewriter().on("p", { element: p => void p.setAttribute("a", "b") });
+    await using server = Bun.serve({ port: 0, fetch: () => rewriter.transform(new Response(page)) });
+    const get = async () => (await fetch(server.url)).text();
+    expect(await get()).toBe('<p a="b">short</p>');
+    writeFileSync(path, "<p>much longer than it was</p>");
+    expect(await get()).toBe('<p a="b">much longer than it was</p>');
+  });
+
   it("a stream is followed if nobody has asked", async () => {
     using dir = tempDir("bun-file-grows", {});
     const path = join(String(dir), "source");

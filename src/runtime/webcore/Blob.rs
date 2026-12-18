@@ -1536,10 +1536,19 @@ impl BlobExt for Blob {
         }
     }
 
-    /// For the stream of a body, which ends there: also a slice ends where the file does now.
+    /// For the stream of a body, which ends there. Unless the program has asked for the size, it's the one that the file has now: what the
+    /// store remembers is from the first body, and a program can keep its `Bun.file()`. Also a slice ends where the file does.
     fn resolve_size_for_stream(&self) {
+        let has_end = self.size.get() != MAX_SIZE;
+        if !has_end
+            && let Some(store) = self.store.get()
+            && let store::Data::File(file) = &store.data
+        {
+            resolve_file_stat(file);
+        }
         self.resolve_size();
-        if self.is_file_slice.get()
+        if has_end
+            && self.is_file_slice.get()
             && let Some(size @ 1..) = size_on_disk(self)
         {
             self.size.set(size);

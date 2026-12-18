@@ -80,6 +80,26 @@ impl Drop for RawModeGuard {
     }
 }
 
+/// Whether a read of `fd` gets a CR for Enter with no LF after it. That is a terminal in raw mode.
+/// It is also a Windows console in line mode without processed input, which ends a line with CR.
+pub fn enter_is_cr(fd: crate::Fd) -> bool {
+    #[cfg(unix)]
+    {
+        let mut termios: libc::termios = crate::ffi::zeroed();
+        // SAFETY: `termios` is valid for writes of one `termios`.
+        let is_terminal = unsafe { libc::tcgetattr(fd.native(), &raw mut termios) } == 0;
+        is_terminal && termios.c_lflag & libc::ICANON == 0
+    }
+    #[cfg(windows)]
+    {
+        use crate::windows_sys as w;
+        const ENDS_LINE_WITH_LF: w::DWORD = w::ENABLE_LINE_INPUT | w::ENABLE_PROCESSED_INPUT;
+        let mut mode: w::DWORD = 0;
+        w::kernel32::GetConsoleMode(fd.native(), &mut mode) != 0
+            && mode & ENDS_LINE_WITH_LF != ENDS_LINE_WITH_LF
+    }
+}
+
 unsafe extern "C" {
     safe fn Bun__ttySetMode(fd: c_int, mode: Mode, state: &mut State, drain: c_int) -> c_int;
 }

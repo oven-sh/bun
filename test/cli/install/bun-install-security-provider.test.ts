@@ -1396,3 +1396,81 @@ describe.concurrent("where the scanner is looked up", () => {
     expect(await install(files)).toEqual({ ran: "the project", exitCode: 0 });
   });
 });
+
+// The question shares its terminal with the shell that started `bun install`. The shell reads next, and gets
+// what the answer leaves. Not on Windows: a `Bun.Terminal` has no termios there, and ConPTY redraws the output
+// that this test matches.
+describe.skipIf(isWindows).concurrent("the question after a warning takes one line of the terminal", () => {
+  const scanner = `export const scanner = {
+  version: "1",
+  scan: async ({ packages }) => packages.map(p => ({ package: p.name, level: "warn", description: "a warning", url: null })),
+};`;
+  const shell = `
+    const { exitCode } = Bun.spawnSync({ cmd: [process.execPath, "install"], stdio: ["inherit", "inherit", "inherit"] });
+    console.log("EXIT=" + exitCode + ";");
+    const next = Buffer.alloc(64);
+    const length = require("fs").readSync(0, next);
+    console.log("NEXT=" + JSON.stringify(next.toString("latin1", 0, length)) + ";");`;
+  const ICRNL = 0x100;
+
+  /** `enter` is what the terminal hands over for the Enter key. */
+  async function answer(keys: string, enter: "\n" | "\r\n" | "\r") {
+    using dir = tempDir("scanner-question", {
+      "package.json": JSON.stringify({ name: "app", version: "1.0.0", dependencies: { dep: "file:./dep" } }),
+      "dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0" }),
+      "bunfig.toml": Bun.TOML.stringify({ install: { security: { scanner: "./scanner.ts" } } }),
+      "scanner.ts": scanner,
+    });
+    const decoder = new TextDecoder();
+    let output = "";
+    let step = 0;
+    const done = Promise.withResolvers<void>();
+    await using terminal = new Bun.Terminal({
+      data(terminal, chunk) {
+        output += decoder.decode(chunk, { stream: true });
+        if (step === 0 && output.includes("Continue anyway? [y/N] ")) {
+          step = 1;
+          terminal.write(keys + enter);
+        }
+        if (step === 1 && output.includes("EXIT=")) {
+          step = 2;
+          terminal.write("shell\n");
+        }
+        if (/NEXT=.*;/.test(output)) done.resolve();
+      },
+      exit: () => done.resolve(),
+    });
+    // A terminal in line mode turns CR into LF. Without that it is like a Windows console, where a line ends with CR LF.
+    if (enter === "\r\n") terminal.inputFlags &= ~ICRNL;
+    if (enter === "\r") terminal.setRawMode(true);
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", shell], cwd: String(dir), env: bunEnv, terminal });
+    await done.promise;
+    await proc.exited;
+    return {
+      exitCode: Number(output.match(/EXIT=(\d+);/)?.[1]),
+      next: JSON.parse(output.match(/NEXT=(.*);/)?.[1] ?? "null"),
+      continued: output.includes("Continuing with installation..."),
+    };
+  }
+
+  const yes = { exitCode: 0, next: "shell\n", continued: true };
+  const no = { exitCode: 1, next: "shell\n", continued: false };
+  const answers = [
+    ["y", yes],
+    ["Y", yes],
+    ["", no],
+    ["n", no],
+    ["yes", no],
+    ["nope", no],
+  ] as const;
+
+  describe.each([
+    ["line mode", "\n"],
+    ["line mode with CR LF", "\r\n"],
+    ["raw mode", "\r"],
+  ] as const)("in %s", (_, enter) => {
+    it.each(answers)("%j and Enter", async (keys, expected) => {
+      expect(await answer(keys, enter)).toEqual(expected);
+    });
+  });
+});

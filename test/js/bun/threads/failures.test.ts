@@ -237,6 +237,17 @@ describe.concurrent.each([
     },
   );
 
+  // The second one fails while the first waits, and then no other may run inside of that.
+  test.serial("the finalizers of a thread that waits for another to exit don't pile up", async () => {
+    const env = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+    const result = await spawnWith(env, ...cmd, "finalizers throw while the process exits");
+    expect(result).toMatchObject({
+      stdout: "2",
+      stderr: expect.stringContaining("error: from the thread"),
+      exitCode: 1,
+    });
+  });
+
   test.each(["in a finalizer", "in a callback"])(
     "a thread that is terminated %s runs no further finalizer",
     async name => {

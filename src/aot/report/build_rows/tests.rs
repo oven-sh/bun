@@ -86,6 +86,12 @@ fn trimmed_size_follows_the_size() {
 }
 
 #[test]
+fn size_is_rounded_to_tenths() {
+    assert_eq!(format_megabytes(78_549_999), "78.5 MB");
+    assert_eq!(format_megabytes(78_550_000), "78.6 MB");
+}
+
+#[test]
 fn large_build_shows_its_rate() {
     assert_eq!(
         plain(&large_program()),

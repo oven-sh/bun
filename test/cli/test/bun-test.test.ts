@@ -3615,6 +3615,186 @@ describe.concurrent("the next test doesn't start inside the call that ended the 
   });
 });
 
+describe.concurrent("a rejected promise that a test or hook leaves behind as it ends", () => {
+  const run = async (file: string, ...args: string[]) => {
+    const { stderr, errors, exitCode } = await runFiles(
+      {
+        "a.test.ts": `
+          import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+          import { stat } from "node:fs/promises";
+          ${file}
+        `,
+      },
+      ...args,
+    );
+    return {
+      results: stderr.match(/^\((pass|fail|todo)\) [\w >()]+/gm)?.map(line => line.trimEnd()),
+      errors,
+      betweenTests: stderr.split("# Unhandled error between tests").length - 1,
+      exitCode,
+    };
+  };
+  // The timer that resumes the caller also rejects a promise.
+  const leave = `
+    await new Promise<void>(resolve => {
+      setTimeout(() => {
+        Promise.reject(new Error("left"));
+        resolve();
+      });
+    });
+  `;
+  const leaves = `test("leaves", async () => {${leave}});`;
+  // If the error is charged to this test, its second attempt hides it.
+  const next = `test("next", () => {}, { retry: 1 });`;
+
+  test.each(
+    Object.entries({
+      "a timer": leaves,
+      "an immediate": leaves.replace("setTimeout", "setImmediate"),
+      "done()": `
+        test("leaves", done => {
+          setTimeout(() => {
+            Promise.reject(new Error("left"));
+            done();
+          });
+        });
+      `,
+      "an fs promise": `
+        test("leaves", async () => {
+          await stat(import.meta.path);
+          Promise.reject(new Error("left"));
+        });
+      `,
+      "a MessageChannel message": `
+        test("leaves", async () => {
+          const { port1, port2 } = new MessageChannel();
+          await new Promise<void>(resolve => {
+            port2.onmessage = () => {
+              Promise.reject(new Error("left"));
+              resolve();
+            };
+            port1.postMessage(1);
+          });
+          port1.close();
+        });
+      `,
+    }),
+  )("fails the test that %s ended", async (_, leaves) => {
+    const expected = { errors: ["error: left"], betweenTests: 0, exitCode: 1 };
+    expect(await run(leaves + next)).toEqual({ results: ["(fail) leaves", "(pass) next"], ...expected });
+    expect(await run(`afterEach(() => {}); ${leaves}`)).toEqual({ results: ["(fail) leaves"], ...expected });
+  });
+
+  test("fails each attempt of a test with --retry", async () => {
+    expect(await run(leaves + `test("next", () => {});`, "--retry=1")).toEqual({
+      results: ["(fail) leaves (attempt 2)", "(pass) next"],
+      errors: ["error: left", "error: left"],
+      betweenTests: 0,
+      exitCode: 1,
+    });
+  });
+
+  test("isn't the expected error of a test.todo() that follows", async () => {
+    const todo = `test.todo("todo", () => { throw new Error("not done yet"); });`;
+    expect(await run(leaves + todo, "--todo")).toEqual({
+      results: ["(fail) leaves", "(todo) todo"],
+      errors: ["error: left", "error: not done yet"],
+      betweenTests: 0,
+      exitCode: 1,
+    });
+  });
+
+  test.each(
+    Object.entries({
+      "beforeAll()": [`beforeAll(async () => {${leave}});`, []],
+      "the afterEach() of another test": [
+        `describe("block", () => {
+          afterEach(async () => {${leave}});
+          test("first", () => {});
+        });`,
+        ["(pass) block > first"],
+      ],
+      "a concurrent group": [
+        `test.concurrent("a", () => {});
+        test.concurrent("b", async () => {${leave}});`,
+        ["(pass) a", "(pass) b"],
+      ],
+      "a test.failing()": [
+        `test.failing("a", async () => {
+          ${leave}
+          throw new Error("expected");
+        });`,
+        ["(pass) a"],
+      ],
+    } as Record<string, [string, string[]]>),
+  )("is an error between tests after %s", async (_, [first, results]) => {
+    expect(await run(first + next)).toEqual({
+      results: [...results, "(pass) next"],
+      errors: ["error: left"],
+      betweenTests: 1,
+      exitCode: 1,
+    });
+  });
+
+  test("can still be handled by the test after its beforeEach()", async () => {
+    const file = `
+      let rejected: Promise<never>;
+      beforeEach(async () => {
+        await new Promise<void>(resolve => {
+          setTimeout(() => {
+            rejected = Promise.reject(new Error("left"));
+            resolve();
+          });
+        });
+      });
+      test("handles", () => expect(rejected).rejects.toThrow("left"));
+    `;
+    expect(await run(file)).toEqual({ results: ["(pass) handles"], errors: [], betweenTests: 0, exitCode: 0 });
+  });
+
+  test("fails the describe() whose callback left it, and not the tests that follow", async () => {
+    const file = `
+      ${next}
+      describe("first", async () => {
+        ${leave}
+        test("in first", () => {}, { retry: 1 });
+      });
+      describe("second", async () => {
+        await new Promise<void>(resolve => setTimeout(resolve, 5));
+        test("in second", () => {});
+      });
+      describe("last", async () => {
+        ${leave}
+        test("in last", () => {}, { retry: 1 });
+      });
+    `;
+    expect(await run(file)).toEqual({
+      results: ["(pass) next", "(pass) second > in second"],
+      errors: ["error: left", "error: left"],
+      betweenTests: 2,
+      exitCode: 1,
+    });
+  });
+
+  // The timer of "a" ends it between the rejection and the handler of "b".
+  test("doesn't cut short a concurrent test that is about to handle its promise", async () => {
+    const file = `
+      const endA = Promise.withResolvers<void>();
+      test.concurrent("a", () => endA.promise);
+      test.concurrent("b", async () => {
+        const rejects = Promise.withResolvers<void>();
+        const handles = Promise.withResolvers<void>();
+        setImmediate(() => rejects.reject(new Error("left")));
+        setImmediate(endA.resolve);
+        setImmediate(handles.resolve);
+        await handles.promise;
+        await expect(rejects.promise).rejects.toThrow("left");
+      });
+    `;
+    expect(await run(file)).toEqual({ results: ["(pass) a", "(pass) b"], errors: [], betweenTests: 0, exitCode: 0 });
+  });
+});
+
 describe.concurrent("an error that arrives while a test file loads", () => {
   const results = (stderr: string) => stderr.match(/^\((pass|fail)\) [\w >]+/gm)?.map(line => line.trimEnd());
   // Loading resumes one event-loop turn after the error.

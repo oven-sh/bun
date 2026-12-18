@@ -608,7 +608,7 @@ pub(crate) struct BunTest {
     pub(crate) generation: u32,
     pub(crate) reporter: &'static CommandLineReporter,
     pub(crate) timer: OwnedTimer,
-    result_queue: Cell<VecDeque<RefDataValue>>,
+    pub(crate) result_queue: Cell<VecDeque<RefDataValue>>,
     /// Whether tests in this file should default to concurrent execution
     pub(crate) default_concurrent: bool,
     pub(crate) first_last: FirstLast,

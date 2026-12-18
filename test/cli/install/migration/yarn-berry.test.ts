@@ -2217,6 +2217,7 @@ catalogs:
   // Yarn binds the range of a catalog to the root workspace, whichever workspace uses it.
   test.concurrent("a catalog's file:, portal: and link: ranges used by a workspace only", async () => {
     const root = "berry-catalog-path%40workspace%3A.";
+    const folders = { "my-file": "rules", "my-link": "linked", "my-bare-link": "bare", "my-portal": "portal" };
     const { packageDir: dir } = await testRegistry.createTestDir({
       bunfigOpts: { linker: "hoisted" },
       files: {
@@ -2224,28 +2225,36 @@ catalogs:
         "packages/a/package.json": JSON.stringify({
           name: "a",
           version: "1.0.0",
-          dependencies: { "my-file": "catalog:", "my-link": "catalog:", "my-portal": "catalog:" },
+          dependencies: Object.fromEntries(Object.keys(folders).map(name => [name, "catalog:"])),
         }),
-        "rules/package.json": JSON.stringify({ name: "my-file", version: "1.0.0" }),
-        "linked/package.json": JSON.stringify({ name: "my-link", version: "1.0.0" }),
-        "portal/package.json": JSON.stringify({ name: "my-portal", version: "1.0.0" }),
-        // the paths are relative to the root, so this folder is not the package
-        "packages/a/rules/package.json": JSON.stringify({ name: "my-file", version: "2.0.0" }),
+        ...Object.fromEntries(
+          Object.entries(folders).flatMap(([name, folder]) => [
+            [`${folder}/package.json`, JSON.stringify({ name, version: "1.0.0" })],
+            // the paths are relative to the root, so this folder is not the package
+            [`packages/a/${folder}/package.json`, JSON.stringify({ name, version: "2.0.0" })],
+          ]),
+        ),
         ".yarnrc.yml": `nodeLinker: node-modules
 catalog:
   my-file: "file:./rules"
   my-link: "link:./linked"
+  my-bare-link: "link:bare"
   my-portal: "portal:./portal"
 `,
         "yarn.lock": yarnLock({
           "a@workspace:packages/a": [
             `resolution: "a@workspace:packages/a"`,
             `dependencies:`,
+            `  my-bare-link: "catalog:"`,
             `  my-file: "catalog:"`,
             `  my-link: "catalog:"`,
             `  my-portal: "catalog:"`,
           ],
           "berry-catalog-path@workspace:.": [`resolution: "berry-catalog-path@workspace:."`],
+          [`my-bare-link@link:bare::locator=${root}`]: [
+            `version: 0.0.0-use.local`,
+            `resolution: "my-bare-link@link:bare::locator=${root}"`,
+          ],
           [`my-file@file:./rules::locator=${root}`]: [
             `version: 1.0.0`,
             `resolution: "my-file@file:./rules#./rules::hash=941b46&locator=${root}"`,
@@ -2261,20 +2270,89 @@ catalog:
         }),
       },
     });
+    const locked = [
+      "a@workspace:packages/a",
+      "my-bare-link@link:./bare",
+      "my-file@file:rules",
+      "my-link@link:./linked",
+      "my-portal@file:portal",
+    ];
+    // each package as `a` resolves it: the folder at the root, with version 1.0.0
+    const resolvedByA = async () => {
+      const { stdout } = await run(
+        join(dir, "packages", "a"),
+        "-p",
+        `JSON.stringify(${JSON.stringify(Object.keys(folders))}.map(name => [name, require(name + "/package.json").version, require("fs").realpathSync(require.resolve(name + "/package.json"))]))`,
+      );
+      return JSON.parse(stdout);
+    };
+    // a link is the folder, and a file: or portal: folder is a copy of it
+    const expected = Object.entries(folders).map(([name, folder]) => [
+      name,
+      "1.0.0",
+      name.includes("link") ? realpathSync(join(dir, folder, "package.json")) : expect.any(String),
+    ]);
 
     const { stderr, exitCode } = await run(dir, "install");
     expect(stderr).not.toContain("error:");
     expect(stderr).toContain("migrated lockfile from yarn.lock");
-    expect(lockedVersions(await bunLockOf(dir))).toEqual([
-      "a@workspace:packages/a",
-      "my-file@file:rules",
-      "my-link@link:./linked",
-      "my-portal@file:portal",
-    ]);
-    expect(nodeModulesPackages(join(dir, "packages", "a", "node_modules"))).toMatchInlineSnapshot(`
-      "my-file/my-file@1.0.0
-      my-portal/my-portal@1.0.0"
-    `);
+    expect(lockedVersions(await bunLockOf(dir))).toEqual(locked);
+    // a range that only Yarn has is copied as the range bun has for it
+    expect((await Bun.file(join(dir, "package.json")).json()).workspaces.catalog).toEqual({
+      "my-bare-link": "link:./bare",
+      "my-file": "file:./rules",
+      "my-link": "link:./linked",
+      "my-portal": "file:./portal",
+    });
+    expect(await resolvedByA()).toEqual(expected);
+    expect(exitCode).toBe(0);
+
+    await expectFrozenInstall(dir);
+
+    // bun resolves the catalog that the migration wrote, without the lockfiles
+    await Promise.all(["bun.lock", "yarn.lock"].map(file => rm(join(dir, file))));
+    const fresh = await run(dir, "install");
+    expect(fresh.stderr).not.toContain("error:");
+    expect(lockedVersions(await bunLockOf(dir))).toEqual(locked);
+    expect(await resolvedByA()).toEqual(expected);
+    expect(fresh.exitCode).toBe(0);
+  });
+
+  // A plugin that replaces `catalog:` with the range, and does not bind it, leaves the path with the workspace.
+  test.concurrent("a catalog's file: range that yarn.lock keys by the workspace that uses it", async () => {
+    const { packageDir: dir } = await testRegistry.createTestDir({
+      bunfigOpts: { linker: "hoisted" },
+      files: {
+        "package.json": JSON.stringify({ name: "berry-catalog-owner", workspaces: ["packages/*"] }),
+        "packages/a/package.json": JSON.stringify({
+          name: "a",
+          version: "1.0.0",
+          dependencies: { "my-file": "catalog:local" },
+        }),
+        "packages/a/rules/package.json": JSON.stringify({ name: "my-file", version: "2.0.0" }),
+        ".yarnrc.yml": `nodeLinker: node-modules\ncatalogs:\n  local:\n    my-file: "file:./rules"\n`,
+        "yarn.lock": yarnLock({
+          "a@workspace:packages/a": [
+            `resolution: "a@workspace:packages/a"`,
+            `dependencies:`,
+            `  my-file: "catalog:local"`,
+          ],
+          "berry-catalog-owner@workspace:.": [`resolution: "berry-catalog-owner@workspace:."`],
+          "my-file@file:./rules::locator=a%40workspace%3Apackages%2Fa": [
+            `version: 2.0.0`,
+            `resolution: "my-file@file:./rules#./rules::hash=941b46&locator=a%40workspace%3Apackages%2Fa"`,
+          ],
+        }),
+      },
+    });
+
+    const { stderr, exitCode } = await run(dir, "install");
+    expect(stderr).not.toContain("error:");
+    expect(stderr).toContain("migrated lockfile from yarn.lock");
+    expect(lockedVersions(await bunLockOf(dir))).toEqual(["a@workspace:packages/a", "my-file@file:packages/a/rules"]);
+    expect(nodeModulesPackages(join(dir, "packages", "a", "node_modules"))).toMatchInlineSnapshot(
+      `"my-file/my-file@2.0.0"`,
+    );
     expect(exitCode).toBe(0);
 
     await expectFrozenInstall(dir);

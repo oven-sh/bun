@@ -155,7 +155,7 @@ impl ReadFile {
 
     /// The descriptor of stdin, for one, blocks in read().
     fn must_wait(&self, fd: Fd) -> bool {
-        self.could_block && bun_core::is_readable(fd) == bun_core::Pollable::NotReady
+        self.could_block && !bun_io::fd_wait::is_readable(fd)
     }
 
     /// One read of up to `max` bytes, appended to `buffer`.

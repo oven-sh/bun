@@ -2093,8 +2093,7 @@ test("reads a Bun.file(fd) body at its offset, not at the descriptor's position"
   }
 });
 
-// kqueue doesn't wake a FIFO reader when an empty pipe's last writer closes.
-test.skipIf(!isLinux)("Response(Bun.file(fifo)) ends the body when the EOF arrives after the data", async () => {
+test.skipIf(isWindows)("Response(Bun.file(fifo)) ends the body when the EOF arrives after the data", async () => {
   using dir = tempDir("serve-fifo-eof", {});
   const fifo = join(String(dir), "body.fifo");
   mkfifo(fifo);

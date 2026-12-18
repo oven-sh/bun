@@ -202,6 +202,13 @@ impl ProcessHandle {
 
 impl Drop for ProcessHandle {
     fn drop(&mut self) {
+        // The poll that would have reaped it goes with the handle.
+        #[cfg(target_os = "macos")]
+        if self.was_gone_when_watched()
+            && posix_spawn::wait4(self.pid, libc::WNOHANG, None).is_ok_and(|it| it.pid != self.pid)
+        {
+            let _ = self.reap_on_thread();
+        }
         self.detach();
     }
 }
@@ -304,12 +311,19 @@ impl Process {
         if self.has_exited() {
             return None;
         }
+        #[cfg(target_os = "macos")]
+        let is_unrefed = self.was_gone_when_watched()
+            && self.with_poll(|poll| poll.has_flag(bun_io::PollFlag::KeepsEventLoopAlive))
+                == Some(false);
         let err_ = self.rewatch_posix().err()?;
         #[cfg(target_os = "macos")]
         if err_.get_errno() == bun_sys::E::ESRCH {
             // ESRCH with nothing to reap: the child has started to exit (`proc_find` fails from then on)
             // but isn't a zombie yet. That can last: see `reap_on_thread`.
             if self.reap_on_thread().is_ok() {
+                if is_unrefed {
+                    self.disable_keeping_event_loop_alive();
+                }
                 return None;
             }
             // No thread could start. Try once more, then report the error rather than block the loop.
@@ -415,6 +429,27 @@ impl Process {
             self.poller.set(Poller::Fd(poll));
             registered
         }
+    }
+
+    /// As [`Self::watch`], but the next poll also reports a child that is gone already, behind the polls that are ready by now.
+    pub fn watch_even_if_gone(self: &RefPtr<Self>) -> bun_sys::Result<()> {
+        let watched = self.watch();
+        #[cfg(target_os = "macos")]
+        if matches!(&watched, Err(err) if err.get_errno() == bun_sys::E::ESRCH) {
+            let registered = self.with_poll(|poll| {
+                poll.enable_keeping_process_alive();
+                poll.register(bun_io::PollKind::GoneProcess, true)
+            });
+            if let Some(Ok(())) = registered {
+                return Ok(());
+            }
+        }
+        watched
+    }
+
+    #[cfg(target_os = "macos")]
+    fn was_gone_when_watched(&self) -> bool {
+        self.with_poll(|poll| poll.has_flag(bun_io::PollFlag::PollGoneProcess)) == Some(true)
     }
 
     #[cfg(unix)]
@@ -528,6 +563,11 @@ impl Process {
     }
 
     pub fn kill(&self, signal: u8) -> Maybe<()> {
+        // It takes no signal anymore, and something else may have reaped it.
+        #[cfg(target_os = "macos")]
+        if self.was_gone_when_watched() {
+            return Ok(());
+        }
         #[cfg(unix)]
         {
             // The pid of a child that is not watched may be another process's by now.

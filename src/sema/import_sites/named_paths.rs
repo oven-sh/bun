@@ -557,8 +557,7 @@ fn comes_from_package(inputs: &ScanInputs<'_, '_>, e: ExprId, steps_left: usize)
 fn names_package(specifier: &[u8]) -> bool {
     let is_builtin = |specifier: &[u8]| BUILTIN_MODULES.contains(&specifier);
     let package = strings::split(specifier, b"/").next();
-    !specifier.is_empty()
-        && !matches!(specifier[0], b'.' | b'/' | b'#')
+    !matches!(specifier.first(), None | Some(b'.' | b'/' | b'#'))
         && !strings::contains_char(specifier, b':')
         && !package.is_some_and(is_builtin)
 }

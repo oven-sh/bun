@@ -434,15 +434,14 @@ unsafe extern "C" fn highway_memmem(
 ) -> *const u8 {
     // SAFETY: the caller passes two slices, each as a pointer and a length.
     let (hay, needle) = unsafe { (bytes(h, h_len), bytes(n, n_len)) };
-    if needle.is_empty() {
+    let (Some(&head), Some(&tail)) = (needle.first(), needle.last()) else {
         return h;
-    }
+    };
     if hay.len() < needle.len() {
         return core::ptr::null();
     }
     // Like the kernel, looks for positions where the needle's first and last bytes both match, 32 positions at a time.
     let last = hay.len() - needle.len();
-    let (head, tail) = (needle[0], needle[needle.len() - 1]);
     let (heads, tails) = (&hay[..=last], &hay[needle.len() - 1..]);
     let mut at = 0;
     while at <= last {

@@ -44,12 +44,14 @@ struct us_internal_unresumable_socket_t {
 
 struct us_internal_loop_data_t {
     /* Absolute monotonic ns of the next sweep, or -1. Folded into the poll
-     * timeout — no timerfd, no EVFILT_TIMER. */
+     * timeout along with sweep_due_tick — no timerfd, no EVFILT_TIMER. */
     long long sweep_next_tick_ns;
-    /* The sockets a sweep visits: linked in a group, connecting, or parked in the low-priority queue. Plus one per QUIC context. The sweep timer is armed while this isn't 0. */
+    /* The sockets a sweep visits: linked in a group, connecting, or parked in the low-priority queue. The sweep timer is armed while this isn't 0. */
     int sweep_timer_count;
-    /* Counts the sweeps. us_socket_t.timeout is the count at which that socket's timeout is due. */
+    /* Counts the sweeps, the skipped ones too. us_socket_t.timeout is the count at which that socket's timeout is due. */
     uint32_t sweep_tick;
+    /* No socket linked in a group has a timeout before this count, so the loop sleeps through the sweeps before it. Only a sweep raises it. */
+    uint32_t sweep_due_tick;
     /* us_internal_coarse_ms() at the last sweep, or at the first socket if there was none since. */
     uint64_t sweep_time_ms;
     struct us_internal_async *wakeup_async;

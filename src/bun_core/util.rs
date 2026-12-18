@@ -2316,6 +2316,16 @@ pub fn self_exe_path() -> crate::CrateResult<&'static ZStr> {
     }
 }
 
+/// The same number as `navigator.hardwareConcurrency`. On Linux it is the minimum of the online
+/// CPUs, the affinity mask and the cgroup quota.
+pub fn cpu_count() -> u16 {
+    // `jsc` is above `bun_core` in the crate DAG; the symbol comes from wtf-bindings.cpp.
+    unsafe extern "C" {
+        safe fn WTF__numberOfProcessorCores() -> core::ffi::c_int;
+    }
+    WTF__numberOfProcessorCores().max(1) as u16
+}
+
 // ── get_thread_count ──────────────────────────────────────────────────────
 // Clamped to [2, 1024]; honours
 // UV_THREADPOOL_SIZE / GOMAXPROCS overrides.
@@ -2354,17 +2364,7 @@ pub fn get_thread_count() -> u16 {
             }
             None
         };
-        let raw = from_env().unwrap_or_else(|| {
-            // `WTF::numberOfProcessorCores()`: on Linux Bun's fork takes the
-            // minimum of _SC_NPROCESSORS_ONLN, the sched_getaffinity mask and
-            // the cgroup cpu quota (uv_get_constrained_cpu), so this is the
-            // same number as navigator.hardwareConcurrency. `jsc` is above
-            // `bun_core` in the crate DAG; the symbol comes from wtf-bindings.cpp.
-            unsafe extern "C" {
-                safe fn WTF__numberOfProcessorCores() -> core::ffi::c_int;
-            }
-            WTF__numberOfProcessorCores().max(1) as u16
-        });
+        let raw = from_env().unwrap_or_else(cpu_count);
         raw.clamp(MIN, MAX)
     })
 }

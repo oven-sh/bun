@@ -209,7 +209,8 @@ static void checkGraph(Zig::GlobalObject* globalObject, JSModuleLoader* loader, 
             JSModuleLoader::drainSynchronousModuleQueue(globalObject);
             RETURN_IF_EXCEPTION(scope, );
             if (loaded->status() == JSPromise::Status::Fulfilled) {
-                root->link(globalObject, nullptr);
+                // CyclicModuleRecord::link() does not read the lazy exports that the graph imports.
+                root->AbstractModuleRecord::link(globalObject, nullptr);
                 RETURN_IF_EXCEPTION(scope, );
             }
         }

@@ -214,7 +214,7 @@ fn name_under_root(
 }
 
 /// With `_.._` for each `..` at the start: code that normalizes the path of an embedded file would leave the executable by a `..`.
-fn spell_folders_above_root(path: &[u8]) -> Vec<u8> {
+pub(super) fn spell_folders_above_root(path: &[u8]) -> Vec<u8> {
     let folders = strings::split(path, b"/");
     let levels = folders.take_while(|&folder| folder == b"..").count();
     let below = &path[path.len().min(3 * levels)..];

@@ -195,6 +195,44 @@ it("reports ECONNRESET when the peer closes during the handshake with a write pe
   // As in Node.
   expect(events).toEqual(["end", "error ECONNRESET", "write ECANCELED"]);
 });
+describe("the message of a canceled write", () => {
+  // As in Node.
+  it("says that TLS was the reason when the handshake has not finished", async () => {
+    await using server = net.createServer(c => void c.on("error", () => {}).resume());
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const socket = tls.connect({ port: (server.address() as AddressInfo).port, host: "127.0.0.1" });
+    const messages: (string | undefined)[] = [];
+    const closed = once(socket, "close");
+    socket.write("one", err => messages.push(err?.message));
+    socket.write("two", err => messages.push(err?.message));
+    await once(socket, "connect");
+    socket.destroy();
+    await closed;
+    expect(messages).toEqual([
+      "write ECANCELED Canceled because of SSL destruction",
+      "write ECANCELED Canceled because of SSL destruction",
+    ]);
+  });
+
+  it("does not when the connection is secure", async () => {
+    const accepted = Promise.withResolvers<TLSSocket>();
+    await using server = tls.createServer(COMMON_CERT_, c => accepted.resolve(c.on("error", () => {}).pause()));
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const port = (server.address() as AddressInfo).port;
+    const socket = tls.connect({ port, host: "127.0.0.1", rejectUnauthorized: false });
+    await once(socket, "secureConnect");
+    const peer = await accepted.promise;
+    const messages: (string | undefined)[] = [];
+    const closed = once(socket, "close");
+    // More than the kernel takes from a client whose peer doesn't read.
+    socket.write(Buffer.alloc(32 * 1024 * 1024), err => messages.push(err?.message));
+    socket.write("two", err => messages.push(err?.message));
+    socket.destroy();
+    await closed;
+    peer.destroy();
+    expect(messages).toEqual(["write ECANCELED", "write ECANCELED"]);
+  });
+});
 it.each(["socket", "port"])(
   "write() and end() made before secureConnect call back when the connection is reset ({ %s })",
   async form => {

@@ -684,7 +684,9 @@ extern "C" void Bun__onFulfillAsyncModule(
     } else {
         auto provider = Zig::SourceProvider::create(globalObject, res->result.value);
         if (Bun::IsolatedModuleCache::canUse(vm, globalObject->bunVM())) {
-            Bun::IsolatedModuleCache::insertIfAbsent(vm, specifier->toWTFString(BunString::ZeroCopy), provider.get());
+            auto key = specifier->toWTFString(BunString::ZeroCopy);
+            Bun::IsolatedModuleCache::insertIfAbsent(vm, key, provider.get());
+            Bun::IsolatedModuleCache::didLoadInGraph(globalObject, graph, key);
         }
         promise->fulfill(vm, JSC::JSSourceCode::create(vm, JSC::SourceCode(WTF::move(provider))));
         scope.assertNoExceptionExceptTermination();
@@ -852,6 +854,7 @@ static JSValue requireFromIsolatedModuleCache(Zig::GlobalObject* globalObject, J
     auto* cached = Bun::IsolatedModuleCache::lookup(vm, key, pluginContents);
     if (!cached)
         return {};
+    Bun::IsolatedModuleCache::didLoadInGraph(globalObject, target->moduleGraph(), key);
     if (cached->sourceType() == JSC::SourceProviderSourceType::Program) {
         // The wrapper override only affects CJS evaluation; if it's
         // active, re-transpile so the override can run.
@@ -1160,8 +1163,10 @@ JSValue fetchCommonJSModuleNonBuiltin(
     }
 
     auto&& provider = Zig::SourceProvider::create(globalObject, res->result.value);
-    if (Bun::IsolatedModuleCache::canUse(vm, bunVM, typeAttribute))
+    if (Bun::IsolatedModuleCache::canUse(vm, bunVM, typeAttribute)) {
         Bun::IsolatedModuleCache::insertIfAbsent(vm, specifierWtfString, provider.get(), pluginContents);
+        Bun::IsolatedModuleCache::didLoadInGraph(globalObject, target->moduleGraph(), specifierWtfString);
+    }
     // provideFetch() now drives the C++ loader pipeline (parse -> module record)
     // via internal microtasks. We're about to hand this entry to require(esm)'s
     // synchronous load path, so run those reactions through the loader's
@@ -1507,6 +1512,7 @@ static JSValue fetchESMSourceCode(
     // The VM only learns that the entry point has loaded from transpiling it.
     if (useIsolationCache && !Bun__VM__isMainModule(bunVM, specifier)) {
         if (auto* cached = Bun::IsolatedModuleCache::lookup(vm, specifier->toWTFString(BunString::ZeroCopy), pluginContents)) {
+            Bun::IsolatedModuleCache::didLoadInGraph(globalObject, graph, specifier->toWTFString(BunString::ZeroCopy));
             // didFulfillPendingVirtualModule checks this to tell a source from an error, so set it on a cache hit too.
             res->success = true;
             if (cached->sourceType() != JSC::SourceProviderSourceType::Program) {
@@ -1649,7 +1655,9 @@ static JSValue fetchESMSourceCode(
 
     auto provider = Zig::SourceProvider::create(globalObject, res->result.value);
     if (useIsolationCache) {
-        Bun::IsolatedModuleCache::insert(vm, specifier->toWTFString(BunString::ZeroCopy), provider.get(), pluginContents);
+        auto key = specifier->toWTFString(BunString::ZeroCopy);
+        Bun::IsolatedModuleCache::insert(vm, key, provider.get(), pluginContents);
+        Bun::IsolatedModuleCache::didLoadInGraph(globalObject, graph, key);
     }
     RELEASE_AND_RETURN(scope, rejectOrResolve(JSC::JSSourceCode::create(vm, JSC::SourceCode(WTF::move(provider)))));
 }

@@ -248,6 +248,13 @@ impl Loader {
         self.get(b"BUN_ENV").or_else(|| self.get(b"NODE_ENV"))
     }
 
+    /// As if the process had started with this `NODE_ENV` and `BUN_ENV`.
+    pub fn set_node_env(&mut self, value: &[u8]) {
+        self.load_process();
+        self.map.put(b"NODE_ENV", value);
+        self.map.put(b"BUN_ENV", value);
+    }
+
     pub fn is_production(&self) -> bool {
         self.get_node_env() == Some(b"production")
     }

@@ -337,7 +337,8 @@ export default b.declarations(
   extendAll(["ModuleGraph"], "Bun.ModuleGraph"),
   extendAll(["Valkey", "X509", ...tlsSocketFeatures, "FileSink"], "Bun.redis", "Bun.RedisClient"),
 
-  extendAll([...runtimeTranspilerFeatures, ...interpreterFeatures], "Bun.Transpiler"),
+  // transformSync() copies the object that it hands to macros.
+  extendAll([...runtimeTranspilerFeatures, ...interpreterFeatures, "StructuredClone"], "Bun.Transpiler"),
   extendAll(["Macros", ...runtimeTranspilerFeatures, ...interpreterFeatures], "Bun.registerMacro"),
 
   // JSBundler.rs from_js(): `check` and `dts` enter the type checker. `compile`, and a `target` that starts with "bun-", enter the compiler, which checks types,

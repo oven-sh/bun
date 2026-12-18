@@ -208,6 +208,8 @@ void us_internal_socket_group_link_socket(struct us_socket_group_t *group, struc
     group->head_sockets = s;
     us_internal_group_touched(group);
     us_internal_enable_sweep_timer(group->loop);
+    /* A socket that was connecting or parked brings a timeout that the last sweep left out. */
+    us_internal_loop_arm_sweep(group->loop, s->timeout);
 }
 
 void us_internal_socket_group_unlink_socket(struct us_socket_group_t *group, struct us_socket_t *s) {
@@ -360,7 +362,6 @@ static void us_internal_init_listen_socket(struct us_listen_socket_t *ls,
     ls->ssl_ctx = ssl_ctx;
     if (ssl_ctx) us_internal_ssl_ctx_up_ref(ssl_ctx);
     ls->server_names = NULL;
-    ls->last_batch_ns = 0;
     ls->socket_ext_size = socket_ext_size;
     ls->deferred_accept = 0;
     ls->accept_paused = (options & LIBUS_SOCKET_OPEN_PAUSED) && !ssl_ctx;

@@ -1233,6 +1233,30 @@ describe.concurrent.each([
   });
 });
 
+// git on Windows needs an option to open such a file.
+test.concurrent("a package with a path of more than 260 characters", async () => {
+  const part = Buffer.alloc(100, "a").toString();
+  const long = `${part}/${part}/${part}.js`;
+  await using project = await installedProject(
+    { dependencies: { "pkg-to-patch": "file:./dep.tgz" } },
+    {
+      files: {
+        "dep.tgz": await packTarball({
+          "package.json": JSON.stringify({ name: "pkg-to-patch", version: "1.0.0" }),
+          [part]: { [part]: { [`${part}.js`]: "module.exports = 'original';\n" } },
+        }),
+      },
+    },
+  );
+  const { dir, env } = project;
+  await expectPrepared(dir, env, "pkg-to-patch", "pkg-to-patch", "node_modules/pkg-to-patch");
+  await Bun.write(join(dir, "node_modules", "pkg-to-patch", long), patched);
+  await bunOk(dir, env, "patch", "--commit", "node_modules/pkg-to-patch");
+
+  const [patch] = Object.values((await Bun.file(join(dir, "package.json")).json()).patchedDependencies) as string[];
+  expect(await Bun.file(join(dir, patch)).text()).toContain(`diff --git a/${long} b/${long}\n`);
+});
+
 // bundled-transitive@1.0.0 bundles no-deps@1.0.0 and has a regular dependency on one-dep@1.0.0. The
 // root alias takes the name `one-dep`, so the hoisted linker nests one-dep@1.0.0 next to the bundled copy.
 const bundledAndNested = { dependencies: { "bundled-transitive": "1.0.0", "one-dep": "npm:no-deps@2.0.0" } };

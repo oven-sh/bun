@@ -8368,16 +8368,45 @@ impl<'p, 's> Checker<'p, 's> {
         file: FileId,
         e: ExprId,
     ) -> TypeId {
+        self.check_afresh(file, e, |c| {
+            let mode = CheckMode::SKIP_CONTEXT_SENSITIVE;
+            c.check_expression_with_contextual_type(file, e, TypeId::ANY, None, mode)
+        })
+    }
+
+    /// The type that `e` would have in a place where `contextual_type` is expected, computed as if nothing had resolved
+    /// the calls in `e`. None of it is cached. A function in `e` keeps the parameter types that it already has.
+    pub(super) fn type_of_expression_in_context(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        contextual_type: Option<TypeId>,
+    ) -> TypeId {
+        self.check_afresh(file, e, |c| {
+            c.push_contextual_type(file, e, contextual_type, false);
+            let expected = contextual_type.unwrap_or(TypeId::ANY);
+            let mode = CheckMode::empty();
+            let ty = c.check_with_inference_context(file, e, expected, None, mode, |c, mode| {
+                c.check_expression_ex(file, e, mode)
+            });
+            c.pop_contextual_type();
+            ty
+        })
+    }
+
+    fn check_afresh(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        check: impl FnOnce(&mut Self) -> TypeId,
+    ) -> TypeId {
         let reported = self.reported.len();
         let level = self.inference_contexts.len() + 1;
         let outer = std::mem::replace(&mut self.context_free_level, level);
         let range = (file, self.hir(file)[e].pos, self.end_of_expr(file, e));
         let outer_range = self.calls_to_resolve_afresh.replace(range);
         let outer_resolved = std::mem::take(&mut self.calls_resolved_afresh);
-        let (ty, _) = self.run_memoizable(|c| {
-            let mode = CheckMode::SKIP_CONTEXT_SENSITIVE;
-            c.check_expression_with_contextual_type(file, e, TypeId::ANY, None, mode)
-        });
+        let (ty, _) = self.run_memoizable(check);
         self.calls_to_resolve_afresh = outer_range;
         self.calls_resolved_afresh = outer_resolved;
         self.context_free_level = outer;

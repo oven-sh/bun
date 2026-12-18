@@ -267,6 +267,8 @@ queries! {
     fn symbol_in_scope(node: NodeRef, meaning: SymbolFlags, name: &[u8]) -> Option<SymbolRef>;
     fn resolve_name(node: NodeRef, name: &[u8], meaning: SymbolFlags, exclude_globals: bool) -> Option<SymbolRef>;
     fn context_free_type_of_freshly_resolved_call(node: NodeRef) -> TypeId;
+    fn type_of_expression_in_context(node: NodeRef, contextual_type: Option<TypeId>) -> TypeId;
+    fn is_context_sensitive(node: NodeRef) -> bool;
 
     // ── types ──
     fn type_flags(ty: TypeId) -> TypeFlags;

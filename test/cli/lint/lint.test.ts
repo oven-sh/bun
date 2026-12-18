@@ -39,7 +39,7 @@ import { basename, dirname, join, parse, posix, sep, win32 } from "node:path";
 import { endChildren, spawn } from "../children";
 import { configurations } from "./oracle/plugins/oxlint/compare-options";
 import whatOxlintReports from "./oracle/plugins/oxlint/expected.json";
-import { directoryOf, filesOf, cases as fixCases, flagSets } from "./oracle/plugins/oxlint/fixes";
+import { directoryOf, filesOf, cases as fixCases, flagSets, withoutHeldBack } from "./oracle/plugins/oxlint/fixes";
 import whatOxlintFixes from "./oracle/plugins/oxlint/fixes.expected.json";
 import whatOxlintMarks from "./oracle/plugins/oxlint/labels.json";
 import { filesOf as filesOfMessages, helpsOf, entries as messages, messagesOf } from "./oracle/plugins/oxlint/messages";
@@ -4854,14 +4854,14 @@ maybe(() => { return f; });
         "a fix that removes a type keeps what follows it apart, with %s",
         async (_, config) => {
           const rows = [
-            ["const x1 = a as string\n(o as any).p = 2", "const x1 = a;\n(o as any).p = 2"],
+            ["const x1 = a as string\n(o).p = 2", "const x1 = a;\n(o).p = 2"],
             ["const x2 = l as number[] // d\n[0].toFixed()", "const x2 = l; // d\n[0].toFixed()"],
             ["const x3 = a as string /* d */\n`${b}`.trim()", "const x3 = a; /* d */\n`${b}`.trim()"],
-            ["const x4 = a as unknown as string\n(o as any).p = 2", "const x4 = a;\n(o as any).p = 2"],
-            ["const x5 = () => a as string\n(o as any).p = 2", "const x5 = () => a;\n(o as any).p = 2"],
-            ["if (b) a as string\n(o as any).p = 2", "if (b) a;\n(o as any).p = 2"],
+            ["const x4 = a as unknown as string\n(o).p = 2", "const x4 = a;\n(o).p = 2"],
+            ["const x5 = () => a as string\n(o).p = 2", "const x5 = () => a;\n(o).p = 2"],
+            ["if (b) a as string\n(o).p = 2", "if (b) a;\n(o).p = 2"],
             ["class A {\n  p = a as string\n  [a] = 1\n}", "class A {\n  p = a;\n  [a] = 1\n}"],
-            ["const x6 = a as string\n;(o as any).p = 2", "const x6 = a\n;(o as any).p = 2"],
+            ["const x6 = a as string\n;(o).p = 2", "const x6 = a\n;(o).p = 2"],
             ["const x7 = `${a as string}`", "const x7 = `${a}`"],
             // Both fixes are applied at once.
             ["const x8 = a as string\nb + c as number * 2", "const x8 = a\n;(b + c) * 2"],
@@ -4888,7 +4888,8 @@ maybe(() => { return f; });
             ...config,
             "a.ts": file(0),
           };
-          const result = await lint(texts, ["--type-aware", "--fix", "a.ts"], { reads: ["a.ts"] });
+          // `--fix` doesn't remove `as G`, because `g<string>` has another type.
+          const result = await lint(texts, ["--type-aware", "--fix-dangerously", "a.ts"], { reads: ["a.ts"] });
           expect(result.files["a.ts"]).toBe(file(1));
         },
       );
@@ -6624,8 +6625,8 @@ maybe(() => { return f; });
             Object.fromEntries(
               some.map(({ it, directory }) => [
                 `${directory}/${it.file}`,
-                it.heldBack && flags === "fix"
-                  ? it.text
+                flags === "fix"
+                  ? withoutHeldBack(it, whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags])
                   : whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags],
               ]),
             ),

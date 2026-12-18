@@ -2130,6 +2130,7 @@ impl<'a> Repl<'a> {
     // Main Loop
     // ========================================================================
 
+    #[optimize(size)]
     pub(super) fn run_with_vm(&mut self, vm: Option<&'a VirtualMachine>) {
         self.vm = vm;
         if let Some(v) = vm {

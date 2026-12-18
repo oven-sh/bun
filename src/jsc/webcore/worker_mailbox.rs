@@ -54,6 +54,7 @@ pub(super) fn drain<'a>(
     inbox: &Guarded<Inbox>,
     taken: &RefCell<Queue>,
     budget: Budget,
+    stores: Option<JsLocal<'a>>,
     target: &dyn Fn(&JsHeap<'a>) -> Option<Target<'a>>,
 ) -> Result<bool, Stopped> {
     let mut left = MESSAGES_PER_TURN;
@@ -80,7 +81,7 @@ pub(super) fn drain<'a>(
             continue;
         };
         let event = envelope.into_event(cx, context)?;
-        EventTarget::fire(target, cx, event)?;
+        cx.with_async_context(stores, |cx| EventTarget::fire(target, cx, event))?;
         // Only that realm has a queue for `process.nextTick()`.
         JsScope::of(VirtualMachine::get().global(), |cx| cx.drain_microtasks())?;
     }
@@ -416,7 +417,7 @@ impl ToWorker {
         let (context, taken) = (WeakDomContext::of_realm(&cx.heap), RefCell::new(taken));
         let (inbox, budget) = (&mailbox.to_worker, Budget::OneTurn);
         let target = &GlobalScope::existing_target;
-        let has_more = drain(cx, &context, inbox, &taken, budget, target)?;
+        let has_more = drain(cx, &context, inbox, &taken, budget, None, target)?;
         if has_more {
             let task = Self::Messages(taken.into_inner()).into_task();
             (vm.event_loop()).enqueue_task_after_yield(Task::from_boxed(task));

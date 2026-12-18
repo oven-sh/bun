@@ -312,6 +312,8 @@ public:
 
     uint8_t drainMicrotasks();
     uint8_t drainMicrotasksImpl();
+    // With no script on the stack: what AsyncLocalStorage's enterWith() left is not for the event loop's next callback.
+    void dropAsyncContextAtEventLoop();
 
     void handleRejectedPromises();
     bool hasRejectedPromisesToReport();

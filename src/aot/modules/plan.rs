@@ -7,7 +7,7 @@ use super::bindings::{
 };
 use super::commonjs_exports::FixedTarget;
 use super::failures::ModuleFailureId;
-use super::graph::{ModuleGraph, find};
+use super::graph::ModuleGraph;
 use super::imports::{MockedModules, NamedMember};
 use super::interop::ModuleKind;
 use super::order::{OrderParts, SiteKey};
@@ -31,7 +31,7 @@ use bun_sema::hir::{ExprId, FnId, ImportEqualsId, PatId, StmtId};
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::resolve::ExternalKind;
-use bun_sema::util::{FxHashMap, FxHashSet};
+use bun_sema::util::{FxHashMap, FxHashSet, find_by_key};
 use bun_sort::SortByNumber;
 use core::ops::Range;
 use smallvec::SmallVec;
@@ -144,9 +144,11 @@ struct WayOfFile {
     is_imported: bool,
     /// By how many imports of files that are imported themselves.
     imports_by_imported: u32,
-    /// The one ES module that the file imports, if the file is on no ring. The file leads to the targets that it imports itself, and then to those
+    /// The one ES module that the file imports, if the file is on no ring. The file leads to the targets that it imports itself and to those
     /// that the ES module leads to, in the order in which that one leads to them.
     next: Option<FileId>,
+    /// How many of the file's imports stand before that one.
+    imports_before_next: usize,
     /// The first file behind that chain which leads to other targets, or to the same ones in another order.
     first_stop: FileId,
     /// The first file behind it that imports more than one ES module, and how many files lie in front of that.
@@ -170,6 +172,7 @@ fn find_ways(
         is_imported: false,
         imports_by_imported: 0,
         next: None,
+        imports_before_next: 0,
         first_stop: FileId(file),
         branch: (FileId(file), 0),
         end_of_run: (FileId(file), 0),
@@ -240,10 +243,16 @@ fn find_ways(
         }
         if !ways[file].imports_file_twice {
             ways[file].next = Some(next);
+            let place_of_next = by_importer[file].iter().position(|&it| it == next);
+            let before_next = place_of_next.unwrap_or(0);
+            ways[file].imports_before_next = before_next;
             let stop = way_of_next.first_stop;
+            let way_of_stop = &ways[stop.idx()];
             let mut own = targets_of(FileId(file as u32)).peekable();
             let leads_to_the_same = own.peek().is_none()
-                || (ways[stop.idx()].next.is_some() && own.eq(targets_of(stop)));
+                || (way_of_stop.next.is_some()
+                    && way_of_stop.imports_before_next == before_next
+                    && own.eq(targets_of(stop)));
             if leads_to_the_same {
                 ways[file].first_stop = stop;
             }
@@ -255,14 +264,20 @@ fn find_ways(
 struct Prefix {
     root: FileId,
     is_read_by_require: bool,
+    chain: Chain,
+}
+
+#[derive(Default)]
+struct Chain {
     targets: Vec<FileId>,
-    /// The file whose walk finds the other targets.
+    /// The file whose walk finds the next targets.
     walked_from: Option<FileId>,
+    targets_behind_walk: Vec<FileId>,
 }
 
 impl Prefix {
     fn walk(&self) -> Option<(FileId, bool)> {
-        Some((self.walked_from?, self.is_read_by_require))
+        Some((self.chain.walked_from?, self.is_read_by_require))
     }
 }
 
@@ -412,31 +427,41 @@ impl LoadSteps {
 }
 
 impl LinkedFiles {
-    /// The targets that the chain from `root` leads to in front of the file that has to be walked, and that file.
-    fn follow_chain(&self, root: FileId) -> (Vec<FileId>, Option<FileId>) {
-        let mut targets = Vec::new();
-        let mut listed = FxHashSet::default();
+    fn follow_chain(&self, root: FileId, is_read_by_require: bool) -> Chain {
+        let mut chain = Chain::default();
         let mut file = self.ways[root.idx()].first_stop;
         loop {
             let way = &self.ways[file.idx()];
             match way.targets_below {
-                TargetsBelow::Nothing => return (targets, None),
+                TargetsBelow::Nothing => break,
                 TargetsBelow::One(target) => {
-                    if listed.insert(target) {
-                        targets.push(target);
-                    }
-                    return (targets, None);
+                    chain.targets.push(target);
+                    break;
                 }
                 TargetsBelow::Many => {}
             }
             let Some(next) = way.next else {
-                return (targets, Some(file));
+                chain.walked_from = Some(file);
+                break;
             };
-            let imported = self.by_importer[file.idx()].iter().copied();
-            let own = imported.filter(|it| self.is_target[it.idx()]);
-            targets.extend(own.filter(|&target| listed.insert(target)));
+            let imported = &self.by_importer[file.idx()];
+            // A require() makes what a module imports level by level.
+            let (before, behind) = imported.split_at(match is_read_by_require {
+                true => imported.len(),
+                false => way.imports_before_next,
+            });
+            let is_target = |it: &FileId| self.is_target[it.idx()];
+            chain
+                .targets
+                .extend(before.iter().copied().filter(is_target));
+            let behind = behind.iter().rev().copied();
+            chain.targets_behind_walk.extend(behind.filter(is_target));
             file = self.ways[next.idx()].first_stop;
         }
+        chain.targets_behind_walk.reverse();
+        let mut listed = FxHashSet::default();
+        chain.targets.retain(|&target| listed.insert(target));
+        chain
     }
 
     fn list_targets_below(
@@ -445,8 +470,11 @@ impl LinkedFiles {
         is_read_by_require: bool,
         steps: &mut LoadSteps,
     ) -> Vec<FileId> {
-        if !is_read_by_require || self.ways[start.idx()].leads_to_ring {
+        if !is_read_by_require {
             return self.list_targets_in_order_of_imports(start, steps);
+        }
+        if self.ways[start.idx()].leads_to_ring {
+            return self.list_targets_by_level(start, steps);
         }
         let target_count = self.count_targets_below(start, steps);
         self.list_targets_as_require_makes_them(start, target_count, steps)
@@ -476,6 +504,40 @@ impl LinkedFiles {
         start: FileId,
         steps: &mut LoadSteps,
     ) -> Vec<FileId> {
+        steps.begin(self.by_importer.len());
+        let mut found = Vec::new();
+        steps.take_if_unseen(start);
+        let mut importers = vec![self.by_importer[start.idx()].iter()];
+        while let Some(imports) = importers.last_mut() {
+            let Some(&file) = imports.next() else {
+                importers.pop();
+                continue;
+            };
+            if !steps.take_if_unseen(file) {
+                continue;
+            }
+            if self.is_target[file.idx()] {
+                found.push(file);
+                continue;
+            }
+            let way = &self.ways[file.idx()];
+            let behind = match way.targets_below {
+                TargetsBelow::One(target) => target,
+                _ => way.branch.0,
+            };
+            if behind != file && !steps.take_if_unseen(behind) {
+                continue;
+            }
+            if self.is_target[behind.idx()] {
+                found.push(behind);
+                continue;
+            }
+            importers.push(self.by_importer[behind.idx()].iter());
+        }
+        found
+    }
+
+    fn list_targets_by_level(&self, start: FileId, steps: &mut LoadSteps) -> Vec<FileId> {
         steps.begin(self.by_importer.len());
         let mut found = Vec::new();
         steps.take_if_unseen(start);
@@ -1082,7 +1144,7 @@ impl ModuleGraph {
     }
 
     pub fn is_site_read_as_value(&self, file: FileId, call: ExprId) -> bool {
-        let Some(is_unread_in_every_shape) = find(&self.row(file).unread_sites, call) else {
+        let Some(is_unread_in_every_shape) = find_by_key(&self.row(file).unread_sites, call) else {
             return true;
         };
         if is_unread_in_every_shape {
@@ -1125,7 +1187,7 @@ impl ModuleGraph {
 
     /// The holder in `const { name } = holder`, where each name is read from the module.
     pub fn module_of_destructured_holder(&self, file: FileId, holder: ExprId) -> Option<ModuleRef> {
-        let (symbol, module) = find(&self.row(file).destructured_holders, holder)?;
+        let (symbol, module) = find_by_key(&self.row(file).destructured_holders, holder)?;
         self.holder(file, symbol).is_some().then_some(module)
     }
 
@@ -1141,7 +1203,7 @@ impl ModuleGraph {
 
     /// The module of `const { name } = await import("./module")`, where each name is a variable of the module.
     pub fn module_of_pattern(&self, file: FileId, pattern: PatId) -> Option<ModuleRef> {
-        find(&self.row(file).patterns_of_import_calls, pattern)
+        find_by_key(&self.row(file).patterns_of_import_calls, pattern)
     }
 
     pub fn destructured_holders(
@@ -1208,7 +1270,7 @@ impl ModuleGraph {
     }
 
     pub fn answer_member(&self, file: FileId, access: ExprId) -> Option<AnswerMember> {
-        let member = find(&self.row(file).answer_members, access)?;
+        let member = find_by_key(&self.row(file).answer_members, access)?;
         let is_read_on_answer = self.holder_of_answer(file, member.holder).is_some()
             || (member.name.is_some() && self.holder_of_copy(file, member.holder).is_some());
         is_read_on_answer.then_some(member)
@@ -1216,20 +1278,20 @@ impl ModuleGraph {
 
     pub fn member(&self, file: FileId, access: ExprId) -> Option<Member> {
         let row = self.row(file);
-        if let Some((module, member)) = find(&row.fixed_members, access) {
+        if let Some((module, member)) = find_by_key(&row.fixed_members, access) {
             if matches!(member, Member::Binding(_)) && !self.runs_body_once(module) {
                 return None;
             }
             return Some(self.finish_fixed_member(module, member));
         }
-        let Some(binding) = find(&row.members, access) else {
+        let Some(binding) = find_by_key(&row.members, access) else {
             let member = self.commonjs().own_member(file, access);
             return match self.stores_what_variable_holds(file, access, member) {
                 true => Some(Member::Undefined),
                 false => member,
             };
         };
-        let accessed = find(&row.accessed, access)?;
+        let accessed = find_by_key(&row.accessed, access)?;
         self.finish_member(accessed.module, binding, accessed.request_kind)
     }
 
@@ -1238,7 +1300,7 @@ impl ModuleGraph {
         file: FileId,
         access: ExprId,
     ) -> Option<MemberBehindGetters> {
-        let accessed = find(&self.row(file).accessed, access)?;
+        let accessed = find_by_key(&self.row(file).accessed, access)?;
         let (mut module, mut name) = (accessed.module, accessed.name);
         if accessed.request_kind == ModuleRequestKind::Import
             || self.shape(module) != Shape::Value
@@ -2175,15 +2237,15 @@ impl ModuleGraph {
         const MOST_PARTS: usize = 64;
         let order = &self.plan.order;
         let follow = |root: FileId, prefixes: &mut Vec<Prefix>| {
-            let (targets, walked_from) = match is_without_prefix(root) {
-                true => (Vec::new(), None),
-                false => linked.follow_chain(root),
+            let is_read_by_require = order.required_prefix_roots.binary_search(&root).is_ok();
+            let chain = match is_without_prefix(root) {
+                true => Chain::default(),
+                false => linked.follow_chain(root, is_read_by_require),
             };
             prefixes.push(Prefix {
                 root,
-                is_read_by_require: order.required_prefix_roots.binary_search(&root).is_ok(),
-                targets,
-                walked_from,
+                is_read_by_require,
+                chain,
             });
         };
         let mut prefixes: Vec<Prefix> = collect_from_each(roots, in_parallel, &follow);
@@ -2202,23 +2264,25 @@ impl ModuleGraph {
         });
         let found: Vec<Vec<FileId>> = found.into_iter().flatten().collect();
         for_each_mut(&mut prefixes, in_parallel, &|prefix| {
-            let Some(at) = prefix
-                .walk()
-                .and_then(|walk| walks.binary_search(&walk).ok())
-            else {
+            let walk = prefix.walk();
+            let at = walk.and_then(|walk| walks.binary_search(&walk).ok());
+            let chain = &mut prefix.chain;
+            let walked = at.map_or(&[][..], |at| &found[at]);
+            let behind = core::mem::take(&mut chain.targets_behind_walk);
+            if walked.is_empty() && behind.is_empty() {
                 return;
-            };
-            let listed: FxHashSet<FileId> = prefix.targets.iter().copied().collect();
-            let others = found[at].iter().copied();
-            prefix
+            }
+            let mut listed: FxHashSet<FileId> = chain.targets.iter().copied().collect();
+            let others = walked.iter().copied().chain(behind);
+            chain
                 .targets
-                .extend(others.filter(|target| !listed.contains(target)));
+                .extend(others.filter(|&target| listed.insert(target)));
         });
         let to_facades = |prefix: Prefix| {
             let runs_in_its_turn = |file: FileId| {
                 !prefix.is_read_by_require && order.is_imported_as_es_module[file.idx()]
             };
-            let targets = prefix.targets.into_iter();
+            let targets = prefix.chain.targets.into_iter();
             let targets = targets.filter(|&target| !runs_in_its_turn(target));
             let facades = targets.map(ModuleRef::File);
             let facades = facades.map(|file| self.facade(file).unwrap_or(file));

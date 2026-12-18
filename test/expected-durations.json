@@ -16,6 +16,34 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/native-files-of-packages.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/import-phases-in-a-trimmed-executable.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-file-is-commonjs-by-module-require.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
+  "aot/a-name-handed-to-a-wrapped-require-is-warned-of.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-package-that-is-installed-while-the-program-runs.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/javascript-of-a-package-may-store-into-a-constant.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
+  "aot/module-type-by-extension.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
   "aot/the-export-helper-that-the-bundler-writes-is-known.test.ts": {
     "default": 13000,
     "asan": 52000
@@ -288,6 +316,10 @@
     "default": 8000,
     "asan": 36000
   },
+  "js/bun/threads/package-condition.test.ts": {
+    "default": 11000,
+    "asan": 80000
+  },
   "js/bun/threads/packages.test.ts": {
     "default": 8000,
     "asan": 148000
@@ -336,6 +368,14 @@
     "default": 10000,
     "asan": 33000
   },
+  "js/bun/threads/sql-teardown.test.ts": {
+    "default": 2000,
+    "asan": 24000
+  },
+  "js/bun/threads/sqlite.test.ts": {
+    "default": 15000,
+    "asan": 48000
+  },
   "js/bun/threads/startup-graphs.test.ts": {
     "default": 7000,
     "asan": 6000
@@ -359,6 +399,14 @@
   "js/bun/threads/whole-elements.test.ts": {
     "default": 2000,
     "asan": 6000
+  },
+  "js/bun/threads/ws-package.test.ts": {
+    "default": 3000,
+    "asan": 33000
+  },
+  "js/bun/threads-on/threads-on.test.ts": {
+    "default": 6000,
+    "asan": 67000
   },
   "aot/what-threads-share-through-callbacks.test.ts": {
     "default": 37000,
@@ -1783,6 +1831,10 @@
   "aot/a-package-patches-fetch-and-the-timers-through-a-helper.test.ts": {
     "default": 530,
     "asan": 1500
+  },
+  "aot/a-package-that-is-not-installed-is-asked-for-in-a-loop.test.ts": {
+    "default": 2000,
+    "asan": 8000
   },
   "aot/a-package-that-asks-whether-jest-is-there-opens-no-export.test.ts": {
     "default": 2000,

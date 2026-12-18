@@ -475,11 +475,53 @@ pub struct Resolver<'a> {
     /// Folders of packages that such importers requested by name: second instances of compiled packages.
     packages_of_code_from_disk: Vec<Box<[u8]>>,
 
+    /// What the executable was searched for and doesn't contain, which stays the same while it runs.
+    packages_not_in_executable: bun_collections::StringHashMap<PackageLookup>,
+
+    /// What the folders were like when `bust_dir_cache_if_changed` was last called for them.
+    folder_versions: bun_collections::StringHashMap<FolderVersion>,
+
     /// See `note_stated_jsx`.
     pub stated_jsx: StatedJsx,
 
     /// Why "exports" or "imports" led to no file: the first time since this was last `None`.
     pub esm_failure: Option<EsmFailure>,
+}
+
+/// Differs once an entry was added to a folder or removed from it.
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct FolderVersion {
+    device: u64,
+    inode: u64,
+    changed: (i64, i64),
+}
+
+impl FolderVersion {
+    /// `None` also if the folder has just changed: its next change could have the same time.
+    fn read(path: &[u8]) -> Option<Self> {
+        /// More than the resolution of the times of any file system.
+        const SETTLING_TIME: std::time::Duration = std::time::Duration::from_secs(3);
+        if cfg!(windows) {
+            return None;
+        }
+        let stat = bun_sys::stat(&bun_core::ZBox::from_bytes(path)).ok()?;
+        let stat = bun_sys::PosixStat::init(&stat);
+        let changed = stat.ctime();
+        let settled_at = std::time::Duration::from_secs(u64::try_from(changed.sec).ok()?)
+            .saturating_add(SETTLING_TIME);
+        let now = std::time::UNIX_EPOCH.elapsed().ok()?;
+        (settled_at < now).then_some(Self {
+            device: stat.dev,
+            inode: stat.ino,
+            changed: (changed.sec, changed.nsec),
+        })
+    }
+}
+
+/// The key in `packages_not_in_executable`. A program may require an optional package again and again.
+fn key_of_missed_package(source_dir: &[u8], import_path: &[u8], kind: ast::ImportKind) -> Vec<u8> {
+    let length = import_path.len().to_ne_bytes();
+    [&[kind as u8][..], &length, import_path, source_dir].concat()
 }
 
 impl HasDebugLogs for Resolver<'_> {
@@ -548,6 +590,8 @@ impl<'a> Resolver<'a> {
             custom_dir_paths: None,
             resolves_for_code_from_disk: false,
             packages_of_code_from_disk: Vec::new(),
+            packages_not_in_executable: bun_collections::StringHashMap::new(),
+            folder_versions: bun_collections::StringHashMap::new(),
             stated_jsx: from.stated_jsx,
             esm_failure: None,
         }
@@ -746,6 +790,8 @@ impl<'a> Resolver<'a> {
             custom_dir_paths: None,
             resolves_for_code_from_disk: false,
             packages_of_code_from_disk: Vec::new(),
+            packages_not_in_executable: bun_collections::StringHashMap::new(),
+            folder_versions: bun_collections::StringHashMap::new(),
             stated_jsx: StatedJsx::default(),
             esm_failure: None,
         }
@@ -941,6 +987,38 @@ impl<'a> Resolver<'a> {
 
     /// What the executable holds under `import_path` for whoever looks from `source_dir`.
     fn look_in_executable(
+        &mut self,
+        source_dir: &[u8],
+        import_path: &[u8],
+        kind: ast::ImportKind,
+    ) -> PackageLookup {
+        // Code from disk, `paths` and `require.extensions` may change the answer.
+        let is_remembered = !self.resolves_for_code_from_disk
+            && self.custom_dir_paths.is_none()
+            && self.opts.extra_cjs_extensions.is_empty()
+            && is_package_path(import_path)
+            && import_path.len() < bun_paths::MAX_PATH_BYTES
+            && ::bun_options_types::standalone_path::is_bun_standalone_file_path(source_dir);
+        if !is_remembered {
+            return self.search_executable(source_dir, import_path, kind);
+        }
+        let key = key_of_missed_package(source_dir, import_path, kind);
+        if let Some(&missed) = self.packages_not_in_executable.get(&key[..]) {
+            return missed;
+        }
+        let found = self.search_executable(source_dir, import_path, kind);
+        if !matches!(found, PackageLookup::Found(_)) {
+            // A program may make the names from what it is asked for, so that there is no end of them.
+            const MAX_REMEMBERED: usize = 1024;
+            if self.packages_not_in_executable.len() >= MAX_REMEMBERED {
+                self.packages_not_in_executable.clear();
+            }
+            let _ = self.packages_not_in_executable.put(&key, found);
+        }
+        found
+    }
+
+    fn search_executable(
         &self,
         source_dir: &[u8],
         import_path: &[u8],
@@ -1046,7 +1124,7 @@ impl<'a> Resolver<'a> {
     /// The same from one of the folders that `require.resolve(name, { paths })` was given, in a compiled program.
     /// `None`: the executable says nothing, and the search goes on.
     fn look_in_executable_from_given_folder(
-        &self,
+        &mut self,
         folder: &[u8],
         import_path: &[u8],
         kind: ast::ImportKind,
@@ -2376,6 +2454,104 @@ impl<'a> Resolver<'a> {
     /// Bust the directory cache for the given path, which may end in a separator.
     pub fn bust_dir_cache(&mut self, path: &[u8]) -> bool {
         Self::bust_dir_cache_in(self.rfs(), path)
+    }
+
+    /// [`Self::bust_dir_cache`], unless the folder has the same entries as at the last call.
+    pub fn bust_dir_cache_if_changed(&mut self, path: &[u8]) -> bool {
+        let path = bun_paths::without_trailing_sep(path);
+        let version = FolderVersion::read(path);
+        if version.is_some() && self.folder_versions.get(path) == version.as_ref() {
+            return false;
+        }
+        match version {
+            Some(version) => self.folder_versions.put(path, version),
+            None => _ = self.folder_versions.remove(path),
+        }
+        self.bust_dir_cache(path)
+    }
+
+    /// For a package that was not found from `source_dir`: whether it was installed after the folders around it were read.
+    /// Then their listings are thrown away, and so is each `DirInfo` from `source_dir` up to the folder with the `node_modules`: each holds its parent.
+    pub fn bust_dir_cache_of_new_package(
+        &mut self,
+        source_dir: &[u8],
+        specifier: &[u8],
+        kind: ast::ImportKind,
+    ) -> bool {
+        if specifier.starts_with(b"#")
+            || strings::contains_char(specifier, 0)
+            || !is_package_path(specifier)
+            || !bun_paths::is_absolute(source_dir)
+        {
+            return false;
+        }
+        let path = path_of_specifier(specifier, kind);
+        let name = match crate::package_json::Package::parse_name(&path) {
+            Some(name) if !name.is_empty() => name,
+            _ => return false,
+        };
+        let source_dir = bun_paths::without_trailing_sep(source_dir);
+        let Some(folder) = self.find_folder_with_package(source_dir, name) else {
+            return false;
+        };
+        let package = bun_paths::Path::resolve(&[folder, b"node_modules", name]);
+        if self.finds_package_folder(source_dir, folder, package.as_bytes()) {
+            // It may have been read while it was being installed.
+            return self.bust_dir_cache_if_changed(package.as_bytes());
+        }
+        let mut busted = false;
+        for source in bun_paths::ancestors(source_dir).take_while(|it| it.len() >= folder.len()) {
+            busted |= self.bust_dir_cache(source);
+        }
+        let requested = bun_paths::Path::resolve(&[folder, b"node_modules", &path]);
+        let modules = bun_paths::Path::resolve(&[folder, b"node_modules"]);
+        for wanted in
+            bun_paths::ancestors(requested.as_bytes()).take_while(|it| it.len() >= modules.len())
+        {
+            busted |= self.bust_dir_cache(wanted);
+        }
+        busted
+    }
+
+    /// The nearest folder around `source_dir` where the disk has the package in `node_modules`.
+    /// Package managers install beside a package.json or where a `node_modules` is already, so nothing is asked of the other folders.
+    /// An executable reads no package.json, and the program may run in the folder of its user.
+    fn find_folder_with_package<'d>(
+        &mut self,
+        source_dir: &'d [u8],
+        name: &[u8],
+    ) -> Option<&'d [u8]> {
+        let mut folders: Vec<&'d [u8]> = Vec::new();
+        if self.opts.load_package_json {
+            let known = self.read_dir_info_ignore_error(source_dir);
+            let known = core::iter::successors(known, |info| info.parent)
+                .filter(|info| info.package_json.is_some() || info.has_node_modules())
+                .map(|info| bun_paths::without_trailing_sep(info.abs_path));
+            folders.extend(known);
+        }
+        match folders.first().copied() {
+            None => folders.extend(bun_paths::ancestors(source_dir)),
+            Some(first) if first != source_dir => folders.insert(0, source_dir),
+            Some(_) => {}
+        }
+        let is_installed_in = |folder: &&[u8]| {
+            let package = bun_paths::Path::from_parts(&[*folder, b"node_modules", name]);
+            bun_paths::basename(folder) != b"node_modules"
+                && bun_sys::directory_exists_at(FD::cwd(), &package).unwrap_or(false)
+        };
+        folders.into_iter().find(is_installed_in)
+    }
+
+    /// Whether the caches know `package`, which lies in the `node_modules` of `folder`, and lead there from `source_dir`.
+    fn finds_package_folder(&mut self, source_dir: &[u8], folder: &[u8], package: &[u8]) -> bool {
+        let mut around = self.read_dir_info_ignore_error(source_dir);
+        while let Some(info) = around
+            && bun_paths::without_trailing_sep(info.abs_path) != folder
+        {
+            around = info.parent;
+        }
+        around.is_some_and(|info| info.has_node_modules())
+            && self.read_dir_info_ignore_error(package).is_some()
     }
 
     /// [`Self::bust_dir_cache`] without a resolver: both caches are process-wide.

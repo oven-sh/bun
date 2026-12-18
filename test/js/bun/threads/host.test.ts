@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, compileFixture, isMacOS, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
 type Options = {
@@ -1212,3 +1212,103 @@ test.concurrent.each([
     expect(exitCode).toBeOneOf(gaveUp ? [13, code] : [code]);
   }
 });
+
+// On Windows an addon needs an import library.
+describe.skipIf(isWindows || !["cc", "clang", "gcc"].some(name => Bun.which(name)))(
+  "a ShadowRealm's process that a thread used first, in the next file of --isolate",
+  () => {
+    let addon: string;
+    beforeAll(() => {
+      using dir = tempDir("threads-host-addon", {
+        "addon.c": `
+          #include <node_api.h>
+          static napi_ref kept;
+          // Keeps the argument of its first call, and returns it from the later ones.
+          static napi_value keep(napi_env env, napi_callback_info info) {
+            size_t count = 1;
+            napi_value value;
+            napi_get_cb_info(env, info, &count, &value, 0, 0);
+            if (kept) napi_get_reference_value(env, kept, &value);
+            else napi_create_reference(env, value, 1, &kept);
+            return value;
+          }
+          NAPI_MODULE_INIT() {
+            napi_create_function(env, "keep", NAPI_AUTO_LENGTH, keep, 0, &exports);
+            return exports;
+          }`,
+      });
+      const flags = [`-I${join(import.meta.dir, "../../../../src/runtime/napi")}`];
+      if (isMacOS) flags.push("-undefined", "dynamic_lookup");
+      addon = compileFixture(join(String(dir), "addon.c"), { flags });
+    });
+
+    async function resultOf(body: string) {
+      const file = `
+        const addon = { exports: {} }, realm = new ShadowRealm();
+        process.dlopen(addon, ${JSON.stringify(addon)});
+        // A wait could run the thread on this VM.
+        const state = { done: 0 };
+        const thread = new Thread(() => { try { realm.evaluate("process.pid"); } finally { Atomics.store(state, "done", 1); } });
+        while (!Atomics.load(state, "done"));
+        thread.join();
+        const first = addon.exports(realm);
+        test("realm", () => {
+          if (first !== realm) console.log(first.evaluate(${JSON.stringify(body)}));
+        });`;
+      const { stdout, stderr, exitCode } = await run("", {
+        files: { "a.test.js": file, "b.test.js": file },
+        args: ["test", "--useJSThreads", "--isolate"],
+        // The second file's thread gets the VM of the first one's.
+        env: { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" },
+      });
+      expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+      return stdout.at(-1);
+    }
+
+    test.concurrent.each(["SIGABRT", "message", "disconnect", "memoryPressure"])(
+      "takes a listener for %s",
+      async name => {
+        const count = `listenerCount("${name}")`;
+        const body = `[process.on("${name}", Object).${count}, process.off("${name}", Object).${count}].join()`;
+        expect(await resultOf(body)).toBe("1,0");
+      },
+    );
+
+    test.concurrent.each([`emit("exit")`, "exit(0)"])("calls its listener from %s", async call => {
+      const body = `process.on("exit", () => console.log("called")).${call}; process.reallyExit(0)`;
+      expect(await resultOf(body)).toBe("called");
+    });
+  },
+);
+
+test.concurrent(
+  "a test environment's process that a thread used first works in the next file of --isolate",
+  async () => {
+    const file = `// @vitest-${"environment"} happy-dom
+    const { evaluate } = document, state = { done: 0 };
+    const thread = new Thread(() => { try { evaluate("process.pid"); } finally { Atomics.store(state, "done", 1); } });
+    while (!Atomics.load(state, "done"));
+    thread.join();
+    test("emits", () => {
+      expect(evaluate("process") === process).toBe(false);
+      expect(evaluate("process").once("message", Object).emit("message")).toBe(true);
+    });`;
+    const result = await run("", {
+      files: {
+        "a.test.js": file,
+        "b.test.js": file,
+        "node_modules/happy-dom/package.json": `{ "name": "happy-dom", "version": "20.0.0" }`,
+        "node_modules/happy-dom/index.js": `exports.Window = class {
+        document = { evaluate: text => (0, eval)(text) };
+        happyDOM = { abort() {} };
+        addEventListener() {}
+        removeEventListener() {}
+        close() {}
+      };`,
+      },
+      args: ["test", "--useJSThreads", "--isolate"],
+      env: { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" },
+    });
+    expect(result).toMatchObject({ stderr: expect.stringContaining(" 2 pass\n 0 fail"), exitCode: 0 });
+  },
+);

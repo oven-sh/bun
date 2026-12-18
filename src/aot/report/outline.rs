@@ -236,6 +236,7 @@ fn find_operands(hir: &File<'_>) -> Vec<bool> {
 }
 
 impl Outline {
+    #[optimize(size)]
     pub fn of<'s>(hir: &File<'s>, bound: &Bound<'s>, links: &Links<'_>) -> Outline {
         let tree = &Tree::new(hir, bound);
         let mut outline = Outline {

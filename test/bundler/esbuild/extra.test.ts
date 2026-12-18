@@ -211,6 +211,7 @@ describe("bundler", () => {
       CommonJSEntry: [`module.exports = 1; console.log('ran')`, "ran"],
       WrappedESMEntry: [`export let a = Math.min(1); import('./in.js').then(ns => console.log(ns.a))`, "1"],
       RequireAsValue: [`export {}; const r = [require][0]; console.log(r('pkg'), require(['pkg'][0]))`, "123 123"],
+      ModuleExportsOfESMEntry: [`export let a = 1; console.log(JSON.stringify(module.exports))`, `{"a":1}`],
       ExternalImport: [`import pkg from 'pkg'; console.log(pkg)`, "123"],
       IsMain: [`module.exports = 1; console.log(require.main === module)`, "true"],
     };
@@ -502,6 +503,15 @@ describe("bundler", () => {
       run: { stdout: "1\n2\n3\n4" },
     });
   }
+  itBundled("extra/ExportStarFromExternalBun", {
+    files: {
+      "in.js": `import { version } from './re-export'; console.log(version === Bun.version)`,
+      "re-export.js": `export * from 'bun'`,
+    },
+    target: "node",
+    external: ["bun"],
+    run: { stdout: "true" },
+  });
   itBundled("extra/ExportStarFromBun", {
     files: {
       "in.js": `import { version } from './re-export'; console.log(version === Bun.version)`,
@@ -1584,6 +1594,71 @@ describe("bundler", () => {
       `,
     },
     run: { stdout: "[null,2,3,4]" },
+  });
+  itBundled("extra/VarInitializerStaysBehindIndirectUse", {
+    files: {
+      "in.js": `console.log(JSON.stringify(require('./foo').seen))`,
+      "foo.js": `
+        export var seen = []
+        seen.push(get()); var indirect = 1; function get() { return indirect }
+        for (var key in 'a'); var key = 1; seen.push(key)
+      `,
+    },
+    run: { stdout: "[null,1]" },
+  });
+  for (const [name, from] of Object.entries({ Direct: "./a", Barrel: "./index" })) {
+    itBundled(`extra/VarInitializerStaysInOrderInCycle${name}`, {
+      files: {
+        "in.js": `import('${from}')`,
+        "index.js": `export * from './b'; export * from './a'`,
+        "a.js": `import { read } from './b'; read(); export var x = 1; read()`,
+        "b.js": `import { x } from '${from}'; export function read() { console.log(x) } read()`,
+      },
+      run: { stdout: "undefined\nundefined\n1" },
+    });
+  }
+  itBundled("extra/VarInitializerStaysBehindCallOfImporter", {
+    files: {
+      "in.js": `import('./b')`,
+      "a.js": `import { read } from './b'; read(); export var x = 1; read()`,
+      "b.js": `import { x } from './a'; export function read() { console.log(x) }`,
+    },
+    run: { stdout: "undefined\n1" },
+  });
+  itBundled("extra/VarInitializerStaysInCycleThatLazyFileEnters", {
+    files: {
+      "in.js": `import './routes'; import './a'`,
+      "routes.js": `globalThis.load = () => import('./page')`,
+      "page.js": `import './b'`,
+      "a.js": `import './b'; export var x = 1`,
+      "b.js": `import { x } from './a'; console.log(x)`,
+    },
+    run: { stdout: "undefined" },
+  });
+  itBundled("extra/VarConstantLeavesWrapperBesideCycle", {
+    files: {
+      "in.js": `import('./app')`,
+      "app.js": `import './logger'; import { at } from './ring'; console.log(at(5))`,
+      "logger.js": `import './app'`,
+      "ring.js": `var table = Array.of(1, 2); var MASK = 1; export function at(i) { return table[i & MASK] }`,
+    },
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain("var table, MASK = 1;");
+    },
+    run: { stdout: "2" },
+  });
+  // Engines do not treat a variable that a closure assigns as a constant
+  itBundled("extra/VarConstantLeavesWrapper", {
+    files: {
+      "in.js": `import { wrap } from 'pkg'; console.log(wrap(5)); globalThis.load = () => import('pkg/ring')`,
+      "node_modules/pkg/package.json": `{ "sideEffects": false }`,
+      "node_modules/pkg/index.js": `export * from './ring'`,
+      "node_modules/pkg/ring.js": `export var table = Array.of(); var MASK = 3; export var wrap = i => i & MASK`,
+    },
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain("var table, MASK = 3, wrap = ");
+    },
+    run: { stdout: "1" },
   });
   itBundled(`extra/ForLoopInitializerHoisting3`, {
     files: {

@@ -217,7 +217,7 @@ impl Performance {
         buffer.borrow_mut().add(Rc::clone(&entry));
         let mut is_observed = false;
         for (_, it) in self.observers.borrow().iter() {
-            is_observed |= it.observer.queue_if_observed(&entry);
+            is_observed |= it.observer.queue_if_observed(heap, &entry);
         }
         if is_observed && !self.is_delivery_queued.replace(true) {
             let vm = VirtualMachine::get();
@@ -277,7 +277,10 @@ impl Performance {
             }
             (0..)
                 .map_while(|index| observers.get(index)?.as_wrapper())
-                .try_for_each(|it| PerformanceObserver::deliver(it, cx))
+                .try_for_each(|it: observer::Object<'a>| {
+                    let stores = PerformanceObserver::take_stores(it, &cx.heap);
+                    cx.with_async_context(stores, |cx| PerformanceObserver::deliver(it, cx))
+                })
         })
     }
 

@@ -76,6 +76,7 @@ impl BuildCommand {
             super::compile_command::configure_library(ctx);
         }
 
+        let mut globstar = bun_glob::walk::Globstar::StopsAtSymlinks;
         if ctx.bundler_options.compile && ctx.bundler_options.aot.is_some() {
             if !(user_requested_browser_target
                 && has_only_html_entry_points(&ctx.args.entry_points))
@@ -83,6 +84,7 @@ impl BuildCommand {
                 return super::compile_command::CompileCommand::exec(ctx);
             }
             ctx.bundler_options.aot = None;
+            globstar = bun_glob::walk::Globstar::FollowsSymlinks;
         }
 
         let compile_target = &ctx.bundler_options.compile_target;
@@ -136,9 +138,12 @@ impl BuildCommand {
         {
             this_transpiler.options.add_threads_condition();
         }
-        this_transpiler.options.entry_points =
-            bun_bundler::entry_point_globs::expand(&this_transpiler.options.entry_points, None)
-                .into();
+        this_transpiler.options.entry_points = bun_bundler::entry_point_globs::expand(
+            &this_transpiler.options.entry_points,
+            None,
+            globstar,
+        )
+        .into();
         bun_core::asan::register_root_region(
             std::ptr::from_ref::<transpiler::Transpiler>(this_transpiler).cast(),
             core::mem::size_of::<transpiler::Transpiler>(),
@@ -558,7 +563,11 @@ impl BuildCommand {
                     break 'brk2 &ctx.bundler_options.root_dir;
                 }
 
-                options::default_root_dir(&this_transpiler.options.entry_points)
+                let entry_points = &this_transpiler.options.entry_points;
+                match ctx.bundler_options.library {
+                    true => options::default_root_dir_of_library(entry_points),
+                    false => options::default_root_dir(entry_points),
+                }
             };
 
             // `bun_sys::Dir` is the owning RAII
@@ -896,7 +905,6 @@ impl BuildCommand {
             };
 
             let mut max_path_len: usize = 0;
-            let mut size_padding: usize = 0;
 
             let is_narrow = summary_ignores_dot_slash(output_files);
 
@@ -904,10 +912,6 @@ impl BuildCommand {
                 let padding = 2 + usize::from(f.dest_path.starts_with(b"./") && !is_narrow);
                 max_path_len =
                     max_path_len.max(strings::trim_prefix(&f.dest_path, b"./").len() + padding);
-                size_padding = size_padding.max(bun_fmt::count(format_args!(
-                    "{}",
-                    bun_fmt::size(f.size, Default::default())
-                )));
             }
 
             if ctx.bundler_options.compile {
@@ -1172,12 +1176,10 @@ impl BuildCommand {
                 Output::flush();
             }
 
-            for f in output_files.iter() {
-                size_padding = size_padding.max(bun_fmt::count(format_args!(
-                    "{}",
-                    bun_fmt::size(f.size, Default::default())
-                )));
-            }
+            let sizes: Vec<_> = (output_files.iter())
+                .map(|f| bun_fmt::size(f.size, Default::default()).to_string())
+                .collect();
+            let size_padding = sizes.iter().map(|size| size.len()).max().unwrap_or(0);
 
             if let Err(err) =
                 bun_bundler::output_file::buffer_overwritten_sources(output_files, root_dir.fd)
@@ -1186,7 +1188,7 @@ impl BuildCommand {
                 exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
             }
 
-            for f in output_files.iter() {
+            for (f, size) in output_files.iter().zip(&sizes) {
                 use bun_io::Write as _;
 
                 if let Err(err) = f.write_to_disk(root_dir.fd) {
@@ -1251,15 +1253,8 @@ impl BuildCommand {
                 }
 
                 writer.splat_byte_all(b' ', padding_count)?;
-                write!(writer, "{}  ", bun_fmt::size(f.size, Default::default()));
-                writer.splat_byte_all(
-                    b' ',
-                    size_padding
-                        - bun_fmt::count(format_args!(
-                            "{}",
-                            bun_fmt::size(f.size, Default::default())
-                        )),
-                )?;
+                writer.write_all(size.as_bytes());
+                writer.splat_byte_all(b' ', size_padding - size.len() + 2)?;
 
                 if Output::enable_ansi_colors_stdout() {
                     writer.write_all(b"\x1b[2m");

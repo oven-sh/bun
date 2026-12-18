@@ -39,54 +39,8 @@ pub(crate) struct CodeBeside<'a> {
     pub read_file: &'a dyn Fn(&[u8]) -> Option<Vec<u8>>,
     /// Reads a file that the code names by its whole path, which may lie anywhere.
     pub read_file_at_whole_path: &'a dyn Fn(&[u8]) -> Option<Vec<u8>>,
-    /// Is told of each file that a compiled text comes from.
-    pub note_source_of_text: Option<&'a dyn Fn(&[u8])>,
-}
-
-/// The files that the texts come out of, each with the calls that they are passed to. `found` says how often the evaluator
-/// comes by each text: where several files give the same one, it comes by it less often without any of them.
-fn find_sources_of_texts<'s>(
-    hir: &File<'s>,
-    atoms: &Interner<'s>,
-    beside: &CodeBeside<'_>,
-    calls: &[EvaluatingCall],
-    (first_call, text_allowance): (CallId, usize),
-    read: &[Rc<[u8]>],
-    found: &FxHashMap<FoundText, u32>,
-) -> Vec<(Rc<[u8]>, Vec<CallId>)> {
-    let find_without = |withheld: FxHashSet<Rc<[u8]>>| {
-        let mut evaluator = Evaluator::new(hir, atoms, beside, calls, first_call, text_allowance);
-        evaluator.withheld = withheld;
-        evaluator.find_texts(calls);
-        evaluator.times_found
-    };
-    let times = |found: &FxHashMap<FoundText, u32>, text: &FoundText| {
-        found.get(text).copied().unwrap_or_default()
-    };
-    let mut sources: Vec<(Rc<[u8]>, FxHashSet<&FoundText>)> = Vec::new();
-    for source in read {
-        let left = find_without(FxHashSet::from_iter([Rc::clone(source)]));
-        let texts = found
-            .keys()
-            .filter(|text| times(&left, text) < found[*text]);
-        sources.push((Rc::clone(source), texts.collect()));
-    }
-    // A program that keeps what it made under its text makes it out of whichever file comes first.
-    let is_explained = |text: &&FoundText| sources.iter().any(|it| it.1.contains(text));
-    let unexplained: Vec<&FoundText> = found.keys().filter(|it| !is_explained(it)).collect();
-    if !unexplained.is_empty() && read.len() > 1 {
-        let without_any = find_without(read.iter().cloned().collect());
-        for (source, texts) in &mut sources {
-            let others = read.iter().filter(|it| *it != source);
-            let with_one = find_without(others.cloned().collect());
-            let added = unexplained.iter().copied();
-            texts.extend(added.filter(|it| times(&with_one, it) > times(&without_any, it)));
-        }
-    }
-    let sources = sources.into_iter();
-    let with_calls =
-        sources.map(|(source, texts)| (source, texts.into_iter().map(|it| it.0).collect()));
-    with_calls.collect()
+    /// Is told of each file that is read. What it holds may decide which texts are compiled, or that one isn't.
+    pub note_file_read: Option<&'a dyn Fn(&[u8])>,
 }
 
 type FoundText = (CallId, Vec<Rc<[u8]>>);
@@ -492,15 +446,6 @@ pub(crate) fn write_known_evaluations<'s>(
         let next_call = CallId(hir.calls.len() as u32);
         let mut evaluator = Evaluator::new(hir, atoms, beside, &calls, first_call, text_allowance);
         let (found, left) = evaluator.find_texts(&calls);
-        let sources = match beside.note_source_of_text {
-            Some(_) if !found.is_empty() => {
-                let read = evaluator.list_files_read();
-                let limits = (first_call, text_allowance);
-                let times = &evaluator.times_found;
-                find_sources_of_texts(hir, atoms, beside, &calls, limits, &read, times)
-            }
-            _ => Vec::new(),
-        };
         let mut unknown = evaluator.into_unknown_imports();
         unknown.extend(hir.unknown_imports_of_texts.iter().copied());
         hir.unknown_imports_of_texts = ArenaFew::from_iter_in(unknown.into_iter(), arena);
@@ -508,14 +453,6 @@ pub(crate) fn write_known_evaluations<'s>(
             return change;
         }
         change = TreeChange::Changed;
-        if let Some(note) = beside.note_source_of_text {
-            for (source, calls) in sources {
-                let mut compiled = hir.known_evaluations.iter();
-                if compiled.any(|it| calls.contains(&it.call)) {
-                    note(&source);
-                }
-            }
-        }
         (first_call, text_allowance) = (next_call, left);
     }
     change

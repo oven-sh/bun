@@ -6249,7 +6249,9 @@ describe.concurrent("a chain of unused import aliases takes linear time", () => 
   }
 
   async function timeOfBuild(line, step, flags) {
-    using dir = tempDir("import-aliases", { "entry.ts": Array.from({ length }, (_, i) => line(i, step)).join("\n") });
+    // Without "export {}" the file is a script, where tsc keeps every alias.
+    const source = Array.from({ length }, (_, i) => line(i, step)).join("\n") + "\nexport {};";
+    using dir = tempDir("import-aliases", { "entry.ts": source });
     await using proc = Bun.spawn({
       cmd: [bunExe(), "build", ...flags, "entry.ts"],
       env: bunEnv,

@@ -4562,6 +4562,82 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
       );
     });
 
+    test("with the default export of a CommonJS module that hands on another", async () => {
+      const uses = 'import { create } from "./uses-index"; test("uses it", () => void create());';
+      await expectFixturesToPass(
+        {
+          "impl.cjs":
+            "Object.defineProperty(exports, '__esModule', { value: true }); exports.default = () => 'real'; exports.create = exports.default;",
+          "index.cjs": "module.exports = require('./impl.cjs');",
+          "uses-index.ts": "import { create as it } from './index.cjs'; export const create = () => it();",
+          "1.test.ts": `${api} ${uses}`,
+          "2.test.ts": `
+            ${api}
+            mock.module("./impl.cjs", () => ({ create: () => "mock" }));
+            test("mocks", async () => expect((await import("./uses-index")).create()).toBe("mock"));
+          `,
+          "3.test.ts": `
+            ${api}
+            import { create } from "./uses-index";
+            test("has both exports", async () => {
+              expect([create(), (await import("./index.cjs")).default()]).toEqual(["real", "real"]);
+            });
+          `,
+        },
+        3,
+      );
+    });
+
+    test("with one copy of what they import after jest.resetModules()", async () => {
+      const uses = `
+        ${api}
+        import { add } from "./adds";
+        import { has } from "./reads";
+        test("shares the set", () => (add("it"), expect(has("it")).toBe(true)));
+      `;
+      await expectFixturesToPass(
+        {
+          "set.ts": "export const set = new Set<string>();",
+          "dep.ts": "export const dep = () => 'real';",
+          "adds.ts": "import { set } from './set'; export const add = (it: string) => set.add(it);",
+          "reads.ts":
+            "import { set } from './set'; import { dep } from './dep'; export const has = (it: string) => set.has(it) && dep() === 'real';",
+          "1.test.ts": uses,
+          "2.test.ts": `
+            import { jest, mock, test } from "bun:test";
+            test("resets", async () => {
+              mock.module("./dep", () => ({ dep: () => "mock" }));
+              jest.resetModules();
+              (await import("./adds")).add("other");
+            });
+          `,
+          "3.test.ts": uses,
+        },
+        3,
+      );
+    });
+
+    test("linked to the mock of a preload again", async () => {
+      const file = (value: string, before = "") => `
+        ${api}
+        import { callDep } from "./uses-dep";
+        ${before}
+        test("calls it", () => expect(callDep()).toBe("${value}"));
+      `;
+      await expectFixturesToPass(
+        {
+          "dep.ts": "export const dep = () => 'real';",
+          "uses-dep.ts": "import { dep } from './dep'; export const callDep = () => dep();",
+          "preload.ts": "import { mock } from 'bun:test'; mock.module('./dep', () => ({ dep: () => 'preload' }));",
+          "1.test.ts": file("preload"),
+          "2.test.ts": file("mock", 'mock.module("./dep", () => ({ dep: () => "mock" }));'),
+          "3.test.ts": file("preload"),
+        },
+        3,
+        ["--preload", "./preload.ts"],
+      );
+    });
+
     test("with a module that a preload loaded below it", async () => {
       const under = (value: string) => `
         import { expect, mock, test } from "bun:test";

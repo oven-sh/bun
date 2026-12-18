@@ -135,3 +135,10 @@ builder.onLoad({ filter: /a/ }, () => ({ contents: "", warnings: diagnostics }))
 declare const loadResult: Bun.OnLoadResultSourceCode;
 loadResult.warnings?.push({ text: "a" });
 builder.resolve("a", { kind: "entry-point" }).then(({ errors }) => errors.map(error => error.text));
+
+declare const resolveResult: Bun.OnResolveResult;
+resolveResult satisfies { path?: string; errors?: { text?: string }[]; warnings?: { text?: string }[] };
+const resolveWithWarning: Bun.OnResolveCallback = ({ path }) => ({ path, warnings: ["a"] });
+builder.onResolve({ filter: /a/ }, resolveWithWarning).onResolve({ filter: /b/ }, () => ({ warnings: ["a"] }));
+// @ts-expect-error
+builder.onResolve({ filter: /a/ }, () => ({ errors: [{ text: 1 }] }));

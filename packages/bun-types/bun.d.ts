@@ -7463,6 +7463,9 @@ declare module "bun" {
   }
 
   interface OnResolveResult extends PluginMessages {
+    // `any` accepts strings and is still assignable to the messages of esbuild, which does not.
+    errors?: any[];
+    warnings?: any[];
     /**
      * The destination of the import
      *
@@ -7609,7 +7612,10 @@ declare module "bun" {
      *
      * @returns `this` for method chaining
      */
-    onResolve(constraints: PluginConstraints, callback: OnResolveCallback<Partial<OnResolveResult>>): this;
+    onResolve(
+      constraints: PluginConstraints,
+      callback: OnResolveCallback<Partial<Omit<OnResolveResult, keyof PluginMessages>> & PluginMessages>,
+    ): this;
     /**
      * Resolve a path as the build would: with the `onResolve` callbacks, then
      * with the bundler's resolver. Only in the bundler, and only while an

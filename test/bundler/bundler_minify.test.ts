@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, normalizeBunSnapshot, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  isASAN,
+  isDebug,
+  normalizeBunSnapshot,
+  runCommandMaxRSS,
+  tempDir,
+  withoutAsanQuarantine,
+} from "harness";
 import mangleCases from "./esbuild/mangle-cases";
 import { itBundled, itMinified, type BundlerTestInput } from "./expectBundled";
 
@@ -1489,6 +1498,13 @@ describe("bundler", () => {
     minifySyntax: true,
     minifyWhitespace: true,
   });
+  itBundled("minify/InlineLongArraySpread", {
+    files: { "/entry.js": `console.log([...[${Buffer.alloc(2 * 65_000, "0,")}], 1].length)` },
+    minifySyntax: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").includes("...")).toBe(false);
+    },
+  });
   itBundled("minify/ForAndWhileLoopsWithMissingBlock", {
     files: {
       "/entry.js": /* js */ `
@@ -2744,6 +2760,19 @@ describe("bundler", () => {
     },
   });
 
+  itMinified("minify/CallWithFoldedKeyKeepsReExportedNamespace", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import { handlers } from "./index.js";
+        enum Action { Create = "create" }
+        console.log(handlers[Action.Create](), handlers["cre" + "ate"]\`\`);
+      `,
+      "/index.js": `export * as handlers from "./handlers.js"`,
+      "/handlers.js": `export function create() { return this.base; } export const base = "ok"`,
+    },
+    run: { stdout: "ok ok" },
+  });
+
   itMinified("minify/IndirectCallsAreNotMethodCalls", {
     files: {
       "/entry.js": /* js */ `
@@ -2810,6 +2839,27 @@ describe("bundler", () => {
     treeShaking: false,
     run: { stdout: "2 3" },
   });
+
+  for (const bundling of [true, false]) {
+    itBundled(`minify/InOperatorMovedIntoForInitializer${bundling ? "" : "NoBundle"}`, {
+      files: {
+        "/entry.js": /* js */ `
+          function empty() {}
+          console.log([
+            (o, a) => { empty(a = () => { if ("x" in o) throw 0; return 0; }, 0); while (o.y) o.y--; return a(); },
+            (o, a) => { a = () => { if ("x" in o) throw 0; return 1; }; while (o.y) o.y--; return a(); },
+            o => { var f = (a = "x" in o) => a; for (var i = 0; i < 1; i++); return f(); },
+            (o, a) => { ({ a = "x" in o } = o); while (o.y) o.y--; return a; },
+            o => { [o["x" in o]] = [2]; while (o.y) o.y--; return o.false; },
+            o => { var { a = "x" in o, ["x" in o]: b } = o; while (o.y) o.y--; return a; },
+          ].map(f => f({})).join());
+        `,
+      },
+      bundling,
+      minifyRestructure: true,
+      run: { stdout: "0,1,false,false,2,false" },
+    });
+  }
 
   itMinified("minify/FieldsAfterSuperAfterEarlyReturn", {
     files: {
@@ -3187,6 +3237,21 @@ describe("bundler", () => {
     },
     target: "bun",
     dce: true,
+  });
+
+  itBundled("minify/UnaryOperatorIsFoldedAfterInlining", {
+    files: {
+      "/entry.js": /* js */ `
+        export function a(x) { let v = !!x.y; return !v; }
+        export function b() { let v = "abc"; return !v; }
+        export function c() { let v = 1; return ~v; }
+        export function d() { let v = require; return typeof v; }
+      `,
+    },
+    minifySyntax: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").match(/(?<=return ).*(?=;)/g)).toEqual(["!x.y", "!1", "-2", '"function"']);
+    },
   });
 
   itMinified("minify/OptionalCallDoesNotJoinChains", {
@@ -3744,6 +3809,60 @@ test("runtime transpiler does not collapse single-return arrow bodies", async ()
   expect(noArgs).toContain("return 42");
   expect(stderr).toBe("");
   expect(exitCode).toBe(0);
+});
+
+describe.concurrent("generated code", () => {
+  const repeat = (count: number, text: string) => Buffer.alloc(count * text.length, text).toString();
+  async function timeOfBuild(code: string, ...flags: string[]) {
+    using dir = tempDir("generated-code", { "entry.ts": code });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--minify", ...flags, "entry.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+    });
+    expect(await proc.exited).toBe(0);
+    // Windows counts in ticks of 15.6 ms.
+    return Number(proc.resourceUsage()!.cpuTime.total) + 15_600;
+  }
+
+  async function maxRSSOfBuild(code: string) {
+    using dir = tempDir("generated-code", { "entry.ts": code });
+    const { stderr, exitCode, maxRSS } = await runCommandMaxRSS({
+      cmd: [bunExe(), "build", "--minify", "entry.ts", "--outfile=out.js"],
+      cwd: String(dir),
+      env: withoutAsanQuarantine(bunEnv),
+    });
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return maxRSS;
+  }
+
+  test("an unused object is not copied for each comma around it", async () => {
+    const object = `{ ...a, ${repeat(40_000, "b: c,")} }`;
+    const nested = (depth: number) => repeat(depth, "a && (") + object + repeat(depth, ", f())");
+    const [few, many] = await Promise.all([maxRSSOfBuild(nested(1)), maxRSSOfBuild(nested(100))]);
+    // The copies would take 560 MB.
+    expect(many - few).toBeLessThan(isASAN ? 300e6 : 150e6);
+  });
+
+  test("a comma is not copied for each negation around it", async () => {
+    const nested = (op: string) => repeat(200, `x = ${repeat(300, op + "(a,")}b${repeat(300, ")")};`);
+    const [not, minus] = await Promise.all([maxRSSOfBuild(nested("!")), maxRSSOfBuild(nested("-"))]);
+    // The copies would take 420 MB.
+    expect(not - minus).toBeLessThan(isASAN ? 250e6 : 150e6);
+  });
+
+  test("a nested condition is not searched for a constant at each level", async () => {
+    const code = repeat(5, `if (${repeat(300, "a && !(")}b${repeat(300, ")")}) f();`);
+    const [plain, restructured] = await Promise.all([timeOfBuild(code), timeOfBuild(code, "--minify-restructure")]);
+    expect(restructured / plain).toBeLessThan(8);
+  });
+
+  test("many calls that can end a script take linear time", async () => {
+    const calls = repeat(isDebug ? 10_000 : 100_000, "{ f() }");
+    const [last, other] = await Promise.all([calls, calls + "f()"].map(it => timeOfBuild(it, "--minify-restructure")));
+    expect(last / other).toBeLessThan(3);
+  });
 });
 
 test("adding imported strings does not copy the sum for each of them", async () => {

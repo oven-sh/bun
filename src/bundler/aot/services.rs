@@ -96,7 +96,7 @@ impl FileFinder {
         options.packages = Packages::Bundle;
         options.external = ExternalModules::default();
         options.preserve_symlinks = transpiler.resolver.opts.preserve_symlinks;
-        // `bun build` adds "development" by itself. A compiled program runs the files that `bun run` runs.
+        // `bun build --development` adds "development" by itself. A compiled program runs the files that `bun run` runs.
         let mut asked_for = transpiler.options.custom_conditions.iter();
         if !asked_for.any(|condition| **condition == *b"development") {
             options.conditions.import.swap_remove(b"development");
@@ -1010,15 +1010,6 @@ impl SourceProvider for BundlerServices {
         let source_path = &*bun_paths::to_native(source_path);
         let files = self.files_for_file_system.lock();
         files.embedded_index.contains(source_path)
-    }
-
-    fn list_files_embedded_implicitly(&self) -> Vec<Vec<u8>> {
-        let files = self.files_for_file_system.lock();
-        let embedded = files.implicitly_embedded.iter();
-        let mut paths: Vec<Vec<u8>> = embedded.map(|it| it.to_vec()).collect();
-        paths.shared_sort();
-        paths.dedup();
-        paths
     }
 
     fn embed_file_implicitly(

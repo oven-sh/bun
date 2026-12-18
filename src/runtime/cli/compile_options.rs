@@ -1167,10 +1167,8 @@ pub(crate) fn parse_build_flags(cmd: Tag, args: &clap::Args<clap::Help>, ctx: Co
         RequestedNodeEnv::Development
     } else if args.flag(b"--production") {
         RequestedNodeEnv::Production
-    } else if cmd == Tag::CompileCommand || settings.aot.is_some() {
-        RequestedNodeEnv::ProductionByDefault
     } else {
-        RequestedNodeEnv::Unspecified
+        RequestedNodeEnv::ProductionByDefault
     };
     options.aot = settings.aot;
     options.trim = settings.trim;

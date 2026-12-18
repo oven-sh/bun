@@ -35,6 +35,7 @@ use bun_sema_driver::host::{from_native, is_below_backslash, is_regular_file, to
 use bun_sort::SharedSort;
 use bun_threading::Guarded;
 use core::ptr::NonNull;
+use std::sync::OnceLock;
 
 pub(crate) struct BuildContext {
     bundle: NonNull<BundleV2<'static>>,
@@ -241,6 +242,7 @@ pub(crate) struct BundlerServices {
     assets: Box<[Vec<u8>]>,
     /// An asset below this folder is embedded under its path from the root, where the code beside it looks for it. Any other is embedded under its name alone.
     assets_root: Vec<u8>,
+    project_directory: OnceLock<Option<Vec<u8>>>,
     names_wanted: NamesWanted,
     names_of_packages: Guarded<NamesOfPackages>,
 }
@@ -284,6 +286,20 @@ const LOCK_FILES: [&[u8]; 6] = [
     b"pnpm-lock.yaml",
     b"yarn.lock",
 ];
+
+/// The project around `directory`: the nearest folder with a lock file, which lies at the root of a workspace, or else with a `package.json`.
+fn find_project_directory(directory: &[u8]) -> Option<Vec<u8>> {
+    let directory = bun_paths::without_trailing_sep(directory);
+    let find_folder_with = |names: &[&[u8]]| {
+        let holds = |folder: &[u8], name: &&[u8]| {
+            let file = in_folder(folder, name);
+            bun_sys::exists_at_type(bun_sys::Fd::cwd(), &file).is_ok()
+        };
+        bun_paths::ancestors(directory).find(|folder| names.iter().any(|it| holds(folder, it)))
+    };
+    let found = find_folder_with(&LOCK_FILES).or_else(|| find_folder_with(&[&b"package.json"[..]]));
+    found.map(<[u8]>::to_vec)
+}
 
 /// `path` is below a folder that is directly below `node_modules`, or below a scope there, and holds a `package.json`. Hidden files, files in hidden folders and lock files don't count.
 fn is_installed_package_file(path: &[u8]) -> bool {
@@ -501,6 +517,7 @@ impl BundlerServices {
             files_for_file_system: Guarded::new(FilesForFileSystem::default()),
             assets: Box::default(),
             assets_root: Vec::new(),
+            project_directory: OnceLock::new(),
             names_wanted,
             names_of_packages: Guarded::new(NamesOfPackages::default()),
         }
@@ -574,6 +591,25 @@ impl BundlerServices {
         is_at_or_below(source_path, &self.assets_root) || is_beside_code()
     }
 
+    /// Whether a path built from `import.meta` in `module_path` can't lead to `source_path`: it goes up at most one folder above the root.
+    fn is_out_of_reach(&self, module_path: &[u8], source_path: &[u8]) -> bool {
+        let root = bun_paths::without_trailing_sep(&self.names_wanted.root_directory);
+        // Almost every file is below the root.
+        !self.names_wanted.runs_in_place
+            && !is_at_or_below(source_path, root)
+            && count_lexical_levels_above(root, source_path) >= 2
+            && count_levels_above(root, module_path) == 0
+    }
+
+    /// Whether `source_path` lies in the project around the working directory, which can reach above the root.
+    fn is_in_project(&self, source_path: &[u8]) -> bool {
+        let project = self.project_directory.get_or_init(|| {
+            let working_directory = crate::bun_fs::FileSystem::get().top_level_dir();
+            find_project_directory(working_directory)
+        });
+        (project.as_ref()).is_some_and(|project| is_at_or_below(source_path, project))
+    }
+
     /// What else the project reads may be private or meant to change, and needs `--asset`. WebAssembly is code.
     fn is_web_assembly_of_project(&self, module_path: &[u8], source_path: &[u8]) -> bool {
         let module = &*bun_paths::to_native(module_path);
@@ -592,7 +628,7 @@ impl BundlerServices {
         let is_around = |asset: &&Vec<u8>| is_at_or_below(source_path, asset);
         let mut around = self.assets.iter().filter(is_around).peekable();
         let is_left_out = match around.peek() {
-            None => self.is_near_code(module_path, source_path),
+            None => self.is_near_code(module_path, source_path) || self.is_in_project(source_path),
             Some(_) => around.all(|asset| is_reached_through_symlink(asset, source_path)),
         };
         is_left_out && matches!(kind(), Ok(bun_sys::ExistsAtType::File))
@@ -993,17 +1029,22 @@ impl SourceProvider for BundlerServices {
     fn is_asset_unreachable(&self, module_path: &[u8], source_path: &[u8]) -> bool {
         let module_path = &*bun_paths::to_native(module_path);
         let source_path = &*bun_paths::to_native(source_path);
-        let root = bun_paths::without_trailing_sep(&self.names_wanted.root_directory);
-        // Almost every file is below the root.
-        if self.names_wanted.runs_in_place || is_at_or_below(source_path, root) {
-            return false;
-        }
         let kind = || bun_sys::exists_at_type(bun_sys::Fd::cwd(), &ZBox::from_bytes(source_path));
         let mut assets = self.assets.iter();
-        assets.any(|asset| is_at_or_below(source_path, asset))
-            && count_lexical_levels_above(root, source_path) >= 2
-            && count_levels_above(root, module_path) == 0
+        self.is_out_of_reach(module_path, source_path)
+            && assets.any(|asset| is_at_or_below(source_path, asset))
             && kind().is_ok()
+    }
+
+    fn find_root_that_reaches(&self, module_path: &[u8], source_path: &[u8]) -> Option<Vec<u8>> {
+        let module_path = &*bun_paths::to_native(module_path);
+        let source_path = &*bun_paths::to_native(source_path);
+        if !self.is_out_of_reach(module_path, source_path) {
+            return None;
+        }
+        let root = bun_paths::without_trailing_sep(&self.names_wanted.root_directory);
+        let folders = [Some(root), bun_paths::dirname(source_path)];
+        bun_paths::common_ancestor(folders.into_iter().flatten()).map(<[u8]>::to_vec)
     }
 
     fn is_embedded_implicitly(&self, source_path: &[u8]) -> bool {
@@ -1095,7 +1136,8 @@ impl SourceProvider for BundlerServices {
         let folder = &*bun_paths::to_native(folder);
         let folder = bun_paths::without_trailing_sep(folder);
         let is_around = |asset: &Vec<u8>| is_at_or_below(folder, asset);
-        if self.assets.iter().any(is_around) || !is_at_or_below(folder, &self.assets_root) {
+        let is_mountable = is_at_or_below(folder, &self.assets_root) || self.is_in_project(folder);
+        if self.assets.iter().any(is_around) || !is_mountable {
             return None;
         }
         list_folder(folder).map(|(files, _)| files)

@@ -264,6 +264,11 @@ pub trait SourceProvider: Sync {
         false
     }
 
+    /// The root directory with which a path built from `import.meta` in `module_path` leads to `source_path`, if it doesn't with the one of this build.
+    fn find_root_that_reaches(&self, _module_path: &[u8], _source_path: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Whether `--asset` embeds the file or folder `source_path` and that path, as written, climbs two or more folders above the root directory while `module_path` lies at or below it. The folder of such a module is `/$bunfs/root` or lies below it, and that has one folder above it.
     fn is_asset_unreachable(&self, _module_path: &[u8], _source_path: &[u8]) -> bool {
         false

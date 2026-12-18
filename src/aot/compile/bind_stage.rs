@@ -374,6 +374,21 @@ fn is_in_left_out_code(files: &Files<'_>, left_out: &LeftOutCode, file: FileId, 
     }
 }
 
+/// What to give `--root` so that a path built from `import.meta` in `module` leads to `path`, if it doesn't now.
+fn find_root_option(
+    provider: &dyn SourceProvider,
+    project_root: &[u8],
+    module: &[u8],
+    path: &[u8],
+) -> Option<Box<[u8]>> {
+    let root = provider.find_root_that_reaches(module, to_native(path))?;
+    let root = compute_display_path(project_root, &root);
+    Some(match root.is_empty() {
+        true => b".".as_slice().into(),
+        false => root,
+    })
+}
+
 /// Without --obfuscate, `__dirname` and `__filename` are paths of the build machine, in an ES module too. Those lead to every
 /// embedded file.
 fn may_name_build_machine_paths(
@@ -936,7 +951,11 @@ fn warn_about_unembedded_reads(
                     let span = Span::of_node(files.hir(file), file, NodeData::Expr(operand));
                     let name = compute_display_path(project_root, to_native(path));
                     let code = Code::EmbeddedFileUnreachable;
-                    diagnostics.add(Some(view), Diagnostic::new(code, Some(span), &[&name]));
+                    let root = find_root_option(provider, project_root, module, path);
+                    let advice = root.map(|root| [b". Build with --root ", &root[..]].concat());
+                    let arguments: [&[u8]; 2] = [&name, &advice.unwrap_or_default()];
+                    let warning = Diagnostic::new(code, Some(span), &arguments);
+                    diagnostics.add(Some(view), warning);
                 }
                 continue;
             }
@@ -958,7 +977,13 @@ fn warn_about_unembedded_reads(
                 Some(link) => {
                     Diagnostic::new(Code::FileBehindAssetSymlink, Some(span), &[&name, link])
                 }
-                None => Diagnostic::new(Code::UnembeddedFileRead, Some(span), &[&name]),
+                None => {
+                    let root = find_root_option(provider, project_root, module, path)
+                        .filter(|_| !may_name_build_machine_paths(files, sources, graph, file));
+                    let root = root.map(|root| [b" --root ", &root[..]].concat());
+                    let arguments: [&[u8]; 2] = [&name, &root.unwrap_or_default()];
+                    Diagnostic::new(Code::UnembeddedFileRead, Some(span), &arguments)
+                }
             };
             match is_not_embedded {
                 true => diagnostics.add(Some(view), warning),
@@ -1021,7 +1046,11 @@ fn warn_about_unembedded_reads(
             for path in paths {
                 let span = Span::of_node(files.hir(file), file, NodeData::Expr(operand));
                 let name = compute_display_path(project_root, to_native(&path));
-                let warning = Diagnostic::new(Code::UnembeddedFileRead, Some(span), &[&name]);
+                let root = find_root_option(provider, project_root, path_of(file), &path)
+                    .filter(|_| !may_name_build_machine_paths(files, sources, graph, file));
+                let root = root.map(|root| [b" --root ", &root[..]].concat());
+                let arguments: [&[u8]; 2] = [&name, &root.unwrap_or_default()];
+                let warning = Diagnostic::new(Code::UnembeddedFileRead, Some(span), &arguments);
                 diagnostics.add(Some(view), warning);
             }
         }

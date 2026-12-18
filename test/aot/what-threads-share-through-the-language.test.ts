@@ -742,3 +742,28 @@ test.concurrent.each([
     console.log(list.length === 2);`);
   expect(result).toMatchObject({ missed: [], run: passed });
 });
+
+test.concurrent("a listener for rejections gets a promise whose resolution has failed", async () => {
+  const result = await analyze(`const list = [];
+    const heard = Promise.withResolvers();
+    process.on("unhandledRejection", (_, promise) => { promise.carried = list; heard.resolve(); });
+    const failed = Promise.resolve(new Thread(() => Thread.restrict({})).join());
+    await heard.promise;
+    const same = Object.getOwnPropertyDescriptor(failed, "carried").value;
+    const thread = new Thread(it => void (it[1] = 1), same); // shared
+    list[0] = 0; // shared
+    thread.join();
+    console.log(list.length === 2);`);
+  expect(result).toMatchObject({ missed: [], run: passed });
+});
+
+test.concurrent("a listener for rejections runs on the thread where a resolution has failed", async () => {
+  const result = await analyze(`const list = [];
+    const restricted = Thread.restrict({});
+    process.on("unhandledRejection", () => { list[1] = 1; }); // shared
+    const thread = new Thread(() => { Promise.resolve(restricted); });
+    list[0] = 0; // shared
+    thread.join();
+    console.log(list.length === 2);`);
+  expect(result).toMatchObject({ missed: [], run: passed });
+});

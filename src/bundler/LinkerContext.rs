@@ -3014,17 +3014,21 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     promise_all_parts,
                 ));
 
+                // A file whose code can all move out of the closure has no such symbol (`needs_wrapper_ref`).
                 let mut symbol_uses = PartSymbolUseMap::default();
-                symbol_uses.put(wrapper_ref, SymbolUse::unscoped(1));
+                let declared = wrapper_ref.to_nullable().map(|ref_| {
+                    symbol_uses.put(ref_, SymbolUse::unscoped(1));
+                    DeclaredSymbol {
+                        ref_,
+                        is_top_level: true,
+                    }
+                });
                 let part_index = self.graph.add_part_to_file(
                     source_index,
                     Part {
                         symbol_uses,
-                        declared_symbols: DeclaredSymbolList::from_slice(&[DeclaredSymbol {
-                            ref_: wrapper_ref,
-                            is_top_level: true,
-                        }])
-                        .expect("unreachable"),
+                        declared_symbols: DeclaredSymbolList::from_slice(declared.as_slice())
+                            .expect("unreachable"),
                         dependencies,
                         ..Default::default()
                     },

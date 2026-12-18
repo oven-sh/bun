@@ -291,6 +291,8 @@ impl Drop for LinkerGraph<'_> {
 //   `LinkerContext::link()` shortens them all with `follow_all()`. In step 5, which is
 //   ahead of that, and in the dev server, which skips `link()`, chains come from the parser
 //   and stay within one file, and tasks that run at the same time work on different files.
+//   The link from `process_html_import_files` leaves its file. It ends at an export of the
+//   runtime, whose own `link` is empty, so there is nothing to shorten and no task writes it.
 // Only the bundle thread allocates from the arena; workers use `worker.arena()`.
 unsafe impl Sync for LinkerGraph<'_> {}
 

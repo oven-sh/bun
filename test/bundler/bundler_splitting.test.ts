@@ -1723,7 +1723,7 @@ describe("bundler", () => {
     ],
   });
 
-  // In the order of a.js, the require() in x.js puts y.js behind the call of s, which reads w, and ahead of the second s.
+  // In the order of a.js, the require() in x.js puts y.js behind the call of s, which reads w, and ahead of the other s.
   itBundled("splitting/SharedChunkOwnerWithRequireBetweenDeclarations", {
     files: {
       "/a.js": `import "./g.js"; console.log("a");`,
@@ -1740,6 +1740,7 @@ describe("bundler", () => {
         console.log("x reads", s());
         console.log(require("./e.js").e);
         var s = () => 0;
+        var s = () => 1;
       `,
     },
     entryPoints: ["/a.js", "/b.js"],

@@ -1002,16 +1002,15 @@ impl Dependency {
         symbol: Ref,
         declaring_parts: &[u32],
     ) -> Option<Dependency> {
+        let target = match *declaring_parts {
+            [] => return None,
+            [part_index] => DependencyTarget::Part(part_index),
+            _ => DependencyTarget::Symbol(symbol.inner_index()),
+        };
+        debug_assert!(symbol.is_symbol() && symbol.source_index() == source_index);
         Some(Dependency {
             source_index: Index(source_index),
-            target: match *declaring_parts {
-                [] => return None,
-                [part_index] => DependencyTarget::Part(part_index),
-                _ => {
-                    debug_assert!(symbol.is_symbol() && symbol.source_index() == source_index);
-                    DependencyTarget::Symbol(symbol.inner_index())
-                }
-            },
+            target,
         })
     }
 }

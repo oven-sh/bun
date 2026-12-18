@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, runCommandMaxRSS, tempDir, withoutAsanQuarantine } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/commands";
@@ -168,70 +168,123 @@ describe("bundler", () => {
       run: { stdout: `last ${count - 1}` },
     });
   }
-  // Such a file declares and uses no symbol in the place of the wrapper's, which is not a use of the runtime.
-  itBundled("edgecase/WrappedFileWithoutWrapperKeepsNoHelper", {
-    files: {
-      "/entry.js": `console.log(require("./esm.js").a);`,
-      "/esm.js": `export const a = 1;`,
-    },
-    onAfterBundle(api) {
-      const code = api.readFile("/out.js");
-      const declared = [...code.matchAll(/^(?:var|function) (__\w+)/gm)].map(match => match[1]);
-      expect(declared.filter(name => code.split(name).length < 3)).toEqual([]);
-    },
-    run: { stdout: "1" },
-  });
-  // A dependency of each use on each declaration takes over 100 MiB. The same code with a name per statement has none.
-  test.concurrent.each<{ name: string; statements: (a: string) => string[]; type: string; isImported?: true }>([
+  // Nothing in these files has to wait for a call, so they get no wrapper. They have more parts than the runtime.
+  for (const minify of [false, true]) {
+    const constants = Array.from({ length: 200 }, (_, i) => `export var e${i} = ${i};`).join("\n");
+    itBundled(`edgecase/WrappedFileWithoutWrapper${minify ? "Minified" : ""}`, {
+      files: {
+        "/entry.js": /* js */ `
+          console.log(require("./few.js").a, require("./required.js").e199, require("./barrel.js").read());
+          import("./imported.js").then(ns => console.log(Object.keys(ns).length));
+        `,
+        "/barrel.js": /* js */ `
+          import { ns } from "./star.js";
+          export function read() { return ns.e198; }
+        `,
+        "/star.js": `export * as ns from "./member.js";`,
+        "/few.js": `export var a = 1;`,
+        "/required.js": constants,
+        "/imported.js": constants,
+        "/member.js": constants,
+      },
+      minifyIdentifiers: minify,
+      minifySyntax: minify,
+      onAfterBundle(api) {
+        const code = api.readFile("/out.js");
+        expect(code).not.toMatch(/init_(few|required|imported|member)\b/);
+        const helpers = [...code.matchAll(/^(?:var|function) (__\w+)/gm)].map(match => match[1]);
+        expect(helpers.filter(name => code.split(name).length < 3)).toEqual([]);
+      },
+      run: { stdout: "1 199 198\n200" },
+    });
+  }
+  // The output is the same either way, so only the time shows it. The yardstick has each line in a function of its own.
+  // Serial, so that both builds of a case get the same share of the cores.
+  type Lines = (line: string) => string;
+  const loop = "for (var a = 0; a < 1; a++) f(a);";
+  test.serial.each<{ name: string; files: (lines: Lines) => Record<string, string>; flags?: string[]; type?: string }>([
+    { name: "for", files: lines => ({ "entry.js": lines(loop) }) },
+    { name: "block", files: lines => ({ "entry.js": lines("{ var a = 1; f(a) }") }) },
+    { name: "if", files: lines => ({ "entry.js": lines("if (f()) { var a }") }), type: "undefined" },
+    { name: "try", files: lines => ({ "entry.js": lines("try { var a = f() } catch (e) {}") }) },
     {
-      name: "nested",
-      statements: a => [
-        `for (var ${a} = 0; ${a} < 1; ${a}++) f(${a});`,
-        `{ var ${a} = 1; f(${a}) }`,
-        `if (f()) { var ${a} }`,
-        `try { var ${a} = f() } catch (e) {}`,
-        `{ function ${a}() {} f() }`,
-      ],
+      name: "function in a block",
+      files: lines => ({ "entry.js": lines("{ function a() {} } f();") }),
       type: "function",
     },
-    { name: "top level", statements: a => [`var ${a} = 1; f(${a});`], type: "number" },
-    { name: "named import", statements: a => [`f(${a});`], type: "number", isImported: true },
-    { name: "namespace member", statements: a => [`f(ns.${a});`], type: "number", isImported: true },
-  ])("edgecase/VarDeclaredManyTimes/Memory/$name", async ({ statements, type, isImported }) => {
-    const count = 4000;
-    const files = (names: string[]) => {
-      const unique = [...new Set(names)].join();
-      return {
-        "entry.js": [
-          isImported ? `import { ${unique} } from "./lib.js"; import { ns } from "./barrel.js";` : "",
-          `var calls = 0; function f() { return ++calls; }`,
-          ...names.map((a, i) => statements(a)[i % statements(a).length]),
-          `console.log(calls, typeof ${names[0]});`,
-        ].join("\n"),
+    { name: "top level", files: lines => ({ "entry.js": lines("var a = 1; f(a);") }) },
+    {
+      name: "parameter of the same name",
+      files: lines => ({ "entry.js": lines("for (var a = 0; a < 1; a++) f(function (a) { return a; });") }),
+    },
+    {
+      name: "class field",
+      files: lines => ({ "entry.js": lines("{ var a = 1; f(class { b = a }, function (a) { return a; }) }") }),
+    },
+    { name: "enum", files: lines => ({ "entry.ts": lines("enum a {} f(a);") }), type: "object" },
+    {
+      name: "named import",
+      files: lines => ({
+        "entry.js": `import { a } from "./lib.js"; ${lines("f(a);")}`,
+        "lib.js": `export var a; ${lines("var a = 1;")}`,
+      }),
+    },
+    {
+      name: "namespace member",
+      files: lines => ({
+        "entry.js": `import { ns } from "./barrel.js"; var a = 1; ${lines("f(ns.a);")}`,
         "barrel.js": `export * as ns from "./lib.js";`,
-        "lib.js": `${names.map(a => `var ${a} = 1;`).join("\n")} export { ${unique} };`,
-      };
+        "lib.js": `export var a; ${lines("var a = 1;")}`,
+      }),
+    },
+    {
+      name: "wrapped ES module",
+      files: lines => ({
+        "entry.js": `var { a } = require("./lib.js");`,
+        // Whether the value of `last` moves out of the wrapper depends on what the code in front of it uses.
+        "lib.js": `export var a; ${lines("var a = f(a), a = +a;")} var last = 1; f.last = last;`,
+      }),
+    },
+    {
+      name: "import cycle in a shared chunk",
+      files: lines => ({
+        "entry.js": `import { a } from "./x.js";`,
+        "other.js": `import "./y.js";`,
+        "x.js": `import "./y.js"; export var a; ${lines("var a = 1;")}`,
+        "y.js": `import { a } from "./x.js"; ${lines("f(a);")}`,
+      }),
+      flags: ["other.js", "--splitting", "--format=esm", "--entry-naming=[name].mjs", "--chunk-naming=[hash].mjs"],
+    },
+  ])("edgecase/VarDeclaredManyTimes/Time/$name", async ({ files, flags, type = "number" }) => {
+    const count = isDebug ? 2_500 : isASAN ? 5_000 : 10_000;
+    const between = (open: string, close: string) => {
+      const all = files(line => Buffer.alloc(count * (open + line + close).length, open + line + close).toString());
+      const [entry] = Object.keys(all);
+      return { ...all, [entry]: all[entry] + `console.log(calls, typeof a);` };
     };
     using dir = tempDir("var-declared-many-times", {
-      same: files(Array.from({ length: count }, () => "a")),
-      distinct: files(Array.from({ length: count }, (_, i) => `a${i}`)),
+      topLevel: between("", "\n"),
+      inFunctions: between("(function () {", "})();\n"),
     });
-    const [same, distinct] = await Promise.all(
-      ["same", "distinct"].map(async folder => {
-        const { stderr, exitCode, maxRSS } = await runCommandMaxRSS({
-          cmd: [bunExe(), "build", "entry.js", "--outfile=out.cjs", "--format=cjs"],
-          cwd: join(String(dir), folder),
-          env: withoutAsanQuarantine(bunEnv),
-        });
-        expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
-        return maxRSS;
-      }),
-    );
-
-    await using run = Bun.spawn({ cmd: [bunExe(), "same/out.cjs"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
-    const [stdout, stderr, exitCode] = await Promise.all([run.stdout.text(), run.stderr.text(), run.exited]);
-    expect({ stdout, stderr, exitCode }).toEqual({ stdout: `${count} ${type}\n`, stderr: "", exitCode: 0 });
-    expect(same - distinct).toBeLessThan(64 * 1024 * 1024);
+    const run = async (cwd: string, ...cmd: string[]) => {
+      await using proc = Bun.spawn({ cmd, cwd: join(String(dir), cwd), env: bunEnv, stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      return { stdout, cpuTime: Number(proc.resourceUsage()!.cpuTime.total) };
+    };
+    const build = [
+      bunExe(),
+      "build",
+      Object.keys(files(String))[0],
+      "--outdir=out",
+      "--banner=globalThis.calls ??= 0; globalThis.f = () => ++calls;",
+      ...(flags ?? ["--format=cjs", "--entry-naming=[name].cjs"]),
+    ];
+    const [topLevel, inFunctions] = await Promise.all([run("topLevel", ...build), run("inFunctions", ...build)]);
+    const { stdout } = await run("topLevel", bunExe(), flags ? "out/entry.mjs" : "out/entry.cjs");
+    expect(stdout).toBe(`${count} ${type}\n`);
+    const clockTicks = 50_000;
+    expect(topLevel.cpuTime).toBeLessThan(inFunctions.cpuTime * 2 + clockTicks);
   });
   for (const format of ["esm", "cjs", "iife"] as const) {
     itBundled(`edgecase/FunctionInSwitch/${format}`, {
@@ -3839,6 +3892,25 @@ describe("bundler", () => {
     run: {
       stdout: `["T2","T",["local","parsed"],["inner","dep"],["inner","T"],["local","cjs"],["local","parsed"],"dep","dep","arg"]`,
     },
+  });
+  // The field moves into the constructor, which comes behind the body of the inner class.
+  itBundled("identifiers/NestedBindingRenamedBehindClassInField", {
+    files: {
+      "/entry.ts": /* ts */ `
+        function dec(target: unknown, key?: unknown) {}
+        var value = "outer";
+        class Outer {
+          @dec prop = value;
+          @dec inner = class { prop = value; };
+          constructor(value: string) { this.arg = value; }
+          arg: string;
+        }
+        const it = new Outer("arg");
+        console.log(it.prop, new it.inner().prop, it.arg);
+      `,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
+    },
+    run: { stdout: "outer outer arg" },
   });
   // References that print under a name owned by an enclosing scope even
   // though the symbol is declared beside the reference: imports inside a

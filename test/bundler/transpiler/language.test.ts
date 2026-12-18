@@ -220,6 +220,14 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     output: "2 function 2function 2 function function 2 function object 2 3 3 2function",
     runs: ["run"],
   },
+  "a const enum of an earlier case": {
+    file: "entry.ts",
+    code: `
+      const level = Number("7");
+      switch (true) { case level === 0: const enum E { A = 7 } break; case level === E.A: console.log("seven"); }
+      switch (1) { case 1: enum F { A } break; case 2: require("missing"); }`,
+    output: "seven",
+  },
   "a function that gets no name": {
     code: `
       var a = (0, function () {}), { b = (0, () => {}) } = {}, c, d = { e: (0, class {}) }, f = true ? (0, () => {}) : 1, g;
@@ -244,6 +252,21 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       const o = { f() { return this === o; } };
       console.log((0, o.f)\`\`, (true ? o.f : 0)\`\`, (null ?? o.f)\`\`, (false || o.f)\`\`, (true && o.f)\`\`, o.f\`\`);`,
     output: "false false false false false true",
+  },
+  "an indirect call of charCodeAt": {
+    code: `try { console.log((0, "abc".charCodeAt)(1)); } catch (e) { console.log(e.name); }`,
+    output: "TypeError",
+  },
+  "a template tag that is the last of a list, in the default of a parameter": {
+    code: `
+      "use strict";
+      const o = { f() { return this === o; } };
+      const tag = value => (a = (0, value.f)\`\`, { b = (0, value.f)\`\` } = {}, c = value.f\`\`) => [a, b, c].join();
+      class Class {
+        static property = (0, o.f)\`\`;
+      }
+      console.log(tag(o)(), Class.property);`,
+    output: "false,false,true false",
   },
   "the length of a constant string": {
     code: `
@@ -303,6 +326,20 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       Promise.resolve().then(() => log.push("first")).then(() => log.push("second")).then(() => {}).then(() => console.log(log.join()));`,
     output: "2,first,0,1,second",
   },
+  "a loop with a pattern after a return": {
+    code: `
+      function f(o) { console.log(a, b); return o; for (var [a, b] of o); }
+      function g(o) { return [a, b]; for (var { a, b } in o); }
+      f(), console.log(...g());`,
+    output: "undefined undefined\nundefined undefined",
+  },
+  "a let after a call and a return": {
+    code: `
+      function f() { console.log(read()); return 1; let x; function read() { try { return typeof x; } catch (e) { return e.name; } } }
+      f();`,
+    output: "ReferenceError",
+    runs: ["--minify"],
+  },
   "this before super()": {
     code: `
       class A { constructor() { this; } }
@@ -316,6 +353,11 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       const key = { toString() { throw new Error("thrown"); } };
       try { Symbol.for(key); console.log("none"); } catch (e) { console.log(e.message); }`,
     output: "thrown",
+  },
+  "assigning to a using declaration that is null": {
+    code: `try { using a = null; a = {}; } catch (e) { console.log(e.name); }`,
+    output: "TypeError",
+    runs: ["run"],
   },
   "eval and arguments as variables": {
     code: `

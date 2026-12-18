@@ -211,15 +211,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 StmtData::SReturn(mut s) => {
-                    if let Some(value) = &mut s.value {
-                        self.absorb_last_expr_stmt(&mut result, value);
-                    }
-                    is_control_flow_dead = true;
+                    let is_merged = (s.value.as_mut())
+                        .is_some_and(|value| self.absorb_last_expr_stmt(&mut result, value));
+                    // Like esbuild, keep what follows "a(); return b": "a" can read a "let" there. Only restructuring removes it.
+                    is_control_flow_dead = !is_merged || self.should_mangle();
                 }
 
                 StmtData::SThrow(mut s) => {
-                    self.absorb_last_expr_stmt(&mut result, &mut s.value);
-                    is_control_flow_dead = true;
+                    let is_merged = self.absorb_last_expr_stmt(&mut result, &mut s.value);
+                    is_control_flow_dead = !is_merged || self.should_mangle();
                 }
 
                 StmtData::SBreak(_) | StmtData::SContinue(_) => is_control_flow_dead = true,
@@ -336,6 +336,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             result.last().map(|prev| prev.data),
             s.init.map(|init| init.data),
         ) {
+            (Some(prev), _) if has_bare_arrow_or_pattern(prev) => {}
+
             // "a(); for (b();;) ;" => "for (a(), b();;) ;"
             (_, Some(StmtData::SExpr(mut init))) => {
                 _ = self.absorb_last_expr_stmt(result, &mut init.value)
@@ -897,6 +899,34 @@ fn is_jump_value_too_deep(stmt: Stmt) -> bool {
         StmtData::SThrow(s) => is_nested_too_deep(s.value),
         _ => false,
     }
+}
+
+/// In the initializer of a "for", JavaScriptCore rejects an "in" anywhere inside of these. esbuild moves them there anyway.
+fn has_bare_arrow_or_pattern(stmt: StmtData) -> bool {
+    let mut pending: Vec<Expr> = match stmt {
+        StmtData::SExpr(s) => vec![s.value],
+        StmtData::SLocal(s) => s.decls.iter().filter_map(|decl| decl.value).collect(),
+        _ => return false,
+    };
+    while let Some(expr) = pending.pop() {
+        match expr.data {
+            ExprData::EArrow(_) => return true,
+            ExprData::EBinary(e)
+                if matches!(e.left.data, ExprData::EArray(_) | ExprData::EObject(_)) =>
+            {
+                return true;
+            }
+            ExprData::EBinary(e) => pending.extend([e.left, e.right]),
+            ExprData::EIf(e) => pending.extend([e.yes, e.no]),
+            ExprData::EYield(e) => pending.extend(e.value),
+            // The linker can turn "identity(a)" into "a", and "empty(a, b)" into "a, b"
+            ExprData::ECall(e) if !e.target.has_value_for_this_in_call() => {
+                pending.extend_from_slice(&e.args)
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Putting an operand in front of "a && b && c" copies all of it.

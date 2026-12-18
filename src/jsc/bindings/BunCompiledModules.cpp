@@ -1601,11 +1601,6 @@ void didCreateRequireOfCompiledModule(JSObject* require)
         module->isCreatedByImageCode = true;
 }
 
-static bool isRequireFunctionOf(Zig::GlobalObject* globalObject, JSCommonJSModule* module, JSValue function)
-{
-    return boundModuleOf(function) == module && uncheckedDowncast<JSBoundFunction>(function)->targetFunction() == globalObject->requireFunctionUnbound();
-}
-
 static JSCell* ensureResolveFunction(JSGlobalObject* realm, JSObject* requirer, JSCell* cachedOrNull)
 {
     auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(realm);
@@ -1617,12 +1612,12 @@ static JSCell* ensureResolveFunction(JSGlobalObject* realm, JSObject* requirer, 
     return JSBoundFunction::create(vm, globalObject, unbound, requirer, ArgList(), 1, Bun::commonStrings(vm).resolveString(), makeSource("resolve"_s, SourceOrigin(), SourceTaintedOrigin::Untainted));
 }
 
-// As in an uncompiled run, evaluating a module replaces what the program stored in `module.require`.
+// A compiled file doesn't call what a loader of the program stored in its `module.require`, so it is replaced.
 static JSObject* attachRequireFunction(VM& vm, Zig::GlobalObject* globalObject, JSCommonJSModule* module, JSString* path)
 {
     const Identifier& requireName = WebCore::clientData(vm)->builtinNames().requirePublicName();
     JSValue ownRequire = module->getDirect(vm, requireName);
-    if (ownRequire && isRequireFunctionOf(globalObject, module, ownRequire))
+    if (ownRequire && module->isOwnRequireFunction(globalObject, ownRequire))
         return asObject(ownRequire);
     auto scope = DECLARE_THROW_SCOPE(vm);
     String pathText = path->value(globalObject);

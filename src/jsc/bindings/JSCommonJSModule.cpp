@@ -232,6 +232,29 @@ struct RunningCommonJSFile {
 };
 static thread_local const RunningCommonJSFile* innermostRunningFile = nullptr;
 
+bool JSCommonJSModule::isOwnRequireFunction(Zig::GlobalObject* globalObject, JSValue value) const
+{
+    auto* bound = dynamicDowncast<JSBoundFunction>(value);
+    return bound && bound->boundThis() == JSValue(this) && bound->targetFunction() == globalObject->requireFunctionUnbound();
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionCallStoredRequire, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue module = callFrame->thisValue();
+    JSValue storedRequire = module.get(globalObject, WebCore::clientData(vm)->builtinNames().requirePublicName());
+    RETURN_IF_EXCEPTION(scope, {});
+    RELEASE_AND_RETURN(scope, JSValue::encode(JSC::call(globalObject, storedRequire, module, ArgList(callFrame), "module.require is not a function"_s)));
+}
+
+static JSObject* createCallerOfStoredRequire(VM& vm, Zig::GlobalObject* globalObject)
+{
+    auto* function = JSFunction::create(vm, globalObject, 1, "require"_s, jsFunctionCallStoredRequire, ImplementationVisibility::Public);
+    function->setPrototypeDirect(vm, globalObject->requireFunctionUnbound()->getPrototypeDirect());
+    return function;
+}
+
 static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JSCommonJSModule* moduleObject, JSString* dirname, JSValue filename)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -293,17 +316,22 @@ static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObj
             ArgList(), 1, Bun::commonStrings(vm).resolveString(), resolveSourceCode);
         RETURN_IF_EXCEPTION(scope, );
 
+        const Identifier& requireName = WebCore::clientData(vm)->builtinNames().requirePublicName();
+        JSValue storedRequire = moduleObject->getDirect(vm, requireName);
+        bool callsStoredRequire = storedRequire && !moduleObject->isOwnRequireFunction(globalObject, storedRequire);
+
         SourceCode requireSourceCode = makeSource("require"_s, SourceOrigin(), SourceTaintedOrigin::Untainted);
         requireFunction = JSC::JSBoundFunction::create(vm,
             globalObject,
-            globalObject->requireFunctionUnbound(),
+            callsStoredRequire ? createCallerOfStoredRequire(vm, globalObject) : globalObject->requireFunctionUnbound(),
             moduleObject,
             ArgList(), 1, Bun::commonStrings(vm).requireString(), requireSourceCode);
         RETURN_IF_EXCEPTION(scope, );
         requireFunction->putDirect(vm, vm.propertyNames->resolve, resolveFunction, 0);
         RETURN_IF_EXCEPTION(scope, );
         putModuleGraphRequireMain(vm, requireFunction, moduleObject);
-        moduleObject->putDirect(vm, WebCore::clientData(vm)->builtinNames().requirePublicName(), requireFunction, 0);
+        if (!callsStoredRequire)
+            moduleObject->putDirect(vm, requireName, requireFunction, 0);
         RETURN_IF_EXCEPTION(scope, );
         moduleObject->hasEvaluated = true;
         moduleObject->hasBegunToRun = true;

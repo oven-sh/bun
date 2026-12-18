@@ -421,6 +421,82 @@ test.concurrent("a handler that the same statement installs again and again", as
   });
 });
 
+test.concurrent(
+  "require() and module.require() call what was stored in module.require before the file runs",
+  async () => {
+    using dir = tempDir("extensions-stored-require", {
+      "value.js": `module.exports = "real";`,
+      "reads.js": `
+      exports.plain = require("./value.js");
+      exports.viaModule = module.require("./value.js");
+      exports.later = () => require("./value.js");
+      exports.properties = [typeof require.resolve, typeof require.cache, typeof require.extensions, typeof require.main].join();
+          `,
+      "main.cjs": `
+      const Module = require("module");
+      const file = require.resolve("./reads.js");
+      const original = require.extensions[".js"];
+      function load(change) {
+        require.extensions[".js"] = (module, filename) => {
+          change(module);
+          original(module, filename);
+        };
+        delete require.cache[file];
+        try {
+          return require("./reads.js");
+        } catch (error) {
+          return error.name;
+        } finally {
+          require.extensions[".js"] = original;
+        }
+      }
+      const show = (name, { plain, viaModule, later, properties }) =>
+        console.log(name, plain, viaModule, later(), properties);
+
+      show("untouched", load(() => {}));
+      show("stub", load(module => (module.require = name => "stub of " + name)));
+      show("wrapper", load(module => {
+        const replaced = module.require;
+        module.require = function (name) {
+          return replaced.apply(this, arguments) + " through a wrapper with " + arguments.length + " argument, " + (this === module);
+        };
+      }));
+      show("getter", load(module => Object.defineProperty(module, "require", { get: () => name => "got for " + name })));
+      show("read-only", load(module => Object.defineProperty(module, "require", { value: name => "fixed for " + name })));
+      show("require of another file", load(module => (module.require = Module.createRequire(__filename))));
+      let held;
+      const replaced = load(module => {
+        held = module;
+        module.require = () => "before";
+      });
+      held.require = () => "after";
+      show("replaced", replaced);
+      console.log("undefined", load(module => (module.require = undefined)));
+
+      const made = new Module("/made.js", module);
+      made.require = name => "stub of " + name;
+      made._compile("module.exports = [require('fs'), module.require('path')]", "/made.js");
+      console.log("_compile", made.exports.join());
+    `,
+    });
+    const { stdout, ...rest } = await bunRun(path.join(String(dir), "main.cjs"));
+    const own = "function,object,object,object";
+    const wrapped = "real through a wrapper with 1 argument, true";
+    expect(stdout.split("\n")).toEqual([
+      `untouched real real real ${own}`,
+      `stub stub of ./value.js stub of ./value.js stub of ./value.js ${own}`,
+      `wrapper ${wrapped} ${wrapped} ${wrapped} ${own}`,
+      `getter got for ./value.js got for ./value.js got for ./value.js ${own}`,
+      `read-only fixed for ./value.js fixed for ./value.js fixed for ./value.js ${own}`,
+      `require of another file real real real ${own}`,
+      `replaced before before after ${own}`,
+      "undefined TypeError",
+      "_compile stub of fs,stub of path",
+    ]);
+    expect(rest).toEqual({ stderr: "", exitCode: 0, signalCode: null });
+  },
+);
+
 // A transpile on the thread pool resolves a macro import, and the resolver then reads the registered extensions. The
 // macro is missing so that it tries all of them, and its call ends a long file so that the list has changed by then.
 test.skipIf(!isASAN)("Module._extensions can change while an import() is transpiled on another thread", async () => {

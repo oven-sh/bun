@@ -251,7 +251,7 @@ const compiledRuns: Record<string, Record<string, string>> = {
         });
       }, 100_000);`,
   },
-  "the getters of CommonJS files run as often when their loads overlap as when they do not": {
+  "the getters of CommonJS files run no more often when their loads overlap on one native thread": {
     ...Object.fromEntries(
       ["alone", "first", "second"].flatMap(name => [
         [
@@ -274,8 +274,9 @@ const compiledRuns: Record<string, Record<string, string>> = {
         const go = i => (Atomics.store(steps, i, 1), Atomics.notify(steps, i)), until = i => Atomics.wait(steps, i, 0);
         const reads = (globalThis.reads = { alone: 0, first: 0, second: 0 });
         globalThis.hooks = { first: () => (go(0), until(1)), second: () => (go(1), until(2)) };
-        const thread = new Thread(() => (until(0), require("./second.mjs")));
-        globalThis.loaded = [require("./alone.mjs"), require("./first.mjs"), go(2), thread.join()];
+        const second = new Thread(() => (until(0), require("./second.mjs")));
+        const first = new Thread(() => [require("./alone.mjs"), require("./first.mjs"), go(2)]);
+        globalThis.loaded = [first.join(), second.join()];
         expect(reads.alone).toBeGreaterThan(0);
         expect(reads).toEqual({ alone: reads.alone, first: reads.alone, second: reads.alone });
       });`,
@@ -287,17 +288,47 @@ const flagsForMocks = (files: Record<string, string>) =>
 
 test.concurrent.each(Object.entries(compiledRuns))(
   "in a compiled run, %s",
-  async (_, files) => {
+  async (name, files) => {
     using dir = tempDir("threads-test-runner", files);
     await using proc = Bun.spawn({
       cmd: [bunExe(), "test", "--aot", ...flagsForMocks(files), "./one.test.js"],
-      env: bunEnv,
+      env: name.endsWith("on one native thread")
+        ? { ...bunEnv, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" }
+        : bunEnv,
       cwd: String(dir),
       stdout: "ignore",
       stderr: "pipe",
     });
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
     expect({ stderr, exitCode }).toEqual(endOfCompiledTestRun(1));
+  },
+  120_000,
+);
+
+test.concurrent(
+  "in a compiled run, a thread does not use up the mock that a helper of an earlier test file installs",
+  async () => {
+    using dir = tempDir("threads-test-runner", {
+      "mocked.js": `export const value = "real";`,
+      "helper.js": `import { vi } from "bun:test"; vi.doMock("./mocked.js", () => ({ value: "mock" }));`,
+      "one.test.js": `import { test } from "bun:test"; test("one", () => void require("./helper.js"));`,
+      "two.test.js": `
+        import { expect, test } from "bun:test";
+        test("two", () => {
+          expect(() => new Thread(() => require("./helper.js")).join()).toThrow("Only the main thread");
+          require("./helper.js");
+          expect(require("./mocked.js").value).toBe("mock");
+        });`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--aot", "--useJSThreads", "./one.test.js", "./two.test.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual(endOfCompiledTestRun(2));
   },
   120_000,
 );

@@ -7815,10 +7815,21 @@ bool reinstallBodyMocks(Zig::GlobalObject* globalObject, const WTF::ScopedLambda
         const auto& recorded = plugins.bodyMocks[index];
         if (!recorded.waits || (!(recorded.isFromOwnBody && isReachedByNumber(recorded.module)) && !recorded.importers.containsIf(isReachedByNumber) && !recorded.importersByCall.containsIf(hasOwnBodyMock)))
             continue;
+        // The call would be refused, so it is left for the main thread.
+        if (vm.isThreadVM() && !recorded.threw) [[unlikely]] {
+            scope.release();
+            throwModuleMocksAreForMainThread(globalObject);
+            return laidSome;
+        }
         plugins.bodyMocks[index].waits = false;
         letMockWaitForLoads(globalObject, plugins.bodyMocks[index], false);
         // In `bun test` the file runs again.
         JSC::AOT::didRepeatMockOfKeptFile(globalObject, JSC::AOT::ModuleID(plugins.bodyMocks[index].module));
+        // The body would catch the refusal. What is set below belongs to the main thread.
+        if (vm.isThreadVM()) [[unlikely]] {
+            laidSome = true;
+            continue;
+        }
         JSC::MarkedArgumentBuffer arguments;
         for (auto& argument : plugins.bodyMocks[index].arguments)
             arguments.append(argument.get());

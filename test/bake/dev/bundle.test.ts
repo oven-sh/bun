@@ -456,6 +456,64 @@ devTest("directory cache bust case #17576", {
     await c.expectMessage(456);
   },
 });
+const tsconfigWithAlias = JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"] } } });
+devTest("tsconfig.json paths lead to a file that was created after the server started", {
+  files: {
+    "tsconfig.json": tsconfigWithAlias,
+    "index.html": emptyHtmlFile({
+      styles: [],
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import { first } from "@/first";
+      console.log(first);
+      import.meta.hot.accept();
+    `,
+    "src/first.ts": `
+      export const first = 123;
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(123);
+    await c.expectNoWebSocketActivity(async () => {
+      await dev.write("src/second.ts", `export const second = 456;`);
+    });
+    await dev.write(
+      "index.ts",
+      `
+        import { second } from "@/second";
+        console.log(second);
+      `,
+    );
+    await c.expectMessage(456);
+  },
+});
+devTest("an import through tsconfig.json paths is retried when its file is created", {
+  files: {
+    "tsconfig.json": tsconfigWithAlias,
+    "index.html": emptyHtmlFile({
+      styles: [],
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import { second } from "@/second";
+      console.log("value: " + second);
+    `,
+    "src/first.ts": `
+      export const first = 123;
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/", {
+      errors: [`index.ts:1:24: error: Could not resolve: "@/second". Maybe you need to "bun install"?`],
+    });
+    await c.expectReload(async () => {
+      await dev.write("src/second.ts", `export const second = 456;`);
+    });
+    await c.expectMessage("value: 456");
+  },
+});
 devTest("deleting imported file shows error then recovers", {
   skip: [
     "win32", // unlinkSync is having weird behavior

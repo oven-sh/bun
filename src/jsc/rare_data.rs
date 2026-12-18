@@ -123,7 +123,9 @@ impl EntropyCache {
         if self.index + out.len() > self.cache.len() {
             self.fill();
         }
-        out.copy_from_slice(&self.cache[self.index..self.index + out.len()]);
+        let taken = &mut self.cache[self.index..self.index + out.len()];
+        out.copy_from_slice(taken);
+        bun_alloc::secure_zero(taken);
         self.index += out.len();
     }
 }

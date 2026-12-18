@@ -730,6 +730,13 @@ use bun_core::strings;
 use bun_resolver::package_json::MacroMap as MacroRemap;
 use bun_sys::Fd as FD;
 
+#[derive(Clone, Copy, PartialEq)]
+enum PrintedFor {
+    /// It goes by `BufferWriter::is_utf8`.
+    ModuleLoader,
+    User,
+}
+
 /// How a parsed source was found to be pre-bundled.
 #[derive(Default)]
 pub enum AlreadyBundled {
@@ -1930,7 +1937,7 @@ impl<'a> Transpiler<'a> {
         format: js_printer::Format,
         source_map_context: Option<js_printer::SourceMapHandler<'_>>,
         module_info: Option<&mut analyze_transpiled_module::ModuleInfo>,
-        is_for_module_loader: bool,
+        printed_for: PrintedFor,
     ) -> crate::Result<usize> {
         // Routed through the T0 ftrace subset like the
         // other bundler spans (`Bundler.computeChunks` etc.) —
@@ -1989,7 +1996,7 @@ impl<'a> Transpiler<'a> {
                 source_map_context,
                 exports_kind,
                 module_info,
-                is_for_module_loader,
+                printed_for,
             ),
         }
     }
@@ -2053,7 +2060,7 @@ impl<'a> Transpiler<'a> {
         source_map_context: Option<js_printer::SourceMapHandler<'_>>,
         exports_kind: bun_ast::ExportsKind,
         module_info: Option<&mut analyze_transpiled_module::ModuleInfo>,
-        is_for_module_loader: bool,
+        printed_for: PrintedFor,
     ) -> crate::Result<usize> {
         let is_bun = self.options.target.is_bun();
         let opts = js_printer::Options {
@@ -2084,7 +2091,7 @@ impl<'a> Transpiler<'a> {
             import_meta_ref: ast.import_meta_ref,
             print_dce_annotations: self.options.emit_dce_annotations,
             inline_script: self.options.target == bun_ast::Target::Browser,
-            prints_raw_strings_as_written: is_for_module_loader,
+            prints_raw_strings_as_written: printed_for == PrintedFor::ModuleLoader,
             module_info,
             hmr_ref: ast.wrapper_ref,
             mangled_props: None,
@@ -2134,7 +2141,7 @@ impl<'a> Transpiler<'a> {
             format,
             None,
             None,
-            false,
+            PrintedFor::User,
         )
     }
 
@@ -2168,7 +2175,7 @@ impl<'a> Transpiler<'a> {
                 format,
                 Some(handler),
                 module_info,
-                true,
+                PrintedFor::ModuleLoader,
             );
         }
         self.print_with_source_map_maybe(
@@ -2180,7 +2187,7 @@ impl<'a> Transpiler<'a> {
             format,
             Some(handler),
             module_info,
-            true,
+            PrintedFor::ModuleLoader,
         )
     }
 
@@ -2606,7 +2613,7 @@ impl<'a> Transpiler<'a> {
                     format,
                     Some(&info),
                     None,
-                    false,
+                    PrintedFor::User,
                 )?;
 
                 output_file.value = crate::output_file::Value::Buffer {

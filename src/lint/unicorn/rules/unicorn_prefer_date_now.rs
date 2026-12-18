@@ -62,8 +62,11 @@ impl Rule for PreferDateNow {
                         .fix(|fixer| fixer.replace(replaced, "Date.now()"));
                 }
             }
-            ExprKind::Unary { op: UnOp::Plus | UnOp::Minus, .. } => {
-                cx.report(operand.outer_span(), PREFER_DATE_NOW).fix(|fixer| fixer.replace(parent, "Date.now()"));
+            ExprKind::Unary { op: op @ (UnOp::Plus | UnOp::Minus), .. } => {
+                cx.report(operand.outer_span(), PREFER_DATE_NOW).fix(|fixer| match op {
+                    UnOp::Minus => fixer.replace(operand.outer_span(), "Date.now()"),
+                    _ => fixer.replace(parent, "Date.now()"),
+                });
             }
             ExprKind::Assign { op: Some(op), value, .. } if is_arithmetic(op) && value == operand => {
                 cx.report(operand.outer_span(), PREFER_DATE_NOW);

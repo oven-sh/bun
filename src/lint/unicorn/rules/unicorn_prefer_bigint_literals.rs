@@ -9,6 +9,8 @@ pub struct PreferBigintLiterals;
 
 const PREFER_BIGINT_LITERALS: &Message = &Message::new("", "Prefer bigint literals over `BigInt(...)`.");
 
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
 fn trim_leading_zeros(raw: &[u8]) -> &[u8] {
     let zeros = raw.iter().take_while(|it| **it == b'0').count();
     match raw.get(zeros..) {
@@ -79,7 +81,13 @@ impl Rule for PreferBigintLiterals {
             ExprKind::Number(n) if n.fract() == 0.0 => bigint_literal_from_numeric(literal.text()),
             _ => return,
         };
+        // `BigInt(9007199254740993)` is 9007199254740992n.
+        let is_exact = || !matches!(literal.kind(), ExprKind::Number(value) if value > MAX_SAFE_INTEGER);
         cx.report(argument.outer_span(), PREFER_BIGINT_LITERALS)
-            .fix(|fixer| replacement.map(|it| fixer.replace(e, it)));
+            .fix_where_safe(is_exact, |fixer| {
+                // `BigInt("0x")`
+                let literal = replacement.filter(|it| !matches!(it[..], [b'0', b'b' | b'B' | b'o' | b'O' | b'x' | b'X', b'n']))?;
+                Some(fixer.replace(e, literal))
+            });
     }
 }

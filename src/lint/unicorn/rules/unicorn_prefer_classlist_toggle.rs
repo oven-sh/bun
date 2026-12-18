@@ -2,6 +2,8 @@ use bun_lint_oxlint::ast_util::{get_inner_expression, get_member_expr, plain, st
 use bun_lint_oxlint::same_expression::is_same_inner_expression;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
+use bun_lint::utils::visible::is_global;
+use smallvec::{SmallVec, smallvec};
 
 /// Prefers the use of `element.classList.toggle(className, condition)` over conditional add/remove patterns.
 pub struct PreferClasslistToggle;
@@ -30,13 +32,9 @@ impl Rule for PreferClasslistToggle {
             && let Some(alternate) = extract_single_expression_from_statement(no)
             && let Some((add_call, is_add_first)) = identify_add_remove_pair(consequent, alternate)
         {
-            cx.report(if_stmt, PREFER_CLASSLIST_TOGGLE).fix(|fixer| {
-                Some(
-                    fixer.replace(
-                        if_stmt,
-                        toggle(get_member_expr(add_call.callee())?, add_call, test, is_add_first, ";")?,
-                    ),
-                )
+            cx.report(if_stmt, PREFER_CLASSLIST_TOGGLE).fix_where_safe(|| is_safe_test(test, is_add_first), |fixer| {
+                let code = toggle(get_member_expr(add_call.callee())?, add_call, test, is_add_first, ";")?;
+                keeping_comments(fixer, fixer.replace(if_stmt, code))
             });
         }
     }
@@ -46,8 +44,10 @@ impl Rule for PreferClasslistToggle {
             return;
         };
         if let Some((add_call, is_add_first)) = identify_add_remove_pair(consequent, alternate) {
-            cx.report(consequent.outer_span().to(alternate.outer_span()), PREFER_CLASSLIST_TOGGLE).fix(|fixer| {
-                Some(fixer.replace(e, toggle(get_member_expr(add_call.callee())?, add_call, test, is_add_first, "")?))
+            let report = cx.report(consequent.outer_span().to(alternate.outer_span()), PREFER_CLASSLIST_TOGGLE);
+            report.fix_where_safe(|| is_safe_test(test, is_add_first), |fixer| {
+                let code = toggle(get_member_expr(add_call.callee())?, add_call, test, is_add_first, "")?;
+                keeping_comments(fixer, fixer.replace(e, code))
             });
         }
         // `a.classList[b ? "add" : "remove"](c)`
@@ -58,6 +58,49 @@ impl Rule for PreferClasslistToggle {
             check_computed_member_call(grand_parent, cx);
         }
     }
+}
+
+/// False if `test` might be `undefined`, because `toggle("a", undefined)` is the same as `toggle("a")`. If `is_add_first` is
+/// false, the fix passes `!(test)`.
+fn is_safe_test(test: Expr, is_add_first: bool) -> bool {
+    !is_add_first || is_boolean(test)
+}
+
+/// True for an expression that's always `true` or `false`.
+fn is_boolean(e: Expr) -> bool {
+    let mut pending: SmallVec<[Expr; 4]> = smallvec![e];
+    while let Some(e) = pending.pop() {
+        let is_boolean = match e.skip_type_wrappers().kind() {
+            ExprKind::True | ExprKind::False | ExprKind::Unary { op: UnOp::Not, .. } => true,
+            ExprKind::Binary { op: BinOp::And | BinOp::Or, left, right } => {
+                pending.extend([left, right]);
+                true
+            }
+            ExprKind::Binary { op, .. } => matches!(
+                op,
+                BinOp::EqEq
+                    | BinOp::NotEq
+                    | BinOp::EqEqEq
+                    | BinOp::NotEqEq
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::In
+                    | BinOp::Instanceof
+            ),
+            ExprKind::Call(call) => is_global(call.callee(), "Boolean") && !call.is_optional(),
+            _ => false,
+        };
+        if !is_boolean {
+            return false;
+        }
+    }
+    true
+}
+
+fn keeping_comments(fixer: Fixer, fix: Fix) -> Option<Fix> {
+    fixer.keeps_comments(&fix).then_some(fix)
 }
 
 /// Prints `object.toggle(class, test)`, where `member` is `object.add`. Uses `!(test)` if `add` is in the `else`
@@ -157,5 +200,7 @@ fn check_computed_member_call<'a>(e: Expr<'a>, cx: &Cx<'a, PreferClasslistToggle
         return;
     }
     cx.report(e, PREFER_CLASSLIST_TOGGLE)
-        .fix(|fixer| Some(fixer.replace(e, toggle(computed, call_expr, test, is_add_first, "")?)));
+        .fix_where_safe(|| is_safe_test(test, is_add_first), |fixer| {
+            keeping_comments(fixer, fixer.replace(e, toggle(computed, call_expr, test, is_add_first, "")?))
+        });
 }

@@ -48,7 +48,22 @@ impl Rule for NoTypeofUndefined {
         };
         match is_global_variable {
             true => cx.report(e, NO_TYPEOF_UNDEFINED).suggest(NO_TYPEOF_UNDEFINED, generate_fix),
-            false => cx.report(e, NO_TYPEOF_UNDEFINED).fix(generate_fix),
+            false => cx.report(e, NO_TYPEOF_UNDEFINED).fix_where_safe(|| !may_be_undeclared(argument), generate_fix),
         };
     }
+}
+
+/// True for a variable that `a === undefined` might throw a `ReferenceError` for, because nothing in the file creates it:
+/// `(window)`, or `a` after `declare const a: string`.
+fn may_be_undeclared(argument: Expr) -> bool {
+    let argument = argument.skip_type_wrappers();
+    let is_ambient = |it: Declaration| match it.node() {
+        Some(Node::VarDecl(it)) => matches!(it.parent(), Node::Stmt(it) if it.flags().contains(Flags::AMBIENT)),
+        Some(Node::Func(it)) => it.flags().contains(Flags::AMBIENT),
+        Some(Node::Class(it)) => it.flags().contains(Flags::AMBIENT),
+        // `declare namespace`, `declare enum`
+        Some(Node::Stmt(it)) => it.flags().contains(Flags::AMBIENT),
+        _ => false,
+    };
+    argument.tag() == ExprTag::Ident && argument.symbol().is_none_or(|it| it.declarations().all(is_ambient))
 }

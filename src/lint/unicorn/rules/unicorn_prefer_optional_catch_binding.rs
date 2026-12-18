@@ -55,7 +55,13 @@ impl Rule for PreferOptionalCatchBinding {
         if is_param_referenced(pat) {
             return;
         }
-        cx.report(pat, PREFER_OPTIONAL_CATCH_BINDING).fix(|fixer| {
+        // A pattern can throw, or run a getter. `is_param_referenced` ignores `...rest`.
+        let has_comments = || {
+            let around = stmt.catch_clause_span().map(|it| Span::before(it.start, body.span()));
+            around.is_some_and(|it| cx.file().comments_in(it).next().is_some())
+        };
+        let is_safe = || pat.tag() == PatTag::Ident && !has_comments();
+        cx.report(pat, PREFER_OPTIONAL_CATCH_BINDING).fix_where_safe(is_safe, |fixer| {
             // From the `(`, which is the first non-whitespace character after the `catch`, to the block.
             let after_catch = stmt.catch_clause_span()?.start + 5;
             let before_param = fixer.file().slice(Span::before(after_catch, pat.span()));

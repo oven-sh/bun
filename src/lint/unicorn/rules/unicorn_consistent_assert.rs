@@ -72,10 +72,13 @@ impl Rule for ConsistentAssert {
                     },
                     _ => continue,
                 };
+                let is_called = || {
+                    matches!(reference.parent(), Node::Expr(it) if it.as_call().is_some_and(|it| it.callee() == reference))
+                };
                 cx.report(ident, INCONSISTENT_ASSERT_USAGE)
                     .called_with(stmt)
                     .data("assert_identifier", ident.text())
-                    .fix(|fixer| fixer.insert_after(ident, ".ok"));
+                    .fix_where_safe(is_called, |fixer| fixer.insert_after(ident, ".ok"));
             }
         }
     }

@@ -1,6 +1,7 @@
 //! Applies messages' fixes: ESLint's `SourceCodeFixer.applyFixes` and `Linter.verifyAndFix`.
 
 use super::{LintMessage, LintResult, RuleId};
+use crate::span::Span;
 
 /// ESLint's `MAX_AUTOFIX_PASSES`.
 pub const MAX_AUTOFIX_PASSES: usize = 10;
@@ -47,6 +48,7 @@ pub fn apply_fixes(
     let mut last: Option<usize> = None;
     let mut is_fixed = false;
     let mut applied: Vec<RuleId> = Vec::new();
+    let mut applied_spans: Vec<(Span, Option<RuleId>)> = Vec::new();
     let mut count = 0;
     for message in fixable {
         let Some(fix) = message.fix.as_ref().filter(|_| should_fix(&message)) else {
@@ -60,7 +62,14 @@ pub fn apply_fixes(
             continue;
         }
         is_fixed = true;
-        if last.is_some_and(|last| last >= start) || start > end {
+        let depends_on = message.details.as_deref().and_then(|it| it.fix_depends_on);
+        let is_outdated = depends_on.is_some_and(|it| {
+            let mut spans = applied_spans.iter().rev();
+            spans.any(|(span, rule)| {
+                span.start < it.end && it.start < span.end && *rule != message.rule_id
+            })
+        });
+        if last.is_some_and(|last| last >= start) || start > end || is_outdated {
             remaining.push(message);
             continue;
         }
@@ -75,6 +84,7 @@ pub fn apply_fixes(
         }
         output.extend_from_slice(&fix.text);
         last = Some(end);
+        applied_spans.push((fix.span, message.rule_id.clone()));
         count += 1;
         if let Some(rule) = message.rule_id
             && !applied.contains(&rule)

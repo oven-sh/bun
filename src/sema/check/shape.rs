@@ -3461,7 +3461,7 @@ impl<'p, 's> Checker<'p, 's> {
         Some(inherited)
     }
 
-    fn members_of_base_type(
+    pub(super) fn members_of_base_type(
         &mut self,
         base: TypeId,
         this: Option<TypeId>,
@@ -5390,13 +5390,12 @@ impl<'p, 's> Checker<'p, 's> {
                 if until >= MembersInPlace::Inherited {
                     // Static members are inherited too.
                     let base = self.base_constructor_type_of_class(sym);
-                    // `getPropertiesOfType`: a type variable is replaced by its constraint.
-                    let base = if self.is_type_variable(base) {
-                        self.apparent_type(base)
-                    } else {
-                        base
-                    };
-                    if let Some(members) = self.members(base) {
+                    // `getPropertiesOfType(baseConstructorType)`, for `TypeFlagsObject | TypeFlagsIntersection |
+                    // TypeFlagsTypeVariable`.
+                    let inherits = self.is_object_type(base)
+                        || self.is_intersection(base)
+                        || self.is_type_variable(base);
+                    if inherits && let Some((_, members)) = self.members_of_base_type(base, None) {
                         // `addInheritedMembers`
                         for prop in &members.shape().props {
                             if !b.has(prop.name) && !self.is_static_private_name(prop) {

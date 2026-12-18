@@ -362,7 +362,7 @@ impl<'a> Scan<'a> {
         let value_at = |block| blocks.iter().find(|it| it.0 == block).map(|it| it.1);
         let value_after = |mut block: Block| loop {
             match (value_at(block), &self.body.block(block).term) {
-                (None, Term::Goto(to)) if !self.graph().closes_loop(block, *to) => block = *to,
+                (None, Term::Goto(to, _)) if !self.graph().closes_loop(block, *to) => block = *to,
                 (value, _) => return value,
             }
         };

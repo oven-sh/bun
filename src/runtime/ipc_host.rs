@@ -88,8 +88,7 @@ pub(crate) fn do_send(
         }
     }
 
-    let connected = ipc.as_ref().is_some_and(|i| i.is_connected());
-    if !connected {
+    let Some(ipc_data) = ipc.filter(|i| i.is_connected()) else {
         let msg = match from {
             FromEnum::Process => "Channel closed",
             FromEnum::Subprocess => "Subprocess.send() can only be used if an IPC channel is open.",
@@ -104,9 +103,7 @@ pub(crate) fn do_send(
             )
             .to_js();
         return do_send_err(global_object, callback, ex, from);
-    }
-
-    let ipc_data = ipc.unwrap();
+    };
 
     if message.is_undefined() {
         return Err(global_object.throw_missing_argument("message"));

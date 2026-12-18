@@ -1130,14 +1130,9 @@ impl Parser<'_> {
     pub(crate) fn normalize_code_span_content<'a>(&self, content: &'a [u8]) -> &'a [u8] {
         // Strip one leading and trailing space if both exist and content isn't all spaces.
         // Newlines (from merged lines) are treated as spaces here.
-        if content.len() >= 2 {
-            let first_is_space = content[0] == b' ' || content[0] == b'\n';
-            let last_is_space =
-                content[content.len() - 1] == b' ' || content[content.len() - 1] == b'\n';
-            if first_is_space && last_is_space {
-                if content.iter().any(|&b| b != b' ' && b != b'\n') {
-                    return &content[1..content.len() - 1];
-                }
+        if let [b' ' | b'\n', inner @ .., b' ' | b'\n'] = content {
+            if content.iter().any(|&b| b != b' ' && b != b'\n') {
+                return inner;
             }
         }
         content

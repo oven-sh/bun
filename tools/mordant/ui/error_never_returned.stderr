@@ -1,0 +1,286 @@
+warning: `leaf` never returns `Err`, and its 8 callers still handle one
+  --> $DIR/error_never_returned.rs:19:4
+   |
+LL | fn leaf(n: u8) -> Res<u8> {
+   |    ^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:23:18
+   |
+LL |     Ok(u16::from(leaf(n)?))
+   |                  ^^^^^^^
+note: called here
+  --> $DIR/error_never_returned.rs:35:11
+   |
+LL |     match leaf(n) {
+   |           ^^^^^^^
+   = help: return the value itself
+   = note: `#[warn(error_never_returned)]` on by default
+
+warning: `chain` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:22:4
+   |
+LL | fn chain(n: u8) -> Result<u16, Bad> {
+   |    ^^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:262:14
+   |
+LL |     let _ = (chain(n), recursive(n), ping(n), dead_arm(n), handled(n), through_locals(n));
+   |              ^^^^^^^^
+   = help: return the value itself, and do so in `leaf` too
+
+warning: `recursive` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:25:4
+   |
+LL | fn recursive(n: u8) -> Res<u8> {
+   |    ^^^^^^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:262:24
+   |
+LL |     let _ = (chain(n), recursive(n), ping(n), dead_arm(n), handled(n), through_locals(n));
+   |                        ^^^^^^^^^^^^
+   = help: return the value itself
+
+warning: `ping` never returns `Err`, and its 2 callers still handle one
+  --> $DIR/error_never_returned.rs:28:4
+   |
+LL | fn ping(n: u8) -> Res<()> {
+   |    ^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:262:38
+   |
+LL |     let _ = (chain(n), recursive(n), ping(n), dead_arm(n), handled(n), through_locals(n));
+   |                                      ^^^^^^^
+note: called here
+  --> $DIR/error_never_returned.rs:32:5
+   |
+LL |     ping(n)
+   |     ^^^^^^^
+   = help: return the value itself, and do so in `pong` too
+
+warning: `pong` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:31:4
+   |
+LL | fn pong(n: u8) -> Res<()> {
+   |    ^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:29:33
+   |
+LL |     if n == 0 { Ok(()) } else { pong(n - 1) }
+   |                                 ^^^^^^^^^^^
+   = help: return the value itself, and do so in `ping` too
+
+warning: `dead_arm` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:34:4
+   |
+LL | fn dead_arm(n: u8) -> Result<u8, String> {
+   |    ^^^^^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:262:47
+   |
+LL |     let _ = (chain(n), recursive(n), ping(n), dead_arm(n), handled(n), through_locals(n));
+   |                                               ^^^^^^^^^^^
+   = help: return the value itself, and do so in `leaf` too
+
+warning: `handled` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:40:4
+   |
+LL | fn handled(n: u8) -> Res<u8> {
+   |    ^^^^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:262:60
+   |
+LL |     let _ = (chain(n), recursive(n), ping(n), dead_arm(n), handled(n), through_locals(n));
+   |                                                            ^^^^^^^^^^
+   = help: return the value itself
+
+warning: `through_locals` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:43:4
+   |
+LL | fn through_locals(n: u8) -> Res<u8> {
+   |    ^^^^^^^^^^^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:262:72
+   |
+LL |     let _ = (chain(n), recursive(n), ping(n), dead_arm(n), handled(n), through_locals(n));
+   |                                                                        ^^^^^^^^^^^^^^^^^
+   = help: return the value itself, and do so in `leaf` too
+
+warning: `in_loop` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:48:4
+   |
+LL | fn in_loop(items: &[u8]) -> Res<u8> {
+   |    ^^^^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:263:14
+   |
+LL |     let _ = (in_loop(&[n]), generic(&n), opaque(n), hands_on(n), fails_in_loop(&[n]));
+   |              ^^^^^^^^^^^^^
+   = help: return the value itself, and do so in `leaf` too
+
+warning: `generic` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:55:4
+   |
+LL | fn generic<T: Clone>(it: &T) -> Res<T> {
+   |    ^^^^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:263:29
+   |
+LL |     let _ = (in_loop(&[n]), generic(&n), opaque(n), hands_on(n), fails_in_loop(&[n]));
+   |                             ^^^^^^^^^^^
+   = help: return the value itself
+
+warning: `opaque` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:59:4
+   |
+LL | fn opaque(n: u8) -> Res<impl Iterator<Item = u8>> {
+   |    ^^^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:263:42
+   |
+LL |     let _ = (in_loop(&[n]), generic(&n), opaque(n), hands_on(n), fails_in_loop(&[n]));
+   |                                          ^^^^^^^^^
+   = help: return the value itself
+
+warning: `inner_error` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:62:4
+   |
+LL | fn inner_error(n: u8) -> Res<Res<u8>> {
+   |    ^^^^^^^^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:112:5
+   |
+LL |     inner_error(n)?
+   |     ^^^^^^^^^^^^^^
+   = help: return the value itself
+
+warning: `from_never` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:281:4
+   |
+LL | fn from_never(n: u8) -> Res<u8> {
+   |    ^^^^^^^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:385:14
+   |
+LL |     let _ = (from_never(n), without_twin(n), Wrap(n).put(), Wrap(n).get(), same_path(), wrapped(n));
+   |              ^^^^^^^^^^^^^
+   = help: return the value itself
+
+warning: `without_twin` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:285:4
+   |
+LL | fn without_twin(n: u8) -> Res<u8> {
+   |    ^^^^^^^^^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:385:29
+   |
+LL |     let _ = (from_never(n), without_twin(n), Wrap(n).put(), Wrap(n).get(), same_path(), wrapped(n));
+   |                             ^^^^^^^^^^^^^^^
+   = help: return the value itself
+
+warning: `name` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:288:4
+   |
+LL | fn name(n: u8) -> Res<u8> {
+   |    ^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:384:25
+   |
+LL |     let _ = (retried(), name(n));
+   |                         ^^^^^^^
+   = help: return the value itself
+
+warning: `put` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:292:8
+   |
+LL |     fn put(&self) -> Res<u8> {
+   |        ^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:385:46
+   |
+LL |     let _ = (from_never(n), without_twin(n), Wrap(n).put(), Wrap(n).get(), same_path(), wrapped(n));
+   |                                              ^^^^^^^^^^^^^
+   = help: return the value itself
+
+warning: `get` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:295:8
+   |
+LL |     fn get(&self) -> Res<u8> {
+   |        ^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:385:61
+   |
+LL |     let _ = (from_never(n), without_twin(n), Wrap(n).put(), Wrap(n).get(), same_path(), wrapped(n));
+   |                                                             ^^^^^^^^^^^^^
+   = help: return the value itself
+
+warning: `nested_call` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:377:4
+   |
+LL | fn nested_call() -> Res<u8> {
+   |    ^^^^^^^^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:383:13
+   |
+LL |     let _ = nested_call();
+   |             ^^^^^^^^^^^^^
+   = help: return the value itself
+
+warning: `leaf` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:443:8
+   |
+LL |     fn leaf(&self) -> Res<u8> {
+   |        ^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:447:9
+   |
+LL |         self.leaf().unwrap_or(0)
+   |         ^^^^^^^^^^^
+   = help: return the value itself
+
+warning: `size` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:469:8
+   |
+LL |     fn size(&self) -> Res<u8> {
+   |        ^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:544:28
+   |
+LL |     let _ = (Small.size(), Large.size(), weigh(), fetch());
+   |                            ^^^^^^^^^^^^
+   = help: return the value itself
+
+warning: `beside` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:529:12
+   |
+LL |     pub fn beside() -> super::Res<u8> {
+   |            ^^^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:545:68
+   |
+LL |     let _ = (self::by_path(), renamed(), backend.run(), by_glob(), easy::beside());
+   |                                                                    ^^^^^^^^^^^^^^
+   = help: return the value itself
+
+warning: 21 warnings emitted
+

@@ -76,6 +76,12 @@ fn global_resolver(global_this: &JSGlobalObject) -> &'static RefPtr<Resolver> {
             max_timeout: None,
             tries: 4,
         };
+        crate::jsc_hooks::runtime_state().stop_dns.set(Some(|| {
+            let resolver = crate::jsc_hooks::dns_resolver().get();
+            resolver.map_or(bun_jsc::virtual_machine::SweepResult::Idle, |it| {
+                it.close_client_for_terminate()
+            })
+        }));
         // The VM-global resolver serves every context of the realm.
         RefPtr::new(Resolver::setup(global_this.bun_vm(), None, options))
     })
@@ -1816,8 +1822,6 @@ pub(crate) struct Resolver {
     /// Armed while the client is open: its queries need the context that opened it, which closes it if nobody did before.
     pub(crate) abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
-
-bun_event_loop::impl_timer_owner!(Resolver; from_timer_ptr => event_loop_timer);
 
 bun_jsc::impl_abort_handle_owner!(Resolver, abort_handle, |this, _cause| {
     // SAFETY: trait contract.

@@ -178,6 +178,7 @@ pub(crate) fn select_packages(
             bun_sys::Fd::invalid(),
             None,
             IncludeScripts::IncludeScripts,
+            None,
         ) else {
             bun_core::warn!(
                 "Failed to read {}, skipping this workspace package\n",
@@ -309,7 +310,7 @@ fn for_each_package_json(
                 only_files: true,
             },
             Some(glob_ignore_fn),
-        )?;
+        );
         let mut iter = glob::walk::Iterator::new(&mut walker);
         iter.init()??;
         loop {

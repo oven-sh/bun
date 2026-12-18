@@ -28,10 +28,11 @@ extern "C" fn create_argv0(global_object: &JSGlobalObject) -> JSValue {
 
 #[unsafe(export_name = "Bun__Process__getExecPath")]
 extern "C" fn get_exec_path(global_object: &JSGlobalObject) -> JSValue {
-    if let Some(file) = bun_resolver::compiled_program::FILE_IN_PLACE_OF_EXECUTABLE.get()
-        && file.can_be_started
+    use bun_resolver::compiled_program::{FILE_IN_PLACE_OF_EXECUTABLE, ProgramFileStart};
+    if let Some(file) = FILE_IN_PLACE_OF_EXECUTABLE.get()
+        && file.start == ProgramFileStart::ByLauncher
     {
-        return EncodedSlice::from_bytes(&file.path).to_js(global_object);
+        return EncodedSlice::from_bytes(file.path.as_bytes()).to_js(global_object);
     }
     let Ok(out) = bun_core::self_exe_path() else {
         // if for any reason we are unable to get the executable path, we just return argv[0]
@@ -329,13 +330,8 @@ mod _impl {
                         BunString::clone_utf8(arg)
                     });
                 }
-                prev = Some(arg);
-                continue;
-            }
-
-            if !seen_run && arg == b"run" {
-                seen_run = true;
-                prev = Some(arg);
+                let is_value = prev.is_some_and(|flag| MAP.contains(flag));
+                prev = (!is_value).then_some(arg);
                 continue;
             }
 
@@ -379,6 +375,12 @@ mod _impl {
                     prev = Some(arg);
                     continue;
                 }
+            }
+
+            if !seen_run && arg == b"run" {
+                seen_run = true;
+                prev = Some(arg);
+                continue;
             }
 
             // we hit the script name

@@ -258,7 +258,7 @@ export default b.declarations(
   extendAll(["Yaml"], "Bun.YAML"),
   extendAll(["Toml", "Temporal"], "Bun.TOML"),
 
-  extendAll(["Archive", "LibdeflateCompressor", "ZstdCompressor", "LegacyEncodings", "Buffer"], "Bun.Archive"),
+  extendAll(["Archive", "LibdeflateCompressor", "ZstdCompressor", "LegacyEncodings", "Buffer", "Date"], "Bun.Archive"),
 
   extendAll(["Semver"], "Bun.semver"),
   extendAll(["Diff"], "Bun.diff"),
@@ -338,7 +338,8 @@ export default b.declarations(
   extendAll(["ModuleGraph"], "Bun.ModuleGraph"),
   extendAll(["Valkey", "X509", ...tlsSocketFeatures, "FileSink"], "Bun.redis", "Bun.RedisClient"),
 
-  extendAll([...runtimeTranspilerFeatures, ...interpreterFeatures], "Bun.Transpiler"),
+  // transformSync() copies the object that it hands to macros.
+  extendAll([...runtimeTranspilerFeatures, ...interpreterFeatures, "StructuredClone"], "Bun.Transpiler"),
   extendAll(["Macros", ...runtimeTranspilerFeatures, ...interpreterFeatures], "Bun.registerMacro"),
 
   // JSBundler.rs from_js(): `check` and `dts` enter the type checker. `compile`, and a `target` that starts with "bun-", enter the compiler, which checks types,
@@ -617,6 +618,20 @@ export default b.declarations(
   extendAll(["FileSink"], "%FileSink%"),
 
   extendAll(["WebAssembly"], "node:wasi"),
+  // The loader makes the module of a WebAssembly file as it makes that of a data file.
+  extendAll(
+    ["WebAssembly", "DataFileLoaders"],
+    ...nativeBindings(
+      "NewCppFunction",
+      "BunModuleSource.cpp",
+      "jsFunctionImportSourceByName",
+      "jsFunctionLoadModuleSource",
+    ),
+  ),
+  extendAll(
+    ["DataFileLoaders"],
+    ...nativeBindings("NewCppFunction", "BunModuleSource.cpp", "jsFunctionImportDeferredByName"),
+  ),
 
   extendAll(inspectorFeatures, ...nativeBindings("NewCppFunction", "BunDebugger.cpp", "jsFunction_openNodeInspector")),
   extendAll(
@@ -632,9 +647,9 @@ export default b.declarations(
     ),
   ),
 
+  extendAll(["Profilers", "JSONParse"], "Bun.generateHeapSnapshot"),
   extendAll(
     ["Profilers"],
-    "Bun.generateHeapSnapshot",
     ...nativeBindings(
       "NewCppFunction",
       "JSInspectorProfiler.cpp",

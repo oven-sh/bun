@@ -111,11 +111,8 @@ pub struct EventLoop {
     pub imminent_gc_timer: AtomicPtr<()>,
 
     /// Boxed `PosixSignalHandle` ring buffer, leaked once by
-    /// `Bun__ensureSignalHandler` and live for the process lifetime. Stored as
-    /// a [`bun_ptr::BackRef`] so the per-tick `drain()` / signal-context
-    /// `enqueue()` reads go through the single audited `BackRef::deref`
-    /// instead of an open-coded `NonNull::as_ref` `unsafe` at each site.
-    pub(crate) signal_handler: Cell<Option<bun_ptr::BackRef<PosixSignalHandle>>>,
+    /// `Bun__ensureSignalHandler` and live for the process lifetime.
+    pub(crate) signal_handler: Cell<Option<&'static PosixSignalHandle>>,
 }
 
 impl EventLoop {
@@ -1119,6 +1116,36 @@ impl EventLoop {
         Ok(())
     }
 
+    /// [`wait_for_promise`](Self::wait_for_promise) for the entry point, which gives up as [`wait_at_top_level`](Self::wait_at_top_level) does.
+    pub(crate) fn wait_for_entry_point(
+        &self,
+        promise: jsc::AnyPromise,
+    ) -> Result<(), TopLevelWaitError> {
+        let vm = self.vm_ref();
+        debug_assert!(self.is_at_top_level());
+        while promise.status() == PromiseStatus::Pending {
+            if vm.jsc_vm().execution_forbidden() || !vm.script_allowed() {
+                return Err(TopLevelWaitError::Stopped);
+            }
+            self.tick();
+            if promise.status() != PromiseStatus::Pending {
+                break;
+            }
+            // The order spares a program that waits for ref'd work the longer look for unref'd work.
+            if vm.is_event_loop_alive_despite_errors()
+                || crate::cpp::Bun__hasJobsForCheckpoint(vm.global())
+            {
+                self.auto_tick();
+            } else if vm.has_work_left() || crate::cpp::Bun__FFI__hasThreadsafeCallbacks() {
+                // Another thread can call a threadsafe `JSCallback` until it is closed.
+                self.auto_tick_asleep();
+            } else {
+                return Err(TopLevelWaitError::NothingLeft);
+            }
+        }
+        Ok(())
+    }
+
     pub fn wakeup(&self) {
         self.uws_loop.wakeup();
     }
@@ -1325,6 +1352,11 @@ pub fn event_loop_run_callback2(
         this_value,
         &[arg0, arg1],
     );
+}
+
+// HOST_EXPORT(Bun__EventLoop__queuedTaskCount, c)
+pub fn event_loop_queued_task_count() -> usize {
+    VirtualMachine::get().event_loop().queued_task_count()
 }
 
 // HOST_EXPORT(Bun__EventLoop__enter, c)

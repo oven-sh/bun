@@ -25,6 +25,7 @@ mod type_only_code;
 use self::declaration_kinds::{Declaration, FunctionPosition, statement_position};
 pub use self::queries::is_among_parameters;
 pub use self::storage::RuntimeTablesIn;
+pub use self::stores::is_condition_or_unused;
 use super::decorator_metadata::MetadataReference;
 use super::{BoundBuilder, Decl, ScopeId, SymbolId};
 use crate::atom::{Atom, Intern, known};
@@ -238,11 +239,13 @@ pub struct AnnexBFunction {
     pub function: FnId,
     pub block_symbol: SymbolId,
     pub var_symbol: SymbolId,
+    pub arguments_of: Option<CodeUnit>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct ParameterVarCopy {
     pub function: FnId,
+    /// `NONE` where the variable is `arguments` and begins as the arguments object.
     pub parameter: SymbolId,
     pub variable: SymbolId,
 }

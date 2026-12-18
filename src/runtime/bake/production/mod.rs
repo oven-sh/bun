@@ -75,7 +75,7 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     }
 
     if ctx.debug.hot_reload != HotReload::None {
-        bun_core::err_generic!("Instead of using --watch, use 'bun run'");
+        bun_core::err_generic!("Instead of using --watch, use 'bun --hot run'");
         Global::crash();
     }
 
@@ -129,6 +129,7 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
         // `minify_identifiers`/`minify_whitespace` fields; resolver.opts does
         // not carry them (the resolver never reads them).
         b.options.env.behavior = bundler_options::EnvBehavior::LoadAllWithoutInlining;
+        b.env_mut().set_node_env(b"production");
     });
     match &ctx.debug.macros {
         MacroOptions::Disable => {
@@ -347,20 +348,26 @@ fn build_with_vm(
 
     // this is probably wrong
     let mut loader = Box::new(dotenv::Loader::init());
-    loader.map.put(b"NODE_ENV", b"production");
+    loader.set_node_env(b"production");
     dotenv::set_instance(bun_core::heap::into_raw(loader));
 
     let unresolved_view = framework.as_bundler_view();
+    let css_target = crate::cli::arguments::css_target(&ctx.bundler_options.css_target);
     let init_transpiler = |renderer, bundler_options| {
-        framework.init_transpiler(
-            &options.arena,
-            vm.log,
-            bake::Mode::ProductionStatic,
-            renderer,
-            &unresolved_view,
-            bundler_options,
-            vm.transpiler.get().options.cli_args(),
-        )
+        framework
+            .init_transpiler(
+                &options.arena,
+                vm.log,
+                bake::Mode::ProductionStatic,
+                renderer,
+                &unresolved_view,
+                bundler_options,
+                vm.transpiler.get().options.cli_args(),
+            )
+            .map(|mut transpiler| {
+                transpiler.options.css_target = css_target;
+                transpiler
+            })
     };
     let mut server_transpiler =
         init_transpiler(bake::Graph::Server, &options.bundler_options.server)?;
@@ -859,7 +866,7 @@ fn build_with_vm(
         }
 
         // Fill styles and file_list
-        let styles = JSValue::create_empty_array(global, css_chunks_count).map_err(js_err)?;
+        let styles = JSValue::create_empty_array(global, 0).map_err(js_err)?;
         let file_list = JSValue::create_empty_array(global, file_count as usize).map_err(js_err)?;
 
         next = route.parent;

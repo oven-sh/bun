@@ -8,6 +8,7 @@
  *      can be disabled if necessary. Consult cppbind.ts for details.
  */
 #include "root.h"
+#include "RemovableFeatures.h"
 
 #include "CodeGenerationFromStrings.h"
 #include <JavaScriptCore/OwedOutOfMemoryError.h>
@@ -110,6 +111,7 @@
 #include "JavaScriptCore/TypedArrayController.h"
 #include "JavaScriptCore/VM.h"
 #include "JavaScriptCore/WasmFaultSignalHandler.h"
+#include "ZeroStack.h"
 #include "ZigGlobalObject.h"
 #include "helpers.h"
 #include "JavaScriptCore/JSObjectInlines.h"
@@ -4026,6 +4028,7 @@ JSC__JSModuleLoader__loadAndEvaluateModule(JSC::JSGlobalObject* globalObject,
 
     auto* promise = JSC::loadAndEvaluateModule(globalObject, name, nullptr, nullptr);
     EXCEPTION_ASSERT(!!promise == !scope.exception());
+    defaultGlobalObject(globalObject)->dropAsyncContextAtEventLoop();
     return promise;
 }
 #pragma mark - JSC::JSPromise
@@ -4259,7 +4262,7 @@ JSC::EncodedJSValue JSC__JSGlobalObject__generateHeapSnapshot(JSC::JSGlobalObjec
         JSC::throwOutOfMemoryError(globalObject, scope);
         return {};
     }
-    JSC::JSValue result = JSONParseWithException(globalObject, jsonString);
+    JSC::JSValue result = JSC::callRemovable<JSC::RemovableFeature::JSONParse, JSC::RemovedFeatureStub::Throw, JSC::JSONParseWithException>(globalObject, jsonString);
     RETURN_IF_EXCEPTION(scope, {});
     return JSC::JSValue::encode(result);
 }
@@ -5028,16 +5031,6 @@ JSC::EncodedJSValue JSC__JSValue__toError_(JSC::EncodedJSValue JSValue0)
 }
 
 #pragma mark - JSC::VM
-
-// sanitizeStack only clears below the frames that call it, and those have slots that they never write,
-// like the argument home space on Windows x64. A cell's address left there keeps the cell alive.
-extern "C" NEVER_INLINE SUPPRESS_ASAN void Bun__zeroStackBelow()
-{
-    // The frames down to the collector take 2.3 KB in a debug build.
-    volatile uintptr_t words[3584 / sizeof(uintptr_t)];
-    for (auto& word : words)
-        word = 0;
-}
 
 // Its frame has to lie on what VM::run_gc() zeroed.
 NEVER_INLINE size_t JSC__VM__runGC(JSC::VM* vm, bool sync)

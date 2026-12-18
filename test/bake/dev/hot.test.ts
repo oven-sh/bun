@@ -313,6 +313,78 @@ devTest("import.meta.hot.accept multiple modules", {
     await c.expectMessageInAnyOrder("Counter updated: 3", "Name updated: Charlie");
   },
 });
+devTest("import.meta.hot.accept of files that are not code", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import image from "./image.png";
+      import data from "./data.json";
+      import text from "./note.txt";
+      console.log("ran");
+      import.meta.hot.accept("./image.png", next => console.log(next.default === image && image));
+      import.meta.hot.accept(["./data.json", "./note.txt"], ([a, b]) => {
+        console.log([a?.default.n, b?.default, data.n, text].join());
+      });
+    `,
+    "image.png": "FIRST",
+    "data.json": `{ "n": 1 }`,
+    "note.txt": "one",
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("ran");
+    for (const contents of ["SECOND", "THIRD"]) {
+      await dev.write("image.png", contents);
+      await dev.fetch(await c.getStringMessage()).expect.toBe(contents);
+    }
+    await dev.write("data.json", `{ "n": 2 }`);
+    await c.expectMessage("2,,2,one");
+    await dev.write("note.txt", "two");
+    await c.expectMessage(",two,2,two");
+  },
+});
+devTest("only an importer that does not accept an asset runs again", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import "./a.ts";
+      import "./b.ts";
+      import.meta.hot.accept(["./a.ts", "./b.ts"], () => {});
+      import.meta.hot.accept();
+    `,
+    "a.ts": `import "./image.png"; console.log("a ran");`,
+    "b.ts": `import "./image.png"; console.log("b ran");`,
+    "image.png": "FIRST",
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("a ran", "b ran");
+
+    // The accepted specifier is not the first one that names the file.
+    const accept = `import "././image.png"; import.meta.hot.accept("././image.png", () => console.log("a accepted"));`;
+    await dev.write("a.ts", `import "./image.png"; console.log("a ran"); ${accept}`);
+    await c.expectMessage("a ran");
+    await dev.write("image.png", "SECOND");
+    await c.expectMessage("b ran", "a accepted");
+
+    await dev.write("a.ts", `import "./image.png"; console.log("a ran");`);
+    await c.expectMessage("a ran");
+    await dev.write("image.png", "THIRD");
+    await c.expectMessageInAnyOrder("a ran", "b ran");
+  },
+});
+devTest("an accepted asset that the page refers to reloads the page", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"], body: `<img src="image.png">` }),
+    "index.ts": `import "./image.png"; import.meta.hot.accept("./image.png", () => {});`,
+    "image.png": "FIRST",
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectReload(() => dev.write("image.png", "SECOND"));
+    await dev.fetch(await c.js<string>`document.querySelector("img").src`).expect.toBe("SECOND");
+  },
+});
 // The parser rewrites the `import.meta.hot.accept` dependency list's items in place.
 devTest("import.meta.hot.accept with a dependency list from a define", {
   files: {

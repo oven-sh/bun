@@ -475,19 +475,16 @@ describe.todoIf(isBroken && isIntelMacOS)(
 });
 
 it("should display a welcome message when the response value type is incorrect", async () => {
-  await runTest(
-    {
-      // @ts-ignore
-      fetch(req) {
-        return Symbol("invalid response type");
-      },
+  using server = Bun.serve({
+    port: 0,
+    development: true,
+    // @ts-ignore
+    fetch(req) {
+      return Symbol("invalid response type");
     },
-    async server => {
-      const response = await fetch(server.url.origin);
-      const text = await response.text();
-      expect(text).toContain("Welcome to Bun!");
-    },
-  );
+  });
+  const response = await fetch(server.url.origin);
+  expect(await response.text()).toContain("Welcome to Bun!");
 });
 
 // The async handler path already reported non-Response returns to stderr; the
@@ -4537,15 +4534,21 @@ describe("idle timeout with a forced sweep", () => {
       expect(batches.most).toBeLessThanOrEqual(32 + 16);
     });
 
-    it("is not held to the smallest batch", async () => {
-      // The clients fill the queue meanwhile.
-      using batches = serveClosing(() => void (batches.most === 1 && Bun.sleepSync(20)));
-      // A process that loses the CPU in the middle of a batch gets the smallest one.
-      for (let attempt = 0; attempt < 20 && batches.most <= 32; attempt++) {
-        batches.most = 0;
+    it("is not cut short by a slow handler", async () => {
+      let served = 0;
+      let firstBatch = 0;
+      using batches = serveClosing(() => {
+        if (++served > 1) return;
+        setImmediate(() => (firstBatch = served));
+        // Long enough to use up a 50 ms limit on the batch, if there were one.
+        Bun.sleepSync(60);
+      });
+      // The clients fill the queue during the slow handler, unless they lose the CPU.
+      for (let attempt = 0; attempt < 20 && firstBatch <= 32; attempt++) {
+        served = 0;
         expect(await bunRun(["-e", requests(batches.port, 100, 1)])).toSpawn("");
       }
-      expect(batches.most).toBeGreaterThan(32);
+      expect(firstBatch).toBeGreaterThan(32);
     });
   });
 
@@ -5606,8 +5609,6 @@ describe.concurrent("request body backpressure", () => {
   });
 
   it("resumes a paused request body when the handler calls Bun.write(file, req)", async () => {
-    // Bun.write on a Locked body installs on_receive_value without creating a
-    // ByteStream; the pre-stream pause must release via on_start_buffering.
     const TOTAL = 32 * 1024 * 1024;
     const gate = Promise.withResolvers<void>();
     const serverDone = Promise.withResolvers<number>();

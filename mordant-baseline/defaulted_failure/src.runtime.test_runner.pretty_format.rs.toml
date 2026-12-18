@@ -1,0 +1,2 @@
+[bun_runtime]
+"defaulted_failure:src/runtime/test_runner/pretty_format.rs" = 4

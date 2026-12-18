@@ -49,6 +49,7 @@ pub(super) struct ParsePayload {
 
 pub(super) struct StatementsHost {
     pub(super) files: &'static [(&'static str, &'static str)],
+    pub(super) resolve_dir: Option<&'static str>,
     pub(super) claims: Vec<(&'static str, HostResolution)>,
     pub(super) runtime_modules: Vec<(&'static str, HostResolution)>,
     pub(super) code_request_count: AtomicUsize,
@@ -78,6 +79,7 @@ impl Default for StatementsHost {
     fn default() -> StatementsHost {
         StatementsHost {
             files: &[],
+            resolve_dir: None,
             claims: Vec::new(),
             runtime_modules: Vec::new(),
             code_request_count: AtomicUsize::new(0),
@@ -294,6 +296,10 @@ impl Host for StatementsHost {
 }
 
 impl CodeHost for StatementsHost {
+    fn resolve_dir_of(&self, _path: &[u8]) -> Option<Vec<u8>> {
+        self.resolve_dir.map(Vec::from)
+    }
+
     fn parse_runtime_tsconfig(&self, _arena: &Arena, text: &[u8]) -> Option<Json> {
         let names = strings::split(text, b"\n").filter(|name| !name.is_empty());
         let flags = names
@@ -972,6 +978,7 @@ fn with_compile_inputs<'s, R>(
         code: &build.code,
         fold: &fold,
         atoms: Interner::new_in(session),
+        run: None,
     })
 }
 

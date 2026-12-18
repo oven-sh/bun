@@ -434,7 +434,7 @@ impl<'a> AnsiRenderer<'a> {
                 self.code_fenced = (flags & types::BLOCK_FENCED_CODE) != 0;
                 self.code_buf.clear();
                 if self.code_fenced {
-                    self.code_lang = extract_language(self.src_text, data);
+                    self.code_lang = helpers::extract_language(self.src_text, data);
                 } else {
                     self.code_lang = b"";
                 }
@@ -2428,21 +2428,6 @@ fn is_js_lang(lang: &[u8]) -> bool {
         }
     }
     false
-}
-
-fn extract_language(src_text: &[u8], info_beg: u32) -> &[u8] {
-    let mut lang_end: u32 = info_beg;
-    while (lang_end as usize) < src_text.len() {
-        let c = src_text[lang_end as usize];
-        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
-            break;
-        }
-        lang_end += 1;
-    }
-    if lang_end > info_beg {
-        return &src_text[info_beg as usize..lang_end as usize];
-    }
-    b""
 }
 
 /// Build the final href string with autolink prefixes (mailto:, http://).

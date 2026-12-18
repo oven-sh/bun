@@ -1,3 +1,4 @@
+use super::assets::spell_folders_above_root;
 use super::{AotBuild, AotEntryPoint};
 use crate::OutputFile;
 use crate::options::{OutputKind, Side};
@@ -107,6 +108,7 @@ pub(crate) fn finish_build(
         program_files: _,
         prefixed_forms: _,
         names_added_to_builtins,
+        importers,
     } = compilation;
     let ProgramSummary {
         entry_points: entry_paths,
@@ -123,11 +125,14 @@ pub(crate) fn finish_build(
         starts_workers_from_unseen_code,
         entry_points,
         root_directory: Vec::new(),
+        working_directory: Vec::new(),
+        preserves_symlinks: false,
         root_folders_spelled,
         levels_above_root,
         holds_source_paths,
         names_plugin,
         names_added_to_builtins,
+        importers,
         further_package_names: Vec::new(),
         refused_data: Vec::new(),
         files_for_file_system: Default::default(),
@@ -161,11 +166,14 @@ fn collect_output_files(
     let file_names = names.file_names(&graph_paths);
     for ((index, entry), dest_path) in entry_paths.into_iter().enumerate().zip(file_names) {
         // An entry point that has the path of an embedded copy of its source: the copy is its file.
+        // Above the root, the program asks for the copy `../a` as `_.._/a`.
         let is_copy = |file: &&mut OutputFile| {
+            let path = bun_paths::without_leading_dot_slash(&file.dest_path);
             !names.module_prefix.is_empty()
                 && file.output_kind == OutputKind::Asset
                 && file.entry_point_index.is_none()
-                && bun_paths::without_leading_dot_slash(&file.dest_path) == &dest_path[..]
+                && (path == &dest_path[..]
+                    || path.starts_with(b"../") && spell_folders_above_root(path) == dest_path[..])
         };
         match embedded.iter_mut().find(is_copy) {
             Some(copy) => copy.entry_point_index = Some(index as u32),
@@ -395,6 +403,26 @@ mod tests {
         assert_eq!(files[2].output_kind, OutputKind::Asset);
         assert_eq!(files[2].source_map_index, 1);
         assert_eq!(entries[1].module_path, b"/$bunfs/root/worker-1a2b.js");
+    }
+
+    #[test]
+    fn embedded_copy_above_the_root_is_the_file_of_its_entry_point() {
+        let (files, _) = collect_output_files(
+            vec![
+                entry(b"/$bunfs/root/a.ts", b"/project/src/a.ts"),
+                entry(b"/$bunfs/_.._/_.._/lib/b.node", b"/project/lib/b.node"),
+            ],
+            &EntryPointNames {
+                module_prefix: PREFIX,
+                levels_above_root: 2,
+                shown: &names(&["a.ts"]),
+                embedded: &names(&["a.js"]),
+            },
+            vec![embedded_file(b"../lib/b.node", None)],
+        );
+        let paths: Vec<&[u8]> = files.iter().map(|file| &*file.dest_path).collect();
+        assert_eq!(paths, [&b"a.js"[..], b"../lib/b.node"]);
+        assert_eq!(files[1].entry_point_index, Some(1));
     }
 
     #[test]

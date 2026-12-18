@@ -7,8 +7,8 @@ use super::PatchedDep;
 use super::buffers::write_array;
 use super::override_map::ScopedOverride;
 use super::{
-    FormatVersion, Lockfile, Scratch, Stream, StringPool, Tree, buffers, package,
-    package_index as PackageIndex,
+    FormatVersion, Lockfile, Scratch, Stream, StringPool, buffers, package,
+    package_index as PackageIndex, tree,
 };
 use crate::ALIGNMENT_BYTES_TO_REPEAT_BUFFER;
 use crate::Error;
@@ -20,7 +20,7 @@ use crate::resolution_real::{Kind as ResolutionKind, Tag as ResolutionTag};
 use bun_ast::Log;
 use bun_collections::{ArrayHashMap, ArrayIdentityContextU64};
 use bun_core::strings;
-use bun_install::{PackageID, PackageNameAndVersionHash, PackageNameHash};
+use bun_install::{OptionalPackageID, PackageID, PackageNameAndVersionHash, PackageNameHash};
 use bun_io::Write as _;
 use bun_semver::{self as semver, String as SemverString};
 
@@ -581,10 +581,10 @@ pub(crate) fn load(
         .package_index
         .ensure_total_capacity(lockfile.packages.len());
 
-    for id in 0..lockfile.packages.len() {
+    for id in PackageID::range(0..lockfile.packages.len()) {
         let name_hash = lockfile.packages.items_name_hash()[id];
         let resolution = lockfile.packages.items_resolution()[id];
-        lockfile.get_or_put_id(id as PackageID, name_hash);
+        lockfile.get_or_put_id(id, name_hash);
 
         if let ResolutionKind::Git(repo) | ResolutionKind::Github(repo) = resolution.kind() {
             let resolved = lockfile.str(&repo.resolved);
@@ -612,7 +612,7 @@ pub(crate) fn load(
 
 /// Everything after the load indexes with these unchecked. Not `String`s: `slice` checks them.
 fn ids_and_windows_are_in_range(lockfile: &mut Lockfile) -> bool {
-    let packages_len = lockfile.packages.len();
+    let metas = lockfile.packages.items_meta();
     let dependencies_len = lockfile.buffers.dependencies.len();
     // One dependency id indexes both `dependencies` and `resolutions`.
     if lockfile.buffers.resolutions.len() != dependencies_len {
@@ -621,12 +621,12 @@ fn ids_and_windows_are_in_range(lockfile: &mut Lockfile) -> bool {
     for (package_id, dependency) in
         (lockfile.buffers.resolutions.iter_mut()).zip(lockfile.buffers.dependencies.iter())
     {
-        if *package_id as usize >= packages_len && *package_id != crate::invalid_package_id {
+        if package_id.within(metas).is_none() && package_id.is_some() {
             // Writers before v0.6.11 left the id of a peer they did not resolve uninitialized.
             if !dependency.behavior.is_peer() {
                 return false;
             }
-            *package_id = crate::invalid_package_id;
+            *package_id = OptionalPackageID::NONE;
         }
     }
 
@@ -636,7 +636,7 @@ fn ids_and_windows_are_in_range(lockfile: &mut Lockfile) -> bool {
     let fits = |off: u32, len: u32, buffer_len: usize| off as usize + len as usize <= buffer_len;
 
     (packages.items_resolution().first()).is_some_and(|root| root.tag == ResolutionTag::Root)
-        && (packages.items_meta().iter().enumerate()).all(|(id, meta)| meta.id as usize == id)
+        && (packages.items_meta().iter_enumerated()).all(|(id, meta)| meta.id == id)
         && (packages.items_dependencies().iter())
             .zip(packages.items_resolutions())
             .all(|(dependencies, resolutions)| {
@@ -647,19 +647,18 @@ fn ids_and_windows_are_in_range(lockfile: &mut Lockfile) -> bool {
             })
         // Their names are joined into paths; only an install hoists again, which checks them.
         && buffers.hoisted_dependencies.iter().all(|&id| {
-            (buffers.dependencies.get(id as usize)).is_some_and(|row| {
+            (buffers.dependencies.get(id)).is_some_and(|row| {
                 dependency::is_safe_install_folder_name(row.name.slice(&buffers.string_bytes))
             })
         })
         // A tree follows its parent, which rules out cycles.
-        && buffers.trees.iter().enumerate().all(|(position, tree)| {
-            tree.id as usize == position
-                && fits(tree.dependencies.off, tree.dependencies.len, hoisted_len)
-                && if position == 0 {
-                    tree.parent == Tree::INVALID_ID
-                } else {
-                    (tree.parent as usize) < position
-                        && (tree.dependency_id as usize) < dependencies_len
+        && buffers.trees.iter_enumerated().all(|(position, tree)| {
+            fits(tree.dependencies.off, tree.dependencies.len, hoisted_len)
+                && match tree.owner {
+                    None => position == tree::Id::ROOT,
+                    Some(owner) => {
+                        owner.parent < position && buffers.dependencies.has(owner.dependency_id)
+                    }
                 }
         })
 }

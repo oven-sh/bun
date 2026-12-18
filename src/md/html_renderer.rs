@@ -634,10 +634,10 @@ impl RendererImpl for HtmlRenderer<'_> {
 /// Disallowed tags have their leading `<` replaced with `&lt;`.
 fn is_disallowed_tag(content: &[u8]) -> bool {
     // Must start with '<', optionally followed by '/'
-    if content.len() < 2 || content[0] != b'<' {
+    let [b'<', second, ..] = *content else {
         return false;
-    }
-    let after_lt: usize = if content[1] == b'/' { 2 } else { 1 };
+    };
+    let after_lt: usize = if second == b'/' { 2 } else { 1 };
     if after_lt >= content.len() {
         return false;
     }

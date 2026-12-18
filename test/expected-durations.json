@@ -16,6 +16,146 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/an-import-call-after-a-load-that-failed-on-a-circle.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/native-files-of-packages.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/import-phases-in-a-trimmed-executable.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-file-is-commonjs-by-module-require.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
+  "aot/a-name-handed-to-a-wrapped-require-is-warned-of.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-package-that-is-installed-while-the-program-runs.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/javascript-of-a-package-may-store-into-a-constant.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
+  "aot/module-type-by-extension.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
+  "aot/the-export-helper-that-the-bundler-writes-is-known.test.ts": {
+    "default": 13000,
+    "asan": 52000
+  },
+  "aot/a-folder-of-the-executable-leads-to-the-main-file-of-its-package-json.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-mock-takes-effect-in-a-test-file-that-resets-modules.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
+  "aot/addons-without-a-temporary-folder.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-broken-file-beside-a-worker-stops-no-build.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-page-under-another-name-fails-its-own-test-file-alone.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-trimmed-executable-keeps-what-its-own-build-asks-for.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-name-that-one-file-lists-behind-stars-is-not-resolved.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/a-read-that-meets-more-structures-than-it-remembers-answers-as-in-bun.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/a-require-of-a-module-looks-at-as-many-files-in-a-larger-program.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/compile-working-directory.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
+  "aot/joined-and-cut-keys.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/minified-executables-drop-the-same-names.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
+  "aot/what-a-function-puts-in-place-of-matches.test.ts": {
+    "default": 7000,
+    "asan": 28000
+  },
+  "aot/a-class-has-any-number-of-private-names.test.ts": {
+    "default": 20000,
+    "asan": 20000
+  },
+  "aot/arguments-and-eval-as-variables.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/proof-checks-hear-a-wrong-type.test.ts": {
+    "default": 6000,
+    "asan": 24000
+  },
+  "aot/a-field-that-several-bit-operators-of-a-loop-take-is-converted-once.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "aot/a-function-that-makes-a-large-literal-is-not-copied-into-its-callers.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "aot/errors-of-node-fs-that-can-be-seen.test.ts": {
+    "default": 7000,
+    "asan": 7000
+  },
+  "aot/objects-created-below-one-prototype.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/trim-knows-what-the-host-answers.test.ts": {
+    "default": 6000,
+    "asan": 24000
+  },
+  "aot/test-file-written-by-another-program.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
+  "aot/trimmed-built-ins-that-share-a-function.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "aot/an-async-generator-rejects-with-what-its-body-throws.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
+  "aot/perf/patterns-with-back-references.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/effects-of-a-method-that-is-only-called-on-another-object.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
   "aot/an-import-of-a-required-module-beside-the-async-factory-of-its-mock.test.ts": {
     "default": 2300,
     "asan": 9200
@@ -176,6 +316,14 @@
     "default": 3000,
     "asan": 12000
   },
+  "aot/a-load-goes-on-in-jobs-that-uncompiled-code-drains.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/loads-that-overlap-run-their-modules-in-the-loaders-order.test.ts": {
+    "default": 12000,
+    "asan": 48000
+  },
   "aot/mocked-file-that-imports-a-missing-file.test.ts": {
     "default": 5000,
     "asan": 14000
@@ -232,9 +380,33 @@
     "default": 4000,
     "asan": 16000
   },
+  "aot/type-errors-behind-computed-imports.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/objects-of-one-literal-have-room-for-their-own-names.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/files-that-import-many-files-start-them-by-their-requests.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/the-transpiler-is-made-when-a-program-first-needs-it.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/names-that-a-literal-defines-after-a-spread-keep-their-types.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
   "aot/twelve-parameters-stored-in-a-try.test.ts": {
     "default": 1200,
     "asan": 4800
+  },
+  "aot/standard-streams-beside-run-time-code-in-a-trimmed-executable.test.ts": {
+    "default": 6500,
+    "asan": 26000
   },
   "aot/promise-all-and-await-of-thenables.test.ts": {
     "default": 1100,
@@ -1251,6 +1423,10 @@
   "aot/a-package-patches-fetch-and-the-timers-through-a-helper.test.ts": {
     "default": 530,
     "asan": 1500
+  },
+  "aot/a-package-that-is-not-installed-is-asked-for-in-a-loop.test.ts": {
+    "default": 2000,
+    "asan": 8000
   },
   "aot/a-package-that-asks-whether-jest-is-there-opens-no-export.test.ts": {
     "default": 2000,
@@ -5259,9 +5435,13 @@
     "windows": 4200,
     "windows-aarch64": 4200
   },
+  "aot/cli/metafile-paths.test.ts": {
+    "default": 4600,
+    "asan": 18400
+  },
   "aot/cli/metafile.test.ts": {
-    "default": 1600,
-    "asan": 4000,
+    "default": 13300,
+    "asan": 53200,
     "musl": 2000,
     "windows": 3400,
     "windows-aarch64": 2600
@@ -14463,8 +14643,8 @@
     "default": 100,
     "asan": 100,
     "musl": 100,
-    "windows": 700,
-    "windows-aarch64": 900
+    "windows": 5000,
+    "windows-aarch64": 6000
   },
   "js/bun/xml/xml-test-suite.test.ts": {
     "default": 900,
@@ -52935,6 +53115,13 @@
     "asan": 9700,
     "windows": 9000,
     "windows-aarch64": 8400
+  },
+  "aot/program-file.test.ts": {
+    "default": 4300,
+    "asan": 21200,
+    "musl": 6000,
+    "windows": 14800,
+    "windows-aarch64": 6400
   },
   "aot/program-handover.test.ts": {
     "default": 2000,

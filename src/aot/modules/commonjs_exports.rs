@@ -11,7 +11,6 @@ use self::inline_star::{InlineStar, InlineStarInput, find_inline_stars, read_lis
 use self::summary::{ExportsSummary, StoredName, summarize_file, summarize_inner_modules};
 use super::bindings::SyntheticExportId;
 use super::exports::{ExportTables, Resolution};
-use super::graph::find;
 use super::imports::{FileImports, PendingBinding};
 use super::interop::{ModuleKind, SyntheticExportRule};
 use super::module_set::ModuleSet;
@@ -20,7 +19,9 @@ use super::order::{FileText, SitePosition};
 use super::plan::{KnownMarker, Member, Shape};
 use super::requests::{FileScan, ScannedSite, Scans};
 use super::synthetic_exports::SyntheticExports;
-use super::wrapped::{InnerModule, InnerModuleKind, WrappedModules, parent_of_pattern};
+use super::wrapped::{
+    InnerModule, InnerModuleKind, WrappedModules, is_operand_of_typeof, parent_of_pattern,
+};
 use super::{BindInput, DescribedPart, ModuleRef, WrittenDescriptor, find_library_files};
 use crate::builtins::ResolvedBuiltins;
 use crate::builtins::id::BuiltinId;
@@ -49,7 +50,7 @@ use bun_sema::hir::{
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::module_format::ThisPositions;
 use bun_sema::program::{FileId, Sym};
-use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sema::util::{FxHashMap, FxHashSet, SharedSort, find_by_key};
 use bun_sort::SortByNumber;
 use smallvec::{SmallVec, smallvec};
 use std::cell::OnceCell;
@@ -116,6 +117,7 @@ pub(in crate::modules) struct ModuleEntries {
     pub is_replaced_late: bool,
     pub exports_ordinary_object: bool,
     pub exports_function: bool,
+    pub exports_ignore_this: bool,
     pub marker: Option<KnownMarker>,
     pub names: Vec<NameEntry>,
 }
@@ -379,6 +381,7 @@ struct ModuleText {
     exports_ordinary_object: bool,
     /// The body uses its exports, and ends with a function or a class in place of them.
     exports_function: bool,
+    exports_ignore_this: bool,
     replaced_by: Option<ExprId>,
     first_exports_are_unread: bool,
 }
@@ -1149,6 +1152,57 @@ fn reaches_module_objects(text: &Text<'_, '_>, commonjs_file_may_be_main: bool) 
     }) || text.bind.runs_tests && text.builtins.reaches_module_cache()
 }
 
+fn changes_exports_of_other_modules(bind: &BindInput<'_, '_>, file: FileId) -> bool {
+    let Some(source) = parsed_source(bind.files, file) else {
+        return false;
+    };
+    let mut mentions = source.builtins.module_object_mentions().iter();
+    let reaches_other_modules = mentions.any(|mention| {
+        matches!(
+            mention.object_use,
+            ModuleObjectUse::Parent | ModuleObjectUse::Children | ModuleObjectUse::Escaped
+        ) || mention.owner != ModuleObjectOwner::OwnFile
+            && mention.object_use == ModuleObjectUse::Object
+    });
+    if !reaches_other_modules {
+        return false;
+    }
+    let (hir, bound) = (bind.files.hir(file), bind.files.bound(file));
+    let decisions = &bind.files.analysis(file).decisions;
+    let is_own_module = |object: ExprId| {
+        let object = hir.skip_type_assertions(object);
+        matches!(hir[object].kind, ExprKind::Ident(_))
+            && bound.binding(object) == Binding::CommonJs(CommonJsVariable::Module)
+    };
+    let names_exports = |argument: ExprId| match hir[hir.skip_type_assertions(argument)].kind {
+        ExprKind::String(text) => text == known::exports,
+        ExprKind::Object(members) => members
+            .iter()
+            .any(|member| hir[member].key == PropKey::Name(known::exports)),
+        _ => false,
+    };
+    (0..hir.exprs.len() as u32).map(ExprId).any(|expression| {
+        let changes_exports = match hir[expression].kind {
+            ExprKind::Unary {
+                op: UnOp::Delete,
+                operand,
+            } => hir
+                .member_key(hir.skip_type_assertions(operand))
+                .is_some_and(|(object, key)| {
+                    key == MemberKey::Name(known::exports) && !is_own_module(object)
+                }),
+            ExprKind::Call(call) => {
+                let arguments = hir.ids::<ExprId>(hir[call].args);
+                let mut further = arguments.clone();
+                let is_of_own_module = further.next().is_some_and(is_own_module);
+                !is_of_own_module && arguments.into_iter().any(names_exports)
+            }
+            _ => false,
+        };
+        changes_exports && !decisions.is_dead_expr(expression)
+    })
+}
+
 fn find_taken_objects(
     text: &Text<'_, '_>,
     scan: &FileScan,
@@ -1328,7 +1382,15 @@ pub(crate) fn find_literal_exported_under_name(
     if declarations.len != 1 {
         return None;
     }
-    let statements = hir.ids::<StmtId>(hir.body);
+    let statements = match bound.parent_of_stmt(declared_at) {
+        Parent::File => hir.body,
+        Parent::FnBody(function) => match hir[function].body {
+            FnBody::Block(statements) => statements,
+            FnBody::Expr(_) | FnBody::None => return None,
+        },
+        _ => return None,
+    };
+    let statements = hir.ids::<StmtId>(statements);
     let mut statements = statements.skip_while(|&statement| statement != declared_at);
     statements.next()?;
     let StmtKind::Expr(store) = hir[statements.next()?].kind else {
@@ -1952,10 +2014,7 @@ impl Scan<'_, '_, '_> {
             return None;
         };
         let call = hir[call];
-        if self.body.callback.is_some()
-            || call.chain != Chain::No
-            || !self.is_statement_in_order(call_node)
-        {
+        if call.chain != Chain::No || !self.is_statement_in_order(call_node) {
             return None;
         }
         let arguments: Vec<ExprId> = hir.ids(call.args).collect();
@@ -2219,7 +2278,10 @@ impl Scan<'_, '_, '_> {
                 let copies_names = hir[call].chain == Chain::No
                     && (self.certain_helper)(hir[call].callee)
                         == Some(HelperShape::ToCommonJsCopiesOntoNewMarkedObject);
-                copies_names || !find_parts_of_object(hir, self.text.builtins, value).is_empty()
+                copies_names
+                    || !find_parts_of_object(hir, self.text.builtins, value).is_empty()
+                    || (names_followed < MAX_NAMES_FOLLOWED
+                        && self.returns_ordinary_object(hir[call].callee, names_followed))
             }
             ExprKind::Ident(_) if names_followed < MAX_NAMES_FOLLOWED => {
                 let Binding::Symbol(symbol) = bound.binding(value) else {
@@ -2235,6 +2297,37 @@ impl Scan<'_, '_, '_> {
                     }
             }
             _ => false,
+        }
+    }
+
+    fn returns_ordinary_object(&self, callee: ExprId, names_followed: u32) -> bool {
+        let (hir, bound) = (self.text.hir, self.text.bound);
+        let callee = hir.skip_type_assertions(callee);
+        let function = match (hir[callee].kind, bound.binding(callee)) {
+            (ExprKind::Fn(function), _) => function,
+            (ExprKind::Ident(_), Binding::Symbol(symbol)) if bound.is_stable_binding(symbol) => {
+                match bound.binding_initializer(hir, symbol) {
+                    BindingInitializer::Function(function) => function,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        let record = hir[function];
+        if (record.flags).intersects(Flags::ASYNC | Flags::GENERATOR) {
+            return false;
+        }
+        let is_ordinary = |value| self.makes_ordinary_object(value, names_followed + 1);
+        match record.body {
+            FnBody::Expr(value) => is_ordinary(value),
+            FnBody::Block(_) => {
+                let mut returns = bound.ids(bound.fns[function.idx()].returns);
+                returns.all(|statement: StmtId| match hir[statement].kind {
+                    StmtKind::Return(value) => value.is_none() || is_ordinary(value),
+                    _ => false,
+                })
+            }
+            FnBody::None => false,
         }
     }
 
@@ -2363,6 +2456,34 @@ impl Scan<'_, '_, '_> {
         }
     }
 
+    /// `module` in `typeof module === "object" && module && module.exports`
+    fn is_condition(&self, expression: ExprId) -> bool {
+        let (text, hir) = (self.text, self.text.hir);
+        let mut node = expression;
+        loop {
+            let (outermost, parent) = text.parent(node);
+            let user = match parent {
+                Parent::Expr(user) if user.is_some() => user,
+                Parent::Stmt(user) => return matches!(hir[user].kind, StmtKind::If { .. }),
+                _ => return false,
+            };
+            match hir[user].kind {
+                ExprKind::Binary {
+                    op: BinOp::And,
+                    left,
+                    ..
+                } if left == outermost => return true,
+                ExprKind::Binary {
+                    op: BinOp::And | BinOp::Or,
+                    ..
+                } => node = user,
+                ExprKind::Cond { test, .. } => return test == outermost,
+                ExprKind::Unary { op: UnOp::Not, .. } => return true,
+                _ => return false,
+            }
+        }
+    }
+
     fn look_at_module_name(&mut self, name: ExprId) {
         let text = self.text;
         if let (outermost, Parent::Expr(user)) = text.parent(name)
@@ -2380,7 +2501,7 @@ impl Scan<'_, '_, '_> {
                 None => {}
             }
         }
-        if !self.is_compared_or_tested(name) {
+        if !self.is_compared_or_tested(name) && !self.is_condition(name) {
             self.found.uses_module_object = true;
             self.found.has_names = false;
         }
@@ -2573,6 +2694,7 @@ impl Scan<'_, '_, '_> {
             decisions: text.decisions,
             builtins: text.builtins,
             allows_reads_of_open_globals: false,
+            exports_parameter: None,
             runs_nothing: &is_definition,
         };
         let statements = match self.body.callback.map(|callback| text.hir[callback].body) {
@@ -2858,6 +2980,12 @@ impl Scan<'_, '_, '_> {
                 }
                 _ => false,
             };
+        let mut replacements = self.replacements.iter();
+        self.found.exports_ignore_this = self.found.exports_ordinary_object
+            && replacements.all(|it| {
+                let stored = it.value.map(|value| self.text.classify_value(value, 0));
+                stored.is_some_and(|stored| stored != StoredValue::Unknown)
+            });
         self.found.is_half = self.found.is_half && !self.runs_nothing_else();
         let stores_of_nothing = self.find_stores_of_nothing();
         if self.found.has_names {
@@ -2938,6 +3066,7 @@ fn begin_scan<'t, 'a, 's>(
             is_replaced_late: false,
             exports_ordinary_object: false,
             exports_function: false,
+            exports_ignore_this: false,
             replaced_by: summary.replaced_by,
             first_exports_are_unread: summary.first_exports_are_unread,
         },
@@ -3002,6 +3131,9 @@ fn scan_texts_of_inner_modules(
         let index = parameters[at].1 as usize;
         if inner_modules[index].exports_parameter == Some(symbol) {
             scans[index].look_at_object(name, ExportsSpelling::FirstExports);
+            continue;
+        }
+        if is_operand_of_typeof(text.hir, text.bound, name) {
             continue;
         }
         match text.parent(name) {
@@ -3094,7 +3226,7 @@ impl ModuleIndex {
                 (number != u32::MAX).then_some(number as usize)
             }
             ModuleRef::Inner { file, callback } => {
-                find(&self.inner_modules, (file, callback)).map(|number| number as usize)
+                find_by_key(&self.inner_modules, (file, callback)).map(|number| number as usize)
             }
             _ => None,
         }
@@ -3123,6 +3255,11 @@ pub(super) fn scan_commonjs_modules(input: &CommonJsInput<'_, '_, '_>) -> Common
             parsed_source(files, file)
                 .is_some_and(|source| source.builtins.may_store_path_of_main_module())
         });
+    let exports_are_changed_from_outside = modules.compiled_files.iter().any(|&file| {
+        sources.kind(file) == SourceKind::Program
+            && !is_library[file.idx()]
+            && changes_exports_of_other_modules(bind, file)
+    });
     let is_any_module_object_reached = AtomicBool::new(false);
     let compiled_files = modules.compiled_files.iter();
     let mut scanned: Vec<(FileId, Vec<ModuleText>)> =
@@ -3169,7 +3306,10 @@ pub(super) fn scan_commonjs_modules(input: &CommonJsInput<'_, '_, '_>) -> Common
             *found = inner_texts;
             return;
         }
-        let summary = summarize_file(input, file);
+        let summary = match exports_are_changed_from_outside {
+            true => ExportsSummary::of_unknown_text(),
+            false => summarize_file(input, file),
+        };
         let is_half = (input.half)(module);
         let own_text = scan_own_text(
             &text,
@@ -3231,6 +3371,7 @@ pub(super) fn scan_commonjs_modules(input: &CommonJsInput<'_, '_, '_>) -> Common
         .compiled_files
         .iter()
         .filter(|file| sources.kind(**file) == SourceKind::Program && !is_library[file.idx()]);
+    let required_by_stars = texts.find_calls_required_by_stars();
     let mut taken_in_files: Vec<(FileId, TakenObjects)> = program_files
         .map(|&file| (file, TakenObjects::default()))
         .collect();
@@ -3242,7 +3383,7 @@ pub(super) fn scan_commonjs_modules(input: &CommonJsInput<'_, '_, '_>) -> Common
                 scan,
                 commonjs_file_may_be_main,
                 &find_open_marker,
-                &|required| texts.is_required_by_star(*file, required),
+                &|required| required_by_stars.binary_search(&(*file, required)).is_ok(),
             );
         }
     });
@@ -3580,23 +3721,29 @@ impl CommonJsTexts {
         text.is_some_and(|text| text.has_names && text.holders_in_erased_getters.contains(&holder))
     }
 
-    pub(super) fn is_required_by_star(&self, file: FileId, required: ExprId) -> bool {
-        let number = self.index.find(ModuleRef::File(file));
-        let text = number.map(|number| &self.modules[number]);
-        text.is_some_and(|text| {
-            let mut stars = text.stars.iter();
-            let mut spreads = text.spreads.iter();
-            let star = stars.find(|star| star.required() == Some(required));
-            match text.has_names {
-                true => star.is_some() || spreads.any(|spread| spread.required == required),
-                false => star.is_some_and(|star| {
-                    star.helper().is_none() && text.only_loads(star) && {
+    /// The calls that load the modules of stars and spreads, in order.
+    pub(super) fn find_calls_required_by_stars(&self) -> Vec<(FileId, ExprId)> {
+        let mut calls = Vec::new();
+        for text in &self.modules {
+            for star in &text.stars {
+                let Some(required) = star.required() else {
+                    continue;
+                };
+                let is_read_by_star = text.has_names
+                    || star.helper().is_none() && text.only_loads(star) && {
                         let source = self.index.find(star.module);
                         source.is_some_and(|it| self.modules[it].lists_names_without_effects())
-                    }
-                }),
+                    };
+                if is_read_by_star {
+                    calls.push((text.file, required));
+                }
             }
-        })
+            if text.has_names {
+                calls.extend(text.spreads.iter().map(|it| (text.file, it.required)));
+            }
+        }
+        calls.shared_sort_unstable();
+        calls
     }
 
     /// The modules that the literal which `module` exports spreads, where they bring it `name`.
@@ -3742,6 +3889,7 @@ fn create_entries(text: &ModuleText) -> ModuleEntries {
         is_replaced_late: text.is_replaced_late,
         exports_ordinary_object: text.exports_ordinary_object,
         exports_function: text.exports_function,
+        exports_ignore_this: text.exports_ignore_this,
         marker: match text.is_marker_ignored_by_imports {
             true => Some(KnownMarker::Absent),
             false => text.marker.known(),
@@ -3769,6 +3917,7 @@ pub struct CommonJsExports {
     index: ModuleIndex,
     accesses_of_inner_modules: Vec<((FileId, ExprId), u32)>,
     statements_of_inner_modules: Vec<((FileId, StmtId), u32)>,
+    stars_of_inner_modules: Vec<((FileId, ExprId), u32)>,
     has_object: Vec<bool>,
     dependents: Vec<Vec<ModuleRef>>,
     name_sources: Vec<Vec<ModuleRef>>,
@@ -3826,15 +3975,20 @@ impl CommonJsExports {
                 let accesses = text.own_accesses.iter();
                 let accesses = accesses.map(|access| ((file, access.node), number));
                 exports.accesses_of_inner_modules.extend(accesses);
-                let statements = text.erased.iter();
+                let statements = text.erased.iter().chain(&text.evaluated_at_store);
                 let statements = statements.map(|&statement| ((file, statement), number));
                 exports.statements_of_inner_modules.extend(statements);
+                let stars = text.stars.iter();
+                let stars = stars.map(|star| ((file, star.call), number));
+                exports.stars_of_inner_modules.extend(stars);
             }
         }
         let accesses = &mut exports.accesses_of_inner_modules;
         accesses.shared_sort_unstable_by_key(|entry| entry.0);
         let statements = &mut exports.statements_of_inner_modules;
         statements.shared_sort_unstable_by_key(|entry| entry.0);
+        let stars = &mut exports.stars_of_inner_modules;
+        stars.shared_sort_unstable_by_key(|entry| entry.0);
         exports.modules = modules;
         exports.exported_bindings.sort_numbers();
         exports.exported_bindings.dedup();
@@ -4388,7 +4542,7 @@ impl CommonJsExports {
         let of_inner_modules = &self.accesses_of_inner_modules;
         let inner_module = match of_inner_modules.is_empty() {
             true => None,
-            false => find(of_inner_modules, (file, access)),
+            false => find_by_key(of_inner_modules, (file, access)),
         };
         match inner_module {
             Some(number) => Some(number as usize),
@@ -4461,7 +4615,12 @@ impl CommonJsExports {
 
     /// The call that loads the module of a star which only has to be loaded.
     pub fn find_require_of_star(&self, file: FileId, call: ExprId) -> Option<ExprId> {
-        let number = self.number_of(ModuleRef::File(file))?;
+        let stars = &self.stars_of_inner_modules;
+        let of_inner_module = match stars.is_empty() {
+            true => None,
+            false => find_by_key(stars, (file, call)).map(|number| number as usize),
+        };
+        let number = of_inner_module.or_else(|| self.number_of(ModuleRef::File(file)))?;
         let text = &self.modules[number];
         let mut stars = text.stars.iter().filter(|star| star.call == call);
         let (star, required) = stars.find_map(|star| Some((star, star.required()?)))?;
@@ -4527,9 +4686,9 @@ impl CommonJsExports {
     #[inline]
     pub fn erased(&self, file: FileId, statement: StmtId) -> bool {
         if !self.statements_of_inner_modules.is_empty()
-            && let Some(number) = find(&self.statements_of_inner_modules, (file, statement))
+            && let Some(number) = find_by_key(&self.statements_of_inner_modules, (file, statement))
         {
-            return self.keeps_names(number as usize);
+            return self.is_erased_in(number as usize, statement);
         }
         self.number_of(ModuleRef::File(file))
             .is_some_and(|number| self.is_erased_in(number, statement))
@@ -4545,7 +4704,12 @@ impl CommonJsExports {
 
     #[inline]
     pub fn is_evaluated_at_store(&self, file: FileId, statement: StmtId) -> bool {
-        self.number_of(ModuleRef::File(file)).is_some_and(|number| {
+        let inner = find_by_key(&self.statements_of_inner_modules, (file, statement));
+        let number = match inner {
+            Some(number) => Some(number as usize),
+            None => self.number_of(ModuleRef::File(file)),
+        };
+        number.is_some_and(|number| {
             self.keeps_names(number) && self.modules[number].evaluated_at_store == Some(statement)
         })
     }
@@ -4553,7 +4717,7 @@ impl CommonJsExports {
     pub fn is_exported_binding(&self, file: FileId, symbol: SymbolId) -> bool {
         let binding = Sym { file, id: symbol };
         self.exported_bindings.binary_search(&binding).is_ok()
-            || find(&self.holders_in_getters, binding)
+            || find_by_key(&self.holders_in_getters, binding)
                 .is_some_and(|number| !self.keeps_names(number as usize))
     }
 

@@ -10,7 +10,8 @@ use bun_paths::{Path, dirname_or_root};
 /// When a file fails to import a relative path, directory watchers are added
 /// so that when a matching file is created, the dependencies can be rebuilt.
 /// This handles HMR cases where a user writes an import before creating the
-/// file, or moves files around. Not thread-safe.
+/// file, or moves files around. A package that is not found is retried when one is
+/// installed. Not thread-safe.
 ///
 /// Known gap: when the importing file fixes its resolution (the failing
 /// import is removed or renamed), nothing walks this store to release the
@@ -83,20 +84,27 @@ impl DevServer {
         specifier: &[u8],
         renderer: Graph,
         loader: bun_ast::Loader,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         use bun_ast::Loader;
         // When it does not resolve to a file path, there is nothing to track.
         if specifier.is_empty() {
-            return Ok(());
+            return;
         }
         if !bun_paths::is_absolute(import_source) {
-            return Ok(());
+            return;
         }
 
         match loader {
             Loader::Tsx | Loader::Ts | Loader::Jsx | Loader::Js => {
-                if !(specifier.starts_with(b"./") || specifier.starts_with(b"../")) {
-                    return Ok(());
+                if bun_resolver::is_package_path(specifier) {
+                    return self.track_missing_package(import_source, specifier, renderer);
+                }
+                if !(specifier.starts_with(b"./")
+                    || specifier.starts_with(b"../")
+                    // From the `resolveDir` of an onLoad callback.
+                    || bun_paths::is_absolute(specifier))
+                {
+                    return;
                 }
             }
             // Imports in CSS can resolve to relative files without './'
@@ -112,24 +120,50 @@ impl DevServer {
         let dir = bun_paths::without_trailing_sep(dirname_or_root(&joined));
 
         let _g = self.graph_safety_lock.guard();
-        let source_file = match renderer {
-            Graph::Client => AnyFileIndex::Client(
-                (self.graphs.client).insert_empty(import_source, FileKind::Unknown)?,
-            ),
-            Graph::Server | Graph::Ssr => AnyFileIndex::Server(
-                (self.graphs.server).insert_empty(import_source, FileKind::Unknown)?,
-            ),
+        let source_file = self.file_with_failed_import(import_source, renderer);
+        let specifier = if specifier.starts_with(b".") || bun_paths::is_absolute(specifier) {
+            Box::from(specifier)
+        } else {
+            [b"./", specifier].concat().into_boxed_slice()
         };
 
         self.insert_directory_watch(dir, source_file, specifier);
-        Ok(())
+    }
+
+    /// Installing the package changes package.json or a lockfile beside it, and the `node_modules` there.
+    fn track_missing_package(&mut self, import_source: &[u8], specifier: &[u8], renderer: Graph) {
+        let _g = self.graph_safety_lock.guard();
+        let source_file = self.file_with_failed_import(import_source, renderer);
+        for folder in bun_paths::ancestors(dirname_or_root(import_source)) {
+            let folder = bun_paths::without_trailing_sep(folder);
+            let modules = Path::resolve(&[folder, b"node_modules"]);
+            let has_modules = sys::exists(&modules);
+            if has_modules || sys::exists(&Path::resolve(&[folder, b"package.json"])) {
+                self.insert_directory_watch(folder, source_file, specifier.into());
+            }
+            if has_modules {
+                self.insert_directory_watch(&modules, source_file, specifier.into());
+                return;
+            }
+        }
+    }
+
+    fn file_with_failed_import(&mut self, path: &[u8], renderer: Graph) -> AnyFileIndex {
+        match renderer {
+            Graph::Client => {
+                AnyFileIndex::Client((self.graphs.client).insert_empty(path, FileKind::Unknown))
+            }
+            Graph::Server | Graph::Ssr => {
+                AnyFileIndex::Server((self.graphs.server).insert_empty(path, FileKind::Unknown))
+            }
+        }
     }
 
     fn insert_directory_watch(
         &mut self,
         dir_name_to_watch: &[u8],
         source_file: AnyFileIndex,
-        specifier: &[u8],
+        specifier: Box<[u8]>,
     ) {
         debug_assert!(!specifier.is_empty());
         // TODO: watch the parent dir too.
@@ -140,7 +174,7 @@ impl DevServer {
             "DirectoryWatchStore.insert({}, {}, {})",
             bun_core::fmt::quote(dir_name_to_watch),
             bun_core::fmt::quote(self.graphs.abs_path(source_file)),
-            bun_core::fmt::quote(specifier),
+            bun_core::fmt::quote(&specifier),
         );
 
         if store.dependencies_free_list.is_empty() {
@@ -153,24 +187,13 @@ impl DevServer {
         let gop_index = gop.index;
         let found_existing = gop.found_existing;
 
-        let specifier_cloned: Box<[u8]> =
-            if specifier[0] == b'.' || bun_paths::is_absolute(specifier) {
-                Box::<[u8]>::from(specifier)
-            } else {
-                let mut v = Vec::with_capacity(2 + specifier.len());
-                v.extend_from_slice(b"./");
-                v.extend_from_slice(specifier);
-                v.into_boxed_slice()
-            };
-        // errdefer free(specifier_cloned) — handled by Drop on `?` paths.
-
         if found_existing {
             let prev_first = Some(store.watches.values()[gop_index].first_dep);
             // Every rebuild of a file reports its failed imports again.
             let mut it = prev_first;
             while let Some(index) = it {
                 let dep = &store.dependencies[index as usize];
-                if dep.source_file == source_file && dep.specifier == specifier_cloned {
+                if dep.source_file == source_file && dep.specifier == specifier {
                     return;
                 }
                 it = dep.next;
@@ -178,7 +201,7 @@ impl DevServer {
             let dep = store.append_dep_assume_capacity(Dep {
                 next: prev_first,
                 source_file,
-                specifier: specifier_cloned,
+                specifier,
             });
             store.watches.values_mut()[gop_index].first_dep = dep;
             return;
@@ -196,7 +219,7 @@ impl DevServer {
         let dep = store.append_dep_assume_capacity(Dep {
             next: None,
             source_file,
-            specifier: specifier_cloned,
+            specifier,
         });
         store.watches.values_mut()[gop_index] = Entry {
             first_dep: dep,

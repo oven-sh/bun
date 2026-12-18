@@ -7,7 +7,7 @@ use super::entry_points::{
 use super::{BundlerInputs, CompileProduct, CompileRequest, ExecutableSettings, RequestOrigin};
 use crate::cli::build_command::build_preserves_symlinks;
 pub(super) use crate::cli::build_command::compile_outfile;
-use crate::cli::build_command::name_of_program_file;
+use crate::cli::build_command::{name_of_program_file, refuse_fast_refresh_in_production};
 use crate::cli::command::Context;
 use crate::cli::run_compiled;
 use bun_aot::report::build_rows::write_note_row;
@@ -421,6 +421,8 @@ fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>
             options::AllowUnresolved::All
         };
     this_transpiler.options.css_chunking = ctx.bundler_options.css_chunking;
+    this_transpiler.options.css_target =
+        crate::cli::arguments::css_target(&ctx.bundler_options.css_target);
     this_transpiler.options.min_chunk_size = ctx.bundler_options.min_chunk_size;
     this_transpiler.options.module_preload = ctx.bundler_options.module_preload;
     this_transpiler.options.metafile =
@@ -559,6 +561,7 @@ fn finish(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) -> Result<(),
     this_transpiler.set_node_env_of_process(ctx.bundler_options.node_env);
     this_transpiler.configure_defines()?;
     this_transpiler.configure_from_tsconfig();
+    refuse_fast_refresh_in_production(&this_transpiler.options);
 
     this_transpiler.options.compile_target_builtins = options::CompileTargetBuiltins::Host;
 

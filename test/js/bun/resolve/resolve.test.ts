@@ -483,6 +483,45 @@ describe("NODE_PATH test", () => {
     expect(stdout.toString().trim()).toBe("NODE_PATH from lib works");
   });
 
+  it.concurrent.each([
+    ["@scope/plugin", 1],
+    ["@scope/plugin", 3],
+    ["@scope/plugin/lib/main", 3],
+  ])("should find %s, which is installed after %d failed lookups", async (name, lookups) => {
+    using dir = tempDir("node-path-installed-later", {
+      "index.cjs": `
+        let failed = 0;
+        for (let i = 0; i < ${lookups}; i++) {
+          try {
+            require.resolve("${name}");
+          } catch {
+            failed++;
+          }
+        }
+        require("fs").renameSync(__dirname + "/downloaded", __dirname + "/modules/@scope");
+        console.log(failed, require("${name}"));`,
+      "modules": {},
+      "downloaded/plugin/package.json": `{ "name": "@scope/plugin" }`,
+      "downloaded/plugin/index.js": `module.exports = "loaded";`,
+      "downloaded/plugin/lib/main.js": `module.exports = "loaded";`,
+    });
+    expect(
+      await bunRun(["--no-install", join(String(dir), "index.cjs")], { NODE_PATH: join(String(dir), "modules") }),
+    ).toMatchObject({ stdout: `${lookups} loaded`, stderr: "", exitCode: 0 });
+  });
+
+  it.concurrent("should not take a version off the name of a folder", async () => {
+    using dir = tempDir("node-path-version", {
+      "index.cjs": `console.log(require("pkg@1"), require("pkg"));`,
+      "modules/pkg@1/index.js": `module.exports = "v1";`,
+      "modules/pkg/package.json": `{ "exports": "./main.js" }`,
+      "modules/pkg/main.js": `module.exports = "v2";`,
+    });
+    expect(
+      await bunRun(["--no-install", join(String(dir), "index.cjs")], { NODE_PATH: join(String(dir), "modules") }),
+    ).toMatchObject({ stdout: "v1 v2", stderr: "", exitCode: 0 });
+  });
+
   it.concurrent('should follow "exports"', async () => {
     using dir = tempDir("node-path-exports", {
       "index.cjs": `console.log(require("pkg"), require("pkg/sub"), require("pkg/main.js"));`,
@@ -496,6 +535,24 @@ describe("NODE_PATH test", () => {
       await bunRun(["--no-install", join(String(dir), "index.cjs")], { NODE_PATH: join(String(dir), "modules") }),
     ).toMatchObject({ stdout: "dist/index dist/sub main", stderr: "", exitCode: 0 });
   });
+});
+
+it.concurrent('a self-reference has the "exports" of a package.json that was read again', async () => {
+  using dir = tempDir("self-reference-edited", {
+    "package.json": `{ "name": "app", "exports": { "./a": "./a.js" } }`,
+    "a.js": `module.exports = "a";`,
+    "b.js": `module.exports = "b";`,
+    "src/routes/load.cjs": `module.exports = name => require(name);`,
+    "index.cjs": `
+      const load = require("./src/routes/load.cjs");
+      console.log(load("app/a"));
+      require("fs").writeFileSync(__dirname + "/package.json", '{ "name": "app", "exports": { "./b": "./b.js" } }');
+      // Like a change under --hot, a failed lookup takes the folder out of the cache.
+      try { require("./missing.js"); } catch {}
+      console.log(load("app/b"));`,
+  });
+  const result = await bunRun(["--no-install", join(String(dir), "index.cjs")]);
+  expect(result).toMatchObject({ stdout: "a\nb", stderr: "", exitCode: 0 });
 });
 
 it.concurrent.each([

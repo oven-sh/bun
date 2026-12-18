@@ -52,11 +52,8 @@ impl DevServer {
                 }
                 // A router whose pages also run in the browser: the same files, in the client graph.
                 for path in self.client_page_files(bundle.route_index).iter() {
-                    let stale = match self.graphs.client.get_file_index(path) {
-                        Some(index) => self.graphs.client.stale_files.is_set(index.get() as usize),
-                        None => true,
-                    };
-                    if stale {
+                    let file = self.graphs.client.bundled_files.get(path);
+                    if file.is_none_or(incremental_graph::File::is_stale) {
                         entry_points.append_js(path, bake::Graph::Client);
                     }
                 }
@@ -93,36 +90,19 @@ impl DevServer {
 
         let _g = self.graph_safety_lock.guard();
 
-        macro_rules! check {
-            ($g:expr, |$file:ident| $bundled_for_side:expr) => {{
-                let g = $g;
-                let index = g.bundled_files.get_index(path)?;
-                if g.stale_files.is_set(index) {
-                    return None;
-                }
-                let $file = g.get_file_by_index(incremental_graph::FileIndex::init(
-                    u32::try_from(index).expect("int cast"),
-                ));
-                if !$bundled_for_side {
-                    return None;
-                }
-                return Some(CacheEntry {
-                    kind: $file.file_kind(),
-                });
-            }};
-        }
-        match side {
-            bake::Graph::Client => check!(&self.graphs.client, |_file| true),
-            // The server and SSR graphs share one record per file. Only a JS record tracks which graph bundled it.
-            bake::Graph::Server | bake::Graph::Ssr => check!(&self.graphs.server, |file| {
-                file.file_kind() != FileKind::Js
-                    || if side == bake::Graph::Ssr {
-                        file.is_ssr
-                    } else {
-                        file.is_rsc
-                    }
-            }),
-        }
+        let file = match side {
+            bake::Graph::Client => self.graphs.client.bundled_files.get(path),
+            bake::Graph::Server | bake::Graph::Ssr => self.graphs.server.bundled_files.get(path),
+        }?;
+        // The server and SSR graphs share one record per file.
+        let bundled_for_side = match side {
+            bake::Graph::Client => true,
+            bake::Graph::Server => file.is_rsc,
+            bake::Graph::Ssr => file.is_ssr,
+        };
+        (!file.is_stale() && bundled_for_side).then(|| CacheEntry {
+            kind: file.file_kind(),
+        })
     }
 
     fn append_opaque_entry_point<const SIDE: bake::Side>(
@@ -140,19 +120,11 @@ impl DevServer {
         };
 
         let file_index = from_opaque_file_id::<SIDE>(file);
-        let stale = match SIDE {
-            bake::Side::Server => self
-                .graphs
-                .server
-                .stale_files
-                .is_set(file_index.get() as usize),
-            bake::Side::Client => self
-                .graphs
-                .client
-                .stale_files
-                .is_set(file_index.get() as usize),
+        let files = match SIDE {
+            bake::Side::Server => self.graphs.server.bundled_files.values(),
+            bake::Side::Client => self.graphs.client.bundled_files.values(),
         };
-        if stale {
+        if files[file_index.get() as usize].is_stale() {
             entry_points.append_js(&file_names[file_index.get() as usize], SIDE.graph());
         }
     }
@@ -245,15 +217,14 @@ impl DevServer {
         path: &bun_bundler::bun_fs::Path<'_>,
         contents: crate::webcore::blob::Any,
         content_hash: u64,
-    ) -> crate::Result<()> {
+    ) {
         let _g = self.graph_safety_lock.guard();
-        let _ = self.replace_asset_path(
+        self.replace_asset_path(
             path.text,
             contents,
             &MimeType::by_extension(path.name().ext_without_leading_dot()),
             content_hash,
-        )?;
-        Ok(())
+        );
     }
 
     pub(crate) fn on_plugins_resolved(
@@ -413,6 +384,7 @@ impl DevServer {
             script_requests: Vec::new(),
             resolution_failure_entries: Default::default(),
             pending_request,
+            _in_flight: BundleInFlight::new(self.vm()),
         });
 
         self.next_bundle.route_queue.clear_retaining_capacity();
@@ -474,10 +446,7 @@ impl DevServer {
                             self.router.type_ptr_const(route.r#type).server_file
                         });
                         let file_index = from_opaque_file_id::<{ bake::Side::Server }>(file);
-                        self.graphs
-                            .server
-                            .stale_files
-                            .set(file_index.get() as usize);
+                        self.graphs.server.mark_stale(file_index.get() as usize);
                     }
                     self.append_route_entry_points_if_not_stale(
                         &mut entry_points,

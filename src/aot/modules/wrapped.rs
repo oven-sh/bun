@@ -1177,6 +1177,7 @@ impl Finder<'_, '_> {
             return false;
         };
         !is_suspended
+            && !bound.finds_itself(hir, function)
             && matches!(hir[call].kind, ExprKind::Call(site) if hir[site].callee == callee)
     }
 

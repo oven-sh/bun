@@ -502,6 +502,24 @@ pub fn CreateEventW() -> Result<OwnedHandle, Win32Error> {
     OwnedHandle::try_from(event).map_err(|_| Win32Error::get())
 }
 
+/// `object_name` is a full NT object name.
+pub fn NtOpenEvent(object_name: &[u16], desired_access: DWORD) -> Result<OwnedHandle, NTSTATUS> {
+    let mut handle: HANDLE = ptr::null_mut();
+    let object = nt::Object::Named {
+        root: None,
+        name: object_name,
+    };
+    let rc = nt::with_object_attributes(object, |attributes| {
+        // SAFETY: both pointers are valid for the call.
+        unsafe { ntdll::NtOpenEvent(&raw mut handle, desired_access, attributes) }
+    });
+    if !NT_SUCCESS(rc) {
+        return Err(rc);
+    }
+    // SAFETY: an out-param that success fills with a new handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
 pub fn set_event(event: &OwnedHandle) {
     kernel32::SetEvent(event.as_raw_handle());
 }
@@ -1354,16 +1372,9 @@ pub fn DeleteFileBun(sub_path_w: &[u16], options: DeleteFileOptions) -> bun_sys:
         windows::FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT // would we ever want to delete the target instead?
     };
 
-    let object_name = if sub_path_w.starts_with(&[b'.' as u16, 0]) {
-        // Windows does not recognize this, but it does work with empty string.
-        &sub_path_w[..0]
-    } else {
-        sub_path_w
-    };
-
     let opened = NtCreateFile(
         options.dir.filter(|_| !bun_paths::is_absolute(sub_path_w)),
-        object_name,
+        sub_path_w,
         NtCreateFileOptions {
             access_mask: windows::SYNCHRONIZE | windows::DELETE,
             disposition: windows::FILE_OPEN,
@@ -2092,6 +2103,7 @@ pub use sync_io::{StatusBlock, write_after_crash};
 pub mod console_title;
 pub mod cpu;
 mod crash_dump;
+pub use crash_dump::query_local_app_data;
 mod network_interfaces;
 pub use network_interfaces::network_interfaces;
 pub mod process_info;

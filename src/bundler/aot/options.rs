@@ -9,8 +9,9 @@ use bun_aot::options::{
 use bun_ast::{Loader, Loc, Log};
 use bun_core::strings;
 use bun_options_types::aot_options::AotOptions;
+use bun_options_types::schema::api;
 use bun_paths::{MAX_PATH_BYTES, Path};
-use bun_sema::resolve::{CodeOptions, JsxRuntime, JsxSettings};
+use bun_sema::resolve::{CodeOptions, JsxRuntime, JsxSettings, JsxStated};
 use bun_sema::util::{FxHashSet, SharedSort};
 use bun_sema_driver::Libs;
 use bun_sema_driver::host::{check_entry_point_dirs, from_argument, from_native, to_native};
@@ -100,7 +101,7 @@ fn report_unsupported_options(options: &BundleOptions<'_>, log: &Log) -> bool {
         trim_unused_imports: _, ignore_dce_annotations: _, public_path: _, chunk_naming: _,
         source_map: _, minify_whitespace: _, minify_syntax: _, is_library: _, minify_identifiers: _,
         minify_restructure: _,
-        keep_names: _, css_chunking: _, code_splitting: _, split_require: _, min_chunk_size: _,
+        keep_names: _, css_chunking: _, css_target: _, code_splitting: _, split_require: _, min_chunk_size: _,
         fold_chunks: _, module_preload: _, react_fast_refresh: _, emit_dce_annotations: _,
         tree_shaking: _, tree_shaking_override: _, dead_code_elimination: _, inlining: _,
         optimize_imports: _, out_extensions: _, compile_mode: _, production: _, env: _,
@@ -254,8 +255,19 @@ fn code_options(input: &OptionsInput<'_, '_, '_>) -> CodeOptions {
     .collect();
 
     code.jsx = jsx_settings(&options.jsx);
+    code.jsx_stated =
+        (options.transform_options.jsx.as_ref()).map_or_else(JsxStated::default, jsx_stated);
     code.forced_jsx_development = Some(options.forced_jsx_development());
     code
+}
+
+fn jsx_stated(user: &api::Jsx) -> JsxStated {
+    JsxStated {
+        runtime: user.runtime != api::JsxRuntime::_none,
+        factory: !user.factory.is_empty(),
+        fragment: !user.fragment.is_empty(),
+        import_source: !user.import_source.is_empty(),
+    }
 }
 
 fn jsx_settings(pragma: &jsx::Pragma) -> JsxSettings {
@@ -666,7 +678,12 @@ pub fn expand_entry_points<T: AsRef<[u8]>>(
         }
         let files = match is_entry_pattern(file_map, entry, &absolute_entry) {
             false => vec![entry.to_vec()],
-            true => glob_matches(entry, working_directory).unwrap_or_default(),
+            true => glob_matches(
+                entry,
+                working_directory,
+                bun_glob::walk::Globstar::FollowsSymlinks,
+            )
+            .unwrap_or_default(),
         };
         if files.is_empty() {
             has_failed = true;

@@ -35,12 +35,10 @@ pub struct Statement<E, C> {
 }
 
 impl<E, C> Statement<E, C> {
-    /// `id`: `None` is the unnamed statement.
-    pub fn new(id: Option<u64>, declared: Box<[u32]>, columns: C) -> RefPtr<Self> {
-        let name = id.map(|id| format!("P{id}").into_bytes().into());
+    pub fn new(name: Box<[u8]>, declared: Box<[u32]>, columns: C) -> RefPtr<Self> {
         RefPtr::new(Statement {
             ref_count: Cell::new(1),
-            name: name.unwrap_or_default(),
+            name,
             declared,
             described: JsCell::default(),
             state: JsCell::new(State::Unparsed { stored: false }),

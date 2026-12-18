@@ -317,7 +317,7 @@ mod requests {
     const EXECUTED: &[Read] = &[BindComplete, CommandComplete];
 
     fn named(parameters: usize) -> Statement {
-        pipeline::Statement::new(Some(0), vec![0; parameters].into(), ())
+        pipeline::Statement::new(Box::from(*b"P0"), vec![0; parameters].into(), ())
     }
 
     fn push(pipeline: &mut Pipeline, name: char, statement: &Statement) -> Turn {
@@ -328,7 +328,7 @@ mod requests {
     }
 
     fn push_simple(pipeline: &mut Pipeline, name: char) -> Turn {
-        let statement = pipeline::Statement::new(None, Box::default(), ());
+        let statement = pipeline::Statement::new(Box::default(), Box::default(), ());
         pipeline.push(name, statement, Protocol::Simple)
     }
 

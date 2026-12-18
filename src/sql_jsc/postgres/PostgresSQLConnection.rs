@@ -829,7 +829,7 @@ fn open(
         poll_ref: KeepAlive::default(),
         global_object: BackRef::new(global_object),
         vm: BackRef::new(VirtualMachine::get()),
-        statements: JsCell::new(StatementCache::default()),
+        statements: JsCell::new(StatementCache::new()),
         js_value: crate::jsc::JsRef::empty(),
         backend_key_data: Cell::new(None),
         cancel_target: JsCell::new(params.cancel),
@@ -1157,7 +1157,7 @@ impl PostgresSQLConnection {
             Protocol::Extended { .. } if self.names_statements() => self
                 .statements
                 .with_mut(|cache| cache.get_or_add(request.query.to_utf8().slice(), types)),
-            _ => PostgresSQLStatement::new(None, declared(types), JsCell::default()),
+            _ => PostgresSQLStatement::new(Box::default(), declared(types), JsCell::default()),
         };
         let request = request.clone();
         Seat {

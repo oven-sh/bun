@@ -270,9 +270,12 @@ test.skipIf(isWindows)("a unix socket that is not there rejects with the code of
   });
 });
 
+/** A statement's name without the part that is random for each connection. */
+const numberOf = (name: string) => name.replace(/_[0-9a-f]{16}$/, "");
+
 /**
  * Prepares and binds like a server, and answers a Bind with its first parameter in the column `v`. `bindError` can fail
- * a Bind. `wire` is what it was asked to Parse, Close and Bind. With `hold`, the ReadyForQuery after the first error
+ * a Bind. `wire` is what it was asked to Parse, Close and Bind, `names` the whole names of the Parses. With `hold`, the ReadyForQuery after the first error
  * waits for `release()`.
  */
 async function statementServer(
@@ -280,6 +283,7 @@ async function statementServer(
   hold = false,
 ) {
   const wire: string[] = [];
+  const names: string[] = [];
   let failed = false;
   let row: Buffer | null = null;
   const mock = await pgMockServer((type, body) => {
@@ -293,15 +297,17 @@ async function statementServer(
     if (failed) return;
     switch (type) {
       case "P":
-        wire.push("P " + body.toString("latin1", 0, body.indexOf(0)));
+        names.push(body.toString("latin1", 0, body.indexOf(0)));
+        wire.push("P " + numberOf(names.at(-1)!));
         return pgParseComplete();
       case "C":
-        wire.push("C " + body.toString("latin1", 1, body.length - 1));
+        wire.push("C " + numberOf(body.toString("latin1", 1, body.length - 1)));
         return pgCloseComplete();
       case "D":
         return [pgParameterDescription([25]), pgRowDescription([{ name: "v", typeOid: 25 }])];
       case "B": {
-        const { statement, params } = pgDecodeBind(body);
+        const { statement: name, params } = pgDecodeBind(body);
+        const statement = numberOf(name);
         wire.push("B " + statement);
         const error = bindError(statement);
         failed = error !== undefined;
@@ -315,10 +321,21 @@ async function statementServer(
   return {
     url: `postgres://u@127.0.0.1:${mock.port}/db`,
     wire,
+    names,
     release: mock.release,
     [Symbol.dispose]: () => void mock.server.close(),
   };
 }
+
+test.concurrent("two connections give their statements different names", async () => {
+  using server = await statementServer(() => undefined);
+  for (const v of ["a", "b"]) {
+    await using sql = new SQL(server.url, { max: 1 });
+    expect(await sql`select ${v} as v`).toEqual([{ v }]);
+  }
+  expect(server.names).toEqual(Array(2).fill(expect.stringMatching(/^P0_[0-9a-f]{16}$/)));
+  expect(server.names[0]).not.toBe(server.names[1]);
+});
 
 describe.concurrent("a Bind that finds its prepared statement lost", () => {
   const lost = (statement: string) => ({
@@ -426,7 +443,7 @@ test.concurrent.each([
   const { port, server } = await pgMockServer((type, body) => {
     if (type === "S") return ((failed = false), pgReadyForQuery());
     if (failed) return;
-    const name = body.toString("latin1", type === "C" ? 1 : 0, body.indexOf(0));
+    const name = numberOf(body.toString("latin1", type === "C" ? 1 : 0, body.indexOf(0)));
     switch (type) {
       case "P":
         wire.push(`Parse ${name}`);
@@ -1637,7 +1654,7 @@ describeWithContainer("postgres", { image: "postgres_plain", concurrent: true },
     // A simple query prepares nothing itself.
     const onServer = async (sql: SQL) =>
       [...(await sql`select name, statement from pg_prepared_statements order by prepare_time`.simple())].map(
-        row => [row.name, row.statement] as [string, string],
+        row => [numberOf(row.name), row.statement] as [string, string],
       );
 
     test("NULL runs the statement that another value of the parameter prepared", async () => {

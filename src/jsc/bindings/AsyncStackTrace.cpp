@@ -6,6 +6,7 @@
 #include "ErrorStackFrame.h"
 #include "ErrorStackTrace.h"
 
+#include <JavaScriptCore/BuiltinNames.h>
 #include <JavaScriptCore/CodeBlock.h>
 #include <JavaScriptCore/ErrorInstance.h>
 #include <JavaScriptCore/FunctionCodeBlock.h>
@@ -278,12 +279,16 @@ static bool stackIsUndecided(JSC::VM& vm, JSC::ErrorInstance* error)
     if (error->hasMaterializedErrorInfo() || !error->stackTrace() || hasStackOfItsOwn(error))
         return false;
     // Script assigned a `stack`, or called Error.captureStackTrace().
-    return !JSC::isValidOffset(error->getDirectOffset(vm, vm.propertyNames->stack));
+    if (JSC::isValidOffset(error->getDirectOffset(vm, vm.propertyNames->stack)))
+        return false;
+    // The module loader keeps the error of a module that failed, and rejects every later import() of that module
+    // with it. The frames of the first importer would show for all of them.
+    return !JSC::isValidOffset(error->getDirectOffset(vm, vm.propertyNames->builtinNames().moduleFailureKindPrivateName()));
 }
 
-void Bun::attachAsyncStackToCaughtError(JSC::JSGlobalObject* globalObject, JSC::JSValue error, JSC::JSPromise* promise)
+extern "C" void Bun__attachAsyncStackToEngineRejection(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue errorValue, JSC::JSPromise* promise)
 {
-    auto* instance = dynamicDowncast<JSC::ErrorInstance>(error);
+    auto* instance = dynamicDowncast<JSC::ErrorInstance>(JSC::JSValue::decode(errorValue));
     if (instance && promise && stackIsUndecided(JSC::getVM(globalObject), instance))
         setAsyncStackFrames(globalObject, instance, promise);
 }

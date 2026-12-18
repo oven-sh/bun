@@ -16,6 +16,13 @@ class CodeBlock;
 // ErrorInstance with no stack of its own; no-op otherwise. Never throws.
 extern "C" void Bun__attachAsyncStackFromPromise(JSC::JSGlobalObject*, JSC::EncodedJSValue errorValue, JSC::JSPromise*);
 
+// JavaScriptCore calls this before it rejects `promise` with an exception that it caught or an error that it made
+// (JSPromise::rejectWithCaughtException, Wasm::StreamingCompiler::fail). Script can have thrown that exception. The
+// error takes the frames only while nothing has decided its stack: it has no frame of its own, no stack kept as text,
+// no place from the parser, no own `stack` property, it is extensible, and it is no error of the module loader.
+// JavaScriptCore's own definition is weak and does nothing. Never throws.
+extern "C" void Bun__attachAsyncStackToEngineRejection(JSC::JSGlobalObject*, JSC::EncodedJSValue errorValue, JSC::JSPromise*);
+
 namespace Bun {
 
 // Where the suspended body of a generator, an async function or a module resumes. `state` is its State field. Offset 0: unknown.
@@ -26,10 +33,5 @@ inline void attachAsyncStackFromPromise(JSC::JSGlobalObject* globalObject, JSC::
 {
     Bun__attachAsyncStackFromPromise(globalObject, JSC::JSValue::encode(error), promise);
 }
-
-// For an exception that native code caught, which script can have thrown. The error takes the frames only while
-// nothing has decided its stack: it has no frame of its own, no stack kept as text, no place from the parser, no own
-// `stack` property, and it is extensible. Never throws.
-void attachAsyncStackToCaughtError(JSC::JSGlobalObject*, JSC::JSValue error, JSC::JSPromise*);
 
 } // namespace Bun

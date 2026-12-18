@@ -508,6 +508,31 @@ describe.concurrent("tsconfig paths wildcard with overlapping prefix/suffix", ()
   });
 });
 
+// The module loader keeps the error of a module that failed, and rejects every later import() of that module with
+// it. The error takes the frames of no importer: they would show for every other importer too.
+describe("an error of the module loader lists no function that awaits the import()", () => {
+  it("a name that the imported module does not export", async () => {
+    using dir = tempDir("import-link-error", {
+      "exports-one.mjs": `export const one = 1;`,
+      "imports-two.mjs": `import { two } from "./exports-one.mjs"; export default two;`,
+    });
+    const file = path.join(String(dir), "imports-two.mjs");
+    async function firstImporter() {
+      await import(file);
+    }
+    async function secondImporter() {
+      await import(file);
+    }
+    const first = await firstImporter().catch(error => error);
+    const second = await secondImporter().catch(error => error);
+
+    expect(first).toBeInstanceOf(SyntaxError);
+    expect(first.message).toContain("Export named 'two' not found in module");
+    expect(second).toBe(first);
+    expect(String(first.stack)).not.toContain("at async");
+  });
+});
+
 // Bun.resolve() resolves synchronously and returns an already-settled promise.
 // A rejected one has to be reported like any other unhandled rejection.
 describe.concurrent("Bun.resolve() rejections are tracked", () => {

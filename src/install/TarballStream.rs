@@ -651,20 +651,6 @@ impl DrainState {
             Origin::Github(name) => name,
             Origin::Npm | Origin::GithubUnnamed => b"",
         };
-        if !resolved.is_empty() {
-            let dest = self.extraction.dest.as_ref().unwrap().fd();
-            if File::openat(
-                dest,
-                bun_core::zstr!(".bun-tag"),
-                O::WRONLY | O::CREAT | O::TRUNC | if cfg!(windows) { 0 } else { O::NOFOLLOW },
-                0o664,
-            )
-            .and_then(|f| f.write_all(resolved))
-            .is_err()
-            {
-                let _ = bun_sys::unlinkat(dest, bun_core::zstr!(".bun-tag"));
-            }
-        }
 
         // Close the temp dir handle before renaming so Windows can move it.
         self.extraction.dest = None;

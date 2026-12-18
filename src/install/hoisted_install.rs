@@ -10,7 +10,9 @@ use crate::bun_progress::{NodeId, Progress};
 
 use crate::PackageManager;
 use crate::bin_real as bin;
+use crate::linked_trees;
 use crate::lockfile::tree;
+use crate::lockfile_real::declared_workspaces;
 use crate::package_install;
 use crate::package_installer::{
     DeferredLinks, NodeModulesFolder, PackageInstaller, RootContents, TreeContext,
@@ -131,13 +133,23 @@ pub(crate) fn install_hoisted_packages(
         )?
         .places;
 
+    let undeclared = declared_workspaces::undeclared(this);
+    let buffers = &this.lockfile.buffers;
+    let placed =
+        (buffers.hoisted_dependencies.iter()).filter_map(|&row| buffers.resolutions[row].get());
+    declared_workspaces::exit_if_used(this, &undeclared, placed);
+
+    let mut skipped = linked_trees::Skipped::init(&mut this.lockfile);
+
     if log_level.show_progress() {
-        let hoisted_len = this.lockfile.buffers.hoisted_dependencies.len();
+        let trees = this.lockfile.buffers.trees.iter();
+        let hoisted_len = trees.map(|tree| tree.dependencies.len as usize).sum();
         this.start_install_progress_bar(hoisted_len);
     }
 
+    let manager = this;
     let restore_manager = RestoreManager {
-        manager: this,
+        manager: &mut *manager,
         trees: original_trees,
         hoisted_dependencies: original_tree_dep_ids,
         log_level,
@@ -175,7 +187,9 @@ pub(crate) fn install_hoisted_packages(
     // or if you just cloned a repo
     // we want to check lazily though
     // no need to download packages you've already installed!!
-    let mut root_contents = RootContents::Verify;
+    let mut root_contents = RootContents::Verify {
+        has_checked_older_copies: false,
+    };
     let cwd = Fd::cwd();
     let node_modules_folder: Dir = 'brk: {
         // Attempt to open the existing node_modules folder
@@ -227,6 +241,8 @@ pub(crate) fn install_hoisted_packages(
     if this.options.enable.force_install() || replacing_isolated_node_modules {
         root_contents = RootContents::Replace;
     }
+
+    skipped.remove_links(this, &root_contents);
 
     let mut summary = package_install::Summary {
         old_modules,
@@ -354,6 +370,13 @@ pub(crate) fn install_hoisted_packages(
             installer.node_modules.tree_id = tree_id;
             installer.set_inside_replaced_folder(&this.lockfile, tree_id);
             installer.set_outlived_root(&this.lockfile, tree_id, relative_path);
+            if matches!(installer.root_contents, RootContents::Verify { .. })
+                && !installer.trees[tree_id].inside_replaced_folder
+                && skipped.add_if_checkout(&mut this.lockfile, tree_id)
+            {
+                installer.completed_trees.set(tree_id);
+                continue;
+            }
 
             // cache line is 64 bytes on ARM64 and x64
             // PackageIDs are 4 bytes
@@ -439,6 +462,12 @@ pub(crate) fn install_hoisted_packages(
         if log_level.show_progress() {
             this.progress.end_child(NodeId::Scripts);
         }
+    }
+
+    // Ends the progress bar.
+    drop(restore_manager);
+    if packages_to_install.is_none() && !log_level.is_silent() {
+        skipped.warn(&manager.lockfile);
     }
 
     Ok(summary)

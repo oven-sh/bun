@@ -1473,28 +1473,26 @@ impl<'a> Installer<'a> {
     ) -> &'b ZStr {
         let manager = self.manager();
         let pkg_res = self.resolution(entry_id);
+        let pkg_id = self.store.pkg_id(entry_id);
+        let integrity = &self.lockfile().packages.items_meta()[pkg_id].integrity;
         match pkg_res.kind() {
-            ResolutionKind::Npm(npm) => directories::cached_npm_package_folder_name(
+            ResolutionKind::Npm(_) => directories::cached_npm_package_folder_name(
                 manager,
                 buf,
                 self.pkg_name(entry_id),
-                npm.version,
+                pkg_res,
+                integrity,
                 patch_hash,
             ),
             ResolutionKind::Git(git) => {
                 directories::cached_git_folder_name(manager, buf, git, patch_hash)
             }
             ResolutionKind::Github(github) => {
-                directories::cached_github_folder_name(manager, buf, github, patch_hash)
+                directories::cached_github_folder_name(manager, buf, github, integrity, patch_hash)
             }
             ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
-                let pkg_id = self.store.pkg_id(entry_id);
                 directories::cached_tarball_folder_name(
-                    manager,
-                    buf,
-                    &self.lockfile().packages.items_meta()[pkg_id].integrity,
-                    pkg_res,
-                    patch_hash,
+                    manager, buf, integrity, pkg_res, patch_hash,
                 )
             }
             _ => unreachable!(),
@@ -2247,7 +2245,7 @@ impl<'a> Installer<'a> {
                 if let Some(linked) = &self.linked {
                     linked.resolve(&mut path);
                 }
-                Ok((path, self.pkg_name(entry_id)))
+                Ok((path, entry_id))
             })
             .transpose()?;
         // A bin link to a replacement package points outside the workspace's `node_modules`. If
@@ -2259,15 +2257,20 @@ impl<'a> Installer<'a> {
             }
             links.is_behind_link.get_or_insert(false);
         }
-        let (target_node_modules_path, target_package_name) = match &replacement {
-            Some((path, name)) => (Some(path.as_bytes()), *name),
-            None => (None, package_name),
+        let (target_node_modules_path, target_package_name, target_pkg_id) = match &replacement {
+            Some((path, entry_id)) => (
+                Some(path.as_bytes()),
+                self.pkg_name(*entry_id),
+                self.store.pkg_id(*entry_id),
+            ),
+            None => (None, package_name, pkg_id),
         };
         let mut bin_linker = bin_real::Linker {
             bin: lockfile.packages.items_bin()[pkg_id],
             global_bin_path: self.manager().options.bin_path,
             package_name,
             target_package_name,
+            target_is_local: lockfile.is_local_folder(target_pkg_id),
             string_buf: lockfile.buffers.string_bytes.as_slice(),
             extern_string_buf: lockfile.buffers.extern_strings.as_slice(),
             seen: Some(&mut links.seen),
@@ -2285,6 +2288,7 @@ impl<'a> Installer<'a> {
         {
             bin_linker.target_node_modules_path = None;
             bin_linker.target_package_name = package_name;
+            bin_linker.target_is_local = lockfile.is_local_folder(pkg_id);
             bin_linker.err = None;
             bin_linker.skipped_due_to_missing_bin = false;
 

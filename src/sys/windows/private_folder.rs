@@ -8,7 +8,7 @@ use bun_windows_sys::externs as win32;
 use win32::{BOOL, DWORD, HANDLE};
 
 use super::user::profile_directory;
-use crate::Tag;
+use crate::{E, Error, Fd, Maybe, Tag};
 
 type PSID = *mut c_void;
 
@@ -313,10 +313,7 @@ impl User {
         })
     }
 
-    /// Opens the folder at `path`, which nobody else can access. `disposition` is `FILE_CREATE` or `FILE_OPEN_IF`. The latter is
-    /// for a parent that only trusted accounts can write to.
-    fn make_private(&self, path: &[u8], disposition: u32) -> Option<Folder> {
-        let nt_path = crate::nt_path(path, Tag::mkdir).ok()?;
+    fn private_descriptor(&self) -> Option<Local<c_void>> {
         let user = self.sid.to_text()?;
         let mut text = format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
         if let Some(container) = &self.container {
@@ -337,7 +334,14 @@ impl User {
         {
             return None;
         }
-        let descriptor = Local(descriptor);
+        Some(Local(descriptor))
+    }
+
+    /// Opens the folder at `path`, which nobody else can access. `disposition` is `FILE_CREATE` or `FILE_OPEN_IF`. The latter is
+    /// for a parent that only trusted accounts can write to.
+    fn make_private(&self, path: &[u8], disposition: u32) -> Option<Folder> {
+        let nt_path = crate::nt_path(path, Tag::mkdir).ok()?;
+        let descriptor = self.private_descriptor()?;
         let options = crate::NtCreateFileOptions {
             access_mask: win32::FILE_LIST_DIRECTORY
                 | win32::FILE_READ_ATTRIBUTES
@@ -701,6 +705,29 @@ pub(super) fn duplicate_handles_for_child(child: HANDLE) {
             )
         };
     }
+}
+
+/// Makes a folder that inherits no access from its parent. What is created in it is private too.
+pub fn make(path: &[u8]) -> Maybe<()> {
+    let path = crate::long_path(path, Tag::mkdir)?;
+    let descriptor = User::current()
+        .and_then(|user| user.private_descriptor())
+        .ok_or_else(|| Error::from_code(E::EPERM, Tag::mkdir))?;
+    let mut attributes = win32::SECURITY_ATTRIBUTES {
+        nLength: size_of::<win32::SECURITY_ATTRIBUTES>() as DWORD,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: 0,
+    };
+    // SAFETY: `path` is NUL-terminated; `descriptor` outlives the call.
+    super::check(unsafe { win32::CreateDirectoryW(path.as_ptr(), &raw mut attributes) })
+        .map_err(|code| Error::from_win32(code, Tag::mkdir))
+}
+
+/// Whether only trusted accounts own or can access `fd`. A reparse point (`O::NOFOLLOW` opens one) is never private.
+pub fn is_private(fd: Fd) -> bool {
+    super::GetFileInformationByHandle(fd.native())
+        .is_ok_and(|found| found.dwFileAttributes & win32::FILE_ATTRIBUTE_REPARSE_POINT == 0)
+        && User::current().is_some_and(|user| user.alone_has(ANY_RIGHT, fd.native()))
 }
 
 /// Makes the folder at `path`, or finds it. Returns whether nobody else can access it. With `must_be_new` a folder

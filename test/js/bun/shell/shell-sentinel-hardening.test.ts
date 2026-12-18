@@ -26,7 +26,7 @@ describe("shell sentinel character hardening", () => {
   });
 
   test("raw sentinel injection with out-of-bounds index does not crash", async () => {
-    // { raw: ... } bypasses string escaping, allowing injection of a sentinel
+    // $.raw(...) bypasses string escaping, allowing injection of a sentinel
     // pattern with a digit suffix into the script buffer. The old
     // validateJSObjRefIdx only rejected indices >= maxInt(u32), so index 9999
     // was accepted. At execution time, accessing jsobjs[9999] on an empty
@@ -35,7 +35,7 @@ describe("shell sentinel character hardening", () => {
     const testScript = [
       'import { $ } from "bun";',
       "const sentinel = String.fromCharCode(8) + '__bun_9999';",
-      "try { await $`echo hello > ${{ raw: sentinel }}`; } catch {}",
+      "try { await $`echo hello > ${$.raw(sentinel)}`; } catch {}",
       'console.log("OK");',
     ].join("\n");
 

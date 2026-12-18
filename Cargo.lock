@@ -960,7 +960,6 @@ dependencies = [
  "bun_core",
  "bun_paths",
  "bun_semver",
- "bun_wyhash",
  "bun_yarr",
  "strum",
 ]

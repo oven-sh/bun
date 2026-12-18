@@ -32,6 +32,7 @@ impl ScanCommand {
             manager.options.log_level,
             "scan",
         );
+        crate::cli::pm_trusted_command::read_trusted_dependencies(manager);
 
         let security_scan_results =
             match security_scanner::perform_security_scan_for_all(manager, original_cwd) {

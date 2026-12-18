@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use bun_core::{ZBox, ZStr};
+use bun_core::{ZBox, ZStr, strings};
 use bun_sys::{self as sys, DeleteTreeOnDrop, Dir, E, Fd, O};
 
 /// A cache entry being built under a name no other process knows. Deleted on drop if unpublished.
@@ -37,6 +37,9 @@ impl<'a> StagedEntry<'a> {
         is_complete: &dyn Fn(&Dir) -> bool,
     ) -> Result<Option<Dir>, RenameError> {
         const MAX_ATTEMPTS: u32 = 4;
+        if !is_entry_name(to.as_bytes()) {
+            return Err(sys::Error::from_code(E::EINVAL, sys::Tag::rename).into());
+        }
         let cache = Dir::borrow(&cache_dir);
         let mut retry = RenameRetry::new();
         let mut attempts = 0;
@@ -69,6 +72,17 @@ impl<'a> StagedEntry<'a> {
             }
         }
     }
+}
+
+/// `<entry>` or `@<scope>/<entry>`, which is directly inside the cache.
+fn is_entry_name(name: &[u8]) -> bool {
+    let entry = match strings::split_once_char(name, b'/') {
+        Some(([b'@', scope @ ..], entry)) if !strings::contains_char(scope, b'@') => entry,
+        _ => name,
+    };
+    !matches!(entry, b"" | b"." | b"..")
+        && !strings::contains_char(entry, b'/')
+        && !strings::contains_any(name, b"\\\0")
 }
 
 /// A [`StagedEntry`] that takes more than one task to build. Deleted on drop.

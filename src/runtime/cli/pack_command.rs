@@ -210,6 +210,7 @@ const ROOT_DEFAULT_IGNORE_PATTERNS: &[&[u8]] = &[
     b"pnpm-lock.yaml",
     b"bun.lockb",
     b"bun.lock",
+    b".bun-tag",
 ];
 
 // (pattern, can_override). `can_override == false` mirrors npm-packlist's
@@ -817,7 +818,7 @@ fn add_bundled_dep(
             let entry_name = entry.name.slice_u8();
             let entry_subpath_ = entry_subpath(&dir_subpath, entry_name);
 
-            if dir_depth == PACKAGE_DEPTH && entry_name == b"node_modules" {
+            if dir_depth == PACKAGE_DEPTH && matches!(entry_name, b"node_modules" | b".bun-tag") {
                 continue;
             }
 

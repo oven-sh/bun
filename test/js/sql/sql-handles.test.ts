@@ -1865,7 +1865,7 @@ describe("the default client called with new", () => {
 
   test.each<[string, string | URL, any, object]>([
     ["sqlite", "sqlite://:memory:", { safeIntegers: true }, { adapter: "sqlite", safeIntegers: true }],
-    ["postgres", "postgres://u:p@h:5432/db", { max: 3, tls: true }, { adapter: "postgres", max: 3, sslMode: 2 }],
+    ["postgres", "postgres://u:p@h:5432/db", { max: 3, tls: true }, { adapter: "postgres", max: 3, sslMode: 4 }],
     [
       "a URL object",
       new URL("postgres://u:p@h:5432/db"),

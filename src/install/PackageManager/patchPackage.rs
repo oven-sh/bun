@@ -18,7 +18,9 @@ use crate::isolated_install::{FileCopier, build_whole_store};
 use crate::lockfile_real::package::{Package, PackageColumns as _};
 use crate::lockfile_real::{self as lockfile, Lockfile, reachable, tree};
 use crate::migration::ManifestSource;
-use crate::package_install::{StagingPath, rename_staging_into_place};
+use crate::package_install::{
+    BUN_TAG, StagingPath, is_link, rename_staging_into_place, write_bun_tag,
+};
 use crate::package_installer::alias_is_safe_install_target;
 use crate::package_manager_real::PackageManager;
 use crate::package_manager_real::options::{Do, LogLevel, PatchFeatures};
@@ -31,7 +33,7 @@ use crate::resolution::append_without_url_credentials;
 use crate::{DependencyID, PackageID, PatchTask, Resolution, ResolutionTag, initialize_store};
 
 #[inline]
-fn string_hash(s: &[u8]) -> u64 {
+pub(crate) fn string_hash(s: &[u8]) -> u64 {
     bun_semver::semver_string::Builder::string_hash(s)
 }
 
@@ -50,7 +52,7 @@ fn print_resolution_label<'a>(
 }
 
 /// Returns the `name@version` key that `patchedDependencies` uses for the package.
-fn patch_key_of(lockfile: &Lockfile, pkg: &Package) -> Vec<u8> {
+pub(crate) fn patch_key_of(lockfile: &Lockfile, pkg: &Package) -> Vec<u8> {
     let string_buf = lockfile.buffers.string_bytes.as_slice();
     let mut key = Vec::new();
     key.push_fmt(format_args!(
@@ -797,6 +799,7 @@ struct HiddenFromDiff {
     folder: Dir,
     stash: Dir,
     stash_path: Path,
+    has_cached_tag: bool,
 }
 
 impl HiddenFromDiff {
@@ -804,16 +807,17 @@ impl HiddenFromDiff {
         let folder = Dir::cwd().open_dir(folder_path, ITERATE)?;
         let stash_path = temp_sibling(folder_path);
         Fd::cwd().make_path(&stash_path)?;
-        let hidden = HiddenFromDiff {
+        let mut hidden = HiddenFromDiff {
             folder,
             stash: Dir::cwd().open_dir(&stash_path, ITERATE)?,
             stash_path,
+            has_cached_tag: false,
         };
         hidden.hide(cache_entry)?;
         Ok(hidden)
     }
 
-    fn hide(&self, cache_entry: &[u8]) -> sys::Result<()> {
+    fn hide(&mut self, cache_entry: &[u8]) -> sys::Result<()> {
         // bun.lock does not record the hash, so the names come from the folder.
         let mut iter = sys::iterate_dir(self.folder.fd);
         while let Some(entry) = iter.next()? {
@@ -823,6 +827,17 @@ impl HiddenFromDiff {
                 let name = entry.name.as_zstr();
                 sys::renameat(self.folder.fd, name, self.stash.fd, name)?;
             }
+        }
+
+        // The copy can have another tag than the cache entry, which is not an edit.
+        let tag_name = Path::from(BUN_TAG);
+        match sys::renameat(self.folder.fd, &tag_name, self.stash.fd, &tag_name) {
+            Err(e) if e.get_errno() == sys::E::ENOENT => {}
+            result => result?,
+        }
+        if let Ok(tag) = sys::File::read_from(Fd::cwd(), &Path::join(&[cache_entry, BUN_TAG])) {
+            self.has_cached_tag = true;
+            write_bun_tag(&self.folder, &tag_name, &tag)?;
         }
 
         let Ok(nested) = self.folder.open_dir(b"node_modules", ITERATE) else {
@@ -844,6 +859,9 @@ impl HiddenFromDiff {
     }
 
     fn restore(&self) -> sys::Result<()> {
+        if self.has_cached_tag {
+            self.folder.delete_tree(BUN_TAG)?;
+        }
         if let Ok(stash) = self.stash.open_dir(b"node_modules", ITERATE) {
             let nested = self
                 .folder
@@ -1074,7 +1092,15 @@ fn download_if_not_cached(manager: &mut PackageManager, pkg: &Package) {
     if is_cached(manager) {
         return;
     }
-    if download_pinned_packages(manager, Some(pkg.meta.id), false).is_err() || !is_cached(manager) {
+    // Nothing here records an integrity, so the entry must not be named after one that `pkg` lacks.
+    let do_ = manager.options.do_;
+    manager
+        .options
+        .do_
+        .remove(super::options::Do::SAVE_LOCKFILE);
+    let downloaded = download_pinned_packages(manager, Some(pkg.meta.id), false);
+    manager.options.do_ = do_;
+    if downloaded.is_err() || !is_cached(manager) {
         let _ = manager.log.print(Output::error_writer());
         bun_core::pretty_errorln!(
             "<r><red>error<r>: <b>{}<r> not in cache, re-download failed",
@@ -1103,6 +1129,7 @@ fn make_bins_executable(
         bin: pkg.bin,
         target_node_modules_path: Some(cache_path),
         target_package_name: cache_dir_subpath,
+        target_is_local: false,
         seen: None,
         node_modules_path: &links,
         package_name: cache_dir_subpath,
@@ -1283,11 +1310,6 @@ fn real_folder(
         bun_core::note!("run <cyan>bun patch<r> on the package first to create an editable copy");
     }
     Global::crash();
-}
-
-fn is_link(path: &[u8]) -> bool {
-    let mut buf = bun_paths::path_buffer_pool::get();
-    sys::readlink(&ZBox::from_bytes(path), &mut buf[..]).is_ok()
 }
 
 /// Returns true if `folder`, with symlinks resolved, is an entry of a project's `node_modules`
@@ -1504,7 +1526,7 @@ fn git_diff_path(
 
 /// Copies the whole cache entry to `to`. Nothing is skipped, because `--commit` records any file
 /// that the cache entry has and the copy lacks as deleted.
-fn copy_cache_entry(
+pub(crate) fn copy_cache_entry(
     cache_dir: Fd,
     cache_path: &[u8],
     cache_dir_subpath: &[u8],

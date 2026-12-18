@@ -600,7 +600,7 @@ describe.concurrent("bun install config precedence", () => {
     const { stderr, exitCode } = await install(String(dir), [], { BUN_INSTALL_CACHE_DIR: undefined });
     expect(stderr).not.toContain("error:");
     expect(readdirSync(join(String(dir), "bunfig-cache")).filter(name => name.startsWith("no-deps@"))).toStrictEqual([
-      expect.stringMatching(/^no-deps@1\.0\.0@@localhost__[0-9a-f]{16}@@@1$/),
+      expect.stringMatching(/^no-deps@1\.0\.0@@localhost__[0-9a-f]{16}@@@1_[0-9a-f]{32}$/),
     ]);
     expect(existsSync(join(String(dir), "npmrc-cache"))).toBe(false);
     expect(installed(String(dir), "no-deps")).toBe(true);

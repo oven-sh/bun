@@ -217,8 +217,8 @@ pub mod entry {
         /// share one global-store entry; if a transitive dep version differs, the
         /// hash differs and a new global-store entry is created. Computed after the
         /// store is built (see `computeEntryHashes`). 0 means "do not use global store"
-        /// (root, workspace, folder, symlink, patched).
-        pub entry_hash: u64,
+        /// (root, workspace, folder, symlink, patched, unverified).
+        pub entry_hash: u128,
     }
 
     bun_collections::multi_array_columns! {
@@ -230,7 +230,7 @@ pub mod entry {
             hoisted: bool,
             nested_folder: bool,
             peer_hash: PeerHash,
-            entry_hash: u64,
+            entry_hash: u128,
         }
     }
 
@@ -397,13 +397,23 @@ pub mod entry {
 
     pub(crate) struct GlobalStorePathFormatter<'a> {
         inner: StorePathFormatter<'a>,
-        entry_hash: u64,
+        entry_hash: u128,
     }
 
     impl<'a> fmt::Display for GlobalStorePathFormatter<'a> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            self.inner.fmt(f)?;
-            write!(f, "-{:016x}", self.entry_hash)
+            const HASH_LEN: usize = "-".len() + 32;
+            const MAX_LEN: usize = 255 - HASH_LEN - (".tmp-".len() + 16);
+            let mut name = String::new();
+            fmt::write(&mut name, format_args!("{}", self.inner))?;
+            if name.len() > MAX_LEN {
+                // The members of a cycle share `entry_hash`, so it does not tell them apart.
+                let mut hasher = crate::content_key::KeyHasher::new(b"store name");
+                hasher.field(name.as_bytes());
+                name.truncate(name.floor_char_boundary(MAX_LEN - HASH_LEN));
+                name = format!("{name}+{:032x}", u128::from_be_bytes(hasher.finish().0));
+            }
+            write!(f, "{name}-{:032x}", self.entry_hash)
         }
     }
 

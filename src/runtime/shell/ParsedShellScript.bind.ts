@@ -21,3 +21,8 @@ export const createParsedShellScript = b.fn({
   capability: "js",
   throws: true,
 });
+
+export const ShellRaw = b.class({ rustPath: "crate::shell::ShellRaw", internalFields: ["source"] });
+
+/** `$.raw` */
+export const createShellRaw = b.fn({ args: { source: b.string.local }, returns: ShellRaw, capability: "js" });

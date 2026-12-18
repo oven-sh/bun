@@ -5,9 +5,9 @@ use std::borrow::Cow;
 
 use bun_ast::{Loc, Log, Range, Source};
 use bun_core::ZBox;
+use bun_core::ZStr;
 use bun_core::bytes_at;
 use bun_core::{Global, Output};
-use bun_core::{ZStr, strings};
 use bun_patch::SkipReason;
 use bun_paths as path;
 use bun_resolver::fs::FileSystem;
@@ -17,6 +17,7 @@ use bun_threading::thread_pool::Task as ThreadPoolTask;
 use bun_threading::work_pool::OwnedTask;
 
 use crate::cache_publish::StagedEntry;
+use crate::package_install::{BUN_TAG, PATCHED_TAG_SUFFIX, write_bun_tag};
 use crate::package_manager::{self, INBOX};
 use crate::resolution::{Resolution, Tag as ResolutionTag};
 use crate::{DependencyID, PackageID, PackageManager, lockfile::Package};
@@ -468,6 +469,8 @@ impl PatchTask {
                 }
             };
 
+            let unpatched_tag = sys::File::read_from(&patch_pkg_dir, BUN_TAG);
+
             // 4. apply patch
             if let Err(e) = patchfile.apply(patch_pkg_dir.fd()) {
                 log.add_error_fmt_opts(
@@ -481,7 +484,27 @@ impl PatchTask {
             let mut buntagbuf = crate::BuntagHashBuf::default();
             let len = crate::buntaghashbuf_make(&mut buntagbuf, patch.patch_hash).len();
             let buntag_zstr = ZStr::from_buf(&buntagbuf, len);
-            if let Err(e) = sys::File::write_file(&patch_pkg_dir, buntag_zstr, b"") {
+            let tagged = match unpatched_tag {
+                Ok(mut tag) => {
+                    if matches!(
+                        patch.resolution_tag,
+                        crate::ResolutionTag::Npm | crate::ResolutionTag::Github
+                    ) {
+                        tag.extend_from_slice(PATCHED_TAG_SUFFIX);
+                    }
+                    // In place, because Windows cannot delete a file that a virus scanner has open.
+                    let flags = sys::O::WRONLY | sys::O::TRUNC | sys::O::NOFOLLOW | sys::O::CLOEXEC;
+                    let name = path::Path::from(BUN_TAG);
+                    match sys::File::openat(patch_pkg_dir.fd(), &name, flags, 0) {
+                        Ok(file) => file.write_all(&tag),
+                        Err(_) => write_bun_tag(&patch_pkg_dir, &name, &tag),
+                    }
+                }
+                Err(_) => patch_pkg_dir.delete_tree(BUN_TAG),
+            };
+            if let Err(e) =
+                tagged.and_then(|()| sys::File::write_file(&patch_pkg_dir, buntag_zstr, b""))
+            {
                 log.add_error_fmt_opts(
                     format_args!(
                         "failed to write the patch marker file: {}",
@@ -646,13 +669,9 @@ impl PatchTask {
                 .slice(&pkg_manager.lockfile.buffers.string_bytes),
         );
 
-        let cache_dir_subpath_bytes = stuff.cache_dir_subpath.as_bytes();
-        let patch_hash_idx = strings::index_of(cache_dir_subpath_bytes, b"_patch_hash=")
-            .unwrap_or_else(|| panic!("This is a bug in Bun."));
-
-        let cache_dir_subpath = ZBox::from_bytes(cache_dir_subpath_bytes);
+        let cache_dir_subpath = ZBox::from_bytes(stuff.cache_dir_subpath.as_bytes());
         let cache_dir_subpath_without_patch_hash =
-            ZBox::from_bytes(&cache_dir_subpath_bytes[..patch_hash_idx]);
+            package_manager::directories::unpatched_folder_name(pkg_manager, pkg_id);
         let cache_dir = stuff.cache_dir;
 
         let tempdir = pkg_manager.get_temporary_directory();

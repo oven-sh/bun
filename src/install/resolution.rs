@@ -567,7 +567,20 @@ impl<'a, SemverInt: VersionInt> fmt::Display for StorePathFormatter<'a, SemverIn
         let res = self.res;
         match res.kind() {
             Kind::Root => writer.write_str("root"),
-            Kind::Npm(npm) => write!(writer, "{}", npm.version.fmt(string_buf)),
+            Kind::Npm(npm) => {
+                let version = &npm.version;
+                write!(
+                    writer,
+                    "{}.{}.{}",
+                    version.major, version.minor, version.patch
+                )?;
+                for (sign, tag) in [('-', &version.tag.pre), ('+', &version.tag.build)] {
+                    if !tag.value.is_empty() {
+                        write!(writer, "{sign}{}", tag.value.fmt_store_path(string_buf))?;
+                    }
+                }
+                Ok(())
+            }
             Kind::LocalTarball(tarball) => {
                 write!(writer, "{}", tarball.fmt_store_path(string_buf))
             }

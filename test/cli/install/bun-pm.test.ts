@@ -1716,7 +1716,7 @@ it("bun install treats an empty BUN_INSTALL_CACHE_DIR as unset instead of cachin
   const isManifest = (name: string) => name.endsWith(".npm");
   expect((await readdirSorted(package_dir)).filter(name => name.includes("@@") || isManifest(name))).toEqual([]);
   const homeCache = await readdirSorted(join(String(side), "home", ".bun", "install", "cache"));
-  expect(homeCache).toContainEqual(expect.stringMatching(/^bar@0\.0\.2@@localhost__[0-9a-f]{16}@@@1$/));
+  expect(homeCache).toContainEqual(expect.stringMatching(/^bar@0\.0\.2@@localhost__[0-9a-f]{16}@@@1_[0-9a-f]{32}$/));
   // The manifest name hashes the registry URL, which includes the port.
   expect(homeCache.filter(isManifest)).toHaveLength(1);
 });

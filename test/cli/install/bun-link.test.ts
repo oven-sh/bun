@@ -1343,3 +1343,65 @@ describe.each(["hoisted", "isolated"] as const)("when a package fails to install
     });
   });
 });
+
+it.each([
+  ["a folder", "checkout", 1, {}],
+  ["a folder, with a nested dependency", "checkout", 1, { dep: "1.0.0" }],
+  ["another package manager's store", "node_modules/.store/lib", 0, {}],
+])("installing a package over a link to %s", async (_, target, warnings, dependencies) => {
+  const manifest = { name: "lib", version: "1.0.0", dependencies };
+  const packages = await Promise.all(
+    [manifest, { name: "dep", version: "1.0.0" }, { name: "dep", version: "2.0.0" }].map(async json => ({
+      json,
+      path: `/${json.name}-${json.version}.tgz`,
+      bytes: await new Bun.Archive({ "package/package.json": JSON.stringify(json) }, { compress: "gzip" }).bytes(),
+    })),
+  );
+  using server = Bun.serve({
+    port: 0,
+    fetch({ url }) {
+      const { origin, pathname } = new URL(url);
+      const name = pathname.slice(1);
+      const versions: Record<string, object> = {};
+      for (const { json, path, bytes } of packages) {
+        if (path === pathname) return new Response(bytes);
+        const dist = { tarball: origin + path, integrity: `sha512-${Bun.SHA512.hash(bytes, "base64")}` };
+        if (json.name === name) versions[json.version] = { ...json, dist };
+      }
+      return Response.json({ name, versions });
+    },
+  });
+  using dir = tempDir("replaced-link", {
+    "package.json": JSON.stringify({ dependencies: { lib: "1.0.0", dep: "2.0.0" } }),
+    [`${target}/package.json`]: JSON.stringify(manifest),
+  });
+  const [link, folder] = [join(String(dir), "node_modules", "lib"), join(String(dir), target)];
+  async function install(cache: string) {
+    await using proc = spawn({
+      cmd: [bunExe(), "install", "--linker=hoisted", `--registry=${server.url}`],
+      cwd: String(dir),
+      env: {
+        ...env,
+        BUN_INSTALL_CACHE_DIR: join(String(dir), cache),
+        BUN_INSTALL_GLOBAL_DIR: join(String(dir), "global"),
+      },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    return { warnings: stderr.split(/\r?\n/).filter(line => line.startsWith("warn:")), exitCode };
+  }
+  const warning = expect.stringMatching(
+    /^warn: replacing the link ".*node_modules[\\/]+lib" to ".*checkout" with the package from the lockfile$/,
+  );
+
+  expect(await install("warm")).toEqual({ warnings: [], exitCode: 0 });
+  for (const cache of ["warm", "cold"]) {
+    await rm(link, { recursive: true });
+    await symlink(folder, link, "junction");
+    expect(await install(cache)).toEqual({ warnings: Array(warnings).fill(warning), exitCode: 0 });
+    expect((await lstat(link)).isSymbolicLink()).toBeFalse();
+    expect(await readdirSorted(folder)).toEqual(["package.json"]);
+  }
+  expect(await install("warm")).toEqual({ warnings: [], exitCode: 0 });
+});

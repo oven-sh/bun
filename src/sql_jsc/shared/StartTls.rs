@@ -12,10 +12,13 @@ pub(crate) enum StartTlsError {
     Failed,
 }
 
-/// https://github.com/porsager/postgres/blob/6ec85a432b17661ccacbdf7f765c651e88969d36/src/connection.js#L272-L279
-pub(crate) fn verifies_certificate(tls_config: &SSLConfig, ssl_mode: SSLMode) -> bool {
+/// A named `prefer` or `require` arrives as `rejectUnauthorized: false` (`handshakeOptions` in options.ts).
+pub(crate) fn verifies_certificate(tls_config: &SSLConfig) -> bool {
     tls_config.reject_unauthorized() != 0
-        && matches!(ssl_mode, SSLMode::VerifyCa | SSLMode::VerifyFull)
+}
+
+pub(crate) fn verifies_hostname(tls_config: &SSLConfig, ssl_mode: SSLMode) -> bool {
+    verifies_certificate(tls_config) && ssl_mode != SSLMode::VerifyCa
 }
 
 /// Turns the plain socket of `owner` into a TLS client socket and starts the handshake.
@@ -24,7 +27,6 @@ pub(crate) fn start_tls<T: SocketOwner<false, Handle = AnySocket<'static>> + Soc
     group: for<'a> fn(&'a SocketGroups, &'static uws::Loop) -> InitializedGroup<'a>,
     secure: Option<&OwnedSslCtx>,
     tls_config: &SSLConfig,
-    ssl_mode: SSLMode,
 ) -> Result<(), StartTlsError> {
     let AnySocket::SocketTcp(tcp) = SocketOwner::<false>::socket(owner).get() else {
         return Err(StartTlsError::NotPlain);
@@ -36,7 +38,7 @@ pub(crate) fn start_tls<T: SocketOwner<false, Handle = AnySocket<'static>> + Soc
     group(groups, VirtualMachine::get().uws_loop())
         .adopt_tls(owner, ssl_ctx, tls_config.sni())
         .ok_or(StartTlsError::Failed)?;
-    if verifies_certificate(tls_config, ssl_mode) {
+    if verifies_certificate(tls_config) {
         uws::SocketTLS::from(raw).set_inline_reject();
     }
     raw.start_tls_handshake();

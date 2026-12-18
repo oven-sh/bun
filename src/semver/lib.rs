@@ -653,7 +653,9 @@ pub mod semver_string {
                 // `?` is the query-string delimiter in module resolution, and it's invalid in
                 // Windows filenames.
                 let mut rest = chunk.valid();
-                while let Some(i) = strings::index_of_any(rest.as_bytes(), b"/\\:#?") {
+                let is_replaced =
+                    |c: u8| c.is_ascii_control() || matches!(c, b'/' | b'\\' | b':' | b'#' | b'?');
+                while let Some(i) = rest.bytes().position(is_replaced) {
                     f.write_str(&rest[..i])?;
                     f.write_char('+')?;
                     rest = &rest[i + 1..];

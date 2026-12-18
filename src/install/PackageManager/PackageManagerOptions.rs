@@ -369,7 +369,7 @@ impl Options {
             let configured = core::iter::once(&self.scope)
                 .chain(self.registries.values())
                 .find(|configured| {
-                    configured.url_hash == scope.url_hash && configured.has_credentials()
+                    configured.base_url() == scope.base_url() && configured.has_credentials()
                 });
             if let Some(configured) = configured {
                 scope.copy_credentials_from(configured);
@@ -450,8 +450,7 @@ impl Options {
         if !self.registry_from_command_line {
             if let Some(url) = publish_config_registry(&config, bump, b"registry") {
                 self.scope = self.scope_for_publish_config(b"", &self.scope, url);
-                self.did_override_default_scope =
-                    self.scope.url_hash != *Npm::registry::DEFAULT_URL_HASH;
+                self.did_override_default_scope = !self.scope.is_default_registry();
             }
         }
 
@@ -954,7 +953,7 @@ impl Options {
 
         // If the default registry was replaced, these scopes' credentials move to the new one only
         // when the default registry's own credentials do. Otherwise they stay with the old one.
-        let follows = self.scope.url_hash == configured.url_hash
+        let follows = self.scope.base_url() == configured.base_url()
             || self.inherits_credentials(&configured, &self.scope.url.url());
         let home = if follows { &self.scope } else { &configured };
         let home: Box<[u8]> = home.url.href().into();
@@ -1260,7 +1259,7 @@ impl Options {
         }
 
         // moved from `defer { ... }` after scope assignment (see note above).
-        self.did_override_default_scope = self.scope.url_hash != *Npm::registry::DEFAULT_URL_HASH;
+        self.did_override_default_scope = !self.scope.is_default_registry();
 
         // The manifest cache is the data source for --prefer-offline/--offline; keep it on
         // even where it is otherwise bypassed (`bun update`, `--no-cache`, `--force`).

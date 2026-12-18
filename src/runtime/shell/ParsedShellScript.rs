@@ -4,14 +4,15 @@ use core::sync::atomic::Ordering;
 use bun_core::String as BunString;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{
-    JSGlobalObject, JSPropertyIterator, JSPropertyIteratorOptions, JSValue, JsCell, JsClass as _,
-    JsResult, MarkedArgumentBuffer,
+    JSGlobalObject, JSPropertyIterator, JSPropertyIteratorOptions, JSString, JSValue, JsCell,
+    JsClass as _, JsResult, MarkedArgumentBuffer,
 };
 
 use super::env_map::EnvMap;
 use super::interpreter::ShellArgs;
 use super::shell_body::shell_cmd_from_js;
 use super::{EnvStr, Interpreter};
+use crate::generated_bindgen::parsed_shell_script::js_ShellRaw;
 
 pub(crate) use crate::generated_bindgen::parsed_shell_script::js_ParsedShellScript as js;
 
@@ -234,4 +235,23 @@ fn create_parsed_shell_script_impl(
 
     bun_analytics::features::shell.fetch_add(1, Ordering::Relaxed);
     Ok(this_jsvalue)
+}
+
+/// What `$.raw()` returns.
+pub(crate) struct ShellRaw;
+
+impl ShellRaw {
+    pub(crate) fn source_of(value: JSValue) -> Option<JSValue> {
+        if !value.is::<Self>() {
+            return None;
+        }
+        js_ShellRaw::source_get_cached(value)
+    }
+}
+
+pub(crate) fn create_shell_raw<'a>(cx: &mut JsScope<'a>, source: JsLocal<'a, JSString>) -> JSValue {
+    let global = cx.global();
+    let raw = ShellRaw.to_js(global);
+    js_ShellRaw::source_set_cached(raw, global, source.to_js());
+    raw
 }

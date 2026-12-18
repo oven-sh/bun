@@ -3,7 +3,7 @@ declare module "bun" {
     | { toString(): string }
     | Array<ShellExpression>
     | string
-    | { raw: string }
+    | $.ShellRaw
     | Subprocess<SpawnOptions.Writable, SpawnOptions.Readable, SpawnOptions.Readable>
     | SpawnOptions.Readable
     | SpawnOptions.Writable
@@ -42,6 +42,27 @@ declare module "bun" {
      * @param input
      */
     function escape(input: string): string;
+
+    /**
+     * Mark a string as shell source, so that it is interpolated without
+     * escaping. The string can run any command: never pass it untrusted input.
+     *
+     * @param source Shell source to insert as it is
+     *
+     * @example
+     * ```js
+     * await $`echo hello ${$.raw("| wc -c")}`;
+     * // 6
+     * ```
+     */
+    function raw(source: string): ShellRaw;
+
+    /**
+     * Shell source that is interpolated without escaping. Only {@link raw} creates one.
+     */
+    interface ShellRaw {
+      readonly [Symbol.toStringTag]: "ShellRaw";
+    }
 
     /**
      * Change the default environment variables for shells created by this instance.

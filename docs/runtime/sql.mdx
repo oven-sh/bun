@@ -789,7 +789,7 @@ const replica = new SQL({ hostname: "replica.internal" });
 // replica.internal:6543, user app, database shop, sslmode=verify-full
 ```
 
-Bun does not read a URL from the environment when the first argument is a connection string. Next to the `url` option, only the name of the variable counts: `MYSQL_URL` selects MySQL for a `url` without a protocol, and a `TLS_*` variable asks for `sslmode=require`.
+Bun does not read a URL from the environment when the first argument is a connection string. Next to the `url` option, only the name of the variable counts: `MYSQL_URL` selects MySQL for a `url` without a protocol, and a `TLS_*` variable asks for `tls: true`.
 
 ### Automatic Database Detection
 
@@ -822,7 +822,7 @@ Bun uses the first of these variables that is set and not empty:
 | 4     | `MARIADB_URL`, `TLS_MARIADB_DATABASE_URL`                      | MariaDB                 |
 | 5     | `SQLITE_URL`                                                   | SQLite                  |
 
-- A URL that Bun reads from a `TLS_*` variable uses `sslmode=require` unless the URL or an option names a mode. If you pass `process.env.TLS_DATABASE_URL` to `new SQL()` yourself, add `?sslmode=require` or `tls: true`.
+- A URL that Bun reads from a `TLS_*` variable connects as with `tls: true` unless the URL or an option names a mode. If you pass `process.env.TLS_DATABASE_URL` to `new SQL()` yourself, add `tls: true`.
 - With the `adapter` option, Bun reads `DATABASE_URL` and then only that adapter's variables. It does not connect to a `DATABASE_URL` whose protocol names another adapter. When no other URL applies, the connection still uses the TLS mode that URL asks for, unless `tls: false` or `ssl` says otherwise. A URL without a host names no other server, so its user, password, database and TLS mode apply.
 - Next to `hostname`, `host`, `path`, `socket` or `url`, Bun skips a SQLite URL.
 
@@ -841,9 +841,9 @@ Bun uses the first of these variables that is set and not empty:
 | `PGOPTIONS`                                | (empty)       | Command-line options for the server, such as `-c geqo=off`                     |
 | `PGCHANNELBINDING`                         | `disable`     | [`channelBinding`](#channel-binding)                                           |
 
-`PGSSLMODE` also applies next to a connection URL. A URL from a `TLS_*` variable uses at least `require`; `PGSSLMODE=verify-ca` and `PGSSLMODE=verify-full` raise that.
+`PGSSLMODE` also applies next to a connection URL. A URL from a `TLS_*` variable uses `verify-full` unless `PGSSLMODE` is `require` or `verify-ca`.
 
-An `sslmode` in the URL takes priority over both, and a mode in the `tls` or `ssl` option takes priority over the URL. `tls: true` and a `tls` object ask for at least `require` and never lower a stricter mode.
+An `sslmode` in the URL takes priority over both, and a mode in the `tls` or `ssl` option takes priority over the URL. `tls: true` and a `tls` object use `verify-full` unless one of these names `require` or `verify-ca`.
 
 ### MySQL and MariaDB Environment Variables
 
@@ -1314,8 +1314,12 @@ const sql = new SQL({
 | `verify-ca`   | Verifies server certificate is signed by trusted CA. Fails if verification fails.                                    |
 | `verify-full` | Most secure mode. Verifies certificate and hostname match. Protects against untrusted certificates and MITM attacks. |
 
+- `tls: true`, a `tls` object, `?ssl=true`, `?tls=true`, and PostgreSQL's `sslcert`, `sslkey` and `sslpassword` URL parameters use `verify-full`, unless the URL, `PGSSLMODE` or the `ssl` option names `require` or `verify-ca`. A mode or `false` in the `tls` option takes priority over the URL parameters.
+- A URL from a `TLS_*` variable uses the mode that it names, including `disable`, `allow` and `prefer`. If it names none, it connects as with `tls: true`.
+- If the connection fails with a certificate error such as `SELF_SIGNED_CERT_IN_CHAIN`, pass the server's CA as `tls.ca`. To encrypt without verifying the server, use `sslmode=require` or `tls: { rejectUnauthorized: false }`.
 - `NODE_TLS_REJECT_UNAUTHORIZED=0` turns certificate verification off, also for `verify-ca` and `verify-full`. `tls: { rejectUnauthorized: true }` verifies whatever the variable says.
 - A `tls` object with `ca`, `caFile`, `checkServerIdentity` or `rejectUnauthorized: true` raises `disable`, `prefer` and `require` to `verify-full`.
+- Next to `tls`, an `ssl` object fills in the options that `tls` leaves unset. If `verify-ca`, `verify-full`, `ca`, `caFile`, `checkServerIdentity` or `rejectUnauthorized: true` is set outside `ssl`, put every option in `tls`: Bun ignores `ssl.rejectUnauthorized: false`, and throws for options other than `rejectUnauthorized` that only `ssl` sets.
 - On a PostgreSQL unix socket, Bun ignores the SSL mode, like libpq.
 
 ### Using With Connection Strings

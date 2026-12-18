@@ -41,7 +41,7 @@ use bun_core::{Global, Output, fast_random, fmt as bun_fmt};
 use bun_paths::{self as paths, Path};
 use bun_semver as semver;
 use bun_sys::{self as sys, Fd};
-use bun_wyhash::{Wyhash, Wyhash11};
+use bun_wyhash::Wyhash11;
 
 use crate::analytics;
 use crate::bun_progress::Progress;
@@ -118,30 +118,45 @@ struct WorkFrame {
 /// Part of every global-store entry's hash. Bump it when what Bun writes into an entry changes.
 const GLOBAL_STORE_LAYOUT: u8 = 1;
 
-/// Compute entry_hash for the global virtual store. The hash makes a
-/// global-store directory name unique to this entry's *resolved* dependency
-/// closure, so two projects that resolve `react@18.3.1` to the same set of
-/// transitive versions share one on-disk entry, while a project that
-/// resolves a transitive dep to a different version gets its own.
-///
-/// Eligibility propagates: an entry is only global-store-eligible (hash != 0)
-/// when the package itself comes from an immutable cache (npm/git/tarball,
-/// unpatched, no lifecycle scripts) *and* every dependency it links to is
-/// also eligible. The second condition matters because dep symlinks live
-/// inside the global entry; baking a project-local path (workspace, folder)
-/// into a shared directory would break for every other consumer.
-struct WyhashWriter<'a> {
-    hasher: &'a mut Wyhash,
-}
+/// The part of a global-store entry's hash that doesn't depend on other entries.
+fn own_entry_key(
+    lockfile: &Lockfile,
+    pkg_id: PackageID,
+    peer_hash: store::entry::PeerHash,
+) -> ContentKey {
+    let pkgs = &lockfile.packages;
+    let resolution = &pkgs.items_resolution()[pkg_id];
+    let integrity = &pkgs.items_meta()[pkg_id].integrity;
+    let bin = &pkgs.items_bin()[pkg_id];
 
-impl<'a> std::io::Write for WyhashWriter<'a> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.hasher.update(bytes);
-        Ok(bytes.len())
+    let mut hasher = KeyHasher::new(b"store package");
+    hasher.field(&[GLOBAL_STORE_LAYOUT, resolution.tag.0, bin.tag as u8]);
+    let path = store::entry::StorePathFormatter {
+        pkg_id,
+        peer_hash,
+        lockfile,
+    };
+    hasher.field(path.to_string().as_bytes());
+    hasher.field(lockfile.str(&pkgs.items_name()[pkg_id]));
+    hasher.field(match resolution.kind() {
+        ResolutionKind::Github(repo) => lockfile.str(&repo.resolved),
+        _ => b"",
+    });
+    // Each algorithm has its own digest length.
+    hasher.field(integrity.slice());
+    // The links in `.bin` are made from the lockfile, not from the package's own package.json.
+    let mut field = |string: &semver::String| hasher.field(lockfile.str(string));
+    match bin.kind() {
+        crate::bin::Kind::None => {}
+        crate::bin::Kind::File(path) | crate::bin::Kind::Dir(path) => field(path),
+        crate::bin::Kind::NamedFile(pair) => pair.iter().for_each(field),
+        crate::bin::Kind::Map(map) => {
+            for string in map.get(&lockfile.buffers.extern_strings) {
+                field(&string.value);
+            }
+        }
     }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    hasher.finish()
 }
 
 struct Wait<'a, 'b> {
@@ -1606,6 +1621,8 @@ pub(crate) fn install_isolated_packages(
 ) -> Result<crate::package_install::Summary, AllocError> {
     analytics::features::isolated_bun_install.fetch_add(1, Ordering::Relaxed);
 
+    let undeclared = crate::lockfile_real::declared_workspaces::undeclared(manager);
+
     let lockfile: *mut Lockfile = &raw mut *manager.lockfile;
     // SAFETY: `lockfile` was just derived from `&raw mut *manager.lockfile`;
     // `manager` outlives this function and no other `&mut Lockfile` is formed
@@ -1620,6 +1637,8 @@ pub(crate) fn install_isolated_packages(
         packages_to_install,
         manager.options.log_level.is_verbose(),
     )?;
+    let placed = store.nodes.items_pkg_id().iter().copied();
+    crate::lockfile_real::declared_workspaces::exit_if_used(manager, &undeclared, placed);
     check_link_entries(manager, &*lockfile, &store);
     if warn_incorrect_peers {
         let linked = linked_nodes(&store, &*lockfile)?;
@@ -1653,26 +1672,6 @@ pub(crate) fn install_isolated_packages(
             // lockfile) will have their lifecycle scripts run this install; treat
             // them the same as lockfile-trusted packages for eligibility.
             let trusted_from_update = manager.find_trusted_dependencies_from_update_requests();
-
-            let no_verify = manager.skips_verify(ResolutionTag::Npm);
-            // Include the integrity, because the store path `name@version` isn't unique across
-            // registries.
-            let hash_entry = |seed: u64, id: store::entry::Id| {
-                let mut h = Wyhash::init(seed);
-                // `no_verify` is hashed so that a verified install never shares an entry whose
-                // bytes were not checked.
-                h.update(&[GLOBAL_STORE_LAYOUT, u8::from(no_verify)]);
-                let pkg_id = node_pkg_ids[entry_node_ids[id]];
-                let path = store::entry::StorePathFormatter {
-                    pkg_id,
-                    peer_hash: entry_peer_hashes[id],
-                    lockfile,
-                };
-                // The path is the only input without a fixed length, so a NUL marks its end.
-                write!(WyhashWriter { hasher: &mut h }, "{path}\0").expect("unreachable");
-                h.update(bun_core::bytes_of(&pkg_metas[pkg_id].integrity));
-                h
-            };
 
             let mut trusted_entries: Vec<store::entry::Id> = Vec::new();
 
@@ -1708,13 +1707,17 @@ pub(crate) fn install_isolated_packages(
 
                 let eligible = match pkg_res.tag {
                     ResolutionTag::Npm
-                    | ResolutionTag::Git
                     | ResolutionTag::Github
                     | ResolutionTag::LocalTarball
                     | ResolutionTag::RemoteTarball => 'eligible: {
                         // A patch or a lifecycle script changes the package's own directory.
                         if is_trusted {
                             trusted_entries.push(entry_idx);
+                            break 'eligible false;
+                        }
+                        if !pkg_metas[pkg_id].integrity.tag.is_supported()
+                            || manager.skips_verify(pkg_res.tag)
+                        {
                             break 'eligible false;
                         }
                         if lockfile.patched_dependencies.count() > 0 {
@@ -1759,7 +1762,7 @@ pub(crate) fn install_isolated_packages(
                     }
                     // The root and workspaces are excluded, because otherwise most of the graph
                     // would be project-local.
-                    ResolutionTag::Folder => {
+                    ResolutionTag::Folder | ResolutionTag::Git => {
                         if is_trusted {
                             trusted_entries.push(entry_idx);
                         }
@@ -1767,7 +1770,7 @@ pub(crate) fn install_isolated_packages(
                     }
                     _ => false,
                 };
-                entry_hashes[entry_idx] = u64::from(eligible);
+                entry_hashes[entry_idx] = u128::from(eligible);
             }
 
             // A trusted entry's scripts can write through its `node_modules/<dep>` links.
@@ -1791,6 +1794,7 @@ pub(crate) fn install_isolated_packages(
                 let mut tarjan_index: IdVec<_, Option<Position>> = IdVec::from_elem(None, n);
                 let mut lowlink = IdVec::from_elem(Position::new(0), n);
                 let mut on_stack = IdVec::from_elem(false, n);
+                let mut own_keys = IdVec::from_elem(ContentKey::default(), n);
 
                 let mut scc_stack: Vec<store::entry::Id> = Vec::new();
                 let mut work: Vec<WorkFrame> = Vec::new();
@@ -1834,72 +1838,45 @@ pub(crate) fn install_isolated_packages(
                             for &m in &members {
                                 on_stack[m] = false;
                             }
-                            if let [m] = members[..] {
-                                // SCCs come in reverse topological order, so the hash of each
-                                // dependency is already final.
-                                if entry_hashes[m] != 0 {
-                                    let mut sub = hash_entry(0x9E3779B97F4A7C15, m);
-                                    let mut poisoned = false;
-                                    for dep in entry_dependencies[m].slice() {
-                                        let dh = entry_hashes[dep.entry_id];
-                                        if dh == 0 {
-                                            poisoned = true;
-                                            break;
-                                        }
-                                        let dep_name_hash = dependencies[dep.dep_id].name_hash;
-                                        sub.update(bun_core::bytes_of(&dep_name_hash));
-                                        sub.update(bun_core::bytes_of(&dh));
-                                    }
-                                    entry_hashes[m] =
-                                        if poisoned { 0 } else { sub.final_().max(1) };
+                            // SCCs come in reverse topological order, so the hash of a dependency
+                            // is final, or still 1 if it's a member. A shared entry can't link to a
+                            // project-local one.
+                            let eligible = members.iter().all(|&m| {
+                                entry_hashes[m] != 0
+                                    && (entry_dependencies[m].slice().iter())
+                                        .all(|dep| entry_hashes[dep.entry_id] != 0)
+                            });
+                            let mut scc_hash = 0;
+                            if eligible {
+                                for &m in &members {
+                                    let pkg_id = node_pkg_ids[entry_node_ids[m]];
+                                    own_keys[m] =
+                                        own_entry_key(lockfile, pkg_id, entry_peer_hashes[m]);
                                 }
-                            } else if members.len() > 1 {
-                                // The whole SCC gets one hash of its members' sub-hashes, which are
-                                // sorted by content so that the hash is the same in every project.
-                                let own: Vec<u64> = (members.iter())
-                                    .map(|&m| hash_entry(0, m).final_())
-                                    .collect();
-                                let mut member_sub: Vec<u64> = Vec::new();
-                                let mut any_ineligible = false;
-                                for (&m, own_hash) in members.iter().zip(&own) {
-                                    if entry_hashes[m] == 0 {
-                                        any_ineligible = true;
-                                    }
-                                    let mut sub = Wyhash::init(0);
-                                    sub.update(bun_core::bytes_of(own_hash));
+                                let mut member_keys = Vec::with_capacity(members.len());
+                                for &m in &members {
+                                    let mut hasher = KeyHasher::new(b"store entry");
+                                    hasher.field(&own_keys[m].0);
                                     // The list is sorted by alias, which is the name of the link.
                                     for dep in entry_dependencies[m].slice() {
-                                        let di = dep.entry_id;
-                                        // The final hash of another member is not known yet, so
-                                        // its `own` hash is used instead.
-                                        let in_scc = members.iter().position(|&other| other == di);
-                                        let linked = match in_scc {
-                                            Some(other) => own[other],
-                                            None => entry_hashes[di],
-                                        };
-                                        if linked == 0 {
-                                            any_ineligible = true;
-                                        }
-                                        sub.update(bun_core::bytes_of(
-                                            &dependencies[dep.dep_id].name_hash,
-                                        ));
-                                        sub.update(&[u8::from(in_scc.is_some())]);
-                                        sub.update(bun_core::bytes_of(&linked));
+                                        hasher.field(lockfile.str(&dependencies[dep.dep_id].name));
+                                        hasher.field(&own_keys[dep.entry_id].0);
+                                        hasher.field(&entry_hashes[dep.entry_id].to_le_bytes());
                                     }
-                                    member_sub.push(sub.final_());
+                                    member_keys.push(hasher.finish());
                                 }
-                                index_sort::sort_slice_unstable_by(&mut member_sub, |a, b| {
+                                // Sorted so that the hash is the same in every project.
+                                index_sort::sort_slice_unstable_by(&mut member_keys, |a, b| {
                                     a.cmp(b)
                                 });
-                                let mut hasher = Wyhash::init(0x42A7C15F9E3779B9);
-                                for k in &member_sub {
-                                    hasher.update(bun_core::bytes_of(k));
+                                let mut hasher = KeyHasher::new(b"store cycle");
+                                for key in &member_keys {
+                                    hasher.field(&key.0);
                                 }
-                                let h = hasher.final_().max(1);
-                                let final_h: u64 = if any_ineligible { 0 } else { h };
-                                for &m in &members {
-                                    entry_hashes[m] = final_h;
-                                }
+                                scc_hash = u128::from_be_bytes(hasher.finish().0);
+                            }
+                            for &m in &members {
+                                entry_hashes[m] = scc_hash;
                             }
                             scc_stack.truncate(start);
                         }
@@ -2116,6 +2093,30 @@ pub(crate) fn install_isolated_packages(
             }
         }
 
+        let mut folder: Vec<u8> = Vec::new();
+        for entry_id in store::entry::Id::range(0..store.entries.len()) {
+            // The project's own entry has no folder in the store.
+            if entry_id == store::entry::Id::ROOT {
+                continue;
+            }
+            folder.clear();
+            folder.push_fmt(format_args!(
+                "{}",
+                store::entry::fmt_store_path(entry_id, &store, lockfile)
+            ));
+            let forbidden: &[u8] = if cfg!(windows) { b"/\\:\0" } else { b"/\0" };
+            if matches!(&folder[..], b"" | b"." | b"..")
+                || bun_core::strings::contains_any(&folder, forbidden)
+            {
+                Output::err_generic(
+                    "\"{}\" is not a valid store folder name",
+                    (bun_core::fmt::escape_control_chars(&folder),),
+                );
+                Output::flush();
+                Global::exit(1);
+            }
+        }
+
         // add the pending task count upfront
         installer.manager().increment_pending_tasks(entry_count);
         // `link:` entries go first, because `Installer::start_link_task` must run before the tasks
@@ -2267,16 +2268,25 @@ pub(crate) fn install_isolated_packages(
                                 break 'needs_install true;
                             }
                             // Like the hoisted linker, replace a tarball copy that holds other bytes than bun.lock pins.
-                            if matches!(pkg_res.tag, ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball) {
+                            let integrity = &pkgs.items_meta()[pkg_id].integrity;
+                            let checks_tag = match pkg_res.tag {
+                                ResolutionTag::Git => false,
+                                ResolutionTag::Npm => integrity.tag.is_supported(),
+                                _ => true,
+                            };
+                            if checks_tag {
                                 let tag_path = store_path.push_scoped(crate::package_install::BUN_TAG);
-                                let is_current = sys::File::read_from(Fd::cwd(), &tag_path).is_ok_and(|tag| {
-                                    crate::package_install::tarball_tag_matches(
-                                        &tag,
-                                        &pkgs.items_meta()[pkg_id].integrity,
-                                        installer.manager().skips_verify(pkg_res.tag),
-                                    )
-                                });
+                                let is_current = crate::package_install::bun_tag_matches(
+                                    sys::File::read_from(Fd::cwd(), &tag_path).ok().as_deref(),
+                                    installer.manager(),
+                                    &pkg_res,
+                                    integrity,
+                                    patch_info.contents_hash().is_some(),
+                                );
                                 if !is_current {
+                                    drop(tag_path);
+                                    let _ = installer.manager_mut().get_cache_directory();
+                                    crate::older_installs::before_replacing(installer.manager(), pkg_id, &store_path);
                                     break 'needs_install true;
                                 }
                             }
@@ -2473,5 +2483,6 @@ pub(crate) fn install_isolated_packages(
 // Helpers
 // ───────────────────────────────────────────────────────────────────────────
 
+use crate::content_key::{ContentKey, KeyHasher};
 use crate::dependency::VersionTag;
 use crate::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};

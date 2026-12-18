@@ -1011,3 +1011,91 @@ test.concurrent("bun lint --staged and --changed don't warn that many files were
   expect(await warnings("--changed")).toEqual([]);
   expect(await warnings("--staged", "sub")).toEqual([]);
 });
+
+describe.concurrent("a fix that needs types counts what the other files of the project declare", () => {
+  const rules = ["no-unnecessary-type-assertion", "prefer-includes", "return-await"].flatMap(it => [
+    "--rule",
+    `@typescript-eslint/${it}: error`,
+  ]);
+
+  // The package that `jsx` imports adds overloads to `Kit`, and no file names it.
+  const runtime = `import "./";
+export namespace JSX { interface IntrinsicElements { p: {} } interface Element {} }
+export declare const jsx: any, jsxs: any, Fragment: any;
+`;
+  const project = {
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        noEmit: true,
+        target: "esnext",
+        module: "esnext",
+        moduleResolution: "bundler",
+        jsx: "react-jsx",
+        lib: ["esnext"],
+        types: [],
+      },
+      include: ["src"],
+    }),
+    "node_modules/react/package.json": JSON.stringify({ name: "react", version: "1.0.0", types: "./index.d.ts" }),
+    "node_modules/react/index.d.ts": `export {};
+declare global {
+  interface Kit {
+    run(name: "slow"): Promise<string>;
+    find(name: "slow"): string | { indexOf(text: string): number };
+    text(name: "slow"): string | number;
+  }
+}
+`,
+    "node_modules/react/jsx-runtime.d.ts": runtime,
+    "src/kit.d.ts": `interface Kit {
+  title: string;
+  run(name: string): string;
+  find(name: string): string;
+  text(name: string): string;
+}
+declare const kit: Kit;
+`,
+    "src/view.tsx": "export const view = <p />;\n",
+  };
+  const main = `export async function run() {
+  try {
+    return await kit.run("slow");
+  } catch {
+    return "caught";
+  }
+}
+export const found = () => kit.find("slow").indexOf("x") !== -1;
+export const size = () => (kit.text("slow") as string).length;
+`;
+  const needless = "export const title = () => kit.title as string;\n";
+  const fixed = "export const title = () => kit.title;\n";
+  const program = `globalThis.kit = {
+  title: "kit",
+  run: async () => { throw new Error("slow"); },
+  find: () => ({ indexOf: () => 1 }),
+  text: () => "text",
+};
+const { run, found, size } = await import("./src/main.ts");
+console.log(JSON.stringify([await run(), found(), size()]));
+`;
+
+  test.each([
+    ["a file", ["src/main.ts"], main + needless, main + fixed],
+    ["--staged", ["--staged"], main + needless, main + fixed],
+    ["a directory", ["src"], main + needless, main + fixed],
+    ["the whole project", [], main + needless, main + fixed],
+    ["the whole project, with nothing to fix", [], main, main],
+  ])("%s", async (_, args, text, expected) => {
+    using repo = await repository(project);
+    write(repo.root, "src/main.ts", text);
+    await git(repo.root, "add", "src/main.ts");
+    const { exitCode } = await bun(repo.root, ["lint", "--fix", ...rules, ...args]);
+    expect(read(repo.root, "src/main.ts")).toBe(expected);
+    expect(exitCode).toBe(0);
+
+    using other = tempDir("bun-lint-fixed", { "program.js": program, "src/main.ts": read(repo.root, "src/main.ts") });
+    const { stdout } = await bun(String(other), ["program.js"]);
+    expect(stdout).toBe(`["caught",true,4]\n`);
+  });
+});

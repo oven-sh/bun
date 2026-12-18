@@ -1081,14 +1081,21 @@ impl BlobExt for Blob {
             .to_js());
         };
 
-        if let Some(source) = readable_stream.stat_file()
-            && is_same_regular_file(&source, stat_file(file))
+        if let Some(err) = readable_stream.error_if_failed(cx.global()) {
+            return Ok(JSPromise::rejected_promise(cx.global(), err).to_js());
+        }
+
+        let is_path = matches!(file.pathlike, PathOrFileDescriptor::Path(_));
+        let reads_the_destination = readable_stream
+            .stat_file()
+            .is_some_and(|source| is_same_regular_file(&source, stat_file(file)));
+        if (reads_the_destination || (is_path && readable_stream.waits_for_handler_only()))
             && has_content_to_lose(&file.pathlike)
         {
-            if let Some(promise) = write_stream_of_itself(self, cx, readable_stream, options)? {
+            if let Some(promise) = write_whole_stream(self, cx, readable_stream, options)? {
                 return Ok(promise);
             }
-            if matches!(file.pathlike, PathOrFileDescriptor::Path(_)) {
+            if reads_the_destination && is_path {
                 return Ok(cx
                     .global()
                     .err(
@@ -3684,8 +3691,8 @@ pub(crate) fn write_file_internal(
     write_file_with_source_destination(cx, &mut source_blob, &mut destination_blob, &options)
 }
 
-/// `stream` still reads the file of `destination`, which opening would empty: all of it is taken first. `None`: the stream can't be.
-fn write_stream_of_itself(
+/// Takes all of `stream` before `destination` is opened, which would empty it. `None`: the stream can't be taken.
+fn write_whole_stream(
     destination: &Blob,
     cx: &bun_jsc::JsThread<'_>,
     mut stream: ReadableStream,

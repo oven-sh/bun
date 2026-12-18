@@ -763,6 +763,21 @@ impl SourceHandle {
         }
     }
 
+    /// [`Self::has_all_input`] of this rewrite, or of one whose output it reads: only a handler is waited for.
+    pub(crate) fn waits_for_handler_only(self) -> bool {
+        let mut source = self;
+        loop {
+            source = match source {
+                _ if source.has_all_input() => return true,
+                SourceHandle::ByteStream(bytes) => bytes.producer.get(),
+                SourceHandle::HTMLRewriter(pipe) => {
+                    removable_body_behind_value!(HtmlRewriter, { pipe.input_source() })
+                }
+                _ => return false,
+            };
+        }
+    }
+
     fn close_js_controller(global: &JSGlobalObject, cpp: JSValue, reason: JSValue) {
         crate::dispatch::fold(ReadableSinkController::on_close(cpp, global, reason));
     }

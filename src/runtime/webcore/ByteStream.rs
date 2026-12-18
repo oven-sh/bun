@@ -939,6 +939,14 @@ impl ByteStream {
         self.pending_error.is_some()
     }
 
+    /// The stream keeps it for whoever reads it.
+    pub(crate) fn pending_error_to_js(&self, global: &jsc::JSGlobalObject) -> Option<JSValue> {
+        let error = self.pending_error.take()?;
+        let value = error.to_js(global);
+        self.pending_error.set(Some(error));
+        Some(value)
+    }
+
     /// Take the error stored by [`Self::append`].
     pub fn take_pending_error(&self) -> Option<streams::StreamError> {
         self.pending_error.take()

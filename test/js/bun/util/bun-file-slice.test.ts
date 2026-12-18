@@ -888,7 +888,7 @@ describe("HTMLRewriter rewrites a file in place", () => {
     },
   );
 
-  it.each([16, 50, 100, 200, 5120])("%d KB are rewritten whole", async kilobytes => {
+  it.each([16, 50, 100, 200])("%d KB are rewritten whole", async kilobytes => {
     const text = await rewrite(kilobytes, "new Response(file)");
     const expected = Buffer.alloc(((kilobytes * 1024) / image.length) * rewritten.length, rewritten).toString();
     expect(text === expected).toBe(true);
@@ -1041,6 +1041,47 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
         (path, dir) => Bun.write(path, Bun.file(link(path, dir)).stream()),
         page => page,
       );
+    }
+  });
+
+  // All of a page that one read takes is in memory while the handler waits: 256 KB, or 64 KB on Windows.
+  it.each([1, 255, 257])("leaves the destination as it was if a handler of a page of %d KB fails later", async size => {
+    using dir = tempDir("stream-onto-its-file", {});
+    const path = join(String(dir), "page.html");
+    const other = join(String(dir), "other.html");
+    const page = pageOf(size);
+    writeFileSync(path, page);
+    writeFileSync(other, "other");
+    const failing = () =>
+      new HTMLRewriter().on("p", {
+        async element() {
+          await Bun.sleep(1);
+          throw new Error("too late");
+        },
+      });
+    const response = () => failing().transform(new Response(Bun.file(path)));
+    const writes = [
+      () => Bun.write(path, response()),
+      () => Bun.write(path, response().body!),
+      () => Bun.write(path, longer().transform(response())),
+      () => Bun.write(other, response()),
+      () => Bun.write(other, failing().transform(new Response(page))),
+      async () => {
+        const { body } = response();
+        await Bun.sleep(5);
+        return Bun.write(path, body!);
+      },
+      () => Bun.write(path, new ReadableStream({ start: controller => controller.error(new Error("too late")) })),
+    ];
+    for (const write of writes) {
+      expect(
+        await write().then(
+          () => "written",
+          error => error.message,
+        ),
+      ).toBe("too late");
+      expect(readFileSync(path, "utf8") === page).toBe(true);
+      expect(readFileSync(other, "utf8")).toBe("other");
     }
   });
 

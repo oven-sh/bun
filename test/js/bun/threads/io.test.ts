@@ -304,3 +304,32 @@ test("a TLS upgrade on another thread does not let pskCallback run for buffered 
     exitCode: 0,
   });
 });
+
+test.concurrent("a connection made with the handle of a closed one reports its reset", async () => {
+  const code = /* js */ `
+    const net = require("node:net");
+    new Thread(async () => {
+      const server = net.createServer(socket => socket.once("data", () => socket.resetAndDestroy()));
+      await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+      function connect(previous) {
+        return new Promise(resolve => {
+          const socket = new net.Socket();
+          if (previous) socket._handle = previous;
+          let handle;
+          socket.on("connect", () => {
+            handle = socket._handle;
+            socket.write("hello");
+          });
+          socket.on("error", error => console.log(error.code));
+          socket.on("close", () => resolve(handle));
+          socket.connect(server.address().port, "127.0.0.1");
+        });
+      }
+      await connect(await connect());
+      server.close();
+    });
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "--useJSThreads", "-e", code], env, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ECONNRESET\nECONNRESET\n", stderr: "", exitCode: 0 });
+});

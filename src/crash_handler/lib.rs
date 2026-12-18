@@ -1291,10 +1291,7 @@ mod draft {
 
         if name == b"OutOfMemory" {
             super::out_of_memory();
-        } else if matches!(
-            name,
-            b"InvalidArgument" | b"Invalid Bunfig" | b"InstallFailed"
-        ) {
+        } else if matches!(name, b"InvalidArgument" | b"InstallFailed") {
             // Already printed their own diagnostics; exit quietly below.
         } else if name == b"SyntaxError" {
             Output::err("SyntaxError", "An error occurred while parsing code", ());

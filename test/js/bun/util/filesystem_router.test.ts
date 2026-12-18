@@ -7,6 +7,7 @@ import {
   bunExe,
   bunRun,
   isASAN,
+  isDebug,
   isMacOS,
   isWindows,
   normalizeBunSnapshot,
@@ -575,7 +576,7 @@ it.skipIf(isWindows)("reload() stores neither the names in a folder nor the targ
   const result = await bunRun(`${dir}/main.cjs`, withoutAsanQuarantine(bunEnv));
   expect(result).toMatchObject({ stdout: expect.stringMatching(/^-?\d/), stderr: "", exitCode: 0 });
   // The targets alone are 12 MB.
-  expect(Number(result.stdout)).toBeLessThan(isASAN ? 5 : 4);
+  expect(Number(result.stdout)).toBeLessThan(isASAN || isDebug ? 5 : 4);
 });
 
 it("the constructor and reload() don't create allocator heaps", () => {

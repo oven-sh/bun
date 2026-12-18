@@ -1,6 +1,6 @@
-//! A native plugin made with the crate bun-native-plugin. Each hook writes "bar" over "foo", or logs, so that the
-//! test sees that it ran.
-use bun_native_plugin::{BunLoader, BunLogLevel, BunPluginName, OnBeforeParse, Result};
+//! A native plugin made with the crate bun-native-plugin. Each hook writes over "foo" in the source of a file, so
+//! that the test sees in what Bun builds that the hook ran.
+use bun_native_plugin::{BunLoader, BunPluginName, OnBeforeParse, Result};
 use std::ffi::c_void;
 
 #[no_mangle]
@@ -75,20 +75,17 @@ pub unsafe extern "C" fn skip_assets(
     handle.set_output_source_code(source, loader);
 }
 
-/// Logs the constant that is equal to the loader of each file, as a warning.
+/// Writes the name of the file and the constant that is equal to its loader over "foo".
 #[no_mangle]
 pub unsafe extern "C" fn name_loader(
     args: *mut bun_native_plugin::sys::OnBeforeParseArguments,
     result: *mut bun_native_plugin::sys::OnBeforeParseResult,
 ) {
-    let Ok(handle) = OnBeforeParse::from_raw(args, result) else {
+    let Ok(mut handle) = OnBeforeParse::from_raw(args, result) else {
         return;
     };
-    let Ok(path) = handle.path() else {
-        return;
-    };
-    let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
-    let constant = match handle.output_loader() {
+    let loader = handle.output_loader();
+    let constant = match loader {
         BunLoader::BUN_LOADER_JSON => "BUN_LOADER_JSON",
         BunLoader::BUN_LOADER_JSONC => "BUN_LOADER_JSONC",
         BunLoader::BUN_LOADER_TOML => "BUN_LOADER_TOML",
@@ -100,5 +97,12 @@ pub unsafe extern "C" fn name_loader(
         BunLoader::BUN_LOADER_XML => "BUN_LOADER_XML",
         _ => "another loader",
     };
-    handle.log(&format!("{file}: {constant}"), BunLogLevel::BUN_LOG_LEVEL_WARN);
+    let Ok(file) = handle.path().map(|path| path.rsplit(['/', '\\']).next().unwrap_or_default().to_owned()) else {
+        return;
+    };
+    let Ok(source) = handle.input_source_code().map(|source| source.replace("foo", &format!("{file} is {constant}")))
+    else {
+        return;
+    };
+    handle.set_output_source_code(source, loader);
 }

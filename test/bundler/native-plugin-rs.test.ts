@@ -42,7 +42,9 @@ describe.skipIf(!rustc)("bun-native-plugin", () => {
     roundtripBuilt = compile("bin", path.join(fixtures, "roundtrip.rs"), "--extern", "bun_native_plugin");
     pluginBuilt = compile("cdylib", path.join(fixtures, "plugin.rs"), "--extern", "bun_native_plugin", "-o", addon);
     await Promise.allSettled([roundtripBuilt, pluginBuilt]);
-  }, 60_000); // Five runs of rustc, and two of them link.
+    // Five runs of rustc, and two of them link. A hook has 5 seconds by default, and a CI machine that starts
+    // rustc for the first time needs up to 40.
+  }, 120_000);
 
   test.concurrent("the accessors of the loader keep every value of the byte", async () => {
     await roundtripBuilt;
@@ -51,7 +53,8 @@ describe.skipIf(!rustc)("bun-native-plugin", () => {
   });
 
   // Builds main.ts, which imports `files`, with the hook `symbol` of the plugin for every one of them. It gives the
-  // messages of the build, and how often "foo" and "bar" are in what the build makes.
+  // messages of the build, how often "foo" and "bar" are in what the build makes, and the loaders that a hook named
+  // there.
   const build = async (symbol: string, files: Record<string, string>) => {
     await pluginBuilt;
     using dir = tempDir("native-plugin-rs", {
@@ -81,6 +84,7 @@ console.log(
     logs: result.logs.map(log => log.level + " " + log.message).sort(),
     foo: made.split("foo").length - 1,
     bar: made.split("bar").length - 1,
+    named: (made.match(/[a-z0-9.]+ is (BUN_LOADER_[A-Z0-9_]+|another loader)/g) ?? []).sort(),
   }),
 );
 `,
@@ -103,30 +107,31 @@ console.log(
   };
 
   test.concurrent("the example of the documentation changes every file and keeps its loader", async () => {
-    expect(await build("keep_loader", files)).toEqual({ success: true, logs: [], foo: 0, bar: 9 });
+    expect(await build("keep_loader", files)).toEqual({ success: true, logs: [], foo: 0, bar: 9, named: [] });
   });
 
   test.concurrent("a match on the loader leaves the files that Bun copies alone", async () => {
     const built = await build("skip_assets", { "note.txt": `foo`, "blob.bin": `foo` });
-    expect(built).toEqual({ success: true, logs: [], foo: 1, bar: 1 });
+    expect(built).toEqual({ success: true, logs: [], foo: 1, bar: 1, named: [] });
   });
 
   test.concurrent("the constants name the loaders that Bun gives", async () => {
     expect(await build("name_loader", files)).toEqual({
       success: true,
-      logs: [
-        "warn data.json5: BUN_LOADER_JSON5",
-        "warn data.json: BUN_LOADER_JSON",
-        "warn data.jsonc: BUN_LOADER_JSONC",
-        "warn data.toml: BUN_LOADER_TOML",
-        "warn data.xml: BUN_LOADER_XML",
-        "warn data.yaml: BUN_LOADER_YAML",
-        "warn note.md: BUN_LOADER_MD",
-        "warn note.txt: BUN_LOADER_TEXT",
-        "warn page.html: BUN_LOADER_HTML",
-      ],
-      foo: 9,
+      logs: [],
+      foo: 0,
       bar: 0,
+      named: [
+        "data.json is BUN_LOADER_JSON",
+        "data.json5 is BUN_LOADER_JSON5",
+        "data.jsonc is BUN_LOADER_JSONC",
+        "data.toml is BUN_LOADER_TOML",
+        "data.xml is BUN_LOADER_XML",
+        "data.yaml is BUN_LOADER_YAML",
+        "note.md is BUN_LOADER_MD",
+        "note.txt is BUN_LOADER_TEXT",
+        "page.html is BUN_LOADER_HTML",
+      ],
     });
   });
 });

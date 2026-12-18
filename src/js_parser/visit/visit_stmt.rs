@@ -1167,7 +1167,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // initialized to "null" or "undefined" into a normal variable. Note that
         // "await using" still needs the "await", so we can't do it for those.
         if p.options.features.minify_syntax && data.kind == S::Kind::KUsing {
-            data.kind = S::Kind::KLet;
+            data.kind = S::Kind::KConst;
             for d in data.decls.slice() {
                 if let Some(val) = d.value {
                     if !matches!(val.data, js_ast::ExprData::ENull(_))
@@ -1655,9 +1655,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     loc: stmt.loc,
                 });
                 return;
-            } else if block_stmts.len() == 1 && !statement_cares_about_scope(&block_stmts[0]) {
+            } else if let [only] = block_stmts
+                && !statement_cares_about_scope(only)
+            {
                 // Unwrap blocks containing a single statement
-                stmts.push(block_stmts[0]);
+                stmts.push(*only);
                 return;
             }
         }
@@ -1751,6 +1753,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let effects = SideEffects::to_boolean(p, &data.test.data);
+
+        // As the body of the "if" it would become an assignment, which tree shaking keeps
+        if matches!(data.yes.data, StmtData::SLocal(_))
+            && data.no.is_none()
+            && effects.and_then(|known| known.without_side_effects()) == Some(true)
+            && p.should_remove_dead_statements()
+        {
+            return p.visit_and_append_stmt(stmts, &mut data.yes);
+        }
+
         if effects.is_some_and(|k| !k.value) {
             let was_dead = p.enter_dead_branch();
             data.yes = p.visit_single_stmt(data.yes, StmtsKind::None);
@@ -2104,6 +2116,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// esbuild visits the values first anyway, so it reads a "const enum" that has not run.
+    fn may_read_enum_of_earlier_case(cases: &[js_ast::Case]) -> bool {
+        (cases.iter())
+            .skip_while(|case| !(case.body.iter()).any(|it| matches!(it.data, StmtData::SEnum(_))))
+            .skip(1)
+            .any(|case| case.value.is_some_and(|it| !it.is_primitive_literal()))
+    }
+
     fn s_switch(p: &mut Self, stmts: &mut StmtList<'a>, stmt: &mut Stmt, data: &mut S::Switch) {
         let written = data.test;
         p.visit_expr(&mut data.test);
@@ -2120,7 +2140,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             // Which cases are dead depends on all of the values, so those come first
             let mut liveness = Vec::new();
-            if data.test.unwrap_inlined().is_primitive_literal() && p.should_find_dead_clauses() {
+            if data.test.unwrap_inlined().is_primitive_literal()
+                && p.should_find_dead_clauses()
+                && !Self::may_read_enum_of_earlier_case(&data.cases)
+            {
                 for value in data
                     .cases
                     .slice_mut()

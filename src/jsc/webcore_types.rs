@@ -794,10 +794,8 @@ pub mod store {
             } else if let Some(rest) = path_name.strip_suffix(b"\\") {
                 path_name = rest;
             }
-            if bun_core::strings::starts_with(path_name, b"/")
-                || bun_core::strings::starts_with(path_name, b"\\")
-            {
-                path_name = &path_name[1..];
+            if let [b'/' | b'\\', rest @ ..] = path_name {
+                path_name = rest;
             }
             path_name
         }

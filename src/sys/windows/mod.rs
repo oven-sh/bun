@@ -642,9 +642,21 @@ pub fn NtCreateFile(
     object_name: &[u16],
     options: NtCreateFileOptions,
 ) -> Result<OwnedHandle, NTSTATUS> {
+    // SAFETY: a new file inherits what is null here.
+    unsafe { NtCreateFileAs(root_directory, object_name, options, ptr::null_mut()) }
+}
+
+/// SAFETY: `security_descriptor`, which is for a file that this makes, is null or valid for the call.
+unsafe fn NtCreateFileAs(
+    root_directory: Option<HANDLE>,
+    object_name: &[u16],
+    options: NtCreateFileOptions,
+    security_descriptor: *mut c_void,
+) -> Result<OwnedHandle, NTSTATUS> {
     let mut io: IO_STATUS_BLOCK = bun_core::ffi::zeroed();
     let mut handle: HANDLE = ptr::null_mut();
     let rc = nt::with_file_object_attributes(root_directory, object_name, |attributes| {
+        attributes.SecurityDescriptor = security_descriptor;
         // SAFETY: every pointer is null or valid for the call.
         unsafe {
             ntdll::NtCreateFile(
@@ -1176,18 +1188,17 @@ fn lowbox_dos_name_fallback(
         );
         return Err(GetFinalPathNameByHandleError::FileNotFound);
     };
-    if !(nt.len() > device.len()
-        && nt[..device.len()] == device[..]
-        && nt[device.len()] == u16::from(b'\\'))
-    {
+    let Some(rest) = nt
+        .strip_prefix(&device[..])
+        .filter(|rest| rest.first() == Some(&u16::from(b'\\')))
+    else {
         bun_sys::syslog!(
             "GetFinalPathNameByHandleW({:p}) = denied (not on system volume: {})",
             hFile,
             bun_core::fmt::utf16(nt)
         );
         return Err(GetFinalPathNameByHandleError::FileNotFound);
-    }
-    let rest = &nt[device.len()..];
+    };
     let total = 2 + rest.len();
     if total >= out_buffer.len() {
         return Err(GetFinalPathNameByHandleError::NameTooLong);
@@ -2113,7 +2124,6 @@ pub use sync_io::{StatusBlock, write_after_crash};
 pub mod console_title;
 pub mod cpu;
 mod crash_dump;
-pub use crash_dump::query_local_app_data;
 mod network_interfaces;
 pub use network_interfaces::network_interfaces;
 pub mod process_info;

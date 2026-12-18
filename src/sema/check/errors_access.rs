@@ -840,9 +840,9 @@ impl<'p> Checker<'p, '_> {
             PropSource::Intersected(_, parts)
             | PropSource::Copy(_, parts, _)
             | PropSource::ReverseMapped(_, parts)
-                if !parts.is_empty() =>
+                if let Some(first) = parts.first() =>
             {
-                return self.order_of_property(&parts[0]);
+                return self.order_of_property(first);
             }
             PropSource::Mapped(..) => {
                 return match prop.declared_by_modifiers_property().first() {

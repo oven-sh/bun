@@ -42,7 +42,7 @@ fn query_image_name(process: HANDLE) -> Option<Vec<u16>> {
 }
 
 /// Where Windows keeps the files of the user's that belong to this machine.
-pub fn query_local_app_data() -> Option<Vec<u16>> {
+fn query_local_app_data() -> Option<Vec<u16>> {
     type SHGetKnownFolderPath =
         extern "system" fn(&[u32; 4], DWORD, HANDLE, &mut *mut u16) -> HRESULT;
     const FOLDERID_LOCAL_APP_DATA: [u32; 4] = [0xF1B3_2785, 0x4FCF_6FBA, 0x8E7B_559D, 0x9170_157F];

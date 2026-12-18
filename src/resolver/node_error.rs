@@ -137,6 +137,9 @@ pub fn has_encoded_separator(path: &[u8]) -> bool {
 
 fn is_malformed(package_json: &Path) -> bool {
     bun_sys::File::read_from(bun_sys::Fd::cwd(), package_json).is_ok_and(|contents| {
+        let arena = bun_alloc::Arena::new();
+        let mut ast_memory = bun_ast::ASTMemoryAllocator::borrowing(&arena);
+        let _ast_scope = ast_memory.enter();
         let source = bun_ast::Source::init_path_string(package_json.as_bytes(), &*contents);
         let log = bun_ast::Log::default();
         match bun_parsers::json::ParsedJson::parse_package_json(&source, &log) {

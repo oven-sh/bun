@@ -879,7 +879,7 @@ bun::N_AVX2::BrotliMeasureSlowly   [AVX, AVX2, BMI1, BMI2, LZCNT]
 
 # ----------------------------------------------------------------------------
 # Bun Brotli encoder, lower qualities (src/jsc/bindings/highway_brotli_quick.cpp).
-# Gate: BUN_HWY_DISPATCH (highway_dispatch.h) via hwy::SupportedTargets. (59 symbols)
+# Gate: BUN_HWY_DISPATCH (highway_dispatch.h) via hwy::SupportedTargets. (63 symbols)
 # ----------------------------------------------------------------------------
 bun::N_AVX2::Absorb                          [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::AddWords                        [AVX, AVX2, BMI1, BMI2, LZCNT]
@@ -917,6 +917,7 @@ bun::N_AVX2::IndexSome                       [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::Join                            [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::LongCommand                     [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::LookBack                        [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::N_AVX2::LookUpPrepared                  [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::MakeCode                        [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::Measure                         [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::Missed                          [AVX, AVX2, BMI1, BMI2, LZCNT]
@@ -924,6 +925,9 @@ bun::N_AVX2::OddBytes                        [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::ParseHastily                    [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::Pick<generic-args>              [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::PickAny                         [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::N_AVX2::PreferFavorite                  [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::N_AVX2::PreferPrepared                  [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::N_AVX2::Prepare                         [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::Regroup                         [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::Repeat                          [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::N_AVX2::Repeat::<lambda_0>::operator()  [AVX, AVX2, BMI1, BMI2, LZCNT]
@@ -1012,8 +1016,9 @@ bun_highway::with_avx2::avx2<generic-args>                              [AVX, AV
 
 # ----------------------------------------------------------------------------
 # Bun zstd encoder, higher levels (src/jsc/bindings/highway_zstd_ladder.cpp).
-# Gate: BUN_HWY_DISPATCH (highway_dispatch.h) via hwy::SupportedTargets. (33 symbols)
+# Gate: BUN_HWY_DISPATCH (highway_dispatch.h) via hwy::SupportedTargets. (41 symbols)
 # ----------------------------------------------------------------------------
+bun::zstd::N_AVX2::Advance                         [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::zstd::N_AVX2::BitsFor                         [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::zstd::N_AVX2::Choose<generic-args>            [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::zstd::N_AVX2::Climb<generic-args>             [AVX, AVX2, BMI1, BMI2, LZCNT]
@@ -1024,8 +1029,11 @@ bun::zstd::N_AVX2::Exchange<generic-args>          [AVX, AVX2, BMI1, BMI2, LZCNT
 bun::zstd::N_AVX2::Fill                            [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::zstd::N_AVX2::Follow<generic-args>            [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::zstd::N_AVX2::Forget                          [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::zstd::N_AVX2::Further                         [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::zstd::N_AVX2::HashSome<generic-args>          [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::zstd::N_AVX2::IndexAll<generic-args>          [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::zstd::N_AVX2::IsDearer                        [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::zstd::N_AVX2::IsShorter                       [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::zstd::N_AVX2::Linger<generic-args>            [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::zstd::N_AVX2::Link<generic-args>              [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::zstd::N_AVX2::Mark                            [AVX, AVX2, BMI1, BMI2, LZCNT]
@@ -1040,12 +1048,16 @@ bun::zstd::N_AVX2::PreferRepeats<generic-args>     [AVX, AVX2, BMI1, BMI2, LZCNT
 bun::zstd::N_AVX2::Probe                           [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::zstd::N_AVX2::Recall                          [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::zstd::N_AVX2::Recall::<lambda_0>::operator()  [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::zstd::N_AVX2::Rejoin                          [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::zstd::N_AVX2::Resume                          [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::zstd::N_AVX2::Retrace                         [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::zstd::N_AVX2::Review                          [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::zstd::N_AVX2::Rival                           [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::zstd::N_AVX2::Search                          [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::zstd::N_AVX2::SearchBriefly                   [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::zstd::N_AVX2::Skip                            [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::zstd::N_AVX2::Spread<generic-args>            [AVX, AVX2, BMI1, BMI2, LZCNT]
+bun::zstd::N_AVX2::Trace                           [AVX, AVX2, BMI1, BMI2, LZCNT]
 bun::zstd::N_AVX2::Trust                           [AVX, AVX2, BMI1, BMI2, LZCNT]
 
 

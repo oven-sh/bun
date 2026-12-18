@@ -394,26 +394,22 @@ pub fn enable(
     )
 }
 
-/// Node's `os.tmpdir()` order: TEMP -> TMP on Windows, TMPDIR -> TMP ->
-/// TEMP -> /tmp on POSIX.
+/// Node's `os.tmpdir()` order on POSIX: TMPDIR -> TMP -> TEMP -> /tmp.
+#[cfg(not(windows))]
 fn platform_tmp_dir() -> &'static [u8] {
-    #[cfg(windows)]
-    let candidate = env_var::TEMP::get_not_empty().or_else(env_var::TMP::get_not_empty);
-    #[cfg(not(windows))]
-    let candidate = env_var::TMPDIR::get_not_empty()
+    env_var::TMPDIR::get_not_empty()
         .or_else(env_var::TMP::get_not_empty)
-        .or_else(env_var::TEMP::get_not_empty);
-    if let Some(dir) = candidate {
-        return dir;
-    }
-    #[cfg(windows)]
-    {
-        b"C:\\Windows\\Temp"
-    }
-    #[cfg(not(windows))]
-    {
-        b"/tmp"
-    }
+        .or_else(env_var::TEMP::get_not_empty)
+        .unwrap_or(b"/tmp")
+}
+
+/// Node's order on Windows: TEMP -> TMP -> the folder of Windows. It is used if it belongs to the current user.
+#[cfg(windows)]
+fn platform_tmp_dir() -> &'static [u8] {
+    let preferred = env_var::TEMP::get_not_empty()
+        .or_else(env_var::TMP::get_not_empty)
+        .unwrap_or(b"C:\\Windows\\Temp");
+    bun_sys::windows::private_folder::TemporaryFolder::of(preferred).path()
 }
 
 fn enable_with_dir(dir: &[u8], portable: bool, read_only: bool) -> EnableResult {

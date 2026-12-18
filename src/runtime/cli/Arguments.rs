@@ -1897,6 +1897,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
 
     if let Some(define) = resolve_defines(args.options(b"--define"))? {
         opts.define = Some(define);
+        ctx.file_with_defines = None;
     }
 
     opts.drop = slice_to_owned(args.options(b"--drop"));

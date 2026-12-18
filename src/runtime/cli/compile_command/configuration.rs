@@ -83,7 +83,7 @@ pub(super) fn use_default_entry_point(ctx: &mut ContextData) {
 
 /// `bun compile rollup` compiles the file that `bun run rollup` runs.
 pub(super) fn use_installed_executable(ctx: &mut ContextData) {
-    let Some(written) = ctx.args.entry_points.first() else {
+    let Some(written) = ctx.args.entry_points.first_mut() else {
         return;
     };
     let working_directory = ctx
@@ -96,10 +96,10 @@ pub(super) fn use_installed_executable(ctx: &mut ContextData) {
         Ok(NamedEntryPoint::Library { executable_names }) => {
             note_library_entry_point(written, &executable_names);
         }
-        Ok(NamedEntryPoint::SourceFile(path)) => ctx.args.entry_points[0] = path,
+        Ok(NamedEntryPoint::SourceFile(path)) => *written = path,
         Ok(NamedEntryPoint::Executable(found)) => {
             note_installed_executable(working_directory, written, &found.path);
-            ctx.args.entry_points[0] = found.path;
+            *written = found.path;
             if ctx.bundler_options.outfile.is_empty() {
                 ctx.bundler_options.outfile = found.executable_name;
             }
@@ -220,6 +220,7 @@ pub(super) fn configure<'a>(
     if let Some(aot) = ctx.bundler_options.aot.as_mut() {
         let user_defines = ctx.args.define.as_ref();
         aot.user_defined_names = user_defines.map_or(Vec::new(), |define| define.keys.clone());
+        aot.file_with_defines.clone_from(&ctx.file_with_defines);
     }
     // A test may redefine `process.platform` to take the path of another platform.
     let aot = ctx.bundler_options.aot.as_ref();

@@ -291,9 +291,9 @@ pub fn print_security_advisories(manager: &PackageManager, results: &SecuritySca
         }
 
         if let Some(pkg_path) = &advisory.pkg_path {
-            if pkg_path.len() > 1 {
+            if let Some((_, ancestors @ [_, ..])) = pkg_path.split_last() {
                 bun_core::pretty!("    <d>via ");
-                for (idx, ancestor_id) in pkg_path[0..pkg_path.len() - 1].iter().enumerate() {
+                for (idx, ancestor_id) in ancestors.iter().enumerate() {
                     if idx > 0 {
                         bun_core::pretty!(" › ");
                     }

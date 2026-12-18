@@ -3160,11 +3160,12 @@ impl<'a, 'log> Lexer<'a, 'log> {
 
                 // Store bigints as text to avoid precision loss;
                 self.identifier = text;
-            } else if !has_dot_or_exponent && self.end - self.start < 10 {
-                // Parse a 32-bit integer (very fast path);
-                let mut number: u32 = 0;
+            } else if !has_dot_or_exponent && text.len() <= f64::DIGITS as usize {
+                // Parse an integer that a double holds exactly (very fast path). esbuild stops at
+                // 32 bits, which leaves timestamps in milliseconds to the slower float parser.
+                let mut number: i64 = 0;
                 for &c in text {
-                    number = number * 10 + u32::from(c - b'0');
+                    number = number * 10 + i64::from(c - b'0');
                 }
                 self.number = number as f64;
             } else {

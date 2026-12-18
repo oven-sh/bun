@@ -591,7 +591,7 @@ fn is_below_replaced_folder(path: &[u8]) -> bool {
     let program = graph.compiled_program.as_ref();
     let root = program.and_then(|program| program.root_on_build_machine());
     let below = root.and_then(|root| root.strip_prefix(on_disk));
-    below.is_some_and(|below| below.is_empty() || below[0] == b'/') || graph.find_dir(on_disk)
+    matches!(below, Some([] | [b'/', ..])) || graph.find_dir(on_disk)
 }
 
 /// Below a file that the disk has at the path of a folder of the executable, what neither has is not there: ENOENT.
@@ -632,7 +632,7 @@ pub(crate) fn error_for_caller(
             // Some calls on Windows hand the system the path behind `\\?\`.
             let joined = paths::without_nt_prefix(shown);
             if let Some(below) = joined.strip_prefix(paths::without_nt_prefix(&path.joined))
-                && (below.is_empty() || bun_paths::is_sep(below[0]) || is_prefix)
+                && (below.first().is_none_or(|&first| bun_paths::is_sep(first)) || is_prefix)
             {
                 *shown = [path.written.as_slice(), below].concat().into_boxed_slice();
             }

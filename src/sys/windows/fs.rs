@@ -864,6 +864,15 @@ fn delete_by_handle(file: &OwnedHandle) -> Result<(), Win32Error> {
         .inspect_err(|_| _ = nt::set_file_info(reopened, new_basic_info(old_attributes)))
 }
 
+/// For a handle that doesn't share deletion. The path isn't looked up again.
+pub(super) fn reopen_and_delete(file: OwnedHandle) -> Result<(), Win32Error> {
+    let options = w::FILE_OPEN_REPARSE_POINT;
+    let without_access = open_synchronous((Some(file.as_raw_handle()), &[]), 0, options)?;
+    drop(file);
+    let root = Some(without_access.as_raw_handle());
+    delete_by_handle(&open_synchronous((root, &[]), w::DELETE, options)?)
+}
+
 /// Returns the attributes too: `dir::$INDEX_ALLOCATION` can get past `FILE_NON_DIRECTORY_FILE`.
 fn open_for_delete(nt_path: &NtPath) -> Result<(OwnedHandle, u32), Win32Error> {
     let options = w::FILE_OPEN_REPARSE_POINT;

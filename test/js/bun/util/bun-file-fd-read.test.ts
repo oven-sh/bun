@@ -1,6 +1,16 @@
 import { dlopen, ptr } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { closeSync, existsSync, constants as fsConstants, openSync, readSync, renameSync, writeSync } from "fs";
+import {
+  closeSync,
+  existsSync,
+  constants as fsConstants,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  writeSync,
+} from "fs";
 import { bunEnv, bunExe, isLinux, isMacOS, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { constants } from "os";
 import { join } from "path";
@@ -198,8 +208,6 @@ describe.skipIf(!isLinux || !existsSync("/dev/pts/ptmx"))("a terminal that hangs
     dlopen(libcPathForDlopen(), {
       unlockpt: { args: ["i32"], returns: "i32" },
       ptsname: { args: ["i32"], returns: "cstring" },
-      dup: { args: ["i32"], returns: "i32" },
-      dup2: { args: ["i32", "i32"], returns: "i32" },
     }).symbols;
 
   function openTerminal() {
@@ -225,18 +233,44 @@ describe.skipIf(!isLinux || !existsSync("/dev/pts/ptmx"))("a terminal that hangs
     expect([...results]).toEqual(["typed\n"]);
   });
 
+  // close() of the master wakes the reader once before the hangup, so the reader is stopped until close() has returned.
   test("does not start a read of the file that has taken its number", async () => {
     using terminal = openTerminal();
-    writeSync(terminal.master, "typed\n");
-    const text = Bun.file(terminal.fd).text();
-    await untilWatched(terminal.fd);
-    const [duplicate, other] = [libc().dup(terminal.fd), openSync("/dev/null", "r")];
-    expect(libc().dup2(other, terminal.fd)).toBe(terminal.fd);
+    const script = `
+      import { untilWatched } from ${JSON.stringify(join(import.meta.dir, "..", "io", "fifo-helpers.ts"))};
+      import { dlopen } from "bun:ffi";
+      import { openSync } from "node:fs";
+      const { dup, dup2 } = dlopen(${JSON.stringify(libcPathForDlopen())}, {
+        dup: { args: ["i32"], returns: "i32" },
+        dup2: { args: ["i32", "i32"], returns: "i32" },
+      }).symbols;
+      const text = Bun.file(0).text();
+      await untilWatched(0);
+      dup(0);
+      dup2(openSync("/dev/null", "r"), 0);
+      process.kill(process.pid, "SIGSTOP");
+      console.log(await text.catch(error => "rejected: " + error.syscall));
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: bunEnv,
+      stdin: terminal.fd,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const threads = `/proc/${proc.pid}/task`;
+    const isStopped = (thread: string) => {
+      try {
+        return readFileSync(`${threads}/${thread}/stat`, "utf8").includes(") T ");
+      } catch {
+        return true; // It has exited.
+      }
+    };
+    while (proc.exitCode === null && !readdirSync(threads).every(isStopped)) await Bun.sleep(1);
     closeSync(terminal.master);
-    const result = await text.catch(error => `rejected: ${error.syscall}`);
-    closeSync(duplicate);
-    closeSync(other);
-    expect(result).toBe("rejected: epoll_ctl");
+    proc.kill("SIGCONT");
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect({ stdout, exitCode }).toEqual({ stdout: "rejected: epoll_ctl\n", exitCode: 0 });
   });
 });
 

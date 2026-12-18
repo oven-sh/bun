@@ -584,8 +584,10 @@ pub mod store {
         ref_count: bun_ptr::ThreadSafeRefCount<Store>,
         pub is_all_ascii: IsAllAscii,
         gc_key: crate::bindgen::SharedPayloadKey,
-        /// The heaps that a JS object has reported the bytes to as allocated: bit `HeapId % 64` for each.
+        /// The heaps that a JS object has reported the bytes to as allocated: a bit for each `HeapId` below 64.
         heard_by: AtomicU64,
+        /// The last of the other heaps that one has reported them to. 0 for none.
+        heard_by_late: AtomicU64,
     }
 
     /// Tri-state "are the bytes all ASCII", learned lazily by whichever
@@ -919,6 +921,7 @@ pub mod store {
                 is_all_ascii: IsAllAscii::default(),
                 gc_key: Default::default(),
                 heard_by: AtomicU64::new(0),
+                heard_by_late: AtomicU64::new(0),
             }
         }
 
@@ -959,15 +962,19 @@ pub mod store {
             Some(core::mem::size_of::<Self>() + bytes.stored_name.len() + bytes.len() as usize)
         }
 
-        /// True for the first JS object of `heap` to hold the store: that heap has not heard of the bytes. A heap
-        /// whose id is 64 more than that of a heap which has heard of them gets false. It still counts the bytes
-        /// when it marks the object.
+        /// True for the first JS object of `heap` to hold the store: that heap has not heard of the bytes. Never
+        /// false for a heap that has not. The process gives a heap an id of 64 or more once it has made that many
+        /// VMs and other objects with such ids. Two of these heaps that make holders of one store in turn both get
+        /// true at each turn.
         pub(super) fn claim(&self, heap: crate::bindgen::HeapId) -> bool {
-            let bit = 1 << (heap.get() % 64);
-            let heard = self
-                .heard_by
-                .fetch_or(bit, core::sync::atomic::Ordering::SeqCst);
-            heard & bit == 0
+            use core::sync::atomic::Ordering::SeqCst;
+            let id = heap.get();
+            if id < 64 {
+                let bit = 1 << id;
+                self.heard_by.fetch_or(bit, SeqCst) & bit == 0
+            } else {
+                self.heard_by_late.swap(id, SeqCst) != id
+            }
         }
 
         pub(super) fn gc_key(&self) -> &crate::bindgen::SharedPayloadKey {

@@ -2009,7 +2009,7 @@ describe("the GC counts the bytes that a Blob, a Request and a Response hold onc
           blobs[i % 3].slice();
           Atomics.store(turn, 0, 1);
           Atomics.notify(turn, 0);
-          Atomics.wait(turn, 0, 1);
+          if (Atomics.wait(turn, 0, 1, 2000) === "timed-out") throw new Error("the other thread made no slice");
         }
         console.log(JSON.stringify({ ...inWorker, madeInTurns: live("Blob") - count }));
         worker.terminate();`,

@@ -341,21 +341,28 @@ impl ObjectPoolType for bun_core::MutableString {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::cell::Cell;
     use core::ptr;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    // Per thread: a pool drops what it has cached when its thread exits, beside the next test.
-    thread_local! {
-        static DROPS: Cell<usize> = const { Cell::new(0) };
-        static RESETS: Cell<usize> = const { Cell::new(0) };
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    static RESETS: AtomicUsize = AtomicUsize::new(0);
+
+    /// `DROPS`/`RESETS` are process-wide but libtest runs `#[test]`s on parallel
+    /// threads, so every test asserting on them holds this for its duration. It also empties its
+    /// pool: what is left there is dropped when the thread exits, after the lock is released.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn serial() -> MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn drops() -> usize {
-        DROPS.get()
+        DROPS.load(Ordering::SeqCst)
     }
 
     fn resets() -> usize {
-        RESETS.get()
+        RESETS.load(Ordering::SeqCst)
     }
 
     /// Owns a heap allocation so a missed drop leaks (Miri's leak check catches it).
@@ -364,7 +371,7 @@ mod tests {
 
     impl Drop for Tracked {
         fn drop(&mut self) {
-            DROPS.set(drops() + 1);
+            DROPS.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -373,7 +380,7 @@ mod tests {
             Tracked(Box::new(0))
         }
         fn reset(&mut self) {
-            RESETS.set(resets() + 1);
+            RESETS.fetch_add(1, Ordering::SeqCst);
             *self.0 = 0;
         }
     }
@@ -399,6 +406,7 @@ mod tests {
 
     #[test]
     fn data_struct_drop_frees_nodes() {
+        let _serial = serial();
         let before = drops();
         let mut data: DataStruct<Tracked> = DataStruct::default();
         for i in 0..3 {
@@ -419,6 +427,7 @@ mod tests {
 
         #[test]
         fn pool_recycles_the_same_node() {
+            let _serial = serial();
             let before = drops();
             let resets_before = resets();
 
@@ -439,6 +448,7 @@ mod tests {
 
             // Nothing was destroyed: the free list still owns the node.
             assert_eq!(drops(), before);
+            drop(Pool::get_if_exists());
         }
     }
 
@@ -453,6 +463,7 @@ mod tests {
 
         #[test]
         fn pool_over_max_count_destroys_the_node() {
+            let _serial = serial();
             let before = drops();
 
             let a = Pool::get();
@@ -466,6 +477,7 @@ mod tests {
 
             drop(b); // pool full → destroyed
             assert_eq!(drops(), before + 1);
+            drop(Pool::get_if_exists());
         }
     }
 
@@ -480,6 +492,7 @@ mod tests {
 
         #[test]
         fn push_then_get_if_exists() {
+            let _serial = serial();
             let before = drops();
             // Nothing cached yet: `get_if_exists` must not allocate.
             assert!(Pool::get_if_exists().is_none());
@@ -494,6 +507,7 @@ mod tests {
             // Hand it back.
             Pool::release(node);
             assert_eq!(drops(), before);
+            drop(Pool::get_if_exists());
         }
     }
 }

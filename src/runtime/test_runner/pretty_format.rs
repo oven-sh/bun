@@ -217,12 +217,10 @@ impl JestPrettyFormat {
                     }
 
                     fmt.format::<W, true>(tag, writer, this_value, global)?;
-                    if fmt.remaining_values.is_empty() {
+                    let Some(&next_value) = fmt.remaining_values.split_off_first() else {
                         break;
-                    }
-
-                    this_value = fmt.remaining_values[0];
-                    fmt.remaining_values = &fmt.remaining_values[1..];
+                    };
+                    this_value = next_value;
                 }
                 if level == MessageLevel::Error {
                     let _ = writer.write_all(pretty_fmt_const!(true, "<r>").as_bytes());
@@ -239,12 +237,10 @@ impl JestPrettyFormat {
                     }
 
                     fmt.format::<W, false>(tag, writer, this_value, global)?;
-                    if fmt.remaining_values.is_empty() {
+                    let Some(&next_value) = fmt.remaining_values.split_off_first() else {
                         break;
-                    }
-
-                    this_value = fmt.remaining_values[0];
-                    fmt.remaining_values = &fmt.remaining_values[1..];
+                    };
+                    this_value = next_value;
                 }
             }
 
@@ -1845,9 +1841,11 @@ impl<'a> Formatter<'a> {
                                 Err(_) => b"",
                             }
                         };
-                        if out_buf.len() > 2 {
+                        if let [_, inner @ .., _] = out_buf
+                            && !inner.is_empty()
+                        {
                             // trim the quotes
-                            out_buf = &out_buf[1..out_buf.len() - 1];
+                            out_buf = inner;
                         }
 
                         writer.print(format_args!(

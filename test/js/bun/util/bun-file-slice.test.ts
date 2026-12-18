@@ -296,7 +296,8 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
   });
 
   describe("but a copy and a child get all of a file that has grown", () => {
-    const bodies: Record<string, (file: Bun.BunFile) => Response> = {
+    const blobOf = (file: Bun.BunFile) => new Response(file.stream()).blob();
+    const bodies: Record<string, (file: Bun.BunFile) => Response | Promise<Response>> = {
       "file.stream()": file => new Response(file.stream()),
       "Response.body": file => new Response(new Response(file).body),
       "a Response whose body was looked at": file => {
@@ -306,6 +307,8 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
       },
       "a clone": file => new Response(file.stream()).clone(),
       "a stream of a clone": file => new Response(new Response(file.stream()).clone().body),
+      "a structuredClone() of its Blob": async file => new Response(structuredClone(await blobOf(file))),
+      "slice() of its Blob": async file => new Response((await blobOf(file)).slice()),
       "file.slice(10).stream()": file => new Response(file.slice(10).stream()),
     };
     const count = `let n = 0; for await (const chunk of process.stdin) n += chunk.length; console.log(n);`;
@@ -353,7 +356,7 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
           const file = Bun.file(path);
           expect(file.size).toBe(3000);
           if (grows === "before the body is made") appendFileSync(path, Buffer.alloc(3000, "b"));
-          const body = make(file);
+          const body = await make(file);
           if (grows === "after that") appendFileSync(path, Buffer.alloc(3000, "b"));
           actual[name].push(await consumers[consumer](body, join(String(dir), "target")));
         }

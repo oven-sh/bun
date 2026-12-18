@@ -1306,6 +1306,10 @@ impl BlobExt for Blob {
         {
             // Without a start and an end that matters it is the whole file.
             (slice.is_file_slice).set(slice.offset.get() > 0 || slice.size.get() != MAX_SIZE);
+        } else if let Some(slice) = blob.as_class_ref::<Blob>() {
+            // It ends where this one does.
+            (slice.ends_like_stream).set(self.ends_like_stream.get());
+            slice.asked_size.set(self.asked_size.get());
         }
         Ok(blob)
     }

@@ -1494,15 +1494,27 @@ impl<const SSL: bool> NewSocket<SSL> {
         }
     }
 
+    /// What `write()` handed to the kernel still arrives. Node's `destroy()` loses it over unread input, and so does `net.Socket`'s.
+    fn deliver_output_behind_close(&self, code: uws::CloseCode) {
+        let exempt = Flags::BELONGS_TO_NODE_NET | Flags::BYPASS_TLS;
+        if !SSL && code != uws::CloseCode::Failure && !self.flags.get().intersects(exempt) {
+            self.socket.get().discard_input_ahead_of_output();
+        }
+    }
+
     pub(crate) fn close_and_detach(&self, code: uws::CloseCode) {
         let socket = self.socket.get();
         let code = self.settle_queue_for_close(code);
+        let lingers = code == uws::CloseCode::Normal && self.flags.get().contains(Flags::QUEUED_TAIL);
+        if !lingers {
+            self.deliver_output_behind_close(code);
+        }
 
         self.socket.detach();
         self.detach_h2();
 
         // The kernel is still full of the tail, which a reset for unread input would drop.
-        if code == uws::CloseCode::Normal && self.flags.get().contains(Flags::QUEUED_TAIL) {
+        if lingers {
             socket.close_lingering();
         } else {
             socket.close(code);
@@ -3096,7 +3108,9 @@ impl<const SSL: bool> NewSocket<SSL> {
         // SO_LINGER{1,0} → RST and drops data still in the kernel send buffer,
         // which `destroy()` after `write()` must not do. The SSL layer may still
         // defer behind its ciphertext write spill (`ssl_close_after_spill`).
-        socket.close(self.settle_queue_for_close(uws::CloseCode::FastShutdown));
+        let code = self.settle_queue_for_close(uws::CloseCode::FastShutdown);
+        self.deliver_output_behind_close(code);
+        socket.close(code);
         self.socket.detach();
         self.keep_if_still_closing(socket);
         self.poll_ref.unref(bun_io::js_vm_ctx());
@@ -3525,6 +3539,8 @@ bitflags::bitflags! {
         /// handshake that failed or that the policy refused, and by a forceful close of a
         /// detached socket.
         const REJECTED             = 1 << 10;
+        /// The handle of a `net.Socket`, dialed or accepted.
+        const BELONGS_TO_NODE_NET  = 1 << 11;
         const REJECT_UNAUTHORIZED  = 1 << 12;
         /// Set only by the node:net / node:tls socket constructors: their JS
         /// layer owns server-identity policy (`checkServerIdentity`), so the

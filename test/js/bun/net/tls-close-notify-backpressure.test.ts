@@ -509,17 +509,20 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
 
 // The client's request is in the server's receive buffer before the server writes and closes. The server does not get back
 // to its loop before the client has read all that there is, so a close that has to wait finds the request unread too.
-test.each(["TLSv1.2", "TLSv1.3"] as const)(
-  "close() behind a write sends all of it and a FIN, also over an unread request (%s)",
-  async version => {
-    using dir = tempDir("tls-close-unread", {
-      "client.js": `
+test.each([
+  ["close", "TLSv1.2"],
+  ["close", "TLSv1.3"],
+  ["close", "no TLS"],
+  ["end", "no TLS"],
+] as const)("%s() behind a write sends all of it and a FIN, also over an unread request (%s)", async (how, version) => {
+  using dir = tempDir("tls-close-unread", {
+    "client.js": `
         const [port, version] = process.argv.slice(2);
         const options = { port, host: "127.0.0.1", rejectUnauthorized: false, minVersion: version, maxVersion: version };
-        const client = require("node:tls").connect(options);
+        const client = version === "no TLS" ? require("node:net").connect(options) : require("node:tls").connect(options);
         let received = 0, quiet, error = null;
         client.pause();
-        client.on("secureConnect", () => steps.listen(0, "127.0.0.1", () => process.send(steps.address().port)));
+        client.on(version === "no TLS" ? "connect" : "secureConnect", () => steps.listen(0, "127.0.0.1", () => process.send(steps.address().port)));
         // Each step of the server is a connection, which is answered when the step is done.
         let tell;
         const steps = require("node:net").createServer(socket => {
@@ -542,42 +545,86 @@ test.each(["TLSv1.2", "TLSv1.3"] as const)(
           process.send({ received, error }, () => process.exit());
         });
       `,
-      "step.js": `
+    "step.js": `
         const [port, step] = process.argv.slice(2);
         let answer = "";
         const socket = require("node:net").connect(port, "127.0.0.1", () => socket.write(step));
         socket.on("data", chunk => (answer += chunk));
         socket.on("close", () => process.exit(answer === "done" ? 0 : 1));
       `,
-    });
-    const opened = Promise.withResolvers<Socket>();
-    const paused = Promise.withResolvers<number>();
-    const result = Promise.withResolvers<{ received: number; error: string | null }>();
-    using server = Bun.listen({
-      hostname: "127.0.0.1",
-      port: 0,
-      tls: { key: certs.key, cert: certs.cert } as any,
-      socket: { handshake: opened.resolve, data() {} },
-    });
-    await using client = Bun.spawn({
-      cmd: [bunExe(), "client.js", String(server.port), version],
-      cwd: String(dir),
-      env: bunEnv,
-      stderr: "inherit",
-      ipc: message => (typeof message === "number" ? paused.resolve(message) : result.resolve(message)),
-      onExit: () => result.reject(new Error("the client exited without a result")),
-    });
-    const [socket, stepsPort] = await Promise.all([opened.promise, paused.promise]);
-    // Blocks, which keeps the server away from its loop until the client is done.
-    const step = (name: string) =>
-      Bun.spawnSync({ cmd: [bunExe(), "step.js", String(stepsPort), name], cwd: String(dir), env: bunEnv }).exitCode;
-    expect(step("write")).toBe(0);
-    const written = socket.write(Buffer.alloc(16 * 1024 * 1024, "x"));
-    socket.close();
-    expect(step("read")).toBe(0);
-    expect(await result.promise).toEqual({ received: written, error: null });
-  },
-);
+  });
+  const opened = Promise.withResolvers<Socket>();
+  const paused = Promise.withResolvers<number>();
+  const result = Promise.withResolvers<{ received: number; error: string | null }>();
+  using server = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    ...(version === "no TLS"
+      ? { socket: { open: opened.resolve, data() {} } }
+      : { tls: { key: certs.key, cert: certs.cert } as any, socket: { handshake: opened.resolve, data() {} } }),
+  });
+  await using client = Bun.spawn({
+    cmd: [bunExe(), "client.js", String(server.port), version],
+    cwd: String(dir),
+    env: bunEnv,
+    stderr: "inherit",
+    ipc: message => (typeof message === "number" ? paused.resolve(message) : result.resolve(message)),
+    onExit: () => result.reject(new Error("the client exited without a result")),
+  });
+  const [socket, stepsPort] = await Promise.all([opened.promise, paused.promise]);
+  // Blocks, which keeps the server away from its loop until the client is done.
+  const step = (name: string) =>
+    Bun.spawnSync({ cmd: [bunExe(), "step.js", String(stepsPort), name], cwd: String(dir), env: bunEnv }).exitCode;
+  expect(step("write")).toBe(0);
+  const written = socket.write(Buffer.alloc(16 * 1024 * 1024, "x"));
+  socket[how]();
+  const read = step("read");
+  expect({ ...(await result.promise), read }).toEqual({ received: written, error: null, read: 0 });
+});
+
+test.each(["close", "end"] as const)("%s() behind a write ends while the peer goes on sending", async how => {
+  using dir = tempDir("close-under-input", {
+    "client.js": `
+      const client = require("node:net").connect(process.argv[2], "127.0.0.1");
+      const chunk = Buffer.alloc(1024 * 1024, "y");
+      const send = () => {
+        while (client.write(chunk));
+      };
+      // The first time, the server's side is full.
+      client.once("drain", () => process.send("sending"));
+      client.on("drain", send);
+      client.on("connect", send);
+      client.on("data", () => {});
+      client.on("error", () => {});
+      client.on("close", () => process.send("closed", () => process.exit()));
+    `,
+  });
+  const opened = Promise.withResolvers<Socket>();
+  const closed = Promise.withResolvers<void>();
+  const sending = Promise.withResolvers<void>();
+  const clientClosed = Promise.withResolvers<void>();
+  using server = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      open: opened.resolve,
+      data: () => {},
+      close: () => closed.resolve(),
+    },
+  });
+  await using client = Bun.spawn({
+    cmd: [bunExe(), "client.js", String(server.port)],
+    cwd: String(dir),
+    env: bunEnv,
+    stderr: "inherit",
+    ipc: message => (message === "sending" ? sending.resolve() : clientClosed.resolve()),
+    onExit: () => clientClosed.reject(new Error("the client exited without a close")),
+  });
+  const [socket] = await Promise.all([opened.promise, sending.promise]);
+  expect(socket.write(Buffer.alloc(16 * 1024 * 1024, "x"))).toBeGreaterThan(0);
+  socket[how]();
+  await Promise.all([closed.promise, clientClosed.promise]);
+});
 
 // On Windows the path is a named pipe, which has its own TLS engine.
 test.each(["close", "terminate"] as const)("%s() in the handshake callback ends reads on a pipe path", async how => {

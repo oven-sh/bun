@@ -1093,6 +1093,25 @@ int bsd_has_undelivered_output(LIBUS_SOCKET_DESCRIPTOR fd) {
     return bytes > 0;
 }
 
+void bsd_discard_queued_input(LIBUS_SOCKET_DESCRIPTOR fd) {
+#ifdef _WIN32
+    const int recv_flags = 0;
+    u_long queued = 0;
+    if (ioctlsocket(fd, FIONREAD, &queued) != 0) return;
+#else
+    const int recv_flags = MSG_DONTWAIT;
+    int queued = 0;
+    if (ioctl(fd, FIONREAD, &queued) != 0 || queued < 0) return;
+#endif
+    char discarded[16 * 1024];
+    size_t left = queued < LIBUS_LINGER_MAX_BYTES ? queued : LIBUS_LINGER_MAX_BYTES;
+    while (left > 0) {
+        ssize_t length = bsd_recv(fd, discarded, left < sizeof(discarded) ? (int) left : (int) sizeof(discarded), recv_flags);
+        if (length <= 0) return;
+        left -= length;
+    }
+}
+
 int bsd_accept_queue_length(LIBUS_SOCKET_DESCRIPTOR fd) {
 #if defined(__linux__)
     struct tcp_info info;

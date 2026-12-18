@@ -313,6 +313,13 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         )
     }
 
+    /// Ahead of a forceful close over TCP: without unread input it is no reset, which would lose what the kernel has yet to send.
+    pub fn discard_input_ahead_of_output(&self) {
+        if let InternalSocket::Connected(s) = self.socket {
+            s.discard_input_ahead_of_output();
+        }
+    }
+
     /// What the read side holds right now, without waiting for the loop to
     /// poll. Transports the loop does not `recv()` report nothing queued.
     pub fn queued_input(&self) -> QueuedInput {

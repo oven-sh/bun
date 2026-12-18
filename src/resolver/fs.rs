@@ -153,6 +153,30 @@ pub struct Entry {
 }
 
 impl Entry {
+    #[inline(always)]
+    fn store(
+        dir: &'static [u8],
+        base_: strings::StringOrTinyString,
+        base_lowercase_: strings::StringOrTinyString,
+        kind: Option<EntryKind>,
+    ) -> Result<&'static Entry, AllocError> {
+        let slot = dir_entry::EntryStore::instance().append_uninit()?;
+        Ok(slot.write(Entry {
+            base_,
+            base_lowercase_,
+            dir,
+            // Call "stat" lazily for performance. The "@material-ui/icons" package
+            // contains a directory with over 11,000 entries in it and running "stat"
+            // for each entry was a big performance issue for that package.
+            need_stat: AtomicBool::new(kind.is_none()),
+            paths: Guarded::new(EntryPaths::default()),
+            // if kind is null, we have set need_stat above, so we
+            // store an arbitrary kind
+            kind: AtomicU8::new(kind.unwrap_or(EntryKind::File) as u8),
+            fd: AtomicFd::new(Fd::INVALID.0),
+        }))
+    }
+
     #[inline]
     pub fn lock(&self) -> GuardedLock<'_, EntryPaths, Mutex> {
         self.paths.lock()
@@ -357,8 +381,9 @@ pub struct DirEntry {
     pub fd: Fd,
     pub(crate) generation: Generation,
     pub data: dir_entry::EntryMap,
-    /// By name, the entries that have lost their place in `data` to one that differs only in case.
-    shadowed: dir_entry::EntryMap,
+    /// By name, the entries that `data` has no place for, since it has one that differs only in case. A name that was
+    /// asked for and has no entry of its own has that one here.
+    shadowed: Guarded<dir_entry::EntryMap>,
 }
 
 impl DirEntry {
@@ -372,14 +397,15 @@ impl DirEntry {
         DirEntry {
             dir,
             data: dir_entry::EntryMap::default(),
-            shadowed: dir_entry::EntryMap::default(),
+            shadowed: Guarded::new(dir_entry::EntryMap::default()),
             generation,
             fd: Fd::INVALID,
         }
     }
 
     pub(crate) fn forget_paths(&self) {
-        (self.data.values().chain(self.shadowed.values())).for_each(|entry| entry.forget_paths());
+        (self.data.values().chain(self.shadowed.lock().values()))
+            .for_each(|entry| entry.forget_paths());
     }
 
     /// `dir` is read without the lock, and `newer` has the same.
@@ -461,7 +487,8 @@ impl DirEntry {
                 let &existing = previous.data.get_hashed(name_hash, name_lc)?;
                 match existing.base() == name_slice {
                     true => Some(existing),
-                    false => previous.shadowed.get(name_slice).copied(),
+                    false => (previous.shadowed.lock().get(name_slice).copied())
+                        .filter(|entry| entry.base() == name_slice),
                 }
             });
             if let Some(existing) = same_name {
@@ -478,7 +505,6 @@ impl DirEntry {
                 break 'brk existing;
             }
 
-            let slot = dir_entry::EntryStore::instance().append_uninit()?;
             // name_slice only lives for the duration of the iteration.
             let base_ =
                 strings::StringOrTinyString::init_append_if_needed(name_slice, filename_store)?;
@@ -488,20 +514,7 @@ impl DirEntry {
             } else {
                 strings::StringOrTinyString::init_append_if_needed(name_lc, filename_store)?
             };
-            slot.write(Entry {
-                base_,
-                base_lowercase_,
-                dir: self.dir,
-                // Call "stat" lazily for performance. The "@material-ui/icons" package
-                // contains a directory with over 11,000 entries in it and running "stat"
-                // for each entry was a big performance issue for that package.
-                need_stat: AtomicBool::new(found_kind.is_none()),
-                paths: Guarded::new(EntryPaths::default()),
-                // if found_kind is null, we have set need_stat above, so we
-                // store an arbitrary kind
-                kind: AtomicU8::new(found_kind.unwrap_or(EntryKind::File) as u8),
-                fd: AtomicFd::new(Fd::INVALID.0),
-            })
+            Entry::store(self.dir, base_, base_lowercase_, found_kind)?
         };
 
         // PERF: the
@@ -515,7 +528,7 @@ impl DirEntry {
         // entry interned `name_lc`; a recycled one matched it exactly above), so
         // `name_hash` is its hash too — insert without re-hashing.
         if let Some(shadowed) = self.data.put_static_key_hashed(name_hash, key, stored) {
-            self.shadowed.put_static_key(shadowed.base(), shadowed);
+            (self.shadowed.get_mut()).put_static_key(shadowed.base(), shadowed);
         }
 
         Ok(Some(stored))
@@ -540,8 +553,8 @@ impl DirEntry {
 
     // `query_` borrow is detached from the returned `Entry` lifetime so callers
     // can pass a slice into the same threadlocal buffer they then mutate. The
-    // lookup key is the lowercased basename; a case-mismatched query still
-    // returns the stored entry.
+    // lookup key is the lowercased basename; a query that no entry is named
+    // returns one that differs from it only in case.
     pub fn get(&self, query_: &[u8]) -> Option<EntryLookup> {
         Self::debug_assert_entries_locked();
         if query_.is_empty() || query_.len() > MAX_PATH_BYTES {
@@ -551,7 +564,65 @@ impl DirEntry {
 
         let query = strings::copy_lowercase_if_needed(query_, &mut scratch_lookup_buffer[..]);
         let &entry = self.data.get(query)?;
-        Some(EntryLookup { entry })
+        Some(self.entry_named(query_, entry))
+    }
+
+    /// `entry` has the name, but for its case.
+    #[inline]
+    fn entry_named(&self, name: &[u8], entry: &'static Entry) -> EntryLookup {
+        let entry = match entry.base() == name {
+            true => entry,
+            false => self.entry_in_other_case(name, entry).unwrap_or(entry),
+        };
+        EntryLookup { entry }
+    }
+
+    /// The entry that is named exactly so, if there is one now.
+    #[cold]
+    fn entry_in_other_case(&self, name: &[u8], listed: &'static Entry) -> Option<&'static Entry> {
+        let mut shadowed = self.shadowed.lock();
+        if let Some(&entry) = shadowed.get(name) {
+            return Some(entry);
+        }
+        let entry = match self.unlisted_entry(name, listed) {
+            Some(entry) => entry,
+            // A build has listings of its own, and asks the disk once for each name.
+            None if self.generation != 0 => listed,
+            None => return None,
+        };
+        let name = match entry.base() == name {
+            true => entry.base(),
+            false => filename_store_backing().append(&name).ok()?,
+        };
+        shadowed.put_static_key(name, entry);
+        Some(entry)
+    }
+
+    /// A folder on Windows ignores case.
+    #[cfg(windows)]
+    fn unlisted_entry(&self, _: &[u8], _: &'static Entry) -> Option<&'static Entry> {
+        None
+    }
+
+    /// An entry for what has been made since the folder was read. It is `listed` where the disk ignores case.
+    #[cfg(not(windows))]
+    fn unlisted_entry(&self, name: &[u8], listed: &'static Entry) -> Option<&'static Entry> {
+        let stat = |path: bun_paths::Path| bun_sys::lstat(&path).ok();
+        let made = stat(join_dir_entry(self.dir, name)?)?;
+        let is_listed = (listed.build_abs_path().and_then(stat))
+            .is_some_and(|it| (it.st_dev, it.st_ino) == (made.st_dev, made.st_ino));
+        if is_listed {
+            return Some(listed);
+        }
+        let kind = match bun_sys::kind_from_mode(made.st_mode as _) {
+            bun_sys::FileKind::Directory => Some(EntryKind::Dir),
+            bun_sys::FileKind::File => Some(EntryKind::File),
+            bun_sys::FileKind::SymLink => None,
+            _ => return None,
+        };
+        let mut store = FilenameStoreAppender::new();
+        let base = strings::StringOrTinyString::init_append_if_needed(name, &mut store).ok()?;
+        Entry::store(self.dir, base, listed.base_lowercase_, kind).ok()
     }
 
     /// Looks up a cached entry by name. Takes a `&'static [u8]` that is
@@ -559,7 +630,7 @@ impl DirEntry {
     pub(crate) fn get_comptime_query(&self, query_lower: &'static [u8]) -> Option<EntryLookup> {
         Self::debug_assert_entries_locked();
         let &entry = self.data.get(query_lower)?;
-        Some(EntryLookup { entry })
+        Some(self.entry_named(query_lower, entry))
     }
 
     /// True if a cached entry exists for the given already-lowercase name.

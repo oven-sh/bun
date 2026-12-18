@@ -4441,7 +4441,7 @@ pub(crate) fn part_for_child(blob: &Blob, is_sync: bool) -> Option<bun_sys::Resu
     let file = blob.store()?.data.as_file();
     Some(
         stat_file(file)
-            .map_err(|err| with_file_path(err, file))
+            .map_err(|err| with_file_path(&err, file))
             .and_then(|stat| part_of_file_for_child(blob, file, &stat, is_sync)),
     )
 }
@@ -4498,7 +4498,7 @@ fn reopen(file: &store::File) -> bun_sys::Result<Option<bun_sys::File>> {
             let mut buf = bun_paths::Path::new();
             return bun_sys::File::open(path.slice_z(&mut buf), FLAGS, 0)
                 .map(Some)
-                .map_err(|err| with_file_path(err, file));
+                .map_err(|err| with_file_path(&err, file));
         }
     };
     let Ok(path) = bun_sys::get_fd_path_owned(fd) else {
@@ -4520,7 +4520,7 @@ fn reopen(file: &store::File) -> bun_sys::Result<Option<bun_sys::File>> {
     }))
 }
 
-fn with_file_path(err: bun_sys::Error, file: &store::File) -> bun_sys::Error {
+fn with_file_path(err: &bun_sys::Error, file: &store::File) -> bun_sys::Error {
     match &file.pathlike {
         PathOrFileDescriptor::Path(path) => err.with_path(path.slice()),
         PathOrFileDescriptor::Fd(fd) => err.with_fd(*fd),

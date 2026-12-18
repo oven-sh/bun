@@ -1103,6 +1103,24 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         data.decls.truncate(new_len);
 
+        if p.leaves_out_var_require && data.kind == S::Kind::KVar {
+            let decls = data.decls.slice_mut();
+            let mut kept = 0;
+            for at in 0..decls.len() {
+                let is_var_require = decls[at].value.is_none()
+                    && matches!(decls[at].binding.data, js_ast::binding::Data::BIdentifier(id)
+                        if p.is_var_require(id.r#ref));
+                if !is_var_require {
+                    decls.swap(kept, at);
+                    kept += 1;
+                }
+            }
+            if kept == 0 && new_len > 0 {
+                return;
+            }
+            data.decls.truncate(kept);
+        }
+
         if data.kind.is_using()
             && p.options.features.hot_module_reloading
             && !p.options.features.lower_using
@@ -2076,8 +2094,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if let B::B::BIdentifier(id) = decl.binding.data
                         && self.symbols[id.r#ref.inner_index() as usize].kind
                             == js_ast::symbol::Kind::Constant
+                        && let Some((ref_, value)) = self.const_values.fetch_swap_remove(&id.r#ref)
                     {
-                        taken.extend(self.const_values.fetch_swap_remove(&id.r#ref));
+                        self.build_time_values.put(ref_, value);
+                        taken.push((ref_, value));
                     }
                 }
             }

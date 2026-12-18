@@ -209,7 +209,7 @@ pub fn wtf8_to_utf16(text: &[u8]) -> Vec<u16> {
 /// The UTF-16 code units that JavaScript has for `text`, whatever bytes it is made of. What isn't a valid sequence has become U+FFFD when
 /// the file was read, as `TextDecoder` and Node read it: the start of a sequence that does not go on is one, however many bytes it
 /// has. [`wtf8_to_utf16`] has one for each byte.
-pub(super) fn wtf8_decoded_units(text: &[u8]) -> Wtf8DecodedUnits<'_> {
+pub fn wtf8_decoded_units(text: &[u8]) -> Wtf8DecodedUnits<'_> {
     Wtf8DecodedUnits {
         text,
         at: 0,
@@ -217,7 +217,7 @@ pub(super) fn wtf8_decoded_units(text: &[u8]) -> Wtf8DecodedUnits<'_> {
     }
 }
 
-pub(super) struct Wtf8DecodedUnits<'t> {
+pub struct Wtf8DecodedUnits<'t> {
     text: &'t [u8],
     at: usize,
     /// The second half of the pair whose first half was the last unit.

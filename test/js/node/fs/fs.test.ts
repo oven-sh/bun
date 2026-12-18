@@ -8498,8 +8498,13 @@ describe.concurrent.if(isPosix)("the data in a view without an ArrayBuffer outli
       await once(worker, "exit")`,
     ],
     [
-      "a byte stream, which refuses it",
-      `require("assert").throws(() => new ReadableStream({ type: "bytes", start: controller => controller.enqueue(view) }), TypeError)`,
+      "a byte stream",
+      `const stream = new ReadableStream({ type: "bytes", start: controller => controller.enqueue(view) });
+      (await stream.getReader().read()).value.buffer.transfer(0)`,
+    ],
+    [
+      "a byte stream that drops it",
+      `await new ReadableStream({ type: "bytes", start: controller => controller.enqueue(view) }).cancel()`,
     ],
   ];
 

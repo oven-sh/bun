@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 583b2dd790536a248666082e9c9021f65344653883dbd95cf9d453843b3dc22d.
+// Written against that file with the SHA-256 33b6133d34de36a8e866092b845ecca9a1222c7da474d5189239017ed9036d5a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -37,6 +37,7 @@ const kSkipPendingData: typeof http.kSkipPendingData = http.kSkipPendingData;
 const kUniqueHeaders: typeof http.kUniqueHeaders = http.kUniqueHeaders;
 const kHighWaterMark: typeof http.kHighWaterMark = http.kHighWaterMark;
 const kOutHeaders: typeof http.kOutHeaders = http.kOutHeaders;
+const kFlushError: typeof http.kFlushError = http.kFlushError;
 const kNeedDrain: typeof http.kNeedDrain = http.kNeedDrain;
 const kProxyConfig: typeof http.kProxyConfig = http.kProxyConfig;
 const kPerRequestCheckServerIdentity: typeof http.kPerRequestCheckServerIdentity = http.kPerRequestCheckServerIdentity;
@@ -1190,6 +1191,8 @@ function parserOnIncomingClient(this: $Node.HTTPParser, res: $Node.IncomingMessa
 
 // client
 function responseKeepAlive(req: $Node.ClientRequest) {
+  // After a failed write the socket still needs its 'error' listener.
+  if (req[kFlushError]) return;
   const socket = req.socket!;
 
   $debug("AGENT socket keep-alive");

@@ -10390,11 +10390,11 @@ it("a request that finished releases its end() callback", async () => {
 describe("a client request destroyed in the middle of its upload", () => {
   it.each([
     ["write(chunk, cb)", "destroy(err)", ["error EBOOM", "write EBOOM"]],
-    ["end(cb)", "destroy(err)", ["error EBOOM", "end EBOOM"]],
-    ["end(chunk, cb)", "destroy(err)", ["error EBOOM", "end EBOOM"]],
-    ["end(cb)", "destroy()", ["end ECANCELED", "error ECONNRESET"]],
-    ["end(chunk, cb)", "destroy()", ["end ECANCELED", "error ECONNRESET"]],
-  ])("fails the callback of %s after %s", async (call, destroy, expected) => {
+    ["end(cb)", "destroy(err)", ["error EBOOM"]],
+    ["end(chunk, cb)", "destroy(err)", ["error EBOOM"]],
+    ["end(cb)", "destroy()", ["finish undefined", "end undefined", "error ECONNRESET"]],
+    ["end(chunk, cb)", "destroy()", ["finish undefined", "end undefined", "error ECONNRESET"]],
+  ])("%s and then %s", async (call, destroy, expected) => {
     const peers: import("node:net").Socket[] = [];
     const server = createNetServer({ pauseOnConnect: true }, peer => void peers.push(peer.on("error", () => {})));
     await once(server.listen(0, "127.0.0.1"), "listening");

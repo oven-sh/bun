@@ -1168,6 +1168,19 @@ function queueEndCallback(msg, callback) {
 function onFinish(outmsg, err?) {
   const socket = outmsg[kSocket];
   err ||= outmsg[kErrored] || socket?.errored || (socket?._hadError && $ERR_STREAM_DESTROYED("end"));
+  // A request on a net.Socket does what it does in Node 26.3 and Bun 1.4: it emits 'finish' unless its socket has reported
+  // an error, and waiting end() callbacks get none. HTTP clients like got end a request from a stream's final(callback),
+  // where an error would end that stream, and they couldn't try again.
+  // On any other stream they get the error, as test-http-outgoing-writableFinished.js requires.
+  if (err && "reusedSocket" in outmsg && (!socket || "connecting" in socket)) {
+    const callbacks = outmsg[kEndCallbacks];
+    outmsg[kEndCallbacks] = null;
+    if (!socket?._hadError) {
+      outmsg[kFlushError] = err;
+      err = null;
+      if (callbacks) for (let i = 0; i < callbacks.length; i++) outmsg.once("finish", callbacks[i]);
+    }
+  }
   try {
     flushEndCallbacks(outmsg, err || null);
   } finally {

@@ -878,6 +878,18 @@ public:
 
     bool isRestoredSpy() const { return isSpy && !m_spyTarget; }
 
+    // Makes a spy do what it did when it was made. Runs no script, so call updatePrototype() afterwards.
+    void undoConfigurationOfSpy()
+    {
+        m_configuration.implementation.clear();
+        m_configuration.fallbackImplmentation.clear();
+        m_configuration.tail.clear();
+        m_configuration.mockName.clear();
+        if (JSValue value = m_spiedImplementation.get())
+            setFallbackImplementation(m_spiedImplementationKind, value);
+        leave(List::Configured);
+    }
+
     // What to put on a property in place of `value`, which may be a spy that has been restored since it was read from there.
     // Empty if that isn't known, or if the target had no such property, which sets `wasMissing`.
     static JSValue originalOfRestoredSpy(JSValue value, bool* wasMissing)
@@ -1103,6 +1115,9 @@ private:
     Configuration m_configuration;
     JSC::WriteBarrier<JSC::Unknown> m_initialImplementation;
     JSC::WriteBarrier<JSC::Unknown> m_spyOriginal;
+    // The function or value that the spy passed on at first. Not the same as m_spyOriginal, which may be an accessor.
+    JSC::WriteBarrier<JSC::Unknown> m_spiedImplementation;
+    JSMockImplementation::Kind m_spiedImplementationKind { JSMockImplementation::Kind::Call };
     JSC::Weak<JSObject> m_spyTarget;
     JSC::Identifier m_spyIdentifier;
     unsigned m_spyAttributes { 0 };
@@ -1126,6 +1141,7 @@ void JSMockFunction::visitAdditionalChildrenInGCThread(Visitor& visitor)
     visitor.append(fn->m_recorded.invocationCallOrder);
     visitor.append(fn->m_recorded.state);
     visitor.append(fn->m_spyOriginal);
+    visitor.append(fn->m_spiedImplementation);
     visitor.append(fn->prototypeMock);
     visitor.append(fn->ownPrototype);
     visitor.append(fn->ownPrototypeParent);
@@ -1230,6 +1246,10 @@ void JSMockFunction::didInstall(JSObject* target, const Identifier& key, JSValue
     m_spyAttributes = attributes;
     if (original)
         m_spyOriginal.set(vm(), this, original);
+    if (auto* spied = tryJSDynamicCast<JSMockImplementation*, Unknown>(m_configuration.fallbackImplmentation)) {
+        m_spiedImplementation.set(vm(), this, spied->underlyingValue.get());
+        m_spiedImplementationKind = spied->kind;
+    }
 }
 
 const ClassInfo JSMockFunctionPrototype::s_info = { "Mock"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSMockFunctionPrototype) };
@@ -1305,19 +1325,20 @@ __attribute__((minsize)) void JSMockFunction::didFinishTestFile(Zig::GlobalObjec
                 return;
             }
             auto scope = DECLARE_THROW_SCOPE(vm);
-            // A module shared with the next file may have taken the spy off the object, so it goes on calling what it calls now,
-            // and the next file's resetAllMocks() doesn't find it. In Vitest a reset gives a spy its original back.
-            if (!spy->isVitest)
-                spy->leave(List::Configured);
+            // A module shared with the next file may have taken the spy off the object, so the spy calls the original from now on,
+            // and the next file's resetAllMocks() doesn't find it.
+            spy->undoConfigurationOfSpy();
             bool isOnProperty = spy->isStillOnProperty(globalObject);
             if (!scope.exception()) [[likely]] {
-                if (!isOnProperty) {
+                if (isOnProperty) {
+                    hasRestored = true;
+                    spy->clearSpy(globalObject, false);
+                } else {
                     coveredSpies.append(spy);
-                    return;
                 }
-                hasRestored = true;
-                spy->clearSpy(globalObject, false);
             }
+            if (!scope.exception()) [[likely]]
+                spy->updatePrototype(globalObject);
             // Only this file gets the error. Forget the spy, so later files don't retry it.
             if (scope.exception()) [[unlikely]]
                 spy->didUninstall();

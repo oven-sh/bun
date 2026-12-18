@@ -61,6 +61,65 @@ describe.concurrent("what a test file leaves for the next one", () => {
         `,
       },
     },
+    ...Object.fromEntries(
+      ["spyOn", "vi.spyOn"].map(spyOn => [
+        `${spyOn}() with a fake return value calls the original again`,
+        {
+          files: {
+            "target.ts": `
+          export const target = {
+            method: () => "real",
+            once: () => "real",
+            wrapped: () => "real",
+            get getter() {
+              return "real";
+            },
+            value: "real",
+            data: "real",
+          };
+        `,
+            "exports.ts": `export const exported = () => "real";`,
+            "holder.ts": `
+          import { target } from "./target";
+          const { method, once } = target;
+          const getterOf = name => Object.getOwnPropertyDescriptor(target, name).get;
+          const getters = ["getter", "value", "data"].map(getterOf);
+          export const readAll = () => [method(), once(), target.wrapped(), ...getters.map(get => get())];
+        `,
+            "a.test.ts": `
+          import { expect, mock, spyOn, test, vi } from "bun:test";
+          import * as namespace from "./exports";
+          import { target } from "./target";
+          test("a", async () => {
+            ${spyOn}(target, "method").mockReturnValue("fake");
+            ${spyOn}(target, "once").mockReturnValueOnce("fake").mockReturnValueOnce("fake");
+            const wrapped = ${spyOn}(target, "wrapped").mockImplementation(() => "fake");
+            target.wrapped = () => wrapped();
+            ${spyOn}(target, "getter", "get").mockReturnValue("fake");
+            ${spyOn}(target, "value").mockReturnValue("fake");
+            ${spyOn}(target, "data", "get").mockReturnValue("fake");
+            const { readAll } = await import("./holder");
+            expect(readAll()).toEqual(Array(6).fill("fake"));
+            ${spyOn}(namespace, "exported").mockReturnValue("fake");
+            mock.module("./exports", () => ({ exported: () => "mocked" }));
+          });
+        `,
+            "b.test.ts": `
+          import { expect, jest, test } from "bun:test";
+          import { readAll } from "./holder";
+          import { exported } from "./exports";
+          test("b", () => {
+            expect(readAll()).toEqual(Array(6).fill("real"));
+            expect(exported()).toBe("real");
+            jest.resetAllMocks();
+            expect(readAll()).toEqual(Array(6).fill("real"));
+            expect(exported()).toBe("real");
+          });
+        `,
+          },
+        },
+      ]),
+    ),
     "a built-in module that loaded while a spy was on setTimeout() works": {
       files: {
         "a.test.ts": `

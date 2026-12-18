@@ -225,6 +225,7 @@ fn create_string_module<'s>(text: &[u8], arena: &'s Arena, atoms: &Interner<'s>)
 
 #[cfg(test)]
 mod tests {
+    use bun_aot::load::source_provider::FILE_NAMESPACE;
     use bun_sema::atom::Atom;
     use bun_sema::session::Session;
 
@@ -246,6 +247,7 @@ mod tests {
     impl Outcome<'_, '_> {
         fn embedded_path_of(&self, contents: &[u8], loader: Loader) -> Vec<u8> {
             let file = SourceFile {
+                namespace: FILE_NAMESPACE,
                 path: PATH,
                 contents,
                 loader,
@@ -278,6 +280,7 @@ mod tests {
                 let embedded = EmbeddedFiles::default();
                 let mut log = Log::init();
                 let file = SourceFile {
+                    namespace: FILE_NAMESPACE,
                     path,
                     contents,
                     loader,

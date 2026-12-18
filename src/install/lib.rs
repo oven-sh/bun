@@ -405,7 +405,8 @@ impl RunCommand {
         })
     }
 
-    /// Under `%TEMP%`, or beside bun.exe when that is another drive, which no hard link reaches.
+    /// Under `%TEMP%`, or beside bun.exe when that is another drive, which no hard link reaches. Beside it other users may not
+    /// be able to make files, unless they can replace bun.exe too.
     #[cfg(windows)]
     pub fn windows_node_shim_dir() -> Option<bun_paths::OSPath> {
         use bun_sys::windows as win;
@@ -428,11 +429,22 @@ impl RunCommand {
         }
 
         let image_path = win::exe_path_w().as_slice();
+        let is_on_drive_of_exe =
+            |folder: &[u16]| drive(folder).is_some_and(|it| Some(it) == drive(image_path));
         let mut temp_buf = bun_paths::w_path_buffer_pool::get();
-        let (parent, name) = if let Ok(temp_len) = win::GetTempPathW(&mut temp_buf[..])
-            && drive(&temp_buf[..temp_len]).is_some_and(|temp| Some(temp) == drive(image_path))
-        {
-            (&temp_buf[..temp_len], TEMP_DIR_NAME)
+        let is_temp_on_drive_of_exe = win::GetTempPathW(&mut temp_buf[..])
+            .is_ok_and(|len| is_on_drive_of_exe(&temp_buf[..len]));
+        let choose_temp_dir =
+            || bun_paths::OSPath::from(bun_resolver::fs::RealFS::platform_temp_dir());
+        let temp_dir = is_temp_on_drive_of_exe
+            .then(choose_temp_dir)
+            .filter(|temp_dir| is_on_drive_of_exe(temp_dir))
+            .or_else(|| {
+                let exe = bun_core::strings::to_utf8_alloc(image_path);
+                (!win::private_folder::is_folder_as_closed_as(&exe)).then(choose_temp_dir)
+            });
+        let (parent, name) = if let Some(temp_dir) = &temp_dir {
+            (&temp_dir[..], TEMP_DIR_NAME)
         } else {
             let exe_dir = bun_paths::dirname(image_path)?;
             // In a nested `bun run` the process is the `bun.exe` link, which is in the directory.

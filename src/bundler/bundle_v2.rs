@@ -4397,8 +4397,8 @@ pub mod bv2_impl {
                             std::borrow::Cow::Borrowed(b) => Box::<[u8]>::from(b),
                         };
 
-                        additional_output_files.push(options::OutputFile::init(
-                            crate::output_file::Options {
+                        let mut output_file =
+                            options::OutputFile::init(crate::output_file::Options {
                                 source_index: crate::output_file::Index::init(index as u32)
                                     .to_optional(),
                                 data: crate::output_file::OptionsData::Buffer { data: contents },
@@ -4420,8 +4420,11 @@ pub mod bv2_impl {
                                 entry_point_index: None,
                                 is_executable: false,
                                 ..Default::default()
-                            },
-                        ));
+                            });
+                        if !source.path.is_file() {
+                            output_file.plugin_module = Some(source.path.pretty.into());
+                        }
+                        additional_output_files.push(output_file);
                         additional_files[index].push(crate::AdditionalFile::OutputFile(
                             (additional_output_files.len() - 1) as u32,
                         ));

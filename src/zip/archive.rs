@@ -193,15 +193,6 @@ impl Archive {
         })
     }
 
-    /// The first step of [`open`](Self::open), for what has just been written from start to end.
-    pub fn check_end<S: Source + ?Sized>(source: &S) -> Result<(), S::Error> {
-        with_any(source, |source| {
-            let mut buffer = Vec::new();
-            let tail = Tail::read(source, &mut buffer)?;
-            end::find(source, &tail, Standing::Preferred)?.check_for_writing()
-        })
-    }
-
     /// For the names that the archive does not have in Unicode. Once, and before [`locate`](Self::locate).
     #[optimize(size)]
     pub fn decode_names(&mut self, decode: Decode<'_>) -> Result<(), Error> {

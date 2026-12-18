@@ -132,7 +132,7 @@ await Bun.Archive.write("output.jar", files, { format: "zip" }); // zip
 
 Bun looks at no other extension. A `Bun.Archive` and existing archive data keep their format, so `Bun.write("output.zip", new Bun.Archive(files))` writes a tarball.
 
-A new zip archive, or a new tarball with `Bun.file()` entries, streams to a temporary file in the same directory without being held in memory. Bun does not touch the destination until the archive is complete, so an existing file is still there when an entry cannot be read. Once the archive is complete, Bun copies it into an existing file. The file keeps its owner and links, and its permissions unless you pass `mode`. The copy needs room for the archive twice, and leaves the file incomplete if it fails. For a destination that is not the path of a file, such as S3, a pipe, `/dev/stdout` or a symlink on Windows, Bun creates the archive in memory first. It does the same for `files()` and `extract()` of a new archive.
+A new zip archive, or a new tarball with `Bun.file()` entries, streams to the destination without being held in memory. An existing file keeps its owner and links, and its permissions unless you pass `mode`. While it streams, Bun leaves out an entry that is the destination itself, and leaves the destination empty if something fails, such as an entry that cannot be read. To replace an archive at once, write to another path and rename it. Bun creates the archive in memory first if the destination is not the path of a file, such as S3, a pipe or a symlink on Windows. It does the same for `files()` and `extract()` of a new archive.
 
 ### Getting Archive Bytes
 

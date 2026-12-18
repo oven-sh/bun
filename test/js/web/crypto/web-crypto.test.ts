@@ -1,7 +1,14 @@
 import { spawnSync } from "bun";
-import { describe, expect, it } from "bun:test";
+import { beforeAll, describe, expect, it } from "bun:test";
 import { bunEnv, bunExe } from "harness";
-import { createCipheriv, createSecretKey, KeyObject, type webcrypto } from "node:crypto";
+import {
+  createCipheriv,
+  createPrivateKey,
+  createPublicKey,
+  createSecretKey,
+  KeyObject,
+  type webcrypto,
+} from "node:crypto";
 
 type AlgorithmIdentifier = webcrypto.AlgorithmIdentifier;
 type HmacImportParams = webcrypto.HmacImportParams;
@@ -1451,6 +1458,172 @@ it("RSA importKey with an unsupported usage names the algorithm", async () => {
     pss: "SyntaxError: Unsupported key usage for an RSA-PSS key",
     rsassa: "SyntaxError: Unsupported key usage for an RSASSA-PKCS1-v1_5 key",
     oaep: "SyntaxError: Unsupported key usage for an RSA-OAEP key",
+  });
+});
+
+// https://w3c.github.io/webcrypto/#concept-parse-an-asn1-structure: "spki" and "pkcs8" key data is
+// parsed with exactData set, so bytes that are left after the DER structure are a DataError. Chrome
+// rejects them. Node.js accepts them, and createPublicKey() / createPrivateKey() still do here.
+describe("RSA spki/pkcs8 import with bytes after the DER structure", () => {
+  const formats = ["spki", "pkcs8"] as const;
+  type Format = (typeof formats)[number];
+  const oaep = { name: "RSA-OAEP", hash: "SHA-256" };
+  const usageOf = (name: string, format: Format): KeyUsage =>
+    name === "RSA-OAEP" ? (format === "spki" ? "encrypt" : "decrypt") : format === "spki" ? "verify" : "sign";
+  const outcome = (p: Promise<unknown>) =>
+    p.then(
+      () => "imported",
+      e => `${e.name}: ${e.message}`,
+    );
+  const withTail = (der: Uint8Array, tail: ArrayLike<number>) => {
+    const out = new Uint8Array(der.length + tail.length);
+    out.set(der);
+    out.set(tail, der.length);
+    return out;
+  };
+  const rejected = "DataError: Invalid keyData";
+
+  // One key pair serves every RSA algorithm: its DER names neither the algorithm nor the hash.
+  let pair: CryptoKeyPair;
+  const der = {} as Record<Format, Uint8Array<ArrayBuffer>>;
+  beforeAll(async () => {
+    pair = await crypto.subtle.generateKey(
+      { ...oaep, modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) },
+      true,
+      ["encrypt", "decrypt"],
+    );
+    der.spki = new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey));
+    der.pkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
+  });
+
+  it("importKey rejects them for each RSA algorithm", async () => {
+    const results: Record<string, unknown> = {};
+    const expected: Record<string, unknown> = {};
+    for (const name of ["RSA-OAEP", "RSA-PSS", "RSASSA-PKCS1-v1_5"]) {
+      for (const format of formats) {
+        const importKey = (data: Uint8Array<ArrayBuffer>) =>
+          crypto.subtle.importKey(format, data, { name, hash: "SHA-256" }, true, [usageOf(name, format)]);
+        const exact = await crypto.subtle.exportKey(format, await importKey(der[format]));
+        results[`${name} ${format}`] = {
+          exactRoundTrips: Buffer.from(exact).equals(der[format]),
+          zeroByte: await outcome(importKey(withTail(der[format], [0x00]))),
+          emptySequence: await outcome(importKey(withTail(der[format], [0x30, 0x00]))),
+          oneKibibyte: await outcome(importKey(withTail(der[format], new Uint8Array(1024).fill(0xa5)))),
+          secondCopy: await outcome(importKey(withTail(der[format], der[format]))),
+        };
+        expected[`${name} ${format}`] = {
+          exactRoundTrips: true,
+          zeroByte: rejected,
+          emptySequence: rejected,
+          oneKibibyte: rejected,
+          secondCopy: rejected,
+        };
+      }
+    }
+    expect(results).toEqual(expected);
+  });
+
+  it("unwrapKey rejects them after AES-GCM and after AES-KW", async () => {
+    const gcmKey = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, [
+      "encrypt",
+      "wrapKey",
+      "unwrapKey",
+    ]);
+    const gcmParams = () => ({ name: "AES-GCM", iv: crypto.getRandomValues(new Uint8Array(12)) });
+    const kwKey = await crypto.subtle.generateKey({ name: "AES-KW", length: 256 }, false, ["wrapKey", "unwrapKey"]);
+    // AES-KW wraps a multiple of 8 bytes. PKCS #11 CKM_AES_KEY_WRAP pads a private key with zeros to get there.
+    const wrapZeroPadded = async (bytes: Uint8Array) => {
+      const padded = withTail(bytes, new Uint8Array(8 - (bytes.length % 8)));
+      const carrier = await crypto.subtle.importKey("raw", padded, { name: "HMAC", hash: "SHA-256" }, true, ["sign"]);
+      return crypto.subtle.wrapKey("raw", carrier, kwKey, "AES-KW");
+    };
+
+    const results: Record<string, unknown> = {};
+    for (const format of formats) {
+      const unwrap = (wrapped: ArrayBuffer, key: CryptoKey, params: AlgorithmIdentifier) =>
+        outcome(crypto.subtle.unwrapKey(format, wrapped, key, params, oaep, true, [usageOf("RSA-OAEP", format)]));
+      const exactParams = gcmParams();
+      const tailParams = gcmParams();
+      results[format] = {
+        exact: await unwrap(
+          await crypto.subtle.wrapKey(
+            format,
+            format === "spki" ? pair.publicKey : pair.privateKey,
+            gcmKey,
+            exactParams,
+          ),
+          gcmKey,
+          exactParams,
+        ),
+        zeroByteAfterAesGcm: await unwrap(
+          await crypto.subtle.encrypt(tailParams, gcmKey, withTail(der[format], [0x00])),
+          gcmKey,
+          tailParams,
+        ),
+        zeroPaddingAfterAesKw: await unwrap(await wrapZeroPadded(der[format]), kwKey, "AES-KW"),
+      };
+    }
+    const expected = { exact: "imported", zeroByteAfterAesGcm: rejected, zeroPaddingAfterAesKw: rejected };
+    expect(results).toEqual({ spki: expected, pkcs8: expected });
+  });
+
+  it("checks the usages first, then the key data, then the key type and empty usages", async () => {
+    const ed = (await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"])) as CryptoKeyPair;
+    const ed25519 = {
+      spki: new Uint8Array(await crypto.subtle.exportKey("spki", ed.publicKey)),
+      pkcs8: new Uint8Array(await crypto.subtle.exportKey("pkcs8", ed.privateKey)),
+    };
+    expect({
+      tailAndWrongUsage: await outcome(
+        crypto.subtle.importKey("spki", withTail(der.spki, [0x00]), oaep, true, ["sign"]),
+      ),
+      tailAndNoUsages: await outcome(crypto.subtle.importKey("pkcs8", withTail(der.pkcs8, [0x00]), oaep, true, [])),
+      otherKeyType: await outcome(crypto.subtle.importKey("spki", ed25519.spki, oaep, true, ["encrypt"])),
+      otherKeyTypeAndTail: {
+        spki: await outcome(crypto.subtle.importKey("spki", withTail(ed25519.spki, [0x00]), oaep, true, ["encrypt"])),
+        pkcs8: await outcome(
+          crypto.subtle.importKey("pkcs8", withTail(ed25519.pkcs8, [0x00]), oaep, true, ["decrypt"]),
+        ),
+      },
+    }).toEqual({
+      tailAndWrongUsage: "SyntaxError: Unsupported key usage for an RSA-OAEP key",
+      tailAndNoUsages: rejected,
+      otherKeyType: "DataError: Invalid key type",
+      otherKeyTypeAndTail: { spki: rejected, pkcs8: rejected },
+    });
+  });
+
+  it("leaves PKCS #8 attributes, getPublicKey() and node:crypto keys as they are", async () => {
+    // An RSA-2048 PrivateKeyInfo is 30 82 hh ll <content>. This appends to <content>.
+    const afterPrivateKey = (extra: number[]) => {
+      const length = ((der.pkcs8[2] << 8) | der.pkcs8[3]) + extra.length;
+      return Uint8Array.of(0x30, 0x82, length >> 8, length & 0xff, ...der.pkcs8.subarray(4), ...extra);
+    };
+    const importPkcs8 = (data: Uint8Array<ArrayBuffer>) =>
+      outcome(crypto.subtle.importKey("pkcs8", data, oaep, true, ["decrypt"]));
+    expect({
+      // attributes [0] IMPLICIT SET OF Attribute, empty
+      attributes: await importPkcs8(afterPrivateKey([0xa0, 0x00])),
+      // a NULL is not an attributes field
+      nullAfterPrivateKey: await importPkcs8(afterPrivateKey([0x05, 0x00])),
+      getPublicKey: (await crypto.subtle.getPublicKey(pair.privateKey, ["encrypt"])).type,
+      nodePublicKeyWithTail: createPublicKey({
+        key: Buffer.from(withTail(der.spki, [0x00])),
+        format: "der",
+        type: "spki",
+      }).toCryptoKey(oaep, true, ["encrypt"]).type,
+      nodePrivateKeyWithTail: createPrivateKey({
+        key: Buffer.from(withTail(der.pkcs8, [0x00])),
+        format: "der",
+        type: "pkcs8",
+      }).toCryptoKey(oaep, true, ["decrypt"]).type,
+    }).toEqual({
+      attributes: "imported",
+      nullAfterPrivateKey: rejected,
+      getPublicKey: "public",
+      nodePublicKeyWithTail: "public",
+      nodePrivateKeyWithTail: "private",
+    });
   });
 });
 

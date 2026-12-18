@@ -583,7 +583,7 @@ See [HTML & static sites](/bundler/html-static#inline-environment-variables) for
 
 ## Sourcemaps
 
-In development, Bun generates linked sourcemaps for bundled routes and serves them alongside the JavaScript and CSS chunks. In production, sourcemaps are disabled by default so the server does not expose your original source code.
+In development, Bun generates linked sourcemaps for bundled routes and serves them alongside the JavaScript chunks. CSS chunks get one only if you set `sourcemap` and hot module reloading is off. In production, sourcemaps are disabled by default so the server does not expose your original source code.
 
 To override the default, set the `sourcemap` option in your `bunfig.toml`:
 

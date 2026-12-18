@@ -195,7 +195,6 @@ fn write_log_msg(msg: &bun_ast::Msg, w: &mut Writer) {
 fn write_log_data(data: &bun_ast::Data, w: &mut Writer) {
     write_string32(data.text.as_ref(), w);
     if let Some(loc) = &data.location {
-        // The reader takes line 0 for no location.
         if loc.line <= 0 {
             _ = w.write_int_le::<u32>(0);
             return;

@@ -205,7 +205,7 @@ fn run<'h>(
 
     let manifests = write_page_manifests(bundle, &linker.graph, &chunks, &output_files, pages)?;
     let inputs = match lists_inputs {
-        true => list_inputs_of_pages(&linker, &chunks, entry_point),
+        true => list_inputs_of_pages(&linker, &chunks, &output_files, entry_point),
         false => Vec::new(),
     };
     Ok(PageOutputs {

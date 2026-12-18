@@ -11,6 +11,7 @@
 #include "helpers.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/JavaScript.h>
+#include <JavaScriptCore/JSMapInlines.h>
 #include <JavaScriptCore/JSObjectInlines.h>
 #include <wtf/text/WTFString.h>
 #include <JavaScriptCore/JSCInlines.h>
@@ -320,6 +321,8 @@ bool BundlerPlugin::FilterRegExp::match(JSC::VM& vm, const String& path)
 {
     if (!m_bytecode || path.isNull())
         return false;
+    if (m_pattern == ".*"_s)
+        return true;
     WTF::Locker locker { lock };
     Yarr::MatchingContextHolder regExpContext(vm, nullptr, Yarr::MatchFrom::CompilerThread);
     Vector<unsigned, 32> offsets;
@@ -522,6 +525,21 @@ extern "C" void* JSBundlerPlugin__heldRequest(JSC::EncodedJSValue encodedPlugin,
     return pluginObject->plugin.heldRequest(isLoad ? BundlerPlugin::RequestKind::Load : BundlerPlugin::RequestKind::Resolve, id);
 }
 
+extern "C" void JSBundlerPlugin__releasePluginData(JSC::EncodedJSValue encodedPlugin, uint32_t buildId)
+{
+    auto* pluginObject = dynamicDowncast<JSBundlerPlugin>(JSValue::decode(encodedPlugin));
+    if (!pluginObject)
+        return;
+    auto& vm = pluginObject->vm();
+    JSValue value = pluginObject->getDirect(vm, Identifier::fromString(vm, "pluginData"_s));
+    auto* builds = value ? dynamicDowncast<JSMap>(value) : nullptr;
+    if (!builds)
+        return;
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    builds->remove(pluginObject->globalObject(), jsNumber(buildId));
+    CLEAR_IF_EXCEPTION(scope);
+}
+
 extern "C" JSC::EncodedJSValue JSBundlerPlugin__appendDeferPromise(Bun::JSBundlerPlugin* pluginObject)
 {
     auto* vm = &pluginObject->vm();
@@ -585,7 +603,7 @@ void JSBundlerPlugin::finishCreation(JSC::VM& vm)
     this->putDirect(vm, Identifier::fromString(vm, String("onResolve"_s)), jsUndefined(), 0);
     this->putDirect(vm, Identifier::fromString(vm, String("onEndCallbacks"_s)), jsUndefined(), 0);
     this->putDirect(vm, Identifier::fromString(vm, String("promises"_s)), jsUndefined(), 0);
-    for (auto name : { "startMessages"_s, "dispose"_s, "lastAttributes"_s, "moduleType"_s, "pendingRequests"_s, "currentRequest"_s, "dataForOnLoad"_s, "dataForOnResolve"_s, "runOnResolveCallbacks"_s })
+    for (auto name : { "startMessages"_s, "dispose"_s, "lastAttributes"_s, "pendingRequests"_s, "requestsByFile"_s, "runRequest"_s, "runOnResolveCallbacks"_s, "bindings"_s, "pluginData"_s, "dataForOnLoad"_s, "loadPluginData"_s, "storePluginData"_s })
         this->putDirect(vm, Identifier::fromString(vm, name), jsUndefined(), 0);
     Bun::reifyStaticPropertyTable(vm, JSBundlerPlugin::info(), JSBundlerPluginHashTable, *this);
 }
@@ -640,7 +658,7 @@ static void dispatchRequest(Bun::JSBundlerPlugin* plugin, BundlerPlugin::Request
     }
 }
 
-extern "C" void JSBundlerPlugin__matchOnLoad(Bun::JSBundlerPlugin* plugin, Bun::OwnedString* namespaceString, Bun::OwnedString* path, void* context, uint8_t defaultLoaderId, bool isServerSide)
+extern "C" void JSBundlerPlugin__matchOnLoad(Bun::JSBundlerPlugin* plugin, Bun::OwnedString* namespaceString, Bun::OwnedString* path, void* context, uint8_t defaultLoaderId, uint8_t graph)
 {
     dispatchRequest(plugin, BundlerPlugin::RequestKind::Load, context, plugin->onLoadFunction.get(plugin), [&](auto* globalObject, auto& scope, auto& arguments, JSValue id) {
         arguments.append(id);
@@ -649,11 +667,11 @@ extern "C" void JSBundlerPlugin__matchOnLoad(Bun::JSBundlerPlugin* plugin, Bun::
         arguments.append(namespaceString->transferToJS(globalObject));
         RETURN_IF_EXCEPTION(scope, void());
         arguments.append(JSC::jsNumber(defaultLoaderId));
-        arguments.append(JSC::jsBoolean(isServerSide));
+        arguments.append(JSC::jsNumber(graph));
     });
 }
 
-extern "C" void JSBundlerPlugin__matchOnResolve(Bun::JSBundlerPlugin* plugin, Bun::OwnedString* namespaceString, Bun::OwnedString* path, Bun::OwnedString* importer, Bun::OwnedString* resolveDir, void* context, uint8_t kindId)
+extern "C" void JSBundlerPlugin__matchOnResolve(Bun::JSBundlerPlugin* plugin, Bun::OwnedString* namespaceString, Bun::OwnedString* path, Bun::OwnedString* importer, Bun::OwnedString* resolveDir, void* context, uint8_t kindId, uint8_t graph)
 {
     dispatchRequest(plugin, BundlerPlugin::RequestKind::Resolve, context, plugin->onResolveFunction.get(plugin), [&](auto* globalObject, auto& scope, auto& arguments, JSValue id) {
         arguments.append(path->transferToJS(globalObject));
@@ -666,6 +684,7 @@ extern "C" void JSBundlerPlugin__matchOnResolve(Bun::JSBundlerPlugin* plugin, Bu
         RETURN_IF_EXCEPTION(scope, void());
         arguments.append(id);
         arguments.append(JSC::jsNumber(kindId));
+        arguments.append(JSC::jsNumber(graph));
     });
 }
 

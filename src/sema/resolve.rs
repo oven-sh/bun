@@ -5290,7 +5290,14 @@ impl<'h> Resolver<'h> {
             if dir.is_empty() || !contains_path(dir, path, case_sensitivity) {
                 continue;
             }
-            let input = join(root_dir, path.get(dir.len() + 1..).unwrap_or(b""));
+            // `RelativeFilePathFromDirectory`, `ResolveRelativeFile`: the names after `dir` are
+            // appended to `root_dir` as they are. A directory called `^` or `c:` is no root there.
+            let rest = path.get(dir.len()..).unwrap_or(b"");
+            let fragment = rest.strip_prefix(b"/").unwrap_or(rest);
+            let input = match fragment {
+                b"" => root_dir.to_vec(),
+                _ => inside(root_dir, fragment),
+            };
             let output_extension = known_extension(&input);
             // `GetPossibleOriginalInputExtensionForExtension`
             let extensions: &[&[u8]] = match output_extension {

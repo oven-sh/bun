@@ -7,6 +7,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -20,11 +21,105 @@ async function run(cwd: string, cmd: string[], env: Record<string, string | unde
   return { stdout, stderr, exitCode };
 }
 
+/** Returns the exit code. Such a process may only write where Everyone may too. */
+function runWriteRestricted(exe: string, cwd: string, env: Record<string, string | undefined>): number {
+  const { dlopen, ptr } = require("bun:ffi");
+  const [handle, pointer, int, uint] = ["u64", "ptr", "i32", "u32"] as const;
+  const { symbols: kernel32 } = dlopen("kernel32.dll", {
+    GetCurrentProcess: { args: [], returns: handle },
+    GetLastError: { args: [], returns: uint },
+    WaitForSingleObject: { args: [handle, uint], returns: uint },
+    GetExitCodeProcess: { args: [handle, pointer], returns: int },
+    CloseHandle: { args: [handle], returns: int },
+  });
+  const { symbols: advapi32 } = dlopen("advapi32.dll", {
+    OpenProcessToken: { args: [handle, uint, pointer], returns: int },
+    ConvertStringSidToSidW: { args: [pointer, pointer], returns: int },
+    CreateRestrictedToken: {
+      args: [handle, uint, uint, pointer, uint, pointer, uint, pointer, pointer],
+      returns: int,
+    },
+    CreateProcessAsUserW: {
+      args: [handle, pointer, pointer, pointer, pointer, int, uint, pointer, pointer, pointer, pointer],
+      returns: int,
+    },
+  });
+  const check = (name: string, result: number) => {
+    if (result === 0) throw new Error(`${name} failed: ${kernel32.GetLastError()}`);
+  };
+  const wide = (text: string) => Buffer.from(text + "\0", "utf16le");
+  const out = Buffer.alloc(8);
+  const read = () => out.readBigUInt64LE(0);
+
+  const TOKEN_ALL_ACCESS = 0xf01ff;
+  check("OpenProcessToken", advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_ALL_ACCESS, ptr(out)));
+  const ownToken = read();
+  // Everyone, and "NT AUTHORITY\WRITE RESTRICTED": SID_AND_ATTRIBUTES[2].
+  const sids = Buffer.alloc(32);
+  ["S-1-1-0", "S-1-5-33"].forEach((text, index) => {
+    check("ConvertStringSidToSidW", advapi32.ConvertStringSidToSidW(ptr(wide(text)), ptr(out)));
+    sids.writeBigUInt64LE(read(), index * 16);
+  });
+  const WRITE_RESTRICTED = 8;
+  check(
+    "CreateRestrictedToken",
+    advapi32.CreateRestrictedToken(ownToken, WRITE_RESTRICTED, 0, null, 0, null, 2, ptr(sids), ptr(out)),
+  );
+  const token = read();
+
+  const variables = Object.entries(env).filter(([, value]) => value !== undefined);
+  const environment = wide(variables.map(([name, value]) => `${name}=${value}\0`).join(""));
+  const startupInfo = Buffer.alloc(104);
+  startupInfo.writeUInt32LE(104, 0);
+  const processInformation = Buffer.alloc(24);
+  const CREATE_UNICODE_ENVIRONMENT = 0x400;
+  const CREATE_NO_WINDOW = 0x8000000;
+  check(
+    "CreateProcessAsUserW",
+    advapi32.CreateProcessAsUserW(
+      token,
+      null,
+      ptr(wide(`"${exe}"`)),
+      null,
+      null,
+      0,
+      CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+      ptr(environment),
+      ptr(wide(cwd)),
+      ptr(startupInfo),
+      ptr(processInformation),
+    ),
+  );
+  const [process, thread] = [processInformation.readBigUInt64LE(0), processInformation.readBigUInt64LE(8)];
+  kernel32.WaitForSingleObject(process, 0xffffffff);
+  const exitCode = Buffer.alloc(4);
+  check("GetExitCodeProcess", kernel32.GetExitCodeProcess(process, ptr(exitCode)));
+  for (const open of [process, thread, token, ownToken]) kernel32.CloseHandle(open);
+  return exitCode.readUInt32LE(0);
+}
+
 test.skipIf(!isWindows)(
   "Windows: files that an executable writes lie in a folder of the user's own",
   async () => {
     using dir = tempDir("files-of-an-executable", {
       "main.ts": `import tool from "./tool.exe" with { type: "file" };
+import { writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+if (process.env.PROBE) {
+  // In a sandbox a pipe can be refused, so the exit code says it all.
+  const { exitCode } = Bun.spawnSync([tool], { stdio: ["ignore", "ignore", "ignore"] });
+  const mayWrite = (path: string) => {
+    try {
+      writeFileSync(path, "");
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const answers = [exitCode === 0, mayWrite(process.env.PROBE), mayWrite(join(tmpdir(), "of-the-sandbox"))];
+  process.exit(40 + answers.reduce((sum, answer, index) => sum + (Number(answer) << index), 0));
+}
 const { stdout, exitCode } = Bun.spawnSync([tool]);
 console.log(exitCode, stdout.toString().trim());
 `,
@@ -61,6 +156,48 @@ console.log(exitCode, stdout.toString().trim());
     // The next process starts the same file.
     expect(await once.start()).toEqual(answer);
     expect(writtenIn(once.folder)).toEqual(written);
+
+    // So does a process that may not write there: one at a low integrity level, which Windows gives to a file with this label, and
+    // one with a token like that of a service with `sc sidtype <name> restricted`.
+    const low = join(String(dir), "low.exe");
+    copyFileSync(outfile, low);
+    expect((await run(String(dir), ["icacls", low, "/setintegritylevel", "Low"])).exitCode).toBe(0);
+    const probe = join(once.folder, "probe");
+    const [started, mayWriteProbe, mayWriteToTemp] = [1, 2, 4];
+    const expectInSandbox = (sandbox: string, exitCode: number, expected: number) => {
+      const answers = exitCode - 40;
+      if (answers & mayWriteProbe) {
+        console.error(`SKIPPED: ${sandbox}: the process may write all the same`);
+        for (const file of [probe, join(once.folder, "of-the-sandbox")]) rmSync(file, { force: true });
+      } else {
+        expect({ sandbox, answers }).toEqual({ sandbox, answers: expected });
+      }
+    };
+    const closedTemp = { ...bunEnv, BUN_TMPDIR: once.folder, TMPDIR: undefined, TEMP: once.folder, TMP: once.folder };
+    const lowExitCode = (await run(String(dir), [low], { ...closedTemp, PROBE: probe })).exitCode;
+    expectInSandbox("a low integrity level", lowExitCode, started);
+    const restrictedExitCode = runWriteRestricted(outfile, String(dir), { ...closedTemp, PROBE: probe });
+    expectInSandbox("a write-restricted token", restrictedExitCode, started);
+    expect(writtenIn(once.folder)).toEqual(written);
+
+    // A sandbox can have a folder for temporary files that it may write to. `os.tmpdir()` only reads the environment, so this shows
+    // that the program can write there, and not which folder Bun itself takes.
+    const ofSandbox = temporary("of-a-sandbox");
+    const writeRestricted = "*S-1-5-33";
+    const granted = await run(String(dir), ["icacls", ofSandbox.folder, "/grant", `${writeRestricted}:(OI)(CI)M`]);
+    expect(granted.exitCode).toBe(0);
+    const openTemp = {
+      ...bunEnv,
+      BUN_TMPDIR: undefined,
+      TMPDIR: undefined,
+      TEMP: ofSandbox.folder,
+      TMP: ofSandbox.folder,
+    };
+    expect(await run(String(dir), [outfile], openTemp)).toEqual(answer);
+    expect(readdirSync(ofSandbox.folder)).toEqual([]);
+    const withOwnTemp = runWriteRestricted(outfile, String(dir), { ...openTemp, PROBE: probe });
+    expectInSandbox("a write-restricted token with a folder of its own", withOwnTemp, started | mayWriteToTemp);
+    expect(readdirSync(ofSandbox.folder)).toEqual(["of-the-sandbox"]);
 
     const together = temporary("together");
     expect(await Promise.all(Array.from({ length: 6 }, together.start))).toEqual(Array(6).fill(answer));

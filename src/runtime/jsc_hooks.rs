@@ -4711,15 +4711,18 @@ fn write_embedded_file(
     extname: &[u8],
     mode: bun_sys::Mode,
 ) -> bun_sys::Result<bun_paths::Path> {
-    let folder = make_or_find_folder_for_embedded_files()?;
     let extname = bstr::BStr::new(extname);
+    let name = format!("{:x}.{extname}", bun_wyhash::hash(file_contents));
+    if let Some(folder) = find_folder_of_other_processes(&format!(".bun-{}", extract_owner_uid())) {
+        let path = bun_paths::Path::resolve(&[folder.as_bytes(), name.as_bytes()]);
+        if is_file_of_size(&path, file_contents.len()) {
+            return Ok(path);
+        }
+    }
+    let folder = make_or_find_folder_for_embedded_files()?;
     let in_folder = |name: String| bun_paths::Path::resolve(&[folder.as_bytes(), name.as_bytes()]);
-    let path = in_folder(format!("{:x}.{extname}", bun_wyhash::hash(file_contents)));
-    let is_whole = || {
-        bun_sys::lstat(&path).is_ok_and(|it| {
-            bun_sys::S::ISREG(it.st_mode as u32) && it.st_size as usize == file_contents.len()
-        })
-    };
+    let path = in_folder(name);
+    let is_whole = || is_file_of_size(&path, file_contents.len());
     if is_whole() {
         return Ok(path);
     }
@@ -4763,6 +4766,24 @@ fn make_or_find_folder_for_embedded_files() -> bun_sys::Result<bun_paths::Path> 
         bun_sys::Error::from_code(bun_sys::E::EACCES, bun_sys::Tag::mkdir)
             .with_path(folder_of_process.as_bytes()),
     )
+}
+
+fn is_file_of_size(path: &bun_core::ZStr, size: usize) -> bool {
+    bun_sys::lstat(path)
+        .is_ok_and(|it| bun_sys::S::ISREG(it.st_mode as u32) && it.st_size as usize == size)
+}
+
+/// The folder `name` that another process of this user has made, if this one is in a sandbox and can't make it.
+#[cfg(windows)]
+fn find_folder_of_other_processes(name: &str) -> Option<bun_paths::Path> {
+    let tmpdir = Fs::RealFS::tmpdir_of_other_processes()?;
+    let folder = bun_paths::Path::resolve(&[tmpdir, name.as_bytes()]);
+    bun_sys::windows::private_folder::find(folder.as_bytes()).then_some(folder)
+}
+
+#[cfg(not(windows))]
+fn find_folder_of_other_processes(_name: &str) -> Option<bun_paths::Path> {
+    None
 }
 
 /// euid, not uid: `open(2)` sets the new file's owner to euid, so a
@@ -4810,6 +4831,21 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
 
     let uid = extract_owner_uid();
     let name = format!(".bun-{uid}-{hash:x}");
+    let path_in = |folder: &[u8], path: &[u8]| {
+        let mut written = bun_paths::Path::from(folder);
+        match cfg!(windows) {
+            true => written.push(&bun_core::strings::replace_owned(path, b":", b"")),
+            false => written.push(path),
+        }
+        written
+    };
+    if let Some(folder) = find_folder_of_other_processes(&name)
+        && files.iter().all(|(path, contents)| {
+            is_file_of_size(&path_in(folder.as_bytes(), path), contents.len())
+        })
+    {
+        return Some(path_in(folder.as_bytes(), addon.name).to_vec());
+    }
     let tmpdir = Fs::RealFS::tmpdir_path();
     let persistent_folder =
         bun_paths::Path::resolve(&[bun_core::top_level_dir(), tmpdir, name.as_bytes()]).to_vec();
@@ -4824,21 +4860,9 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
         .into_iter()
         .chain([per_process_folder])
         .find(|folder| make_or_find_private_folder(folder, uid))?;
-    let written_path = |path: &[u8]| {
-        let mut written = bun_paths::Path::from(&folder);
-        match cfg!(windows) {
-            true => written.push(&bun_core::strings::replace_owned(path, b":", b"")),
-            false => written.push(path),
-        }
-        written
-    };
     for (path, contents) in files {
-        let to = written_path(path);
-        let is_written = || {
-            bun_sys::lstat(&to).is_ok_and(|it| {
-                bun_sys::S::ISREG(it.st_mode as u32) && it.st_size as usize == contents.len()
-            })
-        };
+        let to = path_in(&folder, path);
+        let is_written = || is_file_of_size(&to, contents.len());
         if is_written() {
             continue;
         }
@@ -4860,7 +4884,7 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
     }
-    Some(written_path(addon.name).to_vec())
+    Some(path_in(&folder, addon.name).to_vec())
 }
 
 /// Support embedded .node files. `Dead` when `path` is not an embedded file, or when this throws.

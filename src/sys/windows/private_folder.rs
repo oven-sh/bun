@@ -367,8 +367,36 @@ impl User {
         })
     }
 
-    /// Opens the folder at `path`, which nobody else can access. `disposition` is `FILE_CREATE` or `FILE_OPEN_IF`. The latter is
-    /// for a parent that only trusted accounts can write to.
+    /// Whether the access list lets this user add files to the folder. A process in a sandbox may not do it all the same.
+    fn may_add_files(&self, folder: &Folder) -> bool {
+        Security::read(folder.handle.as_raw_handle()).is_some_and(|security| {
+            // SAFETY: all are valid SIDs.
+            let is_owner = unsafe { EqualSid(security.owner, self.sid.as_ptr()) } != 0;
+            security.entries().flatten().any(|ace| {
+                // SAFETY: every entry begins with its kind and its flags; one of this kind is a header, a mask and a SID.
+                unsafe {
+                    let sid = (&raw mut (*ace).sid).cast();
+                    (*ace).kind == ACCESS_ALLOWED_ACE
+                        && (*ace).flags & INHERIT_ONLY_ACE == 0
+                        && (*ace).mask & (FILE_ADD_FILE | win32::GENERIC_WRITE | GENERIC_ALL) != 0
+                        && (EqualSid(sid, self.sid.as_ptr()) != 0
+                            || (is_owner && IsWellKnownSid(sid, CREATOR_OWNER_RIGHTS) != 0))
+                }
+            })
+        })
+    }
+
+    /// The folder that `path` leads to, if no other user can write to it or replace it, or a link that leads to it.
+    fn open_closed(&self, path: &[u8], open: fn(&[u8]) -> Option<Folder>) -> Option<Folder> {
+        open(path).filter(|folder| {
+            self.alone_can_change(folder)
+                && self.alone_can_replace_parents_of(folder)
+                && (folder.is_named_by(path) || self.alone_can_redirect(path, MAX_LINKS))
+        })
+    }
+
+    /// Opens the folder at `path`, which nobody else can access. `disposition` is `FILE_CREATE`, `FILE_OPEN_IF` or
+    /// `FILE_OPEN`. The latter two are for a parent that only trusted accounts can write to.
     fn make_private(&self, path: &[u8], disposition: u32) -> Option<Folder> {
         let nt_path = crate::nt_path(path, Tag::mkdir).ok()?;
         let user = self.sid.to_text()?;
@@ -694,6 +722,15 @@ impl Folder {
         Folder::new(Folder::open_for(access, SHARE_ALL_BUT_DELETION, path)?)
     }
 
+    /// The folder that `path` leads to, also if this process can't write to it.
+    fn open_to_read(path: &[u8]) -> Option<Folder> {
+        Folder::new(Folder::open_for(
+            win32::READ_CONTROL,
+            SHARE_ALL_BUT_DELETION,
+            path,
+        )?)
+    }
+
     /// The folder that `path` leads to, if this user can make folders in it. More isn't needed for one of its own in there.
     fn open_for_folders(path: &[u8]) -> Option<Folder> {
         Folder::new(Folder::open_for(
@@ -796,6 +833,12 @@ pub fn make_or_find(path: &[u8], must_be_new: bool) -> bool {
     true
 }
 
+/// Whether the folder at `path` is there, and nobody else can access it.
+pub fn find(path: &[u8]) -> bool {
+    let folder = User::current().and_then(|user| user.make_private(path, win32::FILE_OPEN));
+    folder.map(Folder::hold).is_some()
+}
+
 /// Whether no other user can make something in the folder that `file` is in, unless they can replace `file` too.
 pub fn is_folder_as_closed_as(file: &[u8]) -> bool {
     let Some(user) = User::current() else {
@@ -815,6 +858,7 @@ pub struct TemporaryFolder {
     /// `preferred` without links, if it belongs to this user.
     found: Option<Vec<u8>>,
     own: std::sync::OnceLock<Option<OwnFolder>>,
+    of_other_processes: std::sync::OnceLock<Option<Vec<u8>>>,
 }
 
 struct OwnFolder {
@@ -834,6 +878,7 @@ impl TemporaryFolder {
                 preferred: preferred.to_vec(),
                 found: find_preferred_folder(preferred),
                 own: std::sync::OnceLock::new(),
+                of_other_processes: std::sync::OnceLock::new(),
             })
         });
         folders
@@ -872,6 +917,20 @@ impl TemporaryFolder {
         self.of_user().is_some()
     }
 
+    /// For a process in a sandbox that has no folder of its user's to write to: where the other processes of this user write. It's
+    /// only for files that are there already.
+    pub fn of_other_processes(&self) -> Option<&[u8]> {
+        if self.of_user().is_some() {
+            return None;
+        }
+        self.of_other_processes
+            .get_or_init(|| {
+                let user = User::current().filter(|user| user.container.is_none())?;
+                find_folder_to_read(&user, &self.preferred)
+            })
+            .as_deref()
+    }
+
     pub fn path(&self) -> &[u8] {
         self.of_user().unwrap_or(&self.preferred)
     }
@@ -888,13 +947,7 @@ fn find_preferred_folder(preferred: &[u8]) -> Option<Vec<u8>> {
     if !bun_paths::is_fully_qualified(preferred) {
         return None;
     }
-    let open = |path: &[u8]| {
-        Folder::open(path).filter(|folder| {
-            user.alone_can_change(folder)
-                && user.alone_can_replace_parents_of(folder)
-                && (folder.is_named_by(path) || user.alone_can_redirect(path, MAX_LINKS))
-        })
-    };
+    let open = |path: &[u8]| user.open_closed(path, Folder::open);
     let folder = open(preferred).or_else(|| {
         let preferred = bun_paths::without_trailing_sep(preferred);
         open(bun_paths::dirname(preferred)?)?;
@@ -928,6 +981,28 @@ fn find_or_make_own_folder(preferred: &[u8]) -> Option<OwnFolder> {
     Some(OwnFolder {
         path: user.make_new_in(&shared)?.hold_with_children(),
         is_lasting: false,
+    })
+}
+
+/// For a process in a sandbox that can't write to a folder of this user: where the other processes of this user have their files.
+fn find_folder_to_read(user: &User, preferred: &[u8]) -> Option<Vec<u8>> {
+    let is_for_files = |folder: &Folder| user.may_add_files(folder);
+    if bun_paths::is_fully_qualified(preferred)
+        && let Some(folder) =
+            (user.open_closed(preferred, Folder::open_to_read)).filter(is_for_files)
+    {
+        return Some(folder.path);
+    }
+    if let Some(folder) = find_folder_of_system(user, Folder::open_to_read).filter(is_for_files) {
+        return Some(folder.path);
+    }
+    let profile = bun_core::strings::to_utf8_alloc(&profile_directory().ok()?);
+    let local = Folder::find(&join(&Folder::find(&profile)?, r"AppData\Local"))?;
+    ["Temp", "bun-temp"].into_iter().find_map(|name| {
+        Folder::open_to_read(&join(&local, name))
+            .filter(|folder| user.alone_can_change(folder))
+            .filter(is_for_files)
+            .map(|folder| folder.path)
     })
 }
 
@@ -969,15 +1044,15 @@ fn find_folder_of_container(user: &User) -> Option<Vec<u8>> {
         .find(is_of_container)
 }
 
-fn find_own_folder(user: &User) -> Option<Vec<u8>> {
+fn find_folder_of_system(user: &User, open: fn(&[u8]) -> Option<Folder>) -> Option<Folder> {
     // SAFETY: the SID of a token is valid.
     let is_system = unsafe { IsWellKnownSid(user.sid.as_ptr(), LOCAL_SYSTEM) } != 0;
-    if is_system
-        && let Some(folder) = query_folder_of_system()
-        && let Some(folder) = Folder::open(&folder)
-        && user.alone_can_change(&folder)
-        && user.alone_can_replace_parents_of(&folder)
-    {
+    let folder = is_system.then(query_folder_of_system)??;
+    user.open_closed(&folder, open)
+}
+
+fn find_own_folder(user: &User) -> Option<Vec<u8>> {
+    if let Some(folder) = find_folder_of_system(user, Folder::open) {
         return Some(folder.path);
     }
     // Who else can write to the profile isn't asked: an administrator can have let others in, and it is the account's all the same.

@@ -147,14 +147,13 @@ fn parse_param(line: &[u8]) -> Result<Param, ParseParamError> {
     let mut param_str = it.next().ok_or(ParseParamError::NoParamFound)?;
 
     let short_name: Option<u8> = if !param_str.starts_with(b"--") && param_str.starts_with(b"-") {
-        found_comma = param_str[param_str.len() - 1] == b',';
-        if found_comma {
-            param_str = &param_str[..param_str.len() - 1];
+        if let [rest @ .., b','] = param_str {
+            found_comma = true;
+            param_str = rest;
         }
-        if param_str.len() != 2 {
+        let &[_, short] = param_str else {
             return Err(ParseParamError::InvalidShortParam);
-        }
-        let short = param_str[1];
+        };
         if !found_comma {
             let mut res = parse_param_rest(it.rest());
             res.names.short = Some(short);
@@ -167,7 +166,7 @@ fn parse_param(line: &[u8]) -> Result<Param, ParseParamError> {
     };
 
     if param_str.starts_with(b"--") {
-        if param_str[param_str.len() - 1] == b',' {
+        if param_str.last() == Some(&b',') {
             return Err(ParseParamError::TrailingComma);
         }
     } else if found_comma {
@@ -202,13 +201,13 @@ fn parse_long_names(param_str: &[u8]) -> Names {
     let mut primary: Option<String> = None;
     let mut aliases: Vec<String> = Vec::with_capacity(alias_count);
     for name_part in param_str.split(|&b| b == b'/') {
-        if !name_part.starts_with(b"--") {
+        let Some(name) = name_part.strip_prefix(b"--") else {
             continue;
-        }
+        };
         if primary.is_none() {
-            primary = Some(to_string(&name_part[2..]));
+            primary = Some(to_string(name));
         } else {
-            aliases.push(to_string(&name_part[2..]));
+            aliases.push(to_string(name));
         }
     }
 

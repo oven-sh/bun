@@ -64,7 +64,12 @@ test.concurrent.each(sizes)("$importing modules that import a library of $librar
 test("the list is no longer than the modules of the graph", () => {
   const found = sizes.map(({ importing, library }) => {
     const length = listed.get(`${importing} ${library}`)!;
-    return { importing, library, listsLazyImporters: length >= library / 10, listsEachOnce: length <= importing + library + 5 };
+    return {
+      importing,
+      library,
+      listsLazyImporters: length >= library / 10,
+      listsEachOnce: length <= importing + library + 5,
+    };
   });
   expect(found).toEqual(sizes.map(size => ({ ...size, listsLazyImporters: true, listsEachOnce: true })));
 });

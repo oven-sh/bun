@@ -24,6 +24,10 @@
     "default": 3000,
     "asan": 12000
   },
+  "aot/a-link-with-code-on-disk-lists-each-importer-once.test.ts": {
+    "default": 14000,
+    "asan": 56000
+  },
   "aot/an-import-call-after-a-load-that-failed-on-a-circle.test.ts": {
     "default": 3000,
     "asan": 12000

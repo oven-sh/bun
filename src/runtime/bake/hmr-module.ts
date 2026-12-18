@@ -606,17 +606,16 @@ function defineReexports(namespace: any, reexports: (string | number | null)[], 
  * So in the browser the getter keeps the binding that it found, also through other re-exports.
  */
 function reexportGetter(from: HMRModule, name: string | null) {
+  // This read has no name to look up.
+  if (name === null) return () => getEsmExports(from);
   let binding: Binding;
   let foundAt = -1;
   const find = () => {
     if (foundAt !== epoch) {
       if (from.state !== State.Loaded) return null;
       const exports = getEsmExports(from);
-      const get = name === null ? undefined : Object.getOwnPropertyDescriptor(exports, name)?.get;
-      binding = (get && bindingFinders.get(get)?.()) ?? {
-        get,
-        value: name === null ? exports : get ? undefined : exports[name],
-      };
+      const get = Object.getOwnPropertyDescriptor(exports, name)?.get;
+      binding = (get && bindingFinders.get(get)?.()) ?? { get, value: get ? undefined : exports[name] };
       foundAt = epoch;
     }
     return binding;
@@ -625,8 +624,7 @@ function reexportGetter(from: HMRModule, name: string | null) {
     if (side === "client" && (foundAt === epoch || find())) {
       return binding.get ? binding.get() : binding.value;
     }
-    const exports = getEsmExports(from);
-    return name === null ? exports : exports?.[name];
+    return getEsmExports(from)?.[name];
   };
   if (side === "client") bindingFinders.set(get, find);
   return get;

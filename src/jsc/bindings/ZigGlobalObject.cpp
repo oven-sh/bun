@@ -4421,6 +4421,13 @@ NEVER_INLINE void deferRejections(GlobalObject* globalObject, Bun::RejectedPromi
 
 void GlobalObject::handleRejectedPromises()
 {
+    if (!JSC::threadsEnabled() && m_aboutToBeNotifiedRejectedPromises.isEmpty()) [[likely]]
+        return;
+    handleRejectedPromisesSlow();
+}
+
+NEVER_INLINE void GlobalObject::handleRejectedPromisesSlow()
+{
     auto endTurn = [&] ALWAYS_INLINE_LAMBDA {
         if (JSC::threadsEnabled() && !vm().entryScope) [[unlikely]]
             JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, JSC::DeferredErrors::endTurn>(vm());

@@ -1718,8 +1718,8 @@ impl BlobExt for Blob {
             return Ok(JSValue::js_empty_string(cx.global()));
         }
         let global = cx.global();
-        // SAFETY: `self` owns a ref on the store during `decode_text`. The `Ascii` arm, which still uses the bytes
-        // afterwards, first clones or moves that ref.
+        // SAFETY: `self` owns a ref on the store during `decode_text`. The `Ascii` arms, which still use the bytes
+        // afterwards, copy them before they let go of that ref, or first clone or move it.
         match decode_text::<true>(self, global, unsafe { &*view_ptr })? {
             Text::Decoded(value) => Ok(value),
             Text::Latin1(external) => {
@@ -1733,6 +1733,13 @@ impl BlobExt for Blob {
                     self.detach();
                 }
                 bun_string_jsc::owned_utf16_into_js(global, external)
+            }
+            Text::Ascii(buf) if buf.len() <= MAX_COPIED_TEXT => {
+                let text = BunString::clone_latin1(buf);
+                if lifetime == Lifetime::Transfer {
+                    self.detach();
+                }
+                text.into_js(global)
             }
             Text::Ascii(buf) => {
                 let store = match lifetime {
@@ -4492,6 +4499,9 @@ fn read_as_promise(
     })
 }
 
+/// In bytes. A copy of ASCII text of at most this length costs less than an external string, and does not keep the store.
+const MAX_COPIED_TEXT: usize = 128;
+
 /// The synthetic allocation limit does not apply to `ArrayBuffer`.
 fn is_over_allocation_limit<const TYPED_ARRAY_VIEW: jsc::JSType>(len: usize) -> bool {
     TYPED_ARRAY_VIEW != jsc::JSType::ArrayBuffer
@@ -4564,6 +4574,9 @@ impl read_file::ReadFileToJs for ToStringWithBytesFn {
             Text::Decoded(value) => Ok(value),
             Text::Latin1(external) => bun_string_jsc::owned_latin1_into_js(g, external),
             Text::Utf16(external) => bun_string_jsc::owned_utf16_into_js(g, external),
+            Text::Ascii(buf) if buf.len() <= MAX_COPIED_TEXT => {
+                BunString::clone_latin1(buf).into_js(g)
+            }
             // SAFETY: `buf` is a subslice of the bytes that `store` owns, which are moved or written only at refcount one.
             Text::Ascii(buf) => unsafe { EncodedSlice::latin1(buf).external(g, store.clone()) },
         }

@@ -27,7 +27,19 @@ impl HashKey {
     pub(crate) fn hash(&self, bytes: &[u8]) -> u64 {
         let length = bytes.len() as u64;
         // The length tells what two words share that overlap.
-        let sum = match bytes {
+        let sum = match bytes.len() {
+            // Nearly every path.
+            16..=CHUNK => self.sum(bytes),
+            0..16 => self.sum_of_few(bytes),
+            _ => return self.hash_chunks(length, bytes),
+        };
+        self.mix(length, sum)
+    }
+
+    /// For less than 16 bytes.
+    #[inline(always)]
+    fn sum_of_few(&self, bytes: &[u8]) -> u128 {
+        match bytes {
             [] => 0,
             &[first, .., last] if bytes.len() < 4 => {
                 let middle = bytes[bytes.len() / 2];
@@ -43,15 +55,12 @@ impl HashKey {
                 let high = u32::from_le_bytes(*bytes.last_chunk().expect("4 bytes"));
                 self.product(0, u64::from(low), u64::from(high))
             }
-            _ if bytes.len() < 16 => {
+            _ => {
                 let low = u64::from_le_bytes(*bytes.first_chunk().expect("8 bytes"));
                 let high = u64::from_le_bytes(*bytes.last_chunk().expect("8 bytes"));
                 self.product(0, low, high)
             }
-            _ if bytes.len() <= CHUNK => self.sum(bytes),
-            _ => return self.hash_chunks(length, bytes),
-        };
-        self.mix(length, sum)
+        }
     }
 
     #[cold]

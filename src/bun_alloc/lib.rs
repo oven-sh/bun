@@ -233,32 +233,14 @@ pub fn trim<'a>(s: &'a [u8], chars: &[u8]) -> &'a [u8] {
 // ─── ascii-lowercase helpers ──────────────────────────────────────────────
 // `bun_core::strings` re-exports `copy_lowercase` and `ascii_lowercase_buf`.
 
-/// ASCII-lowercase
-/// `in_` into `out` (which must be at least `in_.len()`), returning the
-/// written prefix. Memcpy-runs + per-uppercase-byte fixup; identical output
-/// to a byte-at-a-time `to_ascii_lowercase` zip.
+/// Lowercases the ASCII letters of `in_` into `out`, which must be at least as
+/// long, and returns the part that was written.
 pub fn copy_lowercase<'a>(in_: &[u8], out: &'a mut [u8]) -> &'a [u8] {
-    let mut in_slice = in_;
-    // Reshaped for borrowck — track output offset instead of reslicing &mut.
-    let mut out_off: usize = 0;
-
-    'begin: loop {
-        for (i, &c) in in_slice.iter().enumerate() {
-            if let b'A'..=b'Z' = c {
-                out[out_off..out_off + i].copy_from_slice(&in_slice[0..i]);
-                out[out_off + i] = c.to_ascii_lowercase();
-                let end = i + 1;
-                in_slice = &in_slice[end..];
-                out_off += end;
-                continue 'begin;
-            }
-        }
-
-        out[out_off..out_off + in_slice.len()].copy_from_slice(in_slice);
-        break;
+    let out = &mut out[..in_.len()];
+    for (lower, byte) in out.iter_mut().zip(in_) {
+        *lower = byte.to_ascii_lowercase();
     }
-
-    &out[0..in_.len()]
+    out
 }
 
 /// Lowercase `input` into a fresh `[u8; N]` stack buffer, returning

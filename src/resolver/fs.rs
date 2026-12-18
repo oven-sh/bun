@@ -145,6 +145,9 @@ pub struct Entry {
     // Necessary because the hash table uses it as a key
     pub(crate) base_lowercase_: strings::StringOrTinyString,
 
+    /// Whether `base_` and `base_lowercase_` are the same.
+    names_match: bool,
+
     /// Its mutex also serializes the writes to the fields below.
     paths: Guarded<EntryPaths>,
     kind: AtomicU8,
@@ -158,12 +161,14 @@ impl Entry {
         dir: &'static [u8],
         base_: strings::StringOrTinyString,
         base_lowercase_: strings::StringOrTinyString,
+        names_match: bool,
         kind: Option<EntryKind>,
     ) -> Result<&'static Entry, AllocError> {
         let slot = dir_entry::EntryStore::instance().append_uninit()?;
         Ok(slot.write(Entry {
             base_,
             base_lowercase_,
+            names_match,
             dir,
             // Call "stat" lazily for performance. The "@material-ui/icons" package
             // contains a directory with over 11,000 entries in it and running "stat"
@@ -509,12 +514,13 @@ impl DirEntry {
             let base_ =
                 strings::StringOrTinyString::init_append_if_needed(name_slice, filename_store)?;
             // `name_lc` aliases `name_slice` if the name has no uppercase bytes: reuse `base_`.
-            let base_lowercase_ = if core::ptr::eq(name_lc.as_ptr(), name_slice.as_ptr()) {
+            let names_match = core::ptr::eq(name_lc.as_ptr(), name_slice.as_ptr());
+            let base_lowercase_ = if names_match {
                 base_
             } else {
                 strings::StringOrTinyString::init_append_if_needed(name_lc, filename_store)?
             };
-            Entry::store(self.dir, base_, base_lowercase_, found_kind)?
+            Entry::store(self.dir, base_, base_lowercase_, names_match, found_kind)?
         };
 
         // PERF: the
@@ -560,17 +566,32 @@ impl DirEntry {
         if query_.is_empty() || query_.len() > MAX_PATH_BYTES {
             return None;
         }
-        let mut scratch_lookup_buffer = bun_paths::path_buffer_pool::get();
-
-        let query = strings::copy_lowercase_if_needed(query_, &mut scratch_lookup_buffer[..]);
+        if !strings::has_ascii_uppercase(query_) {
+            return self.get_lowercase(query_);
+        }
+        let mut path_buffer;
+        let short = strings::ascii_lowercase_buf::<64>(query_);
+        let query = match &short {
+            Some((name, length)) => &name[..*length],
+            None => {
+                path_buffer = bun_paths::path_buffer_pool::get();
+                strings::copy_lowercase(query_, &mut path_buffer[..])
+            }
+        };
         let &entry = self.data.get(query)?;
-        Some(self.entry_named(query_, entry))
+        Some(self.entry_named(query_, entry.base() == query_, entry))
     }
 
-    /// `entry` has the name, but for its case.
     #[inline]
-    fn entry_named(&self, name: &[u8], entry: &'static Entry) -> EntryLookup {
-        let entry = match entry.base() == name {
+    fn get_lowercase(&self, query: &[u8]) -> Option<EntryLookup> {
+        let &entry = self.data.get(query)?;
+        Some(self.entry_named(query, entry.names_match, entry))
+    }
+
+    /// `entry` has the name, but for its case unless `is_same_case`.
+    #[inline]
+    fn entry_named(&self, name: &[u8], is_same_case: bool, entry: &'static Entry) -> EntryLookup {
+        let entry = match is_same_case {
             true => entry,
             false => self.entry_in_other_case(name, entry).unwrap_or(entry),
         };
@@ -622,15 +643,15 @@ impl DirEntry {
         };
         let mut store = FilenameStoreAppender::new();
         let base = strings::StringOrTinyString::init_append_if_needed(name, &mut store).ok()?;
-        Entry::store(self.dir, base, listed.base_lowercase_, kind).ok()
+        let names_match = !strings::has_ascii_uppercase(name);
+        Entry::store(self.dir, base, listed.base_lowercase_, names_match, kind).ok()
     }
 
     /// Looks up a cached entry by name. Takes a `&'static [u8]` that is
     /// already lowercase, so no per-call lowercasing buffer is needed.
     pub(crate) fn get_comptime_query(&self, query_lower: &'static [u8]) -> Option<EntryLookup> {
         Self::debug_assert_entries_locked();
-        let &entry = self.data.get(query_lower)?;
-        Some(self.entry_named(query_lower, entry))
+        self.get_lowercase(query_lower)
     }
 
     /// True if a cached entry exists for the given already-lowercase name.
@@ -798,6 +819,7 @@ mod tests {
             dir: b"/",
             base_: name,
             base_lowercase_: name,
+            names_match: true,
             paths: Guarded::new(EntryPaths::default()),
             kind: AtomicU8::new(EntryKind::File as u8),
             fd: AtomicFd::new(Fd::INVALID.0),

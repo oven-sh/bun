@@ -9,7 +9,7 @@ use bun_collections::VecExt;
 
 pub struct SideEffects;
 
-impl<'a, const TS: bool> HelperContext<'a> for P<'a, '_, TS> {
+impl<'a> HelperContext<'a> for P<'a, '_> {
     #[inline]
     fn arena(&self) -> &'a Bump {
         self.arena
@@ -45,7 +45,7 @@ impl<'a, const TS: bool> HelperContext<'a> for P<'a, '_, TS> {
 }
 
 impl SideEffects {
-    pub(crate) fn simplify_boolean<'a, const TS: bool>(p: &mut P<'a, '_, TS>, expr: Expr) -> Expr {
+    pub(crate) fn simplify_boolean<'a>(p: &mut P<'a, '_>, expr: Expr) -> Expr {
         if !p.options.features.dead_code_elimination {
             return expr;
         }
@@ -77,10 +77,7 @@ impl SideEffects {
         )
     }
 
-    pub(crate) fn simplify_unused_expr<'a, const TS: bool>(
-        p: &mut P<'a, '_, TS>,
-        expr: Expr,
-    ) -> Option<Expr> {
+    pub(crate) fn simplify_unused_expr<'a>(p: &mut P<'a, '_>, expr: Expr) -> Option<Expr> {
         if !p.options.features.dead_code_elimination {
             // The parser made every directive an `S::Directive`, so this string is not one. It
             // prints as a template literal: as a string at the head of a body it would be one.
@@ -325,10 +322,7 @@ impl SideEffects {
     }
 
     #[inline]
-    pub(crate) fn to_null_or_undefined<'a, const TS: bool>(
-        p: &P<'a, '_, TS>,
-        exp: &ExprData,
-    ) -> Option<Known> {
+    pub(crate) fn to_null_or_undefined<'a>(p: &P<'a, '_>, exp: &ExprData) -> Option<Known> {
         if !p.options.features.dead_code_elimination {
             return None;
         }
@@ -336,10 +330,7 @@ impl SideEffects {
     }
 
     #[inline]
-    pub(crate) fn to_boolean<'a, const TS: bool>(
-        p: &P<'a, '_, TS>,
-        exp: &ExprData,
-    ) -> Option<Known> {
+    pub(crate) fn to_boolean<'a>(p: &P<'a, '_>, exp: &ExprData) -> Option<Known> {
         if !p.options.features.dead_code_elimination {
             return None;
         }

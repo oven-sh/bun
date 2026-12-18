@@ -28,7 +28,7 @@ fn name_and_root_of_alias(decl: &G::Decl) -> Option<(Ref, Ref)> {
     Some((name.r#ref, decl.value?.root_of_dot_chain()?))
 }
 
-impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
+impl P<'_, '_> {
     /// Removes unused import-equals statements, since those likely correspond to types instead of values.
     /// Unlike in esbuild this goes before the imports are scanned, so a name that only they read is not imported.
     pub(crate) fn scan_for_unused_ts_import_equals(&mut self, parts: &mut [js_ast::Part]) {
@@ -143,8 +143,8 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
 impl<'a> ImportScanner<'a> {
     // Only the parser P is handled here — the bundler scans imports via its own
     // path and does not go through this function.
-    pub(crate) fn scan<'p, const TYPESCRIPT: bool>(
-        p: &mut P<'p, '_, TYPESCRIPT>,
+    pub(crate) fn scan<'p>(
+        p: &mut P<'p, '_>,
         stmts: &'a mut [Stmt],
         will_transform_to_common_js: bool,
         mut hot_module_reloading_context: Option<&mut ConvertESMExportsForHmr>,
@@ -154,7 +154,7 @@ impl<'a> ImportScanner<'a> {
         let mut stmts_end: usize = 0;
         // `arena` (p.arena) dropped — see §Allocators (AST crate).
         // Arena allocs below go through `p.arena` (a &Bump) where they persist.
-        let is_typescript_enabled: bool = TYPESCRIPT;
+        let is_typescript_enabled: bool = p.options.ts;
 
         for i in 0..stmts.len() {
             // Index directly to allow in-place mutation + reassignment.

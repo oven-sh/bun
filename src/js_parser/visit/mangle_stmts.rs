@@ -23,7 +23,7 @@ pub(crate) enum CaseLiveness {
     Dead,
 }
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     /// Whether `mangle_stmts` can change them.
     #[inline]
     pub(crate) fn may_mangle_stmts(&self, stmts: &[Stmt]) -> bool {

@@ -30,7 +30,7 @@ use js_ast::OpCode as Op;
 // The 25+ per-variant `e_*` helpers are private; only `visit_expr` /
 // `visit_expr_as` are surfaced.
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     // PERF(port:noalias): `e: &mut Expr` is lowered to a `noalias` LLVM param, so reads
     // through `e` can be cached in registers across child recursion. The by-value
     // `Expr -> Expr` shape moved 24B in + 24B out per frame; the in-place form moves 8B
@@ -609,7 +609,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             *kind = E::CallKind::AsPrinted;
         }
         // tsc calls a member of a namespace on the namespace
-        if TYPESCRIPT && was_name {
+        if self.options.ts && was_name {
             let is_member = match callee.data {
                 Data::EImportIdentifier(id) => {
                     let symbol = &self.symbols[id.ref_.inner_index() as usize];

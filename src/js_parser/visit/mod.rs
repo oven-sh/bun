@@ -36,7 +36,7 @@ use crate::scan::scan_side_effects::SideEffects;
 // In the AST crate, ListManaged is arena-backed.
 type ListManaged<'bump, T> = BumpVec<'bump, T>;
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     /// Outside of the current block, `arguments` is not a `let`, for example.
     fn is_arguments_variable_of_function(&self) -> bool {
         let hash = js_ast::Scope::get_member_hash(b"arguments");
@@ -1113,7 +1113,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         default_name_ref: Ref,
         form: Form,
         name_from_context: Option<E::EString>,
-    ) -> Option<Box<LowerClassContext<'a, TYPESCRIPT>>> {
+    ) -> Option<Box<LowerClassContext<'a>>> {
         debug_assert!(
             !self.scan_only,
             "only_scan_imports_and_do_not_visit must not run this."

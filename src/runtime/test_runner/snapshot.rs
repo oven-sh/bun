@@ -838,9 +838,9 @@ impl Snapshots {
                     // `ParserOptions` isn't `Clone`; rebuild per-iteration.
                     let opts = js_parser::ParserOptions::init(
                         vm.transpiler.get().options.jsx.clone(),
-                        bun_ast::Loader::Js,
+                        bun_ast::Loader::Ts,
                     );
-                    let mut parser = js_parser::TSXParser::init(
+                    let mut parser = js_parser::P::init(
                         &arena,
                         &source,
                         &vm.transpiler.get().options.define,

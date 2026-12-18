@@ -8,7 +8,7 @@ use bun_core::strings;
 
 use crate::p::P;
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     pub(crate) fn declare_exports_and_module(&mut self) {
         // You can still use "require" in ESM, just not "module" or "exports". Unlike
         // esbuild, only syntax counts: Bun runs CommonJS in a "type": "module" package.
@@ -107,7 +107,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// "typeof exports" => "typeof undefined" in a bundled ES module, and the same for "module"
     pub(crate) fn fold_commonjs_check_in_esm(&mut self, operand: &mut Expr) {
         // CommonJS that is written in TypeScript has "export" too, if only for its types.
-        if !TYPESCRIPT
+        if !self.options.ts
             && self.options.bundle
             && let ExprData::EIdentifier(id) = operand.data
             && (id.ref_.eql(self.exports_ref) || id.ref_.eql(self.module_ref))
@@ -163,7 +163,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// "module.exports = ...", "exports.foo = ..." and "module.exports.foo = ..."
     pub(crate) fn warn_about_commonjs_export_in_esm(&mut self, assign_target: Expr) {
-        if !TYPESCRIPT
+        if !self.options.ts
             && let ExprData::EDot(dot) = assign_target.data
             && !self.is_control_flow_dead
             && !self.did_warn_about_commonjs_in_esm

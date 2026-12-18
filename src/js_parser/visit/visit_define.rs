@@ -20,7 +20,7 @@ fn define_value_can_be_used_in_assign_target(data: Data) -> bool {
     )
 }
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     /// The user-specified define or known global that `expr`, which ends in `name` and is not visited yet, matches.
     #[inline]
     pub(super) fn find_dot_define(

@@ -337,7 +337,7 @@ macro_rules! thread_local_ast_store {
                 }
             }
 
-            #[inline]
+            #[inline(always)]
             pub fn append<T: $crate::new_store::StoredIn<Backing>>(
                 value: T,
             ) -> $crate::StoreRef<T> {

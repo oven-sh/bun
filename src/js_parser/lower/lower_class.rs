@@ -106,7 +106,7 @@ struct WrittenCtor<'a> {
     names_used_by_fields: Vec<&'a [u8]>,
 }
 
-pub(crate) struct LowerClassContext<'a, const TYPESCRIPT: bool> {
+pub(crate) struct LowerClassContext<'a> {
     info: ClassLoweringInfo,
     class_loc: Loc,
     form: Form,
@@ -321,11 +321,11 @@ impl PropertyAnalysis {
     }
 }
 
-impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
+impl<'a> LowerClassContext<'a> {
     /// `None` for a class that is printed as it is written.
     #[inline(never)]
     pub(crate) fn new(
-        p: &mut P<'a, '_, TYPESCRIPT>,
+        p: &mut P<'a, '_>,
         class: &G::Class,
         class_loc: Loc,
         default_name: Ref,
@@ -401,19 +401,19 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     fn compute_class_lowering_info(
-        p: &P<'a, '_, TYPESCRIPT>,
+        p: &P<'a, '_>,
         class: &G::Class,
         form: Form,
     ) -> Option<ClassLoweringInfo> {
         // Unlike in tsc, standard decorators and their `accessor` define fields: assigning throws over an inherited read-only property.
-        let use_define_for_class_fields = !TYPESCRIPT
+        let use_define_for_class_fields = !p.options.ts
             || p.options.use_define_for_class_fields
             || class.decorators == G::ClassDecorators::StandardToLower
             || (class.has_auto_accessor && p.options.features.standard_decorators);
         let needs_lowering = class.decorators != G::ClassDecorators::None
             || class.has_auto_accessor
             || (!use_define_for_class_fields && class.properties.iter().any(is_instance_field))
-            || (TYPESCRIPT && class.properties.iter().any(has_parameter_fields));
+            || (p.options.ts && class.properties.iter().any(has_parameter_fields));
         if !needs_lowering {
             return None;
         }
@@ -436,7 +436,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         })
     }
 
-    fn report_invalid_decorators(p: &P<'a, '_, TYPESCRIPT>, class: &G::Class, form: Form) {
+    fn report_invalid_decorators(p: &P<'a, '_>, class: &G::Class, form: Form) {
         const ONLY_DECLARATIONS: &[u8] =
             b"TypeScript experimental decorators can only be used with class declarations";
         let is_experimental = !p.options.features.standard_decorators;
@@ -452,7 +452,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         let for_parameter: &[u8] = if is_experimental {
             report(class.ts_decorators, ONLY_DECLARATIONS);
             ONLY_DECLARATIONS
-        } else if TYPESCRIPT {
+        } else if p.options.ts {
             b"Parameter decorators only work when experimental decorators are enabled"
         } else {
             b"Parameter decorators are not allowed in JavaScript"
@@ -471,11 +471,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
     /// Experimental decorators are evaluated after the class, where its `#private` names are out
     /// of scope. One that uses them becomes a call of a closure made inside the class.
-    pub(crate) fn visit_decorators(
-        &mut self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
-        decorators: StoreSlice<Expr>,
-    ) {
+    pub(crate) fn visit_decorators(&mut self, p: &mut P<'a, '_>, decorators: StoreSlice<Expr>) {
         if self.info.decorators != Decorators::Experimental
             || p.current_scope.members.values().next().is_none()
         {
@@ -499,7 +495,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             && self.info.analyze_property(prop).is_moved_field()
     }
 
-    pub(crate) fn visit_constructor(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, value: &mut Expr) {
+    pub(crate) fn visit_constructor(&mut self, p: &mut P<'a, '_>, value: &mut Expr) {
         p.super_ctor = self.super_ctor;
         p.visit_expr(value);
         self.super_ctor = p.super_ctor;
@@ -514,7 +510,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
     pub(crate) fn visit_key_behind_class(
         &mut self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
+        p: &mut P<'a, '_>,
         prop: &Property,
         key: &mut Expr,
     ) {
@@ -523,12 +519,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     /// Visits what may move into the constructor.
-    fn visit_moved(
-        &mut self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
-        analysis: PropertyAnalysis,
-        expr: &mut Expr,
-    ) {
+    fn visit_moved(&mut self, p: &mut P<'a, '_>, analysis: PropertyAnalysis, expr: &mut Expr) {
         match &mut self.ctor {
             Some(ctor) if !p.will_use_renamer() && analysis.may_move_initializer_into_ctor() => {
                 (ctor.names_used_by_fields).extend(Self::visit_and_find_free_names(p, expr));
@@ -539,7 +530,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
     pub(crate) fn visit_initializer(
         &mut self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
+        p: &mut P<'a, '_>,
         prop: &Property,
         value: &mut Expr,
     ) {
@@ -557,7 +548,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
     /// Returns the names that `expr` uses and does not declare.
     #[optimize(size)]
-    fn visit_and_find_free_names(p: &mut P<'a, '_, TYPESCRIPT>, expr: &mut Expr) -> Vec<&'a [u8]> {
+    fn visit_and_find_free_names(p: &mut P<'a, '_>, expr: &mut Expr) -> Vec<&'a [u8]> {
         let outer = p.found_symbols.replace(Vec::new());
         p.visit_expr(expr);
         let mut found = replace(&mut p.found_symbols, outer).unwrap_or_default();
@@ -580,7 +571,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     /// `N` if `ref_` is printed as `N.x`.
-    fn namespace_of(p: &P<'a, '_, TYPESCRIPT>, ref_: Ref) -> Option<Ref> {
+    fn namespace_of(p: &P<'a, '_>, ref_: Ref) -> Option<Ref> {
         let alias = &p.symbols[ref_.inner_index() as usize].namespace_alias;
         (alias.as_ref().map(|alias| alias.namespace_ref))
             .or_else(|| p.is_exported_inside_namespace.get(&ref_).copied())
@@ -589,7 +580,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     /// Rewrites the visited `class` in place. Its body must be the current scope.
     #[inline(never)]
     #[optimize(size)]
-    pub(crate) fn lower_class(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, class: &mut G::Class) {
+    pub(crate) fn lower_class(&mut self, p: &mut P<'a, '_>, class: &mut G::Class) {
         let loc = self.class_loc;
         if self.form == Form::Expression {
             self.temps_place = self.find_temps_place(p, class);
@@ -673,7 +664,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     /// A parameter default, a field initializer or a loop head has no statements of its own. An arrow
     /// cannot hold `await` or `yield`, and in one the class would lose a name that is only known at run time.
     #[optimize(size)]
-    fn find_temps_place(&self, p: &P<'a, '_, TYPESCRIPT>, class: &G::Class) -> TempsPlace {
+    fn find_temps_place(&self, p: &P<'a, '_>, class: &G::Class) -> TempsPlace {
         let has_own_stmts = p.open_scopes().find_map(|scope| match scope.kind {
             js_ast::scope::Kind::FunctionArgs => Some(false),
             // Set for the initializer of a field, not for its key or its decorators.
@@ -705,7 +696,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     /// Returns `this.x = x` for each `constructor(public x)`, and adds the field it declares.
     fn lower_parameter_fields(
         &self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
+        p: &mut P<'a, '_>,
         elements: &mut BumpVec<'a, Element>,
     ) -> BumpVec<'a, Expr> {
         let mut assignments = BumpVec::new_in(p.arena);
@@ -741,11 +732,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     ///
     /// They cannot go into a static block, which has another `this` and does not allow `await`.
     #[optimize(size)]
-    fn hoist_computed_properties(
-        &mut self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
-        elements: &mut [Element],
-    ) {
+    fn hoist_computed_properties(&mut self, p: &mut P<'a, '_>, elements: &mut [Element]) {
         let loc = self.class_loc;
         let mut last_key = None;
 
@@ -837,7 +824,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     /// `_computedKey = Reflect.ownKeys({ [key]: 0 })[0]`, so that each later use has the same
     /// property key. Not a runtime helper: an undecorated `accessor` is printed without imports.
     /// Where the file has a `Reflect` of its own, such as the class, the key stays as it is.
-    fn capture_key(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, key: Expr) -> (Ref, Expr) {
+    fn capture_key(&mut self, p: &mut P<'a, '_>, key: Expr) -> (Ref, Expr) {
         let is_bound = |symbol: &js_ast::Symbol| symbol.kind != SymbolKind::Unbound;
         if p.symbol_in_scope(b"Reflect").is_some_and(is_bound) {
             return self.capture(p, b"_computedKey", key);
@@ -850,7 +837,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     /// Whether evaluating the key again gives the same value.
-    fn is_constant_key(p: &P<'a, '_, TYPESCRIPT>, key: Expr) -> bool {
+    fn is_constant_key(p: &P<'a, '_>, key: Expr) -> bool {
         let is_constant =
             |ref_: Ref| p.symbols[ref_.inner_index() as usize].kind == SymbolKind::Constant;
         matches!(key.data, ExprData::EIdentifier(id) if is_constant(id.ref_))
@@ -859,7 +846,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
     /// `(_computedKey ??= [key])[0]`: an instance can be made before the decorators of the class run, and the key can be
     /// null or undefined.
-    fn evaluate_once(p: &mut P<'a, '_, TYPESCRIPT>, ref_: Ref, key: Expr) -> Expr {
+    fn evaluate_once(p: &mut P<'a, '_>, ref_: Ref, key: Expr) -> Expr {
         let assignment = E::Binary {
             op: js_ast::OpCode::BinNullishCoalescingAssign,
             left: Self::use_ref(p, ref_, key.loc),
@@ -875,7 +862,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     #[optimize(size)]
     fn process_properties(
         &mut self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
+        p: &mut P<'a, '_>,
         class: &mut G::Class,
         elements: &[Element],
     ) {
@@ -925,7 +912,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
     fn lower_field(
         &mut self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
+        p: &mut P<'a, '_>,
         class: &mut G::Class,
         mut prop: Property,
         analysis: PropertyAnalysis,
@@ -951,7 +938,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     /// `x = 1` => `x = (instance members so far, 1)`
     fn keep_field(
         &mut self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
+        p: &mut P<'a, '_>,
         mut prop: Property,
         analysis: PropertyAnalysis,
         key: Expr,
@@ -983,7 +970,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     /// `{ key: value }[key]` names an anonymous function or class as the field would have.
-    fn keep_function_name(p: &P<'a, '_, TYPESCRIPT>, value: Expr, key: Expr) -> Expr {
+    fn keep_function_name(p: &P<'a, '_>, value: Expr, key: Expr) -> Expr {
         if !value.is_anonymous_named() {
             return value;
         }
@@ -992,7 +979,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     /// Before Bun 1.5, `bun run` folds `{ key: value }.key`, unless the object has a second property.
-    fn keep_name_in_output(p: &P<'a, '_, TYPESCRIPT>, value: Expr, key: Expr) -> Expr {
+    fn keep_name_in_output(p: &P<'a, '_>, value: Expr, key: Expr) -> Expr {
         if p.options.features.commonjs_at_runtime || !value.is_anonymous_named() {
             return Self::keep_function_name(p, value, key);
         }
@@ -1001,7 +988,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         member(object(&[other, (key, value)], loc), key)
     }
 
-    fn name_of_key(p: &P<'a, '_, TYPESCRIPT>, key: Expr) -> Expr {
+    fn name_of_key(p: &P<'a, '_>, key: Expr) -> Expr {
         match key.data {
             ExprData::EPrivateIdentifier(private) => {
                 string(p.arena, p.load_name_from_ref(private.ref_), key.loc)
@@ -1012,7 +999,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
     /// Always a valid identifier.
     #[optimize(size)]
-    fn property_name_hint(p: &P<'a, '_, TYPESCRIPT>, key: Expr) -> &'a [u8] {
+    fn property_name_hint(p: &P<'a, '_>, key: Expr) -> &'a [u8] {
         match key.data {
             ExprData::EString(name) if name.is_utf8() && js_lexer::is_identifier(&name.data) => {
                 name.data.slice()
@@ -1028,7 +1015,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     #[optimize(size)]
     fn rewrite_auto_accessor_to_get_set(
         &mut self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
+        p: &mut P<'a, '_>,
         class: &mut G::Class,
         prop: &Property,
         analysis: PropertyAnalysis,
@@ -1071,7 +1058,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     /// `get key() { return value }`, with the key and the modifiers of `like`.
-    fn push_getter(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, like: &Property, value: Expr) {
+    fn push_getter(&mut self, p: &mut P<'a, '_>, like: &Property, value: Expr) {
         let loc = value.loc;
         let body = [return_stmt(value)];
         self.out.properties.push(Property {
@@ -1086,10 +1073,10 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     /// `set key(_val) { set(_val) }`, with the key and the modifiers of `like`.
     fn push_setter(
         &mut self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
+        p: &mut P<'a, '_>,
         like: &Property,
         loc: Loc,
-        set: impl FnOnce(&mut P<'a, '_, TYPESCRIPT>, Expr) -> Expr,
+        set: impl FnOnce(&mut P<'a, '_>, Expr) -> Expr,
     ) {
         let arg = Self::generate_arg(p, b"_val");
         let value = Self::use_ref(p, arg, loc);
@@ -1107,7 +1094,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     #[optimize(size)]
     fn lower_experimental_decorators(
         &mut self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
+        p: &mut P<'a, '_>,
         class: &mut G::Class,
         element: &Element,
         key: Expr,
@@ -1145,7 +1132,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
     #[optimize(size)]
     fn merge_parameter_decorators(
-        p: &mut P<'a, '_, TYPESCRIPT>,
+        p: &mut P<'a, '_>,
         decorators: StoreSlice<Expr>,
         args: StoreSlice<G::Arg>,
     ) -> BumpVec<'a, Expr> {
@@ -1166,11 +1153,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     #[optimize(size)]
-    fn finish_experimental_decorators(
-        &mut self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
-        class: &mut G::Class,
-    ) {
+    fn finish_experimental_decorators(&mut self, p: &mut P<'a, '_>, class: &mut G::Class) {
         let loc = self.class_loc;
 
         // tsc applies them in this order.
@@ -1195,7 +1178,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     #[optimize(size)]
     fn lower_decorated_element(
         &mut self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
+        p: &mut P<'a, '_>,
         mut prop: Property,
         analysis: PropertyAnalysis,
         key: Expr,
@@ -1207,7 +1190,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         let name = Self::name_of_key(p, key);
 
         let context_ref = self.decorator_context_ref;
-        let decorate_element = |p: &mut P<'a, '_, TYPESCRIPT>, rest: &[Expr]| {
+        let decorate_element = |p: &mut P<'a, '_>, rest: &[Expr]| {
             let mut args = BumpVec::with_capacity_in(4 + rest.len(), arena);
             args.push(Self::use_ref(p, context_ref, loc));
             args.push(number(analysis.decorator_flags(), loc));
@@ -1295,7 +1278,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     #[optimize(size)]
     fn lower_private_method(
         &mut self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
+        p: &mut P<'a, '_>,
         prop: &Property,
         analysis: PropertyAnalysis,
         hint: &[u8],
@@ -1338,11 +1321,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     /// `__decorateElement` reaches a `#private` member through the methods of a `WeakMap`:
     /// `{ has: _obj => #x in _obj, get: _obj => _obj.#x, set: (_obj, _val) => _obj.#x = _val }`
     #[optimize(size)]
-    fn private_access(
-        p: &mut P<'a, '_, TYPESCRIPT>,
-        private: Ref,
-        analysis: PropertyAnalysis,
-    ) -> Expr {
+    fn private_access(p: &mut P<'a, '_>, private: Ref, analysis: PropertyAnalysis) -> Expr {
         let (arena, loc) = (p.arena, UNMAPPED);
         let object_ref = Self::generate_arg(p, b"_obj");
         let (name, target) = (
@@ -1367,12 +1346,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         access_object(arena, &[has, get, set], loc)
     }
 
-    fn run_extra_initializers(
-        &self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
-        index: usize,
-        target: Expr,
-    ) -> Expr {
+    fn run_extra_initializers(&self, p: &mut P<'a, '_>, index: usize, target: Expr) -> Expr {
         let loc = self.class_loc;
         let context = Self::use_ref(p, self.decorator_context_ref, loc);
         let args = [context, number((index << 1) | 1, loc), target];
@@ -1383,7 +1357,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     #[optimize(size)]
     fn finish_decorators(
         &mut self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
+        p: &mut P<'a, '_>,
         class: &mut G::Class,
         class_decorators_ref: Option<Ref>,
     ) {
@@ -1434,7 +1408,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     /// Only for a statement. `export default class {}` gets a name.
-    fn outer_class_name(&self, p: &mut P<'a, '_, TYPESCRIPT>, class: &mut G::Class) -> Expr {
+    fn outer_class_name(&self, p: &mut P<'a, '_>, class: &mut G::Class) -> Expr {
         let name = class.class_name.get_or_insert(LocRef {
             loc: self.class_loc,
             ref_: self.default_name,
@@ -1443,11 +1417,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     #[optimize(size)]
-    fn insert_initializers_into_constructor(
-        &mut self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
-        class: &G::Class,
-    ) {
+    fn insert_initializers_into_constructor(&mut self, p: &mut P<'a, '_>, class: &G::Class) {
         let has_members = !self.out.instance_members.is_empty();
         if !has_members && self.out.parameter_fields.is_empty() && self.super_ctor.is_none() {
             return;
@@ -1487,7 +1457,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     /// Whether what moves into the constructor could read a variable of the constructor instead of
     /// the outer one.
     #[optimize(size)]
-    fn ctor_shadows_names_of_members(&self, p: &P<'a, '_, TYPESCRIPT>) -> bool {
+    fn ctor_shadows_names_of_members(&self, p: &P<'a, '_>) -> bool {
         // A renamer tells the two apart.
         let Some(ctor) = self.ctor.as_ref().filter(|_| !p.will_use_renamer()) else {
             return false;
@@ -1515,7 +1485,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     /// The method has the `this` and the `super` of the constructor, and none of its variables. It is
     /// not a `#private` one, which an object that `super()` returns again cannot get twice.
     #[cold]
-    fn move_instance_members_into_method(&mut self, p: &mut P<'a, '_, TYPESCRIPT>) {
+    fn move_instance_members_into_method(&mut self, p: &mut P<'a, '_>) {
         let (arena, loc) = (p.arena, self.class_loc);
         let name = || string(arena, b"@init", loc);
         let mut stmts = BumpVec::with_capacity_in(self.out.instance_members.len(), arena);
@@ -1539,7 +1509,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     #[optimize(size)]
     fn insert_stmts_after_super_call(
         &self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
+        p: &mut P<'a, '_>,
         body: &mut G::FnBody,
         mut stmts: BumpVec<'a, Stmt>,
     ) {
@@ -1592,12 +1562,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     /// Appends `stmt`, which declares the class, and the code around it.
-    pub(crate) fn finish_stmt(
-        &self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
-        stmt: Stmt,
-        stmts: &mut BumpVec<'a, Stmt>,
-    ) {
+    pub(crate) fn finish_stmt(&self, p: &mut P<'a, '_>, stmt: Stmt, stmts: &mut BumpVec<'a, Stmt>) {
         stmts.extend(self.temps_declaration(p));
         stmts.extend_from_slice(&self.out.prefix);
         stmts.push(stmt);
@@ -1605,7 +1570,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     #[optimize(size)]
-    pub(crate) fn finish_expr(&self, p: &mut P<'a, '_, TYPESCRIPT>, class: Expr) -> Expr {
+    pub(crate) fn finish_expr(&self, p: &mut P<'a, '_>, class: Expr) -> Expr {
         let loc = self.class_loc;
         let decorated = (self.decorated_class_ref).map(|ref_| Self::use_ref(p, ref_, loc));
         let value = (self.out.prefix.iter())
@@ -1634,7 +1599,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         call(Self::arrow(p, &self.out.temps, value, loc), &[], loc)
     }
 
-    fn temps_declaration(&self, p: &mut P<'a, '_, TYPESCRIPT>) -> Option<Stmt> {
+    fn temps_declaration(&self, p: &mut P<'a, '_>) -> Option<Stmt> {
         if self.out.temps.is_empty() {
             return None;
         }
@@ -1655,58 +1620,48 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         Some(Stmt::alloc(local, self.class_loc))
     }
 
-    fn generate_temp_ref(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, name: &'a [u8]) -> Ref {
+    fn generate_temp_ref(&mut self, p: &mut P<'a, '_>, name: &'a [u8]) -> Ref {
         let ref_ = p.generate_temp_var(name);
         self.out.temps.push(ref_);
         ref_
     }
 
-    fn declare_temp_ref(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, ref_: Ref) -> Ref {
+    fn declare_temp_ref(&mut self, p: &mut P<'a, '_>, ref_: Ref) -> Ref {
         p.declare_temp_var(ref_);
         self.out.temps.push(ref_);
         ref_
     }
 
     /// Returns a new temporary and the assignment of `value` to it.
-    fn capture(
-        &mut self,
-        p: &mut P<'a, '_, TYPESCRIPT>,
-        name: &'a [u8],
-        value: Expr,
-    ) -> (Ref, Expr) {
+    fn capture(&mut self, p: &mut P<'a, '_>, name: &'a [u8], value: Expr) -> (Ref, Expr) {
         let ref_ = self.generate_temp_ref(p, name);
         (ref_, Expr::assign(Self::use_ref(p, ref_, value.loc), value))
     }
 
     /// A parameter of a generated function that has no code of the user in it.
-    fn generate_arg(p: &mut P<'a, '_, TYPESCRIPT>, name: &'a [u8]) -> Ref {
+    fn generate_arg(p: &mut P<'a, '_>, name: &'a [u8]) -> Ref {
         let ref_ = p.new_symbol(SymbolKind::Other, name);
         VecExt::append(&mut p.current_scope.generated, ref_);
         ref_
     }
 
     #[inline(never)]
-    fn use_ref(p: &mut P<'a, '_, TYPESCRIPT>, ref_: Ref, loc: Loc) -> Expr {
+    fn use_ref(p: &mut P<'a, '_>, ref_: Ref, loc: Loc) -> Expr {
         p.record_usage(ref_);
         Expr::init_identifier(ref_, loc)
     }
 
-    fn use_private(p: &mut P<'a, '_, TYPESCRIPT>, ref_: Ref, loc: Loc) -> Expr {
+    fn use_private(p: &mut P<'a, '_>, ref_: Ref, loc: Loc) -> Expr {
         p.record_usage(ref_);
         Expr::init(E::PrivateIdentifier { ref_ }, loc)
     }
 
     #[inline(never)]
-    fn call_runtime(
-        p: &mut P<'a, '_, TYPESCRIPT>,
-        loc: Loc,
-        name: &'static [u8],
-        args: &[Expr],
-    ) -> Expr {
+    fn call_runtime(p: &mut P<'a, '_>, loc: Loc, name: &'static [u8], args: &[Expr]) -> Expr {
         p.call_runtime(loc, name, ExprNodeList::from_arena_slice(args))
     }
 
-    fn new_weak_map(p: &mut P<'a, '_, TYPESCRIPT>, loc: Loc) -> Expr {
+    fn new_weak_map(p: &mut P<'a, '_>, loc: Loc) -> Expr {
         let target = Expr::init_identifier(p.find_symbol(loc, b"WeakMap").r#ref, loc);
         let new = E::New {
             target,
@@ -1716,11 +1671,11 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         Expr::init(new, loc)
     }
 
-    fn binding(p: &mut P<'a, '_, TYPESCRIPT>, r#ref: Ref, loc: Loc) -> js_ast::Binding {
+    fn binding(p: &mut P<'a, '_>, r#ref: Ref, loc: Loc) -> js_ast::Binding {
         p.b(B::Identifier { r#ref }, loc)
     }
 
-    fn args(p: &mut P<'a, '_, TYPESCRIPT>, refs: &[Ref], loc: Loc) -> StoreSlice<G::Arg> {
+    fn args(p: &mut P<'a, '_>, refs: &[Ref], loc: Loc) -> StoreSlice<G::Arg> {
         let mut args = BumpVec::with_capacity_in(refs.len(), p.arena);
         args.extend(refs.iter().map(|&ref_| G::Arg {
             binding: Self::binding(p, ref_, loc),
@@ -1729,7 +1684,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         StoreSlice::from_bump(args)
     }
 
-    fn function(p: &mut P<'a, '_, TYPESCRIPT>, args: &[Ref], stmts: &[Stmt], loc: Loc) -> Expr {
+    fn function(p: &mut P<'a, '_>, args: &[Ref], stmts: &[Stmt], loc: Loc) -> Expr {
         let func = G::Fn {
             args: Self::args(p, args, loc),
             body: G::FnBody {
@@ -1741,7 +1696,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         Expr::init(E::Function { func }, loc)
     }
 
-    fn arrow(p: &mut P<'a, '_, TYPESCRIPT>, args: &[Ref], value: Expr, loc: Loc) -> Expr {
+    fn arrow(p: &mut P<'a, '_>, args: &[Ref], value: Expr, loc: Loc) -> Expr {
         let arrow = E::Arrow {
             args: Self::args(p, args, loc),
             body: G::FnBody {
@@ -1755,7 +1710,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 }
 
-impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
+impl P<'_, '_> {
     /// `super()` => `__super()`. A parameter default cannot see the shim, which the body declares.
     pub(crate) fn maybe_shim_super_ctor_call(&mut self, target: &mut Expr) {
         if let Some(super_ctor) = &mut self.super_ctor

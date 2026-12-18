@@ -27,18 +27,18 @@ pub(crate) struct Taken {
     pub(crate) is_top_level: bool,
 }
 
-pub struct ReactCompilerHost<'p, 'a, 'log, const TS: bool> {
-    p: &'p mut P<'a, 'log, TS>,
+pub struct ReactCompilerHost<'p, 'a, 'log> {
+    p: &'p mut P<'a, 'log>,
 }
 
-impl<'p, 'a, 'log, const TS: bool> ReactCompilerHost<'p, 'a, 'log, TS> {
+impl<'p, 'a, 'log> ReactCompilerHost<'p, 'a, 'log> {
     #[inline]
-    pub(crate) fn new(p: &'p mut P<'a, 'log, TS>) -> Self {
+    pub(crate) fn new(p: &'p mut P<'a, 'log>) -> Self {
         Self { p }
     }
 }
 
-impl<'a, const TS: bool> bun_react_compiler::Host for ReactCompilerHost<'_, 'a, '_, TS> {
+impl<'a> bun_react_compiler::Host for ReactCompilerHost<'_, 'a, '_> {
     fn symbols(&self) -> &[js_ast::Symbol<'_>] {
         self.p.symbols.as_slice()
     }
@@ -208,7 +208,7 @@ impl<'a, const TS: bool> bun_react_compiler::Host for ReactCompilerHost<'_, 'a, 
     }
 }
 
-impl<'a, const TS: bool> P<'a, '_, TS> {
+impl<'a> P<'a, '_> {
     /// Drops the replaced body's symbols, or the renamer prints a new local `count` as `count2`.
     pub(crate) fn drop_symbols_of_replaced_function(&mut self, name: Option<js_ast::Ref>) {
         let body = &mut *self.current_scope;

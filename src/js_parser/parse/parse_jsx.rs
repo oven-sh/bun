@@ -30,7 +30,7 @@ fn join_jsx_names<'a>(
     name.into_bump_slice()
 }
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     /// A name with a namespace ("a:b") is always a string, never an identifier.
     fn parse_jsx_namespaced_name(&mut self) -> crate::CrateResult<(Range, &'a [u8])> {
         let mut range = self.lexer.range();
@@ -256,7 +256,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let tag = p.parse_jsx_tag()?;
 
         // The tag may have TypeScript type arguments: "<Foo<T>/>"
-        if TYPESCRIPT {
+        if p.options.ts {
             // Pass a flag to the type argument skipper because we need to call
             let _ = p.skip_type_script_type_arguments::<{ TypeArgumentsIn::JsxElement }>()?;
         }

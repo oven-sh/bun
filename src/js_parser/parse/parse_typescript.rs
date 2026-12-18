@@ -33,12 +33,12 @@ fn clone_ts_member_data(d: &TSNamespaceMemberData) -> TSNamespaceMemberData {
     }
 }
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     pub(crate) fn parse_type_script_decorators(
         &mut self,
     ) -> Result<&'a mut [ExprNodeIndex], Error> {
         let p = self;
-        if !Self::IS_TYPESCRIPT_ENABLED && !p.options.features.standard_decorators {
+        if !p.options.ts && !p.options.features.standard_decorators {
             return Ok(&mut []);
         }
 
@@ -114,7 +114,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if p.lexer.has_newline_before {
                         break;
                     }
-                    if !Self::IS_TYPESCRIPT_ENABLED {
+                    if !p.options.ts {
                         p.lexer.unexpected()?;
                         return Err(crate::Error::SyntaxError);
                     }
@@ -195,7 +195,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 _ => {
                     // "@x<y>" / "@x.y<z>"
-                    if Self::IS_TYPESCRIPT_ENABLED
+                    if p.options.ts
                         && p.skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?
                     {
                         continue;

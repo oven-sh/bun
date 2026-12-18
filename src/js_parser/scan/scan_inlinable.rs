@@ -32,7 +32,7 @@ fn callee_of(call: &E::Call) -> Option<Ref> {
     }
 }
 
-impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
+impl P<'_, '_> {
     #[inline]
     pub(crate) fn inlines_after_linking(&self) -> bool {
         self.should_mangle() && self.options.bundle && !self.options.features.hot_module_reloading

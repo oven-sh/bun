@@ -24,6 +24,7 @@ async function runPmPkg(args: string[], cwd: string, expectSuccess = true) {
 
 const readPkg = (dir: string) => Bun.file(join(dir, "package.json")).json();
 const readRaw = (dir: string) => Bun.file(join(dir, "package.json")).text();
+const pretty = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
 
 function createTestPackageJson(overrides = {}) {
   return JSON.stringify(
@@ -181,7 +182,6 @@ describe.concurrent("bun pm pkg", () => {
       port: 10000,
       big: 2 ** 54 + 8,
     };
-    const pretty = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
     const makeSeveralKeysDir = () => tempDir("pm-pkg-get-keys", { "package.json": pretty(severalKeysPkg) });
 
     it("should escape keys when getting multiple properties", async () => {
@@ -333,6 +333,16 @@ describe.concurrent("bun pm pkg", () => {
       expect(error).toBe("");
       expect(code).toBe(0);
       expect((await readPkg(dir)).description).toBe("New description");
+    });
+
+    it("should keep bytes that are not UTF-8", async () => {
+      const kept = { "author": "M\xFCller \xA9", "description": "Caf\xE9 x", "k\xE2\x82": "\xF0\x9F\x98" };
+      using dir = tempDir("pm-pkg-set-bytes", { "package.json": Buffer.from(pretty(kept), "latin1") });
+      const { error, code } = await runPmPkg(["set", "license=MIT"], String(dir));
+      const written = Buffer.from(await Bun.file(join(String(dir), "package.json")).bytes());
+      expect(written.toString("latin1")).toBe(pretty({ ...kept, license: "MIT" }));
+      expect(error).toBe("");
+      expect(code).toBe(0);
     });
 
     it("should set multiple properties", async () => {

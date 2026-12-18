@@ -44,6 +44,13 @@ pub struct OutputFile {
     /// Of the JavaScript of an entry point, with `is_library`.
     pub exports: BundleExports,
     pub source_paths: SourcePaths,
+    /// Of a SQLite database: `value` has what `read_database_with_log` found in the log beside it.
+    pub includes_database_log: bool,
+    /// `namespace:path` of a module that a plugin gave. `src_path` is its path alone, and names no file on disk.
+    pub plugin_module: Option<Box<[u8]>>,
+    /// For a metafile: where a file was read that no module imports, as one of `--asset`. It has no `src_path`, because that pairs a file
+    /// with the entry point whose source it is.
+    pub asset_path: Option<Box<[u8]>>,
 }
 
 /// Of the JavaScript of an executable that holds such a path as `__filename` or `__dirname`: the paths of sources.
@@ -98,6 +105,9 @@ impl OutputFile {
             bytecode_entry_offset: 0,
             exports: BundleExports::default(),
             source_paths: SourcePaths::default(),
+            includes_database_log: false,
+            plugin_module: None,
+            asset_path: None,
         }
     }
 }
@@ -242,6 +252,9 @@ impl OutputFile {
             bytecode_entry_offset: 0,
             exports: BundleExports::default(),
             source_paths: SourcePaths::default(),
+            includes_database_log: false,
+            plugin_module: None,
+            asset_path: None,
         }
     }
 
@@ -254,6 +267,8 @@ impl OutputFile {
             referenced_css_chunks: Box::default(),
             exports: BundleExports::default(),
             source_paths: SourcePaths::default(),
+            plugin_module: self.plugin_module.clone(),
+            asset_path: self.asset_path.clone(),
             ..*self
         }
     }

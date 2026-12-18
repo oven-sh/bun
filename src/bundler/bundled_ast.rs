@@ -290,7 +290,7 @@ impl<'arena> BundledAst<'arena> {
                 return;
             }
             self.url_for_css = 'url_for_css: {
-                // Encode as base64
+                // Always base64: esbuild percent-encodes an SVG, but its raw quotes break code that reads the URL back.
                 let encode_len = bun_base64::encode_len(contents);
                 let data_url_prefix_len = b"data:".len() + mime_type.len() + b";base64,".len();
                 let total_buffer_len = data_url_prefix_len + encode_len;
@@ -303,24 +303,6 @@ impl<'arena> BundledAst<'arena> {
                 let len = bun_base64::encode(&mut encoded[data_url_prefix_len..], contents);
                 break 'url_for_css &encoded[0..data_url_prefix_len + len];
             };
-        }
-    }
-
-    /// Percent-encodes an inlined SVG if that is shorter. Only ASCII reads the same in every encoding of the style sheet.
-    pub(crate) fn shorten_url_for_css(
-        &mut self,
-        bump: &'arena bun_alloc::Arena,
-        source: &bun_ast::Source,
-    ) {
-        let contents: &[u8] = &source.contents;
-        if self.url_for_css.starts_with(b"data:image/svg+xml;")
-            && (contents.iter()).all(|byte| matches!(byte, b' '..=b'~' | b'\t' | b'\n' | b'\r'))
-        {
-            let url = bun_resolver::DataURL::encode_string_as_shortest_data_url(
-                b"image/svg+xml",
-                contents,
-            );
-            self.url_for_css = bump.alloc_slice_copy(&url);
         }
     }
 }

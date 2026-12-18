@@ -31,10 +31,7 @@ The `--production` flag automatically enables minification:
 bun build ./index.ts --production --outfile=out.js
 ```
 
-The `--production` flag also:
-
-- Sets `process.env.NODE_ENV` to `production`
-- Enables the production-mode JSX import & transform
+Without it, `bun build` still [builds for production](/bundler#development), but doesn't minify.
 
 ### Granular control
 
@@ -679,7 +676,7 @@ const x = /*@__PURE__*/ expensive();
 // removed entirely
 ```
 
-A `/*@__NO_SIDE_EFFECTS__*/` annotation on a function declaration, or on a `const` that holds a function, marks every call to it in the same file as pure. Without `--minify-restructure`, only calls outside of functions are marked, and only when bundling.
+A `/*@__NO_SIDE_EFFECTS__*/` annotation on a function declaration, or on a `const` that holds a function, marks every call to it in the same file as pure. Without `--minify-restructure`, only calls outside of functions are marked, and only when bundling. With `--splitting`, calls outside of functions are never marked.
 
 ```ts Input
 /*@__NO_SIDE_EFFECTS__*/
@@ -692,6 +689,8 @@ const unused = define({});
 ```js Output
 // removed entirely
 ```
+
+Bun ignores the annotation inside a legal comment (`/*!`, `//!`, `@license` or `@preserve`).
 
 Bun ignores the annotation on a function declaration if the file assigns to that name in any scope, or calls `eval`.
 

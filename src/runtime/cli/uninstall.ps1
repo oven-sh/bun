@@ -36,44 +36,6 @@ function Get-Env {
   $EnvRegisterKey.GetValue($Key, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
 }
 
-# What Bun makes for itself in a folder for temporary files: node.exe for scripts, what bunx installs, and folders of single processes.
-# The files of programs made with bun build --compile stay (.bun-<number> and .bun-<number>-<hash>), as these run without Bun. So does
-# node-compile-cache, which Node.js uses too.
-$FoldersOfBun = '^(bun-node(-debug|-[0-9a-f]{7,40})?|bunx-[0-9]+-.+|\.bun-[0-9]+-temp-[0-9a-f]+)(\.old)?$'
-
-function Remove-TemporaryFolders {
-  param([String[]]$Parents)
-
-  $User = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-  $UserProfile = [System.Environment]::GetFolderPath('UserProfile')
-  foreach ($Parent in $Parents) {
-    # Only a folder with its full path, and never the root of a drive.
-    if ($Parent -notmatch '^[A-Za-z]:\\[^\\]') { continue }
-    if (-not (Test-Path -LiteralPath $Parent -PathType Container)) { continue }
-    $Owners = @($User)
-    # What an administrator makes can belong to all of them.
-    if ($UserProfile -and $Parent.StartsWith("${UserProfile}\", 'OrdinalIgnoreCase')) { $Owners += 'S-1-5-32-544' }
-    foreach ($Folder in (Get-ChildItem -LiteralPath $Parent -Directory -Force | Sort-Object Name -Descending)) {
-      if ($Folder.Name -cnotmatch $FoldersOfBun) { continue }
-      if ($Folder.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
-      try {
-        $Owner = (Get-Acl -LiteralPath $Folder.FullName).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-        if ($Owners -notcontains $Owner) { continue }
-        # This fails as long as a program from there runs, and then nothing in it is removed.
-        $Moved = $Folder.FullName
-        if (-not $Moved.EndsWith('.old')) {
-          $Moved += '.old'
-          [System.IO.Directory]::Move($Folder.FullName, $Moved)
-        }
-        # Unlike Remove-Item, this doesn't follow links in old versions of PowerShell.
-        [System.IO.Directory]::Delete($Moved, $true)
-      } catch {
-        # It stays.
-      }
-    }
-  }
-}
-
 if (-not (Test-Path "${PSScriptRoot}\bin\bun.exe")) {
   Write-Host "bun.exe not found in ${PSScriptRoot}\bin`n`nRefusing to delete this directory as it may.`n`nIf this uninstallation is still intentional, please just manually delete this folder."
   if ($PauseOnError) { pause }
@@ -118,20 +80,6 @@ try {
   Write-Host "Could not delete ${PSScriptRoot}."
   if ($PauseOnError) { pause }
   exit 1
-}
-
-# Remove what Bun has made for itself in folders for temporary files. Where other accounts can write to %TEMP%, it uses the profile.
-try {
-  $Parents = @([System.IO.Path]::GetTempPath())
-  $LocalAppData = [System.Environment]::GetFolderPath('LocalApplicationData')
-  if ($LocalAppData) { $Parents += "${LocalAppData}\Temp", "${LocalAppData}\bun-temp" }
-  # A script of another Bun can load files from there later, and run node.
-  $OthersRun = Get-Process -Name bun, bunx -ErrorAction SilentlyContinue | Where-Object { $_.Path }
-  if (-not $OthersRun) {
-    Remove-TemporaryFolders -Parents ($Parents | ForEach-Object { $_.TrimEnd('\') } | Select-Object -Unique)
-  }
-} catch {
-  Write-Host "Could not delete the temporary files of Bun."
 }
 
 # Remove Entry from path
